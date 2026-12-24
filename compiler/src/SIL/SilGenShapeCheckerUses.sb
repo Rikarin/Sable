@@ -12,7 +12,7 @@ import Sable.Syntax
 
 extension ShapeChecker {
     /// A type known here that a value's dynamic type can be asked about: a
-    /// class, a struct, a protocol that is not generic.
+    /// class, a struct, a protocol that is not generic, an array or a tuple.
     fn isTestable(_ type: TypeSymbol) -> Bool {
         if mentions(type) {
             return false
@@ -29,6 +29,14 @@ extension ShapeChecker {
                 default:
                     return false
             }
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return array.arrayKind == .Grow && isTestable(array.elementType)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.allSatisfy({ self.isTestable($0) })
         }
 
         if let existential = type as? ExistentialTypeSymbol, existential.metatypeOf == none {
@@ -67,6 +75,11 @@ extension ShapeChecker {
         // its metadata (#938).
         if erasure.conversionKind == .Explicit, let named = target as? NamedTypeSymbol, named.typeKind != .Protocol || ClassBound.isAnyObjectProtocol(named), isTestable(named) {
             return true
+        }
+
+        // 'x as? Dog[]', 'x as? (Dog, Int)' and 'x as? Dog?' are too.
+        if erasure.conversionKind == .Explicit, let asked = target, asked is ArrayTypeSymbol || asked is TupleTypeSymbol || asked is OptionalTypeSymbol {
+            return isTestable((asked as? OptionalTypeSymbol)?.underlyingType ?? asked)
         }
 
         guard let existential = target as? ExistentialTypeSymbol, existential.metatypeOf == none else {
@@ -139,14 +152,33 @@ extension ShapeChecker {
         })
     }
 
-    /// An 'as?' or 'as!' of an existential to one of the function's opaque
-    /// types, or a type made of them (FunctionLowering.opaqueDowncast).
+    /// An 'as?' or 'as!' of an existential, or of an optional of one, to one
+    /// of the function's opaque types, or a type made of them
+    /// (FunctionLowering.opaqueDowncast).
     fn isOpenedCast(_ cast: BoundConversion) -> Bool {
-        guard ShapeChecker.isCheckedCast(cast.syntax), let existential = cast.operand.type as? ExistentialTypeSymbol, !mentions(existential.constraint) else {
+        var from = cast.operand.type
+        if FunctionLowering.isOptionalCast(cast), let optional = from as? OptionalTypeSymbol {
+            from = optional.underlyingType
+        }
+
+        return ShapeChecker.isCheckedCast(cast.syntax) && opens(from, SilGen.asked(cast, cast.type))
+    }
+
+    /// 'e is Box<T>' of an existential, or of an optional of one, and a type
+    /// made of the function's opaque types (FunctionLowering.openedTest).
+    fn isOpenedTest(_ test: BoundTypeTest) -> Bool => opens((test.operand.type as? OptionalTypeSymbol)?.underlyingType ?? test.operand.type, test.testedType)
+
+    /// Whether what an existential holds, or an 'AnyObject', which is boxed
+    /// for it (#1731), may be asked for as the type here.
+    fn opens(_ from: TypeSymbol, _ target: TypeSymbol) -> Bool {
+        if ClassBound.isAnyObjectProtocol(from) {
+            return opens(ExistentialTypeSymbol(CompositionTypeSymbol([])), target)
+        }
+
+        guard let existential = from as? ExistentialTypeSymbol, existential.metatypeOf == none, !mentions(existential.constraint) else {
             return false
         }
 
-        let target = SilGen.asked(cast, cast.type)
         if target is ExistentialTypeSymbol || target is OptionalTypeSymbol || target is MetatypeTypeSymbol {
             return false
         }
@@ -448,8 +480,14 @@ extension ShapeChecker {
             }
         }
 
-        if callee.functionKind == .Initializer && callee.isSynthesized && !callee.parameters.isEmpty, let made = call.type as? NamedTypeSymbol, made.isConstructed, made.typeKind == .Struct,
+        if callee.functionKind == .Initializer && callee.isSynthesized && generator.compilation.inheritedInitializers[callee] == none, let made = call.type as? NamedTypeSymbol, made.isConstructed,
             SilGen.isHeld(v(made), own) {
+            // A class's own implicit 'init()': its object is made here, its
+            // fields' initial values lowered here too (#1759).
+            if made.typeKind != .Struct {
+                return callee.parameters.isEmpty && implicitInitAllowed(callee, made)
+            }
+
             return argumentsSimple(call.arguments) && call.arguments.count == SilGen.storedFields(made.originalDefinition).count
         }
 
@@ -626,6 +664,43 @@ extension ShapeChecker {
         }
 
         return throwsAllowed(calleeSubstitution.apply(calleeThrown)) || no()
+    }
+
+    /// Whether 'Repo<T>()', of a generic class or actor that declares no
+    /// initialiser, can be made here: its object as a written initialiser
+    /// compiled once makes it, and the initial values, which are of the
+    /// class's own type parameters, for one of them bound to a type
+    /// parameter of this function, or to a type that mentions none.
+    fn implicitInitAllowed(_ callee: FunctionSymbol, _ made: NamedTypeSymbol) -> Bool {
+        let definition = made.originalDefinition
+        guard definition.typeKind == .Class || definition.typeKind == .Actor, generator.makesObjectsOnce(definition),
+            made.typeArguments.allSatisfy({ self.isOwn($0) || !self.mentions($0) }) else {
+            return no()
+        }
+
+        var requirements: (parameter: TypeParameterSymbol, protocolType: NamedTypeSymbol)[] = []
+        for parameter in definition.typeParameters {
+            for constraint in parameter.constraints {
+                for part in CompositionTypeSymbol.partsOf(constraint) {
+                    guard let proto = part as? NamedTypeSymbol, SilGen.isTabledProtocol(proto) else {
+                        return no()
+                    }
+
+                    SilGen.require(&requirements, parameter, proto.originalDefinition)
+                }
+            }
+        }
+
+        let checker = ShapeChecker(generator, GenericShape(definition.typeParameters, requirements), callee)
+        for member in definition.members {
+            if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed, field.hasInitializer, let value = generator.fieldInitializer(field), !checker.allows(value, false) {
+                return no()
+            }
+        }
+
+        describes = describes || checker.describes
+        debugDescribes = debugDescribes || checker.debugDescribes
+        return true
     }
 
     /// A subscript's 'some P' index, which says nothing of what it is bound

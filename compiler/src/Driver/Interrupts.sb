@@ -19,7 +19,7 @@ fn signalIsIgnored(_ signal: Int) -> Int
 @extern("c", "sable_signal_end")
 fn endBySignal(_ signal: Int)
 
-/// What a signal to end does to 'sable build', 'run', 'test' and 'bench':
+/// What a signal to end does to 'sable build', 'run', 'test', 'bench' and 'fuzz':
 /// what the command started ends, what it wrote to the temporary directory
 /// goes (Scratch), and the command ends as the signal would have ended it,
 /// so that a shell, or whoever waits for it, is told so.
@@ -28,6 +28,11 @@ fn endBySignal(_ signal: Int)
 /// end for it in its own time, or go on. 'sable run' waits, and where the
 /// program ended by the signal does so too; where it ended some other way,
 /// that is its exit code, as without a signal.
+///
+/// While 'sable fuzz' fuzzes, the first signal, whichever it is, ends the
+/// fuzzer alone, and the command sums up what it found ('hold', #1189); the
+/// next ends the command as any other. So it is while 'sable test' runs tests,
+/// which says how far the run came and then ends by the signal (#1784).
 struct Interrupts {
     struct State {
         /// The program 'sable run' runs, while it does.
@@ -41,6 +46,11 @@ struct Interrupts {
         /// The program of 'sable run' has ended, in a way of its own: this
         /// command ends with its code.
         var isOver = false
+
+        /// The command answers a signal itself, by ending what it does in
+        /// its own way; and the one that has come.
+        var isHeld = false
+        var asked: Signal? = none
 
         init() { }
     }
@@ -62,7 +72,44 @@ struct Interrupts {
         }
     }
 
+    /// From now until 'release', a signal ends what the command started and
+    /// not the command, which looks whether one came ('isAsked').
+    static fn hold() {
+        Interrupts.state.withLock { (state: inout State) in
+            state.isHeld = true
+            state.asked = none
+        }
+    }
+
+    static fn release() {
+        Interrupts.state.withLock { (state: inout State) in
+            state.isHeld = false
+        }
+    }
+
+    /// The signal that has come since 'hold', if one has.
+    static var asked: Signal? => Interrupts.state.withLock { (state: inout State) in state.asked }
+
+    static var isAsked: Bool => Interrupts.asked != none
+
     static fn heard(_ signal: Signal) {
+        let isFirst = Interrupts.state.withLock { (state: inout State) in
+            if !state.isHeld || state.asked != none || state.isStopping {
+                return false
+            }
+
+            state.asked = signal
+            return true
+        }
+
+        if isFirst {
+            if !Interrupts.isSentToAll(signal) {
+                Interrupts.endStarted(.Interrupt, within: 20_000)
+            }
+
+            return
+        }
+
         let (running, isOver) = Interrupts.state.withLock { (state: inout State) in
             // One the program ended for in its own way, and was quicker to
             // than this task to hear it (#1662): answered.
@@ -81,13 +128,20 @@ struct Interrupts {
             Interrupts.stop(signal)
         }
 
-        // What a terminal or a console sends, it sends to the program too. Any
-        // other signal was sent to this process alone.
-        #if !os(windows)
-        let byKey = signal == .Interrupt || signal == .Quit
-        if !byKey || !(Console.isInputTerminal || Console.isOutputTerminal || Console.isErrorTerminal) {
-            _ = try? running!.signal(signal)
+        if !Interrupts.isSentToAll(signal) {
+            try? running!.signal(signal)
         }
+    }
+
+    /// Whether what this process started has had the signal too: what a
+    /// terminal or a console sends, it sends to them all. Any other signal
+    /// was sent to this process alone.
+    static fn isSentToAll(_ signal: Signal) -> Bool {
+        #if os(windows)
+        return true
+        #else
+        let byKey = signal == .Interrupt || signal == .Quit
+        return byKey && (Console.isInputTerminal || Console.isOutputTerminal || Console.isErrorTerminal)
         #endif
     }
 
@@ -201,8 +255,9 @@ struct Interrupts {
 
     /// Ends what this process has started, clang or a harness: asked to, as a
     /// 'sable' among them removes what it wrote too, and what has not within
-    /// two seconds is killed. On Windows the console's event went to them all.
-    static fn endStarted() {
+    /// two seconds (or so many milliseconds) is killed. On Windows the
+    /// console's event went to them all.
+    static fn endStarted(_ signal: Signal = .Terminate, within limit: Int = 2_000) {
         #if !os(windows)
         guard let processes = try? Process.list() else {
             return
@@ -221,12 +276,12 @@ struct Interrupts {
         }
 
         for process in started {
-            _ = try? process.signal(.Terminate)
+            _ = try? process.signal(signal)
         }
 
         let clock = Stopwatch(clock: MonotonicClock())
         while started.contains(where: { !$0.hasExited() }) {
-            if clock.elapsed.totalMilliseconds > 2_000 {
+            if clock.elapsed.totalMilliseconds > limit {
                 for process in started {
                     _ = try? process.kill()
                 }

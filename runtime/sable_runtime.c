@@ -22,7 +22,7 @@
 // threads (frames, tasks, watchdog, locks, foreign threads, parallel loops),
 // the system (sockets, files, watching, processes, the terminal, IPC, trust,
 // key stores)
-// and the processor's kernels (vectors, DLPack, crypto, ciphers, codecs)
+// and the processor's kernels (vectors, DLPack, crypto, ciphers)
 // and the diagnostics endpoint, and a browser's
 // runtime (SABLE_BROWSER) the page's calls (page.c). Full adds the tools: backtraces named by the
 // source's lines, coverage and call profiles. What a part left out exports is
@@ -89,8 +89,10 @@ static void coverage_write(void) {}
 #endif
 #include "traps.c"
 #include "processor.c"
-#include "numbers.c"
 #include "strings.c"
+#ifndef SABLE_SINCE_0_26
+#include "numbers.c"
+#endif
 #include "hashing.c"
 #include "random.c"
 #include "arrays.c"
@@ -101,7 +103,6 @@ static void coverage_write(void) {}
 #include "ciphers.c"
 #include "trust.c"
 #include "keystore.c"
-#include "codecs.c"
 #endif
 #include "leaks.c"
 #include "metadata.c"
@@ -110,6 +111,7 @@ static void coverage_write(void) {}
 #if SABLE_RUNTIME_STANDARD
 #include "frames.c"
 #include "tasks.c"
+#include "executors.c"
 #ifdef SABLE_BROWSER
 #include "page.c"
 #endif
@@ -127,6 +129,7 @@ static void coverage_write(void) {}
 #include "foreign.c"
 #include "plugins.c"
 #include "parallel.c"
+#include "session.c"
 #include "audio.c"
 #endif
 #include "diagnostics.c"
@@ -208,6 +211,12 @@ static void reactor_ready(void *key, int events) {
 
 static void io_event(int64_t handle) {
     (void)handle;
+}
+
+// No session loads an image whose functions a trap would name.
+static bool session_symbol(const void *at, const char **symbol, const void **start) {
+    (void)at, (void)symbol, (void)start;
+    return false;
 }
 #endif
 

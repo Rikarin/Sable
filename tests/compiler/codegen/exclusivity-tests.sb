@@ -1146,6 +1146,76 @@ fn main() {
     print("\(owner.xs)")
 }
 
+// Nor where the call is given closures that do not reach the place, an
+// 'assert''s condition and message: what they may do is said by what makes
+// them (#1773). One that reaches it is found through whatever calls it.
+//=== a-place-a-calls-closures-cannot-reach-is-not-held
+//@ run: build {file} --emit sil -O2 --exclusivity=unchecked
+//@ view: grep ^sil @Test\.(?:lends|reaches)|^  (?:%\d+ = (?:load \[take\]|alloc_stack \$Test\.Buffer)|store) .*loc (?:42|49):\d+$
+module Test
+
+struct Buffer {
+    var bytes: U8[]
+    var depth: Int
+
+    @inline(never)
+    mutating fn write(_ n: Int) {
+        assert(n >= 0, "a number, not \(n)")
+        checked(n < 100, "not \(n)")
+        bytes.append(U8(n))
+        depth += 1
+    }
+
+    @inline(never)
+    mutating fn write(_ n: Int, _ then: () -> ()) {
+        bytes.append(U8(n))
+        ran(then)
+        depth += 1
+    }
+}
+
+@inline(never)
+fn checked(_ holds: @autoclosure () -> Bool, _ message: @autoclosure () -> String) {
+    if !holds() {
+        print(message())
+    }
+}
+
+@inline(never)
+fn ran(_ body: () -> ()) {
+    body()
+}
+
+final class Sink {
+    var buffer = Buffer(bytes: [], depth: 0)
+}
+
+@inline(never)
+fn lends(_ sink: Sink) {
+    for n in 0..<3 {
+        sink.buffer.write(n)
+    }
+}
+
+@inline(never)
+fn reaches(_ sink: Sink) {
+    let same = sink
+    sink.buffer.write(7) {
+        same.buffer = Buffer(bytes: [1], depth: 9)
+    }
+}
+
+fn main() {
+    let sink = Sink()
+    lends(sink)
+    reaches(sink)
+    print("\(sink.buffer.bytes) \(sink.buffer.depth)")
+}
+//=== a-place-a-calls-closures-cannot-reach-is-not-held--run
+//@ source: a-place-a-calls-closures-cannot-reach-is-not-held
+//@ run: run -O2 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1
+
 // A reference the call gives back into what it was lent, or leaves in it or
 // in another place it was given, is to the place that holds it after (#1651).
 //=== what-a-call-keeps-of-a-whole-place-is-in-the-place-after-1
@@ -1245,16 +1315,20 @@ fn fixed(_ p: inout Pair, _ o: O) -> (String&)[2] {
 }
 
 @inline(never)
-fn into(_ p: inout Pair, _ to: inout (String&)[], _ o: O) {
+fn into(_ p: inout Pair, _ o: O) {
+    var to: (String&)[] = []
     to.append(p.b)
     o.pair = other()
+    print("into \(to)")
 }
 
 @inline(never)
-fn fails(_ p: inout Pair, _ to: inout (String&)[], _ o: O) throws(Failed) {
+fn fails(_ p: inout Pair, _ o: O) throws(Failed) {
+    var to: (String&)[] = []
     to.append(p.a)
     o.pair = other()
-    if to.count > 1 {
+    print("fails with \(to)")
+    if to.count == 1 {
         throw Failed()
     }
 }
@@ -1279,32 +1353,22 @@ fn main() {
     let o = O()
     print("element \(element(&o.pair, o).n) of \(o.pair.rs.count)")
     print("field \(field(&o.pair, o)) \(o.pair.b)")
-    if let s = maybe(&o.pair, o, true) {
-        print("maybe \(s) \(maybe(&o.pair, o, false) == none)")
+    print("maybe \(maybe(&o.pair, o, true)!) \(maybe(&o.pair, o, false) == none)")
+    print("two \(two(&o.pair, o).0) \(two(&o.pair, o).1) \(two(&o.pair, o).2)")
+    if case .both(_) = kept(&o.pair, o, 2) {
+        print("both \(o.pair.b)")
     }
 
-    let both = two(&o.pair, o)
-    print("two \(both.0) \(both.1) \(both.2)")
-    for i in 0..<3 {
-        match kept(&o.pair, o, i) {
-            case .one(let s)  => print("one \(s)")
-            case .two(let n)  => print("two \(n)")
-            case .both(let r) => print("both \(r.r) \(r.n)")
-        }
-    }
-
-    print("some \(several(&o.pair, o))")
-    let table = nested(&o.pair, o)
-    print("nested \(table["both"]!) \(table["one"]!)")
-    let pair = fixed(&o.pair, o)
-    print("fixed \(pair[0]) \(pair[1])")
-    var to: (String&)[] = []
-    into(&o.pair, &to, o)
-    print("into \(to)")
+    let count = several(&o.pair, o).count
+    print("some \(count) \(several(&o.pair, o)[0])")
+    _ = nested(&o.pair, o)
+    print("nested \(o.pair.b)")
+    print("fixed \(fixed(&o.pair, o)[0]) \(fixed(&o.pair, o)[1])")
+    into(&o.pair, o)
     do {
-        try fails(&o.pair, &to, o)
+        try fails(&o.pair, o)
     } catch {
-        print("fails \(to)")
+        print("fails \(o.pair.b)")
     }
 
     itself(&o.own, o)
@@ -1411,16 +1475,20 @@ fn fixed(_ p: inout Pair, _ o: O) -> (String&)[2] {
 }
 
 @inline(never)
-fn into(_ p: inout Pair, _ to: inout (String&)[], _ o: O) {
+fn into(_ p: inout Pair, _ o: O) {
+    var to: (String&)[] = []
     to.append(p.b)
     o.pair = other()
+    print("into \(to)")
 }
 
 @inline(never)
-fn fails(_ p: inout Pair, _ to: inout (String&)[], _ o: O) throws(Failed) {
+fn fails(_ p: inout Pair, _ o: O) throws(Failed) {
+    var to: (String&)[] = []
     to.append(p.a)
     o.pair = other()
-    if to.count > 1 {
+    print("fails with \(to)")
+    if to.count == 1 {
         throw Failed()
     }
 }
@@ -1445,32 +1513,22 @@ fn main() {
     let o = O()
     print("element \(element(&o.pair, o).n) of \(o.pair.rs.count)")
     print("field \(field(&o.pair, o)) \(o.pair.b)")
-    if let s = maybe(&o.pair, o, true) {
-        print("maybe \(s) \(maybe(&o.pair, o, false) == none)")
+    print("maybe \(maybe(&o.pair, o, true)!) \(maybe(&o.pair, o, false) == none)")
+    print("two \(two(&o.pair, o).0) \(two(&o.pair, o).1) \(two(&o.pair, o).2)")
+    if case .both(_) = kept(&o.pair, o, 2) {
+        print("both \(o.pair.b)")
     }
 
-    let both = two(&o.pair, o)
-    print("two \(both.0) \(both.1) \(both.2)")
-    for i in 0..<3 {
-        match kept(&o.pair, o, i) {
-            case .one(let s)  => print("one \(s)")
-            case .two(let n)  => print("two \(n)")
-            case .both(let r) => print("both \(r.r) \(r.n)")
-        }
-    }
-
-    print("some \(several(&o.pair, o))")
-    let table = nested(&o.pair, o)
-    print("nested \(table["both"]!) \(table["one"]!)")
-    let pair = fixed(&o.pair, o)
-    print("fixed \(pair[0]) \(pair[1])")
-    var to: (String&)[] = []
-    into(&o.pair, &to, o)
-    print("into \(to)")
+    let count = several(&o.pair, o).count
+    print("some \(count) \(several(&o.pair, o)[0])")
+    _ = nested(&o.pair, o)
+    print("nested \(o.pair.b)")
+    print("fixed \(fixed(&o.pair, o)[0]) \(fixed(&o.pair, o)[1])")
+    into(&o.pair, o)
     do {
-        try fails(&o.pair, &to, o)
+        try fails(&o.pair, o)
     } catch {
-        print("fails \(to)")
+        print("fails \(o.pair.b)")
     }
 
     itself(&o.own, o)
@@ -1538,11 +1596,182 @@ fn main() async {
 //@ source: a-whole-place-is-held-for-a-method-that-may-be-overridden
 //@ run: run -O0 --exclusivity=unchecked
 // Compiled in units, one of which knows nothing of what another keeps.
+//=== what-a-call-gives-of-a-variables-place-is-matched-and-left-in-the-callers-list
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//@ agree: interpret
+// What the cases above cannot do with a place in an object, which the case
+// below is refused for.
+module Test
+
+struct Pair {
+    var a: String
+    var b: String
+}
+
+struct Ref {
+    let r: String&
+    let n: Int
+}
+
+union Kept {
+    one(String&)
+    two(Int)
+    both(Ref)
+}
+
+struct Failed: Error { }
+
+@inline(never)
+fn maybe(_ p: inout Pair, _ gives: Bool) -> String&? => gives ? p.b : none
+
+@inline(never)
+fn two(_ p: inout Pair) -> (String&, Int, String&) => (p.b, 7, p.a)
+
+@inline(never)
+fn kept(_ p: inout Pair, _ which: Int) -> Kept => which == 0 ? .one(p.a) : which == 1 ? .two(5) : .both(Ref(r: p.b, n: 6))
+
+@inline(never)
+fn nested(_ p: inout Pair) -> [String: (String&)[]] => ["both": [p.a, p.b], "one": [p.b]]
+
+@inline(never)
+fn fixed(_ p: inout Pair) -> (String&)[2] => [p.b, p.a]
+
+@inline(never)
+fn into(_ p: inout Pair, _ to: inout (String&)[]) {
+    to.append(p.b)
+}
+
+@inline(never)
+fn fails(_ p: inout Pair, _ to: inout (String&)[]) throws(Failed) {
+    to.append(p.a)
+    if to.count > 1 {
+        throw Failed()
+    }
+}
+
+@main
+fn main() {
+    var pair = Pair(a: "a of it", b: "b of it")
+    if let s = maybe(&pair, true) {
+        print("maybe \(s)")
+    }
+
+    let both = two(&pair)
+    print("two \(both.0) \(both.1) \(both.2)")
+    for i in 0..<3 {
+        match kept(&pair, i) {
+            case .one(let s)  => print("one \(s)")
+            case .two(let n)  => print("two \(n)")
+            case .both(let r) => print("both \(r.r) \(r.n)")
+        }
+    }
+
+    let table = nested(&pair)
+    print("nested \(table["both"]!) \(table["one"]!)")
+    let ends = fixed(&pair)
+    print("fixed \(ends[0]) \(ends[1])")
+    var to: (String&)[] = []
+    into(&pair, &to)
+    print("into \(to)")
+    do {
+        try fails(&pair, &to)
+    } catch {
+        print("fails \(to)")
+    }
+}
+//=== what-a-call-gives-of-an-objects-place-is-refused-where-it-is-kept
+//@ run: check
+//@ view: claims
+// In a pattern, a tuple, a union's payload, a dictionary, an array of a fixed
+// size and a list of the caller's.
+module Test
+
+struct Pair {
+    var a: String
+    var b: String
+}
+
+struct Ref {
+    let r: String&
+    let n: Int
+}
+
+union Kept {
+    one(String&)
+    two(Int)
+    both(Ref)
+}
+
+struct Failed: Error { }
+
+final class O {
+    var pair = Pair(a: "a of it", b: "b of it")
+}
+
+@inline(never)
+fn maybe(_ p: inout Pair, _ gives: Bool) -> String&? => gives ? p.b : none
+
+@inline(never)
+fn two(_ p: inout Pair) -> (String&, Int, String&) => (p.b, 7, p.a)
+
+@inline(never)
+fn kept(_ p: inout Pair, _ which: Int) -> Kept => which == 0 ? .one(p.a) : which == 1 ? .two(5) : .both(Ref(r: p.b, n: 6))
+
+@inline(never)
+fn nested(_ p: inout Pair) -> [String: (String&)[]] => ["both": [p.a, p.b], "one": [p.b]]
+
+@inline(never)
+fn fixed(_ p: inout Pair) -> (String&)[2] => [p.b, p.a]
+
+@inline(never)
+fn into(_ p: inout Pair, _ to: inout (String&)[]) {
+    to.append(p.b)
+}
+
+@inline(never)
+fn fails(_ p: inout Pair, _ to: inout (String&)[]) throws(Failed) {
+    to.append(p.a)
+    if to.count > 1 {
+        throw Failed()
+    }
+}
+
+@main
+fn main() {
+    let o = O()
+    if let s = maybe(&o.pair, true) {  //! S3067 a reference into an object
+        print("maybe \(s)")
+    }
+
+    let both = two(&o.pair)  //! S3067 a reference into an object
+    print("two \(both.0) \(both.1) \(both.2)")
+    for i in 0..<3 {
+        match kept(&o.pair, i) {
+            case .one(let s)  => print("one \(s)")
+            case .two(let n)  => print("two \(n)")  //! S3067 a reference into an object
+            case .both(let r) => print("both \(r.r) \(r.n)")
+        }
+    }
+
+    let table = nested(&o.pair)  //! S3067 a reference into an object
+    print("nested \(table["both"]!) \(table["one"]!)")
+    let ends = fixed(&o.pair)  //! S3067 a reference into an object
+    print("fixed \(ends[0]) \(ends[1])")
+    var to: (String&)[] = []
+    into(&o.pair, &to)  //! S3067 a reference into an object
+    print("into \(to)")
+    do {
+        try fails(&o.pair, &to)  //! S3067 a reference into an object
+    } catch {
+        print("fails \(to)")
+    }
+}
 //=== a-place-given-to-code-that-is-not-known-is-held
 //@ run: run -O2 --exclusivity=unchecked
 //@ env: SABLE_CHECK_LEAKS=1
-// A function value, a requirement, and a call that throws with a list of
-// references beside it.
+// A function value, a requirement, and a call that throws and has a list of
+// references into it.
 module Test
 
 final class R {
@@ -1582,32 +1811,33 @@ fn pick(_ handles: any Handles, _ f: (inout State, Owner) -> () -> Int, _ o: Own
 }
 
 @inline(never)
-fn fails(_ state: inout State, _ o: Owner, _ to: inout (String&)[]) throws(Failed) {
+fn fails(_ state: inout State, _ o: Owner) throws(Failed) {
+    var to = [state.name] as (String&)[]
     to.append(state.name)
     o.state = State(rs: [], name: "another", done: { 0 })
-    if to.count > 1 {
+    print("throws \(to)")
+    if to.count > 0 {
         throw Failed()
     }
 }
 
 @inline(never)
-fn twice(_ o: Owner, _ to: inout (String&)[]) {
-    try? fails(&o.state, o, &to)
-    try? fails(&o.state, o, &to)
+fn twice(_ o: Owner) {
+    try? fails(&o.state, o)
 }
 
 fn main() {
     let o = Owner()
     let replace = { (state: inout State, o: Owner) -> (() -> Int) in Replaces().handle(&state, o) }
     pick(Replaces(), replace, o)
-    var names: (String&)[] = []
-    twice(o, &names)
-    print("throws \(names) \(o.state.name)")
+    twice(o)
+    print(o.state.name)
 }
 //=== what-refers-to-itself-is-in-its-place-once-a-task-is-dropped
 //@ run: run -O2 --exclusivity=unchecked
-//@ env: SABLE_CHECK_LEAKS=1
-// The program ends while the value is lent to a call that waits.
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=1
+// The program ends while the value is lent to a call that waits, on the one
+// worker: the task waits before main goes on.
 module Test
 
 import Sable.Concurrency
@@ -1617,7 +1847,6 @@ struct Refers {
     var to: String&?
 }
 
-@MainActor
 final class Owner {
     var refers: Refers = Refers(name: "refers to itself", to: none)
     deinit {
@@ -1627,7 +1856,7 @@ final class Owner {
     }
 }
 
-@inline(never) @MainActor
+@inline(never)
 fn waits(_ refers: inout Refers, _ o: Owner, _ ready: Channel<Int>, _ never: Channel<Int>) async {
     refers.to = refers.name
     o.refers = Refers(name: "another", to: none)
@@ -1636,14 +1865,13 @@ fn waits(_ refers: inout Refers, _ o: Owner, _ ready: Channel<Int>, _ never: Cha
     print("never")
 }
 
-@MainActor
 fn begin(_ ready: Channel<Int>) async {
     let o = Owner()
     let never = Channel<Int>()
     await waits(&o.refers, o, ready, never)
 }
 
-@main @MainActor
+@main
 fn main() async {
     let ready = Channel<Int>(capacity: 1)
     Task.spawn { await begin(ready) }
@@ -1652,7 +1880,7 @@ fn main() async {
 //=== what-refers-to-itself-is-in-its-place-once-a-task-is-dropped-unoptimised
 //@ source: what-refers-to-itself-is-in-its-place-once-a-task-is-dropped
 //@ run: run -O0 --exclusivity=unchecked
-//@ env: SABLE_CHECK_LEAKS=1
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=1
 //=== what-an-existential-holds-is-lent-as-the-existential-is
 //@ run: run -O2 --exclusivity=unchecked
 //@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_SHARED=1

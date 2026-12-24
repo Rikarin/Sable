@@ -163,6 +163,13 @@ public final class SilGen {
     /// not lowered again; none for none.
     var checkedBefore: CheckedFunctions? = none
 
+    /// Whether the globals being ordered are a module's own (orderOwnGlobals).
+    var ordersOwn: Bool = false
+
+    /// Of a module checked beside those it imports, its place among them
+    /// (check's 'turn').
+    var turn: (turns: ModuleTurns, at: Int)? = none
+
     /// What root inference found of the functions, once they are checked.
     var summaries: RootSummaries? = none
 
@@ -179,8 +186,6 @@ public final class SilGen {
 
     var denyReflection: Bool = false
 
-    var lazyGlobals: Bool = false
-
     var unit: SilUnit? = none
     var program: SilProgram? = none
 
@@ -190,7 +195,7 @@ public final class SilGen {
 
     /// The functions of 'onDemand''s files not reached yet, by name; and
     /// in a unit, those of other units it copies where reached ('copied').
-    var deferred: Dictionary<String, (source: FunctionSource, type: FunctionType)> = [:]
+    var deferred: Dictionary<String, FunctionSource> = [:]
 
     /// How many of the module's functions have had what they reach lowered
     /// ('lowerReached'): the first so many, a function being whole once it
@@ -224,14 +229,21 @@ public final class SilGen {
     /// storage each, for the whole program.
     var globalFields: (field: FieldSymbol, name: String, model: SemanticModel)[] = []
 
-    /// The globals of the files this lowering owns that are set up on first
-    /// use ('setUpOnFirstUse'), which 'globalFields' leaves out: it lowers
-    /// their initialisers.
     /// The program's own globals that may need each other in a way only
     /// running it says (maybeCyclic): each set up on first use too, at its
     /// place in the order or before, where it is reached.
     var cyclicGlobals: Set<FieldSymbol> = Set()
 
+    /// The program's own globals whose initial value has an '#embed' among
+    /// other things ('embedsAmongOthers'): set up on first use, by their own
+    /// unit's initialisers, and in 'globalFields' for their place in the
+    /// order, where the program's start reaches those it shows of
+    /// ('startShows').
+    var embeddingGlobals: Set<FieldSymbol> = Set()
+
+    /// The globals of the files this lowering owns that are set up on first
+    /// use ('setUpOnFirstUse'), which 'globalFields' leaves out: it lowers
+    /// their initialisers.
     var firstUseGlobals: (field: FieldSymbol, name: String, model: SemanticModel)[] = []
 
     /// The globals of other packages that the unit the program starts in
@@ -329,6 +341,10 @@ public final class SilGen {
     /// The language class each SIL class was lowered from, for building
     /// its vtable. Never removed from, so in the order added, as the C#'s.
     var classes: Dictionary<ClassType, NamedTypeSymbol> = [:]
+
+    /// The classes taken back with a type that could not be lowered, by
+    /// name, for when one is laid out after all (classBegun).
+    var takenBack: Dictionary<String, ClassType> = [:]
 
     /// The classes whose vtables are built: building one may lower more
     /// code, which may lower more classes.
@@ -467,6 +483,10 @@ public final class SilGen {
     /// In the program's lowering: what compile-time evaluation found.
     var constants: ConstantTable? = none
 
+    /// Of each global asked about, its value where it is a constant as it is
+    /// written (SilGenLiteralLets.sb).
+    var literalLets: Dictionary<FieldSymbol, LiteralLet> = [:]
+
     /// In compile-time evaluation's own generator: its state.
     var evaluation: Evaluation? = none
 
@@ -520,6 +540,16 @@ public final class SilGen {
     /// has its describers, found by the metadata the box holds (#824).
     var boxedToDescribe: (type: TypeSymbol, value: SilType, at: SyntaxNode)[] = []
     var boxedToDescribeSeen: Set<SilType> = Set()
+
+    /// The arrays in place another unit may be given a value of
+    /// (givesArray); and in the one the program starts in, whether those of
+    /// the others are among them, the protocols asked about, and how many of
+    /// each have their tables (arrayTables).
+    var arraysGiven: (type: TypeSymbol, value: SilType)[] = []
+    var arraysGivenSeen: Set<SilType> = Set()
+    var arraysRead: Bool = false
+    var askedOfArrays: Set<String> = Set()
+    var arraysTabled: Int[] = []
 
     /// The unions 'metadataType' is at work on, and those it met again
     /// within themselves.
@@ -622,7 +652,7 @@ public final class SilGen {
     var untemplated: Set<String> = Set()
 
     /// What 'structuralUnserved' found, once asked.
-    var unservedStructural: (arrays: NamedTypeSymbol[], optionals: NamedTypeSymbol[])? = none
+    var unservedStructural: (arrays: (protocolType: NamedTypeSymbol, carrier: NamedTypeSymbol)[], optionals: NamedTypeSymbol[])? = none
 
     /// How many of 'untemplated' the instances other units name have been
     /// looked through for (tabledForOthers).
@@ -703,6 +733,9 @@ public final class SilGen {
     /// Why each generic function that is not compiled once is not: what a
     /// call that opens a Type says of it (S3164).
     var refusals: Dictionary<FunctionSymbol, String> = [:]
+
+    /// The part of its body that is why, where one is.
+    var refusedNodes: Dictionary<FunctionSymbol, SyntaxNode> = [:]
 
     /// For each unspecialised function, whether it, or unspecialised code
     /// it calls, writes a value of a type it is given out.
@@ -1059,7 +1092,11 @@ public final class SilGen {
     /// 'unit': one module of the program checked by itself
     /// (SilGen.checkByModule), with the program's declarations gathered once
     /// ('program').
-    public static fn check(_ compilation: Compilation, onDemand: ((SourceFile) -> Bool)? = none, before: CheckedFunctions? = none, jobs: Int = 1, unit: SilUnit? = none, program: SilProgram? = none)
+    ///
+    /// 'turn': for a module checked in a compilation of its own beside those
+    /// it imports, by its place among them: what they lowered is waited for
+    /// and not lowered again (ModuleTurns).
+    public static fn check(_ compilation: Compilation, onDemand: ((SourceFile) -> Bool)? = none, before: CheckedFunctions? = none, jobs: Int = 1, unit: SilUnit? = none, program: SilProgram? = none, turn: (turns: ModuleTurns, at: Int)? = none)
         -> (found: (diagnostic: SableDiagnostic, tree: SourceFile?)[], functions: CheckedFunctions?) {
         let generator = SilGen(compilation)
         // A module checked is lowered as the whole is, of its own files: it
@@ -1072,6 +1109,7 @@ public final class SilGen {
 
         generator.onDemand = onDemand
         generator.checkedBefore = before
+        generator.turn = turn
         generator.checking = true
         generator.jobs = jobs
         generator.lowerAll()
@@ -1088,7 +1126,7 @@ public final class SilGen {
             return (found: kept, functions: none)
         }
 
-        return (found: kept, functions: CheckedFunctions(generator.silModule, summaries, before))
+        return (found: kept, functions: CheckedFunctions(generator.silModule, summaries, generator.checkedBefore))
     }
 
     /// Lowers every function, starting the program at the one given rather
@@ -1114,10 +1152,13 @@ public final class SilGen {
     /// still given their initial values before anything runs — by the
     /// initialiser the module then has, which the code generator makes a
     /// constructor of the library (SilModule.isLibrary).
-    public static fn lowerLibraryByFile(_ compilation: Compilation, denyReflection: Bool = false, debugged: Bool = false)
+    ///
+    /// 'onDemand': as 'lowerByFile''s.
+    public static fn lowerLibraryByFile(_ compilation: Compilation, denyReflection: Bool = false, onDemand: ((SourceFile) -> Bool)? = none, debugged: Bool = false)
         -> (silModule: SilModule, diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[]) {
         let generator = SilGen(compilation)
         generator.library = true
+        generator.onDemand = onDemand
         generator.silModule.debugged = debugged
         generator.denyReflection = denyReflection
         generator.silModule.isLibrary = true
@@ -1126,33 +1167,18 @@ public final class SilGen {
         return (silModule: generator.silModule, diagnostics: generator.placedDiagnostics)
     }
 
-    /// Lowers a program for a session that outlives it, as a REPL's entries
-    /// do: each global gets an initialiser of its own,
-    /// '$global.init.<name>', which the interpreter runs when the global is
-    /// first reached (SilInterpreter.Session), and the entry point neither
-    /// initialises nor destroys the globals. A global an earlier program of
-    /// the session set up keeps its value, and its initialiser is not run
-    /// again.
-    public static fn lowerForSession(_ compilation: Compilation) -> (silModule: SilModule, diagnostics: SableDiagnostic[]) {
-        let generator = SilGen(compilation)
-        generator.lazyGlobals = true
-        generator.lowerAll()
-        return (silModule: generator.silModule, diagnostics: generator.diagnostics)
-    }
-
     /// Whether the program outlives its entry point: a browser's module,
     /// which the page calls back into after 'main' has returned
     /// (docs/05 §5.2.16), so its globals are set up and never destroyed.
     var outlivesMain: Bool => !compilation.syntaxTrees.isEmpty && compilation.syntaxTrees[0].options.targetOs == "browser"
 
-    /// The prefix of a global's own initialiser, in a module lowered for a
-    /// session.
+    /// The prefix of the initialiser of a global set up on first use.
     public static let globalInitPrefix: String = "$global.init."
 
     /// The prefix of the deinit of a global set up on first use.
     public static let globalDeinitPrefix: String = "$global.deinit."
 
-    /// Whether a function sets up globals — all of them, or a session's one
+    /// Whether a function sets up globals — all of them, or one
     /// — rather than being the entry point it is lowered as.
     static fn isGlobalInit(_ function: String) -> Bool => function == SilGen.globalsInit || function.hasPrefix(SilGen.globalInitPrefix)
 
@@ -1400,10 +1426,13 @@ public final class SilGen {
             }
 
             for name in reached {
-                if let function = deferred.remove(name) {
+                if let source = deferred.remove(name) {
                     let before = silModule.functions.count
                     requester = name
-                    lowerBody(function.source.symbol, function.source.syntax, function.source.model, name, function.type, .empty)
+                    if let type = signatureOf(source.symbol, source.syntaxOr(compilation.syntaxTrees[0].root), .empty) {
+                        lowerBody(source.symbol, source.syntax, source.model, name, type, .empty)
+                    }
+
                     requester = ""
                     // Another unit's function copied: the copy, and its
                     // closures, are this unit's alone, under the names the
@@ -1443,7 +1472,8 @@ public final class SilGen {
             return onDemand?(tree) == true
         }
 
-        return !owner.owns(tree)
+        // A module's check has the library's as the whole program's does.
+        return !owner.owns(tree) || checking && onDemand?(tree) == true
     }
 
     /// The functions of a library's file whose declarations came from its
@@ -1883,6 +1913,9 @@ public final class SilGen {
 
         declareGlobals(globals, all: all)
         entrySymbol = entry
+        if turn != none {
+            orderOwnGlobals()
+        }
 
         // Compile-time evaluation lowers what it runs, as it needs it.
         if evaluation != none {
@@ -1895,6 +1928,9 @@ public final class SilGen {
         var owns = true
         var keepsFile = false
         var ofLibrary = true
+        // Of a module checked beside those before it (turn): the functions
+        // of others' files that any would lower, which the first has.
+        var others: (symbol: FunctionSymbol, syntax: SyntaxNode, model: SemanticModel, name: String, type: FunctionType)[] = []
         for source in functions {
             // A Sable.Core '@builtin' naming no builtin has the body each
             // use is lowered to.
@@ -1949,22 +1985,24 @@ public final class SilGen {
                     declareExternal(source, name)
                 }
 
-                if SilGen.isCopied(symbol) && !dispatchesFrom(symbol) && !compilation.isFromInterface(model.tree),
-                    let type = signatureOf(symbol, source.syntaxOr(compilation.syntaxTrees[0].root), .empty) {
-                    deferred[name] = (source: source, type: type)
+                if SilGen.isCopied(symbol) && !dispatchesFrom(symbol) && !compilation.isFromInterface(model.tree) {
+                    deferred[name] = source
                 }
 
                 continue
             }
 
-            // One lowered when something reaches it, if ever: a library's
-            // declared from its interface has its file read only then (its
-            // syntax is only where a failure of its signature, which a
-            // library found to check has none of, would be reported).
+            // One lowered when something reaches it, if ever, and its type
+            // with it: a library has thousands of functions, and a program
+            // reaches few (#934). Where the library is declared from its
+            // interface, its file is read only then.
             let isEntry = entry.map({ $0 === symbol }) ?? false
-            let later = (onDemand.map({ $0(model.tree) }) ?? false) && !isEntry && symbol.exportName == none && !dispatchesFrom(symbol)
-            let syntax = later ? source.syntaxOr(compilation.syntaxTrees[0].root) : source.syntax
+            if !isEntry && symbol.exportName == none && onDemand?(model.tree) == true && !dispatchesFrom(symbol) {
+                deferred[name] = source
+                continue
+            }
 
+            let syntax = source.syntax
             guard let type = signatureOf(symbol, syntax, .empty) else {
                 continue
             }
@@ -1979,11 +2017,6 @@ public final class SilGen {
                 silModule.exports[name] = export
             }
 
-            if later {
-                deferred[name] = (source: source, type: type)
-                continue
-            }
-
             // A file of a part kept (SilUnit.keeps), or a body kept
             // (SilUnit.keepsBody): declared, not lowered.
             let keeps = keepsFile || (unit?.keepsBody?(syntax) ?? false)
@@ -1993,6 +2026,8 @@ public final class SilGen {
             // copies it in (UnitParts.copies).
             if keeps && SilGen.inlineOf(symbol) != .Always {
                 declareChecked(symbol, name, type, .empty, none)
+            } else if let mine = turn, mine.at > 0, onDemand?(model.tree) == true {
+                others.append((symbol: symbol, syntax: syntax, model: model, name: name, type: type))
             } else {
                 lowerBody(symbol, syntax, model, name, type, .empty)
             }
@@ -2023,6 +2058,16 @@ public final class SilGen {
                     info.copyable.insert(name)
                 }
             }
+        }
+
+        if let mine = turn {
+            waitForLowered(mine.turns, mine.at)
+            for each in others {
+                requester = each.name
+                lowerBody(each.symbol, each.syntax, each.model, each.name, each.type, .empty)
+            }
+
+            requester = ""
         }
 
         // The globals set up on first use, by the unit whose files declare them.
@@ -2065,7 +2110,6 @@ public final class SilGen {
 
         buildVTables()
         SharedStorage.insertChecks(silModule)
-        var started = compilation.phaseStart()
         // What the units lowered before this one said of their functions,
         // for those it calls (#1057).
         var promised: RootSummaries? = none
@@ -2073,8 +2117,17 @@ public final class SilGen {
             promised = .promised(given, silModule)
         }
 
-        let summaries = RootChecker.summarise(silModule, before: checkedBefore?.summaries ?? promised)
+        if let mine = turn {
+            promised = tellLowered(mine.turns, mine.at)
+        }
+
+        var started = compilation.phaseStart()
+        let summaries = RootChecker.summarise(silModule, before: turn == none ? checkedBefore?.summaries ?? promised : promised)
         self.summaries = summaries
+        if let mine = turn {
+            mine.turns.tell(mine.at, found: summaries)
+        }
+
         compilation.phaseEnd("sil: root summaries", started)
         started = compilation.phaseStart()
         RootChecker.check(silModule, summaries, sources, diagnosticBag, { before, source in
@@ -2098,6 +2151,39 @@ public final class SilGen {
             recordAbi(unitInfo)
             recordAsks(unitInfo)
         }
+    }
+
+    /// Waits for what the modules before this one lowered, which it then
+    /// takes without a body: all but its own files' functions.
+    fn waitForLowered(_ turns: ModuleTurns, _ at: Int) {
+        let started = compilation.phaseStart()
+        let known = CheckedFunctions(lowered: turns.functionsBefore(at))
+        for tree in compilation.syntaxTrees {
+            if onDemand?(tree) == true || !ownsOrWhole(tree) {
+                known.files.insert(tree)
+            }
+        }
+
+        checkedBefore = known
+        compilation.phaseEnd("waited for lowering", started)
+    }
+
+    /// Says what this module and those before it lowered, and waits for what
+    /// root inference found of those before it: of what a function here
+    /// calls without its body, theirs.
+    fn tellLowered(_ turns: ModuleTurns, _ at: Int) -> RootSummaries? {
+        let before = checkedBefore?.functions ?? [:]
+        var all = before
+        _ = CheckedFunctions.add(silModule, to: &all)
+        turns.tell(at, lowered: all)
+        let started = compilation.phaseStart()
+        let found = turns.summariesBefore(at)
+        compilation.phaseEnd("waited for roots", started)
+        for (name, _) in before where !(silModule.find(name)?.isSeen ?? false) {
+            silModule.promised.insert(name)
+        }
+
+        return found
     }
 
     /// The symbols grouped by their names, each group in the order its

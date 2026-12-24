@@ -133,8 +133,14 @@ extension FunctionLowering {
 
     /// True for a type parameter of this unspecialised function, or an
     /// associated type read through one, which no requirement makes another
-    /// type.
+    /// type; or a 'some P' parameter's own type, which stands for one here
+    /// ('opaqueParametersAsThemselves', #1718).
     fn isOpaqueHere(_ type: TypeSymbol) -> Bool {
+        if type is OpaqueTypeSymbol && !genericMetadata.isEmpty {
+            let standsFor = sub(type)
+            return !(standsFor is OpaqueTypeSymbol) && isOpaqueHere(standsFor)
+        }
+
         if let parameter = type as? TypeParameterSymbol, genericMetadata[parameter] != none {
             return true
         }
@@ -448,6 +454,11 @@ extension FunctionLowering {
     /// A type's metadata here: a type parameter's as given, any other's a
     /// constant.
     fn metadataOf(_ type: TypeSymbol) -> SilValue? {
+        // A 'some P' parameter's own type: what stands for it here (#1718).
+        if type is OpaqueTypeSymbol && isOpaqueHere(type) {
+            return metadataOf(sub(type))
+        }
+
         if let parameter = type as? TypeParameterSymbol, let given = genericMetadata[parameter] {
             return given
         }
@@ -500,6 +511,7 @@ extension FunctionLowering {
             generator.given(local, lowered, local.declarations[0])
         }
 
+        generator.givesArray(type, lowered)
         return emit(MetadataInst(generator.metadataType(type, lowered)))
     }
 
@@ -608,6 +620,32 @@ extension FunctionLowering {
         return emit(LoadInst(slot, slot.elementType.isTrivial ? .Trivial : .Take))
     }
 
+    /// The instance of a generic protocol whose table the type an
+    /// existential was opened as has: 'Scales<Int>' for 'any Scales<Int>', and
+    /// for an 'any One' of a 'protocol One: Scales<Int>'. The protocol itself
+    /// for any other.
+    static fn instanceOpened(_ parameter: TypeSymbol, _ protocolType: NamedTypeSymbol) -> NamedTypeSymbol {
+        if protocolType.typeParameters.isEmpty {
+            return protocolType
+        }
+
+        if let opened = parameter as? TypeParameterSymbol, opened.openedFrom != none {
+            for constraint in opened.constraints {
+                if let named = constraint as? NamedTypeSymbol {
+                    if named.originalDefinition === protocolType {
+                        return named
+                    }
+
+                    if let instance = FunctionLowering.supertypeOf(named, protocolType) {
+                        return instance
+                    }
+                }
+            }
+        }
+
+        return protocolType
+    }
+
     /// A requirement called on a type parameter in unspecialised code: its
     /// witness, from the type parameter's table, given the value and the
     /// type's metadata, and for a result of Self, where to put it.
@@ -624,7 +662,7 @@ extension FunctionLowering {
 
         let protocolType = SilGen.requirementProtocol(callee)!.originalDefinition
         let index = generator.genericRequirements(protocolType).firstIndex(where: { r in r.member === callee }) ?? -1
-        guard index >= 0, let type = generator.genericEntryType(protocolType, callee) else {
+        guard index >= 0, let type = generator.genericEntryType(FunctionLowering.instanceOpened(parameter, protocolType), callee) else {
             return missing(call, "'\(callee.name)' through a witness table")
         }
 
@@ -927,7 +965,7 @@ extension FunctionLowering {
         let field = access.field
         let protocolType = (field.containingSymbol as! NamedTypeSymbol).originalDefinition
         let index = generator.genericRequirements(protocolType).firstIndex(where: { r in r.member === field }) ?? -1
-        guard index >= 0, let type = generator.genericEntryType(protocolType, field) else {
+        guard index >= 0, let type = generator.genericEntryType(FunctionLowering.instanceOpened(parameter, protocolType), field) else {
             return missing(access, "'\(field.name)' through a witness table")
         }
 

@@ -22,6 +22,23 @@ import Sable.Collections
 import Sable.Text
 import Sable.Concurrency
 
+/// Where a block's instructions find it, which do not hold it: told as it
+/// goes. A 'weak' reference would share the block, and with it the function
+/// and every type and symbol that names, whose counts would all be atomic
+/// from then on (docs/02 §2.7, "Which counts are atomic"), and take a lock
+/// for each read (#703). An 'unowned' one is shared with what holds it, as
+/// the threads that check a module's roots need.
+final class BlockPlace {
+    unowned let held: SilBlock
+    var isGone: Bool = false
+
+    init(_ block: SilBlock) {
+        held = block
+    }
+
+    var block: SilBlock? => isGone ? none : held
+}
+
 /// A block of a function: its arguments, then its instructions, the last
 /// of which ends it.
 public final class SilBlock: Hashable {
@@ -30,6 +47,9 @@ public final class SilBlock: Hashable {
 
     /// The order it was made in, which keys it in a table.
     public let serial: Int
+
+    /// What its instructions find it by.
+    var place: BlockPlace? = none
 
     public unowned let function: SilFunction
     public var arguments: SilArgument[] = []
@@ -50,6 +70,11 @@ public final class SilBlock: Hashable {
     public init(_ function: SilFunction) {
         serial = SilBlock.made.add(1, ordering: .Relaxed) + 1
         self.function = function
+        place = BlockPlace(self)
+    }
+
+    deinit {
+        place?.isGone = true
     }
 
     /// Lets go of what the block holds, once it is no longer one of its
@@ -286,7 +311,14 @@ public final class SilFunction: Hashable {
 
     /// The module the function belongs to, once it is added to one. The
     /// C#'s Module. Not held: the module holds its functions.
-    public internal(set) weak var owningModule: SilModule? = none
+    public internal(set) var owningModule: SilModule? {
+        get => modulePlace?.silModule
+        set {
+            modulePlace = newValue?.place
+        }
+    }
+
+    var modulePlace: ModulePlace? = none
 
     /// For a function that returns a reference, the parameters the result
     /// may refer into — its summary, inferred by root inference and part of
@@ -440,7 +472,23 @@ public final class SilFunction: Hashable {
     }
 }
 
+/// Where a module's functions find it, which do not hold it: told as it
+/// goes ('BlockPlace').
+final class ModulePlace {
+    unowned let held: SilModule
+    var isGone: Bool = false
+
+    init(_ silModule: SilModule) {
+        held = silModule
+    }
+
+    var silModule: SilModule? => isGone ? none : held
+}
+
 public final class SilModule {
+    /// What its functions find it by.
+    var place: ModulePlace? = none
+
     var byName: Dictionary<String, SilFunction> = [:]
 
     public var functions: SilFunction[] = []
@@ -478,6 +526,10 @@ public final class SilModule {
     /// than the loader running constructors. None for any other module.
     public var pluginUnit: String? = none
 
+    /// A whole program that loads plugins ('--plugin-host'): an object may be
+    /// of a class another image has its own record of (sable_class_is).
+    public var loadsImages: Bool = false
+
     /// A unit of a program built for hot reload (#324), with the manifest a
     /// patch of it is checked against: its functions are called through
     /// slots a patch may fill with others. None for any other module.
@@ -487,6 +539,14 @@ public final class SilModule {
     /// bodies in the running program, bound to that program's globals and
     /// other functions. It is a plugin unit too (pluginUnit).
     public var hotPatch: Bool = false
+
+    /// An entry of a session ('sable repl'), an image of its own that a
+    /// running process loads: a plugin unit whose functions and globals of
+    /// other units are that process's, as a patch's are, but whose own are
+    /// new, and stay for the entries after it ('sable_session_symbols').
+    /// Its code asks whether it is to stop ('sable_session_poll') as each
+    /// function begins and as a loop goes round.
+    public var sessionEntry: Bool = false
 
     /// Built with '--deny-reflection' (docs/06 §6.1): the types' field
     /// descriptors carry no names, and 'Mirror' and 'TypeInfo' were refused
@@ -530,7 +590,9 @@ public final class SilModule {
     /// evaluation gave, by their globals' names (#768): each is its global's
     /// value from the start, an LLVM constant. Every unit has the values of
     /// all the compilation's, its libraries' too, so that each one that
-    /// defines such a global defines it the same.
+    /// defines such a global defines it the same. The 'let's of literals
+    /// alone too (#1774), which no code stores: a module that has one must
+    /// have it here.
     public var constantTables: Dictionary<String, ComputedValue> = [:]
 
     /// The globals set up when first reached, not as the program starts
@@ -559,6 +621,10 @@ public final class SilModule {
     /// global may be here too ('@export var'): its storage is then named by
     /// the C symbol.
     public var exports: SortedDictionary<String, String> = SortedDictionary()
+
+    /// The functions kept, like exports, though nothing reaches them: those
+    /// 'sable dump' was asked for of a package (#1221).
+    public var kept: String[] = []
 
     /// Whether every type's metadata carries field descriptors, each with
     /// its field's type metadata (docs/06 §6.2): on when the program reads
@@ -658,6 +724,13 @@ public final class SilModule {
     /// ('sable_register_generic_deinit', #297).
     public var genericDeinits: Dictionary<String, String> = [:]
 
+    /// The conformances of generic types that no template serves, each the
+    /// type by its declared name and the protocol: one that code compiled
+    /// once cannot run the witnesses of. An instance made at run time has a
+    /// record of it all the same, and is told by this not to be one
+    /// ('sable_register_untemplated', #1759).
+    public var untemplated: (type: String, protocolName: String)[] = []
+
     /// What every array, slice, optional and structural union conforms to,
     /// where each type it is of conforms to each protocol required. Their
     /// metadata has no records: the runtime is given this list.
@@ -692,7 +765,13 @@ public final class SilModule {
     /// The types made for the module, those since removed too: gone with it.
     public let ownedTypes: SilTypeOwner = SilTypeOwner()
 
-    public init() { }
+    public init() {
+        place = ModulePlace(self)
+    }
+
+    deinit {
+        place?.isGone = true
+    }
 
     public fn findType(_ name: String) -> NominalType? => typesByName[name]
 
@@ -949,7 +1028,7 @@ public final class SilModule {
 
         return weakReferents.withLock({ (held: inout ClassType[]?) in
             if let known = held {
-                return known
+                return unsafe { known }
             }
 
             var found: ClassType[] = []
@@ -984,10 +1063,11 @@ public final class SilModule {
                 }
             }
 
-            held = found
+            // The module's own types, which it holds as long as this.
+            held = unsafe { found }
             weakFound = found
             weakKnown.store(true, ordering: .Release)
-            return found
+            return unsafe { found }
         })
     }
 

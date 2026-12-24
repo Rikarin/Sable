@@ -353,9 +353,12 @@ extension Binder {
     }
 
     /// The value a brace closure of one line gives: 'x' of '{ x }' or
-    /// '{ return x }'; none for any other.
+    /// '{ return x }', or of either in an 'unsafe' block; none for any other.
     static fn soleValue(_ brace: BraceClosureExpressionSyntax) -> ExpressionSyntax? {
-        let statements = Binder.saying(brace.statements)
+        return Binder.soleValue(Binder.saying(brace.statements))
+    }
+
+    static fn soleValue(_ statements: StatementSyntax[]) -> ExpressionSyntax? {
         guard statements.count == 1, let line = statements.first else {
             return none
         }
@@ -366,6 +369,10 @@ extension Binder {
 
         if let statement = ReturnStatementSyntax.cast(line.node) {
             return statement.expression
+        }
+
+        if let vouched = UnsafeStatementSyntax.cast(line.node) {
+            return Binder.soleValue(Binder.saying(vouched.body.statements))
         }
 
         return none
@@ -866,6 +873,7 @@ extension Binder {
         var literalWanted: TypeSymbol[] = []
         var literalArguments: BoundExpression[] = []
         var elementLiterals: ElementLiteral[] = []
+        var generics: (wanted: FunctionTypeSymbol, group: BoundFunctionGroup)[] = []
         for i in 0..<arguments.count {
             if slots[i] >= function.parameters.count {
                 break
@@ -934,6 +942,10 @@ extension Binder {
                 continue
             }
 
+            if let group = arguments[i] as? BoundFunctionGroup, let functionType = wanted as? FunctionTypeSymbol {
+                generics.append((wanted: functionType, group: group))
+            }
+
             // A tuple literal's elements, each as an argument of its own.
             if let tuple = arguments[i] as? BoundTuple, let tupleType = wanted as? TupleTypeSymbol, tupleType.elementTypes.count == tuple.elements.count {
                 let parts = tupleType.elementTypes
@@ -952,6 +964,7 @@ extension Binder {
             _ = Binder.unifyWrapping(wanted, said(Binder.adaptForInference(wanted, arguments[i]), inferrable), inferrable, &map)
         }
 
+        inferFromGenericNames(generics, inferrable, &map)
         if supertypes && Binder.anyUnsettled(inferrable, map) {
             for i in 0..<arguments.count {
                 if i >= slots.count || slots[i] >= function.parameters.count {
@@ -1030,6 +1043,8 @@ extension Binder {
             Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
         }
 
+        inferFromGenericNames(generics, inferrable, &map)
+
         // 'apply { 7 }' for 'apply<T, E>(_ f: () throws(E) -> T)': a closure
         // that cannot throw throws nothing, so E is Never.
         for i in 0..<arguments.count {
@@ -1044,6 +1059,45 @@ extension Binder {
         }
 
         return TypeSubstitution(map)
+    }
+
+    /// What a generic function named as an argument gives, once what it
+    /// takes is known: 'xs.map(Box.init)' of an 'Int[]' makes a 'Box<Int>'
+    /// of each (#1709).
+    fn inferFromGenericNames(_ named: (wanted: FunctionTypeSymbol, group: BoundFunctionGroup)[], _ inferrable: TypeParameterSymbol[], _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>) {
+        for (wanted, group) in named {
+            let known = group.substitution ?? TypeSubstitution.empty
+            let fitting = group.candidates.filter { $0.parameters.count == wanted.parameterTypes.count }
+            if fitting.count != 1 || !Binder.anyUnsettled(inferrable, map) {
+                continue
+            }
+
+            var open = fitting[0].ownTypeParameters
+            open.append(contentsOf: Binder.unsaidOfType(fitting[0], known))
+            if open.isEmpty {
+                continue
+            }
+
+            var itself: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            for standing in fitting[0].opaqueTypeParameters {
+                itself[standing] = standing
+            }
+
+            let type = Binder.apply(Binder.ownFunctionType(fitting[0], TypeSubstitution(itself)), known)
+            let settled = TypeSubstitution(map)
+            var own: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            var fits = true
+            for i in 0..<wanted.parameterTypes.count {
+                let taken = wanted.parameterTypes[i]
+                if !inferrable.contains(where: { map[$0] == none && TypeSubstitution.mentions(taken, $0) }) {
+                    fits = TypeSubstitution.unify(type.parameterTypes[i], settled.apply(taken), open, &own) && fits
+                }
+            }
+
+            if fits, open.allSatisfy({ own[$0] != none || type.thrownType === $0 }) {
+                _ = Binder.unifyWrapping(wanted.returnType, TypeSubstitution(own).apply(type.returnType), inferrable, &map)
+            }
+        }
     }
 
     /// The types of the elements that have one of their own, of an array
@@ -1179,9 +1233,10 @@ extension Binder {
         }
 
         if let function = parameter as? FunctionTypeSymbol, let group = argument as? BoundFunctionGroup {
-            let fitting = group.candidates.filter { $0.typeParameters.isEmpty && $0.parameters.count == function.parameterTypes.count }
+            let known = group.substitution ?? TypeSubstitution.empty
+            let fitting = group.candidates.filter { $0.typeParameters.isEmpty && $0.parameters.count == function.parameterTypes.count && Binder.unsaidOfType($0, known).isEmpty }
             if fitting.count == 1 {
-                return Binder.ownFunctionType(fitting[0], group.substitution ?? TypeSubstitution.empty)
+                return Binder.ownFunctionType(fitting[0], known)
             }
         }
 
@@ -1195,7 +1250,7 @@ extension Binder {
         }
 
         // 'keep(compare)' for 'keep<F>(_ f: F)': the one function named says what F is.
-        if parameter is TypeParameterSymbol, let only = argument as? BoundFunctionGroup, only.candidates.count == 1, only.candidates[0].typeParameters.isEmpty {
+        if parameter is TypeParameterSymbol, let only = argument as? BoundFunctionGroup, only.candidates.count == 1, only.candidates[0].typeParameters.isEmpty, Binder.unsaidOfType(only.candidates[0], only.substitution ?? .empty).isEmpty {
             return Binder.ownFunctionType(only.candidates[0], only.substitution ?? TypeSubstitution.empty)
         }
 
@@ -2362,9 +2417,10 @@ extension Binder {
             }
 
             guard let kind = conversion, !inconsistent else {
+                let (given, taken) = Binder.toldApart(arguments[i].type, wanted)
                 return reject(
-                    "argument \(i + 1) is '\(arguments[i].type.toDisplayString())', "
-                    + "and '\(parameter.name)' takes '\(wanted.toDisplayString())'\(Binder.writtenClosureHint(arguments[i].type, wanted) ?? Binder.whyNotBoxed(arguments[i].type, wanted))"
+                    "argument \(i + 1) is \(given), "
+                    + "and '\(parameter.name)' takes \(taken)\(Binder.writtenClosureHint(arguments[i].type, wanted) ?? Binder.whyNotBoxed(arguments[i].type, wanted))"
                 )
             }
 

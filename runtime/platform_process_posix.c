@@ -912,13 +912,13 @@ static int process_signal_id(int64_t id, int signal) {
 // The name of the user of the identifier, into 'name': NULL where the user
 // database has none.
 static const char *process_user(uid_t user, char *name, size_t size) {
-    struct passwd entry, *found = NULL;
-    char text[1024];
-    if (getpwuid_r(user, &entry, text, sizeof text, &found) != 0 || found == NULL || found->pw_name == NULL) {
+    char *found = user_record(user, false);
+    if (found == NULL) {
         return NULL;
     }
 
-    snprintf(name, size, "%s", found->pw_name);
+    snprintf(name, size, "%s", found);
+    free(found);
     return name;
 }
 

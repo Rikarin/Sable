@@ -51,6 +51,15 @@ jobs:
   # files and modules they run (empty: every one), a 'true' for each
   # other job, or step, to run, and the systems ('oses', 'test-oses': JSON
   # lists) the jobs of several run on; its summary says what and why.
+  # macOS is not among those: 'macos' says whether it runs, and its shards
+  # are matrices of their own.
+  #
+  # macOS's jobs are apart, <job>-macos, each with its twin's steps (a YAML
+  # alias): "re-run failed jobs" runs again every job that needs one of
+  # those, so a macOS build that found no runner, were it one of selfhost's
+  # matrix, would have Linux's and Windows' tests run again too. They start
+  # only once there is a compiler for macOS to test, so none waits for a
+  # runner to find nothing to download.
   select:
     name: Select the tests
     if: ${{ github.event.action != 'labeled' || github.event.label.name == 'ci:full' }}
@@ -76,6 +85,9 @@ jobs:
       vscode: ${{ steps.select.outputs.vscode }}
       oses: ${{ steps.select.outputs.oses }}
       test-oses: ${{ steps.select.outputs.test-oses }}
+      macos: ${{ steps.select.outputs.macos }}
+      compiler-matrix-macos: ${{ steps.select.outputs.compiler-matrix-macos }}
+      library-matrix-macos: ${{ steps.select.outputs.library-matrix-macos }}
     env:
       # Why everything runs, if it does: not a pull request, or one labelled so.
       FULL: >-
@@ -128,19 +140,19 @@ jobs:
   # coverage.yml's.)
   test:
     name: Test (${{ matrix.os }})
-    needs: [selfhost, select, built]
-    if: ${{ !cancelled() && needs.select.outputs.test == 'true' && needs.built.outputs.test-oses != '' }}
+    needs: [selfhost, select]
+    if: ${{ !cancelled() && needs.select.outputs.test == 'true' }}
     strategy:
       fail-fast: false
       matrix:
         # ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025; Linux's alone
         # for a change no system sees otherwise (#773).
-        os: ${{ fromJSON(needs.built.outputs.test-oses) }}
+        os: ${{ fromJSON(needs.select.outputs.test-oses) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
-    env:
+    env: &test-env
       SABLE: ${{ github.workspace }}/compiler/target/release/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
-    steps:
+    steps: &test-steps
       - uses: actions/checkout@v4
 
       # Native code is compiled with clang; macOS has it with Xcode.
@@ -242,6 +254,19 @@ jobs:
       - name: Library and examples are formatted
         run: '"$SABLE" fmt --check lib examples tools/fuzz compiler/src'
 
+  test-macos:
+    name: Test (${{ matrix.os }})
+    needs: [selfhost-macos, select]
+    if: ${{ !cancelled() && needs.selfhost-macos.outputs.built == 'true' && needs.select.outputs.test == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env: *test-env
+    steps: *test-steps
+
   # The compiler (compiler/, #496), built by the release
   # tools/bootstrap/release.txt pins with the release profile, on each
   # platform, as what it reads of the system (paths, the target, clang) is
@@ -258,55 +283,39 @@ jobs:
         os: ${{ fromJSON(needs.select.outputs.test-oses) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
-    env:
+    env: &selfhost-env
       CANDIDATE: compiler/target/release/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
-    steps:
+    steps: &selfhost-steps
       - uses: actions/checkout@v4
 
       # The compiler, built by the pinned release and uploaded for the jobs
       # that test it (.github/actions/build-port).
       - uses: ./.github/actions/build-port
 
+      - name: Built
+        id: built
+        run: echo "built=true" >> "$GITHUB_OUTPUT"
+
       # compiler/src/Syntax/*.g.sb as tools/syntax/generate.sb writes them
       # from Syntax.xml, SyntaxKinds.txt and ErrorCodes.txt.
       - name: The syntax's generated files, by tools/syntax/generate.sb
         run: '"$CANDIDATE" run tools/syntax/generate.sb -- --check'
 
-  # The systems whose compiler was built (tools/ci/built.py): the matrices
-  # of the jobs that test it, without the others, whose jobs would wait for
-  # a runner only to find nothing to download. From this run's artifacts, an
-  # earlier attempt's too.
-  built:
-    name: The systems with a compiler
-    needs: [selfhost, select]
-    if: ${{ !cancelled() && needs.select.result == 'success' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
+  selfhost-macos:
+    name: The compiler in Sable (${{ matrix.os }})
+    needs: select
+    if: ${{ needs.select.outputs.macos == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     outputs:
-      compiler-matrix: ${{ steps.built.outputs.compiler-matrix }}
-      library-matrix: ${{ steps.built.outputs.library-matrix }}
-      oses: ${{ steps.built.outputs.oses }}
-      test-oses: ${{ steps.built.outputs.test-oses }}
-      macos: ${{ steps.built.outputs.macos }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: What was built
-        id: built
-        env:
-          GH_TOKEN: ${{ github.token }}
-          COMPILER_MATRIX: ${{ needs.select.outputs.compiler-matrix }}
-          LIBRARY_MATRIX: ${{ needs.select.outputs.library-matrix }}
-          OSES: ${{ needs.select.outputs.oses }}
-          TEST_OSES: ${{ needs.select.outputs.test-oses }}
-        run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
-            --jq '.artifacts[] | select(.expired | not) | .name' > "$RUNNER_TEMP/artifacts.txt"
-          python3 -I tools/ci/built.py --artifacts "$RUNNER_TEMP/artifacts.txt" --output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
-          cat "$GITHUB_STEP_SUMMARY"
+      # Uploaded: a build whose syntax check failed is tested all the same.
+      built: ${{ steps.built.outputs.built }}
+    env: *selfhost-env
+    steps: *selfhost-steps
 
   # tests/compiler (tools/compiler-tests.py, tests/compiler/README.md) run
   # on the compiler the selfhost job built and uploaded: the compiler's
@@ -331,9 +340,9 @@ jobs:
   # needs is installed by Linux's second shard for that case alone.
   selfhost-tests:
     name: Compiler tests on the compiler in Sable ${{ matrix.shard }} (${{ matrix.os }})
-    needs: [selfhost, select, built]
+    needs: [selfhost, select]
     # Evaluated before the matrix: none, when nothing is selected.
-    if: ${{ !cancelled() && needs.built.outputs.compiler-matrix != '' }}
+    if: ${{ !cancelled() && needs.select.outputs.compiler-matrix != '' }}
     strategy:
       fail-fast: false
       # Each entry's os, shard and shards (tools/ci/select.py's
@@ -347,15 +356,15 @@ jobs:
       # other two took under 20 minutes: six, and 90 minutes, until a run's
       # times say whether a case there hangs. A selection has fewer, by its
       # weight; the shard with the case needing clang 20 says 'clang20'.
-      matrix: ${{ fromJSON(needs.built.outputs.compiler-matrix) }}
+      matrix: ${{ fromJSON(needs.select.outputs.compiler-matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
-    env:
+    env: &selfhost-tests-env
       SHARDS: ${{ matrix.shards }}
       # The files selected; empty, every one.
       PATHS: ${{ needs.select.outputs.compiler-paths }}
       SABLE: ${{ github.workspace }}/compiler/target/release/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
-    steps:
+    steps: &selfhost-tests-steps
       - uses: actions/checkout@v4
 
       # libFuzzer's runtime too, for the cases of 'sable fuzz' that fuzz
@@ -426,6 +435,18 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  selfhost-tests-macos:
+    name: Compiler tests on the compiler in Sable ${{ matrix.shard }} (${{ matrix.os }})
+    needs: [selfhost-macos, select]
+    if: ${{ !cancelled() && needs.selfhost-macos.outputs.built == 'true' && needs.select.outputs.compiler-matrix-macos != '' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select.outputs.compiler-matrix-macos) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env: *selfhost-tests-env
+    steps: *selfhost-tests-steps
+
   # The standard library's own tests on the compiler in Sable the selfhost
   # job built and uploaded (tools/library-tests.py): every module of
   # lib/package.sb, its tests (tests/lib/<Module>) and its doc
@@ -442,8 +463,8 @@ jobs:
   # those the select job chose: every one, or those it names.
   library-tests:
     name: Library tests on the compiler in Sable ${{ matrix.shard }} (${{ matrix.os }})
-    needs: [selfhost, select, built]
-    if: ${{ !cancelled() && needs.built.outputs.library-matrix != '' }}
+    needs: [selfhost, select]
+    if: ${{ !cancelled() && needs.select.outputs.library-matrix != '' }}
     strategy:
       fail-fast: false
       # Each entry's os, shard and shards (tools/ci/select.py's
@@ -454,17 +475,17 @@ jobs:
       # release build ran Sable.Text, Collections and Serialize 4.7 times
       # as fast on Windows (#666), and the counts were cut by that. A
       # selection has fewer, by its weight.
-      matrix: ${{ fromJSON(needs.built.outputs.library-matrix) }}
+      matrix: ${{ fromJSON(needs.select.outputs.library-matrix) }}
     runs-on: ${{ matrix.os }}
     # macOS's shards 2 and 3 reached the hour on run 48104726512: 90
     # minutes there, to tell slow from hung by the times they record.
     timeout-minutes: ${{ startsWith(matrix.os, 'macos') && 90 || 60 }}
-    env:
+    env: &library-tests-env
       SHARDS: ${{ matrix.shards }}
       # The modules selected; empty, every one.
       MODULES: ${{ needs.select.outputs.library-modules }}
       SABLE: ${{ github.workspace }}/compiler/target/release/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
-    steps:
+    steps: &library-tests-steps
       - uses: actions/checkout@v4
 
       - name: Install clang
@@ -502,6 +523,18 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  library-tests-macos:
+    name: Library tests on the compiler in Sable ${{ matrix.shard }} (${{ matrix.os }})
+    needs: [selfhost-macos, select]
+    if: ${{ !cancelled() && needs.selfhost-macos.outputs.built == 'true' && needs.select.outputs.library-matrix-macos != '' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select.outputs.library-matrix-macos) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ startsWith(matrix.os, 'macos') && 90 || 60 }}
+    env: *library-tests-env
+    steps: *library-tests-steps
+
   # The compiler's unit tests (compiler/tests, #690): '@test' functions in
   # files of the module they test, built with compiler/src as one program
   # (not in package mode, whose tests see a library's public API alone),
@@ -510,17 +543,17 @@ jobs:
   # minutes on a Windows desktop.
   compiler-unit-tests:
     name: The compiler's unit tests (${{ matrix.os }})
-    needs: [selfhost, select, built]
-    if: ${{ !cancelled() && needs.select.outputs.unit-tests == 'true' && needs.built.outputs.oses != '' }}
+    needs: [selfhost, select]
+    if: ${{ !cancelled() && needs.select.outputs.unit-tests == 'true' }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.built.outputs.oses) }}
+        os: ${{ fromJSON(needs.select.outputs.oses) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-    env:
+    env: &compiler-unit-tests-env
       SABLE: ${{ github.workspace }}/compiler/target/release/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
-    steps:
+    steps: &compiler-unit-tests-steps
       - uses: actions/checkout@v4
 
       - name: Install clang
@@ -544,6 +577,19 @@ jobs:
       # short run of each that the nightly fuzzing (fuzz.yml) makes long.
       - name: compiler/tests
         run: '"$SABLE" test compiler/fuzz compiler/src compiler/tests'
+
+  compiler-unit-tests-macos:
+    name: The compiler's unit tests (${{ matrix.os }})
+    needs: [selfhost-macos, select]
+    if: ${{ !cancelled() && needs.selfhost-macos.outputs.built == 'true' && needs.select.outputs.unit-tests == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env: *compiler-unit-tests-env
+    steps: *compiler-unit-tests-steps
 
   # The browser case of tests/compiler (cli/browser-tests.sb) on the compiler
   # in Sable: as the wasi job's, wasi-sdk's clang builds wasm32-browser and
@@ -605,7 +651,7 @@ jobs:
         os: ${{ fromJSON(needs.select.outputs.oses) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
-    steps:
+    steps: &bootstrap-steps
       - uses: actions/checkout@v4
 
       - name: Install clang
@@ -683,6 +729,18 @@ jobs:
             ${{ runner.temp }}/stages/differing
           retention-days: 5
           if-no-files-found: ignore
+
+  bootstrap-macos:
+    name: Bootstrap (${{ matrix.os }})
+    needs: select
+    if: ${{ needs.select.outputs.macos == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    steps: *bootstrap-steps
 
   # Programs under ThreadSanitizer (tools/tsan/run.sh): the runtime and the
   # program instrumented, run with SABLE_CHECK_LEAKS set; a race, a leak or
@@ -851,8 +909,8 @@ jobs:
   # runtime; the compiler finds the SDK with xcrun.
   ios:
     name: iOS (arm64 simulator)
-    needs: [selfhost, select, built]
-    if: ${{ !cancelled() && needs.select.outputs.ios == 'true' && needs.built.outputs.macos == 'true' }}
+    needs: [selfhost-macos, select]
+    if: ${{ !cancelled() && needs.selfhost-macos.outputs.built == 'true' && needs.select.outputs.ios == 'true' }}
     runs-on: macos-15
     timeout-minutes: 60
     env:

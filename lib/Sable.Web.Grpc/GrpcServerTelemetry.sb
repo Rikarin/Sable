@@ -1,0 +1,124 @@
+module Sable.Web.Grpc
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Net
+import Sable.Net.Grpc
+import Sable.Net.Http
+import Sable.Web.Server
+
+// What a gRPC service records of the calls it answers where something
+// listens (Instrumentation), by OpenTelemetry's gRPC conventions, on the
+// tracer and meter "Sable.Web.Grpc": a server span named for the method,
+// within the HTTP server's of the request, or, where there is none, the
+// child of the context the call's metadata carries; and
+// rpc.server.call.duration. A call is measured until its status is known,
+// just before it is sent. Made the first time it is needed.
+@immutable
+final class GrpcServerTelemetry {
+    static let made: OnceCell<GrpcServerTelemetry> = OnceCell()
+
+    let tracer: Tracer
+    let duration: Histogram<F64>
+
+    init() {
+        tracer = Tracer("Sable.Web.Grpc")
+        duration = Meter("Sable.Web.Grpc").histogram(
+            "rpc.server.call.duration", unit: "s", description: "Measures the duration of an incoming RPC.", buckets: GrpcStatusCode.durationBuckets
+        )
+    }
+
+    static fn shared() -> GrpcServerTelemetry {
+        return GrpcServerTelemetry.made.getOrInit { GrpcServerTelemetry() }
+    }
+}
+
+// A call being answered and recorded: its span, and the context and baggage
+// its method runs in, on a task of its own.
+struct GrpcServerRecord: Sendable {
+    let span: Span
+    let started: Int
+    let method: String
+    let context: SpanContext?
+    let baggage: Baggage
+
+    init(_ request: HttpServerRequest, _ path: String) {
+        let headers = request.headers
+        method = path.hasPrefix("/") ? path.slice(from: 1, to: path.count) : path
+        var parent = Tracing.currentContext
+        if parent == none {
+            parent = Instrumentation.propagator.extract { name in headers[name] }
+        }
+
+        let current = Baggage.current
+        baggage = current.isEmpty && headers.contains("baggage") ? .extract { name in headers[name] } : current
+        span = GrpcServerTelemetry.shared().tracer.startSpan(method, kind: .Server, attributes: GrpcServerRecord.attributes(request, method), parent: parent)
+        context = span.context.isValid ? span.context : parent
+        started = Runtime.monotonicNanoseconds()
+    }
+
+    static fn attributes(_ request: HttpServerRequest, _ method: String) -> KeyValue[] {
+        var all = [KeyValue("rpc.system.name", "grpc"), KeyValue("rpc.method", method)]
+        if let server = try? Url.parse(request.scheme + "://" + request.authority) {
+            if !server.hostname.isEmpty {
+                all.append(KeyValue("server.address", server.hostname))
+                if let port = server.effectivePort {
+                    all.append(KeyValue("server.port", port))
+                }
+            }
+        }
+
+        if let client = request.connection.remoteAddress {
+            all.append(KeyValue("network.peer.address", "\(client.ip)"))
+            all.append(KeyValue("network.peer.port", client.port))
+        }
+
+        return all
+    }
+
+    // The method run with the span and the baggage current: what it calls
+    // is part of the call's trace.
+    fn within<R>(_ body: async () -> R) async -> R {
+        if baggage.isEmpty {
+            return await traced(body)
+        }
+
+        return await baggage.withValue { await traced(body) }
+    }
+
+    fn traced<R>(_ body: async () -> R) async -> R {
+        guard let context = context else {
+            return await body()
+        }
+
+        return await Tracing.withContext(context, body)
+    }
+
+    // The call ended with the status. Of its codes only those the server is to blame for
+    // are errors of its own.
+    fn end(_ status: GrpcStatus) {
+        let name = status.code.name
+        let failed = GrpcServerRecord.isError(status.code)
+        if span.isRecording {
+            span.setAttribute(KeyValue("rpc.status_code", name))
+            if failed {
+                span.setAttribute(KeyValue("error.type", name))
+                span.setStatus(.Error(status.message))
+            }
+        }
+
+        span.end()
+        if Metrics.isCollecting {
+            var measured = [KeyValue("rpc.system.name", "grpc"), KeyValue("rpc.method", method), KeyValue("rpc.status_code", name)]
+            if failed {
+                measured.append(KeyValue("error.type", name))
+            }
+
+            GrpcServerTelemetry.shared().duration.record(F64(Runtime.monotonicNanoseconds() - started) / 1e9, measured)
+        }
+    }
+
+    static fn isError(_ code: GrpcStatusCode) -> Bool {
+        return code == .unknown || code == .deadlineExceeded || code == .unimplemented || code == .internalError || code == .unavailable || code == .dataLoss
+    }
+}

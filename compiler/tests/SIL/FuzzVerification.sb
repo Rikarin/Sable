@@ -4,7 +4,13 @@ module Main
 // Main.frontEnd and Main.differentialRun) verify the SIL after each pass
 // (#934).
 
+import Compiler.CodeGen
 import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
 import Sable.Text
 
 /// When a fuzz target's check verifies the SIL of an input after every
@@ -40,5 +46,46 @@ public struct FuzzVerification {
     /// check said of the same input, or, where it found nothing, that.
     public static fn report(_ found: String, _ whole: String?) -> String {
         return whole ?? "\(found)\n(found by the quicker check alone: the same input verified after each pass shows nothing wrong)"
+    }
+
+    /// The libraries 'takeLibraryAsChecked' has seen to in this process.
+    static let seenTo: Mutex<Set<String>> = Mutex(Set())
+
+    /// Has the standard library that the program 'tree' is compiled with
+    /// known to check cleanly, and its symbols kept, where neither is yet.
+    /// An input that finds it not known has the library's every body bound,
+    /// lowered and verified with it: with a fuzzer's instrumentation, longer
+    /// than an input may take, so that the first was ended as a hang and
+    /// left it for the next to begin again, as did the first with each other
+    /// set of imports. A fuzzer is no place to check the library, which the
+    /// build of any program does: its records are the fuzzer's executable's
+    /// own (CompilerIdentity), read by no other compiler.
+    public static fn takeLibraryAsChecked(_ tree: SourceFile) {
+        CompilerIdentity.settleForPlace()
+        let options = tree.options
+        let library = Library.forProgram([tree], options)
+        let key = LibraryCheck.lastingKey(library, [], options)
+        if !FuzzVerification.seenTo.withLock({ $0.insert(key) }) {
+            return
+        }
+
+        // Another process of the fuzzer saw to it.
+        if File.exists(Path.join(LibraryCheck.records, key)), Library.keptSymbols([tree], library, options) != none {
+            return
+        }
+
+        // Declared with a program that says nothing of its own.
+        let empty = SourceFile("empty.sb", .parse("module Empty\n", options))
+        var files = [empty]
+        files.append(contentsOf: library)
+        let compilation = Compilation(files, options)
+        guard let check = LibraryCheck.checkFor(compilation, [empty]), !check.always, SilGen.evaluateConstants(compilation).isEmpty else {
+            return
+        }
+
+        // The record last: a process ended before it leaves the next to do
+        // what this one did not get to.
+        Library.keepSymbols([empty], library, options, SilGen.constantValues(compilation))
+        check.passed()
     }
 }

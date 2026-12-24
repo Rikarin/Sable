@@ -28,24 +28,32 @@ public final class CborDecoder: Decoder {
     let parent: CborDecoder?
     let key: String?
     let index: Int
-    let excluded: String[]?
 
-    init(_ document: CborDocument, _ node: Int, parent: CborDecoder?, key: String?, index: Int, excluded: String[]? = none) {
+    // The members left out and those read, none of either almost always.
+    let scope: MemberScope?
+
+    init(_ document: CborDocument, _ node: Int, parent: CborDecoder?, key: String?, index: Int, scope: MemberScope? = none) {
         self.document = document
         self.tagged = node
         self.node = node < 0 ? -1 : document.untagged(node)
         self.parent = parent
         self.key = key
         self.index = index
-        self.excluded = excluded
+        self.scope = scope
     }
 
     /// A decoder of the one item the bytes are; SerializeError.Syntax when
     /// they are not one, or nest arrays, maps and tags deeper than that, or
-    /// are not what `conformance` takes.
-    public static fn parse(_ bytes: U8[], maximumDepth: Int = 128, conformance: CborConformance = .Lax) throws(SerializeError) -> CborDecoder {
+    /// are not what `conformance` takes. Where unknown members are to be
+    /// refused, `requireEveryMemberRead()` says whether there was one.
+    public static fn parse(
+        _ bytes: U8[],
+        maximumDepth: Int = 128,
+        conformance: CborConformance = .Lax,
+        rejectUnknownMembers: Bool = false
+    ) throws(SerializeError) -> CborDecoder {
         let document = try CborParser.parse(bytes, maximumDepth, conformance)
-        return CborDecoder(document, 0, parent: none, key: none, index: -1)
+        return CborDecoder(document, 0, parent: none, key: none, index: -1, scope: .root(rejectUnknownMembers: rejectUnknownMembers))
     }
 
     /// Where the value is, from the document's root.
@@ -79,6 +87,27 @@ public final class CborDecoder: Decoder {
 
     // The tag next to the value; none for a value with no tag.
     var tag: U64? => tagged < node ? document.head(node - 1).argument : none
+
+    /// Throws `UnknownMember` for the first member of a map in the value
+    /// that nothing has read, where it was parsed to refuse one
+    /// (`rejectUnknownMembers`): what `Cbor.decode` asks once the type is
+    /// decoded, of the maps in the value too.
+    public fn requireEveryMemberRead() throws(SerializeError) {
+        if let scope = scope {
+            try scope.requireEveryMemberRead(of: CborDecoder(document, tagged, parent: parent, key: key, index: index))
+        }
+    }
+
+    /// Where reading stands: how much has been read, where unknown members
+    /// are refused.
+    public fn checkpoint() -> Int {
+        return scope?.checkpoint ?? 0
+    }
+
+    /// What was read since the checkpoint is unread again.
+    public fn rollBack(to checkpoint: Int) {
+        scope?.rollBack(to: checkpoint)
+    }
 
     // ---- What it holds -------------------------------------------------------
 
@@ -304,6 +333,7 @@ public final class CborDecoder: Decoder {
             throw mismatch("a value")
         }
 
+        scope?.readWhole()
         return cborValue(document, tagged)
     }
 
@@ -316,7 +346,7 @@ public final class CborDecoder: Decoder {
         let end = document.afters[node]
         var child = node + 1
         while child < end {
-            all.append(CborDecoder(document, child, parent: self, key: none, index: all.count))
+            all.append(CborDecoder(document, child, parent: self, key: none, index: all.count, scope: scope?.element(all.count)))
             child = document.afters[child]
         }
 
@@ -339,7 +369,7 @@ public final class CborDecoder: Decoder {
             }
         }
 
-        return CborDecoder(document, found, parent: self, key: none, index: index)
+        return CborDecoder(document, found, parent: self, key: none, index: index, scope: found < 0 ? none : scope?.element(index))
     }
 
     // ---- Maps and structs ----------------------------------------------------
@@ -358,7 +388,7 @@ public final class CborDecoder: Decoder {
             }
 
             if !excludes(name) {
-                all.append(DecodedMember { key: name, value: CborDecoder(document, value, parent: self, key: name, index: -1) })
+                all.append(DecodedMember { key: name, value: CborDecoder(document, value, parent: self, key: name, index: -1, scope: scope?.member(name)) })
             }
 
             child = document.afters[value]
@@ -381,7 +411,7 @@ public final class CborDecoder: Decoder {
             while child < end {
                 let value = document.afters[child]
                 if document.isString(child, key) {
-                    return CborDecoder(document, value, parent: self, key: key, index: -1)
+                    return CborDecoder(document, value, parent: self, key: key, index: -1, scope: scope?.member(key))
                 }
 
                 child = document.afters[value]
@@ -396,20 +426,11 @@ public final class CborDecoder: Decoder {
     }
 
     fn excludes(_ key: String) -> Bool {
-        if let excluded = excluded {
-            return excluded.contains(key)
-        }
-
-        return false
+        return scope?.excludes(key) ?? false
     }
 
     public fn excluding(_ keys: String[]) -> CborDecoder {
-        var all = excluded ?? []
-        for key in keys {
-            all.append(key)
-        }
-
-        return CborDecoder(document, tagged, parent: parent, key: key, index: index, excluded: all)
+        return CborDecoder(document, tagged, parent: parent, key: key, index: index, scope: .excluding(keys, from: scope))
     }
 
     // ---- Unions --------------------------------------------------------------
@@ -427,7 +448,9 @@ public final class CborDecoder: Decoder {
         }
 
         if holdsCase() {
-            return document.string(node + 1)
+            let name = document.string(node + 1)
+            _ = scope?.member(name)
+            return name
         }
 
         throw mismatch("a case's name, or a map of one entry")
@@ -436,7 +459,8 @@ public final class CborDecoder: Decoder {
     /// The value of the map's one entry; missing for a case written as text.
     public fn casePayload() -> CborDecoder {
         if holdsCase() {
-            return CborDecoder(document, node + 2, parent: self, key: document.string(node + 1), index: -1)
+            let name = document.string(node + 1)
+            return CborDecoder(document, node + 2, parent: self, key: name, index: -1, scope: scope?.member(name))
         }
 
         return CborDecoder(document, -1, parent: self, key: none, index: -1)

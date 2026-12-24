@@ -19,7 +19,7 @@ struct Pipeline {
     /// The errors, each formatted against its file, in the program's order
     /// of files, then by place (Pipeline.Formatted): one with no file
     /// against the program's only file, or else by its code alone.
-    static fn formatted(_ diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[], _ program: SourceFile[]) -> String[] {
+    static fn formatted(_ diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[], _ program: SourceFile[], among files: SourceFile[] = []) -> String[] {
         var errors: (order: Int, start: Int, index: Int, diagnostic: SableDiagnostic, tree: SourceFile?)[] = []
         for (diagnostic, tree) in diagnostics {
             if diagnostic.severity != .Error {
@@ -49,9 +49,9 @@ struct Pipeline {
         var texts: String[] = []
         for error in errors {
             if let file = error.tree {
-                texts.append(LibraryGenerators.format(error.diagnostic, file))
+                texts.append(LibraryGenerators.format(error.diagnostic, file, among: files))
             } else if program.count == 1 && error.diagnostic.span.start + error.diagnostic.span.length <= program[0].text.utf8Count {
-                texts.append(LibraryGenerators.format(error.diagnostic, program[0]))
+                texts.append(LibraryGenerators.format(error.diagnostic, program[0], among: files))
             } else if program.count == 1 {
                 texts.append("error[\(error.diagnostic.id)] in the standard library: \(error.diagnostic.message)")
             } else {
@@ -100,6 +100,10 @@ struct Pipeline {
     /// after each pass is written as it is printed, rather than kept in the
     /// text returned (#676): a large program's, after every pass, is more
     /// than one string holds.
+    ///
+    /// 'keeping': of a library, the functions kept, by their names, though
+    /// nothing exported reaches them, for them to be looked at; the standard
+    /// library is then lowered where they reach it, as a program's is.
     static fn compile(
         _ given: SourceFile[],
         _ eachPass: Bool,
@@ -113,9 +117,10 @@ struct Pipeline {
         library: Bool = false,
         paragraphs: Bool = false,
         profile: (any SilPass)? = none,
-        eachPassTo: ((String) -> Void)? = none
+        eachPassTo: ((String) -> Void)? = none,
+        keeping: ((String) -> Bool)? = none
     ) -> (String, SilModule?, Bool) {
-        let result = Pipeline.compileOnce(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile, none, eachPassTo: eachPassTo)
+        let result = Pipeline.compileOnce(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile, none, eachPassTo: eachPassTo, keeping: keeping)
         return (result.0, result.1, result.2)
     }
 
@@ -193,7 +198,8 @@ struct Pipeline {
         timings: BuildTimings? = none,
         eachPassTo: ((String) -> Void)? = none,
         verifying: Bool = false,
-        madeAgain: Bool = false
+        madeAgain: Bool = false,
+        keeping: ((String) -> Bool)? = none
     ) -> (String, SilModule?, Bool, String[]) {
         // A compile to be made again is made after the first has returned,
         // so that its module, the whole library lowered, is gone before the
@@ -207,7 +213,7 @@ struct Pipeline {
         // library's own where the program made again has nothing wrong.
         var failed: MakeAgain? = none
         while true {
-            let (result, next) = Pipeline.attempt(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile, warned, collected, timings: timings, eachPassTo: eachPassTo, verifying: verifying, madeAgain: again)
+            let (result, next) = Pipeline.attempt(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile, warned, collected, timings: timings, eachPassTo: eachPassTo, verifying: verifying, madeAgain: again, keeping: keeping)
             guard let made = next else {
                 if let first = failed, !result.2 {
                     let errors = collected ?? PipelineErrors(paragraphs)
@@ -266,7 +272,8 @@ struct Pipeline {
         timings: BuildTimings?,
         eachPassTo: ((String) -> Void)?,
         verifying: Bool,
-        madeAgain: Bool
+        madeAgain: Bool,
+        keeping: ((String) -> Bool)?
     ) -> ((String, SilModule?, Bool, String[]), MakeAgain?) {
         // 'warning': none, the warnings are not wanted; true, they are
         // written first; false, only returned. 'collected': the errors are
@@ -296,13 +303,19 @@ struct Pipeline {
         // Checked and lowered by a function of its own, so that the
         // compilation, the standard library's trees and the rest of the
         // front end's work are gone before the passes run (#703).
-        let (lowered, loweringErrors, warnings, check, onDemand) = Pipeline.checkAndLower(program, generatorWarnings, options, debug, denyReflection, library, paragraphs, warning, errors, timings, madeAgain)
+        let (lowered, loweringErrors, warnings, check, onDemand) = Pipeline.checkAndLower(program, generatorWarnings, options, debug, denyReflection, library, paragraphs, warning, errors, timings, madeAgain, onDemand: keeping != none)
         guard let silModule = lowered else {
             return (("", none, true, warnings), none)
         }
 
         silModule.checkExclusivity = checkExclusivity
         silModule.checkArc = checkArc
+        if let kept = keeping {
+            for function in silModule.functions where kept(function.name) {
+                silModule.kept.append(function.name)
+            }
+        }
+
         if !checkOverflow {
             WrappingArithmetic.apply(silModule)
         }
@@ -446,7 +459,8 @@ struct Pipeline {
         _ warning: Bool?,
         _ errors: PipelineErrors,
         _ timings: BuildTimings?,
-        _ madeAgain: Bool
+        _ madeAgain: Bool,
+        onDemand: Bool
     ) -> (SilModule?, String[], String[], LibraryCheck?, Bool) {
         var started = BuildTimings.start(timings)
         var files = program
@@ -458,7 +472,8 @@ struct Pipeline {
         // checked it kept them (Library.keptSymbols): its files are then
         // parsed only where their bodies are bound or lowered (#703).
         var kept: LibrarySymbols[] = []
-        if !library, let symbols = Library.keptSymbols(program, libraryFiles, options) {
+        let whole = library && !onDemand
+        if !whole, let symbols = Library.keptSymbols(program, libraryFiles, options) {
             kept.append(symbols)
         }
 
@@ -476,7 +491,7 @@ struct Pipeline {
         // diagnostic binds them (GetAllDiagnosticsByFile). A library C links
         // starts from its exports, and is lowered whole.
         started = BuildTimings.start(timings)
-        var check = library ? none : LibraryCheck.checkFor(compilation, program)
+        var check = whole ? none : LibraryCheck.checkFor(compilation, program)
         // A program that reaches into the library, or a compile that checks
         // it whole, binds its bodies: declared from its source, as ever.
         if !kept.isEmpty && compilation.isAgainstInterface && (check == none || (!madeAgain && check?.skipped == none)) {
@@ -504,7 +519,7 @@ struct Pipeline {
             Pipeline.report(warnings, paragraphs)
         }
 
-        let checkErrors = Pipeline.formatted(checked, program)
+        let checkErrors = Pipeline.formatted(checked, program, among: compilation.syntaxTrees)
         if !checkErrors.isEmpty {
             errors.report(checkErrors)
             return (none, [], warnings, none, standard != none)
@@ -520,7 +535,7 @@ struct Pipeline {
         // library checks, lower with it what the program reaches, and
         // refuse that.
         let denying = denyReflection && !checkedWhole
-        let (silModule, diagnostics) = library ? SilGen.lowerLibraryByFile(compilation, denyReflection: denying, debugged: debug) : SilGen.lowerByFile(compilation, denyReflection: denying, onDemand: standard, debugged: debug)
+        let (silModule, diagnostics) = library ? SilGen.lowerLibraryByFile(compilation, denyReflection: denying, onDemand: standard, debugged: debug) : SilGen.lowerByFile(compilation, denyReflection: denying, onDemand: standard, debugged: debug)
         BuildTimings.end(timings, "sil", started)
         // The library's files read, of the compile that is not made again.
         if checkedWhole, let whole = check {
@@ -536,7 +551,7 @@ struct Pipeline {
             measured.count("library files parsed", by: parsed)
         }
 
-        return (silModule, Pipeline.formatted(diagnostics, program), warnings, checkedWhole ? check : none, standard != none)
+        return (silModule, Pipeline.formatted(diagnostics, program, among: compilation.syntaxTrees), warnings, checkedWhole ? check : none, standard != none)
     }
 
     /// What heads the module of a program that did not compile, printed as

@@ -35,10 +35,6 @@ extension Compilation {
     ///   where 'calls' says that their bodies, or what those reach, call
     ///   any of that class's.
     public fn leavesAsTheyAre(_ files: SourceFile[], library: SourceFile[], calls: (NamedTypeSymbol) -> Bool = { _ in true }) -> Bool {
-        if isAgainstInterface {
-            return false
-        }
-
         let added = AddedFiles(self, files, library)
         return added.changeNothing() && !added.inherited.contains(where: { calls($0) })
     }
@@ -53,12 +49,37 @@ extension Compilation {
     /// which may be one through a type the others derive from theirs. With
     /// none said, there is none without those.
     public fn standAlone(_ files: SourceFile[], library: SourceFile[], cycles: Bool) -> Bool {
-        if isAgainstInterface {
-            return false
-        }
-
         let added = AddedFiles(self, files, library)
         return added.changeNothing() && !(cycles && added.derives) && added.areUnnamed()
+    }
+
+    /// 'standAlone' of a program whose modules are checked by themselves,
+    /// of the declarations alone: the names the other files give something
+    /// that no file of 'files' is to mean by them ('leavesUnnamed', asked
+    /// where their bodies are bound); none where 'files' do not stand alone.
+    public fn namesBeside(_ files: SourceFile[], library: SourceFile[], cycles: Bool) -> Set<String>? {
+        let added = AddedFiles(self, files, library)
+        return added.changeNothing() && !(cycles && added.derives) ? added.givenNames : none
+    }
+
+    /// Whether 'files' name nothing by one of 'names' that a file 'known'
+    /// does not pick declares.
+    public fn leavesUnnamed(_ files: SourceFile[], _ names: Set<String>, known: (SourceFile) -> Bool) -> Bool {
+        for (tree, token) in AddedFiles.tokens(names, files) {
+            guard let named = getSemanticModel(tree).getSymbolOfToken(token) else {
+                if AddedFiles.isLabelOrMember(token, self) {
+                    continue
+                }
+
+                return false
+            }
+
+            if let declaring = fileOf(named), !known(declaring) {
+                return false
+            }
+        }
+
+        return true
     }
 
     /// What files declare outside any other declaration, each by its module
@@ -124,6 +145,12 @@ final class AddedFiles {
     /// The members extensions give known types.
     var given: (type: NamedTypeSymbol, name: String)[] = []
 
+    /// The extensions each file declares.
+    var extensionsIn: Dictionary<SourceFile, ExtensionSymbol[]> = [:]
+
+    /// 'mayConformTo', of each type asked about.
+    var conformedTo: Dictionary<NamedTypeSymbol, NamedTypeSymbol[]> = [:]
+
     init(_ compilation: Compilation, _ files: SourceFile[], _ library: SourceFile[]) {
         self.compilation = compilation
         self.files = files
@@ -134,6 +161,12 @@ final class AddedFiles {
 
         for tree in library {
             known.insert(tree)
+        }
+
+        for (tree, declared) in compilation.declaredExtensions {
+            if let ext = declared {
+                extensionsIn[tree, default: []].append(ext)
+            }
         }
     }
 
@@ -166,6 +199,79 @@ final class AddedFiles {
         }
 
         return valuesAreNew() && namesAreUnwritten()
+    }
+
+    /// 'changeNothing' where the others are modules of their own, after the
+    /// known ones, which are whole (Compilation.standBefore).
+    fn areOnlyAfter() -> Bool {
+        for tree in known {
+            guard let name = tree.moduleName else {
+                return false
+            }
+
+            knownModules.insert(name)
+        }
+
+        for tree in known {
+            if tree.header.imports.contains(where: { !self.knownModules.contains($0) }) {
+                return false
+            }
+        }
+
+        for tree in compilation.syntaxTrees {
+            if known.contains(tree) {
+                continue
+            }
+
+            let name = tree.header.moduleName ?? Compilation.impliedEntryModule
+            if knownModules.contains(name) {
+                return false
+            }
+
+            // 'A.B', beside a module 'A' with a type 'B' perhaps.
+            var parts = name.split(separator: '.')
+            let last = parts.removeLast()
+            if knownModules.contains(parts.joined(separator: ".")) {
+                unseen.insert(last)
+            }
+
+            if !(extensionsIn[tree] ?? []).allSatisfy({ self.conformsNothingKnown($0) }) {
+                return false
+            }
+        }
+
+        return unseen.isEmpty || AddedFiles.tokens(unseen, files, first: true).isEmpty
+    }
+
+    /// Whether an extension conforms no type of the known files to a
+    /// protocol of theirs that they do not conform it to themselves.
+    fn conformsNothingKnown(_ ext: ExtensionSymbol) -> Bool {
+        let type = ext.extendedType.originalDefinition
+        if ext.conformances.isEmpty || type.extendedArray == none && !isKnown(type) {
+            return true
+        }
+
+        var pending = ext.conformances
+        var seen = Set<NamedTypeSymbol>()
+        while let next = pending.popLast() {
+            for part in CompositionTypeSymbol.partsOf(next) {
+                guard let named = (part as? NamedTypeSymbol)?.originalDefinition else {
+                    return false
+                }
+
+                if !seen.insert(named) {
+                    continue
+                }
+
+                if isKnown(named) {
+                    return false
+                }
+
+                pending.append(contentsOf: named.baseTypes)
+            }
+        }
+
+        return true
     }
 
     /// What a file beyond the known ones declares that they may see; false
@@ -480,8 +586,8 @@ final class AddedFiles {
             }
         }
 
-        for pending in compilation.extensions {
-            if let scope = pending.scope, own.contains(scope.tree), let ext = compilation.getDeclaredSymbol(pending.syntax.node) as? ExtensionSymbol {
+        for (tree, declared) in extensionsIn {
+            for ext in own.contains(tree) ? declared : [] {
                 for parameter in ext.typeParameterAliases {
                     names.insert(parameter.name)
                 }
@@ -520,23 +626,21 @@ final class AddedFiles {
             return false
         }
 
-        var wanted = unseen
-        for (_, name) in given {
-            wanted.insert(name)
-        }
-
-        if wanted.isEmpty {
-            return true
-        }
-
-        let written = AddedFiles.places(wanted, files)
-        if written.contains(where: { self.unseen.contains($0.name) }) {
+        if !unseen.isEmpty && !AddedFiles.tokens(unseen, files, first: true).isEmpty {
             return false
         }
 
+        // Only the files that declare or extend a type are read for the
+        // names of what it is given: most of a library's need not be parsed
+        // for a name as common as 'name'.
+        var names: Dictionary<NamedTypeSymbol, Set<String>> = [:]
         for (type, name) in given {
-            let writing = written.filter { $0.name == name }
-            if writing.contains(where: { self.extends($0.tree, type) }) {
+            names[type.originalDefinition, default: Set<String>()].insert(name)
+        }
+
+        for (type, wanted) in names {
+            let extending = files.filter { self.extends($0, type) }
+            if !AddedFiles.tokens(wanted, extending, first: true).isEmpty {
                 return false
             }
         }
@@ -545,7 +649,7 @@ final class AddedFiles {
     }
 
     /// Whether a type of the known files has a member of a name by them, or
-    /// a protocol of theirs, which it may conform to, does.
+    /// one of what it may conform to or derive from does.
     fn hasMember(_ type: NamedTypeSymbol, _ name: String) -> Bool {
         let isOurs = { (member: Symbol) in
             guard let tree = self.compilation.fileOf(member) else {
@@ -563,47 +667,74 @@ final class AddedFiles {
             return true
         }
 
+        return mayConformTo(type).contains(where: { $0.members(named: name).contains(where: isOurs) })
+    }
+
+    /// The protocols a type of the known files may conform to by them, and
+    /// the classes it derives from: those it, an extension or '@derive'
+    /// gives it, on a condition or not, and those they refine; and
+    /// Sable.Core's, some of which the compiler gives a type by itself. An
+    /// array type's are every protocol: what is given to one is not told
+    /// from what is given to another. A protocol that another file conforms
+    /// it to is not a known one ('extends').
+    fn mayConformTo(_ type: NamedTypeSymbol) -> NamedTypeSymbol[] {
+        let definition = type.originalDefinition
+        if let known = conformedTo[definition] {
+            return known
+        }
+
+        var found: NamedTypeSymbol[] = []
         for unit in compilation.modules {
-            for member in unit.members {
-                if let proto = member as? NamedTypeSymbol, proto.typeKind == .Protocol, proto.members(named: name).contains(where: isOurs) {
-                    return true
+            if definition.extendedArray != none || unit.name == CoreLibrary.moduleName {
+                found.append(contentsOf: unit.members.compactMap { $0 as? NamedTypeSymbol }.filter { $0.typeKind == .Protocol })
+            }
+        }
+
+        var seen = Set(found)
+        var pending: TypeSymbol[] = [definition]
+        while let next = pending.popLast() {
+            for part in CompositionTypeSymbol.partsOf(next) {
+                guard let base = (part as? NamedTypeSymbol)?.originalDefinition, seen.insert(base) else {
+                    continue
+                }
+
+                if base !== definition {
+                    found.append(base)
+                }
+
+                pending.append(contentsOf: base.baseTypes)
+                pending.append(contentsOf: base.derivedConformances.map { $0 as TypeSymbol })
+                for given in base.extensions {
+                    pending.append(contentsOf: given.conformances)
                 }
             }
         }
 
-        return false
+        conformedTo[definition] = found
+        return found
     }
 
     /// Whether the known files name nothing the others declare: no member
     /// they give a type, none of their values. Their types' names are not
     /// written there ('changeNothing').
-    fn areUnnamed() -> Bool {
-        var wanted = values
-        for (_, name) in given {
-            wanted.insert(name)
-        }
+    fn areUnnamed() -> Bool => compilation.leavesUnnamed(files, givenNames, known: { self.known.contains($0) })
 
-        for (tree, token) in AddedFiles.tokens(wanted, files) {
-            guard let named = compilation.getSemanticModel(tree).getSymbolOfToken(token) else {
-                if isLabelOrMember(token) {
-                    continue
-                }
-
-                return false
+    /// The values the others declare, and the members they give.
+    var givenNames: Set<String> {
+        get {
+            var wanted = values
+            for (_, name) in given {
+                wanted.insert(name)
             }
 
-            if let declaring = compilation.fileOf(named), !known.contains(declaring) {
-                return false
-            }
+            return wanted
         }
-
-        return true
     }
 
     /// Whether a name that resolves to no symbol is one that no declaration
     /// of a module can be meant by: a label, the name something is declared
     /// by, or a member after a '.', of anything but a module.
-    fn isLabelOrMember(_ token: SyntaxToken) -> Bool {
+    static fn isLabelOrMember(_ token: SyntaxToken, _ compilation: Compilation) -> Bool {
         guard let name = token.parent else {
             return false
         }
@@ -634,43 +765,17 @@ final class AddedFiles {
             return true
         }
 
-        for pending in compilation.extensions {
-            if let scope = pending.scope, scope.tree === tree, let ext = compilation.getDeclaredSymbol(pending.syntax.node) as? ExtensionSymbol {
-                let extended = ext.extendedType.originalDefinition
-                if extended === type || extended.extendedArray != none && type.extendedArray != none {
-                    return true
-                }
-            }
-        }
-
-        return false
-    }
-
-    /// The files that write each of the names, as an identifier of their
-    /// code.
-    static fn places(_ names: Set<String>, _ files: SourceFile[]) -> (name: String, tree: SourceFile)[] {
-        var found: (name: String, tree: SourceFile)[] = []
-        var here = Set<String>()
-        var last: SourceFile? = none
-        for (tree, token) in AddedFiles.tokens(names, files) {
-            if tree !== last {
-                here = Set()
-                last = tree
-            }
-
-            let name = token.name
-            if here.insert(name) {
-                found.append((name: name, tree: tree))
-            }
-        }
-
-        return found
+        return extensionsIn[tree]?.contains(where: { ext in
+            let extended = ext.extendedType.originalDefinition
+            return extended === type || extended.extendedArray != none && type.extendedArray != none
+        }) ?? false
     }
 
     /// Each place the files write one of the names, as an identifier of
     /// their code. Their text is read first, a name at a time by its hash,
-    /// so that only a file that may have one has its tokens looked at.
-    static fn tokens(_ names: Set<String>, _ files: SourceFile[]) -> (tree: SourceFile, token: SyntaxToken)[] {
+    /// so that only a file that may have one has its tokens looked at. With
+    /// 'first', the first place alone, where there is one.
+    static fn tokens(_ names: Set<String>, _ files: SourceFile[], first: Bool = false) -> (tree: SourceFile, token: SyntaxToken)[] {
         var hashes = Set<Int>()
         for name in names {
             hashes.insert(AddedFiles.hash(name))
@@ -689,6 +794,9 @@ final class AddedFiles {
 
                 if names.contains(token.name) {
                     found.append((tree: tree, token: token))
+                    if first {
+                        return found
+                    }
                 }
             }
         }

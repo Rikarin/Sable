@@ -1370,7 +1370,8 @@ The last C# release is 0.9.3. Then:
      libFuzzer on the C# assemblies), `tools/fuzz/overnight.sh` (the
      C# fuzz tests) and `tools/fuzz/common.sh` (what the two shared): dropped until the compiler's fuzzers are `@fuzz`
      targets (below); `tools/fuzz/run.sh` (the runtime's `fromBytes` under
-     sanitizers, built by `sable`) stays.
+     sanitizers, built by `sable`) stayed until `sable fuzz` did
+     all it did.
    - [x] `tools/ci/codegen-shard.sh`, `codegen-weights.txt` and
      `codegen-weights.py` (the CodeGen project's shards): replaced by
      `tools/compiler-tests.py --shard` and `compiler-test-weights.txt`.
@@ -1575,12 +1576,53 @@ The last C# release is 0.9.3. Then:
 
 ### What the C# tests hold that tests/compiler does not
 
-Every xUnit test is accounted for in #695: of 4,086, 3,459 are moved, 554
-are to be ported after `src/` is deleted (#690 unit tests, #687 the runner,
-#691 the interface's guards, #692 fuzzers, #693 debuggers, #694 cases the
-moves missed), 40 are dropped with a reason each and 33 are to be decided.
-The issues read the C# tests as of tag v0.9.3, which must exist before the
-deletion. What follows is the first sorting, by kind.
+Every xUnit test is accounted for in #695: of 4,086, 3,459 were moved before
+`src/` was deleted; 554 were ported after it (#690 unit tests, #687 the
+runner, #691 the interface's guards, #692 the fuzzers, #693 the debuggers,
+#694 cases the moves missed); 40 were dropped with a reason each, which the
+issue lists; and 33 were to be decided, which the table below settles: 12
+were held already (7 of them by cases never recorded, which are now), 17
+are ported, and 4 are dropped. The C# tests are read as of tag v0.9.3
+(`git show v0.9.3:tests/...`).
+
+| C# test | Now |
+| --- | --- |
+| AsyncTests.SleepingTasksSleepTogether | Dropped: a time told by the clock. That sleepers wake in the order of their deadlines, together, is `sleepersWakeInTheOrderOfTheirDeadlines` and `sleepersOfOneDeadlineWakeInTheOrderTheyBegan` of `tests/lib/Sable.Concurrency/TestClockTests.sb` |
+| AsyncTests.AConstrainedExtensionsInitialiserSettlesItsType | Held: `codegen/async-tests.sb`, `overloads-do-not-stand-in-for-defaults` |
+| BenchRunnerTests.ComparedWithACommit | Ported: `cli/bench-runner-tests.sb`, `a-commits-benchmarks-are-compared-with-these` |
+| BrowserTests.AnImportNoPageGivesStopsTheProgram | Ported: `cli/browser-tests.sb`, `an-import-no-page-gives-stops-the-program` |
+| FuzzCommandTests.ATargetTakesArbitraryValuesAndAMutator | Ported: `cli/fuzz-command-tests.sb`, `a-target-of-values-is-a-target` and `a-target-of-values-is-called-with-what-the-bytes-choose`. What a mutator may be is `codegen/test-attribute-tests.sb`, `what-a-fuzz-target-may-be`; that it runs, fuzz.yml's targets of `compiler/fuzz` |
+| FuzzCommandTests.TheProgramsOwnCodeIsUnderAddressSanitizer | Ported: `cli/fuzz-command-tests.sb`, `sables-own-memory-is-under-asan` |
+| IntegerTests.WithoutOverflowChecksTheSilSaysItWraps | Ported: `compiler/tests/Driver/ProfileTests.sb`, `withoutOverflowChecksTheSilSaysItWraps` |
+| JoltExampleTests.TheBoxesFallAndComeToRest | Dropped: Jolt is on no CI machine. The example's own `sable test` holds it where Jolt is; the C++ bindings are `cli/cpp-bindgen-tests.sb` |
+| LocalizationTests.TheAttributeIsOnAStructOrEnumWithItsDefaultLocaleAndResources | Held: `packages/localization-tests.sb`, `the-attribute-is-on-a-struct-or-enum-that-is-not-generic`, `the-attribute-names-its-default-locale`, `the-default-locale-has-messages`, `the-resources-may-be-elsewhere` |
+| MinimumOsTests.APackagesPlatformsAreTheBuildsMinimum | Ported: `codegen/minimum-os-tests.sb`, `a-packages-platforms-are-the-builds-minimum`, a check for macOS from any machine. The version in the program is that file's cases of a Mac |
+| MobileTests.AProgramRunsOnTheIosSimulator | Held by ci.yml's job `ios`: `sable test tests/lib/Sable.Core --target arm64-apple-ios-simulator` on a booted simulator |
+| MobileTests.AnAppLaunchesOnTheIosSimulator | Held by the same job: the tests are an app, installed with `simctl` and started there (`DeviceRun.sb`) |
+| MobileTests.AProgramRunsOnAnAndroidDevice | Held by ci.yml's job `android`: `sable run examples/01-hello.sb`, Sable.Core's tests and an app on an emulator |
+| PluginTests.AProgramLoadsCallsUnloadsAndReloadsPlugins | Ported: `codegen/plugin-tests.sb`, `a-program-loads-calls-unloads-and-reloads-plugins` |
+| ProfileGuidedTests.ACountedRunGuidesTheNextBuild | Ported: `codegen/profile-tests.sb`, `a-counted-run-guides-the-next-build`; what is guessed is `aProfileGuessIsTestedForAndCalledDirectly` of `compiler/tests/SIL/LoweredPassTests.sb` |
+| ProfileTests.ArcChecksTrapOnAnObjectWhoseDeinitHasRun | Ported: `codegen/profile-tests.sb`, `arc-checks-trap-on-an-object-whose-deinit-has-run`, and `arcChecksAreInTheCountingFunctions` of `compiler/tests/Driver/ProfileTests.sb` |
+| RandomSourceTests.ADrawWhoseSourceFailsTraps | Ported: `codegen/random-source-tests.sb`, `a-draw-whose-source-fails-traps` (Linux, its `getrandom` the program's own) |
+| ReactorTests.AnAcceptWithNoDescriptorsLeftWaits | Ported: `codegen/reactor-tests.sb`, `an-accept-with-no-descriptors-left-waits` (Linux and macOS), without the sleeps |
+| ReactorTests.BlockingWorkRunsOffTheWorkers | Ported: `codegen/reactor-tests.sb`, `blocking-work-runs-off-the-workers`, by a barrier and a latch in place of the clock |
+| SourceGeneratorTests.ADependencysTypesResolve | Ported: `codegen/source-generator-tests.sb`, `a-dependencys-types-resolve` |
+| SourceGeneratorTests.ASnapshotCaseMustCompileWithWhatWasWritten | Ported: `codegen/source-generator-tests.sb`, `a-snapshot-case-is-held-to-what-its-written-code-reports` |
+| SysrootTests.ABuildForTheTargetUsesTheSysrootAdded | Ported: `codegen/target-tests.sb`, `a-build-uses-the-sysroot-added-for-its-target` |
+| TypeMetadataTests.TheRegistryFindsAConformanceThroughTheSuperclasses | Dropped as a C program against the runtime, whose records it wrote out by hand. What it held is `codegen/existential-registry-tests.sb`, `casts-through-the-registry` (a class's records, then its superclasses'; a struct's), and, for a protocol of another image found by its name, the plugins' case above |
+| TypeValueTests.TypesFromTwoImagesAreEqualByName | Ported with the plugins' case above: a type of the module that a plugin and the program share is in both images, and is one type |
+| VulkanTriangleTests.TheTriangleIsDrawnPresentedAndValidated | Dropped: no CI machine has Vulkan. The example's own `sable test` holds it where there is a driver |
+| WasiTests.AProgramRunsUnderWasmtime | Held: `codegen/wasi-tests.sb`, `a-program-runs-under-wasmtime`, a case for each target; it was skipped until its output was recorded, and runs in the job `wasi` |
+| WasiTests.AnExistentialCallsItsWitnessesAndReachesItsValue | Held: `codegen/wasi-tests.sb`, `an-existential-calls-its-witnesses-and-reaches-its-value`, a case for each target; it was skipped until its output was recorded, and runs in the job `wasi` |
+| WasiTests.TasksRunOnTheOneThread | Held: `codegen/wasi-tests.sb`, `tasks-run-on-the-one-thread`, a case for each target; it was skipped until its output was recorded, and runs in the job `wasi` |
+| WasiTests.ATrapEndsTheModuleAsAnAbortDoes | Held: `codegen/wasi-tests.sb`, `a-trap-ends-the-module-as-an-abort-does`, a case for each target; it was skipped until its output was recorded, and runs in the job `wasi` |
+| WasiTests.ThreadsRunOnWasiThreads | Held: `codegen/wasi-tests.sb`, `threads-run-on-wasi-threads`; it was skipped until its output was recorded, and runs in the job `wasi` |
+| WasiTests.ATcpConnectionOverLoopback | Held: `codegen/wasi-tests.sb`, `a-tcp-connection-over-loopback`, a case for each target; it was skipped until its output was recorded, and runs in the job `wasi` |
+| WasiTests.ADatagramOverLoopback | Held: `codegen/wasi-tests.sb`, `a-datagram-over-loopback`, a case for each target; it was skipped until its output was recorded, and runs in the job `wasi` |
+| MetadataLoweringTests.FieldDescriptorsAreCarriedOnlyWhenAProgramReadsThem | Ported: `compiler/tests/SIL/LoweredPassTests.sb`, `fieldDescriptorsAreCarriedOnlyWhenAProgramReadsThem` |
+
+The paths are under `tests/compiler/` where they start with a layer. What
+follows is the first sorting, by kind, as it was before the ports.
 
 The moves (tests/compiler/README.md; the commits "Compiler tests ...")
 left out, with a reason each, what no `sable` command prints. By kind,
@@ -1612,13 +1654,14 @@ are these):
   **interpreter counters** (allocations, frames), **IR after clang -O2**.
 - **Fuzzers**: the syntax mutator and random soups, the compiler on
   mutated programs, the differential fuzzer, the resolver's (5).
-- **Whole classes with no file in tests/compiler** when first sorted
-  (DebuggerTests, GdbTests, HostingTests and HotReloadTests have one since):
-  GdbTests (7), InterfaceCompileTests (5), LibrarySymbolsTests (11), LibrarySourceTests
-  (3), LibraryTierTests (7), LineEditorTests (6), NativeModeTests (4),
-  ProfileGuidedTests (1), TestRunnerStopTests (3), and those above.
+- **Whole classes with no file in tests/compiler** when first sorted:
+  DebuggerTests, GdbTests, HostingTests, HotReloadTests, PluginTests and
+  ProfileGuidedTests have cases since (the last in `profile-tests.sb`);
+  InterfaceCompileTests, LibrarySymbolsTests, LibrarySourceTests,
+  LibraryTierTests and LineEditorTests have files under `compiler/tests/`;
+  NativeModeTests and TestRunnerStopTests are dropped.
 
-To be done after the deletion, each in its issue:
+What was to be done after the deletion, each in its issue, and is:
 
 1. **Port as Sable unit tests of the compiler** what tests a function of
    the compiler on values: the parsers and resolvers of the driver
@@ -1675,7 +1718,12 @@ To be done after the deletion, each in its issue:
 4. **Port the fuzzers as `@fuzz` targets** of the compiler (the mutator,
    the parser's round trip, the resolver), run by `sable fuzz` from
    fuzz.yml: with item 1's file mode, `sable fuzz compiler/src
-   compiler/fuzz`.
+   compiler/fuzz`. Done in #692: the targets are `compiler/fuzz/`, run
+   nightly by fuzz.yml's compiler job; what they hold runs bounded as
+   `DifferentialTests.sb` and `ResolverFuzzTests.sb` of
+   `compiler/tests/Driver/`, `compiler/tests/SIL/CompilerFuzzTests.sb`, and
+   `SyntaxMutatorTests.sb`, `FuzzSeedTests.sb` and `ParserSoupTests.sb` of
+   `compiler/tests/Syntax/`.
 5. **Drop**: timing and throughput (no test may depend on the clock),
    harness internals (the port's harness is tested by its output),
    interpreter and SABLE_STATS counters, red-node identity, the C# lint plugins and the visualiser (gone). The debugger
@@ -1881,6 +1929,48 @@ no C# rows passes, saying so. The table is in the job's summary.
 
 Not measured: Linux and macOS; the CI runners (the numbers above are this
 machine's, about 5% below the runner's for this measure before).
+
+### A first build of one file, and `check-Sable.Core` (#703)
+
+What the *Benchmarks* job held above the C#'s on Windows (24 Dec 2026).
+`hello-cold` was measured on the compiler alone, and is what a user's
+first `sable build hello.sb` takes with a release, which carries a cache
+beside the compiler; but the release's cache was of no use to it:
+
+- a file built by itself is linked with the runtime compiled for it
+  (`-O2`, joined whole), which `sable cache warm` did not make, so clang
+  compiled the runtime (over 4 s);
+- the record that the library checks cleanly, and its symbols, were looked
+  for in `$SABLE_HOME/cache` only, so every body of the library was bound
+  and lowered (about 1 s).
+
+`sable cache warm --into` makes all three now (`IncrementalBuild.warmChecked`),
+and they are read from the release's cache too (`LibraryCheck.kept`). The
+job measures the compiler packaged as a release is, as the C#'s rows were.
+Three rounds in turn of `baseline.py --runs 3`, both compilers packaged as a
+release is, medians and the greatest peak; this machine was loaded by other
+agents' builds, and the C#'s rows are the CI runner's, so a difference from
+those of a few tenths says nothing:
+
+| | before, ms | after, ms | the C#'s, ms | before, MB | after, MB | the C#'s, MB |
+|---|---:|---:|---:|---:|---:|---:|
+| hello-cold | 5,396 | 1,131 | 4,293 | 186 | 141 | 263 |
+| hello-warm | 1,007 | 947 | 1,354 | 141 | 141 | 222 |
+| check-Sable.Core | 1,473 | 1,316 | 1,161 | 172 | 175 | 205 |
+| check-Sable.Collections | 728 | 712 | 1,748 | 157 | 157 | 289 |
+| check-Sable.Text | 2,151 | 2,261 | 2,090 | 247 | 248 | 288 |
+| check-Sable.Net.Http | 6,737 | 6,835 | 11,716 | 773 | 772 | 826 |
+| sil-O0 | 1,525 | 1,460 | 2,431 | 168 | 168 | 353 |
+| ir-O2 | 2,178 | 2,105 | 2,945 | 177 | 173 | 347 |
+
+Memory is below the C#'s in every measure. In time `check-Sable.Core` is
+not, nor `check-Sable.Text` on this machine. `sable check` of a directory
+reads and parses its files several at a time now, and a file's header is read
+a line at a time, not after splitting the whole file into lines. The C#'s row
+is of v0.9.3's Sable.Core, which has 1.13 MB of source; today's has 1.50 MB,
+a third more. Its profile is flat: no function takes more than a few percent.
+
+Not measured: Linux and macOS, where the job passes; the CI runners.
 
 ### Where a release build of `compiler/` spends its time (#703)
 
@@ -2442,6 +2532,69 @@ binding and lowering share their tables by design, and the plan for them
 is #861's.
 
 Not measured: Linux and macOS; a quiet machine.
+
+**A module at a time, each against its imports' interfaces (24 Dec 2026).**
+Binding and lowering share their tables by design, so neither was made to
+run on several threads: `sable check` gives each module of a large program
+a compilation of its own instead, against the symbols of what it imports,
+and checks several at once (`ModuleChecks`, docs/05 §5.4, "A check's
+modules"). They share the parsed files, and nothing that changes. Before
+that, a profile of the check found:
+
+- **Every object the check made was shared between threads.** A weak
+  reference shares its object and all that it reaches, so the weak ones
+  from an instruction to its block and a block to its module gave the whole
+  SIL atomic reference counts, and a symbol's to its container the whole
+  compilation. They are unowned now: a block's and a module's through an
+  object that says when it is gone (`BlockPlace`, `ModulePlace`), a
+  symbol's trapping if it is (`SymbolContainer`).
+- **The standard library was declared from its source** in a check whose
+  library was known to check only from a build's record: its symbols are
+  made then (`Library.symbolsFor`).
+- **Whether the package's files leave the library as it is** was asked by
+  way of every conformance of every type, and the package's files were read
+  and parsed once for its lints and again for its check (`PackageReads`).
+
+Warm checks of `compiler/` (its generators cached, `target/check` removed),
+in turn on Windows, 24 cores, with other agents' builds running all the
+while (24 Dec 2026). "Phases" are the bodies and the SIL, or the plan and the
+modules; "base" is the compiler before this. All three were built by 0.25.0
+in units. Every run said the same, byte for byte:
+
+| `-j 8`, median (least to most) | process, s | phases, s | processor, 10⁹ cycles | peak, MB |
+|---|---:|---:|---:|---:|
+| 0.25.0 (5 runs) | 249 (189–326) | 211 (161–278) | 999 (878–1,062) | 5,128 (4,421–5,139) |
+| base (5) | 248 (207–302) | 206 (171–250) | 1,001 (900–1,056) | 5,088 (4,427–5,145) |
+| a module at a time (5) | 47 (37–55) | 37 (30–38) | 360 (304–367) | 4,398 (3,337–4,420) |
+| the whole at once (`SABLE_CHECK_MODULES=0`, 2) | 53, 57 | 42, 45 | 333, 348 | 3,110, 3,095 |
+
+Two runs each with fewer jobs; `-j 2` checks the whole at once either way:
+
+| | process, s | processor, 10⁹ cycles | peak, MB |
+|---|---:|---:|---:|
+| base, `-j 1` | 304, 291 | 936, 936 | 3,966, 4,495 |
+| a module at a time, `-j 1` | 114, 104 | 351, 339 | 2,434, 2,436 |
+| the whole at once, `-j 1` | 89, 81 | 283, 270 | 2,805, 2,809 |
+| base, `-j 2` | 317, 310 | 1,036, 1,010 | 5,031, 5,203 |
+| after, `-j 2` | 59 to 89 (4 runs) | 319 to 329 | 3,061 to 3,146 |
+
+A release build of `compiler/` (`-j 2`, the standard library cached, three
+pairs, in turn both ways) is as it was: 341 s (249 to 389) before and 323 (295
+to 360) after, 4,418 (3,945 to 4,836) and 4,555 (4,106 to 4,575) billion
+cycles, and 10,534 and 10,273 MB committed at the peak, which is LLVM's, as it
+links. A build checks and lowers a unit at a time already (#1228).
+
+- A module at a time costs more processor time than the whole at once, for
+  the declarations each compilation makes again. It is the faster with
+  `-j 8`, and with `-j 1` the smaller and the slower.
+- #861's targets of 1.5 times the processor time and 1.3 times the memory of
+  the release before are met; 45 s for the process was met in two runs of
+  the five, and 25 s for the phases in none. What is in the way is one
+  module, Compiler.SIL, of 5.1 MB of source, whose bodies, SIL and lints are
+  one thread's work and take nearly all of the phases. Its lints on a thread
+  of their own took a tenth off it, and cost half as much again and 0.7 GB,
+  so that is not done. It would take two modules made of it, the lowering
+  and the passes.
 
 ## What the C# compiler uses from .NET
 

@@ -132,6 +132,12 @@ extension FunctionLowering {
                 return once
             }
 
+            // What cannot be copied is the one use's.
+            if SilGen.isMoveOnly(once.type) {
+                evaluated.remove(bound)
+                return unhold(once)
+            }
+
             return emit(CopyValueInst(once))
         }
 
@@ -759,6 +765,11 @@ extension FunctionLowering {
 
         let marked = FunctionLowering.isMarkedCast(conversion.syntax)
 
+        // 'o as! Int?' of an 'Int?', as 'value' is in 'if value is Int?': itself, none too (#1740).
+        if FunctionLowering.isForced(conversion), sub(conversion.operand.type) is OptionalTypeSymbol, sub(conversion.operand.type).equals(sub(conversion.type)) {
+            return ExpressionCase(expression(conversion.operand))
+        }
+
         // 'puppy as? Dog?' of a 'Puppy?': 'none' is one (#1043).
         if marked && asksOptional(conversion.operand.type, castTo(conversion)) {
             return ExpressionCase(unionCast(conversion))
@@ -820,6 +831,12 @@ extension FunctionLowering {
             return ExpressionCase(caseOfInteger(conversion, to))
         }
 
+        // 'object as? Box<T>' of an 'AnyObject', T here a type only its
+        // metadata knows: boxed, and asked as an existential is (#1731).
+        if marked && !genericMetadata.isEmpty && ClassBound.isAnyObjectProtocol(sub(conversion.operand.type)) && SilGen.mentions(castTo(conversion), metadataParameters()) {
+            return ExpressionCase(knownToOpaqueCast(conversion))
+        }
+
         // 'x as? AnyObject': the object, if it is one (#938).
         if marked && isObjectCast(conversion) {
             return ExpressionCase(objectCast(conversion))
@@ -857,6 +874,9 @@ extension FunctionLowering {
                 erasable = existential.metatypeOf == none
             } else if let named = erasedTo as? NamedTypeSymbol {
                 erasable = named.typeKind != .Protocol
+            } else if erasedTo is ArrayTypeSymbol || erasedTo is TupleTypeSymbol || erasedTo is OptionalTypeSymbol {
+                // One made of type parameters is 'opaqueHeldCast''s, below.
+                erasable = !SilGen.mentions(erasedTo, metadataParameters())
             }
 
             if erasable && isOpaqueHere(conversion.operand.type) {
@@ -1004,11 +1024,16 @@ extension FunctionLowering {
             return
         }
 
+        let yielding = generator.generatorMade(callee)
         if !callee.ownTypeParameters.isEmpty {
             // It is instantiated for each call's type arguments, as a
             // generic function of the module is — with this instance's
             // for the type parameters around it.
             let genericName = generator.localFunctionName(function.name, callee.name)
+            if let made = yielding {
+                nameParts(made, genericName, local.syntax)
+            }
+
             if !generator.captures(callee) {
                 generator.declareLocalGeneric(callee, localBody, genericName, source, substitution)
                 return
@@ -1046,22 +1071,37 @@ extension FunctionLowering {
                 return
             }
 
+            let captures = generator.capturesOf(callee, localBody, [], selfLowered: { self.lowerType($0) })
+            let name = generator.localFunctionName(function.name, callee.name)
+            if let made = yielding {
+                // Its body, lowered with its type, may call it.
+                generator.names[callee] = name
+                locate(local.syntax)
+                if let value = generatorValue(local, localBody, captures, name, made, { self.localFunctionType(callee) }) {
+                    keepLocalFunction(callee, value, local)
+                }
+
+                return
+            }
+
             guard let thick = localFunctionType(callee) else {
                 fail(local.syntax, "the local function '\(callee.name)'")
                 return
             }
 
             locate(local.syntax)
-            let name = generator.localFunctionName(function.name, callee.name)
-            guard let value = closureOf(local, callee, localBody, thick, generator.capturesOf(callee, localBody, [], selfLowered: { self.lowerType($0) }), name) else {
+            guard let value = closureOf(local, callee, localBody, thick, captures, name) else {
                 return
             }
 
-            let holder = LocalSymbol("$" + callee.name, core.unit, none, false)
-            slots[holder] = newSlot(thick, callee.name)
-            bindLocal(holder, value, local.syntax, declaration: true)
-            localFunctions[callee] = holder
+            keepLocalFunction(callee, value, local)
             return
+        }
+
+        let name = generator.localFunctionName(function.name, callee.name)
+        if let made = yielding {
+            generator.names[callee] = name
+            nameParts(made, name, local.syntax)
         }
 
         guard let type = generator.signatureOf(callee, local.syntax, substitution) else {
@@ -1069,7 +1109,19 @@ extension FunctionLowering {
             return
         }
 
-        generator.lowerLocalFunction(callee, localBody, generator.localFunctionName(function.name, callee.name), type, source, substitution)
+        generator.lowerLocalFunction(callee, localBody, name, type, source, substitution)
+        if let made = yielding {
+            lowerParts(made, local.syntax)
+        }
+    }
+
+    /// Keeps the closure a local function is in a slot of its own, which its
+    /// calls read, for the rest of the scope.
+    fn keepLocalFunction(_ callee: FunctionSymbol, _ value: SilValue, _ local: BoundLocalFunction) {
+        let holder = LocalSymbol("$" + callee.name, core.unit, none, false)
+        slots[holder] = newSlot(value.type, callee.name)
+        bindLocal(holder, value, local.syntax, declaration: true)
+        localFunctions[callee] = holder
     }
 
     /// The closure a local function that captures is. A function type has
@@ -1084,7 +1136,7 @@ extension FunctionLowering {
             return none
         }
 
-        return lowerType(SilGen.typeOf(local)) as? ThickFunctionType
+        return lowerType(generator.localType(local)) as? ThickFunctionType
     }
 
     /// A local function that captures, as the closure it is: from its slot
@@ -1101,12 +1153,14 @@ extension FunctionLowering {
         }
 
         if local === symbol, let own = context, let thick = localFunctionType(local) {
-            let reference = emit(FunctionRefInst(function.name, thick.implementation))
+            // A generator's body is its iterator's; its code is its call's.
+            let name = generator.generatorMade(local) == none ? function.name : generator.names[local] ?? function.name
+            let reference = emit(FunctionRefInst(name, thick.implementation))
             return emit(PartialApplyInst(reference, emit(CopyValueInst(own)), thick))
         }
 
         if let holder = localFunctions[local] {
-            return expression(BoundLocalAccess(at.syntax, holder, narrowed: SilGen.typeOf(local)))
+            return expression(BoundLocalAccess(at.syntax, holder, narrowed: generator.localType(local)))
         }
 
         return missing(at, "the local function '\(local.name)' here")
@@ -1172,6 +1226,11 @@ extension FunctionLowering {
             return chainedAssignment(assigning, root, asValue: true)
         }
 
+        return afterRightSide(assigning, { self.assignmentValueStored(assigning) })
+    }
+
+    /// The value of an assignment through no chain, its right side evaluated.
+    fn assignmentValueStored(_ assigning: BoundAssignment) -> SilValue? {
         guard let type = lowerType(assigning.value.type) else {
             return missing(assigning, "an assignment of '\(assigning.value.type.toDisplayString())' used as a value")
         }
@@ -1451,13 +1510,48 @@ extension FunctionLowering {
     /// operators and conversions between it and the target. None for a
     /// plain assignment, or one whose right side is evaluated only
     /// sometimes ('??=').
-    fn compoundOperands(_ assigning: BoundAssignment) -> BoundExpression[]? {
+    fn compoundOperands(_ assigning: BoundAssignment, reading target: BoundExpression? = none) -> BoundExpression[]? {
         guard let written = AssignmentExpressionSyntax.cast(assigning.syntax), written.operatorToken.kind != SableKind.EqualsToken.raw else {
             return none
         }
 
         var operands: BoundExpression[] = []
-        return spine(assigning.value, assigning.target, &operands) ? operands : none
+        return spine(assigning.value, target ?? assigning.target, &operands) ? operands : none
+    }
+
+    /// Stores with 'store' once the right side of a compound assignment has
+    /// been evaluated, held in 'evaluated': its place is read after it,
+    /// whatever the place and the type (spec/SYNTAX.md §13, #1758), so that
+    /// what the right side changes there is not lost. One that only reads
+    /// gives the same after the place is read, and is left where it is.
+    fn afterRightSide(_ assigning: BoundAssignment, _ store: () -> SilValue?) -> SilValue? {
+        // Through a chain, the value reads the place by what stands for it.
+        let read = standIns?.first(where: { $0.1 === assigning.target })?.0
+        guard let operands = compoundOperands(assigning, reading: read) else {
+            return store()
+        }
+
+        // A place read by code of the program's, an accessor or an index,
+        // may change what the right side reads.
+        let readsOnly = FunctionLowering.isRead(assigning.target, assigning.value)
+        var heldNodes: BoundExpression[] = []
+        for operand in operands {
+            if readsOnly ? FunctionLowering.isRead(operand, assigning.target) : keepsStill(operand) {
+                continue
+            }
+
+            guard evaluateOnce(operand, &heldNodes) else {
+                return endEvaluated(heldNodes, none)
+            }
+        }
+
+        return endEvaluated(heldNodes, store())
+    }
+
+    /// Whether no accessor can change what an operand reads: a literal, or a
+    /// variable that no closure holds.
+    fn keepsStill(_ operand: BoundExpression) -> Bool {
+        return FunctionLowering.leavesAlone(operand) && readsWhatStays(operand, operand)
     }
 
     /// CompoundOperands' Spine: true when the node is the target, or
@@ -1507,6 +1601,10 @@ extension FunctionLowering {
     /// call's other arguments are evaluated — then the place, whose value
     /// is read, combined and stored back where it is.
     fn compoundInPlace(_ assigning: BoundAssignment, _ operands: BoundExpression[], _ target: BoundExpression) -> SilValue? {
+        if let added = addedText(assigning) {
+            return appendText(target, added)
+        }
+
         var heldNodes: BoundExpression[] = []
         for operand in operands {
             if evaluated[operand] != none {
@@ -1624,32 +1722,34 @@ extension FunctionLowering {
         }
 
         if isInlineMember(assigning.target) {
-            return inlineAssign(assigning.target, assigning.value)
+            return afterRightSide(assigning, { self.inlineAssign(assigning.target, assigning.value) })
         }
 
         if let indexed = assigning.target as? BoundIndexAccess, isInlineArray(indexed.receiver) {
-            return inlineAssign(assigning.target, assigning.value)
+            return afterRightSide(assigning, { self.inlineAssign(assigning.target, assigning.value) })
         }
 
         // 'x.name = v' for x: T, T: Named: the property of the type T
         // stands for, now that it is known — stored or with a setter.
         if let requirement = assigning.target as? BoundFieldAccess, let holder = requirement.receiver, let own = propertyWitness(requirement.field, holder) {
-            return assignment(BoundAssignment(
-                assigning.syntax,
-                BoundFieldAccess(requirement.syntax, holder, own, type: requirement.type),
-                assigning.value
-            ))
+            return afterRightSide(assigning, {
+                self.assignment(BoundAssignment(
+                    assigning.syntax,
+                    BoundFieldAccess(requirement.syntax, holder, own, type: requirement.type),
+                    assigning.value
+                ))
+            })
         }
 
         // 'count = v' in a protocol's extension, 'T.count = v': the static
         // property of the type Self or T stands for, now that it is known.
         if let requirement = assigning.target as? BoundFieldAccess, let own = staticRequirementWitness(requirement) {
-            return assignment(BoundAssignment(assigning.syntax, own, assigning.value))
+            return afterRightSide(assigning, { self.assignment(BoundAssignment(assigning.syntax, own, assigning.value)) })
         }
 
         // 'c[i] = v' for C: MutableCollection, C an array: the array's own element.
         if let indexTarget = assigning.target as? BoundIndexAccess, let arrayTarget = asArrayIndexing(indexTarget) {
-            return assignment(BoundAssignment(assigning.syntax, arrayTarget, assigning.value))
+            return afterRightSide(assigning, { self.assignment(BoundAssignment(assigning.syntax, arrayTarget, assigning.value)) })
         }
 
         // 'counts[word, default: 0] += 1' through the subscript's 'modify':
@@ -1669,25 +1769,36 @@ extension FunctionLowering {
         // once, its getter run once, after the right side — and the place
         // handed to the setter. The whole of one, 'p.count += f()', is read
         // by its getter and stored by its setter below, each once, after
-        // the right side, evaluated here (#869); a literal or a variable's
-        // read, which the getter cannot change, where it is.
+        // the right side (#869).
         if let container = FunctionLowering.container(assigning.target), writesBack(container), let operands = compoundOperands(assigning) {
             return compoundInPlace(assigning, operands, assigning.target)
         }
 
-        if writesBack(assigning.target), let operands = compoundOperands(assigning) {
-            var heldNodes: BoundExpression[] = []
-            for operand in operands {
-                if !FunctionLowering.leavesAlone(operand) && !evaluateOnce(operand, &heldNodes) {
-                    return endEvaluated(heldNodes, none)
-                }
-            }
-
-            if !heldNodes.isEmpty {
-                return endEvaluated(heldNodes, assignmentHere(assigning))
-            }
+        // 'text += piece': added where the text is, once the pieces are made.
+        if addedText(assigning) != none && !storesByCall(assigning.target) {
+            return assignmentStored(assigning)
         }
 
+        return afterRightSide(assigning, { self.assignmentStored(assigning) })
+    }
+
+    /// Whether a place is stored to by a call: a subscript's setter, a
+    /// property's, or the slot of one that an existential requires.
+    fn storesByCall(_ place: BoundExpression) -> Bool {
+        if let subscripted = place as? BoundIndexAccess {
+            return subscripted.subscriptFunction != none && standIn(subscripted) == none
+        }
+
+        if let member = place as? BoundFieldAccess {
+            return member.field.isComputed || (member.receiver.map({ self.sub($0.type) is ExistentialTypeSymbol }) ?? false)
+        }
+
+        return false
+    }
+
+    /// Stores an assignment's value whole: the right side is evaluated, but
+    /// for what only reads.
+    fn assignmentStored(_ assigning: BoundAssignment) -> SilValue? {
         // 'grid[x, y] = v': a call to the subscript's setter, which takes
         // the receiver where it is, as any mutating method does.
         if let subscripted = assigning.target as? BoundIndexAccess, let written = subscripted.subscriptFunction, standIn(subscripted) == none {
@@ -1729,6 +1840,11 @@ extension FunctionLowering {
             }
 
             return UnitValue.instance
+        }
+
+        // 'text += piece': added where the text is.
+        if let added = addedText(assigning) {
+            return appendText(assigning.target, added)
         }
 
         guard let value = expression(assigning.value) else {
@@ -2380,7 +2496,9 @@ extension FunctionLowering {
             return missing(access, "the member '\(fieldSymbol.name)'")
         }
 
-        return emit(StructExtractInst(value, fieldIndex))
+        // An 'unowned(unsafe)' field's object is retained, though the struct
+        // that holds its address is trivial (#1757).
+        return outOfField(emit(StructExtractInst(value, fieldIndex)), access)
     }
 
     /// A stored field of self's value, or of one inside it.
@@ -2646,7 +2764,14 @@ extension FunctionLowering {
             receiver = BoundSelfAccess(syntax, selfType)
         }
 
-        return BoundCall(syntax, receiver, setter, [value])
+        // 'N<O>.made = 3': the setter is the instance for the type it is
+        // named on, as the getter is (#1738).
+        let call = BoundCall(syntax, receiver, setter, [value])
+        if setter.isStatic {
+            call.substitution = property.substitution
+        }
+
+        return call
     }
 
     /// Where an assignment stores: a local, 'self', or a field or element

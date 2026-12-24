@@ -5,7 +5,7 @@
 // ---- Profiles --------------------------------------------------------------
 
 // A build that profiles its calls counts, before each such call, the code it
-// is about to call (the compiler's CallProfile.cs): at each site, the first four
+// is about to call (compiler/src/SIL/CallProfile.sb): at each site, the first four
 // functions it reaches and how often each, and how often anything else. The
 // image's table (LlvmEmitter's ProfileTables) names the sites and its
 // functions; as the program ends the counts go to the file SABLE_PROFILE_FILE

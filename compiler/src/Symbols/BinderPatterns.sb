@@ -140,11 +140,13 @@ extension Binder {
 
         if let test = TypeTestPatternSyntax.cast(node) {
             let tested = writtenType(sub(compilation.typeBinder.bindType(test.type, containingSymbol, scope)), test.type.node.span)
+            checkPatternCast(node, inputType, test.type, tested, isTest: true)
             return Binder.typeTestPattern(node, inputType, tested, none)
         }
 
         if let test = BindingTypeTestPatternSyntax.cast(node) {
             let tested = writtenType(sub(compilation.typeBinder.bindValueType(test.type, containingSymbol, scope)), test.type.node.span)
+            checkPatternCast(node, inputType, test.type, tested, isTest: false)
             let local = LocalSymbol(test.identifier.name, containingSymbol, node, test.letOrVarKeyword.kind == SableKind.VarKeyword.raw)
             local.typeResolver = { tested }
             return Binder.typeTestPattern(node, inputType, tested, declarePatternName(local, tested, test.identifier.span))
@@ -735,39 +737,46 @@ extension Binder {
             return BoundErrorPattern(pattern.node)
         }
 
-        // Each field as this instance of a generic type has it (#1665).
-        let through = TypeSubstitution.forType(named)
+        if let written = pattern.type, inputType is NamedTypeSymbol, inputType.isReferenceType {
+            checkPatternCast(pattern.node, inputType, written, owner, isTest: false)
+        }
+
+        // Each property is read as 'value.name' reads it: one a class
+        // inherits, a computed one, and each as this instance of a generic
+        // type has it (#1665, #1709).
+        let subject = LocalSymbol("$case", containingSymbol, pattern.node, false)
+        subject.typeResolver = { owner }
         for field in pattern.fields {
             let name = field.nameToken.name
-            var member: FieldSymbol? = none
-            for candidate in reached(named.members(named: name)) {
-                if let found = candidate as? FieldSymbol {
-                    member = found
-                    break
-                }
-            }
-
-            guard let matched = member else {
+            let found = lookupMemberOfKind(named, name, instance: true)
+            let properties = found?.members.filter { $0 is FieldSymbol && !Binder.isStaticMember($0) } ?? []
+            guard let from = found, !properties.isEmpty else {
                 error(.ERR_NameNotFound, field.nameToken.span, "'\(named.toDisplayString())' has no field named '\(name)'")
                 incomplete = true
                 continue
             }
 
-            let type = through.apply(matched.type)
+            guard let seen = accessible(properties, field.node), let read = bindMemberGroup(field.node, BoundLocalAccess(field.node, subject), seen, from.owner, from.substitution) as? BoundFieldAccess else {
+                incomplete = true
+                continue
+            }
+
+            let matched = read.field
+            let type = read.type
             if let sub = field.pattern {
-                fields.append(BoundRecordPatternField(matched, bindPattern(sub, type)))
+                fields.append(BoundRecordPatternField(matched, bindPattern(sub, type), read))
                 continue
             }
 
             // '{ name }' binds the field to a local of the same name.
             let local = LocalSymbol(name, containingSymbol, field.node, declaringMutable)
             local.typeResolver = { type }
-            fields.append(BoundRecordPatternField(matched, BoundBindingPattern(field.node, type, declarePatternName(local, type, field.nameToken.span))))
+            fields.append(BoundRecordPatternField(matched, BoundBindingPattern(field.node, type, declarePatternName(local, type, field.nameToken.span)), read))
         }
 
         // Naming the input's own type, or none, tests nothing; naming a
         // narrower one is a type test and can fail.
-        let result = BoundRecordPattern(pattern.node, inputType, fields)
+        let result = BoundRecordPattern(pattern.node, inputType, fields, of: owner, subject)
         result.testsType = !owner.equals(inputType)
         result.isIncomplete = incomplete
         return result

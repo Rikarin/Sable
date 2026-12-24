@@ -1,0 +1,404 @@
+module Main
+
+// 'sable repl --json': a session for an editor (docs/05 §5.2.1). Each line of
+// standard input is a request, a JSON object with an 'id', and each line of
+// standard output an object about one: what an entry printed, what is wrong
+// with it, its value, that it trapped, and once for each request that it is
+// done, all with the request's 'id'.
+//
+// Requests are answered in the order they came, on the thread that compiles;
+// they are read on another, which a 'stop' is for.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Serialize.Json
+import Sable.Text
+
+/// The lines written, whole and in order, whoever writes them.
+@immutable
+final class ReplWire {
+    struct State {
+        /// The request that is answered, its id as JSON; none between them.
+        var current: String? = none
+
+        /// The ids of those read and not begun, and of those to stop.
+        var waiting: Set<String> = Set()
+        var stopped: Set<String> = Set()
+
+        /// What was printed of a line that has not ended, on standard output
+        /// and on standard error.
+        var held: (output: String, errors: String) = (output: "", errors: "")
+
+        init() { }
+
+        /// Writes what is held: before anything else is said, as it was
+        /// printed before.
+        mutating fn flush() {
+            for errors in [false, true] {
+                let text = errors ? held.errors : held.output
+                if !text.isEmpty {
+                    ReplWire.sendPrinted(text, errors, current)
+                }
+            }
+
+            held = (output: "", errors: "")
+        }
+    }
+
+    let state: Mutex<State> = Mutex(State())
+
+    init() { }
+
+    /// An object of a type, for the request 'id' where there is one.
+    static fn object(_ type: String, _ id: String?) -> JsonLine {
+        let line = JsonLine()
+        line.string("type", type)
+        if let known = id {
+            line.raw("id", known)
+        }
+
+        return line
+    }
+
+    fn write(_ line: JsonLine) {
+        let text = line.build()
+        state.withLock { (state: inout State) in
+            state.flush()
+            ReplWire.send(text)
+        }
+    }
+
+    /// The longest line of an entry's kept until it ends.
+    static let longest: Int = 65536
+
+    static fn send(_ text: String) {
+        var stream = StandardOutput()
+        stream.write(text + "\n")
+        Console.flush()
+    }
+
+    static fn sendPrinted(_ text: String, _ errors: Bool, _ id: String?) {
+        let line = ReplWire.object("printed", id)
+        line.string("stream", errors ? "stderr" : "stdout")
+        line.string("text", text)
+        ReplWire.send(line.build())
+    }
+
+    /// What an entry printed, a line at a time however it came: the request's
+    /// that is answered, or, of a task an earlier one left running, no one's.
+    fn printed(_ text: String, _ errors: Bool) {
+        state.withLock { (state: inout State) in
+            let whole = (errors ? state.held.errors : state.held.output) + text
+            let bytes = whole.utf8Bytes()
+            var from = 0
+            for i in 0..<bytes.count where bytes[i] == 0x0A {
+                ReplWire.sendPrinted(ReplSession.slice(bytes, from, i + 1), errors, state.current)
+                from = i + 1
+            }
+
+            var rest = from == 0 ? whole : ReplSession.slice(bytes, from, bytes.count)
+            if rest.utf8Count > ReplWire.longest {
+                ReplWire.sendPrinted(rest, errors, state.current)
+                rest = ""
+            }
+
+            if errors {
+                state.held.errors = rest
+            } else {
+                state.held.output = rest
+            }
+        }
+    }
+
+    /// Stops a request, or the one that is answered where 'id' is none.
+    fn stop(_ id: String?, _ running: Mutex<ReplSession.Running>) {
+        let isCurrent = state.withLock { (state: inout State) in
+            if id == none || state.current == id {
+                return state.current != none
+            }
+
+            if state.waiting.contains(id!) {
+                state.stopped.insert(id!)
+            }
+
+            return false
+        }
+
+        if isCurrent {
+            ReplSession.interrupt(running)
+        }
+    }
+}
+
+struct ReplJson {
+    /// The protocol's version: raised where a member is taken away or means
+    /// another thing, not where one is added.
+    static let version: Int = 1
+
+    static fn run(_ session: ReplSession, _ wire: ReplWire) {
+        let hello = ReplWire.object("session", none)
+        hello.number("version", ReplJson.version)
+        hello.strings("modules", session.packageModules)
+        wire.write(hello)
+
+        let requests = BlockingQueue<String>()
+        let running = session.running
+        _ = Thread.spawn(name: "sable repl requests") {
+            while let line = Console.readLine() {
+                if !line.trimmed().isEmpty {
+                    ReplJson.heard(line, wire, requests, running)
+                }
+            }
+
+            requests.completeAdding()
+        }
+
+        while let line = requests.take() {
+            let request = (try? parse(line)) ?? null()
+            if ReplJson.idOf(request) == none {
+                if membersOf(request).isEmpty {
+                    ReplJson.refuse(wire, none, "a request is a JSON object on a line of its own")
+                    continue
+                }
+
+                if asText(field(request, "type") ?? null()) != "quit" {
+                    ReplJson.refuse(wire, none, "a request has an 'id', a string or a whole number")
+                    continue
+                }
+            }
+
+            if asText(field(request, "type") ?? null()) == "quit" {
+                break
+            }
+
+            ReplJson.answer(request, session, wire)
+        }
+    }
+
+    /// A line as it is read: a 'stop' is seen to at once, any other in its turn.
+    static fn heard(_ line: String, _ wire: ReplWire, _ requests: BlockingQueue<String>, _ running: Mutex<ReplSession.Running>) {
+        let request = (try? parse(line)) ?? null()
+        let id = ReplJson.idOf(request)
+        let type = asText(field(request, "type") ?? null()) ?? ""
+        if type == "stop" {
+            wire.stop(id, running)
+            return
+        }
+
+        if let known = id {
+            _ = wire.state.withLock { (state: inout ReplWire.State) in state.waiting.insert(known) }
+        }
+
+        requests.add(line)
+    }
+
+    static fn idOf(_ request: JsonValue) -> String? {
+        guard let id = field(request, "id") else {
+            return none
+        }
+
+        if let text = asText(id) {
+            return JsonText.relaxedQuoted(text)
+        }
+
+        return asInteger(id, as: Int.self).map({ "\($0)" })
+    }
+
+    static fn refuse(_ wire: ReplWire, _ id: String?, _ why: String) {
+        let message = ReplWire.object("message", id)
+        message.string("text", why)
+        wire.write(message)
+        ReplJson.done(wire, id, .Error)
+    }
+
+    static fn done(_ wire: ReplWire, _ id: String?, _ status: ReplStatus) {
+        let line = ReplWire.object("done", id)
+        line.string("status", status.name)
+        wire.write(line)
+    }
+
+    static fn answer(_ request: JsonValue, _ session: ReplSession, _ wire: ReplWire) {
+        let id = ReplJson.idOf(request)!
+        session.begin()
+        let isStopped = wire.state.withLock { (state: inout ReplWire.State) in
+            state.flush()
+            state.current = id
+            state.waiting.remove(id)
+            return state.stopped.remove(id)
+        }
+
+        var status = ReplStatus.Stopped
+        if !isStopped {
+            status = ReplJson.evaluate(request, id, session, wire)
+        }
+
+        session.end()
+        wire.state.withLock { (state: inout ReplWire.State) in
+            state.flush()
+            state.current = none
+        }
+
+        ReplJson.done(wire, id, status)
+    }
+
+    static fn evaluate(_ request: JsonValue, _ id: String, _ session: ReplSession, _ wire: ReplWire) -> ReplStatus {
+        let type = asText(field(request, "type") ?? null()) ?? ""
+        if type == "reset" {
+            session.reset()
+            return .Ok
+        }
+
+        guard let text = asText(field(request, "text") ?? null()) else {
+            if ["eval", "file", "type", "complete"].contains(type) {
+                ReplJson.say(wire, id, "'\(type)' has a 'text'")
+            } else {
+                ReplJson.say(wire, id, "no request '\(type)': there are eval, file, type, complete, stop, reset and quit")
+            }
+
+            return .Error
+        }
+
+        let at = ReplPlace(
+            file: asText(field(request, "file") ?? null()) ?? "repl", line: asInteger(field(request, "line") ?? null(), as: Int.self) ?? 1,
+            column: asInteger(field(request, "column") ?? null(), as: Int.self) ?? 1
+        )
+        match type {
+            case "eval" => {
+                let result = session.evaluate(text, at)
+                ReplJson.show(result, at, text, id, wire)
+                return result.status
+            }
+            case "file" => {
+                let (parts, errors) = session.partsOf(text)
+                if !errors.isEmpty {
+                    var result = ReplResult("", .Error)
+                    result.errors = errors
+                    ReplJson.show(result, at, text, id, wire)
+                    return .Error
+                }
+
+                let bytes = text.utf8Bytes()
+                for part in parts {
+                    if session.isStopping() {
+                        return .Stopped
+                    }
+
+                    let own = at.advanced(to: part.start, of: text)
+                    let piece = ReplSession.slice(bytes, part.start, part.start + part.length)
+                    let result = session.evaluate(piece, own)
+                    ReplJson.show(result, own, piece, id, wire)
+                    if result.status != .Ok {
+                        return result.status
+                    }
+                }
+
+                return .Ok
+            }
+            case "type" => {
+                let result = session.typeOf(text)
+                ReplJson.diagnostics(result, at, text, id, wire)
+                if let found = result.type {
+                    let line = ReplWire.object("type", id)
+                    line.string("valueType", found)
+                    wire.write(line)
+                }
+
+                return result.status
+            }
+            case "complete" => {
+                let offset = asInteger(field(request, "offset") ?? null(), as: Int.self) ?? text.utf16Count
+                let (start, found, problem) = session.complete(text, offset)
+                if let failed = problem {
+                    ReplJson.say(wire, id, failed.message)
+                    return failed.status
+                }
+
+                let line = ReplWire.object("completions", id)
+                line.number("start", start)
+                line.raw("items", "[" + found.map({ item in
+                    let each = JsonLine()
+                    each.string("name", item.name)
+                    each.string("kind", item.kind)
+                    each.string("detail", item.detail)
+                    return each.build()
+                }).joined(separator: ",") + "]")
+
+                wire.write(line)
+                return .Ok
+            }
+            case _ => {
+                ReplJson.say(wire, id, "no request '\(type)': there are eval, file, type, complete, stop, reset and quit")
+                return .Error
+            }
+        }
+    }
+
+    static fn say(_ wire: ReplWire, _ id: String, _ text: String) {
+        let line = ReplWire.object("message", id)
+        line.string("text", text)
+        wire.write(line)
+    }
+
+    /// What is wrong with an entry, each error as every command writes one
+    /// ("JSON messages"), with the request's id.
+    static fn diagnostics(_ result: ReplResult, _ at: ReplPlace, _ text: String, _ id: String, _ wire: ReplWire) {
+        let lines = SourceLines(text)
+        for error in result.errors {
+            let line = ReplWire.object("diagnostic", id)
+            line.string("severity", "error")
+            line.string("code", error.id)
+            line.string("message", error.message)
+            if error.start >= 0 {
+                let start = at.of(lines.linePosition(error.start))
+                let end = at.of(lines.linePosition(error.start + error.length))
+                line.string("file", at.file)
+                line.number("line", start.line)
+                line.number("column", start.column)
+                line.number("endLine", end.line)
+                line.number("endColumn", end.column)
+            }
+
+            wire.write(line)
+        }
+
+        if !result.message.isEmpty {
+            ReplJson.say(wire, id, result.message)
+        }
+    }
+
+    static fn show(_ result: ReplResult, _ at: ReplPlace, _ text: String, _ id: String, _ wire: ReplWire) {
+        ReplJson.diagnostics(result, at, text, id, wire)
+        if let trap = result.trap, result.status == .Trap {
+            let line = ReplWire.object("trap", id)
+            line.string("message", trap)
+            if let place = result.place {
+                line.string("file", place.file)
+                line.number("line", place.line)
+                line.number("column", place.column)
+            }
+
+            line.strings("frames", result.frames)
+            wire.write(line)
+        }
+
+        let lines = SourceLines(text)
+        let line = ReplWire.object("result", id)
+        line.string("status", result.status.name)
+        line.string("file", at.file)
+        line.number("line", at.of(lines.linePosition(ReplSession.trimmedStart(text))).line)
+        line.number("endLine", at.of(lines.linePosition(ReplSession.trimmedEnd(text))).line)
+        line.strings("names", result.names)
+        if let name = result.name {
+            line.string("name", name)
+            line.string("valueType", result.type ?? "")
+            line.string("value", result.value ?? "")
+        }
+
+        wire.write(line)
+    }
+}

@@ -48,8 +48,10 @@ void sable_plugin_host(const SablePluginSymbol *symbols, int64_t count, const ch
     host_manifest = manifest;
 }
 
-// A runtime function or variable, for a plugin's slot.
-void *sable_plugin_lookup(const char *name) {
+// What the program's table has of a name, or null. Only code of another image
+// asks, for all it calls of the runtime, before it can make an object.
+static void *host_symbol(const char *name) {
+    __atomic_store_n(&several_images, true, __ATOMIC_RELAXED);
     int64_t low = 0, high = host_symbol_count - 1;
     while (low <= high) {
         int64_t middle = low + (high - low) / 2;
@@ -63,6 +65,16 @@ void *sable_plugin_lookup(const char *name) {
         } else {
             high = middle - 1;
         }
+    }
+
+    return NULL;
+}
+
+// A runtime function or variable, for a plugin's slot.
+void *sable_plugin_lookup(const char *name) {
+    void *found = host_symbol(name);
+    if (found != NULL) {
+        return found;
     }
 
     static char message[256];
@@ -191,6 +203,30 @@ static SablePlugin *plugin_of(int64_t image) {
     return NULL;
 }
 
+// Opens the library at a path, as a file's path is read: one that names no
+// directory is of the current one. dlopen alone would look for that name
+// where the system keeps its libraries, as Windows does only after it looked
+// here.
+static void *plugin_open(const char *path, char **message) {
+#ifndef _WIN32
+    if (strchr(path, '/') == NULL) {
+        size_t length = strlen(path);
+        char *here = malloc(length + 3);
+        if (here == NULL) {
+            *message = strdup("there is no memory for its path");
+            return NULL;
+        }
+
+        memcpy(here, "./", 2);
+        memcpy(here + 2, path, length + 1);
+        void *library = library_open(here, 0, message);
+        free(here);
+        return library;
+    }
+#endif
+    return library_open(path, 0, message);
+}
+
 // Loads and starts the plugin at a path: its image, above 0, or one of the
 // PLUGIN_ failures below 0, with why in sable_plugin_error.
 int64_t sable_plugin_load(const char *path) {
@@ -210,7 +246,7 @@ int64_t sable_plugin_load(const char *path) {
     }
 
     char *message = NULL;
-    void *library = library_open(path, 0, &message);
+    void *library = plugin_open(path, &message);
     if (library == NULL) {
         plugin_failed("'%s' could not be loaded: %s%s", path, message != NULL ? message : "", "");
         free(message);
@@ -332,7 +368,7 @@ int64_t sable_plugin_unload(int64_t image) {
 }
 
 // A runtime variable each thread has its own of, for the plugin code on this
-// thread that reads it (LlvmEmitter.Plugins.cs): where this thread's is.
+// thread that reads it (compiler/src/CodeGen/LlvmEmitterPlugins.sb): where this thread's is.
 void *sable_plugin_thread_local(const char *name) {
     if (strcmp(name, "sable_trap_site") == 0) {
         return (void *)&sable_trap_site;
@@ -345,8 +381,8 @@ void *sable_plugin_thread_local(const char *name) {
 
 // ---- Hot reload (#324) ---------------------------------------------------------
 
-// A program built for hot reload ('sable build --hot', LlvmEmitter.Hot.cs)
-// calls each function of its own units through a slot, and each such unit
+// A program built for hot reload ('sable build --hot',
+// compiler/src/CodeGen/LlvmEmitterHot.sb) calls each function of its own units through a slot, and each such unit
 // registers, as it starts, a table of its slots, of the globals, and of the
 // functions of other units it calls, by name, with its manifest. A patch is
 // the unit compiled again, as a plugin is but bound to the program: what it
@@ -443,7 +479,7 @@ int64_t sable_hot_apply(const char *path) {
     }
 
     char *message = NULL;
-    void *library = library_open(path, 0, &message);
+    void *library = plugin_open(path, &message);
     if (library == NULL) {
         plugin_failed("'%s' could not be loaded: %s%s", path, message != NULL ? message : "", "");
         free(message);

@@ -670,3 +670,157 @@ fn aPathNeedNotBeUtf8(temp: TemporaryFiles) throws {
     #endif
 }
 #endif
+
+@test
+fn aCopyKeepsWhenItWasWritten(temp: TemporaryFiles) throws {
+    let from = temp.path.appending("from")
+    let to = temp.path.appending("to")
+    let then = UtcDateTime.fromUnix(1000000000)
+    try File.write(from, "bytes")
+    try File.setModified(from, then)
+    try File.copy(from: from, to: to)
+    expect((try File.metadata(to)).modified == then, "to a new path")
+    try File.write(to, "there before, and longer")
+    try File.copy(from: from, to: to)
+    expect((try File.metadata(to)).modified == then, "over a file that was there")
+    assertEqual(text(to), "bytes")
+}
+
+@test
+fn aDirectoryIsRenamedOverAnEmptyOne(temp: TemporaryFiles) throws {
+    let from = temp.path.appending("from")
+    let empty = temp.path.appending("empty")
+    let full = temp.path.appending("full")
+    for directory in [from, empty, full] {
+        try Directory.create(directory)
+    }
+
+    try File.write(from.appending("a"), "a")
+    try File.write(full.appending("b"), "b")
+    expect((try? File.rename(from: from, to: full)) == none)
+    assertEqual(text(full.appending("b")), "b")
+    assertEqual(text(from.appending("a")), "a")
+    // (On Windows as NTFS has it, which a runner's temporary directory is on.)
+    try File.rename(from: from, to: empty)
+    assertEqual(text(empty.appending("a")), "a")
+    expect(!Directory.exists(from))
+}
+
+#if os(windows)
+@test
+fn attributesAreSetThroughALink(temp: TemporaryFiles) async throws {
+    let real = temp.path.appending("real")
+    let link = temp.path.appending("link")
+    try Directory.create(real)
+    expect((try await Command("cmd").arguments(["/c", "mklink", "/J", "\(link)", "\(real)"]).output()).status.success)
+    try File.setAttributes(link, .hidden)
+    expect((try File.metadata(real)).isHidden)
+    expect(!(try File.metadata(link, followLinks: false)).isHidden)
+    try File.remove(link)
+}
+
+@test
+fn aJunctionOfNoShownNameIsReadAsAPath(temp: TemporaryFiles) async throws {
+    let real = temp.path.appending("real")
+    let link = temp.path.appending("link")
+    try Directory.create(real)
+    // PowerShell's junctions have the system's own name alone.
+    let made = try await Command("powershell")
+        .arguments(["-NoProfile", "-NonInteractive", "-Command", "New-Item -ItemType Junction -Path '\(link)' -Target '\(real)'"])
+        .output()
+    require(made.status.success, made.errors)
+    // It writes the long name of a directory given by its short one (RUNNER~1).
+    assertEqual("\(try (try File.readLink(link)).canonical())", "\(try real.canonical())")
+    try File.remove(link)
+}
+
+@test
+fn aTimeWindowsCannotKeepIsRefused(temp: TemporaryFiles) throws {
+    let path = temp.path.appending("a")
+    try File.write(path, "a")
+    let then = UtcDateTime.fromUnix(1000000000)
+    try File.setModified(path, then)
+    // The first of 1601 is 0 to Windows: no time.
+    expectIoError("InvalidInput") { try File.setModified(path, .fromUnix(-11644473600)) }
+    expectIoError("InvalidInput") { try File.setModified(path, .fromUnix(-11644473601)) }
+    expect((try File.metadata(path)).modified == then)
+    try File.setModified(path, .fromUnix(-11644473599))
+    expect((try File.metadata(path)).modified == .fromUnix(-11644473599))
+}
+
+// A child's, as the working directory is the process's.
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
+fn shortPathsAreTakenInADeepDirectory(temp: TemporaryFiles) async throws {
+    if Runtime.environment("SABLE_TEST_DEEP") != "1" {
+        let done = try await Command(Runtime.executablePath())
+            .arguments(["--run-test", "FileTests.shortPathsAreTakenInADeepDirectory"])
+            .environment("SABLE_TEST_DEEP", "1")
+            .output()
+        expect(done.status.success, "\(done.output)\(done.errors)")
+        return
+    }
+
+    let start = try temp.path.absolute()
+    var deep = start
+    while deep.bytes.count < 200 {
+        deep = deep.appending("d".repeated(224 - deep.bytes.count > 50 ? 20 : 223 - deep.bytes.count))
+    }
+
+    try Directory.create(deep, recursive: true)
+    require(Environment.changeCurrentDirectory(to: deep))
+    defer {
+        _ = Environment.changeCurrentDirectory(to: start)
+    }
+
+    let name = "n".repeated(60)
+    try File.write("f\(name)", "x")
+    assertEqual(try File.read("f\(name)"), "x")
+    try Directory.create("d\(name)")
+    try File.write("d\(name)/inside", "y")
+    var names: String[] = []
+    for try entry in try Directory.entries("d\(name)") {
+        names.append(entry.name)
+    }
+
+    assertEqual(names, ["inside"])
+    try File.write("NUL", "a device's name is still its own")
+    try Directory.remove("d\(name)", recursive: true)
+    try File.remove("f\(name)")
+    expect(try Directory.list(".") == [])
+}
+#elseif os(linux) || os(macos)
+// By a limit on a file's length, set by the shell that runs the test again:
+// as a full disk, but the test's own. What is past it fails, as the signal
+// is not taken.
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
+fn aCopyThatFailsLeavesNothingWhereNothingWas(temp: TemporaryFiles) async throws {
+    if Runtime.environment("SABLE_TEST_LIMITED") != "1" {
+        let from = temp.path.appending("from")
+        try File.writeBytes(from, pattern(200000))
+        let done = try await Command("sh")
+            .arguments(["-c", "trap '' XFSZ; ulimit -f 100; exec \"$0\" --run-test FileTests.aCopyThatFailsLeavesNothingWhereNothingWas", Runtime.executablePath()])
+            .environment("SABLE_TEST_LIMITED", "1")
+            .environment("SABLE_TEST_FROM", "\(from)")
+            .output()
+        expect(done.status.success, "\(done.output)\(done.errors)")
+        return
+    }
+
+    let from = FilePath(Runtime.environment("SABLE_TEST_FROM")!)
+    // Beyond /proc and the like, macOS's clone needs no room: a copy over a
+    // file is written there.
+    #if os(linux)
+    let to = temp.path.appending("to")
+    for overwrite in [true, false] {
+        expect((try? File.copy(from: from, to: to, overwrite: overwrite)) == none)
+        expect(!File.exists(to), "a part of the copy was left")
+    }
+    #endif
+
+    // One that was there stays, whatever is in it.
+    let there = temp.path.appending("there")
+    try File.write(there, "before")
+    expect((try? File.copy(from: from, to: there)) == none)
+    expect(File.exists(there))
+}
+#endif

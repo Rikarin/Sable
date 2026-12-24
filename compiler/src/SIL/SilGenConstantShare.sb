@@ -82,15 +82,12 @@ public final class SharedConstants {
     /// The value another compilation computed for the constant, in a
     /// closure the same as this one.
     fn value(_ closure: ConstantClosure, _ key: String) -> ComputedValue? {
-        var found: ComputedValue? = none
-        closures.withLock({ known in
-            for shared in known {
-                if shared.closure == closure {
-                    found = shared.values[key]
-                    return
-                }
-            }
-        })
+        // A computed value is only read.
+        let found = unsafe {
+            closures.withLock({ known in
+                known.first(where: { $0.closure == closure })?.values[key]
+            })
+        }
 
         if found != none {
             counts.withLock({ $0.taken += 1 })
@@ -101,18 +98,21 @@ public final class SharedConstants {
 
     /// Keeps the value computed for the constant, for a later compilation.
     fn keep(_ closure: ConstantClosure, _ key: String, _ value: ComputedValue) {
-        closures.withLock({ known in
-            for shared in known {
-                if shared.closure == closure {
-                    shared.values[key] = value
-                    return
+        // A computed value is only read, by the compilation that made it too.
+        unsafe {
+            closures.withLock({ known in
+                for shared in known {
+                    if shared.closure == closure {
+                        shared.values[key] = value
+                        return
+                    }
                 }
-            }
 
-            let made = SharedClosure(closure)
-            made.values[key] = value
-            known.append(made)
-        })
+                let made = SharedClosure(closure)
+                made.values[key] = value
+                known.append(made)
+            })
+        }
 
         counts.withLock({ $0.kept += 1 })
     }
@@ -210,18 +210,13 @@ final class ConstantClosures {
         var byTree: Dictionary<SourceFile, Set<String>> = [:]
         var unknown: Set<SourceFile> = Set()
         var order: SourceFile[] = []
-        for pending in compilation.extensions {
-            guard let tree = compilation.treeOf(pending.syntax.node) else {
-                continue
-            }
-
+        for (tree, declared) in compilation.declaredExtensions {
             if byTree[tree] == none {
                 order.append(tree)
                 byTree[tree] = Set()
             }
 
-            if let ext = compilation.getDeclaredSymbol(pending.syntax.node) as? ExtensionSymbol, !ext.extendedType.declarations.isEmpty,
-                let declaring = compilation.treeOf(ext.extendedType.declarations[0]) {
+            if let ext = declared, let declaring = compilation.fileOf(ext.extendedType.originalDefinition) {
                 byTree[tree]!.insert(declaring.moduleName ?? "")
             } else {
                 unknown.insert(tree)
@@ -276,6 +271,8 @@ extension SilGen {
         SharedConstants.current.withLock({ current in current = none })
     }
 
-    /// The sharing under way, if one is.
-    public static var sharedConstants: SharedConstants? => SharedConstants.current.withLock({ $0 })
+    /// The sharing under way, if one is: what it holds is behind its locks.
+    public static var sharedConstants: SharedConstants? => unsafe {
+        SharedConstants.current.withLock({ $0 })
+    }
 }

@@ -218,3 +218,90 @@ fn wholeFilesOfEverySizeAreReadAsTheyAre(_ size: Int) throws {
     var file = try File.open(path)
     assertEqual(try file.readToEnd(), pattern(size))
 }
+
+@test
+fn whatTheSystemCannotTakeIsInvalidInput(temp: TemporaryFiles) throws {
+    let path = temp.path.appending("a.txt")
+    try File.write(path, "abc")
+    let file = try File.open(path)
+    expectIoError("InvalidInput", "a seek before the start") { try file.seek(-5, from: .Start) }
+    expectIoError("InvalidInput", "a seek before the start") { try file.seek(-4, from: .End) }
+    file.close()
+    expectIoError("InvalidInput", "a name too long") {
+        _ = try File.open(temp.path.appending("x".repeated(300)))
+    }
+}
+
+@test
+fn aFileOpenedToAppendIsEmptiedAndCut(temp: TemporaryFiles) throws {
+    let path = temp.path.appending("log.txt")
+    try File.write(path, "before")
+    var options = OpenOptions.appending
+    options.truncate = true
+    options.create = false
+    let file = try File.open(path, options: options)
+    try file.write("one two".utf8.toArray())
+    assertEqual(try File.read(path), "one two")
+    try file.setLength(3)
+    assertEqual(try File.read(path), "one")
+    // Each write is still at the end, wherever the position is.
+    try file.seek(0, from: .Start)
+    try file.write("!".utf8.toArray())
+    file.close()
+    assertEqual(try File.read(path), "one!")
+
+    // One opened only to read is not cut.
+    let read = try File.open(path)
+    expect((try? read.setLength(1)) == none)
+    read.close()
+    assertEqual(try File.read(path), "one!")
+}
+
+@test
+fn aFileIsEmptiedAsItIsOpened(temp: TemporaryFiles) throws {
+    let path = temp.path.appending("a.txt")
+    try File.write(path, "longer than after")
+    var options = OpenOptions.writing
+    options.create = false
+    let file = try File.open(path, options: options)
+    assertEqual((try file.metadata()).size, 0)
+    file.close()
+    expectIoError("NotFound") { _ = try File.open(temp.path.appending("b.txt"), options: options) }
+    expectIoError("IsDirectory") { _ = try File.open(temp.path, options: .writing) }
+}
+
+// macOS takes no more than 2 GiB in one call. It takes that much memory, and
+// a file of no blocks that long: run by name.
+@test(explicit)
+fn moreThanTwoGibibytesAreReadAtOnce(temp: TemporaryFiles) throws {
+    let path = temp.path.appending("large.bin")
+    let size = 0x8000_0010
+    let made = try File.open(path, options: .writing)
+    try made.setLength(size)
+    try made.write(at: size - 1, [7])
+    made.close()
+    let bytes = try File.readBytes(path)
+    assertEqual(bytes.count, size)
+    assertEqual(bytes[size - 1], 7)
+    let file = try File.open(path, options: .writing)
+    try file.write(bytes)
+    file.close()
+    assertEqual((try File.metadata(path)).size, size)
+}
+
+#if os(windows)
+@test
+fn aHiddenFileIsWrittenAndStaysHidden(temp: TemporaryFiles) throws {
+    let path = temp.path.appending("h.txt")
+    try File.write(path, "one and more")
+    for attributes in [FileAttributes.hidden, .system] {
+        try File.setAttributes(path, attributes)
+        try File.write(path, "two")
+        assertEqual(try File.read(path), "two")
+        expect((try File.metadata(path)).attributes.contains(attributes))
+    }
+
+    // What has no length is written as it is.
+    try File.write("NUL", "gone")
+}
+#endif

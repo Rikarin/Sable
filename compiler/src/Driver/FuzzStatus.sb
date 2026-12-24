@@ -17,15 +17,16 @@ import Sable.Text
 import Sable.Time
 
 /// One run of 'sable fuzz' on a target, a line of its 'runs.tsv': when it
-/// began, how many seconds it took, how many inputs it tried and how many
-/// edges of the program they reached, with tabs between.
+/// began, how many seconds it took, how many inputs it tried, how many
+/// edges of the program they reached and how it ended, with tabs between.
 struct FuzzRun {
     let began: UtcDateTime
     let seconds: Int
     let inputs: Int
     let edges: Int
+    var ended: FuzzEnd = .Whole
 
-    static let header: String = "began\tseconds\tinputs\tedges\n"
+    static let header: String = "began\tseconds\tinputs\tedges\tended\n"
 
     /// The run added to the file's, which is begun with a line of names.
     fn add(to file: String) {
@@ -33,25 +34,37 @@ struct FuzzRun {
             _ = try? File.write(file, FuzzRun.header)
         }
 
-        _ = try? File.append(file, "\(began.iso8601())\t\(seconds)\t\(inputs)\t\(edges)\n")
+        _ = try? File.append(file, "\(began.iso8601())\t\(seconds)\t\(inputs)\t\(edges)\t\(ended.name)\n")
+    }
+
+    /// Its members in JSON.
+    fn describe(_ json: JsonLine) {
+        json.string("began", began.iso8601())
+        json.number("seconds", seconds)
+        json.number("inputs", inputs)
+        json.number("edges", edges)
+        json.string("ended", ended.name)
     }
 
     /// The last run a file tells of; none for a file that is not there.
-    static fn last(_ file: String) -> FuzzRun? {
+    static fn last(_ file: String) -> FuzzRun? => FuzzRun.all(file).last
+
+    /// Every run a file tells of, in their order.
+    static fn all(_ file: String) -> FuzzRun[] {
+        var runs: FuzzRun[] = []
         guard let text = try? File.read(file) else {
-            return none
+            return runs
         }
 
-        var last: FuzzRun? = none
         for line in text.lines() {
             let fields = line.split("\t", maxSplits: .max, omittingEmpty: false).map { String($0) }
-            if fields.count == 4, let began = try? UtcDateTime.parse(fields[0]), let seconds = FuzzCommand.digits(fields[1]), let inputs = FuzzCommand.digits(fields[2]),
+            if fields.count >= 4, let began = try? UtcDateTime.parse(fields[0]), let seconds = FuzzCommand.digits(fields[1]), let inputs = FuzzCommand.digits(fields[2]),
                 let edges = FuzzCommand.digits(fields[3]) {
-                last = FuzzRun(began: began, seconds: seconds, inputs: inputs, edges: edges)
+                runs.append(FuzzRun(began: began, seconds: seconds, inputs: inputs, edges: edges, ended: .named(fields.count > 4 ? fields[4] : "")))
             }
         }
 
-        return last
+        return runs
     }
 }
 
@@ -60,6 +73,9 @@ struct FuzzRun {
 struct FuzzProgress {
     private(set) var inputs: Int = 0
     private(set) var edges: Int = 0
+
+    /// How many inputs a second it said last; none until it has.
+    private(set) var perSecond: Int? = none
 
     mutating fn see(_ line: String) {
         if !line.hasPrefix("#") {
@@ -73,6 +89,11 @@ struct FuzzProgress {
         let parts = line.split(" cov: ", maxSplits: 1, omittingEmpty: false)
         if parts.count == 2, let reached = FuzzProgress.number(String(parts[1])), reached > edges {
             edges = reached
+        }
+
+        let paced = line.split(" exec/s: ", maxSplits: 1, omittingEmpty: false)
+        if paced.count == 2, let pace = FuzzProgress.number(String(paced[1])) {
+            perSecond = pace
         }
     }
 
@@ -112,6 +133,33 @@ struct FuzzFailure {
         get {
             let minimised = input + ".min"
             return File.exists(minimised) && FuzzCommand.size(minimised) < FuzzCommand.size(input) ? minimised : input
+        }
+    }
+
+    /// Where it failed, as a trap's report ends its first place, or a
+    /// sanitizer's names one: the file, the line and, where it is said, the
+    /// column; none where neither says.
+    var place: (file: String, line: Int, column: Int?)? {
+        get {
+            let said = signature
+            for word in said.split(" ").map({ String($0) }).reversed() {
+                var parts = word.split(":", maxSplits: .max, omittingEmpty: false).map { String($0) }
+                if parts.last?.isEmpty ?? false {
+                    parts.removeLast()
+                }
+
+                guard parts.count > 1, let last = FuzzCommand.digits(parts[parts.count - 1]) else {
+                    continue
+                }
+
+                if parts.count > 2, let line = FuzzCommand.digits(parts[parts.count - 2]) {
+                    return (file: parts[0..<(parts.count - 2)].joined(separator: ":"), line: line, column: last)
+                }
+
+                return (file: parts[0..<(parts.count - 1)].joined(separator: ":"), line: last, column: none)
+            }
+
+            return none
         }
     }
 
@@ -271,14 +319,23 @@ extension FuzzCommand {
             return FuzzCommand.noTarget(place, options)
         }
 
+        if options.json {
+            for layout in layouts {
+                FuzzCommand.describe(layout, hasFunction: place.functions.contains(layout.target), options)
+            }
+
+            return 0
+        }
+
         var rows = [["target", "last run", "tried", "corpus", "edges", "failing", "slow", "size"]]
         for layout in layouts {
-            let run = FuzzRun.last(layout.runs)
+            let under = layout.unfinished().flatMap { $0.isAlive ? $0 : none }
+            let run = under.map({ $0.run(.Whole) }) ?? layout.everyRun().last
             let failing = layout.savedCrashes().map({ FuzzFailure.of($0) }).filter { !$0.passes }
             let different = FuzzFailure.groups(failing).count
             rows.append([
                 layout.target,
-                run.map({ "\(FuzzCommand.ago($0.began, .now())), \(FuzzCommand.lasting($0.seconds))" }) ?? "-",
+                under.map({ FuzzCommand.soFar($0) }) ?? run.map({ "\(FuzzCommand.ago($0.began, .now())), \(FuzzCommand.lasting($0.seconds))\($0.ended == .CutShort ? ", cut short" : "")" }) ?? "-",
                 run.map({ FuzzCommand.grouped($0.inputs) }) ?? "-",
                 FuzzCommand.grouped(layout.savedCorpus().count),
                 run.map({ FuzzCommand.grouped($0.edges) }) ?? "-",
@@ -311,17 +368,19 @@ extension FuzzCommand {
     /// Each failure of a target: what it says, its smallest input, and the
     /// command that runs that again; then what else is kept in 'crashes/'.
     static fn detail(_ layout: FuzzLayout, _ options: FuzzOptions) {
+        if let running = layout.unfinished(), running.isAlive {
+            Lines.out("")
+            Lines.out("running as process \(running.process), \(FuzzCommand.counted(running.perSecond, "input")) a second; \(FuzzCommand.counted(running.failures, "new input")) failed so far")
+        }
+
         let saved = layout.savedCrashes().map { FuzzFailure.of($0) }
         for (signature, failures) in FuzzFailure.groups(saved.filter({ !$0.passes })) {
             let smallest = FuzzFailure.smallest(failures)
             let shown = FuzzCommand.shown(smallest)
-            var words = ["sable", "fuzz"]
-            words.append(contentsOf: options.programArguments)
-            words.append(contentsOf: ["--replay", layout.target, shown])
             Lines.out("")
             Lines.out(signature)
             Lines.out("  \(FuzzCommand.counted(failures.count, "input")), the smallest of \(FuzzCommand.counted(FuzzCommand.size(smallest), "byte")): \(shown)")
-            Lines.out("  \(words.map({ $0.contains(" ") ? "\"\($0)\"" : $0 }).joined(separator: " "))")
+            Lines.out("  \(FuzzCommand.replaying(layout, options, shown).map({ $0.contains(" ") ? "\"\($0)\"" : $0 }).joined(separator: " "))")
         }
 
         let passing = saved.filter({ $0.passes }).count
@@ -337,6 +396,100 @@ extension FuzzCommand {
         if slow > 0 {
             Lines.out("\(FuzzCommand.counted(slow, "slow input")), not failing, in \(FuzzCommand.shown(layout.crashes))")
         }
+    }
+
+    /// The words of the command that runs an input again.
+    static fn replaying(_ layout: FuzzLayout, _ options: FuzzOptions, _ input: String) -> String[] {
+        var words = ["sable", "fuzz"]
+        words.append(contentsOf: options.programArguments)
+        words.append(contentsOf: ["--replay", layout.target, input])
+        return words
+    }
+
+    /// How long a run under way has run, and of how long.
+    static fn soFar(_ running: FuzzRunning) -> String {
+        let of = running.duration.map({ " of \(FuzzCommand.lasting($0))" }) ?? ""
+        return "running, \(FuzzCommand.lasting(running.seconds))\(of)"
+    }
+
+    /// '--list --json': a target, as 'sable test --list --json' has a test.
+    static fn listed(_ name: String, _ location: String) -> String {
+        let json = JsonLine()
+        json.string("name", name)
+        let parts = location.split(":", maxSplits: .max, omittingEmpty: false).map { String($0) }
+        if parts.count > 1, let line = FuzzCommand.digits(parts[parts.count - 1]) {
+            json.string("file", parts[0..<(parts.count - 1)].joined(separator: ":"))
+            json.number("line", line)
+        } else {
+            json.string("file", location)
+        }
+
+        return json.build()
+    }
+
+    /// '--status --json': all that is kept for a target, an object on a line.
+    static fn describe(_ layout: FuzzLayout, hasFunction: Bool, _ options: FuzzOptions) {
+        let json = JsonLine()
+        json.string("type", "fuzzTarget")
+        json.string("name", layout.target)
+        json.boolean("function", hasFunction)
+        json.string("directory", layout.directory)
+        if let running = layout.unfinished(), running.isAlive {
+            let now = JsonLine()
+            running.describe(now)
+            json.raw("running", now.build())
+        } else {
+            json.null("running")
+        }
+
+        let runs = layout.everyRun().map { run in
+            let line = JsonLine()
+            run.describe(line)
+            return line.build()
+        }
+
+        json.raw("runs", "[\(runs.joined(separator: ","))]")
+        json.number("corpus", layout.savedCorpus().count)
+        FuzzCommand.describeFailures(layout, options, json)
+        json.number("bytes", FuzzCommand.sizeOf(layout.directory))
+        Lines.out(json.build())
+    }
+
+    /// The failures of a target in JSON, each with its inputs, and beside
+    /// them the inputs that pass now and the slow ones.
+    static fn describeFailures(_ layout: FuzzLayout, _ options: FuzzOptions, _ json: JsonLine) {
+        let saved = layout.savedCrashes().map { FuzzFailure.of($0) }
+        var failures: String[] = []
+        for (signature, group) in FuzzFailure.groups(saved.filter({ !$0.passes })) {
+            let line = JsonLine()
+            let smallest = FuzzFailure.smallest(group)
+            if let report = group[0].report {
+                line.string("message", signature)
+                line.string("report", report)
+            } else {
+                // Not run since it was kept: what it says is not known.
+                line.null("message")
+                line.null("report")
+            }
+
+            if group[0].report != none, let place = group[0].place {
+                line.string("file", place.file)
+                line.number("line", place.line)
+                if let column = place.column {
+                    line.number("column", column)
+                }
+            }
+
+            line.strings("inputs", group.map({ $0.input }))
+            line.string("smallest", smallest)
+            line.number("bytes", FuzzCommand.size(smallest))
+            line.strings("replay", FuzzCommand.replaying(layout, options, FuzzCommand.shown(smallest)))
+            failures.append(line.build())
+        }
+
+        json.raw("failures", "[\(failures.joined(separator: ","))]")
+        json.strings("passing", saved.filter({ $0.passes }).map({ $0.input }))
+        json.strings("slow", layout.savedSlowUnits())
     }
 
     /// 'sable fuzz --status --coverage': the corpus and the seeds of one

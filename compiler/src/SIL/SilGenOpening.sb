@@ -127,6 +127,18 @@ extension SilGen {
         }
     }
 
+    /// 'openedProtocol' for an instance of a generic protocol, whose tables
+    /// the existential opened has: the boxers of the types that conform. One
+    /// of a generic type's instances has its own where it is boxed ('boxed').
+    fn openedInstance(_ instance: NamedTypeSymbol, _ at: SyntaxNode) {
+        for conformer in conformingTypes(instance) {
+            if let value = lower(conformer), !SilType.mentionsOpaque(value) {
+                describesBoxedOpened(conformer, value, at)
+                boxer(metadataType(conformer, value))
+            }
+        }
+    }
+
     /// What 'openedProtocol' makes for one type that conforms.
     fn open(_ conformer: NamedTypeSymbol, _ protocolType: NamedTypeSymbol, _ boxes: Bool, _ describes: Bool, _ at: SyntaxNode) {
         guard let value = lower(conformer), !SilType.mentionsOpaque(value), genericTable(conformer, protocolType, at, describe: describes) else {
@@ -582,7 +594,7 @@ extension FunctionLowering {
             existential = to.elementType
         }
 
-        guard let elementType = element, let existentialType = existential, let layout = lowerType(existentialType) as? StructType, let protocols = generator.tabledProtocols(layout),
+        guard let elementType = element, let existentialType = existential, let layout = lowerType(existentialType) as? StructType, let protocols = erasedTo(layout, elementType),
             let metadata = metadataOf(elementType), let erased = lowerType(erasure.type) else {
             return missing(erasure, "'\(erasure.type.toDisplayString())' made from a type known only at run time")
         }
@@ -619,6 +631,23 @@ extension FunctionLowering {
         }
 
         return type
+    }
+
+    /// The protocols a value of an opened type is erased to: instances of
+    /// generic ones only where this code has the type's tables of them, as
+    /// the registry is not asked for an instance's.
+    fn erasedTo(_ layout: StructType, _ opened: TypeSymbol) -> NamedTypeSymbol[]? {
+        if let tabled = generator.tabledProtocols(layout) {
+            return tabled
+        }
+
+        guard let parameter = opened as? TypeParameterSymbol, let protocols = generator.heldProtocols(layout), protocols.allSatisfy({ p in
+            !p.isConstructed || genericTables[GenericTableKey(parameter, p.originalDefinition)] != none && parameter.constraints.contains(where: { $0.equals(p) })
+        }) else {
+            return none
+        }
+
+        return protocols
     }
 
     /// The tables of an opened type's conformances to an existential's
@@ -864,7 +893,7 @@ extension FunctionLowering {
     /// (which takes it, and lets the buffer go), with the type's metadata
     /// and its tables.
     fn erased(_ given: SilValue, _ opened: TypeSymbol, _ erasure: BoundConversion) -> SilValue? {
-        guard let layout = lowerType(erasure.type) as? StructType, let protocols = generator.tabledProtocols(layout), let metadata = metadataOf(opened) else {
+        guard let layout = lowerType(erasure.type) as? StructType, let protocols = erasedTo(layout, opened), let metadata = metadataOf(opened) else {
             return missing(erasure, "'\(erasure.type.toDisplayString())' made from a type known only at run time")
         }
 
@@ -1421,7 +1450,19 @@ extension FunctionLowering {
             declaring = member.containingSymbol as? NamedTypeSymbol
         }
 
-        guard let layout = lowerType(receiver.type) as? StructType, let protocols = generator.tabledProtocols(layout), let protocolType = declaring,
+        // A requirement is in the table the existential has, of an instance
+        // of a generic protocol too (#1746). What an extension of one adds is
+        // the instance's whose Self is the existential ('isMemberOfInstance').
+        var tabled: NamedTypeSymbol[]? = none
+        if let layout = lowerType(receiver.type) as? StructType {
+            tabled = generator.tabledProtocols(layout)
+            if tabled == none, let owner = declaring, owner.typeKind == .Protocol,
+                generator.genericRequirements(owner.originalDefinition).contains(where: { r in r.member === member }) {
+                tabled = generator.heldProtocols(layout)
+            }
+        }
+
+        guard let protocols = tabled, let protocolType = declaring,
             protocolType.typeKind == .Protocol, let selfParameter = protocolType.selfTypeParameter else {
             return missing(at, "'\(member.name)' through '\(sub(receiver.type).toDisplayString())'")
         }
@@ -1450,7 +1491,11 @@ extension FunctionLowering {
 
         if let erasedExistential = erasedElement as? ExistentialTypeSymbol {
             for each in SilGen.existentialProtocols(erasedExistential.constraint) ?? [] {
-                generator.openedProtocol(each, true, false, at.syntax)
+                if each.isConstructed {
+                    generator.openedInstance(each, at.syntax)
+                } else {
+                    generator.openedProtocol(each, true, false, at.syntax)
+                }
             }
         }
 

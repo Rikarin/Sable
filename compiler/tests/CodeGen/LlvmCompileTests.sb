@@ -149,6 +149,73 @@ fn loopingFunction(_ n: LlvmNative, _ name: String) {
     c.disposeBuilder(builder)
 }
 
+let wasiSdk = WasiLinkFiles(libraries: "/w/share/wasi-sysroot/lib/wasm32-wasip1", commandStart: "crt1-command.o", builtins: "/w/lib/clang/19/lib/wasip1/libclang_rt.builtins-wasm32.a")
+
+/// As 'clang -### --target=wasm32-wasip1' gives wasm-ld its arguments; its
+/// own wasm-ld is not needed (#844).
+@test
+fn aWebAssemblyModuleIsLinkedAsClangsDriverLinksIt() {
+    let start = Path.join(wasiSdk.libraries, "crt1-command.o")
+    let given = ["--target=wasm32-wasi", "--sysroot=/w/share/wasi-sysroot", "-O2", "-g", "a.o", "r.a", "-o", "p", "-Wl,-z,stack-size=8388608", "-Wl,--stack-first", "-L/x", "-lm"]
+    expect(LlvmCompile.wasmLdArguments(given, .of("wasm32-wasi"), wasiSdk) == [
+        "wasm-ld", "-m", "wasm32", "-L/x", "-L" + wasiSdk.libraries, start, "a.o", "r.a", "-z", "stack-size=8388608", "--stack-first", "-lm", "-lc", wasiSdk.builtins, "-o", "p",
+    ])
+
+    let threads = LlvmCompile.wasmLdArguments(["-pthread", "a.o", "-o", "p"], .of("wasm32-wasip1-threads"), wasiSdk)
+    expect(threads == ["wasm-ld", "-m", "wasm32", "-L" + wasiSdk.libraries, start, "a.o", "-lpthread", "--shared-memory", "-lc", wasiSdk.builtins, "-o", "p"])
+
+    let page = LlvmCompile.wasmLdArguments(["a.o", "-o", "p", "-mexec-model=reactor"], .of("wasm32-browser"), wasiSdk)
+    let reactor = Path.join(wasiSdk.libraries, "crt1-reactor.o")
+    expect(page == ["wasm-ld", "-m", "wasm32", "-L" + wasiSdk.libraries, reactor, "--entry", "_initialize", "a.o", "-lc", wasiSdk.builtins, "-o", "p"])
+}
+
+/// What is not a module of one of these targets, or is asked in a way not
+/// known here, is clang's to link.
+@test
+fn anotherWebAssemblyLinkIsLeftToClang() {
+    expect(LlvmCompile.wasmLdArguments(["a.o", "-o", "p", "-shared"], .of("wasm32-wasi"), wasiSdk) == none)
+    expect(LlvmCompile.wasmLdArguments(["a.o"], .of("wasm32-wasi"), wasiSdk) == none)
+    expect(LlvmCompile.wasmLdArguments(["a.o", "-o", "p"], .of("wasm32-wasip2"), wasiSdk) == none)
+    expect(LlvmCompile.wasmLdArguments(["a.o", "-o", "p"], .of("x86_64-unknown-linux-gnu"), wasiSdk) == none)
+}
+
+/// wasi-sdk's layout: the sysroot's libraries by the target's old name or
+/// its new, and the newest clang's builtins beside the sysroot.
+@test
+fn aWasiSdksFilesAreFoundFromItsSysroot() throws {
+    let root = try Temp.directory()
+    let sysroot = Path.join("\(root.path)", "share/wasi-sysroot")
+    let old = Path.join(sysroot, "lib/wasm32-wasi")
+    try Directory.create(old, recursive: true)
+    expect(WasiLinkFiles.find(sysroot, .of("wasm32-wasi")) == none)
+    try File.write(Path.join(old, "crt1-command.o"), "")
+    for version in ["9", "19"] {
+        let builtins = Path.join("\(root.path)", "lib/clang/\(version)/lib/wasip1")
+        try Directory.create(builtins, recursive: true)
+        try File.write(Path.join(builtins, "libclang_rt.builtins-wasm32.a"), "")
+    }
+
+    for triple in ["wasm32-wasi", "wasm32-wasip1", "wasm32-browser"] {
+        let found = require(WasiLinkFiles.find(sysroot, .of(triple)), triple)
+        expect(FilePath(found.libraries) == FilePath(old), triple)
+        expect(found.commandStart == "crt1-command.o")
+        expect(FilePath(found.builtins) == FilePath(Path.join("\(root.path)", "lib/clang/19/lib/wasip1/libclang_rt.builtins-wasm32.a")))
+    }
+
+    // Threads have libraries of their own; a component is wasm-component-ld's.
+    expect(WasiLinkFiles.find(sysroot, .of("wasm32-wasip1-threads")) == none)
+    expect(WasiLinkFiles.find(sysroot, .of("wasm32-wasip2")) == none)
+
+    // With the builtins there nothing is missing; and what is said where
+    // they are not names the target and the fix.
+    var options = NativeOptions()
+    options.target = .of("wasm32-browser")
+    options.sysroot = sysroot
+    expect(NativeBuild.missingWasmLinker(options) == none)
+    let said = NativeBuild.noWasmBuiltins(.of("wasm32-browser"), sysroot)
+    expect(said.contains("wasm32-browser") && said.contains("WASI_SDK_PATH"), said)
+}
+
 /// '--emit asm' and an object at -O2, compiled in process: the assembly
 /// is clang's verbose kind, each function ended by '-- End function' and
 /// each loop's header named (NativeBuild.functionsOf, the alignment
@@ -230,7 +297,10 @@ fn bitcodeIsJoinedIntoOneObject() throws {
 @test
 fn aWindowsProgramIsLinkedAsClangsDriverLinksIt() {
     let linked = LlvmCompile.lldLinkArguments(["-fms-runtime-lib=dll", "-O2", "-flto=thin", "-fuse-ld=lld", "-g", "a.o", "-o", "p.exe", "-Wl,/OPT:NOICF", "-lws2_32"])
-    expect(linked == ["lld-link", "-out:p.exe", "-defaultlib:libcmt", "-defaultlib:oldnames", "-nologo", "-debug", "a.o", "/OPT:NOICF", "ws2_32.lib"])
+    expect(linked == ["lld-link", "-out:p.exe", "-defaultlib:libcmt", "-defaultlib:oldnames", "-nologo", "-debug", "-subsystem:console", "a.o", "/OPT:NOICF", "ws2_32.lib"])
+    // Clang's own but '-subsystem', which a program is not told twice, nor a DLL.
+    expect(LlvmCompile.lldLinkArguments(["a.o", "-o", "p.exe", "-Wl,/SUBSYSTEM:WINDOWS"]) == ["lld-link", "-out:p.exe", "-defaultlib:libcmt", "-defaultlib:oldnames", "-nologo", "a.o", "/SUBSYSTEM:WINDOWS"])
+    expect(LlvmCompile.lldLinkArguments(["a.o", "-shared", "-o", "p.dll"]) == ["lld-link", "-out:p.dll", "-defaultlib:libcmt", "-defaultlib:oldnames", "-nologo", "-dll", "-implib:p.lib", "a.o"])
     expect(LlvmCompile.lldLinkArguments(["a.o", "-o", "p.exe", "-static"]) == none)
 }
 
@@ -521,15 +591,19 @@ fn anObjectForThreadSanitizerIsInstrumented() throws {
     expect(names.contains("tsan.module_ctor") || names.contains("__tsan_init"), "no __tsan_init")
 }
 
-/// A macOS object's constructors run in the order clang's do, by priority
-/// and then as listed: LLVM, its target machine not told 'UseInitArray',
-/// writes '__mod_init_func' in reverse, so the list is given it reversed
-/// and of one priority (LlvmCompile.structorsInOrder).
-@test
-fn aMacOSObjectsConstructorsRunInClangsOrder() throws {
+/// An object's constructors run in the order clang's do, by priority and then
+/// as listed, from where each system's start-up reads them: the target
+/// machine is told 'UseInitArray' (#1224). One that is not writes them in
+/// reverse, and on Linux to '.ctors', which nothing runs.
+@test(arguments: [
+    (triple: "arm64-apple-macosx11.0.0", section: "__mod_init_func", prefix: "_"),
+    (triple: "x86_64-unknown-linux-gnu", section: ".init_array", prefix: ""),
+    (triple: "x86_64-pc-windows-msvc", section: ".CRT$XC", prefix: ""),
+])
+fn anObjectsConstructorsRunInClangsOrder(_ triple: String, _ section: String, _ prefix: String) throws {
     let c = LlvmLibrary.chosen()
     var options = NativeOptions.of(true, false)
-    options.target = .of("arm64-apple-macosx11.0.0")
+    options.target = .of(triple)
     options.optLevel = "1"
     options.lto = .Off
     let root = try Temp.directory()
@@ -570,19 +644,44 @@ fn aMacOSObjectsConstructorsRunInClangsOrder() throws {
     for line in assembly.split("\n", maxSplits: .max, omittingEmpty: false) {
         let trimmed = String(line).trimmed()
         if trimmed.hasPrefix(".section") {
-            inList = trimmed.contains("__mod_init_func")
+            inList = trimmed.contains(section)
         } else if inList && trimmed.hasPrefix(".quad") {
             order.append(trimmed.replacing("\t", with: " ").split(" ", maxSplits: .max, omittingEmpty: true).map { String($0) }.last ?? "")
         }
     }
 
-    expect(order == ["_sanitizes", "_starts", "_registers"], assembly)
+    expect(order == ["sanitizes", "starts", "registers"].map { prefix + $0 }, assembly)
+    expect(!assembly.contains(".ctors"), assembly)
 }
 
 @test
 fn aLinkAFatalErrorStoppedSaysWhatLldSaidAndThatItFailed() {
     expect(LlvmCompile.afterFatal("lld-link: error: a.lib: truncated archive\n") == "lld-link: error: a.lib: truncated archive\nerror: linking failed: lld stopped at a fatal error\n")
     expect(LlvmCompile.afterFatal("") == "error: linking failed: lld stopped at a fatal error\n")
+}
+
+/// A Windows program without 'main' is told so: lld, not told of what
+/// subsystem the program is, stops at a fatal error that names neither (#1646).
+@test(skip(if: NativeBuild.host != .Windows, "lld-link finds Microsoft's libraries on Windows alone"))
+fn aProgramWithoutMainIsSaidToHaveNone() throws {
+    let c = LlvmLibrary.chosen()
+    var options = NativeOptions.of(true, false)
+    options.target = .host
+    options.optLevel = "1"
+    options.lto = .Off
+    let root = try Temp.directory()
+    defer {
+        _ = try? root.remove()
+    }
+
+    let n = LlvmNative(c, options.target, name: "program")
+    loopingFunction(n, "turns")
+    let at = "\(root.path)"
+    let built = LlvmCompile.compile(EmittedIr(n), Path.join(at, "program.obj"), options, unit: "program")
+    require(built.succeeded, built.output)
+    let linked = LlvmCompile.link(["program.obj", "-o", "program.exe"], in: at, .host)
+    require(linked != none)
+    expect(linked!.0 != 0 && linked!.1.contains("undefined symbol: main"), linked!.1)
 }
 
 /// An optimised function with a loop for Windows on ARM is written, its

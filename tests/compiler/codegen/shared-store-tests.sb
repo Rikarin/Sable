@@ -62,7 +62,8 @@ import Sable.Concurrency
 // second key is added to. What the closure grows in place, through the
 // address the dictionary's 'modify' accessor gives back, is reached
 // through its parameter, whose owner the closure does not know: a fresh
-// array, and the objects put in it, in the shared entries.
+// array, and the objects put in it, in the shared entries. The connections
+// are main's alone until they are put in, which 'unsafe' says here.
 final class Connection {
     let id: Int
 
@@ -77,14 +78,18 @@ struct Origin {
 }
 
 fn giveBack(_ pool: Mutex<[String: Origin]>, _ key: String, _ connection: Connection) {
-    pool.withLock { all in
-        all[key, default: Origin()].idle.append(connection)
+    unsafe {
+        pool.withLock { all in
+            all[key, default: Origin()].idle.append(connection)
+        }
     }
 }
 
 fn note(_ pool: Mutex<[String: Origin]>, _ key: String, _ connection: Connection) {
-    pool.withLock { all in
-        all[key, default: Origin()].latest = connection
+    unsafe {
+        pool.withLock { all in
+            all[key, default: Origin()].latest = connection
+        }
     }
 }
 
@@ -697,3 +702,38 @@ fn main() async {
 //=== what-is-put-where-an-inlined-accessor-of-a-lent-dictionary-says-is-shared-unoptimised
 //@ source: what-is-put-where-an-inlined-accessor-of-a-lent-dictionary-says-is-shared
 //@ run: run -O0 --exclusivity=unchecked
+//=== an-object-made-with-no-header-is-not-asked-whether-it-is-shared
+//@ run: dump ir -O2 --function Test.chain
+//@ view: grep -c , 513$
+// The box of 'nodes', which the closure reads, is in the frame and its field
+// alone: only the flags of the array's buffer are asked, on each of the
+// append's two paths, where the box's were too, which are past it (found by
+// the compiler's fuzz target Main.differentialRun, in the SIL verifier).
+module Test
+
+final class Node {
+    let next: Node?
+
+    init(_ next: Node?) {
+        self.next = next
+    }
+}
+
+@inline(never)
+fn chain(_ first: Node) -> (count: Int, nodes: Node[])? {
+    var last: Node? = none
+    var nodes: Node[] = []
+    var at: Node? = first
+    while let node = at {
+        last = node
+        nodes.append(node)
+        at = node.next
+    }
+
+    return last.map({ _ in (count: nodes.count, nodes: nodes) })
+}
+
+@main
+fn main() {
+    print(chain(Node(Node(none)))!.count)
+}

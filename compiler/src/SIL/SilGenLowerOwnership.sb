@@ -30,6 +30,17 @@ extension FunctionLowering {
         return false
     }
 
+    /// A borrow this code began for a use, and ends after it; none for what
+    /// a closure is lent, which is borrowed for the closure's whole code
+    /// (borrowLentCaptures).
+    fn borrowedHere(_ value: SilValue) -> LoadBorrowInst? {
+        guard let borrow = value as? LoadBorrowInst, !lentCaptures.contains(where: { $0 === borrow }) else {
+            return none
+        }
+
+        return borrow
+    }
+
     /// A value something can take ownership of: itself if owned or
     /// trivial, else a copy.
     fn owned(_ value: SilValue) -> SilValue {
@@ -62,7 +73,7 @@ extension FunctionLowering {
     /// Keeps an owned value on the temporaries while more of the
     /// expression is evaluated.
     fn hold(_ value: SilValue) -> SilValue {
-        if isOwned(value) || value is LoadBorrowInst {
+        if isOwned(value) || borrowedHere(value) != none {
             temporaries.append(value)
         }
 
@@ -72,7 +83,7 @@ extension FunctionLowering {
     /// Takes a held value back off the temporaries, for whatever consumes
     /// it next.
     fn unhold(_ value: SilValue) -> SilValue {
-        if isOwned(value) || value is LoadBorrowInst {
+        if isOwned(value) || borrowedHere(value) != none {
             if let at = temporaries.lastIndex(where: { $0 === value }) {
                 temporaries.remove(at: at)
             }
@@ -93,7 +104,7 @@ extension FunctionLowering {
             return
         }
 
-        if let outerBorrow = outer as? LoadBorrowInst {
+        if let outerBorrow = borrowedHere(outer) {
             _ = emit(EndBorrowInst(outerBorrow))
             releaseOuter(outerBorrow)
         } else {
@@ -107,7 +118,7 @@ extension FunctionLowering {
     fn wrapped(_ optional: EnumType, _ value: SilValue) -> SilValue {
         _ = unhold(value)
         let ownedValue = owned(value)
-        if let borrowed = value as? LoadBorrowInst {
+        if let borrowed = borrowedHere(value) {
             _ = emit(EndBorrowInst(borrowed))
             releaseOuter(borrowed)
         }
@@ -135,7 +146,7 @@ extension FunctionLowering {
             return
         }
 
-        if let borrowed = value as? LoadBorrowInst {
+        if let borrowed = borrowedHere(value) {
             _ = unhold(borrowed)
             _ = emit(EndBorrowInst(borrowed))
             releaseOuter(borrowed)
@@ -164,7 +175,7 @@ extension FunctionLowering {
     fn destroyTemporaries(_ depth: Int) {
         var i = temporaries.count - 1
         while i >= depth {
-            if let borrowed = temporaries[i] as? LoadBorrowInst {
+            if let borrowed = borrowedHere(temporaries[i]) {
                 _ = emit(EndBorrowInst(borrowed))
             } else {
                 destroyOwned(temporaries[i])
@@ -176,8 +187,8 @@ extension FunctionLowering {
 
     /// Whether the function's 'self', where it is at an address, stays as
     /// it is while the function runs: a method that does not change it,
-    /// and no initialiser.
-    var selfIsUnchanging: Bool => !symbol.isMutating && symbol.functionKind != .Initializer
+    /// and no initialiser; or a 'deinit' that does not.
+    var selfIsUnchanging: Bool => !symbol.isMutating && symbol.functionKind != .Initializer || leavesSelf
 
     /// The self at the address, lent: borrowed until the statement ends,
     /// or loaded if trivial.
@@ -194,6 +205,11 @@ extension FunctionLowering {
     /// as a temporary, to be 'end'ed after the use.
     fn borrow(_ expression: BoundExpression) -> SilValue? {
         if !evaluated.isEmpty, let once = evaluated[expression] {
+            if SilGen.isMoveOnly(once.type) {
+                evaluated.remove(expression)
+                return once
+            }
+
             return once.type.isTrivial ? once : hold(emit(CopyValueInst(once)))
         }
 
@@ -384,9 +400,18 @@ extension FunctionLowering {
             return lendSelf(selfAt)
         }
 
-        // 'super': this object, seen as its superclass.
-        if let superAccess = expression as? BoundSuperAccess, let value = selfValue, let superclass = lowerType(superAccess.type) as? ClassType {
-            return emit(UpcastInst(value, superclass))
+        // 'super': this object, seen as its superclass; in a closure, the
+        // one it captured (#1783).
+        if let superAccess = expression as? BoundSuperAccess, let superclass = lowerType(superAccess.type) as? ClassType {
+            if let value = selfValue {
+                return emit(UpcastInst(value, superclass))
+            }
+
+            if let object = superAccess.object, let held = borrow(object) {
+                let seen = emit(UpcastInst(held, superclass))
+                lentFrom[seen] = held
+                return seen
+            }
         }
 
         if let conversion = expression as? BoundConversion, conversion.conversionKind == .Identity, !isArrayView(conversion) {

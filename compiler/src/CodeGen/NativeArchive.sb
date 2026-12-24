@@ -1,15 +1,15 @@
 module Compiler.CodeGen
 
 // Static libraries written by the compiler itself (docs/05 §5.8, stage 8):
-// an archive of a Linux, Android, macOS or iOS target, as LLVM's 'llvm-ar'
-// writes one ('D', deterministic): the GNU format with its symbol table for
-// ELF, Darwin's (BSD's, members aligned to 8) for Mach-O. What each member
-// defines is read from it: an ELF or Mach-O object's symbol table, and
-// LLVM's bitcode through the library (LLVMGetBitcodeModuleInContext2), so
-// that bitcode of the LLVM the compiler builds with is indexed whatever the
-// system's archiver reads. Windows's archives are LLVM's 'llvm-lib's, which
-// lld runs in the process (LlvmCompile.archive); WebAssembly's stay the
-// archiver's of its SDK.
+// an archive of a Linux, Android, macOS, iOS or WebAssembly target, as
+// LLVM's 'llvm-ar' writes one ('D', deterministic): the GNU format with its
+// symbol table for ELF and WebAssembly, Darwin's (BSD's, members aligned to
+// 8) for Mach-O. What each member defines is read from it: an object's
+// symbol table, and LLVM's bitcode through the library
+// (LLVMGetBitcodeModuleInContext2), so that bitcode of the LLVM the compiler
+// builds with is indexed whatever the system's archiver reads. Windows's
+// archives are LLVM's 'llvm-lib's, which lld runs in the process
+// (LlvmCompile.archive). No archiver is run for any target (#844).
 
 import Sable.Collections
 import Sable.Interop
@@ -320,6 +320,120 @@ public struct NativeArchive {
         return found
     }
 
+    /// What a relocatable WebAssembly object defines for other files to link
+    /// to: the symbols of its 'linking' section that are neither local nor
+    /// undefined, in its symbol table's order. None for what is not one.
+    public static fn wasmSymbols(_ data: U8[]) -> String[]? {
+        if data.count < 8 || NativeArchive.word(data, 0, 4) != 0x6D736100 {
+            return none
+        }
+
+        var reader = WasmReader(data, at: 8)
+        while reader.at < data.count {
+            let section = reader.byte()
+            let end = reader.number() + reader.at
+            if section == 0 && reader.name() == "linking" && reader.number() == 2 {
+                while reader.at < end && reader.at < data.count {
+                    let kind = reader.byte()
+                    let next = reader.number() + reader.at
+                    // WASM_SYMBOL_TABLE.
+                    if kind == 8 {
+                        return NativeArchive.wasmDefined(reader, end: next < data.count ? next : data.count)
+                    }
+
+                    reader.at = next
+                }
+            }
+
+            reader.at = end
+        }
+
+        return []
+    }
+
+    static fn wasmDefined(_ table: WasmReader, end: Int) -> String[] {
+        var reader = table
+        var found: String[] = []
+        for _ in 0..<reader.number() {
+            if reader.at >= end {
+                break
+            }
+
+            let kind = reader.byte()
+            let flags = reader.number()
+            let isUndefined = (flags & 0x10) != 0
+            var name = ""
+            // A datum's name and place; a section's index; a function's, a
+            // global's, a tag's or a table's index, and its name where it
+            // is defined here or named explicitly.
+            if kind == 1 {
+                name = reader.name()
+                if !isUndefined {
+                    _ = (reader.number(), reader.number(), reader.number())
+                }
+            } else {
+                _ = reader.number()
+                if kind != 3 && (!isUndefined || (flags & 0x40) != 0) {
+                    name = reader.name()
+                }
+            }
+
+            if !isUndefined && (flags & 0x03) != 2 && kind != 3 {
+                found.append(name)
+            }
+        }
+
+        return found
+    }
+
+    /// What a COFF object, ordinary or of many sections ('/bigobj'), defines
+    /// for other files to link to: its external symbols that are not
+    /// undefined, in its symbol table's order. None for what is not one.
+    public static fn coffSymbols(_ data: U8[]) -> String[]? {
+        if data.count < 20 {
+            return none
+        }
+
+        let big = NativeArchive.word(data, 0, 4) == 0xFFFF0000 && data.count >= 56
+        let machine = NativeArchive.word(data, big ? 6 : 0, 2)
+        if machine != 0x8664 && machine != 0xAA64 {
+            return none
+        }
+
+        let symbolsAt = NativeArchive.word(data, big ? 48 : 8, 4)
+        let count = NativeArchive.word(data, big ? 52 : 12, 4)
+        let size = big ? 20 : 18
+        let stringsAt = symbolsAt + count * size
+        var found: String[] = []
+        var i = 0
+        while i < count {
+            let at = symbolsAt + i * size
+            if at + size > data.count {
+                return none
+            }
+
+            let section = NativeArchive.word(data, at + 12, big ? 4 : 2)
+            let kind = Int(data[at + size - 2])
+            // IMAGE_SYM_CLASS_EXTERNAL, in a section: neither undefined (0) nor absolute (-1).
+            if kind == 2 && section != 0 && section != (big ? 0xFFFFFFFF : 0xFFFF) {
+                if NativeArchive.word(data, at, 4) == 0 {
+                    found.append(NativeArchive.cString(data, stringsAt + NativeArchive.word(data, at + 4, 4)))
+                } else {
+                    var end = at
+                    while end < at + 8 && data[end] != 0 {
+                        end += 1
+                    }
+
+                    found.append(.fromUtf8Lossy(data[at..<end]))
+                }
+            }
+
+            i += 1 + Int(data[at + size - 1])
+        }
+
+        return found
+    }
+
     /// Whether the bytes are LLVM's bitcode, bare or in its wrapper.
     public static fn isBitcode(_ data: U8[]) -> Bool {
         return data.count >= 4 && ((data[0] == 0x42 && data[1] == 0x43 && data[2] == 0xC0 && data[3] == 0xDE) || (data[0] == 0xDE && data[1] == 0xC0 && data[2] == 0x17 && data[3] == 0x0B))
@@ -345,5 +459,44 @@ public struct NativeArchive {
         }
 
         return .fromUtf8Lossy(data[at..<end])
+    }
+}
+
+/// Reads what a WebAssembly module is written in; past its end, zeros.
+struct WasmReader {
+    let data: U8[]
+    var at: Int
+
+    init(_ data: U8[], at: Int) {
+        self.data = data
+        self.at = at
+    }
+
+    mutating fn byte() -> Int {
+        let value = at < data.count ? Int(data[at]) : 0
+        at += 1
+        return value
+    }
+
+    /// A LEB128 number of at most 32 bits.
+    mutating fn number() -> Int {
+        var value = 0
+        for i in 0..<5 {
+            let part = byte()
+            value |= (part & 0x7F) << (7 * i)
+            if (part & 0x80) == 0 {
+                break
+            }
+        }
+
+        return value
+    }
+
+    mutating fn name() -> String {
+        let count = number()
+        let start = at < data.count ? at : data.count
+        let end = start + count < data.count ? start + count : data.count
+        at = start + count
+        return .fromUtf8Lossy(data[start..<end])
     }
 }

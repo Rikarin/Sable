@@ -3555,6 +3555,156 @@ fn main() throws {
     print("\(files.count) \(pair.1)")
 }
 
+//=== a-closure-that-does-not-escape-reads-a-borrowed-noncopy-parameter
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1719: the closure reads the caller's value where it is, whole and once
+// destroyed.
+module Test
+
+@noncopy
+struct World {
+    let id: Int
+    var names: String[] = ["a", "b"]
+
+    fn read(_ i: Int) -> Int => i + id
+
+    fn all() -> Int {
+        precondition(id > 0, "world \(id) \(names)")
+        return twice { read(1) + self.names.count }
+    }
+
+    async fn later() -> Int => await twiceLater {
+        await Task.yield()
+        return self.names.count
+    }
+
+    var spread: Int {
+        get {
+            return twice { id }
+        }
+    }
+
+    deinit {
+        print("gone \(id)")
+    }
+}
+
+@noncopy
+struct Holder<T> {
+    let value: T
+    let n: Int
+
+    fn all() -> Int => twice { self.n }
+}
+
+enum Oops: Error {
+    Bad
+}
+
+fn twice(_ body: () -> Int) -> Int => body() + body()
+
+async fn twiceLater(_ body: async () -> Int) -> Int {
+    let first = await body()
+    return first + await body()
+}
+
+fn check(_ world: World) {
+    precondition(world.id == 7, "world \(world.id)")
+}
+
+fn values(_ world: World) -> Int[] => [1, 2].map { world.read($0) }
+
+fn nested(_ world: World) -> Int => twice { twice { world.read(1) } + world.names.count }
+
+fn local(_ world: World) -> Int {
+    fn one() -> Int => world.read(1)
+    fn two(_ n: Int) -> Int => n + twice { world.names.count } + one()
+    return one() + two(3)
+}
+
+fn maybe(_ world: World?) -> Int => twice { world?.read(1) ?? 0 }
+
+fn failing(_ world: World) throws -> Int {
+    return try [1, 2].map { (i) throws in
+        if i == world.id - 5 {
+            throw Oops.Bad
+        }
+
+        return world.id
+    }.count
+}
+
+fn generic<T>(_ world: World, _ holder: Holder<String>, _ value: T) -> Int => twice {
+    print("\(value) \(holder.value)")
+    return world.read(holder.n)
+}
+
+async fn later(_ world: World) -> Int => await twiceLater {
+    await Task.yield()
+    return world.read(1) + world.names.count
+}
+
+@main
+async fn main() {
+    let world = World(id: 7)
+    check(world)
+    print("\(values(world)) \(nested(world)) \(local(world)) \(world.all()) \(world.spread)")
+    do {
+        print("\(try failing(world))")
+    } catch {
+        print("caught")
+    }
+
+    let holder = Holder(value: "held", n: 3)
+    print("\(generic(world, holder, 1.5)) \(holder.all())")
+    print("\(await later(world)) \(await world.later())")
+    let other: World? = World(id: 8)
+    print("\(maybe(other)) \(maybe(none))")
+}
+
+//=== a-closure-that-may-outlive-the-call-does-not-capture-a-borrowed-noncopy-parameter
+//@ view: claims
+module Test
+
+@noncopy
+struct World {
+    var id: Int = 7
+
+    fn kept() -> () -> Int => { self.id }   //! S3058 'self' is of @noncopy type 'World' and borrowed for the call, which this closure may outlive
+
+    fn moved() -> Int => once { eat(self) }   //! S3058 'self' is captured by a closure, so its @noncopy value 'World' can be borrowed but not moved
+}
+
+fn once(_ body: () -> Int) -> Int => body()
+
+fn eat(_ world: consuming World) -> Int => world.id
+
+fn given(_ world: World) -> () -> Int => { world.id }   //! S3058 'world' is of @noncopy type 'World' and borrowed for the call, which this closure may outlive
+
+fn assigned(_ world: World, _ to: inout () -> Int) {
+    let read = { world.id }   //! S3058 'world' is of @noncopy type 'World' and borrowed for the call, which this closure may outlive
+    to = read
+}
+
+fn consumed(_ world: World) -> Int => once { eat(world) }   //! S3058 'world' is captured by a closure, so its @noncopy value 'World' can be borrowed but not moved
+
+fn nested(_ world: World) -> Int => once { once { eat(world) } }   //! S3058 'world' is captured by a closure, so its @noncopy value 'World' can be borrowed but not moved
+
+fn named(_ world: World) -> (Int) -> Int {
+    fn add(_ n: Int) -> Int => n + world.id   //! S3058 'world' is of @noncopy type 'World' and borrowed for the call, which this closure may outlive
+    return add
+}
+
+async fn detached(_ world: World) -> Int {
+    let task = Task.detached { world.id }   //! S3058 'world' is of @noncopy type 'World' and borrowed for the call, which this closure may outlive
+    return await task.value
+}
+
+@main
+fn main() {
+}
+
 //=== a-chain-goes-on-through-what-a-noncopy-optional-holds
 //@ agree: interpret
 //@ env: SABLE_CHECK_LEAKS=1
@@ -5406,4 +5556,301 @@ fn main() {
     print(kept)
     let keptFiles = keep(File(n: 6))
     print(keptFiles.count)
+}
+//=== a-mutating-method-lends-self-wherever-it-calls-a-reading-one
+//@ steps
+//@ env: SABLE_VERIFY_PASSES=once SABLE_CHECK_LEAKS=1
+// A @noncopy struct's 'self' lent to a method called on it with no receiver
+// written is lent for the call alone: lent until the whole 'if', loop or
+// 'match' ended, it was let go of on paths that never lent it (#1711).
+sable run lends.sb
+sable run -O2 lends.sb
+sable interpret lends.sb
+//--- lends.sb
+module Main
+enum Bad: Error { Low }
+@noncopy
+struct Part {
+    var n: Int = 0
+    fn ok() -> Bool => n >= 0
+}
+@noncopy
+struct W {
+    var n: Int = 0
+    var part: Part = Part()
+    var seen: Int => n + 1
+    subscript(i: Int) -> Int => n + i
+    fn look() { }
+    fn ok() -> Bool => n >= 0
+    fn see() -> Int => n
+    fn risky(_ i: Int) throws(Bad) -> Int {
+        if i > 5 { throw .Low }
+        return n
+    }
+    fn later() async -> Int => n
+    mutating fn inIf(_ i: Int) {
+        if i > 2 { look() }
+        n += 1
+    }
+    mutating fn explicit(_ i: Int) {
+        if i > 2 { self.look() }
+        n += 1
+    }
+    mutating fn getter(_ i: Int) {
+        if i > 2 { n = seen }
+        n += 1
+    }
+    mutating fn index(_ i: Int) {
+        if i > 2 { n = self[i] }
+        n += 1
+    }
+    mutating fn inElse(_ i: Int) {
+        if i > 2 { n += 1 } else { look() }
+        n += 1
+    }
+    mutating fn nested(_ i: Int) {
+        if i > 2 {
+            if i > 3 { look() } else if ok() { n += see() }
+        }
+        n += 1
+    }
+    mutating fn inWhile(_ i: Int) {
+        var k = 0
+        while k < i {
+            look()
+            if k == 3 { break }
+            if see() > 40 {
+                k += 2
+                continue
+            }
+            k += 1
+        }
+        n += 1
+    }
+    mutating fn condition(_ i: Int) {
+        var k = i
+        while ok() && k > 0 { k -= 1 }
+        n += 1
+    }
+    mutating fn inFor(_ i: Int) {
+        for k in 0..<i { if k == 1 { continue }; n += see() }
+    }
+    mutating fn inGuard(_ i: Int) {
+        guard i > 2 else {
+            look()
+            return
+        }
+        guard i > 3, ok() else { return }
+        n += 1
+    }
+    mutating fn inMatch(_ i: Int) {
+        match i {
+            case 1 => look()
+            case 2 => { n += see() }
+            case _ where ok() => { n += 2 }
+            default => { }
+        }
+        n += 1
+    }
+    mutating fn short(_ i: Int) -> Bool {
+        let both = i > 2 && ok()
+        let either = i > 2 || ok()
+        n += 1
+        return both || either && ok()
+    }
+    mutating fn ternary(_ i: Int) {
+        let x = i > 2 ? see() : 0
+        let o: Int? = i > 2 ? 1 : none
+        n += x + (o ?? see())
+    }
+    mutating fn field(_ i: Int) {
+        if i > 2 && part.ok() { part.n += 1 }
+        n += 1
+    }
+    mutating fn throwing(_ i: Int) throws(Bad) {
+        if i > 2 { n += try risky(i) }
+        n += 1
+    }
+    mutating fn caught(_ i: Int) {
+        if i > 2 {
+            do { n += try risky(i) } catch { n += 10 }
+        }
+        n += (try? risky(i)) ?? 3
+    }
+    mutating fn awaits(_ i: Int) async {
+        if i > 2 { n += await later() }
+        n += 1
+    }
+    mutating fn deferred(_ i: Int) {
+        if i > 2 {
+            defer { look() }
+            n += 1
+        }
+        n += 1
+    }
+    mutating fn closure(_ i: Int) {
+        let f = { (k: Int) -> Int in k + 1 }
+        if i > 2 { n = f(see()) }
+        n += 1
+    }
+    mutating fn text(_ i: Int) -> String {
+        if i > 2 { return "\(see()) \(seen)" }
+        n += 1
+        return "-"
+    }
+}
+fn main() async {
+    var w = W()
+    for i in 0...7 {
+        w.inIf(i); w.explicit(i); w.getter(i); w.index(i); w.inElse(i); w.nested(i); w.inWhile(i); w.condition(i)
+        w.inFor(i); w.inGuard(i); w.inMatch(i)
+        print(w.short(i))
+        w.ternary(i); w.field(i)
+        do { try w.throwing(i) } catch { print("low") }
+        w.caught(i)
+        await w.awaits(i)
+        w.deferred(i); w.closure(i)
+        print("\(w.text(i)) \(w.n) \(w.part.n)")
+        w.n %= 50
+    }
+}
+//=== a-protocol-s-default-method-lends-a-noncopy-self-for-the-call
+//@ steps
+//@ env: SABLE_VERIFY_PASSES=once SABLE_CHECK_LEAKS=1
+// The same where Self is a type parameter's (#1711).
+sable run lends.sb
+sable run -O2 lends.sb
+sable interpret lends.sb
+//--- lends.sb
+module Main
+protocol Kept where Self: ~Copyable {
+    fn look() -> Int
+    mutating fn grow()
+}
+extension Kept where Self: ~Copyable {
+    fn twice(_ i: Int) -> Int {
+        if i > 2 { return look() * 2 }
+        return 0
+    }
+    mutating fn both(_ i: Int) -> Int {
+        if i > 2 && look() > 0 { grow() }
+        return look()
+    }
+}
+@noncopy
+struct W: Kept {
+    var words: String[] = ["a"]
+    fn look() -> Int => words.count
+    mutating fn grow() { words.append("b") }
+    deinit { print("gone \(words.count)") }
+}
+fn main() {
+    var w = W()
+    print(w.twice(3)); print(w.both(1)); print(w.both(3))
+}
+//=== a-deinit-changes-the-fields-of-its-own-struct
+//@ steps
+//@ env: SABLE_VERIFY_PASSES=1 SABLE_CHECK_LEAKS=1
+// #1724: the value is the deinit's until it ends: it may set a field, call a
+// 'mutating' method of one or of its own and lend one inout. What it leaves in
+// them is what is destroyed.
+sable run x.sb
+sable run -O2 x.sb
+sable interpret x.sb
+//--- x.sb
+module Main
+
+final class Note {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+
+    deinit {
+        print("gone \(text)")
+    }
+}
+
+@noncopy struct Box {
+    var open: Bool = true
+
+    mutating fn close() {
+        open = false
+        print("closed")
+    }
+
+    deinit {
+        print("box \(open)")
+    }
+}
+
+@noncopy struct Owner {
+    var box: Box
+    var count: Int
+    var note: Note
+    var names: String[]
+
+    mutating fn drop() {
+        count += 1
+    }
+
+    deinit {
+        box.close()
+        count = 5
+        count += 1
+        bump(&count)
+        drop()
+        note = Note("second")
+        names.append("last")
+        print("\(count) \(names)")
+    }
+}
+
+@noncopy struct Generic<T> {
+    var items: T[]
+    var last: T?
+
+    deinit {
+        last = items.removeLast()
+        print("\(items.count) \(last != none)")
+    }
+}
+
+@noncopy struct Reader {
+    let note: Note
+
+    deinit {
+        print("reads \(note.text)")
+    }
+}
+
+fn bump(_ n: inout Int) {
+    n += 1
+}
+
+fn make() {
+    let owner = Owner(box: Box(), count: 0, note: Note("first"), names: ["a"])
+    print(owner.count)
+}
+
+final class Holder {
+    var owner: Owner
+
+    init() {
+        owner = Owner(box: Box(), count: 1, note: Note("held"), names: [])
+    }
+}
+
+fn main() {
+    make()
+    do {
+        _ = Generic(items: [Note("x"), Note("y")], last: none)
+        _ = Reader(note: Note("r"))
+    }
+
+    var maybe: Owner? = Owner(box: Box(), count: 2, note: Note("optional"), names: [])
+    maybe = none
+    let holder = Holder()
+    print(holder.owner.count)
 }

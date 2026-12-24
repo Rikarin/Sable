@@ -41,11 +41,39 @@ extension Pipeline {
     }
 
     /// A compilation of the program with the standard library it uses
-    /// (Pipeline.CompilationOf).
+    /// (Pipeline.CompilationOf), as 'declared' makes it.
     static fn compilationOf(_ program: SourceFile[]) -> Compilation {
+        let standard = Library.forProgram(program, program[0].options)
+        return Pipeline.declared(program, standard, Library.symbolsFor(program, standard, program[0].options))
+    }
+
+    /// A compilation of 'program' with the standard library's files
+    /// 'standard', to be checked: the library's declarations from
+    /// 'symbols' where they are kept (Library.symbolsFor) and none of its
+    /// bodies is to be checked with the program (LibraryCheck.checkFor), so
+    /// that its files are read only where the program needs a body of them;
+    /// else from its source.
+    static fn declared(_ program: SourceFile[], _ standard: SourceFile[], _ symbols: LibrarySymbols?, timings: BuildTimings? = none) -> Compilation {
         var files = program
-        files.append(contentsOf: Library.forProgram(program, program[0].options))
-        return Compilation(files, program[0].options)
+        files.append(contentsOf: standard)
+        let options = program[0].options
+        if let kept = symbols {
+            let started = BuildTimings.start(timings)
+            let compilation = Compilation.create(files, options, libraries: [kept])
+            BuildTimings.end(timings, "bind: declare", started)
+            compilation.typeBinder.forceAll()
+            if LibraryCheck.checkFor(compilation, program, closely: true)?.skipped != none {
+                return compilation
+            }
+        }
+
+        let parsing = BuildSteps.current.begin(.Parse, counts: "files", total: files.count)
+        SourceFile.parseAll(files, meter: parsing.meter)
+        parsing.end(timings, "parse")
+        let started = BuildTimings.start(timings)
+        let compilation = Compilation(files, options)
+        BuildTimings.end(timings, "bind: declare", started)
+        return compilation
     }
 
     /// Type-checks a program: its errors, and the warnings about its own
@@ -95,17 +123,20 @@ extension Pipeline {
         }
 
         started = BuildTimings.start(timings)
-        var files = program
         let standard = Library.forProgram(program, program[0].options)
-        files.append(contentsOf: standard)
+        let symbols = Library.symbolsFor(program, standard, program[0].options)
         BuildTimings.end(timings, "library source", started)
-        let parsing = BuildSteps.current.begin(.Parse, counts: "files", total: files.count)
-        SourceFile.parseAll(files, meter: parsing.meter)
+        let parsing = BuildSteps.current.begin(.Parse, counts: "files", total: program.count)
+        SourceFile.parseAll(program, meter: parsing.meter)
         parsing.end(timings, "parse")
-        let aside = LintsAside.start(whole, files, program, configuration, timed: timings != none)
-        started = BuildTimings.start(timings)
-        let compilation = Compilation(files, program[0].options)
-        BuildTimings.end(timings, "bind: declare", started)
+        // A large program's modules, each by itself; the whole, where that
+        // finds anything wrong, to say it.
+        if before == none, let said = Pipeline.checkModules(whole, program, standard, symbols, configuration, asking: parts, warned: warned, timings: timings) {
+            return said
+        }
+
+        let aside = LintsAside.start(whole, program, standard, configuration, timed: timings != none)
+        let compilation = Pipeline.declared(program, standard, symbols, timings: timings)
         let found = Pipeline.errorsOf(compilation, program, before: before, timings: timings)
         var errors = found.errors
         if errors.isEmpty {
@@ -188,18 +219,18 @@ extension Pipeline {
         let linting = whole.lints(compilation, configuration)
         BuildTimings.end(timings, "lints", started)
         compilation.phaseSink = none
-        let lints = Pipeline.formattedLints(linting)
+        let lints = Pipeline.formattedLints(linting, among: compilation.syntaxTrees)
         return ProgramCheck { errors: errors, warnings: warnings, lints: lints, checked: checked, parts: alone }
     }
 
     /// What the lints report, formatted, those at the error level apart.
-    static fn formattedLints(_ linting: (diagnostic: SableDiagnostic, tree: SourceFile)[]) -> (errors: String[], warnings: String[]) {
+    static fn formattedLints(_ linting: (diagnostic: SableDiagnostic, tree: SourceFile)[], among files: SourceFile[]) -> (errors: String[], warnings: String[]) {
         var lints: (errors: String[], warnings: String[]) = (errors: [], warnings: [])
         for (diagnostic, tree) in linting {
             if diagnostic.severity == .Error {
-                lints.errors.append(LibraryGenerators.format(diagnostic, tree))
+                lints.errors.append(LibraryGenerators.format(diagnostic, tree, among: files))
             } else {
-                lints.warnings.append(LibraryGenerators.format(diagnostic, tree))
+                lints.warnings.append(LibraryGenerators.format(diagnostic, tree, among: files))
             }
         }
 
@@ -255,7 +286,7 @@ extension Pipeline {
             compilation.phaseSink = none
         }
 
-        let errors = Pipeline.formatted(found, program)
+        let errors = Pipeline.formatted(found, program, among: compilation.syntaxTrees)
         if !errors.isEmpty {
             return (errors: errors, kept: kept, functions: none)
         }
@@ -295,16 +326,18 @@ extension Pipeline {
         // check need not bind its bodies nor lower them again (#703), as
         // the language server learns it (InlayHints.sb) and a build does.
         if let whole = library, standard == none, checked.isEmpty {
+            whole.constants = SilGen.constantValues(compilation)
             whole.passed()
+            let own = Set(program)
+            Library.keepSymbols(program, compilation.syntaxTrees.filter { !own.contains($0) }, program[0].options, whole.constants)
         }
 
-        return (errors: Pipeline.formatted(checked, program), kept: kept, functions: library == none ? none : lowered)
+        return (errors: Pipeline.formatted(checked, program, among: compilation.syntaxTrees), kept: kept, functions: library == none ? none : lowered)
     }
 
     /// The diagnostics of the files 'picked' picks, and of every
     /// declaration: the step that checks bodies, of how many.
     static fn bodiesChecked(_ compilation: Compilation, _ picked: @escaping (SourceFile) -> Bool) -> (diagnostic: SableDiagnostic, tree: SourceFile?)[] {
-        LibraryGenerators.writing.withLock { $0.compilation = compilation }
         let steps = BuildSteps.current
         let bodies = steps.isShown ? compilation.bodyCount(compilation.syntaxTrees.filter { picked($0) }) : 0
         let checking = steps.begin(.Check, counts: "bodies", total: bodies)
@@ -345,7 +378,7 @@ extension Pipeline {
         var errors: String[] = []
         for error in found {
             if error.order != .max && error.diagnostic.span.end <= error.tree.length {
-                errors.append(LibraryGenerators.format(error.diagnostic, error.tree))
+                errors.append(LibraryGenerators.format(error.diagnostic, error.tree, among: compilation.syntaxTrees))
             } else {
                 errors.append("error[\(error.diagnostic.id)] in the standard library: \(error.diagnostic.message)")
             }
@@ -388,7 +421,7 @@ extension Pipeline {
                 continue
             }
 
-            let text = LibraryGenerators.format(diagnostic, tree)
+            let text = LibraryGenerators.format(diagnostic, tree, among: compilation.syntaxTrees)
             if !kept.contains(tree) || !known.contains(text) {
                 found.append((order: order, index: found.count, warning: (path: tree.path, start: diagnostic.span.start, text: text)))
             }
@@ -442,11 +475,12 @@ final class LintsAside {
     static var smallest: Int => 1_000_000
 
     /// Starts linting 'whole' beside its check, whose compilation is of
-    /// 'files', the program's ('program') first: with '-j n' for n above 1,
+    /// 'program' and the standard library's 'standard', declared from
+    /// its symbols where they are kept, read on the lints' own thread: with '-j n' for n above 1,
     /// as asked, and with no '-j' where the program is large enough to pay
     /// for it (smallest). None otherwise, and with '-j 1': it is linted
     /// after, on the check's compilation.
-    static fn start(_ whole: LintProgram, _ files: SourceFile[], _ program: SourceFile[], _ configuration: LintConfiguration, timed: Bool) -> LintsAside? {
+    static fn start(_ whole: LintProgram, _ program: SourceFile[], _ standard: SourceFile[], _ configuration: LintConfiguration, timed: Bool) -> LintsAside? {
         let jobs = GlobalOptions.current.jobs
         if jobs == 1 || whole.linted.isEmpty {
             return none
@@ -464,12 +498,15 @@ final class LintsAside {
         let stopped = Atomic(false)
         let options = program[0].options
         let own = program
+        let library = standard
         // The target's pointer width, which a layout asks of its own thread.
         let width = TypeLayout.pointerBytes
         let thread = Thread.spawn(name: "sable-lints", stackSize: Compilation.stackSize, {
             TypeLayout.pointerBytes = width
             var done = LintsDone()
-            let compilation = Compilation(files, options)
+            var files = own
+            files.append(contentsOf: library)
+            let compilation = Compilation.create(files, options, libraries: Library.keptSymbols(own, library, options).map { [$0] } ?? [])
             if timed {
                 compilation.phaseSink = { phase, wall, processor in
                     done.phases.append((phase: phase.hasPrefix("lint: ") ? phase : "aside: " + phase, wall: wall, processor: processor, peak: BuildTimings.peakNow()))
@@ -491,7 +528,7 @@ final class LintsAside {
 
             compilation.phaseEnd("bind: bodies", bound)
             let linted = compilation.phaseStart()
-            let found = Pipeline.formattedLints(whole.lints(compilation, configuration, stop: { stopped.load() }))
+            let found = Pipeline.formattedLints(whole.lints(compilation, configuration, stop: { stopped.load() }), among: compilation.syntaxTrees)
             compilation.phaseEnd("lints", linted)
             compilation.phaseSink = none
             done.errors = found.errors

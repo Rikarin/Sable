@@ -1,5 +1,7 @@
 module Sable.Data
 
+import Sable.Diagnostics
+
 /// A statement prepared on a connection, run again with other values:
 /// ADO.NET's prepared `DbCommand`, JDBC's `PreparedStatement`. The database
 /// parses and plans it once. It is the connection's, and is gone as the
@@ -46,8 +48,16 @@ public final class PreparedStatement {
     /// parameters named: how many rows it changed.
     public fn execute(_ values: DataValue[] = [], named: Parameter[] = []) async throws -> Int {
         try await ready()
-        let handle = self.handle
         let parameters = bound(values, named)
+        if Instrumentation.isRecording {
+            return try await DataOperation(connection, sql).whole { try await run(parameters) }
+        }
+
+        return try await run(parameters)
+    }
+
+    fn run(_ parameters: Parameter[]) async throws -> Int {
+        let handle = self.handle
         return try await connection.call(cancellable: true) {
             return try await connection.finish(try await handle.execute(parameters))
         }
@@ -59,10 +69,13 @@ public final class PreparedStatement {
         try await ready()
         let handle = self.handle
         let parameters = bound(values, named)
-        let result = try await connection.call(cancellable: true) { try await handle.execute(parameters) }
-        connection.serials += 1
-        connection.streamSerial = connection.serials
-        return RowStream(connection, result, connection.serials)
+        if Instrumentation.isRecording {
+            let operation = DataOperation(connection, sql)
+            let result = try await operation.begun { try await connection.call(cancellable: true) { try await handle.execute(parameters) } }
+            return connection.rows(result, operation)
+        }
+
+        return connection.rows(try await connection.call(cancellable: true) { try await handle.execute(parameters) }, none)
     }
 
     /// Frees it on the database: now, or, while rows are being read from

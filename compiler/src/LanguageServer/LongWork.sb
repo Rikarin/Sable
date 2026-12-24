@@ -1,0 +1,102 @@
+module Main
+
+// The requests that may take seconds: a refactoring, which is tried on the
+// workspace before it is given, and files moved to another module (#1706).
+// One that has taken a second shows its progress, which its user can
+// cancel, and one that is cancelled is given up between two files. What
+// else arrives meanwhile is handled after, in order.
+
+import Sable.Collections
+import Sable.Serialize.Json
+import Sable.Text
+
+/// A request that may take long.
+struct LongWork {
+    /// How long a request is handled before its progress is shown.
+    static let patience: Int = 1000000000
+
+    let title: String
+
+    /// When it began, by the clock of Runtime.monotonicNanoseconds.
+    let since: Int
+
+    /// Its progress has been asked for; and the token, if the client
+    /// shows it.
+    var isShown: Bool = false
+    var token: String? = none
+}
+
+extension LanguageServer {
+    /// Says the request being handled may take long, and what it does.
+    fn begins(_ title: String) {
+        if works[answering] == none {
+            works[answering] = LongWork(title: title, since: Runtime.monotonicNanoseconds())
+        }
+    }
+
+    /// Between two steps of a request that may take long: shows that it is
+    /// under way once it has taken a while, and gives it up if the client
+    /// has cancelled it.
+    fn goOn() throws(LspError) {
+        guard let work = works[answering] else {
+            return
+        }
+
+        if !work.isShown && Runtime.monotonicNanoseconds() - work.since > LongWork.patience {
+            showWork(answering)
+        }
+
+        backlog.append(contentsOf: take(within: 0))
+        if let at = backlog.firstIndex(where: { cancels($0) == answering }) {
+            backlog.remove(at: at)
+            throw LspError(LspError.requestCancelled, "cancelled")
+        }
+    }
+
+    /// Shows a request's progress, if it is one that may take long and it
+    /// is not shown yet.
+    fn showWork(_ key: String) {
+        guard var work = works[key], !work.isShown, progress else {
+            return
+        }
+
+        work.isShown = true
+        work.token = beginProgress(work.title, cancellable: true)
+        works[key] = work
+    }
+
+    /// A request is answered: its progress ends.
+    fn endWork(_ key: String) {
+        guard let work = works[key] else {
+            return
+        }
+
+        works[key] = none
+        if let token = work.token {
+            notify("$/progress", object([member("token", text(token)), member("value", object([member("kind", text("end"))]))]))
+        }
+    }
+
+    /// The key of the request a message cancels, by its id or by the token
+    /// of its progress.
+    fn cancels(_ frame: Frame) -> String? {
+        guard case .Body(let body) = frame, body.contains("ancel"), let message = try? parse(body), let method = Lsp.string(message, "method") else {
+            return none
+        }
+
+        let parameters = Lsp.get(message, "params")
+        if method == "$/cancelRequest" {
+            return Lsp.get(parameters, "id").map { Lsp.keyOf($0) }
+        }
+
+        guard method == "window/workDoneProgress/cancel", let token = Lsp.string(parameters, "token") else {
+            return none
+        }
+
+        for (key, work) in works where work.token == token {
+            return key
+        }
+
+        return none
+    }
+}

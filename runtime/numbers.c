@@ -1,6 +1,9 @@
-// Numbers and decimal text: the shortest digits a float is written as, the
-// float a decimal names, and an integer's digits. What strings.c makes strings
-// of, and prints.
+// Numbers as decimal text, for what the released compiler that builds
+// compiler/ compiles: its programs call these for a number's text, where those
+// of the compiler here call Sable.Core's (NumberText.sb, #872), which gives the
+// same. Left out otherwise (SABLE_SINCE_0_26, memory.c); once a release that has
+// NumberText.sb is pinned, this file, number_tables.h and what writes that in
+// tools/float-tables.py go.
 
 #include "number_tables.h"
 
@@ -296,332 +299,147 @@ static int format_narrow(float value, int32_t precision, int32_t least, char *te
     return layout_float(value < 0, shortest_decimal(fraction >> (spacing - exponent), spacing, close_below), text);
 }
 
-// ---- Reading floats ---------------------------------------------------------
+// ---- Strings of them -------------------------------------------------------
 
-// What a decimal number's text says: its first 19 significant digits, and the
-// power of ten they are times; more digits, if not zeros, make it 'inexact'.
-typedef struct {
-    uint64_t digits;
-    int64_t exponent;
-    bool negative;
-    bool inexact;
-} DecimalText;
+_Static_assert(FLOAT_TEXT <= SABLE_FRAME_TEXT, "an F64's text fits in a frame's string");
 
-// Whether eight bytes are all digits: with 0x30 off it and with 0x46 on it, a
-// digit's byte keeps its high bit clear.
-static inline bool eight_digits(uint64_t word) {
-    return (((word + 0x4646464646464646u) | (word - 0x3030303030303030u)) & 0x8080808080808080u) == 0;
+// Digits written straight into the string, not through snprintf: an
+// interpolated number is common, and the format machinery is most of its cost.
+static SableString *string_from_magnitude(uint64_t magnitude, bool negative) {
+    int length = count_digits(magnitude) + negative;
+    SableString *string = new_string(length, length);
+    write_digits(magnitude, string->bytes + length);
+    if (negative) {
+        string->bytes[0] = '-';
+    }
+
+    return string;
 }
 
-// The number eight digits write, the first of them in the lowest byte: pairs
-// put together, then pairs of pairs, then those.
-static inline uint32_t eight_digits_value(uint64_t word) {
-    word -= 0x3030303030303030u;
-    word = word * 10 + (word >> 8);
-    const uint64_t mask = 0x000000ff000000ffu;
-    return (uint32_t)(((word & mask) * 0x000f424000000064u + (word >> 16 & mask) * 0x0000271000000001u) >> 32);
+SableString *sable_string_from_int(int64_t value) {
+    return string_from_magnitude(value < 0 ? 0 - (uint64_t)value : (uint64_t)value, value < 0);
 }
 
-// A run of digits after the 'digits' before it, modulo 2^64; where it ends.
-static inline const char *scan_digits(const char *p, const char *end, uint64_t *digits) {
-    uint64_t value = *digits;
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    while (end - p >= 8) {
-        uint64_t word;
-        memcpy(&word, p, sizeof word);
-        if (!eight_digits(word)) {
-            break;
-        }
-
-        value = value * 100000000 + eight_digits_value(word);
-        p += 8;
-    }
-#endif
-    while (p < end && *p >= '0' && *p <= '9') {
-        value = value * 10 + (uint64_t)(*p++ - '0');
-    }
-
-    *digits = value;
-    return p;
+SableString *sable_string_from_f64(double value) {
+    char text[FLOAT_TEXT];
+    return sable_string_from_ascii(text, format_f64(value, text));
 }
 
-// A decimal number — sign, digits, fraction, exponent — and nothing else: no
-// infinities, NaN, hex or surrounding space. Whether that is what the text is.
-static bool scan_decimal(const char *p, int64_t length, DecimalText *out) {
-    const char *end = p + length;
-    out->negative = false;
-    if (p < end && (*p == '+' || *p == '-')) {
-        out->negative = *p == '-';
-        p++;
-    }
-
-    uint64_t digits = 0;
-    const char *start = p;
-    p = scan_digits(p, end, &digits);
-    int64_t count = p - start, places = 0;
-    if (p < end && *p == '.') {
-        const char *point = ++p;
-        p = scan_digits(p, end, &digits);
-        places = p - point;
-        count += places;
-    }
-
-    if (count == 0) {
-        return false;
-    }
-
-    const char *mantissa_end = p;
-    int64_t exponent = 0;
-    if (p < end && (*p == 'e' || *p == 'E')) {
-        p++;
-        bool negative = p < end && *p == '-';
-        if (p < end && (*p == '+' || *p == '-')) {
-            p++;
-        }
-
-        if (p == end || *p < '0' || *p > '9') {
-            return false;
-        }
-
-        for (; p < end && *p >= '0' && *p <= '9'; p++) {
-            // Further than the length of any text could bring back.
-            if (exponent < INT64_MAX / 20) {
-                exponent = exponent * 10 + (*p - '0');
-            }
-        }
-
-        exponent = negative ? -exponent : exponent;
-    }
-
-    if (p != end) {
-        return false;
-    }
-
-    out->inexact = false;
-    out->exponent = exponent - places;
-    if (count > 19) {
-        // Leading zeros are no digits; past nineteen of the rest, the digits
-        // are only counted.
-        const char *q = start;
-        while (q < mantissa_end && (*q == '0' || *q == '.')) {
-            q++;
-        }
-
-        digits = 0;
-        int taken = 0;
-        int64_t dropped = 0;
-        for (; q < mantissa_end; q++) {
-            if (*q == '.') {
-                continue;
-            }
-
-            if (taken < 19) {
-                digits = digits * 10 + (uint64_t)(*q - '0');
-                taken++;
-            } else {
-                dropped++;
-                out->inexact |= *q != '0';
-            }
-        }
-
-        out->exponent += dropped;
-    }
-
-    out->digits = digits;
-    return true;
+SableString *sable_string_from_f32(float value) {
+    char text[FLOAT_TEXT];
+    return sable_string_from_ascii(text, format_f32(value, text));
 }
 
-// A binary format, as read_decimal needs it.
-typedef struct {
-    int fraction_bits;
-    int bias;
-    int infinite;            // the exponent field of an infinity
-    int least, most;         // the powers of ten below which 19 digits are zero, and past which one is infinite
-    int tie_least, tie_most; // those with which 64 bits can be halfway between two floats
-} FloatFormat;
-
-static const FloatFormat f64_format = { 52, 1023, 0x7ff, -342, 308, -4, 23 };
-static const FloatFormat f32_format = { 23, 127, 0xff, -64, 38, -17, 10 };
-
-// The bits of the float nearest digits * 10^exponent, ties to even: D. Lemire,
-// "Number Parsing at a Gigabyte per Second" (2021), after M. Eisel. The digits,
-// shifted up to 64 bits, are multiplied by the first 64 bits of the power of
-// ten, and by the next 64 where those leave the float's bits uncertain. False
-// where all 128 do.
-static inline bool read_decimal(uint64_t digits, int64_t exponent, const FloatFormat *format, uint64_t *out) {
-    if (digits == 0 || exponent < format->least) {
-        *out = 0;
-        return true;
-    }
-
-    uint64_t infinity = (uint64_t)format->infinite << format->fraction_bits;
-    if (exponent > format->most) {
-        *out = infinity;
-        return true;
-    }
-
-    int32_t power = (int32_t)exponent;
-    int zeros = __builtin_clzll(digits);
-    digits <<= zeros;
-
-    // The table's powers are rounded up; the proof has them rounded down, but
-    // for the exact ones and their reciprocals.
-    const uint64_t *entry = powers_of_ten[power - POWER_LEAST];
-    uint64_t high_power = entry[0], low_power = entry[1];
-    bool rounded = power < -27 || power > 55;
-    if (rounded) {
-        high_power -= low_power == 0;
-        low_power--;
-    }
-
-    unsigned __int128 product = (unsigned __int128)digits * high_power;
-    uint64_t high = (uint64_t)(product >> 64), low = (uint64_t)product;
-    uint64_t mask = UINT64_MAX >> (format->fraction_bits + 3);
-    if ((high & mask) == mask) {
-        uint64_t more = (uint64_t)(((unsigned __int128)digits * low_power) >> 64);
-        low += more;
-        high += low < more;
-    }
-
-    if (rounded && low == UINT64_MAX) {
-        return false;
-    }
-
-    int upper = (int)(high >> 63);
-    int dropped = upper + 64 - format->fraction_bits - 3;
-    uint64_t fraction = high >> dropped;
-    int32_t binary = floor_log2_power_of_ten(power) + 63 + upper - zeros + format->bias;
-    if (binary <= 0) {
-        // Subnormal, or rounded up to the least normal.
-        int shift = 1 - binary;
-        if (shift >= 64) {
-            *out = 0;
-            return true;
-        }
-
-        fraction >>= shift;
-        fraction += fraction & 1;
-        *out = fraction >> 1;
-        return true;
-    }
-
-    // Exactly halfway, nothing being below the bit that says so: to even.
-    if (low <= 1 && power >= format->tie_least && power <= format->tie_most && (fraction & 3) == 1 && fraction << dropped == high) {
-        fraction &= ~(uint64_t)1;
-    }
-
-    fraction += fraction & 1;
-    fraction >>= 1;
-    if (fraction >= (uint64_t)2 << format->fraction_bits) {
-        fraction >>= 1;
-        binary++;
-    }
-
-    if (binary >= format->infinite) {
-        *out = infinity;
-        return true;
-    }
-
-    *out = (fraction & ~((uint64_t)1 << format->fraction_bits)) | (uint64_t)binary << format->fraction_bits;
-    return true;
+// F16 the same way, against a half: 0.1, not 0.0999755859375.
+static int format_f16(float value, char *text) {
+    return format_narrow(value, 11, -14, text);
 }
 
-// The same for text whose digits may go on past those: certain where they, and
-// one more in the last place, are nearest to one float.
-static inline bool read_decimal_text(const DecimalText *text, const FloatFormat *format, uint64_t *out) {
-    uint64_t next;
-    return read_decimal(text->digits, text->exponent, format, out)
-        && (!text->inexact || (read_decimal(text->digits + 1, text->exponent, format, &next) && next == *out));
+SableString *sable_string_from_f16(float value) {
+    char text[FLOAT_TEXT];
+    return sable_string_from_ascii(text, format_f16(value, text));
 }
 
-// The text as the C library wants it, for what read_decimal_text cannot tell:
-// in the buffer where it fits.
-static char *terminated(const char *text, int64_t length, char *buffer, size_t size) {
-    char *copy = (size_t)length < size ? buffer : malloc((size_t)length + 1);
-    memcpy(copy, text, (size_t)length);
-    copy[length] = '\0';
-    return copy;
-}
-
-// A decimal number that is finite as a double, rounded to the nearest one.
-static bool parse_f64(const char *text, int64_t length, double *out) {
-    DecimalText decimal;
-    if (!scan_decimal(text, length, &decimal)) {
-        return false;
+// A 128-bit integer arrives as its two halves, low first, and is written in
+// decimal from the magnitude up.
+static void format_128(uint64_t low, uint64_t high, bool is_signed, char *text, size_t size) {
+    unsigned __int128 magnitude = ((unsigned __int128)high << 64) | low;
+    bool negative = is_signed && (int64_t)high < 0;
+    if (negative) {
+        magnitude = 0 - magnitude;
     }
 
-    // Both are exact, and one operation rounds once (W. Clinger, 1990).
-    static const double powers[] = {
-        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-        1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
-    };
-    if (!decimal.inexact && decimal.digits <= (uint64_t)1 << 53 && decimal.exponent >= -22 && decimal.exponent <= 22) {
-        double value = (double)decimal.digits;
-        value = decimal.exponent < 0 ? value / powers[-decimal.exponent] : value * powers[decimal.exponent];
-        *out = decimal.negative ? -value : value;
-        return true;
-    }
+    char digits[48];
+    char *end = digits + sizeof digits, *start = end;
 
-    uint64_t bits;
-    double value;
-    if (read_decimal_text(&decimal, &f64_format, &bits)) {
-        memcpy(&value, &bits, sizeof value);
-        value = decimal.negative ? -value : value;
-    } else {
-        char buffer[256];
-        char *copy = terminated(text, length, buffer, sizeof buffer);
-        value = strtod(copy, NULL);
-        if (copy != buffer) {
-            free(copy);
+    // Nineteen digits at a time, as many as 64 bits hold.
+    const uint64_t power = 10000000000000000000u;
+    while (magnitude >= power) {
+        end -= 19;
+        start = write_digits((uint64_t)(magnitude % power), start);
+        magnitude /= power;
+        while (start > end) {
+            *--start = '0';
         }
     }
 
-    // Too large for a double does not fit, as for sable_string_to_int.
-    if (isinf(value)) {
-        return false;
+    start = write_digits((uint64_t)magnitude, start);
+    end = digits + sizeof digits;
+    if (negative) {
+        *--start = '-';
     }
 
-    *out = value;
-    return true;
+    snprintf(text, size, "%.*s", (int)(end - start), start);
 }
 
-// The same for a float, rounded once, from the decimal digits to the nearest
-// float: through a double it would be rounded twice, and a decimal just past
-// a midpoint between two floats can land on the midpoint as a double and
-// then go the wrong way.
-static bool parse_f32(const char *text, int64_t length, float *out) {
-    DecimalText decimal;
-    if (!scan_decimal(text, length, &decimal)) {
-        return false;
+SableString *sable_string_from_i128(uint64_t low, uint64_t high) {
+    char text[48];
+    format_128(low, high, true, text, sizeof text);
+    return make_cstring(text);
+}
+
+SableString *sable_string_from_u128(uint64_t low, uint64_t high) {
+    char text[48];
+    format_128(low, high, false, text, sizeof text);
+    return make_cstring(text);
+}
+
+SableString *sable_string_from_uint(uint64_t value) {
+    return string_from_magnitude(value, false);
+}
+
+// BF16, a float's top sixteen bits, the way F16 is written.
+static int format_bf16(float value, char *text) {
+    return format_narrow(value, 8, -126, text);
+}
+
+SableString *sable_string_from_bf16(float value) {
+    char text[FLOAT_TEXT];
+    return sable_string_from_ascii(text, format_bf16(value, text));
+}
+
+static SableString *frame_magnitude(void *memory, uint64_t magnitude, bool negative) {
+    int length = count_digits(magnitude) + negative;
+    SableString *string = sable_string_in_frame(memory, length);
+    write_digits(magnitude, string->bytes + length);
+    if (negative) {
+        string->bytes[0] = '-';
     }
 
-    static const float powers[] = { 1e0f, 1e1f, 1e2f, 1e3f, 1e4f, 1e5f, 1e6f, 1e7f, 1e8f, 1e9f, 1e10f };
-    if (!decimal.inexact && decimal.digits <= (uint64_t)1 << 24 && decimal.exponent >= -10 && decimal.exponent <= 10) {
-        float value = (float)decimal.digits;
-        value = decimal.exponent < 0 ? value / powers[-decimal.exponent] : value * powers[decimal.exponent];
-        *out = decimal.negative ? -value : value;
-        return true;
-    }
+    return string;
+}
 
-    uint64_t bits;
-    float value;
-    if (read_decimal_text(&decimal, &f32_format, &bits)) {
-        uint32_t half = (uint32_t)bits;
-        memcpy(&value, &half, sizeof value);
-        value = decimal.negative ? -value : value;
-    } else {
-        char buffer[256];
-        char *copy = terminated(text, length, buffer, sizeof buffer);
-        value = strtof(copy, NULL);
-        if (copy != buffer) {
-            free(copy);
-        }
-    }
+SableString *sable_string_from_int_in(void *memory, int64_t value) {
+    return frame_magnitude(memory, value < 0 ? 0 - (uint64_t)value : (uint64_t)value, value < 0);
+}
 
-    if (isinf(value)) {
-        return false;
-    }
+SableString *sable_string_from_uint_in(void *memory, uint64_t value) {
+    return frame_magnitude(memory, value, false);
+}
 
-    *out = value;
-    return true;
+static SableString *frame_text(void *memory, const char *text, int length) {
+    SableString *string = sable_string_in_frame(memory, length);
+    memcpy(string->bytes, text, (size_t)length);
+    return string;
+}
+
+SableString *sable_string_from_f64_in(void *memory, double value) {
+    char text[FLOAT_TEXT];
+    return frame_text(memory, text, format_f64(value, text));
+}
+
+// A narrower float, as the float it widens to exactly.
+SableString *sable_string_from_f32_in(void *memory, float value) {
+    char text[FLOAT_TEXT];
+    return frame_text(memory, text, format_f32(value, text));
+}
+
+SableString *sable_string_from_f16_in(void *memory, float value) {
+    char text[FLOAT_TEXT];
+    return frame_text(memory, text, format_f16(value, text));
+}
+
+SableString *sable_string_from_bf16_in(void *memory, float value) {
+    char text[FLOAT_TEXT];
+    return frame_text(memory, text, format_bf16(value, text));
 }

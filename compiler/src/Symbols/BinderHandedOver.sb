@@ -229,11 +229,23 @@ struct SoleHolder {
 }
 
 extension Binder {
+    /// Whether a type is one every task may share whatever it holds: an
+    /// '@immutable' class, as 'Mutex' is, or a '@noncopy' struct that says
+    /// nothing of what it is of, as a pool's 'Lease' is, which is given back
+    /// while what it lent may be kept (#1748). Asked of its definition.
+    static fn sharesWhatItHolds(_ type: NamedTypeSymbol) -> Bool {
+        if type.typeParameters.isEmpty {
+            return false
+        }
+
+        return type.typeKind == .Class ? Sendability.has(type, "immutable") : type.typeKind == .Struct && type.isNoncopyable && Sendability.isSendable(type)
+    }
+
     /// What the initialiser of a type that is Sendable whatever it holds is
     /// given to hold, where that is not Sendable itself: its parameters of
     /// the type's own type parameters. A closure is what its parameter says.
     static fn handedOver(_ function: FunctionSymbol, _ made: TypeSymbol) -> Int[] {
-        guard function.functionKind == .Initializer, let type = made as? NamedTypeSymbol, type.typeKind == .Class, type.isConstructed, Sendability.has(type.originalDefinition, "immutable") else {
+        guard function.functionKind == .Initializer, let type = made as? NamedTypeSymbol, type.isConstructed, Binder.sharesWhatItHolds(type.originalDefinition) else {
             return []
         }
 
@@ -254,11 +266,16 @@ extension Binder {
         if !diagnosticBag.isSuppressed, call.function.functionKind == .Initializer, !Binder.handedOver(call.function, call.type).isEmpty {
             handedOver[call.syntax] = call
         }
+
+        if !diagnosticBag.isSuppressed, !Binder.lentTo(call.function).isEmpty {
+            lentCalls[call.syntax] = call
+        }
     }
 
     /// The calls of a body that make what every task may share, given what
     /// is not Sendable: each value must be one nobody else holds (S3207).
     fn checkHandedOver(_ body: BoundNode) {
+        checkLent(body)
         let calls = handedOver
         handedOver = [:]
         for (_, call) in calls {

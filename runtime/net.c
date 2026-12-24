@@ -668,7 +668,7 @@ typedef struct Lookup {
     bool dropped;       // its caller has gone
     PlatformAddress *addresses;
     int count;          // or -1, and why
-    int failure;
+    NetFailure failure;
     bool reverse;       // the name of 'address' looked for, into 'name'
     PlatformAddress address;
     char *name;
@@ -708,7 +708,7 @@ static void lookup_main(void *argument) {
         if (!dropped) {
             PlatformAddress *addresses = NULL;
             char *name = NULL;
-            int failure = 0;
+            NetFailure failure = { NET_ERROR_OTHER, 0 };
             int count = 0;
             if (lookup->reverse) {
                 count = host_name_of(&lookup->address, &name, &failure) < 0 ? -1 : 1;
@@ -743,7 +743,7 @@ static void lookups_without_thread(void) {
 
     for (Lookup *at = lookup; at != NULL; at = at->next) {
         at->count = -1;
-        at->failure = NET_ERROR_TRY_LATER;
+        at->failure = (NetFailure) { NET_ERROR_TRY_LATER, 0 };
         at->done = true;
     }
 
@@ -811,8 +811,7 @@ int64_t sable_net_resolve(const SableString *host, int64_t family) {
 
 // The name of an IP address looked for (reverse DNS): a lookup as
 // net_resolve's, which finds one name or none. Integers alone, so that the
-// library calls it by '@extern' until the release that builds the compiler
-// knows it (#751).
+// library's '@builtin' of it needs no entry in the compiler's table.
 int64_t sable_net_resolve_name(int64_t family, int64_t high, int64_t low, int64_t scope) {
     Lookup *lookup = calloc(1, sizeof *lookup + 1);
     if (lookup == NULL) {
@@ -856,8 +855,7 @@ int64_t sable_net_resolved(int64_t handle) {
     spin_unlock(&lookups_lock);
     net_last_status = !done ? NET_WOULD_BLOCK : lookup->count < 0 ? NET_FAILED : NET_DONE;
     if (done && lookup->count < 0) {
-        net_last_failure.kind = lookup->failure;
-        net_last_failure.code = 0;
+        net_last_failure = lookup->failure;
     }
 
     return done && lookup->count > 0 ? lookup->count : 0;
@@ -866,6 +864,12 @@ int64_t sable_net_resolved(int64_t handle) {
 // One of the addresses found, kept for net_address.
 void sable_net_resolved_take(int64_t handle, int64_t index) {
     net_last_address = ((Lookup *)(intptr_t)handle)->addresses[index];
+}
+
+// The kind of a failure of the resolver's, for the tests: what it says is not
+// the machine's to provoke.
+int64_t sable_net_resolver_kind_for_tests(int64_t error, int64_t number) {
+    return resolver_failure((int)error, (int)number).kind;
 }
 
 void sable_net_resolve_end(int64_t handle) {
@@ -898,7 +902,8 @@ int64_t sable_net_interfaces(bool list) {
 }
 
 SableString *sable_net_interface_name(int64_t row) {
-    return make_string(net_interfaces[row].name, (int64_t)strlen(net_interfaces[row].name));
+    // Any bytes but a few on Linux, text or not.
+    return make_ctext(net_interfaces[row].name);
 }
 
 // A part of the row: 0 the interface's index, 1 its flags, 2 its MTU, 3 its

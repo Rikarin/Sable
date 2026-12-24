@@ -82,8 +82,12 @@ struct TestHarness {
     /// if asked; 'documented' picks whose (every file's when none).
     /// 'optLevel' is the level whose SIL passes are run (every one of them
     /// when none); 'apart' keeps each test a function of its own, inlined
-    /// nowhere, to look at what it became. TestHarness.Compile.
-    static fn compile(_ trees: SourceFile[], kind: TestKind = .Test, docExamples: Bool = false, coverage: CoverageRequest? = none, documented: ((String) -> Bool)? = none, checkExclusivity: Bool = true, debugDirectory: String? = none, optLevel: String? = none, apart: Bool = false, target: NativeTarget? = none, profile: (any SilPass)? = none, madeAgain: Bool = false, parts: UnitPartsContext? = none) -> HarnessResult {
+    /// nowhere, to look at what it became; 'only' is the qualified name of
+    /// the one test the harness has, the others being code nothing calls.
+    /// 'fuzzing' picks the fuzz targets the harness runs, numbered in their
+    /// order (every one of them when none): a program that is checked alone
+    /// where it picks none. TestHarness.Compile.
+    static fn compile(_ trees: SourceFile[], kind: TestKind = .Test, docExamples: Bool = false, coverage: CoverageRequest? = none, documented: ((String) -> Bool)? = none, checkExclusivity: Bool = true, debugDirectory: String? = none, optLevel: String? = none, apart: Bool = false, only: String? = none, target: NativeTarget? = none, profile: (any SilPass)? = none, madeAgain: Bool = false, parts: UnitPartsContext? = none, fuzzing: ((TestFunction) -> Bool)? = none) -> HarnessResult {
         var result = HarnessResult()
         var program = trees
         if docExamples {
@@ -122,9 +126,10 @@ struct TestHarness {
         var alone = program
         alone.append(contentsOf: libraryFiles)
         let checkedAlone = Compilation(alone, primary.options)
-        let tests = checkedAlone.getTestFunctions(kind)
+        let tests = checkedAlone.getTestFunctions(kind).filter { only == none || $0.qualifiedName == only! }
         // A test build replays the fuzz targets' saved inputs too.
-        let harness = TestHarness.write(tests, kind, options, kind == .Test ? checkedAlone.getTestFunctions(.Fuzz) : [])
+        let run = fuzzing.map({ tests.filter($0) }) ?? tests
+        let harness = TestHarness.write(run, kind, options, kind == .Test ? checkedAlone.getTestFunctions(.Fuzz) : [])
         var withHarness = program
         withHarness.append(contentsOf: harness)
         var files = withHarness
@@ -151,9 +156,9 @@ struct TestHarness {
         result.tests = tests
         // Until the library is known to check cleanly, it is checked and
         // lowered whole, and a build that succeeds says so (LibraryCheck).
-        // A fuzz harness is a library, lowered whole: the standard library's
-        // bodies are checked with it.
-        let check = wholeLibrary || kind == .Fuzz ? none : LibraryCheck.checkFor(compilation, withHarness)
+        // A fuzz harness is made once: checked whole then, but lowered as
+        // below, which does not say that the library lowers cleanly.
+        let check = wholeLibrary ? none : LibraryCheck.checkFor(compilation, withHarness)
         let standard = madeAgain ? check?.files : check?.skipped
         result.programChecks += 1
         let harnessErrors = TestHarness.errors(compilation, primary, standard)
@@ -171,6 +176,10 @@ struct TestHarness {
             result.warnings.append(contentsOf: Pipeline.warningsOf(compilation, program))
         }
 
+        if fuzzing != none && run.isEmpty {
+            return result
+        }
+
         let lowers = BuildSteps.current.begin(.Sil, counts: "functions")
         compilation.meter = lowers.meter
         defer {
@@ -180,7 +189,12 @@ struct TestHarness {
         var lowered: (silModule: SilModule, diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[])? = none
         if kind == .Fuzz {
             // A library: libFuzzer's main, or the replay one, is the C side's.
-            lowered = SilGen.lowerLibraryByFile(compilation, debugged: debugDirectory != none)
+            // Of the program, as of the standard library, only what the
+            // targets reach is lowered: compiler/fuzz's is the compiler and
+            // all its tests, and lowering what no target calls took gigabytes
+            // (#1129). What lowering alone finds wrong with the rest is
+            // 'sable check''s to say.
+            lowered = SilGen.lowerLibraryByFile(compilation, onDemand: { _ in true }, debugged: debugDirectory != none)
         } else {
             var entry: FunctionSymbol? = none
             for node in harness[harness.count - 1].root.descendantNodes() {
@@ -203,7 +217,7 @@ struct TestHarness {
         if !lowering.isEmpty {
             for (diagnostic, tree) in lowering {
                 if let file = tree {
-                    result.errors.append(LibraryGenerators.format(diagnostic, file))
+                    result.errors.append(LibraryGenerators.format(diagnostic, file, among: compilation.syntaxTrees))
                 } else {
                     result.errors.append(TestHarness.format(diagnostic, primary))
                 }
@@ -224,7 +238,7 @@ struct TestHarness {
         // Checked and lowered whole, and all well: the library checks
         // cleanly, and the harness is made again with it lowered on demand,
         // as every later one is (Pipeline.compileOnce, #750).
-        if check != none && standard == none {
+        if kind != .Fuzz && check != none && standard == none {
             check?.passed()
             return TestHarness.compile(trees, kind: kind, docExamples: docExamples, coverage: coverage, documented: documented, checkExclusivity: checkExclusivity, debugDirectory: debugDirectory, optLevel: optLevel, apart: apart, target: target, profile: profile, madeAgain: true, parts: parts)
         }
@@ -283,12 +297,14 @@ struct TestHarness {
             }
         }
 
-        // In parts, unoptimised, with no debug information and no counters
-        // (HarnessParts): only the parts a change reached are written.
-        if let context = parts, !optimised, debugDirectory == none, coverage == none, silModule.profileSites == none {
+        // In parts, with no debug information and no counters (HarnessParts):
+        // only the parts a change reached are written. A test's, unoptimised;
+        // a fuzz harness's, optimised by LLVM too (FuzzBuild.harnessOptions),
+        // each saying what another needs of it, which LLVM keeps.
+        if let context = parts, !optimised || kind == .Fuzz, debugDirectory == none, coverage == none, silModule.profileSites == none {
             context.fileHashes = HarnessParts.hashes(compilation.syntaxTrees)
             result.describes = SilPassManager.describesValues(silModule)
-            let (emitted, problem) = UnitParts.emit(silModule, context, debugDirectory: none, target: target ?? NativeTarget.host, optimised: false, sources: none, jobs: GlobalOptions.current.jobs ?? 0, timings: none, prepared: HarnessParts.asUnit)
+            let (emitted, problem) = UnitParts.emit(silModule, context, debugDirectory: none, target: target ?? NativeTarget.host, optimised: kind == .Fuzz, sources: none, jobs: GlobalOptions.current.jobs ?? 0, timings: none, prepared: HarnessParts.asUnit)
             if let wrong = problem {
                 result.errors = ["internal error: \(wrong)"]
                 return result
@@ -397,7 +413,7 @@ struct TestHarness {
         var errors: String[] = []
         for error in found {
             if let file = error.tree {
-                errors.append(LibraryGenerators.format(error.diagnostic, file))
+                errors.append(LibraryGenerators.format(error.diagnostic, file, among: compilation.syntaxTrees))
             } else {
                 errors.append(TestHarness.format(error.diagnostic, primary))
             }

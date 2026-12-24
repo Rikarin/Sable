@@ -70,11 +70,20 @@ struct FuzzOptions {
     /// A libFuzzer dictionary, or 'sable' for the language's own tokens;
     /// none for the target's own, if it has one.
     var dictionary: String? = none
+
+    /// Whether the run is told as JSON events, and '--list' and '--status'
+    /// answer in JSON.
+    var json: Bool = false
+
+    /// Where the target's harness is written, to be run by hand or under a
+    /// debugger, and whether with debug information.
+    var output: String? = none
+    var debug: Bool = false
 }
 
 /// Where one fuzz target keeps what fuzzing finds, under the program's
-/// 'target/fuzz/': '<Module.function>/corpus/', 'crashes/', 'summary.txt'
-/// and 'runs.tsv'. The builds, which serve every target, are in 'build/'.
+/// 'target/fuzz/': '<Module.function>/corpus/', 'crashes/', 'summary.txt',
+/// 'runs.tsv' and, while it is fuzzed, 'running.json'. The builds, which serve every target, are in 'build/'.
 /// FuzzLayout.
 struct FuzzLayout {
     let root: String
@@ -87,6 +96,9 @@ struct FuzzLayout {
 
     /// A line for each run (FuzzRun).
     var runs: String => Path.join(directory, "runs.tsv")
+
+    /// The run under way (FuzzRunning).
+    var running: String => Path.join(directory, "running.json")
 
     /// What 'sable fuzz --status --coverage' writes, unless told where.
     var lcov: String => Path.join(directory, "lcov.info")
@@ -205,12 +217,38 @@ struct FuzzLayout {
     }
 }
 
+/// What a fuzz build is made of once the program is compiled: where the
+/// program is, all its targets by name, those the harness runs with their
+/// numbers in it, and the harness: its parts (HarnessParts), or its module
+/// where it is compiled whole, with debug information; neither where it runs
+/// none.
+struct FuzzProgram {
+    let directory: String
+    let targetDirectory: String
+    let link: String[]
+    let targets: String[]
+    let chosen: (target: (name: String, location: String), index: Int)[]
+    var emitted: EmittedIr?
+    var parts: (part: UnitPart, ir: EmittedIr?)[]
+    let describers: String?
+    let describes: Bool
+
+    /// Whether a target it runs has a mutator of its own.
+    let mutates: Bool
+}
+
 struct FuzzCommand {
     static var usage: String => Commands.find("fuzz")!.help()
 
     /// How long one input may run before libFuzzer calls it a hang, unless
     /// '-- -timeout=' says otherwise.
     static let inputSeconds: Int = 20
+
+    /// The runtime checks a target's leaks itself (FuzzBuild.asanOptions).
+    /// libFuzzer, unless told, runs an input again to look for one, whenever
+    /// more was allocated than freed: each input, for a target that keeps
+    /// anything from one to the next (#934).
+    static let noLeaks: String = "-detect_leaks=0"
 
     /// How long one input may run in a run with these options of
     /// libFuzzer's: the last '-timeout=' of them, else 'inputSeconds'.
@@ -252,6 +290,17 @@ struct FuzzCommand {
         options.fixed = parsed.flag("fixed")
         options.lcov = parsed.value("lcov").map { NativeBuild.fullPath($0) }
         options.cobertura = parsed.value("cobertura").map { NativeBuild.fullPath($0) }
+        options.debug = parsed.flag("debug")
+        options.output = parsed.value("harness-out").map { NativeBuild.fullPath($0) }
+        options.json = GlobalOptions.current.messageFormat == "json"
+        for (_, value) in parsed.occurrences(["json"]) {
+            if let given = value, given != "-" {
+                return (options: none, error: "--json writes to standard output and takes '-' alone, not '\(given)': name the target before it")
+            }
+
+            options.json = true
+        }
+
         if let value = parsed.value("runs") {
             guard let count = FuzzCommand.digits(value), count != 0 else {
                 return (options: none, error: "--runs takes a number of inputs, not '\(value)'")
@@ -288,18 +337,26 @@ struct FuzzCommand {
         }
 
         var commands = 0
-        for asked in [options.list, options.replay, options.minimise != none, options.status, options.clean] {
+        for asked in [options.list, options.replay, options.minimise != none, options.status, options.clean, options.output != none] {
             if asked {
                 commands += 1
             }
         }
 
         if commands > 1 {
-            return (options: none, error: "--list, --replay, --minimise, --status and --clean are each a command of their own")
+            return (options: none, error: "--list, --replay, --minimise, --status, --clean and --harness-out are each a command of their own")
         }
 
         if (options.duration != none || options.runs != none || !options.seeds.isEmpty || options.dictionary != none) && commands > 0 {
             return (options: none, error: "--duration, --runs, --seeds and --dict say how to fuzz, so they go with fuzzing alone")
+        }
+
+        if options.debug && options.output == none {
+            return (options: none, error: "-g builds a harness to debug, so it goes with --harness-out")
+        }
+
+        if !parsed.occurrences(["json"]).isEmpty && (options.replay || options.minimise != none || options.clean || options.coverage || options.output != none) {
+            return (options: none, error: "--json goes with fuzzing, --list and --status")
         }
 
         if options.coverage && !options.status {
@@ -388,6 +445,7 @@ struct FuzzCommand {
             arguments.append("-timeout=\(FuzzCommand.inputSeconds)")
         }
 
+        arguments.append(FuzzCommand.noLeaks)
         arguments.append("-print_final_stats=1")
         if let file = dictionary {
             arguments.append("-dict=\(file)")
@@ -405,7 +463,7 @@ struct FuzzCommand {
     /// '<input>.min': the user's options that hold for running an input,
     /// after its own, so that theirs count. FuzzCommand.MinimiseArguments.
     static fn minimiseArguments(_ input: String, _ seconds: Int, _ extra: String[] = []) -> String[] {
-        var arguments = ["-minimize_crash=1", "-max_total_time=\(seconds)", "-timeout=\(FuzzCommand.inputSeconds)"]
+        var arguments = ["-minimize_crash=1", "-max_total_time=\(seconds)", "-timeout=\(FuzzCommand.inputSeconds)", FuzzCommand.noLeaks]
         arguments.append(contentsOf: FuzzCommand.replayOptions(extra))
         arguments.append(contentsOf: ["-exact_artifact_path=\(input).min", input])
         return arguments
@@ -467,49 +525,31 @@ struct FuzzCommand {
             return FuzzCommand.coverage(counted)
         }
 
-        // Said before anything is compiled: fuzzing and minimising are libFuzzer's.
-        let engine: FuzzEngine = FuzzBuild.hasLibFuzzer ? .LibFuzzer : .Replay
-        if engine == .Replay && !options.list && !options.replay && !options.fixed {
+        // Said before anything is compiled: fuzzing and minimising are
+        // libFuzzer's. '--harness-out' runs inputs alone, for a debugger.
+        let engine: FuzzEngine = options.output == none && FuzzBuild.hasLibFuzzer ? .LibFuzzer : .Replay
+        if engine == .Replay && !options.list && !options.replay && !options.fixed && options.output == none {
             Lines.error(FuzzBuild.missingLibFuzzer(NativeBuild.compilerPath, NativeBuild.compilerVersion, NativeBuild.host))
             return 1
         }
 
-        if engine == .Replay && (options.replay || options.fixed) && !FuzzBuild.hasSanitizers {
+        if engine == .Replay && !options.list && !FuzzBuild.hasSanitizers {
             Lines.error("sable fuzz: '\(NativeBuild.compilerPath)' cannot link -fsanitize=address,undefined, which the replay build is made with; set CC to a clang that has its sanitizers")
             return 1
         }
 
-        guard let program = HarnessPrograms.of(options.files, [], optimise: false) else {
+        guard var program = FuzzCommand.compiled(options, engine) else {
             return 1
         }
 
-        let result = TestHarness.compile(program.trees, kind: .Fuzz)
-        for warning in result.warnings {
-            Lines.error(warning)
-            Lines.error("")
-        }
-
-        if !result.succeeded {
-            for problem in result.errors {
-                Lines.error(problem)
-                Lines.error("")
-            }
-
-            DiagnosticDocs.writeHint(result.errors)
-            return 1
-        }
-
-        let targets = result.tests
-        var chosen: (target: TestFunction, index: Int)[] = []
-        for i in 0..<targets.count {
-            if options.target == none || targets[i].qualifiedName.contains(options.target!) {
-                chosen.append((target: targets[i], index: i))
-            }
-        }
-
+        let chosen = program.chosen
         if options.list {
             for (target, _) in chosen {
-                Lines.out("\(target.qualifiedName): fuzz (\(target.location))")
+                Lines.out(options.json ? FuzzCommand.listed(target.name, target.location) : "\(target.name): fuzz (\(target.location))")
+            }
+
+            if options.json {
+                return 0
             }
 
             Lines.out(chosen.count == 1 ? "1 fuzz target" : "\(chosen.count) fuzz targets")
@@ -517,34 +557,36 @@ struct FuzzCommand {
         }
 
         if chosen.isEmpty {
-            if targets.isEmpty {
+            if program.targets.isEmpty {
                 Lines.error("sable fuzz: the program has no @fuzz functions")
             } else {
-                Lines.error("sable fuzz: no fuzz target is called '\(options.target ?? "")'; there are \(targets.map { $0.qualifiedName }.joined(separator: ", "))")
+                Lines.error("sable fuzz: no fuzz target is called '\(options.target ?? "")'; there are \(program.targets.joined(separator: ", "))")
             }
 
             return 1
         }
 
-        if !options.replay && !options.fixed && chosen.count > 1 && (options.minimise != none || (options.duration == none && options.runs == none)) {
-            let what = options.minimise == none ? "fuzzing with no --duration" : "minimising"
+        if !options.replay && !options.fixed && chosen.count > 1 && (options.minimise != none || options.output != none || (options.duration == none && options.runs == none)) {
+            let what = options.output != none ? "--harness-out" : options.minimise == none ? "fuzzing with no --duration" : "minimising"
             let named = options.target == none ? "there are" : "'\(options.target!)' names"
-            Lines.error("sable fuzz: \(what) takes one target, and \(named) \(chosen.count): \(chosen.map { $0.target.qualifiedName }.joined(separator: ", "))")
+            Lines.error("sable fuzz: \(what) takes one target, and \(named) \(chosen.count): \(chosen.map { $0.target.name }.joined(separator: ", "))")
             return 1
         }
 
-        let root = FuzzLayout.of(program.targetDirectory, "").root
-        let binary = Path.join(Path.join(root, "build"), FuzzBuild.executable(engine == .LibFuzzer ? "fuzzer" : "replay"))
-        let build = FuzzBuild.build(result.emitted!, binary, engine, link: program.link)
+        if let output = options.output {
+            let build = FuzzCommand.build(&program, output, .Replay, chosen: chosen[0].index)
+            return build.succeeded ? 0 : FuzzCommand.failed(build, options, program.link)
+        }
+
+        let binary = Path.join(FuzzCommand.buildDirectory(program.targetDirectory), FuzzBuild.executable(engine == .LibFuzzer ? "fuzzer" : "replay"))
+        let build = FuzzCommand.build(&program, binary, engine)
         if !build.succeeded {
-            Lines.error("internal error: the fuzz build failed:")
-            Lines.writeError(build.output)
-            return 1
+            return FuzzCommand.failed(build, options, program.link)
         }
 
         if options.fixed {
             for (target, index) in chosen {
-                FuzzCommand.cleanFixed(.of(program.targetDirectory, target.qualifiedName), binary, engine, index, options.engineArguments)
+                FuzzCommand.cleanFixed(.of(program.targetDirectory, target.name), binary, engine, index, options.engineArguments)
             }
 
             return 0
@@ -553,7 +595,7 @@ struct FuzzCommand {
         if options.replay {
             var failed = false
             for (target, index) in chosen {
-                let (crashes, corpus) = FuzzCommand.savedInputs(program.directory, program.targetDirectory, target.qualifiedName)
+                let (crashes, corpus) = FuzzCommand.savedInputs(program.directory, program.targetDirectory, target.name)
                 var inputs = options.inputs
                 if inputs.isEmpty {
                     inputs = crashes
@@ -569,7 +611,7 @@ struct FuzzCommand {
                     }
                 }
 
-                Lines.out("\(target.qualifiedName): \(inputs.count) input\(inputs.count == 1 ? "" : "s") run, \(failures.count) fail\(failures.count == 1 ? "s" : "")")
+                Lines.out("\(target.name): \(inputs.count) input\(inputs.count == 1 ? "" : "s") run, \(failures.count) fail\(failures.count == 1 ? "s" : "")")
                 for (input, report) in failures {
                     Lines.out("  \(input): \(FuzzCommand.signature(report!))")
                 }
@@ -581,7 +623,7 @@ struct FuzzCommand {
         }
 
         if let minimised = options.minimise {
-            let code = FuzzCommand.runEngine(binary, FuzzCommand.minimiseArguments(minimised, FuzzCommand.minimiseSeconds, options.engineArguments), FuzzCommand.environment(chosen[0].index))
+            let code = FuzzCommand.runEngine(binary, FuzzCommand.minimiseArguments(minimised, FuzzCommand.minimiseSeconds, options.engineArguments), FuzzCommand.environment(chosen[0].index, fuzzing: true))
             if File.exists(minimised + ".min") {
                 Lines.out("\(minimised): minimised to \(FuzzCommand.size(minimised + ".min")) bytes, in \(minimised).min")
             } else {
@@ -591,30 +633,119 @@ struct FuzzCommand {
             return code == 0 ? 0 : 1
         }
 
-        // Ctrl-C reaches libFuzzer too, which stops and prints its numbers;
-        // this waits for it, sums up, and starts no other target.
-        let stopped = Mutex(false)
-        let registration = try? Console.onInterrupt {
-            stopped.withLock { (held: inout Bool) in
-                held = true
-            }
-        }
-
+        // Ctrl-C, or another signal to end, ends libFuzzer, which prints its
+        // numbers; this waits for it, sums up, and starts no other target.
+        // A second one ends this too.
+        Interrupts.hold()
         defer {
-            registration?.cancel()
+            Interrupts.release()
         }
 
-        var worst = 0
+        if options.json {
+            FuzzEvents.begin(chosen.count)
+        }
+
+        var failed = 0
         for (target, index) in chosen {
-            if stopped.withLock({ (held: inout Bool) in held }) {
+            if Interrupts.isAsked {
                 break
             }
 
-            let code = FuzzCommand.fuzz(binary, .of(program.targetDirectory, target.qualifiedName), index, program.directory, options)
-            worst = worst > code ? worst : code
+            if FuzzCommand.fuzz(binary, .of(program.targetDirectory, target.name), index, program.directory, options) != 0 {
+                failed += 1
+            }
         }
 
-        return worst
+        if options.json {
+            FuzzEvents.end(failed, stopped: Interrupts.isAsked)
+        }
+
+        return failed > 0 ? 1 : 0
+    }
+
+    /// The program compiled into its harness; none, having said why, where it
+    /// does not compile. Its trees, symbols and SIL go as this returns: for
+    /// the compiler's own targets they are gigabytes, which would be held
+    /// while LLVM compiles the harness and for as long as it is fuzzed
+    /// (#1129).
+    static fn compiled(_ options: FuzzOptions, _ engine: FuzzEngine) -> FuzzProgram? {
+        guard let program = HarnessPrograms.of(options.files, [], optimise: false) else {
+            return none
+        }
+
+        let parts = options.debug || options.list ? none : HarnessParts.fuzzContext(FuzzCommand.buildDirectory(program.targetDirectory), engine)
+        // The build is of the targets named alone: what no other reaches of
+        // the program is not compiled. '--list' compiles none. Its SIL is
+        // optimised, as an input of the compiler's then takes two thirds of
+        // the time (#934); not for a debugger, which looks for each variable.
+        let result = TestHarness.compile(program.trees, kind: .Fuzz, debugDirectory: options.debug ? program.directory : none, optLevel: options.debug ? none : "2", parts: parts, fuzzing: { target in
+            !options.list && (options.target == none || target.qualifiedName.contains(options.target!))
+        })
+
+        for warning in result.warnings {
+            Lines.error(warning)
+            Lines.error("")
+        }
+
+        if !result.errors.isEmpty {
+            for problem in result.errors {
+                Lines.error(problem)
+                Lines.error("")
+            }
+
+            DiagnosticDocs.writeHint(result.errors)
+            return none
+        }
+
+        var chosen: (target: (name: String, location: String), index: Int)[] = []
+        for target in result.tests {
+            if options.target == none || target.qualifiedName.contains(options.target!) {
+                chosen.append((target: (name: target.qualifiedName, location: target.location), index: chosen.count))
+            }
+        }
+
+        return FuzzProgram(directory: program.directory, targetDirectory: program.targetDirectory, link: program.link, targets: result.tests.map({ $0.qualifiedName }), chosen: chosen, emitted: result.emitted, parts: result.parts, describers: result.describers, describes: result.describes, mutates: result.tests.contains(where: { target in
+            target.mutator != none && chosen.contains(where: { $0.target.name == target.qualifiedName })
+        }))
+    }
+
+    /// Where the fuzz builds of a program are.
+    static fn buildDirectory(_ targetDirectory: String) -> String => Path.join(Path.join(targetDirectory, "fuzz"), "build")
+
+    /// Says why the harness was not built: what the program asks of its
+    /// linker and there is none of, or what went wrong. The program's trees
+    /// were let go of before the build ('compiled'), so they are read again
+    /// to say where a C function is declared.
+    static fn failed(_ build: NativeBuildResult, _ options: FuzzOptions, _ link: String[]) -> Int {
+        var linking = NativeOptions()
+        linking.linkArguments = link
+        if let program = HarnessPrograms.of(options.files, [], optimise: false), let said = LinkErrors.of(build, program.trees, linking) {
+            for error in said {
+                Lines.error(error)
+                Lines.error("")
+            }
+
+            DiagnosticDocs.writeHint(said)
+            return 1
+        }
+
+        Lines.error("internal error: the fuzz build failed:")
+        Lines.writeError(build.output)
+        return 1
+    }
+
+    /// The harness compiled and linked into 'output', and let go of.
+    static fn build(_ program: inout FuzzProgram, _ output: String, _ engine: FuzzEngine, chosen: Int? = none) -> NativeBuildResult {
+        if let whole = program.emitted {
+            program.emitted = none
+            return FuzzBuild.build(whole, output, engine, link: program.link, mutates: program.mutates, chosen: chosen, debug: true)
+        }
+
+        guard let context = HarnessParts.fuzzContext(FuzzCommand.buildDirectory(program.targetDirectory), engine) else {
+            return NativeBuildResult(false, "cannot write to \(FuzzCommand.buildDirectory(program.targetDirectory))")
+        }
+
+        return HarnessParts.buildFuzz(&program, context, output, engine, chosen: chosen)
     }
 
     /// Fuzzes one target, and sums up what it found. FuzzCommand.Fuzz.
@@ -640,16 +771,24 @@ struct FuzzCommand {
             before.insert(crash)
         }
 
-        Lines.out("fuzzing \(layout.target)")
+        if !options.json {
+            Lines.out("fuzzing \(layout.target)")
+        }
+
+        // What a run cut short left is told of still, and its failures are
+        // replayed, minimised and grouped with this one's.
+        layout.settle()
         var seeds = FuzzCommand.seeds(directory, layout.target)
         seeds.append(contentsOf: options.seeds)
-        let began = UtcDateTime.now()
-        var progress = FuzzProgress()
-        let code = FuzzCommand.runEngine(binary, FuzzCommand.engineArguments(layout, seeds, options.duration, GlobalOptions.current.jobs ?? 1, options.engineArguments, runs: options.runs, dictionary: dictionary), FuzzCommand.environment(target), watching: &progress)
-        let took = UtcDateTime.now().durationSince(began).totalNanoseconds
-        FuzzRun(began: began, seconds: took < 0 ? 0 : took / 1_000_000_000, inputs: progress.inputs, edges: progress.edges).add(to: layout.runs)
-        let summary = FuzzCommand.summarise(layout, binary, target, before, options.runs == none ? FuzzCommand.minimiseSeconds : FuzzCommand.quickMinimiseSeconds, options.engineArguments)
-        if code != 0 && summary == 0 && !layout.savedCrashes().contains(where: { !before.contains($0) }) {
+        let watch = FuzzWatch(layout, options.duration, before: before, events: options.json)
+        let code = FuzzCommand.runEngine(binary, FuzzCommand.engineArguments(layout, seeds, options.duration, GlobalOptions.current.jobs ?? 1, options.engineArguments, runs: options.runs, dictionary: dictionary), FuzzCommand.environment(target, fuzzing: true), watching: watch)
+        watch.end(Interrupts.isAsked ? .Stopped : .Whole)
+        let summary = FuzzCommand.summarise(layout, binary, target, before, options.runs == none ? FuzzCommand.minimiseSeconds : FuzzCommand.quickMinimiseSeconds, options.engineArguments, quiet: options.json)
+        if options.json {
+            FuzzEvents.finished(layout, options)
+        }
+
+        if code != 0 && !Interrupts.isAsked && summary == 0 && !layout.savedCrashes().contains(where: { !before.contains($0) }) {
             Lines.error("sable fuzz: the fuzzer of \(layout.target) ended with exit code \(code), and no input to show for it")
             return 1
         }
@@ -678,30 +817,19 @@ struct FuzzCommand {
     }
 
     /// The environment the fuzz build runs a target in: its number, and
-    /// ASan's options (asanOptions) unless ASAN_OPTIONS asks for others.
+    /// ASan's options (FuzzBuild.asanOptions; 'fuzzing' looks for an input
+    /// that fails, FuzzBuild.fuzzingAsanOptions) unless ASAN_OPTIONS asks for
+    /// others.
     /// FuzzCommand.Environment.
-    static fn environment(_ target: Int) -> (String, String)[] {
+    static fn environment(_ target: Int, fuzzing: Bool = false) -> (String, String)[] {
         var environment = [("SABLE_FUZZ_TARGET", "\(target)")]
         environment.append(contentsOf: LlvmLibrary.forPrograms)
         if (Environment.variable("ASAN_OPTIONS") ?? "").isEmpty {
-            environment.append(("ASAN_OPTIONS", FuzzCommand.asanOptions))
+            environment.append(("ASAN_OPTIONS", fuzzing ? FuzzBuild.fuzzingAsanOptions : FuzzBuild.asanOptions))
         }
 
         return environment
     }
-
-    /// ASan as a target runs under it: without its leak check (the runtime
-    /// has its own), and with less memory of its own than it keeps by
-    /// default (#939). A process runs input after input, and ASan holds
-    /// what it freed in a quarantine (256 MB by default) and every distinct
-    /// stack an allocation or a free was made from (30 frames each), which
-    /// it never lets go of: what the target itself holds stays flat, but a
-    /// process of the compiler's targets passed 2 GB within 60 inputs and
-    /// was stopped as out of memory, blamed on whichever input it was
-    /// running. What is given up: a use after free is caught only while the
-    /// block is among the last 64 MB of those freed, and a report's
-    /// stacks of where a block was made and freed have 8 frames.
-    static let asanOptions: String = "detect_leaks=0:quarantine_size_mb=64:malloc_context_size=8"
 
     static fn size(_ path: String) -> Int => (try? File.metadata(path))?.size ?? 0
 
@@ -713,8 +841,10 @@ struct FuzzCommand {
     /// slow input times out without hanging (#933). The slow inputs are
     /// said, and where they are, but fail nothing. Each replay, and the
     /// minimising, has the options of the run's 'extra' that hold for an
-    /// input. FuzzCommand.Summarise.
-    static fn summarise(_ layout: FuzzLayout, _ fuzzer: String, _ target: Int, _ before: Set<String>, _ minimiseSeconds: Int, _ extra: String[]) -> Int {
+    /// input. What each failure said is written down before any is
+    /// minimised, as one stopped by a signal may have little time.
+    /// 'quiet': 'summary.txt' alone is written. FuzzCommand.Summarise.
+    static fn summarise(_ layout: FuzzLayout, _ fuzzer: String, _ target: Int, _ before: Set<String>, _ minimiseSeconds: Int, _ extra: String[], quiet: Bool = false) -> Int {
         let inputSeconds = FuzzCommand.timeoutSeconds(extra)
         let replayOptions = FuzzCommand.replayOptions(extra)
         var others: String[] = []
@@ -755,6 +885,10 @@ struct FuzzCommand {
         }
 
         groups.sort(by: { $0.signature < $1.signature })
+        for outcome in failing {
+            _ = try? File.write(outcome.input + ".txt", outcome.report!)
+        }
+
         for group in groups {
             text.append("\n  \(group.signature)")
 
@@ -773,13 +907,12 @@ struct FuzzCommand {
                 minimise = candidates.first?.input
             }
 
-            for (input, report) in group.inputs {
+            for (input, _) in group.inputs {
                 let name = Path.fileName(input)
                 if input == minimise {
-                    _ = FuzzCommand.runEngine(fuzzer, FuzzCommand.minimiseArguments(input, minimiseSeconds, extra), FuzzCommand.environment(target), quiet: true)
+                    _ = FuzzCommand.runEngine(fuzzer, FuzzCommand.minimiseArguments(input, minimiseSeconds, extra), FuzzCommand.environment(target, fuzzing: true), quiet: true)
                 }
 
-                _ = try? File.write(input + ".txt", report!)
                 let minimised = File.exists(input + ".min") ? ", minimised to \(FuzzCommand.size(input + ".min")) bytes in \(name).min" : ""
                 let hangs = timeouts.contains(input) ? ", hangs again replayed by itself, stopped after \(inputSeconds) s" : ""
                 text.append("\n    \(name)\(before.contains(input) ? "" : " (new)"): \(FuzzCommand.size(input)) bytes\(minimised)\(hangs)")
@@ -809,9 +942,12 @@ struct FuzzCommand {
         text.append("\n")
         let summary = text.build()
         _ = try? File.write(layout.summary, summary)
-        Lines.out("")
-        Lines.write(summary)
-        Lines.out("kept under \(layout.directory)")
+        if !quiet {
+            Lines.out("")
+            Lines.write(summary)
+            Lines.out("kept under \(layout.directory)")
+        }
+
         return failing.isEmpty ? 0 : 1
     }
 
@@ -921,7 +1057,8 @@ struct FuzzCommand {
             #else
             let artifactPrefix = "-artifact_prefix=\(artifacts.path)/"
             #endif
-            var given = options
+            var given = [FuzzCommand.noLeaks]
+            given.append(contentsOf: options)
             given.append(contentsOf: ["-timeout=\(seconds)", artifactPrefix, input])
             let arguments = given
             let done = try Thread.blockOn {
@@ -1046,14 +1183,31 @@ struct FuzzCommand {
         return command
     }
 
-    /// Runs the fuzz build to fuzz, its output to this console, its progress
-    /// read from what it writes to standard error; gives its exit code.
-    static fn runEngine(_ program: String, _ arguments: String[], _ environment: (String, String)[], watching progress: inout FuzzProgress) -> Int {
+    /// Runs the fuzz build to fuzz, its output to this console, followed by
+    /// 'watch' from what it writes to standard error; gives its exit code.
+    /// Where 'sable' is killed, the fuzzer ends with it.
+    static fn runEngine(_ program: String, _ arguments: String[], _ environment: (String, String)[], watching watch: FuzzWatch) -> Int {
         NativeBuild.logCommand(program, arguments)
         do {
-            let (status, seen) = try Thread.blockOn {
-                var seen = FuzzProgress()
-                let child = try FuzzCommand.engine(program, arguments, environment).stderr(.Piped).spawn()
+            let status = try Thread.blockOn {
+                let child = try Interrupts.endingWithThis(FuzzCommand.engine(program, arguments, environment), tree: true).stderr(.Piped).spawn()
+                watch.begin()
+                let ticking = Task.detached {
+                    while true {
+                        do {
+                            try await Task.sleep(for: FuzzWatch.period)
+                        } catch {
+                            return
+                        }
+
+                        watch.tick()
+                    }
+                }
+
+                defer {
+                    ticking.cancel()
+                }
+
                 var line: U8[] = []
                 while true {
                     let bytes = try await child.stderr!.read(upTo: 65536)
@@ -1061,7 +1215,7 @@ struct FuzzCommand {
                         line.append(byte)
                         if byte == 10 {
                             let text = String.fromUtf8Lossy(line)
-                            seen.see(text)
+                            watch.see(text)
                             Lines.writeError(text)
                             line.clear()
                         }
@@ -1076,10 +1230,11 @@ struct FuzzCommand {
                     Lines.writeError(.fromUtf8Lossy(line))
                 }
 
-                return (try await child.wait(), seen)
+                ticking.cancel()
+                await ticking.value
+                return try await child.wait()
             }
 
-            progress = seen
             return status.shellStatus
         } catch {
             BuildCommand.fail("sable: cannot run '\(program)': \(error)")

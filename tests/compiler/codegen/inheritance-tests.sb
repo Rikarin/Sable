@@ -697,3 +697,417 @@ fn main() {
     let hm: () -> A = H().me
     print("\(h()) \(hm().n)")
 }
+//=== a-closure-reads-what-self-inherits
+// Named alone, and first in the closure: its 'self' is the subclass's all
+// the same, not the class's the member is of (#1768).
+module Test
+
+import Sable.Concurrency
+
+open class Feature {
+    var parent: String? = none
+    var count: Int = 0
+    weak var other: Feature? = none
+    lazy var made: Int = count + 100
+    var twice: Int {
+        get => count * 2
+        set { count = newValue / 2 }
+    }
+
+    init() { }
+
+    fn bump(by n: Int) -> Int {
+        count += n
+        return count
+    }
+
+    open fn name() -> String => "feature"
+
+    subscript(i: Int) -> Int {
+        get => count + i
+        set { count = newValue - i }
+    }
+}
+
+open class Middle: Feature {
+    var extra: Int = 5
+    unowned let root: Feature
+
+    init(root: Feature) {
+        self.root = root
+        super.init()
+    }
+}
+
+final class Derived: Middle {
+    let own: Int = 7
+
+    override init(root: Feature) { super.init(root: root) }
+
+    override fn name() -> String => "derived"
+
+    // The first use in each closure is of a member inherited.
+    fn reads() -> String {
+        let say = { "\(parent ?? "none") \(count) \(extra) \(own)" }
+        return say()
+    }
+
+    fn writes() -> Int {
+        let set = { (n: Int) in
+            count = n
+            parent = "set"
+            twice = twice + 2
+        }
+        set(20)
+        return count
+    }
+
+    fn calls() -> Int {
+        let call = { bump(by: 1) + extra + own }
+        return call()
+    }
+
+    fn names() -> String {
+        let call = { "\(name()) \(self.name())" }
+        return call()
+    }
+
+    fn method() -> (Int) -> Int {
+        return bump
+    }
+
+    fn places() -> Int {
+        let place = { self[3] }
+        let store = { self[3] = 50 }
+        store()
+        return place()
+    }
+
+    fn held() -> String {
+        other = root
+        let far = { root.count }
+        let near = { other?.count ?? -1 }
+        let ask = { "\(made) \(own)" }
+        return "\(near()) \(far()) \(ask())"
+    }
+
+    fn local() -> Int {
+        fn inner() -> Int {
+            count += 1
+            return count + own
+        }
+
+        return inner() + inner()
+    }
+
+    fn nested() -> Int {
+        let outer = {
+            let inner = { count + own }
+            return inner() + extra
+        }
+        return outer()
+    }
+
+    fn weakly() -> Int {
+        let ask = [weak self] {
+            guard let self else { return -1 }
+            return count + self.own
+        }
+        let sure = [unowned self] { count + own }
+        let strong = [self] { count + own }
+        return ask() + sure() + strong()
+    }
+
+    async fn later() -> Int {
+        let ask: async () -> Int = {
+            await Task.yield()
+            return count + own
+        }
+        return await ask()
+    }
+
+    var worked: Int {
+        get {
+            let ask = { count + own }
+            return ask()
+        }
+        set {
+            let put = { count = newValue }
+            put()
+        }
+    }
+
+    subscript(at i: Int) -> Int {
+        get {
+            let ask = { count + i }
+            return ask()
+        }
+    }
+}
+
+open class Holder<T> {
+    var item: T
+    var items: T[] = []
+
+    init(_ item: T) { self.item = item }
+
+    fn add(_ more: T) -> Int {
+        items.append(more)
+        return items.count
+    }
+}
+
+final class Words: Holder<String> {
+    let own = 1
+
+    fn all() -> String {
+        let say = { item + "!" }
+        let more = { add("b") + own }
+        return "\(say()) \(more()) \(items.count)"
+    }
+}
+
+final class Pairs<A>: Holder<(A, Int)> {
+    fn second() -> Int {
+        let ask = { item.1 }
+        return ask()
+    }
+
+    fn first() -> A {
+        let ask = { item.0 }
+        return ask()
+    }
+}
+
+async fn main() {
+    let root = Feature()
+    root.count = 3
+    let one = Derived(root: root)
+    print(one.reads())
+    print(one.writes())
+    print(one.calls())
+    print(one.names())
+    print(one.method()(4))
+    print(one.places())
+    print(one.held())
+    print(one.local())
+    print(one.nested())
+    print(one.weakly())
+    print(await one.later())
+    one.worked = 9
+    print("\(one.worked) \(one[at: 5])")
+    print(Words("a").all())
+    let pair = Pairs(("x", 4))
+    print("\(pair.first()) \(pair.second())")
+}
+//=== super-in-a-closure-is-the-objects-it-captured
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1783: refused, "SIL lowering does not handle the expression 'super'".
+// '[weak self]' holds the object no more by 'super' than by 'self'.
+module Test
+
+open class Base<T: Hashable> {
+    var stored: Int = 3
+    var items: Int[] = [1, 2, 3]
+    let given: T
+
+    init(given: T) { self.given = given }
+
+    open fn name() -> String => "base \(given)"
+    open fn twice(_ n: Int) -> Int => n * 2
+    open fn later(_ n: Int) async -> Int {
+        await Task.yield()
+        return n + 1
+    }
+    open var size: Int {
+        get => stored
+        set { stored = newValue }
+    }
+    open subscript(i: Int) -> Int {
+        get => items[i]
+        set { items[i] = newValue }
+    }
+}
+
+open class Middle: Base<String> {
+    override fn twice(_ n: Int) -> Int => super.twice(n) + 1
+}
+
+final class Derived: Middle {
+    let own: Int = 7
+
+    override fn name() -> String => "derived"
+    override fn twice(_ n: Int) -> Int => 0
+    override fn later(_ n: Int) async -> Int => 0
+    override var size: Int {
+        get => -1
+        set { }
+    }
+    override subscript(i: Int) -> Int {
+        get => -1
+        set { }
+    }
+
+    fn method() -> String {
+        let ask = { "\(super.name()) \(self.name()) \(own)" }
+        return ask()
+    }
+
+    fn property() -> String {
+        let ask = { () in
+            super.size += 4
+            super.size = super.size + 1
+            return super.size
+        }
+        return "\(ask()) \(size) \({ super.stored }())"
+    }
+
+    fn element() -> Int {
+        let ask = { () in
+            super[1] = 20
+            super[1] += 1
+            return super[1] + super[0]
+        }
+        return ask()
+    }
+
+    fn nested() -> Int {
+        let outer = { () in
+            let inner = { super.twice(4) }
+            return inner() + super.twice(1)
+        }
+        return outer()
+    }
+
+    fn local(_ n: Int) -> Int {
+        fn below(_ n: Int) -> Int => n == 0 ? 0 : super.twice(n) + below(n - 1)
+        return below(n)
+    }
+
+    fn reference() -> Int {
+        let ask = { () in
+            let f = super.twice
+            return f(10)
+        }
+        return ask()
+    }
+
+    fn escaping() -> () -> String => { super.name() }
+
+    fn waits() async -> Int {
+        let ask = { () async in await super.later(5) }
+        return await ask()
+    }
+
+    fn weakly() -> () -> String {
+        return [weak self] {
+            guard let self else { return "gone" }
+            return super.name()
+        }
+    }
+
+    fn unownedly() -> () -> Int => [unowned self] { super.twice(3) + own }
+    fn strongly() -> () -> Int => [self] { super.twice(3) + own }
+
+    var lazily: String { get { return [1, 2].map { "\(super.twice($0))" }.joined(separator: ",") } }
+
+    deinit { print("gone \({ super.twice(2) }())") }
+}
+
+fn main() async {
+    var kept: () -> String = { "" }
+    do {
+        let it = Derived(given: "x")
+        print(it.method())
+        print(it.property())
+        print(it.element())
+        print(it.nested())
+        print(it.local(3))
+        print(it.reference())
+        print(it.escaping()())
+        print(await it.waits())
+        kept = it.weakly()
+        print(kept())
+        print("\(it.unownedly()()) \(it.strongly()())")
+        print(it.lazily)
+    }
+
+    print(kept())
+}
+//=== super-in-a-static-member-is-the-superclass
+//@ agree: interpret
+// #1786: of no object, it reaches the static members alone; one that gives
+// 'Self' gives this class, not the superclass.
+module Main
+
+import Sable.Concurrency
+
+open class Base {
+    required init() { }
+    open fn name() -> String => "base"
+    static fn make() -> String => "made"
+    static fn twice(_ x: Int) -> Int => x * 2
+    static fn same<T>(_ x: T) -> T => x
+    static fn asks(_ f: () throws -> Int) rethrows -> Int => try f()
+    static fn new() -> Self => Self()
+    static let limit: Int = 3
+    static var level: Int {
+        get => 4
+        set { print("level \(newValue)") }
+    }
+    static subscript(key k: Int) -> Int {
+        get => k * 100
+        set { print("\(k) is \(newValue)") }
+    }
+
+    // One of each kind, of one name.
+    static fn both() -> String => "static"
+    open fn both() -> String => "instance"
+}
+
+open class Middle<T>: Base {
+    required init() { super.init() }
+    static fn first(_ x: T, _ y: T) -> T => x
+}
+
+final class Derived: Middle<Int> {
+    required init() { super.init() }
+    override fn name() -> String => "derived"
+    override static fn make() -> String => "re" + super.make()
+    static let kept: Int = super.limit + super.twice(4)
+    static let called: Int = { super.twice(5) }()
+    static let own: Int = twice(6)
+
+    static fn calls() -> String => "\(super.twice(1)) \(super.same("x")) \(super.first(7, 8)) \(super.asks({ 9 })) \(super.both())"
+    static fn values() -> String {
+        let f = super.twice
+        let g = super.first
+        let h: (() throws -> Int) throws -> Int = super.asks
+        return "\([1, 2].map(super.twice)) \(f(3)) \(g(4, 5)) \((try? h({ 6 })) ?? 0)"
+    }
+    static fn closures() -> String {
+        fn local(_ x: Int = super.limit) -> Int => super.twice(x)
+        let nested = { () -> Int in return { super.limit }() }
+        return "\(local()) \(nested())"
+    }
+    static fn stores() {
+        super.level = 5
+        super[key: 2] = super[key: 1]
+    }
+    static fn task() async -> Int => await Task.spawn { super.twice(10) }.value
+    static fn made() -> String => "\(super.new().name()) \(Base.new().name())"
+    fn instance() -> String => super.both()
+}
+
+fn main() async {
+    print(Derived.make())
+    print("\(Derived.kept) \(Derived.called) \(Derived.own)")
+    print(Derived.calls())
+    print(Derived.values())
+    print(Derived.closures())
+    Derived.stores()
+    print(await Derived.task())
+    print(Derived.made())
+    print(Derived().instance())
+}

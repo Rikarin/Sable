@@ -120,6 +120,11 @@ final class NameUses {
     /// Files of the same package that are compiled apart from the run's.
     let elsewhere: SourceFile[]
 
+    /// For a module checked by itself, what the program's later ones say
+    /// (Lints.runApart), and whether a lint asked what that does not.
+    var later: LaterModules? = none
+    var isInDoubt: Bool = false
+
     init(linted: SourceFile[] = [], elsewhere: SourceFile[] = []) {
         self.elsewhere = elsewhere
         for tree in linted {
@@ -135,7 +140,9 @@ final class NameUses {
         }
 
         var found: Dictionary<Symbol, NamedTypeSymbol[]> = [:]
-        for tree in compilation.syntaxTrees {
+        // A module checked by itself is linted for its own classes: those
+        // of a module it imports derive from none of them.
+        for tree in compilation.syntaxTrees where later == none || !compilation.isFromInterface(tree) {
             // The standard library's classes are below the program's nowhere,
             // so its files are looked at where the run is the library's.
             if tree.workspace == "sable" && !linted.contains(tree) {
@@ -216,6 +223,25 @@ final class NameUses {
             }
         }
 
+        // Nor what one in a module checked after this names, but that it is
+        // none of what is this module's alone, which it does not see. Only
+        // the names this module writes too are asked about.
+        for tree in later?.importers[moduleName] ?? [] {
+            // Its nodes are not kept.
+            for token in SourceFile(tree.path, tree.parsed).root.descendantTokens() {
+                BodyFacts.addNames(token.leadingTrivia, &index.inactive)
+                BodyFacts.addNames(token.trailingTrivia, &index.inactive)
+                guard let kind = SableKind.of(token.kind), kind == .IdentifierToken || SyntaxFacts.isKeyword(kind), index.places[token.name] != none else {
+                    continue
+                }
+
+                index.written.insert(token.name)
+                if UnusedDeclarations.isUnasked(token) {
+                    index.places[token.name, default: []].append(NamePlace(unseen: tree, token))
+                }
+            }
+        }
+
         return index
     }
 }
@@ -228,6 +254,10 @@ final class NameIndex {
     /// The names written where the run does not see what they name: in the
     /// code an '#if' leaves out, and in the package's files compiled apart.
     var inactive: Set<String> = Set()
+
+    /// Of the names in 'places', those a module checked after this writes
+    /// (LaterModules).
+    var written: Set<String> = Set()
 
     init() { }
 }
@@ -248,6 +278,15 @@ final class NamePlace {
         self.tree = tree
         self.token = token
         self.whole = whole
+    }
+
+    /// One in a file the run's compilation does not have: what it names is
+    /// not asked.
+    init(unseen tree: SourceFile, _ token: SyntaxToken) {
+        self.tree = tree
+        self.token = token
+        whole = false
+        asked = true
     }
 
     fn symbol(_ compilation: Compilation) -> Symbol? {

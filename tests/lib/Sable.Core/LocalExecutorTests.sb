@@ -1,0 +1,627 @@
+module LocalExecutorTests
+
+// LocalExecutor and LocalTaskGroup (Sable.Core), tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Core
+//
+// The loop here is a game's in small: its frames and its time pass as the
+// tests say, so nothing depends on a clock or on which thread is quicker.
+// What a task waits for elsewhere is waited for ('turnUntil').
+
+import Sable.IO
+import Sable.Testing
+import Sable.Text
+
+// A library's frame loop, with the waits it writes itself.
+final class FrameLoop {
+    let executor = LocalExecutor()
+    let frames = WaitList()
+    var time: F64 = 0
+
+    fn nextFrame() async throws(CancellationError) {
+        await frames.parkCancellably()
+        try Task.checkCancellation()
+    }
+
+    fn seconds(_ duration: F64) async throws(CancellationError) {
+        let end = time + duration
+        while time < end {
+            try await nextFrame()
+        }
+    }
+
+    fn turn(_ passed: F64 = 1) {
+        time += passed
+        frames.wakeAll()
+        executor.runReady()
+    }
+
+    // Frames until the task has finished, each once something is ready.
+    fn turnUntil<T: Sendable>(_ task: Task<T>) async -> T {
+        while !task.isFinished {
+            await executor.waitUntilReady()
+            executor.runReady()
+        }
+
+        return await task.value
+    }
+}
+
+// An object of the frame's: not Sendable.
+final class Door {
+    let loop: FrameLoop
+    let tasks: LocalTaskGroup
+    var height = 0
+    var log: String[] = []
+
+    init(_ loop: FrameLoop) {
+        self.loop = loop
+        tasks = LocalTaskGroup(on: loop.executor)
+    }
+
+    fn open() async throws(CancellationError) -> Int {
+        try await loop.seconds(2)
+        let hit = try await aim()
+        height += hit
+        return height
+    }
+
+    // One coroutine gives another a value.
+    fn aim() async throws(CancellationError) -> Int {
+        try await loop.nextFrame()
+        return 40
+    }
+}
+
+@test
+fn aTaskRunsAtOnceUpToItsFirstWait() {
+    let loop = FrameLoop()
+    let door = Door(loop)
+    let task = loop.executor.start {
+        door.log.append("in")
+        try await loop.nextFrame()
+        door.log.append("after")
+    }
+
+    door.log.append("out")
+    expect(door.log == ["in", "out"])
+    expect(!task.isFinished && loop.executor.unfinishedCount == 1)
+    loop.turn()
+    expect(door.log == ["in", "out", "after"])
+    expect(task.isFinished && loop.executor.unfinishedCount == 0)
+}
+
+@test
+fn aTaskThatNeverWaitsHasFinishedAsStartReturns() async {
+    let executor = LocalExecutor()
+    let task = executor.start { 7 }
+    expect(task.isFinished && !executor.hasReady)
+    expect(await task.value.get() == 7)
+}
+
+@test
+fn aCoroutineWaitsForTimeAndForTheValueOfAnother() async {
+    let loop = FrameLoop()
+    let door = Door(loop)
+    let task = loop.executor.start { try await door.open() }
+    loop.turn()
+    loop.turn()
+    expect(door.height == 0 && !task.isFinished)
+    loop.turn()
+    expect(door.height == 40)
+    expect(await task.value.ok == 40)
+}
+
+@test
+fn tasksGoOnInTheOrderTheyBecameReady() {
+    let executor = LocalExecutor()
+    let lists = [WaitList(), WaitList(), WaitList()]
+    var order: Int[] = []
+    for i in 0..<3 {
+        _ = executor.start {
+            await lists[i].park()
+            order.append(i)
+        }
+    }
+
+    lists[2].wakeAll()
+    lists[0].wakeAll()
+    lists[1].wakeAll()
+    expect(order.isEmpty)
+    executor.runReady()
+    expect(order == [2, 0, 1])
+}
+
+@test
+fn oneThatWaitsForTheNextFrameGoesOnOnceAFrame() {
+    let loop = FrameLoop()
+    var turns = 0
+    let task = loop.executor.start {
+        while true {
+            try await loop.nextFrame()
+            turns += 1
+        }
+    }
+
+    for i in 1...5 {
+        loop.turn()
+        expect(turns == i)
+    }
+
+    loop.executor.runReady()
+    expect(turns == 5)
+    task.cancel()
+    loop.executor.runReady()
+    expect(task.isFinished && turns == 5)
+}
+
+@test
+fn oneMadeReadyByAnotherGoesOnInTheSameTurn() {
+    let loop = FrameLoop()
+    var log: String[] = []
+    let first = loop.executor.start {
+        try? await loop.nextFrame()
+        log.append("first")
+        return 1
+    }
+
+    _ = loop.executor.start {
+        let got = await first.value.get()
+        log.append("second \(got)")
+    }
+
+    loop.turn()
+    expect(log == ["first", "second 1"])
+}
+
+@test
+fn aYieldIsUntilTheNextTurn() {
+    let executor = LocalExecutor()
+    var steps = 0
+    let task = executor.start {
+        for _ in 0..<3 {
+            await Task.yield()
+            steps += 1
+        }
+    }
+
+    for i in 1...3 {
+        expect(executor.hasReady)
+        executor.runReady()
+        expect(steps == i)
+    }
+
+    expect(task.isFinished && !executor.hasReady)
+}
+
+@test
+fn aTaskStartedByAnotherRunsInTheMiddleOfIt() {
+    let executor = LocalExecutor()
+    var log: Int[] = []
+    _ = executor.start {
+        log.append(1)
+        _ = executor.start {
+            log.append(2)
+            await Task.yield()
+            log.append(4)
+        }
+
+        log.append(3)
+    }
+
+    expect(log == [1, 2, 3])
+    executor.runReady()
+    expect(log == [1, 2, 3, 4])
+}
+
+@test
+fn whatATaskWaitsForElsewhereComesBackToTheExecutor() async {
+    let loop = FrameLoop()
+    let door = Door(loop)
+    let task = loop.executor.start {
+        let made = await Task.spawn { 20 }.value
+        door.height += made
+        async let more = 1
+        door.height += await more
+        door.height += await Task.blocking { 300 }
+        try await Task.sleep(nanoseconds: 1)
+        door.height += await withTaskGroup(of: Int.self) { group in
+            for i in 1...4 {
+                group.spawn { i * 1000 }
+            }
+
+            var sum = 0
+            for await part in group {
+                sum += part
+            }
+
+            return sum
+        }
+
+        return door.height
+    }
+
+    expect((await loop.turnUntil(task)).ok == 10321)
+    expect(door.height == 10321)
+}
+
+@test
+fn aTaskReadsAFileAndIsBackOnTheExecutor() async throws {
+    let temporary = try Temp.directory()
+    let path = temporary.path.appending("a")
+    try File.write(path, "import")
+    let loop = FrameLoop()
+    let door = Door(loop)
+    let task = loop.executor.start {
+        let file = try AsyncFileHandle(taking: File.open(path))
+        let bytes = try await file.read(upTo: 6)
+        door.log.append(bytes == "import".utf8Bytes() ? "read" : "\(bytes)")
+        file.close()
+    }
+
+    expect((await loop.turnUntil(task)).isSuccess)
+    expect(door.log == ["read"])
+    try temporary.remove()
+}
+
+actor Bank {
+    var total = 0
+    var isOpen = false
+    let opened = WaitList()
+
+    fn add(_ n: Int) -> Int {
+        total += n
+        return total
+    }
+
+    fn addOnceOpen(_ n: Int) async throws -> Int {
+        while !isOpen {
+            await opened.park()
+        }
+
+        if n < 0 {
+            throw CancellationError()
+        }
+
+        return add(n)
+    }
+
+    fn openUp() {
+        isOpen = true
+        opened.wakeAll()
+    }
+}
+
+@test
+fn aTaskCallsAnActorAndIsBack() async {
+    let loop = FrameLoop()
+    let door = Door(loop)
+    let bank = Bank()
+    let task = loop.executor.start {
+        door.height = await bank.add(5)
+        door.height = try await bank.addOnceOpen(2)
+        door.log.append("added")
+        do {
+            _ = try await bank.addOnceOpen(-1)
+        } catch {
+            door.log.append("threw")
+        }
+    }
+
+    await bank.openUp()
+    expect((await loop.turnUntil(task)).isSuccess)
+    expect(door.height == 7 && door.log == ["added", "threw"])
+}
+
+@test
+fn aTaskOfAnActorsOwnExecutorRunsOnTheActor() async {
+    let machine = Machine()
+    expect(await machine.begin() == [1, 2])
+    expect(await machine.turn() == [1, 2, 3, 4])
+}
+
+// An actor that has an executor: its tasks are on the actor, whose code
+// runs them, and reach its state in their turn.
+actor Machine {
+    let executor = LocalExecutor()
+    let woken = WaitList()
+    var log: Int[] = []
+
+    fn note(_ n: Int) {
+        log.append(n)
+    }
+
+    fn noteLater(_ n: Int) async {
+        await woken.park()
+        log.append(n)
+    }
+
+    fn begin() -> Int[] {
+        _ = executor.start {
+            await self.note(1)
+            await self.noteLater(3)
+            await self.note(4)
+        }
+
+        log.append(2)
+        return log
+    }
+
+    fn turn() -> Int[] {
+        woken.wakeAll()
+        executor.runReady()
+        return log
+    }
+}
+
+@MainActor
+final class Screen {
+    let executor = LocalExecutor()
+    let frames = WaitList()
+    var shown = 0
+
+    fn show(_ n: Int) async {
+        await frames.park()
+        shown += n
+    }
+
+    fn run() -> Int[] {
+        var seen: Int[] = []
+        let task = executor.start {
+            await self.show(1)
+            await self.show(2)
+        }
+
+        while !task.isFinished {
+            seen.append(shown)
+            frames.wakeAll()
+            executor.runReady()
+        }
+
+        seen.append(shown)
+        return seen
+    }
+}
+
+@test
+fn codeOfTheMainActorsRunsInItsOwnExecutorsTurn() async {
+    // A loop that never waits: the main thread's queue is not looked at.
+    expect(await Screen().run() == [0, 1, 3])
+}
+
+@test
+fn aCancelledWaitEndsAndItsDefersRunInTheNextTurn() async {
+    let loop = FrameLoop()
+    let door = Door(loop)
+    let task = loop.executor.start {
+        defer {
+            door.log.append("closed")
+        }
+
+        _ = try await door.open()
+        door.log.append("never")
+    }
+
+    task.cancel()
+    expect(door.log.isEmpty && !task.isFinished)
+    loop.executor.runReady()
+    expect(door.log == ["closed"])
+    expect((await task.value).isFailure)
+}
+
+@test
+fn aCancellationFromAnotherTaskRunsNothingThere() async {
+    let loop = FrameLoop()
+    let door = Door(loop)
+    let task = loop.executor.start {
+        defer {
+            door.log.append("closed")
+        }
+
+        try await loop.seconds(100)
+    }
+
+    await Task.spawn { task.cancel() }.value
+    expect(door.log.isEmpty)
+    expect((await loop.turnUntil(task)).isFailure)
+    expect(door.log == ["closed"])
+}
+
+@test
+fn anOwnersTasksAreCancelledAndNoOthers() {
+    let loop = FrameLoop()
+    let first = Door(loop)
+    let second = Door(loop)
+    for door in [first, second] {
+        for i in 1...2 {
+            _ = door.tasks.start {
+                defer {
+                    door.log.append("end \(i)")
+                }
+
+                try await loop.seconds(3)
+                door.height += 1
+            }
+        }
+    }
+
+    loop.turn()
+    first.tasks.cancelAll()
+    expect(first.log.isEmpty && !first.tasks.isEmpty)
+    loop.executor.runReady()
+    expect(first.log == ["end 1", "end 2"] && first.tasks.isEmpty)
+    expect(second.log.isEmpty && !second.tasks.isEmpty)
+
+    // One started from now on is cancelled from the first.
+    let late = first.tasks.start { Task.isCancelled }
+    expect(late.isFinished && late.isCancellationRequested)
+    loop.turn()
+    loop.turn()
+    expect(first.height == 0 && second.height == 2 && second.tasks.isEmpty)
+}
+
+@test
+fn aGroupLetGoOfCancelsItsTasks() {
+    let loop = FrameLoop()
+    var log: String[] = []
+    var tasks: LocalTaskGroup? = LocalTaskGroup(on: loop.executor)
+    _ = loop.executor.start {
+        try await loop.nextFrame()
+        log.append("alone")
+    }
+
+    _ = tasks!.start {
+        defer {
+            log.append("ended")
+        }
+
+        try await loop.nextFrame()
+        log.append("never")
+    }
+
+    tasks = none
+    expect(log.isEmpty && loop.executor.unfinishedCount == 2)
+    loop.executor.runReady()
+    expect(log == ["ended"] && loop.executor.unfinishedCount == 1)
+    loop.turn()
+    expect(log == ["ended", "alone"])
+}
+
+@test
+fn anExecutorLetGoOfEndsItsTasksThere() {
+    let frames = WaitList()
+    var log: String[] = []
+    var executor: LocalExecutor? = LocalExecutor()
+    let task = executor!.start {
+        defer {
+            log.append("ended")
+        }
+
+        await frames.parkCancellably()
+        try Task.checkCancellation()
+        log.append("never")
+    }
+
+    let stuck = executor!.start {
+        await frames.park()
+        log.append("never")
+    }
+
+    executor = none
+    expect(log == ["ended"])
+    expect(task.isFinished && !stuck.isFinished && stuck.isCancellationRequested)
+
+    // Woken with nothing to run it.
+    frames.wakeAll()
+    expect(log == ["ended"] && !stuck.isFinished)
+}
+
+@test
+fn aWaitAllocatesNothing() {
+    let loop = FrameLoop()
+    var waits = 0
+    let task = loop.executor.start {
+        while true {
+            try await loop.nextFrame()
+            waits += 1
+        }
+    }
+
+    for _ in 0..<10 {
+        loop.turn()
+    }
+
+    let made = allocations(during: () => {
+        for _ in 0..<1000 {
+            loop.turn()
+        }
+    })
+
+    expect(waits == 1010)
+    expect(made == 0, "\(made) allocations")
+    task.cancel()
+}
+
+@test
+fn aLoopWithNothingToDoWaitsForAnArrival() async {
+    let loop = FrameLoop()
+    let gate = WaitList()
+    let arrivals = loop.executor.arrivals
+    let ticket = arrivals.ticket
+    // What an embedder's loop would be woken by.
+    let heard = Task.spawn {
+        await arrivals.park(since: ticket)
+        return true
+    }
+
+    let task = loop.executor.start { await gate.park() }
+    expect(!loop.executor.hasReady)
+    gate.wakeAll()
+    expect(loop.executor.hasReady)
+    expect(await heard.value)
+    await loop.executor.waitUntilReady()
+    loop.executor.runReady()
+    expect(task.isFinished)
+}
+
+@test
+fn waitingForAnArrivalEndsAsTheTaskIsCancelled() async {
+    let ended = await Task.limited(nanoseconds: 1) {
+        await LocalExecutor().waitUntilReady()
+        return Task.isCancelled
+    }
+
+    expect(ended == true)
+}
+
+@test
+fn aTaskHasThePriorityOfTheCodeThatStartsIt() async {
+    let got = await Task.spawn(priority: .high) {
+        let executor = LocalExecutor()
+        return await executor.start { Task.currentPriority }.value.get()
+    }.value
+
+    expect(got == .high)
+}
+
+@test
+fn twoExecutorsRunOneInTheOther() {
+    let outer = LocalExecutor()
+    let inner = LocalExecutor()
+    var log: String[] = []
+    _ = inner.start {
+        await Task.yield()
+        log.append("inner")
+    }
+
+    _ = outer.start {
+        await Task.yield()
+        inner.runReady()
+        log.append("outer")
+    }
+
+    outer.runReady()
+    expect(log == ["inner", "outer"])
+}
+
+@test
+fn anExecutorOfATaskGoesFromThreadToThreadWithIt() async {
+    let total = await Task.spawn {
+        let loop = FrameLoop()
+        let door = Door(loop)
+        let task = loop.executor.start {
+            for _ in 0..<50 {
+                try await loop.nextFrame()
+                door.height += 1
+            }
+        }
+
+        while !task.isFinished {
+            loop.turn()
+            _ = await Task.blocking { 0 }
+        }
+
+        return door.height
+    }.value
+
+    expect(total == 50)
+}

@@ -1,6 +1,7 @@
 module Sable.Web.Grpc
 
 import Sable.Concurrency
+import Sable.Diagnostics
 import Sable.IO
 import Sable.Net.Grpc
 import Sable.Net.Http
@@ -87,6 +88,8 @@ public final class GrpcMethod {
             return HttpResponse(.unsupportedMediaType, headers: HttpHeaders([HttpField("Accept", "application/grpc")]))
         }
 
+        let record = Instrumentation.isRecording ? GrpcServerRecord(request, path) : none
+
         // A stream of the client's comes when it comes.
         request.minBodyDataRate = none
         // gRPC-Web's calls are answered in their own mode, their trailers
@@ -100,7 +103,9 @@ public final class GrpcMethod {
         if let named = encoding {
             if named != "identity" && named != "gzip" {
                 var refused = headers
-                for field in GrpcStatus(.unimplemented, "the encoding '\(named)' is not supported").fields() {
+                let status = GrpcStatus(.unimplemented, "the encoding '\(named)' is not supported")
+                record?.end(status)
+                for field in status.fields() {
                     refused.add(field.name, field.value)
                 }
 
@@ -136,22 +141,11 @@ public final class GrpcMethod {
         let interceptors = options.interceptors
         unsafe {
             let work = Task.detached {
-                var status = GrpcStatus(.ok)
-                do {
-                    for interceptor in interceptors {
-                        try await interceptor.intercept(grpc)
-                    }
-
-                    try await method.run(stream, grpc)
-                } catch {
-                    if let given = error as? GrpcStatus {
-                        status = given
-                    } else {
-                        status = GrpcStatus(.unknown, error.description())
-                    }
+                if let record = record {
+                    outcome.send(await record.within { await method.answer(stream, grpc, interceptors) })
+                } else {
+                    outcome.send(await method.answer(stream, grpc, interceptors))
                 }
-
-                outcome.send(status)
             }
 
             var timer: Task<()>? = none
@@ -179,6 +173,7 @@ public final class GrpcMethod {
                 let status = await outcome.receive() ?? GrpcStatus(.unknown)
                 timer?.cancel()
                 gone.unregister()
+                record?.end(status)
                 return GrpcMethod.response(stream, status, headers, grpc, contentType)
             }
 
@@ -186,6 +181,8 @@ public final class GrpcMethod {
                 let status = await outcome.receive() ?? GrpcStatus(.unknown)
                 timer?.cancel()
                 gone.unregister()
+                // Ended first, so that it is by when the client has the status.
+                record?.end(status)
                 await stream.finish(status, grpc.responseTrailers)
             }
         }
@@ -205,6 +202,25 @@ public final class GrpcMethod {
 
         let status = stream.state.withLock { $0.status } ?? GrpcStatus(.unknown)
         return GrpcMethod.trailersOnly(status, headers, grpc)
+    }
+
+    /// The status the method ends the call with, the interceptors asked
+    /// first.
+    fn answer(_ stream: GrpcServerStream, _ context: GrpcContext, _ interceptors: (any GrpcServerInterceptor)[]) async -> GrpcStatus {
+        do {
+            for interceptor in interceptors {
+                try await interceptor.intercept(context)
+            }
+
+            try await run(stream, context)
+            return GrpcStatus(.ok)
+        } catch {
+            if let given = error as? GrpcStatus {
+                return given
+            }
+
+            return GrpcStatus(.unknown, error.description())
+        }
     }
 
     /// The response to a call of one response, once its method has ended

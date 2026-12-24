@@ -195,8 +195,12 @@ for C has no `main`: its constructor gives them their values as it is loaded,
 a static library's as the program that links it starts, a shared one's as it
 is loaded, before C first calls into it, in the same order, the library's own
 package last (#1149). Reading one
-costs nothing but the read, but for a dependency's compiled apart, which
-checks first that it was set up. Two that need each other have
+costs nothing but the read, but for a dependency's compiled apart and one with
+an `#embed` in its initial value, which check first that it was set up. Of
+these, one whose making nothing in the program could tell, as it neither
+reads, writes, waits, uses `unsafe` nor changes what others see, is made as it
+is first reached, and is not in a program that does not reach it (#1764).
+Two that need each other have
 no order, which is an error (S3411). A call through a protocol, of a method
 subclasses override or of a closure counts for what it is known to reach: by
 the type of the value, or of what a global `let` holds. Where it is not known,
@@ -311,7 +315,8 @@ A protocol by its name alone is no type a value has: wherever a type is that of
 a value (a parameter, a result, a variable, a field, an element, a type
 argument), it is written `any P`, and `P` is S3068. It stands alone in a list of
 conformances, in a constraint, after `some` and after `is`. `AnyObject` is a
-type as it is.
+type as it is. In a constraint and a list of conformances it is the name alone:
+`T: some P` and `T: any P` are S3024.
 
 A tuple's labels name its elements and change nothing else: a tuple converts
 to one of the same element types, in the same order, with labels added or
@@ -404,7 +409,12 @@ written, so the names it uses are the declaration's; its generic parameters
 are what that call gives them. `fn count<E>(_ q: Deque<E> = Deque<E>())`
 called as `count()` on F64s makes a `Deque<F64>`, as does a stored field's
 initial value, `var q: Deque<E> = Deque<E>()`, left off an `S<F64>`'s
-memberwise initialiser.
+memberwise initialiser. It is worked out by the caller, before the member has
+its `self`, so a member's, an initialiser's and a subscript's name neither
+`self` nor an instance member, in a closure in it either (S3019); a type's
+static members and the module's names they do. One that depends on the instance
+is an optional parameter the body fills in, or an overload without it. A local
+function's default may name the `self` around the function.
 
 ### Ownership modifiers
 
@@ -637,8 +647,8 @@ declaration (S1016); a local `let` or `var` takes none but `async`.
 
 ### Generators
 
-A function, method, computed property or closure whose result is
-`some Sequence<T>` or `some Iterator<T>` and whose body contains `yield` is a
+A function (a local one too), method, computed property or closure whose
+result is `some Sequence<T>` or `some Iterator<T>` and whose body contains `yield` is a
 **generator**: each `yield` gives the next element, and `return` (with no
 value), or the end of the body, ends it.
 
@@ -669,7 +679,8 @@ extension Sequence {                     // for every sequence, each its own
 ```
 
 - **Lazy.** Calling it runs nothing: it captures its arguments (and `self`)
-  by value. The body runs a step at a time, as `next()` asks for each
+  by value; a closure and a local function capture what is around them as
+  any other does. The body runs a step at a time, as `next()` asks for each
   element; each `makeIterator()` starts it afresh. An `inout` or `out`
   parameter is an error (S3483) — the call has returned before the body runs.
 - **Throwing.** A generator declared `throws(E)` (bare `throws`: `any
@@ -804,7 +815,10 @@ enum cases.
   that throws part way through made nothing: the fields it had set are
   destroyed, those it had not are left alone, and no `deinit` runs.
 - Structs may conform to protocols, be generic, and nest other types.
-- `@noncopy struct` makes the type move-only and may declare `deinit`.
+- `@noncopy struct` makes the type move-only and may declare `deinit`. The
+  value is the `deinit`'s own until it ends: it may set the struct's fields,
+  call `mutating` methods of them and of the struct, and lend them `inout`.
+  What it leaves in them is destroyed after it.
 - A stored property's closure may be `@Sendable`, as a parameter's may
   (§19): what is stored in it, by an initialiser, an assignment or its
   initial value, is checked as an argument to such a parameter is, so the
@@ -871,7 +885,10 @@ public open class Document: Serializable, Equatable {
   one it inherits.
 - A subclass's own initialiser calls `super.init(…)` on every path that
   returns, or delegates with `self.init(…)` (S3143), once: not again on the
-  same path, nor in a loop. Only a superclass made with the implicit `init()`
+  same path, nor in a loop. Either is called in the initialiser's own body
+  alone, of any type (S3019): not in a method, an accessor, a `deinit` or a
+  static member, nor in a closure or a local function, which may run later or
+  twice; and neither is a value (S3020). Only a superclass made with the implicit `init()`
   may be left to it: one that never calls `super.init` has that `init()`
   called for it, before the body begins.
 - The order is the fields, then `super.init(…)`, then the rest. Each of the
@@ -900,11 +917,22 @@ public open class Document: Serializable, Equatable {
   in the closures and local functions in it, `f()` is `self.f()`, and the
   static one is `Self.f()`; in a static member, where there is no `self`, it
   is the static one.
+- `super` is the object `self` is, as its superclass: `super.f()` is the
+  superclass's own `f()`, in a closure and a local function too, and so are
+  `super.name` and `super[i]`. In a static member, a static property's initial
+  value too, there is no `self` (S3019), and `super` reaches the superclass's
+  static members alone: an instance member through it is an error (S3019). A
+  static member that gives `Self` gives this class through `super`, and the
+  superclass through the superclass's name. In an instance member a static one
+  is not reached through `super`, nor through `self` (S3039): it is `A.f()`, or
+  `Self.f()`. `super` alone is no value (S3020), and the default value of a
+  member's parameter has none (S3019), nor has a field's initial value (S6008),
+  unless it is `lazy`.
 - In a class that is not `final`, a method, a property only read or a
   subscript only read that gives `Self` (or `Self?`, `Self[]`, a tuple of
   them) gives an object of the class it is called on, a subclass's where that
   is one: `B.make()` is a `B`, for `static fn make() -> Self` of its
-  superclass `A`. In such a member `Self` is that class: `self` is one,
+  superclass `A`. One that gives `Self.Type` gives that class. In such a member `Self` is that class: `self` is one,
   `Self(…)` makes one with a `required` initialiser (S3045), and an `A` is
   not (S3004). In a parameter, a stored property and the other members of the
   class, `Self` is the class itself; in a `final` class it always is.
@@ -1224,8 +1252,8 @@ Outside `@flags` no two cases share a value (S3142).
   `==` compares them, and `p.contains(.Write)` is true when every flag of the
   argument is set. Interpolated, a value is the name of the case it is
   exactly, or else the names of the cases it is made of, least value first,
-  between ", " (`Read, Write`), with the integer its other bits are last
-  (`Read, 8`), or its integer when it has no case's bits; so is one in an
+  between " | " (`Read | Write`), with the integer its other bits are last
+  (`Read | 8`), or its integer when it has no case's bits; so is one in an
   array, an optional, a tuple or a struct that is written out: `[Read]`. A
   `match` on one needs a `default`.
 - `@derive(Equatable, Hashable, Comparable, Debug)` on an enum compares cases,
@@ -1236,7 +1264,7 @@ Outside `@flags` no two cases share a value (S3142).
 - `@derive(CaseIterable)` lists an enum's cases: `Direction.cases()` is every
   case, in declaration order, a `@flags` enum's too. `@derive(Parsable)` reads
   a case back from its name, `try Direction.parse("East")`, and a `@flags`
-  value from what interpolation writes of it, `"Read, Write"` or `"Read, 8"`
+  value from what interpolation writes of it, `"Read | Write"` or `"Read | 8"`
   (a piece may be a number), throwing `ParseError` for anything else.
 
 ### Enum or union
@@ -1437,11 +1465,18 @@ extension<Element: Equatable> Element[:] {
 
 // one element type alone
 extension U8[:] { fn toString() -> String { } }
+
+// every array of a fixed count, whatever the count
+extension<Element, N: Int> Element[N] {
+    mutating fn replaceAll(with e: Element) { for i in 0..<N { self[i] = e } }
+}
 ```
 
-- Each kind is extended on its own: `T[]` (the heap's array), `T[..]` (every
-  inline capacity), `T[:]` (every array). No size or capacity is written; a
-  `T[k]` has what `T[:]` declares. `T[k]` and `T[..k]` hold their elements inline (docs/02 §2.5): a member of
+- Each kind is extended on its own: `T[]` (the heap's array), `T[N]` (every
+  fixed count), `T[..]` (every inline capacity), `T[:]` (every array). No
+  number is written, as the members are every size's: `N` of a `T[N]` is a
+  value parameter of the extension's own, `N: Int`, whose value the members
+  may read. A `T[k]` has what `T[:]` declares too. `T[k]` and `T[..k]` hold their elements inline (docs/02 §2.5): a member of
   `T[:]` called on one is lent the elements where they are, and one that
   changes them changes the array in place.
   What `T[:]` declares, every kind has; a kind's own member of the same name
@@ -1546,11 +1581,15 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   code size in large generic trees: each type parameter stands for `any` of
   its constraints, so a value of it is passed boxed with its type's witness
   table, and a result of a type parameter is taken back out of its box as
-  the type the call gives it. The function's own type parameters must each be
-  constrained to protocols alone, with no associated types or requirements
-  mentioning `Self`; each parameter and the result must be a type parameter
-  or mention none, and none of a type parameter `inout` (S3512). Taken as a
-  value rather than called, the function is still compiled for its types.
+  the type the call gives it. Where a constraint has static members or
+  initialisers, which no box reaches, the one copy is given the type itself
+  instead, its metadata and witness tables, and `T.name` in it is the type's
+  own. The function's own type parameters must each be constrained to
+  protocols alone, with no associated types, and no requirements mentioning
+  `Self` but static members and initialisers; each parameter and the result
+  must be a type parameter or mention none, and none of a type parameter
+  `inout` (S3512). Taken as a value rather than called, the function is still
+  compiled for its types.
 - Constraints: protocol conformance (`T: P`), class inheritance (`T: Widget`),
   same-type (`where S.Element == T`), `Sized`, `Copyable`, `Sendable`.
 - A method's `where Self: P` is asked of each call of it, and known in its
@@ -1754,7 +1793,10 @@ assignment evaluates its right side before the access begins
 (`groups[key(x), default: []].append(f(x))`), which evaluates, in the order
 they are written, an object the place is in, the indices along it and its
 own arguments, and then begins the access, as an `inout` argument's begins
-once the call's other arguments are evaluated. Only an argument passed by
+once the call's other arguments are evaluated: `f(&o.items[0], replace(o))`
+is given the element of the array `replace` leaves there, as what an
+existential, an optional or a computed property there then holds, while the
+object and the indices are those found first. Only an argument passed by
 reference, or a closure, which runs inside the call, is not evaluated
 ahead: where one could reach the receiver — it names it, or it is `self`,
 an object's or a global's and the argument does more than read a local —
@@ -1851,15 +1893,23 @@ before the right side, and the store comes last. `xs[next()] = f()` calls
 `xs[i] = advance(&i)` the element is the one `i` named before the call. (A
 tuple of places, below, has its right side evaluated first.)
 
-A compound assignment does the same, and reads the place between the two:
-`xs[next()] += f()` calls `next` once, then reads the element,
-calls `f`, and stores where it read. A target that is part of a place with
+A compound assignment does the same, and there is one rule for every place
+and every type: the object the target is in and its indices are evaluated
+once, in the order written; then the right side; then the place is read,
+changed and stored, as one access. `n += f()` adds what `f` gives to what
+`n` holds once `f` is done, `f`'s own changes to `n` among it, be `n` a
+local, a field, an element, a global or a property with accessors, and a
+number or a text. `xs[next()] += f()` calls `next` once, then `f`, and the
+element is the one `next` named, found in `xs` as `f` leaves it: `xs[0] +=
+grow(&xs)` adds to the element of the array `grow` made, and an index out of
+its range traps then, after the call. A target that is part of a place with
 accessors — a computed property, a subscript's `get` and `set`, a property
-an existential requires — is changed where that place is opened, once,
-after the right side, as an `inout` argument's access begins:
+an existential requires — is changed where that place is opened, once:
 `p.box.label += f()` calls `f`, then `box`'s getter, then its setter with
-the changed value. A whole one is the same: `p.count += f()` calls `f`, then
-the getter, then the setter.
+the changed value, and `p.count += f()` calls `f`, then the getter, then the
+setter. `f` is called only where the place is there and wanted: `o?.n +=
+f()` calls it where `o` has a value, and `a ??= f()`, which reads `a` first,
+where that is none.
 
 `_ = f()` drops what `f` gives: the value is made and destroyed, and the
 expression gives nothing. It is how the result of a function that is not
@@ -2000,6 +2050,15 @@ A generic type's record pattern may leave out its type arguments where the
 value it is matched against says them: `case Box { value: let v }` of a
 `Box<String>`, or of a `Box<String>?`.
 
+A record pattern reads properties: those of a struct, of a class (`case Node {
+item: let i }`) or an actor from inside it, its own, inherited or computed, as
+the arm could write `value.item`. Each is read once, in the order written, and
+one after a property that does not match is not read. Of a value whose type is
+not the pattern's — a superclass, an `any Shape`, a union's member — it tests
+the type first, as `case let r as Rect` does, so `case Rect { w: let w }` takes
+an `any Shape` that holds a `Rect`. Only a struct's stored properties count as
+its parts where a match is checked for what it leaves out.
+
 A literal or a range against an `Int | String` is of one of the union's
 members, and matches that member: `case 5` tests for the `Int` and then its
 value, `case "a"..."f"` for the `String`. A name (`case limit`, `0..<limit`) is
@@ -2007,6 +2066,10 @@ of the member of its type, and `P { x: 0 }` of the member `P`. A literal that
 fits several members (`5` of an `Int | F64`), or none, is an error (S6000): say
 which with a type test, `case let n as Int where n == 5`. A match on a
 `Bool | String` that has `true`, `false` and `is String` is exhaustive.
+
+A type test says what `as?` and `is` say of the same types. `case let d as Dog`
+of a `Cat`, or `case let n as Int` of a `U8`, which no value can match, is
+S3066; `case is Dog` of the `Cat`, S3241.
 
 ### Alternatives that bind
 
@@ -2168,6 +2231,12 @@ after, name the overload without a type: `Thing.init(seed:)`,
 overload of those labels is S3007; a name that is no function's is S3020.
 In a method of its type, a method named alone is `self`'s: `moved` is
 `self.moved`, as in a call.
+
+A generic function, or an initialiser of a generic type, takes its type
+arguments from the function type wanted: `[1, 2].map(Box.init)` makes a
+`Box<Int>` of each. One that `rethrows` throws, as a value, what its closures
+throw in that type: `let f: ((Int) -> Int) -> Int[] = xs.map` throws nothing,
+and a `((Int) throws -> Int) throws -> Int[]` may.
 
 ```sable
 let make = Thing.init(seed:)             // (Int) -> Thing, of several inits
@@ -2363,6 +2432,15 @@ not meet its constraints; and it gives a type's arguments back. A generic
 protocol's stands for `any Source<…>`, whose arguments it knows, and which it
 does not make.
 
+A type the program writes nowhere, `Pair<Zoo, Row>` of two types found as it
+runs, is laid out then. A generic class with a superclass, or with a stored
+closure whose type names a type parameter, is not laid out so: `instantiate`
+never gives one, be the type used elsewhere or not. A type made so conforms
+to the protocols its generic type does, where the members that conformance
+is made of can be compiled once for every type argument, as a function
+opened on a `Type` is (above); where one cannot, `isSubtype(of:)` is false
+and `as?` gives none.
+
 ```sable
 let pair = Pair.self
 let made = pair.instantiate([Int.self, String.self])!  // Pair<Int, String>
@@ -2396,7 +2474,9 @@ let m = await s.measure()
 ```
 
 So are a get-only property of `Self` and a member of an extension of `P`
-that gives `Self` back. A requirement stays out of reach through `any P`
+that gives `Self` back. An operator is called through its first operand, where
+that is `Self` and the other's type is known: `e * 4` of an `any Scales<Int>`
+whose requirement is `operator * (a: Self, b: T) -> Int`. A requirement stays out of reach through `any P`
 when a parameter mentions `Self` or an associated type (`fn same(_ other:
 Self)`, since two existentials may hold two types), when its result is made
 of one in another way (`(Self, Int)`, `Self??`, S3161), when an associated
@@ -2663,6 +2743,12 @@ fill, an alignment, a width or `?` for a type that is not `Formattable`
 ..<10         // partial, from the start
 5...          // partial, to the end
 ```
+
+A literal bound takes the other bound's type, as a literal operand does, where
+the context asks for no type of range: with `top: F32`, `0...top` and `top...9`
+are each a `ClosedRange<F32>`, in a `let` and as an argument
+(`x.clamped(to: 0...top)`). So does a bound of literals alone, `-1...top`, and
+`0...2.5` is a `ClosedRange<F64>`.
 
 A range of integers of any width (`Range` and `ClosedRange` whose bound is a
 `FixedWidthInteger`) is a random-access collection of them, so
@@ -3207,6 +3293,31 @@ awaited as the scope ends.
   there (`Mutex(Counter())`, `Mutex(Log(name))`), of nothing that others
   hold, or one moved out of a local that alone holds it, `Mutex(move book)`
   (S3207).
+- What a lock holds, it lends: a method of such a class that takes a closure
+  given a value of the class's own type parameter, as `withLock` and `read`
+  do. What that closure gives, throws or stores outside itself is Sendable, or
+  made in it of nothing it was lent; and what it puts in the lock is
+  Sendable, made there, or moved in by the capture list,
+  `m.withLock([book = move book] { $0.append(book) })` (S3207). What a
+  closure takes out whole is its own to give: one that begins
+  `let all = $0`, `$0 = []`, with nothing of `all` put back. A closure
+  that is not written in the call is `@Sendable`, or a function by its name,
+  and gives what is Sendable. `unsafe { }` round the closure vouches for it.
+- A `@noncopy` struct that is Sendable whatever its type parameter is, as a
+  pool's `Lease` is, holds nothing it says: what it lends is taken back as it
+  goes, and both rules hold for it as for such a class. `lease.value` and a
+  `ThreadLocal`'s `value`, which give the value itself, are there only where it
+  is Sendable (S3023); `withValue` lends any.
+- As both rules are of a call, a function they hold for is no value where
+  what it would take or lend is not Sendable: `let make: (Book) ->
+  Mutex<Book> = Mutex.init` is an error (S3207), and so is an actor's `init`
+  that takes what is not Sendable. A closure that calls it is checked. Nor
+  does it meet a protocol's requirement there, through which it would be
+  called unchecked: `extension Mutex: Made { }`, of a protocol with
+  `init(_ value: Held)`, needs `where Value: Sendable` (S3207).
+- A lock whose readers have the value at once, `RwLock`, and what gives one
+  value to every task that asks, `OnceCell`, `Lazy` and `AtomicReference`, are
+  Sendable only of what is Sendable.
 - An actor's `init` runs without a turn, as nobody else has the actor yet.
   Once `self` has been given to other code — a task's closure, a local, an
   argument, a method that may do so — it reaches the actor's `var`s and its
@@ -3220,6 +3331,35 @@ awaited as the scope ends.
   that lets go last: it may use the object's own stored state, whose other
   owners are gone, where that is Sendable (S3207), and nothing else of the
   main actor's.
+- **Where a task runs.** One of `Task.spawn`, `Task.detached`, a group's
+  `spawn` or `async let` runs on whichever worker thread is free, and after an
+  `await` it may be on another. An actor's code runs on its actor, `@MainActor`
+  code on the main thread; an `async` function that is neither runs where its
+  caller does. A task a `LocalExecutor` starts runs where the code that has the
+  executor is: at once, in `frame.start { … }`, up to its first wait, and
+  after that only in `frame.runReady()`, whatever thread it was woken by. As it is
+  never anywhere else, nor in the middle of other code, its closure is not
+  `@Sendable`: it may capture what is not Sendable, and a `var`. What it makes
+  itself is as anywhere: an `async let` in it is a child on the workers, whose
+  captures are Sendable. What it gives back is Sendable (S3007), as any task
+  has its handle.
+- A `LocalExecutor` is itself not Sendable, so it stays with who has it, an
+  actor, the main actor or one task: no other captures it (S3236), is given it
+  (S3207) or finds it in a global (S3211). Where the compiler does not see it,
+  through a lock it is kept in or `unsafe`, starting or running tasks from
+  elsewhere while some are unfinished traps.
+
+```sable
+let frame = LocalExecutor()
+let opening = LocalTaskGroup(on: frame)      // those of one owner
+_ = opening.start { try await door.open() }  // 'door' need not be Sendable
+while running {
+    frames.wakeAll()                         // a WaitList 'nextFrame()' parks in
+    frame.runReady()                         // here, in the order they became ready
+}
+opening.cancelAll()                          // their waits end, in the next runReady()
+```
+
 - `for await x in stream { }` iterates an `AsyncSequence`; `for try await`
   one whose Failure is not Never.
 
@@ -3550,7 +3690,9 @@ unsafe {
 ```
 
 Where a value is wanted, an `unsafe` block gives its last line, as an `if`'s
-branch does: `let first = unsafe { p.load(as: U8.self) }`.
+branch does: `let first = unsafe { p.load(as: U8.self) }`. So does one that
+is the whole body of a closure, `{ unsafe { $0.load() } }`, or the last
+statement of a block that gives a value.
 
 Sable.Core's raw memory: `RawPtr<T>`, an address and the type of what is
 there (`RawPtr<Opaque>` for C's `void *`), and `NonNull<T>`, one that is not
@@ -3624,7 +3766,8 @@ public fn entry(_ argc: CInt, _ argv: RawPtr<RawPtr<CChar>>) -> CInt { return 0 
 `@export("name")` alone takes the language to be C. Either is a function of
 the module, not generic, not `async`, not throwing; an `@extern` one has no
 body (S3223). What crosses is passed by value and must be something C has the
-same way — an integer type, `F32`, `F64`, `Bool`, a `RawPtr`, a `@flags`
+same way — an integer type (`I128` and `U128` are clang's `__int128`), `F32`,
+`F64`, `Bool`, a `RawPtr`, a `@flags`
 enum (the integer it is), or a struct of those, which is passed as the
 platform's C passes the struct of the same fields (S3224). An inline array
 in a struct (C's `float color[4]`, `CFloat[4]`) is C's array there, and is

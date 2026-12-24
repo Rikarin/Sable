@@ -343,7 +343,7 @@ extension SilGen {
             return false
         }
 
-        return SilBuiltins.find("cmp_eq_\(loweredType.description)") != none && SilBuiltins.find("string_from_\(loweredType.description)") != none
+        return SilBuiltins.find("cmp_eq_\(loweredType.description)") != none && SilBuiltins.hasText(loweredType)
     }
 
     /// What 'Reflect.kind' says of a type.
@@ -452,7 +452,15 @@ extension SilGen {
             var parts: ReflectedPart[] = []
             for stored in storedParts(type as! NamedTypeSymbol) {
                 let index = structType.fieldIndex(stored.fieldSymbol.name)
-                parts.append(ReflectedPart(stored.fieldSymbol.displayName, stored.type, { x in (value: x.emit(StructExtractInst(value, index)), owned: false) }))
+                let fieldType = structType.fields[index].type
+                parts.append(ReflectedPart(stored.fieldSymbol.displayName, stored.type, { x in
+                    let extracted = x.emit(StructExtractInst(value, index))
+                    if fieldType is WeakStorageType || fieldType is UnownedStorageType {
+                        return (value: self.declaredValue(SilGen.outOfField(extracted, { x.emit($0) }), stored.type, self.errorPlace, { x.emit($0) }), owned: true)
+                    }
+
+                    return (value: extracted, owned: false)
+                }))
             }
 
             arm(ReflectedArm(none, parts))
@@ -788,6 +796,33 @@ extension SilGen {
         return s.emit(EnumInst(optional, optional.caseIndex("Some"), boxed))
     }
 
+    /// The function that writes a number's text (SilBuiltins.textWriter), or
+    /// none of a type not a number.
+    fn textWriter(_ type: SilType) -> FunctionRefInst? {
+        guard let name = SilBuiltins.textWriter(type), let runtime = core.unit.type(named: "Runtime") else {
+            return none
+        }
+
+        for member in runtime.members(named: name) {
+            if let writer = member as? FunctionSymbol, let lowered = names[writer],
+                let signature = silModule.find(lowered)?.type ?? external(lowered) ?? signatureOf(writer, compilation.syntaxTrees[0].root, .empty) {
+                return FunctionRefInst(lowered, signature)
+            }
+        }
+
+        return none
+    }
+
+    /// A number's text, a Bool's or a Char's.
+    fn textOf(_ s: Synthesis, _ value: SilValue) -> SilValue {
+        var operands = [value]
+        if let writer = textWriter(value.type) {
+            operands.append(s.emit(writer))
+        }
+
+        return s.emit(BuiltinInst(SilBuiltins.textPrefix + value.type.description, .string, operands))
+    }
+
     /// A part written out, owned: scalars in place, anything else by its own
     /// describing function.
     fn describePart(_ s: Synthesis, _ value: SilValue, _ type: TypeSymbol, _ depth: SilValue) -> SilValue {
@@ -811,7 +846,7 @@ extension SilGen {
         }
 
         if loweredType == .char {
-            return s.join(s.join(s.text("'"), s.emit(BuiltinInst("string_from_Char", .string, [value]))), s.text("'"))
+            return s.join(s.join(s.text("'"), textOf(s, value)), s.text("'"))
         }
 
         if loweredType == .unit {
@@ -824,8 +859,8 @@ extension SilGen {
             return s.emit(ApplyInst(s.emit(FunctionRefInst(describe, SilGen.reflectorType("describe", loweredType, none))), .string, [value, s.int(0)]))
         }
 
-        if loweredType is ScalarType && SilBuiltins.find("string_from_\(loweredType.description)") != none {
-            return s.emit(BuiltinInst("string_from_\(loweredType.description)", .string, [value]))
+        if SilBuiltins.hasText(loweredType) {
+            return textOf(s, value)
         }
 
         // 'any Error': the error the object holds, as its box writes it.
@@ -862,12 +897,14 @@ extension SilGen {
     }
 
     /// A '@flags' enum's value as the name of the case it is exactly, or
-    /// else the names of the cases it is made of, between ", " in the order
-    /// of their values ("Read, Write"), with the integer its other bits are
-    /// last ("Read, 8"), or the integer alone when no case is in it (#594).
+    /// else the names of the cases it is made of, between " | " in the
+    /// order of their values ("Read | Write"), with the integer its other
+    /// bits are last ("Read | 8"), or the integer alone when no case is in it
+    /// (#594). Not between commas: in an array, a tuple or a call's
+    /// arguments, one value of two cases would read as two values (#1715).
     /// The cases are taken greatest value first, each whose bits are all
     /// still left, as .NET's Enum.ToString takes them.
-    static fn flagsName(_ s: Synthesis, _ raw: SilValue, _ flags: NamedTypeSymbol) -> SilValue {
+    fn flagsName(_ s: Synthesis, _ raw: SilValue, _ flags: NamedTypeSymbol) -> SilValue {
         let compare = "cmp_eq_\(raw.type)"
         let joined = s.function.addBlock()
         let made = joined.addArgument(.string)
@@ -890,14 +927,14 @@ extension SilGen {
             s.block = next
         }
 
-        _ = s.emit(BranchInst(joined, [SilGen.flagsNames(s, raw, flags)]))
+        _ = s.emit(BranchInst(joined, [flagsNames(s, raw, flags)]))
         s.block = joined
         return made
     }
 
     /// The names of the cases a '@flags' value is made of, and the integer
     /// of its other bits: what 'flagsName' writes of a value no one case is.
-    static fn flagsNames(_ s: Synthesis, _ raw: SilValue, _ flags: NamedTypeSymbol) -> SilValue {
+    fn flagsNames(_ s: Synthesis, _ raw: SilValue, _ flags: NamedTypeSymbol) -> SilValue {
         let type = raw.type
         let info = SilType.integerInfo(type) ?? (bits: 64, signed: true)
 
@@ -943,7 +980,7 @@ extension SilGen {
             i -= 1
         }
 
-        // Least first, each taken name after ", " but the first.
+        // Least first, each taken name after " | " but the first.
         var text: SilValue = s.emit(StringLiteralInst(""))
         var started: SilValue = s.emit(IntegerLiteralInst(.bool, 0))
         for k in 0..<cases.count {
@@ -973,14 +1010,14 @@ extension SilGen {
         let result = finished.addArgument(.string)
         _ = s.emit(CondBranchInst(number, write, [], done, []))
         s.block = write
-        _ = s.emit(BranchInst(finished, [SilGen.appended(s, text, started, s.emit(BuiltinInst("string_from_\(type)", .string, [rest])))]))
+        _ = s.emit(BranchInst(finished, [SilGen.appended(s, text, started, textOf(s, rest))]))
         s.block = done
         _ = s.emit(BranchInst(finished, [text]))
         s.block = finished
         return result
     }
 
-    /// A piece on the end of the text, after ", " when the text has one
+    /// A piece on the end of the text, after " | " when the text has one
     /// already: both owned, and consumed.
     static fn appended(_ s: Synthesis, _ text: SilValue, _ started: SilValue, _ piece: SilValue) -> SilValue {
         let separated = s.function.addBlock()
@@ -989,10 +1026,10 @@ extension SilGen {
         let made = joined.addArgument(.string)
         _ = s.emit(CondBranchInst(started, separated, [], first, []))
         s.block = separated
-        let comma = s.emit(StringLiteralInst(", "))
-        let both = s.emit(BuiltinInst("string_concat_many", .string, [text, comma, piece]))
+        let bar = s.emit(StringLiteralInst(" | "))
+        let both = s.emit(BuiltinInst("string_concat_many", .string, [text, bar, piece]))
         _ = s.emit(DestroyValueInst(piece))
-        _ = s.emit(DestroyValueInst(comma))
+        _ = s.emit(DestroyValueInst(bar))
         _ = s.emit(DestroyValueInst(text))
         _ = s.emit(BranchInst(joined, [both]))
         s.block = first
@@ -1060,7 +1097,7 @@ extension SilGen {
     fn synthesiseDescribe(_ s: Synthesis, _ value: SilValue, _ depth: SilValue, _ type: TypeSymbol, _ shape: ReflectedShape) {
         let shown = type.toPlainString()
         if SilGen.isFlags(type, value.type) {
-            _ = s.emit(ReturnInst(SilGen.flagsName(s, value, type as! NamedTypeSymbol)))
+            _ = s.emit(ReturnInst(flagsName(s, value, type as! NamedTypeSymbol)))
             return
         }
 
@@ -1071,6 +1108,17 @@ extension SilGen {
         s.block = deep
         _ = s.emit(ReturnInst(s.text("...")))
         s.block = body
+
+        // An object a report has written out already ('expect''s, which
+        // writes each once), 'Node(...)'; never so of 'print''s.
+        if shape == .Class && value.type is ClassType {
+            let again = s.function.addBlock()
+            let first = s.function.addBlock()
+            _ = s.emit(CondBranchInst(s.emit(BuiltinInst("describe_again", .bool, [value])), again, [], first, []))
+            s.block = again
+            _ = s.emit(ReturnInst(s.text("\(shown)(...)")))
+            s.block = first
+        }
 
         if shape == .Array {
             let element = (type as! ArrayTypeSymbol).elementType
@@ -1148,29 +1196,97 @@ extension SilGen {
             }
 
             let labelled = shape != .Tuple || arm.parts.contains(where: { !SilGen.isPosition($0.name) })
-            var text = s.text(shape == .Tuple ? "(" : head + "(")
-            for i in 0..<arm.parts.count {
-                let part = arm.parts[i]
-                var label = i > 0 ? ", " : ""
-                if labelled && !SilGen.isPosition(part.name) {
-                    label = label + part.name + ": "
+            let opening = s.text(shape == .Tuple ? "(" : head + "(")
+            if arm.caseName == none && arm.parts.count > SilGen.describedAtOnce {
+                var text = opening
+                var from = 0
+                while from < arm.parts.count {
+                    let to = (from + SilGen.describedAtOnce).min(other: arm.parts.count)
+                    let few = self.partsDescriber(type, value.type, shape, from, to, labelled: labelled)
+                    let callee = s.emit(FunctionRefInst(few, SilGen.reflectorType("describe", value.type, none)))
+                    text = s.join(text, s.emit(ApplyInst(callee, .string, [value, depth])))
+                    from = to
                 }
 
-                if !label.isEmpty {
-                    text = s.join(text, s.text(label))
-                }
-
-                text = s.join(text, self.describePart(s, part, depth))
+                _ = s.emit(ReturnInst(s.join(text, s.text(")"))))
+                return
             }
 
+            let text = self.describeParts(s, opening, arm, 0, arm.parts.count, depth, labelled: labelled)
             _ = s.emit(ReturnInst(s.join(text, s.text(")"))))
         })
     }
 
+    /// The most parts of a value one function writes out: those of a struct
+    /// of more are written by several, each some of them, as the blocks of
+    /// one that wrote a thousand would be too many for LLVM to optimise with
+    /// what is live across them (LlvmCompile.mostWork, #1707).
+    static var describedAtOnce: Int => 64
+
+    /// The parts of 'arm' from 'from' up to 'to', labelled, after 'before',
+    /// which is consumed.
+    fn describeParts(_ s: Synthesis, _ before: SilValue, _ arm: ReflectedArm, _ from: Int, _ to: Int, _ depth: SilValue, labelled: Bool) -> SilValue {
+        var text = before
+        for i in from..<to {
+            let part = arm.parts[i]
+            var label = i > 0 ? ", " : ""
+            if labelled && !SilGen.isPosition(part.name) {
+                label = label + part.name + ": "
+            }
+
+            if !label.isEmpty {
+                text = s.join(text, s.text(label))
+            }
+
+            text = s.join(text, describePart(s, part, depth))
+        }
+
+        return text
+    }
+
+    /// The function that writes out some of the parts of a struct, class or
+    /// tuple of many, those from 'from' up to 'to' (describedAtOnce).
+    fn partsDescriber(_ type: TypeSymbol, _ layoutType: SilType, _ shape: ReflectedShape, _ from: Int, _ to: Int, labelled: Bool) -> String {
+        let function = someParts("describe.\(from)", type, layoutType, SilGen.reflectorType("describe", layoutType, none))
+        let s = Synthesis(function)
+        let value = s.block.addArgument(layoutType)
+        let depth = s.block.addArgument(.int)
+        forEachArm(s, value, type, shape, { arm in
+            _ = s.emit(ReturnInst(self.describeParts(s, s.text(""), arm, from, to, depth, labelled: labelled)))
+        })
+
+        return function.name
+    }
+
+    /// The function that gives what 'question' asks of some of the parts of
+    /// a struct, class or tuple of many.
+    fn partsOf(_ type: TypeSymbol, _ layoutType: SilType, _ shape: ReflectedShape, _ question: String, _ few: Range<Int>, _ site: (at: SyntaxNode, text: SourceLines)?) -> String {
+        let function = someParts("\(question).\(few.lowerBound)", type, layoutType, SilGen.reflectorType(question, layoutType, boxesType()))
+        let s = Synthesis(function)
+        synthesiseParts(s, s.block.addArgument(layoutType), type, shape, question, site, few: few)
+        return function.name
+    }
+
+    /// The function 'question' names, of some of a type's parts, to be
+    /// written.
+    fn someParts(_ question: String, _ type: TypeSymbol, _ layoutType: SilType, _ signature: FunctionType) -> SilFunction {
+        var layout: SilType? = layoutType
+        if let own = lower(type), own == layoutType {
+            layout = none
+        }
+
+        let name = reflectorName(question, type, layout)
+        let function = SilFunction(name, signature)
+        rememberReflector(question, type, layout, name)
+        _ = silModule.add(function)
+        return function
+    }
+
     /// The names, types or descriptions of a value's parts, as an array of
     /// strings; or, for 'boxes', the parts themselves, each in an 'any Any'
-    /// where one holds it.
-    fn synthesiseParts(_ s: Synthesis, _ value: SilValue, _ type: TypeSymbol, _ shape: ReflectedShape, _ question: String, _ site: (at: SyntaxNode, text: SourceLines)?) {
+    /// where one holds it. 'few': only those parts, of a struct, class or
+    /// tuple of many.
+    fn synthesiseParts(_ s: Synthesis, _ value: SilValue, _ type: TypeSymbol, _ shape: ReflectedShape, _ question: String, _ site: (at: SyntaxNode, text: SourceLines)?, few: Range<Int>? = none) {
         let zero = s.int(0)
         let result = s.function.type.result as! ArrayType
         var found: (optional: EnumType, anyAny: ExistentialTypeSymbol, site: (at: SyntaxNode, text: SourceLines))? = none
@@ -1205,7 +1321,7 @@ extension SilGen {
             let slot = s.slot(result, s.emit(BuiltinInst("array_empty", result)))
             s.loop(value, { index, item in
                 let made = partOf(item, element, {
-                    return s.emit(BuiltinInst("string_from_Int", .string, [index]))
+                    return self.textOf(s, index)
                 })
 
                 _ = s.emit(BuiltinInst("array_append", .unit, [slot, made]))
@@ -1234,7 +1350,28 @@ extension SilGen {
 
         forEachArm(s, value, type, shape, { arm in
             let slot = s.slot(result, s.emit(BuiltinInst("array_empty", result)))
-            for part in arm.parts {
+
+            // Those of many, by functions that each give some (describedAtOnce).
+            if few == none && arm.caseName == none && arm.parts.count > SilGen.describedAtOnce && question != "names" && question != "types" {
+                var from = 0
+                while from < arm.parts.count {
+                    let to = (from + SilGen.describedAtOnce).min(other: arm.parts.count)
+                    let giver = self.partsOf(type, value.type, shape, question, from..<to, site)
+                    let given = s.emit(ApplyInst(s.emit(FunctionRefInst(giver, s.function.type)), result, [value]))
+                    s.loop(given, { _, item in
+                        _ = s.emit(BuiltinInst("array_append", .unit, [slot, s.emit(CopyValueInst(item))]))
+                    })
+
+                    _ = s.emit(DestroyValueInst(given))
+                    from = to
+                }
+
+                _ = s.emit(ReturnInst(s.close(slot)))
+                return
+            }
+
+            for i in few ?? (0..<arm.parts.count) {
+                let part = arm.parts[i]
                 var made = slot
                 if question == "names" || question == "types" {
                     made = partOf(value, part.type, {

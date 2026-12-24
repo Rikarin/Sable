@@ -4211,10 +4211,10 @@ fn main() {
 // out before the call too. 'change' leaves the tree, writes the element,
 // replaces the array, empties it, writes entries, or lets go of the tree:
 // what each function reads is what the element held as it was bound.
-// 'wholeAfter' lends it to one that reads its references, 'lentOnward' to one
-// that lends it on, and 'lentInALoop' at an index not known before the call;
-// 'throughOwner' and 'taken' read an array whose changes are not followed:
-// those copy it whole, as before.
+// 'wholeAfter' lends it to one that reads its references, and 'lentInALoop'
+// at an index not known before the call: those copy it whole. 'lentOnward'
+// lends it to one that lends it on, and 'throughOwner' and 'taken' read an
+// array whose changes are not followed: those copy the parts too (#1767).
 module Test
 
 final class Tag {
@@ -4410,7 +4410,7 @@ fn main() {
 //=== an-element-lent-after-a-call-is-given-only-what-the-callee-reads-in-optimised-sil
 //@ source: an-element-lent-after-a-call-is-given-only-what-the-callee-reads
 //@ run: dump sil -O --function Test.Pass.lentAfter --function Test.Pass.lentTwice --function Test.Pass.partLent --function Test.Pass.lentInABranch --function Test.Pass.lentInALoop --function Test.Pass.wholeAfter --function Test.Pass.lentOnward --function Test.throughOwner --function Test.taken
-//@ view: grep ^sil @|alloc_stack|array_set|to \[init\]|destroy_addr
+//@ view: grep ^sil @|alloc_stack|array_set|to \[(init|assign)\]|destroy_addr
 //=== an-index-outside-an-inline-array-a-function-lent-a-part-reads-stops-in-it
 //@ agree: interpret
 // The entry 'edge' reads is copied before the call, from the first where its
@@ -5099,6 +5099,44 @@ fn main() {
 }
 //=== an-array-handed-over-has-its-elements-moved-out-of-it-optimised
 //@ source: an-array-handed-over-has-its-elements-moved-out-of-it
+//@ run: run -O2
+//@ agree: interpret -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//=== an-element-moved-out-is-not-read-earlier-on-the-same-turn
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// A closure keeps the element and the append after it keeps it again: only
+// the last takes it out of the array, the first copies it.
+module Test
+
+final class T {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+fn list(_ count: Int) -> T[] {
+    var all: T[] = []
+    for i in 0..<count {
+        all.append(T(i % 3))
+    }
+
+    return all
+}
+
+fn main() {
+    var kept: T[] = []
+    for each in list(6) {
+        if each.n != 1 && !kept.contains(where: { $0.n == each.n }) {
+            kept.append(each)
+        }
+    }
+
+    for each in kept {
+        print(each.n)
+    }
+}
+//=== an-element-moved-out-is-not-read-earlier-on-the-same-turn-optimised
+//@ source: an-element-moved-out-is-not-read-earlier-on-the-same-turn
 //@ run: run -O2
 //@ agree: interpret -O2
 //@ env: SABLE_CHECK_LEAKS=1
@@ -5932,6 +5970,273 @@ fn main() -> Int {
 //@ source: an-element-with-references-read-past-a-call-that-may-write-its-array-costs-what-one-without-does
 //@ run: dump ir -O --after-llvm --function Test.Pass.basis
 //@ view: grep -c copy\.place|sable_retain|sable_release
+//=== an-element-of-what-a-var-field-holds-has-only-what-is-read-of-it-copied
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1767: the object whose array an element is bound from is held in a 'var'
+// field, of an object or of 'self', or in an optional's. Nothing reads the
+// element's fields with references: it is read where it is while nothing
+// writes that field or the array, and else what is read of it, by this
+// function and by those it is lent to and lend it on, is copied as it is
+// bound. What is replaced frees the array, and each still reads what the
+// element held.
+module Test
+
+struct Length {
+    var value: Int = 0
+    var isSet: Bool => value != 0
+}
+
+enum Edge: Int {
+    Left = 0
+    Right = 1
+    Start = 2
+
+    var slot: Int => self as Int
+}
+
+// Plain data, and two fields with references that nothing here reads.
+struct Style {
+    var kind: Int
+    var insets: Length[9]
+    var margins: Length[9]
+    var spare: Int[12]
+    var names: String[]
+    var note: String
+}
+
+fn made(_ n: Int) -> Style {
+    var style = Style(kind: n, insets: [Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length()], margins: [Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length(), Length()], spare: [n, n, n, n, n, n, n, n, n, n, n, n], names: ["name \(n) of its own"], note: "a note of its own \(n)")
+    for i in 0..<9 {
+        style.insets[i] = Length(value: n * 10 + i)
+        style.margins[i] = Length(value: n * 100 + i)
+    }
+
+    return style
+}
+
+final class Tree {
+    var styles: Style[] = []
+
+    init(_ from: Int) {
+        for i in 0..<4 {
+            styles.append(made(from + i))
+        }
+    }
+
+    deinit {
+        unsafe { gone += 1 }
+    }
+}
+
+unsafe var gone = 0
+
+fn lost() -> Int => unsafe { gone }
+
+struct Resolution {
+    // At an index worked out of an enum, and lent on.
+    @inline(never)
+    static fn value(_ edges: Length[9], _ edge: Edge) -> Int {
+        let one = edges[edge.slot]
+        return one.isSet ? one.value : edges[8].value
+    }
+
+    @inline(never)
+    static fn onward(_ edges: Length[9], _ edge: Edge) -> Int => value(edges, edge) + edges[3].value
+
+    @inline(never)
+    static fn whole(_ style: Style, _ edge: Edge) -> Int => style.margins[edge.slot].value + style.spare[2]
+
+    @inline(never)
+    static fn entry(_ style: Style, _ k: Int) -> Int => style.margins[k & 7].value + style.kind
+
+    @inline(never)
+    static fn wholeOnward(_ style: Style, _ k: Int) -> Int => whole(style, .Right) + entry(style, k + 1)
+
+    @inline(always)
+    static fn inset(_ style: Style, _ edge: Edge, _ isTurned: Bool) -> Int {
+        if edge == .Left && isTurned {
+            return onward(style.insets, .Start)
+        }
+
+        return value(style.insets, edge)
+    }
+}
+
+final class Context {
+    var tree: Tree
+    var count = 0
+
+    init(_ tree: Tree) {
+        self.tree = tree
+    }
+}
+
+final class Pass {
+    var tree: Tree
+    var context: Context
+    var maybe: Tree?
+
+    init() {
+        tree = Tree(1)
+        context = Context(Tree(11))
+        maybe = Tree(21)
+    }
+
+    // Writes no field that holds a tree.
+    @inline(never)
+    fn count() {
+        context.count += 1
+    }
+
+    // Lets go of every tree there is.
+    @inline(never)
+    fn replace(_ isWanted: Bool) {
+        if isWanted {
+            tree = Tree(31)
+            context = Context(Tree(41))
+            maybe = none
+        }
+    }
+
+    @inline(never)
+    fn write(_ index: Int) {
+        tree.styles[index] = made(90)
+        context.tree.styles[index] = made(91)
+    }
+
+    @inline(never)
+    fn hasInsets(_ index: Int) -> Int {
+        let style = tree.styles[index]
+        let left = Resolution.inset(style, .Left, true)
+        let right = Resolution.inset(style, .Right, true)
+        return left + right
+    }
+
+    @inline(never)
+    fn deep(_ index: Int) -> Int {
+        let style = context.tree.styles[index]
+        count()
+        return Resolution.inset(style, .Right, false) + style.kind
+    }
+
+    @inline(never)
+    fn replaced(_ index: Int, _ isWanted: Bool) -> Int {
+        let style = tree.styles[index]
+        replace(isWanted)
+        return Resolution.inset(style, .Left, true) + Resolution.wholeOnward(style, index) + style.kind
+    }
+
+    @inline(never)
+    fn deepReplaced(_ index: Int, _ isWanted: Bool) -> Int {
+        let style = context.tree.styles[index]
+        replace(isWanted)
+        return Resolution.inset(style, .Right, true) + Resolution.whole(style, .Start) + style.margins[index & 7].value
+    }
+
+    @inline(never)
+    fn maybeReplaced(_ index: Int, _ isWanted: Bool) -> Int {
+        guard let held = maybe else {
+            return -1
+        }
+
+        let style = held.styles[index]
+        replace(isWanted)
+        return Resolution.whole(style, .Left) + style.kind
+    }
+
+    @inline(never)
+    fn written(_ index: Int) -> Int {
+        let style = tree.styles[index]
+        let other = context.tree.styles[index]
+        write(index)
+        return Resolution.whole(style, .Left) + Resolution.entry(other, index)
+    }
+
+    @inline(never)
+    fn turns(_ n: Int) -> Int {
+        var sum = 0
+        for i in 0..<n {
+            let style = tree.styles[i]
+            if style.kind == 2 {
+                continue
+            }
+
+            count()
+            sum += style.margins[2].value + Resolution.inset(style, .Left, i == 2)
+        }
+
+        return sum
+    }
+
+    @inline(never)
+    fn swapped(_ index: Int) -> Int {
+        replace(true)
+        return index
+    }
+
+    // The tree is let go of before its element is read.
+    @inline(never)
+    fn between(_ index: Int) -> Int {
+        let style = tree.styles[swapped(index)]
+        count()
+        return Resolution.whole(style, .Left)
+    }
+}
+
+@inline(never)
+fn chosen(_ pass: Pass, _ index: Int, _ isFirst: Bool, _ isWanted: Bool) -> Int {
+    let style = isFirst ? pass.tree.styles[index] : pass.context.tree.styles[index + 1]
+    pass.replace(isWanted)
+    return Resolution.inset(style, .Left, true) + Resolution.whole(style, .Right) + style.margins[index & 7].value + style.kind
+}
+
+struct Outer {
+    var tree: Tree
+    var sum = 0
+
+    @inline(never)
+    mutating fn add(_ index: Int, _ isWanted: Bool) {
+        let style = tree.styles[index]
+        if isWanted {
+            tree = Tree(51)
+        }
+
+        sum += Resolution.inset(style, .Left, true) + Resolution.whole(style, .Right)
+    }
+}
+
+fn main() {
+    let pass = Pass()
+    print("\(pass.hasInsets(1)) \(pass.deep(2)) \(pass.turns(4))")
+    print("\(pass.replaced(1, false)) \(pass.deepReplaced(2, false)) \(pass.maybeReplaced(3, false))")
+    print("\(pass.replaced(1, true)) \(lost())")
+    print("\(pass.deepReplaced(2, true)) \(lost()) \(pass.maybeReplaced(1, true))")
+    print("\(pass.written(3)) \(pass.written(3)) \(lost())")
+    let fresh = Pass()
+    print("\(fresh.maybeReplaced(3, true)) \(lost()) \(Pass().between(2))")
+    var outer = Outer(tree: Tree(61))
+    outer.add(1, false)
+    outer.add(1, true)
+    outer.add(1, false)
+    print(outer.sum)
+    let last = Pass()
+    print("\(chosen(last, 1, true, false)) \(chosen(last, 1, false, false)) \(chosen(last, 2, false, true)) \(chosen(last, 2, true, true)) \(lost())")
+}
+//=== an-element-of-what-a-var-field-holds-has-only-what-is-read-of-it-copied-optimised
+//@ source: an-element-of-what-a-var-field-holds-has-only-what-is-read-of-it-copied
+//@ run: run -O2
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+//=== an-element-of-what-a-var-field-holds-has-only-what-is-read-of-it-copied-in-optimised-sil
+//@ source: an-element-of-what-a-var-field-holds-has-only-what-is-read-of-it-copied
+//@ run: dump sil -O2 --function Test.Pass.hasInsets --function Test.Pass.deep --function Test.Pass.replaced --function Test.Pass.deepReplaced --function Test.Pass.maybeReplaced --function Test.Pass.written --function Test.Pass.turns --function Test.Outer.add --function Test.chosen
+//@ view: grep ^sil @|"array_get_borrowed"|"array_get"\(%\d+, %\d+\) : \$Test\.Style|copy_value|destroy_addr
+//=== an-element-of-what-a-var-field-holds-has-only-what-is-read-of-it-copied-in-optimised-ir
+//@ source: an-element-of-what-a-var-field-holds-has-only-what-is-read-of-it-copied
+//@ run: dump ir -O2 --function Test.Pass.hasInsets --function Test.Pass.deep --function Test.Pass.replaced --function Test.Pass.deepReplaced --function Test.Pass.maybeReplaced --function Test.Pass.written --function Test.Pass.turns --function Test.Outer.add --function Test.chosen
+//@ view: grep -c copy\.place
 //=== the-ways-out-of-a-large-function-end-what-they-did
 //@ agree: interpret -O2
 // 45 calls that may throw, each with an error path of its own that ends all

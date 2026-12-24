@@ -1,0 +1,111 @@
+module Sable.Net.Grpc
+
+import Sable.Diagnostics
+import Sable.Net.Http
+
+// What a gRPC client records of its calls where something listens
+// (Instrumentation), by OpenTelemetry's gRPC conventions, on the tracer and
+// meter "Sable.Net.Grpc": a client span named for the method, its context
+// sent on in the call's metadata by the instrumentation's propagator (and
+// the current baggage), and rpc.client.call.duration. A call is one,
+// however often it is tried, until its status has come. Made the first time
+// it is needed, so that a program that never records has no meter of it.
+@immutable
+final class GrpcClientTelemetry {
+    static let made: OnceCell<GrpcClientTelemetry> = OnceCell()
+
+    let tracer: Tracer
+    let duration: Histogram<F64>
+
+    init() {
+        tracer = Tracer("Sable.Net.Grpc")
+        duration = Meter("Sable.Net.Grpc").histogram(
+            "rpc.client.call.duration", unit: "s", description: "Measures the duration of an outgoing RPC.", buckets: GrpcStatusCode.durationBuckets
+        )
+    }
+
+    static fn shared() -> GrpcClientTelemetry {
+        return GrpcClientTelemetry.made.getOrInit { GrpcClientTelemetry() }
+    }
+}
+
+extension GrpcStatusCode {
+    // The buckets of a call's duration in seconds that gRPC's own metrics
+    // have (gRFC A66), as the conventions ask of both ends.
+    package static var durationBuckets: HistogramBuckets {
+        get {
+            return .Explicit(boundaries: [
+                0.0, 0.00001, 0.00005, 0.0001, 0.0003, 0.0006, 0.0008, 0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.008, 0.01, 0.013, 0.016, 0.02, 0.025,
+                0.03, 0.04, 0.05, 0.065, 0.08, 0.1, 0.13, 0.16, 0.2, 0.25, 0.3, 0.4, 0.5, 0.65, 0.8, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0,
+            ])
+        }
+    }
+}
+
+// A call being recorded, from before its request is sent to its status:
+// ended once, by the first that ends it, and cancelled where it is let go
+// of before.
+@immutable
+final class GrpcClientRecord {
+    let span: Span
+    let started: Int
+    let method: String
+    let address: String
+    let port: Int
+    let ended: Atomic<Bool> = Atomic(false)
+
+    init(_ channel: GrpcChannel, _ path: String) {
+        method = path.hasPrefix("/") ? path.slice(from: 1, to: path.count) : path
+        address = channel.address.hostname
+        port = channel.address.effectivePort ?? 0
+        span = GrpcClientTelemetry.shared().tracer.startSpan(method, kind: .Client, attributes: GrpcClientRecord.base(method, address, port))
+        started = Runtime.monotonicNanoseconds()
+    }
+
+    deinit {
+        end(GrpcStatus(.cancelled, "the call was let go of"))
+    }
+
+    static fn base(_ method: String, _ address: String, _ port: Int) -> KeyValue[] {
+        return [
+            KeyValue("rpc.system.name", "grpc"), KeyValue("rpc.method", method), KeyValue("server.address", address), KeyValue("server.port", port),
+        ]
+    }
+
+    // The call's metadata, given what carries the span and the baggage to
+    // the server.
+    fn inject(_ metadata: inout HttpHeaders) {
+        if span.context.isValid {
+            Instrumentation.propagator.inject(span.context) { name, value in metadata.set(name, value) }
+        }
+
+        Baggage.injectCurrent { name, value in metadata.set(name, value) }
+    }
+
+    fn end(_ status: GrpcStatus) {
+        if ended.exchange(true) {
+            return
+        }
+
+        let name = status.code.name
+        let failed = status.code != .ok
+        if span.isRecording {
+            span.setAttribute(KeyValue("rpc.status_code", name))
+            if failed {
+                span.setAttribute(KeyValue("error.type", name))
+                span.setStatus(.Error(status.message))
+            }
+        }
+
+        span.end()
+        if Metrics.isCollecting {
+            var measured = GrpcClientRecord.base(method, address, port)
+            measured.append(KeyValue("rpc.status_code", name))
+            if failed {
+                measured.append(KeyValue("error.type", name))
+            }
+
+            GrpcClientTelemetry.shared().duration.record(F64(Runtime.monotonicNanoseconds() - started) / 1e9, measured)
+        }
+    }
+}

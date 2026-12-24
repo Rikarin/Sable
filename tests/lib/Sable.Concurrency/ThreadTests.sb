@@ -3,6 +3,9 @@ module ThreadTests
 // Thread, JoinHandle and ThreadPriority (Sable.Concurrency).
 
 import Sable.Concurrency
+import Sable.Interop
+import Sable.IO
+import Sable.Text
 import Sable.Testing
 import ConcurrencySupport
 import Sable.Time
@@ -310,3 +313,103 @@ fn manyThreadsMayRunAtOnce() {
 fn thereIsAtLeastOneProcessor() {
     expect(Thread.availableParallelism >= 1)
 }
+
+// The message goes on with the system's reason, whose text is its own (#1710).
+@test(traps: "the system cannot start another thread: ")
+fn aThreadTheSystemRefusesTrapsWithItsReason() {
+    Thread.spawn(stackSize: 1 << 50) { 1 }.join()
+}
+
+// As the compiler's main waits for the thread its command runs on: with no
+// task of its own, so that the thread may be the one that spawns the first.
+@test(arguments: [0, 1, 20])
+fn theMainThreadWaitsForAThreadThatSpawnsTasks(count: Int) {
+    let ended = Runtime.blockNew()
+    let sum = Thread.spawn {
+        var sum = 0
+        for i in 0..<count {
+            sum += Thread.blockOn {
+                try? await Task.sleep(nanoseconds: i * 1000)
+                return await Task.spawn { i }.value
+            }
+        }
+
+        Runtime.blockDone(ended)
+        return sum
+    }
+
+    Runtime.blockWait(ended)
+    assertEqual(sum.join(), (0..<count).sum())
+}
+
+// A thread spawns the first task while the main task, the only one until
+// then, goes to sleep and wakes: no worker takes it for its own.
+@test
+async fn aThreadSpawnsTheFirstTaskWhileTheMainTaskSleeps() {
+    let first = Thread.spawn { Thread.blockOn { await Task.spawn { 42 }.value } }
+    for i in 0..<20 {
+        try? await Task.sleep(nanoseconds: i * 1000)
+    }
+
+    assertEqual(await first.value(), 42)
+}
+
+@test
+fn aThreadsNameMayHoldANul() {
+    let name = Thread.spawn(name: "a\u{0}b") { Thread.current.name }.join()
+    assertEqual(name!.count, 3)
+    assertEqual(name, "a\u{0}b")
+}
+
+#if os(linux) || os(windows)
+#if os(windows)
+@extern("c", "GetCurrentThread")
+fn thisThread() -> RawPtr<Opaque>
+
+@extern("c", "GetThreadDescription")
+unsafe fn threadDescription(_ thread: RawPtr<Opaque>, _ text: RawPtr<RawPtr<U16>>) -> CInt
+
+@extern("c", "LocalFree")
+unsafe fn freeLocal(_ memory: RawPtr<U16>) -> RawPtr<Opaque>
+#endif
+
+// What the system calls the calling thread.
+fn systemName() -> String {
+    #if os(linux)
+    return (try! File.read("/proc/thread-self/comm")).trimmed()
+    #else
+    unsafe {
+        let text = RawPtr<RawPtr<U16>>.allocate(count: 1)
+        defer {
+            text.deallocate()
+        }
+
+        guard threadDescription(thisThread(), text) >= 0 else {
+            return ""
+        }
+
+        let units = text.load()
+        var all: U16[] = []
+        while units.load(at: all.count) != 0 {
+            all.append(units.load(at: all.count))
+        }
+
+        _ = freeLocal(units)
+        return .fromUtf16Lossy(all)
+    }
+    #endif
+}
+
+@test
+fn theSystemHasAsMuchOfALongNameAsFits() {
+    // Of three bytes each: 300, of which none is split.
+    let long = "\u{20ac}".repeated(100)
+    let had = Thread.spawn(name: long) { systemName() }.join()
+    #if os(linux)
+    assertEqual(had, "\u{20ac}".repeated(5))
+    #else
+    assertEqual(had, "\u{20ac}".repeated(85))
+    #endif
+    assertEqual(Thread.spawn(name: "short") { systemName() }.join(), "short")
+}
+#endif

@@ -23,6 +23,7 @@ module Main
 // (the '.front' file), 'NameFingerprints' and 'FrontReach'.
 
 import Compiler.CodeGen
+import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
@@ -356,21 +357,57 @@ final class NameFingerprints {
     }
 }
 
+/// Of a file's functions, the types of the program whose layout each one's
+/// code has (SilUnitInfo.layouts), by the line the function starts at: a
+/// body's are those of the lines it is on.
+struct LaidOutLines {
+    let lines: SourceLines?
+    var byLine: Dictionary<Int, Set<String>> = [:]
+
+    init(_ tree: SourceFile, _ layouts: FunctionLayout[], _ declared: NameFingerprints) {
+        lines = layouts.isEmpty ? none : SourceLines(tree.text)
+        for layout in layouts {
+            byLine.modify(layout.line, default: Set()) { held in
+                for name in layout.names where declared.prints[name] != none {
+                    held.insert(name)
+                }
+            }
+        }
+    }
+
+    fn add(_ nodes: SyntaxNode[], _ names: inout Set<String>) {
+        guard let places = lines, let last = nodes.last else {
+            return
+        }
+
+        let start = places.linePosition(nodes[0].span.start).line
+        let end = places.linePosition(last.span.start + last.span.length).line
+        for line in start...end {
+            if let found = byLine[line] {
+                names.formUnion(found)
+            }
+        }
+    }
+}
+
 struct DeclarationFingerprints {
     /// Every body of the files, in order: functions, initialisers, deinits,
     /// operators, accessors and subscripts with a body of their own, and an
     /// entry file's top-level code. A body inside another (a local
-    /// function, a closure) is that one's.
-    static fn bodies(_ compilation: Compilation, _ trees: SourceFile[]) -> BodyPrint[] {
+    /// function, a closure) is that one's. With the names each writes and
+    /// those of its expressions' types, a body uses the types of the program
+    /// ('names') whose layout its functions' code has ('layouts', by file).
+    static fn bodies(_ compilation: Compilation, _ trees: SourceFile[], _ layouts: Dictionary<String, FunctionLayout[]>, _ names: NameFingerprints) -> BodyPrint[] {
         var found: BodyPrint[] = []
         for tree in trees {
             let model = compilation.getSemanticModel(tree)
             var seen: Dictionary<String, Int> = [:]
             var topLevel: SyntaxNode[] = []
             let header = DeclarationFingerprints.header(tree)
-            DeclarationFingerprints.walk(tree.root, [], tree, header, model, &seen, &found, &topLevel)
+            let laid = LaidOutLines(tree, layouts[tree.path] ?? [], names)
+            DeclarationFingerprints.walk(tree.root, [], tree, header, model, laid, &seen, &found, &topLevel)
             if !topLevel.isEmpty {
-                found.append(DeclarationFingerprints.body(tree, header, "top-level code", topLevel, model.getBoundNode(tree.root), &seen))
+                found.append(DeclarationFingerprints.body(tree, header, "top-level code", topLevel, model.getBoundNode(tree.root), laid, &seen))
             }
         }
 
@@ -394,7 +431,7 @@ struct DeclarationFingerprints {
         return text.build()
     }
 
-    static fn walk(_ node: SyntaxNode, _ path: String[], _ tree: SourceFile, _ header: String, _ model: SemanticModel, _ seen: inout Dictionary<String, Int>, _ found: inout BodyPrint[], _ topLevel: inout SyntaxNode[]) {
+    static fn walk(_ node: SyntaxNode, _ path: String[], _ tree: SourceFile, _ header: String, _ model: SemanticModel, _ laid: LaidOutLines, _ seen: inout Dictionary<String, Int>, _ found: inout BodyPrint[], _ topLevel: inout SyntaxNode[]) {
         for child in InterfaceFingerprint.children(node) {
             guard let inner = child.node else {
                 continue
@@ -408,7 +445,7 @@ struct DeclarationFingerprints {
             if let name = DeclarationFingerprints.bodyName(inner) {
                 var shown = path
                 shown.append(name)
-                found.append(DeclarationFingerprints.body(tree, header, shown.joined(separator: "."), [inner], model.getBoundNode(inner), &seen))
+                found.append(DeclarationFingerprints.body(tree, header, shown.joined(separator: "."), [inner], model.getBoundNode(inner), laid, &seen))
                 continue
             }
 
@@ -417,7 +454,7 @@ struct DeclarationFingerprints {
                 inside.append(name)
             }
 
-            DeclarationFingerprints.walk(inner, inside, tree, header, model, &seen, &found, &topLevel)
+            DeclarationFingerprints.walk(inner, inside, tree, header, model, laid, &seen, &found, &topLevel)
         }
     }
 
@@ -477,7 +514,7 @@ struct DeclarationFingerprints {
         return none
     }
 
-    static fn body(_ tree: SourceFile, _ header: String, _ shown: String, _ nodes: SyntaxNode[], _ bound: BoundNode?, _ seen: inout Dictionary<String, Int>) -> BodyPrint {
+    static fn body(_ tree: SourceFile, _ header: String, _ shown: String, _ nodes: SyntaxNode[], _ bound: BoundNode?, _ laid: LaidOutLines, _ seen: inout Dictionary<String, Int>) -> BodyPrint {
         let text = TextBuilder()
         text.append(header)
         var names = Set<String>()
@@ -494,6 +531,7 @@ struct DeclarationFingerprints {
             DeclarationFingerprints.typeNames(made, &names)
         }
 
+        laid.add(nodes, &names)
         var key = "\(tree.path): \(shown)"
         let count = (seen[key] ?? 0) + 1
         seen[key] = count
@@ -598,11 +636,46 @@ struct DeclarationFingerprints {
         }
     }
 
+    /// Whether an initial value may be a struct written by its fields, or a
+    /// tuple or an array of them, whose elements are of one type.
+    static fn makesAStruct(_ written: ExpressionSyntax) -> Bool {
+        if let array = ArrayExpressionSyntax.cast(written.node) {
+            for element in array.elements {
+                return DeclarationFingerprints.makesAStruct(element)
+            }
+
+            return false
+        }
+
+        if let tuple = TupleExpressionSyntax.cast(written.node) {
+            for element in tuple.elements {
+                if DeclarationFingerprints.makesAStruct(element.expression) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        return InvocationExpressionSyntax.cast(written.node) != none || RecordExpressionSyntax.cast(written.node) != none
+    }
+
     /// Whether the field is a constant whose value other code computes: one
     /// of the program's that is not a literal. The standard library's do not
     /// change from one build to the next.
     static fn isComputed(_ field: FieldSymbol) -> Bool {
-        guard field.isConstant, !field.isKnownLiteral, field.computedValue == none else {
+        // A 'let' of a struct's fields' literals is its value too, which the
+        // struct's own declaration, unnamed by what reads it, has a part in.
+        if !field.isConstant {
+            guard !field.isMutable, !field.isComputed, field.hasInitializer, !field.isDecidedLiteral, field.isStatic || field.containingSymbol is ModuleSymbol,
+                let first = field.declarations.first, let written = FieldDeclarationSyntax.cast(first)?.declarator.initializer?.value else {
+                return false
+            }
+
+            return DeclarationFingerprints.makesAStruct(written)
+        }
+
+        guard !field.isKnownLiteral, field.computedValue == none else {
             return false
         }
 
@@ -683,16 +756,24 @@ final class FrontRecords {
 
     /// Records a unit of the program's own, checked and lowered: 'roots'
     /// is what its lowering said of its functions, 'relied' what it took
-    /// of other units'. Of a unit of which parts were kept ('keeping'), the
+    /// of other units', 'layouts' the types its functions' code has the
+    /// layout of. Of a unit of which parts were kept ('keeping'), the
     /// bodies kept are as the last record has them: where any of them is
     /// reached now (by what lowering said of a function, #996), nothing is
     /// recorded, and they are given back, for the unit to be lowered with
     /// them.
     @discardable
-    fn add(_ unit: String, _ compilation: Compilation, _ trees: SourceFile[], roots: SortedDictionary<String, String>?, relied: SortedDictionary<String, String>?, _ timings: BuildTimings?, keeping: KeptPlan? = none) -> ReachedBody[] {
+    fn add(_ unit: String, _ compilation: Compilation, _ trees: SourceFile[], roots: SortedDictionary<String, String>?, relied: SortedDictionary<String, String>?, layouts: FunctionLayout[], _ timings: BuildTimings?, keeping: KeptPlan? = none) -> ReachedBody[] {
         let started = BuildTimings.start(timings)
         defer {
             BuildTimings.end(timings, "front record", started)
+        }
+
+        // An instance's are of what asked for it, not of the generic's body
+        // (KeptUnit.mentions).
+        var byFile: Dictionary<String, FunctionLayout[]> = [:]
+        for layout in layouts where !layout.function.contains("$of$") {
+            byFile[layout.file, default: []].append(layout)
         }
 
         let summaries = FrontRecords.summaries(roots, relied)
@@ -715,7 +796,7 @@ final class FrontRecords {
             }
 
             var fresh: Dictionary<String, BodyPrint[]> = [:]
-            for body in DeclarationFingerprints.bodies(compilation, reachedTrees) {
+            for body in DeclarationFingerprints.bodies(compilation, reachedTrees, byFile, namesNow()) {
                 let taken = plan.keptKeys.contains(body.key) ? oldByKey[body.key] ?? body : body
                 fresh[KeptParts.fileOf(body.key), default: []].append(taken)
             }
@@ -724,7 +805,7 @@ final class FrontRecords {
                 bodies.append(contentsOf: (plan.keeps(tree.path) ? old[tree.path] : fresh[tree.path]) ?? [])
             }
         } else {
-            bodies = DeclarationFingerprints.bodies(compilation, trees)
+            bodies = DeclarationFingerprints.bodies(compilation, trees, byFile, namesNow())
         }
 
         let now = DeclarationFingerprints.record(salt, bodies, namesNow(), summaries)

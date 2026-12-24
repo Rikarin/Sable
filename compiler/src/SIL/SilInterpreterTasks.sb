@@ -16,8 +16,9 @@ import Sable.Collections
 /// program whose output does not depend on how its tasks interleave prints
 /// the same natively on the pool. With one thread running at a time, an
 /// actor is never held by another task when one hops to it — a task lets
-/// its actor go as it suspends — so a hop never waits here. A task is its
-/// root frame, made from its start function when it first runs and polled
+/// its actor go as it suspends — so a hop never waits here, but for the
+/// one that takes a LocalExecutor's task back to it
+/// (SilInterpreterLocal.sb). A task is its root frame, made from its start function when it first runs and polled
 /// by its resume function each time it is resumed (AsyncLowering); its
 /// frames come from a slab of its own. Tasks are structured as the
 /// runtime's are: a child starts with its parent's priority and
@@ -94,6 +95,13 @@ final class InterpretedTask {
     /// The task-locals bound where it is, the innermost first.
     var locals: TaskLocal? = none
 
+    /// The actor it is on: 0 for none, SilGen.mainActor, or an actor's own
+    /// number. And its place in a LocalExecutor, if it was started on one.
+    var isolation: Int = 0
+
+    // sable:allow reference_cycle
+    var local: InterpretedLocal? = none
+
     /// The task's frames, the most recent last: pushed and popped as its
     /// calls begin and end.
     var frames: HeapObject[] = []
@@ -153,7 +161,12 @@ extension SilInterpreter {
 
     static fn band(_ priority: Int) -> Int => priority >= 25 ? 0 : priority >= 21 ? 1 : priority >= 17 ? 2 : 3
 
-    fn enqueue(_ task: InterpretedTask) {
+    fn enqueue(_ task: InterpretedTask, behind: Bool = false) {
+        if let local = task.local, local.isBound(task) {
+            enqueueLocal(task, local.executor, behind: behind)
+            return
+        }
+
         task.queued = true
         runQueues[SilInterpreter.band(task.escalated)].append(task)
     }
@@ -298,26 +311,10 @@ extension SilInterpreter {
         let key = sleepers.peek()!
         let left = key.deadline - SilInterpreter.monotonic()
         if left > 0 {
-            try sleep(left)
+            Runtime.sleep(nanoseconds: left)
         }
 
         wakeSleepers()
-    }
-
-    /// The interpreter's thread asleep for so long, unless the program is to
-    /// stop: the C#'s Thread.Sleep, which its Interrupt does not wake, in
-    /// slices that 'interrupt' is asked between.
-    fn sleep(_ nanoseconds: Int) throws(SilTrap) {
-        var left = nanoseconds
-        while left > 0 {
-            if interrupt.isCancellationRequested {
-                throw SilTrap("interrupted", located: false)
-            }
-
-            let slice = SilInterpreter.least(left, 50_000_000)
-            Runtime.sleep(nanoseconds: slice)
-            left -= slice
-        }
     }
 
     /// The executor: resumes each task queued, in turn, until none can go
@@ -365,6 +362,10 @@ extension SilInterpreter {
 
             if let wanted = until, task === wanted {
                 return
+            }
+
+            if let local = task.local {
+                local.here = false
             }
 
             try step(task)
@@ -419,6 +420,7 @@ extension SilInterpreter {
     /// parent waiting only for it finishes.
     fn complete(_ task: InterpretedTask) throws(SilTrap) {
         try leaveLocals(task)
+        leaveExecutor(task)
         task.done = true
         task.finishing = false
         for waiter in task.waiters {
@@ -460,6 +462,12 @@ extension SilInterpreter {
     }
 
     fn yieldTask() -> Bool {
+        // Until its LocalExecutor runs what is ready the next time.
+        if let local = current.local, local.isBound(current) {
+            enqueue(current, behind: true)
+            return true
+        }
+
         wakeSleepers()
         if !anyQueued {
             return false
@@ -556,6 +564,7 @@ extension SilInterpreter {
 
         droppedTasks += 1
         try leaveLocals(task)
+        leaveExecutor(task)
         task.done = true
         task.waiters = []
         leaveParent(task)
@@ -586,9 +595,28 @@ extension SilInterpreter {
         } while try endThreadLocals()
     }
 
+    /// Every task parked in the list goes on.
+    fn wakeAll(_ handle: Int) {
+        guard let list = waitLists[handle] else {
+            return
+        }
+
+        waitListTickets[handle] = (waitListTickets[handle] ?? 0) + 1
+        let woken = list.parked
+        list.parked = []
+        for parked in woken {
+            parked.parkedIn = none
+            enqueue(parked)
+        }
+    }
+
     fn task(_ name: String, _ operands: AnyValue[], _ depth: Int) throws(SilTrap) -> AnyValue {
         match name {
             case "task_spawn" => {
+                if let group = startingIn {
+                    return spawnLocal(group, operands)
+                }
+
                 let detached = SilInterpreter.flag(operands[5])
                 let parent = detached ? none : current
                 let priority = SilInterpreter.integer(operands[4])
@@ -650,11 +678,10 @@ extension SilInterpreter {
                 return none
             }
 
-            // A hop never waits on one thread (see above); where a task runs
-            // is not kept.
-            case "async_hop" => return false
+            // One onto an actor never waits on one thread (see above).
+            case "async_hop" => return hop(SilInterpreter.integer(operands[0]))
 
-            case "task_actor_current" => return 0
+            case "task_actor_current" => return current.isolation
 
             case "task_waitlist_new" => {
                 nextHandle += 1
@@ -727,14 +754,7 @@ extension SilInterpreter {
 
             case "task_waitlist_wake" => {
                 let handle = SilInterpreter.integer(operands[0])
-                let list = waitLists[handle]!
-                waitListTickets[handle] = (waitListTickets[handle] ?? 0) + 1
-                for parked in list.parked {
-                    parked.parkedIn = none
-                    enqueue(parked)
-                }
-
-                list.parked = []
+                wakeAll(handle)
                 return none
             }
 
@@ -774,6 +794,10 @@ extension SilInterpreter {
                 let sleeping = current
                 sleeping.timed = nanoseconds < 0
                 nanoseconds = nanoseconds == .min ? .max : nanoseconds < 0 ? -nanoseconds : nanoseconds
+                if sleeping.cancelled, let local = sleeping.local, local.isBound(sleeping) {
+                    return false
+                }
+
                 if nanoseconds == 0 || sleeping.cancelled {
                     return yieldTask()
                 }

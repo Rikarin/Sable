@@ -687,6 +687,180 @@ fn main() {
     print("\(bump(&two, 2)) \(two.count())")
     all.append(two)
 }
+//=== a-some-parameters-value-is-cast-where-the-function-is-compiled-once
+// #1718: 'some Shape' is the type a call through 'any Sorter' gives, known
+// there by its metadata alone, and cast as a type parameter's value is.
+module Test
+
+protocol Shape {
+    var name: String { get }
+}
+
+protocol Named {
+    fn tag() -> String
+}
+
+struct Square: Shape, Named {
+    let side: String
+    var name: String => "square \(side)"
+
+    fn tag() -> String => "sq"
+}
+
+final class Circle: Shape {
+    var name: String => "circle"
+}
+
+enum Kind: Shape {
+    Tri
+    Quad
+
+    var name: String {
+        get {
+            return "\(self)"
+        }
+    }
+}
+
+union Held: Shape, Named {
+    One(String)
+    Two
+
+    var name: String {
+        get {
+            return "held"
+        }
+    }
+
+    fn tag() -> String => "union"
+}
+
+protocol Sorter {
+    fn asked(_ shape: some Shape) -> String
+    fn tested(_ shape: some Shape) -> String
+    fn matched(_ shape: some Shape) -> String
+    fn forced(_ shape: some Shape) -> String
+    fn erased(_ shape: some Shape) -> String
+    fn listed(_ shape: some Shape) -> String
+    fn enclosed(_ shape: some Shape) -> String
+}
+
+struct Plain: Sorter {
+    fn asked(_ shape: some Shape) -> String {
+        let square: Square? = shape as? Square
+        let named = shape as? any Named
+        return "\(square?.side ?? "-") \((shape as? Circle) != none) \((shape as? Kind) ?? .Tri) \((shape as? Held) != none) \(named?.tag() ?? "-") \((shape as? AnyObject) != none)"
+    }
+
+    fn tested(_ shape: some Shape) -> String => "\(shape is Square) \(shape is Circle) \(shape is Kind) \(shape is Held) \(shape is any Named) \(shape is AnyObject)"
+
+    fn matched(_ shape: some Shape) -> String {
+        match shape {
+            case let square as Square => return "a square of \(square.side)"
+            case let kind as Kind => return "the kind \(kind)"
+            case let named as any Named => return "tagged \(named.tag())"
+            default => return "neither"
+        }
+    }
+
+    fn forced(_ shape: some Shape) -> String {
+        if shape.name.count > 6 {
+            return (shape as! Square).side
+        }
+
+        return shape.name
+    }
+
+    fn erased(_ shape: some Shape) -> String {
+        let any: any Shape = shape
+        let anything = shape as any Any
+        return "\(any.name) \((shape as any Shape).name) \(anything is Square)"
+    }
+
+    fn listed(_ shape: some Shape) -> String {
+        let all = [shape, shape]
+        let shapes: (any Shape)[] = [shape, all[1]]
+        let isSquare = all.first.map({ $0 is Square }) ?? false
+        let pair = (shape, 1) as (any Shape, Int)
+        return "\(shapes[1].name) \(isSquare) \(all[1] is Circle) \(pair.0.name) \((shape as? Int[]) != none)"
+    }
+
+    fn enclosed(_ shape: some Shape) -> String {
+        let isKind = { () -> Bool in (shape as? Kind) != none }
+        return "\(isKind())"
+    }
+}
+
+final class Derived: Sorter {
+    fn asked(_ shape: some Shape) -> String => Plain().asked(shape)
+    fn tested(_ shape: some Shape) -> String => (shape as? Square) != none ? "square" : "other"
+    fn matched(_ shape: some Shape) -> String => Plain().matched(shape)
+    fn forced(_ shape: some Shape) -> String => Plain().forced(shape)
+    fn erased(_ shape: some Shape) -> String => Plain().erased(shape)
+    fn listed(_ shape: some Shape) -> String => Plain().listed(shape)
+    fn enclosed(_ shape: some Shape) -> String => Plain().enclosed(shape)
+}
+
+fn all(_ sorter: any Sorter, _ shape: some Shape) {
+    print(sorter.asked(shape))
+    print(sorter.tested(shape))
+    print(sorter.matched(shape))
+    print(sorter.forced(shape))
+    print(sorter.erased(shape))
+    print(sorter.listed(shape))
+    print(sorter.enclosed(shape))
+}
+
+@main
+fn main() {
+    for sorter in [Plain() as any Sorter, Derived()] {
+        all(sorter, Square(side: "two"))
+        all(sorter, Circle())
+        all(sorter, Kind.Quad)
+        all(sorter, Held.One("x"))
+    }
+}
+
+//=== an-optional-of-a-some-parameters-value-is-cast-only-unwrapped-where-the-function-is-compiled-once
+//@ run: check
+//@ view: claims
+// What the one compiled form cannot do is refused before the build (#1718).
+module Test
+
+protocol Shape {
+    var name: String { get }
+}
+
+struct Square: Shape {
+    var name: String => "square"
+}
+
+protocol Sorter {
+    fn first(_ shape: some Shape) -> Bool
+}
+
+struct Unwrapping: Sorter {
+    fn first(_ shape: some Shape) -> Bool {
+        guard let one = [shape].first else {
+            return false
+        }
+
+        return one is Square
+    }
+}
+
+struct Whole: Sorter {   //! S7005 'Whole' cannot be used as 'any Sorter': 'first' of 'Sorter' is copied for each type
+    fn first(_ shape: some Shape) -> Bool {
+        let one = [shape].first
+        return one is Square
+    }
+}
+
+fn main() {
+    let sorters: (any Sorter)[] = [Unwrapping(), Whole()]
+    print(sorters.map({ $0.first(Square()) }))
+}
+
 //=== a-generic-requirement-forwarded-to-an-existential-is-compiled-once
 // (#813) A witness reached through an existential is compiled once, and a
 // conformer whose generic member calls the same requirement on an 'any
@@ -2595,3 +2769,131 @@ let first = Coding<Twice, End>(End())
 print(show(first))
 let wrapped: any Target = first
 print(both(wrapped))
+//=== code-compiled-once-sets-its-type-parameters-static-property
+//@ steps
+//@ env: SABLE_VERIFY_PASSES=1 SABLE_CHECK_LEAKS=1
+// #1738: the same from code compiled once for every type.
+sable run x.sb
+sable run -O2 x.sb
+sable interpret x.sb
+//--- x.sb
+module Main
+
+protocol E {
+    static var made: Int { get set }
+}
+
+final class Store {
+    static let n: Atomic<Int> = Atomic(0)
+    static let m: Atomic<Int> = Atomic(0)
+}
+
+struct O: E {
+    static var made: Int {
+        get {
+            return Store.n.load()
+        }
+        set {
+            Store.n.store(newValue)
+        }
+    }
+}
+
+struct Q: E {
+    static var made: Int {
+        get {
+            return Store.m.load()
+        }
+        set {
+            Store.m.store(newValue * 100)
+        }
+    }
+}
+
+struct N<T: E> {
+    static var made: Int {
+        get {
+            return T.made
+        }
+        set {
+            T.made = newValue
+        }
+    }
+}
+
+fn bump(_ x: inout Int) {
+    x += 1
+}
+
+@polymorphic
+fn put<T: E>(_ value: T, _ n: Int) {
+    T.made = n
+    T.made += 1
+    bump(&T.made)
+}
+
+@polymorphic
+fn through<T: E>(_ value: T, _ n: Int) {
+    N<T>.made = n
+    N<T>.made += 1
+}
+
+fn main() {
+    put(O(), 3)
+    print(O.made)
+    put(Q(), 3)
+    print(Q.made)
+    through(O(), 7)
+    print(O.made)
+    through(Q(), 7)
+    print(Q.made)
+}
+//=== a-requirement-that-takes-a-type-is-called-from-code-compiled-once
+//@ steps
+//@ env: SABLE_VERIFY_PASSES=1 SABLE_CHECK_LEAKS=1
+// #1735: 'make(_ type: T.Type)' called on a
+// type parameter of code compiled once and on an existential's.
+sable run x.sb
+sable run -O2 x.sb
+sable interpret x.sb
+//--- x.sb
+module Main
+
+protocol Named {
+    static fn name() -> String
+}
+
+struct A: Named {
+    static fn name() -> String => "A"
+}
+
+extension Int: Named {
+    public static fn name() -> String => "Int"
+}
+
+protocol Maker {
+    fn make<T: Named>(_ type: T.Type) -> String
+    fn list<T: Named>(_ type: T.Type, _ value: T) -> T[]
+}
+
+struct Plain: Maker {
+    fn make<T: Named>(_ type: T.Type) -> String => "\(type) \(type.name()) \(T.name())"
+    fn list<T: Named>(_ type: T.Type, _ value: T) -> T[] => [value, value]
+}
+
+@polymorphic
+fn use<M: Maker, T: Named>(_ maker: M, _ value: T) {
+    print(maker.make(T.self))
+    print(maker.make(Int.self))
+    print(maker.list(T.self, value).count)
+}
+
+fn once<M: Maker>(_ maker: M) -> String => maker.make(A.self)
+
+fn main() {
+    use(Plain(), A())
+    use(Plain(), 5)
+    let maker: any Maker = Plain()
+    print(once(maker))
+    print(maker.make(Int.self))
+}

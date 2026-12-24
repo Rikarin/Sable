@@ -99,6 +99,10 @@ static bool line_sections(LineSections *sections);
 // a shell, on every platform.
 _Noreturn static void stop_trapped(void);
 
+// Ends the program with the status at once: nothing is done at exit, and no
+// loaded library's destructors are run.
+_Noreturn static void stop_at_once(int status);
+
 // Has a trap from now on, and whatever else ends the process, not be told
 // to the system as a crash — no crash report, core or error-reporting
 // dialog — as a test that expects one asks (Runtime.expectTrap).
@@ -237,16 +241,34 @@ static void condition_destroy(PlatformCondition *condition);
 
 // A thread of its own running 'run(argument)', never joined, with a stack
 // as large as the main thread's and watched for overflow as it is; false
-// when the system will not make one.
+// when the system will not make one, and thread_start_error says why. In a
+// process that another thread is ending, which the system gives no more
+// threads (Windows), it never returns: the calling thread ends with it.
 static bool thread_start(void (*run)(void *argument), void *argument);
 // The same, with a stack of about so many bytes: no fewer than the system's
 // least.
 static bool thread_start_sized(void (*run)(void *argument), void *argument, size_t stack);
 enum { THREAD_STACK = 8 * 1024 * 1024 };
+// The system's error for the calling thread's last start that was false: its
+// number, and what the system says of it, in memory the caller frees.
+static int thread_start_error(char **text);
 // The calling thread's, for a debugger to show, as much of it as there is room
 // for; and how soon it runs, from -2 to 2, where the system allows it: whether
 // it did (Linux lets only a privileged thread be less nice than it was).
 static void thread_set_name(const char *name);
+// The bytes of the UTF-8 text that fit in 'most', no character split.
+static inline size_t text_fitting(const char *text, size_t most) {
+    size_t length = strlen(text);
+    if (length <= most) {
+        return length;
+    }
+
+    while (most > 0 && ((unsigned char)text[most] & 0xc0) == 0x80) {
+        most--;
+    }
+
+    return most;
+}
 static bool thread_set_priority(int priority);
 // The calling thread's priority, -2 to 2, as the system has it: the nearest
 // to its nice value, its quality-of-service class or its Windows priority.
@@ -341,6 +363,25 @@ static void library_close(void *library);
 // (a symbol of its own). False where that cannot be said (#243).
 static bool library_bounds(void *library, const void *inside, uintptr_t *low, uintptr_t *high);
 
+// ---- A session's process (session.c); not on WASI -------------------------------
+
+// Standard input kept as a descriptor of its own, which is what is asked of
+// the session, and standard input itself made the terminal, or empty; an
+// interrupt from the terminal, which is for the session's compiler to answer,
+// does nothing from now on. Below 0 where it cannot be.
+static int session_input(bool terminal);
+// What there is to read of it, at least a byte; 0 at its end or a failure.
+static int64_t session_read(int input, char *bytes, size_t size);
+// An entry's function that an address is in: its name and where it starts.
+// False where it is in none.
+#if !defined(__wasi__)
+static bool session_symbol(const void *at, const char **symbol, const void **start);
+// Where the program or library an address is in begins, or NULL.
+static const void *image_of(const void *at);
+#endif
+// The lowest address of the stack this thread may use, or 0.
+static uintptr_t stack_floor(void);
+
 // ---- The I/O reactor -------------------------------------------------------
 
 // Where the executor's parked thread waits (tasks.c): for a socket to be
@@ -389,8 +430,8 @@ static void reactor_arm(PlatformSocket socket, void *key, int events);
 // IO_FAILED, net_last_failure saying why.
 enum { IO_WOULD_BLOCK = -1, IO_FAILED = -2 };
 
-// How a call failed, as IoError tells failures apart (Sable.Net's
-// SocketError.sb has the same numbers), and the system's own code.
+// How a call failed, as IoError tells failures apart
+// (lib/Sable.IO/OsCalls.sb has the same numbers), and the system's own code.
 enum {
     NET_ERROR_OTHER = 0,
     NET_ERROR_DISCONNECTED = 1,
@@ -406,6 +447,7 @@ enum {
     NET_ERROR_NOT_FOUND = 11,
     NET_ERROR_CLOSED = 12,
     NET_ERROR_EXISTS = 13, // a name made new is another's already
+    NET_ERROR_RESOLVER = 14, // the code is getaddrinfo's (EAI_FAIL), and no errno
 };
 
 typedef struct NetFailure {
@@ -524,15 +566,18 @@ static void socket_close(PlatformSocket socket);
 static int unix_datagram_send(const char *name, size_t name_length, const void *bytes, size_t length);
 
 // The host's addresses, in the order the system would try them, of one
-// family or (NET_NONE) any, in memory the caller frees: how many, or -1 with
-// a NET_ERROR_ in 'code'. It may wait, for as long as the system does.
-static int host_resolve(const char *host, int family, PlatformAddress **addresses, int *code);
+// family or (NET_NONE) any, in memory the caller frees: how many, or -1 and
+// why in 'failure'. It may wait, for as long as the system does.
+static int host_resolve(const char *host, int family, PlatformAddress **addresses, NetFailure *failure);
+// Why the resolver failed with 'error', errno (where it has one) being
+// 'number'.
+static NetFailure resolver_failure(int error, int number);
 
 // The name the system has for an IP address (reverse DNS, its hosts file
 // first), in memory the caller frees, with no zero byte after it: its
-// length, or -1 with a NET_ERROR_ in 'code', NET_ERROR_NOT_FOUND where the
-// address has no name. It may wait, for as long as the system does.
-static int host_name_of(const PlatformAddress *address, char **name, int *code);
+// length, or -1 and why in 'failure', NET_ERROR_NOT_FOUND where the address
+// has no name. It may wait, for as long as the system does.
+static int host_name_of(const PlatformAddress *address, char **name, NetFailure *failure);
 
 enum {
     NET_INTERFACE_UP = 1,
@@ -688,9 +733,8 @@ enum {
 };
 
 // Given to the library as it is, an array of its eighteen integers
-// (Sable.IO's FileMetadata reads it; one of the first ten alone is an older
-// runtime's). A time is seconds since 1970, UTC, and the nanoseconds into
-// that second.
+// (Sable.IO's FileMetadata reads it). A time is seconds since 1970, UTC, and
+// the nanoseconds into that second.
 typedef struct FileMetadata {
     int64_t size;
     int64_t kind;

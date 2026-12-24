@@ -1,6 +1,7 @@
 module Sable.Data
 
 import Sable.Concurrency
+import Sable.Diagnostics
 import Sable.Serialize
 import Sable.Transactions
 
@@ -27,6 +28,13 @@ import Sable.Transactions
 /// before the next statement runs; a pool drops
 /// a connection that comes back with either still open.
 ///
+/// Where something listens (`Instrumentation`), each statement and batch is
+/// a client span and a measurement of `db.client.operation.duration`, by
+/// OpenTelemetry's database conventions: named for what it does and to what
+/// ("SELECT parts"), until its rows are read to their end or closed, with
+/// the SQLSTATE of what failed; with the statement's text only where
+/// `Instrumentation.setRecordsQueryText` asks for it.
+///
 /// ```sable
 /// let driver = TestDriver()
 /// driver.on("SELECT name FROM parts", columns: ["name"], rows: [[.Text("bolt")], [.Text("nut")]])
@@ -42,6 +50,11 @@ public final class Connection {
 
     /// The name of the driver that opened it.
     public let driverName: String
+
+    // What it was opened with, where it was opened here; and what telemetry
+    // says of the database, once it has.
+    let settings: ConnectionString?
+    var described: KeyValue[]? = none
 
     var closed: Bool = false
     var broken: Bool = false
@@ -77,6 +90,13 @@ public final class Connection {
     public init(_ link: any DriverConnection, driverName: String) {
         self.link = link
         self.driverName = driverName
+        settings = none
+    }
+
+    init(_ link: any DriverConnection, _ driverName: String, _ settings: ConnectionString) {
+        self.link = link
+        self.driverName = driverName
+        self.settings = settings
     }
 
     /// A connection the driver opens, as the settings say, apart from any
@@ -84,7 +104,7 @@ public final class Connection {
     public static fn open(_ driver: any DataDriver, _ settings: ConnectionString) async throws -> Connection {
         try Task.checkCancellation()
         let link = try await driver.connect(settings)
-        return Connection(link, driverName: driver.name)
+        return Connection(link, driver.name, settings)
     }
 
     /// Whether statements can be run on it: it is not closed, and not
@@ -116,6 +136,14 @@ public final class Connection {
     /// Runs the statement: how many rows it changed.
     public fn execute(_ statement: Statement) async throws -> Int {
         try await ready()
+        if Instrumentation.isRecording {
+            return try await DataOperation(self, statement.sql).whole { try await run(statement) }
+        }
+
+        return try await run(statement)
+    }
+
+    fn run(_ statement: Statement) async throws -> Int {
         let link = self.link
         return try await call(cancellable: true) {
             return try await finish(try await link.execute(statement))
@@ -149,10 +177,20 @@ public final class Connection {
     public fn query(_ statement: Statement) async throws -> RowStream {
         try await ready()
         let link = self.link
-        let result = try await call(cancellable: true) { try await link.execute(statement) }
+        if Instrumentation.isRecording {
+            let operation = DataOperation(self, statement.sql)
+            let result = try await operation.begun { try await call(cancellable: true) { try await link.execute(statement) } }
+            return rows(result, operation)
+        }
+
+        return rows(try await call(cancellable: true) { try await link.execute(statement) }, none)
+    }
+
+    // The rows of the result, which are the connection's to read first.
+    fn rows(_ result: any DriverResult, _ operation: DataOperation?) -> RowStream {
         serials += 1
         streamSerial = serials
-        return RowStream(self, result, serials)
+        return RowStream(self, result, serials, operation)
     }
 
     /// Runs the SQL with the values bound: every row read as the type, a
@@ -222,6 +260,12 @@ public final class Connection {
     public fn executeBatch(_ statements: Statement[]) async throws -> Int[] {
         try await ready()
         let link = self.link
+        if Instrumentation.isRecording {
+            return try await DataOperation(self, batch: statements).whole {
+                return try await call(cancellable: true) { try await link.executeBatch(statements) }
+            }
+        }
+
         return try await call(cancellable: true) { try await link.executeBatch(statements) }
     }
 

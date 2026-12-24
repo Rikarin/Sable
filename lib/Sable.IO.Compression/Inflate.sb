@@ -9,6 +9,9 @@ enum InflateResult {
     Failed
 }
 
+/// How many bytes one of Deflate64's matches may write, and some to spare.
+const inflateWideReserve: Int = 65600
+
 /// Where an inflater is in its stream.
 @derive(Equatable)
 enum InflateState {
@@ -25,8 +28,8 @@ enum InflateState {
     Finished
 }
 
-/// Raw deflate (RFC 1951) decoded, from an input buffer to a window, either of
-/// which may be at its end anywhere.
+/// Raw deflate (RFC 1951), or Deflate64, decoded, from an input buffer to a
+/// window, either of which may be at its end anywhere.
 final class Inflate {
     var input: InputBuffer
     var window: OutputWindow
@@ -54,14 +57,26 @@ final class Inflate {
     /// number from 128 KiB on is as many as there may be.
     let most: Int
 
+    /// Whether it is Deflate64 (zip's method 9): deflate with matches of up
+    /// to 64 KiB, from as far back.
+    let isWide: Bool
+
     /// For a stream that writes no more than `most` bytes, and reads no
     /// dictionary: its memory no larger than they need (a zip entry's, or
     /// `Deflate.decompress(_:limits:)`'s), where it is small.
-    init(most: Int = Int.max) {
+    init(most: Int = Int.max, isWide: Bool = false) {
         input = InputBuffer(capacity: most < 61440 ? (most < 3072 ? 4096 : most + 1024) : 65536)
         // Its fast loop wants 320 bytes after where it writes; the bytes
         // it may copy from are no more than it writes.
-        window = most < 131072 ? OutputWindow(history: most < 32768 ? most : 32768, room: most + 512) : OutputWindow(history: 32768, room: 131072)
+        if isWide {
+            // And as many as a match may be, of a stream that has more than
+            // it should too.
+            window = OutputWindow(history: most < 65536 ? most : 65536, room: (most < 131072 ? most : 131072) + inflateWideReserve + 256)
+        } else {
+            window = most < 131072 ? OutputWindow(history: most < 32768 ? most : 32768, room: most + 512) : OutputWindow(history: 32768, room: 131072)
+        }
+
+        self.isWide = isWide
         state = .Header
         bits = 0
         bitCount = 0
@@ -74,6 +89,9 @@ final class Inflate {
         problem = ""
         self.most = most < 131072 ? most : .max
     }
+
+    /// The entries of the literals and lengths, the distances' after them.
+    var symbols: Int => isWide ? inflateSymbols + 4 * inflateWideSymbols : inflateSymbols
 
     var lengthTable: Int => tables.address
 
@@ -236,9 +254,9 @@ final class Inflate {
         fillBytes(codeLengths + 144, with: 9, 112)
         fillBytes(codeLengths + 256, with: 7, 24)
         fillBytes(codeLengths + 280, with: 8, 8)
-        lengthBits = buildInflateTable(lengthTable, lengths: codeLengths, count: 288, symbols: inflateSymbols, tableBits: 11, room: inflateLengthEntries, work: work, mayBeIncomplete: false)
+        lengthBits = buildInflateTable(lengthTable, lengths: codeLengths, count: 288, symbols: symbols, tableBits: 11, room: inflateLengthEntries, work: work, mayBeIncomplete: false)
         fillBytes(codeLengths, with: 5, 32)
-        distanceBits = buildInflateTable(distanceTable, lengths: codeLengths, count: 32, symbols: inflateSymbols + 4 * 288, tableBits: 8, room: inflateDistanceEntries, work: work, mayBeIncomplete: false)
+        distanceBits = buildInflateTable(distanceTable, lengths: codeLengths, count: 32, symbols: symbols + 4 * 288, tableBits: 8, room: inflateDistanceEntries, work: work, mayBeIncomplete: false)
         isFixed = true
     }
 
@@ -251,7 +269,7 @@ final class Inflate {
         let lengthCount = self.take(5) + 257
         let distanceCount = self.take(5) + 1
         let precodeCount = self.take(4) + 4
-        if lengthCount > 286 || distanceCount > 30 {
+        if lengthCount > 286 || distanceCount > (isWide ? 32 : 30) {
             return self.fail("a block has too many symbols")
         }
 
@@ -322,12 +340,12 @@ final class Inflate {
             return self.fail("a block's end has no code")
         }
 
-        lengthBits = buildInflateTable(lengthTable, lengths: lengths, count: lengthCount, symbols: inflateSymbols, tableBits: 11, room: inflateLengthEntries, work: work, mayBeIncomplete: true)
+        lengthBits = buildInflateTable(lengthTable, lengths: lengths, count: lengthCount, symbols: symbols, tableBits: 11, room: inflateLengthEntries, work: work, mayBeIncomplete: true)
         if lengthBits == 0 {
             return self.fail("the lengths of the literals' codes are no code's")
         }
 
-        distanceBits = buildInflateTable(distanceTable, lengths: lengths + lengthCount, count: distanceCount, symbols: inflateSymbols + 4 * 288, tableBits: 8, room: inflateDistanceEntries, work: work, mayBeIncomplete: true)
+        distanceBits = buildInflateTable(distanceTable, lengths: lengths + lengthCount, count: distanceCount, symbols: symbols + 4 * 288, tableBits: 8, room: inflateDistanceEntries, work: work, mayBeIncomplete: true)
         if distanceBits == 0 {
             return self.fail("the lengths of the distances' codes are no code's")
         }
@@ -368,11 +386,20 @@ final class Inflate {
     /// checked, near the end of either.
     fn codes() -> InflateResult? {
         unsafe {
-            return self.decode()
+            return isWide ? self.decodeWide() : self.decode(isWide: false)
         }
     }
 
-    unsafe fn decode() -> InflateResult? {
+    @inline(never)
+    unsafe fn decodeWide() -> InflateResult? {
+        return self.decode(isWide: true)
+    }
+
+    // Made once for each of the two, which are told what they are.
+    @inline(always)
+    unsafe fn decode(isWide: Bool) -> InflateResult? {
+        // How many bytes a match may write, and some to spare.
+        let reserve = isWide ? inflateWideReserve : 320
         let lengths = lengthTable
         let distances = distanceTable
         let lengthMask = ((1 as U64) << ((lengthBits & 63) unchecked as U64)) &- 1
@@ -383,7 +410,7 @@ final class Inflate {
         var buffer = bits
         var count = bitCount
         let safeInput = input.end &- 24
-        let safeOutput = window.limit &- 320
+        let safeOutput = window.limit &- reserve
         var problemFound = 0
         var ended = false
 
@@ -454,6 +481,13 @@ final class Inflate {
             buffer = buffer >> ((entry & 31) unchecked as U64)
             count = count &- ((entry & 0xFF) unchecked as Int)
             let length = (entry >> 16) unchecked as Int &+ (((lengthSaved & (((1 as U64) << ((entry & 31) unchecked as U64)) &- 1)) >> ((entry >> 8 & 31) unchecked as U64)) unchecked as Int)
+            if isWide {
+                // Which are up to thirty-one bits and twenty-nine there.
+                buffer = buffer | load64(position) << ((count & 63) unchecked as U64)
+                position = position &+ ((63 &- count) >> 3)
+                count = count | 56
+            }
+
             entry = load32(distances &+ 4 &* ((buffer & distanceMask) unchecked as Int))
             if (entry & inflateSpecial) != 0 {
                 if (entry & inflateSubtable) == 0 {
@@ -490,13 +524,13 @@ final class Inflate {
         buffer = buffer & (((1 as U64) << ((count & 63) unchecked as U64)) &- 1)
 
         while problemFound == 0 && !ended {
-            // A symbol needs at most forty-eight bits; the input is followed
-            // by zeros, and what it took of them it did not have.
-            if place > window.limit &- 320 {
+            // A symbol needs at most forty-eight bits, or sixty; the input is
+            // followed by zeros, and what it took of them it did not have.
+            if place > window.limit &- reserve {
                 break
             }
 
-            while count < 48 && position < input.end {
+            while count < (isWide ? 57 : 48) && position < input.end {
                 buffer = buffer | (load8(position) unchecked as U64) << ((count & 63) unchecked as U64)
                 position = position &+ 1
                 count = count &+ 8
@@ -582,6 +616,6 @@ final class Inflate {
             return none
         }
 
-        return place > window.limit &- 320 ? .NeedsRoom : .NeedsInput
+        return place > window.limit &- reserve ? .NeedsRoom : .NeedsInput
     }
 }

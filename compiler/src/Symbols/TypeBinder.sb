@@ -329,6 +329,10 @@ public final class TypeBinder {
             return type
         }
 
+        if function.isAbstract {
+            return bodilessSome(opaque, function, syntax.node.span)
+        }
+
         // A generator's sequence fails as its body does: in
         // 'fn f() throws(E) -> some Sequence<Int>', Failure is E — unless
         // the result says what it is.
@@ -415,13 +419,19 @@ public final class TypeBinder {
         })
 
         // What a signature names, a caller has to be able to name too.
+        checkSignatureExposure(function, declaration.node, declaration.parameters, returned: declaration.returnClause, throwing: declaration.throwsSpec)
+    }
+
+    /// Reports each type a signature names that is less visible than what
+    /// has the signature, once every type is known.
+    fn checkSignatureExposure(_ function: FunctionSymbol, _ declaration: SyntaxNode, _ parameters: ParameterListSyntax, returned: ReturnClauseSyntax? = none, throwing: ThrowsSpecSyntax? = none) {
         deferLate(about: function, {
-            let previous = self.diagnosticBag.anchoredAt(declaration.node)
-            if let clause = declaration.returnClause {
+            let previous = self.diagnosticBag.anchoredAt(declaration)
+            if let clause = returned {
                 self.checkExposure(function, function.returnType, clause.type.node.span, "its result type")
             }
 
-            let written = declaration.parameters.parameters
+            let written = parameters.parameters
             var i = 0
             while i < function.parameters.count && i < written.count {
                 let parameter = function.parameters[i]
@@ -429,7 +439,7 @@ public final class TypeBinder {
                 i += 1
             }
 
-            if let spec = declaration.throwsSpec, let errorType = spec.errorType, let thrown = function.thrownType {
+            if let spec = throwing, let errorType = spec.errorType, let thrown = function.thrownType {
                 self.checkExposure(function, thrown, errorType.node.span, "the error it throws")
             }
 
@@ -492,10 +502,6 @@ public final class TypeBinder {
     public fn bindInitializerConstraints(_ function: FunctionSymbol, _ declaration: InitDeclarationSyntax) {
         let scope = compilation.currentScope
         bindThrows(function, declaration.throwsSpec, scope)
-        if declaration.typeParameters == none && declaration.whereClause == none && declaration.throwsSpec == none {
-            return
-        }
-
         self.`defer`(about: function, {
             self.bindTypeParameterConstraints(function.typeParameters, function, scope)
             self.bindWhereClause(declaration.whereClause, function, scope)
@@ -506,22 +512,13 @@ public final class TypeBinder {
             self.checkRethrows(function, declaration.node, declaration.throwsSpec)
         })
 
-        if let spec = declaration.throwsSpec, let errorType = spec.errorType, !function.isRethrows {
-            deferLate(about: function, {
-                let previous = self.diagnosticBag.anchoredAt(declaration.node)
-                if let thrown = function.thrownType {
-                    self.checkExposure(function, thrown, errorType.node.span, "the error it throws")
-                }
-
-                self.diagnosticBag.restore(previous)
-            })
-        }
+        checkSignatureExposure(function, declaration.node, declaration.parameters, throwing: declaration.throwsSpec)
     }
 
-    /// The constraints of an operator or a subscript that has type parameters
-    /// of its own, or a 'where' clause: bound before its signature, as a
-    /// function's are.
-    fn bindOwnConstraints(_ function: FunctionSymbol, _ whereClause: WhereClauseSyntax?) {
+    /// The types an operator or a subscript names, though nobody uses it: the
+    /// constraints of its own type parameters, and its 'where' clause, bound
+    /// before its signature, as a function's are.
+    fn bindOwnSignature(_ function: FunctionSymbol, _ declaration: SyntaxNode, _ parameters: ParameterListSyntax, _ returned: ReturnClauseSyntax, _ whereClause: WhereClauseSyntax?) {
         let scope = compilation.currentScope
         self.`defer`(about: function, {
             self.bindTypeParameterConstraints(function.typeParameters, function, scope)
@@ -531,6 +528,8 @@ public final class TypeBinder {
                 _ = parameter.type
             }
         })
+
+        checkSignatureExposure(function, declaration, parameters, returned: returned)
     }
 
     /// Reports a declaration whose signature names a type less visible than
@@ -733,6 +732,21 @@ public final class TypeBinder {
         )
     }
 
+    /// A 'some P' result with no body to say which type it is: a
+    /// requirement's, or an abstract member's (#1709), as in Swift. What
+    /// meets it has a type of its own, which an associated type names.
+    fn bodilessSome(_ opaque: OpaqueTypeSymbol, _ member: Symbol, _ span: TextSpan) -> TypeSymbol {
+        let constraint = opaque.constraint.toDisplayString()
+        let inProtocol = (member.containingSymbol as? NamedTypeSymbol)?.typeKind == .Protocol
+        return error(
+            .ERR_SomeNotAParameter,
+            span,
+            inProtocol
+            ? "'\(opaque.toDisplayString())' stands for no type in a requirement, which has no body to say which: each conforming type has its own, so give the protocol an associated type, 'associatedtype Made: \(constraint)', and write 'Made', which a 'some \(constraint)' result meets; or write 'any \(constraint)'"
+            : "'\(opaque.toDisplayString())' stands for no type in an abstract member, which has no body to say which: write 'any \(constraint)', or the concrete type"
+        )
+    }
+
     /// The first 'some P' in a type that is no result's or local's own, or
     /// none.
     public static fn someParameterIn(_ type: TypeSymbol) -> OpaqueTypeSymbol? {
@@ -769,6 +783,10 @@ public final class TypeBinder {
 
             if let annotation = declaration.declarator.typeAnnotation {
                 let annotated = self.givenType(self.bindValueType(annotation.type, field, scope), annotation.type.node.span, hides: field.isComputed)
+                if let opaque = annotated as? OpaqueTypeSymbol, opaque.origin == none && field.isAbstract {
+                    return self.bodilessSome(opaque, field, annotation.type.node.span)
+                }
+
                 if let opaque = annotated as? OpaqueTypeSymbol, opaque.origin == none && field.isComputed {
                     return opaque.withOrigin(field)
                 }
@@ -782,6 +800,10 @@ public final class TypeBinder {
                 return inferred
             }
 
+            if let initializer = declaration.declarator.initializer, let file = scope, let bound = self.inferForSession(field, initializer.value, file) {
+                return bound
+            }
+
             return self.errorIn(
                 declaration.node,
                 .ERR_TypeNotFound,
@@ -791,11 +813,41 @@ public final class TypeBinder {
             )
         }
 
-        self.`defer`(about: field, { _ = field.type })
+        // A session's binding takes its type from its value, which may be a
+        // call only the extensions' conformances allow.
+        if declaration.declarator.typeAnnotation == none, let owner = field.containingSymbol as? ModuleSymbol, owner.sessionEntry > 0 {
+            deferLate(about: field, { _ = field.type })
+        } else {
+            self.`defer`(about: field, { _ = field.type })
+        }
 
         if let written = declaration.declarator.typeAnnotation {
             deferLate(about: field, { self.checkExposure(field, field.type, written.type.node.span, "its type") })
         }
+    }
+
+    /// The type of a binding of an interactive session, 'let x = f()' as an
+    /// entry of its own: the initial value's, whatever its form, as a local's
+    /// is. The value is bound for it alone here, and again, with what is
+    /// wrong in it said, as every global's is (SemanticModel.bindInitializer).
+    /// None where this is no session's, or the value alone does not say.
+    fn inferForSession(_ field: FieldSymbol, _ value: ExpressionSyntax, _ scope: FileScope) -> TypeSymbol? {
+        guard let owner = field.containingSymbol as? ModuleSymbol, owner.sessionEntry > 0 else {
+            return none
+        }
+
+        // Asked for by its own value: 'let x = x + 1'.
+        field.typeResolver = {
+            self.errorIn(value.node, .ERR_CannotInferType, value.node.span, "'\(field.name)' is in its own initial value: an earlier entry's '\(field.name)' is out of reach in the entry that declares it again")
+        }
+
+        let binder = Binder(compilation, scope, field)
+        let bound = binder.bindInitializer(value, ErrorTypeSymbol.instance)
+        if Binder.givesNoneOnly(bound) || Binder.givesNone(bound) {
+            return none
+        }
+
+        return bound.type
     }
 
     /// A stored property's type, from the form of its initial value: '0' is
@@ -1206,7 +1258,7 @@ public final class TypeBinder {
             if let baseTypes = TypeBinder.baseTypeListOf(declaration) {
                 var bound: TypeSymbol[] = []
                 for syntax in baseTypes.types {
-                    bound.append(self.bindType(syntax, type, scope))
+                    bound.append(type.typeKind == .Protocol ? self.bindConstraint(syntax, type, scope) : self.bindType(syntax, type, scope))
                 }
 
                 bound.append(contentsOf: type.writtenBaseTypes)
@@ -1239,6 +1291,9 @@ public final class TypeBinder {
         self.`defer`(about: carrier, {
             self.bindTypeParameterConstraints(carrier.typeParameters, carrier, scope)
             self.bindWhereClause(declaration.whereClause, carrier, scope)
+            if let count = carrier.extendedArray?.capacityParameter, !count.isValue, let written = count.declarations.first {
+                self.diagnosticBag.error(.ERR_MalformedArrayExtension, written.span, "'\(count.name)' is how many elements the array has, a number: write '\(count.name): Int'")
+            }
         })
     }
 
@@ -1302,7 +1357,7 @@ public final class TypeBinder {
         }
 
         self.`defer`(about: ext, {
-            for part in CompositionTypeSymbol.partsOf(self.bindType(constraint, ext, scope)) where !part.isError {
+            for part in CompositionTypeSymbol.partsOf(self.bindConstraint(constraint, ext, scope)) where !part.isError {
                 ext.conformanceRequirements.append(ConformanceRequirement(self.compilation.core.optional.typeParameters[0], part))
             }
         })
@@ -1407,7 +1462,7 @@ public final class TypeBinder {
             let constraints = TypeBinder.constraints(constraint, parameter)
             var bound: TypeSymbol[] = []
             for written in constraints {
-                for part in CompositionTypeSymbol.partsOf(bindType(written, context, scope)) {
+                for part in CompositionTypeSymbol.partsOf(bindConstraint(written, context, scope)) {
                     bound.append(part)
                 }
             }
@@ -1664,7 +1719,7 @@ public final class TypeBinder {
                 if parts.count != 1 || parts[0].node != constraint.right.node {
                     var all = lifted.constraints
                     for part in parts {
-                        let t = bindType(part, context, scope)
+                        let t = bindConstraint(part, context, scope)
                         if !t.isError && !isCircular(lifted, t, context, constraint.right.node) {
                             all.append(t)
                         }
@@ -1677,7 +1732,7 @@ public final class TypeBinder {
 
             // What 'S.Element' is the same as is the type of a value.
             let isSame = constraint.operatorToken.kind == SableKind.EqualsEqualsToken.raw
-            let right = isSame ? bindValueType(constraint.right, context, scope) : bindType(constraint.right, context, scope)
+            let right = isSame ? bindValueType(constraint.right, context, scope) : bindConstraint(constraint.right, context, scope)
 
             if left.isError || right.isError {
                 continue
@@ -2146,13 +2201,13 @@ public final class TypeBinder {
             // 'some Sequence<Int>': the arguments are the protocol's
             // associated types, in the order it declares them.
             let wanted = TypeBinder.primaryWanted.value
-            let given = TypeBinder.primaryArguments.value
+            let given = TypeBinder.primaryArguments.held
             TypeBinder.primaryWanted.value = true
-            TypeBinder.primaryArguments.value = none
+            TypeBinder.primaryArguments.held = none
             let constraint = bindType(opaque.constraintType, context, scope)
-            let arguments = TypeBinder.primaryArguments.value ?? []
+            let arguments = TypeBinder.primaryArguments.held ?? []
             TypeBinder.primaryWanted.value = wanted
-            TypeBinder.primaryArguments.value = given
+            TypeBinder.primaryArguments.held = given
 
             if requireProtocol(constraint, "some", opaque.constraintType.node.span) {
                 return OpaqueTypeSymbol(constraint, arguments: arguments)
@@ -2300,9 +2355,15 @@ public final class TypeBinder {
             return none
         }
 
-        // Itself, optional, or what an array or a tuple holds: what may be a
-        // subclass's where the class's is wanted.
+        // Itself, its type, optional, or what an array or a tuple holds:
+        // what may be a subclass's where the class's is wanted.
         var at = Compilation.syntaxParent(written.node)
+        // 'Self.Type', the subclass's: unless the class nests a 'Type'.
+        if let qualified = at.flatMap({ QualifiedNameSyntax.cast($0) }), qualified.left.node == written.node, qualified.right.identifier.name == "Type",
+            qualified.right.typeArgumentList == none, enclosing.members(named: "Type").isEmpty {
+            at = Compilation.syntaxParent(qualified.node)
+        }
+
         while let around = at,
             OptionalTypeSyntax.cast(around) != none || FixedSizeArrayTypeSyntax.cast(around) != none || SliceTypeSyntax.cast(around) != none
             || ParenthesizedTypeSyntax.cast(around) != none || TupleTypeSyntax.cast(around) != none || TupleTypeElementSyntax.cast(around) != none {
@@ -2736,7 +2797,7 @@ public final class TypeBinder {
                 filled.append(fallback)
             }
 
-            TypeBinder.primaryArguments.value = filled
+            TypeBinder.primaryArguments.held = filled
             return proto
         }
 
@@ -2898,8 +2959,15 @@ public final class TypeBinder {
             }
         }
 
-        // The core module is in scope everywhere.
-        if let core = TypeBinder.findTypeMember(compilation.core.unit.members(named: name), true) {
+        // The core module is in scope everywhere: what it declares 'package'
+        // too, in the library's own modules.
+        let ofCore = compilation.core.unit.members(named: name)
+        if let fileScope = scope {
+            var kept: Symbol? = none
+            if let core = visibleFrom(fileScope, ofCore, &kept).first {
+                return core
+            }
+        } else if let core = TypeBinder.findTypeMember(ofCore, true) {
             return core
         }
 
@@ -3004,6 +3072,37 @@ public final class TypeBinder {
         }
 
         return none
+    }
+
+    /// What a constraint asks: a protocol, a class, or several. An 'any P'
+    /// or a 'some P' is a type that conforms to one, which nothing is asked
+    /// to be (#1709).
+    public fn bindConstraint(_ written: TypeSyntax, _ context: Symbol, _ scope: FileScope?) -> TypeSymbol {
+        return asked(bindType(written, context, scope), written.node)
+    }
+
+    fn asked(_ constraint: TypeSymbol, _ written: SyntaxNode) -> TypeSymbol {
+        if let several = constraint as? CompositionTypeSymbol {
+            return CompositionTypeSymbol(several.parts.map { self.asked($0, written) })
+        }
+
+        var named: TypeSymbol? = none
+        if let opaque = constraint as? OpaqueTypeSymbol {
+            named = opaque.constraint
+        } else if let existential = constraint as? ExistentialTypeSymbol, existential.metatypeOf == none {
+            named = existential.constraint
+        }
+
+        guard let plain = named else {
+            return constraint
+        }
+
+        diagnosticBag.error(
+            .ERR_NotAProtocol,
+            written.span,
+            "a constraint says what a type conforms to, by the protocol's own name, and '\(constraint.toDisplayString())' is a type: write '\(plain.toDisplayString())'"
+        )
+        return plain
     }
 
     /// 'some' and 'any' take a protocol, or several composed.

@@ -13,6 +13,7 @@ module Compiler.SIL
 // C#'s [ThreadStatic] fields are: the compiler runs a module's passes on
 // one thread.
 
+import Compiler.Symbols
 import Sable.Collections
 import Sable.Concurrency
 
@@ -1403,6 +1404,12 @@ public final class BorrowLoads: SilFunctionPass {
             return BorrowLoads.owner(element.address)
         }
 
+        // Where a box holds a value of a type known only by its metadata, seen
+        // as the type it is: in the box, which must outlive the borrow.
+        if let seen = address as? BuiltinInst, seen.name == "opaque_address" {
+            return BorrowLoads.keptBy(seen.operands[0])
+        }
+
         return none
     }
 
@@ -1429,6 +1436,10 @@ public final class BorrowLoads: SilFunctionPass {
 
         if let element = reference as? BuiltinInst, element.name == "array_get_borrowed" || element.name == "slice_of_borrowed" || element.name == "array_slice_borrowed" {
             return BorrowLoads.keptBy(element.operands[0])
+        }
+
+        if let held = reference as? BuiltinInst, held.name == "box_project" {
+            return BorrowLoads.keptBy(held.operands[0])
         }
 
         return reference
@@ -1626,7 +1637,7 @@ public final class BorrowLoads: SilFunctionPass {
     /// (BorrowFields.summariseReturning) and is not given the value, or
     /// anything borrowed from it.
     static fn writesBorrowed(_ silModule: SilModule?, _ call: SilInstruction, _ callee: String, _ borrowed: SilValue?, _ uses: Uses?) -> Bool {
-        guard let value = borrowed, let known = uses, let summarising = silModule, BorrowLoads.isSummarised(summarising), let returning = BorrowLoads.returningSummary.value else {
+        guard let value = borrowed, let known = uses, let summarising = silModule, BorrowLoads.isSummarised(summarising), let returning = BorrowLoads.returningSummary.held else {
             return true
         }
 
@@ -1638,7 +1649,7 @@ public final class BorrowLoads: SilFunctionPass {
     /// moves the list's own cursor, leaves 'owner.list' holding the list it
     /// was called on (#1090).
     static fn spares(_ silModule: SilModule?, _ call: SilInstruction, _ borrowed: SilValue?) -> Bool {
-        guard let load = borrowed as? LoadInst, let known = silModule, BorrowLoads.isSummarised(known), let writes = BorrowLoads.fieldsSummary.value, let field = ObjectWrites.fieldOf(load.address) else {
+        guard let load = borrowed as? LoadInst, let known = silModule, BorrowLoads.isSummarised(known), let writes = BorrowLoads.fieldsSummary.held, let field = ObjectWrites.fieldOf(load.address) else {
             return false
         }
 
@@ -1690,15 +1701,15 @@ public final class BorrowLoads: SilFunctionPass {
     /// turns copies into borrows, which writes less, so the summary holds
     /// while it lasts.
     public fn runModule(_ silModule: SilModule) {
-        let outerModule = BorrowLoads.summarised.value
-        let outerWrites = BorrowLoads.writesSummary.value
-        let outerReturning = BorrowLoads.returningSummary.value
-        let outerFields = BorrowLoads.fieldsSummary.value
+        let outerModule = BorrowLoads.summarised.held
+        let outerWrites = BorrowLoads.writesSummary.held
+        let outerReturning = BorrowLoads.returningSummary.held
+        let outerFields = BorrowLoads.fieldsSummary.held
         SilPassManager.runFunctions(self, silModule, jobs: 1)
-        BorrowLoads.summarised.value = outerModule
-        BorrowLoads.writesSummary.value = outerWrites
-        BorrowLoads.returningSummary.value = outerReturning
-        BorrowLoads.fieldsSummary.value = outerFields
+        BorrowLoads.summarised.held = outerModule
+        BorrowLoads.writesSummary.held = outerWrites
+        BorrowLoads.returningSummary.held = outerReturning
+        BorrowLoads.fieldsSummary.held = outerFields
     }
 
     /// The module this run is over, what each of its functions may write,
@@ -1711,17 +1722,17 @@ public final class BorrowLoads: SilFunctionPass {
     }
 
     public fn enter() {
-        BorrowLoads.summarised.value = summary?.silModule
-        BorrowLoads.writesSummary.value = summary?.writes
-        BorrowLoads.returningSummary.value = summary?.returning
-        BorrowLoads.fieldsSummary.value = summary?.fields
+        BorrowLoads.summarised.held = summary?.silModule
+        BorrowLoads.writesSummary.held = summary?.writes
+        BorrowLoads.returningSummary.held = summary?.returning
+        BorrowLoads.fieldsSummary.held = summary?.fields
     }
 
     public fn leave() {
-        BorrowLoads.summarised.value = none
-        BorrowLoads.writesSummary.value = none
-        BorrowLoads.returningSummary.value = none
-        BorrowLoads.fieldsSummary.value = none
+        BorrowLoads.summarised.held = none
+        BorrowLoads.writesSummary.held = none
+        BorrowLoads.returningSummary.held = none
+        BorrowLoads.fieldsSummary.held = none
     }
 
     // What the module this run of the pass is over may write; outside a run, every call may write.
@@ -1735,7 +1746,7 @@ public final class BorrowLoads: SilFunctionPass {
     static let fieldsSummary: ThreadLocal<ObjectWrites?> = ThreadLocal { none }
 
     static fn isSummarised(_ silModule: SilModule) -> Bool {
-        if let current = BorrowLoads.summarised.value {
+        if let current = BorrowLoads.summarised.held {
             return current === silModule
         }
 
@@ -1744,7 +1755,7 @@ public final class BorrowLoads: SilFunctionPass {
 
     // A call of a function that writes only through the closures it is given writes nothing if they write nothing (#481).
     static fn writesOf(_ silModule: SilModule?, _ call: SilInstruction, _ callee: String) -> Bool {
-        guard let known = silModule, BorrowLoads.isSummarised(known), let writes = BorrowLoads.writesSummary.value else {
+        guard let known = silModule, BorrowLoads.isSummarised(known), let writes = BorrowLoads.writesSummary.held else {
             return true
         }
 

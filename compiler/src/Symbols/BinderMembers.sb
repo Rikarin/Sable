@@ -8,6 +8,24 @@ import Sable.Collections
 import Sable.Syntax
 
 extension Binder {
+    /// The error for a 'super.init' or a 'self.init' that is not called in an
+    /// initialiser's own body, or none where it is (#1788): anywhere else it
+    /// would run on an object that is made already, or may run later or twice.
+    fn misplacedInitializer(_ syntax: MemberAccessExpressionSyntax, _ written: String) -> BoundError? {
+        let node = syntax.node
+        if (containingSymbol as? FunctionSymbol)?.functionKind != .Initializer {
+            error(.ERR_SelfOutsideType, node.span, "'\(written)(…)' builds the object an initialiser makes, so it is called in an initialiser's own body alone: not in another member, nor in a closure or a local function, which may run later or twice")
+            return BoundError(node)
+        }
+
+        if let parent = Compilation.syntaxParent(node), InvocationExpressionSyntax.cast(parent)?.expression.node == node {
+            return none
+        }
+
+        error(.ERR_NotAValue, node.span, "'\(written)' is not a value: it is called, '\(written)(…)', in the initialiser's own body")
+        return BoundError(node)
+    }
+
     fn bindMemberAccess(_ syntax: MemberAccessExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
         let node = syntax.node
         let isDot = syntax.operatorToken.kind == SableKind.DotToken.raw
@@ -123,6 +141,10 @@ extension Binder {
             return BoundError(node, [receiver])
         }
 
+        if name == "init", let superAccess = receiver as? BoundSuperAccess, superAccess.object != none, let misplaced = misplacedInitializer(syntax, "super.init") {
+            return misplaced
+        }
+
         if let superAccess = receiver as? BoundSuperAccess {
             // What a member inherited gives as Self is of this object's class.
             var ofSuper = TypeSubstitution.forType(superAccess.baseType)
@@ -130,14 +152,32 @@ extension Binder {
                 ofSuper = Binder.combine(ofSuper, enclosing.dynamicSelves(ownSelf(enclosing)))
             }
 
-            let baseMembers = reached(superAccess.baseType.members(named: name))
+            // Of an object, its instance members and the initialiser that is
+            // to finish it; in a static member, the static ones.
+            let ofType = superAccess.object == none
+            let ofKind: (Symbol) -> Bool = { name == "init" ? !ofType : Binder.isStaticMember($0) == ofType }
+            let baseMembers = reached(superAccess.baseType.members(named: name)).filter(ofKind)
             if !baseMembers.isEmpty {
                 return bindMemberGroup(node, receiver, baseMembers, superAccess.baseType, ofSuper)
             }
 
             // A member the superclass inherits rather than declares.
-            if name != "init", let inherited = lookupMember(superAccess.baseType, name), !inherited.members.isEmpty {
+            if name != "init", let inherited = lookupMember(superAccess.baseType, name, ofKind), !inherited.members.isEmpty {
                 return bindMemberGroup(node, receiver, inherited.members, inherited.owner, Binder.combine(ofSuper, inherited.substitution))
+            }
+
+            if ofType && name == "init" {
+                error(.ERR_SelfOutsideType, node.span, "'super.init(…)' finishes the object an initialiser makes, and a static member has none: '\(superAccess.baseType.name)(…)' makes one")
+                return BoundError(node, [receiver])
+            }
+
+            if let other = lookupMember(superAccess.baseType, name), !other.members.isEmpty {
+                if ofType {
+                    return noObjectFor(syntax.name.node, "'\(name)' is a member", superAccess)
+                }
+
+                error(.ERR_MemberAccessMismatch, syntax.name.node.span, "'\(name)' is a static member of '\(other.owner.toDisplayString())', so it is reached through the type rather than a value")
+                return BoundError(node, [receiver])
             }
 
             if reportUnseen(superAccess.baseType, name, syntax.name.node) {
@@ -146,6 +186,10 @@ extension Binder {
 
             error(.ERR_NameNotFound, syntax.name.node.span, "'\(superAccess.baseType.toDisplayString())' has no member named '\(name)'\(explicitHint(superAccess.baseType, name, value: none))")
             return BoundError(node, [receiver])
+        }
+
+        if name == "init" && receiver is BoundSelfAccess, let misplaced = misplacedInitializer(syntax, "self.init") {
+            return misplaced
         }
 
         // 'self.init(…)', in an initialiser: the work handed to another of

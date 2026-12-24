@@ -10,6 +10,11 @@ GitHub's own generated notes list pull requests merged between the tags,
 and releases tagged on a branch that pull requests did not reach got none
 but the link to the comparison.
 
+GitHub refuses notes of more than 125,000 characters: where they would be
+longer, the longest subjects are cut, each to the same length, the issues
+kept. An attribute a subject names ('@flags') is written as code: bare, it
+would mention whoever has that name on GitHub.
+
 Python's standard library and git only.
 """
 
@@ -20,6 +25,12 @@ import sys
 
 REFERENCE = re.compile(r"\b(Fixes|Part of)\s+((?:#\d+(?:,\s*|\s+and\s+|\s*))+)", re.IGNORECASE)
 VERSION_COMMIT = re.compile(r"^Version \d+\.\d+\.\d+$")
+
+# '@name', in single quotes or bare; not an address's or a path's.
+MENTION = re.compile(r"(?<![\w`./@])('?)(@[A-Za-z][\w-]*)\1(?!\w)")
+
+# GitHub's limit is 125,000 characters.
+LONGEST = 120_000
 
 
 def git(*arguments):
@@ -41,6 +52,31 @@ def issues_of(message):
     return fixes, parts
 
 
+def unmentioned(subject):
+    """The subject with each '@name' outside code written as code."""
+    parts = re.split(r"(`[^`]*`)", subject)
+    return "".join(part if i % 2 else MENTION.sub(lambda m: f"`{m[2]}`", part) for i, part in enumerate(parts))
+
+
+def cut(subject, length):
+    """The subject in at most 'length' characters, ended at a word."""
+    if len(subject) <= length:
+        return subject
+    return subject[: length - 1].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+
+
+def notes(changes, end):
+    """The notes of (subject, references) pairs, none longer than LONGEST where cutting subjects does it."""
+    def written(length):
+        lines = [f"- {cut(subject, length)}{references}" for subject, references in changes]
+        return "\n".join(["## Changes", "", *(lines or ["- No changes but the version."]), *end]) + "\n"
+
+    length = max((len(subject) for subject, _ in changes), default=0)
+    while len(written(length)) > LONGEST and length > 40:
+        length -= 10
+    return written(length)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("tag")
@@ -52,7 +88,7 @@ def main():
     span = f"{since}..{arguments.tag}" if since else arguments.tag
     log = git("log", "--reverse", "--no-merges", "--format=%H%x1f%s%x1f%b%x1e", span)
 
-    lines = []
+    changes = []
     for record in log.split("\x1e"):
         record = record.strip("\n")
         if not record:
@@ -66,13 +102,12 @@ def main():
             references.append("fixes " + ", ".join(fixes))
         if parts:
             references.append("part of " + ", ".join(parts))
-        lines.append(f"- {subject}" + (f" ({'; '.join(references)})" if references else ""))
+        changes.append((unmentioned(subject), f" ({'; '.join(references)})" if references else ""))
 
-    out = ["## Changes", ""]
-    out += lines or ["- No changes but the version."]
+    end = []
     if since:
-        out += ["", f"**Full changelog**: https://github.com/{arguments.repository}/compare/{since}...{arguments.tag}"]
-    sys.stdout.write("\n".join(out) + "\n")
+        end = ["", f"**Full changelog**: https://github.com/{arguments.repository}/compare/{since}...{arguments.tag}"]
+    sys.stdout.write(notes(changes, end))
     return 0
 
 

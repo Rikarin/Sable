@@ -1,5 +1,5 @@
-# The toolchain in a container: sable, and the clang and lld it compiles
-# through. Built by release.yml from the release's own Linux archives, which
+# The toolchain in a container: sable, and a clang for packages with C
+# sources and for targets whose runtime the release has not compiled. Built by release.yml from the release's own Linux archives, which
 # it expects in dist/ beside this file:
 #
 #     docker buildx build --platform linux/amd64,linux/arm64 \

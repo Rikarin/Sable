@@ -1,0 +1,497 @@
+module Main
+
+// The modules of a large program each checked by itself, in a compilation
+// of its own, against the interfaces of those it imports (#997), several at
+// a time (#861): 'sable check' holds the bodies and the SIL of the modules
+// being checked, not of the program (docs/05 §5.4, "What a check holds").
+
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+
+/// A program about to be checked a module at a time: what its declarations,
+/// bound once for all of it, say of its modules. Read by the thread each is
+/// checked on.
+struct ModulePlan: Sendable {
+    /// The program's files, parsed, and the standard library's.
+    let program: SourceFile[]
+    let standard: SourceFile[]
+
+    /// Each module's files, by their places in the program, a module after
+    /// those it imports.
+    let modules: Int[][]
+
+    /// The declarations of each module that a later one takes from its
+    /// interface, as LibrarySymbols writes them; from the first that has
+    /// something an interface does not hold on, the later take them from
+    /// the files.
+    let symbols: U8[][]
+
+    /// What the lints of each ask of those after it; none where there is
+    /// nothing to lint.
+    let later: LaterModules[]
+
+    /// The files linted, by their places, and the package's others.
+    let linted: Set<Int>
+    let elsewhere: SourceFile[]
+    let configuration: LintConfiguration
+
+    /// For each part of the program asked about that may stand alone, its
+    /// files' places and the names they are not to mean another file's by
+    /// (Compilation.namesBeside).
+    let parts: (files: Set<Int>, names: Set<String>)?[]
+
+    let timed: Bool
+
+    /// The threads each module's roots are checked on.
+    let jobs: Int
+}
+
+/// What checking one module found, where it found no error.
+struct ModuleFound: Sendable {
+    /// What the compiler warns of its files, by their places: what parsing
+    /// and binding their bodies say, and apart what their declarations do.
+    var warnings: (file: Int, start: Int, text: String)[] = []
+    var declared: (file: Int, start: Int, text: String)[] = []
+
+    /// What the lints report, in the order they found it.
+    var lints: (file: Int, start: Int, isError: Bool, text: String)[] = []
+
+    /// Whether what it has of each part asked about names nothing of the
+    /// program's other files.
+    var alone: Bool[] = []
+
+    var functions: LoweredFunctions? = none
+    var phases: (phase: String, wall: Int, processor: Int, peak: Int)[] = []
+}
+
+/// The modules of a program being checked, each on a thread of its own:
+/// what each lowered, for the ones after it, and whether one found an error,
+/// which ends the rest.
+@immutable
+final class ModuleChecks {
+    let plan: ModulePlan
+    let stopped: Atomic<Bool> = Atomic(false)
+
+    /// What each lowered, for those after it.
+    let turns: ModuleTurns
+
+    init(_ plan: ModulePlan) {
+        self.plan = plan
+        turns = ModuleTurns(plan.modules.count)
+    }
+
+    /// The fewest bytes of a program's text worth checking a module at a
+    /// time by default: declaring what each imports again is about what
+    /// checking a megabyte on one thread less saves (LintsAside.smallest).
+    static var smallest: Int => 1_000_000
+
+    /// Whether a program is to be checked a module at a time, where it can
+    /// be: a large one of two modules and more, whose standard library is
+    /// taken from its symbols. Not with '-j 2': a check of the whole has as
+    /// much for two threads (LintsAside), with nothing declared again.
+    /// 'SABLE_CHECK_MODULES' says so of any ('1') or none ('0').
+    static fn wants(_ program: SourceFile[], _ symbols: LibrarySymbols?) -> Bool {
+        let asked = Environment.variable("SABLE_CHECK_MODULES")
+        if symbols == none || asked == "0" {
+            return false
+        }
+
+        var names = Set<String>()
+        var size = 0
+        for tree in program {
+            names.insert(tree.header.moduleName ?? Compilation.impliedEntryModule)
+            size += tree.length
+        }
+
+        return names.count > 1 && (asked == "1" || size >= ModuleChecks.smallest && GlobalOptions.current.jobs != 2)
+    }
+
+    /// How many modules are checked at once: '-j', or as many as there are
+    /// cores, up to the four that a chain of modules has use for.
+    static var threads: Int => GlobalOptions.current.jobs ?? Thread.availableParallelism.min(other: 4)
+
+    /// The files as they were parsed, without the nodes a compilation made
+    /// of them.
+    static fn unread(_ trees: SourceFile[]) -> SourceFile[] {
+        return trees.map { SourceFile($0.path, $0.parsed, packageName: $0.packageName, workspace: $0.workspace, directory: $0.directory) }
+    }
+
+    /// The plan for a program whose declarations 'compilation' has, bound,
+    /// of the files 'program' and the standard library's 'standard'; none
+    /// where a module may be told something by one after it, or is in a ring
+    /// of them, or a declaration is wrong: it is to be checked whole.
+    static fn planned(_ compilation: Compilation, _ program: SourceFile[], _ standard: SourceFile[], _ whole: LintProgram, _ configuration: LintConfiguration, asking parts: SourceFile[][], timed: Bool) -> ModulePlan? {
+        let library = Set(standard)
+        let (modules, cyclic) = SilGen.modulesInOrder(compilation, { library.contains($0) })
+        if cyclic || modules.count < 2 || !compilation.isAgainstInterface || compilation.getDiagnostics().contains(where: { $0.severity == .Error }) {
+            return none
+        }
+
+        var places: Dictionary<SourceFile, Int> = [:]
+        var byPath: Dictionary<String, Int> = [:]
+        for (i, tree) in program.enumerated() {
+            places[tree] = i
+            byPath[tree.path] = i
+        }
+
+        let linted = Set(whole.linted.compactMap { byPath[$0.path] })
+        let shared = linted.isEmpty ? Set<String>() : compilation.sharedTypeNames
+        var before: SourceFile[] = []
+        var symbols: U8[][] = []
+        var later: LaterModules[] = []
+        for (i, files) in modules.enumerated() {
+            before.append(contentsOf: files)
+            if i == modules.count - 1 {
+                break
+            }
+
+            let known = Set(before)
+            if !compilation.standBefore(program.filter { known.contains($0) }, library: standard) {
+                return none
+            }
+
+            if !linted.isEmpty {
+                later.append(compilation.laterModules(files, later: modules[(i + 1)...].flatMap { $0 }, shared: shared))
+            }
+
+            if symbols.count == i, let held = LibrarySymbols.of(compilation, files) {
+                symbols.append(held.write())
+            }
+        }
+
+        if !linted.isEmpty {
+            later.append(compilation.laterModules(modules[modules.count - 1], later: [], shared: shared))
+        }
+
+        let cycles = compilation.getDeclarationDiagnosticsByFile().filter { $0.diagnostic.code == .WRN_StrongReferenceCycle }
+        let asked: (files: Set<Int>, names: Set<String>)?[] = parts.map { part in
+            if part.isEmpty {
+                return none
+            }
+
+            let files = Set(part.compactMap { byPath[$0.path] })
+            guard let names = compilation.namesBeside(program.enumerated().filter { files.contains($0.offset) }.map { $0.element }, library: Library.forProgram(part, part[0].options),
+                cycles: cycles.contains(where: { found in
+                    found.tree.flatMap { places[$0] }.map { files.contains($0) } ?? false
+                })) else {
+                return none
+            }
+
+            return (files: files, names: names)
+        }
+
+        // Without the nodes this compilation made of them.
+        return ModulePlan(program: ModuleChecks.unread(program), standard: standard, modules: modules.map { files in
+            files.map { places[$0]! }
+        }, symbols: symbols, later: later, linted: linted, elsewhere: whole.elsewhere,
+            configuration: configuration, parts: asked, timed: timed, jobs: GlobalOptions.current.jobs ?? 0)
+    }
+
+    /// Checks every module, several at a time, each started after those
+    /// before it: what each found, in their order; none where one found an
+    /// error, or what it cannot say by itself.
+    static fn run(_ plan: ModulePlan) -> ModuleFound[]? {
+        let checks = ModuleChecks(plan)
+        let threads = ModuleChecks.threads
+        let step = BuildSteps.current.begin(.Check, counts: "modules", total: plan.modules.count, threads: threads.min(other: plan.modules.count))
+        defer {
+            step.end()
+        }
+
+        let meter = step.meter
+        var found: ModuleFound?[] = []
+        if threads <= 1 {
+            for i in 0..<plan.modules.count {
+                found.append(checks.check(i))
+                meter?.ends()
+            }
+        } else {
+            let slots = Semaphore(permits: threads)
+            // The target's pointer width, which a layout asks of its own thread.
+            let width = TypeLayout.pointerBytes
+            var running: JoinHandle<ModuleFound?, Never>[] = []
+            for i in 0..<plan.modules.count {
+                slots.acquire()
+                running.append(Thread.spawn(name: "sable-module", stackSize: Compilation.stackSize) {
+                    TypeLayout.pointerBytes = width
+                    let made = checks.check(i)
+                    meter?.ends()
+                    slots.release()
+                    return made
+                })
+            }
+
+            for thread in running {
+                found.append(thread.join())
+            }
+        }
+
+        let all = found.compactMap { $0 }
+        return all.count == found.count ? all : none
+    }
+
+    /// Checks one, and lets the ones after it go on, whatever it found.
+    fn check(_ at: Int) -> ModuleFound? {
+        let found = stopped.load() ? none : checked(at)
+        if found == none {
+            stopped.store(true)
+        }
+
+        turns.end(at)
+        return found
+    }
+
+    fn checked(_ at: Int) -> ModuleFound? {
+        var found = ModuleFound()
+        // The files of the module and of those before it, in the program's
+        // order, then the library's.
+        var members: Int[] = []
+        for i in 0...at {
+            members.append(contentsOf: plan.modules[i])
+        }
+
+        members.sort()
+        var files = ModuleChecks.unread(members.map { plan.program[$0] })
+        var trees: Dictionary<Int, SourceFile> = [:]
+        var places: Dictionary<SourceFile, Int> = [:]
+        for (i, place) in members.enumerated() {
+            trees[place] = files[i]
+            places[files[i]] = place
+        }
+
+        files.append(contentsOf: plan.standard)
+        let options = plan.program[0].options
+        let wanted = Set(plan.modules[at])
+        let own = members.filter { wanted.contains($0) }.map { trees[$0]! }
+        guard let library = Library.keptSymbols(own, plan.standard, options) else {
+            return none
+        }
+
+        var libraries = [library]
+        for i in 0..<at.min(other: plan.symbols.count) {
+            guard let read = LibrarySymbols.read(plan.symbols[i], plan.modules[i].map { trees[$0]! }) else {
+                return none
+            }
+
+            libraries.append(read)
+        }
+
+        let compilation = Compilation.create(files, options, libraries: libraries)
+        if !compilation.isAgainstInterface {
+            return none
+        }
+
+        if plan.timed {
+            // The bodies' own time is what is left of binding them when the
+            // checks run on each are taken out, as Pipeline.errorsOf has it.
+            var nested = (wall: 0, processor: 0)
+            compilation.phaseSink = { phase, wall, processor in
+                if phase == "bind: bodies" {
+                    found.phases.append((phase: phase, wall: wall - nested.wall, processor: processor - nested.processor, peak: BuildTimings.peakNow()))
+                    return
+                }
+
+                if phase.hasPrefix("bind: ") {
+                    nested = (wall: nested.wall + wall, processor: nested.processor + processor)
+                }
+
+                found.phases.append((phase: phase, wall: wall, processor: processor, peak: BuildTimings.peakNow()))
+            }
+        }
+
+        compilation.typeBinder.forceAll()
+        let mine = Set(own)
+        let standard = Set(plan.standard)
+        let binding = compilation.phaseStart()
+        for tree in own {
+            if stopped.load() || compilation.hasFileScope(tree) && compilation.getSemanticModel(tree).getDiagnostics().contains(where: { $0.severity == .Error }) {
+                return none
+            }
+        }
+
+        compilation.phaseEnd("bind: bodies", binding)
+        let declared = compilation.getDeclarationDiagnosticsByFile()
+        if declared.contains(where: { $0.diagnostic.severity == .Error }) {
+            return none
+        }
+
+        for tree in own {
+            for diagnostic in tree.diagnostics where diagnostic.severity == .Warning {
+                found.warnings.append((file: places[tree]!, start: diagnostic.span.start, text: LibraryGenerators.format(diagnostic, tree, among: files)))
+            }
+        }
+
+        for tree in own where compilation.hasFileScope(tree) {
+            for diagnostic in compilation.getSemanticModel(tree).getDiagnostics() where diagnostic.severity == .Warning {
+                found.warnings.append((file: places[tree]!, start: diagnostic.span.start, text: LibraryGenerators.format(diagnostic, tree, among: files)))
+            }
+        }
+
+        // A cycle is one of the program's types, said by its declarations.
+        for (diagnostic, placed) in declared where diagnostic.severity == .Warning && diagnostic.code != .WRN_StrongReferenceCycle {
+            if let tree = placed, mine.contains(tree) {
+                found.declared.append((file: places[tree]!, start: diagnostic.span.start, text: LibraryGenerators.format(diagnostic, tree, among: files)))
+            }
+        }
+
+        // Its SIL, against what root inference found of those before it.
+        let lowering = compilation.phaseStart()
+        let unit = SilUnit({ mine.contains($0) || standard.contains($0) })
+        unit.setsUpGlobals = at == plan.modules.count - 1
+        let (said, functions) = SilGen.check(compilation, onDemand: { standard.contains($0) }, jobs: plan.jobs, unit: unit, program: .walking(compilation), turn: (turns: turns, at: at))
+        guard let checked = functions, !stopped.load(), !said.contains(where: { $0.diagnostic.severity == .Error }) else {
+            return none
+        }
+
+        // The last one's are all of them: those of the others are among them.
+        if at == plan.modules.count - 1 {
+            found.functions = checked.forModules
+        }
+
+        compilation.phaseEnd("sil checks", lowering)
+        if SilGen.evaluateConstants(compilation).contains(where: { $0.diagnostic.severity == .Error }) {
+            return none
+        }
+
+        let naming = compilation.phaseStart()
+        for part in plan.parts {
+            guard let (picked, names) = part else {
+                found.alone.append(false)
+                continue
+            }
+
+            found.alone.append(compilation.leavesUnnamed(own.filter { picked.contains(places[$0]!) }, names, known: { tree in
+                places[tree].map { picked.contains($0) } ?? standard.contains(tree)
+            }))
+        }
+
+        compilation.phaseEnd("checked together", naming)
+        guard let lints = lint(compilation, own, places, at) else {
+            return none
+        }
+
+        found.lints = lints
+        compilation.phaseSink = none
+        return found
+    }
+
+    /// The lints of the module's files, bound in 'compilation'; none where
+    /// they ask what a module by itself does not know.
+    fn lint(_ compilation: Compilation, _ own: SourceFile[], _ places: Dictionary<SourceFile, Int>, _ at: Int) -> (file: Int, start: Int, isError: Bool, text: String)[]? {
+        var found: (file: Int, start: Int, isError: Bool, text: String)[] = []
+        let linting = compilation.phaseStart()
+        let linted = own.filter { plan.linted.contains(places[$0]!) }
+        if !linted.isEmpty {
+            guard let reported = Lints.runApart(compilation, plan.configuration, linted, elsewhere: plan.elsewhere, later: plan.later[at], stop: { self.stopped.load() }) else {
+                return none
+            }
+
+            for (diagnostic, tree) in reported {
+                found.append((file: places[tree]!, start: diagnostic.span.start, isError: diagnostic.severity == .Error, text: LibraryGenerators.format(diagnostic, tree, among: compilation.syntaxTrees)))
+            }
+        }
+
+        compilation.phaseEnd("lints", linting)
+        return found
+    }
+}
+
+extension Pipeline {
+    /// 'checkAndLint' of a program whose modules are each checked by itself
+    /// (ModuleChecks), which says the same: none where one finds an error or
+    /// a doubt, and the program is to be checked whole. 'warned' is what the
+    /// library's generators said of it.
+    static fn checkModules(_ whole: LintProgram, _ program: SourceFile[], _ standard: SourceFile[], _ symbols: LibrarySymbols?, _ configuration: LintConfiguration, asking parts: SourceFile[][], warned: String[], timings: BuildTimings?) -> ProgramCheck? {
+        if !ModuleChecks.wants(program, symbols) {
+            return none
+        }
+
+        // The program's declarations, bound once for what they say of its
+        // modules, and let go of before those are checked.
+        var cycles: (file: Int, start: Int, text: String)[] = []
+        var started = BuildTimings.start(timings)
+        let declared = {
+            let trees = ModuleChecks.unread(program)
+            let compilation = Pipeline.declared(trees, standard, symbols, timings: timings)
+            let plan = ModuleChecks.planned(compilation, trees, standard, whole, configuration, asking: parts, timed: timings != none)
+            if plan != none {
+                for (diagnostic, placed) in compilation.getDeclarationDiagnosticsByFile() where diagnostic.code == .WRN_StrongReferenceCycle {
+                    if let tree = placed, let at = trees.firstIndex(where: { $0 === tree }) {
+                        cycles.append((file: at, start: diagnostic.span.start, text: LibraryGenerators.format(diagnostic, tree, among: compilation.syntaxTrees)))
+                    }
+                }
+            }
+
+            return plan
+        }()
+
+        BuildTimings.end(timings, "modules planned", started)
+        guard let plan = declared else {
+            return none
+        }
+
+        started = BuildTimings.start(timings)
+        let done = ModuleChecks.run(plan)
+        BuildTimings.end(timings, done == none ? "modules given up" : "modules checked", started)
+        guard let modules = done else {
+            return none
+        }
+
+        if let owner = timings {
+            for (phase, wall, processor, peak) in modules.flatMap({ $0.phases }) {
+                owner.add(phase, nanoseconds: wall, processor: processor, peak: peak)
+            }
+        }
+
+        // The warnings in the program's order of files, then by place: of
+        // one place, as a check of the whole finds them, the bodies' first.
+        var said = modules.flatMap { $0.warnings }
+        said.append(contentsOf: modules.flatMap { $0.declared })
+        said.append(contentsOf: cycles)
+        said.sort(by: { $0.file != $1.file ? $0.file < $1.file : $0.start < $1.start })
+        let placed: PlacedWarning[] = said.map { (path: program[$0.file].path, start: $0.start, text: $0.text) }
+
+        // The lints as a run over the linted files finds them, in the order
+        // it gives them.
+        var byPath: Dictionary<String, Int> = [:]
+        for (i, tree) in program.enumerated() {
+            byPath[tree.path] = i
+        }
+
+        var reported: Dictionary<Int, (start: Int, isError: Bool, text: String)[]> = [:]
+        for (file, start, isError, text) in modules.flatMap({ $0.lints }) {
+            reported[file, default: []].append((start: start, isError: isError, text: text))
+        }
+
+        let found = whole.linted.flatMap { byPath[$0.path].flatMap { reported[$0] } ?? [] }
+        var lints: (errors: String[], warnings: String[]) = (errors: [], warnings: [])
+        for i in Lints.inOrder(found.map { $0.start }) {
+            if found[i].isError {
+                lints.errors.append(found[i].text)
+            } else {
+                lints.warnings.append(found[i].text)
+            }
+        }
+
+        let functions = CheckedFunctions(modules[modules.count - 1].functions!)
+        var alone: CheckedProgram?[] = parts.map { _ in none }
+        if warned.isEmpty && program.count == whole.files.count {
+            for (i, part) in parts.enumerated() {
+                if part.isEmpty || !modules.allSatisfy({ $0.alone[i] }) {
+                    continue
+                }
+
+                let paths = Set(part.map { $0.path })
+                alone[i] = CheckedProgram(part, library: Library.forProgram(part, part[0].options), warnings: placed.filter { paths.contains($0.path) }, functions: functions, others: program.filter { !paths.contains($0.path) })
+            }
+        }
+
+        var warnings = warned
+        warnings.append(contentsOf: placed.map { $0.text })
+        return ProgramCheck { warnings: warnings, lints: lints, checked: CheckedProgram(program, library: standard, warnings: placed, functions: functions), parts: alone }
+    }
+}

@@ -23,6 +23,13 @@ import Sable.Text
 /// that reads back as itself, and that async lowering and the optimising
 /// passes keep verified.
 public struct FrontEndCheck {
+    /// The source as a file of the host.
+    static fn parsed(_ source: String) -> SourceFile {
+        let host = NativeTarget.host
+        let options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set(["DEBUG"]))
+        return SourceFile("fuzz.sb", .parse(source, options))
+    }
+
     /// The source checked: what it reached, as features — the kinds of
     /// node in its tree, the diagnostics reported, and how far down the
     /// pipeline it got ('stage:type-checked', 'stage:lowered',
@@ -31,11 +38,14 @@ public struct FrontEndCheck {
     ///
     /// 'verification': when the runs of the passes verify the module; none,
     /// as this build of the compiler does (SilPassManager.verification).
-    public static fn compile(_ source: String, verification: SilVerification? = none) -> (features: Set<String>, broken: String?) {
+    ///
+    /// 'reached': of the library, the bodies the program reaches alone, also
+    /// for a program that can change how the others bind and lower: one that
+    /// extends a type of the library or derives from a class of it.
+    public static fn compile(_ source: String, verification: SilVerification? = none, reached: Bool = false) -> (features: Set<String>, broken: String?) {
         var features = Set<String>()
-        let host = NativeTarget.host
-        let options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set(["DEBUG"]))
-        let tree = SourceFile("fuzz.sb", .parse(source, options))
+        let tree = FrontEndCheck.parsed(source)
+        let options = tree.options
         if tree.root.fullText != source {
             return (features: features, broken: "the tree does not give back its text")
         }
@@ -93,7 +103,11 @@ public struct FrontEndCheck {
             check = LibraryCheck.checkFor(compilation, [tree])
         }
 
-        let standard = check?.skipped
+        var standard = check?.skipped
+        if reached && check == none {
+            standard = { $0 !== tree }
+        }
+
         let checkedWhole = check != none && standard == none
         let all = standard.map({ skipped in
             compilation.getAllDiagnosticsByFile(bodiesOf: { !skipped($0) })
@@ -195,17 +209,22 @@ public struct FrontEndCheck {
 
     /// What 'compile' finds broken, for a fuzzer, which runs very many
     /// inputs: most verified only as lowered and after the last pass of
-    /// each run (FuzzVerification, #934).
+    /// each run (FuzzVerification, #934), and each with what it reaches of
+    /// the library alone. A program that extends a type of the library had
+    /// all of the library bound and lowered with it, ten times as long as an
+    /// input may take, so that each was ended as a hang and none was ever
+    /// checked; the tests check the seeds that do it whole.
     public static fn brokenForFuzzing(_ source: String) -> String? {
+        FuzzVerification.takeLibraryAsChecked(FrontEndCheck.parsed(source))
         if FuzzVerification.eachPass(source) {
-            return FrontEndCheck.compile(source).broken
+            return FrontEndCheck.compile(source, reached: true).broken
         }
 
-        guard let found = FrontEndCheck.compile(source, verification: .Ends).broken else {
+        guard let found = FrontEndCheck.compile(source, verification: .Ends, reached: true).broken else {
             return none
         }
 
-        return FuzzVerification.report(found, FrontEndCheck.compile(source, verification: .EachPass).broken)
+        return FuzzVerification.report(found, FrontEndCheck.compile(source, verification: .EachPass, reached: true).broken)
     }
 
     /// What the verifier says of the module after 'what', or none.

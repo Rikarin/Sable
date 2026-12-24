@@ -619,27 +619,34 @@ fn anyTestOf<T: SIMDScalar>(_ x: T[:], _ destination: inout Bool[], _ test: Numb
     }
 
     if mode == .Into && count >= 16 {
-        // Each vector's answers as sixteen bytes, 0 or 1, written at once
-        // over sixteen Bools; the last vector's from count - 16 on.
-        let yes = SIMD<U8, 16>(repeating: 1)
-        let no = SIMD<U8, 16>()
-        destination.withMutablePointer { start in
-            var i = 0
-            while i < count {
-                let at = count - i < 16 ? count - 16 : i
-                let passed = anyTestLanes(SIMD<T, 16>.load(from: x, at: at), test)
-                unsafe {
-                    start.storeBytes(of: SIMD.select(passed, yes, no), byteOffset: at)
-                }
-
-                i += 16
-            }
+        if count >= 32 {
+            anyTestsInto(x, &destination, test, SIMD<T, 32>())
+        } else {
+            anyTestsInto(x, &destination, test, SIMD<T, 16>())
         }
 
         return false
     }
 
     var i = 0
+    while mode != .Into && fitsRegisters(T.self, 64) && i + 64 <= count {
+        let passed = anyTestLanes(SIMD<T, 64>.load(from: x, at: i), test)
+        if mode == .All ? !passed.allTrue : passed.anyTrue {
+            return mode == .Any
+        }
+
+        i += 64
+    }
+
+    while mode != .Into && i + 32 <= count {
+        let passed = anyTestLanes(SIMD<T, 32>.load(from: x, at: i), test)
+        if mode == .All ? !passed.allTrue : passed.anyTrue {
+            return mode == .Any
+        }
+
+        i += 32
+    }
+
     while i < count {
         let a: SIMD<T, 16> = lanesFrom(x, T.zero, false, i, count)
         let passed = anyTestLanes(a, test)
@@ -654,10 +661,31 @@ fn anyTestOf<T: SIMDScalar>(_ x: T[:], _ destination: inout Bool[], _ test: Numb
     return undecided(false, mode)
 }
 
+/// Each vector's answers as N bytes, 0 or 1, written at once over N Bools;
+/// the last vector's from count - N on: where there are at least N.
+@inline(always)
+fn anyTestsInto<T: SIMDScalar, N: Int>(_ x: T[:], _ destination: inout Bool[], _ test: NumberTest, _ _of: SIMD<T, N>) {
+    let count = x.count
+    let yes = SIMD<U8, N>(repeating: 1)
+    let no = SIMD<U8, N>()
+    destination.withMutablePointer { start in
+        var i = 0
+        while i < count {
+            let at = count - i < N ? count - N : i
+            let passed = anyTestLanes(SIMD<T, N>.load(from: x, at: at), test)
+            unsafe {
+                start.storeBytes(of: SIMD.select(passed, yes, no), byteOffset: at)
+            }
+
+            i += N
+        }
+    }
+}
+
 /// Which lanes pass a test of any element type.
 @inline(always)
-fn anyTestLanes<T: SIMDScalar>(_ a: SIMD<T, 16>, _ test: NumberTest) -> SIMDMask<16> {
-    let zero = SIMD<T, 16>()
+fn anyTestLanes<T: SIMDScalar, N: Int>(_ a: SIMD<T, N>, _ test: NumberTest) -> SIMDMask<N> {
+    let zero = SIMD<T, N>()
     let finite = (a - a).lanesEqual(zero)
     let real = a.lanesEqual(a)
     return match test {
@@ -669,7 +697,7 @@ fn anyTestLanes<T: SIMDScalar>(_ a: SIMD<T, 16>, _ test: NumberTest) -> SIMDMask
         case .Zero             => a.lanesEqual(zero)
         case .RealNumber       => real
         case .Canonical        => SIMDMask(repeating: true)
-        case _                 => SIMDMask<16>()
+        case _                 => SIMDMask<N>()
     }
 }
 

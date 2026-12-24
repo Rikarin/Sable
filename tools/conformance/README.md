@@ -250,7 +250,12 @@ ZipCrypto, stored and deflated, from a file and from its standard input (the
 sizes after the bytes): each is read here with the password, and refused with
 another and with a byte of what is encrypted changed; and 7z archives
 encrypted, their names too, are refused as not supported. WinZip, which writes
-AE-1 where 7-Zip writes AE-2, is not checked against.
+AE-1 where 7-Zip writes AE-2, is not at hand: the script writes zips of its own
+as WinZip's description of its AES says, with Python's hashlib and hmac and the
+`openssl` command for AES alone, of either version, each strength, stored and
+deflated, which are read and refused the same. And 7-Zip's zips by each method
+(deflate, Deflate64, bzip2, LZMA) are read here, and those written here, by
+those but Deflate64, and by xz and Zstandard, by 7-Zip.
 
 Snappy is checked against snzip (https://github.com/kubo/snzip, 1.0.5 built
 from source), in both of the formats Sable has, framing2 (the stream format,

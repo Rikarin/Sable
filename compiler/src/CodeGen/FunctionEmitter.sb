@@ -812,6 +812,12 @@ extension FunctionEmitter {
         }
 
         folded.insert(share)
+        // An object made here with no header is never shared, and has no word
+        // to look at, as where 'share_into_at' is emitted itself.
+        if headerless.holders[owner] != none {
+            return { }
+        }
+
         let object = pointer(owner)
         let address = pointer(slot)
         return {
@@ -1674,11 +1680,27 @@ extension FunctionEmitter {
         // Written in reverse postorder, where every definition comes before
         // its uses; printed in the function's own order.
         let order = FunctionEmitter.reversePostorder(function)
+        let asks = emitter.silModule.map({ LlvmEmitter.asksToStop($0, function) }) ?? false
+        var written = Set<SilBlock>()
         for block in order {
             builder.open(labels[block]!)
+            if block === function.entry {
+                lineAtTheEnd()
+            }
+
             sole.removeAll()
             let instructions = block.instructions
+            if asks && block === function.entry {
+                builder.call("sable_session_poll", .void, [])
+            }
+
+            written.insert(block)
             for i in 0..<instructions.count {
+                // Back to a block written already: round a loop.
+                if asks && i == instructions.count - 1 && block.successors.contains(where: { written.contains($0) }) {
+                    builder.call("sable_session_poll", .void, [])
+                }
+
                 at = i
                 next = i + 1 < instructions.count ? instructions[i + 1] : none
                 if !FunctionEmitter.keepsSole(instructions[i]) {
@@ -1708,6 +1730,35 @@ extension FunctionEmitter {
         }
 
         builder.complete(attributes: attributes, inComdat: inComdat)
+    }
+
+    /// Gives a forwarding thunk, whose code is all at line 0, code at line 1
+    /// that never runs, at its end, in an unoptimised build with DWARF. An
+    /// lldb that does not know DW_AT_trampoline (Ubuntu 24.04's lldb 18)
+    /// steps on through line 0 into what is forwarded to, except where
+    /// line 0 is the whole function: then it steps back out, over the call.
+    /// The line is not the prologue's: lldb and gdb would stop there; nor
+    /// the return's: a 'finish' of the method would.
+    ///
+    /// It is reached where a slot of the stack is at address 0, which no
+    /// code generator folds at -O0: a block nothing branches to is dropped.
+    fn lineAtTheEnd() {
+        guard let info = debug, function.header.trampolineTarget != none && !info.optimised && !info.codeView else {
+            return
+        }
+
+        let body = builder.block("body")
+        let never = builder.block("never")
+        builder.branch(if: builder.compare(.Equal, builder.slot(.i8), builder.null()), never, body)
+        builder.atEnd(never) {
+            let place = self.builder.place
+            self.builder.place = info.location(1, 0, self.scope!)
+            self.builder.call("llvm.trap", .void, [])
+            self.builder.unreachable()
+            self.builder.place = place
+        }
+
+        builder.start(body)
     }
 
     /// Starts the function: its parameters, the entry block's arguments,
@@ -1828,7 +1879,7 @@ extension FunctionEmitter {
                 // A block given nothing — a case's payload of Never, laid out as nothing — has no phi.
                 if argument.type == .unit {
                     _ = builder.name()
-                    define(argument, builder.poison(.void))
+                    define(argument, builder.poison(.empty))
                     continue
                 }
 
@@ -2367,6 +2418,11 @@ extension FunctionEmitter {
 
     fn name(_ value: SilValue) -> LlvmValue {
         guard let name = names[value] else {
+            // What gives nothing writes no value: a unit is this one.
+            if value.type == .unit {
+                return builder.zero(.empty)
+            }
+
             fatalError("a value used before it was written")
         }
 
@@ -2643,7 +2699,7 @@ extension FunctionEmitter {
     fn checkAccess(_ address: SilValue, _ modify: Bool) {
         // Storage of nothing, a Void a generic type holds: no access can
         // overlap it.
-        if LlvmEmitter.llvmType((address.type as! AddressType).pointee).kind == .Void {
+        if (address.type as! AddressType).pointee == .unit {
             return
         }
 

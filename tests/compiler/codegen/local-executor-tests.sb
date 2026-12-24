@@ -1,0 +1,362 @@
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// Sable.Core's LocalExecutor (#1726, docs/06 §6.7, "A library's own
+// executor"): what the compiler refuses, as an executor's tasks may have what
+// is not Sendable; what the runtime stops, where the compiler does not see it;
+// and that the interpreter runs them as the program built does. The library's
+// own tests are tests/lib/Sable.Core/LocalExecutorTests.sb.
+
+//=== neither-it-nor-what-its-tasks-have-is-reached-by-another-task
+//@ run: check
+//@ view: claims
+module Test
+import Sable.Concurrency
+
+final class Door {
+    var height = 0
+}
+
+fn use(_ door: Door) async -> Int => door.height
+
+fn ask<T: Sendable>(_ value: T) { }
+
+let shared = LocalExecutor()                         //! S3211 every task reaches 'shared'
+
+@immutable
+class Holder {
+    let executor = LocalExecutor()                   //! S3097 what 'executor' holds must be Sendable
+}
+
+struct Engine {
+    let executor = LocalExecutor()
+}
+
+actor Machine {
+    let executor = LocalExecutor()
+    nonisolated let open = LocalExecutor()           //! S3211 every task reaches 'open'
+    fn take(_ executor: LocalExecutor) { }
+    fn look(_ door: Door) { }
+}
+
+@MainActor
+final class Window {
+    let executor = LocalExecutor()
+    var width = 0
+    fn draw() { }
+
+    deinit {
+        executor.runReady()                          //! S3207 a 'deinit' runs on whichever thread
+    }
+}
+
+fn threads() {
+    let executor = LocalExecutor()
+    _ = Task.spawn { executor.runReady() }           //! S3236 'executor' is captured by the task 'spawn' makes
+    _ = Thread.spawn { executor.runReady() }         //! S3236 'executor' is captured
+    _ = Task.spawn(executor.runReady)                //! S3236 'runReady' is taken with what it is called on
+    let turn = { executor.runReady() }
+    _ = Task.spawn(turn)                             //! S3236 must be written here
+    Thread.scope { s in
+        s.spawn { executor.runReady() }              //! S3236 'executor' is captured
+    }
+    parallelFor(0..<2) { _ in executor.runReady() }  //! S3236 'executor' is captured
+    let group = LocalTaskGroup(on: executor)
+    _ = Task.spawn { group.cancelAll() }             //! S3236 'group' is captured
+    ask(Engine())                                    //! S3007 'Engine', which is not 'Sendable'
+}
+
+fn locks() {
+    let executor = LocalExecutor()
+    let door = Door()
+    _ = executor.start { door.height += 1 }
+    let lock = Mutex(move executor)                  //! S3207 the code here may keep this value too
+    let empty = Mutex(LocalExecutor())
+    empty.withLock { _ = $0.start { door.height += 1 } }  //! S3207 may be reached only in 'withLock'
+}
+
+let once: OnceCell<LocalExecutor> = OnceCell()       //! S3211 every task reaches 'once'
+
+async fn actors(_ machine: Machine, _ window: Window) {
+    let executor = LocalExecutor()
+    await machine.take(executor)                     //! S3207 argument 1 of 'take' crosses
+    machine.executor.runReady()              //! S3207 'executor' crosses the boundary of the actor 'Machine'
+    window.executor.runReady()               //! S3207 'executor' crosses the boundary of the main actor
+}
+
+fn tasks(_ executor: LocalExecutor, _ door: Door, _ machine: Machine, _ window: Window, _ count: inout Int) {
+    var n = 0
+    _ = executor.start {
+        // The executor's own: as it likes.
+        n += 1
+        door.height += n
+        _ = await use(door)
+        // Another's.
+        _ = Task.spawn { door.height += 1 }          //! S3236 'door' is captured by the task 'spawn' makes
+        _ = await Task.blocking { door.height }      //! S3236 'door' is captured by the task 'blocking' makes
+        async let height = use(door)                 //! S3236 'door' is captured by the task 'async let' makes
+        _ = await height
+        await machine.look(door)                     //! S3207 argument 1 of 'look' crosses
+        window.draw()                                //! S3034 isolated to the main actor
+        window.width += 1                            //! S3206 'width' is the state of the main actor
+        await withTaskCancellationHandler(operation: { await Task.yield() }, onCancel: { door.height += 1 })  //! S3236 'door' is captured
+    }
+    _ = executor.start { door }                      //! S3007 'Door', which is not 'Sendable'
+    _ = executor.start { count += 1 }                //! S3205 may outlive the call
+}
+
+fn main() { }
+
+//=== what-the-compiler-does-not-see-stops
+//@ steps
+//@ stderr: grep -o fatal error: .*
+// Built and interpreted.
+sable run held.sb -- task
+sable run held.sb -- thread
+sable run held.sb -- nested
+sable run held.sb -- blocked
+sable run -O0 held.sb -- access
+sable interpret held.sb -- task
+sable interpret held.sb -- nested
+sable interpret held.sb -- blocked
+//--- held.sb
+module Test
+import Sable.Concurrency
+import Sable.IO
+
+final class Door {
+    var height = 0
+}
+
+fn raise(_ height: inout Int, _ executor: LocalExecutor, _ door: Door) {
+    _ = executor.start { door.height += 1 }
+    height += 1
+}
+
+@main
+async fn main() {
+    let door = Door()
+    let held = Mutex(LocalExecutor())
+    let start = () => {
+        unsafe {
+            held.withLock { executor in
+                _ = executor.start {
+                    await Task.yield()
+                    door.height += 1
+                }
+            }
+        }
+    }
+    let executor = LocalExecutor()
+    match Environment.arguments().last ?? "" {
+        case "task" => {
+            start()
+            await Task.spawn { held.withLock { $0.runReady() } }.value
+        }
+
+        case "thread" => {
+            start()
+            Thread.scope { s in
+                s.spawn { held.withLock { $0.runReady() } }
+            }
+        }
+
+        case "nested"  => _ = executor.start { executor.runReady() }
+        case "blocked" => _ = await executor.start { await Task.yield() }.value
+        case "access"  => raise(&door.height, executor, door)
+        default        => { }
+    }
+
+    print("not reached")
+}
+
+//=== a-frame-loop
+//@ env: SABLE_WORKERS=0
+// With no pool; the library's tests run with one.
+module Test
+
+final class Door {
+    let loop: FrameLoop
+    let tasks: LocalTaskGroup
+    var height = 0
+
+    init(_ loop: FrameLoop) {
+        self.loop = loop
+        tasks = LocalTaskGroup(on: loop.executor)
+    }
+
+    fn open() async throws(CancellationError) -> Int {
+        defer { print("  door still at \(height)") }
+        try await loop.seconds(2)
+        let hit = try await aim()
+        height += hit
+        return height
+    }
+
+    fn aim() async throws(CancellationError) -> Int {
+        try await loop.nextFrame()
+        return 40
+    }
+}
+
+final class FrameLoop {
+    let executor = LocalExecutor()
+    let frames = WaitList()
+    var time = 0.0
+    var frame = 0
+
+    fn nextFrame() async throws(CancellationError) {
+        await frames.parkCancellably()
+        try Task.checkCancellation()
+    }
+
+    fn seconds(_ duration: F64) async throws(CancellationError) {
+        let end = time + duration
+        while time < end {
+            try await nextFrame()
+        }
+    }
+
+    fn turn() {
+        frame += 1
+        time += 1
+        print("frame \(frame)")
+        frames.wakeAll()
+        executor.runReady()
+    }
+}
+
+actor Bank {
+    var total = 0
+    let paid = WaitList()
+
+    fn add(_ n: Int) -> Int {
+        total += n
+        return total
+    }
+
+    fn wait(until least: Int) async -> Int {
+        while total < least {
+            await paid.park()
+        }
+
+        print("  bank has \(total)")
+        return total
+    }
+
+    fn pay() {
+        total += 100
+        paid.wakeAll()
+    }
+}
+
+actor Machine {
+    let executor = LocalExecutor()
+    let woken = WaitList()
+    var steps = 0
+
+    fn step() async {
+        await woken.park()
+        steps += 1
+        print("  machine at \(steps)")
+    }
+
+    fn begin() {
+        _ = executor.start {
+            await self.step()
+            await self.step()
+        }
+    }
+
+    fn turn() -> Int {
+        woken.wakeAll()
+        executor.runReady()
+        return steps
+    }
+}
+
+@main
+async fn main() {
+    let loop = FrameLoop()
+    let first = Door(loop)
+    let second = Door(loop)
+    let opening = first.tasks.start { try await first.open() }
+    _ = second.tasks.start { try await second.open() }
+    loop.turn()
+    second.tasks.cancelAll()
+    print("cancelled")
+    loop.turn()
+    loop.turn()
+    print("opened \((await opening.value).ok ?? 0), \(second.tasks.isEmpty)")
+
+    // Another task's value, a yield, and one that starts one.
+    _ = loop.executor.start {
+        let got = await Task.spawn { 7 }.value
+        print("  got \(got)")
+        _ = loop.executor.start {
+            print("  inner")
+            await Task.yield()
+            print("  inner again")
+        }
+        print("  outer")
+    }
+    print("waits")
+    while loop.executor.unfinishedCount > 0 {
+        await loop.executor.waitUntilReady()
+        print("turn")
+        loop.executor.runReady()
+    }
+
+    // An actor's method: taken at once; and one that waits in it goes on
+    // there, with no turn, and comes back with one.
+    let bank = Bank()
+    let task = loop.executor.start {
+        print("  add \(await bank.add(5))")
+        print("  wait \(await bank.wait(until: 100))")
+    }
+    await bank.pay()
+    await loop.executor.waitUntilReady()
+    print("back, finished \(task.isFinished)")
+    loop.executor.runReady()
+    print("finished \(task.isFinished)")
+
+    // The actor's own.
+    let machine = Machine()
+    await machine.begin()
+    print("steps \(await machine.turn())")
+    print("steps \(await machine.turn())")
+}
+
+//=== an-executor-let-go-of-ends-its-tasks-there
+module Test
+
+final class Held {
+    let name: String
+    init(_ name: String) { self.name = name }
+    deinit { print("\(name) let go of") }
+}
+
+fn begin(_ list: WaitList) {
+    let executor = LocalExecutor()
+    let ends = Held("one that ends")
+    let waits = Held("one that waits")
+    _ = executor.start {
+        defer { print("defer of \(ends.name)") }
+        await list.parkCancellably()
+        try Task.checkCancellation()
+        print("not reached")
+    }
+    _ = executor.start {
+        defer { print("defer of \(waits.name)") }
+        await list.park()
+        print("not reached \(waits.name)")
+    }
+    print("begun")
+}
+
+@main
+fn main() {
+    let list = WaitList()
+    begin(list)
+    print("end")
+}

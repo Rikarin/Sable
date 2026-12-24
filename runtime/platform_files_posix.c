@@ -42,6 +42,10 @@ static int file_error_of(int code) {
             return FILE_ERROR_CROSSES;
         case ENOSYS:
         case ENOTSUP:
+#if EOPNOTSUPP != ENOTSUP
+        // One number on Linux, two on Apple's systems.
+        case EOPNOTSUPP:
+#endif
             return FILE_ERROR_UNSUPPORTED;
         default:
             return FILE_ERROR_OTHER;
@@ -92,7 +96,15 @@ static PlatformFile file_open(const char *name, int flags, int permissions, File
     return fd;
 }
 
+// The most read or written by one call, as on Windows: macOS refuses
+// (EINVAL) a count of more than INT_MAX. Callers go on from a part.
+enum { FILE_CHUNK = 0x40000000 };
+
 static int64_t file_read(PlatformFile file, void *into, int64_t most, int64_t offset, FileError *error) {
+    if (most > FILE_CHUNK) {
+        most = FILE_CHUNK;
+    }
+
     ssize_t got;
     do {
         got = offset < 0 ? read((int)file, into, (size_t)most) : pread((int)file, into, (size_t)most, (off_t)offset);
@@ -105,6 +117,10 @@ static int64_t file_read(PlatformFile file, void *into, int64_t most, int64_t of
 }
 
 static int64_t file_write(PlatformFile file, const void *from, int64_t count, int64_t offset, FileError *error) {
+    if (count > FILE_CHUNK) {
+        count = FILE_CHUNK;
+    }
+
     ssize_t put;
     do {
         put = offset < 0 ? write((int)file, from, (size_t)count) : pwrite((int)file, from, (size_t)count, (off_t)offset);
@@ -126,6 +142,18 @@ static int64_t file_seek(PlatformFile file, int64_t offset, int whence, FileErro
 }
 
 static bool file_sync(PlatformFile file, FileError *error) {
+#if defined(__APPLE__)
+    // fsync leaves what it writes in the drive's own cache there. A file
+    // system that has no F_FULLFSYNC refuses it, and is asked for fsync.
+    int full;
+    do {
+        full = fcntl((int)file, F_FULLFSYNC);
+    } while (full != 0 && errno == EINTR);
+    if (full == 0) {
+        return true;
+    }
+#endif
+
     if (fsync((int)file) != 0) {
         file_failed(error);
         return false;
@@ -274,6 +302,7 @@ static bool stream_restore(int which, int64_t saved, FileError *error) {
 #ifdef __wasi__
     (void)which, (void)saved;
     error->kind = FILE_ERROR_UNSUPPORTED;
+    error->code = ENOTSUP;
     return false;
 #else
     int made;
@@ -326,7 +355,7 @@ static void *file_map(PlatformFile file, int64_t offset, int64_t length, int mod
     (void)offset;
     (void)length;
     (void)mode;
-    error->kind = FILE_ERROR_OTHER;
+    error->kind = FILE_ERROR_UNSUPPORTED;
     error->code = ENOTSUP;
     return NULL;
 }
@@ -442,11 +471,37 @@ static char *host_name(void) {
 #endif
 }
 
+#if !defined(__wasi__)
+// The name of the user of the identifier, or their home, as the user
+// database has it, in memory the caller frees; NULL where it has none. By
+// getpwuid_r, as what getpwuid gives is overwritten by another thread's.
+static char *user_record(uid_t user, bool home) {
+    for (size_t size = 1024;; size *= 2) {
+        char *text = malloc(size);
+        if (text == NULL) {
+            sable_trap("out of memory");
+        }
+
+        struct passwd entry, *found = NULL;
+        int failed;
+        do {
+            failed = getpwuid_r(user, &entry, text, size, &found);
+        } while (failed == EINTR);
+        const char *wanted = failed != 0 || found == NULL ? NULL : home ? found->pw_dir : found->pw_name;
+        char *result = wanted == NULL ? NULL : strdup(wanted);
+        free(text);
+        if (failed != ERANGE || size >= (size_t)1 << 20) {
+            return result;
+        }
+    }
+}
+#endif
+
 static char *user_name(void) {
 #if !defined(__wasi__)
-    struct passwd *entry = getpwuid(geteuid());
-    if (entry != NULL && entry->pw_name != NULL) {
-        return strdup(entry->pw_name);
+    char *name = user_record(geteuid(), false);
+    if (name != NULL) {
+        return name;
     }
 #endif
     char *user = environment_variable("USER");
@@ -466,8 +521,7 @@ static char *home_directory(void) {
 #if !defined(__wasi__)
     if (home == NULL || home[0] == '\0') {
         free(home);
-        struct passwd *entry = getpwuid(geteuid());
-        home = entry != NULL && entry->pw_dir != NULL ? strdup(entry->pw_dir) : NULL;
+        home = user_record(geteuid(), true);
     }
 #endif
     return home;

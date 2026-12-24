@@ -8,13 +8,105 @@ final class ServiceMaker {
     // For one whose making waits, and whose 'make' then says that it has not.
     let start: @Sendable (async (ServiceScope) throws -> any Any)?
 
+    // The TypedMaker<T> of one that says what it makes, else nothing.
+    let typed: any Sendable
+
+    // Where a singleton of what it makes is kept, once made, for one entry.
+    let cell: @Sendable () -> KeptSingleton
+
     init(_ make: @escaping @Sendable (ServiceScope) throws -> any Any) {
         self.make = make
         start = none
+        typed = Untyped()
+        cell = { KeptSingleton() }
     }
 
     init(waiting start: @escaping @Sendable async (ServiceScope) throws -> any Any) {
         make = { _scope in fatalError("made as its provider is built") }
         self.start = start
+        typed = Untyped()
+        cell = { KeptSingleton() }
+    }
+
+    init<T>(of type: T.Type, _ make: @escaping @Sendable (ServiceScope) throws -> T) {
+        self.make = make
+        start = none
+        typed = TypedMaker(make)
+        cell = { KeptSingleton(of: T.self) }
+    }
+}
+
+// Makes a `T`: what is asked for as one is given it as it was made, with no
+// 'any Any' about it.
+struct TypedMaker<T>: Sendable {
+    let make: @Sendable (ServiceScope) throws -> T
+
+    init(_ make: @escaping @Sendable (ServiceScope) throws -> T) {
+        self.make = make
+    }
+}
+
+struct Untyped: Sendable { }
+
+// A singleton, once made: as what every maker gives, and as the type its
+// maker says, which is what most ask for it as and gives it with nothing
+// but its own reference counted.
+@immutable
+final class KeptSingleton {
+    let whole: SingletonCell<any Any>
+
+    // The type its maker says it makes, else Untyped, and the address of
+    // memory of this object's own that holds where the singleton of that type
+    // is: 0 until it is made.
+    let type: Type
+    let place: Int
+
+    // Keeps the singleton as that type too, for as long as this is, and says
+    // where.
+    let keepTyped: @Sendable (any Any) -> Int
+
+    init() {
+        whole = SingletonCell()
+        type = Untyped.self
+        place = KeptSingleton.nowhere()
+        keepTyped = { _made in 0 }
+    }
+
+    init<T>(of type: T.Type) {
+        whole = SingletonCell()
+        self.type = type
+        place = KeptSingleton.nowhere()
+        let cell = SingletonCell<T>()
+        keepTyped = { made in
+            guard let made = made as? T else {
+                return 0
+            }
+
+            _ = cell.getOrInit { made }
+            return cell.address
+        }
+    }
+
+    deinit {
+        // Safe: no one else has it, and what is there is an integer.
+        unsafe {
+            RawPtr<Int>(address: place).deallocate()
+        }
+    }
+
+    static fn nowhere() -> Int {
+        // Safe: let go in 'deinit'.
+        return unsafe {
+            let place = RawPtr<Int>.allocate(count: 1)
+            place.initialize(to: 0)
+            return place.address
+        }
+    }
+
+    // Keeps it, and gives the one kept.
+    fn keep(_ made: any Any) -> any Any {
+        let kept = whole.getOrInit { made }
+        Int.atomicStore(place, keepTyped(kept), MemoryOrdering.Release.code)
+        return kept
     }
 }

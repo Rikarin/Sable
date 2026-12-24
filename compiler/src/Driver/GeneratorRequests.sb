@@ -219,10 +219,12 @@ final class GeneratorRequests {
                     let identifier = BindingPatternSyntax.cast(field.declarator.pattern.node)!.identifier
                     let name = identifier.text
                     var resolved: TypeSymbol? = none
+                    var settable = false
                     if let owner = symbol as? NamedTypeSymbol {
                         for each in owner.members {
                             if let found = each as? FieldSymbol, found.name == name {
                                 resolved = found.type
+                                settable = GeneratorRequests.isSettable(found)
                                 break
                             }
                         }
@@ -231,7 +233,8 @@ final class GeneratorRequests {
                     let typeId = d.types.add(resolved)
                     let written = field.declarator.typeAnnotation?.type.node.text.trimmed() ?? resolved?.toPlainString() ?? ""
                     let isVar = field.letOrVarKeyword?.kind == SableKind.VarKeyword.raw
-                    d.line(["F", name, written, GeneratorRequests.flag(isVar), GeneratorRequests.flag(field.declarator.initializer != none), GeneratorRequests.flag(GeneratorRequests.isPublic(field.modifiers)), d.location(identifier.span), GeneratorRequests.id(typeId)])
+                    d.line(["F", name, written, GeneratorRequests.flag(isVar), GeneratorRequests.flag(field.declarator.initializer != none), GeneratorRequests.flag(GeneratorRequests.isPublic(field.modifiers)), d.location(identifier.span), GeneratorRequests.id(typeId),
+                        GeneratorRequests.flag(settable)])
                     d.attributes(field.attributes, "f")
                 } else if let unionCase = UnionCaseDeclarationSyntax.cast(member) {
                     var caseSymbol: UnionCaseSymbol? = none
@@ -315,6 +318,12 @@ final class GeneratorRequests {
 
     static fn isAsync(_ function: FunctionDeclarationSyntax) -> Bool {
         return function.modifiers.contains(where: { $0.kind == SableKind.AsyncKeyword.raw }) || function.asyncKeyword?.kind == SableKind.AsyncKeyword.raw
+    }
+
+    /// Whether a property can be set wherever it can be read: one that is
+    /// 'private(set)' cannot.
+    static fn isSettable(_ field: FieldSymbol) -> Bool {
+        return (field.isComputed ? field.hasSetter : field.isMutable) && (field.setterAccessibility == none || field.setterAccessibility! == field.declaredAccessibility)
     }
 
     static fn isPublic(_ modifiers: SyntaxTokenList) -> Bool => modifiers.contains(where: { $0.kind == SableKind.PublicKeyword.raw })
@@ -561,33 +570,79 @@ final class GeneratorDescription {
     fn parameters(_ parameters: ParameterSyntax[], _ function: FunctionSymbol?) {
         for i in 0..<parameters.count {
             let parameter = parameters[i]
-            var type: TypeSymbol? = none
+            var symbol: ParameterSymbol? = none
             if let f = function, i < f.parameters.count {
-                type = f.parameters[i].type
+                symbol = f.parameters[i]
             }
 
-            let typeId = types.add(type)
-            line(["Q", labelOf(parameter), parameter.identifier.text, parameter.type.node.text.trimmed(), GeneratorRequests.flag(parameter.defaultValue != none), location(parameter.identifier.span), GeneratorRequests.id(typeId),
-                parameter.defaultValue?.value.node.text.trimmed() ?? ""])
+            let typeId = types.add(symbol?.type)
+            var written = ["Q", labelOf(parameter), parameter.identifier.text, parameter.type.node.text.trimmed(), GeneratorRequests.flag(parameter.defaultValue != none),
+                location(parameter.identifier.span), GeneratorRequests.id(typeId), parameter.defaultValue?.value.node.text.trimmed() ?? ""]
+            written.append(contentsOf: GeneratorDescription.passing(symbol))
+            line(written)
             attributes(parameter.attributes, "q")
         }
     }
 
-    /// A type's initialisers and methods: 'M', then its parameters.
-    fn member(_ kind: String, _ name: String, _ modifiers: SyntaxTokenList?, _ isPublic: Bool, _ isAsync: Bool, _ isThrowing: Bool, _ returned: TypeSymbol?, _ attributes: SyntaxList<AttributeSyntax>?, _ span: TextSpan) {
+    /// The end of a parameter's 'Q': its modifier, and whether it is
+    /// variadic, '@autoclosure' and '@escaping'.
+    static fn passing(_ parameter: ParameterSymbol?) -> String[] {
+        guard let given = parameter else {
+            return ["", "0", "0", "0"]
+        }
+
+        var modifier = ""
+        match given.modifier {
+            case .InOut     => modifier = "inout"
+            case .Out       => modifier = "out"
+            case .None      => modifier = ""
+            case .Consuming => modifier = "consuming"
+            case .In        => modifier = "in"
+        }
+
+        // A memberwise initialiser's closure is kept in the field.
+        let escapes = given.isEscaping || given.isSynthesized && given.type is FunctionTypeSymbol
+        return [modifier, GeneratorRequests.flag(given.isVariadic), GeneratorRequests.flag(given.isAutoclosure), GeneratorRequests.flag(escapes)]
+    }
+
+    /// The type a function says it throws; -1 for one that throws nothing,
+    /// and for 'throws' alone, which is 'throws(any Error)': it is not said
+    /// to be.
+    fn thrownBy(_ function: FunctionSymbol?) -> Int {
+        guard let type = function?.thrownType else {
+            return -1
+        }
+
+        if let existential = type as? ExistentialTypeSymbol, existential.constraint.name == "Error" {
+            return -1
+        }
+
+        return types.add(type)
+    }
+
+    /// A type's initialisers and methods: 'M', its own generic parameters,
+    /// then its parameters.
+    fn member(_ kind: String, _ name: String, _ function: FunctionSymbol?, _ modifiers: SyntaxTokenList?, _ isPublic: Bool, _ isAsync: Bool, _ isThrowing: Bool, _ attributes: SyntaxList<AttributeSyntax>?, _ span: TextSpan) {
         var returnId = -1
-        if let type = returned, type.name != "Void" {
+        if kind != "init", let type = function?.returnType, type.name != "Void" {
             returnId = types.add(type)
         }
+
+        let thrownId = thrownBy(function)
 
         var isStatic = false
         if let written = modifiers {
             isStatic = GeneratorRequests.isStatic(written)
         }
 
-        line(["M", kind, name, GeneratorRequests.flag(isPublic), GeneratorRequests.flag(isStatic), GeneratorRequests.flag(isAsync), GeneratorRequests.flag(isThrowing), GeneratorRequests.id(returnId), location(span)])
+        line(["M", kind, name, GeneratorRequests.flag(isPublic), GeneratorRequests.flag(isStatic), GeneratorRequests.flag(isAsync), GeneratorRequests.flag(isThrowing), GeneratorRequests.id(returnId), location(span),
+            GeneratorRequests.flag(function?.isMutating ?? false), GeneratorRequests.id(thrownId), "0", ""])
         if let written = attributes {
             self.attributes(written, "m")
+        }
+
+        for parameter in function?.typeParameters ?? [] {
+            line(["MT", parameter.name])
         }
     }
 
@@ -597,13 +652,13 @@ final class GeneratorDescription {
             if let initializer = InitDeclarationSyntax.cast(member) {
                 declared = true
                 let initSymbol = owner.symbolOf(tree, member) as? FunctionSymbol
-                self.member("init", "init", initializer.modifiers, GeneratorRequests.isPublic(initializer.modifiers), initSymbol?.isAsync ?? false, initSymbol?.thrownType != none, none, initializer.attributes, initializer.initKeyword.span)
+                self.member("init", "init", initSymbol, initializer.modifiers, GeneratorRequests.isPublic(initializer.modifiers), initSymbol?.isAsync ?? false, initSymbol?.thrownType != none, initializer.attributes, initializer.initKeyword.span)
                 parameters(GeneratorRequests.parametersOf(initializer.parameters), initSymbol)
                 line(["ME"])
             } else if let method = FunctionDeclarationSyntax.cast(member) {
                 let methodSymbol = owner.symbolOf(tree, member) as? FunctionSymbol
-                self.member("fn", method.identifier.text, method.modifiers, GeneratorRequests.isPublic(method.modifiers), GeneratorRequests.isAsync(method), method.throwsSpec != none,
-                    methodSymbol?.returnType, method.attributes, method.identifier.span)
+                self.member("fn", method.identifier.text, methodSymbol, method.modifiers, GeneratorRequests.isPublic(method.modifiers), GeneratorRequests.isAsync(method), method.throwsSpec != none,
+                    method.attributes, method.identifier.span)
                 parameters(GeneratorRequests.parametersOf(method.parameters), methodSymbol)
                 line(["ME"])
             } else if let field = FieldDeclarationSyntax.cast(member), let binding = BindingPatternSyntax.cast(field.declarator.pattern.node) {
@@ -634,7 +689,7 @@ final class GeneratorDescription {
             return
         }
 
-        self.member("init", "init", none, memberwise.declaredAccessibility == .Public, false, memberwise.thrownType != none, none, none, parts.identifier.span)
+        self.member("init", "init", memberwise, none, memberwise.declaredAccessibility == .Public, false, memberwise.thrownType != none, none, parts.identifier.span)
         for parameter in memberwise.parameters {
             var field: FieldDeclarationSyntax? = none
             for each in parts.members {
@@ -649,8 +704,10 @@ final class GeneratorDescription {
             let written = field?.declarator.typeAnnotation?.type.node.text.trimmed() ?? ""
             let hasDefault = parameter.hasDefaultValue || field?.declarator.initializer != none
             let span = field?.declarator.pattern.node.span ?? parts.identifier.span
-            line(["Q", label, parameter.name, written, GeneratorRequests.flag(hasDefault), location(span), GeneratorRequests.id(typeId),
-                field?.declarator.initializer?.value.node.text.trimmed() ?? ""])
+            var described = ["Q", label, parameter.name, written, GeneratorRequests.flag(hasDefault), location(span), GeneratorRequests.id(typeId),
+                field?.declarator.initializer?.value.node.text.trimmed() ?? ""]
+            described.append(contentsOf: GeneratorDescription.passing(parameter))
+            line(described)
             if let written = field {
                 attributes(written.attributes, "q")
             }
@@ -670,12 +727,7 @@ final class GeneratorDescription {
             }
         }
 
-        var settable = false
-        if let field = symbol {
-            // Set only where it can also be read: 'private(set)' is not.
-            settable = (field.isComputed ? field.hasSetter : field.isMutable) && (field.setterAccessibility == none || field.setterAccessibility! == field.declaredAccessibility)
-        }
-
+        let settable = symbol.map { GeneratorRequests.isSettable($0) } ?? false
         line(["M", keyword, identifier.text, GeneratorRequests.flag(GeneratorRequests.isPublic(modifiers)), GeneratorRequests.flag(keyword == "const" || GeneratorRequests.isStatic(modifiers)),
             GeneratorRequests.flag(symbol?.isAsyncGetter ?? false), "0", GeneratorRequests.id(types.add(symbol?.type)), location(identifier.span),
             "0", "-1", GeneratorRequests.flag(settable), "", GeneratorRequests.flag(symbol?.isComputed ?? computed)])
@@ -736,26 +788,13 @@ final class GeneratorDescription {
         }
 
         let returned = kind == "init" ? none : function.returnType
-        let thrown = function.thrownType
-        // 'throws' alone is 'throws(any Error)', which it is not said to be.
-        var thrownId = -1
-        if let type = thrown {
-            var isError = false
-            if let existential = type as? ExistentialTypeSymbol, existential.constraint.name == "Error" {
-                isError = true
-            }
-
-            if !isError {
-                thrownId = types.add(type)
-            }
-        }
-
+        let thrownId = thrownBy(function)
         var returnId = -1
         if let type = returned, type.name != "Void" {
             returnId = types.add(type)
         }
 
-        line(["M", kind, function.name, "1", GeneratorRequests.flag(function.isStatic), GeneratorRequests.flag(function.isAsync), GeneratorRequests.flag(thrown != none),
+        line(["M", kind, function.name, "1", GeneratorRequests.flag(function.isStatic), GeneratorRequests.flag(function.isAsync), GeneratorRequests.flag(function.thrownType != none),
             GeneratorRequests.id(returnId), place(function, at),
             GeneratorRequests.flag(function.isMutating), GeneratorRequests.id(thrownId), "0", declaredIn])
         // Its attributes, and its parameters', as a type's methods have theirs.
@@ -773,21 +812,13 @@ final class GeneratorDescription {
                 written = ParameterSyntax.cast(first)
             }
 
-            var modifier = ""
-            match parameter.modifier {
-                case .InOut     => modifier = "inout"
-                case .Out       => modifier = "out"
-                case .None      => modifier = ""
-                case .Consuming => modifier = "consuming"
-                case .In        => modifier = "in"
-            }
-
             let label = parameter.label == "_" ? "" : (parameter.label ?? parameter.name)
-            line(["Q", label, parameter.name,
+            var described = ["Q", label, parameter.name,
                 written?.type.node.text.trimmed() ?? parameter.type.toPlainString(), GeneratorRequests.flag(parameter.hasDefaultValue),
                 place(parameter, at), GeneratorRequests.id(types.add(parameter.type)),
-                written?.defaultValue?.value.node.text.trimmed() ?? "",
-                modifier, GeneratorRequests.flag(parameter.isVariadic), GeneratorRequests.flag(parameter.isAutoclosure), GeneratorRequests.flag(parameter.isEscaping)])
+                written?.defaultValue?.value.node.text.trimmed() ?? ""]
+            described.append(contentsOf: GeneratorDescription.passing(parameter))
+            line(described)
             if let declared = written {
                 attributes(declared.attributes, "q")
             }

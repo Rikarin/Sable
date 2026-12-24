@@ -135,6 +135,12 @@ public final class SilInterpreter {
     /// inside another, as the runtime counts them (#824).
     var describingDepth: Int = 0
 
+    /// How many descriptions that write each object once are being made,
+    /// one inside another, and the objects written, as the runtime has them
+    /// (#1721).
+    var describingOnce: Int = 0
+    var describedOnce: Set<Counted> = Set()
+
     /// Where the stack of the thread 'run' runs on began, near enough: the
     /// address of a local of its first frame; 0 before it runs. A call that
     /// finds less than 'stackReserve' of the stack left traps as one past
@@ -170,20 +176,15 @@ public final class SilInterpreter {
         self.stepLimit = stepLimit
         self.depthLimit = depthLimit
 
+        // The program's own task is the main actor's.
+        mainTask.isolation = SilGen.mainActor
+
         // What runs a module needs its async functions made coroutines first.
         AsyncLowering.run(silModule)
     }
 
-    /// What one program leaves for the next of a session to go on from: the
-    /// heap and the globals. Values are the same across modules — a
-    /// function, a type, a method are found by name — so a program compiled
-    /// after another, with the same declarations, can use what the other
-    /// made.
-    ///
-    /// In a session, a global is set up the first time it is reached, by its
-    /// own initialiser (SilGen.LowerForSession), and never again: a later
-    /// program finds it holding what it held.
-    public final class Session {
+    /// A program's heap and globals, which are reached at every step.
+    final class State {
         var live: Set<Counted> = Set()
 
         /// The objects '@immortal' globals hold: never released, and what
@@ -191,71 +192,25 @@ public final class SilInterpreter {
         var immortal: (type: SilType, object: Counted)[] = []
 
         /// The last address given to an object, 0 before the first
-        /// (SilInterpreterBytes.sb): an object keeps its own from one
-        /// program of a session to the next.
+        /// (SilInterpreterBytes.sb).
         var lastIdentity: Int = 0
 
         /// The globals' storage, made as each is first reached.
         var globals: Dictionary<String, Slot> = [:]
 
-        /// The globals given their initial value, and those being given it.
+        /// The globals set up on first use that are, or are being, and those
+        /// whose initialiser is running.
         var initialised: Set<String> = Set()
-
-        /// The globals set up on first use whose initialiser is running.
         var settingUp: Set<String> = Set()
 
-        /// The types of the programs so far: its objects are of them.
-        let types: SilTypeOwner = SilTypeOwner()
-
-        public init() { }
-
-        /// The globals set up so far, by name.
-        public var globalNames: Set<String> => initialised
-
-        /// Forgets the globals not among 'kept': those a program set up whose
-        /// declarations are not kept, as a REPL's failed entry's are not. A
-        /// later program declaring one again sets it up again.
-        public fn forget(_ kept: Set<String>) {
-            var dropped: String[] = []
-            for global in initialised {
-                if !kept.contains(global) {
-                    dropped.append(global)
-                }
-            }
-
-            for global in dropped {
-                globals.remove(global)
-                initialised.remove(global)
-            }
-        }
+        init() { }
     }
 
-    /// The session this program goes on from, and leaves its heap and
-    /// globals to; none for a program of its own.
-    public var carried: Session? = none
+    let state: State = State()
 
     /// The deinits of the globals set up on first use, in the order they
     /// were set up: run as the program ends, the last first.
     var globalsAtExit: String[] = []
-
-    var stateMade: Session? = none
-
-    var state: Session {
-        get {
-            if let made = stateMade {
-                return made
-            }
-
-            let made = carried ?? Session()
-            if carried != none {
-                made.types.keep(silModule.ownedTypes)
-                made.types.keep(ownedTypes)
-            }
-
-            stateMade = made
-            return made
-        }
-    }
 
     /// Where 'print' writes: one line per call, as the native runtime does.
     public let output: TextBuilder = TextBuilder()
@@ -304,10 +259,6 @@ public final class SilInterpreter {
 
     /// Whether the last runtime call that can fail did.
     var ioFailed: Bool = false
-
-    /// Stops the program, as a trap, once it is cancelled: for a REPL, whose
-    /// step limit is too high to wait for.
-    public var interrupt: CancellationToken = .never
 
     /// Heap objects allocated and not yet freed: after a whole program, a
     /// leak — unless an immortal object keeps it alive, as the runtime's
@@ -644,6 +595,12 @@ public final class SilInterpreter {
     var nextTicket: Int = 0
     let mainTask: InterpretedTask = InterpretedTask()
 
+    // SilInterpreterLocal.sb: the LocalExecutors and their groups, by
+    // handle; and the group the next task spawned is started in, if on one.
+    var executors: Dictionary<Int, InterpretedExecutor> = [:]
+    var localGroups: Dictionary<Int, InterpretedLocalGroup> = [:]
+    var startingIn: InterpretedLocalGroup? = none
+
     // Tasks and groups name one another (a parent its children and each
     // child its parent, a group the task waiting on it and each task its
     // group), until each is done with: those a program left unfinished are
@@ -661,6 +618,11 @@ public final class SilInterpreter {
             task.children = []
             task.group = none
             task.parkedIn = none
+            if let local = task.local {
+                local.runner = none
+                local.executor.clear()
+                task.local = none
+            }
         }
 
         for (_, group) in groups {
@@ -785,11 +747,18 @@ abstract class Counted: Hashable {
 final class HeapString: Counted {
     var scalarsMade: Char[]? = none
     var utf8Made: U8[]? = none
-    let value: String
+    private(set) var value: String
 
     init(_ value: String) {
         self.value = value
         super.init()
+    }
+
+    /// Added to at its end, where it is: its one owner's 'string_append'.
+    fn append(_ piece: String) {
+        value += piece
+        scalarsMade = none
+        utf8Made = none
     }
 
     /// The string's scalars, decoded once: indexing by scalar is then
@@ -1255,14 +1224,18 @@ extension SilInterpreter {
             return
         }
 
-        if let structType = type as? StructType, let fields = value as? AnyValue[] {
-            // A move-only struct's deinit sees it whole, before its fields go.
+        if let structType = type as? StructType, var fields = value as? AnyValue[] {
+            // A move-only struct's deinit sees it whole, before its fields
+            // go, and may change them: what it leaves is what goes.
             if let deinitName = structType.deinitFunction {
                 guard let function = silModule.find(deinitName) else {
                     throw SilTrap("call to undefined @\(deinitName)")
                 }
 
-                _ = try call(function, [fields], depth + 1)
+                let place = Slot()
+                place.held = fields
+                _ = try call(function, [place], depth + 1)
+                fields = place.held as? AnyValue[] ?? fields
             }
 
             for i in 0..<fields.count {
@@ -1838,6 +1811,71 @@ extension SilInterpreter {
         return SilInterpreter.plain(held)
     }
 
+    /// The value of a global's constant (SilModule.constantTables).
+    static fn constant(_ value: ComputedValue, _ type: SilType) -> AnyValue {
+        match value {
+            case .Signed(let number)   => return SilInterpreter.integer(IntegerLiteralInst(type, number))
+            case .Unsigned(let number) => return SilInterpreter.integer(IntegerLiteralInst(type, .truncating(number)))
+            case .Flag(let flag)       => return flag
+            case .Scalar(let scalar)   => return scalar
+            case .Real(let number)     => return SilInterpreter.real(FloatLiteralInst(number, type))
+            case .Text(let text) => {
+                let immortal = HeapString(text)
+                immortal.makeImmortal()
+                return immortal
+            }
+            case .Parts(let parts) => {
+                var made: AnyValue[] = []
+                for (i, part) in parts.enumerated() {
+                    if let fixed = type as? FixedArrayType {
+                        made.append(SilInterpreter.constant(part, fixed.element))
+                    } else if let structType = type as? StructType {
+                        made.append(SilInterpreter.constant(part, structType.fields[i].type))
+                    } else {
+                        made.append(SilInterpreter.constant(part, (type as! TupleType).elements[i]))
+                    }
+                }
+
+                return made
+            }
+            default => return none
+        }
+    }
+
+    static fn integer(_ literal: IntegerLiteralInst) -> AnyValue {
+        let type = literal.type
+        if type == .bool {
+            return literal.value != 0
+        }
+
+        if type == .char {
+            return Char.fromCodePoint(value: literal.value)!
+        }
+
+        if type == .u64 || type == .uInt {
+            return U64.truncating(literal.value)
+        }
+
+        if type == .i128 {
+            return literal.wideValue
+        }
+
+        return type == .u128 ? U128.truncating(literal.wideValue) as AnyValue : literal.value
+    }
+
+    static fn real(_ literal: FloatLiteralInst) -> AnyValue {
+        let type = literal.type
+        if type == .f32 {
+            return F32(literal.value)
+        }
+
+        if type == .f16 {
+            return F16(literal.value)
+        }
+
+        return type == .bf16 ? BF16(literal.value) as AnyValue : literal.value
+    }
+
     static fn plain(_ value: AnyValue) -> ComputedValue {
         guard let value = value else {
             return .Nothing
@@ -1980,7 +2018,8 @@ extension SilInterpreter {
     /// 'run' for code that does little, run many times: on the caller's
     /// thread, as one made for each run costs far more than the run does.
     /// Code that nests deeper than that lets it is run again from its start
-    /// by 'run', so it must be code that changes nothing: a 'const fn's.
+    /// by 'run', so it must be code that changes nothing, a 'const fn's, or
+    /// only stores what it made at its end, as a constant's does.
     public fn runBriefly(_ function: String) throws(SilTrap) -> AnyValue {
         guard let target = silModule.find(function) else {
             fatalError("no function @\(function)")
@@ -2184,11 +2223,6 @@ extension SilInterpreter {
                     try checkCarried(instruction, frame)
                 }
 
-                // Asked every so many steps, not every one: a REPL's Ctrl-C.
-                if (steps & 0xFFFF) == 0 && interrupt.isCancellationRequested {
-                    throw SilTrap("interrupted")
-                }
-
                 if let switchEnum = instruction as? SwitchEnumInst {
                     // Storage that was never written reads as the first case,
                     // as zeroed memory does natively.
@@ -2232,6 +2266,8 @@ extension SilInterpreter {
                         next = tryApply.normal
                         incoming = tryApply.normal.arguments.isEmpty ? [] : [result]
                     }
+                } else if let apply = instruction as? ApplyInst, describesOnce(frame.get(apply.callee)!) {
+                    frame.values[apply] = none
                 } else if let apply = instruction as? ApplyInst {
                     var passing: AnyValue[] = []
                     for argument in apply.arguments {
@@ -2294,31 +2330,9 @@ extension SilInterpreter {
     /// the interpreter's stack.
     fn execute(_ instruction: SilInstruction, _ frame: InterpretedFrame, _ depth: Int) throws(SilTrap) {
         if let literal = instruction as? IntegerLiteralInst {
-            let type = literal.type
-            if type == .bool {
-                frame.values[literal] = literal.value != 0
-            } else if type == .char {
-                frame.values[literal] = Char.fromCodePoint(value: literal.value)!
-            } else if type == .u64 || type == .uInt {
-                frame.values[literal] = U64.truncating(literal.value)
-            } else if type == .i128 {
-                frame.values[literal] = literal.wideValue
-            } else if type == .u128 {
-                frame.values[literal] = U128.truncating(literal.wideValue)
-            } else {
-                frame.values[literal] = literal.value
-            }
+            frame.values[literal] = SilInterpreter.integer(literal)
         } else if let literal = instruction as? FloatLiteralInst {
-            let type = literal.type
-            if type == .f32 {
-                frame.values[literal] = F32(literal.value)
-            } else if type == .f16 {
-                frame.values[literal] = F16(literal.value)
-            } else if type == .bf16 {
-                frame.values[literal] = BF16(literal.value)
-            } else {
-                frame.values[literal] = literal.value
-            }
+            frame.values[literal] = SilInterpreter.real(literal)
         } else if let metadata = instruction as? MetadataInst {
             frame.values[metadata] = try metadataOf(SilType.mentionsOpaque(metadata.described) ? try concrete(metadata.described) : metadata.described)
         } else if let literal = instruction as? StringLiteralInst {
@@ -2555,12 +2569,16 @@ extension SilInterpreter {
                 globalSlot = made
             } else {
                 globalSlot = Slot()
+                // A constant as it is written, which nothing sets up.
+                if let value = silModule.constantTables[global.global] {
+                    globalSlot.held = SilInterpreter.constant(value, (global.type as! AddressType).pointee)
+                }
+
                 state.globals[global.global] = globalSlot
             }
 
-            // A session's global is set up as it is first reached, and so
-            // is one set up on first use (SilModule.lazyGlobals).
-            if carried != none || silModule.lazyGlobals.contains(global.global) {
+            // One set up on first use is as it is first reached.
+            if silModule.lazyGlobals.contains(global.global) {
                 let name = SilGen.globalInitPrefix + global.global
                 if state.initialised.insert(global.global), let setUp = silModule.find(name) {
                     state.settingUp.insert(global.global)
@@ -2657,6 +2675,28 @@ extension SilInterpreter {
         let side = WeakEntry(target)
         target.side = side
         return side
+    }
+
+    /// Runs the call when it is of one of the runtime's two functions
+    /// around a description that writes each object once, which
+    /// Sable.Testing calls as C's (runtime/metadata.c); false for any other.
+    fn describesOnce(_ callee: any Any) -> Bool {
+        guard let name = callee as? String, let foreign = silModule.foreign[name] else {
+            return false
+        }
+
+        match foreign.symbol {
+            case "sable_describe_once_begin" => describingOnce += 1
+            case "sable_describe_once_end" => {
+                describingOnce -= 1
+                if describingOnce == 0 {
+                    describedOnce = Set()
+                }
+            }
+            default => return false
+        }
+
+        return true
     }
 
     /// What a call runs: a function by name, or a closure's code with its
@@ -2758,14 +2798,7 @@ extension SilInterpreter {
             // A profile is of native code: interpreted, a call is not counted.
             case "profile_count" => return none
 
-            case "function_is" => {
-                var function: String? = operands[0] as? String
-                if let closure = operands[0] as? ClosureValue {
-                    function = closure.function
-                }
-
-                return function == (operands[1] as? String)
-            }
+            case "function_is" => return functionIsBuiltin(operands)
 
             case "closure_context_borrowed" => return (operands[0]! as! ClosureValue).context
 
@@ -2779,61 +2812,13 @@ extension SilInterpreter {
             // native constant has.
             case "array_literal", "array_literal_stack" => return allocate(HeapArray(try concrete(builtin.type) as! ArrayType, operands))
 
-            // The whole of an array, viewed: the buffer shared, not copied.
-            // The array moved into the view, which holds its buffer, empty or
-            // not.
-            case "slice_of_take" => {
-                if let wholeArray = operands[0] as? HeapArray {
-                    return SliceValue(try SilInterpreter.alive(wholeArray), 0, wholeArray.elements.count)
-                }
+            case "slice_of_take" => return try sliceOfTakeBuiltin(operands)
 
-                return SliceValue.empty
-            }
-
-            case "slice_of", "slice_of_borrowed" => {
-                guard let array = operands[0] as? HeapArray else {
-                    return SliceValue.empty
-                }
-
-                if (try SilInterpreter.alive(array)).elements.isEmpty {
-                    return SliceValue.empty
-                }
-
-                if name == "slice_of" {
-                    try retain(builtin.operands[0].type, array)
-                }
-
-                return SliceValue(array, 0, array.elements.count)
-            }
+            case "slice_of", "slice_of_borrowed" => return try sliceOfBuiltin(builtin, name, operands)
 
             case "region_create" => return allocate(RegionObject())
 
-            case "region_reset", "region_pop" => {
-                let regionObject = try SilInterpreter.alive(operands[0]! as! RegionObject)
-                var keep = regionObject.cells.count
-                if name == "region_reset" {
-                    keep = 0
-                } else if !regionObject.marks.isEmpty {
-                    keep = regionObject.marks.removeLast()
-                }
-
-                if name == "region_reset" {
-                    regionObject.marks = []
-                }
-
-                var i = regionObject.cells.count - 1
-                while i >= keep {
-                    try release(regionObject.cells[i].type, regionObject.cells[i].take(), depth)
-                    regionObject.cells[i].released = true
-                    i -= 1
-                }
-
-                while regionObject.cells.count > keep {
-                    regionObject.cells.removeLast()
-                }
-
-                return none
-            }
+            case "region_reset", "region_pop" => return try regionResetBuiltin(name, operands, depth)
 
             case "region_push" => {
                 let regionObject = try SilInterpreter.alive(operands[0]! as! RegionObject)
@@ -2841,62 +2826,21 @@ extension SilInterpreter {
                 return none
             }
 
-            case "region_alloc" => {
-                let regionObject = try SilInterpreter.alive(operands[0]! as! RegionObject)
-                let cell = RegionCell(regionObject, (builtin.type as! AddressType).pointee)
-                regionObject.cells.append(cell)
-                return cell
-            }
+            case "region_alloc" => return try regionAllocBuiltin(builtin, operands)
 
             case "string_concat" => return allocate(HeapString((try text(operands[0])).value + (try text(operands[1])).value))
 
-            case "string_concat_many" => {
-                let joined = TextBuilder()
-                for operand in operands {
-                    joined.append((try text(operand)).value)
-                }
+            case "string_concat_many" => return try stringConcatManyBuiltin(operands)
 
-                return allocate(HeapString(joined.build()))
-            }
+            case "string_append" => return try stringAppendBuiltin(operands)
 
             // A number for each object, given when first asked for, that no
             // other has: an address, natively (ObjectIdentity).
-            case "object_address" => return addressOf(try SilInterpreter.alive(operands[0]! as! HeapObject))
+            case "object_address" => return namedByAddress(try SilInterpreter.alive(operands[0]! as! HeapObject))
 
             case "ref_identical" => return (try SilInterpreter.alive(operands[0]! as! HeapObject)) === (try SilInterpreter.alive(operands[1]! as! HeapObject))
 
-            case "ref_is_unique" => {
-                // The empty array has no buffer for another to share.
-                let place = try SilInterpreter.reference(operands[0]).peek()
-                if let address = builtin.operands[0].type as? AddressType, address.pointee is ArrayType {
-                    guard let soleBuffer = place as? Counted else {
-                        return true
-                    }
-
-                    return soleBuffer.strong == 1
-                }
-
-                // An empty array holds no buffer, and is as unique as one can be.
-                var held = place
-                if let holder = place as? AnyValue[], holder.count == 1 {
-                    held = holder[0]
-                }
-
-                if let counted = held as? Counted {
-                    return counted.strong == 1
-                }
-
-                if held == none {
-                    if let address = builtin.operands[0].type as? AddressType, let structType = address.pointee as? StructType,
-                        structType.fields.count == 1, structType.fields[0].type is ArrayType {
-                        return true
-                    }
-
-                    return false
-                }
-
-                return false
-            }
+            case "ref_is_unique" => return try refIsUniqueBuiltin(builtin, operands)
 
             case "make_immortal" => {
                 try makeImmortal(builtin.operands[0].type, operands[0])
@@ -2923,16 +2867,7 @@ extension SilInterpreter {
 
             case "forget" => return none
 
-            case "object_moved_out" => {
-                let object = try SilInterpreter.alive(operands[0]! as! HeapObject)
-                if object.onStack {
-                    object.strong = 0
-                    object.freed = true
-                    state.live.remove(object)
-                }
-
-                return none
-            }
+            case "object_moved_out" => return try objectMovedOutBuiltin(operands)
 
             case "enum_take_payload" => return operands[0]
 
@@ -2940,8 +2875,14 @@ extension SilInterpreter {
                 return SilInterpreter.movedBack(SilInterpreter.reference(operands[0]), SilInterpreter.reference(operands[1]), SilInterpreter.reference(operands[2]))
             }
 
-            // An actor's identity: the interpreter's hops never wait, so need none.
-            case "address_to_int" => return 0
+            // An actor's identity, for a hop: the object's, while it lives.
+            case "address_to_int" => {
+                guard let field = operands[0] as? Field, field.instance.type.fields[field.index].name == SilGen.executorField else {
+                    return 0
+                }
+
+                return ObjectIdentity(field.instance).hashValue
+            }
 
             // Nothing to keep from an interpreter, which optimises nothing.
             case "black_box" => return none
@@ -2950,23 +2891,11 @@ extension SilInterpreter {
 
             case "string_count" => return (try text(operands[0])).scalars.count
 
-            case "string_count_range" => {
-                var count = 0
-                for b in try byteRange(operands, 0) {
-                    if !SilInterpreter.isContinuation(b) {
-                        count += 1
-                    }
-                }
-
-                return count
-            }
+            case "string_count_range" => return try stringCountRangeBuiltin(operands)
 
             // Fixed for what is computed while compiling, so that builds of
             // one source are the same (#1609).
             case "hash_seed" => return isCompileTime ? SilInterpreter.fixedHashSeed : SilInterpreter.hashSeed
-
-            // The library's portable code is what the interpreter runs.
-            case "utf8_to_utf16", "utf16_to_utf8" => return 0
 
             case "vector_bytes" => return 16
 
@@ -2984,26 +2913,9 @@ extension SilInterpreter {
             // UTF-8's byte order is the scalars' order, as the runtime compares.
             case "string_compare" => return SilInterpreter.compareBytes((try text(operands[0])).utf8, (try text(operands[1])).utf8)
 
-            case "string_at" => {
-                let scalars = (try text(operands[0])).scalars
-                let index = SilInterpreter.integer(operands[1])
-                if index >= 0 && index < scalars.count {
-                    return scalars[index]
-                }
+            case "string_at" => return try stringAtBuiltin(operands)
 
-                throw SilTrap("string index out of range")
-            }
-
-            case "string_slice" => {
-                let scalars = (try text(operands[0])).scalars
-                let from = SilInterpreter.integer(operands[1])
-                let to = SilInterpreter.integer(operands[2])
-                if from < 0 || to > scalars.count || from > to {
-                    throw SilTrap("string slice out of range")
-                }
-
-                return allocate(HeapString(SilInterpreter.join(scalars, from, to)))
-            }
+            case "string_slice" => return try stringSliceBuiltin(operands)
 
             // A cursor, as natively, is a byte offset.
             case "string_utf8_count" => return (try text(operands[0])).utf8.count
@@ -3015,79 +2927,15 @@ extension SilInterpreter {
                 return at + SilInterpreter.decodeUtf8((try text(operands[0])).utf8, at).width
             }
 
-            case "string_utf8_at" => {
-                let bytes = (try text(operands[0])).utf8
-                let at = SilInterpreter.integer(operands[1])
-                if at >= 0 && at < bytes.count {
-                    return Int(bytes[at])
-                }
+            case "string_utf8_at" => return try stringUtf8AtBuiltin(operands)
 
-                throw SilTrap("string index out of range")
-            }
+            case "string_utf8_load_U64" => return try stringUtf8LoadU64Builtin(operands)
 
-            case "string_utf8_load_U64" => {
-                let bytes = (try text(operands[0])).utf8
-                let at = SilInterpreter.integer(operands[1])
-                if at >= 0 && at <= bytes.count - 8 {
-                    return SilInterpreter.readU64(bytes, at)
-                }
+            case "string_utf8_bytes", "string_utf8_lend" => return try stringUtf8BytesBuiltin(name, operands)
 
-                throw SilTrap("string index out of range")
-            }
+            case "string_utf8_last_U64" => return try stringUtf8LastU64Builtin(operands)
 
-            // The bytes as a slice: a buffer of their own, or, lent, one of
-            // the frame's that nothing releases, as a lent inline array's.
-            case "string_utf8_bytes", "string_utf8_lend" => {
-                let bytes = (try text(operands[0])).utf8
-                if bytes.isEmpty {
-                    return SliceValue.empty
-                }
-
-                var elements: AnyValue[] = []
-                elements.reserveCapacity(bytes.count)
-                for byte in bytes {
-                    elements.append(Int(byte))
-                }
-
-                let buffer = HeapArray(ArrayType(.u8), elements)
-                if name == "string_utf8_lend" {
-                    buffer.makeImmortal()
-                    buffer.onStack = true
-                    return SliceValue(buffer, 0, bytes.count)
-                }
-
-                return SliceValue(allocate(buffer), 0, bytes.count)
-            }
-
-            case "string_utf8_last_U64" => {
-                let bytes = (try text(operands[0])).utf8
-                var last = U8[](repeating: 0, count: 8)
-                var from = bytes.count - 8
-                if from < 0 {
-                    from = 0
-                }
-
-                for i in from..<bytes.count {
-                    last[i - from] = bytes[i]
-                }
-
-                return SilInterpreter.readU64(last, 0)
-            }
-
-            case "string_utf8_slice" => {
-                let bytes = (try text(operands[0])).utf8
-                let from = SilInterpreter.integer(operands[1])
-                let to = SilInterpreter.integer(operands[2])
-                if from < 0 || to > bytes.count || from > to {
-                    throw SilTrap("string slice out of range")
-                }
-
-                if !SilInterpreter.isBoundary(bytes, from) || !SilInterpreter.isBoundary(bytes, to) {
-                    throw SilTrap("string index not on a character boundary")
-                }
-
-                return allocate(HeapString(.fromUtf8Lossy(SilInterpreter.bytesIn(bytes, from, to))))
-            }
+            case "string_utf8_slice" => return try stringUtf8SliceBuiltin(operands)
 
             case "bytes_find" => {
                 let bytes = try SilInterpreter.bytesOf(operands[0])
@@ -3095,29 +2943,9 @@ extension SilInterpreter {
                 return bytes.firstIndex(of: wanted) ?? -1
             }
 
-            case "bytes_find_any" => {
-                let bytes = try SilInterpreter.bytesOf(operands[0])
-                let anyBytes = try SilInterpreter.bytesOf(operands[1])
-                for i in 0..<bytes.count {
-                    if anyBytes.contains(bytes[i]) {
-                        return i
-                    }
-                }
+            case "bytes_find_any" => return try bytesFindAnyBuiltin(operands)
 
-                return -1
-            }
-
-            case "bytes_count" => {
-                let wanted = U8.truncating(SilInterpreter.integer(operands[1]))
-                var count = 0
-                for b in try SilInterpreter.bytesOf(operands[0]) {
-                    if b == wanted {
-                        count += 1
-                    }
-                }
-
-                return count
-            }
+            case "bytes_count" => return try bytesCountBuiltin(operands)
 
             case "utf8_validate" => {
                 // The first ill-formed sequence's offset, as the runtime's
@@ -3129,33 +2957,9 @@ extension SilInterpreter {
 
             case "string_buffer_make", "string_buffer_grow", "string_buffer_copy", "string_buffer_valid", "string_buffer_take" => return try stringBufferBuiltin(builtin, operands)
 
-            case "string_from_ascii_words" => {
-                var bytes: U8[] = []
-                for word in 0..<5 {
-                    let value = operands[word]! as! U64
-                    for i in 0..<8 {
-                        bytes.append(.truncating(value >> U64(8 * i)))
-                    }
-                }
+            case "string_from_ascii_words" => return stringFromAsciiWordsBuiltin(operands)
 
-                return allocate(HeapString(.fromUtf8Lossy(SilInterpreter.bytesIn(bytes, 0, SilInterpreter.integer(operands[5])))))
-            }
-
-            case "string_split" => {
-                let separator = SilInterpreter.scalar(operands[1])
-                let scalars = (try text(operands[0])).scalars
-                var parts: AnyValue[] = []
-                var from = 0
-                for i in 0..<scalars.count {
-                    if scalars[i] == separator {
-                        parts.append(allocate(HeapString(SilInterpreter.join(scalars, from, i))))
-                        from = i + 1
-                    }
-                }
-
-                parts.append(allocate(HeapString(SilInterpreter.join(scalars, from, scalars.count))))
-                return allocate(HeapArray(ArrayType(.string), parts))
-            }
+            case "string_split" => return try stringSplitBuiltin(operands)
 
             case "io_write" => {
                 output.append((try text(operands[0])).value)
@@ -3167,85 +2971,19 @@ extension SilInterpreter {
                 return none
             }
 
-            // The place is the caller's, which the trap says rather than its own.
-            case "trap" => {
-                // An empty site is left out, as the native trap leaves it:
-                // not the place of this instruction, which is the library's.
-                let site = (try text(operands[1])).value
-                if site.isEmpty {
-                    throw SilTrap((try text(operands[0])).value, located: false)
-                }
-
-                let trap = SilTrap((try text(operands[0])).value)
-                trap.site = site
-                throw trap
-            }
+            case "trap" => return try trapBuiltin(operands)
 
             // The interpreter's frames are not the program's, and it has no
             // symbols to name them by: a backtrace here has none.
             case "backtrace_capture" => return allocate(HeapArray(ArrayType(.string), []))
 
-            // An error main threw: a trap, but the program ends with status 1.
-            case "trap_uncaught" => {
-                let site = (try text(operands[1])).value
-                let trap = SilTrap((try text(operands[0])).value)
-                trap.site = site.isEmpty ? none : site
-                trap.exitStatus = 1
-                throw trap
-            }
+            case "trap_uncaught" => return try trapUncaughtBuiltin(operands)
 
-            // The panic hook, held as the runtime holds it: retained until
-            // replaced, taken, or the program ends.
-            case "trap_hook_set" => {
-                let hook = operands[0]! as! ClosureValue
-                try retain(builtin.operands[0].type, hook)
-                let replaced = trapHook
-                trapHook = hook
-                if let old = replaced {
-                    try release(builtin.operands[0].type, old, depth)
-                }
+            case "trap_hook_set" => return try trapHookSetBuiltin(builtin, operands, depth)
 
-                return none
-            }
+            case "trap_hook_take" => return try trapHookTakeBuiltin(builtin, operands)
 
-            case "trap_hook_take" => {
-                var taken = trapHook
-                trapHook = none
-                if taken == none {
-                    let usual = operands[0]! as! ClosureValue
-                    try retain(builtin.operands[0].type, usual)
-                    taken = usual
-                }
-
-                return SilInterpreter.boxed(taken)
-            }
-
-            // Task.catchingPanic: the closure run, borrowed, and a trap in it
-            // with a place in the source caught, as the runtime's
-            // sable_panic_catch does — none past a task's step, a thread or a
-            // parallel loop it ran (panicBarrier) — and given as its message,
-            // its place and no frames. What the frames dropped held is
-            // leaked; the accesses they began end.
-            case "panic_catch" => {
-                let accessCount = accesses.count
-                let barrier = panicBarrier
-                do {
-                    let (body, passed) = try callee(operands[0]! as! ClosureValue, [])
-                    _ = try call(body, passed, depth + 1)
-                    return allocate(HeapArray(ArrayType(.string), []))
-                } catch {
-                    if !error.located || error.exits || error.exitStatus != 134 || panicBarrier != barrier {
-                        throw error
-                    }
-
-                    while accesses.count > accessCount {
-                        accesses.removeLast()
-                    }
-
-                    panicsCaught += 1
-                    return allocate(HeapArray(ArrayType(.string), [allocate(HeapString(error.message)), allocate(HeapString(error.site ?? ""))]))
-                }
-            }
+            case "panic_catch" => return try panicCatchBuiltin(operands, depth)
 
             // Nothing debugs the interpreted program, as a debugger traces a process.
             case "debugger_attached" => return false
@@ -3266,35 +3004,9 @@ extension SilInterpreter {
                 return allocate(HeapString(line ?? ""))
             }
 
-            case "io_read_file" => {
-                // Bytes, decoded as the runtime decodes them: no byte-order
-                // mark taken as a request for UTF-16, and ill-formed UTF-8
-                // as U+FFFD.
-                let path = try pathFor(operands[0], .Read)
-                var contents: String? = none
-                if let bytes = try? File.readBytes(path) {
-                    contents = .fromUtf8Lossy(bytes)
-                }
+            case "io_read_file" => return try ioReadFileBuiltin(operands)
 
-                ioFailed = contents == none
-                return allocate(HeapString(contents ?? ""))
-            }
-
-            case "io_write_file" => {
-                let path = try pathFor(operands[0], .Write)
-                let contents = (try text(operands[1])).value
-                do {
-                    if SilInterpreter.flag(operands[2]) {
-                        try File.append(path, contents)
-                    } else {
-                        try File.write(path, contents)
-                    }
-
-                    return true
-                } catch {
-                    return false
-                }
-            }
+            case "io_write_file" => return try ioWriteFileBuiltin(operands)
 
             case "io_file_exists" => {
                 let path = try pathFor(operands[0], .Read)
@@ -3303,110 +3015,15 @@ extension SilInterpreter {
 
             case "io_is_directory" => return Directory.exists(try pathFor(operands[0], .Read))
 
-            case "io_remove_file" => {
-                let path = try pathFor(operands[0], .Write)
-                let metadata = Runtime.pathMetadata(path, true)
-                if metadata.count > 1 {
-                    // A file, or an empty directory.
-                    return Runtime.removePath(path, metadata[1] == 1)
-                }
+            case "io_remove_file" => return try ioRemoveFileBuiltin(operands)
 
-                return false
-            }
+            case "io_make_directory" => return try ioMakeDirectoryBuiltin(operands)
 
-            case "io_make_directory" => {
-                let path = try pathFor(operands[0], .Write)
-                let parent = Path.directory(SilInterpreter.fullPath(path, Runtime.currentDirectory()))
-                if File.exists(path) || Directory.exists(path) || !parent.isEmpty && !Directory.exists(parent) {
-                    return false
-                }
+            case "io_list_directory" => return try ioListDirectoryBuiltin(operands)
 
-                return Runtime.createDirectory(path, 0o777)
-            }
+            case "env_all", "env_bytes" => return envAllBuiltin(name)
 
-            case "io_list_directory" => {
-                let path = try pathFor(operands[0], .Read)
-                guard let listed = try? Directory.list(path) else {
-                    ioFailed = true
-                    return allocate(HeapArray(ArrayType(.string), []))
-                }
-
-                // Byte by byte, as the native runtime sorts them.
-                var names = listed
-                names.sort()
-                ioFailed = false
-                var elements: AnyValue[] = []
-                for listedName in names {
-                    elements.append(allocate(HeapString(listedName)))
-                }
-
-                return allocate(HeapArray(ArrayType(.string), elements))
-            }
-
-            case "env_all", "env_bytes" => {
-                var all: Dictionary<String, String> = [:]
-                if let within = sandbox {
-                    for variable in within.environmentNames {
-                        if let value = within.environment(variable) {
-                            all[variable] = value
-                        }
-                    }
-                } else {
-                    for entry in Runtime.environmentEntries() {
-                        if let (variable, value) = SilInterpreter.variableIn(entry) {
-                            all[variable] = value
-                        }
-                    }
-                }
-
-                for (variable, setting) in environment {
-                    if let value = setting {
-                        all[variable] = value
-                    } else {
-                        all.remove(variable)
-                    }
-                }
-
-                var keys: String[] = []
-                for (variable, _) in all {
-                    keys.append(variable)
-                }
-
-                keys.sort()
-                if name == "env_bytes" {
-                    var bytes: AnyValue[] = []
-                    for variable in keys {
-                        for b in "\(variable)=\(all[variable]!)\0".utf8Bytes() {
-                            bytes.append(Int(b))
-                        }
-                    }
-
-                    return allocate(HeapArray(ArrayType(.u8), bytes))
-                }
-
-                var entries: AnyValue[] = []
-                for variable in keys {
-                    entries.append(allocate(HeapString("\(variable)=\(all[variable]!)")))
-                }
-
-                return allocate(HeapArray(ArrayType(.string), entries))
-            }
-
-            // What the system says of itself, as the runtime asks it: the
-            // home directory as the program's environment has it first.
-            case "system_text" => {
-                let which = SilInterpreter.integer(operands[0])
-                if which == 2 {
-                    #if os(windows)
-                    let home = variableOf("USERPROFILE")
-                    #else
-                    let home = variableOf("HOME")
-                    #endif
-                    return allocate(HeapString(home ?? Runtime.systemText(2)))
-                }
-
-                return allocate(HeapString(which >= 0 && which <= 8 ? Runtime.systemText(which) : ""))
-            }
+            case "system_text" => return systemTextBuiltin(operands)
 
             case "system_number" => {
                 let which = SilInterpreter.integer(operands[0])
@@ -3414,65 +3031,22 @@ extension SilInterpreter {
                 return which >= 0 && which <= 2 ? Runtime.systemNumber(which) : which == 3 ? 16 : 0
             }
 
-            // Nothing is counted but what the machine itself does, and its
-            // time is this process's.
-            case "measurement" => {
-                match SilInterpreter.integer(operands[0]) {
-                    case 0  => return Runtime.measurement(0)
-                    case 1  => return 0
-                    default => return -1
-                }
-            }
+            case "measurement" => return measurementBuiltin(operands)
 
             // The runtime's one monotonic clock for both.
             case "time_monotonic", "time_suspending" => return Runtime.monotonicNanoseconds()
 
             case "time_wall_clock" => return Runtime.wallClockNanoseconds()
 
-            case "time_sleep" => {
-                let nanoseconds = SilInterpreter.integer(operands[0])
-                if nanoseconds > 0 {
-                    Runtime.sleep(nanoseconds: nanoseconds)
-                }
-
-                return none
-            }
+            case "time_sleep" => return timeSleepBuiltin(operands)
 
             case "process_current_directory" => return allocate(HeapString(sandbox?.currentDirectory ?? Runtime.currentDirectory()))
 
-            case "process_service" => {
-                // A program the interpreter runs is no Windows service: there
-                // is none such but on Windows.
-                #if os(windows)
-                return 1
-                #else
-                return 3
-                #endif
-            }
+            case "process_service" => return processServiceBuiltin()
 
-            case "process_notify" => {
-                if sandbox != none {
-                    return 1
-                }
+            case "process_notify" => return try processNotifyBuiltin(operands)
 
-                return Runtime.notifyService((try text(operands[0])).value, (try text(operands[1])).value)
-            }
-
-            case "process_change_directory" => {
-                // A sandboxed program's working directory is its own: the
-                // process's stays where it is, for the rest of the build.
-                if let within = sandbox {
-                    let directory = try within.check((try text(operands[0])).value, .Read)
-                    if !Runtime.isDirectory(path: directory) {
-                        return false
-                    }
-
-                    within.currentDirectory = directory
-                    return true
-                }
-
-                return Runtime.changeDirectory(path: (try text(operands[0])).value)
-            }
+            case "process_change_directory" => return try processChangeDirectoryBuiltin(operands)
 
             case "process_id" => return Runtime.processId()
 
@@ -3505,107 +3079,23 @@ extension SilInterpreter {
 
             case "io_argument_count" => return arguments.count
 
-            case "io_argument_bytes" => {
-                let index = SilInterpreter.integer(operands[0])
-                if index < 0 || index >= arguments.count {
-                    throw SilTrap("argument index out of range")
-                }
+            case "io_argument_bytes" => return try ioArgumentBytesBuiltin(operands)
 
-                var bytes: AnyValue[] = []
-                for b in arguments[index].utf8Bytes() {
-                    bytes.append(Int(b))
-                }
-
-                return allocate(HeapArray(ArrayType(.u8), bytes))
-            }
-
-            case "env_set", "env_remove" => {
-                // The program's own: written over what it reads, and what the
-                // programs it runs are given, never the process's, which may
-                // be the compiler's.
-                let variable = (try text(operands[0])).value
-                if variable.isEmpty || variable.contains("=") || variable.contains("\0") {
-                    return false
-                }
-
-                if name == "env_set" {
-                    environment[variable] = (try text(operands[1])).value
-                } else {
-                    environment[variable] = .Some(none)
-                }
-
-                return true
-            }
+            case "env_set", "env_remove" => return try envSetBuiltin(name, operands)
 
             // Nothing is counted but what the machine itself does.
             case "memory_counting" => return none
 
-            // The process's memory is the interpreter's.
-            case "memory_statistic" => {
-                match SilInterpreter.integer(operands[0]) {
-                    case 0 => return allocations
-                    case 1 => {
-                        var count = 0
-                        for counted in state.live {
-                            if !counted.freed {
-                                count += 1
-                            }
-                        }
-
-                        return count
-                    }
-                    case 10     => return blocksRetired
-                    case 11     => return blocksReclaimed
-                    case 12, 13 => return Runtime.memoryStatistic(SilInterpreter.integer(operands[0]))
-                    default     => return 0
-                }
-            }
+            case "memory_statistic" => return memoryStatisticBuiltin(operands)
 
             case "heap_report" => return allocate(HeapString(heapReport(SilInterpreter.integer(operands[0]))))
 
             // No tool traces an interpreted program.
             case "diagnostics_event" => return none
 
-            case "io_argument" => {
-                let index = SilInterpreter.integer(operands[0])
-                if index < 0 || index >= arguments.count {
-                    throw SilTrap("argument index out of range")
-                }
-
-                return allocate(HeapString(arguments[index]))
-            }
+            case "io_argument" => return try ioArgumentBuiltin(operands)
 
             case "string_from_Char" => return allocate(HeapString(.fromChar(character: SilInterpreter.scalar(operands[0]))))
-
-            case "string_to_Int" => {
-                let text = (try self.text(operands[0])).value
-                if SilInterpreter.isInteger(text), let value = SilInterpreter.parseInteger(text) {
-                    return SilInterpreter.pair(true, value)
-                }
-
-                return SilInterpreter.pair(false, 0)
-            }
-
-            case "string_to_F64" => {
-                let text = String.fromUtf8Lossy(try byteRange(operands, 0))
-                // Too large for an F64 does not fit, as for toInt.
-                if SilInterpreter.isDecimal(text), let value = try? F64.parse(text), value.isFinite {
-                    return SilInterpreter.pair(true, value)
-                }
-
-                return SilInterpreter.pair(false, F64(0))
-            }
-
-            // To the nearest float in one rounding, as strtof does, not
-            // through a double.
-            case "string_to_F32" => {
-                let text = String.fromUtf8Lossy(try byteRange(operands, 0))
-                if SilInterpreter.isDecimal(text), let value = try? F32.parse(text), value.isFinite {
-                    return SilInterpreter.pair(true, value)
-                }
-
-                return SilInterpreter.pair(false, F32(0))
-            }
 
             case "cmp_eq_String" => return (try text(operands[0])).value == (try text(operands[1])).value
 
@@ -3613,14 +3103,7 @@ extension SilInterpreter {
 
             case "char_to_Int" => return SilInterpreter.scalar(operands[0]).codePoint
 
-            case "char_from_Int" => {
-                let code = SilInterpreter.integer(operands[0])
-                if code >= 0 && code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF) {
-                    return SilInterpreter.pair(true, Char.fromCodePoint(value: code)!)
-                }
-
-                return SilInterpreter.pair(false, Char.fromCodePoint(value: 0)!)
-            }
+            case "char_from_Int" => return charFromIntBuiltin(operands)
 
             case "char_is_digit" => {
                 let code = SilInterpreter.scalar(operands[0]).codePoint
@@ -3635,166 +3118,36 @@ extension SilInterpreter {
                 return one.buffer === other.buffer && one.start == other.start && one.count == other.count
             }
 
-            // An array's element, or a slice's — checked against the slice's
-            // count, not its buffer's.
-            case "array_get", "array_get_borrowed" => {
-                let run = try SilInterpreter.elementsOf(operands[0])
-                let index = SilInterpreter.integer(operands[1])
-                guard let array = run.buffer, index >= 0 && index < run.count else {
-                    throw SilTrap("array index out of range")
-                }
-
-                let element = array.elements[run.start + index]
-                if name == "array_get" {
-                    try retain(builtin.type, element)
-                }
-
-                return element
-            }
+            case "array_get", "array_get_borrowed" => return try arrayGetBuiltin(builtin, name, operands)
 
             case "array_append" => {
                 (try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))).add(operands[1])
                 return none
             }
 
-            case "array_init_once" => {
-                let once = try SilInterpreter.elementsOf(operands[0])
-                let place = SilInterpreter.integer(operands[1])
-                guard let array = once.buffer, place >= 0 && place < once.count else {
-                    throw SilTrap("array index out of range")
-                }
+            case "array_init_once" => return try arrayInitOnceBuiltin(operands)
 
-                array.elements[once.start + place] = operands[2]
-                return none
-            }
+            case "array_make_unique" => return try arrayMakeUniqueBuiltin(builtin, operands)
 
-            case "array_make_unique" => {
-                let address = SilInterpreter.reference(operands[0])
-                let held = try address.peek()
-                if held is HeapArray {
-                    _ = try unique(builtin.operands[0], address)
-                } else if held is SliceValue {
-                    _ = try uniqueSlice(builtin.operands[0], address)
-                }
-
-                return none
-            }
-
-            case "array_set", "array_set_unique" => {
-                let address = SilInterpreter.reference(operands[0])
-                if name == "array_set_unique" {
-                    let held = try address.peek()
-                    if let shared = held as? HeapArray, shared.strong > 1 {
-                        throw SilTrap("array_set_unique on a shared array")
-                    }
-
-                    if let view = held as? SliceValue, let buffer = view.buffer, buffer.strong > 1 {
-                        throw SilTrap("array_set_unique on a shared array")
-                    }
-                }
-
-                let (array, at) = try writable(builtin.operands[0], address, SilInterpreter.integer(operands[1]))
-                let old = array.elements[at]
-                array.elements[at] = operands[2]
-                try release(array.type.element, old, depth)
-                return none
-            }
+            case "array_set", "array_set_unique" => return try arraySetBuiltin(builtin, name, operands, depth)
 
             case "array_element_addr", "array_element_addr_unique" => {
                 let (array, at) = try writable(builtin.operands[0], SilInterpreter.reference(operands[0]), SilInterpreter.integer(operands[1]))
                 return ArrayElement(array, at)
             }
 
-            // Only read: the buffer is not made the only reference's.
-            case "array_element_ref" => {
-                let run = try SilInterpreter.elementsOf(try SilInterpreter.reference(operands[0]).peek())
-                let at = SilInterpreter.integer(operands[1])
-                guard let buffer = run.buffer, at >= 0 && at < run.count else {
-                    throw SilTrap("array index out of range")
-                }
+            case "array_element_ref" => return try arrayElementRefBuiltin(operands)
 
-                return ArrayElement(buffer, run.start + at)
-            }
-
-            case "array_remove_last" => {
-                let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
-                if array.elements.isEmpty {
-                    throw SilTrap("removeLast of an empty array")
-                }
-
-                return array.elements.removeLast()
-            }
+            case "array_remove_last" => return try arrayRemoveLastBuiltin(builtin, operands)
 
             // A slice's bytes as another plain type's (SilInterpreterViews.sb).
             case "slice_reinterpret" => return try reinterpret(builtin, operands)
 
-            // Elements [from, to) of an array or a slice: a view of the same
-            // buffer, which it holds a count of; nothing is copied.
-            case "array_slice", "array_slice_borrowed" => {
-                let run = try SilInterpreter.elementsOf(operands[0])
-                let from = SilInterpreter.integer(operands[1])
-                let to = SilInterpreter.integer(operands[2])
-                if from < 0 || to > run.count || from > to {
-                    throw SilTrap("array slice out of range")
-                }
+            case "array_slice", "array_slice_borrowed" => return try arraySliceBuiltin(name, operands)
 
-                guard let buffer = run.buffer, from != to else {
-                    return SliceValue.empty
-                }
+            case "array_of_slice_take" => return try arrayOfSliceTakeBuiltin(builtin, operands, depth)
 
-                if name == "array_slice" {
-                    try retain(buffer.type, buffer)
-                }
-
-                return SliceValue(buffer, run.start + from, to - from)
-            }
-
-            // The view moved back into the array: its buffer as it is when it
-            // is the whole of it, else a copy of its run, the view let go.
-            case "array_of_slice_take" => {
-                let run = try SilInterpreter.elementsOf(operands[0])
-                guard let buffer = run.buffer else {
-                    return none
-                }
-
-                if run.start == 0 && run.count == buffer.elements.count {
-                    return buffer
-                }
-
-                var copy: HeapArray? = none
-                if run.count != 0 {
-                    let made = allocate(HeapArray(buffer.type, SilInterpreter.range(buffer.elements, run.start, run.count)))
-                    for element in made.elements {
-                        try retain(buffer.type.element, element)
-                    }
-
-                    copy = made
-                }
-
-                try release(builtin.operands[0].type, operands[0], depth)
-                return SilInterpreter.boxed(copy)
-            }
-
-            // A slice as an array again: the buffer itself when the slice is
-            // the whole of it, else a copy of its run.
-            case "array_of_slice" => {
-                let run = try SilInterpreter.elementsOf(operands[0])
-                guard let buffer = run.buffer, run.count != 0 else {
-                    return none
-                }
-
-                if run.start == 0 && run.count == buffer.elements.count {
-                    try retain(buffer.type, buffer)
-                    return buffer
-                }
-
-                let copy = allocate(HeapArray(buffer.type, SilInterpreter.range(buffer.elements, run.start, run.count)))
-                for element in copy.elements {
-                    try retain(buffer.type.element, element)
-                }
-
-                return copy
-            }
+            case "array_of_slice" => return try arrayOfSliceBuiltin(operands)
 
             // A slice's elements stored over [from, to) of an array or a
             // slice: nothing when it is still the view of that range.
@@ -3803,318 +3156,41 @@ extension SilInterpreter {
                 return none
             }
 
-            // 'f(&xs[1..<3])': the array made unique and lent as the range's
-            // view, whose reference to the buffer is the array's own for the
-            // call. Should the callee let it go, the buffer is kept, not
-            // freed, for the array to take back (runtime/arrays.c).
-            case "array_lend_range" => {
-                let address = SilInterpreter.reference(operands[0])
-                let from = SilInterpreter.integer(operands[1])
-                let to = SilInterpreter.integer(operands[2])
-                let count = (try SilInterpreter.elementsOf(try address.peek())).count
-                if from < 0 || to > count || from > to {
-                    throw SilTrap("array slice out of range")
-                }
+            case "array_lend_range" => return try arrayLendRangeBuiltin(builtin, operands)
 
-                if !(try address.peek() is HeapArray) {
-                    return SliceValue.empty
-                }
+            case "array_return_range" => return try arrayReturnRangeBuiltin(builtin, operands, depth)
 
-                let lent = try unique(builtin.operands[0], address)
-                lent.lenders += 1
-                return SliceValue(lent, from, to - from)
-            }
+            case "slice_lend_range" => return try sliceLendRangeBuiltin(builtin, operands)
 
-            // The slice the call gave back: the array's reference again while
-            // it is still the view, else stored over the range and let go.
-            case "array_return_range" => {
-                let address = SilInterpreter.reference(operands[0])
-                let from = SilInterpreter.integer(operands[1])
-                let to = SilInterpreter.integer(operands[2])
-                let back = operands[3]! as! SliceValue
-                if let lent = try address.peek() as? HeapArray {
-                    lent.lenders -= 1
-                    if back.buffer === lent && back.start == from && back.count == to - from {
-                        return none
-                    }
+            case "slice_return_range" => return try sliceReturnRangeBuiltin(builtin, operands, depth)
 
-                    if lent.orphaned {
-                        lent.orphaned = false
-                        lent.strong = 1
-                    } else {
-                        lent.strong += 1
-                    }
-                }
+            case "array_end_lend", "slice_end_lend" => return try arrayEndLendBuiltin(builtin, operands, depth)
 
-                try storeSlice(builtin.operands[0], address, from, to, back, depth)
-                try release(builtin.operands[3].type, back, depth)
-                return none
-            }
-
-            // 'f(&slice[1..<3])': the same, of a slice in a place, made the
-            // only reference to its buffer first; the lenders before it are
-            // kept for the return, as the runtime keeps them.
-            case "slice_lend_range" => {
-                let address = SilInterpreter.reference(operands[0])
-                let marks = SilInterpreter.reference(operands[3])
-                let from = SilInterpreter.integer(operands[1])
-                let to = SilInterpreter.integer(operands[2])
-                let whole = try address.peek()! as! SliceValue
-                if from < 0 || to > whole.count || from > to {
-                    throw SilTrap("array slice out of range")
-                }
-
-                try marks.set(0)
-                if whole.buffer == none {
-                    return SliceValue.empty
-                }
-
-                let unique = try uniqueSlice(builtin.operands[0], address)
-                try marks.set(unique.buffer!.lenders)
-                unique.buffer!.lenders += 1
-                return SliceValue(unique.buffer, unique.start + from, to - from)
-            }
-
-            case "slice_return_range" => {
-                let address = SilInterpreter.reference(operands[0])
-                let from = SilInterpreter.integer(operands[1])
-                let to = SilInterpreter.integer(operands[2])
-                let back = operands[4]! as! SliceValue
-                if let whole = try address.peek() as? SliceValue, let lent = whole.buffer {
-                    lent.lenders -= 1
-                    if back.buffer === lent && back.start == whole.start + from && back.count == to - from {
-                        return none
-                    }
-
-                    if lent.orphaned {
-                        lent.orphaned = false
-                        lent.strong = 1
-                    } else {
-                        lent.strong += 1
-                    }
-                }
-
-                try storeSlice(builtin.operands[0], address, from, to, back, depth)
-                try release(builtin.operands[4].type, back, depth)
-                return none
-            }
-
-            // A range lent for a call that will not return (an async
-            // frame's drop, #1248): the view in its slot given back with
-            // nothing stored, and the slot emptied; nothing where nothing
-            // is lent.
-            case "array_end_lend", "slice_end_lend" => {
-                let ofSlice = builtin.name == "slice_end_lend"
-                let viewAddress = SilInterpreter.reference(operands[ofSlice ? 2 : 1])
-                guard let view = try viewAddress.peek() as? SliceValue, let buffer = view.buffer else {
-                    return none
-                }
-
-                try viewAddress.set(none)
-                let place = try SilInterpreter.reference(operands[0]).peek()
-                let lent = ofSlice ? (place as? SliceValue)?.buffer : place as? HeapArray
-                if let lent = lent {
-                    lent.lenders -= 1
-                    if buffer === lent {
-                        return none
-                    }
-
-                    if lent.orphaned {
-                        lent.orphaned = false
-                        lent.strong = 1
-                    } else {
-                        lent.strong += 1
-                    }
-                }
-
-                try release((builtin.operands[ofSlice ? 2 : 1].type as! AddressType).pointee, view, depth)
-                return none
-            }
-
-            case "array_capacity" => {
-                if let held = operands[0] as? HeapArray {
-                    return (try SilInterpreter.alive(held)).capacity
-                }
-
-                return 0
-            }
+            case "array_capacity" => return try arrayCapacityBuiltin(operands)
 
             // No room is said to be there: the loop VersionLoops checks it
             // for runs as written, which appends as any append does.
             case "array_append_room" => return 0
 
-            case "array_reserve" => {
-                let minimum = SilInterpreter.integer(operands[1])
-                if minimum > 0 {
-                    (try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))).ensureCapacity(minimum)
-                }
+            case "array_reserve" => return try arrayReserveBuiltin(builtin, operands)
 
-                return none
-            }
+            case "array_append_all" => return try arrayAppendAllBuiltin(builtin, operands)
 
-            case "array_append_all" => {
-                let run = try SilInterpreter.elementsOf(operands[1])
-                if run.count > 0 {
-                    let element = (builtin.operands[1].type as! SliceType).element
-                    let added = SilInterpreter.range(run.buffer!.elements, run.start, run.count)
-                    let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
-                    array.ensureCapacity(array.elements.count + run.count)
-                    for value in added {
-                        try retain(element, value)
-                        array.add(value)
-                    }
-                }
+            case "array_append_repeating" => return try arrayAppendRepeatingBuiltin(builtin, operands)
 
-                return none
-            }
+            case "array_append_holes" => return try arrayAppendHolesBuiltin(builtin, operands)
 
-            case "array_append_repeating" => {
-                let count = SilInterpreter.integer(operands[2])
-                if count < 0 {
-                    throw SilTrap("cannot append a negative number of elements")
-                }
+            case "array_take" => return try arrayTakeBuiltin(builtin, operands)
 
-                if count > 2_147_483_647 {
-                    throw SilTrap("cannot append so many elements")
-                }
+            case "array_take_or_copy" => return try arrayTakeOrCopyBuiltin(operands)
 
-                if count > 0 {
-                    let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
-                    let element = builtin.operands[1].type
-                    array.ensureCapacity(array.elements.count + count)
-                    for _ in 0..<count {
-                        try retain(element, operands[1])
-                        array.add(operands[1])
-                    }
-                }
+            case "array_append_taken" => return try arrayAppendTakenBuiltin(builtin, operands, depth)
 
-                return none
-            }
+            case "array_append_utf8" => return try arrayAppendUtf8Builtin(builtin, operands)
 
-            // A hole is a none, which a release or a copy passes over.
-            case "array_append_holes" => {
-                let count = SilInterpreter.integer(operands[1])
-                if count < 0 {
-                    throw SilTrap("cannot append a negative number of elements")
-                }
+            case "array_truncate" => return try arrayTruncateBuiltin(builtin, operands, depth)
 
-                if count > 2_147_483_647 {
-                    throw SilTrap("cannot append so many elements")
-                }
-
-                if count > 0 {
-                    (try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))).addRange(AnyValue[](repeating: none, count: count))
-                }
-
-                return none
-            }
-
-            case "array_take" => {
-                let (array, at) = try writable(builtin.operands[0], SilInterpreter.reference(operands[0]), SilInterpreter.integer(operands[1]))
-                let taken = array.elements[at]
-                if !array.type.element.isTrivial {
-                    array.elements[at] = none
-                }
-
-                return taken
-            }
-
-            case "array_take_or_copy" => {
-                let buffer = try SilInterpreter.alive(try SilInterpreter.reference(operands[0]).peek() as! HeapArray)
-                let at = try SilInterpreter.checkedIndex(SilInterpreter.integer(operands[1]), buffer.elements.count)
-                let taken = buffer.elements[at]
-                if operands[2] as! Bool {
-                    buffer.elements[at] = none
-                } else {
-                    try retain(buffer.type.element, taken)
-                }
-
-                return taken
-            }
-
-            // Moved: the buffer is left with none, and then let go of.
-            case "array_append_taken" => {
-                let view = operands[1]! as! SliceValue
-                if let buffer = view.buffer {
-                    let source = try SilInterpreter.alive(buffer)
-                    let element = source.type.element
-                    let moved = source.strong == 1 && !source.immortal && view.count == source.elements.count
-                    if view.count > 0 {
-                        let added = SilInterpreter.range(source.elements, view.start, view.count)
-                        let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
-                        array.ensureCapacity(array.elements.count + view.count)
-                        for value in added {
-                            if !moved {
-                                try retain(element, value)
-                            }
-
-                            array.add(value)
-                        }
-
-                        if moved {
-                            source.elements = []
-                        }
-                    }
-
-                    try release(builtin.operands[1].type, view, depth)
-                }
-
-                return none
-            }
-
-            case "array_append_utf8" => {
-                let all = (try text(operands[1])).value.utf8Bytes()
-                let from = SilInterpreter.integer(operands[2])
-                let to = SilInterpreter.integer(operands[3])
-                if from < 0 || to < from || to > all.count {
-                    throw SilTrap("UTF-8 offsets out of range")
-                }
-
-                if to > from {
-                    let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
-                    var bytes: AnyValue[] = []
-                    for i in from..<to {
-                        bytes.append(Int(all[i]))
-                    }
-
-                    array.addRange(bytes)
-                }
-
-                return none
-            }
-
-            case "array_truncate" => {
-                let count = SilInterpreter.integer(operands[1])
-                let address = SilInterpreter.reference(operands[0])
-                if try address.peek() == none {
-                    if count == 0 {
-                        return none
-                    }
-
-                    throw SilTrap("array index out of range")
-                }
-
-                let array = try unique(builtin.operands[0], address)
-                if count < 0 || count > array.elements.count {
-                    throw SilTrap("array index out of range")
-                }
-
-                // The first of them first, as the runtime ends them.
-                for i in count..<array.elements.count {
-                    try release(array.type.element, array.elements[i], depth)
-                }
-
-                array.removeRange(count, array.elements.count - count)
-                return none
-            }
-
-            case "array_clear" => {
-                let address = SilInterpreter.reference(operands[0])
-                let old = try address.peek()
-                try address.set(none)
-                try release((builtin.operands[0].type as! AddressType).pointee, old, depth)
-                return none
-            }
+            case "array_clear" => return try arrayClearBuiltin(builtin, operands, depth)
 
             default => { }
         }
@@ -4140,6 +3216,11 @@ extension SilInterpreter {
         // Those of tasks, which the interpreter runs itself.
         if ["sable_task_shield_enter", "sable_task_shield_leave", "sable_task_handle_cancelled", "sable_task_handle_finished"].contains(name) {
             return try task(name.dropFirst(SilBuiltins.runtimePrefix.count).toString(), operands, depth)
+        }
+
+        // A LocalExecutor's, which it runs itself too.
+        if name.hasPrefix("sable_local_") {
+            return try local(name.dropFirst("sable_local_".utf8Count).toString(), operands, depth)
         }
 
         // The runtime's function of a '@builtin' no table has (#751).
@@ -5182,7 +4263,7 @@ extension SilInterpreter {
 
     /// A shared buffer a copy has taken the place of: one reference fewer,
     /// unless it is immortal, which nothing counts.
-    fn letGo(_ buffer: HeapArray) {
+    fn letGo(_ buffer: Counted) {
         if !buffer.immortal {
             buffer.strong -= 1
             releases += 1
@@ -5436,32 +4517,8 @@ extension SilInterpreter {
         return numbers
     }
 
-    /// An optional sign and decimal digits: what 'toInt' reads, and nothing
-    /// else.
-    static fn isInteger(_ text: String) -> Bool {
-        let scalars = text.utf8Bytes()
-        var i = 0
-        if !scalars.isEmpty && (scalars[0] == 0x2B || scalars[0] == 0x2D) {
-            i = 1
-        }
-
-        if i >= scalars.count {
-            return false
-        }
-
-        while i < scalars.count {
-            if scalars[i] < 0x30 || scalars[i] > 0x39 {
-                return false
-            }
-
-            i += 1
-        }
-
-        return true
-    }
-
-    /// The Int an optional sign and digits say, or none when it does not
-    /// fit: the C#'s long.TryParse of what 'isInteger' allows.
+    /// The Int an optional sign and digits say, the text being those, or none
+    /// when it does not fit.
     static fn parseInteger(_ text: String) -> Int? {
         let bytes = text.utf8Bytes()
         var i = 0
@@ -5489,53 +4546,6 @@ extension SilInterpreter {
         }
 
         return value
-    }
-
-    /// A decimal number: sign, digits, a fraction, an exponent. No
-    /// infinities, NaN or hex.
-    public static fn isDecimal(_ text: String) -> Bool {
-        let bytes = text.utf8Bytes()
-        var i = 0
-        if i < bytes.count && (bytes[i] == 0x2B || bytes[i] == 0x2D) {
-            i += 1
-        }
-
-        var digits = 0
-        while i < bytes.count && bytes[i] >= 0x30 && bytes[i] <= 0x39 {
-            i += 1
-            digits += 1
-        }
-
-        if i < bytes.count && bytes[i] == 0x2E {
-            i += 1
-            while i < bytes.count && bytes[i] >= 0x30 && bytes[i] <= 0x39 {
-                i += 1
-                digits += 1
-            }
-        }
-
-        if digits == 0 {
-            return false
-        }
-
-        if i < bytes.count && (bytes[i] == 0x65 || bytes[i] == 0x45) {
-            i += 1
-            if i < bytes.count && (bytes[i] == 0x2B || bytes[i] == 0x2D) {
-                i += 1
-            }
-
-            var exponent = 0
-            while i < bytes.count && bytes[i] >= 0x30 && bytes[i] <= 0x39 {
-                i += 1
-                exponent += 1
-            }
-
-            if exponent == 0 {
-                return false
-            }
-        }
-
-        return i == bytes.count
     }
 
     /// The Int builtins, the F64 and Bool ones, on the values the

@@ -2201,3 +2201,340 @@ fn main() {
     let b: any Any = erased("x")
     print("\(type(of: a) == type(of: b)) \(type(of: a))")
 }
+//=== a-polymorphic-function-reaches-its-types-static-members
+//@ run: run -O0
+// #1701: a box reaches no static member, so 'T.column' in a function compiled
+// once called the protocol's own, which has no body. Static functions,
+// constant ones, properties read and written, and initialisers; of two type
+// parameters; of what an 'any P' holds; handed on, and by a function that
+// opens a Type and one that calls itself with a larger type.
+module Test
+
+protocol Entity {
+    static fn column(_ name: String) -> String
+    static fn other(than: Self) -> Self
+    static const fn width() -> Int
+    static var table: String { get }
+    static var made: Int { get set }
+    init(numbered: Int)
+    init()
+    fn shown() -> String
+}
+
+extension Entity {
+    static fn all() -> String => "\(table).*"
+}
+
+struct Order: Entity {
+    let number: Int
+    init(numbered: Int) {
+        number = numbered
+    }
+    init() {
+        number = 1
+    }
+    static fn column(_ name: String) -> String => "o_" + name
+    static const fn width() -> Int => 3
+    static fn other(than: Order) -> Order => Order(numbered: than.number * 10)
+    static var table: String => "orders"
+    static unsafe var count: Int = 0
+    static var made: Int {
+        get { return unsafe { count } }
+        set { unsafe { count = newValue } }
+    }
+    fn shown() -> String => "order \(number)"
+}
+
+final class Person: Entity {
+    let name: String
+    init(numbered: Int) {
+        name = "person " + "\(numbered)"
+    }
+    init() {
+        name = "nobody"
+    }
+    static fn column(_ name: String) -> String => "p_" + name
+    static const fn width() -> Int => 40
+    static fn other(than: Person) -> Person => Person(numbered: than.name.count)
+    static var table: String => "people"
+    static unsafe var count: Int = 10
+    static var made: Int {
+        get { return unsafe { count } }
+        set { unsafe { count = newValue } }
+    }
+    fn shown() -> String => name
+}
+
+struct Nested<T: Entity>: Entity {
+    let inner: T
+    init(numbered: Int) {
+        inner = T(numbered: numbered + 1)
+    }
+    init() {
+        inner = T()
+    }
+    static fn column(_ name: String) -> String => "n_" + T.column(name)
+    static const fn width() -> Int => T.width() + 1
+    static fn other(than: Nested<T>) -> Nested<T> => than
+    static var table: String => "(" + T.table + ")"
+    static var made: Int {
+        get { return T.made }
+        set { print("set to \(newValue)") }
+    }
+    fn shown() -> String => "[" + inner.shown() + "]"
+}
+
+@polymorphic
+fn once<T: Entity>(_ value: T) -> String {
+    T.made += 1
+    return "\(T.column("id")) \(T.width()) \(T.table) \(T.all()) \(T.made) \(value.shown()) \(T(numbered: 7).shown()) \(T().shown())"
+}
+
+@polymorphic
+fn next<T: Entity>(_ value: T) -> T {
+    return T.other(than: T(numbered: value.shown().count))
+}
+
+@polymorphic
+fn pair<A: Entity, B: Entity>(_ a: A, _ b: B) -> String {
+    return "\(A.table)+\(B.table) \(once(a)) | \(plain(b))"
+}
+
+fn plain<T: Entity>(_ value: T) -> String => "\(T.table) \(once(value))"
+
+@polymorphic
+fn deep<T: Entity>(_ value: T, _ left: Int) -> String {
+    if left == 0 {
+        return "\(T.table) \(T.column("x")) \(T().shown())"
+    }
+    return deep(Nested<T>(numbered: left), left - 1)
+}
+
+fn grows<T: Entity>(_ value: T, _ left: Int) -> String {
+    if left == 0 {
+        return "\(T.table) \(T.width()) \(once(value))"
+    }
+    return grows(Nested<T>(numbered: left), left - 1)
+}
+
+fn opened(_ type: Type) -> String {
+    if let known = type as? any Entity.Type {
+        return ofType(known)
+    }
+    return "none"
+}
+
+fn ofType<T: Entity>(_ type: T.Type) -> String {
+    return "\(T.table) \(once(T()))"
+}
+
+@main
+fn main() {
+    print(once(Order()))
+    print(once(Person(numbered: 2)))
+    print(next(Order()).number)
+    print(next(Person()).name)
+    print(pair(Order(numbered: 4), Person()))
+    let held: any Entity = Person(numbered: 3)
+    print(once(held))
+    print(deep(Order(), 2))
+    print(grows(Person(), 2))
+    print(opened(Order.self))
+    print(opened(Person.self))
+    print(opened(Int.self))
+    print("\(Order.made) \(Person.made)")
+}
+//=== a-polymorphic-function-reaches-its-types-static-members-optimised
+//@ source: a-polymorphic-function-reaches-its-types-static-members
+//@ run: run -O2
+//=== a-class-first-asked-of-inside-a-type-not-known-yet-has-its-vtable
+//@ steps
+//@ env: SABLE_VERIFY_PASSES=1 SABLE_CHECK_LEAKS=1
+// What a closure captures of 'rule' is asked before V is known: 'Rule<V>'
+// cannot be laid out, and is taken back with the 'Build<Elements>' it holds,
+// which was then a class with no methods (#1716).
+sable run rule.sb
+sable run -O2 rule.sb
+sable interpret rule.sb
+//--- rule.sb
+module Main
+
+struct Elements { var n: Int = 0 }
+
+class Build<Target> {
+    var held: Int = 0
+    init() { }
+    fn rebuilt() -> Int => 1
+    var classes: Int => 2
+    fn both() -> Int => rebuilt() + classes
+}
+
+final class Builder<Target>: Build<Target> {
+    override fn rebuilt() -> Int => 10
+    override var classes: Int => 20
+}
+
+final class Rule<V> {
+    let build: Build<Elements>?
+    let value: V
+    init(_ value: V) {
+        self.value = value
+        build = none
+    }
+}
+
+fn follow<V>(_ value: V, _ make: Bool) -> Int {
+    let rule = Rule<V>(value)
+    let shown = { () -> Int in rule.build?.both() ?? 0 }
+    if make {
+        let build = Build<Elements>()
+        return build.rebuilt() + build.classes + build.both()
+    }
+    return shown()
+}
+
+fn main() {
+    print(follow(3, false))
+    print(follow(3, true))
+}
+//=== a-class-taken-back-runs-the-deinit-asked-for-of-it
+//@ steps
+//@ env: SABLE_VERIFY_PASSES=1 SABLE_CHECK_LEAKS=1
+// Its deinit's instance was asked for as it was first laid out (#1716).
+sable run rule.sb
+sable run -O2 rule.sb
+sable interpret rule.sb
+//--- rule.sb
+module Main
+
+struct Elements { var n: Int = 0 }
+
+class Build<Target> {
+    let name: String
+    init(_ name: String) { self.name = name }
+    fn rebuilt() -> String => "built \(name)"
+    deinit { print("gone, \(rebuilt())") }
+}
+
+final class Builder<Target>: Build<Target> {
+    override fn rebuilt() -> String => "builder \(name)"
+}
+
+final class Rule<V> {
+    let build: Build<Elements>?
+    let value: V
+    init(_ value: V, _ build: Build<Elements>?) {
+        self.build = build
+        self.value = value
+    }
+}
+
+fn follow<V>(_ value: V) {
+    let rule = Rule<V>(value, Build<Elements>("rule"))
+    let shown = { () -> String in "\(rule.build!.rebuilt())" }
+    print(shown())
+}
+
+fn main() {
+    follow(3)
+    follow("x")
+}
+//=== a-static-setter-in-a-generic-type-sets-its-type-parameters-static-property
+//@ steps
+//@ env: SABLE_VERIFY_PASSES=1 SABLE_CHECK_LEAKS=1
+// #1738: the setter's call was not given what its type parameters are, and
+// was not lowered.
+sable run x.sb
+sable run -O2 x.sb
+sable interpret x.sb
+//--- x.sb
+module Main
+
+protocol E {
+    static var made: Int { get set }
+}
+
+final class Store {
+    static let n: Atomic<Int> = Atomic(0)
+}
+
+struct O: E {
+    static var made: Int {
+        get {
+            return Store.n.load()
+        }
+        set {
+            Store.n.store(newValue)
+        }
+    }
+}
+
+struct N<T: E> {
+    static var made: Int {
+        get {
+            return T.made
+        }
+        set {
+            T.made = newValue
+        }
+    }
+
+    static subscript(i: Int) -> Int {
+        get {
+            return T.made + i
+        }
+        set {
+            T.made = newValue + i
+        }
+    }
+
+    static fn through() {
+        made = 20
+        made += 1
+        bump(&made)
+        N<T>.made += 1
+    }
+}
+
+fn bump(_ x: inout Int) {
+    x += 1
+}
+
+fn put<T: E>(_ type: T.Type, _ n: Int) {
+    T.made = n
+    T.made += 1
+    bump(&T.made)
+    N<T>.made += 1
+}
+
+extension E {
+    static fn twice() {
+        made = made * 2
+        Self.made += 1
+        bump(&made)
+    }
+
+    fn thrice() {
+        Self.made = Self.made * 3
+    }
+}
+
+fn main() {
+    N<O>.made = 3
+    print(O.made)
+    N<O>.made += 1
+    bump(&N<O>.made)
+    print(O.made)
+    N<O>[1] = 3
+    N<O>[1] += 1
+    bump(&N<O>[1])
+    print(O.made)
+    N<O>.through()
+    print(O.made)
+    put(O.self, 4)
+    print(O.made)
+    O.twice()
+    print(O.made)
+    O().thrice()
+    print(O.made)
+}

@@ -1,14 +1,17 @@
 module Main
 
 // 'sable repl''s sessions (Driver/Repl/ReplSession.sb): when an entry is
-// complete, as the compiler lexes it (#530). The item of v0.9.3's
+// complete, as the compiler lexes it (#530), a file taken apart into entries,
+// and an answer of the session's process found among what an entry writes
+// (#1185, #1179). The item of v0.9.3's
 // tests/Sable.CodeGen.Tests/ReplTests.cs that #690 lists; sessions run
-// are tests/compiler/cli's repl cases'. Run from the repository's root
+// are tests/compiler/codegen/repl-tests.sb and repl-json-tests.sb. Run from the repository's root
 // with
 //
 //     sable test compiler/src compiler/tests
 
 import Sable.Testing
+import Sable.Text
 
 /// A char literal, a block comment (nested) or a raw string holding a
 /// bracket or a quote, and what is left open.
@@ -35,4 +38,57 @@ import Sable.Testing
 ])
 fn knowsWhenAnEntryIsComplete(_ text: String, _ complete: Bool) {
     expect(ReplSession.isComplete(text) == complete, text)
+}
+
+/// Declarations beside one another are one entry, which may name each other;
+/// an import and a statement are each their own.
+@test
+fn aFileIsEntries() {
+    let session = ReplSession([], ReplCommand.settings(), none, none, { _, _ in })
+    defer {
+        session.close()
+    }
+
+    let text = "module A\nimport Sable.IO\n\nfn a() { }\nstruct B { }\nlet c = 1\na()\nfn d() { }\n"
+    let (parts, errors) = session.partsOf(text)
+    expect(errors.isEmpty)
+    let bytes = text.utf8Bytes()
+    expect(parts.map({ ReplSession.slice(bytes, $0.start, $0.start + $0.length) }) == ["import Sable.IO", "fn a() { }\nstruct B { }", "let c = 1", "a()", "fn d() { }"])
+
+    let (made, wrong) = session.partsOf("let (")
+    expect(made.isEmpty)
+    expect(!wrong.isEmpty)
+}
+
+/// However the bytes come, the text around an answer is passed on whole, and
+/// what only looks like the start of one is text.
+@test(arguments: [1, 2, 3, 7, 1000])
+fn anAnswerIsFoundAmongText(_ size: Int) {
+    var reader = HostReader("w")
+    var (text, said) = ("", String[]())
+    let bytes = "é\u{1}x\u{1}w value 5\n1\n\u{1}w2é\u{1}w done 0\n".utf8Bytes()
+    var from = 0
+    while from < bytes.count {
+        let end = from + size < bytes.count ? from + size : bytes.count
+        for piece in reader.read(bytes[from..<end].toArray()) {
+            match piece {
+                case .Text(let more)            => text += more
+                case .Said(let what, let given) => said.append("\(what):\(String.fromUtf8Lossy(given))")
+            }
+        }
+
+        from = end
+    }
+
+    expect(text + reader.rest() == "é\u{1}xé")
+    expect(said == ["value:1\n\u{1}w2", "done:"])
+}
+
+/// A frame is the function's name, of the entry's own code none.
+@test
+fn aTrapsFramesAreTheFunctions() {
+    let frames = ["sable.Repl.E12.f + 3", "session1.exe + 0xce", "sable.Shapes.area at src/lib.sb:3", "sable.Repl.E13.__entry + 178", "sable_panic_catch + 330"]
+    let stripped = ["Repl.E1.f + 3", "sable.Repl.E12.f + 3", "sable.SableSession.main + 9"]
+    expect(ReplSession.shownFrames(frames) == ["f", "Shapes.area"])
+    expect(ReplSession.shownFrames(stripped) == ["f"])
 }

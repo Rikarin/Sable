@@ -33,16 +33,22 @@ public final class RowStream: AsyncSequence {
     let serial: Int
     var done: Bool = false
 
-    init(_ connection: Connection, _ result: any DriverResult, _ serial: Int) {
+    // What records the statement until its rows are read, where something
+    // does.
+    let operation: DataOperation?
+
+    init(_ connection: Connection, _ result: any DriverResult, _ serial: Int, _ operation: DataOperation?) {
         self.connection = connection
         self.result = result
         shape = RowShape(result.columns)
         self.serial = serial
+        self.operation = operation
     }
 
     deinit {
         if !done {
             connection.abandon(serial, result)
+            operation?.end()
         }
     }
 
@@ -69,15 +75,18 @@ public final class RowStream: AsyncSequence {
             try connection.usable()
             try Task.checkCancellation()
             if let values = try await connection.call(cancellable: true, { try await result.next() }) {
+                operation?.rows += 1
                 return Row(shape, values)
             }
         } catch {
             done = true
+            operation?.fail(error)
             connection.abandon(serial, result)
             throw error
         }
 
         done = true
+        operation?.end()
         connection.finished(serial)
         return none
     }
@@ -116,10 +125,12 @@ public final class RowStream: AsyncSequence {
         do {
             try await connection.call(cancellable: false) { try await result.close() }
         } catch {
+            operation?.fail(error)
             connection.abandon(serial, result)
             throw error
         }
 
+        operation?.end()
         connection.finished(serial)
     }
 

@@ -497,3 +497,54 @@ fn main() async throws {
         print("\(kind): \(done.status.code ?? -1) \(done.status.signal != none) \(done.errors.contains("fatal error: \(kind)"))")
     }
 }
+//=== a-process-that-ends-while-its-pool-starts-says-nothing
+//@ run: run
+// A thread ends the process while the main one starts the pool's workers:
+// Windows starts no thread in a process that is ending, which was a trap
+// (#1710). No order is waited for: whichever comes, nothing is said.
+module T
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+
+@main
+fn main() async throws {
+    let given = Environment.arguments()
+    if given.count == 1 {
+        let until = Runtime.monotonicNanoseconds() + (try Int.parse(given[0]))
+        let ends = Thread.spawn { () -> Int in
+            while Runtime.monotonicNanoseconds() < until {}
+            Runtime.exit(7)
+        }
+        print(Thread.blockOn { await ends.value() })
+    }
+    var quiet = 0
+    for i in 0..<100 {
+        let done = try await Command("\(Environment.executablePath!)")
+            .argument("\(i * 10_000)").environment("SABLE_WORKERS", "64").output()
+        quiet += done.status.code == 7 && done.errors.isEmpty && done.output.isEmpty ? 1 : 0
+    }
+    print("\(quiet)")
+}
+//=== exit-leaves-the-globals-to-the-threads-that-still-run
+//@ run: run
+// No deinit runs as 'exit' ends the program: the library's globals went, and
+// a thread that used one, here the tables of powers of ten, read freed memory.
+module P
+import Sable.Concurrency
+import Sable.Process
+
+@main
+fn main() {
+    for _ in 0..<4 {
+        _ = Thread.spawn {
+            var sum = 0.0
+            while true {
+                sum += (try? F64.parse("1.25")) ?? 0
+                sum += (try? F64.parse("123456789.125e90")) ?? 0
+            }
+        }
+    }
+    Thread.sleep(.milliseconds(20))
+    Process.exit(3)
+}

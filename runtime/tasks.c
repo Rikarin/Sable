@@ -55,7 +55,7 @@
 // waits no longer than until the earliest.
 //
 // Actors. Each actor has a serial executor in two words after its fields
-// (SilGen.Actors.cs), whose address names the actor here: an inbox, which a task that finds the actor busy
+// (compiler/src/SIL/SilGenActors.sb), whose address names the actor here: an inbox, which a task that finds the actor busy
 // pushes itself onto without a lock, with a bit for 'held'; and a queue,
 // which only the task holding the actor touches. A call into an actor from
 // outside it hops (sable_actor_hop): the task takes the actor if no one
@@ -96,6 +96,11 @@
 // and what it waits for and its children, to its own: they are queued in
 // the higher band from then on. Task.currentPriority is the priority a task
 // was given, escalated or not.
+//
+// A library's own executor (Sable.Core's LocalExecutor, executors.c) runs the
+// tasks started on it where the library says, on the thread of the code that
+// has it: 'local' is such a task's place there. Wherever it is woken from, it
+// goes to its executor's queue (local_push), but while it is on an actor.
 //
 // The program ends once every task has finished or can no longer go on
 // (sable_tasks_drain): with nothing queued, running or asleep, a task still
@@ -142,7 +147,8 @@ typedef struct SableTask {
     void (*drop)(void *frame);       // destroys what it holds, part-way
     void *context;
     void *frame;                     // the root frame, once begun
-    struct SableTask *next;          // in the main queue
+    struct SableTask *next;          // in the main queue, or in its own executor's
+    struct LocalTask *local;         // a LocalExecutor's: its place there (executors.c); else NULL
     struct SableTask *next_injected; // in an injection queue
     struct SableTask *next_mail;     // in an actor's inbox or queue
     struct SableTask *waiters;       // tasks waiting for this one, through 'next_waiter'; WAITERS_DONE once it has finished
@@ -181,6 +187,7 @@ typedef struct SableTask {
     int64_t sleeper;                 // its place among the sleepers, or -1
     bool timed;                      // it sleeps until its deadline or a child's word (sable_task_timed_end), and
     bool timed_woken;                // has had it: set under timers.lock
+    int32_t entry;                   // the session's entry it was spawned in, or by a task of (session.c); below 0 once that is to end
     int64_t base_priority;           // as given: Task.currentPriority
     int64_t priority;                // as escalated: its band
     int64_t live;                    // its children not yet finished, and its body
@@ -223,6 +230,7 @@ struct SableGroup {
 // order of the sequentially consistent operations, one sees the other.
 typedef struct SableWaitList {
     SpinLock lock;
+    int32_t kept; // how many have it beside the WaitList (executors.c)
     SableTask *head, *tail;
     int64_t ticket;
     int64_t grants; // given while no task was parked to take one; under the lock
@@ -706,6 +714,16 @@ static int64_t queued_off_workers(void) {
     return __atomic_load_n(&hot.injected, __ATOMIC_RELAXED) + main_spawned_count();
 }
 
+// The system started no thread, and the program cannot go on without: said
+// with the system's reason.
+_Noreturn static void trap_no_thread(const char *what) {
+    char *reason;
+    int error = thread_start_error(&reason);
+    char message[400];
+    snprintf(message, sizeof message, "%s: %s (error %d)", what, reason != NULL ? reason : "out of memory", error);
+    sable_trap(message);
+}
+
 static PlatformMutex park_lock;
 static PlatformCondition main_condition;  // the main thread waiting
 
@@ -797,6 +815,30 @@ static void switch_to(SableTask *task) {
     current_task = task;
     current_frames = &task->frames;
 }
+
+// executors.c's: whether a LocalExecutor's task goes on there, put in its
+// queue; whether the code that runs it there is on the actor already; the
+// task made; and what is done with it as it finishes, is dropped, and is freed.
+static bool local_bound(const SableTask *task);
+static void local_push(SableTask *task, bool behind, bool counted);
+static bool local_lent(const SableTask *task, void *actor);
+static SableTask *local_spawn(void *(*start)(void *), bool (*resume)(void *), void (*drop)(void *), void *context);
+static void local_leave(SableTask *task);
+static void local_discard(SableTask *task);
+
+// The LocalExecutor the next task this thread spawns is started on, or NULL.
+static _Thread_local struct LocalExecutor *spawn_local;
+
+// What a LocalExecutor's task has beside what every task has. The task's own
+// but for the list, which is under the executor's lock.
+typedef struct LocalTask {
+    struct LocalExecutor *executor;
+    SableTask *runner;                   // the task whose code it was last run in, there
+    bool here;                           // it runs there now, or did as it was last run: not on a worker, on an actor
+    bool lent;                           // the actor it is on is the one of the code that runs it, not its own to hold
+    struct LocalGroup *group;            // whose list it is in, until it finishes
+    SableTask *next, *previous;          // there
+} LocalTask;
 
 // A task runs here only on the main thread.
 static bool main_bound(const SableTask *task) {
@@ -957,6 +999,15 @@ static bool must_look(void) {
     }
 
     return lone && __atomic_load_n(&hot.watched, __ATOMIC_SEQ_CST) == 0;
+}
+
+// And whether the main thread, about to wait in the reactor as the thread
+// that runs every task, must not: a task of its own is queued, the pool has
+// been started, or what it waits for is done. Whoever does one of them then
+// wakes the reactor.
+static bool main_must_look(const int32_t *done) {
+    return __atomic_load_n(&hot.main_head, __ATOMIC_SEQ_CST) != NULL || __atomic_load_n(&worker_count, __ATOMIC_SEQ_CST) > 0
+           || (done != NULL && __atomic_load_n(done, __ATOMIC_SEQ_CST));
 }
 
 // Tasks that are left to the workers that run, while one watches — sleeps for
@@ -1221,8 +1272,10 @@ static void inject(SableTask *task, bool counted) {
 }
 
 static void main_push(SableTask *task, bool counted) {
-    // With no pool the main thread runs everything in one order.
-    if (worker_count <= 0) {
+    // With a pool of no workers the main thread runs everything in one order.
+    // Before the pool is started (-1) the main task is the only one, and goes
+    // where no worker finds it, should another thread start the pool now.
+    if (__atomic_load_n(&worker_count, __ATOMIC_SEQ_CST) == 0) {
         inject(task, counted);
         wake_main();
         return;
@@ -1269,6 +1322,11 @@ static SableTask *main_take(void) {
 // asks: in the injection queue, which every worker takes from.
 // 'counted' is of one counted active already (hold_active).
 static void schedule_at(SableTask *task, bool behind, bool counted) {
+    if (task->local != NULL && local_bound(task)) {
+        local_push(task, behind, counted);
+        return;
+    }
+
     __atomic_store_n(&task->runnable, 1, __ATOMIC_RELEASE);
     if (main_bound(task)) {
         main_push(task, counted);
@@ -1303,7 +1361,7 @@ static void schedule(SableTask *task) {
 // the other is passed over (find_work), however much later: it is one of
 // the task's references. Under tree_lock, the task not finished.
 static void requeue(SableTask *task) {
-    if (main_bound(task) || !__atomic_load_n(&task->runnable, __ATOMIC_ACQUIRE)) {
+    if (task->local != NULL || main_bound(task) || !__atomic_load_n(&task->runnable, __ATOMIC_ACQUIRE)) {
         return;
     }
 
@@ -1993,8 +2051,9 @@ static void io_event_reset(int64_t handle) {
 // the earliest sleeper's deadline; or, not blocking, only looks — if no
 // other thread is in it, and wakes the tasks it says may go on. Whether it
 // was this thread's turn. The sleepers due are served by whoever looks for
-// work next.
-static bool poll_reactor(bool block) {
+// work next. The main thread waits here only while it runs every task, and
+// says what else it waits for ('done', as main_loop's).
+static bool poll_reactor(bool block, const int32_t *done) {
     if (!__atomic_load_n(&reactor_on, __ATOMIC_ACQUIRE) || __atomic_load_n(&hot.polling, __ATOMIC_RELAXED)) {
         return false;
     }
@@ -2006,7 +2065,7 @@ static bool poll_reactor(bool block) {
 
     // Looked at after 'polling' is set: a task queued after this sees it
     // set, and wakes the reactor.
-    if (block && must_look()) {
+    if (block && (must_look() || (current_worker == NULL && main_must_look(done)))) {
         if (current_worker != NULL) {
             active_begin();
         }
@@ -2207,7 +2266,7 @@ static void blocking_grow(bool more) {
     }
 
     if (more && !thread_start(blocking_main, NULL)) {
-        sable_trap("cannot start a thread for blocking work");
+        trap_no_thread("cannot start a thread for blocking work");
     }
 }
 
@@ -2518,6 +2577,10 @@ static void task_free(SableTask *task) {
 }
 
 static void free_task(SableTask *task) {
+    if (task->local != NULL) {
+        local_discard(task);
+    }
+
     AliveList *list = &alive_lists[task->alive_list];
     spin_lock(&list->lock);
     if (task->previous_alive != NULL) {
@@ -2642,6 +2705,10 @@ static void complete(SableTask *task) {
         // Given back now: its parent's list may hold the task for longer.
         slab_destroy(&task->frames);
         leave_locals(task);
+        if (task->local != NULL) {
+            local_leave(task);
+        }
+
         __atomic_store_n(&task->done, true, __ATOMIC_SEQ_CST);
         SableTask *waiters = __atomic_exchange_n(&task->waiters, WAITERS_DONE, __ATOMIC_ACQ_REL);
         if (waiters != NULL || task->held_actor) {
@@ -2835,7 +2902,7 @@ static void after_suspend(SableTask *task) {
         case PENDING_YIELD:
             // Behind its worker's own tasks is behind all that wait for this
             // worker, when none is injected.
-            schedule_at(task, current_worker == NULL || __atomic_load_n(&hot.injected, __ATOMIC_RELAXED) > 0, false);
+            schedule_at(task, task->local != NULL || current_worker == NULL || __atomic_load_n(&hot.injected, __ATOMIC_RELAXED) > 0, false);
             break;
 
         case PENDING_IO:
@@ -2864,6 +2931,11 @@ static void after_suspend(SableTask *task) {
     }
 }
 
+// Whether this is a process a session's entries run in, and a task resumed
+// there: false where it trapped (session.c).
+static bool session_serving;
+static bool session_resume(SableTask *task, bool *finished);
+
 // Resumes a task until it finishes or waits: its root frame made the first time.
 static void step(SableTask *task) {
     // One dropped as the program ends (drain) is not begun again, nor
@@ -2883,15 +2955,45 @@ static void step(SableTask *task) {
 
     // The task's accesses in progress are the thread's while it runs; with
     // none on either side, as nearly always, there are none to swap.
-    bool apart = sable_access_state.count > 0 || task->accesses.count > 0;
-    if (apart) {
+    // Run by its LocalExecutor it is run in the middle of other code, as a
+    // closure it calls would be, whose accesses stay in progress.
+    bool within = task->local != NULL && task->local->here;
+    int64_t around = sable_access_state.count;
+    bool apart = !within && (around > 0 || task->accesses.count > 0);
+    if (within) {
+        accesses_join(&task->accesses);
+    } else if (apart) {
         accesses_swap(&task->accesses);
     }
 
     __atomic_store_n(&task->suspended, PENDING_NONE, __ATOMIC_RELEASE);
-    bool finished = task->resume(task->frame);
+    bool finished = false;
+    if (__builtin_expect(!session_serving, 1)) {
+        finished = task->resume(task->frame);
+    } else if (!session_resume(task, &finished)) {
+        // It trapped, which ends its entry and not the process: it never
+        // finishes, and holds its actor no longer.
+        panic_barrier_leave();
+        if (within) {
+            accesses_part(&task->accesses, around);
+        } else if (apart || sable_access_state.count > 0) {
+            accesses_swap(&task->accesses);
+        }
+
+        switch_to(previous);
+        void *held = task->held;
+        task->held = NULL;
+        if (held != NULL) {
+            executor_release(held);
+        }
+
+        return;
+    }
+
     panic_barrier_leave();
-    if (apart || sable_access_state.count > 0) {
+    if (within) {
+        accesses_part(&task->accesses, around);
+    } else if (apart || sable_access_state.count > 0) {
         accesses_swap(&task->accesses);
     }
 
@@ -2921,6 +3023,10 @@ static void step(SableTask *task) {
 // A task taken from a queue: on its actor, if it has one, then resumed —
 // or, if another holds the actor, left in its inbox to be handed it.
 static void run_task(SableTask *task) {
+    if (task->local != NULL) {
+        task->local->here = false;
+    }
+
     if (task->actor != NULL && task->actor != MAIN_ACTOR && task->held != task->actor) {
         if (!executor_take_or_wait(executor_of(task->actor), task)) {
             return;
@@ -2945,7 +3051,7 @@ static const int64_t WATCH = 100000;
 // meanwhile, and is when this returns.
 static bool park(Worker *self, bool watches) {
     // One parked worker waits in the reactor instead, for sockets and timers.
-    if (!watches && poll_reactor(true)) {
+    if (!watches && poll_reactor(true, NULL)) {
         return false;
     }
 
@@ -3111,7 +3217,7 @@ static void worker_main(void *argument) {
         // A worker kept busy looks at the reactor now and then, so
         // that sockets ready are heard of while no worker parks.
         if ((++self->polls & 63) == 0 && __atomic_load_n(&waits.io_waiting, __ATOMIC_RELAXED) > 0) {
-            poll_reactor(false);
+            poll_reactor(false, NULL);
         }
 
         leave_time();
@@ -3153,9 +3259,16 @@ static void pool_start(void) {
 
     reactor_start();
     __atomic_store_n(&worker_count, count, __ATOMIC_SEQ_CST);
+    // The main thread may wait as the one that runs every task, in the
+    // reactor even: a worker's place from now on (main_loop).
+    if (!on_main_thread) {
+        wake_reactor();
+        wake_main();
+    }
+
     for (int i = 0; i < count; i++) {
         if (!thread_start(worker_main, &workers[i])) {
-            sable_trap("cannot start the executor's threads");
+            trap_no_thread("cannot start the executor's threads");
         }
     }
 }
@@ -3208,6 +3321,10 @@ static SableTask *task_make(void *(*start)(void *), bool (*resume)(void *), void
 void *sable_task_spawn(void *(*start)(void *), bool (*resume)(void *), void (*drop)(void *), void *context,
     int64_t priority, bool detached) {
     pool_start_once();
+    if (spawn_local != NULL) {
+        return local_spawn(start, resume, drop, context);
+    }
+
     sable_share(context);
     SableTask *task = task_make(start, resume, drop, context, priority, detached ? NULL : current_task);
     schedule(task);
@@ -3236,6 +3353,7 @@ static SableTask *task_make(void *(*start)(void *), bool (*resume)(void *), void
     spawn_cancelled = false;
     task->live = 1; // its body
     task->references = parent != NULL ? 3 : 2; // the program's, the executor's, and its parent's list's
+    task->entry = current_task != NULL ? __atomic_load_n(&current_task->entry, __ATOMIC_RELAXED) : 0;
     task->serial = task_serial();
     thread_count(&current_thread()->tasks_spawned, 1);
     task->alive_list = (uint8_t)(current_thread()->index % ALIVE_LISTS);
@@ -3285,6 +3403,12 @@ bool sable_task_wait(void *handle) {
 // 'await Task.yield()': whether the running task must let others run — if
 // so, it is queued behind every task queued now. With none queued, it goes on.
 bool sable_task_yield(void) {
+    // Until its executor runs what is ready the next time, whatever else is.
+    if (current_task->local != NULL && local_bound(current_task)) {
+        current_task->pending = PENDING_YIELD;
+        return true;
+    }
+
     // A worker with a task of its own to run next sees to the sleepers then.
     if (current_worker == NULL || own_queued(current_worker) == 0) {
         wake_sleepers();
@@ -3307,7 +3431,13 @@ bool sable_task_sleep(int64_t nanoseconds) {
         nanoseconds = nanoseconds == INT64_MIN ? INT64_MAX : -nanoseconds;
     }
 
-    if (nanoseconds <= 0 || __atomic_load_n(&current_task->cancelled, __ATOMIC_ACQUIRE)) {
+    bool cancelled = __atomic_load_n(&current_task->cancelled, __ATOMIC_ACQUIRE);
+    if (cancelled && current_task->local != NULL && local_bound(current_task)) {
+        // There a yield is until the next time: it ends now.
+        return false;
+    }
+
+    if (nanoseconds <= 0 || cancelled) {
         return sable_task_yield();
     }
 
@@ -3369,7 +3499,14 @@ bool sable_actor_hop(void *actor) {
     // An escalation may ask meanwhile whether it is the main thread's.
     __atomic_store_n(&task->actor, actor, __ATOMIC_RELAXED);
     bool here = false;
-    if (actor == NULL) {
+    if (task->local != NULL) {
+        task->local->lent = task->local->here && actor != NULL && local_lent(task, actor);
+    }
+
+    if (task->local != NULL && (actor == NULL || task->local->lent)) {
+        // Back to its LocalExecutor; or onto the actor of the code that runs it there.
+        here = task->local->here;
+    } else if (actor == NULL) {
         // Off the main thread, unless no other thread runs tasks.
         here = !on_main_thread || worker_count <= 0 || task == &main_task;
     } else if (actor == MAIN_ACTOR) {
@@ -3674,6 +3811,10 @@ void *sable_waitlist_new(void) {
 
 void sable_waitlist_free(void *pointer) {
     SableWaitList *list = pointer;
+    if (__atomic_fetch_sub(&list->kept, 1, __ATOMIC_ACQ_REL) > 0) {
+        return;
+    }
+
     // A cancellation may be at the list, under tree_lock; a waker, under its own.
     spin_lock(&hot.tree_lock);
     spin_lock(&list->lock);
@@ -3797,6 +3938,10 @@ void sable_waitlist_wake_one(void *pointer) {
 // main actor, and, with no pool, every task — until the main task can go
 // on ('until'), or it is 'done' that it waits for (Thread.blockOn); with
 // neither, until nothing more will happen.
+//
+// Another thread may start the pool meanwhile, by spawning the first task:
+// it is asked for each time round, and again once 'main_waiting' or 'polling'
+// says that this thread waits, as pool_start wakes it after.
 static void main_loop(SableTask *until, const int32_t *done) {
 #ifdef SABLE_BROWSER
     main_away = false;
@@ -3809,12 +3954,14 @@ static void main_loop(SableTask *until, const int32_t *done) {
             return;
         }
 
-        SableTask *task = NULL;
-        if (worker_count <= 0) {
+        int pool = __atomic_load_n(&worker_count, __ATOMIC_SEQ_CST);
+        if (pool <= 0) {
             wake_sleepers();
+        }
+
+        SableTask *task = pool > 0 || __atomic_load_n(&hot.main_head, __ATOMIC_SEQ_CST) != NULL ? main_take() : NULL;
+        if (task == NULL && pool <= 0) {
             task = find_work(NULL, true);
-        } else {
-            task = main_take();
         }
 
         if (task != NULL) {
@@ -3839,7 +3986,7 @@ static void main_loop(SableTask *until, const int32_t *done) {
             continue;
         }
 
-        if (worker_count > 0 && !quiescent() && spin_for_main()) {
+        if (pool > 0 && !quiescent() && spin_for_main()) {
             continue;
         }
 
@@ -3851,9 +3998,10 @@ static void main_loop(SableTask *until, const int32_t *done) {
             continue;
         }
 
+        pool = __atomic_load_n(&worker_count, __ATOMIC_SEQ_CST);
         int64_t changes = __atomic_load_n(&waits.background_changes, __ATOMIC_SEQ_CST);
         bool background = __atomic_load_n(&waits.background_waiting, __ATOMIC_SEQ_CST) != 0;
-        bool idle = worker_count <= 0 ? !any_queued() : __atomic_load_n(&hot.main_head, __ATOMIC_SEQ_CST) == NULL;
+        bool idle = __atomic_load_n(&hot.main_head, __ATOMIC_SEQ_CST) == NULL && (pool > 0 || !any_queued());
 #ifdef SABLE_BROWSER
         // Nothing to run until the page settles a call or a sleeper is due:
         // back to the page, which calls again then. Thread.blockOn ('done')
@@ -3881,6 +4029,11 @@ static void main_loop(SableTask *until, const int32_t *done) {
                              && __atomic_load_n(&waits.background_changes, __ATOMIC_SEQ_CST) == changes;
                 __atomic_store_n(&hot.main_waiting, 0, __ATOMIC_SEQ_CST);
                 mutex_unlock(&park_lock);
+                if (still && session_serving) {
+                    // A session's entry waits so: it ends, and not the session.
+                    sable_trap_at("every task is waiting: the entry cannot go on", "");
+                }
+
                 if (still) {
                     sable_trap("every task is waiting: the program cannot go on");
                 }
@@ -3889,17 +4042,17 @@ static void main_loop(SableTask *until, const int32_t *done) {
             }
         }
 
-        if (idle && worker_count <= 0 && __atomic_load_n(&reactor_on, __ATOMIC_ACQUIRE)) {
+        if (idle && pool <= 0 && __atomic_load_n(&reactor_on, __ATOMIC_ACQUIRE)) {
             // With no pool, the main thread is the one that waits in the reactor.
             __atomic_store_n(&hot.main_waiting, 0, __ATOMIC_SEQ_CST);
             mutex_unlock(&park_lock);
-            poll_reactor(true);
+            poll_reactor(true, done);
             continue;
         }
 
         if (idle) {
             int64_t deadline = __atomic_load_n(&timers.earliest, __ATOMIC_SEQ_CST);
-            condition_wait(&main_condition, &park_lock, worker_count <= 0 && deadline != INT64_MAX ? deadline : -1);
+            condition_wait(&main_condition, &park_lock, pool <= 0 && deadline != INT64_MAX ? deadline : -1);
         }
 
         __atomic_store_n(&hot.main_waiting, 0, __ATOMIC_SEQ_CST);
@@ -3993,6 +4146,10 @@ static void drop_task(SableTask *task) {
 
     tasks_dropped++;
     leave_locals(task);
+    if (task->local != NULL) {
+        local_leave(task);
+    }
+
     __atomic_store_n(&task->done, true, __ATOMIC_SEQ_CST);
     __atomic_store_n(&task->waiters, WAITERS_DONE, __ATOMIC_SEQ_CST);
     leave_children(task);

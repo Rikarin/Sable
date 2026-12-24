@@ -1,0 +1,434 @@
+module Sable.Core
+
+// A number's text, as an interpolation or 'print' writes it: an integer's
+// digits, and a float's shortest ones that read back as it. The compiler calls
+// Runtime's functions below for it ('string_from_Int', docs/04 §3.7) with the
+// address of 32 bytes in the frame, or 48 for an integer of 128 bits, and makes
+// the string of as many as they say they have written. They may write to more
+// of that room, as they do it by the word: the longest text of a number of 64
+// bits, -1.7976931348623157e+308, is of 24.
+
+extension Runtime {
+    /// Writes an integer's digits.
+    @inline(never)
+    public unsafe static fn writeInt(_ value: Int, to address: Int) -> Int {
+        let negative = value < 0
+        let sign = negative ? 1 : 0
+        let magnitude = U64.truncating(negative ? 0 &- value : value)
+        return unsafe {
+            // The digits are written over it where there is none.
+            RawMemory.initialize(address, 0x2D as U8)
+            return writeWhole(magnitude, to: address &+ sign) &+ sign
+        }
+    }
+
+    @inline(never)
+    public unsafe static fn writeUInt(_ value: U64, to address: Int) -> Int {
+        return unsafe { writeWhole(value, to: address) }
+    }
+
+    @inline(never)
+    public unsafe static fn writeI128(_ value: I128, to address: Int) -> Int {
+        let bits = U128.truncating(value)
+        if value >= 0 {
+            return unsafe { Runtime.writeU128(bits, to: address) }
+        }
+
+        return unsafe {
+            RawMemory.initialize(address, 0x2D as U8)
+            return Runtime.writeU128(0 &- bits, to: address &+ 1) &+ 1
+        }
+    }
+
+    @inline(never)
+    public unsafe static fn writeU128(_ value: U128, to address: Int) -> Int {
+        if value >> 64 == 0 {
+            return unsafe { Runtime.writeUInt(.truncating(value), to: address) }
+        }
+
+        // Nineteen digits at a time, as many as 64 bits hold.
+        let power: U128 = 10_000_000_000_000_000_000
+        let rest = value / power
+        return unsafe {
+            let count = Runtime.writeU128(rest, to: address)
+            writeNineteen(.truncating(value &- rest &* power), to: address &+ count)
+            return count &+ 19
+        }
+    }
+
+    /// Writes a float as its shortest digits that read back as it, the
+    /// nearest to it of those of as many digits: 0.1, not
+    /// 0.10000000000000001.
+    @inline(never)
+    public unsafe static fn writeF64(_ value: F64, to address: Int) -> Int {
+        let bits = value.bits
+        let negative = bits >> 63 != 0
+        let field = Int.truncating(bits >> 52) & 0x7FF
+        if field == 0x7FF || bits << 1 == 0 {
+            return unsafe { writeSpecial(negative: negative, zero: field == 0, nan: bits << 12 != 0, to: address) }
+        }
+
+        // An integer below 2^53 is its own digits, sixteen at most: between
+        // its neighbours, one away at most, is no shorter decimal but it
+        // without its last zeros, which are written.
+        let magnitude = negative ? -value : value
+        if magnitude < 9007199254740992.0 {
+            let whole = U64.fromWideValue(magnitude)
+            if .converting(whole) == magnitude {
+                return unsafe { writePoint(whole, negative: negative, to: address) }
+            }
+        }
+
+        let fraction = bits & 0x000F_FFFF_FFFF_FFFF
+        let (digits, exponent) = field == 0
+            ? shortestDecimal(fraction, -1074, false)
+            : shortestDecimal(fraction | 0x0010_0000_0000_0000, field &- 1075, fraction == 0 && field > 1)
+        return unsafe { layOut(negative, digits, exponent, to: address) }
+    }
+
+    /// Writes an F32 the same way against an F32: 1.1, not 1.10000002.
+    @inline(never)
+    public unsafe static fn writeF32(_ value: F32, to address: Int) -> Int {
+        let negative = value < 0.0
+        let magnitude = negative ? -value : value
+        if magnitude < 16777216.0 && magnitude != 0.0 {
+            let whole = U64.fromWideValue(F64(magnitude))
+            if .converting(whole) == magnitude {
+                return unsafe { writePoint(whole, negative: negative, to: address) }
+            }
+        }
+
+        return unsafe { writeNarrow(value, 24, -126, to: address) }
+    }
+
+    /// Writes an F16, as the F32 it widens to: 0.1, not 0.0999755859375.
+    @inline(never)
+    public unsafe static fn writeF16(_ value: F32, to address: Int) -> Int => unsafe { writeNarrow(value, 11, -14, to: address) }
+
+    /// Writes a BF16, as the F32 it widens to.
+    @inline(never)
+    public unsafe static fn writeBF16(_ value: F32, to address: Int) -> Int => unsafe { writeNarrow(value, 8, -126, to: address) }
+}
+
+// ---- Integers -------------------------------------------------------------------
+
+/// The values of the eight digits of a number below 10^8, zeros before it
+/// too, the first in the lowest byte: halves, quarters and then digits divided
+/// from one another side by side in a word (P. Khuong, "How to print integers
+/// really fast", 2017).
+@inline(always)
+fn eightDigitValues(_ value: U64) -> U64 {
+    let top = value / 10_000
+    let fours = top | (value &- top &* 10_000) << 32
+    // The quotients, and beside each what is left: q | (x - 100 × q) << 16.
+    let hundreds = ((fours &* 10_486) >> 20) & 0x0000_007F_0000_007F
+    let twos = (fours << 16) &- hundreds &* 6_553_599
+    let tens = ((twos &* 103) >> 10) & 0x000F_000F_000F_000F
+    return (twos << 8) &- tens &* 2559
+}
+
+/// The same as text.
+@inline(always)
+fn eightDigitsText(_ value: U64) -> U64 => eightDigitValues(value) | 0x3030_3030_3030_3030
+
+/// How many digits a number has, one for zero.
+@inline(always)
+fn decimalCount(_ value: U64) -> Int {
+    // Below 10^19 as many as its bits say, give or take one.
+    let bits = 64 &- (value | 1).leadingZeroCount
+    let estimate = (bits &* 1233) >> 12
+    return estimate &+ (value >= powerOfTen(estimate) ? 1 : 0)
+}
+
+/// 10^n, but 0 for 10^0, where a number of no digits would be below 1: a match,
+/// which LLVM makes a constant table of.
+@inline(always)
+fn powerOfTen(_ n: Int) -> U64 => match n {
+    case 0  => 0
+    case 1  => 10
+    case 2  => 100
+    case 3  => 1_000
+    case 4  => 10_000
+    case 5  => 100_000
+    case 6  => 1_000_000
+    case 7  => 10_000_000
+    case 8  => 100_000_000
+    case 9  => 1_000_000_000
+    case 10 => 10_000_000_000
+    case 11 => 100_000_000_000
+    case 12 => 1_000_000_000_000
+    case 13 => 10_000_000_000_000
+    case 14 => 100_000_000_000_000
+    case 15 => 1_000_000_000_000_000
+    case 16 => 10_000_000_000_000_000
+    case 17 => 100_000_000_000_000_000
+    case 18 => 1_000_000_000_000_000_000
+    case _  => 10_000_000_000_000_000_000
+}
+
+/// Writes a number below 10^8 without zeros before it, and up to seven bytes
+/// past it: how many digits it has.
+@inline(always)
+unsafe fn writeFirst(_ value: U64, to address: Int) -> Int {
+    if value < 10_000 {
+        // Half the word is enough.
+        let hundreds = (value &* 5243) >> 19
+        let twos = (value << 16) &- hundreds &* 6_553_599
+        let tens = ((twos &* 103) >> 10) & 0x000F_000F
+        let digits = (twos << 8) &- tens &* 2559
+        let zeros = (digits | 1 << 24).trailingZeroCount & 24
+        unsafe {
+            RawMemory.initializeUnaligned(address, U32.truncating((digits | 0x3030_3030) >> U64.truncating(zeros)))
+        }
+
+        return 4 &- (zeros >> 3)
+    }
+
+    let digits = eightDigitValues(value)
+    // The bits of the zeros before the first digit.
+    let zeros = digits.trailingZeroCount & 24
+    unsafe {
+        RawMemory.initializeUnaligned(address, (digits | 0x3030_3030_3030_3030) >> U64.truncating(zeros))
+    }
+
+    return 8 &- (zeros >> 3)
+}
+
+/// Writes a number's digits from an address on, and up to seven bytes past
+/// them: how many there are.
+@inline(always)
+unsafe fn writeWhole(_ value: U64, to address: Int) -> Int => unsafe {
+    value < 100_000_000 ? writeFirst(value, to: address) : writeLong(value, to: address)
+}
+
+/// 'writeNine' apart, so that a short number costs the saving of no
+/// registers.
+@inline(never)
+unsafe fn writeLong(_ value: U64, to address: Int) -> Int => unsafe { writeNine(value, to: address) }
+
+/// Writes a number of nine digits or more.
+@inline(always)
+unsafe fn writeNine(_ value: U64, to address: Int) -> Int {
+    let rest = value / 100_000_000
+    let last = eightDigitsText(value &- rest &* 100_000_000)
+    unsafe {
+        if rest < 100_000_000 {
+            let count = writeFirst(rest, to: address)
+            RawMemory.initializeUnaligned(address &+ count, last)
+            return count &+ 8
+        }
+
+        let first = rest / 100_000_000
+        let count = writeFirst(first, to: address)
+        RawMemory.initializeUnaligned(address &+ count, eightDigitsText(rest &- first &* 100_000_000))
+        RawMemory.initializeUnaligned(address &+ count &+ 8, last)
+        return count &+ 16
+    }
+}
+
+/// Writes a number below 10^19 as nineteen digits, zeros before it too.
+unsafe fn writeNineteen(_ value: U64, to address: Int) {
+    let rest = value / 100_000_000
+    let first = rest / 100_000_000
+    unsafe {
+        RawMemory.initializeUnaligned(address, eightDigitsText(first) >> 40)
+        RawMemory.initializeUnaligned(address &+ 3, eightDigitsText(rest &- first &* 100_000_000))
+        RawMemory.initializeUnaligned(address &+ 11, eightDigitsText(value &- rest &* 100_000_000))
+    }
+}
+
+// ---- Floats ---------------------------------------------------------------------
+
+/// Writes a float of fewer bits than an F64 against its own neighbours: 0.1
+/// for the half 0.0999755859375. It comes as the F32 it widens to exactly;
+/// 'precision' is the bits of its significand, the leading one among them,
+/// and 'least' the exponent of two of its least normal number.
+@inline(always)
+unsafe fn writeNarrow(_ value: F32, _ precision: Int, _ least: Int, to address: Int) -> Int {
+    let bits = value.bits
+    let negative = bits >> 31 != 0
+    let field = Int(bits >> 23 & 0xFF)
+    if field == 0xFF || bits << 1 == 0 {
+        return unsafe { writeSpecial(negative: negative, zero: field == 0, nan: bits << 9 != 0, to: address) }
+    }
+
+    let fraction = U64(bits & 0x7F_FFFF)
+    let exponent = (field == 0 ? 1 : field) &- 150
+    // The spacing of its neighbours, 2^spacing: below the least normal
+    // number it stays what it is there.
+    let finest = least &+ 1 &- precision
+    let own = exponent &+ 24 &- precision
+    let spacing = own > finest ? own : finest
+    let significand = (field == 0 ? fraction : fraction | 0x80_0000) >> U64.truncating(spacing &- exponent)
+    let (digits, power) = shortestDecimal(significand, spacing, fraction == 0 && own > finest)
+    return unsafe { layOut(negative, digits, power, to: address) }
+}
+
+/// The floor of log10(2^e), and of log10(3/4 × 2^e), for every power of two
+/// a float has.
+@inline(always)
+fn floorLog10(ofTwoTo e: Int) -> Int => (e &* 1_262_611) >> 22
+
+@inline(always)
+fn floorLog10(ofThreeQuartersOfTwoTo e: Int) -> Int => (e &* 1_262_611 &- 524_031) >> 22
+
+/// The high 64 bits of a product of 128 bits and 64, the last of them set if
+/// what is below is more than the rounding of the power can account for.
+@inline(always)
+fn roundToOdd(_ high: U64, _ low: U64, _ factor: U64) -> U64 {
+    let carried = low.multipliedHigh(by: factor)
+    let (top, bottom) = high.multipliedFullWidth(by: factor)
+    let sum = bottom &+ carried
+    return (top &+ (sum < carried ? 1 : 0)) | (sum > 1 ? 1 : 0)
+}
+
+/// The shortest decimal between the midpoints to a float's neighbours, the
+/// nearest to the float where there are more, for a float significand ×
+/// 2^exponent: R. Giulietti's Schubfach ("The Schubfach way to render
+/// doubles", 2020). With k the floor of log10 of what is between the
+/// midpoints, one at most of the multiples of 10^(k + 1) is between them,
+/// and one at least of 10^k's. The midpoints are too when the significand is
+/// even, as text at one reads back as the even neighbour.
+///
+/// A power of two is 'closeBelow': its neighbour below is half as far as the
+/// one above, so the midpoint there is a quarter of the spacing away.
+@inline(always)
+fn shortestDecimal(_ significand: U64, _ exponent: Int, _ closeBelow: Bool) -> (U64, Int) {
+    let odd = significand & 1
+    let k = closeBelow ? floorLog10(ofThreeQuartersOfTwoTo: exponent) : floorLog10(ofTwoTo: exponent)
+    let shift = U64.truncating(exponent &+ floorLog2(ofTenTo: 0 &- k) &+ 1) & 63
+    let entry = 2 &* (0 &- k &- leastPowerOfTen)
+    let high = powersOfTen[entry]
+    let low = powersOfTen[entry &+ 1]
+
+    // Four times the value and its midpoints, over 10^k.
+    let four = significand << 2
+    let lower = roundToOdd(high, low, (four &- (closeBelow ? 1 : 2)) << shift) &+ odd
+    let value = roundToOdd(high, low, four << shift)
+    let upper = roundToOdd(high, low, (four &+ 2) << shift) &- odd
+    let s = value >> 2
+    let ten = s / 10
+    let tenDown = lower <= 40 &* ten
+    let tenUp = 40 &* ten &+ 40 <= upper
+    if s >= 10 && tenDown != tenUp {
+        return (ten &+ (tenUp ? 1 : 0), k &+ 1)
+    }
+
+    let down = lower <= 4 &* s
+    var up = 4 &* s &+ 4 <= upper
+    if down == up {
+        let middle = 4 &* s &+ 2
+        up = value > middle || value == middle && (s & 1) != 0
+    }
+
+    return (s &+ (up ? 1 : 0), k)
+}
+
+/// Writes an integer as a float is written, "12.0".
+@inline(always)
+unsafe fn writePoint(_ whole: U64, negative: Bool, to address: Int) -> Int {
+    unsafe {
+        RawMemory.initialize(address, 0x2D as U8)
+        let at = address &+ (negative ? 1 : 0)
+        let end = at &+ writeWhole(whole, to: at)
+        RawMemory.initializeUnaligned(end, 0x302E as U16)
+        return end &+ 2 &- address
+    }
+}
+
+/// Writes a decimal the way Python's repr does: plain with a point for
+/// exponents -4 through 15 (100.0, 4.0, -0.0, 0.0001), and scientific outside
+/// them (1e+20, 1.5e-07). The point keeps a whole float from reading as an
+/// integer.
+@inline(never)
+unsafe fn layOut(_ negative: Bool, _ decimal: U64, _ power: Int, to address: Int) -> Int {
+    var digits = decimal
+    var exponent = power
+    while digits >= 10 {
+        let tenth = digits / 10
+        if tenth &* 10 != digits {
+            break
+        }
+
+        digits = tenth
+        exponent = exponent &+ 1
+    }
+
+    let count = decimalCount(digits)
+    // The exponent of the first digit.
+    let first = count &- 1 &+ exponent
+    let scientific = first < -4 || first >= 16
+    unsafe {
+        RawMemory.initialize(address, 0x2D as U8)
+        var at = address &+ (negative ? 1 : 0)
+        // Where the digits go: the first after "0.000", or a place on for the
+        // point to come into, or where they stay.
+        RawMemory.initializeUnaligned(at, 0x3030_3030_3030_2E30 as U64)
+        let digitsAt = at &+ (scientific ? 1 : first < 0 ? 1 &- first : 0)
+        _ = digits < 100_000_000 ? writeFirst(digits, to: digitsAt) : writeNine(digits, to: digitsAt)
+        if scientific {
+            // The first digit back over the point.
+            let leading: U8 = RawMemory.load(digitsAt)
+            RawMemory.initialize(at, leading)
+            if count > 1 {
+                RawMemory.initialize(digitsAt, 0x2E as U8)
+                at = at &+ count
+            }
+
+            RawMemory.initializeUnaligned(at &+ 1, (first < 0 ? 0x2D65 : 0x2B65) as U16)
+            var size = first < 0 ? 0 &- first : first
+            if size >= 100 {
+                // The exact quotient, up to 400.
+                let hundreds = (size &* 41) >> 12
+                RawMemory.initialize(at &+ 3, U8.truncating(0x30 &+ hundreds))
+                size = size &- hundreds &* 100
+                at = at &+ 1
+            }
+
+            let tens = (size &* 103) >> 10
+            RawMemory.initializeUnaligned(at &+ 3, U16.truncating(0x3030 &+ (size << 8) &- tens &* 2559))
+            return at &+ 5 &- address
+        }
+
+        if first < 0 {
+            return digitsAt &+ count &- address
+        }
+
+        if exponent >= 0 {
+            at = at &+ count
+            RawMemory.initializeUnaligned(at, 0x3030_3030_3030_3030 as U64)
+            if exponent > 8 {
+                RawMemory.initializeUnaligned(at &+ 8, 0x3030_3030_3030_3030 as U64)
+            }
+
+            at = at &+ exponent
+            RawMemory.initializeUnaligned(at, 0x302E as U16)
+            return at &+ 2 &- address
+        }
+
+        // The digits after the point a place on: eight at most, or else
+        // sixteen, there being seventeen at most.
+        let point = at &+ first &+ 1
+        let after: U64 = RawMemory.loadUnaligned(point)
+        if exponent < -8 {
+            let more: U64 = RawMemory.loadUnaligned(point &+ 8)
+            RawMemory.initializeUnaligned(point &+ 9, more)
+        }
+
+        RawMemory.initializeUnaligned(point &+ 1, after)
+        RawMemory.initialize(point, 0x2E as U8)
+        return at &+ count &+ 1 &- address
+    }
+}
+
+/// Writes NaN, an infinity or a zero, which have no digits to find.
+@inline(never)
+unsafe fn writeSpecial(negative: Bool, zero: Bool, nan: Bool, to address: Int) -> Int {
+    unsafe {
+        RawMemory.initialize(address, 0x2D as U8)
+        let sign = negative && !nan ? 1 : 0
+        // "0.0", "nan" or "inf".
+        RawMemory.initializeUnaligned(address &+ sign, (zero ? 0x0030_2E30 : nan ? 0x006E_616E : 0x0066_6E69) as U32)
+        return sign &+ 3
+    }
+}

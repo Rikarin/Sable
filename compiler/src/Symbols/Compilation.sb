@@ -37,6 +37,12 @@ public struct PendingExtension {
     }
 }
 
+/// What a compilation keeps of its constants' values: SilGen's, which
+/// computes them (ConstantTable).
+public open class ComputedConstants {
+    public init() { }
+}
+
 /// A set of source files analysed together, and the symbols they declare.
 ///
 /// The unit of semantic analysis, as docs/04 §1.1 describes. Declarations
@@ -63,10 +69,10 @@ public final class Compilation {
     var entryFile: SourceFile? = none
     var topLevelMainKnown: FunctionSymbol? = none
 
-    /// The module of an interactive session's program, whose globals are
-    /// the bindings of what was typed: like those of a program's top-level
-    /// statements, not shared state (checkSharedVariable).
-    let sessionModule: String?
+    /// How many of its files' modules are entries of an interactive session
+    /// (SourceFile.session), whose globals are the session's bindings: they
+    /// live on the one thread the entries run on, and need not be Sendable.
+    var sessionEntries: Int = 0
 
     /// The declaration diagnostics, each with the file it is in when that
     /// is known (the C#'s _files).
@@ -158,6 +164,10 @@ public final class Compilation {
     /// signature is, and its parameters' default values.
     public var keepsBody: ((SyntaxNode) -> Bool)? = none
 
+    /// The values of its constants, once lowering has computed them
+    /// (SilGen.constantsOf).
+    public var computedConstants: ComputedConstants? = none
+
     /// How many expressions one statement may bind before the compiler gives
     /// up on it with S3038 (docs/03 §3.5, BindOptions.StepBudget): counted
     /// per statement, so a long body costs nothing extra, and not for the
@@ -224,10 +234,7 @@ public final class Compilation {
     /// declarations from them, and leaves the libraries' files alone until
     /// something asks for what only they say, as far as it has each
     /// library's files (create says when it does not take them at all).
-    ///
-    /// 'session' is the program of an interactive session, if it is one.
-    public init(_ syntaxTrees: SourceFile[], _ options: ParseOptions, libraries: LibrarySymbols[] = [], session: SourceFile? = none) {
-        sessionModule = session?.moduleName
+    public init(_ syntaxTrees: SourceFile[], _ options: ParseOptions, libraries: LibrarySymbols[] = []) {
         self.syntaxTrees = syntaxTrees
         self.options = options
         unparsedTrees = syntaxTrees
@@ -642,7 +649,7 @@ public final class Compilation {
     /// its full path, as .NET's Path.GetFullPath writes it: '' between the
     /// parts on Windows.
     static fn manifestModule(_ tree: SourceFile) -> String {
-        let full = Path.normalized("\(FilePath(tree.path).absolute())")
+        let full = Path.normalized("\((try? FilePath(tree.path).absolute()) ?? FilePath(tree.path))")
         var directory = Path.directory(full)
         #if os(windows)
         directory = directory.replacing("/", with: "\\")
@@ -693,6 +700,10 @@ public final class Compilation {
             } else {
                 declared = ModuleSymbol(moduleName)
                 addModule(declared)
+                if tree.workspace == SourceFile.session {
+                    sessionEntries += 1
+                    declared.sessionEntry = sessionEntries
+                }
             }
 
             let scope = FileScope(tree, declared)
@@ -1444,15 +1455,10 @@ public final class Compilation {
                 labels.append((parameter.label ?? parameter.name) + ":")
             }
 
-            var place = ""
-            if let location = earlier.location {
-                place = " (already declared at offset \(location.start))"
-            }
-
             var diagnostic = SableDiagnostic.error(
                 .ERR_DuplicateDeclaration,
                 declaration.identifier.span,
-                "'\(function.name)(\(labels.build()))' is already declared in this scope with the same parameters\(place); "
+                "'\(function.name)(\(labels.build()))' is already declared in this scope with the same parameters; "
                 + "overloads differ in their parameter types or labels, not in their result type alone"
             )
             if let related = earlier.declaredHere("declared first here") {
@@ -2392,10 +2398,11 @@ public final class Compilation {
         function.parameters = parameters
         if declaration.typeParameters != none || declaration.whereClause != none {
             genericOperators.insert(name)
-            typeBinder.bindOwnConstraints(function, declaration.whereClause)
         } else if Compilation.mayTakeProtocolsTypes(declaration, container) {
             genericOperators.insert(name)
         }
+
+        typeBinder.bindOwnSignature(function, declaration.node, declaration.parameters, declaration.returnClause, declaration.whereClause)
 
         // A protocol's 'operator + (lhs: Self, rhs: Self) -> Self' is a
         // requirement, which a conformer has to meet, as a method's is. A
@@ -2463,9 +2470,7 @@ public final class Compilation {
         }
 
         function.parameters = parameters
-        if declaration.typeParameters != none || declaration.whereClause != none {
-            typeBinder.bindOwnConstraints(function, declaration.whereClause)
-        }
+        typeBinder.bindOwnSignature(function, declaration.node, declaration.parameters, declaration.returnClause, declaration.whereClause)
 
         let scope = currentScope
         let returnType = declaration.returnClause.type
@@ -2500,6 +2505,9 @@ public final class Compilation {
 
     fn declareDeinitializer(_ declaration: DeinitDeclarationSyntax, _ type: NamedTypeSymbol) {
         let function = FunctionSymbol("deinit", type, declaration.node, .Internal, .Deinitializer)
+        // A struct's is given it where it is, as a 'mutating' method is: it
+        // may change its fields, which are let go of after it (#1724).
+        function.isMutating = type.typeKind == .Struct
         function.returnTypeResolver = [unowned self] { self.core.void }
         recordDeclaration(declaration.node, function)
         type.addMember(function)
@@ -2521,7 +2529,7 @@ public final class Compilation {
             parameter.constraintsResolver = [unowned self] {
                 var found: TypeSymbol[] = []
                 for syntax in constraints.types {
-                    for part in CompositionTypeSymbol.partsOf(self.typeBinder.bindType(syntax, proto, scope)) {
+                    for part in CompositionTypeSymbol.partsOf(self.typeBinder.bindConstraint(syntax, proto, scope)) {
                         if !self.typeBinder.isCircular(parameter, part, proto, syntax.node) {
                             found.append(part)
                         }
@@ -2716,6 +2724,11 @@ public final class Compilation {
         }
 
         if let moduleSymbol = proto.containingModule, moduleSymbol === here {
+            return
+        }
+
+        // The entries of a session are one module to this rule.
+        if ModuleSymbol.areOne(extended.containingModule, here) || ModuleSymbol.areOne(proto.containingModule, here) {
             return
         }
 
@@ -2958,12 +2971,7 @@ public final class Compilation {
             return
         }
 
-        var place = ""
-        if let location = existing.location {
-            place = " (already declared at offset \(location.start))"
-        }
-
-        reportDeclaration(.ERR_DuplicateDeclaration, identifier.span, "'\(name)' is already declared in this scope\(place)", existing.declaredHere("declared first here"))
+        reportDeclaration(.ERR_DuplicateDeclaration, identifier.span, "'\(name)' is already declared in this scope", existing.declaredHere("declared first here"))
     }
 
     /// A file a source generator wrote (docs/08), which a build keeps in
@@ -3073,7 +3081,7 @@ public final class Compilation {
             return
         }
 
-        if !field.isStatic, let session = sessionModule, let owner = field.containingSymbol as? ModuleSymbol, owner.name == session {
+        if let owner = field.containingSymbol as? ModuleSymbol, owner.sessionEntry > 0 {
             return
         }
 

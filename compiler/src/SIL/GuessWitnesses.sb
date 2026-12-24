@@ -1,0 +1,391 @@
+module Compiler.SIL
+
+import Sable.Collections
+
+/// A generic requirement called through an existential — 'behavior.handle(
+/// request, next: next)' of an 'any PipelineBehavior', where 'handle' is
+/// 'fn handle<R: Request>(…)' — is made to test for the few types the
+/// existential could hold, and to call the witness of each directly, for
+/// the type arguments the call gives.
+///
+/// A witness table's entry for a generic requirement is one function for
+/// every type it may be given: its values are opaque, moved and copied
+/// through their metadata, and a closure among its arguments is wrapped to
+/// take and give them so. Called through the table it can be nothing else.
+/// Where the caller knows the type arguments, as most do, a direct call is
+/// one Specialise makes a copy for, in which nothing is opaque, and the
+/// inliner may take.
+///
+/// The types tested for are those whose conformance the program has and
+/// whose box it makes, at most 'mostGuesses' of them: with more, the table
+/// decides as before. The test is of the box's class ('class_is', one
+/// comparison), so a guess is never wrong, and what the guesses miss goes
+/// through the table. Only a whole program knows its conformances; one unit
+/// of one compiled separately is left alone, as by Devirtualise.
+public final class GuessWitnesses: SilPass {
+    /// The most types one call guesses at.
+    public static let mostGuesses: Int = SpeculativeDevirtualise.mostGuesses
+
+    public init() { }
+
+    public var name: String => "guess-witnesses"
+
+    public fn run(_ function: SilFunction) {
+        if let silModule = function.owningModule, silModule.unit == none {
+            GuessWitnesses.runFunction(function, silModule)
+        }
+    }
+
+    public fn runModule(_ silModule: SilModule) {
+        if silModule.unit != none {
+            return
+        }
+
+        for function in silModule.functions {
+            GuessWitnesses.runFunction(function, silModule)
+        }
+    }
+
+    static fn runFunction(_ function: SilFunction, _ silModule: SilModule) {
+        if function.isUnspecialised {
+            return
+        }
+
+        var calls: (call: SilInstruction, existential: StructExtractInst, index: Int)[] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let (existential, index) = GuessWitnesses.generic(instruction) {
+                    calls.append((call: instruction, existential: existential, index: index))
+                }
+            }
+        }
+
+        for (call, existential, index) in calls {
+            let guesses = GuessWitnesses.guesses(existential, index, call, silModule)
+            if !guesses.isEmpty {
+                GuessWitnesses.speculate(function, call, guesses)
+            }
+        }
+    }
+
+    /// A call of a generic requirement of what an existential holds, its
+    /// type arguments known: the read of the existential's witness table,
+    /// and which of its entries is called.
+    static fn generic(_ call: SilInstruction) -> (StructExtractInst, Int)? {
+        guard call is ApplyInst || call is TryApplyInst, let entry = call.operands[0] as? BuiltinInst, entry.name.hasPrefix("witness_generic:"),
+            let table = entry.operands[0] as? StructExtractInst, let type = entry.type as? FunctionType, let selfType = type.parameters.first, selfType is OpaqueType, !type.isOwned(0),
+            let project = call.operands[1] as? BuiltinInst, project.name == "box_project",
+            let own = call.operands[call.operands.count - 1] as? StructExtractInst, own.value === table.value else {
+            return none
+        }
+
+        // A struct with closures of its type parameters goes to the table's
+        // function with each converted ('reconvene', #867), and comes from
+        // it so: the witness for types known would call them otherwise.
+        for parameter in type.parameters {
+            if GuessWitnesses.isConverted(parameter) {
+                return none
+            }
+        }
+
+        if GuessWitnesses.isConverted(type.result) {
+            return none
+        }
+
+        // Self's own metadata is last; the type arguments' come before it.
+        var known = 0
+        for i in 2..<(call.operands.count - 1) {
+            if call.operands[i].type == SilType.metadata {
+                guard let metadata = call.operands[i] as? MetadataInst, !SilType.mentionsOpaque(metadata.described) else {
+                    return none
+                }
+
+                known += 1
+            }
+        }
+
+        guard known > 0, let index = SilInterpreter.parseInteger(entry.name.slice(from: "witness_generic:".count, to: entry.name.count)) else {
+            return none
+        }
+
+        return (table, index)
+    }
+
+    /// Whether a value given to a requirement, or by it, holds a closure
+    /// that was converted for it inside; one that is the closure itself is
+    /// wrapped for the call, which 'wrapped' and Specialise undo.
+    static fn isConverted(_ type: SilType) -> Bool {
+        let held = (type as? AddressType)?.pointee ?? type
+        return !(held is ThickFunctionType) && SilType.holdsGenericClosure(held)
+    }
+
+    /// The boxes the existential's could be, each with the witness of what
+    /// it holds; none when there are too many, or one cannot be called.
+    static fn guesses(_ table: StructExtractInst, _ index: Int, _ call: SilInstruction, _ silModule: SilModule) -> (box: ClassType, held: SilType, witness: SilFunction)[] {
+        guard let layout = table.value.type as? StructType else {
+            return []
+        }
+
+        let protocolName = layout.fields[table.fieldIndex].name
+        var guesses: (box: ClassType, held: SilType, witness: SilFunction)[] = []
+        for conformance in silModule.witnessTables {
+            if conformance.protocolName != protocolName {
+                continue
+            }
+
+            // A generic type's, for instances only the running program knows.
+            if conformance.isTemplate {
+                return []
+            }
+
+            guard let box = silModule.findType("any$box$of$\(SilGen.sanitise(conformance.conformer.description))") as? ClassType, box.fields.count == 1 else {
+                continue
+            }
+
+            guard index < conformance.entries.count, let name = conformance.entries[index].function, let witness = silModule.find(name), !witness.blocks.isEmpty,
+                witness.type == call.operands[0].type, guesses.count < GuessWitnesses.mostGuesses else {
+                return []
+            }
+
+            guesses.append((box: box, held: conformance.conformer, witness: witness))
+        }
+
+        return guesses
+    }
+
+    /// The closures a call is given that were wrapped for it, to take and
+    /// give opaque values ('$reabstract$'), and are used by nothing else:
+    /// each is wrapped again in the block of each call made of this one, as
+    /// Specialise unwraps only one that a single call is given.
+    static fn wrapped(_ function: SilFunction, _ call: SilInstruction) -> WrappedClosure[] {
+        var found: WrappedClosure[] = []
+        for i in 2..<(call.operands.count - 1) {
+            guard let closure = call.operands[i] as? PartialApplyInst, let wrapper = closure.function as? FunctionRefInst, wrapper.function.hasPrefix("$reabstract$"),
+                let context = closure.context as? AllocRefInst, closure.block === call.block, context.block === call.block,
+                let ends = GuessWitnesses.ends(function, call, closure) else {
+                continue
+            }
+
+            var address: RefElementAddrInst? = none
+            var others = false
+            for user in Specialiser.usersOf(function, context) {
+                if let field = user as? RefElementAddrInst, address == none {
+                    address = field
+                } else if user !== closure {
+                    others = true
+                }
+            }
+
+            guard !others, let field = address, let store = Specialiser.usersOf(function, field).first as? StoreInst, store.address === field, store.block === call.block,
+                Specialiser.usersOf(function, field).count == 1 else {
+                continue
+            }
+
+            guard let copy = store.value as? CopyValueInst, Specialiser.usersOf(function, copy).count == 1, GuessWitnesses.isWhole(copy, call) else {
+                continue
+            }
+
+            found.append(WrappedClosure { closure: closure, made: [copy, context, field, store, closure], ends: ends })
+        }
+
+        return found
+    }
+
+    /// Whether a copy may be made at the call instead: of a value whose
+    /// life only a use of itself ends (one made, loaded or returned here,
+    /// an argument, a borrow), with no use of it between the two. A closure
+    /// of any other copy stays wrapped, once for every call: with the copy
+    /// left where it was and the wrapping made for each, a call that takes
+    /// the closure unwrapped would leave the copy to the others alone.
+    static fn isWhole(_ copy: CopyValueInst, _ call: SilInstruction) -> Bool {
+        let value = copy.value
+        guard value is PartialApplyInst || value is LoadInst || value is ApplyInst || value is SilArgument || value is LoadBorrowInst,
+            let block = call.block, copy.block === block else {
+            return false
+        }
+
+        for i in (SilEdit.indexOf(block.instructions, copy) + 1)..<SilEdit.indexOf(block.instructions, call) {
+            if SilEdit.holds(block.instructions[i].operands, value) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Where a closure is destroyed that only the call uses: once on each
+    /// way out of it; none where it is used, or ends, any other way.
+    static fn ends(_ function: SilFunction, _ call: SilInstruction, _ closure: PartialApplyInst) -> SilInstruction[]? {
+        var ends: SilInstruction[] = []
+        for user in Specialiser.usersOf(function, closure) {
+            if user is DestroyValueInst {
+                ends.append(user)
+            } else if user !== call {
+                return none
+            }
+        }
+
+        if let tryApply = call as? TryApplyInst {
+            guard ends.count == 2, tryApply.normal !== tryApply.error, GuessWitnesses.isEnteredOnce(function, tryApply.normal), GuessWitnesses.isEnteredOnce(function, tryApply.error),
+                ends.contains(where: { $0.block === tryApply.normal }), ends.contains(where: { $0.block === tryApply.error }) else {
+                return none
+            }
+
+            return ends
+        }
+
+        guard ends.count == 1, let block = call.block, ends[0].block === block, SilEdit.indexOf(block.instructions, ends[0]) > SilEdit.indexOf(block.instructions, call) else {
+            return none
+        }
+
+        return ends
+    }
+
+    static fn isEnteredOnce(_ function: SilFunction, _ block: SilBlock) -> Bool {
+        var entries = 0
+        for each in function.blocks {
+            for successor in each.successors {
+                if successor === block {
+                    entries += 1
+                }
+            }
+        }
+
+        return entries == 1
+    }
+
+    /// The call made a test of the box for each guess in turn, each calling
+    /// its witness with the value in the box and the metadata of its type,
+    /// and the call as it was where none holds.
+    static fn speculate(_ function: SilFunction, _ call: SilInstruction, _ guesses: (box: ClassType, held: SilType, witness: SilFunction)[]) {
+        let location = call.location
+        let wrapped = GuessWitnesses.wrapped(function, call)
+        for each in wrapped {
+            for end in each.ends {
+                SilEdit.remove(end.block!, end)
+            }
+
+            for i in (0..<each.made.count).reversed() {
+                SilEdit.remove(each.made[i].block!, each.made[i])
+            }
+        }
+
+        let block = call.block!
+        let at = SilEdit.indexOf(block.instructions, call)
+        let project = call.operands[1] as! BuiltinInst
+        let box = project.operands[0]
+        let seen = project.type
+
+        // An apply's block is split after it; a try_apply ends its block.
+        var rest: SilBlock? = none
+        if call is ApplyInst {
+            let after = function.addBlock()
+            for i in (at + 1)..<block.instructions.count {
+                let moved = block.instructions[i]
+                moved.block = after
+                after.instructions.append(moved)
+            }
+
+            while block.instructions.count > at + 1 {
+                block.instructions.removeLast()
+            }
+
+            if call.hasResult {
+                Uses.replace(function, call, after.addArgument(call.type))
+            }
+
+            rest = after
+        }
+
+        block.instructions.remove(at: at)
+        var testing = block
+        for (boxClass, held, witness) in guesses {
+            let isIt = testing.append(SilEdit.placed(BuiltinInst("class_is:\(boxClass.name)", .bool, [box]), none, location))
+            let direct = function.addBlock()
+            let next = function.addBlock()
+            _ = testing.append(SilEdit.placed(CondBranchInst(isIt, direct, [], next, []), none, location))
+            testing = next
+
+            let cast = direct.append(SilEdit.placed(UncheckedRefCastInst(box, boxClass), none, location))
+            let field = direct.append(SilEdit.placed(RefElementAddrInst(cast, 0), none, location))
+            let address = direct.append(SilEdit.placed(BuiltinInst("opaque_cast", .address(seen), [field]), none, location))
+            let value = direct.append(SilEdit.placed(LoadBorrowInst(address), none, location))
+            let metadata = direct.append(SilEdit.placed(MetadataInst(held), none, location))
+            let callee = direct.append(SilEdit.placed(FunctionRefInst(witness.name, witness.type), none, location))
+            GuessWitnesses.make(function, direct, call, rest, wrapped, callee, value, metadata, borrowed: value)
+        }
+
+        GuessWitnesses.make(function, testing, call, rest, wrapped, call.operands[0], project, call.operands[call.operands.count - 1], borrowed: none)
+    }
+
+    /// The call made of 'callee' at the block's end, with this 'self' and
+    /// its metadata: its closures wrapped before it, and destroyed after,
+    /// where the borrow of 'self' ends too.
+    static fn make(_ function: SilFunction, _ block: SilBlock, _ call: SilInstruction, _ rest: SilBlock?, _ wrapped: WrappedClosure[], _ callee: SilValue, _ own: SilValue, _ metadata: SilValue, borrowed: SilValue?) {
+        let location = call.location
+        var closures: Dictionary<SilValue, SilValue> = [:]
+        var made: SilValue[] = []
+        for each in wrapped {
+            for instruction in each.made {
+                let again = SilEdit.placed(instruction.clone({ closures[$0] ?? $0 }, { $0 }), none, instruction.location)
+                _ = block.append(again)
+                closures[instruction] = again
+            }
+
+            made.append(closures[each.closure]!)
+        }
+
+        var passed = [own]
+        for i in 2..<(call.operands.count - 1) {
+            passed.append(closures[call.operands[i]] ?? call.operands[i])
+        }
+
+        passed.append(metadata)
+
+        // What each way out of the call begins with.
+        fn end(_ way: SilBlock) {
+            for closure in made {
+                _ = way.append(SilEdit.placed(DestroyValueInst(closure), none, location))
+            }
+
+            if let value = borrowed {
+                _ = way.append(SilEdit.placed(EndBorrowInst(value), none, location))
+            }
+        }
+
+        // A block that ends them and passes what it is given on.
+        fn through(_ to: SilBlock) -> SilBlock {
+            let way = function.addBlock()
+            var given: SilValue[] = []
+            for argument in to.arguments {
+                given.append(way.addArgument(argument.type, guaranteed: argument.isGuaranteed))
+            }
+
+            end(way)
+            _ = way.append(SilEdit.placed(BranchInst(to, given), none, location))
+            return way
+        }
+
+        if let tryApply = call as? TryApplyInst {
+            let normal = through(tryApply.normal)
+            let error = through(tryApply.error)
+            let again = TryApplyInst(callee, tryApply.resultType, passed, normal, error)
+            again.lent = tryApply.lent
+            _ = block.append(SilEdit.placed(again, none, location))
+        } else {
+            let again = ApplyInst(callee, call.type, passed)
+            again.lent = (call as! ApplyInst).lent
+            let result = block.append(SilEdit.placed(again, none, location))
+            end(block)
+            _ = block.append(SilEdit.placed(BranchInst(rest!, call.hasResult ? [result as SilValue] : []), none, location))
+        }
+    }
+}
+
+/// A closure wrapped for one call: what wraps it, in order, and where it is
+/// destroyed.
+struct WrappedClosure {
+    let closure: PartialApplyInst
+    let made: SilInstruction[]
+    let ends: SilInstruction[]
+}

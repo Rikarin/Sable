@@ -1,0 +1,242 @@
+module Sable.Testing
+
+import Sable.Concurrency
+
+/// What a test asked to have run once it has failed (`TestContext.onFailure`),
+/// and whether that has been done. A trap ends the process and a test past
+/// its time may never end, so it is run where the test fails, not after it.
+struct TestFailures {
+    static let kept: Mutex<TestFailures> = Mutex(TestFailures())
+
+    // Whether this thread is the one running what was asked.
+    static let isRunner: ThreadLocal<Bool> = ThreadLocal { false }
+
+    // Which test of the process's these are of: a timer of the one before
+    // has nothing to do with it.
+    var test: Int = 0
+    var asked: FailureHandler[] = []
+
+    // Whether the test has failed, and whether what it asked is still running.
+    var hasFailed: Bool = false
+    var isRunning: Bool = false
+
+    // Whether it ended by a trap or its time, which no expectation counts.
+    var hasEnded: Bool = false
+
+    // Whether a trap comes to 'trapped', and whether the time limit does.
+    var isHooked: Bool = false
+    var timer: Task<Void>? = none
+
+    // How many failures there were before the property trying out cases.
+    var settled: Int = 0
+
+    /// How many failures the test has: not those of the cases a property is
+    /// trying out.
+    static var count: Int {
+        get {
+            let quiet = TestState.quiet
+            let failed = TestState.failed.load()
+            return kept.withLock { (quiet ? $0.settled : failed) + ($0.hasEnded ? 1 : 0) }
+        }
+    }
+
+    /// Runs the closure when the test fails: at once, where it has.
+    static fn ask(_ run: @escaping () -> Void) {
+        // A process started for a part of a test: the test's own says
+        // whether what comes of it is a failure.
+        if !TestState.role.isEmpty {
+            return
+        }
+
+        let listener = FailureHandler(run)
+        // A trap, or the time limit, may have it run on another thread.
+        Runtime.share(listener)
+        let quiet = TestState.quiet
+        let (late, hooks) = kept.withLock { (failures: inout TestFailures) in
+            if failures.hasFailed && !quiet {
+                return (true, false)
+            }
+
+            // Shared, above; what it captures is run by one thread alone.
+            unsafe {
+                failures.asked.append(listener)
+            }
+
+            // A property has a hook of its own, which comes here too.
+            let hooks = !failures.isHooked && !quiet
+            failures.isHooked = failures.isHooked || hooks
+            return (false, hooks)
+        }
+
+        if late {
+            run()
+            return
+        }
+
+        if hooks {
+            let before = Runtime.takeTrapHook(otherwise: { message, site, frames in TestState.report(message, site, frames) })
+            Runtime.setTrapHook({ message, site, frames in
+                before(message, site, frames)
+                TestFailures.trapped(message, site)
+            })
+        }
+
+        watchTime()
+    }
+
+    // Has what was asked run once the test's time is up, which the test
+    // itself may be too busy to see.
+    static fn watchTime() {
+        let deadline = TestState.context.deadline
+        if deadline == 0 {
+            return
+        }
+
+        kept.withLock { (failures: inout TestFailures) in
+            if failures.timer != none {
+                return
+            }
+
+            let test = failures.test
+            failures.timer = Task.detached {
+                let left = deadline - Runtime.monotonicNanoseconds()
+                try? await Task.sleep(nanoseconds: left < 0 ? 0 : left)
+                // Time passes while a debugger stops the test.
+                if !Task.isCancelled && !isDebuggerAttached() {
+                    TestFailures.run(ended: true, of: test)
+                }
+            }
+        }
+    }
+
+    /// The test has failed: what it asked is run, once. 'ended' where that
+    /// is by a trap or its time.
+    static fn run(ended: Bool = false, of test: Int? = none) {
+        let asked = kept.withLock { (failures: inout TestFailures) -> FailureHandler[] in
+            if let test, test != failures.test {
+                return []
+            }
+
+            failures.hasEnded = failures.hasEnded || ended
+            if failures.hasFailed {
+                return []
+            }
+
+            let asked = failures.asked
+            failures.asked = []
+            failures.hasFailed = true
+            failures.isRunning = !asked.isEmpty
+            return unsafe { asked }
+        }
+
+        if asked.isEmpty {
+            return
+        }
+
+        isRunner.value = true
+        for listener in asked {
+            listener.run()
+        }
+
+        isRunner.value = false
+        kept.withLock { $0.isRunning = false }
+    }
+
+    /// The program is about to end with the trap: the test's failure, but
+    /// for one it wants.
+    static fn trapped(_ message: String, _ site: String) {
+        if !TestState.role.isEmpty {
+            return
+        }
+
+        if let wanted = TestState.trapWanted, "\(message)\n  at \(site)".contains(wanted) {
+            return
+        }
+
+        run(ended: true)
+        wait(TestState.trapGrace)
+    }
+
+    /// Waits until what was asked has been run, by another thread, for so
+    /// many nanoseconds at most.
+    static fn wait(_ nanoseconds: Int = .max) {
+        if isRunner.value {
+            return
+        }
+
+        let begun = Runtime.monotonicNanoseconds()
+        while kept.withLock({ $0.isRunning }) && Runtime.monotonicNanoseconds() - begun < nanoseconds {
+            Runtime.sleep(nanoseconds: 200_000)
+        }
+    }
+
+    // ---- As a test begins and ends -------------------------------------------
+
+    static fn begin() {
+        end()
+        kept.withLock { (failures: inout TestFailures) in
+            let test = failures.test + 1
+            failures = TestFailures()
+            failures.test = test
+        }
+    }
+
+    /// The test's body is over: its time no longer counts.
+    static fn stopTimer() {
+        let timer = kept.withLock { (failures: inout TestFailures) in
+            let timer = failures.timer
+            failures.timer = none
+            return timer
+        }
+
+        timer?.cancel()
+    }
+
+    /// The test is over: what it asked and was not run is let go of.
+    static fn end() {
+        stopTimer()
+        drop(since: 0)
+    }
+
+    // ---- Properties ----------------------------------------------------------
+
+    /// A property begins to try out cases: how many were asked before it.
+    static fn settle(_ failures: Int) -> Int {
+        return kept.withLock { (kept: inout TestFailures) in
+            kept.settled = failures
+            return kept.asked.count
+        }
+    }
+
+    /// What a property's case asked is let go of: all since so many.
+    static fn drop(since count: Int) {
+        // Outside the lock: a deinit may fail an expectation.
+        let dropped = kept.withLock { (failures: inout TestFailures) in
+            var dropped: FailureHandler[] = []
+            while failures.asked.count > count {
+                dropped.append(failures.asked.removeLast())
+            }
+
+            return unsafe { dropped }
+        }
+
+        _ = dropped
+    }
+
+    /// Runs the simplest case that fails, to say what fails of it: what it
+    /// asks is run as it fails, though the test has failed already.
+    static fn show(_ body: () -> Void) {
+        kept.withLock { $0.hasFailed = false }
+        body()
+        kept.withLock { $0.hasFailed = true }
+        drop(since: 0)
+    }
+}
+
+final class FailureHandler {
+    let run: () -> Void
+
+    init(_ run: @escaping () -> Void) {
+        self.run = run
+    }
+}

@@ -9,13 +9,12 @@ module Compiler.SIL
 // ComputedValue here; what ConstantRead gives, an object, is a
 // ConstantReading. The C#'s null value is ComputedValue.Nothing, so its
 // 's_none', which stands for one, is not needed. The C#'s
-// ConditionalWeakTable of each compilation's table is a list
-// (ConstantTables).
+// ConditionalWeakTable of each compilation's table is a field of the
+// compilation (Compilation.computedConstants).
 
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
-import Sable.Concurrency
 import Sable.Syntax
 import Sable.Text
 
@@ -70,8 +69,9 @@ public union ConstantReading {
 }
 
 /// What compile-time evaluation found: each constant's value, and what
-/// went wrong.
-final class ConstantTable {
+/// went wrong. The compilation keeps it (Compilation.computedConstants),
+/// computed once: one thread at a time lowers a compilation.
+final class ConstantTable: ComputedConstants {
     /// Each constant computed, as the interpreter gives it.
     var values: Dictionary<FieldSymbol, ComputedValue> = [:]
 
@@ -81,44 +81,12 @@ final class ConstantTable {
     /// asked for it is (SilGenComputing.sb).
     weak var computing: Computing? = none
 
-    init() { }
-}
-
-/// Each compilation's constants, computed once (the C#'s
-/// ConditionalWeakTable s_constants): held while the compilation is, and
-/// let go of once it has gone. Any thread lowering may ask: the tables are
-/// kept under a Mutex, and evaluated outside it, as the C#'s are.
-final class ConstantTables {
-    static let tables: Mutex<ConstantTables[]> = Mutex([])
-
-    weak var compilation: Compilation? = none
-    let table: ConstantTable
-
-    init(_ compilation: Compilation, _ table: ConstantTable) {
-        self.compilation = compilation
-        self.table = table
+    override init() {
+        super.init()
     }
 
-    /// The compilation's table, if it has one; the tables of compilations
-    /// that have gone let go of.
-    static fn find(_ tables: inout ConstantTables[], _ compilation: Compilation) -> ConstantTable? {
-        var found: ConstantTable? = none
-        var at = 0
-        while at < tables.count {
-            guard let held = tables[at].compilation else {
-                tables.remove(at: at)
-                continue
-            }
-
-            if held === compilation {
-                found = tables[at].table
-            }
-
-            at += 1
-        }
-
-        return found
-    }
+    /// The compilation's, if its constants have been computed.
+    static fn of(_ compilation: Compilation) -> ConstantTable? => compilation.computedConstants as? ConstantTable
 }
 
 /// A 'comptime' block to run: its syntax, the function it is the body of,
@@ -220,7 +188,7 @@ extension SilGen {
     /// program's declarations where they are gathered: of the standard
     /// library's files it does not check, evaluation looks at those alone.
     static fn constantsOf(_ compilation: Compilation, _ uncheckedTrees: ((SourceFile) -> Bool)?, _ program: SilProgram? = none, walked: DeclarationWalks? = none) -> ConstantTable {
-        if let table = ConstantTables.tables.withLock({ tables in ConstantTables.find(&tables, compilation) }) {
+        if let table = ConstantTable.of(compilation) {
             return table
         }
 
@@ -236,16 +204,12 @@ extension SilGen {
         let started = compilation.phaseStart()
         let table = generator.evaluate()
         compilation.phaseEnd("sil: constants", started)
-        // Of two threads that evaluate one compilation at once, the first
-        // kept is what both give (ConditionalWeakTable.GetValue).
-        return ConstantTables.tables.withLock({ tables in
-            if let kept = ConstantTables.find(&tables, compilation) {
-                return kept
-            }
+        if let kept = ConstantTable.of(compilation) {
+            return kept
+        }
 
-            tables.append(ConstantTables(compilation, table))
-            return table
-        })
+        compilation.computedConstants = table
+        return table
     }
 
     /// Where the text has the word, no letter, digit or '_' beside it.
@@ -539,7 +503,7 @@ extension SilGen {
             return
         }
 
-        guard lowered, let interpreter = evaluation.interpreter, run(interpreter, name, declaration.initializer.value.node, model.tree, "the constant '\(field.name)'") else {
+        guard lowered, let interpreter = evaluation.interpreter, run(interpreter, name, declaration.initializer.value.node, model.tree, "the constant '\(field.name)'", briefly: true) else {
             evaluation.failed.insert(field)
             return
         }
@@ -604,10 +568,11 @@ extension SilGen {
     }
 
     /// Runs the function in the interpreter; false, having said why, when it
-    /// traps.
-    fn run(_ interpreter: SilInterpreter, _ function: String, _ at: SyntaxNode, _ tree: SourceFile, _ what: String) -> Bool {
+    /// traps. 'briefly': one of many that each do little and change nothing,
+    /// as a constant's value does ('runBriefly', #1702).
+    fn run(_ interpreter: SilInterpreter, _ function: String, _ at: SyntaxNode, _ tree: SourceFile, _ what: String, briefly: Bool = false) -> Bool {
         do {
-            _ = try interpreter.run(function)
+            _ = briefly ? try interpreter.runBriefly(function) : try interpreter.run(function)
             return true
         } catch {
             return reportTrap(error.message, at, tree, what)
@@ -806,9 +771,18 @@ extension SilGen {
     /// What a read of the constant is lowered to, in the program: its
     /// value, as computed; or its initialiser, when that is a literal; or
     /// none, when it is read from its global. In compile-time evaluation,
-    /// it is computed first, and read from its global.
+    /// it is computed first, and read from its global. A 'let' of literals
+    /// alone is a constant too (SilGenLiteralLets.sb).
     public fn constantRead(_ field: FieldSymbol) -> ConstantReading? {
-        if !field.isConstant || dependsOnType(field) {
+        if !field.isConstant {
+            guard let value = literalLet(field), let type = lower(field.type) else {
+                return none
+            }
+
+            return SilGen.isLiteral(value, type) ? .Computed(value) : none
+        }
+
+        if dependsOnType(field) {
             return none
         }
 
@@ -869,15 +843,33 @@ extension SilGen {
 
     /// The values of the compilation's computed constants that lowering
     /// can write, each as bytes, by LibrarySymbols.constantKey: what the
-    /// symbols of a library compiled in it carry. Empty when its constants
-    /// have not been computed.
+    /// symbols of a library compiled in it carry. The computed ones are left
+    /// out where they have not been computed.
     public static fn constantValues(_ compilation: Compilation) -> Dictionary<String, U8[]> {
-        var values: Dictionary<String, U8[]> = [:]
-        guard let table = ConstantTables.tables.withLock({ tables in ConstantTables.find(&tables, compilation) }) else {
-            return values
+        // The globals that are constants as they are written.
+        let generator = SilGen(compilation)
+        generator.onDemand = { _ in true }
+        var known: (field: FieldSymbol, value: ComputedValue)[] = []
+        for tree in compilation.syntaxTrees {
+            if compilation.isFromInterface(tree) {
+                continue
+            }
+
+            for declaration in generator.declarations(tree) {
+                if FieldDeclarationSyntax.cast(declaration) != none, let field = compilation.getDeclaredSymbol(declaration) as? FieldSymbol, let value = generator.literalLet(field) {
+                    known.append((field: field, value: value))
+                }
+            }
         }
 
-        for (field, value) in table.values {
+        if let table = ConstantTable.of(compilation) {
+            for (field, value) in table.values {
+                known.append((field: field, value: value))
+            }
+        }
+
+        var values: Dictionary<String, U8[]> = [:]
+        for (field, value) in known {
             if let key = LibrarySymbols.constantKey(compilation, field), let bytes = SilGen.encodeConstant(value) {
                 values[key] = bytes
             }

@@ -1,0 +1,342 @@
+module Main
+
+// What a session's entries are compiled against, and into what ('sable
+// repl', docs/05 §5.2).
+//
+// The session's program is built as a package's binary is, of the same
+// units, kept in the same caches (IncrementalBuild.build): its main reads
+// what it is asked and runs it (runtime/session.c), and it is linked with a
+// table of every symbol the units define. An entry is one more unit of that
+// program, of one file, lowered against the declarations the build left
+// (SessionParts) as 'sable build' lowers a unit against kept ones, and linked
+// into a shared library of its own, which the program loads.
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+
+/// What the build of a session's program leaves for its entries
+/// (BuildSettings.session).
+final class SessionParts {
+    /// The program's own files, its packages' among them, and the library's.
+    var program: SourceFile[] = []
+    var library: SourceFile[] = []
+
+    /// What parses again a file whose bodies were left out, as a kept
+    /// interface gives it.
+    var sources: ProgramSources? = none
+
+    /// The libraries' declarations, where their units are kept.
+    var symbols: LibrarySymbols[] = []
+
+    /// What every unit so far asked of types it did not see, for each entry
+    /// to make for its own (SilUnitInfo.asks); and what was said of each
+    /// function's roots (SilUnitInfo.roots).
+    var asks: Set<String> = Set()
+    var promised: Dictionary<String, String> = [:]
+
+    var settings: BuildSettings = BuildSettings("dev", false, none, true)
+
+    init() { }
+
+    /// By 'separately', once the program is linked.
+    fn take(_ own: BuildUnit[], _ standard: BuildUnit, _ sources: ProgramSources, _ library: SourceFile[], _ settings: BuildSettings) {
+        for unit in own {
+            unit.cached = true
+        }
+
+        symbols = IncrementalBuild.librariesOf(standard, own, sources.plans, sources)
+        program = []
+        for unit in own {
+            program.append(contentsOf: unit.trees)
+        }
+
+        self.library = library
+        self.sources = sources
+        self.settings = settings
+        for unit in own {
+            note(unit.asks)
+            IncrementalBuild.readRoots(unit.rootsPath, into: &promised)
+        }
+
+        note(standard.asks)
+        IncrementalBuild.readRoots(standard.rootsPath, into: &promised)
+    }
+
+    /// What a unit asked, but for what no later one answers: the types it
+    /// tried in turn, which are those there were then, and the instances it
+    /// named.
+    fn note(_ lines: String[]) {
+        for line in lines where !line.hasPrefix("each\t") && !line.hasPrefix("named\t") {
+            asks.insert(line)
+        }
+    }
+
+    /// The object of the program's table: the runtime's symbols, and every
+    /// function and global the units define, by the names their code asks
+    /// for them by.
+    fn symbolsObject(_ units: BuildUnit[], _ settings: BuildSettings, _ cache: BuildCache, _ directory: String) -> (result: NativeBuildResult, objectPath: String) {
+        let target = settings.native.targetOrHost
+        let (result, runtime) = NativeBuild.runtimeSymbols(settings.native, cache)
+        if !result.succeeded {
+            return (result: result, objectPath: "")
+        }
+
+        var symbols = runtime
+        var seen = Set<String>()
+        for unit in units {
+            for path in unit.partObjects ?? unit.objects {
+                guard let data = try? File.readBytes(path), let named = NativeArchive.coffSymbols(data) ?? NativeArchive.elfSymbols(data) ?? NativeArchive.machOSymbols(data) else {
+                    return (result: NativeBuildResult(false, "the symbols of '\(path)' cannot be read"), objectPath: "")
+                }
+
+                for given in named {
+                    let name = given.hasPrefix("_sable.") ? String(given.dropFirst(1)) : given
+                    if name.hasPrefix("sable.") && seen.insert(name) {
+                        symbols.append((name: name, function: false))
+                    }
+                }
+            }
+        }
+
+        let path = Path.join(directory, "session-\(IncrementalBuild.hash(symbols.map({ $0.name }).joined(separator: "\n")).slice(from: 0, to: 16))" + (target.platform == .Windows ? ".obj" : ".o"))
+        if File.exists(path) {
+            return (result: NativeBuildResult(true, ""), objectPath: path)
+        }
+
+        var table = settings.native
+        table.optLevel = "0"
+        table.debugInfo = false
+        table.lto = .Off
+        let made = LlvmCompile.compile(NativeBuild.pluginHostModule(symbols, "", target), path, table, unit: "sable_session_symbols")
+        return (result: made, objectPath: path)
+    }
+}
+
+/// An entry's file, checked: what is wrong with it, or the compilation it is
+/// lowered from.
+struct CheckedEntry {
+    let tree: SourceFile
+    let compilation: Compilation
+    let errors: SableDiagnostic[]
+}
+
+/// An image a unit was linked into, for the session's process to load.
+struct BuiltImage {
+    let path: String
+
+    /// The symbol of the function that runs it, where it has one.
+    let entry: String?
+
+    /// What it asked and said of its functions' roots, as every unit after it
+    /// is compiled against (SessionParts).
+    let asks: String[]
+    let roots: SortedDictionary<String, String>
+}
+
+/// Builds a session's program, and compiles its entries.
+final class SessionBuild {
+    let parts: SessionParts = SessionParts()
+
+    /// The package's units, the session's program apart; and how they are
+    /// built.
+    let units: UnitPlan[]
+    let given: BuildSettings
+    let packageName: String?
+
+    /// The build's caches: the package's 'target/dev/cache', or a directory
+    /// of the session's.
+    let cacheDirectory: String
+
+    /// Where the program and the entries' images are, until the session ends.
+    let directory: TempDirectory
+
+    /// The files a session reached after its program was built, entries' and
+    /// those of the library's modules imported since, each a unit of its own.
+    var entries: SourceFile[] = []
+    var libraryLater: SourceFile[] = []
+
+    var glue: String? = none
+    var images: Int = 0
+
+    init(_ units: UnitPlan[], _ settings: BuildSettings, _ packageName: String?, _ cacheDirectory: String?) throws(IoError) {
+        self.units = units
+        given = settings
+        self.packageName = packageName
+        directory = try Scratch.directory(startingWith: "sable-repl-")
+        self.cacheDirectory = cacheDirectory ?? Path.join("\(directory.path)", "cache")
+    }
+
+    static let moduleName: String = "SableSession"
+
+    static fn program(_ imports: String[]) -> String {
+        let imported = imports.map({ "import \($0)\n" }).joined()
+        return "module \(SessionBuild.moduleName)\n\(imported)\n@extern(\"c\", \"sable_session_serve\")\nfn serve()\n\n@main\nfn main() {\n    serve()\n}\n"
+    }
+
+    /// Builds the session's program, with these modules of the library: its
+    /// path, or what is wrong.
+    fn build(_ imports: String[]) -> (executable: String?, errors: String[]) {
+        let target = given.native.targetOrHost
+        let path = Path.join("\(directory.path)", "session.sb")
+        if (try? File.write(path, SessionBuild.program(imports))) == none {
+            return (executable: none, errors: ["cannot write '\(path)'"])
+        }
+
+        var settings = given
+        settings.session = parts
+        settings.whole = false
+        var plans = [UnitPlan("session", [PlannedFile(path, "session.sb", [], packageName: packageName)])]
+        plans.append(contentsOf: units)
+        images += 1
+        let executable = Path.join("\(directory.path)", "session\(images)" + target.executableSuffix)
+        let outcome = IncrementalBuild.build(plans, settings, executable, cacheDirectory)
+        entries = []
+        libraryLater = []
+        return outcome.succeeded ? (executable: executable, errors: []) : (executable: none, errors: outcome.errors)
+    }
+
+    var options: ParseOptions => parts.program[0].options
+
+    /// The library's files the text needs that the session's program and
+    /// what it loaded since do not have.
+    fn missing(_ tree: SourceFile) -> SourceFile[] {
+        var known = Set<String>()
+        for files in [parts.library, libraryLater] {
+            for file in files {
+                known.insert(file.path)
+            }
+        }
+
+        return Library.forProgram([tree], options).filter({ !known.contains($0.path) })
+    }
+
+    fn compilation(_ trees: SourceFile[]) -> Compilation {
+        var all = entries
+        all.append(contentsOf: trees)
+        all.append(contentsOf: parts.program)
+        all.append(contentsOf: libraryLater)
+        all.append(contentsOf: parts.library)
+        return .create(all, options, libraries: parts.symbols)
+    }
+
+    /// An entry's file, compiled with all there is before it.
+    fn open(_ name: String, _ text: String) -> (compilation: Compilation, tree: SourceFile) {
+        let tree = SourceFile(name, .parse(text, options), packageName: SourceFile.session, workspace: SourceFile.session)
+        return (compilation: compilation([tree]), tree: tree)
+    }
+
+    /// Checks an entry's text, its errors by where they start.
+    fn check(_ name: String, _ text: String) -> CheckedEntry {
+        let (compilation, tree) = open(name, text)
+        var all: SableDiagnostic[] = []
+        all.append(contentsOf: tree.diagnostics)
+        all.append(contentsOf: compilation.getSemanticModel(tree).getDiagnostics())
+        // What the declarations say: the entry's own, or against it.
+        for (diagnostic, file) in compilation.getDeclarationDiagnosticsByFile() {
+            if file == none || file! === tree {
+                all.append(diagnostic)
+            }
+        }
+
+        var errors: SableDiagnostic[] = []
+        for diagnostic in all {
+            if diagnostic.severity == .Error && !errors.contains(where: { $0.id == diagnostic.id && $0.message == diagnostic.message }) {
+                errors.append(diagnostic)
+            }
+        }
+
+        errors.sort(by: { $0.span.start < $1.span.start })
+        return CheckedEntry(tree: tree, compilation: compilation, errors: errors)
+    }
+
+    /// The type of a global of an entry's module.
+    fn typeOf(_ name: String, _ entry: CheckedEntry) -> TypeSymbol? {
+        for unit in entry.compilation.modules where unit.name == entry.tree.moduleName {
+            for member in unit.members where member.name == name {
+                return (member as? FieldSymbol)?.type
+            }
+        }
+
+        return none
+    }
+
+    /// Keeps an image's word, once it is loaded, for the units after it.
+    fn commit(_ image: BuiltImage) {
+        parts.note(image.asks)
+        for (function, said) in image.roots {
+            parts.promised[function] = said
+        }
+    }
+
+    /// Lowers these files as one unit and links its image: its path, or what
+    /// is wrong.
+    fn image(_ compilation: Compilation, _ trees: SourceFile[], library: Bool = false) -> (image: BuiltImage?, errors: String[]) {
+        var settings = library ? parts.settings.forLibrary : parts.settings
+        settings.session = none
+        settings.debugDirectory = none
+        var native = settings.native
+        native.debugInfo = false
+        native.positionIndependent = true
+        native.lto = .Off
+        settings.nativeGiven = native
+
+        let index = SilProgram.index(compilation)
+        let asked = UnitAsks(parts.asks.sorted(), IncrementalBuild.filesOf([trees]))
+        let lowered = IncrementalBuild.lower(
+            compilation, index, trees, false, settings, [:], none, sees: { _ in true }, asked: [asked], written: parts.sources, pluginUnit: "entry", session: true, promised: parts.promised
+        )
+        if !lowered.errors.isEmpty {
+            return (image: none, errors: lowered.errors)
+        }
+
+        guard let ir = lowered.ir else {
+            return (image: none, errors: ["internal error: the entry has no code"])
+        }
+
+        if lowered.readsFields && !parts.settings.fieldDescriptors {
+            ir.discard()
+            return (image: none, errors: ["error: an entry reads a type's fields from its metadata, which the session's program was not built to carry"])
+        }
+
+        images += 1
+        let target = native.targetOrHost
+        let suffix = target.platform == .Windows ? ".obj" : ".o"
+        let object = Path.join("\(directory.path)", "entry\(images)" + suffix)
+        let compiled = LlvmCompile.compile(ir, object, native, unit: "entry")
+        if !compiled.succeeded {
+            return (image: none, errors: ["internal error: the entry did not compile:\n\(compiled.output)"])
+        }
+
+        if glue == none {
+            let made = LlvmEmitter.pluginGlueUnit("", ["entry"], target)
+            let path = Path.join("\(directory.path)", "glue" + suffix)
+            let result = LlvmCompile.compile(made.ir, path, native, unit: "glue")
+            if !result.succeeded {
+                return (image: none, errors: ["internal error: an image's start did not compile:\n\(result.output)"])
+            }
+
+            glue = path
+        }
+
+        let image = Path.join("\(directory.path)", NativeBuild.libraryFileName("entry\(images)", .Dynamic, target))
+        let linked = NativeObjects.linkLibrary([glue!, object], image, .Dynamic, native)
+        _ = try? File.remove(object)
+        if !linked.succeeded {
+            return (image: none, errors: ["internal error: the entry did not link:\n\(linked.output)"])
+        }
+
+        let start = "\(trees[0].moduleName ?? "").__entry"
+        let entry = lowered.unit?.owned.first(where: { $0 == start || $0.hasPrefix(start + "(") })
+        let symbol = entry.map({ LlvmEmitter.sessionName(LlvmEmitter.symbolPrefix + $0) })
+        return (image: BuiltImage(path: image, entry: symbol, asks: lowered.asks, roots: lowered.unit?.roots ?? SortedDictionary()), errors: [])
+    }
+
+    /// Removes the program and every image: nothing runs them any more.
+    fn close() {
+        Scratch.retried({ (try? directory.remove()) != none })
+    }
+}

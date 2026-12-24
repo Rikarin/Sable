@@ -120,7 +120,7 @@ extension Binder {
         if sourceClass is NamedTypeSymbol && sourceClass.typeKind == .Class && target is NamedTypeSymbol && target.typeKind == .Class {
             let isUpcast = conversions.classify(sourceClass, target, false) != none
             if !isUpcast && conversions.classify(target, sourceClass, false) == none {
-                return invalidCast(syntax, operand, "'\(sourceClass.toDisplayString())' and '\(target.toDisplayString())' are unrelated classes, so no object is both and the cast can never succeed")
+                return invalidCast(syntax, operand, Binder.unrelatedClasses(sourceClass, target))
             }
 
             // Up the line, nothing needs checking: 'dog as Animal' is an
@@ -265,6 +265,12 @@ extension Binder {
             return bindRelativeRange(syntax, lower, upper, isInclusive)
         }
 
+        // '0...top' of a 'top: F32': a literal bound takes the other's type,
+        // as a literal operand does. ('top...0' has, as its expected type.)
+        if bound == none, let low = lower, let high = upper {
+            lower = lowerBound(low, beside: high)
+        }
+
         var element = bound
         if element == none, let low = lower {
             element = low.type
@@ -304,6 +310,18 @@ extension Binder {
         let result = BoundRange(node, made.construct([elementType]), lower, upper, isInclusive)
         record(node, result)
         return result
+    }
+
+    /// A range's lower bound, of the upper's type where it is a literal, or
+    /// an expression of literals alone, that can be: bound first, it took
+    /// the type a literal has with no context.
+    fn lowerBound(_ lower: BoundExpression, beside upper: BoundExpression) -> BoundExpression {
+        let type = asCanonical(Binder.implicitlyUnwrapped(Binder.dereferenced(upper))).type
+        if type.equals(lower.type) || !Binder.isLiteralOnly(lower.syntax) || !becomes(lower, type) {
+            return lower
+        }
+
+        return made(lower, type)
     }
 
     /// A range with a bound written '^n' ('1..<^1', '^3...', '..<^1',
@@ -444,6 +462,47 @@ extension Binder {
                 ))
             }
         }
+    }
+
+    /// A pattern that no value of its type can match, 'let d as Dog' of a
+    /// Cat: said as 'as?' says it of the same types, and 'is Dog' as 'is'
+    /// does (#1744).
+    fn checkPatternCast(_ syntax: SyntaxNode, _ input: TypeSymbol, _ asked: TypeSyntax, _ target: TypeSymbol, isTest: Bool) {
+        if input.isError || target.isError {
+            return
+        }
+
+        if canBeOneAnother(input, target) {
+            let condition = unmetCondition(input, target)
+            if !condition.isEmpty {
+                diagnosticBag.add(.warning(.WRN_CastAlwaysFails, syntax.span, "'\(input.toDisplayString())' is not \("'\(target.toDisplayString())'".withArticle()), so this pattern never matches\(condition)"))
+            }
+
+            return
+        }
+
+        var source = input
+        if let optional = input as? OptionalTypeSymbol {
+            source = optional.underlyingType
+        }
+
+        if isTest || Binder.isDynamicallyTyped(source) || Binder.isDynamicallyTyped(target) {
+            if !compilation.targetTypes.named(in: asked.node) {
+                diagnosticBag.add(.warning(.WRN_CastAlwaysFails, syntax.span, "no '\(input.toDisplayString())' is ever \("'\(target.toDisplayString())'".withArticle()), so this pattern never matches"))
+            }
+        } else if source.typeKind == .Class && target.typeKind == .Class {
+            error(.ERR_InvalidCast, syntax.span, Binder.unrelatedClasses(source, target))
+        } else if core.isNumeric(source) && core.isNumeric(target) {
+            error(.ERR_InvalidCast, syntax.span, "a pattern's 'as' tests what a value is, and '\(source.toDisplayString())' is always one: match it as it is, and convert it with 'as' or 'unchecked as'")
+        } else if core.isInteger(source) && target.typeKind == .Enum {
+            error(.ERR_InvalidCast, syntax.span, "a pattern's 'as' tests what a value is, and '\(source.toDisplayString())' is never a case of '\(target.toDisplayString())': match what 'as? \(target.toDisplayString())' makes of it")
+        } else {
+            error(.ERR_InvalidCast, syntax.span, "'\(source.toDisplayString())' cannot be cast to '\(target.toDisplayString())', so this pattern never matches")
+        }
+    }
+
+    static fn unrelatedClasses(_ source: TypeSymbol, _ target: TypeSymbol) -> String {
+        return "'\(source.toDisplayString())' and '\(target.toDisplayString())' are unrelated classes, so no object is both and the cast can never succeed"
     }
 
     /// Whether the type of a value, or the one it is asked to be, is another
@@ -676,8 +735,8 @@ extension Binder {
     /// Why a place cannot be lent as an 'inout T'.
     fn lentMisfit(_ what: String, _ argument: BoundExpression, _ wanted: TypeSymbol, _ taker: String) -> String {
         let type = wanted.toDisplayString()
-        let held = (declaredIfNarrowed(argument) ?? argument.type).toDisplayString()
-        return "\(what) is '\(held)', and \(taker) is 'inout \(type)': the call may store any '\(type)' in it, so it must be of that type itself"
+        let (held, taken) = Binder.toldApart(declaredIfNarrowed(argument) ?? argument.type, wanted)
+        return "\(what) is \(held), and \(taker) is \("'inout " + String(taken.dropFirst(1))): the call may store any '\(type)' in it, so it must be of that type itself"
     }
 
     /// A binding a test narrowed, as the place it was declared, where that is

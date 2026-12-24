@@ -1036,11 +1036,13 @@ if [ "$2" = "--list" ]; then
   printf '%s\\n' '{"name":"Demo.adds","file":"src/main.sb","line":3,"suite":"Demo","tags":[]}'
   printf '%s\\n' '{"name":"Demo.S.parses(\\"a.b (c)\\", 1.5)","file":"src/main.sb","line":7,"suite":"Demo.S","tags":[]}'
   printf '%s\\n' '{"name":"Demo.S.parses(\\"\\", 0)","file":"src/main.sb","line":7,"suite":"Demo.S","tags":[]}'
+  printf '%s\\n' '{"name":"Demo.S.parses(\\"c\\", 2)","file":"src/main.sb","line":7,"suite":"Demo.S","tags":[]}'
   exit 0
 fi
 printf '%s\\n' "$@" > '${root}/arguments'
 printf '%s\\n' '{"event":"finished","name":"Demo.S.parses(\\"a.b (c)\\", 1.5)","outcome":"failed","duration":0.000002,"message":"    expectation failed: x == 1 (src/main.sb:8)"}'
 printf '%s\\n' '{"event":"finished","name":"Demo.S.parses(\\"\\", 0)","outcome":"passed","duration":0.001}'
+printf '%s\\n' '{"event":"finished","name":"Demo.S.parses(\\"c\\", 2)","outcome":"unfinished","duration":0.001,"message":"the run was stopped"}'
 exit 1
 `, { mode: 0o755 });
   const { modules, recorded } = load({ folders: [root], settings: { "sable.path": script } });
@@ -1059,16 +1061,17 @@ exit 1
   const [adds] = list(demo);
   const [parses] = list(s);
   assert.deepEqual([adds.label, parses.label, s.label], ["adds", "parses", "Demo.S"]);
-  assert.deepEqual(list(parses).map((t) => t.label), ['("a.b (c)", 1.5)', '("", 0)']);
+  assert.deepEqual(list(parses).map((t) => t.label), ['("a.b (c)", 1.5)', '("", 0)', '("c", 2)']);
 
   const profile = controller.profiles.find((p) => p.isDefault);
   const token = { isCancellationRequested: false, onCancellationRequested: () => {} };
   await profile.handler({ include: [parses], exclude: [] }, token);
-  assert.deepEqual(fs.readFileSync(path.join(root, "arguments"), "utf8").trim().split("\n"), ["test", 'Demo.S.parses("a.b (c)", 1.5)', 'Demo.S.parses("", 0)', "--exact", "--json", "-"]);
+  assert.deepEqual(fs.readFileSync(path.join(root, "arguments"), "utf8").trim().split("\n"), ["test", 'Demo.S.parses("a.b (c)", 1.5)', 'Demo.S.parses("", 0)', 'Demo.S.parses("c", 2)', "--exact", "--json", "-"]);
   const run = controller.runs[0];
   const outcome = (id) => run.events.filter((e) => e.id === `${root}::${id}` && !["enqueued", "started"].includes(e.event)).map((e) => e.event);
   assert.deepEqual(outcome('Demo.S.parses("a.b (c)", 1.5)'), ["failed"]);
   assert.deepEqual(outcome('Demo.S.parses("", 0)'), ["passed"]);
+  assert.deepEqual(outcome('Demo.S.parses("c", 2)'), ["errored"]);
   assert.match(run.events.find((e) => e.event === "failed").rest[0].message, /expectation failed: x == 1/);
 });
 

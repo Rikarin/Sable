@@ -44,6 +44,32 @@ extension SilGen {
                 continue
             }
 
+            // A constant as it is written, of whatever unit, is made where
+            // it is named, whole, and set up by nothing (globalOf). All of
+            // the compilation's are recorded, as the constants' tables are:
+            // code taken from a library's interface may name any.
+            if let value = literalLet(field) {
+                silModule.constantTables[SilGen.storageName(field)] = value
+                // The program's own has its global whatever reads it, for a
+                // debugger to show: optimised, one nothing reads goes.
+                if ownsOrWhole(tree) && !SilGen.isStandardLibraryMember(field) {
+                    _ = globalOf(field)
+                }
+
+                continue
+            }
+
+            if all && !patch && embedsAmongOthers(field), let name = declareGlobal(field) {
+                let held = (field: field, name: name, model: bodyModel(model, field.declarations[0]))
+                embeddingGlobals.insert(field)
+                globalFields.append(held)
+                if ownsOrWhole(tree) {
+                    firstUseGlobals.append(held)
+                }
+
+                continue
+            }
+
             // One set up on first use is set up by its own unit: another,
             // the one the program starts in too, makes its storage only
             // where its code names it.
@@ -92,7 +118,9 @@ extension SilGen {
     /// initial value may do anything but make it. One that cannot is not
     /// reached by the program's start, so that one the program never
     /// reaches is not in it, nor what only its initialiser reads, which may
-    /// be a whole embedded file.
+    /// be a whole embedded file. The functions it calls are read as they are
+    /// written, whichever unit has them, and the files noted (asWritten): the
+    /// unit the program starts in is compiled again when one of them changes.
     fn startShows(_ field: FieldSymbol, _ model: SemanticModel) -> Bool {
         guard let declaration = field.declarations.first else {
             return true
@@ -107,7 +135,7 @@ extension SilGen {
             return true
         }
 
-        return !CompileTimeRules.onlyMakesAValue(initial)
+        return !ValueMaking.isAll(initial, ProgramBodies(self))
     }
 
     /// A global's storage's name: its owner's, then its own.
@@ -168,8 +196,9 @@ extension SilGen {
         let type = held(field.referenceKind, lowered)
 
         // A constant written where it is read needs no storage, unless C
-        // reads it.
-        if evaluation == none && field.exportName == none && (field.isKnownLiteral || constantRead(field) != none) {
+        // reads it, or it is a 'let', which is asked for only where its
+        // place is wanted (globalOf).
+        if evaluation == none && field.isConstant && field.exportName == none && (field.isKnownLiteral || constantRead(field) != none) {
             return none
         }
 
@@ -342,17 +371,58 @@ extension SilGen {
     /// written (#522). Every unit decides the same from the declaration and
     /// the entry point's package, which a dependency's never is. A
     /// file embedded by the program's own package is set up so too
-    /// (isEmbedded). A package's is still made as the program starts, as
+    /// (isEmbedded), and what it is among other things of the initial value
+    /// of (embedsAmongOthers). A package's is still made as the program starts, as
     /// the program's own are (#1143): the unit the program starts in reaches
     /// each first (startedGlobals), but for one whose initial value only
     /// makes a value (startShows), which waits to be reached as the standard
     /// library's do.
     fn setUpOnFirstUse(_ field: FieldSymbol) -> Bool {
-        if lazyGlobals || evaluation != none || !field.hasInitializer || field.isConstant || field.exportName != none {
+        if evaluation != none || !field.hasInitializer || field.exportName != none {
             return false
         }
 
-        return SilGen.isStandardLibraryMember(field) || ofAnotherPackage(field) || SilGen.isEmbedded(field)
+        // An entry of a session: nothing sets its globals up but reaching them.
+        if SilGen.isSessions(field) {
+            return true
+        }
+
+        if field.isConstant || literalLet(field) != none {
+            return false
+        }
+
+        return SilGen.isStandardLibraryMember(field) || ofAnotherPackage(field) || SilGen.embeds(field)
+    }
+
+    /// Whether the program's own global has an '#embed' in its initial value
+    /// among other things, 'Icons(#embed("icons.tsv"))': set up on first use
+    /// too, so that one nothing reaches leaves the file out (#1764), but
+    /// for one whose value does more, which the program's start reaches at
+    /// its place in the order, as the others are given theirs.
+    fn embedsAmongOthers(_ field: FieldSymbol) -> Bool {
+        if !setUpOnFirstUse(field) || SilGen.isSessions(field) || SilGen.isStandardLibraryMember(field) || ofAnotherPackage(field) {
+            return false
+        }
+
+        return !SilGen.isEmbedded(field)
+    }
+
+    /// Whether the program's start sets the global up through its token.
+    fn throughToken(_ field: FieldSymbol) -> Bool => cyclicGlobals.contains(field) || embeddingGlobals.contains(field)
+
+    /// Whether a global is one of a session's entry (ModuleSymbol.sessionEntry).
+    static fn isSessions(_ field: FieldSymbol) -> Bool {
+        var at: Symbol? = field
+        while let here = at {
+            let unit = here as? ModuleSymbol ?? (here as? ExtensionSymbol)?.declaringModule
+            if let declaring = unit {
+                return declaring.sessionEntry > 0
+            }
+
+            at = here.containingSymbol
+        }
+
+        return false
     }
 
     /// Whether a global's initial value is an '#embed' and nothing else:
@@ -365,6 +435,25 @@ extension SilGen {
         }
 
         return builtin.nameToken.name == "embed"
+    }
+
+    /// Whether a global's initial value has an '#embed' anywhere in it: told
+    /// from the declaration, as every unit has it.
+    static fn embeds(_ field: FieldSymbol) -> Bool {
+        guard let declared = field.declarations.first, let written = FieldDeclarationSyntax.cast(declared)?.declarator.initializer?.value else {
+            return false
+        }
+
+        var pending = [written.node]
+        while let node = pending.popLast() {
+            if let builtin = BuiltinExpressionSyntax.cast(node), builtin.nameToken.name == "embed" {
+                return true
+            }
+
+            pending.append(contentsOf: node.childNodes)
+        }
+
+        return false
     }
 
     /// Whether the symbol is declared in a module of the standard library,
@@ -419,6 +508,12 @@ extension SilGen {
         let target = BoundFieldAccess(initial.syntax, none, global.field)
         let assignment = BoundExpressionStatement(initial.syntax, BoundAssignment(initial.syntax, target, initial))
         let own = SilFunction(SilGen.globalInitPrefix + global.name, unitType)
+        if SilGen.isSessions(global.field) {
+            // An entry's value is what this makes: a trap in it, or in a
+            // closure of it, is said with its place, and can be caught.
+            own.sourceFile = global.model.tree.path
+        }
+
         FunctionLowering(self, .synthesized(SilGen.globalInitPrefix + global.name, container), own, textOf(global.model.tree), .empty)
             .lower(BoundBlock(initial.syntax, [], [assignment]))
         own.removeUnreachableBlocks()
@@ -450,7 +545,7 @@ extension SilGen {
     }
 
     public fn globalOf(_ field: FieldSymbol) -> (name: String, type: SilType)? {
-        if globalsByField[field] == none && otherGlobals.remove(field) {
+        if globalsByField[field] == none && (otherGlobals.remove(field) || literalLet(field) != none) {
             _ = declareGlobal(field)
         }
 
@@ -483,15 +578,13 @@ extension SilGen {
         }
 
         let ordered = orderGlobals()
-        if lazyGlobals {
-            cyclicGlobals = Set()
-        } else if unit != none, let first = ordered.first(where: { cyclicGlobals.contains($0.field) }) {
+        if unit != none, let first = ordered.first(where: { cyclicGlobals.contains($0.field) && !embeddingGlobals.contains($0.field) }) {
             // Each unit reads the program's own without a check, and only
             // this one knows that one of these is checked: the whole does.
             unsupported(first.field.declarations[0], "'\(SilGen.globalName(first.field))', whose initial value may need itself, compiled separately")
         }
 
-        for global in ordered where cyclicGlobals.contains(global.field) {
+        for global in ordered where cyclicGlobals.contains(global.field) && !embeddingGlobals.contains(global.field) {
             silModule.lazyGlobals.insert(global.name)
             lowerFirstUse(global)
         }
@@ -508,9 +601,14 @@ extension SilGen {
         let unit = FunctionType([], .unit)
         var statements: BoundStatement[] = []
         for global in ordered {
+            // Reached when something reaches it, and not before.
+            if embeddingGlobals.contains(global.field) && !startShows(global.field, global.model) {
+                continue
+            }
+
             // One that may need itself is set up through its token, in place
             // of its value: 'FunctionLowering.discarded' lowers it so.
-            if isGivenConstant(global.field) || cyclicGlobals.contains(global.field) {
+            if isGivenConstant(global.field) || throughToken(global.field) {
                 let target = BoundFieldAccess(syntax, none, global.field)
                 statements.append(BoundExpressionStatement(syntax, BoundAssignment(syntax, target, target)))
                 continue
@@ -527,26 +625,6 @@ extension SilGen {
             }
         }
 
-        // A session's globals are set up one at a time, as each is reached,
-        // and outlive the program: nothing destroys them at its end.
-        if lazyGlobals {
-            for global in globalFields {
-                guard let initial = global.model.getFieldInitializer(global.field) else {
-                    continue
-                }
-
-                let target = BoundFieldAccess(initial.syntax, none, global.field)
-                let assignment = BoundExpressionStatement(initial.syntax, BoundAssignment(initial.syntax, target, initial))
-                let own = SilFunction(SilGen.globalInitPrefix + global.name, unit)
-                FunctionLowering(self, initFor, own, textOf(global.model.tree), .empty).lower(BoundBlock(initial.syntax, [], [assignment]))
-                own.removeUnreachableBlocks()
-                makeImmortal(own, [global.field])
-                _ = silModule.add(own)
-            }
-
-            return
-        }
-
         let source = textOf(globalFields[0].model.tree)
         let initFunction = SilFunction(SilGen.globalsInit, unit)
         writingGlobals = true
@@ -555,7 +633,7 @@ extension SilGen {
         initFunction.removeUnreachableBlocks()
         startGlobals(initFunction)
         var orderedFields: FieldSymbol[] = []
-        for global in ordered where !cyclicGlobals.contains(global.field) {
+        for global in ordered where !throughToken(global.field) {
             orderedFields.append(global.field)
         }
 
@@ -568,7 +646,7 @@ extension SilGen {
         while i >= 0 {
             let global = globalsByField[ordered[i].field]!
             // An immortal global's objects are never released.
-            if !global.type.isTrivial && !ordered[i].field.isImmortal && !cyclicGlobals.contains(ordered[i].field) {
+            if !global.type.isTrivial && !ordered[i].field.isImmortal && !throughToken(ordered[i].field) {
                 _ = entryBlock.append(DestroyAddrInst(entryBlock.append(GlobalAddrInst(global.name, global.type))))
             }
 
@@ -1042,8 +1120,10 @@ extension SilGen {
             return none
         }
 
-        // ... or to its subscript, which does too.
-        if let indexer = container as? FunctionSymbol, indexer.functionKind == .Subscript {
+        // ... or to its subscript, which does too. Not a closure or a local
+        // function of one written '=> e', which is in the subscript itself
+        // and has no 'self' of its own (#1736).
+        if symbol.functionKind == .Accessor, let indexer = container as? FunctionSymbol, indexer.functionKind == .Subscript {
             return SilGen.owner(indexer)
         }
 
@@ -1215,7 +1295,7 @@ extension SilGen {
 
         // '@polymorphic': the one instance, whatever the types, for a call
         // that passes its arguments as that instance takes them.
-        if polymorphic && symbol.isPolymorphic, let single = polymorphicInstance(symbol, at) {
+        if polymorphic && SilGen.servesInBoxes(symbol), let single = polymorphicInstance(symbol, at) {
             return single
         }
 
@@ -1425,14 +1505,27 @@ extension SilGen {
     /// Whether a call, made while lowering the current instance, would ask
     /// for a copy of a generic function that is one of an endless series:
     /// polymorphic recursion, which the function compiled once serves
-    /// instead (#650). Not for a '@polymorphic' function, whose one
-    /// instance serves every type already.
+    /// instead (#650). Not for a '@polymorphic' function whose one instance
+    /// serves every type already.
     public fn growsWithoutEnd(_ symbol: FunctionSymbol, _ given: TypeSubstitution) -> Bool {
-        if symbol.isPolymorphic || loweringInstance == none {
+        if SilGen.servesInBoxes(symbol) || loweringInstance == none {
             return false
         }
 
         return endlessInstances(symbol, SilGen.withAssociatedTypes(symbol, given))?.grows ?? false
+    }
+
+    /// Whether a '@polymorphic' function's one instance takes its values in
+    /// boxes, 'any P' standing for each type parameter: where 'any P' is
+    /// itself a type that conforms to P. A static member or an initialiser
+    /// that P requires is of the type and not of a value of it, which a box
+    /// may not even be there for: such a function is compiled once as code
+    /// that opens a Type is, given the type's metadata and tables (#1701).
+    static fn servesInBoxes(_ symbol: FunctionSymbol) -> Bool {
+        return symbol.isPolymorphic && symbol.typeParameters.allSatisfy({ parameter in
+            let constraint = parameter.constraints.count == 1 ? parameter.constraints[0] : CompositionTypeSymbol(parameter.constraints)
+            return Conversions.whyNotItself(ExistentialTypeSymbol(constraint), constraint) == none
+        })
     }
 
     /// The function and the existentials of an instance that serves every
@@ -2323,4 +2416,41 @@ extension SilGen {
 
         return owner.construct(arguments)
     }
+}
+
+/// What the functions an initial value calls run, for telling whether making
+/// it does more than make it.
+final class ProgramBodies: RunBodies {
+    unowned let generator: SilGen
+
+    init(_ generator: SilGen) {
+        self.generator = generator
+    }
+
+    public fn bodies(of function: FunctionSymbol) -> BoundNode[]? {
+        if let body = generator.bodyRun(by: function) {
+            return [body]
+        }
+
+        // A memberwise initialiser and the like: no code but its type's
+        // initial values, which making the type has walked.
+        return function.functionKind == .Initializer && function.isSynthesized ? [] : none
+    }
+
+    public fn initialValues(of type: NamedTypeSymbol) -> BoundNode[] => generator.initialValuesRun(type)
+
+    public fn accessors(of field: FieldSymbol) -> FunctionSymbol[] {
+        var found: FunctionSymbol[] = []
+        if let getter = generator.getterOf(field) {
+            found.append(getter)
+        }
+
+        if let setter = generator.setterOf(field) {
+            found.append(setter)
+        }
+
+        return found
+    }
+
+    public fn overriding(_ function: FunctionSymbol) -> FunctionSymbol[] => generator.mayRun(function, function.name, function.parameters.count)
 }

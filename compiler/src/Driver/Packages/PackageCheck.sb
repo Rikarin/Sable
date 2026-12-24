@@ -69,22 +69,22 @@ extension PackageBuilder {
     /// dev-dependencies' libraries, then its 'tests/' and 'benches/' files
     /// (or those of the directories given) and what was generated for them.
     /// PackageBuilder.TestProgram.
-    static fn testProgram(_ graph: PackageGraph, _ memberName: String, _ generated: GeneratedSources, optimise: Bool = false, target: NativeTarget? = none, directories: String[] = PackageBuilder.harnessDirectories) throws(PackageError) -> SourceFile[] {
+    static fn testProgram(_ graph: PackageGraph, _ memberName: String, _ generated: GeneratedSources, optimise: Bool = false, directories: String[] = PackageBuilder.harnessDirectories) throws(PackageError) -> SourceFile[] {
         var trees: SourceFile[] = []
         for pkg in graph.closure(memberName, dev: true) {
             for file in graph.librarySources(pkg) {
-                trees.append(try PackageBuilder.parse(graph, pkg, file, optimise, target))
+                trees.append(try PackageBuilder.parse(graph, pkg, file, optimise))
                 for path in generated.forOrigin(file) {
-                    trees.append(try PackageBuilder.parse(graph, pkg, path, optimise, target))
+                    trees.append(try PackageBuilder.parse(graph, pkg, path, optimise))
                 }
             }
         }
 
         let own = graph.packages[memberName]!
         for file in PackageBuilder.testFiles(own.pkg, directories) {
-            trees.append(try PackageBuilder.parse(graph, own, file, optimise, target))
+            trees.append(try PackageBuilder.parse(graph, own, file, optimise))
             for path in generated.forOrigin(file) {
-                trees.append(try PackageBuilder.parse(graph, own, path, optimise, target))
+                trees.append(try PackageBuilder.parse(graph, own, path, optimise))
             }
         }
 
@@ -133,6 +133,7 @@ extension PackageBuilder {
             }
 
             GlobalOptions.status("    Checking \(PackageBuilder.describe(graph.packages[member.name]!, workspace))")
+            graph.reads = PackageReads()
             let generated = PackageGenerators.run(graph, member.name, optimise: false, timings: timings)
             if !generated.errors.isEmpty || !generated.warnings.isEmpty {
                 CheckCommand.write(generated.errors)
@@ -145,7 +146,7 @@ extension PackageBuilder {
                 }
             }
 
-            let (errors, warnings) = try PackageBuilder.checkMember(workspace, graph, member, generated, request.target, timings)
+            let (errors, warnings) = try PackageBuilder.checkMember(workspace, graph, member, generated, timings)
             let output = BuildTimings.start(timings)
             PackageBuilder.writeOnce(errors, warnings, &reported)
             BuildTimings.end(timings, "output", output)
@@ -173,7 +174,7 @@ extension PackageBuilder {
     /// itself is answered by that. One that may is checked by itself, as is
     /// each where the whole has an error: a library that uses a name only a
     /// test declares does not compile.
-    static fn checkMember(_ workspace: Workspace, _ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, _ target: NativeTarget?, _ timings: BuildTimings?) throws(PackageError) -> (errors: String[], warnings: String[]) {
+    static fn checkMember(_ workspace: Workspace, _ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, _ timings: BuildTimings?) throws(PackageError) -> (errors: String[], warnings: String[]) {
         // With the dev-dependencies' generators, which may say that the
         // tests are wrong: the rest is checked without them.
         var tests: GeneratedSources? = none
@@ -188,9 +189,13 @@ extension PackageBuilder {
         // than worked out again.
         let lints = member.manifest.lints.configuration
         var started = BuildTimings.start(timings)
-        let plan = try PackageLints.of(graph, member, generated, tests: tests, target: target)
+        graph.reads?.forgetNodes()
+        let plan = try PackageLints.of(graph, member, generated, tests: tests)
         BuildTimings.end(timings, "read", started)
         if plan.together.files.isEmpty {
+            // Such as lib/, whose files are the toolchain's and no
+            // package's: a check that looked at nothing says so (#1709).
+            GlobalOptions.status("    Nothing to check: package '\(member.name)' has no src/, tests/ or benches/ files (\(member.directory)); 'sable check .' checks the files of a folder")
             return (errors: found, warnings: [])
         }
 
@@ -203,12 +208,12 @@ extension PackageBuilder {
         }
 
         let alone = plan.apart.map { "\($0.files[0].path):\($0.linted.map { $0.path }.joined(separator: ","))" }.joined(separator: ";")
-        let key = ResultCache.key(all, "check|\(target?.triple ?? "host")|\(lints.fingerprint)|\(plan.together.linted.map { $0.path }.joined(separator: ","))|\(alone)")
+        let key = ResultCache.key(all, "check|\(graph.builds?.triple ?? "host")|\(lints.fingerprint)|\(plan.together.linted.map { $0.path }.joined(separator: ","))|\(alone)")
         let cached = Path.join(Path.join(workspace.targetDirectory, "check"), ResultCache.fileName(member.name) + ".json")
         let hit = found.isEmpty ? ResultCache.read(cached, key) : none
         BuildTimings.end(timings, "result cache", started)
         let fieldsPath = cached + ".key"
-        let fields = ResultCache.fields(all, "\(target?.triple ?? "host")", lints.fingerprint)
+        let fields = ResultCache.fields(all, "\(graph.builds?.triple ?? "host")", lints.fingerprint)
         if BuildSteps.current.isShown {
             let described = "\(member.name) check"
             BuildSteps.current.looked(hit != none
@@ -220,8 +225,12 @@ extension PackageBuilder {
             return known
         }
 
+        // Those not parsed for the generators, several at a time.
         started = BuildTimings.start(timings)
-        let targets = try PackageLints.targets(graph, member, generated, tests: tests, target: target)
+        SourceFile.parseAll(all)
+        BuildTimings.end(timings, "parse", started)
+        started = BuildTimings.start(timings)
+        let targets = try PackageLints.targets(graph, member, generated, tests: tests)
         BuildTimings.end(timings, "read", started)
         var whole = {
             let together = plan.together.unread()
@@ -342,12 +351,11 @@ extension PackageBuilder {
     /// 'levels', the command line's, over those. With 'check', says what it
     /// would change instead, and fails if anything. The exit code.
     /// PackageBuilder.Fix.
-    static fn fix(_ workspace: Workspace, _ given: BuildRequest, _ check: Bool, _ levels: (name: String, level: LintLevel)[] = []) throws(PackageError) -> Int {
-        let request = try PackageBuilder.withMinimumOs(workspace, given)
+    static fn fix(_ workspace: Workspace, _ request: BuildRequest, _ check: Bool, _ levels: (name: String, level: LintLevel)[] = []) throws(PackageError) -> Int {
         let graph = try PackageBuilder.resolve(workspace, request)
         var failed = false
         for member in try PackageBuilder.selected(workspace, request.packageNames) {
-            failed = !(try PackageBuilder.fixMember(workspace, graph, member, check, levels, target: request.target)) || failed
+            failed = !(try PackageBuilder.fixMember(workspace, graph, member, check, levels)) || failed
         }
 
         return failed ? 1 : 0
@@ -372,7 +380,7 @@ extension PackageBuilder {
         return failed ? 1 : 0
     }
 
-    static fn fixMember(_ workspace: Workspace, _ graph: PackageGraph, _ member: LocalPackage, _ check: Bool, _ levels: (name: String, level: LintLevel)[], target: NativeTarget? = none, only named: String[]? = none) throws(PackageError) -> Bool {
+    static fn fixMember(_ workspace: Workspace, _ graph: PackageGraph, _ member: LocalPackage, _ check: Bool, _ levels: (name: String, level: LintLevel)[], only named: String[]? = none) throws(PackageError) -> Bool {
         Lines.error("    Fixing \(PackageBuilder.describe(graph.packages[member.name]!, workspace))")
         let generated = PackageLints.generated(graph, member)
         for sources in [generated.library, generated.tests] {
@@ -394,8 +402,8 @@ extension PackageBuilder {
 
         let configuration = member.manifest.lints.configuration.with(levels)
         var clean = true
-        _ = try PackageLints.visit(graph, member, generated, target: target, only: named) { (parse, trial) in
-            guard let code = LintFixer.run(parse, { paths[$0.path]! }, configuration, check, toError: true, trial: trial) else {
+        _ = try PackageLints.visit(graph, member, generated, only: named) { (parse, trial) in
+            guard let code = LintFixer.run(parse, { paths[$0.path]! }, configuration, check, target: graph.builds, toError: true, trial: trial) else {
                 return false
             }
 

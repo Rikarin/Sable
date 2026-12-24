@@ -152,41 +152,6 @@ static const uint8_t *skip_value(const SableInlineLayout *layout, const uint8_t 
     return q;
 }
 
-// The empty value's size: zero counts, and so on down — worked out by the compiler.
-static int64_t empty_size(const SableInlineLayout *layout) {
-    return layout->empty_size;
-}
-
-uint8_t *sable_inline_field(const SableInlineLayout *layout, uint8_t *p, int32_t slot) {
-    if (layout->slots[slot].offset >= 0) {
-        return p + layout->slots[slot].offset;
-    }
-
-    const uint8_t *q = p + layout->prefix;
-    for (int32_t i = 0; i < slot; i++) {
-        if (layout->slots[i].offset < 0) {
-            q = skip_slot(&layout->slots[i], q);
-        }
-    }
-
-    return (uint8_t *)q;
-}
-
-int64_t sable_inline_count(const SableInlineSlot *s, const uint8_t *array) {
-    const uint8_t *elements;
-    return array_count(s, array, &elements);
-}
-
-uint8_t *sable_inline_first(const SableInlineSlot *s, uint8_t *array) {
-    const uint8_t *elements;
-    array_count(s, array, &elements);
-    return (uint8_t *)elements;
-}
-
-uint8_t *sable_inline_next(const SableInlineSlot *s, uint8_t *element) {
-    return (uint8_t *)skip_element(s, element);
-}
-
 uint8_t *sable_inline_at(const SableInlineSlot *s, uint8_t *array, int64_t index) {
     const uint8_t *elements;
     int64_t count = array_count(s, array, &elements);
@@ -206,14 +171,14 @@ static SableBlock *new_block(int64_t length, int64_t capacity) {
 }
 
 SableBlock *sable_inline_new(const SableInlineLayout *layout) {
-    int64_t size = empty_size(layout);
+    int64_t size = layout->empty_size;
     return new_block(size, size);
 }
 
 // A block in the caller's frame, with room for 'capacity' bytes; one that
 // outgrows it is copied to the heap, as a shared one is.
 SableBlock *sable_inline_new_stack(void *memory, const SableInlineLayout *layout, int64_t capacity) {
-    int64_t size = empty_size(layout);
+    int64_t size = layout->empty_size;
     if (size > capacity) {
         return sable_inline_new(layout);
     }
@@ -424,22 +389,8 @@ static SableBlock *splice_block(SableBlock **slot, const SableInlineLayout *layo
     return block;
 }
 
-// True when a value of the layout can hold a relative reference — worked out by the compiler.
-static bool layout_has_references(const SableInlineLayout *layout, int depth) {
-    (void)depth;
-    return layout->references != 0;
-}
-
-void sable_inline_append_at(SableBlock **slot, const SableInlineLayout *root, const SableInlineSlot *s,
-    uint8_t *array, const uint8_t *end, const uint8_t *element, int64_t size);
-
-void sable_inline_append(SableBlock **slot, const SableInlineLayout *root, const SableInlineSlot *s,
-    uint8_t *array, const uint8_t *element, int64_t size) {
-    sable_inline_append_at(slot, root, s, array, skip_slot(s, array), element, size);
-}
-
-// As sable_inline_append, with where the array ends already found: the
-// compiler's own walker, specialised to the layout, finds it.
+// The element added to the array, whose end the compiler's own walker,
+// specialised to the layout, has found.
 void sable_inline_append_at(SableBlock **slot, const SableInlineLayout *root, const SableInlineSlot *s,
     uint8_t *array, const uint8_t *array_end, const uint8_t *element, int64_t size) {
     int64_t at = array - (*slot)->bytes;
@@ -467,7 +418,7 @@ void sable_inline_append_at(SableBlock **slot, const SableInlineLayout *root, co
     }
 
     // An element that may hold references of its own makes the block one that may.
-    if (s->element_kind == INLINE_STRUCT && layout_has_references(s->layout, 0)) {
+    if (s->element_kind == INLINE_STRUCT && s->layout->references != 0) {
         block->header.flags |= SABLE_LINKED;
     }
 

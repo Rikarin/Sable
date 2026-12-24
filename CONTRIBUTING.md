@@ -6,7 +6,8 @@ tools. For using Sable, start with the [README](README.md).
 ## Building and testing
 
 The compiler is written in Sable, in [compiler/](compiler/) (#496), and is
-built by a released `sable`. You need Python 3 and `clang` (`$CC` if set);
+built by a released `sable`. You need Python 3, and `clang` (`$CC` if set)
+once `runtime/` differs from the release's and for the tests with C sources;
 the debugger tests need `lldb`. No .NET.
 
 ```bash
@@ -204,6 +205,10 @@ and with `agree: interpret` in the interpreter too. What keeps it quicker:
   its own file of a library module has the whole library checked with it,
   as before; `SABLE_CHECK_LIBRARY=1` does that for every program, to compare
   against.
+- **Both ways of checking a package.** `sable check` checks a large package's
+  modules each by itself, against the interfaces of what it imports
+  (`ModuleChecks`, docs/05 §5.4), and any other whole; `SABLE_CHECK_MODULES=1`
+  checks any package of two modules the first way, and `=0` none, to compare.
 - **Both ways of declaring the library.** A build against the cache takes the
   standard library's declarations from its entry rather than its source
   (docs/05 §5.4, "Declarations from the interface").
@@ -354,7 +359,10 @@ and never to change the tree.
 `sable dump tree <file.sb>` prints the syntax tree, every node, token and
 trivia, including the missing tokens and skipped text error recovery
 produces; `sable dump tokens` the tokens. `--emit sil` and `--emit llvm-ir`
-print what a file lowers to (`sable build <file.sb> --emit sil`).
+print what a file lowers to (`sable build <file.sb> --emit sil`), and
+`--function <name>` one function of it: of a file or a package, `sable dump
+sil -p <member> --function <name>`; of the tests, `sable test --emit sil
+--function <name>`.
 
 ## Fuzzing
 

@@ -515,6 +515,20 @@ fn aBuildForSpeedAlignsItsCode(_ level: String, _ aligns: Bool, _ attributes: St
     expect(NativeBuild.alignmentLinkFlags(options, .Linux, []).isEmpty)
 }
 
+/// Apple's arm64 alone has two instruction selectors that place a small
+/// argument on the stack differently: a link that optimises is told to use
+/// the one everything else is compiled with (#1760).
+@test
+fn aLinkForApplesArm64MakesNoCodeByGlobalISel() {
+    for lto in [["-flto"], ["-flto=thin"]] {
+        expect(NativeBuild.selectionLinkFlags(.of("arm64-apple-macos"), lto) == ["-Wl,-mllvm,-global-isel=0"])
+        expect(NativeBuild.selectionLinkFlags(.of("x86_64-apple-macos"), lto).isEmpty)
+        expect(NativeBuild.selectionLinkFlags(.of("aarch64-unknown-linux-gnu"), lto).isEmpty)
+    }
+
+    expect(NativeBuild.selectionLinkFlags(.of("arm64-apple-macos"), []).isEmpty)
+}
+
 let shapesSource = """
     module Shapes
 
@@ -677,6 +691,53 @@ fn emittedUnits(_ files: String[]) -> String[] {
     }
 
     return units
+}
+
+/// A program built for hot reload whose units cannot be compiled apart, or do
+/// not link, is a failure that says why: compiled whole it would have no table
+/// of its functions, and refuse every patch as it runs.
+@test
+fn aHotProgramIsNeverCompiledWhole() {
+    var settings = BuildSettings("dev", false, none, true)
+    settings.hotManifest = "sable-plugin 1\n"
+    let sources = ProgramSources([], [], { _ in ParseOptions(targetOs: NativeTarget.host.os, targetArch: NativeTarget.host.arch) })
+    let outcome = IncrementalBuild.fallBack("the units did not link", "undefined symbol: a", sources, settings, "", BuildCache("", identity: "a"), none, BuildSteps.current.program())
+    expect(!outcome.succeeded)
+    expect(outcome.kind == "failed")
+    expect(outcome.errors == ["the units did not link:\nundefined symbol: a"])
+}
+
+/// What registers a unit's describers is named by what it registers and not
+/// by the order it was lowered in: two builds that make one library's entry at
+/// once may lower it in different orders, and one's record is linked with the
+/// other's object.
+@test
+fn aUnitsDescribersAreNamedAlikeInWhateverOrderTheyWereLowered() {
+    let tree = parsedFile("a.sb", """
+        module Main
+        struct One { let a: Int }
+        struct Two { let b: Int }
+        fn nested<T>(_ value: T, _ depth: Int) -> String => depth == 0 ? "\\(value)" : nested([value], depth - 1)
+        fn both() -> String => nested(One { a: 1 }, 2) + nested(Two { b: 2 }, 2)
+        """)
+    let compilation = kept(compiledWithLibrary([tree]))
+    var names: String[] = []
+    for reversed in [false, true] {
+        let (silModule, _) = SilGen.lowerUnit(compilation, SilUnit({ $0 === tree }))
+        expect(silModule.describers.count > 1)
+        if reversed {
+            let made = silModule.describers
+            silModule.describers = [:]
+            for type in made.map({ $0.0 }).reversed() {
+                silModule.describers[type] = made[type]!
+            }
+        }
+
+        _ = LlvmEmitter.emit(silModule)
+        names.append(require(silModule.unit?.describers))
+    }
+
+    expect(names[0] == names[1])
 }
 
 /// A 'const' table of numbers (#768) is the same LLVM constant in each unit

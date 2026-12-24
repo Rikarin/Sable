@@ -407,7 +407,12 @@ struct UnitParts {
         text.append("\nexclusivity \(silModule.checkExclusivity) arc \(silModule.checkArc) fields \(silModule.fieldDescriptors) deny-reflection \(silModule.denyReflection)")
         text.append(" unspecialised \(silModule.unspecialisedGenerics) library \(silModule.isLibrary) entry \(silModule.entryPoint ?? "")\n")
         var tables: String[] = []
-        for (name, value) in silModule.constantTables {
+        var named = Set<String>()
+        for global in silModule.globals {
+            named.insert(global.name)
+        }
+
+        for (name, value) in silModule.constantTables where named.contains(name) {
             tables.append("table \(name) \(value)")
         }
 
@@ -615,11 +620,35 @@ struct UnitParts {
         return (parts: parts, problem: none)
     }
 
+    /// A library's unit of a dev build, after its SIL passes, written in the
+    /// parts 'groups' gives, the shared one first (docs/05 §5.4, "Libraries
+    /// compiled optimised"): how it is split hangs on its code alone, never
+    /// on how many are compiled at once. None, for one too small to split.
+    static fn emitLibrary(_ silModule: SilModule, _ name: String, debugDirectory: String?, target: NativeTarget, sources: Dictionary<String, String>?) -> EmittedIr[] {
+        LlvmEmitter.prepareParts(silModule)
+        let groups = UnitParts.groups(silModule, size: UnitParts.optimisedSize, most: UnitParts.optimisedMost)
+        let facts = ModuleFacts(silModule)
+        var made: EmittedIr[] = []
+        for group in groups {
+            var own = Set<String>()
+            for function in group.functions {
+                own.insert(function.name)
+            }
+
+            var part = EmitPart(group.file, own, copies: Set(UnitParts.copies(silModule, group.functions, own, facts)))
+            part.anchor = "sable.unit.\(name)"
+            made.append(LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target, optimised: true, sources: sources, part: part, facts: facts))
+        }
+
+        return made
+    }
+
     /// Each part written ('emit') compiled to its object, on 'pool',
     /// and its marker written once it is, naming for the shared part the
     /// unit's describers' registration: every part's key and object, in
-    /// order, those kept among them.
-    static fn compile(_ parts: (part: UnitPart, ir: EmittedIr?)[], _ context: UnitPartsContext, describers: String?, _ native: NativeOptions, _ packageName: String, _ name: String, _ pool: CodegenPool) -> (keys: String[], paths: String[]) {
+    /// order, those kept among them. 'fuzzing': a fuzz harness's, compiled
+    /// for the engine in place of as 'native' says.
+    static fn compile(_ parts: (part: UnitPart, ir: EmittedIr?)[], _ context: UnitPartsContext, describers: String?, _ native: NativeOptions, _ packageName: String, _ name: String, _ pool: CodegenPool, fuzzing: FuzzEngine? = none) -> (keys: String[], paths: String[]) {
         let objects = pool.unit(packageName, name, objects: parts.count(where: { $0.ir != none }))
         var keys: String[] = []
         var paths: String[] = []
@@ -637,7 +666,7 @@ struct UnitParts {
             let said = lines.joined(separator: "\n")
             let partName = part.file.isEmpty ? name : "\(name) \(part.file)"
             pool.start(partName, objects, library: false) {
-                let made = LlvmCompile.compile(partModule, object, native, unit: partName)
+                let made = fuzzing.map({ FuzzBuild.compileHarness(partModule, object, $0, part: partName) }) ?? LlvmCompile.compile(partModule, object, native, unit: partName)
                 if made.succeeded {
                     _ = try? File.write(marker, said + "\n")
                 }

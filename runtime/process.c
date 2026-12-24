@@ -464,8 +464,8 @@ static void process_record_write(void *context, const ProcessRecord *record) {
 // the numbers of a ProcessRecord, eight bytes each, and its name, path, user
 // and arguments, each its length (-1 for none) and its bytes. How many bytes
 // all of them take, which were written only if they fit; or -1 where the
-// system lists none. (Integers alone, so that it may be '@builtin' once the
-// pinned release calls the runtime's functions by name, #751.)
+// system lists none. (Integers alone, so that the library's '@builtin' of it
+// needs no entry in the compiler's table.)
 int64_t sable_process_list(int64_t id, int64_t buffer, int64_t capacity) {
     ProcessWriter writer = { (uint8_t *)(intptr_t)buffer, capacity < 0 ? 0 : capacity, 0 };
     if (processes_list(id, process_record_write, &writer) < 0) {

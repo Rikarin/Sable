@@ -297,6 +297,163 @@ let manifest = Package {
     targets: [.executable("interop", path: "a-struct-goes-whole-on-the-stack-when-the-registers-run-out.sb")],
     build: .script("build.sb", allowExec: ["clang", "llvm-ar", "ar"]),
 }
+//=== a-wide-integer-crosses-as-cs-int128
+//@ steps
+//@ requires: clang
+// I128 and U128 are clang's '__int128' (#1311): a register pair where two are
+// left, else whole on the stack, the one left free for what follows; through a
+// copy on Windows' x64, and returned in xmm0 there. In structs, through a
+// function pointer and called from C too. Built as a package whose build script
+// compiles side.c with clang, on Linux with GCC: clang before 20 kept the free
+// register from what follows on x64, against the ABI and GCC.
+sable run -q
+sable run -q --release
+//--- src/main.sb
+module Main
+
+import Sable.Interop
+
+struct One {
+    v: I64
+}
+
+struct Wide {
+    w: I128
+}
+
+struct Mixed {
+    tag: I64
+    w: U128
+}
+
+@extern("c")
+fn c_spill(_ a: I64, _ b: I64, _ c: I64, _ d: I64, _ e: I64, _ x: I128, _ s: One, _ y: U128, _ z: I32) -> I64
+
+@extern("c")
+fn c_exact(_ a: I64, _ b: I64, _ c: I64, _ d: I64, _ x: I128, _ s: One) -> I128
+
+@extern("c")
+fn c_half(_ x: U128) -> U128
+
+@extern("c")
+fn c_wide(_ a: I32, _ w: Wide) -> Wide
+
+@extern("c")
+fn c_last(_ a: I64, _ b: I64, _ c: I64, _ d: I64, _ e: I64, _ f: I64, _ g: I64, _ w: Wide, _ z: I64) -> I64
+
+@extern("c")
+fn c_mixed(_ m: Mixed) -> Mixed
+
+@extern("c")
+fn c_calls_back() -> I32
+
+@extern("c")
+unsafe fn c_through(_ f: CFunction<(I64, I128) -> I128>, _ x: I128) -> I128
+
+@export("sable_spill")
+fn spill(_ a: I64, _ b: I64, _ c: I64, _ d: I64, _ e: I64, _ x: I128, _ s: One, _ y: U128, _ z: I32) -> I64 {
+    return a + b * 2 + c * 3 + d * 4 + e * 5 + I64(x / 1_000_000_000_000_000_000_000) * 100 + s.v * 10_000 + I64(y >> 100) * 1_000_000 + I64(z) * 100_000_000
+}
+
+@export("sable_twice")
+fn twice(_ x: I128) -> I128 {
+    return x * 2
+}
+
+@export("sable_wide")
+fn wide(_ a: I32, _ w: Wide) -> Wide {
+    return Wide(w: w.w - I128(a))
+}
+
+@export("sable_mixed")
+fn mixed(_ m: Mixed) -> Mixed {
+    return Mixed(tag: m.tag + 1, w: m.w << 1)
+}
+
+fn main() {
+    let big: I128 = -7_000_000_000_000_000_000_000
+    let top: U128 = 9 << 100
+    print(c_spill(1, 2, 3, 4, 5, big, One(v: 8), top, 6))
+    print(spill(1, 2, 3, 4, 5, big, One(v: 8), top, 6))
+    print(c_exact(1, 2, 3, 4, big, One(v: 8)))
+    print(c_half(U128.max))
+    print(c_wide(3, Wide(w: big)).w)
+    print(c_last(1, 2, 3, 4, 5, 6, 7, Wide(w: 80), 9))
+    let m = c_mixed(Mixed(tag: 4, w: top))
+    print("\(m.tag) \(m.w == top + 4)")
+    let minus: CFunction<(I64, I128) -> I128> = cFunction((a, x) => x * I128(a) - 1)
+    print(unsafe { c_through(minus, big) })
+    print(c_calls_back())
+}
+//--- side.c
+#include <stdint.h>
+typedef __int128 I;
+typedef unsigned __int128 U;
+typedef struct { int64_t v; } One;
+typedef struct { I w; } Wide;
+typedef struct { int64_t tag; U w; } Mixed;
+int64_t sable_spill(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, I x, One s, U y, int32_t z);
+I sable_twice(I x);
+Wide sable_wide(int32_t a, Wide w);
+Mixed sable_mixed(Mixed m);
+#define BIG ((I)-7000000000000 * 1000000000)
+int64_t c_spill(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, I x, One s, U y, int32_t z) {
+    return a + b * 2 + c * 3 + d * 4 + e * 5 + (int64_t)(x / ((I)1000000000000 * 1000000000)) * 100 + s.v * 10000 + (int64_t)(y >> 100) * 1000000 + z * (int64_t)100000000;
+}
+I c_exact(int64_t a, int64_t b, int64_t c, int64_t d, I x, One s) { return x + a + b + c + d + s.v; }
+U c_half(U x) { return x / 2; }
+Wide c_wide(int32_t a, Wide w) { w.w += a; return w; }
+int64_t c_last(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, Wide w, int64_t z) {
+    return a + b + c + d + e + f + g * 100 + (int64_t)w.w * 1000 + z * 1000000;
+}
+Mixed c_mixed(Mixed m) { m.w += m.tag; m.tag *= 10; return m; }
+I c_through(I (*f)(int64_t, I), I x) { return f(3, x) + 1; }
+// How many of the five came back right.
+int32_t c_calls_back(void) {
+    One s = { 8 };
+    U top = (U)9 << 100;
+    Wide w = { BIG };
+    Mixed m = { 4, top };
+    int32_t right = sable_spill(1, 2, 3, 4, 5, BIG, s, top, 6) == c_spill(1, 2, 3, 4, 5, BIG, s, top, 6);
+    right += sable_twice(BIG) == BIG * 2;
+    right += sable_wide(3, w).w == BIG - 3;
+    Mixed n = sable_mixed(m);
+    right += n.tag == 5;
+    right += n.w == top << 1;
+    return right;
+}
+//--- build.sb
+module Build
+
+import Sable.IO
+import Sable.Process
+
+// The C side, compiled (-O2) and archived for the link.
+fn main() {
+    let outDir = Environment.variable("OUT_DIR")!
+    let windows = Environment.variable("SABLE_TARGET_OS") == "windows"
+    let compiler = Environment.variable("SABLE_TARGET_OS") == "linux" ? "gcc" : "clang"
+    let object = Path.join(outDir, "side.o")
+    let compiled = try! Process.run(compiler, ["-O2", "-c", "side.c", "-o", object])
+    if !compiled.succeeded {
+        Console.writeErrorLine(compiled.errors)
+        let failed: Int? = none
+        print(failed!)
+    }
+    let archived = try! Process.run(windows ? "llvm-ar" : "ar", ["rcs", Path.join(outDir, windows ? "side.lib" : "libside.a"), object])
+    print(archived.succeeded ? "" : "sable:warning=ar failed")
+    print("sable:link-search=\(outDir)")
+    print("sable:link-lib=side")
+    print("sable:rerun-if-changed=side.c")
+}
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "interop",
+    version: "0.1.0",
+    build: .script("build.sb", allowExec: ["clang", "gcc", "llvm-ar", "ar"]),
+}
 //=== packed-and-aligned-structs-are-cs
 //@ run: run -q --release
 //@ no-file
@@ -1057,6 +1214,36 @@ fn main() {
 //=== each-target-passes-inline-arrays-as-its-c-x86_64-windows
 //@ source: inline-arrays-and-unions-cross-as-cs
 //@ run: dump ir --target x86_64-pc-windows-msvc {file}
+//@ view: grep ^declare .*@c_
+//@ check: clean
+//=== each-target-passes-wide-integers-as-its-c-x86_64-linux
+//@ source: a-wide-integer-crosses-as-cs-int128
+//@ run: dump ir --target x86_64-unknown-linux-gnu src/main.sb
+//@ view: grep ^declare .*@c_
+//@ check: clean
+//=== each-target-passes-wide-integers-as-its-c-aarch64-linux
+//@ source: a-wide-integer-crosses-as-cs-int128
+//@ run: dump ir --target aarch64-unknown-linux-gnu src/main.sb
+//@ view: grep ^declare .*@c_
+//@ check: clean
+//=== each-target-passes-wide-integers-as-its-c-aarch64-macos
+//@ source: a-wide-integer-crosses-as-cs-int128
+//@ run: dump ir --target aarch64-apple-darwin src/main.sb
+//@ view: grep ^declare .*@c_
+//@ check: clean
+//=== each-target-passes-wide-integers-as-its-c-x86_64-windows
+//@ source: a-wide-integer-crosses-as-cs-int128
+//@ run: dump ir --target x86_64-pc-windows-msvc src/main.sb
+//@ view: grep ^declare .*@c_
+//@ check: clean
+//=== each-target-passes-wide-integers-as-its-c-aarch64-windows
+//@ source: a-wide-integer-crosses-as-cs-int128
+//@ run: dump ir --target aarch64-pc-windows-msvc src/main.sb
+//@ view: grep ^declare .*@c_
+//@ check: clean
+//=== each-target-passes-wide-integers-as-its-c-wasm32
+//@ source: a-wide-integer-crosses-as-cs-int128
+//@ run: dump ir --target wasm32-wasi src/main.sb
 //@ view: grep ^declare .*@c_
 //@ check: clean
 //=== a-pointer-is-declared-as-cs-x86_64-linux

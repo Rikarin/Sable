@@ -55,6 +55,7 @@ public struct EscapeChecker {
         walker.frames.append(EscapeFrame(owner: function, escapes: false))
         walker.visit(body)
         walker.reportChangesInEscapingLocals()
+        walker.findLent()
     }
 
     /// A closure parameter that is not '@escaping': of a function, a closure
@@ -171,6 +172,15 @@ final class EscapeWalker {
     var reportedChanges: (parameter: ParameterSymbol, within: Symbol)[] = []
 
     var changesInLocals: ChangeInLocal[] = []
+
+    /// Closures and local functions with nothing around them that escapes,
+    /// or runs as a task, but the local functions given, themselves among
+    /// them.
+    var inLocals: (function: FunctionSymbol, locals: Symbol[])[] = []
+
+    /// Local functions used as values, or in a closure that escapes or runs
+    /// as a task.
+    var leavingLocals: Symbol[] = []
 
     init(_ diagnostics: Compiler.Syntax.DiagnosticBag) {
         self.diagnostics = diagnostics
@@ -300,6 +310,10 @@ final class EscapeWalker {
         frames.append(frame)
         if let function = frame.owner as? FunctionSymbol, !anyEscapesAfter(0) {
             function.isContainedClosure = true
+        }
+
+        if let function = frame.owner as? FunctionSymbol, frames.dropFirst(1).allSatisfy({ $0.isLocalFunction || !$0.escapes && !$0.isTask && !($0.owner as! FunctionSymbol).isTaskBody }) {
+            inLocals.append((function: function, locals: frames.dropFirst(1).filter({ $0.isLocalFunction }).map({ $0.owner })))
         }
 
         for child in node.children {
@@ -471,7 +485,12 @@ final class EscapeWalker {
         }
 
         var escapes = asValue
+        var leaves = asValue
         for frame in frames[(owner + 1)...] {
+            if !frame.isLocalFunction && (frame.escapes || frame.isTask || (frame.owner as! FunctionSymbol).isTaskBody) {
+                leaves = true
+            }
+
             if frame.isLocalFunction {
                 usedIn.append((used: function, user: frame.owner))
             } else if frame.escapes && !frame.isTask {
@@ -482,6 +501,32 @@ final class EscapeWalker {
         if escapes && !escapingLocals.contains(where: { $0 === function }) {
             escapingLocals.append(function)
         }
+
+        if leaves && !leavingLocals.contains(where: { $0 === function }) {
+            leavingLocals.append(function)
+        }
+    }
+
+    /// Adds what the local functions given use, which goes where they do.
+    fn usedToo(_ functions: inout Symbol[]) {
+        var next = 0
+        while next < functions.count {
+            let user = functions[next]
+            next += 1
+            for use in usedIn where use.user === user && !functions.contains(where: { $0 === use.used }) {
+                functions.append(use.used)
+            }
+        }
+    }
+
+    /// Marks the closures and local functions that cannot outlive the call.
+    fn findLent() {
+        usedToo(&leavingLocals)
+        for (function, locals) in inLocals where !locals.contains(where: { local in
+            self.leavingLocals.contains(where: { $0 === local })
+        }) {
+            function.isLentBorrowed = true
+        }
     }
 
     /// What a local function that escapes uses escapes with it.
@@ -490,15 +535,7 @@ final class EscapeWalker {
             return
         }
 
-        var next = 0
-        while next < escapingLocals.count {
-            let user = escapingLocals[next]
-            next += 1
-            for use in usedIn where use.user === user && !escapingLocals.contains(where: { $0 === use.used }) {
-                escapingLocals.append(use.used)
-            }
-        }
-
+        usedToo(&escapingLocals)
         for change in changesInLocals {
             if let escaping = change.within.first(where: { inner in
                 escapingLocals.contains(where: { $0 === inner })

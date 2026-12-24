@@ -115,15 +115,20 @@ struct Library {
     /// them once.
     static let symbolBytes: Mutex<Dictionary<String, U8[]>> = Mutex([:])
 
-    /// Where the symbols (LibrarySymbols) of the standard library's files
-    /// 'library' are kept for a compile of one program (Pipeline, the
-    /// generators' describer): '$SABLE_HOME/cache/library-symbols/<identity>/',
-    /// named as the record that they check cleanly is (LibraryCheck), by
-    /// their names, the target and the profile: 'library' is what
-    /// forProgram gives, the files the compiler carries. None where the
-    /// program declares in one of the library's modules (bringing a file
-    /// of its own), or the symbols are not to be used (LibrarySymbols.mode).
-    static fn symbolsPath(_ program: SourceFile[], _ library: SourceFile[], _ options: ParseOptions) -> String? {
+    /// The directory of the build cache the library's symbols are in.
+    static var symbolsDirectory: String => "library-symbols"
+
+    /// What the symbols (LibrarySymbols) of the standard library's files
+    /// 'library' are named by, kept for a compile of one program (Pipeline,
+    /// the generators' describer) in '$SABLE_HOME/cache/library-symbols/<identity>/'
+    /// or beside the compiler, as a release has them (LibraryCheck.kept):
+    /// as the record that they check cleanly is, by their names, the target
+    /// and the profile, and by the files' order, which the symbols are
+    /// written in and a program's imports give. 'library' is what forProgram gives, the files the
+    /// compiler carries. None where the program declares in one of the
+    /// library's modules (bringing a file of its own), or the symbols are
+    /// not to be used (LibrarySymbols.mode).
+    static fn symbolsName(_ program: SourceFile[], _ library: SourceFile[], _ options: ParseOptions) -> String? {
         if library.isEmpty || LibrarySymbols.mode != .Given {
             return none
         }
@@ -134,30 +139,49 @@ struct Library {
             }
         }
 
-        let directory = Path.join(Path.join(Path.join(NativeBuild.sableHome, "cache"), "library-symbols"), CompilerIdentity.current)
-        return Path.join(directory, LibraryCheck.lastingKey(library, [], options))
+        let paths = library.map { $0.path }.joined(separator: "\n")
+        return CacheKey.checksum("\(LibraryCheck.lastingKey(library, [], options))\n\(paths)")
     }
 
     /// The standard library's symbols for a compile of 'program' with its
     /// files 'library' (forProgram), where a compile that checked them
     /// whole kept them (keepSymbols): what the compilation declares the
     /// library from, parsing only the files whose bodies it binds or
-    /// lowers (#703). None where none are kept, or symbolsPath says none.
+    /// lowers (#703). None where none are kept, or symbolsName says none.
     static fn keptSymbols(_ program: SourceFile[], _ library: SourceFile[], _ options: ParseOptions) -> LibrarySymbols? {
-        guard let path = Library.symbolsPath(program, library, options) else {
+        guard let name = Library.symbolsName(program, library, options) else {
             return none
         }
 
-        if let known = Library.symbolBytes.withLock({ $0[path] }) {
+        if let known = Library.symbolBytes.withLock({ $0[name] }) {
             return LibrarySymbols.read(known, library)
         }
 
-        guard let bytes = try? File.readBytes(path) else {
+        guard let path = LibraryCheck.kept(Library.symbolsDirectory, name), let bytes = try? File.readBytes(path) else {
             return none
         }
 
-        Library.symbolBytes.withLock({ $0[path] = bytes })
+        Library.symbolBytes.withLock({ $0[name] = bytes })
         return LibrarySymbols.read(bytes, library)
+    }
+
+    /// 'keptSymbols' for a check of 'program', made and kept now where the
+    /// library is known to check cleanly (LibraryCheck) and none are, as
+    /// after a check by a build, which keeps them elsewhere: declaring the
+    /// library once more costs what each check would again.
+    static fn symbolsFor(_ program: SourceFile[], _ library: SourceFile[], _ options: ParseOptions) -> LibrarySymbols? {
+        if let kept = Library.keptSymbols(program, library, options) {
+            return kept
+        }
+
+        guard Library.symbolsName(program, library, options) != none, LibraryCheck.isRecorded(library, options) else {
+            return none
+        }
+
+        // Nothing was lowered to say which globals are constants as they are
+        // written: the symbols say that it is not known ('none').
+        Library.keepSymbols(program, library, options, none)
+        return Library.keptSymbols(program, library, options)
     }
 
     /// Keeps the symbols of the standard library's files 'library',
@@ -165,11 +189,15 @@ struct Library {
     /// them: after a compile of 'program' checked them whole and they
     /// checked cleanly. 'constants': the values of their computed
     /// constants, as that compile computed them. Written whole or not at
-    /// all; not again where they are kept.
-    static fn keepSymbols(_ program: SourceFile[], _ library: SourceFile[], _ options: ParseOptions, _ constants: Dictionary<String, U8[]>) {
-        guard let path = Library.symbolsPath(program, library, options), !File.exists(path) else {
+    /// all; not again where they are kept. 'into': the release's cache being
+    /// made they go in, rather than the user's.
+    static fn keepSymbols(_ program: SourceFile[], _ library: SourceFile[], _ options: ParseOptions, _ constants: Dictionary<String, U8[]>?, into: String? = none) {
+        guard let name = Library.symbolsName(program, library, options), into != none || LibraryCheck.kept(Library.symbolsDirectory, name) == none else {
             return
         }
+
+        let root = into ?? Path.join(NativeBuild.sableHome, "cache")
+        let path = Path.join(Path.join(Path.join(root, Library.symbolsDirectory), CompilerIdentity.current), name)
 
         guard let symbols = LibrarySymbols.of(library, options, constants: constants) else {
             return

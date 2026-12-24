@@ -28,6 +28,9 @@ module Compiler.SIL
 //     named<TAB>type<TAB>bytes                    an instance of a generic type the unit names, for where no
 //                                                 template serves a conformance of it and the unit is not
 //                                                 told: the one the program starts in makes the table then
+//     named<TAB>[N]<TAB>bytes                     an array in place the unit boxes, or gives the type of
+//                                                 (givesArray): the one the program starts in makes its
+//                                                 tables of what any unit asks about (arrayTables)
 //     fields<TAB>                                 a type's fields read from its metadata ('Type.fieldCount',
 //                                                 SilModule.fieldDescriptors): the metadata the unit given it
 //                                                 writes carries them, as it would in the program compiled
@@ -113,6 +116,12 @@ extension SilGen {
                     !SilType.mentionsOpaque(nominal) {
                     info.asks.insert("named\t\(SilGen.qualifiedName(instance))\t\(SilGen.hex(SymbolWriter.typeBytes(instance)))")
                 }
+            }
+        }
+
+        if !owner.asked.isEmpty {
+            for given in arraysGiven {
+                info.asks.insert("named\t\(SilUnitInfo.arrayInPlace)\t\(SilGen.hex(SymbolWriter.typeBytes(given.type)))")
             }
         }
 
@@ -211,6 +220,71 @@ extension SilGen {
                         made = true
                         _ = witnessTable(instance, nominal, protocolType, instance.originalDefinition.declarations[0])
                     }
+                }
+            }
+        }
+
+        return made
+    }
+
+    /// In the unit the program starts in, the tables of the arrays in place
+    /// any unit gives a value of, for the protocols any asks about (#1747).
+    /// No template serves a 'T[N]' or a 'T[..N]', as one of 'T[]' is not laid
+    /// out for it. Made here and not where the array is, as they are made of
+    /// the library's source, for a program that has both alone. True when it
+    /// made one.
+    fn arrayTables() -> Bool {
+        guard let owner = unit, owner.sees == none else {
+            return false
+        }
+
+        if !arraysRead {
+            arraysRead = true
+            for other in owner.named {
+                for line in other.lines {
+                    let parts = line.split(separator: '\t')
+                    if parts[1] == SilUnitInfo.arrayInPlace, let type = SymbolReader.type(SilGen.bytes(hex: parts[2]), compilation.modules), let value = lower(type) {
+                        givesArray(type, value)
+                    }
+                }
+            }
+
+            for asks in owner.asked {
+                for line in asks.lines where line.hasPrefix("cast\t") || line.hasPrefix("open\t") || line.hasPrefix("template\t") {
+                    if let name = line.split(separator: '\t').last {
+                        askedOfArrays.insert(String(name))
+                    }
+                }
+            }
+        }
+
+        if arraysGiven.isEmpty {
+            return false
+        }
+
+        for protocolType in askedProtocols() {
+            askedOfArrays.insert(SilGen.qualifiedName(protocolType))
+        }
+
+        // Only what is new since: making one may give more, and ask more.
+        if arraysTabled == [arraysGiven.count, askedOfArrays.count] {
+            return false
+        }
+
+        arraysTabled = [arraysGiven.count, askedOfArrays.count]
+        var made = false
+        for name in askedOfArrays.sorted() {
+            guard let protocolType = typeNamed(name), let at = protocolType.declarations.first, SilGen.isRecorded(protocolType) else {
+                continue
+            }
+
+            var i = 0
+            while i < arraysGiven.count {
+                let given = arraysGiven[i]
+                i += 1
+                if Conversions.satisfies(given.type, protocolType), templated.insert(SilGen.templateKey("instance \(given.value.description)", name)) {
+                    made = true
+                    _ = witnessTable(given.type, given.value, protocolType, at)
                 }
             }
         }

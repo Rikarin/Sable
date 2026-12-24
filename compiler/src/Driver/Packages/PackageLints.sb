@@ -95,23 +95,23 @@ struct PackageLints {
     /// Its library, each binary and its tests as each is built: what is
     /// linted of a package whose files do not compile as one program. A
     /// target with an error leaves the others' files linted.
-    static fn targets(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, tests: GeneratedSources?, target: NativeTarget? = none) throws(PackageError) -> LintProgram[] {
+    static fn targets(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, tests: GeneratedSources?) throws(PackageError) -> LintProgram[] {
         let own = PackageLints.handWritten(graph, member)
         var programs: LintProgram[] = []
         if !graph.librarySources(graph.packages[member.name]!).isEmpty {
-            let files = try PackageBuilder.program(graph, member.name, none, generated, target: target)
+            let files = try PackageBuilder.program(graph, member.name, none, generated)
             programs.append(LintProgram(files: files, linted: files.filter { own.contains($0.path) }))
         }
 
         for bin in member.bins {
-            let files = try PackageBuilder.program(graph, member.name, bin, generated, target: target)
+            let files = try PackageBuilder.program(graph, member.name, bin, generated)
             let mine = PackageLints.names(graph, member, bin.sources)
             programs.append(LintProgram(files: files, linted: files.filter { mine.contains($0.path) }))
         }
 
         if let written = tests {
             let paths = PackageLints.names(graph, member, PackageBuilder.testFiles(member))
-            var files = try PackageBuilder.testProgram(graph, member.name, written, target: target)
+            var files = try PackageBuilder.testProgram(graph, member.name, written)
             files.append(TestHarness.testingImport(files[0]))
             programs.append(LintProgram(files: files, linted: files.filter { paths.contains($0.path) }))
         }
@@ -137,7 +137,7 @@ struct PackageLints {
     /// wrote for its library and binaries, and 'tests' for those, its tests
     /// and its benches: none where there are none, or where they are left
     /// out.
-    static fn of(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, tests: GeneratedSources?, target: NativeTarget? = none) throws(PackageError) -> PackageLints {
+    static fn of(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, tests: GeneratedSources?) throws(PackageError) -> PackageLints {
         let resolved = graph.packages[member.name]!
         let written = tests ?? generated
         let bins = member.bins
@@ -145,7 +145,7 @@ struct PackageLints {
         for bin in bins {
             var trees: SourceFile[] = []
             for file in bin.sources {
-                trees.append(try PackageBuilder.parse(graph, resolved, file, false, target))
+                trees.append(try PackageBuilder.parse(graph, resolved, file, false))
             }
 
             binaries.append(trees)
@@ -154,10 +154,12 @@ struct PackageLints {
         var testTrees: SourceFile[] = []
         if tests != none {
             for file in PackageBuilder.testFiles(member) {
-                testTrees.append(try PackageBuilder.parse(graph, resolved, file, false, target))
+                testTrees.append(try PackageBuilder.parse(graph, resolved, file, false))
             }
         }
 
+        // Parsed to say which can be together: several at a time.
+        SourceFile.parseAll(binaries.flatMap { $0 })
         let alone = PackageLints.apart(binaries, testTrees)
         let own = PackageLints.handWritten(graph, member)
         var files: SourceFile[] = []
@@ -174,14 +176,14 @@ struct PackageLints {
                     files.append(tree)
                     linted.append(tree)
                     for path in written.forOrigin(bins[i].sources[j]) {
-                        files.append(try PackageBuilder.parse(graph, resolved, path, false, target))
+                        files.append(try PackageBuilder.parse(graph, resolved, path, false))
                     }
                 }
             }
         }
 
         let libraries = tests == none
-            ? try PackageBuilder.program(graph, member.name, none, written, target: target) : try PackageBuilder.testProgram(graph, member.name, written, target: target)
+            ? try PackageBuilder.program(graph, member.name, none, written) : try PackageBuilder.testProgram(graph, member.name, written)
         let testPaths = Set(testTrees.map { $0.path })
         files.append(contentsOf: libraries)
         linted.append(contentsOf: libraries.filter { own.contains($0.path) || testPaths.contains($0.path) })
@@ -203,7 +205,7 @@ struct PackageLints {
                 // binaries it shares files with write is a use of what those
                 // declare.
                 let fresh = Set(trees.map { $0.path }.filter { placed.insert($0) })
-                let program = try PackageBuilder.program(graph, member.name, bins[i], generated, target: target)
+                let program = try PackageBuilder.program(graph, member.name, bins[i], generated)
                 let mine = Set(trees.map { $0.path })
                 var elsewhere: SourceFile[] = []
                 for (j, other) in binaries.enumerated() {
@@ -238,7 +240,6 @@ struct PackageLints {
         _ graph: PackageGraph,
         _ member: LocalPackage,
         _ generated: (library: GeneratedSources?, tests: GeneratedSources?),
-        target: NativeTarget? = none,
         only named: String[]? = none,
         _ body: (() -> LintProgram, Bool) -> Bool
     ) throws(PackageError) -> Bool {
@@ -250,14 +251,14 @@ struct PackageLints {
         let read = { (program: LintProgram) in program.only(chosen) }
 
         // What was read once is there to be read again.
-        let first = try PackageLints.of(graph, member, library, tests: generated.tests, target: target)
+        let first = try PackageLints.of(graph, member, library, tests: generated.tests)
         if first.together.files.isEmpty {
             return true
         }
 
         let whole = {
-            let now = (try? PackageLints.of(graph, member, library, tests: generated.tests, target: target)) ?? first
-            let more = extra.compactMap { try? PackageBuilder.parse(graph, resolved, $0, false, target) }
+            let now = (try? PackageLints.of(graph, member, library, tests: generated.tests)) ?? first
+            let more = extra.compactMap { try? PackageBuilder.parse(graph, resolved, $0, false) }
             var files = now.together.files
             var linted = now.together.linted
             files.append(contentsOf: more)
@@ -269,7 +270,7 @@ struct PackageLints {
             var compiled = true
             for i in 0..<first.apart.count {
                 if chosen == none || !read(first.apart[i]).linted.isEmpty {
-                    compiled = body({ read(((try? PackageLints.of(graph, member, library, tests: generated.tests, target: target)) ?? first).apart[i]) }, false) && compiled
+                    compiled = body({ read(((try? PackageLints.of(graph, member, library, tests: generated.tests)) ?? first).apart[i]) }, false) && compiled
                 }
             }
 
@@ -280,11 +281,11 @@ struct PackageLints {
             return false
         }
 
-        let targets = try PackageLints.targets(graph, member, library, tests: generated.tests, target: target)
+        let targets = try PackageLints.targets(graph, member, library, tests: generated.tests)
         var compiled = true
         for i in 0..<targets.count {
             if chosen == none || !read(targets[i]).linted.isEmpty {
-                compiled = body({ read(((try? PackageLints.targets(graph, member, library, tests: generated.tests, target: target)) ?? targets)[i]) }, false) && compiled
+                compiled = body({ read(((try? PackageLints.targets(graph, member, library, tests: generated.tests)) ?? targets)[i]) }, false) && compiled
             }
         }
 

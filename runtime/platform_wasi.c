@@ -66,6 +66,10 @@ static void each_thread_frames(void (*told)(void **frames, int count)) {
     (void)told;
 }
 
+_Noreturn static void stop_at_once(int status) {
+    _Exit(status);
+}
+
 // A trap ends the module with an 'unreachable', as abort() does: the
 // engine stops it, and wasmtime exits as POSIX reports an abort, status
 // 134 (3 on Windows), after the trap's own report. An exit with that
@@ -230,11 +234,19 @@ static void *thread_main(void *pointer) {
     return NULL;
 }
 
+static _Thread_local int thread_start_failure;
+
+static int thread_start_error(char **text) {
+    *text = strdup(strerror(thread_start_failure));
+    return thread_start_failure;
+}
+
 // The stack is the heap's, in linear memory shared by every thread: as
 // large as asked, which is as large as the main thread's for a task's calls.
 static bool thread_start_sized(void (*run)(void *argument), void *argument, size_t stack) {
     ThreadStart *start = malloc(sizeof *start);
     if (start == NULL) {
+        thread_start_failure = ENOMEM;
         return false;
     }
 
@@ -246,13 +258,13 @@ static bool thread_start_sized(void (*run)(void *argument), void *argument, size
     pthread_attr_setstacksize(&attributes, stack < LEAST ? LEAST : stack);
     pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
     pthread_t thread;
-    bool started = pthread_create(&thread, &attributes, thread_main, start) == 0;
+    thread_start_failure = pthread_create(&thread, &attributes, thread_main, start);
     pthread_attr_destroy(&attributes);
-    if (!started) {
+    if (thread_start_failure != 0) {
         free(start);
     }
 
-    return started;
+    return thread_start_failure == 0;
 }
 
 static bool thread_start(void (*run)(void *argument), void *argument) {
@@ -318,6 +330,11 @@ static void mutex_destroy(PlatformMutex *mutex) {
 
 static void condition_destroy(PlatformCondition *condition) {
     (void)condition;
+}
+
+static int thread_start_error(char **text) {
+    *text = strdup(strerror(ENOTSUP));
+    return ENOTSUP;
 }
 
 static bool thread_start(void (*run)(void *argument), void *argument) {
@@ -1040,16 +1057,37 @@ static int unix_datagram_send(const char *name, size_t name_length, const void *
 
 // wasi:sockets' ip-name-lookup, which the engine may refuse
 // ('wasmtime run -S allow-ip-name-lookup=y' allows it).
-static int host_resolve(const char *host, int family, PlatformAddress **addresses, int *code) {
+static NetFailure resolver_failure(int error, int number) {
+    switch (error) {
+        case EAI_NONAME:
+#ifdef EAI_NODATA
+#if EAI_NODATA != EAI_NONAME
+        case EAI_NODATA:
+#endif
+#endif
+        case EAI_FAMILY:
+            return (NetFailure) { NET_ERROR_NOT_FOUND, error };
+        case EAI_AGAIN:
+            return (NetFailure) { NET_ERROR_TRY_LATER, error };
+        case EAI_SYSTEM: {
+            // Out of descriptors is no lookup that ran out of time.
+            int kind = socket_error_kind(number);
+            return (NetFailure) { kind == NET_ERROR_TRY_LATER ? NET_ERROR_OTHER : kind, number };
+        }
+        default:
+            return (NetFailure) { NET_ERROR_RESOLVER, error };
+    }
+}
+
+static int host_resolve(const char *host, int family, PlatformAddress **addresses, NetFailure *failure) {
     *addresses = NULL;
-    *code = 0;
     struct addrinfo hints = { 0 };
     hints.ai_family = family == NET_IPV4 ? AF_INET : family == NET_IPV6 ? AF_INET6 : AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo *found = NULL;
     int error = getaddrinfo(host, NULL, &hints, &found);
     if (error != 0) {
-        *code = error == EAI_NONAME || error == EAI_FAMILY ? NET_ERROR_NOT_FOUND : error == EAI_AGAIN ? NET_ERROR_TRY_LATER : NET_ERROR_OTHER;
+        *failure = resolver_failure(error, errno);
         return -1;
     }
 
@@ -1248,20 +1286,25 @@ static int unix_datagram_send(const char *name, size_t name_length, const void *
     return 1;
 }
 
-static int host_resolve(const char *host, int family, PlatformAddress **addresses, int *code) {
+static NetFailure resolver_failure(int error, int number) {
+    (void)number;
+    return (NetFailure) { NET_ERROR_RESOLVER, error };
+}
+
+static int host_resolve(const char *host, int family, PlatformAddress **addresses, NetFailure *failure) {
     (void)host;
     (void)family;
     *addresses = NULL;
-    *code = NET_ERROR_UNSUPPORTED;
+    *failure = (NetFailure) { NET_ERROR_UNSUPPORTED, 0 };
     return -1;
 }
 #endif
 
 // wasi:sockets' ip-name-lookup finds addresses, and no names.
-static int host_name_of(const PlatformAddress *address, char **name, int *code) {
+static int host_name_of(const PlatformAddress *address, char **name, NetFailure *failure) {
     (void)address;
     *name = NULL;
-    *code = NET_ERROR_UNSUPPORTED;
+    *failure = (NetFailure) { NET_ERROR_UNSUPPORTED, 0 };
     return -1;
 }
 
@@ -1545,16 +1588,21 @@ static int service_control(int call) {
 
 // ---- The terminal ----------------------------------------------------------
 
-// A module is not told whether its streams are a terminal's, and can change
-// nothing of one.
+// A module is told what kind of file each of its streams is, and wasi-libc
+// takes a character device that cannot seek or tell for a terminal. Its size
+// is not told, nor can anything of it be changed.
 static bool terminal_is(int stream) {
-    (void)stream;
-    return false;
+    return isatty(stream) == 1;
 }
 
 static bool terminal_styles(int stream) {
+#if defined(SABLE_BROWSER)
+    // A page's console shows no escape sequences.
     (void)stream;
     return false;
+#else
+    return terminal_is(stream);
+#endif
 }
 
 static bool terminal_size(int stream, int *columns, int *rows) {

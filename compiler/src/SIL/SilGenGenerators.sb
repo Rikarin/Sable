@@ -43,8 +43,8 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.Syntax
 
-/// A closure that is a generator, where it is lowered: its body, its
-/// source, and its context, which the sequence and the iterator hold after
+/// A closure that is a generator, or a local function that is one and
+/// captures, where it is lowered: its body, its source, and its context, which the sequence and the iterator hold after
 /// its arguments.
 struct GeneratorClosure {
     let body: BoundBlock
@@ -204,17 +204,31 @@ extension SilGen {
         }
 
         // A closure's context, last, as its code takes it.
-        if let closure = generatorClosures[SilGen.closureKey(generator, construction)], let context = closure.closure.context {
+        if let context = generatorContext(generator, construction)?.context {
             captured.append((name: "$context", type: context as SilType))
         }
 
         return captured
     }
 
+    /// What a generator that is a closure, or a local function, captures.
+    fn generatorContext(_ generator: GeneratorSymbols, _ construction: NamedTypeSymbol) -> ClosureInfo? {
+        if let made = generatorClosures[SilGen.closureKey(generator, construction)] {
+            return made.closure
+        }
+
+        return localGenerics[generator.function]?.closure
+    }
+
     /// The bound body of a generator, and the source it is in.
     fn generatorBody(_ generator: GeneratorSymbols, _ construction: NamedTypeSymbol) -> (body: BoundBlock, syntax: SyntaxNode, source: SourceLines)? {
         if let closure = generatorClosures[SilGen.closureKey(generator, construction)] {
             return (body: closure.body, syntax: closure.syntax, source: closure.source)
+        }
+
+        // A function declared in a body, bound with it.
+        if let local = localFunctionNodes[generator.function], let body = local.body, let written = sourceOf(local.syntax) {
+            return (body: body, syntax: local.syntax, source: written.text)
         }
 
         guard let declaration = declarationsBySymbol[generator.function], let body = bodyModel(declaration.model, declaration.syntax).getBoundNode(declaration.syntax) as? BoundBlock else {
@@ -284,8 +298,8 @@ extension SilGen {
         let lowering = loweringInstance
         let state = GeneratorState(storage, captured, result)
         var closure: ClosureInfo? = none
-        if let made = generatorClosures[SilGen.closureKey(generator, construction)], made.closure.context != none {
-            closure = made.closure
+        if let made = generatorContext(generator, construction), made.context != none {
+            closure = made
         }
 
         let bodyLowering = FunctionLowering(self, function, resume, source, SilGen.withAssociatedTypes(function, substitution), closure)
@@ -537,7 +551,20 @@ extension FunctionLowering {
     /// generator function's are — from the closure's body.
     fn generatorClosure(_ closureExpression: BoundClosure, _ yielding: GeneratorSymbols) -> SilValue? {
         let captures = generator.capturesOf(closureExpression, selfLowered: { self.lowerType($0) })
-        let name = generator.closureName(function.name)
+        return generatorValue(
+            closureExpression, closureExpression.body, captures, generator.closureName(function.name), yielding,
+            { self.lowerType(closureExpression.type) as? ThickFunctionType }
+        )
+    }
+
+    /// The same of a closure, or of a local function that yields and
+    /// captures: what its call is, code and a context, of the type
+    /// 'typed' gives once its body can be found.
+    fn generatorValue(_ closureExpression: BoundNode, _ closureBody: BoundBlock, _ captures: Capture[], _ name: String, _ yielding: GeneratorSymbols, _ typed: () -> ThickFunctionType?) -> SilValue? {
+        if outlivesLent(captures, closureExpression) {
+            return none
+        }
+
         var contextClass: ClassType? = none
         if !captures.isEmpty {
             contextClass = contextType(closureExpression, captures, name)
@@ -556,36 +583,14 @@ extension FunctionLowering {
         }
 
         let info = ClosureInfo(contextClass, byKey)
-        generator.generatorClosures[SilGen.closureKey(yielding, construction)] = GeneratorClosure(body: closureExpression.body, source: source, syntax: closureExpression.syntax, closure: info)
+        generator.generatorClosures[SilGen.closureKey(yielding, construction)] = GeneratorClosure(body: closureBody, source: source, syntax: closureExpression.syntax, closure: info)
 
-        // Its parts are found as a declared generator's are.
-        let model = generator.compilation.getSemanticModel(generator.treeOf(source)!)
-        var parts: FunctionSymbol[] = []
-        if let makeIterator = yielding.makeIterator {
-            parts.append(makeIterator)
+        nameParts(yielding, name, closureExpression.syntax)
+        guard let thick = typed() else {
+            return missing(closureExpression, "a closure that yields")
         }
 
-        parts.append(yielding.next)
-        for part in parts {
-            if generator.names[part] == none {
-                generator.names[part] = "\(name)$\(part.name)"
-                generator.declarationsBySymbol[part] = FunctionSource(part, closureExpression.syntax, model)
-            }
-        }
-
-        guard let thick = lowerType(closureExpression.type) as? ThickFunctionType else {
-            return missing(closureExpression, "a closure of type '\(closureExpression.type.toDisplayString())'")
-        }
-
-        // Not generic: lowered once, here.
-        if yielding.typeParameters.isEmpty {
-            for part in parts {
-                if let partName = generator.names[part], generator.silModule.find(partName) == none,
-                    let signature = generator.signatureOf(part, closureExpression.syntax, .empty) {
-                    _ = generator.lowerGeneratorPart(part, closureExpression.syntax, source, partName, signature, .empty)
-                }
-            }
-        }
+        lowerParts(yielding, closureExpression.syntax)
 
         // The code: what the call captures, in the sequence.
         let code = SilFunction(name, thick.implementation)
@@ -627,6 +632,32 @@ extension FunctionLowering {
         }
 
         return emit(PartialApplyInst(reference, unhold(given), thick))
+    }
+
+    /// Has the parts of the generator a closure or a local function is found
+    /// as a declared generator's are, named for its code.
+    fn nameParts(_ yielding: GeneratorSymbols, _ name: String, _ syntax: SyntaxNode) {
+        let model = generator.compilation.getSemanticModel(generator.treeOf(source)!)
+        for part in yielding.parts {
+            if generator.names[part] == none {
+                generator.names[part] = "\(name)$\(part.name)"
+                generator.declarationsBySymbol[part] = FunctionSource(part, syntax, model)
+            }
+        }
+    }
+
+    /// Lowers those parts, once, here, where they are not generic: a generic
+    /// one's are instances, made as they are asked for.
+    fn lowerParts(_ yielding: GeneratorSymbols, _ syntax: SyntaxNode) {
+        guard yielding.typeParameters.isEmpty else {
+            return
+        }
+
+        for part in yielding.parts {
+            if let partName = generator.names[part], generator.silModule.find(partName) == none, let signature = generator.signatureOf(part, syntax, .empty) {
+                _ = generator.lowerGeneratorPart(part, syntax, source, partName, signature, .empty)
+            }
+        }
     }
 
     /// The generator's result for "no more": none.

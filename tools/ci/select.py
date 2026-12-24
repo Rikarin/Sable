@@ -72,7 +72,7 @@ LIBRARY_SHARDS = {"ubuntu-24.04": 4, "macos-15": 5, "windows-2025": 4}
 CLANG20_CASE = "tests/compiler/codegen/vectorization-tests.sb"
 
 # What CI is run by: a change here runs everything.
-CI_INPUTS = (".github/", "tools/ci/select.py", "tools/ci/built.py", "tools/compiler-tests.py", "tools/library-tests.py",
+CI_INPUTS = (".github/", "tools/ci/select.py", "tools/compiler-tests.py", "tools/library-tests.py",
              "tools/affected-tests.py", "tools/sable_executable.py", "tools/bootstrap/", "action.yml",
              "tools/llvm/release.txt")
 
@@ -97,6 +97,7 @@ PLATFORM_PATHS = (
 PLATFORM_NAME = re.compile(r"(^|[/_+.-])(windows|win32|macos|darwin|posix|linux|apple|ios|android)([/_+.-]|$)", re.I)
 PLATFORM_CONDITION = re.compile(r"^\s*#(?:if|elseif)\b.*\bos\(", re.M)
 # Each job's systems, in a full run; LINUX those it keeps otherwise.
+MACOS = "macos-15"
 ALL_OSES = ["ubuntu-24.04", "macos-15", "windows-2025"]
 TEST_OSES = ["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15", "windows-2025"]
 LINUX = ("ubuntu-24.04", "ubuntu-24.04-arm")
@@ -326,6 +327,15 @@ def shard_counts(selected: list[str], every: list[str], weighed: dict[str, float
     return {os_name: max(1, min(count, len(selected), math.ceil(count * part / total - 1e-9))) for os_name, count in full.items()}
 
 
+def split_macos(outputs: dict[str, str], name: str, include: list[dict]) -> None:
+    """A matrix as two outputs, `name` and `name`-macos: macOS's jobs are
+    jobs of their own in ci.yml, as GitHub runs again every job that needs
+    one it runs again, and macOS's often have to be (no runner)."""
+    for key, entries in ((name, [e for e in include if e["os"] != MACOS]),
+                         (f"{name}-macos", [e for e in include if e["os"] == MACOS])):
+        outputs[key] = json.dumps({"include": entries}) if entries else ""
+
+
 def matrices(plan: Plan, modules: list[str]) -> dict[str, str]:
     """The outputs ci.yml reads."""
     if plan.full:
@@ -356,15 +366,15 @@ def matrices(plan: Plan, modules: list[str]) -> dict[str, str]:
     outputs = {
         "full": "true" if plan.full else "false",
         "compiler-paths": "" if whole else " ".join(sorted(plan.compiler_tests)),
-        "compiler-matrix": json.dumps({"include": include}) if include else "",
     }
+    split_macos(outputs, "compiler-matrix", include)
     every_unit = [f"{m}:{mode}" for m in modules for mode in ("default", "doc")]
     selected_units = [f"{m}:{mode}" for m in plan.library for mode in ("default", "doc")]
     counts = shard_counts(selected_units, every_unit, weights(ROOT / "tools/ci/library-test-weights.txt"), LIBRARY_SHARDS)
     include = [{"os": os_name, "shard": shard, "shards": count} for os_name, count in counts.items()
                for shard in range(1, count + 1) if plan.platforms or os_name in LINUX]
     outputs["library-modules"] = "" if set(plan.library) == set(modules) else " ".join(plan.library)
-    outputs["library-matrix"] = json.dumps({"include": include}) if include else ""
+    split_macos(outputs, "library-matrix", include)
     for job in JOBS:
         outputs[job] = "true" if plan.jobs[job] else "false"
     # macOS's and Windows' jobs (#773): the iOS simulator and the
@@ -372,8 +382,9 @@ def matrices(plan: Plan, modules: list[str]) -> dict[str, str]:
     if not plan.platforms:
         outputs["ios"] = "false"
         outputs["cross"] = "false"
-    outputs["oses"] = json.dumps([o for o in ALL_OSES if plan.platforms or o in LINUX])
-    outputs["test-oses"] = json.dumps([o for o in TEST_OSES if plan.platforms or o in LINUX])
+    outputs["oses"] = json.dumps([o for o in ALL_OSES if o != MACOS and (plan.platforms or o in LINUX)])
+    outputs["test-oses"] = json.dumps([o for o in TEST_OSES if o != MACOS and (plan.platforms or o in LINUX)])
+    outputs["macos"] = "true" if plan.platforms else "false"
     return outputs
 
 
@@ -388,8 +399,8 @@ def summary(plan: Plan, outputs: dict[str, str], modules: list[str]) -> str:
         lines += [f"- Platforms: {'Linux, macOS and Windows: ' + plan.platforms if plan.platforms else 'Linux alone: no change reaches platform-sensitive code (tools/ci/select.py, PLATFORM_PATHS); macOS and Windows are not started'}"]
         lines += [f"- End-to-end set (tests/compiler, every module's tests, every platform): "
                   f"{'**yes**, ' + plan.end_to_end if plan.end_to_end else 'no: no change reaches the code generator or the runtime'}"]
-        compiler = json.loads(outputs["compiler-matrix"])["include"] if outputs["compiler-matrix"] else []
-        library = json.loads(outputs["library-matrix"])["include"] if outputs["library-matrix"] else []
+        compiler = [e for key in ("compiler-matrix", "compiler-matrix-macos") if outputs[key] for e in json.loads(outputs[key])["include"]]
+        library = [e for key in ("library-matrix", "library-matrix-macos") if outputs[key] for e in json.loads(outputs[key])["include"]]
 
         def shards(include: list[dict]) -> str:
             per = {}

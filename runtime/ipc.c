@@ -1,6 +1,6 @@
 // The Sable runtime: pipes, local streams, shared memory, named semaphores
 // and locks, serial ports — what Sable.IO's OsPipe, Sable.IO.Ipc and
-// Sable.IO.Ports call (@extern) — and ping, raw sockets, changes to the
+// Sable.IO.Ports call (`@builtin`) — and ping, raw sockets, changes to the
 // interfaces and the system's connections, Sable.Net's.
 // Part of sable_runtime.c, which includes every part in order (see there).
 //

@@ -63,19 +63,27 @@ final class MovePlanner {
 
     /// Looks through all that names what moves, and all that it names.
     fn run() throws(LspError) {
-        var names = Set<String>()
         var paths = Set<String>()
+        var types = Set<String>()
+        var declared: (name: String, node: SyntaxNode)[] = []
         for each in moved {
             paths.insert(LspWorkspace.fullPath(each.document.file.path))
             for token in (each.node ?? each.document.file.root).descendantTokens() where token.kind == SableKind.IdentifierToken.raw {
                 if let parent = token.parent, LanguageServer.declares(parent, token) {
-                    names.insert(token.text)
+                    declared.append((name: token.text, node: parent))
+                    if LanguageServer.declaresType(parent) {
+                        types.insert(token.text)
+                    }
                 }
             }
         }
 
-        for name in names {
-            plan.names.insert(name)
+        for (name, node) in declared {
+            if isMember(node, of: types) {
+                plan.memberNames.insert(name)
+            } else {
+                plan.names.insert(name)
+            }
         }
 
         // The packages that compile what moves.
@@ -93,17 +101,157 @@ final class MovePlanner {
             }
         }
 
+        // Every analysis first: one that has to be waited for starts the
+        // request again.
+        var analyses: Analysis[] = []
         for key in keys {
-            let analysis = try server.analysisOf(snapshot, key)
+            analyses.append(try server.analysisOf(snapshot, key))
+        }
+
+        for analysis in analyses {
+            findHolders(analysis)
+        }
+
+        for analysis in analyses {
             for document in analysis.documents {
                 let isMoved = moved.contains(where: { $0.document.file === document.file })
-                if !isMoved && !names.contains(where: { document.text.contains($0) }) {
+                let names = isMoved ? plan.everyName : plan.names(in: document)
+                if !isMoved && names.isEmpty {
                     continue
                 }
 
+                try server.goOn()
                 try look(analysis, document, names)
             }
         }
+    }
+
+    /// Whether what a node declares is a member of a type that moves with
+    /// it. One of an extension of a type that stays may be used on any
+    /// value, a literal among them.
+    fn isMember(_ node: SyntaxNode, of types: Set<String>) -> Bool {
+        var at = node.parent
+        while let holder = at {
+            if let ext = ExtensionDeclarationSyntax.cast(holder) {
+                return ext.node.descendantTokens().first(where: { $0.kind == SableKind.IdentifierToken.raw }).map({ types.contains($0.text) }) ?? false
+            }
+
+            if LanguageServer.declaresType(holder) {
+                return true
+            }
+
+            at = holder.parent
+        }
+
+        return false
+    }
+
+    /// Finds the names through which code can have a value of a type that
+    /// moves: the type's own, those of the types that inherit from it or
+    /// are made of it, and those of each declaration whose type has one of
+    /// them in it. Whatever expression is of the type names one of these,
+    /// or what is written is in a type that is one.
+    fn findHolders(_ analysis: Analysis) {
+        if plan.memberNames.isEmpty {
+            return
+        }
+
+        let types = LanguageServer.memberTypes(analysis)
+        var holding = Set<Symbol>()
+        for type in types {
+            if type.declarations.contains(where: { isMoved(analysis, $0) }) {
+                holding.insert(type)
+            }
+        }
+
+        var grown = true
+        while grown {
+            grown = false
+            for type in types where !holding.contains(type) {
+                // A member the language calls without its name makes the
+                // type itself a holder.
+                let isOne = Conversions.supertypes(type).contains(where: { MovePlanner.has($0, holding) }) || type.members.contains(where: {
+                    MovePlanner.isNameless($0) && MovePlanner.gives($0, holding)
+                })
+                if isOne {
+                    holding.insert(type)
+                    grown = true
+                }
+            }
+        }
+
+        for symbol in holding {
+            plan.holders.insert(symbol.name)
+        }
+
+        // Not those of the types that hold one: a member is reached by the
+        // name of its type, or through a value of it.
+        for type in types where !holding.contains(type) {
+            for member in type.members where !(member is NamedTypeSymbol) && MovePlanner.gives(member, holding) {
+                plan.holders.insert(member.name)
+            }
+        }
+
+        for unit in analysis.compilation.modules {
+            for member in unit.members where !(member is NamedTypeSymbol) && MovePlanner.gives(member, holding) {
+                plan.holders.insert(member.name)
+            }
+        }
+    }
+
+    fn isMoved(_ analysis: Analysis, _ declaration: SyntaxNode) -> Bool {
+        return analysis.documentOf(declaration).map({ after($0, declaration.span.start).isMoved }) ?? false
+    }
+
+    /// Whether a member is used without its name being written.
+    static fn isNameless(_ member: Symbol) -> Bool {
+        if member is AliasSymbol {
+            return true
+        }
+
+        guard let function = member as? FunctionSymbol else {
+            return false
+        }
+
+        return function.functionKind == .Operator || function.functionKind == .Subscript || ["makeIterator", "makeAsyncIterator", "next"].contains(function.name)
+    }
+
+    /// Whether the type of what a symbol declares has one of some types in it.
+    static fn gives(_ symbol: Symbol, _ types: Set<Symbol>) -> Bool {
+        if let function = symbol as? FunctionSymbol {
+            return MovePlanner.has(function.returnType, types) || function.parameters.contains(where: { MovePlanner.has($0.type, types) }) || (function.thrownType.map { MovePlanner.has($0, types) } ?? false)
+        }
+
+        if let choice = symbol as? UnionCaseSymbol {
+            return choice.payload.contains(where: { MovePlanner.has($0.type, types) })
+        }
+
+        return (symbol as? TypedSymbol).map { MovePlanner.has($0.type, types) } ?? false
+    }
+
+    static fn has(_ type: TypeSymbol, _ types: Set<Symbol>, _ depth: Int = 0) -> Bool {
+        if let named = type as? NamedTypeSymbol, types.contains(named.originalDefinition) {
+            return true
+        }
+
+        // A constraint may name its parameter, and a union itself.
+        if depth > 12 {
+            return false
+        }
+
+        if let parameter = type as? TypeParameterSymbol {
+            return parameter.constraints.contains(where: { MovePlanner.has($0, types, depth + 1) })
+        }
+
+        if let dependent = type as? DependentMemberTypeSymbol, MovePlanner.has(dependent.associated, types, depth + 1) {
+            return true
+        }
+
+        if let recursive = type as? RecursiveUnionTypeSymbol {
+            return recursive.structural.map({ MovePlanner.has($0, types, depth + 4) }) ?? false
+        }
+
+        return type.componentTypes.contains(where: { MovePlanner.has($0, types, depth + 1) })
     }
 
     fn look(_ analysis: Analysis, _ document: LspDocument, _ names: Set<String>) throws(LspError) {
@@ -230,13 +378,13 @@ final class MovePlanner {
             }
 
             // What meets a public protocol's requirement is public too.
+            let meeting = type.typeKind == .Protocol ? [] : LanguageServer.meetingMembers(analysis, type)
             for member in type.members where member is FunctionSymbol || member is FieldSymbol {
                 if member.declarations.isEmpty || member.declaredAccessibility == .Public || analysis.documentOf(member.declarations[0]) == none || GeneratorRequests.typeParts(member.declarations[0]) != none {
                     continue
                 }
 
-                let meets = LanguageServer.relatives(analysis, member).contains(where: { ($0.containingSymbol as? NamedTypeSymbol)?.typeKind == .Protocol }) || type.typeKind == .Protocol
-                if meets && type.typeKind != .Protocol {
+                if meeting.contains(where: { SemanticModel.sameSymbol($0, member) }) {
                     try open(analysis, member)
                 }
             }
@@ -421,6 +569,7 @@ extension LanguageServer {
             }
         }
 
+        begins("Moving \(going.count == 1 ? Path.fileName(going[0].path) : "\(going.count) files")")
         let planner = MovePlanner(self, snapshot, plan, moved)
         try planner.run()
         planner.addImports()

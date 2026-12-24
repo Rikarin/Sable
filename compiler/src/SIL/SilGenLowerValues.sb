@@ -22,14 +22,15 @@ import Sable.Syntax
 extension FunctionLowering {
     /// True for a type parameter that this instance makes a type whose
     /// values carry nothing of what they are — not an object, an
-    /// existential or a union — so a cast of one is decided here.
+    /// existential or a union — so a cast of one is decided here; or a 'some
+    /// P' parameter's type, which is one too.
     fn isKnownHere(_ type: TypeSymbol) -> Bool {
-        guard type is TypeParameterSymbol else {
+        guard type is TypeParameterSymbol || type is OpaqueTypeSymbol else {
             return false
         }
 
         let known = sub(type)
-        if known is TypeParameterSymbol || known is ExistentialTypeSymbol || known is OptionalTypeSymbol {
+        if known is TypeParameterSymbol || known is OpaqueTypeSymbol || known is ExistentialTypeSymbol || known is OptionalTypeSymbol {
             return false
         }
 
@@ -49,7 +50,7 @@ extension FunctionLowering {
             if existential.metatypeOf != none {
                 return false
             }
-        } else if !(wanted is NamedTypeSymbol) || StructuralUnionTypeSymbol.of(wanted) != none || isOpaqueHere(wanted) || wanted.typeKind == .Protocol {
+        } else if !(wanted is NamedTypeSymbol || wanted is ArrayTypeSymbol || wanted is TupleTypeSymbol) || StructuralUnionTypeSymbol.of(wanted) != none || isOpaqueHere(wanted) || wanted.typeKind == .Protocol {
             return false
         }
 
@@ -68,7 +69,7 @@ extension FunctionLowering {
         }
 
         // An object is never a plain type's value ('box as? Name').
-        return (!ClassBound.isClass(known) || FunctionLowering.isPlain(wanted)) && StructuralUnionTypeSymbol.of(known) == none
+        return (!ClassBound.isClass(known) || FunctionLowering.isPlain(wanted) || wanted is ArrayTypeSymbol || wanted is TupleTypeSymbol) && StructuralUnionTypeSymbol.of(known) == none
     }
 
     /// Whether two types are one in this instance. An instance is made
@@ -205,6 +206,22 @@ extension FunctionLowering {
             }
 
             return emit(BuiltinInst("metadata_is_subtype", .bool, [type, emit(MetadataInst(asked))]))
+        }
+
+        // 'e is Box<T>', T here a type only its metadata knows.
+        if !genericMetadata.isEmpty, SilGen.mentions(castTarget(test.testedType), metadataParameters()) {
+            if isExistential(test.operand.type) || isAnyError(test.operand.type) {
+                return openedTest(test)
+            }
+
+            if ClassBound.isAnyObjectProtocol(sub(test.operand.type)) {
+                let boxed = BoundConversion(test.syntax, ExistentialTypeSymbol(CompositionTypeSymbol([])), test.operand, .Existential)
+                return openedTest(BoundTypeTest(test.syntax, test.type, boxed, test.testedType))
+            }
+
+            if let optional = sub(test.operand.type) as? OptionalTypeSymbol, isExistential(optional.underlyingType) || isAnyError(optional.underlyingType) || ClassBound.isAnyObjectProtocol(optional.underlyingType) {
+                return optionalTest(test)
+            }
         }
 
         // A value already known to be of the type: a union's binding that an
@@ -1151,6 +1168,12 @@ extension FunctionLowering {
     /// A member reached through '?.': the receiver is optional, and the
     /// member is not the optional's own.
     fn isChainedThrough(_ receiver: BoundExpression, _ member: Symbol, _ written: SyntaxNode) -> Bool {
+        // A witness's member is that of the type it is for, an optional's too:
+        // nothing in it is written, to tell by (#1739).
+        if bridged?.returns != none {
+            return false
+        }
+
         return sub(receiver.type) is OptionalTypeSymbol && !Binder.isOptionalsOwn(written, receiver, member, core.optional)
     }
 

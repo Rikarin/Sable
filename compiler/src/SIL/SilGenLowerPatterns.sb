@@ -293,7 +293,12 @@ extension FunctionLowering {
             return
         }
 
-        if let record = node as? BoundRecordPattern, !record.testsType, let structType = value.type as? StructType {
+        if let record = node as? BoundRecordPattern, record.testsType || !(value.type is StructType) || !record.fields.allSatisfy({ $0.isPart }) {
+            propertiesPattern(record, value, matched, failed)
+            return
+        }
+
+        if let record = node as? BoundRecordPattern, let structType = value.type as? StructType {
             var parts: (pattern: BoundPattern, value: () -> SilValue)[] = []
             for entry in record.fields {
                 let fieldIndex = structType.fieldIndex(entry.field.name)
@@ -832,6 +837,50 @@ extension FunctionLowering {
 
             sequence(parts, matched, failed)
         }
+    }
+
+    /// 'case Node { item: let i }' of an object, of a value of a wider type,
+    /// or of a computed property: the value, once it is known to be of the
+    /// type named, and each property read of it as 'value.item' reads it.
+    fn propertiesPattern(_ record: BoundRecordPattern, _ value: SilValue, _ matched: SilBlock, _ failed: SilBlock) {
+        let mode = patternBinding
+        let lent = chainedLent[record.subject]
+        if record.testsType {
+            let isOne = function.addBlock()
+            patternBinding = .Binds
+            pattern(BoundTypeTestPattern(record.syntax, record.inputType, record.owner, record.subject), value, isOne, failed)
+            patternBinding = mode
+            current = isOne
+        } else if SilGen.isMoveOnly(value.type) {
+            chainedLent[record.subject] = value
+        } else {
+            bindLocal(record.subject, value.type.isTrivial ? value : emit(CopyValueInst(value)), record.syntax)
+        }
+
+        // A name lent to a 'where' outlives what is read here only as a copy
+        // of its own.
+        if mode == .Lends {
+            patternBinding = .Binds
+        }
+
+        for (i, entry) in record.fields.enumerated() {
+            guard let read = expression(entry.read) else {
+                break
+            }
+
+            let next = i == record.fields.count - 1 ? matched : function.addBlock()
+            _ = hold(read)
+            pattern(entry.pattern, read, destroying(read, next), destroying(read, failed))
+            _ = unhold(read)
+            current = next === matched ? none : next
+        }
+
+        if record.fields.isEmpty {
+            branch(matched)
+        }
+
+        patternBinding = mode
+        chainedLent[record.subject] = lent
     }
 
     /// Several sub-patterns that must all match, tested left to right.

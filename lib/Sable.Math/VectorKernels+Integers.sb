@@ -526,23 +526,37 @@ fn shiftsOf<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ shift: Int, _ destin
 
     let count = x.count
     checkRoom(destination.count, count)
-    let by = SIMD<T, 16>(repeating: T.truncating(shift))
     var i = 0
+    while fitsRegisters(T.self, 64) && i + 64 <= count {
+        destination.store(shiftLanes(SIMD<T, 64>.load(from: x, at: i), shift, op), at: i)
+        i += 64
+    }
+
+    while i + 32 <= count {
+        destination.store(shiftLanes(SIMD<T, 32>.load(from: x, at: i), shift, op), at: i)
+        i += 32
+    }
+
     while i < count {
         let a: SIMD<T, 16> = lanesFrom(x, T.zero, false, i, count)
-        var result = a
-        if shift != 0 {
-            result = match op {
-                case .Left            => a << by
-                case .RightArithmetic => a >> by
-                case .RightLogical    => logicalShifted(a, shift)
-                case .RotateLeft      => (a << by) | logicalShifted(a, width - shift)
-                case .RotateRight     => logicalShifted(a, shift) | (a << SIMD(repeating: T.truncating(width - shift)))
-            }
-        }
-
-        storeLanes(result, &destination, i, count)
+        storeLanes(shiftLanes(a, shift, op), &destination, i, count)
         i += 16
+    }
+}
+
+@inline(always)
+fn shiftLanes<T: SIMDScalar & FixedWidthInteger, N: Int>(_ a: SIMD<T, N>, _ shift: Int, _ op: Shift) -> SIMD<T, N> {
+    if shift == 0 {
+        return a
+    }
+
+    let by = SIMD<T, N>(repeating: T.truncating(shift))
+    return match op {
+        case .Left            => a << by
+        case .RightArithmetic => a >> by
+        case .RightLogical    => logicalShifted(a, shift)
+        case .RotateLeft      => (a << by) | logicalShifted(a, T.bitWidth - shift)
+        case .RotateRight     => logicalShifted(a, shift) | (a << SIMD(repeating: T.truncating(T.bitWidth - shift)))
     }
 }
 
@@ -578,33 +592,46 @@ fn divRemOf<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ xNumber: T, _ y: T[:
 
     checkRoom(quotients.count, count)
     checkRoom(remainders.count, count)
-    // A vector has no integer division: it is a scalar's an element at a
-    // time, which on x86-64 is slow (idiv), and slower than F64's vector
-    // division, which there gives a quotient of 32 bits or fewer exactly:
-    // the magnitudes are below 2^32, so the true quotient is an integer or
-    // at least 1 / |b| from one, further than F64's rounding moves it, and
-    // truncating what division gives is exact (.NET divides so too). On
-    // arm64 the integer division is the faster. A lane of 0 (which traps)
-    // or of all ones (-1, of which the least value traps) is left to the
-    // integer division. The remainder is a - q × b, without a second division.
-    let byFloat = T.bitWidth <= 32 && Platform.arch == "x86_64"
-    let zero = SIMD<T, 16>()
-    let ones = SIMD<T, 16>(repeating: ~T.zero)
     var i = 0
+    while i + 32 <= count {
+        let a: SIMD<T, 32> = lanesFrom(x, xNumber, form == .NumberFirst, i, count)
+        let b: SIMD<T, 32> = lanesFrom(y, yNumber, form == .NumberSecond, i, count)
+        let q = quotientLanes(a, b)
+        storeLanes(q, &quotients, i, count)
+        storeLanes(a &- q &* b, &remainders, i, count)
+        i += 32
+    }
+
     while i < count {
         let a: SIMD<T, 16> = lanesFrom(x, xNumber, form == .NumberFirst, i, count)
         let b: SIMD<T, 16> = lanesFrom(y, yNumber, form == .NumberSecond, i, count)
-        var q = zero
-        if byFloat && !(b.lanesEqual(zero) | b.lanesEqual(ones)).anyTrue {
-            q = .converting((SIMD<F64, 16>.converting(a) / SIMD.converting(b)).truncated())
-        } else {
-            q = a / b
-        }
-
+        let q = quotientLanes(a, b)
         storeLanes(q, &quotients, i, count)
         storeLanes(a &- q &* b, &remainders, i, count)
         i += 16
     }
+}
+
+/// Each lane's quotient of a / b toward zero, as `/` has it. A vector has no
+/// integer division: it is a scalar's an element at a time, which on x86-64
+/// is slow (idiv), and slower than F64's vector division, which there gives
+/// a quotient of 32 bits or fewer exactly: the magnitudes are below 2^32, so
+/// the true quotient is an integer or at least 1 / |b| from one, further
+/// than F64's rounding moves it, and truncating what division gives is exact
+/// (.NET divides so too). On arm64 the integer division is the faster. A
+/// lane of 0 (which traps) or of all ones (-1, of which the least value
+/// traps) is left to the integer division.
+///
+/// It takes some 1.3 times .NET's time (#1146): '.converting' saturates, a
+/// test and a blend of each lane, which no quotient here needs, where .NET
+/// converts with the bare instruction.
+@inline(always)
+fn quotientLanes<T: SIMDScalar & FixedWidthInteger, N: Int>(_ a: SIMD<T, N>, _ b: SIMD<T, N>) -> SIMD<T, N> {
+    if T.bitWidth <= 32 && Platform.arch == "x86_64" && !(b.lanesEqual(SIMD()) | b.lanesEqual(SIMD(repeating: ~T.zero))).anyTrue {
+        return .converting(SIMD<F64, N>.converting(a) / SIMD.converting(b))
+    }
+
+    return a / b
 }
 
 @inline(always)

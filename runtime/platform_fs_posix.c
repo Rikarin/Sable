@@ -758,7 +758,13 @@ static bool file_copy(const char *from, const char *to, bool replace, FileError 
 
     mode_t mode = info.st_mode & 0777;
     // Writable while it is written, whatever it is to be.
-    int target = open(to, O_WRONLY | O_CREAT | O_CLOEXEC | (replace ? 0 : O_EXCL), mode | 0200);
+    int target = open(to, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode | 0200);
+    bool made = target >= 0;
+    if (!made && replace && errno == EEXIST) {
+        // (Made still where a link there leads to nothing.)
+        target = open(to, O_WRONLY | O_CREAT | O_CLOEXEC, mode | 0200);
+    }
+
     if (target < 0 || fstat(target, &there) != 0) {
         file_failed(error);
         if (target >= 0) {
@@ -788,6 +794,16 @@ static bool file_copy(const char *from, const char *to, bool replace, FileError 
             copied = false;
         }
 #endif
+        // As a clone has it, and CopyFileEx; a file system that keeps no
+        // time to set is no failure.
+        if (copied && S_ISREG(there.st_mode)) {
+#if defined(__APPLE__)
+            struct timespec times[2] = { { 0, UTIME_OMIT }, info.st_mtimespec };
+#else
+            struct timespec times[2] = { { 0, UTIME_OMIT }, info.st_mtim };
+#endif
+            (void)futimens(target, times);
+        }
     }
 
     close(source);
@@ -797,7 +813,7 @@ static bool file_copy(const char *from, const char *to, bool replace, FileError 
     }
 
     // Nothing was there before: no part of a copy is left.
-    if (!copied && !replace) {
+    if (!copied && made) {
         unlink(to);
     }
 
@@ -950,10 +966,28 @@ static bool fs_space(const char *name, DriveSpace *space, FileError *error) {
 }
 
 static char *fs_drives(size_t *length, FileError *error) {
+    // Into memory of its own: getmntinfo's is the C library's, one for all
+    // threads. Asked again with more where a drive came meanwhile.
     struct statfs *mounts = NULL;
-    int count = getmntinfo(&mounts, MNT_NOWAIT);
+    int count = getfsstat(NULL, 0, MNT_NOWAIT);
+    for (int space = 0; count > space;) {
+        space = count + 8;
+        free(mounts);
+        mounts = malloc((size_t)space * sizeof *mounts);
+        if (mounts == NULL) {
+            sable_trap("out of memory");
+        }
+
+        count = getfsstat(mounts, (int)((size_t)space * sizeof *mounts), MNT_NOWAIT);
+        // As many as there was room for: there may be more.
+        if (count == space) {
+            count = space + 1;
+        }
+    }
+
     if (count <= 0) {
         file_failed(error);
+        free(mounts);
         return NULL;
     }
 
@@ -964,6 +998,7 @@ static char *fs_drives(size_t *length, FileError *error) {
         drives_add(&roots, length, &room, mounts[i].f_mntonname);
     }
 
+    free(mounts);
     return roots;
 }
 #else

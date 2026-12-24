@@ -8,6 +8,8 @@ module Main
 // GitCheckouts (GitSource.sb) as the packages on disk are found.
 
 import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
 import Sable.Collections
 import Sable.Concurrency
 import Sable.IO
@@ -136,11 +138,49 @@ struct BuildScriptOutput {
     let fingerprint: String
 }
 
+/// The files a check of a package read, by what they are parsed as: they
+/// are its generators' to describe, in the program checked, and in those of
+/// its targets, and each is parsed once (#861).
+final class PackageReads {
+    var files: Dictionary<String, SourceFile> = [:]
+
+    init() { }
+
+    /// The file of that name, parsed so: the one given before, while it says
+    /// the same.
+    fn file(_ name: String, _ options: ParseOptions, _ pkg: ResolvedPackage, _ path: String) -> SourceFile {
+        let key = "\(path)\n\(name)\n\(GeneratorFrontKey.optionsText(options))"
+        let text = Library.source(path)
+        if let known = files[key], known.text == text {
+            return known
+        }
+
+        let made = SourceFile(deferred: name, text, options, packageName: pkg.name, directory: Path.directory(path))
+        files[key] = made
+        return made
+    }
+
+    /// Lets go of the nodes what read the files so far made of them: each
+    /// is asked for anew, as parsed as it was.
+    fn forgetNodes() {
+        for (key, tree) in files {
+            if tree.isParsed {
+                files[key] = SourceFile(tree.path, tree.parsed, packageName: tree.packageName, workspace: tree.workspace, directory: tree.directory)
+            }
+        }
+    }
+}
+
 final class PackageGraph {
     let workspace: Workspace
 
     /// What the packages are built for; none for this machine.
     let target: BuildTargetName?
+
+    /// What every command that compiles the packages compiles them for, for
+    /// the oldest version of its system they are held to
+    /// (PackageBuilder.held); none for this machine, at its system's oldest.
+    var builds: NativeTarget? = none
 
     /// The packages, by name: members, path dependencies and registry packages.
     let packages: Dictionary<String, ResolvedPackage>
@@ -155,6 +195,10 @@ final class PackageGraph {
     var scriptsVisited: Set<String> = Set()
 
     let store: SourceStore?
+
+    /// The files read for the package 'sable check' is at; none where each
+    /// asking parses a file of its own.
+    var reads: PackageReads? = none
 
     init(_ workspace: Workspace, _ packages: Dictionary<String, ResolvedPackage>, _ lock: LockFile, _ target: BuildTargetName?, store: SourceStore? = none) {
         self.workspace = workspace
@@ -187,11 +231,35 @@ final class PackageGraph {
         return files
     }
 
-    /// What linking 'member''s binaries needs from the build scripts of it
-    /// and its dependencies.
-    fn linkArguments(_ member: String) -> String[] {
+    /// The C libraries a package names for what is built ('linkedLibraries',
+    /// docs/05 §5.2.18).
+    fn linkedLibraries(_ pkg: ResolvedPackage) -> LinkedLibrarySpec[] {
+        let os = target?.os ?? Library.hostOs()
+        let arch = target?.arch ?? Library.hostArch()
+        return pkg.pkg.manifest.linkedLibraries.filter { $0.appliesTo(os, arch) }
+    }
+
+    /// What linking 'member''s binaries needs from it and its dependencies:
+    /// the C libraries each names, and those its build script found; with
+    /// 'dev', a link of its tests, its dev-dependencies' too. A package's
+    /// come before those of what it depends on, as a linker that reads
+    /// archives once, in order, needs them.
+    fn linkArguments(_ member: String, dev: Bool = false) -> String[] {
         var arguments: String[] = []
-        for pkg in closure(member) {
+        for pkg in closure(member, dev: dev) {
+            for library in linkedLibraries(pkg) {
+                for folder in library.paths {
+                    let search = "-L" + BuildScripts.fullPath(folder, pkg.pkg.directory)
+                    if !arguments.contains(search) {
+                        arguments.append(search)
+                    }
+                }
+
+                if !arguments.contains("-l" + library.name) {
+                    arguments.append("-l" + library.name)
+                }
+            }
+
             if let output = buildOutputs[pkg.name] {
                 for argument in output.linkArguments {
                     if !arguments.contains(argument) {
@@ -205,10 +273,23 @@ final class PackageGraph {
     }
 
     /// What the build scripts of 'member' and its dependencies wrote, as
-    /// their fingerprints: what a build that links them is keyed by.
-    fn linkInputs(_ member: String) -> String {
+    /// their fingerprints, and what each C library named is in its folders:
+    /// what a build that links them is keyed by.
+    fn linkInputs(_ member: String, dev: Bool = false) -> String {
         var fingerprints: String[] = []
-        for pkg in closure(member) {
+        for pkg in closure(member, dev: dev) {
+            for library in linkedLibraries(pkg) {
+                for folder in library.paths {
+                    let directory = BuildScripts.fullPath(folder, pkg.pkg.directory)
+                    for file in ["\(library.name).lib", "lib\(library.name).a", "lib\(library.name).so", "lib\(library.name).dylib", "lib\(library.name).tbd"] {
+                        let path = Path.join(directory, file)
+                        if File.exists(path) {
+                            fingerprints.append(BuildScripts.fingerprint(path))
+                        }
+                    }
+                }
+            }
+
             if let output = buildOutputs[pkg.name], !output.fingerprint.isEmpty {
                 fingerprints.append(output.fingerprint)
             }

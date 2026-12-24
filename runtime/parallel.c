@@ -172,7 +172,8 @@ static bool locals_end(void) {
 typedef struct OsThread {
     int32_t references;
     int64_t id;
-    char *name;                    // NULL: none
+    char *name;                    // NULL: none; else with a NUL after it
+    size_t name_length;            // which may have a NUL in it
     int64_t stack_size, priority;
     void (*run)(void *holder);
     void *holder;
@@ -202,6 +203,7 @@ static OsThread *os_thread_make(const char *name, size_t length) {
 
         memcpy(thread->name, name, length);
         thread->name[length] = '\0';
+        thread->name_length = length;
     }
 
     return thread;
@@ -265,8 +267,8 @@ int64_t sable_thread_id(int64_t thread) {
 }
 
 SableString *sable_thread_name(int64_t thread) {
-    const char *name = ((OsThread *)(intptr_t)thread)->name;
-    return name != NULL ? make_ctext(name) : make_string("", 0);
+    const OsThread *named = (OsThread *)(intptr_t)thread;
+    return make_text(named->name != NULL ? named->name : "", (int64_t)named->name_length);
 }
 
 static void os_thread_main(void *argument) {
@@ -318,7 +320,7 @@ void sable_thread_start(void (*run)(void *), void *holder, int64_t handle) {
     __atomic_fetch_add(&waits.blocking_running, 1, __ATOMIC_SEQ_CST);
     __atomic_fetch_add(&thread->references, 1, __ATOMIC_RELAXED);
     if (!thread_start_sized(os_thread_main, thread, thread->stack_size > 0 ? (size_t)thread->stack_size : THREAD_STACK)) {
-        sable_trap("the system cannot start another thread");
+        trap_no_thread("the system cannot start another thread");
     }
 }
 
@@ -471,9 +473,17 @@ void sable_thread_block_done(int64_t handle) {
     block_release(block);
 }
 
+// The wait of a session's entry, which can be ended (session.c).
+static void session_blocks(TaskBlock *block);
+static void session_unblocked(void);
+
 void sable_thread_block_wait(int64_t handle) {
     TaskBlock *block = (TaskBlock *)(intptr_t)handle;
-    if (block->main) {
+    if (block->main && session_serving) {
+        session_blocks(block);
+        main_loop(NULL, &block->done);
+        session_unblocked();
+    } else if (block->main) {
         main_loop(NULL, &block->done);
     } else {
         mutex_lock(&block->lock);

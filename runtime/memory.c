@@ -39,7 +39,7 @@
 // freed with their size, which the array knows.
 
 // Classes up to a kilobyte: an array of a hundred numbers is as common as a
-// small object. An object's class is one of the first eleven, each step at
+// small object. An object's class is one of the first fourteen, each step at
 // most half again the one before, so no more than a third of a block is
 // ever wasted: the class is in four bits of its flags. An array's elements
 // are freed with their size, and have the classes between those too (at the
@@ -48,12 +48,22 @@
 // waste less than a fifth of their block there. An array grown by appending
 // starts at 32 bytes (arrays.c), as it did with those classes alone.
 //
-// An array's header, which every array on the heap has beside its elements,
-// has a class of just its size, 40 bytes (ARRAY_CLASS, array_alloc): in 48,
-// a sixth of each was lost, and of a small array's bytes a tenth (#1251). Its
-// blocks are 8-aligned, which its words are, where every other class's are
-// 16-aligned, as compiled code takes an object's fields and an array's
-// elements to be: nothing else is made in it.
+// Up to 64 bytes an object has a class for each multiple of eight from 24
+// (#1669): most are a header and one to five words. The blocks of 24, 40 and
+// 56 bytes are 8-aligned, where every other class's are 16-aligned. That is
+// all such an object needs: one with a field aligned to 16 is itself a
+// multiple of 16 bytes, and compiled code takes an object to be aligned as
+// its fields need and no more (LlvmEmitter.addressAlign). An array's elements,
+// which it takes to be 16-aligned, are never in one. An array's header is 40
+// bytes, and in that class (ARRAY_CLASS, array_alloc, #1251).
+//
+// The released compiler that builds compiler/ took every object to be
+// 16-aligned, and what it compiles needs it so. A compiler with the rule above
+// says so as it compiles the runtime (SABLE_SINCE_0_26, NativeBuild's
+// 'sinceRelease', for all that differs between the two); without it, objects
+// have the classes they had. Once a release with the rule is pinned, the
+// definition and what is without it go.
+
 // Built with AddressSanitizer ('sable fuzz'), every block is malloc's: ASan
 // knows nothing of the blocks of a slab, and would see neither a read past
 // one's end nor one after it was freed.
@@ -81,26 +91,34 @@ enum { CACHE_BATCH = 32, CACHE_FIRST = 2 * CACHE_BATCH, CACHE_MOST = 64 * 1024 }
 
 static const int64_t small_sizes[SMALL_CLASSES] = {
     0, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024,
-    40, 16, 80, 112, 160, 224, 320, 448, 640, 896,
+    40, 24, 56, 16, 80, 112, 160, 224, 320, 448, 640, 896,
 };
 
 enum { ARRAY_CLASS = 12 };
 _Static_assert(ARRAY_CLASS <= SABLE_CLASS_MASK >> SABLE_CLASS_SHIFT, "an object's flags hold its class");
 
-// The class for a size up to 256, by sixteenths: the smallest that holds it.
-static const uint8_t small_class_of[SMALL_TABLED / 16 + 1] = { 1, 1, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7 };
+// The class for a size up to 256, by eighths: the smallest that holds it.
+#ifdef SABLE_SINCE_0_26
+static const uint8_t small_class_of[SMALL_TABLED / 8 + 1] = {
+    13, 13, 13, 13, 1, 12, 2, 14, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7,
+};
+#else
+static const uint8_t small_class_of[SMALL_TABLED / 8 + 1] = {
+    1, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7,
+};
+#endif
 
 // The same of elements, up to 256 by sixteenths and on to 1024 by
 // sixty-fourths.
-static const uint8_t buffer_class_of[SMALL_TABLED / 16 + 1] = { 13, 13, 1, 2, 3, 14, 4, 15, 5, 16, 16, 6, 6, 17, 17, 7, 7 };
+static const uint8_t buffer_class_of[SMALL_TABLED / 16 + 1] = { 15, 15, 1, 2, 3, 16, 4, 17, 5, 18, 18, 6, 6, 19, 19, 7, 7 };
 static const uint8_t buffer_class_above[SMALL_LARGEST / 64 + 1] = {
-    0, 0, 0, 0, 0, 18, 8, 19, 9, 20, 20, 10, 10, 21, 21, 11, 11,
+    0, 0, 0, 0, 0, 20, 8, 21, 9, 22, 22, 10, 10, 23, 23, 11, 11,
 };
 
 // 64 KiB: sixty-three of the largest blocks, and Windows' allocation
 // granularity, so a slab is aligned as the system gives it there. The
-// header takes the first 64 bytes, which keeps the blocks 16-aligned (an
-// array's header's, of 40 bytes, 8-aligned).
+// header takes the first 64 bytes, which keeps the blocks 16-aligned
+// (those of 24, 40 and 56 bytes 8-aligned).
 enum { SLAB_SIZE = 64 * 1024, SLAB_HEADER = 64 };
 
 typedef struct Slab {
@@ -143,7 +161,7 @@ static inline unsigned small_class(int64_t size) {
     }
 
     if (size <= SMALL_TABLED) {
-        return small_class_of[(size + 15) >> 4];
+        return small_class_of[(size + 7) >> 3];
     }
 
     return size <= 384 ? 8 : size <= 512 ? 9 : size <= 768 ? 10 : 11;
@@ -706,7 +724,7 @@ __attribute__((always_inline)) static inline void *alloc_object(const SableMetad
 
     SableObject *object = small_object(type, class);
     if (zero) {
-        // A block's size is a multiple of sixteen. Most objects are a few
+        // A block's size is a multiple of eight. Most objects are a few
         // words, cleared here rather than by a call — where the header is
         // whole words: wasm32's is twelve bytes, and a word from the eighth
         // would clear its flags, its size class with them.

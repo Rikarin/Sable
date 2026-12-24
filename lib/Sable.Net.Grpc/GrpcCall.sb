@@ -1,6 +1,7 @@
 module Sable.Net.Grpc
 
 import Sable.Concurrency
+import Sable.Diagnostics
 import Sable.IO
 import Sable.Net
 import Sable.Net.Http
@@ -29,6 +30,9 @@ struct GrpcCallState {
     /// When its deadline passes, and how long it was given.
     var expires: (Instant, Duration)? = none
 
+    /// What records the call until it ends, where something does.
+    var record: GrpcClientRecord? = none
+
     /// What a wait throws that ended as its task was cancelled, the call
     /// not.
     static var waitCancelled: GrpcStatus => GrpcStatus(.cancelled, "the task was cancelled while it waited")
@@ -51,6 +55,11 @@ struct GrpcCallState {
 /// A task cancelled while it waits for a response is thrown `cancelled`,
 /// and the call goes on: another task may read it, or `cancel` it. `unary`
 /// and `serverStreaming`, which hold a call nobody else has, cancel it.
+///
+/// Where something listens (`Instrumentation`), a call is a client span
+/// named for its method, whose context goes in its metadata, and is
+/// measured by `rpc.client.call.duration`, until its status has come: by
+/// OpenTelemetry's gRPC conventions, one however often it is tried again.
 @immutable
 public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     /// The method called: "/helloworld.Greeter/SayHello".
@@ -82,12 +91,50 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     /// A call of the method begun: its request's head sent, with the
     /// options' metadata after the channel's interceptors have had it.
     public static fn start(_ channel: GrpcChannel, _ method: String, options: GrpcCallOptions = GrpcCallOptions()) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
-        return try await begin(channel, method, options, none)
+        if !Instrumentation.isRecording {
+            return try await begin(channel, method, options, none, none)
+        }
+
+        return try await recorded(channel, method, options) { (options, record) throws(GrpcStatus) in
+            return try await begin(channel, method, options, none, record)
+        }
+    }
+
+    /// The call the closure makes, recorded, with what carries its span to
+    /// the server in its metadata.
+    static fn recorded(
+        _ channel: GrpcChannel, _ method: String, _ given: GrpcCallOptions,
+        _ make: async (GrpcCallOptions, GrpcClientRecord) throws(GrpcStatus) -> GrpcCall<Request, Response>
+    ) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
+        let record = GrpcClientRecord(channel, method)
+        var options = given
+        record.inject(&options.metadata)
+        do {
+            let call = try await make(options, record)
+            let ended = call.state.withLock { (all: inout GrpcCallState) in
+                if all.status == none {
+                    all.record = record
+                }
+
+                return all.status
+            }
+
+            if let status = ended {
+                record.end(status)
+            }
+
+            return call
+        } catch {
+            record.end(error)
+            throw error
+        }
     }
 
     /// A call begun, as `start`; with its one request, if it is given, sent
     /// as the request's body, so that no stream is kept for more.
-    static fn begin(_ channel: GrpcChannel, _ method: String, _ options: GrpcCallOptions, _ single: Request?) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
+    static fn begin(
+        _ channel: GrpcChannel, _ method: String, _ options: GrpcCallOptions, _ single: Request?, _ record: GrpcClientRecord?
+    ) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
         var headers = options.metadata
         for interceptor in channel.options.interceptors {
             try await interceptor.intercept(method, &headers)
@@ -146,10 +193,22 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
         }
 
         let sender = channel.sender
+        // The sending task has none of this one's: the call's span, and
+        // whether what an exporter sends is not to be recorded, are given it.
+        let context = record?.span.context
+        let suppressed = (Tracing.isListening || Metrics.isCollecting) && Instrumentation.isSuppressed
         unsafe {
             let sending = Task.detached {
                 do {
-                    let response = try await sender.send(request)
+                    let response: HttpResponse
+                    if suppressed {
+                        response = try await Instrumentation.suppressed { () throws(HttpError) in try await sender.send(request) }
+                    } else if let span = context, span.isValid {
+                        response = try await Tracing.withContext(span) { () throws(HttpError) in try await sender.send(request) }
+                    } else {
+                        response = try await sender.send(request)
+                    }
+
                     call.arrived(response)
                 } catch {
                     // The body is not closed: one that is reads as ended,
@@ -213,6 +272,18 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     /// the call's deadline. A call is committed once a head without a
     /// status has come: what fails after it is not tried again.
     static fn attempted(_ channel: GrpcChannel, _ method: String, _ request: Request, _ given: GrpcCallOptions) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
+        if !Instrumentation.isRecording {
+            return try await attempts(channel, method, request, given, none)
+        }
+
+        return try await recorded(channel, method, given) { (options, record) throws(GrpcStatus) in
+            return try await attempts(channel, method, request, options, record)
+        }
+    }
+
+    static fn attempts(
+        _ channel: GrpcChannel, _ method: String, _ request: Request, _ given: GrpcCallOptions, _ record: GrpcClientRecord?
+    ) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
         let config = channel.options.serviceConfig?.method(method)
         var options = given
         if options.timeout == none {
@@ -220,7 +291,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
         }
 
         guard let policy = config?.retryPolicy else {
-            return try await begin(channel, method, options, request)
+            return try await begin(channel, method, options, request, record)
         }
 
         let clock = MonotonicClock()
@@ -237,7 +308,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
                 tried.timeout = left > .zero ? left : .nanoseconds(1)
             }
 
-            let call = try await begin(channel, method, tried, request)
+            let call = try await begin(channel, method, tried, request, record)
             do {
                 try await call.awaitHead()
             } catch {
@@ -288,26 +359,23 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     /// How the call failed, if it did before it was committed: with no
     /// head, with a head not of 200, or with a trailers-only response.
     fn uncommitted() -> GrpcStatus? {
-        let (response, status) = state.withLock { ($0.response, $0.status) }
-        guard let head = response else {
-            return status
-        }
+        return state.withLock { all in
+            guard let head = all.response else {
+                return all.status
+            }
 
-        if head.status.code != 200 {
-            return GrpcStatus(GrpcStatusCode(httpStatus: head.status.code), "the response was \(head.status)")
-        }
+            if head.status.code != 200 {
+                return GrpcStatus(GrpcStatusCode(httpStatus: head.status.code), "the response was \(head.status)")
+            }
 
-        return GrpcStatus.of(fields: head.headers)
+            return GrpcStatus.of(fields: head.headers)
+        }
     }
 
     /// The pushback a trailers-only response gives: how long the server
     /// asks the client to wait, or not to retry at all.
     fn pushback() -> String? {
-        guard let response = state.withLock({ $0.response }) else {
-            return none
-        }
-
-        return response.headers["grpc-retry-pushback-ms"]
+        return state.withLock { $0.response?.headers["grpc-retry-pushback-ms"] }
     }
 
     fn arrived(_ response: HttpResponse) {
@@ -316,7 +384,8 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
                 return false
             }
 
-            all.response = response
+            // The call's from here on: what sent for it is done with it.
+            all.response = unsafe { response }
             all.sending = none
             return true
         }
@@ -342,9 +411,9 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             }
         }
 
-        let (response, sending, timer, ended) = state.withLock { (all: inout GrpcCallState) -> (HttpResponse?, Task<()>?, Task<()>?, Bool) in
+        let (response, sending, timer, record, ended) = state.withLock { (all: inout GrpcCallState) -> (HttpResponse?, Task<()>?, Task<()>?, GrpcClientRecord?, Bool) in
             if all.status != none {
-                return (none, none, none, false)
+                return (none, none, none, none, false)
             }
 
             all.status = status
@@ -352,7 +421,10 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             all.deadline = none
             let sending = all.sending
             all.sending = none
-            return (all.response, sending, timer, true)
+            let record = all.record
+            all.record = none
+            // To be closed, which any task may do.
+            return unsafe { (all.response, sending, timer, record, true) }
         }
 
         if !ended {
@@ -363,6 +435,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             requests.cut()
         }
 
+        record?.end(status)
         timer?.cancel()
         head.send(true)
         if let writer = self.writer {
@@ -483,17 +556,18 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     /// response's are its header fields).
     public var trailers: HttpHeaders {
         get {
-            let (got, frames) = state.withLock { ($0.response, $0.frames) }
-            guard let response = got else {
-                return HttpHeaders()
-            }
+            return state.withLock { all in
+                guard let response = all.response else {
+                    return HttpHeaders()
+                }
 
-            if let sent = frames?.trailers {
-                return sent
-            }
+                if let sent = all.frames?.trailers {
+                    return sent
+                }
 
-            let trailers = response.body.trailers
-            return trailers.isEmpty && response.headers.contains("grpc-status") ? response.headers : trailers
+                let trailers = response.body.trailers
+                return trailers.isEmpty && response.headers.contains("grpc-status") ? response.headers : trailers
+            }
         }
     }
 
@@ -501,9 +575,9 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     /// have come.
     public fn headers() async throws(GrpcStatus) -> HttpHeaders {
         try await awaitHead()
-        let (response, status) = state.withLock { ($0.response, $0.status) }
-        if let response = response {
-            return response.headers
+        let (headers, status) = state.withLock { ($0.response?.headers, $0.status) }
+        if let headers = headers {
+            return headers
         }
 
         throw status ?? GrpcStatus(.internalError, "the call has no response")
@@ -548,7 +622,11 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
 
     fn next() async throws(GrpcStatus) -> Response? {
         try await awaitHead()
-        let (got, read, status) = state.withLock { ($0.response, $0.frames, $0.status) }
+        // One task at a time reads the response: the one that has 'reading'.
+        let (got, read, status) = unsafe {
+            state.withLock { ($0.response, $0.frames, $0.status) }
+        }
+
         if let status = status {
             return try ended(status)
         }
@@ -595,7 +673,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             // message is kept for who reads it next.
             if error.code == .cancelled && Task.isCancelled {
                 let ended = state.withLock { (all: inout GrpcCallState) in
-                    all.frames = reader
+                    all.frames = unsafe { reader }
                     return all.status
                 }
 
@@ -606,7 +684,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             throw state.withLock { $0.status } ?? error
         }
 
-        state.withLock { $0.frames = reader }
+        state.withLock { $0.frames = unsafe { reader } }
         if let message = bytes {
             do {
                 return try Response.parse(message)

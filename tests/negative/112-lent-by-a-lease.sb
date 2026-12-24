@@ -1,0 +1,156 @@
+module Negative.LentByALease
+
+// A pool's object is the lease's only until it goes, and a thread's value
+// every task's that runs there: what is not Sendable is lent to a closure,
+// as a lock lends it, and does not leave it (#1748).
+import Sable.Concurrency
+
+final class Counter {
+    var n = 0
+    init() { }
+}
+
+fn counters() -> ObjectPool<Counter> => ObjectPool(capacity: 1, create: { Counter() }, recycle: { _ in true })
+
+fn leased(_ pool: ObjectPool<Counter>, _ outer: Counter) {
+    var lease = pool.rent()
+    _ = lease.value //! S3023 only where 'T: Sendable'
+    lease.value = outer //! S3023 only where 'T: Sendable'
+    _ = lease.withValue { $0 } //! S3207 given out of 'withValue'
+    lease.withValue { $0 = outer } //! S3207 may be reached only in 'withValue'
+    var held: Counter? = none
+    lease.withValue { held = $0 } //! S3207 may be reached only in 'withValue'
+    _ = held
+    lease.withValue { $0.n += 1 }
+    _ = lease.withValue { $0.n }
+    _ = unsafe {
+        lease.withValue { $0 }
+    }
+
+    _ = pool.keep(move lease)
+}
+
+fn waited(_ pool: AsyncPool<Counter>) async throws {
+    var lease = try await pool.rent()
+    _ = lease.value //! S3023 only where 'T: Sendable'
+    var held: Counter? = none
+    await lease.withValue { c in
+        await Task.yield()
+        held = c //! S3207 may be reached only in 'withValue'
+    }
+
+    _ = held
+    let n = await lease.withValue { c in
+        await Task.yield()
+        return c.n
+    }
+
+    print(n)
+}
+
+let mine: ThreadLocal<Counter> = ThreadLocal { Counter() }
+
+fn threads() async {
+    let kept = mine.value //! S3023 only where 'Value: Sendable'
+    await Task.yield()
+    _ = kept
+    mine.value = Counter() //! S3023 only where 'Value: Sendable'
+    _ = mine.withValue { $0 } //! S3207 given out of 'withValue'
+    mine.withValue { $0 = Counter() }
+}
+
+// What is Sendable is read, and replaced, as it was.
+fn plain(_ numbers: ObjectPool<Int[]>) {
+    var lease = numbers.rent()
+    lease.value = [1]
+    _ = lease.value.count
+}
+
+// A type of one's own is asked the same: given back, it says nothing of what
+// it held.
+@noncopy
+struct Loan<T> {
+    let address: Int
+
+    init(_ value: T) {
+        unsafe {
+            let place = RawPtr<T>.allocate(count: 1)
+            place.initialize(to: value)
+            address = place.address
+        }
+    }
+
+    fn with<R>(_ body: (inout T) -> R) -> R {
+        var value = unsafe { RawPtr<T>(address: address).load() }
+        let result = body(&value)
+        unsafe {
+            RawPtr<T>(address: address).store(value)
+        }
+
+        return result
+    }
+}
+
+fn loaned(_ outer: Counter) {
+    let own = Loan(Counter())
+    _ = own.with { $0 } //! S3207 given out of 'with'
+    _ = Loan(outer) //! S3207 may keep this value too
+}
+
+// One that holds its value is Sendable only as that is, and gives it freely.
+@noncopy
+struct Holder<T> {
+    var value: T
+
+    mutating fn with<R>(_ body: (inout T) -> R) -> R => body(&value)
+}
+
+fn holding(_ outer: Counter) -> Counter {
+    var holder = Holder { value: outer }
+    return holder.with { $0 }
+}
+
+// Through a protocol nobody looks at what a call gives or where what it
+// lends goes, so a lock meets such a requirement only of what is Sendable.
+protocol Made {
+    associatedtype Held
+    init(_ value: Held)
+}
+
+protocol Lending {
+    associatedtype Held
+    fn withLock<R, E: Error>(_ body: (inout Held) throws(E) -> R) throws(E) -> R
+}
+
+protocol Counting {
+    fn count(_ body: (inout Counter) -> Int) -> Int
+}
+
+extension Mutex: Made { } //! S3207 'Mutex.init' cannot meet 'Made'
+
+extension Mutex: Lending where Value: Sendable { }
+
+@immutable //! S3207 .count' cannot meet 'Counting'
+final class Guarded<T> {
+    let lock: Mutex<T>
+
+    init(_ value: T) {
+        lock = Mutex(value) //! S3207 may keep this value too
+    }
+
+    fn count(_ body: (inout T) -> Int) -> Int => lock.withLock(body)
+}
+
+extension Guarded: Counting where T == Counter { }
+
+protocol Started {
+    init(_ from: Counter)
+}
+
+actor Keeper: Started { //! S3207 'Keeper.init' cannot meet 'Started'
+    let from: Counter
+
+    init(_ from: Counter) {
+        self.from = from
+    }
+}

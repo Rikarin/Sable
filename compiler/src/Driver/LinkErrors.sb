@@ -1,0 +1,176 @@
+module Main
+
+// What a link that failed says of the C libraries a program links (#1752):
+// a C function no library has, at the '@extern' function that names it, and
+// a library that is not there. Both are the program's to answer, with
+// 'linkedLibraries' of its package (docs/05 §5.2.18); any other failure of a
+// link is the compiler's, an "internal error".
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+struct LinkErrors {
+    /// The errors a failed link of the program's files comes to, as text;
+    /// none when it did not fail, or for a reason that is not the
+    /// program's.
+    static fn of(_ result: NativeBuildResult, _ trees: SourceFile[], _ options: NativeOptions) -> String[]? {
+        if result.succeeded {
+            return none
+        }
+
+        let missing = LinkErrors.missingLibraries(result.output, options.linkArguments)
+        if !missing.isEmpty {
+            let folders = options.linkArguments.filter { $0.hasPrefix("-L") }.map { "'\(String($0.dropFirst(2)))'" }
+            let places = folders.isEmpty ? "where the system has its libraries" : "in \(folders.joined(separator: ", ")) and where the system has its libraries"
+            return missing.map { "error: there is no library '\($0)' to link: looked \(places); 'linkedLibraries:' of a package names it and its folders (docs/05 §5.2.18), or its build script with sable:link-lib= and sable:link-search= (docs/05 §5.6)" }
+        }
+
+        let symbols = LinkErrors.undefinedSymbols(result.output)
+        if symbols.isEmpty {
+            return none
+        }
+
+        // In the order of the source: a linker names them in its own.
+        let declared = LinkErrors.externs(trees)
+        var placed: (path: String, start: Int, text: String)[] = []
+        var errors: String[] = []
+        for symbol in symbols {
+            if let (tree, span) = declared[symbol] {
+                placed.append((path: tree.path, start: span.start, text: LibraryGenerators.format(.error(.ERR_UndefinedCFunction, span, "the C function '\(symbol)' is in no library the program links: name the one that has it in the package's manifest, 'linkedLibraries: [.library(\"name\", paths: [\"its folder\"])]' (docs/05 §5.2.18)"), tree)))
+            } else if options.linkArguments.contains(where: { $0.hasPrefix("-l") }) && LinkErrors.isC(symbol) {
+                errors.append("error: a C library the program links calls '\(symbol)', which no library it links has: name the one that has it beside it, in 'linkedLibraries:' of the package (docs/05 §5.2.18)")
+            } else {
+                // The compiler's own: the link failed for more than the
+                // program's reasons.
+                return none
+            }
+        }
+
+        placed.sort(by: { a, b in a.path == b.path ? a.start < b.start : a.path < b.path })
+        var said = placed.map { $0.text }
+        said.append(contentsOf: errors)
+        return said
+    }
+
+    /// The symbols the linker said it did not find, each once, in the
+    /// order it named them: lld's words for ELF, COFF, Mach-O and
+    /// WebAssembly, then GNU ld's, Microsoft's and Apple's.
+    static fn undefinedSymbols(_ output: String) -> String[] {
+        var found: String[] = []
+        var apple = false
+        for raw in output.split(separator: '\n') {
+            let line = raw.trimmed()
+            var name: String? = none
+            for said in ["undefined symbol: ", "undefined reference: ", "undefined reference to ", "unresolved external symbol "] {
+                if name == none, let (_, rest) = line.splitOnce(said) {
+                    name = rest
+                }
+            }
+
+            if line.hasPrefix("Undefined symbols for architecture") {
+                apple = true
+            } else if apple, line.hasPrefix("\""), let (quoted, _) = String(line.dropFirst(1)).splitOnce("\"") {
+                // Mach-O's symbols have a '_' before C's name.
+                name = quoted.hasPrefix("_") ? String(quoted.dropFirst(1)) : quoted
+            }
+
+            guard var symbol = name else {
+                continue
+            }
+
+            // GNU ld quotes it, `name'; Microsoft's says where after it.
+            symbol = symbol.trimmed()
+            if let quote = symbol.first, quote == '`' || quote == '\'' {
+                symbol = String(symbol.dropFirst(1))
+            }
+
+            var end = symbol.utf8Count
+            for (at, byte) in symbol.utf8Bytes().enumerated() {
+                if byte == 0x20 || byte == 0x27 {
+                    end = at
+                    break
+                }
+            }
+
+            symbol = Lexer.slice(symbol, 0, end)
+            if symbol.hasPrefix("__imp_") {
+                symbol = String(symbol.dropFirst(6))
+            }
+
+            if !symbol.isEmpty && !found.contains(symbol) {
+                found.append(symbol)
+            }
+        }
+
+        return found
+    }
+
+    /// Of the libraries the link was given ('-lname'), those the linker
+    /// said it did not find.
+    static fn missingLibraries(_ output: String, _ arguments: String[]) -> String[] {
+        var found: String[] = []
+        for argument in arguments {
+            if !argument.hasPrefix("-l") {
+                continue
+            }
+
+            let name = String(argument.dropFirst(2))
+            for raw in output.split(separator: '\n') {
+                let line = raw.trimmed()
+                let elsewhere = ["unable to find library -l\(name)", "library not found for -l\(name)", "library '\(name)' not found", "cannot find -l\(name)"]
+                if line.contains("could not open '\(name).lib'") || elsewhere.contains(where: { line.hasSuffix($0) || line.contains($0 + ":") }) {
+                    if !found.contains(name) {
+                        found.append(name)
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// Whether a symbol is a name C could give, and neither the runtime's
+    /// nor a compiler's helper.
+    static fn isC(_ symbol: String) -> Bool {
+        if symbol.hasPrefix("sable_") || symbol.hasPrefix("__") {
+            return false
+        }
+
+        return !symbol.contains(where: { c in !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') })
+    }
+
+    /// The program's '@extern' functions by the C name each calls, and
+    /// where the first of a name is.
+    static fn externs(_ trees: SourceFile[]) -> Dictionary<String, (tree: SourceFile, span: TextSpan)> {
+        var found: Dictionary<String, (tree: SourceFile, span: TextSpan)> = [:]
+        for tree in trees {
+            for node in tree.root.descendantNodes(descendInto: { FunctionDeclarationSyntax.cast($0) == none }) {
+                guard let function = FunctionDeclarationSyntax.cast(node) else {
+                    continue
+                }
+
+                for attribute in function.attributes {
+                    if attribute.name.node.text.trimmed() != "extern" {
+                        continue
+                    }
+
+                    // '@extern("c", "name")', or the function's own name.
+                    var name = function.identifier.name
+                    if let list = attribute.argumentList, list.arguments.count == 2, let written = ManifestEvaluator.textOf(list.arguments[1].expression) {
+                        name = written
+                    }
+
+                    if found[name] == none {
+                        found[name] = (tree: tree, span: function.identifier.span)
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+}

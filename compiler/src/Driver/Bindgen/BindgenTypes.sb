@@ -568,13 +568,13 @@ extension Bindgen {
             return element
         }
 
-        let windows = NativeTarget.host.platform == .Windows
         let size = match spelled {
             case "char", "signed char", "unsigned char", "_Bool", "bool", "int8_t", "uint8_t"                                                                                   => 1
             case "short", "unsigned short", "short int", "unsigned short int", "int16_t", "uint16_t"                                                                            => 2
-            case "int", "unsigned", "unsigned int", "signed", "signed int", "int32_t", "uint32_t", "wchar_t"                                                                    => windows && spelled == "wchar_t" ? 2 : 4
-            case "long", "unsigned long", "long int", "unsigned long int"                                                                                                       => windows ? 4 : 8
+            case "int", "unsigned", "unsigned int", "signed", "signed int", "int32_t", "uint32_t", "wchar_t"                                                                    => spelled == "wchar_t" ? context.target.wcharBytes : 4
+            case "long", "unsigned long", "long int", "unsigned long int"                                                                                                       => context.target.longBytes
             case "long long", "unsigned long long", "long long int", "unsigned long long int", "int64_t", "uint64_t", "size_t", "ssize_t", "uintptr_t", "intptr_t", "ptrdiff_t" => 8
+            case "__int128", "unsigned __int128"                                                                                                                                => 16
             default                                                                                                                                                             => 0
         }
 
@@ -626,62 +626,93 @@ extension Bindgen {
 
     /// A struct's or union's layout as C makes it: fields in order, each at its alignment; a union's members over each other.
     static fn recordLayout(_ record: ClangNode, _ context: BindgenContext, _ depth: Int) -> CLayout {
-        let isUnion = ClangJson.string(record, "tagUsed") == "union"
         if let laidOut = context.ownLayouts[ClangJson.id(record)], laidOut.attribute != none {
             return CLayout(size: laidOut.size, align: laidOut.align, scalars: "mixed")
         }
 
-        let fields = Bindgen.fields(record)
+        return Bindgen.placed(record, context, depth).layout
+    }
+
+    /// The layout, and the bit each field starts at.
+    static fn placed(_ record: ClangNode, _ context: BindgenContext, _ depth: Int) -> (layout: CLayout, offsets: Int[]) {
+        let isUnion = ClangJson.string(record, "tagUsed") == "union"
+        let target = context.target
+        var offsets: Int[] = []
+        var end = 0
         var size = 0
         var align = 1
         var scalars: String? = none
-        var f = 0
-        while f < fields.count {
-            if isUnion && Bindgen.isBitfield(fields[f]) {
-                // Each from the union's first bit, in the unit it is declared of; an unnamed one
-                // is there but for its bytes, where the compiler is not Microsoft's, whose unions
-                // are not aligned for a bit-field at all.
-                let bytes = Bindgen.bitFieldBytes(fields[f], context)
-                let width = Bindgen.bitWidth(fields[f])
-                let microsoft = NativeTarget.host.platform == .Windows
-                let named = !Bindgen.nameOf(fields[f]).isEmpty
-                if width > 0 {
-                    size = size.max(other: named || microsoft ? bytes : (width + 7) / 8)
-                    align = align.max(other: named && !microsoft ? bytes : 1)
+
+        // Microsoft's: the bytes of the type the last bit-field was declared of, and the bits its unit has left.
+        var unit = 0
+        var left = 0
+        for field in Bindgen.fields(record) {
+            if Bindgen.isBitfield(field) {
+                let bytes = Bindgen.bitFieldBytes(field, context)
+                let width = Bindgen.bitWidth(field)
+                var at = 0
+                if isUnion {
+                    // Each from the union's first bit; Microsoft's compiler gives each the bytes of
+                    // its type, and aligns a union for none.
+                    if !target.microsoft {
+                        size = size.max(other: (width + 7) / 8)
+                    } else if width > 0 || (unit > 0 && target.microsoftUnions) {
+                        size = size.max(other: bytes)
+                    }
+
+                    unit = width > 0 ? bytes : 0
+                } else if !target.microsoft {
+                    if width == 0 || end % (bytes * 8) + width > bytes * 8 {
+                        end = Bindgen.round(end, bytes * 8)
+                    }
+
+                    at = end
+                    end += width
+                } else if width == 0 {
+                    // One that follows no bit-field is passed over.
+                    if unit > 0 {
+                        end = Bindgen.round(end, bytes * 8)
+                        align = align.max(other: bytes)
+                    }
+
+                    at = end
+                    unit = 0
+                } else if unit == bytes && width <= left {
+                    at = end - left
+                    left -= width
+                } else {
+                    at = Bindgen.round(end, bytes * 8)
+                    end = at + bytes * 8
+                    unit = bytes
+                    left = bytes * 8 - width
+                    align = align.max(other: bytes)
                 }
 
-                scalars = scalars == none || scalars == "int" ? "int" : "mixed"
-                f += 1
-                continue
-            }
-
-            if Bindgen.isBitfield(fields[f]) {
-                var run: ClangNode[] = []
-                var b = f
-                while b < fields.count && Bindgen.isBitfield(fields[b]) {
-                    run.append(fields[b])
-                    b += 1
-                }
-
-                f += run.count
-                for (unit, _) in Bindgen.bitUnits(run, context, at: size) {
-                    let bytes = ((try? Int.parse(Lexer.slice(unit, 1, unit.utf8Count))) ?? 8) / 8
-                    size = (size + bytes - 1) / bytes * bytes + bytes
+                if !target.microsoft && (target.alignsUnnamed || !Bindgen.nameOf(field).isEmpty) {
                     align = align.max(other: bytes)
                 }
 
                 scalars = scalars == none || scalars == "int" ? "int" : "mixed"
+                offsets.append(at)
                 continue
             }
 
-            let layout = Bindgen.layout(Bindgen.strip(Bindgen.qualType(fields[f])), context, depth + 1)
+            unit = 0
+            let layout = Bindgen.layout(Bindgen.strip(Bindgen.qualType(field)), context, depth + 1)
             scalars = scalars == none || scalars == layout.scalars ? layout.scalars : "mixed"
             align = align.max(other: layout.align)
-            size = isUnion ? size.max(other: layout.size) : (size + layout.align - 1) / layout.align * layout.align + layout.size
-            f += 1
+            if isUnion {
+                offsets.append(0)
+                size = size.max(other: layout.size)
+            } else {
+                let at = Bindgen.round((end + 7) / 8, layout.align)
+                offsets.append(at * 8)
+                end = (at + layout.size) * 8
+            }
         }
 
-        return CLayout(size: (size + align - 1) / align * align, align: align, scalars: scalars ?? "int")
+        size = size.max(other: (end + 7) / 8)
+        return (layout: CLayout(size: Bindgen.round(size, align), align: align, scalars: scalars ?? "int"), offsets: offsets)
     }
 
     /// A C type's spelling without the qualifiers that do not change how it
@@ -758,7 +789,9 @@ extension Bindgen {
             case "unsigned long long", "unsigned long long int"                           => "CUnsignedLongLong"
             case "float"                                                                  => "CFloat"
             case "double"                                                                 => "CDouble"
-            case "long double", "__int128", "unsigned __int128", "_Float16", "__fp16"     => ""
+            case "__int128"                                                               => "I128"
+            case "unsigned __int128"                                                      => "U128"
+            case "long double", "_Float16", "__fp16"                                      => ""
             default                                                                       => none
         }
     }

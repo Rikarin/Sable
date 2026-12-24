@@ -197,7 +197,7 @@ fn main() {
 }
 //=== an-inline-layouts-variable-size-fields-are-shown
 //@ run: debug {file} --batch -o "b an-inline-layouts-variable-size-fields-are-shown.sb:35" -o run -o "frame variable order" -o kill
-//@ requires: lldb:python os:macos|windows
+//@ requires: lldb:python
 //@ stderr: grep ^(?!lldb-server exiting)
 //@ view: grep ^\(Rec\.Order\) order = \{$|^ +(\}|\[[0-9]+\] = |[a-z]+ = )|Traceback
 // An @inline_layout value's variable-size fields, each where the one before
@@ -265,7 +265,7 @@ fn main() {
 }
 //=== blocks-and-globals-are-described
 //@ run: build {file} --emit llvm-ir -g --target x86_64-unknown-linux-gnu
-//@ view: grep DICompileUnit\(|Dwarf Version|CodeView|DILocalVariable\(name: "x"|distinct !DILexicalBlock\(|^@"?sable\.global\.Scopes\.limit"? = |DIGlobalVariable\(name: "counter"
+//@ view: grep DICompileUnit\(|Dwarf Version|CodeView|DILocalVariable\(name: "x"|distinct !DILexicalBlock\(scope: !\d+, file: !3,|^@"?sable\.global\.Scopes\.limit"? = |DIGlobalVariable\(name: "counter"
 //@ check: clean
 module Scopes
 
@@ -297,7 +297,7 @@ unsafe fn main() {
 //=== a-windows-target-is-described-in-codeview
 //@ source: blocks-and-globals-are-described
 //@ run: build {file} --emit llvm-ir -g --target x86_64-pc-windows-msvc
-//@ view: grep CodeView|Dwarf Version|DISubprogram\(name: "Scopes\.main"|distinct !DILexicalBlock\(|DIGlobalVariable\(name: "counter"|source: 
+//@ view: grep CodeView|Dwarf Version|DISubprogram\(name: "Scopes\.main"|distinct !DILexicalBlock\(scope: !\d+, file: !3,|DIGlobalVariable\(name: "counter"|source: 
 //@ check: clean
 //=== an-optimised-build-says-so
 //@ source: blocks-and-globals-are-described
@@ -555,16 +555,15 @@ $ git diff --no-index --exit-code {root}/tools/lldb/sable_lldb.py nested/sable_l
 // is C's, which every lldb reads: of one from DWARF's user range, an older
 // lldb shows no variables.
 //=== a-witness-thunk-is-stepped-through-whatever-the-llvm
-//@ requires: llvm:SableLlvmDIBuilderCreateTrampoline
 //@ run: build {file} --emit llvm-ir -g --target x86_64-unknown-linux-gnu
-//@ view: grep -o !DISubprogram\(name: "\$generic\$witness\$Calls\.Dog\$Calls\.Named\$0\$name"(?!.*\bline: [1-9])(?=.*\bflags: DIFlagArtificial)(?=.*targetFuncName: "Calls\.Dog\.name")|!DIFile\(filename: "<compiler-generated>"
+//@ view: grep -o !DISubprogram\(name: "\$generic\$witness\$Calls\.Dog\$Calls\.Named\$0\$name"(?!.*\bline: [1-9])(?=.*\bflags: DIFlagArtificial)(?=.*targetFuncName: "Calls\.Dog\.name")|DILocation\(line: 1, scope|!DIFile\(filename: "<compiler-generated>"
 //@ check: clean
 // From DebuggerFormatterTests.AWitnessThunkIsSteppedThroughWhateverTheLlvm:
 // a witness (an entry of a witness table, #299) is a trampoline to the
-// method: its subprogram is shown only if it is artificial, at line 0, and
-// names the method it goes to; '<compiler-generated>' is the file a thunk is
-// in. Whether its prologue has a line (scopeLine), which lldb 18 needs to
-// step through it, depends on the clang at hand and is not compared.
+// method: its subprogram is shown only if it is artificial, at line 0, and names
+// the method it goes to. Code that never runs, a trap, is at line 1 of it:
+// lldb 18 steps out of a function that is line 0 throughout, over the call.
+// '<compiler-generated>' is the file a thunk is in.
 module Calls
 
 protocol Named {
@@ -799,6 +798,28 @@ fn main() {
     total = total + t
     print(total)
 }
+//=== an-lldb-started-by-itself-shows-sables-values-once-its-init-file-has-the-line
+//@ steps
+//@ requires: lldb:python os:linux|macos
+//@ stderr: grep -o Traceback.*
+// The one step after which any lldb shows Sable's values, on Linux, where it
+// loads no program's Python by itself (#183): 'sable debug --lldbinit' added
+// to ~/.lldbinit. The home directories are the case's, given once the program
+// is built, so that the build finds the library in the cache.
+sable build -g values.sb -o values | -
+env HOME={case}/user SABLE_HOME={case}/user/.sable
+$ sh -c "mkdir user && \"$0\" debug --lldbinit >> user/.lldbinit" {sable}
+$ lldb --batch -o "b values.sb:8" -o run -o "frame variable" -o kill -- ./values | grep -o \(String\) greeting = "hello"|\(Int\[\]\) numbers = count = 2|Traceback
+//--- values.sb
+module Values
+
+@main
+fn main() {
+    let greeting = "hello"
+    let numbers = [10, 20]
+    print(greeting)
+    print(numbers.count)
+}
 //=== a-dev-build-stops-in-the-optimised-library-and-shows-the-programs-values
 //@ run: debug --batch -o "br set -r mappingCase" -o run -o "script t = lldb.thread; f = [f for f in t if (f.GetFunctionName() or '').endswith('.mappingCase')]; print('a breakpoint stop: %s; mappingCase in String+Case.sb: %s' % (t.GetStopReason() == lldb.eStopReasonBreakpoint, bool(f) and (f[0].GetLineEntry().GetFileSpec().GetFilename() or '').endswith('String+Case.sb')))" -o bt -o "script [lldb.thread.SetSelectedFrame(f.GetFrameID()) for f in lldb.thread if f.GetFunctionName() == 'Library.main']" -o "frame variable words" -o kill
 //@ requires: lldb:python os:linux|macos
@@ -857,7 +878,7 @@ fn main() {
 // From DebuggerFormatterTests.StepGoesThroughAnExistentialIntoTheMethod: the
 // thunk between them is in the backtrace, not stopped in; 'finish' returns
 // the method's result. From a PDB, where the thunk's prologue has a line of
-// its own, so that lldb steps through its line 0 (DWARF's: the next case).
+// its own, so that lldb steps through its line 0.
 module Calls
 
 protocol Named {
@@ -886,14 +907,13 @@ fn main() {
 //=== step-goes-through-an-existential-into-the-method-by-its-trampoline
 //@ source: step-goes-through-an-existential-into-the-method
 //@ run: debug {file} --batch -o "b step-goes-through-an-existential-into-the-method-by-its-trampoline.sb:27" -o run -o step -o bt -o finish -o kill
-//@ requires: lldb:python os:linux|macos llvm:SableLlvmDIBuilderCreateTrampoline
+//@ requires: lldb:python os:linux|macos
 //@ stderr: grep -o Traceback.*
 //@ view: grep -o Calls\.Dog\.name\(self=\(breed = "collie"\)\) at step-goes-through-an-existential-into-the-method-by-its-trampoline\.sb:14|\$generic\$witness\$Calls\.Dog\$Calls\.Named\$0\$name|Return value: \(String\) \$0 = "collie"|Traceback
-// The same from DWARF, where the thunk has no line: lldb steps through it
-// only as a trampoline (DW_AT_trampoline, its subprogram's targetFuncName),
-// which the shim's SableLlvmDIBuilderCreateTrampoline makes (#1233) and
-// sable-llvm 23.1.5-1 lacks. Without it, LLDB 18 (CI's Linux) steps over
-// the call, as stage 8 found it did on the old path too.
+// The same from DWARF, where the thunk is a trampoline too (DW_AT_trampoline,
+// its subprogram's targetFuncName), which the shim's
+// SableLlvmDIBuilderCreateTrampoline makes (#1233). lldb 18, Ubuntu 24.04's,
+// knows none: it steps on through the thunk's line 0, as not all of it is.
 //=== closures-show-their-function-and-captures
 //@ run: debug {file} --batch -o "b closures-show-their-function-and-captures.sb:26" -o run -o "frame variable a count" -o up -o "frame variable add.count" -o kill
 //@ requires: lldb:python os:linux|macos

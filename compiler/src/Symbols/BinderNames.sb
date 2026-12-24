@@ -77,19 +77,27 @@ extension Binder {
         return current
     }
 
-    /// True in a static member of a type, or a closure or local function
-    /// inside one: there is no 'self'.
+    /// True in a static member of a type, a static property's initial value
+    /// too, or a closure or local function inside one: there is no 'self'.
     var inStaticMember: Bool {
         get {
             guard let function = containingSymbol as? FunctionSymbol else {
-                return false
+                return (containingSymbol as? FieldSymbol)?.isStatic ?? false
             }
 
             let outermost = Binder.outermostFunction(function)
+            if let property = outermost.containingSymbol as? FieldSymbol, property.isStatic {
+                return true
+            }
+
             let kind = outermost.functionKind
             return outermost.isStatic && (kind == .Ordinary || kind == .Operator || kind == .Accessor || kind == .Subscript)
         }
     }
+
+    /// Whether what is written in a type here has no 'self' to name, or to
+    /// reach an instance member through by its name alone (#1787).
+    var hasNoSelf: Bool => inStaticMember || inMemberDefault
 
     /// Whether 'self' is there, implicitly or not: in an instance member of
     /// a type, and in the closures and local functions inside one.
@@ -100,7 +108,7 @@ extension Binder {
             }
 
             let outermost = Binder.outermostFunction(function)
-            return !outermost.isStatic && outermost.functionKind != .Operator && !(outermost.containingSymbol is ModuleSymbol)
+            return !hasNoSelf && !outermost.isStatic && outermost.functionKind != .Operator && !(outermost.containingSymbol is ModuleSymbol)
         }
     }
 
@@ -244,6 +252,11 @@ extension Binder {
                 return BoundError(node)
             }
 
+            if inMemberDefault {
+                error(.ERR_SelfOutsideType, node.span, "a parameter's default value has no 'self': the caller works it out, before the member has one\(Binder.insteadOfDefault)")
+                return BoundError(node)
+            }
+
             return BoundSelfAccess(node, ownSelf(type), isMutable: selfIsMutable(type))
         }
 
@@ -256,7 +269,12 @@ extension Binder {
         if let type = enclosingType() {
             for baseType in type.baseTypes {
                 if let baseClass = baseType as? NamedTypeSymbol, baseClass.typeKind == .Class {
-                    return BoundSuperAccess(node, baseClass)
+                    if !Binder.reachesMember(node) {
+                        error(.ERR_NotAValue, node.span, "'super' is not a value: it reaches the members of '\(baseClass.name)', 'super.f()'\(inStaticMember ? "" : "; the object is 'self'")")
+                        return BoundError(node)
+                    }
+
+                    return superAccess(node, type, baseClass)
                 }
             }
 
@@ -271,6 +289,68 @@ extension Binder {
 
         error(.ERR_SelfOutsideType, node.span, "'super' is only available inside a type")
         return BoundError(node)
+    }
+
+    /// Whether a member is reached through what is written, 'super.f' or
+    /// 'super[i]', rather than it being used as a value.
+    static fn reachesMember(_ node: SyntaxNode) -> Bool {
+        guard let parent = Compilation.syntaxParent(node) else {
+            return false
+        }
+
+        if ParenthesizedExpressionSyntax.cast(parent) != none {
+            return reachesMember(parent)
+        }
+
+        return MemberAccessExpressionSyntax.cast(parent)?.expression.node == node || ElementAccessExpressionSyntax.cast(parent)?.expression.node == node
+    }
+
+    /// What to write for a default value that wants the instance.
+    static var insteadOfDefault: String => "; make the parameter optional and fill it in in the body, or write an overload without it"
+
+    /// Whether this binds the default value of a member's parameter, or a
+    /// closure in one: it is worked out by the caller, before the member has
+    /// its 'self'. A local function's is of the 'self' around it.
+    var inMemberDefault: Bool {
+        get {
+            guard runsWhereCalled, var function = containingSymbol as? FunctionSymbol else {
+                return false
+            }
+
+            while Binder.isClosureSymbol(function), let outer = function.containingSymbol as? FunctionSymbol {
+                function = outer
+            }
+
+            return !(function.containingSymbol is FunctionSymbol)
+        }
+    }
+
+    /// 'super' of the object that 'self' is where it is written: in a closure
+    /// that holds it '[weak self]' or '[unowned self]', the closure's own
+    /// name for it, so that 'super' does not keep it alive either. In a
+    /// static member it is of no object, and reaches the superclass's static
+    /// members alone (#1786).
+    fn superAccess(_ node: SyntaxNode, _ type: NamedTypeSymbol, _ baseClass: NamedTypeSymbol) -> BoundExpression {
+        if inStaticMember {
+            return BoundSuperAccess(node, baseClass)
+        }
+
+        if inMemberDefault {
+            error(.ERR_SelfOutsideType, node.span, "a parameter's default value has no 'super': the caller works it out, before the member has its 'self'")
+            return BoundError(node)
+        }
+
+        guard let captured = lookupLocal("self") as? LocalSymbol, captured.isSelf else {
+            return BoundSuperAccess(node, baseClass, object: BoundSelfAccess(node, ownSelf(type), isMutable: selfIsMutable(type)))
+        }
+
+        let object = BoundLocalAccess(node, captured, narrowing(of: captured))
+        if object.type is OptionalTypeSymbol {
+            error(.ERR_NotOptional, node.span, "'self' is '\(object.type.toDisplayString())' here, held '[weak self]', so 'super' may be gone: unwrap it first, 'guard let self else { … }'")
+            return BoundError(node)
+        }
+
+        return BoundSuperAccess(node, baseClass, object: object)
     }
 
     /// 'Outcome<Int, AppError>' in an expression: a generic type with its
@@ -695,7 +775,7 @@ extension Binder {
                 receiver = captured
             }
 
-            if receiver == none, let type = containingType, inStaticMember, functions.allSatisfy({ !$0.isStatic && $0.functionKind == .Ordinary }) {
+            if receiver == none, let type = containingType, hasNoSelf, functions.allSatisfy({ !$0.isStatic && $0.functionKind == .Ordinary }) {
                 return noSelfFor(syntax, functions[0], type)
             }
 
@@ -731,7 +811,7 @@ extension Binder {
             }
 
             if receiver == none && !field.isStatic, let type = containingType {
-                if inStaticMember {
+                if hasNoSelf {
                     return noSelfFor(syntax, field, type)
                 }
 
@@ -783,12 +863,12 @@ extension Binder {
             var outer: TypeSymbol[]? = none
             let outerCount = type.outerParameterCount
             if outerCount > 0 {
-                var given: TypeSymbol[] = []
+                var arguments: TypeSymbol[] = []
                 for k in 0..<outerCount {
-                    given.append(substitution.apply(type.originalDefinition.typeParameters[k]))
+                    arguments.append(substitution.apply(type.originalDefinition.typeParameters[k]))
                 }
 
-                outer = given
+                outer = arguments
             }
 
             // 'Outer.Inner<Int>': a nested generic type, with its arguments.
@@ -878,23 +958,25 @@ extension Binder {
     /// Reports a member of each value of a type, named alone where there
     /// is no 'self' to reach it through.
     fn noSelfFor(_ syntax: SyntaxNode, _ member: Symbol, _ type: NamedTypeSymbol) -> BoundError {
-        error(.ERR_SelfOutsideType, syntax.span, "'\(member.name)' is a member of a value of '\(type.name)', and a static member has no 'self': reach it through a value")
+        let why = inStaticMember ? "a static member has no 'self': reach it through a value" : "a parameter's default value has no 'self': the caller works it out\(Binder.insteadOfDefault)"
+        error(.ERR_SelfOutsideType, syntax.span, "'\(member.name)' is a member of a value of '\(type.name)', and \(why)")
         return BoundError(syntax)
     }
 
-    /// The 'self' a member of a type is reached through, its name written
-    /// alone.
-    fn implicitSelf(_ syntax: SyntaxNode, _ containingType: NamedTypeSymbol) -> BoundSelfAccess {
-        // An array extension's member, reached from another's: self is this
-        // one's array. A protocol's, reached from one refining it: the
-        // refining one's Self.
-        var selfType = Binder.selfTypeOf(containingType)
-        if let enclosing = enclosingType(), enclosing.dynamicSelf != none {
-            selfType = ownSelf(enclosing)
-        } else if containingType.extendedArray != none || containingType.typeKind == .Protocol, let enclosing = enclosingType() {
-            selfType = Binder.selfTypeOf(enclosing)
-        }
+    /// The error for an instance member reached through the 'super' of a
+    /// static member (#1786).
+    fn noObjectFor(_ syntax: SyntaxNode, _ member: String, _ superAccess: BoundSuperAccess) -> BoundError {
+        let type = enclosingType()?.name ?? ""
+        error(.ERR_SelfOutsideType, syntax.span, "\(member) of a value of '\(superAccess.baseType.name)', and a static member of '\(type)' has no 'self' for 'super' to be: 'super' reaches only static members here")
+        return BoundError(syntax, [superAccess])
+    }
 
+    /// The 'self' a member of a type is reached through, its name written
+    /// alone: what 'self' written there is, the enclosing type's, whichever
+    /// type the member is declared in. A base class's, a protocol's or an
+    /// array extension's own Self is not what a closure captures (#1768).
+    fn implicitSelf(_ syntax: SyntaxNode, _ containingType: NamedTypeSymbol) -> BoundSelfAccess {
+        let selfType = enclosingType().map({ ownSelf($0) }) ?? Binder.selfTypeOf(containingType)
         return BoundSelfAccess(syntax, selfType, isMutable: selfIsMutable(containingType))
     }
 

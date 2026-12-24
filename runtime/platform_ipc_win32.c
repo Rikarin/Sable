@@ -811,10 +811,13 @@ static char *serial_names(void) {
             wchar_t value[256], data[256];
             DWORD value_length = sizeof value / sizeof *value, data_size = sizeof data - sizeof *data, type = 0;
             LONG result = RegEnumValueW(key, index, value, &value_length, NULL, &type, (BYTE *)data, &data_size);
-            if (result == ERROR_NO_MORE_ITEMS) {
+            // The end, or an error that the next one would give again, as of a
+            // key deleted meanwhile.
+            if (result != ERROR_SUCCESS && result != ERROR_MORE_DATA) {
                 break;
             }
 
+            // One too long to be a port's, or no text.
             if (result != ERROR_SUCCESS || type != REG_SZ) {
                 continue;
             }
@@ -1011,19 +1014,26 @@ static void ipc_address_from(int family, const void *address, DWORD scope, DWORD
     }
 }
 
-// The table the system gives, of the family: in memory the caller frees.
-static void *connection_table(int protocol, ULONG family) {
+// The table the system gives, of the family: in memory the caller frees; or
+// NULL, and why in 'result'.
+static void *connection_table(int protocol, ULONG family, DWORD *result) {
     DWORD size = 0;
     void *table = NULL;
-    DWORD result = ERROR_INSUFFICIENT_BUFFER;
-    for (int tries = 0; tries < 4 && result == ERROR_INSUFFICIENT_BUFFER; tries++) {
+    *result = ERROR_INSUFFICIENT_BUFFER;
+    for (int tries = 0; tries < 16 && *result == ERROR_INSUFFICIENT_BUFFER; tries++) {
         free(table);
+        // With room for what comes between one call and the next.
+        size += size / 4;
         table = size == 0 ? NULL : malloc(size);
-        result = protocol == 6 ? GetExtendedTcpTable(table, &size, FALSE, family, TCP_TABLE_OWNER_PID_ALL, 0)
+        if (table == NULL && size != 0) {
+            sable_trap("out of memory");
+        }
+
+        *result = protocol == 6 ? GetExtendedTcpTable(table, &size, FALSE, family, TCP_TABLE_OWNER_PID_ALL, 0)
                                : GetExtendedUdpTable(table, &size, FALSE, family, UDP_TABLE_OWNER_PID, 0);
     }
 
-    if (result != NO_ERROR) {
+    if (*result != NO_ERROR) {
         free(table);
         return NULL;
     }
@@ -1035,9 +1045,17 @@ static int connections_list(int protocol, PlatformConnection **rows) {
     *rows = NULL;
     int count = 0, capacity = 0;
     for (int six = 0; six < 2; six++) {
-        void *table = connection_table(protocol, six ? AF_INET6 : AF_INET);
+        DWORD result;
+        void *table = connection_table(protocol, six ? AF_INET6 : AF_INET, &result);
         if (table == NULL) {
-            continue;
+            // A family the system does not have has no connections.
+            if (result == ERROR_NOT_SUPPORTED) {
+                continue;
+            }
+
+            free(*rows);
+            *rows = NULL;
+            return ipc_fail_with(result);
         }
 
         DWORD entries = *(DWORD *)table;
@@ -1091,43 +1109,48 @@ static bool protocol_counters(int protocol, int64_t counters[8]) {
         counters[i] = protocol == 6 || i < 4 ? 0 : -1;
     }
 
+    // A segment and a datagram are counted in 64 bits, the rest in 32.
     bool any = false;
+    DWORD failure = ERROR_NOT_SUPPORTED;
     for (int six = 0; six < 2; six++) {
         ULONG family = six ? AF_INET6 : AF_INET;
+        DWORD result;
         if (protocol == 6) {
-            MIB_TCPSTATS stats;
-            if (GetTcpStatisticsEx(&stats, family) != NO_ERROR) {
-                continue;
+            MIB_TCPSTATS2 stats;
+            result = GetTcpStatisticsEx2(&stats, family);
+            if (result == NO_ERROR) {
+                counters[0] += stats.dwActiveOpens;
+                counters[1] += stats.dwPassiveOpens;
+                counters[2] += stats.dwAttemptFails;
+                counters[3] += stats.dwCurrEstab;
+                counters[4] += (int64_t)stats.dw64InSegs;
+                counters[5] += (int64_t)stats.dw64OutSegs;
+                counters[6] += stats.dwRetransSegs;
+                counters[7] += stats.dwOutRsts;
             }
-
-            counters[0] += stats.dwActiveOpens;
-            counters[1] += stats.dwPassiveOpens;
-            counters[2] += stats.dwAttemptFails;
-            counters[3] += stats.dwCurrEstab;
-            counters[4] += stats.dwInSegs;
-            counters[5] += stats.dwOutSegs;
-            counters[6] += stats.dwRetransSegs;
-            counters[7] += stats.dwOutRsts;
         } else {
-            MIB_UDPSTATS stats;
-            if (GetUdpStatisticsEx(&stats, family) != NO_ERROR) {
-                continue;
+            MIB_UDPSTATS2 stats;
+            result = GetUdpStatisticsEx2(&stats, family);
+            if (result == NO_ERROR) {
+                counters[0] += (int64_t)stats.dw64InDatagrams;
+                counters[1] += (int64_t)stats.dw64OutDatagrams;
+                counters[2] += stats.dwNoPorts;
+                counters[3] += stats.dwInErrors;
             }
-
-            counters[0] += stats.dwInDatagrams;
-            counters[1] += stats.dwOutDatagrams;
-            counters[2] += stats.dwNoPorts;
-            counters[3] += stats.dwInErrors;
         }
 
-        any = true;
+        // A family the system does not have counts nothing.
+        any = any || result == NO_ERROR;
+        failure = result == NO_ERROR || result == ERROR_NOT_SUPPORTED ? failure : result;
     }
 
-    if (!any) {
-        ipc_fail();
+    // Half of them would say less than there is.
+    if (!any || failure != ERROR_NOT_SUPPORTED) {
+        ipc_fail_with(failure);
+        return false;
     }
 
-    return any;
+    return true;
 }
 
 // ---- The diagnostics endpoint ----------------------------------------------

@@ -1,36 +1,32 @@
 module Main
 
-// src/Sable.Driver/Repl/ReplSession.cs: the state and logic of 'sable
-// repl', apart from the console.
+// The state and logic of 'sable repl', apart from what it is shown on: a
+// console's lines (ReplCommand.sb) or an editor's JSON (ReplJson.sb).
 //
-// Each entry is a declaration, a statement or an expression, run by the SIL
-// interpreter. An entry's statements become the body of a function of their
-// own, and each binding at its top level — 'let x = …' — a global of the
-// session's program, set up where the binding stood. The session keeps the
-// imports, the declarations, those globals and the entries' functions, and
-// compiles each new entry with them. An expression's value is bound to
-// 'resN', which later entries can use, and shown with its type.
+// Each entry is a declaration, a statement or an expression. It is a module of
+// its own, 'Repl.E1', 'Repl.E2'…, which imports the entries before it that
+// declared what is still meant by a name; it is compiled as one more unit of
+// the session's program (SessionBuild.sb), and loaded into that program's
+// process, which runs it (SessionHost.sb, runtime/session.c). So what an entry
+// made is there for the next, and nothing is run or compiled again.
 //
-// What earlier entries computed is not computed again: the interpreter's
-// heap and globals are carried from one entry's program to the next
-// (SilInterpreter.Session), and a global set up once keeps its value. So an
-// entry's effects — a line printed, a file written, the clock read — happen
-// once. The earlier entries' functions are compiled with each new one, so
-// that a closure an entry made, kept in a global, still has its code.
+// An entry's statements become the body of a function of the module, and each
+// binding at their top level — 'let x = …' — a global of it, set up where the
+// binding stood. An expression's value is bound to 'resN', which later entries
+// can use, and shown with its type.
 //
-// An entry that fails leaves nothing behind in the session: not its
-// statements, nor the globals it bound. What it changed in globals it found
-// stays changed, as it would in a running program.
+// A name declared again means the new declaration from then on. What was
+// compiled before keeps the old one, and a value keeps the type it was made
+// with.
 //
-// Natively a program has the whole stack and as long as it likes; here the
-// interpreter's own limits are raised to match: calls as deep as an
-// eight-megabyte stack allows, and no limit on steps — Ctrl-C ('interrupt')
-// stops a runaway entry instead.
+// An entry that fails leaves nothing behind in the session: none of the names
+// it declared. What it changed in globals it found stays changed, as it would
+// in a running program. One that ends the process, or does not stop when it is
+// asked to, takes every value with it: the session goes on in a new process,
+// with its imports and declarations.
 //
-// Offsets and lengths are in UTF-8 bytes, as the port's spans are, and the
-// caret's column counts UTF-16 units, as the C#'s does. The library's files
-// are parsed once for the session, where the C# keeps them for the
-// process.
+// Offsets and lengths are in UTF-8 bytes, and a caret's column counts UTF-16
+// units.
 
 import Compiler.CodeGen
 import Compiler.SIL
@@ -42,88 +38,229 @@ import Sable.IO
 import Sable.Syntax
 import Sable.Text
 
-/// What one entry produced: text to show, and whether it failed or ended
-/// the session.
+/// How an entry ended.
+enum ReplStatus {
+    /// It ran to its end.
+    Ok
+
+    /// It did not compile, or could not be loaded: nothing of it ran.
+    Error
+
+    Trap
+
+    /// It was asked to stop, and did.
+    Stopped
+
+    /// The session's process ended, and every value made so far with it.
+    Lost
+
+    var name: String {
+        get {
+            match self {
+                case .Ok      => return "ok"
+                case .Error   => return "error"
+                case .Trap    => return "trap"
+                case .Stopped => return "stopped"
+                case .Lost    => return "lost"
+            }
+        }
+    }
+}
+
+/// What is wrong with an entry, and where in its text: -1 for no place in it.
+struct ReplError {
+    let id: String
+    let message: String
+    let start: Int
+    let length: Int
+}
+
+/// A place in an editor's file, or where an entry's text begins in one.
+struct ReplPlace {
+    let file: String
+
+    /// From 1, the column in UTF-16 units, as a diagnostic's.
+    let line: Int
+    let column: Int
+
+    static var entry: ReplPlace => ReplPlace(file: "repl", line: 1, column: 1)
+
+    /// Where in the file a line and column of the text that begins here are.
+    fn of(_ at: (line: Int, column: Int)) -> ReplPlace {
+        return ReplPlace(file: file, line: line + at.line - 1, column: at.line == 1 ? column + at.column - 1 : at.column)
+    }
+
+    /// Where a part of the text that begins here does.
+    fn advanced(to offset: Int, of text: String) -> ReplPlace => of(SourceLines(text).linePosition(offset))
+}
+
+/// What one entry produced, besides what it printed.
 struct ReplResult {
-    let output: String
-    var failed: Bool = false
+    var status: ReplStatus = .Ok
+
+    /// What it declared or bound that later entries see, sorted; and what of
+    /// those are declarations.
+    var names: String[] = []
+    var declares: Bool = false
+
+    /// An expression's: what it is bound to, its type and what it is.
+    var name: String? = none
+    var type: String? = none
+    var value: String? = none
+
+    var errors: ReplError[] = []
+
+    /// A trap's message, where it was, and the functions it was in.
+    var trap: String? = none
+    var place: ReplPlace? = none
+    var frames: String[] = []
+
+    /// What a command says, or what went wrong with no place in the text.
+    var message: String = ""
     var quit: Bool = false
 
-    init(_ output: String, failed: Bool = false, quit: Bool = false) {
-        self.output = output
-        self.failed = failed
-        self.quit = quit
+    init() { }
+
+    init(_ message: String, _ status: ReplStatus = .Ok) {
+        self.message = message
+        self.status = status
+    }
+}
+
+/// An entry's module as it was written for the compiler: its text, and which
+/// parts of it are the entry's own words.
+struct EntryText {
+    let built: TextBuilder = TextBuilder()
+    var length: Int = 0
+    var own: (start: Int, length: Int, source: Int)[] = []
+
+    init() { }
+
+    mutating fn add(_ text: String) {
+        built.append(text)
+        length += text.utf8Count
+    }
+
+    /// The bytes of the entry from 'from' up to 'to'.
+    mutating fn add(_ source: U8[], _ from: Int, _ to: Int) {
+        if to > from {
+            own.append((start: length, length: to - from, source: from))
+            add(ReplSession.slice(source, from, to))
+        }
+    }
+
+    /// Where in the entry a place of the module is.
+    fn sourceOf(_ position: Int) -> Int? {
+        for part in own {
+            if position >= part.start && position <= part.start + part.length {
+                return part.source + position - part.start
+            }
+        }
+
+        return none
     }
 }
 
 final class ReplSession {
-    /// The package the session was started in, with its dependencies
-    /// ('sable repl' in a package): compiled with every entry, so that its
-    /// modules can be imported as the library's are.
-    let packageFiles: SourceFile[]
+    struct Entry {
+        let index: Int
 
-    let packageModules: Set<String>
+        /// What it declared, by name, as it is written.
+        let names: Dictionary<String, String>
+        let hasExtensions: Bool
+
+        /// A declaration's image, loaded again into a new process.
+        let image: String?
+
+        /// The entries before it that a declaration names something of.
+        var needs: Set<Int> = Set()
+    }
+
+    /// Whether an entry is being evaluated, and is to stop.
+    struct Running {
+        var evaluating: Bool = false
+        var stopping: Bool = false
+        var host: SessionHost? = none
+
+        init() { }
+    }
+
+    let units: UnitPlan[]
+    let settings: BuildSettings
+    let packageName: String?
+    let cacheDirectory: String?
+
+    /// The modules of the package the session was started in, and of its
+    /// dependencies.
+    var packageModules: String[] = []
+
+    /// What the entries write, on standard error or not, as they do.
+    let printed: @Sendable (String, Bool) -> ()
+
+    var build: SessionBuild? = none
+    var executable: String? = none
+    var host: SessionHost? = none
+
+    /// The images of library modules loaded since the program was built.
+    var libraryImages: String[] = []
+
+    /// Whether anything ran in the program: built again with a module it
+    /// lacks until then, given an image of it after.
+    var hasRun: Bool = false
 
     var imports: String[] = []
-    var declarations: (names: Set<String>, text: String)[] = []
+    var entries: Entry[] = []
 
-    /// The session's bindings, as the globals they became: 'let x: Int =
-    /// 1', in the order bound.
-    var bindings: (name: String, text: String)[] = []
+    /// The entry each name means, by its index.
+    var owners: Dictionary<String, Int> = [:]
 
-    /// The entries that ran, each a function: 'fn __repl0() { … }'.
-    var entries: String[] = []
+    /// What was entered as each entry, and where: what a trap in one is
+    /// placed by.
+    var texts: Dictionary<Int, (text: EntryText, entry: String, at: ReplPlace)> = [:]
 
-    /// What the entries' programs have made and set up, carried from one
-    /// to the next.
-    var session: SilInterpreter.Session = SilInterpreter.Session()
+    /// Where the entry that is evaluated is from.
+    var at: ReplPlace = .entry
 
+    /// The last entry's number: none is used twice, as what a failed one
+    /// loaded stays in the process.
+    var last: Int = 0
     var results: Int = 0
 
-    /// The library's files, by module, parsed once for the session.
-    var libraryModules: Dictionary<String, SourceFile[]> = [:]
+    let running: Mutex<Running> = Mutex(Running())
+    let shownValue: Mutex<String?> = Mutex(none)
 
-    /// The entry running now, to interrupt; none between entries.
-    let running: Mutex<CancellationTokenSource?> = Mutex(none)
-
-    /// How deep calls nest before an entry traps: about what a native
-    /// program's eight-megabyte stack holds. The interpreter's own stack
-    /// may end first, a SIL call taking far more of it than a native one
-    /// (a debug build's, or calls the limit does not count): a call that
-    /// finds it nearly used up traps the same way (SilInterpreter.call),
-    /// and the session goes on (#685).
-    static let depthLimit: Int = 100_000
-
-    init(_ packageFiles: SourceFile[]) {
-        self.packageFiles = packageFiles
-        var modules = Set<String>()
-        for tree in packageFiles {
-            if let name = tree.moduleName {
-                modules.insert(name)
-            }
-        }
-
-        packageModules = modules
+    init(_ units: UnitPlan[], _ settings: BuildSettings, _ packageName: String?, _ cacheDirectory: String?, _ printed: @escaping @Sendable (String, Bool) -> ()) {
+        self.units = units
+        self.settings = settings
+        self.packageName = packageName
+        self.cacheDirectory = cacheDirectory
+        self.printed = printed
     }
 
-    /// The name of the function the next entry runs as.
-    var entryName: String => "__repl\(entries.count)"
-
-    /// How the session's text is parsed: for this machine, as the C#'s
-    /// ParseOptions.Default is.
+    /// How the session's text is parsed before it is compiled: for this
+    /// machine.
     static var parseOptions: ParseOptions => ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch())
 
-    /// Stops the entry that is running, if one is, with a trap: what Ctrl-C
-    /// does. Whether an entry was running.
-    static fn interrupt(_ running: Mutex<CancellationTokenSource?>) -> Bool {
-        let source = running.withLock { (held: inout CancellationTokenSource?) in held }
-        guard let entry = source else {
-            return false
+    /// Stops the entry that is evaluated, if one is: what Ctrl-C does. One
+    /// that is compiled still is not run. Whether one was.
+    @discardable
+    static fn interrupt(_ running: Mutex<Running>) -> Bool {
+        let (evaluating, host) = running.withLock { (state: inout Running) in
+            if state.evaluating {
+                state.stopping = true
+            }
+
+            return (state.evaluating, state.host)
         }
 
-        entry.cancel()
-        return true
+        if evaluating {
+            host?.stop()
+        }
+
+        return evaluating
     }
+
+    fn isStopping() -> Bool => running.withLock { (state: inout Running) in state.stopping }
 
     static var help: String => """
         Enter a declaration, a statement or an expression; an expression's value
@@ -138,6 +275,152 @@ final class ReplSession {
         lines: it continues while a bracket is open. Up and down recall earlier
         lines, Tab completes a name, and Ctrl-C stops an entry that runs too long.
         """
+
+    static fn errorsOf(_ parsed: ParsedFile) -> ReplError[] {
+        var errors: ReplError[] = []
+        for diagnostic in parsed.diagnostics where diagnostic.severity == .Error {
+            errors.append(ReplError(id: diagnostic.id, message: diagnostic.message, start: diagnostic.span.start, length: diagnostic.span.length))
+        }
+
+        return errors
+    }
+
+    /// A file's text as the entries it is evaluated as, in order: each run of
+    /// declarations is one, so that they may name one another, each import and
+    /// each statement one. Its 'module' line is passed over.
+    fn partsOf(_ text: String) -> (parts: (start: Int, length: Int)[], errors: ReplError[]) {
+        let parsed = ParsedFile.parse(text, ReplSession.parseOptions)
+        let errors = ReplSession.errorsOf(parsed)
+        guard errors.isEmpty, let unit = ReplSession.unitOf(parsed) else {
+            return (parts: [], errors: errors)
+        }
+
+        var parts: (start: Int, length: Int)[] = []
+        for node in unit.imports {
+            parts.append((start: node.node.span.start, length: node.node.span.length))
+        }
+
+        var declaring = false
+        for member in unit.members {
+            let span = member.span
+            let declares = ReplSession.isDeclaration(member)
+            if declares && declaring {
+                let start = parts[parts.count - 1].start
+                parts[parts.count - 1] = (start: start, length: span.start - start + span.length)
+            } else {
+                parts.append((start: span.start, length: span.length))
+            }
+
+            declaring = declares
+        }
+
+        return (parts: parts, errors: [])
+    }
+
+    /// What may be written at a place of a text that is being entered, as the
+    /// language server offers it: the names in scope that begin so, or, after
+    /// a dot, the members of the value or the type before it. 'offset' and
+    /// 'start', where the name being written begins, are in UTF-16 units.
+    fn complete(_ text: String, _ offset: Int) -> (start: Int, items: (name: String, kind: String, detail: String)[], problem: ReplResult?) {
+        if let problem = prepare() {
+            return (start: offset, items: [], problem: problem)
+        }
+
+        let bytes = text.utf8Bytes()
+        let caret = ReplSession.byteOffset(text, offset)
+        let start = LanguageServer.nameStart(bytes, caret)
+        let typed = ReplSession.slice(bytes, start, caret)
+        last += 1
+        let head = moduleHead(last) + "fn __entry() {\n"
+        let (compilation, tree) = build!.open("Repl.E\(last)", "\(head)\(text)\n}\n")
+        let model = compilation.getSemanticModel(tree)
+        let at = head.utf8Count + start
+        var offers: Offer[] = []
+        var names: String[] = []
+        if let dot = at > 0 ? SemanticModel.findTokenAt(tree.root, at - 1) : none, dot.kind == SableKind.DotToken.raw || dot.kind == SableKind.QuestionDotToken.raw {
+            if let parent = LanguageServer.tokenParent(dot) {
+                if let access = MemberAccessExpressionSyntax.cast(parent) {
+                    LanguageServer.addMembers(model, access, dot.kind == SableKind.QuestionDotToken.raw, &offers)
+                } else if let implicitMember = ImplicitMemberAccessExpressionSyntax.cast(parent), let expected = LanguageServer.expectedTypeOf(model, implicitMember) {
+                    LanguageServer.addStatics(model, expected, &offers)
+                }
+            }
+        } else {
+            for symbol in model.lookupSymbols(at) where !symbol.name.hasPrefix("__") {
+                offers.append(Offer(symbol, offers.count))
+            }
+
+            names = SyntaxFacts.keywordTexts
+        }
+
+        var items: (name: String, kind: String, detail: String)[] = []
+        for offer in offers where offer.importing == none && LanguageServer.matches(typed, offer.symbol.name) {
+            items.append((name: offer.symbol.name, kind: ReplSession.kindOf(offer.symbol), detail: SymbolDisplay.signature(offer.symbol)))
+        }
+
+        for name in names where LanguageServer.matches(typed, name) {
+            items.append((name: name, kind: "keyword", detail: ""))
+        }
+
+        return (start: ReplSession.slice(bytes, 0, start).utf16Count, items: items, problem: none)
+    }
+
+    static fn kindOf(_ symbol: Symbol) -> String {
+        if let function = symbol as? FunctionSymbol {
+            return function.containingSymbol is NamedTypeSymbol || function.containingSymbol is ExtensionSymbol ? "method" : "function"
+        }
+
+        if symbol is UnionCaseSymbol || symbol is EnumCaseSymbol {
+            return "case"
+        }
+
+        if let field = symbol as? FieldSymbol {
+            return field.containingSymbol is ModuleSymbol ? "variable" : "property"
+        }
+
+        if symbol is TypeSymbol || symbol is AliasSymbol {
+            return "type"
+        }
+
+        return symbol is ModuleSymbol ? "module" : "variable"
+    }
+
+    /// Where in a text's bytes so many UTF-16 units of it end.
+    static fn byteOffset(_ text: String, _ units: Int) -> Int {
+        var (bytes, left) = (0, units)
+        for c in text {
+            if left <= 0 {
+                break
+            }
+
+            left -= c.codePoint > 0xFFFF ? 2 : 1
+            bytes += "\(c)".utf8Count
+        }
+
+        return bytes
+    }
+
+    /// Where a text's first and last words are, past the white space around
+    /// them.
+    static fn trimmedStart(_ text: String) -> Int {
+        let bytes = text.utf8Bytes()
+        var at = 0
+        while at < bytes.count && LanguageServer.isSpaceByte(bytes[at]) {
+            at += 1
+        }
+
+        return at
+    }
+
+    static fn trimmedEnd(_ text: String) -> Int {
+        let bytes = text.utf8Bytes()
+        var at = bytes.count
+        while at > 0 && LanguageServer.isSpaceByte(bytes[at - 1]) {
+            at -= 1
+        }
+
+        return at
+    }
 
     /// The library's modules but Sable.Core, as the compiler carries them:
     /// each directory of 'lib/' with a file of its own outside its
@@ -173,14 +456,8 @@ final class ReplSession {
         var names = SyntaxFacts.keywordTexts
         names.append(contentsOf: ["Int", "String", "Bool", "F64", "Char", "print", "Runtime", "Reflect"])
         names.append(contentsOf: imports)
-        for declaration in declarations {
-            for name in declaration.names {
-                names.append(name)
-            }
-        }
-
-        for binding in bindings {
-            names.append(binding.name)
+        for (name, _) in owners {
+            names.append(name)
         }
 
         var found: String[] = []
@@ -240,38 +517,35 @@ final class ReplSession {
         return true
     }
 
+    @discardable
     fn submit(_ input: String) -> ReplResult {
         let entry = input.trimmed()
         if entry.isEmpty {
-            return ReplResult("")
+            return ReplResult()
         }
 
         if entry.hasPrefix(":") {
             return command(entry)
         }
 
-        let asFile = ParsedFile.parse("module Repl\n" + entry, ReplSession.parseOptions)
-        let tree = SourceFile("repl", asFile)
-        if let unit = CompilationUnitSyntax.cast(tree.root), asFile.diagnostics.isEmpty {
-            if !unit.imports.isEmpty && unit.members.isEmpty {
-                return importing(unit)
-            }
-
-            if !unit.members.isEmpty {
-                var allDeclarations = true
-                for member in unit.members {
-                    if DeclarationSyntax.cast(member) == none || FieldDeclarationSyntax.cast(member) != none || ConstDeclarationSyntax.cast(member) != none {
-                        allDeclarations = false
-                    }
-                }
-
-                if allDeclarations {
-                    return declare(entry, unit)
-                }
-            }
+        begin()
+        defer {
+            end()
         }
 
-        return evaluate(entry, run: true)
+        return evaluate(input)
+    }
+
+    /// From here to 'end' a request to stop is for what is evaluated.
+    fn begin() {
+        running.withLock { (state: inout Running) in
+            state.evaluating = true
+            state.stopping = false
+        }
+    }
+
+    fn end() {
+        running.withLock { (state: inout Running) in state.evaluating = false }
     }
 
     fn command(_ entry: String) -> ReplResult {
@@ -283,7 +557,9 @@ final class ReplSession {
         }
 
         if name == ":quit" || name == ":q" || name == ":exit" {
-            return ReplResult("", quit: true)
+            var result = ReplResult()
+            result.quit = true
+            return result
         }
 
         if name == ":help" || name == ":h" || name == ":?" {
@@ -291,20 +567,185 @@ final class ReplSession {
         }
 
         if name == ":reset" {
-            imports = []
-            declarations = []
-            bindings = []
-            entries = []
-            session = SilInterpreter.Session()
-            results = 0
+            reset()
             return ReplResult("forgot everything")
         }
 
         if (name == ":type" || name == ":t") && !argument.isEmpty {
-            return evaluate(argument, run: false)
+            var result = typeOf(argument)
+            result.message = result.type ?? ""
+            result.type = none
+            return result
         }
 
-        return ReplResult("no command '\(name)'; ':help' lists them", failed: true)
+        return ReplResult("no command '\(name)'; ':help' lists them", .Error)
+    }
+
+    /// Forgets everything entered: a new process has none of it.
+    fn reset() {
+        closeHost()
+        imports = []
+        entries = []
+        build?.entries = []
+        owners = [:]
+        results = 0
+        hasRun = false
+    }
+
+    /// Ends the session's process, and removes what was compiled.
+    fn close() {
+        closeHost()
+        build?.close()
+        build = none
+    }
+
+    fn closeHost() {
+        running.withLock { (state: inout Running) in state.host = none }
+        host?.close()
+        host = none
+    }
+
+    // ---- The session's program -----------------------------------------------
+
+    /// Builds the session's program where there is none: what is wrong.
+    fn prepare() -> ReplResult? {
+        if executable != none {
+            return none
+        }
+
+        var made = build
+        if made == none {
+            guard let new = try? SessionBuild(units, settings, packageName, cacheDirectory) else {
+                return ReplResult("cannot make a temporary directory in '\(Environment.temporaryDirectory)'", .Error)
+            }
+
+            build = new
+            made = new
+        }
+
+        let (path, errors) = made!.build(imports.filter({ !packageModules.contains($0) }))
+        guard let program = path else {
+            return ReplResult(errors.joined(separator: "\n"), .Error)
+        }
+
+        executable = program
+        libraryImages = []
+        var modules = Set<String>()
+        for tree in made!.parts.program {
+            if let name = tree.moduleName, name != SessionBuild.moduleName {
+                modules.insert(name)
+            }
+        }
+
+        packageModules = modules.sorted()
+        return none
+    }
+
+    /// Starts the program, and gives it what one before it had but values.
+    fn start() -> ReplResult? {
+        if host != none {
+            return none
+        }
+
+        let shownValue = self.shownValue
+        guard let started = try? SessionHost(executable!, HostSink(printed: printed, value: { text in
+            shownValue.withLock { (held: inout String?) in held = text }
+        })) else {
+            return ReplResult("cannot run '\(executable!)'", .Error)
+        }
+
+        host = started
+        if let problem = started.start() {
+            host = none
+            return ReplResult("the session's program did not start: \(problem)", .Error)
+        }
+
+        var images = libraryImages
+        images.append(contentsOf: entries.compactMap({ $0.image }))
+        for image in images {
+            if let problem = started.run(none, image).problem {
+                closeHost()
+                return ReplResult("the session's program could not be given what was declared before: \(problem)", .Error)
+            }
+        }
+
+        running.withLock { (state: inout Running) in state.host = started }
+        return none
+    }
+
+    // ---- Entries -------------------------------------------------------------
+
+    /// Evaluates an entry: imports, declarations, an expression whose value
+    /// is shown, or statements.
+    fn evaluate(_ entry: String, _ at: ReplPlace = .entry) -> ReplResult {
+        self.at = at
+        let asFile = ParsedFile.parse(entry, ReplSession.parseOptions)
+        let wrong = ReplSession.errorsOf(asFile)
+        if let unit = ReplSession.unitOf(asFile), !wrong.isEmpty {
+            // Declarations with something wrong: said of them, not of the
+            // statements they are not.
+            if !unit.members.isEmpty && !unit.members.contains(where: { !ReplSession.isDeclaration($0) }) {
+                var result = ReplResult("", .Error)
+                result.errors = wrong
+                return result
+            }
+        } else if let unit = ReplSession.unitOf(asFile) {
+            if !unit.imports.isEmpty && unit.members.isEmpty {
+                return importing(unit)
+            }
+
+            if unit.imports.isEmpty && !unit.members.isEmpty && !unit.members.contains(where: { !ReplSession.isDeclaration($0) }) {
+                return declare(entry, unit)
+            }
+        }
+
+        if let problem = prepare() {
+            return problem
+        }
+
+        if let shown = expression(entry, runs: true) {
+            return shown
+        }
+
+        return statements(entry)
+    }
+
+    static fn unitOf(_ parsed: ParsedFile) -> CompilationUnitSyntax? => unitOf(SourceFile("repl", parsed))
+
+    static fn unitOf(_ tree: SourceFile) -> CompilationUnitSyntax? => CompilationUnitSyntax.cast(tree.root)
+
+    static fn named(_ names: Dictionary<String, String>) -> Set<String> {
+        var all = Set<String>()
+        for (name, _) in names {
+            all.insert(name)
+        }
+
+        return all
+    }
+
+    /// Whether a file's member declares something, and does not run.
+    static fn isDeclaration(_ member: SyntaxNode) -> Bool {
+        return DeclarationSyntax.cast(member) != none && FieldDeclarationSyntax.cast(member) == none
+    }
+
+    /// An expression's type, without running it.
+    fn typeOf(_ text: String) -> ReplResult {
+        if let problem = prepare() {
+            return problem
+        }
+
+        if let shown = expression(text, runs: false) {
+            return shown
+        }
+
+        let (_, errors) = checkStatements(text)
+        if let failed = errors {
+            return failed
+        }
+
+        var result = ReplResult()
+        result.type = "Void"
+        return result
     }
 
     fn importing(_ unit: CompilationUnitSyntax) -> ReplResult {
@@ -314,242 +755,636 @@ final class ReplSession {
             let named = declaration.name.node.fullText.trimmed()
             if named != CoreLibrary.moduleName && !known.contains(named) && !packageModules.contains(named) {
                 var all = known
-                for own in packageModules {
-                    all.append(own)
-                }
-
+                all.append(contentsOf: packageModules)
                 all.sort()
-                return ReplResult("no library module '\(named)'; there are \(all.joined(separator: ", "))", failed: true)
+                return ReplResult("no library module '\(named)'; there are \(all.joined(separator: ", "))", .Error)
             }
 
-            if !imports.contains(named) {
-                imports.append(named)
+            if !imports.contains(named) && !added.contains(named) {
                 added.append(named)
+            }
+        }
+
+        imports.append(contentsOf: added)
+        if let made = build, executable != none {
+            let tree = SourceFile("repl", .parse(moduleHead(0), made.options))
+            let missing = made.missing(tree)
+            if !missing.isEmpty, let problem = bring(missing) {
+                imports = imports.filter({ !added.contains($0) })
+                return problem
             }
         }
 
         return ReplResult(added.isEmpty ? "already imported" : "imported \(added.joined(separator: ", "))")
     }
 
-    fn declare(_ entry: String, _ unit: CompilationUnitSyntax) -> ReplResult {
-        var names = Set<String>()
-        for member in unit.members {
-            if let name = SyntaxFacts.nameToken(of: member)?.text {
-                names.insert(name)
-            }
+    /// Gives the session library files its program was built without.
+    fn bring(_ missing: SourceFile[]) -> ReplResult? {
+        // Nothing would be lost by building it again.
+        if !hasRun {
+            closeHost()
+            executable = none
+            return prepare()
         }
 
-        // Declaring a name again replaces what it named.
-        var kept: (names: Set<String>, text: String)[] = []
-        for declaration in declarations {
-            var overlaps = false
-            for name in names {
-                if declaration.names.contains(name) {
-                    overlaps = true
+        let made = build!
+        made.libraryLater.append(contentsOf: missing)
+        let (image, errors) = made.image(made.compilation([]), missing, library: true)
+        guard let built = image else {
+            made.libraryLater.removeLast(missing.count)
+            return ReplResult(errors.joined(separator: "\n"), .Error)
+        }
+
+        libraryImages.append(built.path)
+        if host == none {
+            return none
+        }
+
+        if let problem = host!.run(none, built.path).problem {
+            libraryImages.removeLast()
+            made.libraryLater.removeLast(missing.count)
+            return ReplResult(problem, .Error)
+        }
+
+        made.commit(built)
+        return none
+    }
+
+    /// What every entry's module begins with: its name, the library's and the
+    /// package's modules imported, and the entries before it that names are
+    /// of, but for the names the entry declares itself.
+    fn moduleHead(_ index: Int, but declared: Set<String> = Set()) -> String {
+        let text = TextBuilder()
+        text.append("module Repl.E\(index)\n")
+        for imported in imports {
+            text.append("import \(imported)\n")
+        }
+
+        for entry in entries {
+            var live: String[] = []
+            for (name, written) in entry.names {
+                if owners[name] == entry.index && !declared.contains(name) {
+                    live.append(written)
                 }
             }
 
-            if !overlaps {
-                kept.append(declaration)
+            live.sort()
+            if !live.isEmpty {
+                text.append("import Repl.E\(entry.index).{ \(live.joined(separator: ", ")) }\n")
+            } else if entry.hasExtensions {
+                text.append("import Repl.E\(entry.index) as __E\(entry.index)\n")
             }
         }
 
-        var texts: String[] = []
-        for declaration in kept {
-            texts.append(declaration.text)
-        }
-
-        texts.append(entry)
-        let (program, entryStart) = programText(texts, bindingTexts(bindings), none)
-        let (_, _, errors) = check(program, entryStart, entry.utf8Count)
-        if let failed = errors {
-            return failed
-        }
-
-        kept.append((names: names, text: entry))
-        declarations = kept
-        if names.isEmpty {
-            return ReplResult("")
-        }
-
-        var sorted: String[] = []
-        for name in names {
-            sorted.append(name)
-        }
-
-        sorted.sort()
-        return ReplResult("defined \(sorted.joined(separator: ", "))")
+        return text.build()
     }
 
-    fn declarationTexts() -> String[] {
-        var texts: String[] = []
-        for declaration in declarations {
-            texts.append(declaration.text)
+    /// Checks an entry's module: what is wrong with it, placed in the entry.
+    fn check(_ text: EntryText, _ entry: String) -> (checked: CheckedEntry, failed: ReplResult?) {
+        let checked = build!.check("Repl.E\(last)", text.built.build())
+        if checked.errors.isEmpty {
+            texts[last] = (text: text, entry: entry, at: at)
+            return (checked: checked, failed: none)
         }
 
-        return texts
+        var result = ReplResult("", .Error)
+        let isPlaced = checked.errors.contains(where: { $0.span.start >= 0 && text.sourceOf($0.span.start) != none })
+        for error in checked.errors {
+            // One of what surrounds the entry follows from one in it.
+            if isPlaced && (error.span.start < 0 || text.sourceOf(error.span.start) == none) {
+                continue
+            }
+
+            let start = error.span.start >= 0 ? text.sourceOf(error.span.start) : none
+            result.errors.append(ReplError(id: error.id, message: error.message, start: start ?? -1, length: error.span.length))
+        }
+
+        return (checked: checked, failed: result)
     }
 
-    fn bindingTexts(_ list: (name: String, text: String)[]) -> String[] {
-        var texts: String[] = []
-        for binding in list {
-            texts.append(binding.text)
+    /// Compiles a checked entry, loads it and runs it where it has something
+    /// to run; the names it declares are the session's once it has ended well.
+    fn run(_ checked: CheckedEntry, _ names: Dictionary<String, String>, hasExtensions: Bool, runs: Bool) -> ReplResult {
+        let made = build!
+        let (image, errors) = made.image(checked.compilation, [checked.tree])
+        guard let built = image else {
+            return ReplResult(errors.joined(separator: "\n"), .Error)
         }
 
-        return texts
+        if let problem = start() {
+            return problem
+        }
+
+        if isStopping() {
+            return ReplSession.stopped()
+        }
+
+        hasRun = true
+        shownValue.withLock { (held: inout String?) in held = none }
+        let running = self.running
+        let answer = host!.run(runs ? built.entry : none, built.path, stopped: { running.withLock { (state: inout Running) in state.stopping } })
+        var result = ReplResult()
+        match answer {
+            case .Failed(let why) => return ReplResult("internal error: the entry could not be loaded: \(why)", .Error)
+            case .Trapped(let message, let place, let frames) => {
+                if message == "interrupted" && isStopping() {
+                    return ReplSession.stopped()
+                }
+
+                result.status = .Trap
+                result.trap = message
+                result.place = placeOf(place)
+                result.frames = ReplSession.shownFrames(frames)
+                return result
+            }
+            case .Gone(let why) => return lost(why)
+            case .Done          => { }
+        }
+
+        made.commit(built)
+        made.entries.append(checked.tree)
+        entries.append(Entry(index: last, names: names, hasExtensions: hasExtensions, image: runs ? none : built.path, needs: runs ? Set() : ReplSession.needsOf(checked)))
+        for (name, _) in names {
+            owners[name] = last
+        }
+
+        result.names = names.map({ $0.0 }).sorted()
+        result.value = shownValue.withLock { (held: inout String?) in held }
+        return result
     }
 
-    /// Runs an entry as an expression if it is one with a value, binding it
-    /// to the next 'resN'; otherwise as a statement. With 'run' false, only
-    /// says the expression's type.
-    fn evaluate(_ entry: String, run: Bool) -> ReplResult {
-        let result = "res\(results)"
-        let binding = "let \(result) = (\n\(entry)\n)"
-        let (program, start) = programText(declarationTexts(), bindingTexts(bindings), binding)
-        let (compiled, tree, errors) = check(program, start, binding.utf8Count)
-        if errors == none, let compilation = compiled, let file = tree, let type = typeOfResult(compilation, file), !(type === compilation.core.void) {
-            let display = type.toDisplayString()
-            if !run {
-                return ReplResult(display)
-            }
-
-            let outcome = execute("\(binding)\nprint(Reflect.describe(\(result)))")
-            if outcome.failed {
-                return outcome
-            }
-
-            results += 1
-            var trimmed = outcome.output
-            while trimmed.hasSuffix("\n") {
-                trimmed = trimmed.trimmingSuffix("\n")
-            }
-
-            let lines = trimmed.split(separator: '\n')
-            let printed = TextBuilder()
-            for i in 0..<(lines.count - 1) {
-                printed.append(lines[i])
-                printed.append("\n")
-            }
-
-            return ReplResult("\(printed.build())\(result): \(display) = \(lines[lines.count - 1])")
-        }
-
-        if !run {
-            return errors ?? ReplResult("Void")
-        }
-
-        let ran = execute(entry)
-        var output = ran.output
-        while output.hasSuffix("\n") {
-            output = output.trimmingSuffix("\n")
-        }
-
-        return ReplResult(output, failed: ran.failed, quit: ran.quit)
-    }
-
-    /// The type the entry's 'let resN = (…)', the first statement of its
-    /// function, bound to.
-    fn typeOfResult(_ compilation: Compilation, _ tree: SourceFile) -> TypeSymbol? {
-        guard let body = entryBody(tree), !body.statements.isEmpty else {
+    /// Where a trap was, 'file:line:column' as the runtime has it: in the text
+    /// that was entered, where that is the code of an entry.
+    fn placeOf(_ site: String) -> ReplPlace? {
+        let parts = site.split(separator: ':')
+        guard parts.count >= 3, let line = try? Int.parse(String(parts[parts.count - 2])), let column = try? Int.parse(String(parts[parts.count - 1])) else {
             return none
         }
 
-        guard let local = LocalDeclarationStatementSyntax.cast(body.statements[0].node), let initializer = local.declarator.initializer else {
+        let file = ReplSession.slice(site.utf8Bytes(), 0, site.utf8Count - parts[parts.count - 1].utf8Count - parts[parts.count - 2].utf8Count - 2)
+        guard file.hasPrefix("Repl.E"), let index = try? Int.parse(file.trimmingPrefix("Repl.E")), let entered = texts[index] else {
+            return ReplPlace(file: file, line: line, column: column)
+        }
+
+        guard let offset = entered.text.sourceOf(SourceLines(entered.text.built.build()).position(line, column)) else {
             return none
         }
 
-        guard let bound = compilation.getSemanticModel(tree).getBoundNode(initializer.value.node) as? BoundExpression else {
-            return none
-        }
-
-        return bound.type
+        return entered.at.of(SourceLines(entered.entry).linePosition(offset))
     }
 
-    /// The body of the function the new entry runs as.
-    fn entryBody(_ tree: SourceFile) -> BlockSyntax? {
-        var found: BlockSyntax? = none
-        for node in tree.root.descendantNodes() {
-            if let function = FunctionDeclarationSyntax.cast(node), function.identifier.name == entryName {
-                found = function.body
+    /// The entries whose names an entry's code uses.
+    static fn needsOf(_ checked: CheckedEntry) -> Set<Int> {
+        let model = checked.compilation.getSemanticModel(checked.tree)
+        var found = Set<Int>()
+        guard let unit = unitOf(checked.tree) else {
+            return found
+        }
+
+        for member in unit.members {
+            for token in member.descendantTokens() {
+                if let symbol = model.getSymbolOfToken(token), let home = moduleOf(symbol), home.sessionEntry > 0, home.name != checked.tree.moduleName, let index = try? Int.parse(home.name.trimmingPrefix("Repl.E")) {
+                    found.insert(index)
+                }
             }
         }
 
         return found
     }
 
-    /// Type-checks an entry's statements, makes the bindings at their top
-    /// level globals, and runs them: kept in the session if they run to the
-    /// end.
-    fn execute(_ entry: String) -> ReplResult {
-        let (program, start) = programText(declarationTexts(), bindingTexts(bindings), entry)
-        let (compiled, checkedTree, errors) = check(program, start, entry.utf8Count)
-        if let failed = errors {
-            return failed
+    /// The module that declares a symbol: an extension's member's is the
+    /// extension's.
+    static fn moduleOf(_ symbol: Symbol) -> ModuleSymbol? {
+        var at: Symbol? = symbol
+        while let here = at {
+            if let ext = here as? ExtensionSymbol, let home = ext.declaringModule {
+                return home
+            }
+
+            if let home = here as? ModuleSymbol {
+                return home
+            }
+
+            at = here.containingSymbol
         }
 
-        guard let compilation = compiled, let tree = checkedTree, let body = entryBody(tree) else {
-            return ReplResult("internal error: the entry's function is missing", failed: true)
-        }
+        return none
+    }
 
-        // Each binding at the top level becomes a global, its type written
-        // out (a global's is not inferred from a call), set up where the
-        // binding was: '_ = x' reaches it, and reaching it sets it up.
-        let model = compilation.getSemanticModel(tree)
-        let bytes = program.utf8Bytes()
-        var globals: (name: String, text: String)[] = []
-        let rewrittenText = TextBuilder()
-        var copied = start
-        for statement in body.statements {
-            guard let local = LocalDeclarationStatementSyntax.cast(statement.node), local.asyncKeyword == none, local.usingKeyword == none,
-                let binding = BindingPatternSyntax.cast(local.declarator.pattern.node), let initializer = local.declarator.initializer,
-                let declared = model.getBoundNode(local.node) as? BoundLocalDeclaration else {
+    /// A trap's frames up to the entry's own code, which is not in a function
+    /// anyone named: each function's name, without the module of its entry.
+    /// What has no name is left out.
+    static fn shownFrames(_ frames: String[]) -> String[] {
+        var shown: String[] = []
+        for frame in frames {
+            // 'name + offset', or 'name at file:line' where that is known.
+            let function = frame.splitOnce(" + ")?.0 ?? frame.splitOnce(" at ")?.0
+            let name = function.map({ String($0) }) ?? frame
+            if name.contains(".__entry") || name.contains(".__go") || name.contains("global.init.") {
+                break
+            }
+
+            let own = name.trimmingPrefix("sable.")
+            if own == name || own.isEmpty || own.hasPrefix(SessionBuild.moduleName) {
                 continue
             }
 
-            let name = binding.identifier.name
-            if bindings.contains(where: { $0.name == name }) {
-                let lines = SourceLines(program)
-                let (line, column) = lines.linePosition(local.node.span.start)
-                return ReplResult("error[S2000]: '\(name)' is already declared in this session\n  \(lines.lineText(line))\n  \(" ".repeated(column - 1 > 0 ? column - 1 : 0))^", failed: true)
-            }
-
-            var typeText = declared.local.type.toDisplayString()
-            if let annotation = local.declarator.typeAnnotation {
-                typeText = annotation.type.node.fullText.trimmed()
-            }
-
-            globals.append((name: name, text: "\(local.letOrVarKeyword.text) \(name): \(typeText) = \(initializer.value.node.fullText.trimmed())"))
-            rewrittenText.append(ReplSession.slice(bytes, copied, local.node.span.start))
-            rewrittenText.append("_ = ")
-            rewrittenText.append(name)
-            copied = local.node.span.start + local.node.span.length
-        }
-
-        rewrittenText.append(ReplSession.slice(bytes, copied, start + entry.utf8Count))
-        var rewritten = rewrittenText.build()
-        var all = bindings
-        all.append(contentsOf: globals)
-        var (withGlobals, _) = programText(declarationTexts(), bindingTexts(all), rewritten)
-        if !globals.isEmpty {
-            let (_, _, problems) = check(withGlobals, -1, 0)
-            if problems != none {
-                // What a binding's value needs may not be had outside the
-                // entry — a name the entry bound in a 'guard', say: the
-                // entry runs as written, and its bindings last only while it
-                // does.
-                globals = []
-                rewritten = entry
-                withGlobals = program
+            let inner = own.trimmingPrefix("Repl.E")
+            if inner != own, let (index, rest) = inner.splitOnce("."), (try? Int.parse("\(index)")) != none {
+                shown.append("\(rest)")
+            } else {
+                shown.append("\(own)")
             }
         }
 
-        let ran = runProgram(withGlobals)
-        if !ran.failed {
-            bindings.append(contentsOf: globals)
-            entries.append("fn \(entryName)() {\n\(rewritten)\n}")
+        return shown
+    }
+
+    static fn stopped() -> ReplResult {
+        var result = ReplResult("", .Stopped)
+        result.trap = "interrupted"
+        return result
+    }
+
+    /// The process ended: the values it held are gone, and their names; what
+    /// was declared is given to the next, but for what uses one of them.
+    fn lost(_ why: String) -> ReplResult {
+        closeHost()
+        var (gone, kept, dropped) = (Set<Int>(), Entry[](), String[]())
+        for entry in entries {
+            if entry.image != none && !entry.needs.contains(where: { gone.contains($0) }) {
+                kept.append(entry)
+                continue
+            }
+
+            gone.insert(entry.index)
+            for (name, _) in entry.names {
+                if owners[name] == entry.index {
+                    owners.remove(name)
+                    if entry.image != none {
+                        dropped.append(name)
+                    }
+                }
+            }
         }
 
-        return ran
+        entries = kept
+        dropped.sort()
+        let but = dropped.isEmpty ? "" : ", but for \(dropped.map({ "'\($0)'" }).joined(separator: ", ")), which used them"
+
+        let how = why == "killed" ? "the entry did not stop, so the session's process was ended" : "the session's process \(why)"
+        return ReplResult("\(how): the values made so far are gone, the imports and declarations stay\(but)", .Lost)
+    }
+
+    fn declare(_ entry: String, _ unit: CompilationUnitSyntax) -> ReplResult {
+        if let problem = prepare() {
+            return problem
+        }
+
+        var names: Dictionary<String, String> = [:]
+        var hasExtensions = false
+        for member in unit.members {
+            if let token = SyntaxFacts.nameToken(of: member) {
+                names[token.name] = token.text
+            } else {
+                hasExtensions = true
+            }
+        }
+
+        last += 1
+        var text = EntryText()
+        text.add(moduleHead(last, but: ReplSession.named(names)))
+        let bytes = entry.utf8Bytes()
+        text.add(bytes, 0, bytes.count)
+        text.add("\n")
+        let (checked, failed) = check(text, entry)
+        if let problem = failed {
+            return problem
+        }
+
+        var result = run(checked, names, hasExtensions: hasExtensions, runs: false)
+        result.declares = true
+        return result
+    }
+
+    /// Evaluates an entry that is an expression with a value, bound to the
+    /// next 'resN'; none where it is not, or has something wrong with it that
+    /// a statement may not. With 'runs' false, only says its type.
+    fn expression(_ entry: String, runs: Bool) -> ReplResult? {
+        let name = "res\(results)"
+        let bytes = entry.utf8Bytes()
+        let asValue = ParsedFile.parse("let \(name) = (\n\(entry)\n)", ReplSession.parseOptions)
+        guard asValue.diagnostics.isEmpty, let unit = ReplSession.unitOf(asValue), unit.members.count == 1, FieldDeclarationSyntax.cast(unit.members[0]) != none else {
+            return none
+        }
+
+        let waits = ReplSession.waits(unit.node)
+        last += 1
+        var text = EntryText()
+        text.add(moduleHead(last, but: Set([name])))
+        text.add(waits ? "\(ReplSession.waiting)let \(name) = __wait({ (\n" : "let \(name) = (\n")
+        text.add(bytes, 0, bytes.count)
+        text.add(waits ? "\n) })\n" : "\n)\n")
+        if runs {
+            text.add("fn __entry() {\n    let __text = Reflect.describe(\(name))\n    Runtime.write(text: \"\\u{1}\(word()) value \\(__text.utf8Count)\\n\\(__text)\")\n}\n")
+        }
+
+        let (checked, failed) = check(text, entry)
+        if failed != none {
+            return none
+        }
+
+        guard let type = build!.typeOf(name, checked), !(type === checked.compilation.core.void), !type.equals(checked.compilation.core.never) else {
+            return none
+        }
+
+        let display = type.toDisplayString()
+        if !runs {
+            var result = ReplResult()
+            result.type = display
+            return result
+        }
+
+        var result = run(checked, [name: name], hasExtensions: false, runs: true)
+        if result.status == .Ok {
+            results += 1
+            result.name = name
+            result.type = display
+        }
+
+        return result
+    }
+
+    /// The word the session's process knows an entry's value by, starting it
+    /// where it is not running.
+    fn word() -> String {
+        if start() != none {
+            return ""
+        }
+
+        return host!.word
+    }
+
+    /// The helper an entry that awaits has: it waits for the async code, which
+    /// runs on the main actor, as an entry's code that is not async does.
+    static var waiting: String => """
+        final class __Held<T> {
+            var value: T? = none
+        }
+
+        var __step: (async () -> ())? = none
+
+        @MainActor async fn __go(_ block: Int) {
+            await __step!()
+            Runtime.blockDone(block)
+        }
+
+        fn __wait<T>(_ body: @escaping async () -> T) -> T {
+            let held = __Held<T>()
+            __step = { held.value = await body() }
+            let block = Runtime.blockNew()
+            _ = Task.spawn { await __go(block) }
+            Runtime.blockWait(block)
+            return held.value!
+        }
+
+
+        """
+
+    /// Whether code waits, but in functions and closures of its own.
+    static fn waits(_ node: SyntaxNode) -> Bool {
+        if ClosureExpressionSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none || DeclarationSyntax.cast(node) != none && FieldDeclarationSyntax.cast(node) == none {
+            return false
+        }
+
+        if let loop = ForStatementSyntax.cast(node), loop.awaitKeyword != none {
+            return true
+        }
+
+        if let prefix = PrefixUnaryExpressionSyntax.cast(node), prefix.operatorToken.kind == SableKind.AwaitKeyword.raw {
+            return true
+        }
+
+        if let local = LocalDeclarationStatementSyntax.cast(node), local.asyncKeyword != none {
+            return true
+        }
+
+        return LanguageServer.childNodes(node).contains(where: { ReplSession.waits($0) })
+    }
+
+    /// Runs an entry's statements, the bindings and declarations at their top
+    /// level kept where they can stand outside a function. What they need may
+    /// be had only inside — a name the entry bound in a 'guard', say: the
+    /// entry then runs as it is written, and they last only while it does.
+    fn statements(_ entry: String) -> ReplResult {
+        let (found, failed) = checkStatements(entry)
+        guard let (checked, names) = found else {
+            return failed!
+        }
+
+        return run(checked, names, hasExtensions: false, runs: true)
+    }
+
+    fn checkStatements(_ entry: String) -> (found: (checked: CheckedEntry, names: Dictionary<String, String>)?, failed: ReplResult?) {
+        let bytes = entry.utf8Bytes()
+        let before = "fn __entry() {\n"
+        let parsed = ParsedFile.parse("\(before)\(entry)\n}", ReplSession.parseOptions)
+        var kept = Kept()
+        var waits = false
+        if parsed.diagnostics.isEmpty, let unit = ReplSession.unitOf(parsed), unit.members.count == 1, let body = FunctionDeclarationSyntax.cast(unit.members[0])?.body {
+            kept = .of(body, bytes, before.utf8Count, owners)
+            waits = ReplSession.waits(body.node)
+        }
+
+        if !kept.names.isEmpty || waits && !kept.parts.isEmpty {
+            last += 1
+            var text = EntryText()
+            text.add(moduleHead(last, but: ReplSession.named(kept.names)))
+            for index in kept.earlier {
+                text.add("import Repl.E\(index) as __E\(index)\n")
+            }
+
+            if waits {
+                text.add(ReplSession.waiting)
+            }
+
+            for part in kept.outside {
+                part(&text)
+            }
+
+            text.add("fn __entry() {\n")
+            for part in kept.parts {
+                part(&text)
+            }
+
+            text.add("\n}\n")
+            let (checked, failed) = check(text, entry)
+            if failed == none {
+                return (found: (checked: checked, names: kept.names), failed: none)
+            }
+        }
+
+        last += 1
+        var text = EntryText()
+        text.add(moduleHead(last))
+        text.add(waits ? "\(ReplSession.waiting)fn __entry() {\n__wait({\n" : before)
+        text.add(bytes, 0, bytes.count)
+        text.add(waits ? "\n})\n}\n" : "\n}\n")
+        let (checked, failed) = check(text, entry)
+        return failed == none ? (found: (checked: checked, names: [:]), failed: none) : (found: none, failed: failed)
+    }
+
+    /// An entry's statements, with what of them is kept written outside its
+    /// function: each piece adds itself to the module's text.
+    struct Kept {
+        var names: Dictionary<String, String> = [:]
+        var outside: ((inout EntryText) -> ())[] = []
+        var parts: ((inout EntryText) -> ())[] = []
+
+        /// The entries of names this one binds again, which it uses before.
+        var earlier: Set<Int> = Set()
+
+        init() { }
+
+        /// The names a statement binds, where it is one binding with a value,
+        /// of a name or of a tuple's parts: each with where in the value it
+        /// is, '.0.1'. None for another statement, or a pattern of more.
+        static fn bound(by statement: SyntaxNode) -> (name: SyntaxToken, path: String)[]? {
+            guard let local = LocalDeclarationStatementSyntax.cast(statement), local.asyncKeyword == none, local.usingKeyword == none, local.declarator.initializer != none else {
+                return none
+            }
+
+            var names: (name: SyntaxToken, path: String)[] = []
+            return ReplSession.Kept.parts(local.declarator.pattern.node, "", &names) ? names : none
+        }
+
+        static fn parts(_ pattern: SyntaxNode, _ path: String, _ names: inout (name: SyntaxToken, path: String)[]) -> Bool {
+            if let binding = BindingPatternSyntax.cast(pattern) {
+                names.append((name: binding.identifier, path: path))
+                return binding.letOrVarKeyword == none
+            }
+
+            guard let tuple = TuplePatternSyntax.cast(pattern) else {
+                return WildcardPatternSyntax.cast(pattern) != none
+            }
+
+            var i = 0
+            for element in tuple.elements {
+                if !ReplSession.Kept.parts(element.node, "\(path).\(i)", &names) {
+                    return false
+                }
+
+                i += 1
+            }
+
+            return true
+        }
+
+        /// Copies what a node has from 'start' to 'end', a name it uses that
+        /// the entry has yet to bind being the earlier entry's.
+        mutating fn copy(_ node: SyntaxNode, _ bytes: U8[], _ offset: Int, _ start: Int, _ end: Int, _ later: Dictionary<String, Int>) -> (inout EntryText) -> () {
+            var uses: (at: Int, entry: Int)[] = []
+            if !later.isEmpty {
+                let tokens = node.descendantTokens().toArray()
+                for i in 0..<tokens.count {
+                    let at = tokens[i].span.start - offset
+                    let isMember = i > 0 && tokens[i - 1].text == "."
+                    let isLabel = i + 1 < tokens.count && tokens[i + 1].text == ":"
+                    if at >= start && at < end && !isMember && !isLabel, let index = later[tokens[i].name] {
+                        uses.append((at: at, entry: index))
+                        earlier.insert(index)
+                    }
+                }
+            }
+
+            return { text in
+                var from = start
+                for (at, index) in uses {
+                    text.add(bytes, from, at)
+                    text.add("__E\(index).")
+                    from = at
+                }
+
+                text.add(bytes, from, end)
+            }
+        }
+
+        static fn of(_ body: BlockSyntax, _ bytes: U8[], _ offset: Int, _ owners: Dictionary<String, Int>) -> Kept {
+            var kept = ReplSession.Kept()
+            var copied = 0
+
+            // The names it binds that an earlier entry has: until it does, a
+            // use is of that one, as in 'let n = n + 1'.
+            var later: Dictionary<String, Int> = [:]
+            for statement in body.statements {
+                for (name, _) in ReplSession.Kept.bound(by: statement.node) ?? [] {
+                    if let index = owners[name.name] {
+                        later[name.name] = index
+                    }
+                }
+            }
+
+            for statement in body.statements {
+                let node = statement.node
+                let start = node.span.start - offset
+                let end = start + node.span.length
+                let before = copied
+                kept.parts.append({ text in text.add(bytes, before, start) })
+                copied = end
+                if let names = ReplSession.Kept.bound(by: node), !names.isEmpty, let local = LocalDeclarationStatementSyntax.cast(node), let initializer = local.declarator.initializer {
+                    let pattern = local.declarator.pattern.node.span
+                    let span = initializer.value.node.span
+                    let (from, to) = (span.start - offset, span.start - offset + span.length)
+                    let waits = ReplSession.waits(initializer.value.node)
+                    let value = kept.copy(initializer.value.node, bytes, offset, from, to, later)
+
+                    // A tuple's parts are of a global of its own, which has the whole.
+                    let isWhole = names.count == 1 && names[0].path.isEmpty
+                    let whole = "__whole\(start)"
+                    kept.outside.append({ text in
+                        text.add(isWhole ? "" : "let \(whole)")
+                        text.add(bytes, isWhole ? start : pattern.start - offset + pattern.length, from)
+                        text.add(waits ? "__wait({ " : "")
+                        value(&text)
+                        text.add(waits ? " })\n" : "\n")
+                        if !isWhole {
+                            for (name, path) in names {
+                                text.add("\(local.letOrVarKeyword.text) \(name.text) = \(whole)\(path)\n")
+                            }
+                        }
+                    })
+
+                    kept.parts.append({ text in
+                        for (name, _) in names {
+                            text.add("_ = \(name.text);")
+                        }
+                    })
+
+                    for (name, _) in names {
+                        kept.names[name.name] = name.text
+                        later.remove(name.name)
+                    }
+                } else if ReplSession.isDeclaration(node), let name = SyntaxFacts.nameToken(of: node) {
+                    kept.names[name.name] = name.text
+                    kept.outside.append({ text in
+                        text.add(bytes, start, end)
+                        text.add("\n")
+                    })
+                } else {
+                    let whole = kept.copy(node, bytes, offset, start, end, later)
+                    let waits = ReplSession.waits(node)
+                    kept.parts.append({ text in
+                        text.add(waits ? "__wait({\n" : "")
+                        whole(&text)
+                        text.add(waits ? "\n});" : "")
+                    })
+                }
+            }
+
+            let rest = copied
+            kept.parts.append({ text in text.add(bytes, rest, bytes.count) })
+            return kept
+        }
     }
 
     /// The bytes from 'from' up to 'to', as text.
@@ -559,220 +1394,5 @@ final class ReplSession {
         }
 
         return .fromUtf8Lossy(bytes.slice(from: from, to: to))
-    }
-
-    // ---- Programs ------------------------------------------------------------
-
-    /// The program an entry runs as, and where the entry starts in it: the
-    /// imports, declarations and bindings, the earlier entries' functions,
-    /// the entry's own, and a main that calls it.
-    fn programText(_ declarationTexts: String[], _ bindingTexts: String[], _ entry: String?) -> (String, Int) {
-        let text = TextBuilder()
-        var length = 0
-        let add = { (piece: String) in
-            text.append(piece)
-            length += piece.utf8Count
-        }
-
-        add("module Repl\n")
-        for imported in imports {
-            add("import \(imported)\n")
-        }
-
-        add("\n")
-        var entryStart = -1
-        for declaration in declarationTexts {
-            entryStart = length
-            add(declaration)
-            add("\n\n")
-        }
-
-        for binding in bindingTexts {
-            add(binding)
-            add("\n\n")
-        }
-
-        for earlier in entries {
-            add(earlier)
-            add("\n\n")
-        }
-
-        add("fn \(entryName)() {\n")
-        if let written = entry {
-            entryStart = length
-            add(written)
-            add("\n")
-        }
-
-        add("}\n\n@main\nfn main() {\n    \(entryName)()\n}\n")
-        return (text.build(), entryStart)
-    }
-
-    /// Compiles a program; its errors, if it has any, as a result to show,
-    /// each placed in the entry when it falls inside it.
-    fn check(_ program: String, _ entryStart: Int, _ entryLength: Int) -> (Compilation?, SourceFile?, ReplResult?) {
-        let tree = SourceFile("repl", .parse(program, ReplSession.parseOptions))
-        let compilation = compile(tree)
-
-        // The file's own, then its bodies', then what declaring found
-        // (GetAllDiagnosticsByFile, the library's left out): the first of
-        // each code and message, by where they start.
-        var all: SableDiagnostic[] = []
-        all.append(contentsOf: tree.diagnostics)
-        all.append(contentsOf: compilation.getSemanticModel(tree).getDiagnostics())
-        all.append(contentsOf: compilation.getDiagnostics())
-        var errors: SableDiagnostic[] = []
-        for diagnostic in all {
-            if diagnostic.severity == .Error && !errors.contains(where: { $0.id == diagnostic.id && $0.message == diagnostic.message }) {
-                errors.append(diagnostic)
-            }
-        }
-
-        if errors.isEmpty {
-            return (compilation, tree, none)
-        }
-
-        // By where each starts, stably.
-        var sorted: SableDiagnostic[] = []
-        for error in errors {
-            var at = sorted.count
-            while at > 0 && sorted[at - 1].span.start > error.span.start {
-                at -= 1
-            }
-
-            sorted.insert(error, at: at)
-        }
-
-        let lines = SourceLines(program)
-        let text = TextBuilder()
-        var first = true
-        for error in sorted {
-            if !first {
-                text.append("\n")
-            }
-
-            first = false
-            text.append("error[\(error.id)]: \(error.message)")
-            let offset = error.span.start - entryStart
-            if entryStart >= 0 && offset >= 0 && offset <= entryLength {
-                let (line, column) = lines.linePosition(error.span.start)
-                text.append("\n  \(lines.lineText(line))\n  \(" ".repeated(column - 1 > 0 ? column - 1 : 0))^")
-            }
-        }
-
-        return (compilation, tree, ReplResult(text.build(), failed: true))
-    }
-
-    /// The session's program with the package it is in, and the library
-    /// modules either imports.
-    fn compile(_ tree: SourceFile) -> Compilation {
-        var files = [tree]
-        files.append(contentsOf: packageFiles)
-        files.append(contentsOf: libraryFor(files))
-        return Compilation(files, ReplSession.parseOptions, session: tree)
-    }
-
-    /// The library's files a program needs (Library.forProgram), each
-    /// module parsed once for the session.
-    fn libraryFor(_ program: SourceFile[]) -> SourceFile[] {
-        var needed: SourceFile[] = []
-        var seen = Set([CoreLibrary.moduleName])
-        var pending: String[] = []
-        for file in program {
-            pending.append(contentsOf: Library.importsOf(file))
-        }
-
-        var next = 0
-        while next < pending.count {
-            let name = pending[next]
-            next += 1
-            if seen.contains(name) {
-                continue
-            }
-
-            seen.insert(name)
-            for file in moduleFiles(name) {
-                needed.append(file)
-                pending.append(contentsOf: Library.importsOf(file))
-            }
-        }
-
-        needed.append(contentsOf: moduleFiles(CoreLibrary.moduleName))
-        return needed
-    }
-
-    fn moduleFiles(_ name: String) -> SourceFile[] {
-        if let known = libraryModules[name] {
-            return known
-        }
-
-        let files = Library.module(name, ReplSession.parseOptions)
-        libraryModules[name] = files
-        return files
-    }
-
-    /// Lowers and interprets a program that type-checks, going on from
-    /// what the session's earlier programs left; its output.
-    fn runProgram(_ program: String) -> ReplResult {
-        // The globals it sets up are kept only if it succeeds, as its
-        // bindings are.
-        let before = session.globalNames
-        let result = runInSession(program)
-        if result.failed {
-            session.forget(before)
-        }
-
-        return result
-    }
-
-    fn runInSession(_ program: String) -> ReplResult {
-        let tree = SourceFile("repl", .parse(program, ReplSession.parseOptions))
-        let compilation = compile(tree)
-        let (silModule, lowering) = SilGen.lowerForSession(compilation)
-        if lowering.contains(where: { $0.severity == .Error }) {
-            var messages: String[] = []
-            for diagnostic in lowering {
-                messages.append("error[\(diagnostic.id)]: \(diagnostic.message)")
-            }
-
-            return ReplResult(messages.joined(separator: "\n"), failed: true)
-        }
-
-        let problems = SilVerifier.verify(silModule)
-        if !problems.isEmpty {
-            return ReplResult("internal error: SIL verification failed: \(problems[0])", failed: true)
-        }
-
-        do {
-            try SilPassManager.run(silModule, SilPassManager.defaultPasses)
-        } catch {
-            return ReplResult("internal error: \(error.message)", failed: true)
-        }
-
-        let source = CancellationTokenSource()
-        let interpreter = SilInterpreter(silModule, .max, ReplSession.depthLimit)
-        interpreter.carried = session
-        interpreter.interrupt = source.token
-        running.withLock { (held: inout CancellationTokenSource?) in
-            held = source
-        }
-
-        defer {
-            running.withLock { (held: inout CancellationTokenSource?) in
-                held = none
-            }
-        }
-
-        guard let entry = silModule.entryPoint else {
-            return ReplResult("internal error: the session's program has no entry point", failed: true)
-        }
-
-        do {
-            _ = try interpreter.run(entry)
-        } catch {
-            return ReplResult("\(interpreter.output.build())trap: \(error.message)", failed: true)
-        }
-
-        return ReplResult(interpreter.output.build())
     }
 }

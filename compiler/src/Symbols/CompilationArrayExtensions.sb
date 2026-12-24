@@ -142,15 +142,22 @@ extension Compilation {
         let syntax = unparenthesised(declaration.type)
         let home: Symbol = scope?.moduleSymbol ?? core.unit
 
-        // A capacity would make an extension of one size of array; the
-        // members are every size's. 'T[]' extends the heap's array,
-        // 'T[..]' every inline capacity, 'T[:]' every array.
+        // A number would make an extension of one size of array; the members
+        // are every size's. 'T[]' extends the heap's array, 'T[N]' the array
+        // of exactly N whatever N is, a value parameter of the extension's
+        // own, 'T[..]' every inline capacity, 'T[:]' every array.
         var size: ExpressionSyntax? = none
         var kind: ArrayKind = .Slice
         var inlineElement: TypeSyntax? = none
+        var counted: String? = none
         if let fixedSize = FixedSizeArrayTypeSyntax.cast(syntax.node) {
             size = fixedSize.size
             kind = .Grow
+            if let count = size, let parameter = Compilation.countOf(declaration, count) {
+                size = none
+                kind = .Fixed
+                counted = parameter
+            }
         } else if let inline = InlineArrayTypeSyntax.cast(syntax.node) {
             size = inline.capacity
             kind = .Inline
@@ -161,7 +168,7 @@ extension Compilation {
             reportDeclaration(
                 .ERR_MalformedArrayExtension,
                 written.node.span,
-                "an array extension is for every array of its kind: write 'T[]' or 'T[..]', without a size"
+                "an array extension is for every array of its kind: write 'T[]' or 'T[..]', without a size, or 'extension<T, N: Int> T[N]' for the arrays of every size"
             )
         }
 
@@ -216,12 +223,17 @@ extension Compilation {
             extended = ArrayTypeSymbol(array.elementType, .Inline, capacityParameter: capacity)
         }
 
+        // Of exactly N, N being the parameter the extension names.
+        if let name = counted, let count = written.first(where: { $0.name == name }) {
+            extended = ArrayTypeSymbol(array.elementType, .Fixed, capacityParameter: count)
+        }
+
         carrier.extendedArray = extended
 
-        // Each parameter is the element, or in it: one the array does not
-        // mention could never be inferred.
+        // Each parameter is the element, or in it, or the count: one the
+        // array does not mention could never be inferred.
         for parameter in written {
-            if !TypeSubstitution.mentions(array.elementType, parameter) {
+            if !TypeSubstitution.mentions(extended, parameter) {
                 reportDeclaration(
                     .ERR_MalformedArrayExtension,
                     parameter.declaringSyntax[0].span,
@@ -250,6 +262,17 @@ extension Compilation {
 
             declareMember(member, ext)
         }
+    }
+
+    /// The type parameter of the extension that its array's size names,
+    /// 'N' of 'extension<T, N: Int> T[N]'.
+    static fn countOf(_ declaration: ExtensionDeclarationSyntax, _ size: ExpressionSyntax) -> String? {
+        guard let named = IdentifierNameSyntax.cast(size.node), let parameters = declaration.typeParameters else {
+            return none
+        }
+
+        let name = named.identifier.name
+        return parameters.parameters.contains(where: { $0.identifier.name == name }) ? name : none
     }
 
     /// 'extension<Element> Element[:]: Sequence': every array of the kind

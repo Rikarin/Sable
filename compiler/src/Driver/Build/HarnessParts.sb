@@ -20,10 +20,10 @@ struct HarnessParts {
     /// executable — not the library it reads from a checkout, whose code is
     /// in the parts' keys as any other — and the options the harness is
     /// built with. None for a harness compiled whole: optimised, with debug
-    /// information, measuring coverage, written as IR, or for a machine
+    /// information, measuring coverage, written as IR, to be looked at, or for a machine
     /// other than this one.
     static fn context(_ options: TestOptions, _ targetDirectory: String, _ native: NativeOptions) -> UnitPartsContext? {
-        if options.optimise || options.debug || options.coverage || options.emitsIr {
+        if options.optimise || options.debug || options.coverage || options.emitsIr || options.emits.isAsked {
             return none
         }
 
@@ -56,6 +56,50 @@ struct HarnessParts {
     static fn name(_ directory: String, _ package: String?, _ own: Set<String>, _ options: TestOptions) -> String {
         let of = package.map { "package \($0)" } ?? "files \(own.sorted().joined(separator: " "))"
         return "test \(NativeBuild.fullPath(directory)) \(of) docs=\(options.docExamples)"
+    }
+
+    /// Where a fuzz build keeps its parts, under 'root' (target/fuzz/build),
+    /// and what keys them, the engine among it, which says what they are
+    /// instrumented with. In parts from its first build on: LLVM needs
+    /// several times the memory of the module it instruments and optimises,
+    /// which for the compiler's own targets compiled whole was past 14 GB
+    /// (#1129).
+    static fn fuzzContext(_ root: String, _ engine: FuzzEngine) -> UnitPartsContext? {
+        let directory = Path.join(root, engine == .LibFuzzer ? "fuzzer-parts" : "replay-parts")
+        if (try? Directory.create(directory, recursive: true)) == none {
+            return none
+        }
+
+        let salt = "\(IncrementalBuild.cacheVersion)|\(CompilerIdentity.executable)|\(LlvmLibrary.identity)|fuzz|\(FuzzBuild.instrumentation(engine).joined(separator: ","))|native=\(FuzzBuild.harnessOptions.key)"
+        return UnitPartsContext(CacheKey.checksum(salt), [:], directory)
+    }
+
+    /// The parts of a fuzz harness written compiled, instrumented for the
+    /// engine, and linked with those kept, the runtime and the shim into
+    /// 'output'; the parts not used collected after.
+    static fn buildFuzz(_ program: inout FuzzProgram, _ context: UnitPartsContext, _ output: String, _ engine: FuzzEngine, chosen: Int?) -> NativeBuildResult {
+        let native = FuzzBuild.harnessOptions
+        let pool = CodegenPool(none)
+        let (keys, paths) = UnitParts.compile(program.parts, context, describers: program.describers, native, "program", "harness", pool, fuzzing: engine)
+        program.parts = []
+        if let failed = pool.finish() {
+            return NativeBuildResult(false, "compiling '\(failed.0)' failed:\n\(failed.1)")
+        }
+
+        // Written as a library's, whose start calls the describers'
+        // registration whichever there is.
+        var linked = paths
+        if let (made, object) = IncrementalBuild.describersObject(program.describers.map({ [$0] }) ?? [], describes: program.describes, library: true, native, context.directory) {
+            if !made.succeeded {
+                return made
+            }
+
+            linked.append(object)
+        }
+
+        let link = FuzzBuild.link(linked, linked.joined(separator: "\n"), output, engine, link: program.link, mutates: program.mutates, chosen: chosen)
+        UnitParts.collect(context, keys)
+        return link
     }
 
     /// The harness's module made one unit of a program compiled separately,

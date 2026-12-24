@@ -124,6 +124,36 @@ struct CLayout {
     var scalars: String
 }
 
+/// What differs in C between the targets the headers may be read for, as
+/// clang's own macros say ('__SIZEOF_LONG__'): the host's, or the one of a
+/// '--target' clang is given.
+struct BindgenTarget {
+    let longBytes: Int
+    let wcharBytes: Int
+
+    /// Bit-fields as Microsoft's compiler lays them out: each unit is of the
+    /// type its fields are declared of, and a field of a type of another
+    /// size starts one. Elsewhere a field is put at the next bit, unless it
+    /// would cross a multiple of its type's size there. MinGW's follow
+    /// Microsoft's too, but for a union's 'int :0'.
+    let microsoft: Bool
+    let microsoftUnions: Bool
+
+    /// Whether a bit-field of no name aligns its struct as a named one does:
+    /// on Arm's 64-bit targets but Apple's.
+    let alignsUnnamed: Bool
+
+    init(_ defined: [String: String]?) {
+        let macros = defined ?? [:]
+        let windows = defined == none ? NativeTarget.host.platform == .Windows : macros["_WIN32"] != none
+        longBytes = (try? Int.parse(macros["__SIZEOF_LONG__"] ?? "")) ?? (windows ? 4 : 8)
+        wcharBytes = (try? Int.parse(macros["__SIZEOF_WCHAR_T__"] ?? "")) ?? (windows ? 2 : 4)
+        microsoft = windows
+        microsoftUnions = defined == none ? windows : macros["_MSC_VER"] != none
+        alignsUnnamed = macros["__aarch64__"] != none && macros["__APPLE__"] == none
+    }
+}
+
 /// A record packed, or aligned, its own way that is bound: the size and
 /// alignment clang lays it out with, and the attribute that lays it out so.
 struct OwnLayout {
@@ -259,7 +289,12 @@ final class BindgenContext {
     /// no name that a record's field declares, the field's type's.
     var enumBySpelling: [String: ClangNode] = [:]
 
-    init() { }
+    /// The target the headers were read for.
+    let target: BindgenTarget
+
+    init(_ target: BindgenTarget) {
+        self.target = target
+    }
 
     /// Whether a struct's Sable name is one of the header's.
     fn isStructName(_ name: String) -> Bool {
@@ -377,14 +412,15 @@ struct Bindgen {
 
         var probeArguments = language
         probeArguments.append(contentsOf: clangArguments)
-        let macros = Bindgen.active(Bindgen.macros(ordered), unit, probeArguments)
+        let defined = Bindgen.definedMacros(unit, probeArguments)
+        let macros = Bindgen.active(Bindgen.macros(ordered), defined)
         var names: String[] = []
         for header in headers {
             names.append(Path.fileName(header))
         }
 
         let probeUnit = unit
-        return try Bindgen.fromAst(root, sources, umbrella != none, names.joined(separator: ", "), moduleName, macros, { asked in try Bindgen.probe(asked, probeUnit, probeArguments) }, options)
+        return try Bindgen.fromAst(root, sources, umbrella != none, names.joined(separator: ", "), moduleName, macros, BindgenTarget(defined), { asked in try Bindgen.probe(asked, probeUnit, probeArguments) }, options)
     }
 
     /// A new directory of the system's temporary one for clang's files,

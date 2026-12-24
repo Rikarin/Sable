@@ -38,7 +38,7 @@ public final class CancellationTokenSource {
         let (links, isDone) = handlers.withLock { (list: inout CancellationHandlers) in list.unlink() }
         if let undo = links {
             if isDone {
-                undo()
+                undo.run()
             }
         }
     }
@@ -69,8 +69,8 @@ public final class CancellationTokenSource {
         }
 
         for entry in toRun {
-            if let run = entry.run {
-                run()
+            if let action = entry.action {
+                action.run()
             }
         }
     }
@@ -145,7 +145,7 @@ public final class CancellationTokenSource {
             }
 
             list.next += 1
-            list.entries.append(CancellationHandler { id: list.next, run: action })
+            list.entries.append(CancellationHandler { id: list.next, action: CancellationAction { run: action } })
             return list.next
         }
 
@@ -189,9 +189,11 @@ struct CancellationHandlers {
 
         entries.append(CancellationHandler {
             id: 0,
-            run: {
-                for link in links {
-                    link.unregister()
+            action: CancellationAction {
+                run: {
+                    for link in links {
+                        link.unregister()
+                    }
                 }
             }
         })
@@ -200,7 +202,7 @@ struct CancellationHandlers {
             for link in links {
                 let id = link.id
                 let parent = link.source
-                entries.append(CancellationHandler { id: 0, run: [weak parent] () => { _ = parent?.unregister(id) } })
+                entries.append(CancellationHandler { id: 0, action: CancellationAction { run: [weak parent] () => { _ = parent?.unregister(id) } } })
             }
         }
 
@@ -210,12 +212,12 @@ struct CancellationHandlers {
     // The source goes: what takes it off its parents, if it is linked and
     // was not cancelled, and whether that is to be done, there being no
     // handler left that waits for them.
-    mutating fn unlink() -> ((() -> Void)?, Bool) {
+    mutating fn unlink() -> (CancellationAction?, Bool) {
         if entries.isEmpty || entries[0].id != 0 {
             return (none, false)
         }
 
-        let run = entries[0].run
+        let action = entries[0].action
         var own = 1
         while own < entries.count && entries[own].id == 0 {
             own += 1
@@ -224,16 +226,16 @@ struct CancellationHandlers {
         if entries.count - empty == own {
             entries = []
             empty = 0
-            return (run, true)
+            return (action, true)
         }
 
-        entries[0].run = none
+        entries[0].action = none
         empty += 1
-        return (run, false)
+        return (action, false)
     }
 
     // The handler of the id taken out, if it is there.
-    mutating fn take(_ id: Int) -> (() -> Void)? {
+    mutating fn take(_ id: Int) -> CancellationAction? {
         var low = 0
         var high = entries.count
         while low < high {
@@ -249,26 +251,31 @@ struct CancellationHandlers {
             return none
         }
 
-        guard let run = entries[low].run else {
+        guard let action = entries[low].action else {
             return none
         }
 
         if low == entries.count - 1 {
             entries.removeLast()
         } else {
-            entries[low].run = none
+            entries[low].action = none
             empty += 1
             if empty * 2 > entries.count {
-                entries = entries.filter { $0.run != none }.toArray()
+                entries = entries.filter { $0.action != none }.toArray()
                 empty = 0
             }
         }
 
-        return run
+        return action
     }
 }
 
 struct CancellationHandler {
     let id: Int
-    var run: (() -> Void)?
+    var action: CancellationAction?
+}
+
+// What a handler does, on whichever thread cancels.
+struct CancellationAction {
+    let run: @Sendable () -> Void
 }

@@ -17,6 +17,10 @@ import Sable.Collections
 /// but to read it: a slot on the stack is written by nothing else. An async
 /// function is left alone: what it holds across a suspension its frame
 /// keeps.
+///
+/// So is a view of an array made only to be viewed, an array literal given
+/// where a slice is wanted ('SIMD([a, b, c, d])'), whose own end came right
+/// after the view: the array ends where the view did.
 public final class BorrowViews: SilFunctionPass {
     public init() { }
 
@@ -32,6 +36,18 @@ public final class BorrowViews: SilFunctionPass {
         for block in function.blocks {
             var i = 0
             while i < block.instructions.count {
+                if let view = block.instructions[i] as? BuiltinInst, view.name == "slice_of", view.operands.count == 1, view.operands[0].type is ArrayType,
+                    let made = view.operands[0] as? BuiltinInst, made.name == "array_literal" {
+                    let known = uses ?? Uses(function)
+                    uses = known
+                    if BorrowViews.keep(made, for: view, known) {
+                        uses = none
+                    }
+
+                    i += 1
+                    continue
+                }
+
                 guard let view = block.instructions[i] as? BuiltinInst, view.name == "slice_of", view.operands.count == 1, let borrow = view.operands[0] as? LoadBorrowInst,
                     let slot = borrow.address as? AllocStackInst, !view.type.isTrivial, borrow.type is ArrayType, !lent.reaches(slot, block, i) else {
                     i += 1
@@ -59,6 +75,50 @@ public final class BorrowViews: SilFunctionPass {
                 i += 1
             }
         }
+    }
+
+    /// Has the array last until the view's ends, which are then its own,
+    /// where nothing but its end follows the view; whether it does.
+    static fn keep(_ made: BuiltinInst, for view: BuiltinInst, _ uses: Uses) -> Bool {
+        let block = view.block!
+        let at = SilEdit.indexOf(block.instructions, view)
+        var end: DestroyValueInst? = none
+        for user in uses.of(made) where !(user === view) {
+            guard user.block === block else {
+                return false
+            }
+
+            if SilEdit.indexOf(block.instructions, user) < at {
+                continue
+            }
+
+            guard end == none, let destroy = user as? DestroyValueInst else {
+                return false
+            }
+
+            end = destroy
+        }
+
+        guard let ended = end else {
+            return false
+        }
+
+        var destroys: DestroyValueInst[] = []
+        for user in uses.of(view) {
+            if let destroy = user as? DestroyValueInst, !destroy.uncounted {
+                destroys.append(destroy)
+            } else if Uses.consumes(user, view) {
+                return false
+            }
+        }
+
+        view.rename("slice_of_borrowed")
+        SilEdit.remove(block, ended)
+        for destroy in destroys {
+            destroy.setOperand(0, made)
+        }
+
+        return true
     }
 
     /// The borrow's end, just after the view, and the view's destroys; none when the borrow cannot last to them.

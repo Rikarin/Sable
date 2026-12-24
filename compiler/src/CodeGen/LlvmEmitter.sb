@@ -287,9 +287,10 @@ extension LlvmEmitter {
     }
 
     /// True for a class no other class inherits from, in a whole program;
-    /// one unit of a program compiled separately cannot know the others'.
+    /// one unit of a program compiled separately cannot know the others',
+    /// nor one that loads plugins their records of its classes.
     fn isLeaf(_ type: ClassType) -> Bool {
-        guard let whole = silModule, whole.unit == none else {
+        guard let whole = silModule, whole.unit == none && !whole.loadsImages else {
             return false
         }
 
@@ -369,6 +370,10 @@ extension LlvmEmitter {
             return EmittedIr(native, names: namedElsewhere)
         }
 
+        if let anchor = part?.anchor {
+            llvm.constant(anchor, .i8, linkage: .Hidden).integer(0)
+        }
+
         if let entry = silModule.entryPoint, let main = silModule.find(entry) {
             LlvmEmitter.mainShim(llvm, main, keepEntry: debug != none, wasm: arch == "wasm32", browser: target.platform == .Browser)
         }
@@ -387,6 +392,10 @@ extension LlvmEmitter {
             constructors.append(templates)
         }
 
+        if let untemplated = untemplatedRegistration(silModule) {
+            constructors.append(untemplated)
+        }
+
         if let structural = structuralRegistration(silModule) {
             constructors.append(structural)
         }
@@ -400,9 +409,12 @@ extension LlvmEmitter {
         }
 
         // A library C links starts with its own code: its units' describers first.
+        // Called by a constructor of this module, not one itself: AddressSanitizer
+        // writes into each constructor a module names, and crashes in one the
+        // module only declares (LLVM 23).
         if silModule.isLibrary && silModule.unit != none && silModule.pluginUnit == none {
             llvm.declare(LlvmEmitter.unitDescribers, .void, [], linkage: .Hidden)
-            constructors.append(LlvmEmitter.unitDescribers)
+            constructors.append(constructor("units", { body in body.call(LlvmEmitter.unitDescribers, .void, []) }))
         }
 
         if let erasers = errorEraserRegistration(silModule) {
@@ -482,7 +494,7 @@ extension LlvmEmitter {
                 let inComdat = inComdat(name, defined)
                 let align = LlvmEmitter.storageAlign(globalType)
                 let variable = debug?.globalVariable(globalName, globalType, local: silModule.unit == none)
-                if let constant = staticObjects.constants[globalName] {
+                if let constant = staticObjects.constants[globalName]?.named(self) {
                     constant.write(llvm.constant(name, type, linkage: defined, align: align, inComdat: inComdat, debug: variable), numbers)
                 } else {
                     llvm.variable(name, type, linkage: defined, align: align, inComdat: inComdat, debug: variable).zeroes()
@@ -509,6 +521,10 @@ extension LlvmEmitter {
         LlvmEmitter.declareIntrinsics(llvm)
         LlvmEmitter.declareMath(llvm)
         LlvmEmitter.declareRuntimeCalls(llvm)
+        if silModule.sessionEntry {
+            llvm.declare("sable_session_poll", .void, [])
+        }
+
         LlvmEmitter.buildCounting(llvm, silModule.checkArc)
         foreignFunctions(silModule)
         exportedFunctions(silModule)
@@ -526,7 +542,11 @@ extension LlvmEmitter {
         }
 
         if silModule.pluginUnit != none {
-            pluginImports(native, patch: silModule.hotPatch ? silModule : none)
+            pluginImports(native, patch: silModule.hotPatch || silModule.sessionEntry ? silModule : none)
+        }
+
+        if silModule.sessionEntry {
+            sessionExports(silModule, native)
         }
 
         if silModule.hotPatch {
@@ -863,8 +883,6 @@ extension LlvmEmitter {
     static fn declareRuntime(_ llvm: LlvmModule, _ windows: Bool) {
         llvm.declareConstant("sable_string_metadata", RuntimeRecord.metadata)
         llvm.declare("sable_print_string", .void, [.pointer])
-        llvm.declare("sable_print_int", .void, [.i64])
-        llvm.declare("sable_print_f64", .void, [.double])
         llvm.declare("sable_print_bool", .void, [.i1], attributes: LlvmAttributes(parameters: [[.ZeroExtended]]))
         llvm.declare("sable_trap", .void, [.pointer], attributes: LlvmAttributes(function: [.NoReturn, .Cold]))
         llvm.declare("sable_trap_at", .void, [.pointer, .pointer], attributes: LlvmAttributes(function: [.NoReturn, .Cold]))
@@ -896,6 +914,8 @@ extension LlvmEmitter {
         llvm.declare("sable_weak_load", .pointer, [.pointer])
         llvm.declare("sable_string_concat", .pointer, [.pointer, .pointer])
         llvm.declare("sable_string_concat_many", .pointer, [.i64, .pointer])
+        llvm.declare("sable_string_append", .void, [.pointer, .pointer], attributes: LlvmAttributes(parameters: [[.NoCapture], [.NoCapture, .ReadOnly]]))
+        llvm.declare("sable_string_append_many", .void, [.pointer, .i64, .pointer], attributes: LlvmAttributes(parameters: [[.NoCapture], [], [.NoCapture, .ReadOnly]]))
         llvm.declare("sable_string_at", .i32, [.pointer, .i64])
         llvm.declare("sable_string_slice", .pointer, [.pointer, .i64, .i64])
         llvm.declare("sable_io_write", .void, [.pointer])
@@ -1011,21 +1031,10 @@ extension LlvmEmitter {
         llvm.declare("sable_trust_free", .void, [.i64])
         llvm.declare("sable_vector_available", .i1, [], attributes: LlvmAttributes(result: [.ZeroExtended]))
         llvm.declareVariable("sable_processor_known", .i32)
-        llvm.declare("sable_utf8_to_utf16", .i64, [.pointer, .i64, .i64, .pointer, .i64])
-        llvm.declare("sable_utf16_to_utf8", .i64, [.pointer, .i64, .i64, .pointer, .i64])
         llvm.declare("sable_string_from_char", .pointer, [.i32])
-        llvm.declare("sable_string_from_int", .pointer, [.i64])
-        llvm.declare("sable_string_from_f64", .pointer, [.double])
-        llvm.declare("sable_string_from_int_in", .pointer, [.pointer, .i64], attributes: LlvmAttributes(parameters: [[.Returned]]))
-        llvm.declare("sable_string_from_uint_in", .pointer, [.pointer, .i64], attributes: LlvmAttributes(parameters: [[.Returned]]))
-        llvm.declare("sable_string_from_f64_in", .pointer, [.pointer, .double], attributes: LlvmAttributes(parameters: [[.Returned]]))
-        llvm.declare("sable_string_from_f32_in", .pointer, [.pointer, .float], attributes: LlvmAttributes(parameters: [[.Returned]]))
-        llvm.declare("sable_string_from_f16_in", .pointer, [.pointer, .float], attributes: LlvmAttributes(parameters: [[.Returned]]))
-        llvm.declare("sable_string_from_bf16_in", .pointer, [.pointer, .float], attributes: LlvmAttributes(parameters: [[.Returned]]))
+        llvm.declare("sable_string_from_ascii", .pointer, [.pointer, .i64])
+        llvm.declare("sable_string_in_frame", .pointer, [.pointer, .i64], attributes: LlvmAttributes(parameters: [[.Returned]]))
         llvm.declare("sable_string_from_bool", .pointer, [.i1], attributes: LlvmAttributes(parameters: [[.ZeroExtended]]))
-        llvm.declare("sable_string_to_int", .i1, [.pointer, .pointer], attributes: LlvmAttributes(result: [.ZeroExtended]))
-        llvm.declare("sable_string_to_f64", .i1, [.pointer, .i64, .i64, .pointer], attributes: LlvmAttributes(result: [.ZeroExtended]))
-        llvm.declare("sable_string_to_f32", .i1, [.pointer, .i64, .i64, .pointer], attributes: LlvmAttributes(result: [.ZeroExtended]))
         llvm.declare("sable_char_is_digit", .i1, [.i32], attributes: LlvmAttributes(result: [.ZeroExtended]))
         llvm.declare("sable_array_element", .pointer, [.pointer, .i64])
         llvm.declare("sable_array_append_slot", .pointer, [.pointer, .pointer], attributes: LlvmAttributes(function: [.Cold], parameters: [[.NoCapture]]))
@@ -1240,12 +1249,7 @@ extension LlvmEmitter {
         llvm.declareConstant("sable_frame_block_metadata", .array(80, .i8))
         llvm.declare("sable_inline_unique", .pointer, [.pointer])
         llvm.declare("sable_inline_copy", .pointer, [.pointer, .pointer])
-        llvm.declare("sable_inline_field", .pointer, [.pointer, .pointer, .i32])
-        llvm.declare("sable_inline_count", .i64, [.pointer, .pointer])
-        llvm.declare("sable_inline_first", .pointer, [.pointer, .pointer])
-        llvm.declare("sable_inline_next", .pointer, [.pointer, .pointer])
         llvm.declare("sable_inline_at", .pointer, [.pointer, .pointer, .i64])
-        llvm.declare("sable_inline_append", .void, [.pointer, .pointer, .pointer, .pointer, .pointer, .i64])
         llvm.declare("sable_inline_append_at", .void, [.pointer, .pointer, .pointer, .pointer, .pointer, .pointer, .i64])
         llvm.declare("sable_inline_assign_string", .void, [.pointer, .pointer, .pointer, .pointer, .pointer])
         llvm.declare("sable_inline_assign", .void, [.pointer, .pointer, .pointer, .pointer, .pointer])
@@ -1257,25 +1261,13 @@ extension LlvmEmitter {
         llvm.declare("llvm.fabs.f32", .float, [.float])
         llvm.declare("llvm.minnum.f32", .float, [.float, .float])
         llvm.declare("llvm.maxnum.f32", .float, [.float, .float])
-        llvm.declare("sable_print_uint", .void, [.i64])
-        llvm.declare("sable_print_f32", .void, [.float])
-        llvm.declare("sable_string_from_uint", .pointer, [.i64])
-        llvm.declare("sable_string_from_f32", .pointer, [.float])
         llvm.declare("llvm.sadd.with.overflow.i128", .structure([.i128, .i1]), [.i128, .i128])
         llvm.declare("llvm.ssub.with.overflow.i128", .structure([.i128, .i1]), [.i128, .i128])
         LlvmEmitter.smulOverflow(llvm, windows)
         llvm.declare("llvm.uadd.with.overflow.i128", .structure([.i128, .i1]), [.i128, .i128])
         llvm.declare("llvm.usub.with.overflow.i128", .structure([.i128, .i1]), [.i128, .i128])
         llvm.declare("llvm.umul.with.overflow.i128", .structure([.i128, .i1]), [.i128, .i128])
-        llvm.declare("sable_print_i128", .void, [.i64, .i64])
-        llvm.declare("sable_print_u128", .void, [.i64, .i64])
-        llvm.declare("sable_print_f16", .void, [.float])
-        llvm.declare("sable_print_bf16", .void, [.float])
         llvm.declare("sable_print_char", .void, [.i32])
-        llvm.declare("sable_string_from_i128", .pointer, [.i64, .i64])
-        llvm.declare("sable_string_from_u128", .pointer, [.i64, .i64])
-        llvm.declare("sable_string_from_f16", .pointer, [.float])
-        llvm.declare("sable_string_from_bf16", .pointer, [.float])
         llvm.declare("sable_string_utf8_slice", .pointer, [.pointer, .i64, .i64])
         llvm.declare("sable_utf8_validate", .i64, [.pointer, .i64, .i64])
         llvm.declare("sable_bytes_count", .i64, [.pointer, .i64, .i64, .i8])

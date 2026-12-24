@@ -110,21 +110,24 @@ struct PackageBuilder {
     /// manifests' warnings said first, each package held to its platforms'
     /// oldest versions, and the build scripts of the packages that have
     /// one run (docs/05 §5.6) for the request's profile: what they write is
-    /// part of the program every command compiles.
+    /// part of the program every command compiles. What it is compiled for
+    /// is the graph's to say ('builds'), whichever the command.
     static fn resolve(_ workspace: Workspace, _ request: BuildRequest) throws(PackageError) -> PackageGraph {
+        let target = try PackageBuilder.held(workspace, request.target, request.minimumOs)
         let names = (try PackageBuilder.selected(workspace, request.packageNames)).map { $0.name }
         try PackageBuilder.reportManifestWarnings(workspace)
 
         var buildFor: BuildTargetName? = none
-        if let target = request.target {
-            buildFor = BuildTargetName(os: target.os, arch: target.arch)
+        if let on = target, request.target != none {
+            buildFor = BuildTargetName(os: on.os, arch: on.arch)
         }
 
         let graph = try PackageGraph.resolveCached(workspace, ResolveOptions(features: request.features, update: none, locked: request.locked, packages: names, target: buildFor))
+        graph.builds = target
 
         // A package is for its own platforms' versions and later, so one
         // built for an older version could call what that one does not have.
-        let on = request.target ?? NativeTarget.host
+        let on = target ?? NativeTarget.host
         let os = on.os
         for (_, pkg) in graph.packages {
             if let needed = pkg.pkg.manifest.platforms[os], let minimum = on.minimumOs, minimum < needed {
@@ -137,43 +140,32 @@ struct PackageBuilder {
         return graph
     }
 
-    /// The request with its target for the oldest version of the system
-    /// to build for (docs/05 §5.2.12): '--min-os', else the version the
-    /// triple names, else the root manifest's '[targets."<triple>"]
-    /// min-os', else its '[platforms]', else the system's default.
-    static fn withMinimumOs(_ workspace: Workspace, _ request: BuildRequest) throws(PackageError) -> BuildRequest {
-        let target = request.target ?? NativeTarget.host
-        var made = request
-        if let written = request.minimumOs {
-            let (found, error) = MinimumOs.apply(target, written, "--min-os")
+    /// The target 'given' (none for this machine) for the oldest version of
+    /// its system to build for (docs/05 §5.2.12): '--min-os' ('written'),
+    /// else the version the triple names, else the root manifest's
+    /// '[targets."<triple>"] min-os', else its '[platforms]', else the
+    /// system's default. None where that is this machine, at the default.
+    static fn held(_ workspace: Workspace, _ given: NativeTarget?, _ written: String? = none) throws(PackageError) -> NativeTarget? {
+        let target = given ?? NativeTarget.host
+        if let asked = written {
+            let (found, error) = MinimumOs.apply(target, asked, "--min-os")
             guard let applied = found else {
                 throw PackageError(error ?? "")
             }
 
-            made.target = applied
-            return made
+            return applied
         }
 
-        if let given = request.target, given.namesMinimumOs {
-            return request
+        if target.namesMinimumOs {
+            return given
         }
 
-        let manifest = workspace.rootManifest
-        if let settings = manifest.targetSettingsFor(target), let written = settings.minimumOs {
-            let (found, error) = MinimumOs.apply(target, written, "min-os")
-            guard let applied = found else {
-                throw PackageError(error ?? "")
-            }
-
-            made.target = applied
-            return made
+        let (version, error) = MinimumOs.of(workspace.rootManifest, target.os, target.arch)
+        if let problem = error {
+            throw PackageError(problem)
         }
 
-        if let declared = manifest.platforms[target.os] {
-            made.target = target.withMinimumOs(declared)
-        }
-
-        return made
+        return version.map { target.withMinimumOs($0) } ?? given
     }
 
     /// What the workspace's manifests say that this toolchain accepts but
@@ -207,27 +199,27 @@ struct PackageBuilder {
     /// then the package's library files, then
     /// its dependencies', each parsed with its own package's features, the
     /// attributes of the generators it can see and 'DEBUG' or 'RELEASE' as
-    /// 'optimise' says, for 'target' (this machine when none), named as the
+    /// 'optimise' says, for what the graph builds, named as the
     /// workspace's root sees it. Each file is followed by what the
     /// generators wrote for it (docs/08), under 'target/generated/'. With
     /// 'deferred', a file is parsed only once something reads its nodes.
-    static fn program(_ graph: PackageGraph, _ memberName: String, _ bin: BinTarget?, _ generated: GeneratedSources, optimise: Bool = false, target: NativeTarget? = none, deferred: Bool = false) throws(PackageError) -> SourceFile[] {
+    static fn program(_ graph: PackageGraph, _ memberName: String, _ bin: BinTarget?, _ generated: GeneratedSources, optimise: Bool = false, deferred: Bool = false) throws(PackageError) -> SourceFile[] {
         var trees: SourceFile[] = []
         let own = graph.packages[memberName]!
         if let entry = bin {
             for file in entry.sources {
-                trees.append(try PackageBuilder.parse(graph, own, file, optimise, target))
+                trees.append(try PackageBuilder.parse(graph, own, file, optimise))
                 for path in generated.forOrigin(file) {
-                    trees.append(try PackageBuilder.parse(graph, own, path, optimise, target))
+                    trees.append(try PackageBuilder.parse(graph, own, path, optimise))
                 }
             }
         }
 
         for pkg in graph.closure(memberName) {
             for file in graph.librarySources(pkg) {
-                trees.append(try PackageBuilder.parse(graph, pkg, file, optimise, target, deferred: deferred))
+                trees.append(try PackageBuilder.parse(graph, pkg, file, optimise, deferred: deferred))
                 for path in generated.forOrigin(file) {
-                    trees.append(try PackageBuilder.parse(graph, pkg, path, optimise, target, deferred: deferred))
+                    trees.append(try PackageBuilder.parse(graph, pkg, path, optimise, deferred: deferred))
                 }
             }
         }
@@ -237,18 +229,18 @@ struct PackageBuilder {
 
     /// A member's own files, as '--deny-unsafe' holds them (OwnSources):
     /// its binaries' files and its library's, not its dependencies'.
-    static fn ownSources(_ graph: PackageGraph, _ memberName: String, _ bins: BinTarget[], _ optimise: Bool, _ target: NativeTarget?) throws(PackageError) -> SourceFile[] {
+    static fn ownSources(_ graph: PackageGraph, _ memberName: String, _ bins: BinTarget[], _ optimise: Bool) throws(PackageError) -> SourceFile[] {
         let own = graph.packages[memberName]!
         var trees: SourceFile[] = []
         var paths = Set<String>()
         for file in bins.flatMap({ $0.sources }) {
             if paths.insert(file) {
-                trees.append(try PackageBuilder.parse(graph, own, file, optimise, target))
+                trees.append(try PackageBuilder.parse(graph, own, file, optimise))
             }
         }
 
         for file in graph.librarySources(own) {
-            trees.append(try PackageBuilder.parse(graph, own, file, optimise, target))
+            trees.append(try PackageBuilder.parse(graph, own, file, optimise))
         }
 
         return trees
@@ -256,21 +248,26 @@ struct PackageBuilder {
 
     /// A file of a package, parsed as the build parses it (SourceOf): named
     /// as the workspace's root sees it, with the package's features and the
-    /// attributes its generators answer to, for 'target' (this machine when
-    /// none); one that is not there is said.
-    static fn parse(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ file: String, _ optimise: Bool, _ target: NativeTarget? = none, deferred: Bool = false) throws(PackageError) -> SourceFile {
+    /// attributes its generators answer to, for what the graph builds or,
+    /// 'forScript', for a build script, which runs on this machine; one that
+    /// is not there is said.
+    static fn parse(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ file: String, _ optimise: Bool, forScript: Bool = false, deferred: Bool = false) throws(PackageError) -> SourceFile {
         if !File.exists(file) {
             throw PackageError("\(pkg.name): no such file '\(file)'")
         }
 
         var options = PackageGenerators.optionsFor(graph, pkg, optimise)
-        if let on = target {
+        if let on = graph.builds, !forScript {
             options.targetOs = on.os
             options.targetArch = on.arch
             options.minimumOs = on.minimumOs
         }
 
         let name = PackageGenerators.fileName(graph, pkg, file)
+        if let read = graph.reads {
+            return read.file(name, options, pkg, file)
+        }
+
         if deferred {
             return SourceFile(deferred: name, Library.source(file), options, packageName: pkg.name, directory: Path.directory(file))
         }
@@ -385,7 +382,7 @@ struct PackageBuilder {
     /// 'request.bin' names), to 'target/<profile>/'; a member with only a
     /// library is type-checked. None means it failed.
     static fn build(_ workspace: Workspace, _ given: BuildRequest) throws(PackageError) -> BuiltBinary[]? {
-        let request = try PackageBuilder.withMinimumOs(workspace, given)
+        var request = given
         let clock = Stopwatch(clock: MonotonicClock())
         let timings = request.timings ? BuildTimings() : none
         // What is said is kept, and said again by a later command, whose
@@ -399,6 +396,7 @@ struct PackageBuilder {
 
         let resolving = steps.begin(.Resolve, of: PackageBuilder.nameOf(workspace))
         let graph = try PackageBuilder.resolve(workspace, request)
+        request.target = graph.builds
         resolving.end(timings, "resolve")
         let profile = try workspace.rootManifest.profileNamed(request.profile)
 
@@ -451,14 +449,14 @@ struct PackageBuilder {
 
             GlobalOptions.status("   Compiling \(PackageBuilder.describe(graph.packages[member.name]!, workspace))")
             if request.denyUnsafe {
-                let denied = Pipeline.unsafeDenied(try PackageBuilder.ownSources(graph, member.name, bins, profile.optimise, request.target))
+                let denied = Pipeline.unsafeDenied(try PackageBuilder.ownSources(graph, member.name, bins, profile.optimise))
                 if !denied.isEmpty {
                     PackageBuilder.failed(denied, member.name)
                     return none
                 }
             }
 
-            let excluded = runtime == .Minimal ? Pipeline.runtimeProfileDenied(try PackageBuilder.ownSources(graph, member.name, bins, profile.optimise, request.target), runtime) : []
+            let excluded = runtime == .Minimal ? Pipeline.runtimeProfileDenied(try PackageBuilder.ownSources(graph, member.name, bins, profile.optimise), runtime) : []
             if !excluded.isEmpty {
                 PackageBuilder.failed(excluded, member.name)
                 return none
@@ -491,7 +489,7 @@ struct PackageBuilder {
                     plan.close()
                 }
 
-                let (errors, warnings) = try PackageBuilder.checkLibrary(graph, member, generated, profile, request.target, Path.join(output, "cache"), plan)
+                let (errors, warnings) = try PackageBuilder.checkLibrary(graph, member, generated, profile, Path.join(output, "cache"), plan)
                 PackageBuilder.report(warnings)
                 if !errors.isEmpty {
                     PackageBuilder.failed(errors, member.name)
@@ -559,13 +557,13 @@ struct PackageBuilder {
     /// entry point. Kept in the build's cache, as 'sable check' keeps what
     /// it says (ResultCache): said again for unchanged files, which are then
     /// not parsed, checked or lowered (#1681).
-    static fn checkLibrary(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, _ profile: Profile, _ target: NativeTarget?, _ cache: String, _ plan: ProgramPlan) throws(PackageError) -> (errors: String[], warnings: String[]) {
-        let trees = try PackageBuilder.program(graph, member.name, none, generated, optimise: !profile.debugAssertions, target: target, deferred: true)
+    static fn checkLibrary(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, _ profile: Profile, _ cache: String, _ plan: ProgramPlan) throws(PackageError) -> (errors: String[], warnings: String[]) {
+        let trees = try PackageBuilder.program(graph, member.name, none, generated, optimise: !profile.debugAssertions, deferred: true)
         if trees.isEmpty {
             return (errors: [], warnings: [])
         }
 
-        let on = target?.triple ?? "host"
+        let on = graph.builds?.triple ?? "host"
         let key = ResultCache.key(trees, "build|\(on)")
         let kept = Path.join(Path.join(cache, "checked"), ResultCache.fileName(member.name) + ".json")
         let known = ResultCache.read(kept, key)

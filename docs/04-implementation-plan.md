@@ -374,7 +374,9 @@ Order matters; each of these is a self-contained lowering:
   anything whose layout is not statically known.
 - Calling convention: the platform C convention, plus Sable-specific rules —
   `self` in a dedicated register where one is free, error register for
-  `throws`, `@guaranteed` parameters not retained.
+  `throws`, `@guaranteed` parameters not retained. (As built: the platform's
+  C convention throughout, with no register of its own for `self` or the
+  error; docs/06 §6.6.)
 - Debug info (DWARF / CodeView) from the first day a binary is produced.
   Retrofitting debug info is awful; emitting it alongside is easy.
 - Targets in order: `arm64-apple-darwin` → `x86_64-linux-gnu` →
@@ -840,10 +842,15 @@ elements on the heap once it grows past the room it was given. Not one
 joined or made a string of where nothing may have been appended yet (room
 given is not enough, as it may be none): an empty array of the heap is no buffer, which costs
 nothing to retain, and one of the frame a header retained, released and
-let go of for nothing. A number's
+let go of for nothing. An array literal given where a slice is wanted,
+`SIMD([a, b, c, d])`, is one viewed whole: it is in the frame where the
+view goes nowhere, and lasts until the view's end with neither retained
+(`BorrowViews`). A number's
 text (`string_from_Int` and the like, an integer of up to 64 bits or any
 float) is written into the frame as `string_from_frame_Int`: a string's header
-and 32 bytes, more than any of them needs. Made in a loop, it is promoted when it is gone before the loop
+and 32 bytes, more than any of them needs. Either is given the number and the
+library's function that writes its digits (`Runtime.writeInt` and the others of
+`NumberText.sb`), which it calls with the address of the room. Made in a loop, it is promoted when it is gone before the loop
 comes round, however many blocks the body has: every value holding it is
 made where the allocation's block dominates (or made and gone in one
 block), and each local slot holding it is emptied of it on every path back
@@ -1193,9 +1200,10 @@ allocations stay as they are; reuse across frames would be its own change.
       `benchmarks/programs/orders` builds a million of them with 2,000
       allocations, all in the thousand that go out as bytes and back
 - [x] Round-trip `Bytes.of` / `fromBytes` survives a 10M-case fuzzer with no
-      memory-safety failure on corrupt input — `tools/fuzz/run.sh` builds
+      memory-safety failure on corrupt input — `tools/fuzz/run.sh`, whose
+      place `sable fuzz` has taken (`Fuzz.fromBytes`, nightly), built
       `tools/fuzz/inline_layout.sb` with AddressSanitizer and
-      UndefinedBehaviorSanitizer over the runtime and feeds `fromBytes`
+      UndefinedBehaviorSanitizer over the runtime and fed `fromBytes`
       ten million mutations of valid orders and trees (with relative links,
       cycles among them): about 990,000 are accepted, each walked entirely,
       every reference followed, and written back byte for byte; the rest
@@ -1814,8 +1822,14 @@ loop versioning, simplification again (#179, #228).
   subclass, tests for each class and calls it directly, the vtable left for
   the rest (`SpeculativeDevirtualise`); the test is `class_is`, which for a
   class nothing inherits from is one comparison of the object's metadata,
-  and the call is then inlined. A protocol requirement on a generic is
-  already direct (generics are specialised). A call through an
+  and the call is then inlined. So is a generic requirement called through an
+  existential, `behavior.handle(request, next: next)` (`GuessWitnesses`,
+  #865), before generics are specialised: through the table it is one
+  function for every type, its values opaque and a closure given it wrapped;
+  each guess calls the witness for the type arguments the call gives, with
+  the closure as it was, and the test is `class_is` of the existential's box,
+  for the one or two types the program puts in one. A protocol requirement on
+  a generic is already direct (generics are specialised). A call through an
   existential made in the function (#179) calls the witness directly: the
   closure the existential holds has no context, so it is found through the
   struct and the slot it was put in, and its code called with
@@ -3244,6 +3258,13 @@ member at a time.
   together see each other as they did. Where the folder has no module, more
   than one, or the file's own, there is no edit. The `public`s are annotated,
   to be confirmed, for a client that takes annotations.
+  What is looked into is the files that can have a value of a type that
+  moves, by the names that give one, and in them the bodies that write a
+  name of what moves (#1706).
+- What may take seconds, a refactoring or files moved, shows progress once
+  it has taken one (`window/workDoneProgress/create`), which can be
+  cancelled there or with `$/cancelRequest`: the request is answered
+  `RequestCancelled` (-32800) between two files.
 - Refactorings (`EditPlan.sb`, #1201). Of functions: inline a call, or a
   function at every call; change a signature; a parameter or a constant from
   an expression; a computed property to a function, a closure to a local
@@ -3429,26 +3450,33 @@ loaded in any test.
   `tests/` — into `target/doc` at the workspace root; `--open` opens it in
   `$BROWSER` or the system's browser. Not yet: doc tests, search beyond the
   index.
-- **`sable repl`**: `ReplSession` (separate from the console) keeps imports,
-  declarations, bindings and the entries that ran, under the SIL
-  interpreter. An entry runs as a function of its own; each binding at its
-  top level becomes a global of the session (its type written out), set up
-  where the binding stood. The program is lowered with
-  `SilGen.LowerForSession` — each global has its own initialiser, run when
-  the global is first reached, and nothing destroys them at the end — and
-  run with the heap and globals the earlier entries' programs left
-  (`SilInterpreter.Session`), so nothing earlier is computed or done again.
-  Earlier entries' functions are compiled with each new one, so a closure
-  one made still has its code. A failed entry's bindings are forgotten; a
-  binding that cannot be a global (its value needs a name bound inside the
-  entry) lasts only for the entry. An expression is bound to `resN` and
-  shown with its type; `:type`, `:reset`, `:help`, `:quit`. The interpreter
-  runs without a step limit (Ctrl-C interrupts an entry) and 100,000 calls
-  deep. On a terminal, `LineEditor` gives readline's editing keys, ↑/↓
-  history (kept in `~/.sable/repl_history`) and Tab completion of keywords
-  and the session's names. In a package the session is
-  compiled with the package's library and its dependencies, so `import`
-  takes their modules (`--no-package` for a session without).
+- **`sable repl`** (#1185, #1179; docs/05 §5.2.1 says what a session does):
+  the session's program is one of the build's, `SableSession`
+  (`Driver/Repl/SessionBuild.sb`): the package's units, the library's and the
+  runtime, with a table of all their symbols, and a `main` that serves
+  (`runtime/session.c`). `SessionHost.sb` runs it, and finds its answers among
+  what it writes by a word no entry knows. An entry is a module `Repl.E<n>`
+  that imports the ones before it of the names that still mean them. It is
+  checked with the kept symbols of the library and the packages, lowered as
+  one more unit (`IncrementalBuild`, `SilModule.sessionEntry`), compiled as a
+  hot reload's patch is (`LlvmEmitterSession.sb`), but with functions and
+  globals of its own, and linked into a shared library that the process loads
+  and never unloads. A generic function of an earlier entry or a package is
+  compiled in the entry that first needs it for a type, as between any two
+  units. Its bindings are globals set up on first use, which the entry's
+  function reaches where each stood; `ReplSession.sb` takes an entry apart.
+  A trap goes back to the serving loop as `Task.catchingPanic`'s does; a stop
+  is a trap that `sable_session_poll` makes, which the compiler calls as a
+  function of the entry's begins and as its loops go round.
+  Before, the interpreter ran the entries: with each it checked the program
+  three times, then lowered and ran the passes over every function of the
+  library and the packages. In a package whose 60 dependencies have 66,000
+  lines, that was 12.0 s and 6.7 s of an entry's 23 s, the checks 3.6 s, and
+  running it 0.5 s; an entry is now about 0.5 s there and with no package.
+  `ReplCommand.sb` is the console: on a terminal, `LineEditor` gives
+  readline's editing keys, ↑/↓ history (kept in `~/.sable/repl_history`) and
+  Tab completion of keywords and the session's names; `:type`, `:reset`,
+  `:help`, `:quit`. `ReplJson.sb` is the editor's protocol.
 - **Lints** (`src/Sable.Symbols/Lints/`): `Lint` over a file's
   `SemanticModel` and bound bodies, `LintConfiguration` (levels by name,
   `fromTable` for a manifest's levels), `// sable:allow name` comments
@@ -3534,9 +3562,11 @@ finds it (the plugin sets `target.language` to C, so that no lldb reads the
 dots as Swift's or C++'s scopes and looks up only `describe`). A compiler-made
 function (a protocol witness) is artificial, at line 0, and `step` goes
 through it: its subprogram names its target (`DW_AT_trampoline`), it is in a
-`<compiler-generated>` file, and with an LLVM before 20 — which writes a
-line-0 function as one row, out of which lldb 18 steps straight back — its
-prologue is given line 1 there, so the body's line 0 starts a row of its own.
+`<compiler-generated>` file. An lldb that knows no such trampoline (Ubuntu
+24.04's lldb 18) steps on through line 0 into the method too, but straight
+back out of a function that is line 0 throughout: so an unoptimised thunk has
+code at line 1 at its end, a trap that never runs. From CodeView, which has no
+trampoline, it is the thunk's prologue that has line 1.
 The DWARF is version 5. Each nested block, and each loop, `if`, `switch` and
 `do` (which bind names for their bodies), is a `DILexicalBlock`, so a local
 shows only where it can be named and a shadowing one hides what it shadows;

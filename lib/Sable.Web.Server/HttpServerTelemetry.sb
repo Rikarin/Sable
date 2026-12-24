@@ -38,99 +38,65 @@ final class HttpServerTelemetry {
         return HttpServerTelemetry.made.getOrInit { HttpServerTelemetry() }
     }
 
-    // The response the body gives the request, recorded.
-    @inline(never)
-    static fn respond(_ request: HttpServerRequest, _ body: async () -> HttpResponse) async -> HttpResponse {
-        let telemetry = HttpServerTelemetry.shared()
-        let method = HttpServerTelemetry.method(request.method)
-        var active: UpDownCounterSeries<Int>? = none
-        var started = 0
-        if Metrics.isCollecting {
-            started = Runtime.monotonicNanoseconds()
-            let series = telemetry.activeSeries(method, request.scheme)
-            series.add(1)
-            active = series
-        }
-
-        // The context and baggage, read only where a header of either is
-        // there: most requests carry neither. W3C's propagator reads only
-        // the headers it sets; another may read more (B3's of one header
-        // reads the several), so is always asked.
-        let headers = request.headers
-        let propagator = Instrumentation.propagator
-        var parent: SpanContext? = none
-        if !(propagator is TraceContextPropagator) || HttpServerTelemetry.carries(headers, propagator.fields) {
-            parent = propagator.extract { name in headers[name] }
-        }
-
-        var baggage = Baggage()
-        if headers.contains("baggage") {
-            baggage = .extract { name in headers[name] }
-        }
-
-        // A request of no baggage, where there is none, is answered with
-        // no scope made for it.
-        var response: HttpResponse
-        if baggage.isEmpty && Baggage.current.isEmpty {
-            response = await HttpServerTelemetry.within(parent, telemetry, request, method, body)
-        } else {
-            response = await baggage.withValue { await HttpServerTelemetry.within(parent, telemetry, request, method, body) }
-        }
-
-        if let series = active {
-            series.add(-1)
-            telemetry.durationSeries(method, request, response.status.code).record(F64(Runtime.monotonicNanoseconds() - started) / 1e9)
-        }
-
-        return response
-    }
-
-    // Whether the headers have a field of any of the names.
-    static fn carries(_ headers: HttpHeaders, _ names: String[]) -> Bool {
-        for name in names {
-            if headers.contains(name) {
-                return true
-            }
-        }
-
-        return false
-    }
-
-    // The active requests' series of the method and scheme: this thread's
-    // of them, or found and kept.
-    fn activeSeries(_ method: String, _ scheme: String) -> UpDownCounterSeries<Int> {
-        let held = seen.value
-        for entry in held.active {
-            if entry.method == method && entry.scheme == scheme {
-                return entry.series
-            }
-        }
-
-        let series = active.series([KeyValue("http.request.method", method), KeyValue("url.scheme", scheme)])
-        if held.active.count < ServerSeries.most {
-            var kept = held
-            kept.active.append(ActiveSeries(method: method, scheme: scheme, series: series))
-            seen.value = kept
-        }
-
-        return series
-    }
-
-    // The durations' series of the request and its response's status, by
-    // the conventions: this thread's of them, or found and kept.
-    fn durationSeries(_ method: String, _ request: HttpServerRequest, _ code: Int) -> HistogramSeries<F64> {
+    // What the request's method and scheme are measured by: this thread's,
+    // or made and kept.
+    fn requests(_ request: HttpServerRequest) -> RequestSeries {
+        let name = request.method.name
         let scheme = request.scheme
+        let known: RequestSeries? = seen.withValue { held in
+            for entry in held.requests {
+                if entry.name == name && entry.scheme == scheme {
+                    return entry
+                }
+            }
+
+            return none
+        }
+
+        if let entry = known {
+            return entry
+        }
+
+        let method = HttpServerTelemetry.method(request.method)
+        let series = active.series([KeyValue("http.request.method", method), KeyValue("url.scheme", scheme)])
+        let made = RequestSeries(name: name, method: method, scheme: scheme, active: series)
+        // One of a name the client made up is not kept: they would take the
+        // places of those that come again.
+        if method == "_OTHER" {
+            return made
+        }
+
+        seen.withValue { held in
+            if held.requests.count < ServerSeries.most {
+                held.requests.append(made)
+            }
+        }
+
+        return made
+    }
+
+    // The duration of a request of the series, and its response's status,
+    // recorded: by this thread's series of the like, or one found and kept.
+    fn record(_ seconds: F64, _ requests: RequestSeries, _ request: HttpServerRequest, _ code: Int) {
         let version = request.version
         let route = request.route
-        let held = seen.value
-        for entry in held.durations {
-            if entry.code == code && entry.method == method && entry.route == route && entry.version == version && entry.scheme == scheme {
-                return entry.series
+        let isKnown = seen.withValue { held in
+            for entry in held.durations {
+                if entry.code == code && entry.version == version && entry.method == requests.method && entry.route == route && entry.scheme == requests.scheme {
+                    entry.series.record(seconds)
+                    return true
+                }
             }
+
+            return false
+        }
+
+        if isKnown {
+            return
         }
 
         var attributes = [
-            KeyValue("http.request.method", method), KeyValue("url.scheme", scheme), KeyValue("http.response.status_code", code),
+            KeyValue("http.request.method", requests.method), KeyValue("url.scheme", requests.scheme), KeyValue("http.response.status_code", code),
             KeyValue("network.protocol.version", HttpServerTelemetry.version(version)),
         ]
         if let name = route {
@@ -142,47 +108,12 @@ final class HttpServerTelemetry {
         }
 
         let series = duration.series(attributes)
-        if held.durations.count < ServerSeries.most {
-            var kept = held
-            kept.durations.append(DurationSeries(method: method, scheme: scheme, version: version, code: code, route: route, series: series))
-            seen.value = kept
-        }
-
-        return series
-    }
-
-    // The request answered in its span, the child of the remote context
-    // it carried, if any.
-    static fn within(
-        _ parent: SpanContext?, _ telemetry: HttpServerTelemetry, _ request: HttpServerRequest, _ method: String, _ body: async () -> HttpResponse
-    ) async -> HttpResponse {
-        guard let remote = parent else {
-            return await HttpServerTelemetry.traced(telemetry, request, method, body)
-        }
-
-        return await Tracing.withContext(remote) { await HttpServerTelemetry.traced(telemetry, request, method, body) }
-    }
-
-    static fn traced(_ telemetry: HttpServerTelemetry, _ request: HttpServerRequest, _ method: String, _ body: async () -> HttpResponse) async -> HttpResponse {
-        return await telemetry.tracer.withSpan(method == "_OTHER" ? "HTTP" : method, kind: .Server, attributes: HttpServerTelemetry.attributes(request, method)) { span in
-            let response = await body()
-            if !span.isRecording {
-                return response
+        series.record(seconds)
+        let made = DurationSeries(method: requests.method, scheme: requests.scheme, version: version, code: code, route: route, series: series)
+        seen.withValue { held in
+            if held.durations.count < ServerSeries.most {
+                held.durations.append(made)
             }
-
-            let code = response.status.code
-            span.setAttribute(KeyValue("http.response.status_code", code))
-            if let route = request.route {
-                span.updateName((method == "_OTHER" ? "HTTP" : method) + " " + route)
-                span.setAttribute(KeyValue("http.route", route))
-            }
-
-            if code >= 500 {
-                span.setAttribute(KeyValue("error.type", "\(code)"))
-                span.setStatus(.Error(""))
-            }
-
-            return response
         }
     }
 
@@ -255,26 +186,161 @@ final class HttpServerTelemetry {
     }
 }
 
+// A request being answered and recorded: begun before its handler runs,
+// which 'enter' makes its span current for, and ended by 'leave'. The server
+// awaits the handler itself between the two, so that recording makes no
+// frame and no closure: what a request that is not sampled costs is this.
+struct HttpServerRecord {
+    let requests: RequestSeries
+    let span: Span
+
+    // Whether 'enter' makes a context current, which 'leave' ends.
+    let isCurrent: Bool
+
+    // When it began, or 0 where nothing collects its metrics.
+    let started: Int
+
+    // The baggage to bind around the handler: none where the request has
+    // none, and none is current.
+    let baggage: Baggage?
+
+    @inline(never)
+    init(_ request: HttpServerRequest) {
+        let telemetry = HttpServerTelemetry.shared()
+        requests = telemetry.requests(request)
+        if Metrics.isCollecting {
+            started = Runtime.monotonicNanoseconds()
+            requests.active.add(1)
+        } else {
+            started = 0
+        }
+
+        // The context and baggage, read only where a header of either is
+        // there: most requests carry neither. W3C's propagator reads nothing
+        // without a traceparent; another may read any header, so is always
+        // asked.
+        let headers = request.headers
+        var isTraced = Instrumentation.hasPropagator
+        var hasBaggage = false
+        for field in headers.fields {
+            let length = field.name.count
+            if length == 11 && HttpHeaders.sameName(field.name, "traceparent") {
+                isTraced = true
+            } else if length == 7 && HttpHeaders.sameName(field.name, "baggage") {
+                hasBaggage = true
+            }
+        }
+
+        let remote = isTraced ? Instrumentation.propagator.extract { name in headers[name] } : none
+        if hasBaggage {
+            baggage = .extract { name in headers[name] }
+        } else {
+            baggage = Baggage.current.isEmpty ? none : Baggage()
+        }
+
+        if Tracing.isListening {
+            let method = requests.method
+            span = telemetry.tracer.startSpan(
+                requests.spanName, kind: .Server, attributes: HttpServerTelemetry.attributes(request, method), parent: remote ?? Tracing.currentContext,
+            )
+            isCurrent = true
+        } else if let context = remote {
+            // Nothing listens, but what the handler sends on is still of the
+            // caller's trace.
+            span = .remote(context)
+            isCurrent = true
+        } else {
+            span = .invalid
+            isCurrent = false
+        }
+    }
+
+    @inline(always)
+    fn enter() {
+        if isCurrent {
+            Tracing.push(span)
+        }
+    }
+
+    @inline(never)
+    fn leave(_ request: HttpServerRequest, _ response: HttpResponse) {
+        let code = response.status.code
+        if isCurrent {
+            Tracing.pop()
+        }
+
+        if span.isRecording {
+            finish(request, code)
+        }
+
+        if started != 0 {
+            requests.active.add(-1)
+            HttpServerTelemetry.shared().record(F64(Runtime.monotonicNanoseconds() - started) / 1e9, requests, request, code)
+        }
+    }
+
+    // The span told what became of the request, and ended.
+    fn finish(_ request: HttpServerRequest, _ code: Int) {
+        span.setAttribute(KeyValue("http.response.status_code", code))
+        if let route = request.route {
+            span.updateName(requests.spanName + " " + route)
+            span.setAttribute(KeyValue("http.route", route))
+        }
+
+        if code >= 500 {
+            span.setAttribute(KeyValue("error.type", "\(code)"))
+            span.setStatus(.Error(""))
+        }
+
+        span.end()
+    }
+}
+
 // A thread's series of the requests it measured: a few of each, looked
 // through in order; past the most, a request's are looked up each time.
 struct ServerSeries {
     static let most: Int = 64
 
-    var active: ActiveSeries[] = []
+    var requests: RequestSeries[] = []
     var durations: DurationSeries[] = []
 }
 
-struct ActiveSeries {
+// The requests of a method, by the name they gave, and a scheme. An object,
+// so that a request's record holds and copies one reference.
+@immutable
+final class RequestSeries {
+    let name: String
+
+    // The method as the conventions say it, and what its spans are named.
     let method: String
+    let spanName: String
     let scheme: String
-    let series: UpDownCounterSeries<Int>
+    let active: UpDownCounterSeries<Int>
+
+    init(name: String, method: String, scheme: String, active: UpDownCounterSeries<Int>) {
+        self.name = name
+        self.method = method
+        self.spanName = method == "_OTHER" ? "HTTP" : method
+        self.scheme = scheme
+        self.active = active
+    }
 }
 
-struct DurationSeries {
+@immutable
+final class DurationSeries {
     let method: String
     let scheme: String
     let version: HttpVersion
     let code: Int
     let route: String?
     let series: HistogramSeries<F64>
+
+    init(method: String, scheme: String, version: HttpVersion, code: Int, route: String?, series: HistogramSeries<F64>) {
+        self.method = method
+        self.scheme = scheme
+        self.version = version
+        self.code = code
+        self.route = route
+        self.series = series
+    }
 }

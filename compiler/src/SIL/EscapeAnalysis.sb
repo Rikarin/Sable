@@ -875,11 +875,11 @@ public final class PromoteToStack: SilPass {
 
     /// Whether a builtin makes the text of a number whose text fits the frame: 'string_from_Int', 'string_from_U8'…
     static fn numberText(_ builtin: BuiltinInst) -> Bool {
-        if builtin.operands.count != 1 || !SilBuiltins.textFitsFrame(builtin.operands[0].type) {
+        if builtin.operands.count != 2 || !SilBuiltins.textFitsFrame(builtin.operands[0].type) {
             return false
         }
 
-        return builtin.name == "string_from_" + builtin.operands[0].type.description
+        return builtin.name == SilBuiltins.textPrefix + builtin.operands[0].type.description
     }
 
     /// Whether an empty array stored in a slot is then filled there:
@@ -1468,7 +1468,13 @@ public final class PromoteToStack: SilPass {
                 return false
             }
 
-            if user is ApplyInst || user is TryApplyInst || user is BuiltinInst || user is PartialApplyInst {
+            // A closure whose code only reads what the object holds: it goes
+            // where the closure does, which only its code looks into.
+            if let closure = user as? PartialApplyInst, closure.context === value {
+                if !PromoteToStack.readsCaptures(closure) {
+                    return true
+                }
+            } else if (user is ApplyInst || user is TryApplyInst || user is BuiltinInst || user is PartialApplyInst) && !(value.type is ThickFunctionType) {
                 return true
             }
         }
@@ -1907,6 +1913,62 @@ public final class PromoteToStack: SilPass {
         return true
     }
 
+    /// Whether a closure's code only reads what its context's fields hold,
+    /// strings and arrays of plain data, which hold no object that could be
+    /// taken out of them: what is loaded from one goes to no call, and nowhere
+    /// past the code.
+    /// Asked with no summaries, as an answer that leant on one would have to
+    /// be asked again when that changed.
+    static fn readsCaptures(_ closure: PartialApplyInst) -> Bool {
+        guard let code = closure.function as? FunctionRefInst, let body = closure.block?.function.owningModule?.find(code.function), !body.blocks.isEmpty,
+            let given = body.entry.arguments.last else {
+            return false
+        }
+
+        let uses = Uses(body)
+        for cast in uses.of(given) {
+            if cast is DestroyValueInst {
+                continue
+            }
+
+            guard cast is UncheckedRefCastInst else {
+                return false
+            }
+
+            for user in uses.of(cast) {
+                guard let address = user as? RefElementAddrInst else {
+                    return false
+                }
+
+                let held = (address.type as! AddressType).pointee
+                if held.isTrivial {
+                    continue
+                }
+
+                if held != .string && !(ArrayType.elementOf(held)?.isTrivial ?? false) {
+                    return false
+                }
+
+                for read in uses.of(address) {
+                    if let check = read as? BuiltinInst, check.name == "access_check_read" {
+                        continue
+                    }
+
+                    guard read is LoadBorrowInst || ((read as? LoadInst)?.kind == .Copy) else {
+                        return false
+                    }
+
+                    var holders = Set<SilValue>()
+                    if PromoteToStack.escapes(read, uses, [:], &holders, false, followViews: true) {
+                        return false
+                    }
+                }
+            }
+        }
+
+        return true
+    }
+
     /// The context of a thunk that calls a closure in another convention (SilGen's 'Reabstraction'): the closure alone.
     static fn isReabstraction(_ type: ClassType) -> Bool {
         return type.name.hasPrefix("$reabstract$") && type.name.hasSuffix("$context") && type.fields.count == 1 && type.fields[0].name == "function"
@@ -1964,7 +2026,7 @@ public final class PromoteToStack: SilPass {
     }
 
     /// An array in a local slot, changed where it is — an element appended,
-    /// set or removed, room made — by an operation that keeps neither the
+    /// set or removed, room made — or a string there added to, by an operation that keeps neither the
     /// array nor the slot. The array stays the slot's, unless a copy of a
     /// shared one takes its place.
     static fn changesArrayInPlace(_ instruction: SilInstruction, _ value: SilValue) -> Bool {
@@ -1979,6 +2041,8 @@ public final class PromoteToStack: SilPass {
                 "bytes_from_raw" => {
                 changes = true
             }
+            // A string added to at its end: its slot's still, or a grown one in its place.
+            case "string_append" => changes = true
             // Where its elements are, made the only reference to them, for
             // raw memory to change where they are (RawMemory.arrayAddress,
             // as an array's 'rotate' moves them), and the end of that: what
@@ -2029,6 +2093,8 @@ public final class PromoteToStack: SilPass {
             case "string_utf8_bytes" => return true
             case "string_count", "string_at", "string_slice", "string_split", "string_concat", "string_concat_many",
                 "array_count", "array_get", "array_get_borrowed", "print_String" => return true
+            // The pieces' bytes copied to the end of the string at the first operand.
+            case "string_append" => return builtin.operands[0] !== value
             // Where a slice's elements are, to read (RawMemory.sliceAddress,
             // as an array's 'mismatch' reads them), and the end of that.
             case "slice_address", "slice_end" => return true

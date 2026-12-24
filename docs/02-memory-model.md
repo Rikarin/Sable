@@ -188,8 +188,8 @@ the closures it keeps past the call (`keeps:-1`, a closure's body that keeps
 what it captured); `fills:N`, the caller's variables it may put what the
 heap holds in; in a build that promotes to the stack, `borrows:N`, the
 parameters no reference given in which outlives the call; and `reads:N:…`,
-the fields and entries, of plain bits all, that are everything it reads of a
-struct or an inline array it is lent (#1260). A function whose
+the fields and entries, of plain bits all, that are everything it, and what
+it lends them on to, reads of a struct or an inline array it is lent (#1260). A function whose
 words name no parameter gives back none and keeps no closure, but each of
 its parameters not named by `borrows:` may escape. The units
 lowered after it take a direct call to it as these words say, as the whole
@@ -338,6 +338,13 @@ passed on to what borrows it, and replaced, but not moved out: the caller
 still has it. So may a closure that does not escape, or a local function, use
 it.
 
+A `@noncopy` parameter taken the ordinary way, and the `self` of a member that
+changes nothing, are borrowed, and a closure that does not escape, or a local
+function, reads them where they are, without a copy or a count: `precondition`'s
+message, `[1, 2].map { world.read($0) }`, an `async` closure that is awaited
+there. It may not move or change them, and one that may outlive the call may
+not capture them (S3058).
+
 ### Exclusivity
 
 Swift's law of exclusivity: while an `inout` access is in progress, no other
@@ -381,7 +388,9 @@ such a build does with it is limited as follows:
 
 The move is no copy and no retain, and is made only where the call may reach the
 place: one that calls nothing unknown, runs no unknown `deinit` and writes no
-such field has its place lent as it is, at no cost.
+such field has its place lent as it is, at no cost. What the callee does with a
+closure it is given is what that closure's own code does, so an `assert` in it,
+whose condition and message are closures, reaches no more than they do.
 
 ---
 
@@ -441,6 +450,15 @@ compiler and displayed by `sable doc`, but not written by hand.
    (S3061). `any P` does not say what is in it: a requirement that changes the
    value may leave a reference to another argument there, and its caller could
    not know.
+8. A place in an object, lent to a call (`put(&o.item, &refs)`, a mutating
+   method of `o.item`), is kept for the call alone: the object may be let go
+   after it, or the field's array changed. So a reference into it that the call
+   may leave in an object, in what the caller lent or in its own result returned
+   is refused (S3061), and one it may give back or leave in a variable is used
+   only where it is made (S3067). An element of an array in a variable
+   (`put(&items[0], &refs)`) is a reference into that array, which nothing
+   changes until the last use of what may hold it (S3062). As in rule 4, the
+   types say what a call may keep.
 
 ### What this rejects that Rust accepts
 
@@ -569,7 +587,8 @@ The checker sees this in SIL, where every use of a variable is an
 operand: it is the liveness of the reference's holders, and the uses of the
 root between. Rooted in an object, or a global, the access cannot be proved
 statically — another reference to the object, or any function, may reach
-the same array — so such a reference is used only where it is made, never
+the same array — so such a reference, as one a call may give or keep into a
+field it was lent `inout` (rule 8), is used only where it is made, never
 kept in a variable, passed on or returned (S3067); writing an element of an
 object's array in place, `obj.items[i].v = 1`, is the dynamic exclusivity
 check's (§2.3) as before. A reference only writes where it was made of a
@@ -872,7 +891,20 @@ the churn** — is the idiom the language is designed to make natural.
   `init` has the actor to itself until it gives `self` away, and does not
   touch its state after (S3206).
 - A `Mutex` makes any value shareable, by being the only way to it: it is
-  given one that is Sendable, or that nobody else holds (S3207).
+  given one that is Sendable, or that nobody else holds, and nothing that is
+  not Sendable leaves it by what `withLock`'s closure gives or stores (S3207).
+- What a pool lends is the lease's until it goes, and what a `ThreadLocal`
+  holds is reached by every task that runs on its thread, one of which may take
+  it to another thread as it waits. So of what is not Sendable neither gives
+  the value itself (`value` is there only where it is Sendable, S3023), and
+  `withValue`'s closure is held to what a `Mutex`'s is. `unsafe { }` round it
+  vouches that nothing waits, or gives the object back, while what it gave is
+  used. `pool.keep(move lease)` takes an object out of its pool for good, and
+  gives any.
+- An `RwLock`, a `OnceCell`, a `Lazy` and an `AtomicReference` give one value
+  to many tasks at once, so tasks may share one only of a Sendable value. They
+  say so by a field of `Holds<Value>`, Sable.Core's `PhantomData`, as an address
+  says nothing of what is there.
 - A global or a static property is shared by every task, so it is a `let` of a
   Sendable type, isolated to `@MainActor`, or `unsafe`, whose uses vouch that
   no two tasks change it at once (S3211, spec/SYNTAX.md §3).

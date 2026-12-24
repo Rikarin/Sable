@@ -246,6 +246,12 @@ static void name_frame(void *frame, char *text, size_t size) {
     }
 #endif
 
+    // An image a session loaded keeps its functions to itself; the session
+    // knows them (session.c).
+    if (symbol == NULL) {
+        session_symbol(at, &symbol, &start);
+    }
+
     // A program whose local symbols are stripped (#300) has none of its own
     // functions': dladdr's nearest left before it is not taken
     // (symbol_holds). The debug information names the function.
@@ -583,6 +589,10 @@ static bool program_symbol(const void *at, const char **symbol, const void **sta
 // crash to tell the system of.
 static bool trap_expected;
 
+_Noreturn static void stop_at_once(int status) {
+    _exit(status);
+}
+
 // abort() has the system hear of the crash: macOS's ReportCrash writes a
 // report, and shows a dialog where the process has a window; Linux's
 // systemd-coredump or apport keeps a core. A trap the program expects ends
@@ -800,10 +810,16 @@ static char *thread_stack_low(void) {
 static void on_fault(int signal_number, siginfo_t *info, void *context) {
     (void)context;
     char *address = info->si_addr;
+    // Sent, by kill or raise, and no fault of an instruction's.
+#if defined(__linux__)
+    bool sent = info->si_code <= 0;
+#else
+    bool sent = info->si_code == SI_USER || info->si_code == SI_QUEUE || info->si_code == 0;
+#endif
 
     // Just below the stack — a frame larger than the guard page reaches
     // further — or in its last few pages.
-    if (stack_low != NULL && address >= stack_low - FRAME_SLACK && address < stack_low + GUARD_SLACK) {
+    if (!sent && stack_low != NULL && address >= stack_low - FRAME_SLACK && address < stack_low + GUARD_SLACK) {
         // What the program printed before is its output, as before any trap.
         fflush(stdout);
         terminal_restore();
@@ -818,6 +834,10 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
     // faulting instruction runs again.
     terminal_restore();
     signal(signal_number, SIG_DFL);
+    // One that was sent comes again as this returns, by itself.
+    if (sent) {
+        raise(signal_number);
+    }
 }
 
 // The main thread's stack for the handler, for as long as the program runs.
@@ -1141,9 +1161,17 @@ static void *thread_main(void *pointer) {
     return NULL;
 }
 
+static _Thread_local int thread_start_failure;
+
+static int thread_start_error(char **text) {
+    *text = strdup(strerror(thread_start_failure));
+    return thread_start_failure;
+}
+
 static bool thread_start_sized(void (*run)(void *argument), void *argument, size_t stack) {
     ThreadStart *start = malloc(sizeof *start);
     if (start == NULL) {
+        thread_start_failure = ENOMEM;
         return false;
     }
 
@@ -1158,13 +1186,13 @@ static bool thread_start_sized(void (*run)(void *argument), void *argument, size
     pthread_attr_setstacksize(&attributes, stack);
     pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
     pthread_t thread;
-    bool started = pthread_create(&thread, &attributes, thread_main, start) == 0;
+    thread_start_failure = pthread_create(&thread, &attributes, thread_main, start);
     pthread_attr_destroy(&attributes);
-    if (!started) {
+    if (thread_start_failure != 0) {
         free(start);
     }
 
-    return started;
+    return thread_start_failure == 0;
 }
 
 // As large as the main thread's usually is: a task's calls run here.
@@ -1174,7 +1202,12 @@ static bool thread_start(void (*run)(void *argument), void *argument) {
 
 #if defined(__APPLE__)
 static void thread_set_name(const char *name) {
-    pthread_setname_np(name);
+    // A longer one is refused whole.
+    char some[64];
+    size_t length = text_fitting(name, sizeof some - 1);
+    memcpy(some, name, length);
+    some[length] = '\0';
+    pthread_setname_np(some);
 }
 
 // A quality-of-service class: what the scheduler places a thread by, on
@@ -1334,14 +1367,7 @@ static int processor_count(void) {
 static void thread_set_name(const char *name) {
     // Fifteen bytes, and a NUL: fewer where that would split a character.
     char some[16];
-    size_t length = strlen(name);
-    if (length > 15) {
-        length = 15;
-        while (length > 0 && ((unsigned char)name[length] & 0xc0) == 0x80) {
-            length--;
-        }
-    }
-
+    size_t length = text_fitting(name, sizeof some - 1);
     memcpy(some, name, length);
     some[length] = '\0';
     pthread_setname_np(pthread_self(), some);
@@ -2323,6 +2349,11 @@ static void socket_address_from(const struct sockaddr_storage *from, socklen_t l
 // A socket for the address, prepared; or -1.
 static int socket_open(const PlatformAddress *address, int kind) {
     int family = address->family == NET_IPV4 ? AF_INET : address->family == NET_IPV6 ? AF_INET6 : AF_UNIX;
+#if defined(__linux__)
+    // Prepared as it is made: Linux has no SIGPIPE of a socket's to turn off
+    // (socket_prepare), as each send says so.
+    return socket(family, kind | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+#else
     int fd = socket(family, kind | SOCKET_CLOEXEC, 0);
     if (fd < 0) {
         return -1;
@@ -2336,6 +2367,7 @@ static int socket_open(const PlatformAddress *address, int kind) {
     }
 
     return fd;
+#endif
 }
 
 static int socket_give_up(int fd) {
@@ -2409,16 +2441,18 @@ static PlatformSocket socket_accept(PlatformSocket listener, PlatformAddress *pe
         struct sockaddr_storage from;
         socklen_t length = sizeof from;
 #if defined(__linux__)
-        int fd = accept4((int)listener, (struct sockaddr *)&from, &length, SOCK_CLOEXEC);
+        int fd = accept4((int)listener, (struct sockaddr *)&from, &length, SOCK_NONBLOCK | SOCK_CLOEXEC);
 #else
         int fd = accept((int)listener, (struct sockaddr *)&from, &length);
 #endif
         if (fd >= 0) {
+#if !defined(__linux__)
             // Its peer gone already, macOS gives a socket with no address.
             if (length == 0 || !socket_prepare(fd)) {
                 close(fd);
                 continue;
             }
+#endif
 
             if (from.ss_family != AF_UNIX) {
                 socket_set(fd, IPPROTO_TCP, TCP_NODELAY, 1);
@@ -2891,7 +2925,13 @@ static bool socket_set_option(PlatformSocket socket, int option, int64_t value) 
         }
 
         case NET_OPTION_HOPS:
+            // A dual-stack socket's IPv4 datagrams take IPv4's option on
+            // Linux; an IPv6-only one may refuse it. So with the multicast
+            // ones below.
             done = six ? socket_set(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, number) : socket_set(fd, IPPROTO_IP, IP_TTL, number);
+            if (six && done) {
+                (void)socket_set(fd, IPPROTO_IP, IP_TTL, number);
+            }
             break;
         case NET_OPTION_BROADCAST: done = socket_set(fd, SOL_SOCKET, SO_BROADCAST, number); break;
         case NET_OPTION_DONT_FRAGMENT:
@@ -2940,6 +2980,9 @@ static bool socket_set_option(PlatformSocket socket, int option, int64_t value) 
             unsigned char loop = number != 0;
             done = six ? socket_set(fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, number != 0)
                        : setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof loop) == 0;
+            if (six && done) {
+                (void)setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof loop);
+            }
             break;
         }
 
@@ -2947,6 +2990,9 @@ static bool socket_set_option(PlatformSocket socket, int option, int64_t value) 
             unsigned char hops = (unsigned char)number;
             done = six ? socket_set(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, number)
                        : setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &hops, sizeof hops) == 0;
+            if (six && done) {
+                (void)setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &hops, sizeof hops);
+            }
             break;
         }
 
@@ -2982,7 +3028,8 @@ static bool socket_peer(int fd, bool user, int64_t *value) {
         return false;
     }
 
-    *value = user ? (int64_t)credentials.uid : (int64_t)credentials.pid;
+    // 0 where this process sees no such process, one of another container.
+    *value = user ? (int64_t)credentials.uid : credentials.pid > 0 ? (int64_t)credentials.pid : -1;
     return true;
 #else
     if (user) {
@@ -3144,33 +3191,37 @@ static int unix_datagram_send(const char *name, size_t name_length, const void *
 
 // ---- Names and interfaces ------------------------------------------------------
 
-static int host_resolve(const char *host, int family, PlatformAddress **addresses, int *code) {
+static NetFailure resolver_failure(int error, int number) {
+    switch (error) {
+        case EAI_NONAME:
+#ifdef EAI_NODATA
+#if EAI_NODATA != EAI_NONAME
+        case EAI_NODATA:
+#endif
+#endif
+        case EAI_FAMILY:
+            return (NetFailure) { NET_ERROR_NOT_FOUND, error };
+        case EAI_AGAIN:
+            return (NetFailure) { NET_ERROR_TRY_LATER, error };
+        case EAI_SYSTEM: {
+            // Out of descriptors is no lookup that ran out of time.
+            int kind = socket_error_kind(number);
+            return (NetFailure) { kind == NET_ERROR_TRY_LATER ? NET_ERROR_OTHER : kind, number };
+        }
+        default:
+            return (NetFailure) { NET_ERROR_RESOLVER, error };
+    }
+}
+
+static int host_resolve(const char *host, int family, PlatformAddress **addresses, NetFailure *failure) {
     *addresses = NULL;
-    *code = 0;
     struct addrinfo hints = { 0 };
     hints.ai_family = family == NET_IPV4 ? AF_INET : family == NET_IPV6 ? AF_INET6 : AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo *found = NULL;
     int error = getaddrinfo(host, NULL, &hints, &found);
     if (error != 0) {
-        *code = error == EAI_SYSTEM ? errno : error;
-        switch (error) {
-            case EAI_NONAME:
-#ifdef EAI_NODATA
-#if EAI_NODATA != EAI_NONAME
-            case EAI_NODATA:
-#endif
-#endif
-            case EAI_FAMILY:
-                *code = NET_ERROR_NOT_FOUND;
-                break;
-            case EAI_AGAIN:
-                *code = NET_ERROR_TRY_LATER;
-                break;
-            default:
-                *code = NET_ERROR_OTHER;
-        }
-
+        *failure = resolver_failure(error, errno);
         return -1;
     }
 
@@ -3200,9 +3251,9 @@ static int host_resolve(const char *host, int family, PlatformAddress **addresse
     return n;
 }
 
-static int host_name_of(const PlatformAddress *address, char **name, int *code) {
+static int host_name_of(const PlatformAddress *address, char **name, NetFailure *failure) {
     *name = NULL;
-    *code = NET_ERROR_OTHER;
+    *failure = (NetFailure) { NET_ERROR_INVALID, 0 };
     struct sockaddr_storage to;
     socklen_t length = address->family == NET_IPV4 || address->family == NET_IPV6 ? socket_address(address, &to) : 0;
     if (length == 0) {
@@ -3212,7 +3263,7 @@ static int host_name_of(const PlatformAddress *address, char **name, int *code) 
     char host[1025];
     int error = getnameinfo((struct sockaddr *)&to, length, host, sizeof host, NULL, 0, NI_NAMEREQD);
     if (error != 0) {
-        *code = error == EAI_NONAME ? NET_ERROR_NOT_FOUND : error == EAI_AGAIN ? NET_ERROR_TRY_LATER : NET_ERROR_OTHER;
+        *failure = resolver_failure(error, errno);
         return -1;
     }
 
@@ -3223,7 +3274,6 @@ static int host_name_of(const PlatformAddress *address, char **name, int *code) 
     }
 
     memcpy(*name, host, count + 1);
-    *code = 0;
     return (int)count;
 }
 
@@ -3399,8 +3449,24 @@ static char *environment_variable(const char *name) {
 // ---- Processes (Sable.Process's floor) ----------------------------------
 
 static char *current_directory(void) {
-    char path[4096];
-    return getcwd(path, sizeof path) == NULL ? NULL : strdup(path);
+    // Of any length: a path walked down to may be longer than one that a
+    // call takes.
+    for (size_t size = 4096;; size *= 2) {
+        char *path = malloc(size);
+        if (path == NULL) {
+            sable_trap("out of memory");
+        }
+
+        if (getcwd(path, size) != NULL) {
+            return path;
+        }
+
+        // ENOENT: the directory is there no more.
+        free(path);
+        if (errno != ERANGE) {
+            return NULL;
+        }
+    }
 }
 
 static bool change_directory(const char *name) {
@@ -3500,3 +3566,51 @@ static bool random_bytes(void *buffer, size_t length) {
 
 #include "platform_terminal_posix.c"
 #include "platform_ipc_posix.c"
+
+// ---- A session's process -----------------------------------------------------
+
+static void session_interrupted(int number) {
+    (void)number;
+}
+
+static int session_input(bool terminal) {
+    int kept = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+    int instead = terminal ? open("/dev/tty", O_RDONLY) : -1;
+    if (instead < 0) {
+        instead = open("/dev/null", O_RDONLY);
+    }
+
+    if (kept < 0 || instead < 0 || dup2(instead, STDIN_FILENO) < 0) {
+        return -1;
+    }
+
+    if (instead != STDIN_FILENO) {
+        close(instead);
+    }
+
+    // A handler, not SIG_IGN: a program an entry starts has the default again.
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = session_interrupted;
+    action.sa_flags = SA_RESTART;
+    sigaction(SIGINT, &action, NULL);
+    return kept;
+}
+
+static int64_t session_read(int input, char *bytes, size_t size) {
+    ssize_t got;
+    do {
+        got = read(input, bytes, size);
+    } while (got < 0 && errno == EINTR);
+
+    return got < 0 ? 0 : (int64_t)got;
+}
+
+static const void *image_of(const void *at) {
+    Dl_info info;
+    return dladdr(at, &info) != 0 ? info.dli_fbase : NULL;
+}
+
+static uintptr_t stack_floor(void) {
+    return (uintptr_t)thread_stack_low();
+}

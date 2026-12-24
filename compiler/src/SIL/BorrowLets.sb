@@ -7,6 +7,7 @@ module Compiler.SIL
 // thread. A step of a path, the C#'s (char Kind, int Index), is a
 // PathStep, its kind a one-letter string.
 
+import Compiler.Symbols
 import Sable.Collections
 import Sable.Concurrency
 
@@ -56,20 +57,21 @@ public final class BorrowLets: SilFunctionPass {
     /// is run too: a run changes no function's reads of its parameters.
     public fn prepare(_ silModule: SilModule) {
         summary = .summarise(silModule, BorrowFields.summarise(silModule))
-        let parts = LentParts.summarise(silModule)
-        parts.record()
+        let parts = LentParts(silModule)
         parts.takePromised()
+        parts.summarise()
+        parts.record()
         lent = parts
     }
 
     public fn enter() {
-        BorrowLets.objectWrites.value = summary
-        BorrowLets.lentParts.value = lent
+        BorrowLets.objectWrites.held = summary
+        BorrowLets.lentParts.held = lent
     }
 
     public fn leave() {
-        BorrowLets.objectWrites.value = none
-        BorrowLets.lentParts.value = none
+        BorrowLets.objectWrites.held = none
+        BorrowLets.lentParts.held = none
     }
 
     var summary: ObjectWrites? = none
@@ -81,7 +83,7 @@ public final class BorrowLets: SilFunctionPass {
     static let lentParts: ThreadLocal<LentParts?> = ThreadLocal { none }
 
     static fn writesOf(_ silModule: SilModule?) -> ObjectWrites? {
-        guard let known = silModule, let made = BorrowLets.objectWrites.value, made.silModule === known else {
+        guard let known = silModule, let made = BorrowLets.objectWrites.held, made.silModule === known else {
             return none
         }
 
@@ -89,7 +91,7 @@ public final class BorrowLets: SilFunctionPass {
     }
 
     static fn lentOf(_ silModule: SilModule?) -> LentParts? {
-        guard let known = silModule, let made = BorrowLets.lentParts.value, made.silModule === known else {
+        guard let known = silModule, let made = BorrowLets.lentParts.held, made.silModule === known else {
             return none
         }
 
@@ -101,6 +103,7 @@ public final class BorrowLets: SilFunctionPass {
             return
         }
 
+        BorrowLets.holdChosen(function)
         let uses = Uses(function)
 
         // The uses as they are by now: found again only once a slot has changed them.
@@ -274,6 +277,96 @@ public final class BorrowLets: SilFunctionPass {
                 }
             }
         }
+    }
+
+    /// An element held in memory chosen between reads of arrays, 'let style =
+    /// wide ? tree.styles[i] : tree.styles[j]', of which only bits are read:
+    /// the slot holds the bits of the one chosen, stored where each is read,
+    /// and nothing it refers to, as 'bitsAlone' has it of one read (#1767).
+    static fn holdChosen(_ function: SilFunction) {
+        if function.type.isAsync {
+            return
+        }
+
+        for block in function.blocks where !(block === function.entry) {
+            var i = block.arguments.count - 1
+            while i >= 0 {
+                let type = block.arguments[i].type
+                if SilType.isInMemory(type) && !type.isTrivial && !SilType.isIndirect(type) && !SilGen.holdsMoveOnly(type) {
+                    BorrowLets.holdChosen(block, i, function)
+                }
+
+                i -= 1
+            }
+        }
+    }
+
+    static fn holdChosen(_ block: SilBlock, _ index: Int, _ function: SilFunction) {
+        var uses = Uses(function)
+        let argument = block.arguments[index]
+        guard uses.of(argument).count == 1, let stored = uses.of(argument)[0] as? StoreInst, stored.value === argument, let slot = stored.address as? AllocStackInst,
+            !slot.unmanaged, SilEdit.same(stored.block, block), SilEdit.indexOf(block.instructions, stored) == 0 else {
+            return
+        }
+
+        // Each way in reads an element, and goes on at once.
+        let predecessors = CanonicalLoops.predecessors(function)[block] ?? []
+        let dominators = DominatorTree(function)
+        var reads: BuiltinInst[] = []
+        for from in SilEdit.distinct(predecessors) {
+            guard let branch = from.terminator as? BranchInst, let read = branch.operands[index] as? BuiltinInst, SilEdit.same(read.block, from), uses.of(read).count == 1,
+                BorrowLets.lendable(read, function), dominators.dominates(slot.block!, from) else {
+                return
+            }
+
+            let after = SilEdit.indexOf(from.instructions, read) + 1
+            if !(after..<from.instructions.count - 1).allSatisfy({ k in from.instructions[k] is EndBorrowInst }) {
+                return
+            }
+
+            reads.append(read)
+        }
+
+        if reads.isEmpty {
+            return
+        }
+
+        // Borrowed whole only to read parts of it, as an inlined helper does.
+        for user in uses.of(slot) {
+            if let whole = user as? LoadBorrowInst, BorrowLets.partsApart(whole, uses) {
+                BorrowLets.readApart(whole, function, uses)
+                uses = Uses(function)
+            }
+        }
+
+        let known = BorrowLets.lentOf(function.owningModule)
+        fn readsBits(_ user: SilInstruction) -> Bool {
+            if let borrow = user as? LoadBorrowInst {
+                return known?.readOf(borrow, uses) != none
+            }
+
+            guard user is StructElementAddrInst || user is TupleElementAddrInst, let part = user.type as? AddressType else {
+                return false
+            }
+
+            return SilType.isBitwise(part.pointee) ? BorrowLets.onlyRead(user, uses) : uses.of(user).allSatisfy({ u in readsBits(u) })
+        }
+
+        if !uses.of(slot).allSatisfy({ user in user === stored || user is DestroyAddrInst || user is DeallocStackInst || readsBits(user) }) {
+            return
+        }
+
+        for read in reads {
+            let from = read.block!
+            let store = SilEdit.placed(StoreInst(read, slot, stored.kind), from, stored.location)
+            from.instructions.insert(store, at: from.instructions.count - 1)
+            _ = Simplify.dropPassed(from.terminator!, block, index)
+            BorrowLets.readBorrowed(read, store)
+        }
+
+        SilEdit.remove(block, stored)
+        block.arguments.remove(at: index)
+        BorrowLets.unmanage(slot, uses)
     }
 
     /// Makes an element's read, stored into a slot that holds it unretained,
@@ -491,12 +584,15 @@ public final class BorrowLets: SilFunctionPass {
         if let lent = array as? LoadBorrowInst {
             let ends = uses.of(lent).filter({ u in u is EndBorrowInst })
             guard ends.count == 1, let end = ends[0] as? EndBorrowInst, SilEdit.same(end.block, block),
-                SilEdit.indexOf(block.instructions, end) > SilEdit.indexOf(block.instructions, read), let changes = BorrowLets.changesOf(lent.address, slot, function) else {
+                SilEdit.indexOf(block.instructions, end) > SilEdit.indexOf(block.instructions, read) else {
                 return false
             }
 
+            // Of an object nothing here knows to stay, anything may change
+            // it: all that is read is copied as the element is bound, and
+            // no more than that (#1767).
             theEnd = end
-            changed = ChangedAfter(stored, changes)
+            changed = ChangedAfter(stored, BorrowLets.changesOf(lent.address, slot, function) ?? { _ in true })
         }
 
         // Each read, down to the loads and borrows of the slot's parts: in
@@ -1082,7 +1178,8 @@ public final class BorrowLets: SilFunctionPass {
                 guard let index = part.index else {
                     // An inline array of bits is a value to copy, though it holds nothing to count.
                     let wholeArray = value.type.isTrivial ? value : placed(CopyValueInst(value))
-                    _ = placed(StoreInst(wholeArray, place, .Init))
+                    // Over the copy of the turn before, in a loop: bits, with nothing to let go of.
+                    _ = placed(StoreInst(wholeArray, place, .Assign))
                     continue
                 }
 
@@ -1563,7 +1660,7 @@ public final class BorrowLets: SilFunctionPass {
         let at = SilEdit.indexOf(block.instructions, read)
         if let lent = read.operands[0] as? LoadBorrowInst {
             let ends = uses.of(lent).filter({ u in u is EndBorrowInst })
-            guard ends.count == 1, SilEdit.same(ends[0].block, block), SilEdit.indexOf(block.instructions, ends[0]) > at, BorrowLets.changesOf(lent.address, none, function) != none else {
+            guard ends.count == 1, SilEdit.same(ends[0].block, block), SilEdit.indexOf(block.instructions, ends[0]) > at else {
                 return none
             }
         }
@@ -2026,15 +2123,23 @@ public final class BorrowLets: SilFunctionPass {
     /// What may change storage a value is loaded from, or release the
     /// object it is in, as 'steady' rules: none when the storage is not one
     /// it knows — a stack slot, an inout parameter, or a field of an object
-    /// a parameter lends. A destroy of 'slot' changes nothing.
+    /// a parameter lends, or of one a field of such an object holds, which
+    /// is alive until that field is written (#1767): 'self.tree.styles', of a
+    /// 'var tree'. A destroy of 'slot' changes nothing.
     static fn changesOf(_ address: SilValue, _ slot: AllocStackInst?, _ function: SilFunction) -> ((SilInstruction) -> Bool)? {
         let exclusive = BorrowLoads.exclusiveOf(address)
+        var holding = Set<ObjectField>()
         if exclusive == none && !BorrowLets.ofParameter(address, function) {
-            return none
+            guard let fields = BorrowLets.heldBy(address, function) else {
+                return none
+            }
+
+            holding = fields
         }
 
         // A 'let' field of what the caller lends never changes.
-        if BorrowHeld.letField(address) != none {
+        let isLet = BorrowHeld.letField(address) != none
+        if isLet && holding.isEmpty {
             return { _ in false }
         }
 
@@ -2061,7 +2166,7 @@ public final class BorrowLets: SilFunctionPass {
                 return false
             }
 
-            return writes.spares(instruction, named)
+            return (isLet || writes.spares(instruction, named)) && holding.allSatisfy({ each in writes.spares(instruction, each) })
         }
 
         fn changes(_ instruction: SilInstruction) -> Bool {
@@ -2089,6 +2194,89 @@ public final class BorrowLets: SilFunctionPass {
         }
 
         return changes
+    }
+
+    /// The fields that hold the object 'address' is a field of, each of an
+    /// object the one before it holds, the first of one the caller lends:
+    /// 'tree' of 'self.tree.styles'. The object is alive, and the one
+    /// there, until one of them is written, which nothing does from where
+    /// each is read to where the last borrow of it ends. None where it is
+    /// held some other way.
+    static fn heldBy(_ address: SilValue, _ function: SilFunction) -> Set<ObjectField>? {
+        guard let writes = BorrowLets.writesOf(function.owningModule) else {
+            return none
+        }
+
+        var fields = Set<ObjectField>()
+        var borrows: LoadBorrowInst[] = []
+        var at = address
+        while borrows.count < 8 {
+            while !(at is RefElementAddrInst) {
+                if let element = at as? StructElementAddrInst {
+                    at = element.address
+                } else if let element = at as? TupleElementAddrInst {
+                    at = element.address
+                } else {
+                    return none
+                }
+            }
+
+            var object = (at as! RefElementAddrInst).reference
+            if BorrowLets.lent(object, function) {
+                break
+            }
+
+            while object is UpcastInst || object is UncheckedRefCastInst {
+                object = (object as! SilInstruction).operands[0]
+            }
+
+            guard let borrow = object as? LoadBorrowInst, borrow.type is ClassType, let field = ObjectWrites.fieldOf(borrow.address) else {
+                return none
+            }
+
+            fields.insert(field)
+            borrows.append(borrow)
+            at = borrow.address
+        }
+
+        if borrows.isEmpty || borrows.count == 8 {
+            return none
+        }
+
+        // What is there is borrowed, once, in the block, while each of them is.
+        let block = (address as! SilInstruction).block!
+        var open = 0
+        var isRead = false
+        for instruction in block.instructions {
+            if let borrow = instruction as? LoadBorrowInst {
+                if borrows.contains(where: { b in b === borrow }) {
+                    open += 1
+                } else if borrow.address === address {
+                    isRead = true
+                    break
+                }
+            }
+
+            if let end = instruction as? EndBorrowInst, borrows.contains(where: { b in b === end.borrowed }) {
+                break
+            }
+
+            if open > 0 && BorrowLoads.mayWrite(instruction, none, none) && !fields.allSatisfy({ field in writes.spares(instruction, field) }) {
+                return none
+            }
+        }
+
+        guard isRead && open == borrows.count else {
+            return none
+        }
+
+        let reads = function.blocks.map({ b in
+            b.instructions.count(where: { i in
+                (i as? LoadBorrowInst).map({ $0.address === address }) ?? false
+            })
+        }).sum()
+
+        return reads == 1 ? fields : none
     }
 
     /// True when the array an element is read from stays as it is, and
@@ -2392,6 +2580,15 @@ struct LentPart {
         self.path = path
         self.index = index
     }
+
+    /// Whether it is the part at the path and index, as far as is known.
+    fn isSame(_ path: PathStep[], _ index: LentIndex?) -> Bool {
+        guard self.path.count == path.count, (0..<path.count).allSatisfy({ k in self.path[k].same(path[k]) }) else {
+            return false
+        }
+
+        return self.index == none && index == none || self.index?.text != none && self.index?.text == index?.text
+    }
 }
 
 /// How a function works out the index of an entry of an inline array it
@@ -2438,6 +2635,25 @@ final class LentIndex {
         }
 
         return LentIndex(value.type, builtin: computed.name, operands: operands)
+    }
+
+    /// The index in terms of the parameters of the function that makes the
+    /// call; none where it works out an argument otherwise.
+    fn lentOn(_ call: ApplyInst, _ parameters: SilArgument[]) -> LentIndex? {
+        if let k = parameter {
+            return LentIndex.of(call.operands[k + 1], parameters, 0)
+        }
+
+        var made: LentIndex[] = []
+        for operand in operands {
+            guard let index = operand.lentOn(call, parameters) else {
+                return none
+            }
+
+            made.append(index)
+        }
+
+        return LentIndex(type, literal: literal, builtin: builtin, operands: made)
     }
 
     /// The index as words parted by commas, each operand before what works
@@ -2556,44 +2772,64 @@ final class LentParts {
     // Per function in 'parts': how many parameters it takes.
     var arity: Dictionary<String, Int> = [:]
 
+    // The functions whose parts are not found yet, and whether the one at
+    // hand lends a parameter on to one of them.
+    var waited = Set<String>()
+    var waits = false
+
     init(_ silModule: SilModule) {
         self.silModule = silModule
     }
 
-    static fn summarise(_ silModule: SilModule) -> LentParts {
-        let summary = LentParts(silModule)
-        for function in silModule.functions {
-            if function.blocks.isEmpty || function.type.isAsync || function.isUnspecialised || function.entry.arguments.count != function.type.parameters.count {
+    /// Finds what each function of the module reads, those that lend a
+    /// parameter on once what they lend it to is known (#1767): never of
+    /// functions that lend one on to each other in a ring.
+    fn summarise() {
+        var pending = silModule.functions.filter({ function in
+            !function.blocks.isEmpty && !function.type.isAsync && !function.isUnspecialised && function.entry.arguments.count == function.type.parameters.count
+                && function.entry.arguments.contains(where: { a in LentParts.isLent(a.type) })
+        }).toArray()
+
+        while !pending.isEmpty {
+            waited = Set(pending.map({ function in function.name }))
+            let left = pending.filter({ function in !readsOf(function) }).toArray()
+            if left.count == pending.count {
+                return
+            }
+
+            pending = left
+        }
+    }
+
+    /// Notes the parts a function reads of what it is lent; false where one
+    /// it lends on is lent to a function whose own are still waited for.
+    fn readsOf(_ function: SilFunction) -> Bool {
+        let arguments = function.entry.arguments
+        let uses = Uses(function)
+        var found: Dictionary<Int, LentPart[]> = [:]
+        waits = false
+        for j in 0..<arguments.count {
+            let argument = arguments[j]
+            if !LentParts.isLent(argument.type) || function.type.isOwned(j) && !argument.type.isTrivial {
                 continue
             }
 
-            // Only a struct, a tuple or an inline array held in memory, lent: its uses are counted only for one.
-            let arguments = function.entry.arguments
-            if !arguments.contains(where: { a in LentParts.isLent(a.type) }) {
-                continue
-            }
-
-            let uses = Uses(function)
-            var found: Dictionary<Int, LentPart[]> = [:]
-            for j in 0..<arguments.count {
-                let argument = arguments[j]
-                if !LentParts.isLent(argument.type) || function.type.isOwned(j) && !argument.type.isTrivial {
-                    continue
-                }
-
-                var read: LentPart[] = []
-                if LentParts.partsOf(argument, [], arguments, uses, &read) {
-                    found[j] = read
-                }
-            }
-
-            if !found.isEmpty {
-                summary.parts[function.name] = found
-                summary.arity[function.name] = arguments.count
+            var read: LentPart[] = []
+            if partsOf(argument, [], arguments, uses, &read) {
+                found[j] = read
             }
         }
 
-        return summary
+        if !found.isEmpty {
+            parts[function.name] = found
+            arity[function.name] = arguments.count
+        }
+
+        if !waits {
+            waited.remove(function.name)
+        }
+
+        return !waits
     }
 
     /// A type of parameter whose parts read are looked for.
@@ -2720,8 +2956,9 @@ final class LentParts {
     }
 
     /// Adds the parts of 'value', at 'path' from a parameter, that are read
-    /// to 'read': false where it is used other than a part of bits at a time.
-    static fn partsOf(_ value: SilValue, _ path: PathStep[], _ parameters: SilArgument[], _ uses: Uses, _ read: inout LentPart[]) -> Bool {
+    /// to 'read': false where it is used other than a part of bits at a time,
+    /// or lent on to a function that reads it so.
+    fn partsOf(_ value: SilValue, _ path: PathStep[], _ parameters: SilArgument[], _ uses: Uses, _ read: inout LentPart[]) -> Bool {
         let type = value.type
         if type.isTrivial && !SilType.isInMemory(type) {
             read.append(LentPart(path))
@@ -2730,11 +2967,15 @@ final class LentParts {
 
         if let array = type as? FixedArrayType {
             for user in uses.of(value) {
-                guard BorrowLets.elementOfBits(user, value, array), let index = LentIndex.of(user.operands[1], parameters, 0) else {
+                if BorrowLets.elementOfBits(user, value, array), let index = LentIndex.of(user.operands[1], parameters, 0) {
+                    read.append(LentPart(path, index))
+                } else if SilType.isBitwise(array) && (BorrowLets.elementOfBits(user, value, array) || BorrowLets.lends(user, value)) {
+                    // At an index worked out another way, or by what it is
+                    // lent on to: any of its entries (#1767).
+                    read.append(LentPart(path))
+                } else {
                     return false
                 }
-
-                read.append(LentPart(path, index))
             }
 
             return true
@@ -2750,14 +2991,49 @@ final class LentParts {
                 step = PathStep("s", field.fieldIndex)
             } else if let element = user as? TupleExtractInst {
                 step = PathStep("t", element.element)
+            } else if lentOn(user, value, path, parameters, &read) {
+                continue
             } else {
                 return false
             }
 
             var deeper = path
             deeper.append(step)
-            if !LentParts.partsOf(user, deeper, parameters, uses, &read) {
+            if !partsOf(user, deeper, parameters, uses, &read) {
                 return false
+            }
+        }
+
+        return true
+    }
+
+    /// Adds what a call reads of 'value', at 'path' from a parameter, that
+    /// it is lent: false where that is not known.
+    fn lentOn(_ user: SilInstruction, _ value: SilValue, _ path: PathStep[], _ parameters: SilArgument[], _ read: inout LentPart[]) -> Bool {
+        guard BorrowLets.lends(user, value), let call = user as? ApplyInst, let callee = call.callee as? FunctionRefInst else {
+            return false
+        }
+
+        guard let ofCallee = parts[callee.function], let count = arity[callee.function], call.operands.count == count + 1 else {
+            waits = waits || waited.contains(callee.function)
+            return false
+        }
+
+        for k in 1..<call.operands.count where call.operands[k] === value {
+            guard let partsRead = ofCallee[k - 1] else {
+                waits = waits || waited.contains(callee.function)
+                return false
+            }
+
+            for part in partsRead {
+                var whole = path
+                whole.append(contentsOf: part.path)
+
+                // An entry whose index the caller does not work out from its parameters: any of them.
+                let index = part.index.flatMap({ index in index.lentOn(call, parameters) })
+                if !read.contains(where: { r in r.isSame(whole, index) }) {
+                    read.append(LentPart(whole, index))
+                }
             }
         }
 

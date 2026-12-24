@@ -14,8 +14,11 @@ resident set, or working set on Windows) on what a user waits for:
                         and the passes, with the library known to check
     ir-O0, ir-O2        the same through to LLVM IR (no clang)
     hello-cold          sable build examples/01-hello.sb in an empty
-                        SABLE_HOME: the library's unit and the runtime built
-                        into the cache first (clang's time is in it)
+                        SABLE_HOME, as a user's first build: a compiler
+                        packaged as a release is (tools/release/package.sh)
+                        takes the runtime and the library's record from its
+                        cache/; any other makes them first (clang's time is
+                        in it)
     hello-warm          the same again, the cache warm
     incremental-body    a function body edited in the middle package of a
                         30-package workspace (tools/incremental/genworkspace.py),

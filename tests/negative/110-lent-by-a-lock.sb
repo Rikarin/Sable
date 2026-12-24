@@ -1,0 +1,138 @@
+module Negative.LentByALock
+
+// What a lock lends its closure stays the lock's: what is given out, thrown
+// or kept is Sendable, or made there (#1708).
+import Sable.Concurrency
+
+final class Counter {
+    var n = 0
+    var next: Counter? = none
+    init() { }
+    fn me() -> Counter => self
+    fn keep(_ other: Counter) { next = other }
+}
+
+struct Pair {
+    let a: Counter
+    let n: Int
+}
+
+fn same(_ c: Counter) -> Counter => c
+fn size(_ c: inout Counter) -> Int => c.n
+fn lending(_ body: (inout Counter) -> Int, _ m: Mutex<Counter>) -> Int => m.withLock(body)  //! S3207 may keep some of it
+
+fn given(_ m: Mutex<Counter>, _ list: Mutex<Counter[]>, _ outer: Counter) {
+    _ = m.withLock { $0 }  //! S3207 given out of 'withLock'
+    _ = m.withLock { $0.me() }  //! S3207 given out of 'withLock'
+    _ = m.withLock { Pair(a: $0, n: 1) }  //! S3207 given out of 'withLock'
+    _ = m.withLock { ($0, 1) }  //! S3207 given out of 'withLock'
+    _ = m.withLock { [$0] }  //! S3207 given out of 'withLock'
+    _ = m.withLock { same($0) }  //! S3207 given out of 'withLock'
+    _ = list.withLock { $0[0] }  //! S3207 given out of 'withLock'
+    _ = list.withLock { $0.first }  //! S3207 given out of 'withLock'
+    _ = m.withLock { c -> Counter in
+        let also = c
+        return also  //! S3207 given out of 'withLock'
+    }
+}
+
+fn kept(_ m: Mutex<Counter>, _ list: Mutex<Counter[]>, _ outer: Counter) {
+    var held: Counter? = none
+    m.withLock { held = $0 }  //! S3207 may be reached only in 'withLock'
+    m.withLock { outer.next = $0 }  //! S3207 may be reached only in 'withLock'
+    m.withLock { outer.keep($0) }  //! S3207 may be reached only in 'withLock'
+    m.withLock { $0 = outer }  //! S3207 may be reached only in 'withLock'
+    m.withLock { $0.next = outer }  //! S3207 may be reached only in 'withLock'
+    list.withLock { $0.append(outer) }  //! S3207 may be reached only in 'withLock'
+    _ = held
+}
+
+// What is taken out of the lock whole is the taker's, unless some of it is
+// left there.
+fn taken(_ m: Mutex<Counter?>, _ list: Mutex<Counter[]>) {
+    _ = m.withLock { c in
+        let all = c
+        c = none
+        return all
+    }
+    _ = list.withLock { items in
+        let all = items
+        items = []
+        return all
+    }
+    _ = list.withLock { items in
+        let all = items
+        items = [all[0]]
+        return all  //! S3207 given out of 'withLock'
+    }
+    _ = list.withLock { items in
+        let all = items
+        items = [items[0]]
+        return all  //! S3207 given out of 'withLock'
+    }
+    _ = list.withLock { items in
+        let first = items[0]
+        let all = items
+        items = []
+        items.append(first)
+        return all  //! S3207 given out of 'withLock'
+    }
+    _ = list.withLock { items in
+        let all = items
+        items = []
+        items.append(all[0])
+        return all  //! S3207 given out of 'withLock'
+    }
+}
+
+// What is thrown is an error, which is Sendable, so it holds none of it.
+struct Carried: Error {  //! S3410 cannot be Sendable
+    let counter: Counter
+}
+
+fn read(_ m: RwLock<Counter>) {
+    _ = m.read { $0 }  //! S3207 given out of 'read'
+    m.write { $0 = Counter() }
+}
+
+fn values(_ m: Mutex<Counter>) {
+    let make: (Counter) -> Mutex<Counter> = Mutex.init  //! S3207 cannot be taken as a value
+    let lend: ((inout Counter) -> Int) -> Int = m.withLock  //! S3207 cannot be taken as a value
+    _ = make
+    _ = lend
+}
+
+// A value that every task that asks is given has to be Sendable.
+fn shared() {
+    let cell = OnceCell<Counter>()
+    let lock = RwLock(Counter())
+    let lazy: Lazy<Counter> = Lazy { Counter() }
+    _ = Task.spawn { cell.get() == none }  //! S3236 is given the one 'Counter' it holds
+    _ = Task.spawn { lock.read { $0.n } }  //! S3236 is given the one 'Counter' it holds
+    _ = Task.spawn { lazy.isMade }  //! S3236 is given the one 'Counter' it holds
+}
+
+// Right: only what is Sendable leaves, or what was made there.
+fn right(_ m: Mutex<Counter>, _ list: Mutex<Counter[]>, _ total: Mutex<Int>) throws {
+    _ = m.withLock { $0.n }
+    _ = m.withLock { "\($0.n)" }
+    _ = m.withLock(size)
+    _ = m.withLock { _ in Counter() }
+    m.withLock { $0 = Counter() }
+    m.withLock { $0.next = Counter() }
+    list.withLock { $0.append(Counter()) }
+    list.withLock { items in
+        let first = items[0]
+        first.n += 1
+    }
+    let mine = Counter()
+    m.withLock([value = move mine] { $0.next = value })
+    var last = 0
+    m.withLock { last = $0.n }
+    let make: (Int) -> Mutex<Int> = Mutex.init
+    _ = make(last).withLock { $0 }
+    let text = OnceCell<String>()
+    _ = Task.spawn { text.get() == none }
+    let alone = OnceCell<Counter>()
+    _ = alone.getOrInit { Counter() }.n
+}

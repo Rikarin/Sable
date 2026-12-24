@@ -238,3 +238,74 @@ fn aStrokeHasItsDefaults() {
     let s = Stroke()
     expect(s.width == 1 && s.cap == .Butt && s.join == .Miter && s.miterLimit == 4 && s.dash.isEmpty && s.dashOffset == 0)
 }
+
+@test(arguments: [F32(1e5), 1e6, 1e30, 3e38])
+fn aRoundStrokeOfAnyFiniteWidthIsOutlined(_ width: F32) {
+    // Past some hundred thousand times the tolerance the angle between the
+    // points was 0, and their number no Int.
+    var line = Path2D()
+    line.moveTo(PointF(x: 0, y: 5))
+    line.lineTo(PointF(x: 10, y: 5))
+    line.lineTo(PointF(x: 10, y: 15))
+    let stroke = Stroke(width: width, cap: .Round, join: .Round)
+    let outline = line.stroked(stroke)
+    expect(outline.elements.count > 1_000 && outline.elements.count < 20_000, "\(outline.elements.count) steps")
+
+    // Each point is half the width from the line, as near as an F32 says it.
+    let half = width / 2
+    let bounds = outline.bounds
+    expect((bounds.minX / half + 1).abs() < 1e-3 && (bounds.maxX / half - 1).abs() < 1e-3)
+    expect((bounds.minY / half + 1).abs() < 1e-3 && (bounds.maxY / half - 1).abs() < 1e-3)
+
+    for aliased in [false, true] {
+        var canvas = Canvas(width: 20, height: 20)
+        canvas.antialias = !aliased
+        canvas.stroke(line, stroke, with: .Solid(.black))
+        let img = canvas.premultipliedImage
+        expect(img[0, 0].a == 255 && img[10, 10].a == 255 && img[19, 19].a == 255)
+    }
+}
+
+@test
+fn aRoundCapsPointsAreWithinTheTolerance() {
+    // The middle of each side of the outline is no further inside the circle
+    // than the tolerance, and the sides are not far more than that needs.
+    var dot = Path2D()
+    dot.moveTo(PointF(x: 0, y: 0))
+    dot.lineTo(PointF(x: 0, y: 0))
+    for half in [F32(1), 10, 1000, 20_000] {
+        let outline = dot.stroked(Stroke(width: 2 * half, cap: .Round), tolerance: 0.02)
+        var points: PointF[] = []
+        for element in outline.elements {
+            match element {
+                case .MoveTo(let p), .LineTo(let p) => { points.append(p) }
+                case _                              => { }
+            }
+        }
+
+        // Of 2π r / (4 √(2 r t/4)): the turn over the step.
+        let needed = F32.pi / (0.02 / (2 * half)).squareRoot()
+        expect(F32(points.count) >= needed && F32(points.count) < 2 * needed + 8, "\(points.count) points of \(needed)")
+        for i in 1..<points.count {
+            let x = (points[i].x + points[i - 1].x) / 2
+            let y = (points[i].y + points[i - 1].y) / 2
+            expect((x * x + y * y).squareRoot() >= half - 0.02)
+        }
+    }
+}
+
+@test(arguments: [F32.nan, .infinity, -.infinity])
+fn aStrokeOfNoFiniteWidthDrawsNothing(_ width: F32) {
+    let line = Path2D.parse("M 0 5 H 10 V 9")!
+    for join in [LineJoin.Round, .Miter, .Bevel] {
+        let stroke = Stroke(width: width, cap: .Round, join: join)
+        expect(line.stroked(stroke).isEmpty)
+        for aliased in [false, true] {
+            var canvas = Canvas(width: 10, height: 10)
+            canvas.antialias = !aliased
+            let before = canvas.image
+            canvas.stroke(line, stroke, with: .Solid(.black))
+            expect(canvas.image == before)
+        }
+    }
+}

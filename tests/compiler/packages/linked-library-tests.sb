@@ -1,0 +1,347 @@
+//=== a-package-links-the-c-library-it-names-and-so-does-what-depends-on-it
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ requires: clang
+//@ timeout: 1200
+// 'linkedLibraries' (#1752, docs/05 §5.2.18): the package's own executable
+// links the static library in its folder, and its tests; so do the
+// executable and the tests of a package that depends on it, which names
+// nothing. One 'when:' leaves out is not looked for. A library built again
+// is linked again.
+$ {python} -I native.py static my_shapes shapes/c/shapes.c shapes/c/lib
+cd shapes
+sable run -q
+sable test | grep -c test result: ok\. 1 passed
+cd app
+sable run -q
+sable build --release -q
+$ target/release/app
+sable test | grep -c test result: ok\. 1 passed
+write shapes/c/shapes.c "int shape_extra(int sides) { return sides * 100; }\n"
+cd .
+$ {python} -I native.py static my_shapes shapes/c/shapes.c shapes/c/lib
+cd app
+sable run -q
+sable test | grep -c 500
+//--- native.py
+import os, shutil, subprocess, sys
+
+# 'native.py static|shared <name> <source> <folder>': a C library made in the
+# folder, named as this system's linker looks for it; with 'beside <file>', a
+# shared one's program file is copied there too, on Windows.
+kind, name, source, folder = sys.argv[1:5]
+windows, mac = os.name == "nt", sys.platform == "darwin"
+os.makedirs(folder, exist_ok=True)
+place = lambda file: os.path.join(folder, file)
+def run(*command):
+    # MSVC's linker names the import library it made.
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+if kind == "static":
+    made = place(name + ".lib" if windows else f"lib{name}.a")
+    if os.path.exists(made):
+        os.remove(made)
+    run("clang", "-O1", "-c", source, "-o", name + ".o")
+    run(shutil.which("llvm-ar") or "ar", "rcs", made, name + ".o")
+elif windows:
+    run("clang", "-shared", source, "-o", place(name + ".dll"))
+elif mac:
+    run("clang", "-shared", source, "-install_name", "@rpath/lib%s.dylib" % name, "-o", place(f"lib{name}.dylib"))
+else:
+    run("clang", "-shared", "-fPIC", source, "-o", place(f"lib{name}.so"))
+if kind == "shared" and len(sys.argv) > 5:
+    os.makedirs(sys.argv[5], exist_ok=True)
+    for file in os.listdir(folder):
+        if file.endswith((".dll", ".so", ".dylib")):
+            shutil.copy(place(file), sys.argv[5])
+//--- shapes/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "shapes",
+    version: "0.1.0",
+    linkedLibraries: [
+        .library("my_shapes", paths: ["c/lib"]),
+        .library("no_such_library", paths: ["none"], when: .os(.Wasi)),
+    ],
+}
+//--- shapes/c/shapes.c
+int shape_extra(int sides) { return sides * 10; }
+//--- shapes/src/lib.sb
+module Shapes
+
+import Sable.Interop
+
+@extern("c")
+fn shape_extra(_ sides: CInt) -> CInt
+
+public fn extra(_ sides: Int) -> Int => Int(shape_extra(CInt(sides)))
+//--- shapes/src/main.sb
+module Main
+
+import Shapes
+
+print("shapes: \(extra(3))")
+//--- shapes/tests/shapes_tests.sb
+module ShapesTests
+
+import Shapes
+import Sable.Testing
+
+@test
+fn extras() {
+    expect(extra(2) == 20)
+}
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0", dependencies: [.path("shapes", "../shapes")] }
+//--- app/src/main.sb
+module Main
+
+import Shapes
+
+print("app: \(extra(4))")
+//--- app/tests/app_tests.sb
+module AppTests
+
+import Shapes
+import Sable.Testing
+
+@test
+fn extrasOfADependency() {
+    expect(extra(5) == 50)
+}
+//=== a-package-links-a-shared-library
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ requires: clang
+//@ timeout: 900
+// The same setting for a shared one: on Windows the linker takes its import
+// library from the folder. The program finds it beside itself, elsewhere by
+// the profile's 'rpath'.
+$ {python} -I native.py shared my_shapes c/shapes.c c/lib target/dev
+sable build | -
+$ target/dev/shapes
+//--- native.py
+import os, shutil, subprocess, sys
+
+# 'native.py static|shared <name> <source> <folder>': a C library made in the
+# folder, named as this system's linker looks for it; with 'beside <file>', a
+# shared one's program file is copied there too, on Windows.
+kind, name, source, folder = sys.argv[1:5]
+windows, mac = os.name == "nt", sys.platform == "darwin"
+os.makedirs(folder, exist_ok=True)
+place = lambda file: os.path.join(folder, file)
+def run(*command):
+    # MSVC's linker names the import library it made.
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+if kind == "static":
+    made = place(name + ".lib" if windows else f"lib{name}.a")
+    if os.path.exists(made):
+        os.remove(made)
+    run("clang", "-O1", "-c", source, "-o", name + ".o")
+    run(shutil.which("llvm-ar") or "ar", "rcs", made, name + ".o")
+elif windows:
+    run("clang", "-shared", source, "-o", place(name + ".dll"))
+elif mac:
+    run("clang", "-shared", source, "-install_name", "@rpath/lib%s.dylib" % name, "-o", place(f"lib{name}.dylib"))
+else:
+    run("clang", "-shared", "-fPIC", source, "-o", place(f"lib{name}.so"))
+if kind == "shared" and len(sys.argv) > 5:
+    os.makedirs(sys.argv[5], exist_ok=True)
+    for file in os.listdir(folder):
+        if file.endswith((".dll", ".so", ".dylib")):
+            shutil.copy(place(file), sys.argv[5])
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "shapes",
+    version: "0.1.0",
+    profiles: [.dev(rpath: true)],
+    linkedLibraries: [.library("my_shapes", paths: ["c/lib"])],
+}
+//--- c/shapes.c
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
+int shape_extra(int sides) { return sides * 10; }
+//--- src/main.sb
+module Main
+
+import Sable.Interop
+
+@extern("c")
+fn shape_extra(_ sides: CInt) -> CInt
+
+print("shared: \(shape_extra(3))")
+//=== a-c-function-no-library-has-is-an-error-at-its-declaration
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 900
+// #1752: it was "internal error: the native build failed", after the
+// program had been compiled whole for nothing. In a build in units, one
+// compiled whole, the tests and a file alone; C's name is said where the
+// function's own is another; and a fuzz target's build, which lets go of the
+// program's files before it links. A library that is not there says where it was
+// looked for, and the setting.
+sable build
+sable build --release | grep S8000|internal|note: the units
+sable test | grep S8000|internal
+sable build alone.sb -O2 | grep S8000|internal
+sable fuzz fuzzed.sb --replay | grep S8000|internal
+copy missing.sb package.sb
+sable build | grep -c error: there is no library 'my_shapes' to link: looked in '[^']*' and where the system has its libraries; 'linkedLibraries:'|internal|note: the units
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "shapes", version: "0.1.0" }
+//--- missing.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "shapes",
+    version: "0.1.0",
+    linkedLibraries: [.library("my_shapes", paths: ["c/lib"])],
+}
+//--- src/lib.sb
+module Shapes
+
+import Sable.Interop
+
+@extern("c")
+fn shape_extra(_ sides: CInt) -> CInt
+
+@extern("c", "shape_other")
+fn other() -> CInt
+
+public fn extra(_ sides: Int) -> Int => Int(shape_extra(CInt(sides)) + other())
+//--- src/main.sb
+module Main
+
+import Shapes
+
+print(extra(3))
+//--- tests/shapes_tests.sb
+module ShapesTests
+
+import Shapes
+import Sable.Testing
+
+@test
+fn extras() {
+    expect(extra(2) == 20)
+}
+//--- fuzzed.sb
+module Fuzzed
+
+import Sable.Interop
+
+@extern("c")
+fn fuzz_missing(_ x: CInt) -> CInt
+
+@fuzz
+fn target(_ bytes: U8[]) {
+    if bytes.count > 3 {
+        _ = fuzz_missing(1)
+    }
+}
+//--- alone.sb
+module Alone
+
+import Sable.Interop
+
+@extern("c")
+fn shape_extra(_ sides: CInt) -> CInt
+
+fn main() {
+    print(shape_extra(3))
+}
+//=== a-c-library-that-needs-another-says-so
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ requires: clang
+//@ timeout: 900
+// What a C library calls and no library linked has: its other library is
+// named beside it, and then it links.
+$ {python} -I native.py static my_shapes c/shapes.c c/lib
+$ {python} -I native.py static my_sides c/sides.c c/lib
+sable build
+copy both.sb package.sb
+sable run -q
+//--- native.py
+import os, shutil, subprocess, sys
+
+# 'native.py static|shared <name> <source> <folder>': a C library made in the
+# folder, named as this system's linker looks for it; with 'beside <file>', a
+# shared one's program file is copied there too, on Windows.
+kind, name, source, folder = sys.argv[1:5]
+windows, mac = os.name == "nt", sys.platform == "darwin"
+os.makedirs(folder, exist_ok=True)
+place = lambda file: os.path.join(folder, file)
+def run(*command):
+    # MSVC's linker names the import library it made.
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+if kind == "static":
+    made = place(name + ".lib" if windows else f"lib{name}.a")
+    if os.path.exists(made):
+        os.remove(made)
+    run("clang", "-O1", "-c", source, "-o", name + ".o")
+    run(shutil.which("llvm-ar") or "ar", "rcs", made, name + ".o")
+elif windows:
+    run("clang", "-shared", source, "-o", place(name + ".dll"))
+elif mac:
+    run("clang", "-shared", source, "-install_name", "@rpath/lib%s.dylib" % name, "-o", place(f"lib{name}.dylib"))
+else:
+    run("clang", "-shared", "-fPIC", source, "-o", place(f"lib{name}.so"))
+if kind == "shared" and len(sys.argv) > 5:
+    os.makedirs(sys.argv[5], exist_ok=True)
+    for file in os.listdir(folder):
+        if file.endswith((".dll", ".so", ".dylib")):
+            shutil.copy(place(file), sys.argv[5])
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "shapes",
+    version: "0.1.0",
+    linkedLibraries: [.library("my_shapes", paths: ["c/lib"])],
+}
+//--- both.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "shapes",
+    version: "0.1.0",
+    linkedLibraries: [.library("my_shapes", paths: ["c/lib"]), .library("my_sides", paths: ["c/lib"])],
+}
+//--- c/shapes.c
+int sides_of(int shape);
+int shape_extra(int shape) { return sides_of(shape) * 10; }
+//--- c/sides.c
+int sides_of(int shape) { return shape + 1; }
+//--- src/main.sb
+module Main
+
+import Sable.Interop
+
+@extern("c")
+fn shape_extra(_ shape: CInt) -> CInt
+
+print(shape_extra(3))
+//=== a-library-named-wrongly-is-an-error-in-the-manifest
+//@ run: check -q
+//@ no-file
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "shapes",
+    version: "0.1.0",
+    linkedLibraries: [
+        .library("z"),
+        .library("c/lib/libmy_shapes.a"),
+    ],
+}
+//--- src/lib.sb
+module Shapes

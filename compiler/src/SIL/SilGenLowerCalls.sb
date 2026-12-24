@@ -39,6 +39,12 @@ extension FunctionLowering {
             return endEvaluated(heldNodes, none)
         }
 
+        // One lent an element of an array, or an existential, opened for it:
+        // what is evaluated after that first (#1715).
+        if !evaluateBeforeLending(given, &heldNodes) {
+            return endEvaluated(heldNodes, none)
+        }
+
         // 'a > b' by a generic '<', called with 'b' first: 'a' evaluated
         // before it all the same (#1122).
         if given.swapsOperands && given.arguments.count == 2 && !evaluateFirst(given.arguments[1], before: given.arguments[0], &heldNodes) {
@@ -396,7 +402,11 @@ extension FunctionLowering {
         // given the metadata of the type it builds, made at run time.
         // S7003 when it cannot be compiled once.
         let recursion = SilGen.isGeneric(callee) && !mentionsMetadata && generator.growsWithoutEnd(callee, callSubstitution(call, callee))
-        if recursion {
+
+        // A '@polymorphic' function that asks its type parameter for what a
+        // box has not, a static member or an initialiser (#1701).
+        let onceByMetadata = callee.isPolymorphic && SilGen.isGeneric(callee) && !SilGen.servesInBoxes(callee)
+        if recursion || onceByMetadata {
             generator.noteOpening()
         }
 
@@ -410,7 +420,7 @@ extension FunctionLowering {
             return none
         }
 
-        if SilGen.isGeneric(callee), let shape = callsUnspecialised(callee, bound, call.syntax, recursion: recursion, always: throughSlot) {
+        if SilGen.isGeneric(callee), let shape = callsUnspecialised(callee, bound, call.syntax, recursion: recursion, always: throughSlot || onceByMetadata) {
             // One instance for every type (#297): boxes, metadata and witness tables.
             genericShape = shape
             unspecialised = true
@@ -526,7 +536,10 @@ extension FunctionLowering {
                     selfArgument = hold(captured)
                 }
 
-                if let held = selfArgument, isOwned(held) {
+                // One lent here ends with the call, as an owned one does: left
+                // on the temporaries, it would end after an 'if' the call is
+                // in, where it need not have begun (#1711).
+                if let held = selfArgument, isOwned(held) || selfValue == none && held is LoadBorrowInst {
                     borrows.append(held)
                 }
 
@@ -1126,7 +1139,7 @@ extension FunctionLowering {
             if failing {
                 step.run()
             }
-        } else if let borrowed = borrow as? LoadBorrowInst {
+        } else if let borrowed = borrowedHere(borrow) {
             _ = emit(EndBorrowInst(borrowed))
             releaseOuter(borrowed)
         } else {
@@ -1411,7 +1424,7 @@ extension FunctionLowering {
             let own = TypeSubstitution.forType(level)
             for member in level.originalDefinition.members {
                 guard let f = member as? FunctionSymbol, let named = f.explicitProtocol as? NamedTypeSymbol, named.originalDefinition === protocolType, f.name == requirement.name,
-                    f.isStatic == requirement.isStatic, f.parameters.count == requirement.parameters.count, SilGen.sameLabels(f, requirement), sight.counts(f), rule.allows(f),
+                    (f.isStatic == requirement.isStatic || requirement.functionKind == .Operator), f.parameters.count == requirement.parameters.count, SilGen.sameLabels(f, requirement), sight.counts(f), rule.allows(f),
                     (0..<asked.count).allSatisfy({ own.apply(named.typeArguments[$0]).equals(asked[$0]) }), !SilGen.implementsOverload(f, requirement, protocolType) else {
                     continue
                 }
@@ -1427,7 +1440,7 @@ extension FunctionLowering {
         for level in levels {
             let own = TypeSubstitution.forType(level)
             for member in level.originalDefinition.members {
-                guard let f = member as? FunctionSymbol, f.explicitProtocol == none, f.name == requirement.name, f.isStatic == requirement.isStatic, f.typeParameters.isEmpty,
+                guard let f = member as? FunctionSymbol, f.explicitProtocol == none, f.name == requirement.name, (f.isStatic == requirement.isStatic || requirement.functionKind == .Operator), f.typeParameters.isEmpty,
                     f.parameters.count == given.count, SilGen.sameLabels(f, requirement), sight.counts(f), rule.allows(f) else {
                     continue
                 }
@@ -1681,6 +1694,19 @@ extension FunctionLowering {
     /// borrowed for the call.
     fn indirectCall(_ call: BoundIndirectCall) -> SilValue? {
         locate(call.syntax)
+        guard let declared = sub(call.callee.type) as? FunctionTypeSymbol, (0..<call.arguments.count).contains(where: { declared.isInOut($0) }) else {
+            return indirectCallHere(call)
+        }
+
+        var heldNodes: BoundExpression[] = []
+        if !evaluateBeforeLending(call, declared, &heldNodes) {
+            return endEvaluated(heldNodes, none)
+        }
+
+        return heldNodes.isEmpty ? indirectCallHere(call) : endEvaluated(heldNodes, indirectCallHere(call))
+    }
+
+    fn indirectCallHere(_ call: BoundIndirectCall) -> SilValue? {
         guard var callee = borrow(call.callee), let thick = callee.type as? ThickFunctionType else {
             return missing(call, "this call through a value")
         }

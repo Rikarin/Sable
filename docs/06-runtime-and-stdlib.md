@@ -34,7 +34,7 @@ runtime that is not C, written beside every module built for it (docs/05
 | Profile | Contents |
 |---|---|
 | `minimal` | the core: the platform layer, objects, memory, references and regions, exclusivity, traps, numbers, strings, hashing, random numbers, arrays, metadata, inline layout, the leak check, the standard streams, arguments and the environment (`io.c`) |
-| `standard` | + the executor and threads (frames, tasks, the watchdog, locks, threads C makes, parallel loops), the system (sockets, files, watching, processes, the terminal, IPC, the trust store) and the processor's kernels (DLPack, crypto, ciphers, codecs, validation) |
+| `standard` | + the executor and threads (frames, tasks, the watchdog, locks, threads C makes, parallel loops), the system (sockets, files, watching, processes, the terminal, IPC, the trust store) and the processor's kernels (DLPack, crypto, ciphers, validation) |
 | `full` | + the tools: backtraces named by the source's lines (`lines.c`), coverage, call profiles |
 
 **Choosing one.** `--runtime minimal|standard|full` (`sable build` and
@@ -115,7 +115,12 @@ than LLVM does. Measured on Windows x86-64 (`.text` of the linked
 harness): 32 bytes add 2.0–2.4% to `sequence-reader`, `time-zone`,
 `frozen-int`, `map-int`, `regex`, `json-read` and `sort`, and 1.0% to the
 compiler's own (46.3 MB; 0.7% of its file); 64 bytes would add 6–7%, and
-the innermost loops alone at 32 bytes 1.3–1.5%.
+the innermost loops alone at 32 bytes 1.3–1.5%. So a loop's header may still
+be at 0 or at 32 of a 64-byte line, as what lies before its function has it,
+and the loop take a line more (#1153): `tools/bench/compare.py --base` says
+`placement` where a benchmark's time moved and its instructions and counts
+did not (benchmarks/README.md). To hold it still, functions with a loop would
+start on multiples of 64, for 1.25% more code.
 
 ## 6.2 Object header and metadata
 
@@ -166,15 +171,32 @@ typedef struct {
 
 The elements are apart so that an array grows in place, with no reference to
 it changed, and so that a slice or a file's mapping can stand where they
-would. The header is made in blocks of its own size class, of just 40 bytes:
-the one class whose blocks are aligned to 8 and not to 16, as nothing in a
-header needs more (`array_alloc`, #1251). In the frame, with its elements
+would. The header is made in the size class of just its 40 bytes, whose
+blocks are aligned to 8 and not to 16, as nothing in a header needs more
+(`array_alloc`, #1251). In the frame, with its elements
 after it, it is given 48, so that they are 16-aligned. The elements have a
 block of a size class of the allocator too, so an array of 32 bytes is 40 + 32
 = 72 bytes, where .NET's, whose length and elements follow its header in one
 block, is 56. The compiler (`RuntimeRecord.arrayHeader`) reads and writes the
 header's fields inline, so the layout is part of what it and the runtime agree
 on.
+
+**Strings.** A string is one block: its header, how many bytes and how many
+scalars it has, and its UTF-8 bytes (`SableString`, `runtime/strings.c`). It
+is a value, and a slot that holds one may be added to: `text += piece` (the
+builtin `string_append`) writes the piece after the text's bytes where the
+slot's is the only reference to the string and its block has room, and
+otherwise moves the text to a block that has. There is no capacity in the
+string. A block of a size class has the class's size; a text past 1 KB that
+nothing else refers to moves to a block of a power of two bytes, or of half as
+much again as one, and is marked (`STRING_GROWN`), so its room is known from
+its length. So a loop of `+=` copies each byte a bounded number of times, and
+takes time in proportion to what it adds (#1655). A text that is shared, or a
+literal, is copied to a block of just its size, as `+` makes one. What `a + b`
+or an interpolation adds is added a piece at a time, with no string of it made
+first. The pieces are evaluated before the text is read, as an `inout`
+argument is reached once the others are evaluated: where `f()` itself changes
+`text`, `text += f()` adds to what `f` left.
 
 **Immortal objects.** An object with the immortal flag (bit 0 of the flags)
 is never counted: `sable_retain`, `sable_release` and compiled code's inline
@@ -338,12 +360,22 @@ against a type known only at run time (`sable_metadata_is_subtype`): the
 same type, a superclass by the chain `superclass_of` walks, or each protocol
 an existential's metadata names — read from its name, `any M.A & M.B`, as
 protocols are known by name across images — by `sable_type_conformance`.
+`x is T`, `as? T` and a pattern of a type compare the class of the object,
+or of the box a value type is in, by address (the builtin `class_is:M.T`),
+which within one image is the type. Only once another image has been loaded
+(a plugin, a patch, a session's entry) does a test that no address answered
+go on to ask by name (`sable_class_is`): the class of that name, the value in
+the box laid out alike, is the type (#1776).
 The interpreter models the same records (compiler/src/SIL/TypeMetadata.sb), so
 a program interpreted answers as the native one does.
 
 The runtime's profiles are §6.1's. The allocator's size classes reach 1 KB:
-an object's are steps of at most half again, an array's elements have the
-classes between those too (from 16 bytes, steps of at most a quarter above
+an object's are each multiple of eight from 24 to 64 bytes and then steps of
+at most half again (the blocks of 24, 40 and 56 bytes are aligned to 8, the
+rest to 16: an object with a field aligned to 16 is a multiple of 16 bytes,
+and compiled code takes an object to be aligned as its fields need and no
+more, #1669), an array's elements have those that are multiples of 16 and the
+classes between them too (from 16 bytes, steps of at most a quarter above
 64), an array grown by appending starting at 32 bytes; each class has 64 KiB slabs of its own, mapped from the system aligned to
 their size, which count the blocks they have out and are unmapped when that
 reaches zero (but for one each class keeps): memory a program once held in
@@ -454,12 +486,13 @@ where its caller says and throws that address: the witness of a conformer
 whose `Failure` is `Never` never writes it. A requirement generic over
 parameters of its own (`get(_ key: some Named)`, `find<K: Named>`) takes
 each one's metadata after its parameters, as a generic function compiled
-once does, and its witness is the conformer's member compiled once; code
+once does (a parameter `T.Type` is that metadata too), and its witness is the
+conformer's member compiled once; code
 compiled once calls one on an existential it holds as other code does,
 opening the existential and passing the metadata it has (#813). Where the
 member cannot be compiled once, the entry traps, and a value of the type
 put in an existential of the protocol is an error at the type's declaration
-(S7005). A requirement that convention cannot pass yet (an initialiser,
+(S7005), which shows what in the member's body is the reason. A requirement that convention cannot pass yet (an initialiser,
 async with a value of `Self` or an associated type other than `self`, or
 `Self` inside another type than an optional or a tuple) has an empty entry,
 and a call of it through an existential is not lowered (S7000). Each witness
@@ -475,7 +508,10 @@ A type that conforms to several instances of a generic protocol has a table
 for each, known by the protocol's name and the instance's arguments
 (`M.Handles$of$Int`). What an extension of a generic protocol adds, used on
 an existential of an instance of it, is the copy made for the existential as
-`Self`: code compiled once is given no tables of generic protocols.
+`Self`: code compiled once is given no tables of generic protocols. A
+requirement of the instance that gives a `Self`, a `Self?` or a `Self[]` opens
+the existential, whose own table is the instance's, and boxes what it gives
+with that table (#1746).
 
 An instance of a generic protocol, `any Producer<Animal>`, holds the table
 of the conformer's own instance, `Producer<Dog>`: its entries take and give
@@ -1001,7 +1037,11 @@ those whose unit was not told (#1031): it is compiled again when a unit names
 another instance of such a type, and of no other. An array's or optional's
 conformance that the one template of them all may not serve (`extension Int[]:
 P`, or through `extension P: Q where T: R`, #1012) the unit that names the
-array makes the table of. A cast to an instance of a generic protocol, below, has no registry to
+array makes the table of. No template serves an array in place, `T[N]` or
+`T[..N]`: a unit says which it boxes or gives the type of, and the one the
+program starts in makes their tables of the protocols any unit asks about
+(#1747), so that only a program with both reads the library's source for them.
+A cast to an instance of a generic protocol, below, has no registry to
 ask, and a library's has only the types its unit sees: a program with another
 is compiled whole. A unit of the program's own has every type there, and is
 compiled again when any unit declares something else.
@@ -1046,7 +1086,14 @@ a `GenericType` — its name, how many type arguments it takes, and a function
 that makes its metadata from theirs (compiler/src/SIL/SilGenGenericTypes.sb) as
 `Stack<T>.self` does in code compiled once, after asking whether each meets
 its constraints. The type arguments of a type are its metadata's, those of
-an existential of a generic protocol's instance too.
+an existential of a generic protocol's instance too. An instance made so has
+its conformances from the generic type's templates, tables of witnesses
+compiled once. Where a witness cannot be (`SABLE_GENERICS_TRACE=1` says which
+and why), there is no template, and the unit registers that instead
+(`sable_register_untemplated`): the instance's record of the conformance,
+which the generic type declares, is then not answered for, by `isSubtype`, by
+a cast or by a constraint, rather than found to have no table once called
+through (#1759).
 
 Inside such code, a type made of a type parameter as a value — `T[].self`,
 `T?.self`, `(T, Int).self`, `Box<T>.self` — is its metadata made at run
@@ -1903,7 +1950,7 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     Task.sleep(for:), Timer, Interval, TestClock; each, and
                     the timed operators and cancel(after:), on any Clock
                     (Task (isFinished, isCancellationRequested),
-                    TaskGroup, WaitList, AsyncSequence with map,
+                    TaskGroup, WaitList, LocalExecutor, LocalTaskGroup, AsyncSequence with map,
                     filter, compactMap, flatMap, prefix, dropFirst,
                     drop(while:), enumerated, scan, chained, distinct,
                     chunked, reduce, first(where:), allSatisfy, count,
@@ -2346,6 +2393,14 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
       names: ["Ada", "Grace"]
   ```
 
+  A value is shown as `:?` writes it, but an object met again in it is not
+  written out again, `Node(...)`: objects that link back to one another (a
+  node, its parent, the graph both are in) would otherwise grow by all the
+  ways between them, to megabytes for a few dozen. `print` and `:?` write an
+  object wherever they meet it, eight levels deep. One longer than 2,000
+  characters is cut, and says of how many; of two long ones that differ, what
+  is around the first difference is shown (#1721).
+
   That is a parameter's doing whose default is `#expression` (SYNTAX.md §18):
   the argument is worked out once, as it would be, and may throw and await.
   Where the sides are made of parts, the parts that differ are said by their
@@ -2410,7 +2465,11 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   its time and deaf to being cancelled, tears nothing down.
 - `TestContext.current` is the running test's: its name, tags and which try it
   is, the time it has left, a `cancellation` token for what takes one, `log` and
-  `attach`. What a test prints is kept apart from any other's, and shown when it
+  `attach`; and, of its failures, how many there are so far (`failureCount`), and
+  `onFailure { … }`, which has a closure run once, as the first comes and before
+  the fixtures are torn down: for an expectation not met, an error thrown, a trap
+  and the time limit alike, but not for a trap the test wants, nor the cases a
+  property tries to find the simplest that fails. What a test prints is kept apart from any other's, and shown when it
   fails. (Nothing overrides the locale or the clock for a test: what depends on
   one takes a `Locale` or a `Clock`, and is given `Locale("tr")` or a `TestClock`.)
 - Fakes, for what the code under test is given: `TestClock` (Sable.Concurrency);
@@ -3328,7 +3387,8 @@ as good as `zstd --train`'s.
   that are a thousand times their size are made so), and bytes that are more,
   fewer or others than said. Names are UTF-8 where they say so, or are so on
   Unix, else code page 437. A time is the extended field's, in UTC, or
-  MS-DOS's, as if it were.
+  MS-DOS's, as if it were. An entry is stored, or by deflate, bzip2, LZMA, xz
+  or Zstandard (`ZipMethod`), read and written, or by Deflate64, read only.
 - **Tar** refuses sparse files, and a header's records of more than a
   megabyte. What ustar has no room for is written as pax's records, or as GNU
   tar's, as the format asks. Nothing is said of owners as files are made.
@@ -3336,11 +3396,11 @@ as good as `zstd --train`'s.
   written, and PKWARE's ZipCrypto, read only (`ZipEncryption`). AES's
   authentication code is checked over all of an entry's encrypted bytes, those
   its decompressor ends before too; AE-1's CRC is checked, AE-2's is none.
-- **7z** is read: LZMA, LZMA2, PPMd, deflate, bzip2 and stored, after the
+- **7z** is read: LZMA, LZMA2, PPMd, deflate, Deflate64, bzip2 and stored, after the
   branch filters (x86's BCJ and BCJ2, ARM's, ARM64's, PowerPC's, SPARC's) and
   delta, headers so too. An archive encrypted with a password is refused
   (`IoError.Unsupported`), and 7z is not written.
-- Not there: archives in parts, other methods of zip's, and zlib-wrapped or
+- Not there: archives in parts, zip's PPMd and older methods, and zlib-wrapped or
   brotli tars known by their bytes.
 
 ### Syntax trees
@@ -3980,8 +4040,9 @@ place.
 ### The terminal
 
 `Sable.IO`'s `Console` asks the runtime (`runtime/terminal.c`, over
-`platform_terminal_posix.c` and `platform_terminal_win32.c`; WASI has no
-terminal) whether a stream is one, its size, and to put standard input in raw
+`platform_terminal_posix.c` and `platform_terminal_win32.c`; on WASI a
+stream may be a terminal, whose size is not told and whose mode cannot be
+set) whether a stream is one, its size, and to put standard input in raw
 mode; the rest — styles, the cursor, the alternate screen, `cursorPosition` —
 is escape sequences, written only where standard output shows them
 (`ColorSupport`: NO_COLOR, CLICOLOR_FORCE, TERM, COLORTERM). Windows' console
@@ -4120,6 +4181,24 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   made and accepted are counted; the runtime's memory and tasks are the
   meter "Sable.Runtime" (`RuntimeMetrics`). Each meter is made the first
   time it is needed.
+- **A gRPC call** is a client span named for its method
+  ("demo.Calculator/Sum"), one however often it is tried again, whose
+  context and baggage go in the call's metadata, and a server span within
+  the HTTP server's, current in the method it calls;
+  `rpc.client.call.duration` and `rpc.server.call.duration` measure it until
+  its status. The names are those of OpenTelemetry's gRPC conventions since
+  they are stable (1.45: `rpc.status_code`, gRFC A66's buckets); of the
+  codes a server ends a call with, only those it is to blame for are errors
+  of its span.
+- **A database statement** run through `Sable.Data`, whatever the driver, is
+  a client span named by its summary ("SELECT songs artists"), the
+  operations and tables read from its words, never a value of it, and
+  `db.client.operation.duration`, until its rows are read or closed, with
+  the SQLSTATE it failed with; a batch is one. Its text (`db.query.text`) is
+  recorded only where `OpenTelemetryOptions.recordsQueryText` says so, and
+  the values bound to it never. Begin, commit and rollback are not recorded.
+  A `DataSource`'s pool is `db.client.connection.count`, `.limit` and
+  `.pending_requests`.
 - **Resource detectors** read the process, the host, the container's id
   (cgroup), Kubernetes' downward API and its service account's namespace,
   and, from their environment variables and files, AWS Lambda, ECS and
@@ -4214,7 +4293,8 @@ $row
 | SDK | Console exporter | Yes (`ConsoleExporter`) |
 | Instrumentation | HTTP client and server, by the semantic conventions | Yes |
 | Instrumentation | Sockets and DNS; the runtime's memory and tasks | Yes |
-| Instrumentation | Databases | — (the library has no database client) |
+| Instrumentation | gRPC client and server, by the semantic conventions | Yes |
+| Instrumentation | Databases, whatever the driver, and their connection pools | Yes (`Sable.Data`) |
 | Instrumentation | Suppression of the SDK's own requests | Yes |
 
 ### The structured logging pipeline
@@ -4649,8 +4729,9 @@ the query layer, `sable-db`, which no driver is part of.
 - **The tier is core.** The library itself reaches a database without
   naming a driver (a SQL-backed `DistributedCache`, Hosting's health
   checks), and every driver, first-party or not, implements one interface.
-  It imports Sable.Concurrency, Sable.Serialize, Sable.Math, Sable.Time
-  and Sable.Transactions, all core.
+  It imports Sable.Collections, Sable.Concurrency, Sable.Diagnostics,
+  Sable.Serialize, Sable.Math, Sable.Text, Sable.Time and
+  Sable.Transactions, all core.
 
 What a driver maps to each member, for the four .NET providers the
 drivers of [SableLang/Clients](https://github.com/SableLang/Clients) follow:
@@ -6014,8 +6095,9 @@ other libraries, differ:
 - *NetworkStatistics* reads /proc/net (Linux), the pcblist_n sysctl (macOS,
   whose records' layout is the kernel's, not the SDK's; without an
   entitlement it lists only this process's sockets, and TCP's counters read
-  as zeros) and GetExtendedTcpTable, GetExtendedUdpTable, GetTcpStatisticsEx
-  (Windows, IPv4's and IPv6's added). A TCP connection's process is
+  as zeros) and GetExtendedTcpTable, GetExtendedUdpTable, GetTcpStatisticsEx2
+  and GetUdpStatisticsEx2 (Windows), IPv4's and IPv6's counters added (UDP's
+  over IPv6 are Linux's /proc/net/snmp6). A TCP connection's process is
   Windows' own; on Linux the process with a /proc/<pid>/fd link to the
   row's socket inode, on macOS the one libproc (PROC_PIDFDSOCKETINFO) gives
   a socket of the row's addresses — of the processes this one may look
@@ -6267,8 +6349,8 @@ fn main() {
 }
 ```
 
-The package's build script prints `sable:link-lib=z` (docs/05 §5.6); or there is
-no library at the link, and `DynamicLibrary.open("libz.so.1")` looks the
+The package names the library, `linkedLibraries: [.library("z")]` (docs/05
+§5.2.18), or its build script finds it (§5.6); or there is no library at the link, and `DynamicLibrary.open("libz.so.1")` looks the
 functions up. `InteropTests` builds and runs the example as it stands here.
 
 What holds it together:
@@ -6641,7 +6723,12 @@ union Id {
 }
 ```
 
-A missing optional reads as none; unknown keys are ignored. What is
+A missing optional reads as none; unknown keys are ignored, unless decoding is
+asked to refuse them: `rejectUnknownMembers` — JSON's `ParseOptions`, YAML's
+`YamlOptions`, and an argument of `Toml.decode`, `Cbor.decode` and
+`MessagePack.decode` — throws `SerializeError.UnknownMember`, with the path, for
+the first member of any object in the value that no field read. CSV and XML have
+no such option. What is
 flattened is anything written as a struct or a map — a derived struct, an
 internally or adjacently tagged union, a dictionary, a type parameter's value,
 which is asked as it is encoded — and a field of another type, or one that
@@ -6710,10 +6797,12 @@ generated code.
 
 `throws(E)` lowers to:
 
-- The return value in the normal register(s).
-- The error in a dedicated register (`x21` on arm64, `r12` on x86-64 — the
-  Swift convention, which is well tested).
-- A flag/branch at the call site, costing a predictable-not-taken branch.
+- One result of three parts: whether it threw, the return value, and the
+  error (`{ i1, i64, ptr }` for an `Int`). LLVM's C convention gives a small
+  one back in the ordinary result registers, a larger one in memory. No
+  register is set aside for the error, as Swift's `swiftcc` does.
+- A test of the first part and a branch at the call site, which is
+  predictable where nothing is thrown.
 
 No unwinding tables, no landing pads, no `__cxa_throw`. A throw is a return.
 This is why typed throws are cheap enough to use everywhere, and why Sable does
@@ -6795,6 +6884,10 @@ closure runs and a panic in it is reported as not caught.
   and its children, so it does not invert; one waiting for an actor
   escalates the task holding it.
 
+- **A library's own executor** (runtime/executors.c, Sable.Core's
+  `LocalExecutor`) runs the tasks started on it where and when the code that
+  has it says: a frame loop's coroutines, an interface's handlers. See below.
+
 - **Epochs** (runtime/epochs.c) free what a lock-free collection unlinked
   once no thread can be reading it, as Rust's crossbeam-epoch does: an
   operation pins its thread (`Runtime.epochPin`, a store and a fence on the
@@ -6808,6 +6901,114 @@ closure runs and a panic in it is reported as not caught.
   (.NET's design, Vyukov's ring), each slot claimed by one compare-and-swap,
   a lock taken only to append a segment, the segments left behind retired
   so. The interpreter, one thread, frees what was retired as it unpins.
+
+### A library's own executor
+
+```sable
+import Sable.IO
+
+final class Door {                       // of the frame's: not Sendable
+    var height = 0
+}
+
+final class FrameLoop {
+    let executor = LocalExecutor()
+    let frames = WaitList()
+    var time: F64 = 0
+
+    // The waits are the library's own, made of a WaitList.
+    fn nextFrame() async throws(CancellationError) {
+        await frames.parkCancellably()
+        try Task.checkCancellation()
+    }
+
+    fn seconds(_ duration: F64) async throws(CancellationError) {
+        let end = time + duration
+        while time < end {
+            try await nextFrame()
+        }
+    }
+
+    fn turn(after passed: F64) {
+        time += passed
+        frames.wakeAll()
+        executor.runReady()
+    }
+}
+
+let loop = FrameLoop()
+let door = Door()
+let tasks = LocalTaskGroup(on: loop.executor)
+_ = tasks.start {
+    try await loop.seconds(2)
+    let text = try await AsyncFileHandle(taking: File.open("door.txt")).read(upTo: 10)
+    door.height = text.count             // on the loop's thread again
+}
+loop.turn(after: 0.016)
+tasks.cancelAll()                        // as the door goes: its waits end …
+loop.executor.runReady()                 // … and its defers run, here
+```
+
+**Where a task runs**
+
+| code | runs |
+|---|---|
+| the task's closure, and the `async` functions it calls | in `start`, up to the first wait; then in `runReady()` |
+| what it awaits elsewhere (a file, a socket, a sleep, another task) | there; the task goes on in the next `runReady()` |
+| an actor's method it calls | on the actor, taken at once if it is free; if it waits in there, on a worker; back in the next `runReady()` |
+| a method of the actor that has the executor, or `@MainActor` code where the main actor has it | in `runReady()`, as the code that calls that is on the actor already |
+| `async let`, a group's `spawn`, `Task.spawn`, `Task.blocking` in it | as anywhere: on the workers, their captures Sendable |
+
+**Why it is safe.** `start` takes a closure that is not `@Sendable`, so nothing
+of what it captured may be reached from two threads at once. It is not: the
+executor is a plain class, which the compiler lets no other task, thread or
+actor have (S3236, S3207, S3211); a task's body is resumed in two places
+only, `start` and `runReady()`, both called by who has the executor, one task
+at a time; a wake from another thread puts the task in the queue, under a lock,
+and runs nothing; and while a task is in an actor's method, on a worker, only
+that method's code runs, which was given what is Sendable. The task's handle is
+Sendable, and so is all it gives. What the compiler does not see (an executor in
+a `Mutex`, `unsafe`) stops at a check: while tasks are unfinished, only the
+actor or the task that started them may start or run any.
+
+**What was decided**
+
+- *`runReady()` in a task of the same executor* traps: it would run others in the
+  middle of that one. Another executor's may be run there.
+- *A turn* runs those ready as it is called and those that these make ready, so
+  that a task waiting for another's value goes on with it. `Task.yield()` is
+  until the next turn, and so is a wake from another thread while the turn
+  runs, which so comes to an end. A wait for the next frame is a `WaitList`
+  woken once a frame: a loop of them goes round once a frame, however often
+  `runReady()` is called.
+- *`start` in a task of it* runs the new one at once, in the middle of that
+  one, as it does in any code. It is a call: in a checked build an access in
+  progress around it is one for the task too (docs/02 §2.3).
+- *Whose child it is*: nobody's. The code that starts it does not wait for it and
+  its cancellation does not reach it; an owner's `LocalTaskGroup` does. It has
+  the priority and the task-locals of the code that starts it, as a child has.
+- *Priorities* do not order the queue, which is in the order tasks became ready; a
+  task's own children have its priority on the workers.
+- *Letting go of the executor* cancels its tasks and runs a last turn, so that
+  the waits a cancellation ends do, and `defer`s run, there. A task that waits
+  all the same never goes on; what it holds is given back as the program ends.
+  A `LocalTaskGroup` keeps its executor; letting go of the group cancels its
+  tasks, which end in the next turn.
+- *Blocking for such a task* where it would have to run cannot end. The program's
+  own task awaiting it, with nothing else to run, stops the program ("every
+  task is waiting"), and `Thread.blockOn` on a worker or in a task traps as it
+  does always; a thread of the program's own blocked on it waits for ever. Await
+  it from another task, or run turns until `isFinished`.
+- *A trap in a task* is a trap: it ends the program.
+- *Knowing that something is ready*: `hasReady`; `arrivals`, a `WaitList` woken as
+  a task is made ready and none was; and `waitUntilReady()`, which waits for it.
+  A system's own loop that sleeps is woken by a task that waits for `arrivals`,
+  with its `ticket` taken before `hasReady` is asked, so none is missed.
+- *`SABLE_WORKERS=0`, WASI and the interpreter*: the same, but the other tasks have
+  only the main thread, and run while the program's own task waits: a loop
+  awaits something once a turn (`await Task.yield()`) for these. Sleeps and
+  sockets are looked at in each `runReady()`.
+- *Allocations*: a wait allocates nothing; a start, the task and its frames.
 
 ### Threads, locals and parallel loops
 
@@ -6885,7 +7086,7 @@ closure runs and a panic in it is reported as not caught.
   and, for the main thread and the pool's, as the program does, once no task
   runs. `withValue` takes a closure that cannot wait, so that no value is held
   across an `await`, after which a task may be on another thread; `value` is a
-  copy. There is no `@threadLocal static var`: a `static let` of a
+  copy, there only where the value is Sendable. There is no `@threadLocal static var`: a `static let` of a
   `ThreadLocal` is one.
 - **`TaskLocal<T>`** is bound by `withValue` for as long as its body runs, by a
   node put before the running task's others, which its children begin with:

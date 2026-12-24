@@ -75,6 +75,50 @@ final class GlobalOrdering {
 }
 
 extension SilGen {
+    /// Asks whether a module's own globals surely need themselves (S3411),
+    /// where the module is checked beside those it imports (turn): by itself
+    /// it takes them for another package's, set up where each is first
+    /// reached, which need no order. What they need of the modules before it
+    /// is followed as it is written, and a ring is found by the check of the
+    /// last module it takes in.
+    fn orderOwnGlobals() {
+        let declared = globalFields
+        ordersOwn = true
+        defer {
+            globalFields = declared
+            ordersOwn = false
+            referencesForOrder = [:]
+        }
+
+        globalFields.append(contentsOf: firstUseGlobals)
+        globalFields = globalFields.filter { ownsOrWhole($0.model.tree) && isOfProgram($0.model.tree) }
+        _ = orderGlobals()
+    }
+
+    /// Whether a file is the program's, of a module checked beside the
+    /// others: not the standard library's.
+    fn isOfProgram(_ tree: SourceFile) -> Bool => onDemand?(tree) != true
+
+    /// Whether a global has a place in the order: one set up on first use
+    /// needs none, but where what it reads has one, or where a module's own
+    /// are asked about (orderOwnGlobals); one that is constant data as it is
+    /// written never does.
+    fn isOrdered(_ field: FieldSymbol) -> Bool {
+        if literalLet(field) != none {
+            return false
+        }
+
+        if ordersOwn {
+            return !SilGen.isStandardLibraryMember(field)
+        }
+
+        return globalsByField[field].map { !silModule.lazyGlobals.contains($0.name) || embeddingGlobals.contains(field) } ?? false
+    }
+
+    /// Whether a global is one this lowering knows: declared, or another
+    /// module's where a module's own are asked about.
+    fn isGlobal(_ field: FieldSymbol) -> Bool => globalsByField[field] != none || ordersOwn && otherGlobals.contains(field)
+
     /// The globals, in the order their initial values are stored: each after
     /// the ones it reads, so that none reads one not yet set. The standard
     /// library's come first, a package's before those of the packages that
@@ -190,6 +234,14 @@ extension SilGen {
         }
 
         let found = globalsNeededBy(field, globalFields[ordering.declared[field]!].model, ordering)
+        if ordersOwn {
+            // Another module's, as one of the module's own needs it.
+            for need in found where ordering.declared[need.global] == none {
+                ordering.declared[need.global] = globalFields.count
+                globalFields.append((field: need.global, name: SilGen.storageName(need.global), model: modelOf(need.global.declarations[0])!))
+            }
+        }
+
         var keyed: (need: GlobalNeed, maybe: Int, declared: Int, at: Int)[] = []
         for i in 0..<found.count {
             keyed.append((need: found[i], maybe: found[i].maybe ? 1 : 0, declared: ordering.declared[found[i].global]!, at: i))
@@ -366,6 +418,13 @@ extension SilGen {
                 }
             }
 
+            // Of a module checked beside the others (turn), only what a global
+            // surely needs is asked: that alone is an error, and the rest
+            // would bind most of the bodies of the modules before it.
+            if turn != none {
+                return needed
+            }
+
             certain = false
         }
 
@@ -472,10 +531,27 @@ extension SilGen {
         }
 
         var bodies: BoundNode[] = []
+        if let found = bodyRun(by: function) {
+            bodies.append(found)
+        }
+
+        if function.functionKind == .Initializer, let owner = SilGen.owner(function) {
+            bodies.append(contentsOf: initialValuesRun(owner))
+        }
+
+        let references = referencesOf(bodies)
+        referencesForOrder[function] = references
+        return references
+    }
+
+    /// The body of a function, as it is written or as the compiler made it;
+    /// none for one without.
+    fn bodyRun(by function: FunctionSymbol) -> BoundNode? {
         var syntax: SyntaxNode? = none
         var model: SemanticModel? = none
         if let declaration = declarationsBySymbol[function] {
-            syntax = declaration.declared
+            // A library's, of its interface, names nothing of the program's.
+            syntax = ordersOwn && isOfProgram(declaration.model.tree) ? declaration.syntax : declaration.declared
             model = declaration.model
         } else if !function.declarations.isEmpty, let found = modelOf(function.declarations[0]) {
             syntax = function.declarations[0]
@@ -496,26 +572,25 @@ extension SilGen {
             body = asWritten.model.getBoundNode(asWritten.syntax)
         }
 
-        if let found = body {
-            bodies.append(found)
-        }
+        return body
+    }
 
-        if function.functionKind == .Initializer, let owner = SilGen.owner(function) {
-            for member in owner.originalDefinition.members {
-                guard let instanceField = member as? FieldSymbol, !instanceField.isStatic, !instanceField.isComputed, !instanceField.declarations.isEmpty else {
-                    continue
-                }
+    /// The initial values of a type's stored instance fields, which its
+    /// initialisers store first.
+    fn initialValuesRun(_ owner: NamedTypeSymbol) -> BoundNode[] {
+        var values: BoundNode[] = []
+        for member in owner.originalDefinition.members {
+            guard let instanceField = member as? FieldSymbol, !instanceField.isStatic, !instanceField.isComputed, !instanceField.declarations.isEmpty else {
+                continue
+            }
 
-                let fieldSyntax = instanceField.declarations[0]
-                if let fieldModel = modelOf(fieldSyntax), let initial = self.asWritten(fieldSyntax, fieldModel).model.getFieldInitializer(instanceField) {
-                    bodies.append(initial)
-                }
+            let fieldSyntax = instanceField.declarations[0]
+            if let fieldModel = modelOf(fieldSyntax), let initial = self.asWritten(fieldSyntax, fieldModel).model.getFieldInitializer(instanceField) {
+                values.append(initial)
             }
         }
 
-        let references = referencesOf(bodies)
-        referencesForOrder[function] = references
-        return references
+        return values
     }
 
     /// A declaration, and the model to read its body with, as it is written.
@@ -638,7 +713,7 @@ extension SilGen {
 
     /// The initial value of a global 'let', which is what it holds.
     fn heldBy(_ expression: BoundExpression) -> BoundExpression? {
-        guard let access = expression as? BoundFieldAccess, !access.field.isMutable, globalsByField[access.field] != none, !access.field.declarations.isEmpty,
+        guard let access = expression as? BoundFieldAccess, !access.field.isMutable, isGlobal(access.field), !access.field.declarations.isEmpty,
             let model = modelOf(access.field.declarations[0]) else {
             return none
         }
@@ -753,9 +828,8 @@ extension SilGen {
             }
 
             if let access = node as? BoundFieldAccess {
-                if let declared = globalsByField[access.field] {
-                    // One set up on first use needs no place in the order.
-                    if !silModule.lazyGlobals.contains(declared.name) {
+                if isGlobal(access.field) {
+                    if isOrdered(access.field) {
                         found.globals.append(access.field)
                     }
                 } else if access.field.isComputed {

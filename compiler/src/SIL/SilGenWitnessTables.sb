@@ -198,12 +198,22 @@ extension SilGen {
                 return opaque
             }
 
+            // A 'T.Type' is the metadata it is, whatever T is (#1730).
+            if let metatype = type as? MetatypeTypeSymbol, metatype.instanceType is TypeParameterSymbol || metatype.instanceType is DependentMemberTypeSymbol {
+                return .metadata
+            }
+
             if let held = self.heldOfSelf(type, selfParameter, ownParameters) {
                 return held
             }
 
             if let made = self.madeOfOwn(type, selfParameter, ownParameters) {
                 return made
+            }
+
+            // The type itself, 'decodeElements(_ type: T.Type)': its metadata.
+            if let metatype = type as? MetatypeTypeSymbol, metatype.instanceType is TypeParameterSymbol {
+                return .metadata
             }
 
             return SilGen.mentions(type, own) ? none : self.lower(type)
@@ -352,22 +362,26 @@ extension SilGen {
                     continue
                 }
 
-                var met: FunctionSymbol? = none
-                if let named = concrete as? NamedTypeSymbol {
-                    met = SilGen.implementation(named, requirement)
-                } else if let array = concrete as? ArrayTypeSymbol {
-                    met = arrayImplementation(array, requirement)
-                } else if concrete is OptionalTypeSymbol {
-                    met = SilGen.implementation(core.optional, requirement)
-                }
-
-                guard let meeting = met, unspecialisedShape(meeting) != none else {
+                guard let meeting = implementationOf(concrete, requirement), unspecialisedShape(meeting) != none else {
                     return false
                 }
             }
         }
 
         return true
+    }
+
+    /// The member of a type that meets a requirement; none for a default.
+    fn implementationOf(_ concrete: TypeSymbol, _ requirement: FunctionSymbol) -> FunctionSymbol? {
+        if let named = concrete as? NamedTypeSymbol {
+            return SilGen.implementation(named, requirement)
+        }
+
+        if let array = concrete as? ArrayTypeSymbol {
+            return arrayImplementation(array, requirement)
+        }
+
+        return concrete is OptionalTypeSymbol ? SilGen.implementation(core.optional, requirement) : none
     }
 
     /// A requirement's own type parameters: those it declares, and one for
@@ -771,7 +785,9 @@ extension SilGen {
                 }
             }
 
-            call = BoundBinaryOperator(syntax, requirement.returnType, kind, BoundParameterAccess(syntax, left), BoundParameterAccess(syntax, right), method: method)
+            let applied = BoundBinaryOperator(syntax, requirement.returnType, kind, BoundParameterAccess(syntax, left), BoundParameterAccess(syntax, right), method: method)
+            applied.owners = made.substitution
+            call = applied
         }
 
         // A subscript is indexed, as code that knows the type indexes it: an
@@ -823,12 +839,13 @@ extension SilGen {
         function.line = source.text.linePosition(syntax.span.start).line
         var opaqueParameters = Set<ParameterSymbol>()
         for parameter in requirement.parameters {
-            if SilGen.mentions(parameter.type, [selfParameter]) {
+            if SilGen.mentions(parameter.type, [selfParameter]) && !(parameter.type is MetatypeTypeSymbol) {
                 opaqueParameters.insert(parameter)
             }
         }
 
-        let bridge = Bridge(SilGen.hasSelf(requirement), opaqueParameters, SilGen.mentions(SilGen.resultOf(requirement)!, [selfParameter]))
+        let givesOpaque = SilGen.mentions(SilGen.resultOf(requirement)!, [selfParameter]) && !(SilGen.resultOf(requirement)! is MetatypeTypeSymbol)
+        let bridge = Bridge(SilGen.hasSelf(requirement), opaqueParameters, givesOpaque)
         bridge.selfType = concrete
         let lowering = FunctionLowering(self, requirement, function, source.text, substitution)
         lowering.bridged = bridge

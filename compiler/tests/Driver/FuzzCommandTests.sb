@@ -20,6 +20,7 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.IO
 import Sable.Process
+import Sable.Syntax
 import Sable.Testing
 import Sable.Text
 import Sable.Time
@@ -95,7 +96,7 @@ fn whatLibFuzzerIsAskedFor() {
     #else
     expect(arguments.contains("-artifact_prefix=\(layout.crashes)/"), "\(arguments)")
     #endif
-    for wanted in ["-fork=4", "-ignore_crashes=1", "-ignore_timeouts=1", "-max_total_time=5400", "-timeout=20"] {
+    for wanted in ["-fork=4", "-ignore_crashes=1", "-ignore_timeouts=1", "-max_total_time=5400", "-timeout=20", "-detect_leaks=0"] {
         expect(arguments.contains(wanted), "\(wanted) is not in \(arguments)")
     }
 
@@ -119,12 +120,12 @@ fn whatLibFuzzerIsAskedFor() {
     expect(FuzzCommand.timeoutSeconds(["-timeout=5", "-timeout=7"]) == 7)
     expect(FuzzCommand.timeoutSeconds(["-timeout=soon"]) == 20)
 
-    let minimise = ["-minimize_crash=1", "-max_total_time=60", "-timeout=20", "-exact_artifact_path=c.min", "c"]
+    let minimise = ["-minimize_crash=1", "-max_total_time=60", "-timeout=20", "-detect_leaks=0", "-exact_artifact_path=c.min", "c"]
     expect(FuzzCommand.minimiseArguments("c", 60) == minimise, "\(FuzzCommand.minimiseArguments("c", 60))")
 
     // The user's limits for an input reach minimising, after its own.
     let limited = FuzzCommand.minimiseArguments("c", 60, ["-fork=4", "-rss_limit_mb=8192", "-timeout=5"])
-    let wanted = ["-minimize_crash=1", "-max_total_time=60", "-timeout=20", "-rss_limit_mb=8192", "-timeout=5", "-exact_artifact_path=c.min", "c"]
+    let wanted = ["-minimize_crash=1", "-max_total_time=60", "-timeout=20", "-detect_leaks=0", "-rss_limit_mb=8192", "-timeout=5", "-exact_artifact_path=c.min", "c"]
     expect(limited == wanted, "\(limited)")
 }
 
@@ -162,6 +163,7 @@ fn theFuzzerIsAShellsChild() throws {
 fn whatClangIsAskedFor() {
     let fuzzer = FuzzBuild.flags(.LibFuzzer)
     expect(fuzzer.contains("-fsanitize=fuzzer,address,undefined"))
+    expect(fuzzer.contains(where: { $0.hasPrefix("-fno-sanitize-coverage=edge,") }), "the runtime's C is not counted")
     expect(fuzzer.contains("-fno-sanitize-recover=all"))
     expect(fuzzer.contains("-fno-omit-frame-pointer"))
     expect(!fuzzer.contains("-DSABLE_FUZZ_REPLAY"))
@@ -254,6 +256,37 @@ fn theHarnessIsInstrumentedInProcess(_ engine: FuzzEngine) {
     expect(text.contains("__sanitizer_cov_trace_") == (engine == .LibFuzzer))
 }
 
+/// A fuzz build's harness is written in parts, each instrumented and
+/// compiled by itself, of the targets asked for alone (#1129): the memory
+/// LLVM needs is a part's. The same harness made again has them all kept.
+@test
+fn theHarnessIsCompiledInParts() {
+    let host = NativeTarget.host
+    let options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set(["DEBUG"]))
+    let root = try! Temp.directory()
+    let directory = Path.join("\(root.path)", "build")
+    for engine in [FuzzEngine.LibFuzzer, .LibFuzzer, .Replay] {
+        let context = require(HarnessParts.fuzzContext(directory, engine))
+        let before = try! Directory.list(context.directory).count
+        let result = TestHarness.compile([SourceFile("test.sb", .parse(fuzzTargets, options))], kind: .Fuzz, parts: context, fuzzing: { $0.qualifiedName == "Bytes.throwsOnOne" })
+        require(result.succeeded, result.errors.joined(separator: "\n"))
+        expect(result.emitted == none && result.parts.count > 1, "\(result.parts.count) parts")
+        expect(result.tests.count > 1, "every target is known, though one is built")
+        expect(result.parts.contains(where: { $0.ir != none }) == (before == 0), "what is kept is not written again")
+        let pool = CodegenPool(none)
+        let (keys, paths) = UnitParts.compile(result.parts, context, describers: result.describers, FuzzBuild.harnessOptions, "program", "harness", pool, fuzzing: engine)
+        expect(pool.finish() == none)
+        expect(keys.count == result.parts.count)
+        var instrumented = 0
+        for path in paths {
+            let text = String.fromUtf8Lossy(try! File.readBytes(path))
+            instrumented += text.contains("__sanitizer_cov_8bit_counters_init") ? 1 : 0
+        }
+
+        expect(instrumented > 0 == (engine == .LibFuzzer), "\(instrumented) parts are counted")
+    }
+}
+
 @test
 fn failuresAreToldApartByWhatTheySay() {
     expect(FuzzCommand.signature("fatal error: found it\n  at t.sb:8:9\n  at Bytes.findsFuzz\n") == "fatal error: found it at t.sb:8:9")
@@ -295,6 +328,77 @@ fn whatARunTriedAndReached() {
     }
 
     expect(progress.inputs == 1031 && progress.edges == 3911, "\(progress.inputs) \(progress.edges)")
+    expect(progress.perSecond == none)
+    progress.see("#2048: cov: 3920 ft: 4100 corp: 390 exec/s: 118 oom/timeout/crash: 0/0/1 time: 17s job: 4 dft_time: 0")
+    expect(progress.inputs == 2048 && progress.edges == 3920 && progress.perSecond == 118)
+}
+
+/// A harness to keep ('--harness-out') runs the one target it was built
+/// for; any other takes it from the environment.
+@test
+fn aHarnessToKeepHasItsTarget() {
+    let kept = FuzzBuild.flags(.Replay, chosen: 3)
+    expect(kept.contains("-DSABLE_FUZZ_CHOSEN=3") && kept.contains("-DSABLE_FUZZ_REPLAY") && kept.contains("-O1"), "\(kept)")
+    expect(!FuzzBuild.flags(.Replay).contains(where: { $0.contains("CHOSEN") }))
+    expect(FuzzBuild.debugOptions.debugInfo && !FuzzBuild.debugOptions.optimise)
+}
+
+/// A run under way is read as it was written, and one whose process is gone
+/// (or whose identifier is another's now) is one cut short, with the
+/// numbers it had, until the next run makes it a line of 'runs.tsv' (#1189).
+@test
+fn aRunCutShortIsToldOf() throws {
+    try withTemporaryDirectory({ root in
+        let layout = FuzzLayout.of(root, "M.f")
+        try Directory.create(layout.directory, recursive: true)
+        expect(layout.unfinished() == none && layout.everyRun().isEmpty)
+
+        var running = FuzzRunning.begin(8 * 3600 * 1000)
+        running.seconds = 7200
+        running.inputs = 1234567
+        running.edges = 890
+        running.perSecond = 171
+        running.failures = 2
+        running.write(to: layout.running)
+        let read = require(layout.unfinished())
+        expect(read.isAlive && read.duration == 28800 && read.process == Process.id())
+        expect(read.began.iso8601() == running.began.iso8601())
+        expect(read.seconds == 7200 && read.inputs == 1234567 && read.edges == 890 && read.perSecond == 171 && read.failures == 2)
+        expect(layout.everyRun().isEmpty, "a run under way is not one that ended")
+        expect(FuzzCommand.soFar(read) == "running, 2 h of 8 h")
+
+        // The same identifier, of a process that started at another time.
+        let gone = FuzzRunning(began: running.began, duration: none, process: running.process, started: "another", seconds: 60, inputs: 5, edges: 4)
+        gone.write(to: layout.running)
+        expect(!require(layout.unfinished()).isAlive)
+        let cut = layout.everyRun()
+        expect(cut.count == 1 && cut[0].ended == .CutShort && cut[0].inputs == 5 && cut[0].seconds == 60)
+
+        // Its file is read once more where the process ended before it was
+        // removed: the line that is there counts.
+        layout.settle()
+        expect(!File.exists(layout.running))
+        expect(require(FuzzRun.last(layout.runs)).ended == .CutShort)
+        gone.write(to: layout.running)
+        expect(layout.everyRun().count == 1)
+
+        try File.write(layout.running, "{\"began\":")
+        expect(layout.unfinished() == none, "half a file is no run")
+    })
+}
+
+/// Where a failure is, for an editor: a trap's place, a sanitizer's with
+/// its column or without; none where nothing names one.
+@test(arguments: [
+    ("fatal error: found it: 3\n  at src/t.sb:8:9\n", "src/t.sb", 8, 9),
+    ("fatal error: found it\n  at C:\\w\\t.sb:8:9\n", "C:\\w\\t.sb", 8, 9),
+    ("SUMMARY: AddressSanitizer: heap-buffer-overflow strings.c:41 in sable_string_slice\n", "strings.c", 41, 0),
+    ("SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior arrays.c:12:7 in \n", "arrays.c", 12, 7),
+    ("SUMMARY: libFuzzer: out-of-memory\n", "", 0, 0),
+])
+fn whereAFailureIs(_ report: String, _ file: String, _ line: Int, _ column: Int) {
+    let place = FuzzFailure(input: "crash-1", passes: false, report: report).place
+    expect((place?.file ?? "") == file && (place?.line ?? 0) == line && (place?.column ?? 0) == column, "\(place?.file ?? "none")")
 }
 
 /// Each run is a line of 'runs.tsv', and '--status' reads the last.
@@ -308,7 +412,7 @@ fn aRunIsALineOfItsFile() throws {
         }
 
         let last = require(FuzzRun.last(file))
-        expect(last.began.iso8601() == "2026-01-06T12:00:00Z" && last.seconds == 60 && last.inputs == 11 && last.edges == 20)
+        expect(last.began.iso8601() == "2026-01-06T12:00:00Z" && last.seconds == 60 && last.inputs == 11 && last.edges == 20 && last.ended == .Whole)
         expect(try File.readLines(file).count == 3)
     })
 }
@@ -372,4 +476,59 @@ fn onlyWhatPassesNowIsCleared() throws {
         expect(fileNames(FuzzLayout.files(layout.crashes)) == left, "\(FuzzLayout.files(layout.crashes))")
         expect(layout.savedCrashes().map({ FuzzFailure.of($0).signature }) == ["fatal error: found it", "fatal error: found it", "hangs: stopped after 2 s"])
     })
+}
+
+/// The names after 'targets:' in fuzz.yml: a matrix's list, or one of its
+/// entries.
+fn nightlyTargets(_ workflow: String) -> String[] {
+    var found: String[] = []
+    for line in workflow.split("\n") {
+        let written = line.trimmed().replacing("- targets: ", with: "targets: ")
+        guard written.hasPrefix("targets: ") else {
+            continue
+        }
+
+        let names = written.replacing("targets: ", with: "").replacing("[", with: "").replacing("]", with: "")
+        for each in names.split(", ") where !each.hasPrefix("$") {
+            found.append(each)
+        }
+    }
+
+    return found
+}
+
+/// Every '@fuzz' function of the repository is in one of fuzz.yml's
+/// matrices: FuzzAudio's seven were in none, and nothing said so.
+@test
+fn theNightlyRunHasEveryTarget() throws {
+    let nightly = nightlyTargets(try File.read(".github/workflows/fuzz.yml"))
+    require(nightly.contains("FuzzText."), "\(nightly)")
+    var files = ["tools/fuzz/inline_layout.sb"]
+    for directory in ["tools/fuzz/targets", "compiler/fuzz"] {
+        for name in try Directory.list(directory) where name.hasSuffix(".sb") {
+            files.append(directory + "/" + name)
+        }
+    }
+
+    var count = 0
+    for file in files {
+        let text = try File.read(file)
+        guard let unit = CompilationUnitSyntax.cast(SyntaxNode(ParsedFile.parse(text, .host).root)), let named = text.split("\n").first(where: { $0.hasPrefix("module ") }) else {
+            fail("\(file) is no module's")
+            continue
+        }
+
+        let moduleName = named.replacing("module ", with: "").trimmed()
+        for member in unit.members {
+            guard let function = FunctionDeclarationSyntax.cast(member), function.attributes.contains(where: { $0.name.node.text.trimmed() == "fuzz" }) else {
+                continue
+            }
+
+            let target = "\(moduleName).\(function.identifier.name)"
+            count += 1
+            expect(nightly.contains(where: { target.contains($0) }), "\(target), of \(file), is in no matrix of .github/workflows/fuzz.yml")
+        }
+    }
+
+    expect(count > 50, "\(count) targets")
 }

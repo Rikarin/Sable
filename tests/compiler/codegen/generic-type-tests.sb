@@ -1,0 +1,168 @@
+//@ run: run
+// A generic type's instance made as the program runs, by its 'GenericType'
+// (#1759), which the program writes nowhere: what it conforms to, and that
+// what it says it conforms to can be called.
+
+//=== an-instance-made-at-run-time-conforms-by-members-compiled-once
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+final class Services {
+    let name: String = "services"
+    init() { }
+}
+protocol Injectable {
+    static fn make(_ services: Services) throws -> Self
+    static fn needs() -> String[]
+    fn word() -> String
+}
+// 'Repo<Item>()' calls the initialiser no one wrote.
+final class Repo<Item>: Injectable {
+    static fn make(_ services: Services) throws -> Repo<Item> { return Repo<Item>() }
+    static fn needs() -> String[] { return ["none"] }
+    fn word() -> String => "repo"
+}
+// Its fields' initial values are what that one gives.
+final class Cache<Item>: Injectable {
+    let items: Item[] = []
+    var last: Item[]? = none
+    var name: String = "cache" + "d"
+    static fn make(_ services: Services) throws -> Cache<Item> { return Cache<Item>() }
+    static fn needs() -> String[] { return ["a", "b"] }
+    fn word() -> String => "\(name) \(items.count) \(last == none)"
+    deinit { print("cache gone") }
+}
+struct Slot<Item>: Injectable {
+    var items: Item[] = []
+    static fn make(_ services: Services) throws -> Slot<Item> { return Slot<Item>() }
+    static fn needs() -> String[] { return [services()] }
+    static fn services() -> String => "slot's"
+    fn word() -> String => "slot \(items.count)"
+}
+// Written, as it was already.
+final class Wired<Item>: Injectable {
+    let services: Services
+    init(_ services: Services) { self.services = services }
+    static fn make(_ services: Services) throws -> Wired<Item> { return Wired<Item>(services) }
+    static fn needs() -> String[] { return ["services"] }
+    fn word() -> String => services.name
+}
+
+fn needs<T: Injectable>(_ type: T.Type) -> String[] { return T.needs() }
+fn made<T: Injectable>(_ type: T.Type, _ services: Services) throws -> T { return try T.make(services) }
+
+fn tried(_ generic: GenericType, _ argument: Type) throws {
+    let wanted = generic.instantiate([argument])!
+    if !wanted.isSubtype(of: (any Injectable).self) {
+        print("\(wanted) does not conform")
+        return
+    }
+
+    let value: any Any = try made(wanted, Services())
+    print("\(type(of: value)) \(needs(wanted)) \((value as! any Injectable).word())")
+}
+
+@main
+fn main() throws {
+    try tried(Repo.self, Bool.self)
+    try tried(Cache.self, String.self)
+    try tried(Slot.self, F64.self)
+    try tried(Wired.self, U8.self)
+}
+//=== an-instance-whose-members-are-not-compiled-once-does-not-conform
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+protocol Injectable {
+    static fn make() -> Self
+    fn word() -> String
+}
+class Base {
+    let n: Int = 4
+    init() { }
+}
+// Not laid out at run time: a superclass, a closure of the parameter's.
+final class Derived<Item>: Base, Injectable {
+    init() { super.init() }
+    static fn make() -> Derived<Item> { return Derived<Item>() }
+    fn word() -> String => "derived \(n)"
+}
+final class Held<Item>: Injectable {
+    let f: (Item) -> Int
+    init() { f = { _ in 3 } }
+    static fn make() -> Held<Item> { return Held<Item>() }
+    fn word() -> String => "held"
+}
+// Laid out, but 'Self()' of an open class is not compiled once.
+open class Open<Item>: Injectable {
+    required init() { }
+    static fn make() -> Self { return Self() }
+    fn word() -> String => "open"
+}
+
+fn made<T: Injectable>(_ type: T.Type) -> T { return T.make() }
+
+fn tried(_ generic: GenericType, _ argument: Type) {
+    guard let wanted = generic.instantiate([argument]) else {
+        print("\(generic) of \(argument): none")
+        return
+    }
+
+    let conforms = wanted.isSubtype(of: (any Injectable).self)
+    print("\(wanted): \(conforms)")
+    if conforms {
+        let value: any Any = made(wanted)
+        print((value as! any Injectable).word())
+    }
+}
+
+@main
+fn main() {
+    for generic in [Derived.self, Held.self, Open.self] {
+        tried(generic, Bool.self)
+        tried(generic, Int.self)
+    }
+
+    // The program's own instances have tables of their own.
+    print("\(Derived<Int>().word()) \(Held<Int>().word()) \(Open<Int>().word())")
+}
+//=== code-compiled-once-has-no-generic-class-with-a-superclass
+//@ run: check
+//@ view: grep ^error
+module Test
+
+class Base {
+    init() { }
+}
+final class Holder<Item>: Base {
+    init() { super.init() }
+}
+fn look<T>(_: T.Type, _ x: any Any) -> Bool => x is Holder<T>
+fn made<T>(_: T.Type) -> any Any => Holder<T>()
+
+@main
+fn main() {
+    let type: Type = Bool.self
+    print("\(look(type, Holder<Bool>())) \(made(type))")
+}
+//=== code-compiled-once-has-no-generic-class-with-a-closure-of-its-parameter
+//@ run: check
+//@ view: grep ^error
+module Test
+
+final class Holder<Item> {
+    let f: (Item) -> Int = { _ in 3 }
+    init() { }
+}
+fn look<T>(_: T.Type, _ x: any Any) -> Bool => x is Holder<T>
+fn made<T>(_: T.Type) -> any Any => Holder<T>()
+
+@main
+fn main() {
+    let type: Type = Bool.self
+    print("\(look(type, Holder<Bool>())) \(made(type))")
+}

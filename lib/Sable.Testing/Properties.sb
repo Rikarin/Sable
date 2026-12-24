@@ -70,7 +70,7 @@ public fn forAll<T>(_ generator: Gen<T>, cases: Int = 100, maxHeapGrowth: Int? =
     let property = PropertyRun(cases, maxHeapGrowth, file, line)
     property.run { choices in
         let value = generator.make(choices)
-        property.arguments = () => "\(value:?)"
+        property.arguments = () => described(value)
         if !choices.isRejected {
             property.check { try body(value) }
         }
@@ -83,7 +83,7 @@ public fn forAll<A, B>(_ first: Gen<A>, _ second: Gen<B>, cases: Int = 100, maxH
     property.run { choices in
         let a = first.make(choices)
         let b = second.make(choices)
-        property.arguments = () => "\(a:?), \(b:?)"
+        property.arguments = () => "\(described(a)), \(described(b))"
         if !choices.isRejected {
             property.check { try body(a, b) }
         }
@@ -98,7 +98,7 @@ public fn forAll<A, B, C>(_ first: Gen<A>, _ second: Gen<B>, _ third: Gen<C>, ca
         let a = first.make(choices)
         let b = second.make(choices)
         let c = third.make(choices)
-        property.arguments = () => "\(a:?), \(b:?), \(c:?)"
+        property.arguments = () => "\(described(a)), \(described(b)), \(described(c))"
         if !choices.isRejected {
             property.check { try body(a, b, c) }
         }
@@ -118,7 +118,7 @@ public async fn forAll<T>(_ generator: Gen<T>, cases: Int = 100, maxHeapGrowth: 
     property.begin()
     while let choices = property.nextCase() {
         let value = generator.make(choices)
-        property.arguments = () => "\(value:?)"
+        property.arguments = () => described(value)
         if !choices.isRejected {
             await property.checkLater { try await body(value) }
         }
@@ -163,6 +163,11 @@ final class PropertyRun {
     // Whether this process was started for one case of it.
     let isReplay: Bool
 
+    // The hook a trap ran before the property's own, and how many closures
+    // the test had asked for as it fails.
+    var hookBefore: ((String, String, String[]) -> Void)?
+    var askedBefore: Int
+
     init(_ cases: Int, _ maxHeapGrowth: Int?, _ file: String, _ line: Int) {
         precondition(cases > 0, "a property is tried with at least one case")
         precondition((maxHeapGrowth ?? 0) >= 0, "a heap may grow by no fewer than 0 bytes")
@@ -180,6 +185,8 @@ final class PropertyRun {
         failedBefore = 0
         isDone = false
         isReplay = TestState.role.hasPrefix("property:\(number):")
+        hookBefore = none
+        askedBefore = 0
     }
 
     // Every case, and the simplest of those that fail, run here.
@@ -207,7 +214,9 @@ final class PropertyRun {
             return
         }
 
+        askedBefore = TestFailures.settle(failedBefore)
         TestState.quiet = !isReplay
+        hookBefore = Runtime.takeTrapHook(otherwise: { message, site, frames in TestState.report(message, site, frames) })
         Runtime.setTrapHook({ message, site, frames in self.trapped(message, site) })
     }
 
@@ -312,6 +321,7 @@ final class PropertyRun {
             Runtime.exit(0)
         }
 
+        TestFailures.drop(since: askedBefore)
         if choices.isRejected {
             TestState.failed.store(failedBefore)
             rejected += 1
@@ -339,6 +349,7 @@ final class PropertyRun {
             let again = retry(script)
             let failed = TestState.failed.load() > self.failedBefore && !again.isRejected
             TestState.failed.store(self.failedBefore)
+            TestFailures.drop(since: self.askedBefore)
             return failed ? self.drawn(again) : none
         }
 
@@ -347,9 +358,10 @@ final class PropertyRun {
         _ = retry(shrinker.best)
         let failedAgain = TestState.failed.load() > failedBefore
         TestState.failed.store(failedBefore)
+        TestFailures.drop(since: askedBefore)
         report(arguments(), shrinker.steps)
         if failedAgain {
-            _ = retry(shrinker.best)
+            TestFailures.show { _ = retry(shrinker.best) }
         } else {
             Runtime.writeError("    it held when it was run again: it depends on something besides its arguments\n")
         }
@@ -361,8 +373,10 @@ final class PropertyRun {
         }
 
         TestState.quiet = false
-        TestState.unhookTraps()
-        TestState.hookTraps()
+        if let before = hookBefore {
+            hookBefore = none
+            Runtime.setTrapHook(before)
+        }
     }
 
     fn drawn(_ choices: Choices) -> Drawn {
@@ -392,7 +406,12 @@ final class PropertyRun {
 
     // The case running trapped, and the process is about to end.
     fn trapped(_ message: String, _ site: String) {
+        if TestState.quiet {
+            TestFailures.drop(since: askedBefore)
+        }
+
         sayTrapped(message, site)
+        TestFailures.trapped(message, site)
         TestState.tearDownTrapped()
     }
 

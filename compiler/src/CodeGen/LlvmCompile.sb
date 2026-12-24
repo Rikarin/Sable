@@ -108,7 +108,7 @@ public struct LlvmCompileSettings {
     public let globalIsel: Bool?
     public let fastIsel: Bool
 
-    /// What clang sets that only the shim's second machine takes
+    /// What clang sets that only the shim's machine takes
     /// (SableLlvmTargetMachine2): address-significance tables on ELF and
     /// COFF ('-faddrsig'), and the debugger the DWARF is tuned for: LLDB on
     /// every target (llvm::DebuggerKind's 2, clang's '-glldb'), as 'sable
@@ -271,6 +271,13 @@ public struct LlvmCompile {
                 arguments.append("-sanitizer-coverage-stack-depth")
             }
 
+            // As clang has it there: what marks a constant's one definition is
+            // no COMDAT's in COFF, and two objects that have the constant (a
+            // harness's parts) would not link.
+            if target.platform == .Windows {
+                arguments.append("-asan-use-odr-indicator=0")
+            }
+
             // Apple's clang names AddressSanitizer's version check after its own
             // version, not '__asan_version_mismatch_check_v8' as LLVM's does: the
             // harness that Apple's clang links finds no such symbol, so the check
@@ -309,7 +316,11 @@ public struct LlvmCompile {
     static fn processor(_ target: NativeTarget) -> (cpu: String, features: String) => NativeTarget.processor(target)
 
     /// A target machine for the options' target, or what LLVM said.
-    /// 'objectName': the object's path, which CodeView names it by.
+    /// 'objectName': what CodeView names the object by: its unit's name, not
+    /// its path, so that a unit built in two folders is one object
+    /// (NativeBuild.reproducibleFlags does the same for C), nor its file's
+    /// name, a hash of what it was made from, which differs between a part
+    /// compiled beside kept ones and the same part of a clean build.
     static fn targetMachine(_ c: LlvmApi, _ options: NativeOptions, _ settings: LlvmCompileSettings, _ triple: String, objectName: String) -> (machine: LlvmRef, problem: String) {
         let (cpu, features) = LlvmCompile.processor(options.targetOrHost)
         var machine: LlvmRef = .null
@@ -317,38 +328,14 @@ public struct LlvmCompile {
         unsafe {
             let said = RawPtr<RawPtr<CChar>>.allocate(count: 1)
             said.store(.null, at: 0)
-            if let made = c.sableTargetMachine2 {
-                // Sections (1, 2), constructors in .init_array (4), address-significance tables (8), position-independent (16).
-                let flags = (settings.sections ? 3 : 0) | 4 | (settings.addressSignificance ? 8 : 0) | (settings.positionIndependent ? 16 : 0)
-                machine = triple.withCString { t in
-                    cpu.withCString { p in
-                        features.withCString { f in
-                            objectName.withCString { o in made(t.pointer, p.pointer, f.pointer, CInt(settings.codeGen), CInt(flags), CInt(settings.debuggerTuning), o.pointer, said) }
-                        }
+            // Sections (1, 2), constructors in .init_array (4), address-significance tables (8), position-independent (16).
+            let flags = (settings.sections ? 3 : 0) | 4 | (settings.addressSignificance ? 8 : 0) | (settings.positionIndependent ? 16 : 0)
+            machine = triple.withCString { t in
+                cpu.withCString { p in
+                    features.withCString { f in
+                        objectName.withCString { o in c.sableTargetMachine2(t.pointer, p.pointer, f.pointer, CInt(settings.codeGen), CInt(flags), CInt(settings.debuggerTuning), o.pointer, said) }
                     }
                 }
-            } else if settings.sections {
-                // LLVMTargetMachineOptions has no sections: the shim's machine, position-independent.
-                machine = triple.withCString { t in
-                    cpu.withCString { p in
-                        features.withCString { f in c.sableTargetMachine(t.pointer, p.pointer, f.pointer, CInt(settings.codeGen), 1, 1, said) }
-                    }
-                }
-            } else {
-                let found = RawPtr<LlvmRef>.allocate(count: 1)
-                found.store(.null, at: 0)
-                if triple.withCString({ c.getTargetFromTriple($0.pointer, found, said) }) == 0 {
-                    let given = c.createTargetMachineOptions()
-                    cpu.withCString { c.targetMachineOptionsSetCpu(given, $0.pointer) }
-                    features.withCString { c.targetMachineOptionsSetFeatures(given, $0.pointer) }
-                    c.targetMachineOptionsSetCodeGenOptLevel(given, CInt(settings.codeGen))
-                    // LLVMRelocPIC (2), LLVMRelocStatic (1).
-                    c.targetMachineOptionsSetRelocMode(given, settings.positionIndependent ? 2 : 1)
-                    machine = triple.withCString { c.createTargetMachineWithOptions(found.load(at: 0), $0.pointer, given) }
-                    c.disposeTargetMachineOptions(given)
-                }
-
-                found.deallocate()
             }
 
             let message = said.load(at: 0)
@@ -687,7 +674,7 @@ public struct LlvmCompile {
         let level = LlvmCompileSettings.of(options)
         let chosen = joined ? level.joining() : level
         let settings = wanted.map { chosen.writing($0) } ?? chosen
-        let (machine, problem) = LlvmCompile.targetMachine(c, options, settings, target.describe()?.triple ?? target.llvmTriple, objectName: path)
+        let (machine, problem) = LlvmCompile.targetMachine(c, options, settings, target.describe()?.triple ?? target.llvmTriple, objectName: unit)
         if machine.isNull {
             return NativeBuildResult(false, "error: \(problem)")
         }
@@ -762,20 +749,6 @@ public struct LlvmCompile {
 
         if (settings.output == .Object || settings.output == .Assembly) && NativeBuild.alignsLoops(options) {
             LlvmCompile.alignLoops(n)
-        }
-
-        if settings.output == .Object && target.family == .Linux && c.sableTargetMachine2 == none {
-            LlvmCompile.structorsInArrays(n, "llvm.global_ctors", ".init_array")
-            LlvmCompile.structorsInArrays(n, "llvm.global_dtors", ".fini_array")
-        }
-
-        if settings.output == .Object && target.platform == .Windows && c.sableTargetMachine2 == none {
-            LlvmCompile.constructorsReversed(n)
-        }
-
-        if (settings.output == .Object || settings.output == .Assembly) && target.family == .MacOS && c.sableTargetMachine2 == none {
-            LlvmCompile.structorsInOrder(n, "llvm.global_ctors")
-            LlvmCompile.structorsInOrder(n, "llvm.global_dtors")
         }
 
         let temporary = NativeObjects.temporaryFor(path)
@@ -892,7 +865,7 @@ public struct LlvmCompile {
 
     /// Each loop's header aligned to NativeBuild.loopAlignment, as clang's
     /// '-falign-loops' has LLVM align it (TargetOptions' LoopAlignment,
-    /// which no target machine the C API or sable-llvm 23.1.5-1's shim makes
+    /// which no target machine the C API or the shim makes
     /// can be given, and which LLVM's '-align-loops' sets only for what
     /// reads its code generation flags: lld's LTO): every branch back to a
     /// block at or before its own (a loop's latch) is given the loop's
@@ -981,160 +954,6 @@ public struct LlvmCompile {
         }
 
         return properties
-    }
-
-    /// An ELF object's constructors in '.init_array', as clang has LLVM
-    /// put them (TargetOptions.UseInitArray), not in '.ctors', where the
-    /// target machine the C API and the shim make puts them and which
-    /// neither glibc's start-up nor lld runs: each entry of
-    /// 'llvm.global_ctors' a pointer of its own in '.init_array', or
-    /// '.init_array.<priority>' for a priority other than the default, in
-    /// the comdat of what it is kept with, in the list's order, as LLVM's
-    /// printer of objects lays them out; the list goes. Done to the
-    /// optimised module, which no pass sees after. Its destructors the same,
-    /// in '.fini_array' for '.dtors' (the runtime's C has them: the coverage
-    /// counts, the terminal put back, written as a program ends), which
-    /// glibc ran no more than '.ctors'.
-    ///
-    /// A workaround for what sable-llvm 23.1.5-1's shim cannot set (#1199):
-    /// not done where the library has SableLlvmTargetMachine2, which sets
-    /// UseInitArray, and gone once every library has it.
-    /// A COFF object's constructors in the order LLVM writes them in reverse
-    /// where its target machine is not told 'UseInitArray' (the library's
-    /// first machine, SableLlvmTargetMachine, cannot be): it writes them as
-    /// for '.ctors', last first, and a library's start then ran before the
-    /// describers it reads were registered. Reversed here, they come out in
-    /// the module's order, as clang's do (its target machine is told). A
-    /// workaround until the library has SableLlvmTargetMachine2 (#1224).
-    static fn constructorsReversed(_ n: LlvmNative) {
-        let c = n.c
-        let list = "llvm.global_ctors".withCString { c.getNamedGlobal(n.llvmModule, $0.pointer) }
-        if list.isNull {
-            return
-        }
-
-        let entries = c.getInitializer(list)
-        if entries.isNull || c.isNull(entries) != 0 {
-            return
-        }
-
-        let count = Int(c.getNumOperands(entries))
-        if count < 2 {
-            return
-        }
-
-        var reversed: LlvmRef[] = []
-        for i in 0..<count {
-            reversed.append(c.getOperand(entries, CUnsignedInt(count - 1 - i)))
-        }
-
-        c.setInitializer(list, c.constArray2(c.typeOf(reversed[0]), n.list(reversed), U64(count)))
-    }
-
-    /// A Mach-O object's constructors, or destructors ('named'
-    /// "llvm.global_dtors"), in the order clang's are: by priority, the
-    /// list's order among those of one. LLVM sorts them so and then, where
-    /// its target machine is not told 'UseInitArray' (as with COFF,
-    /// constructorsReversed), writes them in reverse into the one
-    /// '__mod_init_func' (or '__mod_term_func'), which has no place for a
-    /// priority: a macOS library's start ran before its describers were
-    /// registered ("a value with no description"), and a constructor of
-    /// priority 1 (AddressSanitizer's) after the rest. So each entry is
-    /// given the default priority, in the order wanted, and the list is
-    /// reversed for LLVM to reverse it back. A workaround until the library
-    /// has SableLlvmTargetMachine2.
-    static fn structorsInOrder(_ n: LlvmNative, _ named: String) {
-        let c = n.c
-        let list = named.withCString { c.getNamedGlobal(n.llvmModule, $0.pointer) }
-        if list.isNull {
-            return
-        }
-
-        let entries = c.getInitializer(list)
-        if entries.isNull || c.isNull(entries) != 0 {
-            return
-        }
-
-        let count = Int(c.getNumOperands(entries))
-        if count < 2 {
-            return
-        }
-
-        var given: (priority: U64, entry: LlvmRef)[] = []
-        for i in 0..<count {
-            let entry = c.getOperand(entries, CUnsignedInt(i))
-            given.append((priority: c.constIntGetZExtValue(c.getOperand(entry, 0)), entry: entry))
-        }
-
-        // Stable by priority, as LLVM sorts them; then last first.
-        var ordered: LlvmRef[] = []
-        var placed = Set<Int>()
-        while ordered.count < count {
-            var first = -1
-            for i in 0..<count {
-                if !placed.contains(i) && (first < 0 || given[i].priority < given[first].priority) {
-                    first = i
-                }
-            }
-
-            placed.insert(first)
-            let entry = given[first].entry
-            let parts = [c.constInt(n.i32, 65535, 0), c.getOperand(entry, 1), c.getOperand(entry, 2)]
-            ordered.insert(c.constStructInContext(n.context, n.list(parts), 3, 0), at: 0)
-        }
-
-        c.setInitializer(list, c.constArray2(c.typeOf(ordered[0]), n.list(ordered), U64(count)))
-    }
-
-    static fn structorsInArrays(_ n: LlvmNative, _ name: String, _ stem: String) {
-        let c = n.c
-        let list = name.withCString { c.getNamedGlobal(n.llvmModule, $0.pointer) }
-        if list.isNull {
-            return
-        }
-
-        let entries = c.getInitializer(list)
-        var made: (priority: U64, function: LlvmRef, kept: LlvmRef)[] = []
-        if !entries.isNull && c.isNull(entries) == 0 {
-            for i in 0..<Int(c.getNumOperands(entries)) {
-                let entry = c.getOperand(entries, CUnsignedInt(i))
-                let function = c.getOperand(entry, 1)
-                if c.isNull(function) == 0 {
-                    made.append((priority: c.constIntGetZExtValue(c.getOperand(entry, 0)), function: function, kept: c.getOperand(entry, 2)))
-                }
-            }
-        }
-
-        c.deleteGlobal(list)
-        // Stable by priority, as LLVM's printer sorts them.
-        var ordered: (priority: U64, function: LlvmRef, kept: LlvmRef)[] = []
-        var placed = Set<Int>()
-        while ordered.count < made.count {
-            var first = -1
-            for i in 0..<made.count {
-                if !placed.contains(i) && (first < 0 || made[i].priority < made[first].priority) {
-                    first = i
-                }
-            }
-
-            placed.insert(first)
-            ordered.append(made[first])
-        }
-
-        for entry in ordered {
-            let section = entry.priority == 65535 ? stem : "\(stem).\(entry.priority)"
-            let global = "".withCString { c.addGlobal(n.llvmModule, n.pointer, $0.pointer) }
-            c.setInitializer(global, entry.function)
-            c.setLinkage(global, LlvmCompile.privateLinkage)
-            c.setAlignment(global, 8)
-            section.withCString { c.setSection(global, $0.pointer) }
-            if !entry.kept.isNull && c.isNull(entry.kept) == 0 {
-                let comdat = c.getComdat(entry.kept)
-                if !comdat.isNull {
-                    c.setComdat(global, comdat)
-                }
-            }
-        }
     }
 
     /// The loop vectoriser's remark as clang words it, from LLVM's
@@ -1247,6 +1066,13 @@ public struct LlvmCompile {
         if dll {
             arguments.append("-dll")
             arguments.append("-implib:" + Path.withoutExtension(written) + ".lib")
+        }
+
+        // What lld makes of a program with a 'main' itself. Without one it
+        // cannot tell, which is a fatal error; told, it says 'main' is not
+        // there (#1646).
+        if !dll && !rest.contains(where: { $0.lowercased().dropFirst(1).hasPrefix("subsystem:") }) {
+            arguments.append("-subsystem:console")
         }
 
         arguments.append(contentsOf: rest)
@@ -1514,9 +1340,75 @@ public struct LlvmCompile {
         return arguments
     }
 
+    /// wasm-ld's arguments for what clang's driver is given to link for WASI
+    /// or the browser, as clang 23 makes them ('clang -###', its WebAssembly
+    /// toolchain): the sysroot's libraries, the start file, a command's or
+    /// with '-mexec-model=reactor' a reactor's, whose entry is
+    /// '_initialize'; the inputs and what the linker is told, in order;
+    /// with '-pthread' the threads' library and a shared memory; libc, and
+    /// compiler-rt's builtins. None where an argument is one this does not
+    /// know, which clang links as before. clang also runs wasm-opt after an
+    /// optimised link where one is on the path; this does not, so that a
+    /// module does not depend on whether Binaryen is installed.
+    public static fn wasmLdArguments(_ given: String[], _ target: NativeTarget, _ files: WasiLinkFiles) -> String[]? {
+        var output: String? = none
+        var reactor = false
+        var threads = false
+        var searched: String[] = []
+        var rest: String[] = []
+        var i = 0
+        while i < given.count {
+            let argument = given[i]
+            i += 1
+            if argument == "-o" && i < given.count {
+                output = given[i]
+                i += 1
+            } else if argument == "-mexec-model=reactor" {
+                reactor = true
+            } else if argument == "-pthread" {
+                threads = true
+            } else if argument == "-g" || argument.hasPrefix("--sysroot=") || LlvmCompile.compileOnly(argument) {
+                continue
+            } else if argument.hasPrefix("-Wl,") {
+                for part in argument.slice(from: 4, to: argument.count).split(separator: ',') {
+                    rest.append(String(part))
+                }
+            } else if argument.hasPrefix("-L") && argument.count > 2 {
+                searched.append(argument)
+            } else if argument.hasPrefix("-l") && argument.count > 2 {
+                rest.append(argument)
+            } else if argument.hasPrefix("-") {
+                return none
+            } else {
+                rest.append(argument)
+            }
+        }
+
+        guard let written = output, target.family == .Wasi && !target.isComponent else {
+            return none
+        }
+
+        var arguments = ["wasm-ld", "-m", "wasm32"]
+        arguments.append(contentsOf: searched)
+        arguments.append("-L" + files.libraries)
+        arguments.append(Path.join(files.libraries, reactor ? "crt1-reactor.o" : files.commandStart))
+        if reactor {
+            arguments.append(contentsOf: ["--entry", "_initialize"])
+        }
+
+        arguments.append(contentsOf: rest)
+        if threads {
+            arguments.append(contentsOf: ["-lpthread", "--shared-memory"])
+        }
+
+        arguments.append(contentsOf: ["-lc", files.builtins, "-o", written])
+        return arguments
+    }
+
     /// lld's arguments, its flavour first, for what clang's driver is given
     /// to link for 'target': lld-link's for Windows, ld.lld's for Linux on a
-    /// Linux machine or with a sysroot given, ld64.lld's for macOS; none for
+    /// Linux machine or with a sysroot given, ld64.lld's for macOS, wasm-ld's
+    /// for a module of WASI's or the browser's; none for
     /// any other, or where what the link needs is not found, which clang
     /// links as before.
     static fn lldArguments(_ given: String[], _ target: NativeTarget) -> String[]? {
@@ -1561,6 +1453,14 @@ public struct LlvmCompile {
             }
 
             return LlvmCompile.ld64LldArguments(given, target, files)
+        }
+
+        if target.family == .Wasi {
+            for argument in given {
+                if argument.hasPrefix("--sysroot="), let files = WasiLinkFiles.find(argument.slice(from: 10, to: argument.count), target) {
+                    return LlvmCompile.wasmLdArguments(given, target, files)
+                }
+            }
         }
 
         return none
@@ -1613,8 +1513,8 @@ public struct LlvmCompile {
 
     /// Links with lld in this process, in 'directory', as clang's driver
     /// would with 'arguments' (lldArguments): a Windows program or DLL, a
-    /// Linux or macOS program, shared library or relocatable object. None
-    /// where it does not, which is clang's to link, as every link is once
+    /// Linux or macOS program, shared library or relocatable object, a
+    /// WebAssembly module. None where it does not, which is clang's to link, as every link is once
     /// lld met a fatal error in this process.
     public static fn link(_ arguments: String[], in directory: String, _ target: NativeTarget) -> (Int, String)? {
         guard let lld = LlvmCompile.lldArguments(arguments, target) else {
@@ -1637,7 +1537,10 @@ public struct LlvmCompile {
                 return NativeObjects.compilerAvailable ? none : (1, said)
             }
 
-            let before = Process.currentDirectory()
+            guard let before = Process.currentDirectory() else {
+                return (-1, "could not link in '\(directory)': there is no directory to come back to")
+            }
+
             if !Process.changeDirectory(directory) {
                 return (-1, "could not link in '\(directory)'")
             }
@@ -1686,14 +1589,11 @@ public struct LlvmCompile {
     /// Archives 'names', files of 'directory', as 'output' in this process,
     /// as LLVM's archivers would: a Windows target's through lld's
     /// 'llvm-lib' ('lld-link /lib'), which merges 'builtins' in as an
-    /// archive given it; an ELF or Mach-O target's by NativeArchive, which
-    /// indexes each member's symbols, its bitcode's read through LLVM. None
-    /// where it is not (WebAssembly's), which is the archiver's to do.
-    public static fn archive(_ names: String[], in directory: String, _ output: String, _ target: NativeTarget, with builtins: String? = none) -> (Int, String)? {
-        guard target.family != .Wasi else {
-            return none
-        }
-
+    /// archive given it; an ELF, Mach-O or WebAssembly target's by
+    /// NativeArchive, which indexes each member's symbols, its bitcode's
+    /// read through LLVM. No archiver of the system's or of a C compiler's
+    /// is run for any target (#844). Its status and what was said.
+    public static fn archive(_ names: String[], in directory: String, _ output: String, _ target: NativeTarget, with builtins: String? = none) -> (Int, String) {
         let api = LlvmLibrary.chosen()
 
         if target.platform == .Windows {
@@ -1703,7 +1603,9 @@ public struct LlvmCompile {
                 arguments.append(found)
             }
 
+            // None only after a fatal error of lld's, which leaves it unable to run again.
             return LlvmCompile.lld(api, arguments, in: directory)
+                ?? (1, "could not archive '\(Path.fileName(output))': lld stopped at a fatal error before, in this process")
         }
 
         let darwin = target.family == .MacOS
@@ -1721,7 +1623,13 @@ public struct LlvmCompile {
                 return LlvmCompile.bitcodeSymbols(api, data, darwin: darwin)
             }
 
-            return (darwin ? NativeArchive.machOSymbols(data) : NativeArchive.elfSymbols(data)) ?? []
+            let read = match target.family {
+                case .MacOS => NativeArchive.machOSymbols(data)
+                case .Wasi  => NativeArchive.wasmSymbols(data)
+                default     => NativeArchive.elfSymbols(data)
+            }
+
+            return read ?? []
         })
 
         do {
@@ -1929,6 +1837,118 @@ public struct LinuxLinkFiles {
         }
 
         return a.count > b.count
+    }
+}
+
+/// What wasm-ld is given for a WebAssembly module that clang's driver finds
+/// itself: wasi-libc's libraries and start files, and compiler-rt's builtins.
+public struct WasiLinkFiles {
+    /// The sysroot's directory of libraries for the target, its start files
+    /// among them.
+    public let libraries: String
+
+    /// The start file of a command: 'crt1-command.o', or an older
+    /// wasi-libc's 'crt1.o'.
+    public let commandStart: String
+
+    public let builtins: String
+
+    public init(libraries: String, commandStart: String, builtins: String) {
+        self.libraries = libraries
+        self.commandStart = commandStart
+        self.builtins = builtins
+    }
+
+    /// What the sysroot, and the wasi-sdk it is in or else clang, have for
+    /// the target; none where any is missing, which leaves the link to
+    /// clang, and for a component of WASI's preview 2, which
+    /// wasm-component-ld makes.
+    public static fn find(_ sysroot: String, _ target: NativeTarget) -> WasiLinkFiles? {
+        if target.isComponent {
+            return none
+        }
+
+        guard let (libraries, start) = WasiLinkFiles.findLibraries(sysroot, target), let builtins = WasiLinkFiles.findBuiltins(sysroot, target) else {
+            return none
+        }
+
+        return WasiLinkFiles(libraries: libraries, commandStart: start, builtins: builtins)
+    }
+
+    /// The sysroot's directory of libraries for the target, and its
+    /// command's start file; none where wasi-libc is not there.
+    public static fn findLibraries(_ sysroot: String, _ target: NativeTarget) -> (libraries: String, start: String)? {
+        for name in WasiLinkFiles.directories(target) {
+            let libraries = Path.join(Path.join(sysroot, "lib"), name)
+            for start in ["crt1-command.o", "crt1.o"] {
+                if File.exists(Path.join(libraries, start)) {
+                    return (libraries: libraries, start: start)
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// The names wasi-libc gives the target's directory: the triple's own,
+    /// then preview 1's by its new name and its old.
+    static fn directories(_ target: NativeTarget) -> String[] {
+        let known = target.hasThreads ? ["wasm32-wasip1-threads", "wasm32-wasi-threads"] : ["wasm32-wasip1", "wasm32-wasi"]
+        var names = [target.llvmTriple]
+        names.append(contentsOf: known.filter { $0 != target.llvmTriple })
+        return names
+    }
+
+    /// compiler-rt's builtins for WebAssembly: those of the wasi-sdk whose
+    /// 'share/wasi-sysroot' the sysroot is, or of '$WASI_SDK_PATH' or
+    /// '/opt/wasi-sdk' ('lib/clang/<version>/lib/', the newest clang's);
+    /// else the C compiler's own, where it has them, which LLVM's releases
+    /// and Homebrew's have not. They are the same code for each of WASI's
+    /// previews.
+    public static fn findBuiltins(_ sysroot: String, _ target: NativeTarget) -> String? {
+        var roots = [Path.directory(Path.directory(sysroot))]
+        if let sdk = Environment.variable("WASI_SDK_PATH"), !sdk.isEmpty {
+            roots.append(sdk)
+        }
+
+        roots.append("/opt/wasi-sdk")
+        for root in roots {
+            if let found = WasiLinkFiles.builtinsOf(root) {
+                return found
+            }
+        }
+
+        guard let clangs = NativeBuild.clangsBuiltins(target), File.exists(clangs) else {
+            return none
+        }
+
+        return clangs
+    }
+
+    /// The builtins of the newest clang of the wasi-sdk at 'root'.
+    static fn builtinsOf(_ root: String) -> String? {
+        let versions = Path.join(root, "lib/clang")
+        var found: String? = none
+        var newest: Int[] = []
+        for version in (try? Directory.list(versions)) ?? [] {
+            let numbers = LinuxLinkFiles.versionNumbers(version)
+            if numbers.isEmpty || !LinuxLinkFiles.newer(numbers, than: newest) {
+                continue
+            }
+
+            let libraries = Path.join(Path.join(versions, version), "lib")
+            for name in ["wasm32-unknown-wasi", "wasm32-unknown-wasip1", "wasi", "wasip1"] {
+                for file in ["libclang_rt.builtins.a", "libclang_rt.builtins-wasm32.a"] {
+                    let candidate = Path.join(Path.join(libraries, name), file)
+                    if File.exists(candidate) {
+                        found = candidate
+                        newest = numbers
+                    }
+                }
+            }
+        }
+
+        return found
     }
 }
 

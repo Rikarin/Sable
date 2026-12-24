@@ -55,11 +55,9 @@ Branch over base
 
 compares Sable's benchmarks as this checkout's compiler (SABLE's) builds them
 with what another compiler, the base's, makes of the same sources, on this
-machine, and nothing else (no ports, no absolute tables). Each side's
-benchmarks of the shard are built as one program, the same set on both sides;
-a folder changed since the base, which the base may not build, is built as
-one of its own on both; all of them are when the base cannot build them
-together. The base compiler runs without SABLE_LIBRARY_SOURCE, so with the
+machine, and nothing else (no ports, no absolute tables). Each folder is built
+as a program of its own on each side, as for the tables: in a program of
+several, a benchmark's code depends on the others. The base compiler runs without SABLE_LIBRARY_SOURCE, so with the
 library it embeds, unless --base-env gives it one (a lib/ change alone: one
 compiler, two checkouts).
 
@@ -78,7 +76,9 @@ compiler, two checkouts).
   alternated over three launches each, five samples a launch, 200 ms of
   warm-up, processor time: the ratio of the medians, branch over base, and
   its spread, the lower quartiles' ratio to the upper's. Flagged only when
-  the two sides' middle halves do not overlap; a time never fails.
+  the two sides' middle halves do not overlap, and then as 'placement' where
+  both execute the same instructions (within 0.1%) and count the same: the
+  same work, at other addresses (benchmarks/README.md); a time never fails.
 - --cachegrind (folder or benchmark names, or 'all'): the instructions of the
   same brief run under valgrind's cachegrind, the whole process with its
   start-up, the same on any machine; held to the tolerance too.
@@ -423,6 +423,7 @@ GATED = ("allocations", "bytes", "retains", "releases")
 # A run as brief as the harness allows: an iteration that sizes a sample (at
 # one), no warm-up, one sample, then one counted and one with counters.
 BRIEF = ["--samples", "1", "--sample-ms", "0.000001", "--warm-up-ms", "0"]
+SAME_WORK = 0.1  # percent the instructions of two sides that do the same may differ by
 AB_LAUNCHES, AB_SAMPLES, AB_WARM_UP_MS = 3, 5, 200
 ALLOWED_FORM = "benchmark<TAB>counter<TAB>reason"
 
@@ -547,12 +548,26 @@ def quartiles(values):
     return tuple(statistics.quantiles(ordered, n=4))
 
 
+def same_work(pair):
+    """Whether both sides did the same: every count alike, the instructions
+    within SAME_WORK percent. What then differs in time is where the code
+    lies: a loop's header is a multiple of 32, so what else is in the program
+    decides whether it is one of 64, and how many 64-byte lines the loop
+    takes (#1153). Not where the machine gives no instructions."""
+    base, branch = pair.counts["base"][0], pair.counts["branch"][0]
+    if any(base[c] != branch[c] for c in GATED) or not base["instructions"] or not branch["instructions"]:
+        return False
+    return abs(branch["instructions"] / base["instructions"] - 1) * 100 <= SAME_WORK
+
+
 def time_both(pair, scratch):
     options = ["--launches", str(AB_LAUNCHES), "--samples", str(AB_SAMPLES), "--warm-up-ms", str(AB_WARM_UP_MS), "--metric", "processor"]
     results = run_both(pair, scratch, options)
     pair.times = {side: results[side]["processor"] for side in ("base", "branch")}
     (b1, _, b3), (n1, _, n3) = quartiles(pair.times["base"]), quartiles(pair.times["branch"])
     pair.flag = "slower" if n1 > b3 else "faster" if n3 < b1 else ""
+    if pair.flag and same_work(pair):
+        pair.flag = f"placement ({pair.flag})"
 
 
 def time_cell(pair):
@@ -594,21 +609,20 @@ def cachegrind_both(pair, scratch):
         pair.cachegrind[side] = float(refs.group(1).replace(",", ""))
 
 
-def build_side(sable, scratch, side, folders, environment):
-    """The folders' benchmarks as one harness, by one side's compiler; None when they do not build."""
-    harness = scratch / (f"{side}-harness" if len(folders) > 1 else f"{side}-{folders[0].parent.name}-{folders[0].name}-harness")
+def build_side(sable, scratch, side, folder, environment):
+    """The folder's benchmarks as one harness, by one side's compiler; None when they do not build."""
+    harness = scratch / f"{side}-{folder.parent.name}-{folder.name}-harness"
     try:
-        subprocess.run([str(sable), "bench", *map(str, folders), "--harness-out", str(harness)], cwd=ROOT, env=environment,
+        subprocess.run([str(sable), "bench", str(folder), "--harness-out", str(harness)], cwd=ROOT, env=environment,
                        check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
     except subprocess.CalledProcessError as error:
-        what = "its benchmarks together" if len(folders) > 1 else f"{folders[0].parent.name}/{folders[0].name}"
-        print(f"the {side}'s compiler does not build {what}:\n{error.stdout or ''}{error.stderr or ''}", file=sys.stderr)
+        print(f"the {side}'s compiler does not build {folder.parent.name}/{folder.name}:\n{error.stdout or ''}{error.stderr or ''}", file=sys.stderr)
         return None
     return harness
 
 
 def listing(folder, harness):
-    """The folder's benchmarks in a harness, perhaps one of several folders': those of its module."""
+    """The folder's benchmarks in its harness: those of its module."""
     module = re.search(r"^module\s+([A-Za-z0-9_.]+)", (folder / f"{folder.name}.sb").read_text(encoding="utf-8"), re.M)
     benchmarks = []
     for line in run_command([harness, "--describe"]).stdout.splitlines():
@@ -637,25 +651,19 @@ def against_base(arguments, folders, shard, shards):
     base_ref = arguments.base_ref or affected.default_base()
     changed = affected.changed_files(base_ref)
     reach = affected.benchmarks_for(changed, affected.Index())
-    # A folder the change touched may not build with the base: one of its own.
-    apart = [f for f in folders if any(c.startswith(f"benchmarks/{f.parent.name}/{f.name}/") for c in changed)]
-    together = [f for f in folders if f not in apart]
 
     pairs, broken = [], []
     with tempfile.TemporaryDirectory(prefix="sable-base-") as scratch:
         scratch = pathlib.Path(scratch)
-        print(f"building {len(together)} folders' benchmarks together on each side, {len(apart)} apart", file=sys.stderr, flush=True)
+        # Each folder a program of its own, as the tables' are: in one of
+        # several, what a benchmark is compiled to depends on the others (the
+        # inliner takes a function's only call and weighs one of several), so
+        # that a change to one, or one more, would move the rest (#1157).
+        print(f"building {len(folders)} folders' benchmarks on each side, each a program", file=sys.stderr, flush=True)
         harnesses = {}  # folder -> (base's, branch's)
-        if together:
-            base_harness = build_side(base_sable, scratch, "base", together, base_environment)
-            branch_harness = base_harness and build_side(branch_sable, scratch, "branch", together, branch_environment)
-            if base_harness and branch_harness:
-                harnesses.update({f: (base_harness, branch_harness) for f in together})
-            else:
-                apart += together
         with concurrent.futures.ThreadPoolExecutor(arguments.jobs) as pool:
-            building = [(f, pool.submit(build_side, base_sable, scratch, "base", [f], base_environment),
-                         pool.submit(build_side, branch_sable, scratch, "branch", [f], branch_environment)) for f in apart]
+            building = [(f, pool.submit(build_side, base_sable, scratch, "base", f, base_environment),
+                         pool.submit(build_side, branch_sable, scratch, "branch", f, branch_environment)) for f in folders]
             for folder, base_harness, branch_harness in building:
                 base_harness, branch_harness = base_harness.result(), branch_harness.result()
                 if branch_harness is None:
@@ -702,7 +710,8 @@ def against_base(arguments, folders, shard, shards):
         f"fails, '(allowed)' one `benchmarks/allowed-increases.tsv` lists, '(unsteady)' a count a side's own runs disagree on, not held to. "
         f"Time, of {timed} of {len(pairs)}, {why_timed}: processor time, the sides alternated over {AB_LAUNCHES} launches of {AB_SAMPLES} "
         "samples each; the ratio of the medians, branch over base, and in brackets the lower quartiles' ratio to the upper's. "
-        "Flagged when the two middle halves do not overlap; a time never fails."
+        "Flagged when the two middle halves do not overlap, as 'placement' where the counts are the same and the instructions within "
+        f"{SAME_WORK:g}%: the same code at other addresses, not a change of it; a time never fails."
     )
     columns = [("allocations", count), ("bytes", size), ("retains", count), ("releases", count), ("instructions", count)]
     if cachegrinding:

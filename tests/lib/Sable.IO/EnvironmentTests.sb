@@ -4,6 +4,7 @@ module EnvironmentTests
 // arguments as text and as bytes; the places the program has; and the
 // known folders by each system's rules, whichever system runs the test.
 
+import IoSupport
 import Sable.IO
 import Sable.Process
 import Sable.Testing
@@ -64,7 +65,7 @@ fn argumentsAsTextAndAsBytes() {
 
 @test
 fn theProgramsPlaces() {
-    let here = Environment.currentDirectory
+    let here = require(Environment.currentDirectory)
     expect(here.isAbsolute)
     expect(Environment.changeCurrentDirectory(to: here))
     expect(!Environment.changeCurrentDirectory(to: FilePath("sable-no-such-directory")))
@@ -180,4 +181,78 @@ fn aNameWithEqualsTraps() {
     unsafe {
         Environment.remove("A=B")
     }
+}
+
+@test
+fn aNameWithANulNamesNothing() {
+    // What is before the NUL is there: it is not what was named.
+    expect(!Environment.changeCurrentDirectory(to: FilePath(".\u{0}no such directory")))
+    expect(!Process.changeDirectory(".\u{0}no such directory"))
+    var name = ""
+    for (each, _) in Environment.variables() {
+        name = each
+    }
+
+    expect(Environment.variable(name) != none)
+    expect(Environment.variable(name + "\u{0}x") == none)
+}
+
+// Run again as a program of its own, the working directory being the
+// process's: the test's output, once it has ended well.
+fn runsAlone(_ name: String, _ variable: String) async throws -> Bool {
+    if Environment.variable(variable) == "1" {
+        return true
+    }
+
+    let done = try await Command(Runtime.executablePath())
+        .arguments(["--run-test", name])
+        .environment(variable, "1")
+        .output()
+    expect(done.status.success, "\(done.output)\(done.errors)")
+    return false
+}
+
+@test(skip(if: Platform.operatingSystem == .Windows || Runtime.executablePath().isEmpty, "Windows removes no directory a program works in, and the interpreter is no program to run again"))
+fn aWorkingDirectoryThatIsGoneIsNone() async throws {
+    guard try await runsAlone("EnvironmentTests.aWorkingDirectoryThatIsGoneIsNone", "SABLE_TEST_GONE") else {
+        return
+    }
+
+    let temp = try Temp.directory()
+    let place = try temp.path.absolute()
+    require(Environment.changeCurrentDirectory(to: place))
+    try Directory.remove(place)
+    expect(Environment.currentDirectory == none)
+    expect(Process.currentDirectory() == none)
+    expect(try place.absolute() == place)
+    expectIoError("NotFound", "a relative path was made absolute") {
+        _ = try FilePath("a.txt").absolute()
+    }
+}
+
+@test(skip(if: Platform.operatingSystem == .Windows || Runtime.executablePath().isEmpty, "a working directory is of 260 characters at most, and the interpreter is no program to run again"))
+fn aLongWorkingDirectoryIsGivenWhole() async throws {
+    guard try await runsAlone("EnvironmentTests.aLongWorkingDirectoryIsGivenWhole", "SABLE_TEST_LONG") else {
+        return
+    }
+
+    // Longer than a call takes a path: gone down to a step at a time.
+    let temp = try Temp.directory()
+    let start = try temp.path.canonical()
+    require(Environment.changeCurrentDirectory(to: start))
+    let name = "d".repeated(200)
+    #if os(macos) || os(ios)
+    let steps = 4
+    #else
+    let steps = 25
+    #endif
+    for _ in 0..<steps {
+        try Directory.create(name)
+        require(Environment.changeCurrentDirectory(to: FilePath(name)))
+    }
+
+    let here = require(Environment.currentDirectory)
+    assertEqual(here.bytes.count, start.bytes.count + steps * 201)
+    require(Environment.changeCurrentDirectory(to: start))
+    try Directory.remove(name, recursive: true)
 }

@@ -548,10 +548,15 @@ extension LlvmEmitter {
 
     // ---- What runs as the image is loaded -------------------------------
 
-    /// Those of the functions made for types that the module has.
+    /// Those of the functions made for types that the module has, in the
+    /// order of the types' names. The order they were lowered in may differ
+    /// from one build of a unit to the next, and what registers them is named
+    /// by them in order (describersKey): of two builds that make one library's
+    /// entry at once, one linked the other's object by its own name for it.
     fn reached(_ functions: Dictionary<String, (type: SilType, function: String)>) -> (type: SilType, function: String)[] {
         var found: (type: SilType, function: String)[] = []
-        for (_, d) in functions {
+        for type in functions.map({ $0.0 }).sorted() {
+            let d = functions[type]!
             if (reachable?.contains(d.function) ?? true) && silModule?.find(d.function) != none {
                 found.append(d)
             }
@@ -870,6 +875,10 @@ extension LlvmEmitter {
             lines.append("deinit \(type)")
         }
 
+        for (type, protocolName) in silModule.untemplated {
+            lines.append("untemplated \(type): \(protocolName)")
+        }
+
         if silModule.functions.contains(where: { LlvmEmitter.asksRegistry($0) }) {
             lines.append("structural")
         }
@@ -908,6 +917,21 @@ extension LlvmEmitter {
 
                 let templateName = body.named(self.trapMessageName(LlvmEmitter.templateName(table.conformer)))
                 body.call("sable_register_template", .void, [templateName, body.named(self.witnessTableName(table)), associated])
+            }
+        }
+    }
+
+    /// A constructor that tells the runtime of each generic type's
+    /// conformance that no template serves (SilModule.untemplated). None for
+    /// none.
+    fn untemplatedRegistration(_ silModule: SilModule) -> String? {
+        if silModule.untemplated.isEmpty {
+            return none
+        }
+
+        return constructor("untemplated") { body in
+            for (type, protocolName) in silModule.untemplated {
+                body.call("sable_register_untemplated", .void, [body.named(self.trapMessageName(type)), body.named(self.protocolDescriptorName(protocolName))])
             }
         }
     }
@@ -1091,6 +1115,7 @@ extension LlvmEmitter {
         llvm.declare("sable_metadata_argument", .pointer, [.pointer, .i64])
         llvm.declare("sable_box_value_metadata", .pointer, [.pointer])
         llvm.declare("sable_box_dynamic_type", .pointer, [.pointer])
+        llvm.declare("sable_describe_again", .i1, [.pointer])
         llvm.declare("sable_box_held", .pointer, [.pointer])
         llvm.declare("sable_box_innermost", .pointer, [.pointer])
         llvm.declare("sable_metadata_equal", .i1, [.pointer, .pointer])
@@ -1099,6 +1124,7 @@ extension LlvmEmitter {
         llvm.declare("sable_witness_table", .pointer, [.pointer, .pointer])
         llvm.declare("sable_register_witness_table", .void, [.pointer, .pointer])
         llvm.declare("sable_register_template", .void, [.pointer, .pointer, .pointer])
+        llvm.declare("sable_register_untemplated", .void, [.pointer, .pointer])
         llvm.declare("sable_register_structural", .void, [.pointer, .i64])
         llvm.declare("sable_register_generic_deinit", .void, [.pointer, .pointer])
         llvm.declare("sable_witness_table_cached", .pointer, [.pointer, .pointer, .pointer])
@@ -1234,6 +1260,11 @@ extension FunctionEmitter {
     /// Memory of a value's own, for a witness to work on, made anew each
     /// time it is reached, and the value in it where one is given.
     fn metadataSlot(_ type: SilType, _ value: LlvmValue? = none) -> LlvmValue {
+        // Held in memory, a value is its address already.
+        if LlvmEmitter.held(type) {
+            return value ?? opaqueBuffer(type)
+        }
+
         let align = LlvmEmitter.storageAlign(type)
         let slot = builder.slotHere(LlvmEmitter.llvmType(type), align: align)
         if let stored = value {
@@ -1296,7 +1327,7 @@ extension FunctionEmitter {
                 let destination = metadataSlot(type)
                 let witness = metadataWitness(given(0), builtin.name == "value_witness_copy" ? LlvmEmitter.copyWitness : LlvmEmitter.takeWitness)
                 builder.call(witness, .void, [destination, source, given(0)])
-                define(builtin, builder.load(LlvmEmitter.llvmType(type), destination, align: LlvmEmitter.storageAlign(type)))
+                define(builtin, LlvmEmitter.held(type) ? destination : builder.load(LlvmEmitter.llvmType(type), destination, align: LlvmEmitter.storageAlign(type)))
             }
 
             // The value copied over what the storage holds, by the metadata's assignWithCopy.
@@ -1312,6 +1343,9 @@ extension FunctionEmitter {
                 let witness = metadataWitness(given(0), LlvmEmitter.destroyWitness)
                 builder.call(witness, .void, [source, given(0)])
             }
+
+            // Whether a description that writes each object once has written this one.
+            case "describe_again" => define(builtin, builder.call("sable_describe_again", .i1, [given(0)]))
 
             // What an existential's box holds: its dynamic type's metadata.
             case "box_metadata" => call("sable_box_value_metadata")
@@ -1359,6 +1393,14 @@ extension FunctionEmitter {
             }
 
             case "opaque_copy_as" => {
+                // Held in memory: copied into a buffer of its own (#1751).
+                if LlvmEmitter.held(builtin.type) {
+                    let buffer = opaqueBuffer(builtin.type)
+                    define(builtin, buffer)
+                    opaqueWitness(builtin.type, LlvmEmitter.copyWitness, [buffer, given(0)])
+                    return true
+                }
+
                 let copied = builder.load(LlvmEmitter.llvmType(builtin.type), given(0), align: TypeLayout.align(builtin.type).max(other: 1))
                 define(builtin, copied)
                 own(true, builtin.type, copied)

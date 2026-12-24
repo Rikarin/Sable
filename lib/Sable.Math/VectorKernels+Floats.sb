@@ -670,25 +670,36 @@ enum FloatLanes {
 fn floatLanesOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ destination: inout T[], _ op: FloatLanes) {
     let count = x.count
     checkRoom(destination.count, count)
-    let zero = SIMD<T, 16>()
-    let one = SIMD<T, 16>(repeating: T.one)
     var i = 0
+    while fitsRegisters(T.self, 64) && i + 64 <= count {
+        destination.store(floatLane(SIMD<T, 64>.load(from: x, at: i), op), at: i)
+        i += 64
+    }
+
+    while i + 32 <= count {
+        destination.store(floatLane(SIMD<T, 32>.load(from: x, at: i), op), at: i)
+        i += 32
+    }
+
     while i < count {
         let a: SIMD<T, 16> = lanesFrom(x, T.zero, false, i, count)
-        let result = match op {
-            case .Floor                => a.floor()
-            case .Ceiling              => a.ceil()
-            case .Truncate             => a.truncated()
-            case .RoundToEven          => a.rounded()
-            case .RoundAway            => awayRounded(a)
-            case .AwayFromZero         => .select(a.lanesLess(than: zero), a.floor(), a.ceil())
-            case .SquareRoot           => a.squareRoot()
-            case .Reciprocal           => one / a
-            case .ReciprocalSquareRoot => one / a.squareRoot()
-        }
-
-        storeLanes(result, &destination, i, count)
+        storeLanes(floatLane(a, op), &destination, i, count)
         i += 16
+    }
+}
+
+@inline(always)
+fn floatLane<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ a: SIMD<T, N>, _ op: FloatLanes) -> SIMD<T, N> {
+    return match op {
+        case .Floor                => a.floor()
+        case .Ceiling              => a.ceil()
+        case .Truncate             => a.truncated()
+        case .RoundToEven          => a.rounded()
+        case .RoundAway            => awayRounded(a)
+        case .AwayFromZero         => .select(a.lanesLess(than: SIMD()), a.floor(), a.ceil())
+        case .SquareRoot           => a.squareRoot()
+        case .Reciprocal           => SIMD(repeating: T.one) / a
+        case .ReciprocalSquareRoot => SIMD(repeating: T.one) / a.squareRoot()
     }
 }
 
@@ -870,53 +881,86 @@ fn floatPairOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ xNumber: T, _ y
     }
 }
 
-/// `truncatingRemainder` sixteen lanes a step: each lane the vector's
-/// answer where `truncatedRemainder` says it is exact, and the scalar's
-/// elsewhere.
+/// `truncatingRemainder` thirty-two lanes a step, then sixteen: each lane
+/// the vector's answer where it is exact, and the scalar's elsewhere.
 @inline(always)
 fn floatPairLanesOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ xNumber: T, _ y: T[:], _ yNumber: T, _ destination: inout T[], _ form: Operands, _ op: FloatPair, _ count: Int) {
     var i = 0
+    while i + 32 <= count {
+        let a: SIMD<T, 32> = lanesFrom(x, xNumber, form == .NumberFirst, i, count)
+        let b: SIMD<T, 32> = lanesFrom(y, yNumber, form == .NumberSecond, i, count)
+        floatPairStep(a, b, &destination, op, i, count)
+        i += 32
+    }
+
     while i < count {
         let a: SIMD<T, 16> = lanesFrom(x, xNumber, form == .NumberFirst, i, count)
         let b: SIMD<T, 16> = lanesFrom(y, yNumber, form == .NumberSecond, i, count)
-        var exact = SIMDMask<16>()
-        let lanes = truncatedRemainder(a, b, &exact)
-        if exact.allTrue {
-            storeLanes(lanes, &destination, i, count)
-        } else {
-            let end = count - i < 16 ? count : i + 16
-            for j in i..<end {
-                destination[j] = exact[j - i] ? lanes[j - i] : floatPair(a[j - i], b[j - i], op)
-            }
-        }
-
+        floatPairStep(a, b, &destination, op, i, count)
         i += 16
     }
 }
 
+@inline(always)
+fn floatPairStep<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ a: SIMD<T, N>, _ b: SIMD<T, N>, _ destination: inout T[], _ op: FloatPair, _ i: Int, _ count: Int) {
+    var exact = SIMDMask<N>()
+    // A fused multiply-add is an instruction on arm64 and in the builds for
+    // AVX2 and AVX-512, which have FMA; x86's baseline has none.
+    let lanes = Platform.arch == "arm64" || buildVectorBytes() >= 32 ? fusedRemainder(a, b, &exact) : truncatedRemainder(a, b, &exact)
+    if exact.allTrue {
+        storeLanes(lanes, &destination, i, count)
+        return
+    }
+
+    let end = count - i < N ? count : i + N
+    for j in i..<end {
+        destination[j] = exact[j - i] ? lanes[j - i] : floatPair(a[j - i], b[j - i], op)
+    }
+}
+
 /// Each lane's remainder of a / b toward zero, with a's sign, as fmod has
-/// it, without a scalar's loop of subtractions: q, the quotient toward zero
-/// as division rounds it, is the true one or one more in magnitude; q × b
-/// is had exactly as a sum of two by Dekker's product, which needs no fused
-/// multiply-add (a baseline x86-64 has none), so that a - q × b is had
-/// exactly, and where q was one too many b is added back. It holds where
-/// a is finite, the magnitude of b within 2^±60 (nothing overflows and
-/// nothing a product leaves out is below the least normal number) and q
-/// below 2^(p - 1), p the significand's bits, so that q is exact as an
-/// integer and wrong by one at most; other lanes are not exact.
+/// it, by a fused multiply-add. Of the magnitudes, q, the quotient toward
+/// zero as division rounds it, is the true one or one more, and |a| - q × |b|
+/// is then the remainder or that less |b|: either is a multiple of the lesser
+/// of the two's last places and no greater than |b|, so a number of the type,
+/// which the fused multiply-add gives exactly, and so is |b| added back. It
+/// holds where a and b are finite, b is not zero and q is below 2^(p - 1),
+/// p the significand's bits; other lanes are not exact.
 ///
 /// .NET's `Remainder` is x - trunc(x / y) × y, rounded twice, and faster:
 /// of 100000 F32 pairs from ±10^6 by 0.01 to 3, 99988 were not fmod's. This
 /// is fmod's, so does more.
 @inline(always)
-fn truncatedRemainder<T: SIMDScalar & BinaryFloatingPoint>(_ a: SIMD<T, 16>, _ b: SIMD<T, 16>, _ exact: inout SIMDMask<16>) -> SIMD<T, 16> {
-    let zero = SIMD<T, 16>()
+fn fusedRemainder<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ a: SIMD<T, N>, _ b: SIMD<T, N>, _ exact: inout SIMDMask<N>) -> SIMD<T, N> {
+    let zero = SIMD<T, N>()
+    let limit = SIMD<T, N>(repeating: T.rounding(wideValue: F64(1 << T.significandBitCount)))
+    let dividend = a.abs()
+    let divisor = b.abs()
+    let q = (dividend / divisor).truncated()
+    // An infinite or NaN a, a zero or NaN b and a NaN quotient fail the
+    // first; an infinite b, whose quotient is 0, the second.
+    exact = q.lanesLess(than: limit) & divisor.lanesLess(than: SIMD(repeating: T.infinity))
+    var r = (-q).fusedMultiplyAdd(divisor, dividend)
+    r = .select(r.lanesLess(than: zero), r + divisor, r)
+    // A zero has a's sign.
+    return .select(r.lanesEqual(zero), a * zero, .select(a.lanesLess(than: zero), -r, r))
+}
+
+/// The same with no fused multiply-add: q × b is had exactly as a sum of two
+/// by Dekker's product, so that a - q × b is had exactly, and where q was one
+/// too many b is added back. It holds where a is finite, the magnitude of b
+/// within 2^±60 (nothing overflows and nothing a product leaves out is below
+/// the least normal number) and q below 2^(p - 1), so that q is exact as an
+/// integer and wrong by one at most; other lanes are not exact.
+@inline(always)
+fn truncatedRemainder<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ a: SIMD<T, N>, _ b: SIMD<T, N>, _ exact: inout SIMDMask<N>) -> SIMD<T, N> {
+    let zero = SIMD<T, N>()
     let bits = T.significandBitCount + 1
-    let quotientLimit = SIMD<T, 16>(repeating: T.rounding(wideValue: F64(1 << (bits - 1))))
-    let largest = SIMD<T, 16>(repeating: T.rounding(wideValue: 1152921504606846976.0))
-    let least = SIMD<T, 16>(repeating: T.rounding(wideValue: 1.0 / 1152921504606846976.0))
+    let quotientLimit = SIMD<T, N>(repeating: T.rounding(wideValue: F64(1 << (bits - 1))))
+    let largest = SIMD<T, N>(repeating: T.rounding(wideValue: 1152921504606846976.0))
+    let least = SIMD<T, N>(repeating: T.rounding(wideValue: 1.0 / 1152921504606846976.0))
     // Veltkamp's split: a lane's high half of its significand, and the rest.
-    let splitter = SIMD<T, 16>(repeating: T.rounding(wideValue: F64((1 << ((bits + 1) / 2)) + 1)))
+    let splitter = SIMD<T, N>(repeating: T.rounding(wideValue: F64((1 << ((bits + 1) / 2)) + 1)))
     let magnitude = b.abs()
     let q = (a / b).truncated()
     exact = (a - a).lanesEqual(zero) & magnitude.lanesGreaterOrEqual(to: least) & magnitude.lanesLessOrEqual(to: largest) & q.abs().lanesLess(than: quotientLimit)

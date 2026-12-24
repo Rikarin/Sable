@@ -485,7 +485,7 @@ extension LlvmEmitter {
             body.place(loop)
             body.open(loop)
             let i = body.phi(.i64, as: .Given("i"))
-            part(array.element, body.advance(elements, by: i, LlvmEmitter.llvmPartType(array.element), as: .Given("at")))
+            part(array.element, body.advance(elements, by: i, LlvmEmitter.llvmType(array.element), as: .Given("at")))
             let next = body.binary(.Add, i, body.integer(.i64, 1), wraps: .Never, as: .Given("next"))
             body.addIncoming(i, zero, from: entry)
             body.addIncoming(i, next, from: loop)
@@ -610,7 +610,7 @@ extension LlvmEmitter {
 
         let llvmType = LlvmEmitter.llvmType(type)
         let (body, given, _) = helper(name, .void, [(type: llvmType, name: "v")])
-        let value = given[0]
+        var value = given[0]
         var temporaries = 0
         fn fresh() -> LlvmName {
             temporaries += 1
@@ -631,7 +631,12 @@ extension LlvmEmitter {
             // A move-only struct's deinit runs first, seeing it whole — if it
             // is a value at all, and not storage a move emptied.
             if what == .Destroy, let deinitName = structType.deinitFunction {
-                LlvmEmitter.callDeinit(body, deinitName, value, body.part(value, [0], as: .Given("live")))
+                // Given it where it is, it may change it: what is left is
+                // what is let go of.
+                let slot = body.slot(llvmType, as: .Given("self"))
+                body.store(value, slot)
+                LlvmEmitter.callDeinit(body, deinitName, slot, body.part(value, [0], as: .Given("live")))
+                value = body.load(llvmType, slot, as: .Given("left"))
             }
 
             parts(LlvmEmitter.structParts(structType), LlvmEmitter.layoutOf(structType).slots)
@@ -864,7 +869,8 @@ extension LlvmEmitter {
     /// part's copy of another part's function (EmitPart.copies).
     fn linkage(_ function: String) -> LlvmLinkage {
         guard let unit = silModule?.unit else {
-            return .Internal
+            // One kept to be looked at is not LLVM's to drop.
+            return silModule?.kept.contains(function) == true ? LlvmEmitter.ownedLinkage : .Internal
         }
 
         if unit.copied.contains(function) || part?.copies.contains(function) == true {
@@ -925,9 +931,10 @@ extension LlvmEmitter {
         .structure([.pointer, .pointer, .i64, .pointer, .pointer, .i64, .i64, .pointer, .pointer, .array(type.vTable.count, .pointer)])
 
     /// The function that destroys a value of the type in memory, given its
-    /// address; or none for a trivial one.
+    /// address; or none for one that is bits alone, an inline array of
+    /// numbers among them.
     fn elementDestroyerName(_ type: SilType) -> String? {
-        if type.isTrivial {
+        if SilType.isBitwise(type) {
             return none
         }
 

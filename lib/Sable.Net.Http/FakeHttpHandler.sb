@@ -9,7 +9,12 @@ import Sable.Time
 union FakeAnswer {
     Respond(HttpStatus, HttpHeaders, U8[])
     Fail(HttpError)
-    Compute((HttpRequest) -> HttpResponse)
+    Compute(@Sendable (HttpRequest) -> HttpResponse)
+}
+
+/// What a request is asked to fit, whichever thread sends it.
+struct FakeTest {
+    let run: @Sendable (HttpRequest) -> Bool
 }
 
 /// An answer set up, the requests it is for, and whether it is used once.
@@ -18,11 +23,11 @@ struct FakeRoute {
     let url: String?
     let answer: FakeAnswer
     let once: Bool
-    var test: ((HttpRequest) -> Bool)? = none
+    var test: FakeTest? = none
 
     fn matches(_ request: HttpRequest) -> Bool {
         if let fits = test {
-            if !fits(request) {
+            if !fits.run(request) {
                 return false
             }
         }
@@ -81,7 +86,8 @@ public final class FakeHttpHandler: HttpHandler {
             copies.append(FakeHttpHandler.replayed(request))
         }
 
-        return copies
+        // Each with a body of its own.
+        return unsafe { copies }
     }
 
     /// The response of the status, fields and bytes for the next request
@@ -139,7 +145,7 @@ public final class FakeHttpHandler: HttpHandler {
     /// assert(try! await client.get("https://example.com/").status == .forbidden)
     /// ```
     public fn respond(when test: @escaping @Sendable (HttpRequest) -> Bool, always: Bool = false, _ make: @escaping @Sendable (HttpRequest) -> HttpResponse) {
-        let route = FakeRoute(method: none, url: none, answer: .Compute(make), once: !always, test: test)
+        let route = FakeRoute(method: none, url: none, answer: .Compute(make), once: !always, test: FakeTest { run: test })
         routes.withLock { $0.append(route) }
     }
 
@@ -161,7 +167,7 @@ public final class FakeHttpHandler: HttpHandler {
             kept.body = HttpBody(bytes: try await body.bytes(), contentType: body.contentType)
         }
 
-        sent.withLock { $0.append(kept) }
+        sent.withLock { $0.append(unsafe { FakeHttpHandler.replayed(kept) }) }
         let chosen: FakeAnswer? = routes.withLock { all in
             // Those used once first, in order; then those always used.
             var at = -1

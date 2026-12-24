@@ -73,7 +73,7 @@ struct Visibility {
                     return true
                 }
 
-                return unit === fileScope.moduleSymbol
+                return ModuleSymbol.areOne(unit, fileScope.moduleSymbol)
             }
             case .Private => {
                 // At the top level the enclosing declaration is the file. A test
@@ -105,6 +105,10 @@ struct Visibility {
             return true
         }
 
+        if home.sessionEntry > 0 && scope.moduleSymbol.sessionEntry > 0 {
+            return accessibility != .Private && scope.importedModules.contains(where: { $0 === home })
+        }
+
         if accessibility == .Internal || accessibility == .Private || accessibility == .Package && !Visibility.sharesPackage(ext.file, scope.tree) {
             return false
         }
@@ -119,6 +123,12 @@ struct Visibility {
     static fn sees(_ file: SourceFile?, _ member: Symbol, _ accessibility: Accessibility, of home: ModuleSymbol) -> Bool {
         guard let from = file else {
             return true
+        }
+
+        // An entry of a session may give a type what an earlier one did: its
+        // own is meant from then on (ownOf).
+        if home.sessionEntry > 0 && from.workspace == SourceFile.session && from.moduleName != home.name && member.containingSymbol is ExtensionSymbol {
+            return false
         }
 
         // A type's cases are as visible as it is.
@@ -156,7 +166,8 @@ struct Visibility {
     }
 
     /// Of two rivals, the one this file's own module gives, as a module's
-    /// own declaration of a name is taken before an import's.
+    /// own declaration of a name is taken before an import's; and of two
+    /// entries of a session, the later's.
     static fn ownOf(_ first: Symbol, _ second: Symbol, _ scope: FileScope?) -> Symbol? {
         guard Visibility.areRivals(first, second), let file = scope else {
             return none
@@ -166,7 +177,12 @@ struct Visibility {
             return first
         }
 
-        return Visibility.giverOf(second) === file.moduleSymbol ? second : none
+        if Visibility.giverOf(second) === file.moduleSymbol {
+            return second
+        }
+
+        let (a, b) = (Visibility.giverOf(first)?.sessionEntry ?? 0, Visibility.giverOf(second)?.sessionEntry ?? 0)
+        return a > 0 && b > 0 ? a > b ? first : second : none
     }
 
     /// Two of what a file's imports give a name, where that is of several
@@ -207,6 +223,10 @@ struct Visibility {
     /// Whether an import would show a file a member that an extension of
     /// another module declares: one of a workspace is for its files alone.
     static fn importShows(_ member: Symbol, _ scope: FileScope?) -> Bool {
+        if let file = scope, file.moduleSymbol.sessionEntry > 0, let home = Visibility.moduleOf(member), home.sessionEntry > 0 {
+            return member.declaredAccessibility != .Private
+        }
+
         guard let file = scope, member.declaredAccessibility == .Package else {
             return member.declaredAccessibility == .Public
         }

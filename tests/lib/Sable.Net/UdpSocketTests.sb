@@ -4,9 +4,12 @@ module UdpSocketTests
 //     tools/stdlib-coverage.sh Sable.Net
 
 import NetSupport
+import Sable.Interop
 import Sable.IO
 import Sable.Net
+import Sable.Process
 import Sable.Testing
+import Sable.Text
 import Sable.Time
 
 fn loopback() throws(IoError) -> UdpSocket {
@@ -550,3 +553,106 @@ fn batchesOnAClosedSocketThrow() async throws {
         try await a.send([1, 2], sizes: [1, 1], to: SocketAddress(.v4Loopback, port: 9))
     }
 }
+
+@test
+fn aHopLimitIsOneToTwoHundredAndFiftyFive() throws {
+    let a = try loopback()
+    for hops in [-1, 0, 256] {
+        expectThrows(saying: IoError.InvalidInput(path: "a hop limit of \(hops)").description()) { try a.setHopLimit(hops) }
+    }
+
+    try a.setHopLimit(1)
+    try a.setHopLimit(255)
+    assertEqual(try a.hopLimit(), 255)
+}
+
+@test(arguments: [false, true])
+fn aDualStackSocketMarksWhatItSendsToIpv4(_ connected: Bool) async throws {
+    let receiver = try loopback()
+    let sender = try? UdpSocket.bind(SocketAddress(.v6Any, port: 0), dualStack: true)
+    let marks = sender != none && (try? sender!.setEcn(.Ect0)) != none && (try? receiver.setEcn(.NotEct)) != none
+    try skip(if: !marks, "the system has no dual stack, or cannot mark datagrams for ECN")
+    let to = SocketAddress(IpAddress(high: 0, low: 0xFFFF_7F00_0001), port: receiver.localAddress.port)
+    if connected {
+        try sender!.connect(to: to)
+        try await sender!.send([1, 2, 3])
+    } else {
+        try await sender!.send([1, 2, 3], to: to)
+    }
+
+    let got = try await receiver.receive()
+    assertEqual(got.bytes, [1, 2, 3])
+    expect(got.ecn == .Ect0)
+}
+
+#if os(linux)
+@extern("c", "getsockopt")
+unsafe fn socketOption(_ fd: CInt, _ level: CInt, _ name: CInt, _ value: RawPtr<CInt>, _ size: RawPtr<U32>) -> CInt
+
+// Whether a descriptor of this process has the option of IPv4's at the value.
+fn someSocketHas(_ option: CInt, _ value: CInt) -> Bool {
+    return unsafe {
+        let got = RawPtr<CInt>.allocate(count: 1)
+        let size = RawPtr<U32>.allocate(count: 1)
+        defer {
+            got.deallocate()
+            size.deallocate()
+        }
+
+        var found = false
+        for fd in 3..<1024 {
+            size.initialize(to: 4)
+            found = found || socketOption(CInt(fd), 0, option, got, size) == 0 && got.load() == value
+        }
+
+        found
+    }
+}
+
+@test
+fn aDualStackSocketsHopLimitsAreIpv4sToo() throws {
+    let socket = try? UdpSocket.bind(SocketAddress(.v6Any, port: 0), dualStack: true)
+    try skip(if: socket == none, "there is no IPv6")
+    try socket!.setHopLimit(173)
+    try socket!.setMulticastHopLimit(174)
+    // IP_TTL and IP_MULTICAST_TTL, by numbers no other test sets.
+    expect(someSocketHas(2, 173))
+    expect(someSocketHas(33, 174))
+}
+
+@test
+async fn aSocketIsMadeNonblockingAndClosedOnExec() throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let accepting = Task.spawn { try! await listener.accept() }
+    let client = try await TcpStream.connect(listener.localAddress, timeout: .seconds(10))
+    let server = await accepting.value
+    // The two ends and the listener, at least; other tests' may come and go.
+    let ours = try Directory.list("/proc/self/fd").filter { fd in
+        guard let to = try? File.readLink("/proc/self/fd/\(fd)") else {
+            return false
+        }
+
+        return "\(to)".hasPrefix("socket:")
+    }
+
+    expect(ours.count >= 3)
+    var checked = 0
+    for fd in ours {
+        if let about = try? File.read("/proc/self/fdinfo/\(fd)") {
+            let line = about.split("\n").first { $0.hasPrefix("flags:") }
+            if let flags = line {
+                let bits = try Int.parse("\(flags.split("\t").last!)", radix: 8)
+                // O_CLOEXEC and O_NONBLOCK.
+                assertEqual(bits & 0o2004000, 0o2004000)
+                checked += 1
+            }
+        }
+    }
+
+    expect(checked >= 3)
+    let child = try Process.run("sh", ["-c", "ls -l /proc/self/fd"])
+    expect(child.succeeded && !child.output.contains("socket:"))
+    server.close()
+    client.close()
+}
+#endif

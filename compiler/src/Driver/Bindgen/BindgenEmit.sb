@@ -11,6 +11,15 @@ import Sable.Collections
 import Sable.IO
 import Sable.Text
 
+/// A bit-field: the bit of its struct it starts at, how many it has, and the
+/// bytes of the type it is declared of.
+struct BitField {
+    let node: ClangNode
+    let offset: Int
+    let width: Int
+    let bytes: Int
+}
+
 extension Bindgen {
     /// A union: storage as large and as aligned as C's — of floats when
     /// every member is floats of one kind, as C passes it then — and a
@@ -101,50 +110,22 @@ extension Bindgen {
     static fn bitWidth(_ field: ClangNode) -> Int => (try? Int.parse(Bindgen.firstValue(field) ?? "0")) ?? 0
 
     /// The bytes of the type a bit-field is declared of.
-    static fn bitFieldBytes(_ field: ClangNode, _ context: BindgenContext) -> Int => Bindgen.layout(Bindgen.strip(Bindgen.qualType(field)), context, 0).size
+    static fn bitFieldBytes(_ field: ClangNode, _ context: BindgenContext) -> Int => Bindgen.layout(Bindgen.strip(Bindgen.qualType(field)), context, 0).size.max(other: 1)
 
-    /// A run of bit-fields as the units C packs them in: each unit's type,
-    /// and each field's offset and width in it. The run is 'start' bytes
-    /// into its struct. One of no width ('int :0') ends its unit, and what
-    /// follows starts at a multiple of its type's size: where the next unit
-    /// would not by itself, units of no field, a byte each, come between.
-    static fn bitUnits(_ run: ClangNode[], _ context: BindgenContext, at start: Int) -> (String, (ClangNode, Int, Int)[])[] {
-        var units: (String, (ClangNode, Int, Int)[])[] = []
-        var used = Int.max
-        var bits = 0
-        var end = start
-        let empty: (ClangNode, Int, Int)[] = []
-        for i in 0..<run.count {
-            let field = run[i]
-            let width = Bindgen.bitWidth(field)
-            let bytes = Bindgen.bitFieldBytes(field, context)
-            if width == 0 {
-                // Microsoft's compiler passes over one that follows no bit-field.
-                if NativeTarget.host.platform == .Windows && (i == 0 || Bindgen.bitWidth(run[i - 1]) == 0) {
-                    continue
-                }
-
-                bits = 0
-                while end % bytes != 0 {
-                    units.append(("U8", empty))
-                    end += 1
-                }
-
-                continue
+    /// The bytes of the integer that holds a run's bits from the byte
+    /// 'first' on: the largest type that one of the run's fields there is
+    /// declared of, or a part of it where C has something else in its bytes.
+    /// It ends at 'limit', what follows the run, and is aligned to its size,
+    /// no more than the struct is.
+    static fn unitBytes(_ run: BitField[], from first: Int, limit: Int, align: Int) -> Int {
+        for bytes in [8, 4, 2] {
+            if first % bytes == 0 && first + bytes <= limit && bytes <= align
+                && run.contains(where: { $0.bytes >= bytes && $0.offset < (first + bytes) * 8 && $0.offset + $0.width > first * 8 }) {
+                return bytes
             }
-
-            if bytes * 8 != bits || used &+ width > bits {
-                bits = bytes * 8
-                used = 0
-                units.append(("U\(bits)", empty))
-                end = Bindgen.round(end, bytes) + bytes
-            }
-
-            units[units.count - 1].1.append((field, used, width))
-            used += width
         }
 
-        return units
+        return 1
     }
 
     /// A union's bit-fields, each from the union's first bit: a view of the
@@ -179,7 +160,8 @@ extension Bindgen {
             let member = Bindgen.identifier(given)
             let type = Bindgen.bitFieldType(field, unit, context, unbindable)
             body.append("\n    public init(\(member): \(type)) {\n        storage = \(zero)\n        self.\(member) = \(member)\n    }\n")
-            Bindgen.bitField(body, field, view, unit, 0, Bindgen.bitWidth(field), context, unbindable)
+            let bytes = Bindgen.bitFieldBytes(field, context)
+            Bindgen.bitField(body, BitField(node: field, offset: 0, width: Bindgen.bitWidth(field), bytes: bytes), [(name: view, at: 0, bytes: bytes)], context, unbindable)
         }
     }
 
@@ -190,34 +172,56 @@ extension Bindgen {
         return context.kinds[declared] != none || context.named[declared] != none || context.scalars[declared] != none ? unit : declared
     }
 
-    /// A bit-field's property: its bits of the unit, as the integer it is declared.
-    static fn bitField(_ accessors: TextBuilder, _ field: ClangNode, _ storage: String, _ unit: String, _ offset: Int, _ width: Int, _ context: BindgenContext, _ unbindable: [String: String]) {
-        let given = Bindgen.nameOf(field)
+    /// A bit-field's property, as the integer it is declared: its bits of
+    /// the unit it is in, or of each unit it crosses.
+    static fn bitField(_ accessors: TextBuilder, _ field: BitField, _ units: (name: String, at: Int, bytes: Int)[], _ context: BindgenContext, _ unbindable: [String: String]) {
+        let given = Bindgen.nameOf(field.node)
         if given.isEmpty {
             return // padding
         }
 
+        let ones = { (count: Int) in count == 64 ? U64.max : (1 << (count as U64)) &- 1 }
+        var parts: (storage: String, bits: Int, low: Int, count: Int, from: Int)[] = []
+        for unit in units {
+            let low = field.offset.max(other: unit.at * 8)
+            let high = (field.offset + field.width).min(other: (unit.at + unit.bytes) * 8)
+            if low < high {
+                parts.append((storage: unit.name, bits: unit.bytes * 8, low: low - unit.at * 8, count: high - low, from: low - field.offset))
+            }
+        }
+
         let name = Bindgen.identifier(given)
-        let type = Bindgen.bitFieldType(field, unit, context, unbindable)
-        let bits = (try? Int.parse(Lexer.slice(unit, 1, unit.utf8Count))) ?? 0
-        let all = bits == 64 ? U64.max : (1 << (bits as U64)) &- 1
-        let ones = width == 64 ? U64.max : (1 << (width as U64)) &- 1
-        let mask = "\(ones)"
-        let keep = "\(all & ~(ones << (offset as U64)))"
-        let signed = type == "CInt" || type == "CShort" || type == "CLong" || type == "CLongLong" || type == "CSignedChar" || type == "I8" || type == "I16" || type == "I32" || type == "I64"
-        let get = signed
-            ? ".truncating(I\(bits).truncating(\(storage) << \(bits - offset - width)) >> \(bits - width))"
-            : ".truncating((\(storage) >> \(offset)) & \(mask))"
-        accessors.append("""
+        let whole = "U\(field.bytes * 8)"
+        let type = Bindgen.bitFieldType(field.node, whole, context, unbindable)
+        let signed = type == "CInt" || type == "CShort" || type == "CLong" || type == "CLongLong" || type == "CSignedChar" || type == "CChar" || type == "I8" || type == "I16" || type == "I32" || type == "I64"
+        var get = ""
+        var value = "newValue"
+        var sets = ""
+        if parts.count == 1 {
+            let part = parts[0]
+            get = signed
+                ? ".truncating(I\(part.bits).truncating(\(part.storage) << \(part.bits - part.low - part.count)) >> \(part.bits - part.count))"
+                : "(\(part.storage) >> \(part.low)) & \(ones(part.count))"
+        } else {
+            let bits = field.bytes * 8
+            let all = parts.map({ "\(whole).truncating((\($0.storage) >> \($0.low)) & \(ones($0.count))) << \($0.from)" }).joined(separator: " | ")
+            get = signed ? ".truncating(I\(bits).truncating((\(all)) << \(bits - field.width)) >> \(bits - field.width))" : all
+            sets = "            let value = \(type == "Bool" ? "newValue ? 1 as \(whole) : 0" : "\(whole).truncating(newValue)")\n"
+            value = "value"
+        }
 
-                public var \(name): \(type) {
-                    get => \(get)
-                    set {
-                        \(storage) = (\(storage) & \(keep)) | ((\(unit).truncating(newValue) & \(mask)) << \(offset))
-                    }
-                }
+        if !signed {
+            get = type == "Bool" ? "(\(get)) != 0" : ".truncating(\(get))"
+        }
 
-            """)
+        for part in parts {
+            let keep = ones(part.bits) & ~(ones(part.count) << (part.low as U64))
+            let from = part.from == 0 ? value : "\(value) >> \(part.from)"
+            let stored = type == "Bool" && parts.count == 1 ? "(newValue ? 1 : 0)" : "(U\(part.bits).truncating(\(from)) & \(ones(part.count)))"
+            sets += "            \(part.storage) = (\(part.storage) & \(keep)) | (\(stored) << \(part.low))\n"
+        }
+
+        accessors.append("\n    public var \(name): \(type) {\n        get => \(get)\n        set {\n\(sets)        }\n    }\n")
     }
 
     /// A library's table ('--dynamic'): each of its functions, looked up

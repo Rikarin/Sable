@@ -40,6 +40,35 @@ extension SilGen {
         return protocols
     }
 
+    /// The protocols an existential's layout holds the tables of, an instance
+    /// of a generic one with its arguments. None where two of them are
+    /// instances of one protocol, which code that opens the existential does
+    /// not tell apart.
+    fn heldProtocols(_ layout: StructType) -> NamedTypeSymbol[]? {
+        guard let protocols = layoutProtocols[layout.name], (0..<protocols.count).allSatisfy({ i in
+            !(0..<i).contains(where: { protocols[$0].originalDefinition === protocols[i].originalDefinition })
+        }) else {
+            return none
+        }
+
+        return protocols
+    }
+
+    /// Whether a requirement of an instance of a generic protocol gives a
+    /// value of the type that conforms, or one made of it, which a call
+    /// through its existential boxes by the type's boxer.
+    fn givesItself(_ protocolType: NamedTypeSymbol) -> Bool {
+        return protocolType.isConstructed && SilGen.protocolClosure([protocolType.originalDefinition]).contains(where: { each in
+            genericRequirements(each).contains(where: { requirement in
+                if let function = requirement.member as? FunctionSymbol {
+                    return FunctionLowering.opensForResult(function, function.returnType, none)
+                }
+
+                return (requirement.member as? FieldSymbol).map({ FunctionLowering.opensForResult($0, $0.type, none) }) ?? false
+            })
+        })
+    }
+
     /// The witness table of a type's conformance to a protocol (#299), made
     /// the first time anything needs it: an existential, a cast, a call of
     /// generic code. Its entries are the protocol's requirements in the
@@ -276,14 +305,14 @@ extension SilGen {
     /// witness traps ('trapWitness'): generic over parameters of their own,
     /// met by a member that cannot be compiled once. (A static one or an
     /// initialiser is reached through a metatype, not a value boxed.)
-    fn trappingWitnesses(_ table: SilWitnessTable, _ protocolType: NamedTypeSymbol) -> String[] {
-        var found: String[] = []
+    fn trappingWitnesses(_ table: SilWitnessTable, _ protocolType: NamedTypeSymbol) -> (text: String, requirement: FunctionSymbol)[] {
+        var found: (text: String, requirement: FunctionSymbol)[] = []
         let requirements = genericRequirements(protocolType)
         var i = 0
         while i < table.entries.count && i < requirements.count {
             if let witness = table.entries[i].function, witness.hasPrefix("$generic$witness$trap$"), let member = requirements[i].member as? FunctionSymbol, !member.isStatic,
                 member.functionKind != .Initializer {
-                found.append("'\(requirements[i].member.name)' of '\(protocolType.originalDefinition.toDisplayString())'")
+                found.append((text: "'\(member.name)' of '\(protocolType.originalDefinition.toDisplayString())'", requirement: member))
             }
 
             i += 1
@@ -301,7 +330,7 @@ extension SilGen {
             let instance = TypeSubstitution.forType(protocolType).apply(refined) as! NamedTypeSymbol
             if let baseTable = silModule.findWitnessTable(table.conformer, name) {
                 for each in trappingWitnesses(baseTable, instance) {
-                    if !found.contains(each) {
+                    if !found.contains(where: { $0.text == each.text }) {
                         found.append(each)
                     }
                 }
@@ -334,7 +363,22 @@ extension SilGen {
             return
         }
 
-        let message = "'\(concrete.toDisplayString())' cannot be used as 'any \(protocolType.toDisplayString())': \(traps.joined(separator: ", ")) is copied for each type, and cannot be compiled once as a call through an existential needs"
+        let message = "'\(concrete.toDisplayString())' cannot be used as 'any \(protocolType.toDisplayString())': \(traps.map({ $0.text }).joined(separator: ", ")) is copied for each type, and cannot be compiled once as a call through an existential needs"
+
+        // What in the member that meets it is the reason, where it is.
+        var reasons: DiagnosticLocation[] = []
+        for trap in traps {
+            if let met = implementationOf(concrete, trap.requirement), let refused = refusedNodes[met] {
+                reasons.append(.at(refused, "code compiled once for every type cannot do this yet"))
+            }
+        }
+
+        fn explained(_ given: SableDiagnostic) -> SableDiagnostic {
+            var diagnostic = given
+            diagnostic.related.append(contentsOf: reasons)
+            return diagnostic
+        }
+
         let held = diagnosticBag.suppressedErrors
         if let named = concrete as? NamedTypeSymbol, let location = named.originalDefinition.location {
             var anchor: SyntaxNode? = none
@@ -342,9 +386,9 @@ extension SilGen {
                 anchor = named.originalDefinition.declarations[0]
             }
 
-            addAnchored(.error(.ERR_WitnessNotCompiledOnce, location, message), anchor)
+            addAnchored(explained(.error(.ERR_WitnessNotCompiledOnce, location, message)), anchor)
         } else {
-            diagnosticBag.error(.ERR_WitnessNotCompiledOnce, at.span, message)
+            diagnosticBag.add(explained(.error(.ERR_WitnessNotCompiledOnce, at.span, message)))
         }
 
         // Held back where lowering only tries something: said again where
@@ -390,6 +434,10 @@ extension SilGen {
         describable(concrete, value, at)
 
         let described = metadataType(concrete, value)
+        if layoutProtocolsOf(layout).contains(where: { givesItself($0) }) {
+            boxer(described)
+        }
+
         if concrete is NamedTypeSymbol || concrete is ArrayTypeSymbol || concrete is OptionalTypeSymbol, boxedTypes[described] == none {
             boxedTypes[described] = concrete
             let targets = castTargets
@@ -428,6 +476,8 @@ extension SilGen {
         if value == .object {
             boxesAnObject()
         }
+
+        givesArray(concrete, value)
 
         // By what its metadata is of: a '@flags' enum is no 'Int' (#1652).
         if boxedToDescribeSeen.insert(metadataType(concrete, value)) {

@@ -17,8 +17,7 @@ final class ZipBuilder {
 
     /// The entry begun, if one is, and what it is compressed by.
     var current: ZipRecord?
-    var deflating: DeflateEncoder?
-    var packing: ZstdEncoder?
+    var packing: ZipPacking
     var crc: Crc32
 
     /// What encrypts the entry begun, where it is encrypted.
@@ -29,8 +28,7 @@ final class ZipBuilder {
         records = []
         position = 0
         current = none
-        deflating = none
-        packing = none
+        packing = .Stored
         crc = Crc32()
         sealing = none
         isFinished = false
@@ -50,8 +48,10 @@ final class ZipBuilder {
             throw ZipBuilder.invalid(name)
         }
 
-        if case .Other(_) = options.method {
-            throw .Unsupported(what: "a zip entry compressed by another method")
+        match options.method {
+            case .Deflate64 => { throw .Unsupported(what: "a zip entry written by Deflate64, which is only read") }
+            case .Other(_)  => { throw .Unsupported(what: "a zip entry compressed by another method") }
+            default         => { }
         }
 
         if options.password != none && options.encryption == .ZipCrypto {
@@ -64,7 +64,8 @@ final class ZipBuilder {
         return ZipRecord(
             name: bytes,
             comment: comment,
-            flags: 0x800,
+            // And LZMA's stream ends with its marker, as bit 1 says.
+            flags: options.method == .Lzma ? 0x802 : 0x800,
             method: options.method.number,
             time: ZipFormat.dosTime(modified),
             seconds: seconds >= -2_147_483_648 && seconds <= 2_147_483_647 ? I32(seconds) : none,
@@ -81,7 +82,10 @@ final class ZipBuilder {
     fn compressed(_ bytes: U8[:], _ options: ZipOptions) -> U8[] {
         return match options.method {
             case .Deflate => Deflate.compress(bytes, level: options.level ?? 6)
+            case .Bzip2   => Bzip2.compress(bytes, level: options.level ?? 9)
+            case .Lzma    => ZipPacking.lzma(Lzma.compress(bytes, level: options.level ?? 6))
             case .Zstd    => Zstd.compress(bytes, level: options.level ?? 3)
+            case .Xz      => Xz.compress(bytes, level: options.level ?? 6)
             case _        => []
         }
     }
@@ -95,7 +99,11 @@ final class ZipBuilder {
         made.size = bytes.count
         let packed = self.compressed(bytes, options)
         let isStored = options.method == .Store || packed.count >= bytes.count
-        made.method = isStored ? 0 : made.method
+        if isStored {
+            made.method = 0
+            made.flags = made.flags & ~2
+        }
+
         made.compressedSize = isStored ? bytes.count : packed.count
         made.isLarge = made.size >= ZipRecord.wide
         var output = ByteBuffer()
@@ -144,8 +152,7 @@ final class ZipBuilder {
         made.flags = made.flags | 8
         made.isLarge = options.isLarge
         crc = Crc32()
-        deflating = options.method == .Deflate ? DeflateEncoder(level: options.level ?? 6) : none
-        packing = options.method == .Zstd ? ZstdEncoder(level: options.level ?? 3) : none
+        packing = .of(options)
         sealing = none
         var output = ByteBuffer()
         if let password = options.password {
@@ -171,14 +178,7 @@ final class ZipBuilder {
         crc.update(bytes)
         made.size += bytes.count
         var output = ByteBuffer()
-        if let encoder = deflating {
-            encoder.compress(bytes, into: &output)
-        } else if let encoder = packing {
-            encoder.compress(bytes, into: &output)
-        } else {
-            output.write(bytes: bytes)
-        }
-
+        packing.compress(bytes, into: &output)
         self.encrypt(&output)
         return try self.added(&made, &output)
     }
@@ -188,12 +188,7 @@ final class ZipBuilder {
         precondition(current != none, "the end of no entry")
         var made = current!
         var output = ByteBuffer()
-        if let encoder = deflating {
-            encoder.finish(into: &output)
-        } else if let encoder = packing {
-            encoder.finish(into: &output)
-        }
-
+        packing.finish(into: &output)
         self.encrypt(&output)
         if let cipher = sealing {
             output.write(bytes: cipher.code())
@@ -207,8 +202,7 @@ final class ZipBuilder {
         all.append(contentsOf: after.bytes)
         records.append(made)
         current = none
-        deflating = none
-        packing = none
+        packing = .Stored
         sealing = none
         return all
     }

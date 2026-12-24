@@ -4914,7 +4914,15 @@ provider.withScope { scope in
   compiled, for the uses there are.
 - **Sharing.** A singleton's service is Sendable, so a provider is; a scope is
   not, and what is scoped or transient need not be. Two threads that want one
-  singleton wait for one of them to make it.
+  singleton wait for one of them to make it. A generic `@injectable(.Singleton)`
+  is registered for every type it is asked for as, so it is Sendable whatever
+  its type arguments are (S3232), those its constraints allow. A container
+  keeps each singleton in a `SingletonCell`, which is of a Sendable type only,
+  so that what its generator cannot tell the compiler still refuses. In a collection,
+  `addSingleton` takes only a Sendable service, a `ServiceDescriptor` whose
+  lifetime is `.Singleton` traps for one that is not, and
+  `addSingleton(open:)` is `unsafe`, as nothing says of a type made as the
+  program runs whether it is Sendable (#2990).
 - **Disposal.** A scope disposes what it made (`Disposable`,
   `AsyncDisposable`), the last first, and then lets go of what it held, as its
   closure ends; the provider its singletons. A container's `withScope` waits

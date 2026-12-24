@@ -6242,7 +6242,12 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   servers, containers and CI have no more; elsewhere
   `CryptoError.Unavailable`. `SecretStore.persistence` says which:
   `Permanent`, `Session` or none. What the keyring has from before is read
-  still, until it is saved again.
+  still, until it is saved again. Windows and the keyring name a secret by one
+  text, service/account, in which every byte of the two but `a-z`, `0-9`, `.`,
+  `_`, `-` and `@` is `%xx`: a slash within a name is no other pair's, and
+  Credential Manager, which compares names without regard to case, is given no
+  upper case. The credential's user is the account as it is, and a credential
+  of another user is not read. A failure carries the system's code.
 - **The Secret Service** is asked over D-Bus by a client of the module's own
   (`SessionBus.sb`, `SecretService.sb`), neither libsecret nor libdbus: a
   Unix socket waited on with a limit (`runtime/keystore.c`), the EXTERNAL

@@ -63,4 +63,55 @@ fn aChildOfAnotherUsersIsNotSignalled() async throws {
     expect(done.succeeded, done.errors)
 }
 
+// ---- No more files to open --------------------------------------------------------
+
+@extern("c", "setrlimit")
+unsafe fn setLimit(_ which: CInt, _ limit: Int) -> CInt
+
+// The most files this program may have open: fewer than it has, no more are.
+fn limitFiles(to most: Int) {
+    #if os(linux)
+    let files: CInt = 7
+    #else
+    let files: CInt = 8
+    #endif
+    var limit = [U64(most), 256]
+    let done = limit.withMutablePointer { start in
+        unsafe {
+            return setLimit(files, start.address)
+        }
+    }
+
+    require(done == 0)
+}
+
+@MainActor
+fn endOnMain(_ child: Child) async -> Bool {
+    return child.kill()
+}
+
+// A wait with nothing to be told by suspends all the same, and the main
+// actor's other tasks run: here the one that ends the child (#1969). The
+// child has no pipes, so that the wait is the first to need the reactor.
+@MainActor
+@test(timeout: .minutes(1), skip(if: interpreted(), "no program to run again: the interpreter"))
+fn aWaitWithNoDescriptorLeftLetsOthersRun() async throws {
+    if isTheProgram() {
+        let child = try Command("sleep").argument("600").spawn()
+        limitFiles(to: 0)
+        let ending = Task.spawn { await endOnMain(child) }
+        let status = try await child.wait()
+        limitFiles(to: 256)
+        expect(await ending.value)
+        expect(status == ExitStatus(signal: .Kill))
+        return
+    }
+
+    let done = try await Command(Runtime.executablePath())
+        .arguments(["--run-test", "PosixTests.aWaitWithNoDescriptorLeftLetsOthersRun"])
+        .environment("SABLE_TEST_AGAIN", "1")
+        .output()
+    expect(done.succeeded, done.errors)
+}
+
 #endif

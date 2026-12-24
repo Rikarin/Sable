@@ -352,12 +352,15 @@ int64_t sable_process_exit_code(int64_t handle, bool signal) {
 }
 
 // An event of its ending, for one task to wait for, and the caller to
-// close: 0 when it has ended.
+// close: 0 when it has ended, -1 where the system has none to give (this
+// program may open no more, and the reactor is not open yet).
 int64_t sable_process_exit_event(int64_t handle) {
     ChildProcess *child = child_of(handle);
     mutex_lock(&child->lock);
     int64_t event = child->ended ? 0 : io_event_open(false);
-    if (event != 0) {
+    if (event == 0 && !child->ended) {
+        event = -1;
+    } else if (event != 0) {
         // One closed since names nothing, and its place is free again.
         int64_t n = 0;
         for (int64_t i = 0; i < child->event_count; i++) {

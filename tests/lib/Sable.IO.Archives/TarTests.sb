@@ -603,3 +603,86 @@ fn entriesAreReadIntoABufferOfAnySize(_ size: Int) throws {
     expect((try readInto(&reader, size)) == bytes(3))
     expect((try reader.next())?.name == none)
 }
+
+// ---- Numbers and records made to do harm -----------------------------------------
+
+/// The one entry of the archive, read asynchronously.
+fn firstAsync(_ bytes: U8[]) async throws(IoError) -> TarEntry? {
+    let pipe = Pipe(pauseWriterThreshold: 1 << 24)
+    try await pipe.writer.write(bytes)
+    await pipe.writer.complete()
+    return try await AsyncTarReader(pipe.reader).next()
+}
+
+/// An archive of an entry whose record says its time so.
+fn withTime(_ text: String) -> U8[] {
+    return archive { writer throws(IoError) in
+        var entry = TarEntry("x")
+        entry.attributes = ["mtime": text]
+        try writer.add(entry)
+    }
+}
+
+@test(arguments: [("-9223372036854775808", Int.min, 0), ("-9223372036854775808.0", Int.min, 0), ("-9223372036854775807.5", Int.min, 500_000_000), ("9223372036854775807", Int.max, 0), ("9223372036854775807.999999999", Int.max, 999_999_999)])
+fn theFirstAndLastTimesAreRead(_ text: String, _ seconds: Int, _ nanoseconds: Int) async throws {
+    let time = UtcDateTime { secondsSinceEpoch: seconds, nanosecond: nanoseconds }
+    let made = withTime(text)
+    expect(try entries(made)[0].0.modified == time)
+    expect((try await firstAsync(made))!.modified == time)
+    // And written as they are read.
+    let again = archive { writer throws(IoError) in
+        var entry = TarEntry("x")
+        entry.modified = time
+        try writer.add(entry)
+    }
+
+    expect(try entries(again)[0].0.modified == time)
+}
+
+@test(arguments: ["-9223372036854775808.5", "-9223372036854775808.000000001", "-9223372036854775809", "9223372036854775808", "9223372036854775808.5"])
+fn aTimeThereIsNoneOfIsRefused(_ text: String) async {
+    let made = withTime(text)
+    let refused = "the tar archive is corrupt: a number in a pax record is none"
+    expectThrows(saying: refused) { _ = try entries(made) }
+    var said = ""
+    do {
+        _ = try await firstAsync(made)
+    } catch {
+        said = error.description()
+    }
+
+    expect(said == refused, said)
+}
+
+/// So many headers of records, of half a megabyte each and a keyword each,
+/// or the same one, for all entries or the next; then an entry.
+fn manyRecords(_ flag: U8, _ count: Int, sameKeyword: Bool) -> U8[] {
+    var all: U8[] = []
+    for i in 0..<count {
+        var one = archive { writer throws(IoError) in
+            var entry = TarEntry("x")
+            entry.attributes = [sameKeyword ? "k" : "k\(i)": "v".repeated(500_000)]
+            try writer.add(entry)
+        }
+
+        one[156] = flag
+        // Only the records, not the entry after them nor the end.
+        all.append(contentsOf: summed(one)[..<(512 + 500_224)])
+    }
+
+    all.append(contentsOf: archive { writer throws(IoError) in
+        try writer.add(TarEntry("x"))
+    })
+
+    return all
+}
+
+@test
+fn recordsTogetherAreNoMoreThanAMegabyte() throws {
+    expect(try entries(manyRecords(0x67, 2, sameKeyword: false)).count == 1)
+    // Those that take another's place are not more.
+    expect(try entries(manyRecords(0x67, 5, sameKeyword: true)).count == 1)
+    expectThrows(saying: "the tar archive is corrupt: every entry's records of more than a megabyte") { _ = try entries(manyRecords(0x67, 3, sameKeyword: false)) }
+    expect(try entries(manyRecords(0x78, 2, sameKeyword: false)).count == 1)
+    expectThrows(saying: "the tar archive is corrupt: an entry's records of more than a megabyte") { _ = try entries(manyRecords(0x78, 3, sameKeyword: false)) }
+}

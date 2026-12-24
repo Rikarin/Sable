@@ -129,17 +129,47 @@ static char *local_directory(bool any) {
     return strdup(path);
 }
 
+// The number of the group of the name, or IO_FAILED. Its record names every
+// member, which of a directory service's group are hundreds, so the room for
+// it grows while there is too little, to 1 MiB; it starts at 'room', of
+// which the tests give a few bytes, or for 0 at what the system says is
+// usual. Not static, for them (LocalStreamTests).
+#define GROUP_ROOM_MOST ((size_t)1 << 20)
+
+int64_t sable_ipc_group_id(const char *name, int64_t room) {
+    long usual = room > 0 ? (long)room : sysconf(_SC_GETGR_R_SIZE_MAX);
+    for (size_t size = usual > 0 ? (size_t)usual : 4096;; size *= 2) {
+        struct group entry, *found = NULL;
+        char *names = malloc(size);
+        if (names == NULL) {
+            return ipc_fail_with(ENOMEM);
+        }
+
+        int code;
+        do {
+            code = getgrnam_r(name, &entry, names, size, &found);
+        } while (code == EINTR);
+        int64_t id = code == 0 && found != NULL ? (int64_t)found->gr_gid : -1;
+        free(names);
+        if (id >= 0) {
+            return id;
+        }
+
+        // Too little room, which is no failure of the group's.
+        if (code != ERANGE || size >= GROUP_ROOM_MOST) {
+            return ipc_fail_with(code != 0 && code != ENOENT && code != ESRCH ? code : ENXIO);
+        }
+    }
+}
+
 static bool local_share(const char *path, const char *group) {
-    struct group entry, *found = NULL;
-    char room[4096];
-    int code = getgrnam_r(group, &entry, room, sizeof room, &found);
-    if (code != 0 || found == NULL) {
-        ipc_fail_with(code != 0 && code != ENOENT && code != ESRCH ? code : ENXIO);
+    int64_t id = sable_ipc_group_id(group, 0);
+    if (id < 0) {
         return false;
     }
 
     // Another's group, of which this user is no member: EPERM.
-    if (chown(path, (uid_t)-1, found->gr_gid) != 0 || chmod(path, 0660) != 0) {
+    if (chown(path, (uid_t)-1, (gid_t)id) != 0 || chmod(path, 0660) != 0) {
         ipc_fail();
         return false;
     }

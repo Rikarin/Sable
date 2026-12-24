@@ -1843,7 +1843,8 @@ public struct ConformanceChecker {
                 diagnostics
             )
 
-            if !ConformanceChecker.givesSelf(type, proto, site, requirement, requirement.returnType, candidate, candidate.returnType, diagnostics, requiredHere) {
+            if !ConformanceChecker.givesSelf(type, proto, site, requirement, requirement.returnType, candidate, candidate.returnType, diagnostics, requiredHere)
+                || !ConformanceChecker.takesSelf(type, proto, site, requirement, candidate, diagnostics, requiredHere) {
                 return
             }
 
@@ -2076,6 +2077,91 @@ public struct ConformanceChecker {
         let previous = diagnostics.anchoredAt(at.declarations.first)
         diagnostics.add(diagnostic)
         diagnostics.restore(previous)
+        return false
+    }
+
+    /// Whether what a class's member takes may be made of the class where
+    /// the requirement it meets says Self, which for a subclass is the
+    /// subclass. An object of the subclass is one of the class, but where
+    /// the member may put an object of the class into what is the
+    /// subclass's, the caller has it for one of the subclass (#2188): in an
+    /// 'inout' parameter, in a value of a generic type, or as what a closure
+    /// takes. Reported where it may.
+    static fn takesSelf(
+        _ type: NamedTypeSymbol,
+        _ proto: NamedTypeSymbol,
+        _ site: ConformanceSite,
+        _ requirement: FunctionSymbol,
+        _ candidate: FunctionSymbol,
+        _ diagnostics: Compiler.Syntax.DiagnosticBag,
+        _ requiredHere: () -> DiagnosticLocation?
+    ) -> Bool {
+        guard type.typeKind == .Class, let own = type.dynamicSelf, let conforming = proto.selfTypeParameter, ConformanceChecker.classOf(candidate) != none else {
+            return true
+        }
+
+        for i in 0..<requirement.parameters.count where i < candidate.parameters.count {
+            let required = requirement.parameters[i]
+            let given = candidate.parameters[i]
+            let isPlace = required.modifier == .InOut || required.modifier == .Out
+            if given.type.isError || !TypeSubstitution.mentions(required.type, conforming) || !isPlace && ConformanceChecker.mayTake(required.type, conforming)
+                || ConformanceChecker.selfWhere(required.type, conforming, type.dynamicSelves(own).apply(given.type), own) {
+                continue
+            }
+
+            let isInherited = ConformanceChecker.classOf(candidate) !== type.originalDefinition
+            let at = isInherited ? site.at : given
+            let modifier = required.modifier == .InOut ? "inout " : required.modifier == .Out ? "out " : ""
+            var diagnostic = SableDiagnostic.error(
+                .ERR_RequirementSignatureMismatch,
+                at.location ?? TextSpan(start: 0, length: 0),
+                "'\(site.name).\(candidate.name)' takes '\(modifier)\(given.type.toDisplayString())', and '\(proto.name).\(requirement.name)' requires "
+                + "'\(modifier)\(required.type.toDisplayString())': '\(site.name)' is not 'final', and for a subclass that is the subclass; make '\(site.name)' 'final'"
+            )
+            if let location = requiredHere() {
+                diagnostic.related.append(location)
+            }
+
+            diagnostic = QuickFixes.givesSelf(diagnostic, none, required.type.toDisplayString(), type)
+            let previous = diagnostics.anchoredAt(at.declarations.first)
+            diagnostics.add(diagnostic)
+            diagnostics.restore(previous)
+            return false
+        }
+
+        return true
+    }
+
+    /// Whether a value of a parameter's type, made of a subclass for Self,
+    /// is one made of the class: Self, its type, optional, in an array or a
+    /// tuple, or what a closure gives. A closure may take the class's type
+    /// for the subclass's: what is made of it is made as its own type says.
+    private static fn mayTake(_ type: TypeSymbol, _ conforming: TypeParameterSymbol) -> Bool {
+        if type === conforming || type is DependentMemberTypeSymbol || !TypeSubstitution.mentions(type, conforming) {
+            return true
+        }
+
+        if let metatype = type as? MetatypeTypeSymbol {
+            return ConformanceChecker.mayTake(metatype.instanceType, conforming)
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return ConformanceChecker.mayTake(optional.underlyingType, conforming)
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return ConformanceChecker.mayTake(array.elementType, conforming)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.allSatisfy { ConformanceChecker.mayTake($0, conforming) }
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            return ConformanceChecker.mayTake(function.returnType, conforming)
+                && function.parameterTypes.allSatisfy { !TypeSubstitution.mentions($0, conforming) || $0 is MetatypeTypeSymbol || $0 is DependentMemberTypeSymbol }
+        }
+
         return false
     }
 

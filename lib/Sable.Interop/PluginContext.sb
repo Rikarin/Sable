@@ -55,6 +55,13 @@ fn registeredImage(_ index: Int) -> Int
 /// same path or another that leads to it, fails (`PluginError.NotLoaded`)
 /// and leaves the first as it was, until the first is unloaded. Keep the
 /// context for as long as the plugin may be asked for.
+///
+/// Other threads may run on as a plugin is loaded or unloaded: an unload
+/// waits for one that is in a function of the plugin's that writes out,
+/// casts or boxes a value, and none may be loaded or unloaded from within
+/// such a function (`PluginError.Unsupported`). What is not counted among
+/// its objects is the program's to let go of first: no thread may be running
+/// the plugin's own functions, or using its types, as it is unloaded.
 public final class PluginContext {
     /// Where it was loaded from.
     public let path: FilePath
@@ -131,11 +138,16 @@ public final class PluginContext {
                 return found
             }
 
+            // Another plugin may be loaded or unloaded meanwhile: the
+            // indices stay of the types counted until the thread is unpinned.
+            Runtime.epochPin()
             for index in 0..<registeredCount() {
                 if registeredImage(index) == image {
                     found.append(registeredType(index))
                 }
             }
+
+            Runtime.epochUnpin()
 
             return found.sorted(by: { $0.name < $1.name })
         }
@@ -157,9 +169,14 @@ public final class PluginContext {
     /// Stops the plugin — destroys its globals and forgets its types — and
     /// lets its code go, unless some of its objects are alive: then it
     /// throws `PluginError.InUse`, and it stays loaded until an unload
-    /// finds none.
+    /// finds none. From within a plugin's own description, cast or boxing of
+    /// a value it throws `PluginError.Unsupported`, and does nothing.
     public fn unload() throws(PluginError) {
         let alive = pluginUnload(image)
+        if alive == -5 {
+            throw .Unsupported(reason: PluginContext.message())
+        }
+
         stopped = true
         if alive > 0 {
             let reason = PluginContext.message()

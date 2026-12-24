@@ -662,3 +662,259 @@ fn main() throws {
     print("b: \(try filter(b).apply("x"))")
     try b.unload()
 }
+//=== other-threads-run-on-as-plugins-are-loaded-and-unloaded
+//@ steps
+//@ view: stdout
+//@ timeout: 600
+// (#1865) What an image registers, its describers, boxers, tables and
+// callable types, is read by other threads as another is loaded and
+// unloaded. Tasks write out existentials, cast them and ask for callable
+// types, of the program's types, a set number of times each, while two
+// others load and unload a plugin each. A type of the module they share that
+// a plugin knows and the program does not write out by itself is written
+// out by the plugin's code or the runtime's.
+sable build one.sb --emit plugin --shared api.sb -o one.plugin | -
+sable build two.sb --emit plugin --shared api.sb -o two.plugin | -
+sable build host.sb -O2 --shared api.sb --plugin-host -o host | -
+$ ./host
+//--- api.sb
+module Api
+
+public protocol Filter {
+    fn apply(_ value: any Any) -> String
+}
+
+public struct Pair<T> {
+    public var a: T
+    public var b: T
+
+    public init(_ a: T, _ b: T) {
+        self.a = a
+        self.b = b
+    }
+}
+//--- one.sb
+module One
+
+import Api
+
+@reflectable(callable)
+public final class Upper: Filter {
+    public init() { }
+
+    public fn apply(_ value: any Any) -> String {
+        let pair: any Any = Pair([1], [2])
+        return "one \(value) \(pair)"
+    }
+}
+//--- two.sb
+module Two
+
+import Api
+
+@reflectable(callable)
+public final class Lower: Filter {
+    public init() { }
+
+    public fn apply(_ value: any Any) -> String {
+        let pair: any Any = Pair([[1]], [[2]])
+        return "two \(value) \(pair)"
+    }
+}
+//--- host.sb
+module Host
+
+import Api
+import Sable.Concurrency
+import Sable.Interop
+
+struct Own {
+    let n: Int
+}
+
+@reflectable(callable)
+struct Doubled: Filter {
+    public init() { }
+
+    public fn apply(_ value: any Any) -> String => "\(value)\(value)"
+}
+
+fn deep<T>(_ x: T, _ n: Int) -> String {
+    if n == 0 {
+        let boxed: any Any = Pair(x, x)
+        return "\(boxed) \(x)"
+    }
+
+    return deep([x], n - 1)
+}
+
+fn reading(_ times: Int) async -> Int {
+    let filters: Type = (any Filter).self
+    let own: Type = Doubled.self
+    var right = 0
+    for i in 0..<times {
+        let value: any Any = Own(n: i % 10)
+        let written = deep(1, i % 3)
+        if "\(value)" == "Own(n: \(i % 10))" && written.hasPrefix("Pair<") && value as? any Filter == none {
+            right += 1
+        }
+
+        // Not looked at: a plugin's may be gone by then.
+        if filters.callableSubtypes().isEmpty || own.callableMembers.count != 2 {
+            print("a callable type is missing")
+        }
+
+        if i % 64 == 0 {
+            await Task.yield()
+        }
+    }
+
+    return right
+}
+
+fn loading(_ path: String, _ times: Int) async -> String {
+    var last = ""
+    for _ in 0..<times {
+        do {
+            let plugin = try PluginContext.load(path)
+            for type in plugin.types {
+                let filter = try type.callable("init")!.call() as! any Filter
+                last = filter.apply(Own(n: 1))
+            }
+
+            var gone = false
+            while !gone {
+                do {
+                    try plugin.unload()
+                    gone = true
+                } catch .InUse(_, _) {
+                    await Task.yield()
+                }
+            }
+        } catch {
+            return "\(error)"
+        }
+
+        await Task.yield()
+    }
+
+    return last
+}
+
+@main
+fn main() async {
+    async let a = reading(4000)
+    async let b = reading(4000)
+    async let c = reading(4000)
+    async let one = loading("./one.plugin", 40)
+    async let two = loading("./two.plugin", 40)
+    print("\(await a) \(await b) \(await c)")
+    print(await one)
+    print(await two)
+}
+//=== a-plugin-is-not-unloaded-from-within-its-own-description
+//@ steps
+//@ view: stdout
+//@ timeout: 600
+// (#1865) An unload waits for the threads that are in a plugin's function
+// writing out a value: from within one it is refused, as is a load, with
+// nothing done. A plugin whose start traps, caught, leaves the program able
+// to load another, on another thread too.
+sable build plugin.sb --emit plugin --shared api.sb -o made.plugin | -
+sable build bad.sb --emit plugin --shared api.sb -o bad.plugin | -
+sable build host.sb --shared api.sb --plugin-host -o host | -
+$ ./host
+//--- api.sb
+module Api
+
+public protocol Said {
+    fn said() -> String
+}
+
+public protocol Filter {
+    fn apply(_ said: any Said) -> any Any
+}
+//--- plugin.sb
+module Made
+
+import Api
+
+struct Saying: Debug {
+    let said: any Said
+
+    fn debugDescription() -> String => "saying \(said.said())"
+}
+
+@reflectable(callable)
+public struct Upper: Filter {
+    public init() { }
+
+    public fn apply(_ said: any Said) -> any Any => Saying(said: said)
+}
+//--- bad.sb
+module Bad
+
+fn number(_ n: Int) -> Int => [1, 2][n]
+
+let bad: Int = number(5)
+
+fn main() {
+    print(bad)
+}
+//--- host.sb
+module Host
+
+import Api
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Interop
+
+struct Unloading: Said {
+    let plugin: PluginContext
+
+    fn said() -> String {
+        do {
+            try plugin.unload()
+            return "unloaded"
+        } catch {
+            return "[\(error.description())]"
+        }
+    }
+}
+
+struct Loading: Said {
+    fn said() -> String {
+        do {
+            _ = try PluginContext.load("./bad.plugin")
+            return "loaded"
+        } catch {
+            return "[\(error.description())]"
+        }
+    }
+}
+
+fn round() throws {
+    let plugin = try PluginContext.load("./made.plugin")
+    do {
+        let filter = try plugin.types[0].callable("init")!.call() as! any Filter
+        print("\(filter.apply(Unloading(plugin: plugin)))")
+        print("\(filter.apply(Loading()))")
+        print("loaded: \(plugin.isLoaded) \(plugin.types.count)")
+    }
+
+    try plugin.unload()
+    print("loaded: \(plugin.isLoaded)")
+}
+
+@main
+fn main() throws {
+    try round()
+    do {
+        _ = try Task.catchingPanic { try? PluginContext.load("./bad.plugin") }
+        print("started")
+    } catch {
+        print("its start trapped")
+    }
+
+    Thread.spawn { try! round() }.join()
+}

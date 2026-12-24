@@ -282,7 +282,7 @@ static uint64_t metadata_name_hash(const SableTypeMetadata *type) {
 // and writes its hash, then itself; a type whose slot is another's is
 // hashed each time. A slot is never given to another type, so the hash a
 // reader finds beside its type is that type's: one of an image let go is
-// left claimed (forget_image_hashes).
+// left claimed (forget_image_types).
 enum { METADATA_HASH_SLOTS = 1024 };
 
 typedef struct {
@@ -460,26 +460,60 @@ void *sable_opaque_held(void *value, const SableTypeMetadata *type) {
 // type's metadata, and found by it (or, across images, by the type's name).
 typedef SableString *(*SableDescriber)(void *value, const SableTypeMetadata *type);
 
-static struct {
-    const SableTypeMetadata *type;
-    SableDescriber describe;
-    int64_t image;
-} *describers;
-static int64_t describer_count, describer_capacity;
+// What an image registers of a type: a function for its values, of the
+// registry's own type. A plugin's is found and called with the thread
+// entered (objects.c), so that an unload waits for it to return.
+typedef void (*SableTypeFunction)(void);
 
-void sable_register_describer(const SableTypeMetadata *type, SableDescriber describe) {
-    if (describer_count == describer_capacity) {
-        describer_capacity = describer_capacity == 0 ? 32 : describer_capacity * 2;
-        describers = realloc(describers, (size_t)describer_capacity * sizeof *describers);
-        if (describers == NULL) {
-            sable_trap("out of memory");
+typedef struct SableTypeRecord {
+    int64_t image;
+    const SableTypeMetadata *type;
+    SableTypeFunction function;
+} SableTypeRecord;
+
+static SableRegistry describers = { NULL, sizeof(SableTypeRecord) };
+
+static void register_function(SableRegistry *registry, const SableTypeMetadata *type, SableTypeFunction function) {
+    registry_add(registry, &(SableTypeRecord){ .type = type, .function = function });
+}
+
+// The function of a type, by its record or, of another image's, by its
+// name; null where there is none. The thread stays 'entered' where it is a
+// plugin's, until function_done says that it has been called.
+static SableTypeFunction function_for(const SableRegistry *registry, const SableTypeMetadata *type, bool *entered) {
+    int64_t count;
+    registry_enter();
+    const SableTypeRecord *all = registry_read(registry, &count), *found = NULL;
+    for (int64_t i = 0; i < count; i++) {
+        if (all[i].type == type) {
+            found = &all[i];
+            break;
         }
     }
 
-    describers[describer_count].type = type;
-    describers[describer_count].describe = describe;
-    describers[describer_count].image = registering_image;
-    describer_count++;
+    for (int64_t i = 0; i < count && found == NULL; i++) {
+        if (sable_metadata_equal(all[i].type, type) && !image_leaves(all[i].image)) {
+            found = &all[i];
+        }
+    }
+
+    SableTypeFunction function = found == NULL ? NULL : found->function;
+    *entered = found != NULL && found->image != 0;
+    if (!*entered) {
+        registry_leave();
+    }
+
+    return function;
+}
+
+static inline void function_done(bool entered) {
+    if (__builtin_expect(entered, 0)) {
+        registry_leave();
+    }
+}
+
+void sable_register_describer(const SableTypeMetadata *type, SableDescriber describe) {
+    register_function(&describers, type, (SableTypeFunction)describe);
 }
 
 // A value of a type no image registered a describer for: one generic code
@@ -601,69 +635,31 @@ SableString *sable_opaque_debug_describe(void *value, const SableTypeMetadata *t
     return text;
 }
 
-static SableString *registered_describe(void *value, const SableTypeMetadata *type) {
-    for (int64_t i = 0; i < describer_count; i++) {
-        if (describers[i].type == type) {
-            return describers[i].describe(value, type);
-        }
-    }
-
-    for (int64_t i = 0; i < describer_count; i++) {
-        if (sable_metadata_equal(describers[i].type, type)) {
-            return describers[i].describe(value, type);
-        }
-    }
-
-    SableString *made = described_as_made(value, type, false);
-    if (made == NULL) {
+static SableString *described_by(const SableRegistry *registry, void *value, const SableTypeMetadata *type, bool debug) {
+    bool entered;
+    SableDescriber describe = (SableDescriber)function_for(registry, type, &entered);
+    SableString *text = describe != NULL ? describe(value, type) : described_as_made(value, type, debug);
+    function_done(entered);
+    if (text == NULL) {
         sable_trap("a value with no description");
     }
 
-    return made;
+    return text;
+}
+
+static SableString *registered_describe(void *value, const SableTypeMetadata *type) {
+    return described_by(&describers, value, type, false);
 }
 
 // The same for '"\(x:?)"': what writes a value out as Debug describes it.
-static struct {
-    const SableTypeMetadata *type;
-    SableDescriber describe;
-    int64_t image;
-} *debug_describers;
-static int64_t debug_describer_count, debug_describer_capacity;
+static SableRegistry debug_describers = { NULL, sizeof(SableTypeRecord) };
 
 void sable_register_debug_describer(const SableTypeMetadata *type, SableDescriber describe) {
-    if (debug_describer_count == debug_describer_capacity) {
-        debug_describer_capacity = debug_describer_capacity == 0 ? 16 : debug_describer_capacity * 2;
-        debug_describers = realloc(debug_describers, (size_t)debug_describer_capacity * sizeof *debug_describers);
-        if (debug_describers == NULL) {
-            sable_trap("out of memory");
-        }
-    }
-
-    debug_describers[debug_describer_count].type = type;
-    debug_describers[debug_describer_count].describe = describe;
-    debug_describers[debug_describer_count].image = registering_image;
-    debug_describer_count++;
+    register_function(&debug_describers, type, (SableTypeFunction)describe);
 }
 
 static SableString *registered_debug_describe(void *value, const SableTypeMetadata *type) {
-    for (int64_t i = 0; i < debug_describer_count; i++) {
-        if (debug_describers[i].type == type) {
-            return debug_describers[i].describe(value, type);
-        }
-    }
-
-    for (int64_t i = 0; i < debug_describer_count; i++) {
-        if (sable_metadata_equal(debug_describers[i].type, type)) {
-            return debug_describers[i].describe(value, type);
-        }
-    }
-
-    SableString *made = described_as_made(value, type, true);
-    if (made == NULL) {
-        sable_trap("a value with no description");
-    }
-
-    return made;
+    return described_by(&debug_describers, value, type, true);
 }
 
 int64_t sable_enum_tag(const void *value, const SableTypeMetadata *type);
@@ -678,44 +674,21 @@ static bool is_error_object(const SableTypeMetadata *type);
 // the call takes, is then destroyed.
 typedef void *(*SableErrorEraser)(void *value, const SableTypeMetadata *type);
 
-static struct {
-    const SableTypeMetadata *type;
-    SableErrorEraser erase;
-    int64_t image;
-} *erasers;
-static int64_t eraser_count, eraser_capacity;
+static SableRegistry erasers = { NULL, sizeof(SableTypeRecord) };
 
 void sable_register_error_eraser(const SableTypeMetadata *type, SableErrorEraser erase) {
-    if (eraser_count == eraser_capacity) {
-        eraser_capacity = eraser_capacity == 0 ? 16 : eraser_capacity * 2;
-        erasers = realloc(erasers, (size_t)eraser_capacity * sizeof *erasers);
-        if (erasers == NULL) {
-            sable_trap("out of memory");
-        }
-    }
-
-    erasers[eraser_count].type = type;
-    erasers[eraser_count].erase = erase;
-    erasers[eraser_count].image = registering_image;
-    eraser_count++;
+    register_function(&erasers, type, (SableTypeFunction)erase);
 }
 
-// The eraser of a type's errors, or null where no image made one; of a null
-// type, the one for a type made at run time (SilGen.madeErrorEraser).
-static SableErrorEraser error_eraser(const SableTypeMetadata *type) {
-    for (int64_t i = 0; i < eraser_count; i++) {
-        if (erasers[i].type == type) {
-            return erasers[i].erase;
-        }
-    }
-
-    for (int64_t i = 0; i < eraser_count; i++) {
-        if (sable_metadata_equal(erasers[i].type, type)) {
-            return erasers[i].erase;
-        }
-    }
-
-    return NULL;
+// The value boxed by its type's eraser, or null where no image made one; by
+// the one for a type made at run time (SilGen.madeErrorEraser), which is
+// registered of a null type.
+static void *erased_by(const SableTypeMetadata *registered, void *value, const SableTypeMetadata *type) {
+    bool entered;
+    SableErrorEraser erase = (SableErrorEraser)function_for(&erasers, registered, &entered);
+    void *boxed = erase == NULL ? NULL : erase(value, type);
+    function_done(entered);
+    return boxed;
 }
 
 void *sable_opaque_erase_error(void *value, const SableTypeMetadata *type) {
@@ -728,12 +701,11 @@ void *sable_opaque_erase_error(void *value, const SableTypeMetadata *type) {
         return sable_opaque_erase_error(sable_union_case_payload(value, type), sable_union_case_metadata(value, type));
     }
 
-    SableErrorEraser erase = error_eraser(type);
-    if (erase == NULL) {
+    void *boxed = erased_by(type, value, type);
+    if (boxed == NULL) {
         sable_trap("an error with no way to box it as 'any Error'");
     }
 
-    void *boxed = erase(value, type);
     type->witnesses->destroy(value, type);
     return boxed;
 }
@@ -758,18 +730,18 @@ static void *error_made(void *value, const SableTypeMetadata *type) {
     }
 
     for (const SableTypeMetadata *at = type; at != NULL; at = superclass_of(at)) {
-        SableErrorEraser erase = error_eraser(at);
-        if (erase != NULL) {
-            return erase(value, at);
+        void *boxed = erased_by(at, value, at);
+        if (boxed != NULL) {
+            return boxed;
         }
     }
 
-    SableErrorEraser erase = error_eraser(NULL);
-    if (erase == NULL) {
+    void *boxed = erased_by(NULL, value, type);
+    if (boxed == NULL) {
         sable_trap("an error with no way to box it as 'any Error'");
     }
 
-    return erase(value, type);
+    return boxed;
 }
 
 // What a box holds as an 'any Error' ('e as? any Error', #945), or null:
@@ -996,26 +968,10 @@ void sable_opaque_free(void *buffer) {
 // buffer let go.
 typedef void *(*SableBoxer)(void *value, const SableTypeMetadata *type);
 
-static struct {
-    const SableTypeMetadata *type;
-    SableBoxer box;
-    int64_t image;
-} *boxers;
-static int64_t boxer_count, boxer_capacity;
+static SableRegistry boxers = { NULL, sizeof(SableTypeRecord) };
 
 void sable_register_boxer(const SableTypeMetadata *type, SableBoxer box) {
-    if (boxer_count == boxer_capacity) {
-        boxer_capacity = boxer_capacity == 0 ? 16 : boxer_capacity * 2;
-        boxers = realloc(boxers, (size_t)boxer_capacity * sizeof *boxers);
-        if (boxers == NULL) {
-            sable_trap("out of memory");
-        }
-    }
-
-    boxers[boxer_count].type = type;
-    boxers[boxer_count].box = box;
-    boxers[boxer_count].image = registering_image;
-    boxer_count++;
+    register_function(&boxers, type, (SableTypeFunction)box);
 }
 
 // What converts the closures of a generic struct that holds closures of its
@@ -1029,47 +985,22 @@ void sable_register_boxer(const SableTypeMetadata *type, SableBoxer box) {
 // once can read, both ways alike.
 typedef void (*SableReconvener)(void *value, int64_t to_known);
 
-static struct {
-    const SableTypeMetadata *type;
-    SableReconvener convert;
-    int64_t image;
-} *reconveners;
-static int64_t reconvener_count, reconvener_capacity;
+static SableRegistry reconveners = { NULL, sizeof(SableTypeRecord) };
 
 void sable_register_reconvener(const SableTypeMetadata *type, SableReconvener convert) {
-    if (reconvener_count == reconvener_capacity) {
-        reconvener_capacity = reconvener_capacity == 0 ? 16 : reconvener_capacity * 2;
-        reconveners = realloc(reconveners, (size_t)reconvener_capacity * sizeof *reconveners);
-        if (reconveners == NULL) {
-            sable_trap("out of memory");
-        }
-    }
-
-    reconveners[reconvener_count].type = type;
-    reconveners[reconvener_count].convert = convert;
-    reconveners[reconvener_count].image = registering_image;
-    reconvener_count++;
+    register_function(&reconveners, type, (SableTypeFunction)convert);
 }
 
 // The value at 'value', of the type, its closures converted in place: to the
 // convention of its types ('to_known') or to the generic one.
 void sable_reconvene(void *value, const SableTypeMetadata *type, int64_t to_known) {
-    SableReconvener convert = NULL;
-    for (int64_t i = 0; i < reconvener_count && convert == NULL; i++) {
-        if (reconveners[i].type == type) {
-            convert = reconveners[i].convert;
-        }
-    }
-
-    for (int64_t i = 0; i < reconvener_count && convert == NULL; i++) {
-        if (sable_metadata_equal(reconveners[i].type, type)) {
-            convert = reconveners[i].convert;
-        }
-    }
-
+    bool entered;
+    SableReconvener convert = (SableReconvener)function_for(&reconveners, type, &entered);
     if (convert != NULL) {
         convert(value, to_known);
     }
+
+    function_done(entered);
 }
 
 // The types that ask for their members to be callable ('@reflectable(callable)',
@@ -1077,43 +1008,35 @@ void sable_reconvene(void *value, const SableTypeMetadata *type, int64_t to_know
 // function that gives its members' descriptors, an array.
 typedef void *(*SableCallables)(void);
 
-static struct {
-    const SableTypeMetadata *type;
-    SableCallables members;
-    int64_t image;
-} *callables;
-static int64_t callable_count, callable_capacity;
+static SableRegistry callables = { NULL, sizeof(SableTypeRecord) };
 
 void sable_register_callable(const SableTypeMetadata *type, SableCallables members) {
-    if (callable_count == callable_capacity) {
-        callable_capacity = callable_capacity == 0 ? 16 : callable_capacity * 2;
-        callables = realloc(callables, (size_t)callable_capacity * sizeof *callables);
-        if (callables == NULL) {
-            sable_trap("out of memory");
-        }
-    }
-
-    callables[callable_count].type = type;
-    callables[callable_count].members = members;
-    callables[callable_count].image = registering_image;
-    callable_count++;
+    register_function(&callables, type, (SableTypeFunction)members);
 }
 
+// Those there were as this thread last asked how many, which its asking of
+// each by its index reads: the thread stays pinned from the one to the last
+// of the others (Type.callableMembers, PluginContext.types), so that a
+// plugin loaded or unloaded meanwhile changes nothing under it.
+static _Thread_local const SableTypeRecord *callables_counted;
+
 int64_t sable_callable_type_count(void) {
-    return callable_count;
+    int64_t count;
+    callables_counted = registry_read(&callables, &count);
+    return count;
 }
 
 const SableTypeMetadata *sable_callable_type(int64_t index) {
-    return callables[index].type;
+    return callables_counted[index].type;
 }
 
 SableCallables sable_callable_members(int64_t index) {
-    return callables[index].members;
+    return (SableCallables)callables_counted[index].function;
 }
 
 // The image that registered it: 0, the program, or a plugin's (#243).
 int64_t sable_callable_image(int64_t index) {
-    return callables[index].image;
+    return callables_counted[index].image;
 }
 
 static void *box_made(void *value, const SableTypeMetadata *type);
@@ -1136,21 +1059,11 @@ void *sable_opaque_box(void *buffer, const SableTypeMetadata *type) {
         return held;
     }
 
-    SableBoxer box = NULL;
-    for (int64_t i = 0; i < boxer_count && box == NULL; i++) {
-        if (boxers[i].type == type) {
-            box = boxers[i].box;
-        }
-    }
-
-    for (int64_t i = 0; i < boxer_count && box == NULL; i++) {
-        if (sable_metadata_equal(boxers[i].type, type)) {
-            box = boxers[i].box;
-        }
-    }
-
     // No image knows an instance of a generic type made at run time: its box's class is made here too.
+    bool entered;
+    SableBoxer box = (SableBoxer)function_for(&boxers, type, &entered);
     void *boxed = box != NULL ? box(buffer, type) : box_made(buffer, type);
+    function_done(entered);
     type->witnesses->destroy(buffer, type);
     free(buffer);
     return boxed;
@@ -1255,26 +1168,10 @@ bool sable_box_holds_none(const void *box) {
 // 'into' when the box holds one.
 typedef bool (*SableCaster)(void *box, void *into);
 
-static struct {
-    const SableTypeMetadata *type;
-    SableCaster cast;
-    int64_t image;
-} *casters;
-static int64_t caster_count, caster_capacity;
+static SableRegistry casters = { NULL, sizeof(SableTypeRecord) };
 
 void sable_register_caster(const SableTypeMetadata *type, SableCaster cast) {
-    if (caster_count == caster_capacity) {
-        caster_capacity = caster_capacity == 0 ? 16 : caster_capacity * 2;
-        casters = realloc(casters, (size_t)caster_capacity * sizeof *casters);
-        if (casters == NULL) {
-            sable_trap("out of memory");
-        }
-    }
-
-    casters[caster_count].type = type;
-    casters[caster_count].cast = cast;
-    casters[caster_count].image = registering_image;
-    caster_count++;
+    register_function(&casters, type, (SableTypeFunction)cast);
 }
 
 // The existential of a box's value, its protocols named by the type ('any
@@ -1385,19 +1282,11 @@ static bool box_cast(void *box, const SableTypeMetadata *to, void *into) {
     }
 
     if (to->kind == SABLE_KIND_EXISTENTIAL && type_name_of(to) != NULL && strncmp(type_name_of(to), "any ", 4) == 0) {
-        for (int64_t i = 0; i < caster_count; i++) {
-            if (casters[i].type == to) {
-                return casters[i].cast(box, into);
-            }
-        }
-
-        for (int64_t i = 0; i < caster_count; i++) {
-            if (sable_metadata_equal(casters[i].type, to)) {
-                return casters[i].cast(box, into);
-            }
-        }
-
-        return existential_made(box, held, to, into);
+        bool entered;
+        SableCaster cast = (SableCaster)function_for(&casters, to, &entered);
+        bool is_one = cast != NULL ? cast(box, into) : existential_made(box, held, to, into);
+        function_done(entered);
+        return is_one;
     }
 
     // To an optional, 'as! T' with T an Int?, of a box holding no Int? but
@@ -2578,50 +2467,28 @@ typedef struct SableClassInstance {
 static SableClassInstance *class_instances;
 static SpinLock class_lock;
 
-static struct {
+typedef struct SableDeinitRecord {
+    int64_t image;
     const char *name; // 'M.Cell'
     void (*deinit)(void *object);
-    int64_t image;
-} *generic_deinits;
-static int64_t generic_deinit_count, generic_deinit_capacity;
+} SableDeinitRecord;
+
+static SableRegistry generic_deinits = { NULL, sizeof(SableDeinitRecord) };
 
 void sable_register_generic_deinit(const char *name, void (*deinit)(void *object)) {
-    if (generic_deinit_count == generic_deinit_capacity) {
-        generic_deinit_capacity = generic_deinit_capacity == 0 ? 8 : generic_deinit_capacity * 2;
-        generic_deinits = realloc(generic_deinits, (size_t)generic_deinit_capacity * sizeof *generic_deinits);
-        if (generic_deinits == NULL) {
-            sable_trap("out of memory");
-        }
-    }
-
-    generic_deinits[generic_deinit_count].name = name;
-    generic_deinits[generic_deinit_count].deinit = deinit;
-    generic_deinits[generic_deinit_count].image = registering_image;
-    generic_deinit_count++;
+    registry_add(&generic_deinits, &(SableDeinitRecord){ .name = name, .deinit = deinit });
 }
 
-static struct {
+typedef struct SableClassRecord {
+    int64_t image;
     const SableAggregateShape *shape;
     const SableTypeMetadata *type;
-    int64_t image;
-} *registered_classes;
-static int64_t registered_class_count, registered_class_capacity;
+} SableClassRecord;
+
+static SableRegistry registered_classes = { NULL, sizeof(SableClassRecord) };
 
 void sable_register_generic_class(const SableAggregateShape *shape, const SableTypeMetadata *type) {
-    spin_lock(&class_lock);
-    if (registered_class_count == registered_class_capacity) {
-        registered_class_capacity = registered_class_capacity == 0 ? 32 : registered_class_capacity * 2;
-        registered_classes = realloc(registered_classes, (size_t)registered_class_capacity * sizeof *registered_classes);
-        if (registered_classes == NULL) {
-            sable_trap("out of memory");
-        }
-    }
-
-    registered_classes[registered_class_count].shape = shape;
-    registered_classes[registered_class_count].type = type;
-    registered_classes[registered_class_count].image = registering_image;
-    registered_class_count++;
-    spin_unlock(&class_lock);
+    registry_add(&registered_classes, &(SableClassRecord){ .shape = shape, .type = type });
 }
 
 static bool same_shape(const SableAggregateShape *a, const SableAggregateShape *b) {
@@ -2687,9 +2554,11 @@ static SableClassInstance *class_make(const SableAggregateShape *shape, const Sa
         memcpy(&made->object + 1, SABLE_REF(shape->vtable), (size_t)shape->vtable_count * sizeof(void *));
     }
 
-    for (int64_t i = 0; i < generic_deinit_count && made->deinit == NULL; i++) {
-        if (strcmp(generic_deinits[i].name, shape_name(shape)) == 0) {
-            made->deinit = generic_deinits[i].deinit;
+    int64_t deinit_count;
+    const SableDeinitRecord *deinits = registry_read(&generic_deinits, &deinit_count);
+    for (int64_t i = 0; i < deinit_count && made->deinit == NULL; i++) {
+        if (strcmp(deinits[i].name, shape_name(shape)) == 0) {
+            made->deinit = deinits[i].deinit;
         }
     }
 
@@ -2773,10 +2642,14 @@ const SableTypeMetadata *sable_class_type(void **cache, const SableAggregateShap
     // Found or made under a lock: two threads asking at once for the same
     // arguments must get the one record, the class's identity.
     const SableTypeMetadata *found = NULL;
+    int64_t count;
+    registry_enter();
     spin_lock(&class_lock);
-    for (int64_t i = 0; i < registered_class_count && found == NULL; i++) {
-        if (same_shape(registered_classes[i].shape, shape) && class_arguments_are(registered_classes[i].type, shape->argument_count, arguments, false)) {
-            found = registered_classes[i].type;
+    const SableClassRecord *registered = registry_read(&registered_classes, &count);
+    for (int64_t i = 0; i < count && found == NULL; i++) {
+        if (same_shape(registered[i].shape, shape) && class_arguments_are(registered[i].type, shape->argument_count, arguments, false)
+            && (registered[i].shape == shape || !image_leaves(registered[i].image))) {
+            found = registered[i].type;
         }
     }
 
@@ -2794,6 +2667,7 @@ const SableTypeMetadata *sable_class_type(void **cache, const SableAggregateShap
     }
 
     spin_unlock(&class_lock);
+    registry_leave();
 
     if ((known == NULL || __atomic_load_n(&known->argument_count, __ATOMIC_RELAXED) < 0) && cache_may_keep(cache, found)) {
         __atomic_store_n((const SableTypeMetadata **)cache, found, __ATOMIC_RELEASE);
@@ -2851,7 +2725,7 @@ static void *box_made(void *value, const SableTypeMetadata *type) {
 
 // ---- Images forgotten -----------------------------------------------------------
 
-// What a plugin's image registered here, forgotten as it is unloaded (#243),
+// What a plugin's image registered here is forgotten as it is unloaded (#243),
 // and what was made of its types never found again: code elsewhere may still
 // point at a record made of them, so none is freed, but a type of another
 // image loaded at the same address must not find it.
@@ -2927,19 +2801,18 @@ static bool forget_made_types(int64_t image) {
 }
 
 static void forget_image_metadata(int64_t image) {
-    FORGET_IMAGE(describers, describer_count, image);
-    FORGET_IMAGE(debug_describers, debug_describer_count, image);
-    FORGET_IMAGE(erasers, eraser_count, image);
-    FORGET_IMAGE(boxers, boxer_count, image);
-    FORGET_IMAGE(reconveners, reconvener_count, image);
-    FORGET_IMAGE(callables, callable_count, image);
-    FORGET_IMAGE(casters, caster_count, image);
-    FORGET_IMAGE(generic_deinits, generic_deinit_count, image);
+    registry_forget(&describers, image);
+    registry_forget(&debug_describers, image);
+    registry_forget(&erasers, image);
+    registry_forget(&boxers, image);
+    registry_forget(&reconveners, image);
+    registry_forget(&callables, image);
+    registry_forget(&casters, image);
+    registry_forget(&generic_deinits, image);
+    registry_forget(&registered_classes, image);
+}
 
-    spin_lock(&class_lock);
-    FORGET_IMAGE(registered_classes, registered_class_count, image);
-    spin_unlock(&class_lock);
-
+static void forget_image_types(int64_t image) {
     // Until what is made of the last forgotten is: a list is its latest first.
     while (forget_made_types(image)) {
     }

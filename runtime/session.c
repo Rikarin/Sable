@@ -418,7 +418,13 @@ static bool session_load(const char *path) {
     }
 
     session_add(symbols, *(const int64_t *)count);
+    if (!images_begin()) {
+        session_answer("failed", plugin_message, strlen(plugin_message));
+        return false;
+    }
+
     ((void (*)(void *(*)(const char *)))start)(session_lookup);
+    images_end();
     return true;
 }
 

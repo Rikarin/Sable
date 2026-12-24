@@ -14,8 +14,178 @@ static int64_t registering_image;
 // have, so from then on a type is asked for by its name too.
 static bool several_images;
 
-// A registry of records tagged by image, without the image's.
-#define FORGET_IMAGE(records, count, image)                        do {                                                               int64_t kept_ = 0;                                             for (int64_t at_ = 0; at_ < (count); at_++) {                      if ((records)[at_].image != (image)) {                             (records)[kept_++] = (records)[at_];                       }                                                          }                                                              (count) = kept_;                                           } while (0)
+// ---- Registries ----------------------------------------------------------------
+
+// A registry: records of one size, each starting with the number of its
+// image. The program's own are registered before anything reads them, but a
+// plugin's, a patch's or a session entry's are added, and a plugin's
+// forgotten, while other threads read (#1865). So a block of records changes
+// only by one added past its count; one too small, or with records to
+// forget, is replaced whole, and freed once no thread that may have loaded
+// it reads on (epochs.c). Only one thread at a time registers or forgets
+// (images_take).
+//
+// Readers take no lock. In a program that may load an image as it runs they
+// pin the thread's epoch, between registry_enter and registry_leave; any
+// other program's records never change, and it pays a test of a flag.
+typedef struct SableRecords {
+    int64_t count, capacity;
+    int64_t epoch;             // once replaced: when, and the one replaced before
+    struct SableRecords *next;
+} SableRecords; // and the records after it
+
+typedef struct SableRegistry {
+    SableRecords *records;
+    size_t size; // a record's
+} SableRegistry;
+
+// Whether the program may load an image as it runs: set as it starts
+// (sable_plugin_host).
+static bool images_come;
+
+// Replaced blocks that a thread may be reading yet.
+static SableRecords *replaced_records;
+
+void sable_epoch_pin(void);
+void sable_epoch_unpin(void);
+int64_t sable_epoch_advance(void);
+
+static inline void registry_enter(void) {
+    if (__builtin_expect(images_come, 0)) {
+        sable_epoch_pin();
+    }
+}
+
+static inline void registry_leave(void) {
+    if (__builtin_expect(images_come, 0)) {
+        sable_epoch_unpin();
+    }
+}
+
+// The records there are now, and how many.
+static inline const void *registry_read(const SableRegistry *registry, int64_t *count) {
+    const SableRecords *records = __atomic_load_n(&registry->records, __ATOMIC_ACQUIRE);
+    *count = records == NULL ? 0 : __atomic_load_n(&records->count, __ATOMIC_ACQUIRE);
+    return records == NULL ? NULL : records + 1;
+}
+
+static SableRecords *records_make(const SableRegistry *registry, int64_t capacity) {
+    SableRecords *made = malloc(sizeof *made + (size_t)capacity * registry->size);
+    if (made == NULL) {
+        sable_trap("out of memory");
+    }
+
+    made->count = 0;
+    made->capacity = capacity;
+    return made;
+}
+
+static void registry_replace(SableRegistry *registry, SableRecords *with) {
+    SableRecords *old = registry->records;
+    __atomic_store_n(&registry->records, with, __ATOMIC_RELEASE);
+    if (old == NULL || !__atomic_load_n(&several_images, __ATOMIC_RELAXED)) {
+        free(old); // before another image came, nothing reads as something registers
+        return;
+    }
+
+    old->epoch = sable_epoch_advance();
+    old->next = replaced_records;
+    replaced_records = old;
+}
+
+// Frees the replaced blocks no thread can be reading any more.
+static void registries_collect(void) {
+    int64_t epoch = sable_epoch_advance();
+    for (SableRecords **link = &replaced_records; *link != NULL;) {
+        SableRecords *old = *link;
+        if (epoch - old->epoch >= 2) {
+            *link = old->next;
+            free(old);
+        } else {
+            link = &old->next;
+        }
+    }
+}
+
+// Adds a record, as the image that is starting's.
+static void registry_add(SableRegistry *registry, const void *record) {
+    SableRecords *records = registry->records;
+    if (records == NULL || records->count == records->capacity) {
+        SableRecords *grown = records_make(registry, records == NULL ? 16 : records->capacity * 2);
+        if (records != NULL) {
+            memcpy(grown + 1, records + 1, (size_t)records->count * registry->size);
+            grown->count = records->count;
+        }
+
+        registry_replace(registry, grown);
+        records = grown;
+    }
+
+    char *at = (char *)(records + 1) + (size_t)records->count * registry->size;
+    memcpy(at, record, registry->size);
+    *(int64_t *)(void *)at = registering_image;
+    __atomic_store_n(&records->count, records->count + 1, __ATOMIC_RELEASE);
+}
+
+// The registry without an image's records.
+static void registry_forget(SableRegistry *registry, int64_t image) {
+    const SableRecords *records = registry->records;
+    const char *all = (const char *)(records + 1);
+    int64_t kept = 0, count = records == NULL ? 0 : records->count;
+    for (int64_t i = 0; i < count; i++) {
+        kept += *(const int64_t *)(const void *)(all + (size_t)i * registry->size) != image;
+    }
+
+    if (kept == count) {
+        return;
+    }
+
+    SableRecords *without = records_make(registry, records->capacity);
+    for (int64_t i = 0; i < count; i++) {
+        const char *record = all + (size_t)i * registry->size;
+        if (*(const int64_t *)(const void *)record != image) {
+            memcpy((char *)(without + 1) + (size_t)without->count++ * registry->size, record, registry->size);
+        }
+    }
+
+    registry_replace(registry, without);
+}
+
+// One thread at a time loads or unloads an image, or applies a patch. The
+// start of a plugin, or its globals' deinit, may load another, on the same
+// thread: how many it is in.
+static SpinLock images_lock;
+static SableThread *images_thread;
+static int32_t images_depth;
+
+static int32_t images_held(void) {
+    return __atomic_load_n(&images_thread, __ATOMIC_RELAXED) == current_thread() ? images_depth : 0;
+}
+
+static void images_take(void) {
+    if (images_held() == 0) {
+        spin_lock(&images_lock);
+        __atomic_store_n(&images_thread, current_thread(), __ATOMIC_RELAXED);
+    }
+
+    images_depth++;
+}
+
+// Back in as many as given: one fewer as one ends, or, where a trap in one
+// was caught (io.c), as many as before.
+static void images_restore(int32_t depth) {
+    if (images_held() == 0) {
+        return;
+    }
+
+    images_depth = depth;
+    if (depth == 0) {
+        __atomic_store_n(&images_thread, NULL, __ATOMIC_RELAXED);
+        spin_unlock(&images_lock);
+    }
+}
+
+// ---- Where the images are --------------------------------------------------------
 
 enum { PLUGIN_IMAGES = 64 };
 
@@ -24,6 +194,7 @@ enum { PLUGIN_IMAGES = 64 };
 static struct {
     int64_t image; // 0: the slot is free
     uintptr_t low, high;
+    bool leaving;  // stopped, to be unloaded once none of its objects is alive
 } plugin_ranges[PLUGIN_IMAGES];
 
 static bool plugin_owns(const void *address) {
@@ -43,6 +214,19 @@ static bool image_owns(int64_t image, const void *address) {
     for (int i = 0; i < PLUGIN_IMAGES; i++) {
         if (plugin_ranges[i].image == image) {
             return at >= plugin_ranges[i].low && at < plugin_ranges[i].high;
+        }
+    }
+
+    return false;
+}
+
+// Whether the image is of a plugin that is stopped: what it registered serves
+// its own types, by their records, for as long as its objects need it, and
+// no longer another image's of the same name, which would make new ones.
+static bool image_leaves(int64_t image) {
+    for (int i = 0; i < PLUGIN_IMAGES && image != 0; i++) {
+        if (__atomic_load_n(&plugin_ranges[i].image, __ATOMIC_ACQUIRE) == image) {
+            return __atomic_load_n(&plugin_ranges[i].leaving, __ATOMIC_RELAXED);
         }
     }
 
@@ -373,32 +557,24 @@ static const SableTypeMetadata *superclass_of(const SableTypeMetadata *type) {
 // unit's copy of a type's conformance records leaves their tables null, since
 // which tables a unit makes depends on its own code and every unit's copy of
 // a record must be the same. A program compiled whole registers none.
-static struct {
+typedef struct SableTableRecord {
+    int64_t image;
     const SableTypeMetadata *type;
     const SableWitnessTable *table;
-    int64_t image;
-} *registered_tables;
-static int64_t registered_count, registered_capacity;
+} SableTableRecord;
+
+static SableRegistry registered_tables = { NULL, sizeof(SableTableRecord) };
 
 void sable_register_witness_table(const SableTypeMetadata *type, const SableWitnessTable *table) {
-    if (registered_count == registered_capacity) {
-        registered_capacity = registered_capacity == 0 ? 64 : registered_capacity * 2;
-        registered_tables = realloc(registered_tables, (size_t)registered_capacity * sizeof *registered_tables);
-        if (registered_tables == NULL) {
-            sable_trap("out of memory");
-        }
-    }
-
-    registered_tables[registered_count].type = type;
-    registered_tables[registered_count].table = table;
-    registered_tables[registered_count].image = registering_image;
-    registered_count++;
+    registry_add(&registered_tables, &(SableTableRecord){ .type = type, .table = table });
 }
 
 static const SableWitnessTable *registered_table(const SableTypeMetadata *type, const SableProtocol *protocol) {
-    for (int64_t i = 0; i < registered_count; i++) {
-        if (registered_tables[i].type == type && same_protocol(table_protocol(registered_tables[i].table), protocol)) {
-            return registered_tables[i].table;
+    int64_t count;
+    const SableTableRecord *all = registry_read(&registered_tables, &count);
+    for (int64_t i = 0; i < count; i++) {
+        if (all[i].type == type && same_protocol(table_protocol(all[i].table), protocol)) {
+            return all[i].table;
         }
     }
 
@@ -409,9 +585,11 @@ bool sable_metadata_equal(const SableTypeMetadata *a, const SableTypeMetadata *b
 
 // The table registered for a type the program names, for the same type made as it runs.
 static const SableWitnessTable *registered_for_equal(const SableTypeMetadata *type, const SableProtocol *protocol) {
-    for (int64_t i = 0; i < registered_count; i++) {
-        if (same_protocol(table_protocol(registered_tables[i].table), protocol) && sable_metadata_equal(registered_tables[i].type, type)) {
-            return registered_tables[i].table;
+    int64_t count;
+    const SableTableRecord *all = registry_read(&registered_tables, &count);
+    for (int64_t i = 0; i < count; i++) {
+        if (same_protocol(table_protocol(all[i].table), protocol) && sable_metadata_equal(all[i].type, type)) {
+            return all[i].table;
         }
     }
 
@@ -426,58 +604,35 @@ static const SableWitnessTable *registered_for_equal(const SableTypeMetadata *ty
 // has a table of its own, made once, with those metadata in it.
 typedef const SableTypeMetadata *(*SableAssociatedAccessor)(const SableTypeMetadata *self);
 
-static struct {
+typedef struct SableTemplateRecord {
+    int64_t image;
     const char *name; // 'M.Box', of 'M.Box<M.Label>'
     size_t length;
     const SableWitnessTable *table;
     const SableAssociatedAccessor *associated; // null: the table is every instance's
-    int64_t image;
-} *templates;
-static int64_t template_count, template_capacity;
+} SableTemplateRecord;
+
+static SableRegistry templates = { NULL, sizeof(SableTemplateRecord) };
 
 void sable_register_template(const char *name, const SableWitnessTable *table, const SableAssociatedAccessor *associated) {
-    if (template_count == template_capacity) {
-        template_capacity = template_capacity == 0 ? 16 : template_capacity * 2;
-        templates = realloc(templates, (size_t)template_capacity * sizeof *templates);
-        if (templates == NULL) {
-            sable_trap("out of memory");
-        }
-    }
-
-    templates[template_count].name = name;
-    templates[template_count].length = strlen(name);
-    templates[template_count].table = table;
-    templates[template_count].associated = associated;
-    templates[template_count].image = registering_image;
-    template_count++;
+    registry_add(&templates, &(SableTemplateRecord){ .name = name, .length = strlen(name), .table = table, .associated = associated });
 }
 
 // The conformances of generic types that no template serves, by the generic
 // type's name: code compiled once cannot run their witnesses, so an instance
 // made at run time, which has a record of what its declaration says, does
 // not conform (#1759). Few, and asked only where a record names no table.
-static struct {
+typedef struct SableUntemplatedRecord {
+    int64_t image;
     const char *name;
     size_t length;
     const SableProtocol *protocol;
-    int64_t image;
-} *untemplated;
-static int64_t untemplated_count, untemplated_capacity;
+} SableUntemplatedRecord;
+
+static SableRegistry untemplated = { NULL, sizeof(SableUntemplatedRecord) };
 
 void sable_register_untemplated(const char *name, const SableProtocol *protocol) {
-    if (untemplated_count == untemplated_capacity) {
-        untemplated_capacity = untemplated_capacity == 0 ? 4 : untemplated_capacity * 2;
-        untemplated = realloc(untemplated, (size_t)untemplated_capacity * sizeof *untemplated);
-        if (untemplated == NULL) {
-            sable_trap("out of memory");
-        }
-    }
-
-    untemplated[untemplated_count].name = name;
-    untemplated[untemplated_count].length = strlen(name);
-    untemplated[untemplated_count].protocol = protocol;
-    untemplated[untemplated_count].image = registering_image;
-    untemplated_count++;
+    registry_add(&untemplated, &(SableUntemplatedRecord){ .name = name, .length = strlen(name), .protocol = protocol });
 }
 
 typedef struct SableTemplateInstance {
@@ -552,9 +707,11 @@ static bool is_instance_of(const SableTypeMetadata *type, const char *name, size
 }
 
 static const SableWitnessTable *template_table(const SableTypeMetadata *type, const SableProtocol *protocol) {
-    for (int64_t i = 0; i < template_count; i++) {
-        if (same_protocol(table_protocol(templates[i].table), protocol) && is_instance_of(type, templates[i].name, templates[i].length)) {
-            return templates[i].associated == NULL ? templates[i].table : template_instance(type, templates[i].table, templates[i].associated);
+    int64_t count;
+    const SableTemplateRecord *all = registry_read(&templates, &count);
+    for (int64_t i = 0; i < count; i++) {
+        if (same_protocol(table_protocol(all[i].table), protocol) && is_instance_of(type, all[i].name, all[i].length)) {
+            return all[i].associated == NULL ? all[i].table : template_instance(type, all[i].table, all[i].associated);
         }
     }
 
@@ -572,34 +729,30 @@ typedef struct SableStructuralConformance {
     SableRef requirements;     // SableRef[]: each const SableProtocol *
 } SableStructuralConformance;
 
-static struct {
+typedef struct SableStructuralRecord {
+    int64_t image;
     const SableStructuralConformance *list;
     int64_t count;
-    int64_t image;
-} *structural;
-static int64_t structural_count;
+} SableStructuralRecord;
+
+static SableRegistry structural = { NULL, sizeof(SableStructuralRecord) };
 
 void sable_register_structural(const SableStructuralConformance *list, int64_t count) {
-    structural = realloc(structural, (size_t)(structural_count + 1) * sizeof *structural);
-    if (structural == NULL) {
-        sable_trap("out of memory");
-    }
-
-    structural[structural_count].list = list;
-    structural[structural_count].count = count;
-    structural[structural_count].image = registering_image;
-    structural_count++;
+    registry_add(&structural, &(SableStructuralRecord){ .list = list, .count = count });
 }
 
-// What a plugin's image registered here, forgotten as it is unloaded, and
-// the tables made of its templates never found again: code elsewhere may
+// What a plugin's image registered here, forgotten as it is unloaded.
+static void forget_image_tables(int64_t image) {
+    registry_forget(&registered_tables, image);
+    registry_forget(&templates, image);
+    registry_forget(&untemplated, image);
+    registry_forget(&structural, image);
+}
+
+// The tables made of its templates never found again: code elsewhere may
 // still point at one, so it is not freed, but a type of another image at the
 // same address must not find it.
-static void forget_image_tables(int64_t image) {
-    FORGET_IMAGE(registered_tables, registered_count, image);
-    FORGET_IMAGE(templates, template_count, image);
-    FORGET_IMAGE(untemplated, untemplated_count, image);
-    FORGET_IMAGE(structural, structural_count, image);
+static void forget_template_instances(int64_t image) {
     for (SableTemplateInstance *at = __atomic_load_n(&template_instances, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
         if (image_owns(image, at->type) || image_owns(image, at->template_table)) {
             at->type = NULL;
@@ -616,9 +769,13 @@ static const SableConformance *structural_conformance(const SableTypeMetadata *t
         return NULL;
     }
 
-    for (int64_t i = 0; i < structural_count; i++) {
-        for (int64_t j = 0; j < structural[i].count; j++) {
-            const SableStructuralConformance *each = &structural[i].list[j];
+    registry_enter();
+    const SableConformance *found = NULL;
+    int64_t count;
+    const SableStructuralRecord *all = registry_read(&structural, &count);
+    for (int64_t i = 0; i < count && found == NULL; i++) {
+        for (int64_t j = 0; j < all[i].count && found == NULL; j++) {
+            const SableStructuralConformance *each = &all[i].list[j];
             if (each->kind != type->kind || !same_protocol(conformance_protocol(&each->record), protocol)) {
                 continue;
             }
@@ -631,12 +788,13 @@ static const SableConformance *structural_conformance(const SableTypeMetadata *t
             }
 
             if (holds) {
-                return &each->record;
+                found = &each->record;
             }
         }
     }
 
-    return NULL;
+    registry_leave();
+    return found;
 }
 
 // The record of the type's conformance to the protocol — its own, or for a
@@ -683,6 +841,7 @@ const SableWitnessTable *sable_witness_table(const SableTypeMetadata *type, cons
             }
         }
 
+        registry_enter();
         conforms = conforms || structural_conformance(type, protocol) != NULL;
         const SableWitnessTable *table = registered_table(type, protocol);
         if (table == NULL && conforms && type->argument_count > 0 && type_name_of(type) != NULL) {
@@ -692,6 +851,7 @@ const SableWitnessTable *sable_witness_table(const SableTypeMetadata *type, cons
             }
         }
 
+        registry_leave();
         if (table != NULL) {
             return table;
         }
@@ -700,24 +860,33 @@ const SableWitnessTable *sable_witness_table(const SableTypeMetadata *type, cons
     return NULL;
 }
 
+// Whether the generic type the type is an instance of is registered as one
+// whose conformance to the protocol no template serves.
+static bool is_untemplated(const SableTypeMetadata *type, const SableProtocol *protocol) {
+    bool found = false;
+    registry_enter();
+    int64_t count;
+    const SableUntemplatedRecord *all = registry_read(&untemplated, &count);
+    for (int64_t i = 0; i < count && !found; i++) {
+        found = same_protocol(all[i].protocol, protocol) && is_instance_of(type, all[i].name, all[i].length);
+    }
+
+    registry_leave();
+    return found;
+}
+
 // Whether the type conforms to the protocol, so that its requirements can be
 // called: it has a record, and where that names no table and no template
 // serves the type's instances, a table of the very type's own.
 static bool type_conforms(const SableTypeMetadata *type, const SableProtocol *protocol) {
     const SableConformance *record = sable_type_conformance(type, protocol);
-    if (record == NULL || conformance_witnesses(record) != NULL || untemplated_count == 0) {
+    if (record == NULL || conformance_witnesses(record) != NULL || __atomic_load_n(&untemplated.records, __ATOMIC_RELAXED) == NULL) {
         return record != NULL;
     }
 
     for (const SableTypeMetadata *at = type; at != NULL; at = superclass_of(at)) {
-        if (at->argument_count == 0 || type_name_of(at) == NULL) {
-            continue;
-        }
-
-        for (int64_t i = 0; i < untemplated_count; i++) {
-            if (same_protocol(untemplated[i].protocol, protocol) && is_instance_of(at, untemplated[i].name, untemplated[i].length)) {
-                return sable_witness_table(type, protocol) != NULL;
-            }
+        if (at->argument_count != 0 && type_name_of(at) != NULL && is_untemplated(at, protocol)) {
+            return sable_witness_table(type, protocol) != NULL;
         }
     }
 

@@ -1401,6 +1401,18 @@ try plugin.unload()     // PluginError.InUse while any of its objects is alive
   registered, which its objects may need to be copied or destroyed, until an
   unload finds none. A rebuilt plugin is loaded again by its path,
   and its types are new ones.
+- *While other threads run.* The registries (runtime/objects.c) are read
+  with no lock: a block of records is only added to past its count, and
+  replaced whole where it grows or loses an image's, the old one freed once
+  no thread reads on (epochs, below). A program built with `--plugin-host`
+  or `--hot` pins the thread for a look-up; any other tests a flag. A
+  function found of a plugin's — a describer, a caster, a boxer — is called
+  pinned, and an unload waits for the threads in one before it counts the
+  objects, and again before the code goes; from within one, loading and
+  unloading are refused (`Unsupported`). Once stopped, a plugin's functions
+  serve its own types and no longer the program's of the same name. One
+  thread at a time loads or unloads. A thread that runs a plugin's own
+  methods, or keeps one of its types, is the program's to stop first.
 - *Measured* (Windows x64, `-O2` program, the C# compiler's PluginTests, at v0.9.3):
   a plugin of one class (216,064 bytes) or one struct (134,144) is mostly
   its copy of the standard library's code it uses. The program that loads

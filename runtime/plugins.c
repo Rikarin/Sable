@@ -43,6 +43,7 @@ static const char *host_manifest;
 // The program's runtime, by name, and its manifest: given by the object a
 // host is linked with, as it starts. The names are sorted.
 void sable_plugin_host(const SablePluginSymbol *symbols, int64_t count, const char *manifest) {
+    images_come = true;
     host_symbols = symbols;
     host_symbol_count = count;
     host_manifest = manifest;
@@ -90,7 +91,7 @@ typedef struct {
 
 static SablePlugin plugins[PLUGIN_IMAGES];
 static int64_t next_image = 1;
-static char *plugin_message;
+static _Thread_local char *plugin_message; // the last failure of this thread's
 
 static void plugin_failed(const char *format, const char *a, const char *b, const char *c) {
     char text[1024];
@@ -99,9 +100,42 @@ static void plugin_failed(const char *format, const char *a, const char *b, cons
     plugin_message = strdup(text);
 }
 
-// Why the last load or unload failed.
+// Why this thread's last load or unload failed.
 const char *sable_plugin_error(void) {
     return plugin_message != NULL ? plugin_message : "";
+}
+
+// Before an image is loaded or unloaded, or a patch applied (images_take,
+// objects.c): whether this thread may. Not one in a function of a plugin's that the
+// runtime called for it, a description's say, or in an operation of a
+// lock-free collection. An unload waits for each thread to leave those, this
+// one would for itself, and another's for this one.
+static bool images_begin(void) {
+    if (current_thread()->epoch_depth != 0) {
+        plugin_failed("a plugin cannot be loaded or unloaded by a plugin's code that writes out, casts or boxes a value%s%s%s", "", "", "");
+        return false;
+    }
+
+    images_take();
+    return true;
+}
+
+static void images_end(void) {
+    registries_collect();
+    images_restore(images_held() - 1);
+}
+
+// Waits until every thread has left what it was reading, or calling, of the
+// registries as they were before this.
+static void images_quiet(void) {
+    int64_t from = sable_epoch_advance();
+    for (int64_t turns = 0; sable_epoch_advance() - from < 2; turns++) {
+        if (turns < 64) {
+            thread_yield();
+        } else {
+            sable_time_sleep(100000);
+        }
+    }
 }
 
 enum {
@@ -227,14 +261,7 @@ static void *plugin_open(const char *path, char **message) {
     return library_open(path, 0, message);
 }
 
-// Loads and starts the plugin at a path: its image, above 0, or one of the
-// PLUGIN_ failures below 0, with why in sable_plugin_error.
-int64_t sable_plugin_load(const char *path) {
-    if (host_symbols == NULL) {
-        plugin_failed("this program was not built to load plugins: 'sable build --plugin-host' builds it so%s%s%s", "", "", "");
-        return PLUGIN_NOT_A_HOST;
-    }
-
+static int64_t plugin_load(const char *path) {
     int slot = -1;
     for (int i = 0; i < PLUGIN_IMAGES && slot < 0; i++) {
         slot = plugins[i].image == 0 ? i : slot;
@@ -290,16 +317,37 @@ int64_t sable_plugin_load(const char *path) {
     plugins[slot].image = image;
     plugin_ranges[slot].low = low;
     plugin_ranges[slot].high = high;
+    plugin_ranges[slot].leaving = false;
     __atomic_store_n(&plugin_ranges[slot].image, image, __ATOMIC_RELEASE);
 
     // Its objects tracked from before the first is made.
     tracking = true;
     observing = true;
 
+    int64_t outer = registering_image;
     registering_image = image;
     ((void (*)(void *(*)(const char *)))start)(sable_plugin_lookup);
-    registering_image = 0;
+    registering_image = outer;
     share_image_globals(image);
+    return image;
+}
+
+// Loads and starts the plugin at a path: its image, above 0, or one of the
+// PLUGIN_ failures below 0, with why in sable_plugin_error.
+int64_t sable_plugin_load(const char *path) {
+    if (host_symbols == NULL) {
+        plugin_failed("this program was not built to load plugins: 'sable build --plugin-host' builds it so%s%s%s", "", "", "");
+        return PLUGIN_NOT_A_HOST;
+    }
+
+    if (!images_begin()) {
+        return PLUGIN_UNSUPPORTED;
+    }
+
+    // From here on what a registry replaces is read by other threads, perhaps.
+    __atomic_store_n(&several_images, true, __ATOMIC_RELAXED);
+    int64_t image = plugin_load(path);
+    images_end();
     return image;
 }
 
@@ -331,10 +379,7 @@ static int64_t image_objects(int64_t image, char *list, size_t size) {
     return count;
 }
 
-// Stops the plugin and, once none of its objects is alive, unloads it: 0
-// when it is gone; how many of its objects are alive, which keep it loaded
-// (stopped), with their types in sable_plugin_error; -1 for no such plugin.
-int64_t sable_plugin_unload(int64_t image) {
+static int64_t plugin_unload(int64_t image) {
     SablePlugin *plugin = plugin_of(image);
     if (plugin == NULL) {
         plugin_failed("no plugin is loaded as image %s%s%s", "", "", "");
@@ -344,12 +389,17 @@ int64_t sable_plugin_unload(int64_t image) {
     // Stopped: its globals destroyed. What it registered stays while any of
     // its objects is alive, which may need it to be copied or destroyed —
     // a box's, a generic class's deinit — and goes with it.
+    int slot = (int)(plugin - plugins);
     if (!plugin->stopped) {
         plugin->stopped = true;
+        __atomic_store_n(&plugin_ranges[slot].leaving, true, __ATOMIC_RELAXED);
         run_image_exit_hooks(image);
         forget_image_globals(image);
     }
 
+    // A thread may be in a function of the plugin's that it found before, and
+    // make an object of the plugin's in it: waited for, then counted.
+    images_quiet();
     char types[512];
     int64_t alive = image_objects(image, types, sizeof types);
     if (alive > 0) {
@@ -357,9 +407,12 @@ int64_t sable_plugin_unload(int64_t image) {
         return alive;
     }
 
+    // And one may be reading what is forgotten, before the memory goes.
     forget_image_metadata(image);
     forget_image_tables(image);
-    int slot = (int)(plugin - plugins);
+    images_quiet();
+    forget_image_types(image);
+    forget_template_instances(image);
     __atomic_store_n(&plugin_ranges[slot].image, 0, __ATOMIC_RELEASE);
     library_close(plugin->library);
     plugin->library = NULL;
@@ -375,6 +428,20 @@ int64_t sable_plugin_unload(int64_t image) {
     }
 
     return 0;
+}
+
+// Stops the plugin and, once none of its objects is alive, unloads it: 0
+// when it is gone; how many of its objects are alive, which keep it loaded
+// (stopped), with their types in sable_plugin_error; -1 for no such plugin;
+// PLUGIN_UNSUPPORTED, with nothing done, where this thread may not.
+int64_t sable_plugin_unload(int64_t image) {
+    if (!images_begin()) {
+        return PLUGIN_UNSUPPORTED;
+    }
+
+    int64_t alive = plugin_unload(image);
+    images_end();
+    return alive;
 }
 
 // A runtime variable each thread has its own of, for the plugin code on this
@@ -478,16 +545,7 @@ static bool hot_promised(const char *its, const char *mine) {
     return true;
 }
 
-// Applies the patch at a path: how many of the program's functions it gave
-// new bodies, or one of the PLUGIN_ failures below 0, with why in
-// sable_plugin_error. Called at a point the program chooses, where nothing
-// it replaces is being given up halfway.
-int64_t sable_hot_apply(const char *path) {
-    if (hot_table_count == 0 || host_symbols == NULL) {
-        plugin_failed("this program was not built for hot reload: 'sable build --hot' builds it so%s%s%s", "", "", "");
-        return PLUGIN_NOT_A_HOST;
-    }
-
+static int64_t hot_apply(const char *path) {
     char *message = NULL;
     void *library = plugin_open(path, &message);
     if (library == NULL) {
@@ -541,5 +599,24 @@ int64_t sable_hot_apply(const char *path) {
         }
     }
 
+    return replaced;
+}
+
+// Applies the patch at a path: how many of the program's functions it gave
+// new bodies, or one of the PLUGIN_ failures below 0, with why in
+// sable_plugin_error. Called at a point the program chooses, where nothing
+// it replaces is being given up halfway.
+int64_t sable_hot_apply(const char *path) {
+    if (hot_table_count == 0 || host_symbols == NULL) {
+        plugin_failed("this program was not built for hot reload: 'sable build --hot' builds it so%s%s%s", "", "", "");
+        return PLUGIN_NOT_A_HOST;
+    }
+
+    if (!images_begin()) {
+        return PLUGIN_UNSUPPORTED;
+    }
+
+    int64_t replaced = hot_apply(path);
+    images_end();
     return replaced;
 }

@@ -188,8 +188,8 @@ the closures it keeps past the call (`keeps:-1`, a closure's body that keeps
 what it captured); `fills:N`, the caller's variables it may put what the
 heap holds in; in a build that promotes to the stack, `borrows:N`, the
 parameters no reference given in which outlives the call; and `reads:N:…`,
-the fields and entries, of plain bits all, that are everything it reads of a
-struct or an inline array it is lent (#1260). A function whose
+the fields and entries, of plain bits all, that are everything it, and what
+it lends them on to, reads of a struct or an inline array it is lent (#1260). A function whose
 words name no parameter gives back none and keeps no closure, but each of
 its parameters not named by `borrows:` may escape. The units
 lowered after it take a direct call to it as these words say, as the whole

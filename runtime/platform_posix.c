@@ -2341,6 +2341,11 @@ static void socket_address_from(const struct sockaddr_storage *from, socklen_t l
 // A socket for the address, prepared; or -1.
 static int socket_open(const PlatformAddress *address, int kind) {
     int family = address->family == NET_IPV4 ? AF_INET : address->family == NET_IPV6 ? AF_INET6 : AF_UNIX;
+#if defined(__linux__)
+    // Prepared as it is made: Linux has no SIGPIPE of a socket's to turn off
+    // (socket_prepare), as each send says so.
+    return socket(family, kind | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+#else
     int fd = socket(family, kind | SOCKET_CLOEXEC, 0);
     if (fd < 0) {
         return -1;
@@ -2354,6 +2359,7 @@ static int socket_open(const PlatformAddress *address, int kind) {
     }
 
     return fd;
+#endif
 }
 
 static int socket_give_up(int fd) {
@@ -2427,16 +2433,18 @@ static PlatformSocket socket_accept(PlatformSocket listener, PlatformAddress *pe
         struct sockaddr_storage from;
         socklen_t length = sizeof from;
 #if defined(__linux__)
-        int fd = accept4((int)listener, (struct sockaddr *)&from, &length, SOCK_CLOEXEC);
+        int fd = accept4((int)listener, (struct sockaddr *)&from, &length, SOCK_NONBLOCK | SOCK_CLOEXEC);
 #else
         int fd = accept((int)listener, (struct sockaddr *)&from, &length);
 #endif
         if (fd >= 0) {
+#if !defined(__linux__)
             // Its peer gone already, macOS gives a socket with no address.
             if (length == 0 || !socket_prepare(fd)) {
                 close(fd);
                 continue;
             }
+#endif
 
             if (from.ss_family != AF_UNIX) {
                 socket_set(fd, IPPROTO_TCP, TCP_NODELAY, 1);

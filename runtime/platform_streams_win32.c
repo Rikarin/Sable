@@ -81,6 +81,10 @@ static bool console_show(int which, const char *bytes, size_t length) {
     }
 
     ReleaseSRWLockExclusive(&stream->lock);
+    if (!shown) {
+        errno = EIO;
+    }
+
     return shown;
 }
 
@@ -101,7 +105,13 @@ static size_t stream_write(const void *bytes, size_t size, size_t count, FILE *s
         return fwrite(bytes, size, count, stream);
     }
 
-    return console_show(which, bytes, size * count) ? count : 0;
+    if (console_show(which, bytes, size * count)) {
+        return count;
+    }
+
+    // C made the stream another file's since, freopen or _dup2 say.
+    console_look(which);
+    return console_of(stream) == 0 ? fwrite(bytes, size, count, stream) : 0;
 }
 
 static int stream_put(const char *text, FILE *stream) {

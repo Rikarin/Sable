@@ -404,6 +404,32 @@ static int encode(int32_t scalar, char *out) {
     return 4;
 }
 
+// ---- Standard output ---------------------------------------------------------
+
+// Why standard output did not take what was written to it, errno's code, the
+// first time; 0 while it has, or no one is there to hear of it. The program
+// says so as it ends (output_finish), and Console.flush when asked.
+static int output_error;
+
+// Whether it was written, noted where not: right after the call, whose errno
+// is why.
+static bool output_wrote(bool written) {
+    if (!written) {
+        int code = errno == 0 ? EIO : errno, none = 0;
+        if (!stream_unheard(code)) {
+            __atomic_compare_exchange_n(&output_error, &none, code, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        }
+
+        errno = code;
+    }
+
+    return written;
+}
+
+static bool output_flush(void) {
+    return output_wrote(fflush(stdout) == 0);
+}
+
 // A line at a time, whatever other threads print meanwhile.
 void sable_print_string(const SableString *s) {
     // A short one, any number's among them, in one call with its line break.
@@ -411,13 +437,12 @@ void sable_print_string(const SableString *s) {
     if (s->length < (int64_t)sizeof line) {
         memcpy(line, s->bytes, (size_t)s->length);
         line[s->length] = '\n';
-        fwrite(line, 1, (size_t)s->length + 1, stdout);
+        output_wrote(fwrite(line, 1, (size_t)s->length + 1, stdout) == (size_t)s->length + 1);
         return;
     }
 
     flockfile(stdout);
-    fwrite(s->bytes, 1, (size_t)s->length, stdout);
-    fputc('\n', stdout);
+    output_wrote(fwrite(s->bytes, 1, (size_t)s->length, stdout) == (size_t)s->length && fputc('\n', stdout) != EOF);
     funlockfile(stdout);
 }
 
@@ -1024,9 +1049,9 @@ void sable_print_char(int32_t scalar) {
     char bytes[5];
     int length = encode(scalar, bytes);
     bytes[length] = '\n';
-    fwrite(bytes, 1, (size_t)length + 1, stdout);
+    output_wrote(fwrite(bytes, 1, (size_t)length + 1, stdout) == (size_t)length + 1);
 }
 
 void sable_print_bool(bool value) {
-    fputs(value ? "true\n" : "false\n", stdout);
+    output_wrote(fputs(value ? "true\n" : "false\n", stdout) >= 0);
 }

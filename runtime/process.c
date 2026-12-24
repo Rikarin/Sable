@@ -690,6 +690,7 @@ void sable_signal_end(int64_t signal) {
 // The program ended here, as main returning the status would end it, but
 // for what is still alive, which is no leak.
 _Noreturn void sable_process_exit(int64_t status) {
+    exiting_status = (int)(status & 0xFFFFFFFF);
     __atomic_store_n(&process_exiting, true, __ATOMIC_RELEASE);
     exit((int)(status & 0xFFFFFFFF));
 }

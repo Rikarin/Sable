@@ -867,6 +867,7 @@ static int64_t thread_sum(size_t offset) {
 
 // The program ended by Process.exit: what it left alive is no leak.
 static bool process_exiting;
+static int exiting_status; // what it is to end with
 
 // The status a program that leaks under SABLE_CHECK_LEAKS ends with, where
 // it is above 0 (sable_leaks_exit_status, leaks.c): a test's process, which
@@ -916,6 +917,10 @@ static int64_t slabs_held, slabs_most, slabs_returned;
 
 // Writes the counts of a coverage build (coverage.c, after this file).
 static void coverage_write(void);
+
+// Says that standard output lost what was written to it, and ends the
+// program so (io.c, after this file); returns where it did not.
+static void output_finish(void);
 
 // With SABLE_CHECK_LEAKS set (not '0'), a program that ends with objects still alive
 // says how many: tests run every program this way. With SABLE_STATS set, it
@@ -970,4 +975,6 @@ SABLE_AT_EXIT(sable_report) {
         fflush(stderr);
         _Exit(leaks_exit_status);
     }
+
+    output_finish();
 }

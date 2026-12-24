@@ -804,6 +804,12 @@ static PlatformFile file_standard(int which);
 // typed at a Windows console as UTF-8, whatever its code page. One caller at
 // a time (io.c's lock).
 static int64_t input_read(void *into, int64_t most, FileError *error);
+// Why C's stdio did not write, 'code' errno's as it said it.
+static void stream_failed(int code, FileError *error);
+// Whether what standard output did not take is lost with nothing to say: its
+// reader has gone, as a pipe's to 'head' has, or there is none (a program of
+// Windows started without). 'code' is errno's, or 0 where it is not known.
+static bool stream_unheard(int code);
 // Standard output (1) or error (2) made the file, for every write to it,
 // by any part of the program and a program it starts (dup2; on Windows the
 // C library's descriptor and SetStdHandle): what it was, to be given back to

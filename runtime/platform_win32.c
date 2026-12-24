@@ -2583,6 +2583,16 @@ static PlatformFile file_standard(int which) {
     return (PlatformFile)(intptr_t)GetStdHandle(id);
 }
 
+static void stream_failed(int code, FileError *error) {
+    errno = code;
+    descriptor_failed(error);
+}
+
+// A pipe's reader gone is said in more than one way.
+static bool stream_unheard(int code) {
+    return code == EPIPE || _fileno(stdout) < 0 || GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_PIPE;
+}
+
 // The system's standard handle made the C descriptor's own: what a program
 // started from then on inherits, and Console.standardOutput writes to.
 static void stream_handle_set(int which) {

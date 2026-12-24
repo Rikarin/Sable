@@ -74,7 +74,7 @@ fn withoutATerminalNothingButTheTextIsWritten() {
     Console.beep()
     Console.isCursorVisible = false
     expect(Console.isCursorVisible)
-    Console.flush()
+    try! Console.flush()
     expect(Console.size == none || Console.isInputTerminal)
     expect(!Console.isRawMode)
 }
@@ -91,7 +91,7 @@ fn withoutATerminalNothingButTheTextIsWritten() {
 fn flushWritesWhatPrintHeldBackToAPipe() async throws {
     if Runtime.environment("SABLE_TEST_FLUSH") == "1" {
         print("first")
-        Console.flush()
+        try! Console.flush()
         try Console.standardError.write("flushed\n".utf8.toArray())
         _ = try Console.standardInput.read(upTo: 1)
         return
@@ -243,14 +243,14 @@ fn aFileIsReadWholeAsStandardInput(temp: TemporaryFiles) async throws {
 // A test of this file run again, by a shell that opens its standard input
 // (0) or output (1) the other way round: to write what is to be read (0>),
 // and to read what is to be written (1<).
-fn withStreamTheWrongWay(_ test: String, _ redirection: String, _ path: String) async throws -> Completed {
+fn withStreamTheWrongWay(_ test: String, _ redirection: String, _ path: String, _ how: String = "1") async throws -> Completed {
     let me = "\"\(Runtime.executablePath())\" --run-test ConsoleTests.\(test) \(redirection)\"\(path)\""
     #if os(windows)
     let command = Command("cmd.exe").arguments(["/d", "/s", "/c"]).rawArgument("\"\(me)\"")
     #else
     let command = Command("sh").arguments(["-c", me])
     #endif
-    return try await command.environment("SABLE_TEST_AGAIN", "1").output()
+    return try await command.environment("SABLE_TEST_AGAIN", how).output()
 }
 
 // A failure is no end of the input (#1822): the test is run again with a
@@ -271,7 +271,86 @@ fn anInputThatCannotBeReadIsNotAtItsEnd(temp: TemporaryFiles) async throws {
     expect(done.succeeded, done.errors)
 }
 
+// The test run again to print, as SABLE_TEST_AGAIN says: "flush" asks what
+// became of it, "exit" ends the program with a status of its own.
+fn printToNoAvail() {
+    print("the report")
+    print(.fromUtf8Lossy(U8[](repeating: 0x78, count: 100_000)))
+    let how = Runtime.environment("SABLE_TEST_AGAIN")!
+    if how == "flush" {
+        for _i in 0..<2 {
+            let error = expectThrows(IoError.self) { try Console.flush() }
+            expect(error!.description().contains("<standard output>"), error!.description())
+        }
+    }
+
+    if how == "exit" {
+        Process.exit(7)
+    }
+}
+
+// What print could not write is said, and the status is not 0 (#1821): the
+// test is run again with a standard output opened only to read.
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
+fn anOutputThatCannotBeWrittenIsSaidAtTheEnd(temp: TemporaryFiles) async throws {
+    if Runtime.environment("SABLE_TEST_AGAIN") != none {
+        printToNoAvail()
+        return
+    }
+
+    let path = temp.path.appending("in")
+    try File.write(path, "")
+    for (how, status) in [("print", 1), ("flush", 1), ("exit", 7)] {
+        let done = try await withStreamTheWrongWay("anOutputThatCannotBeWrittenIsSaidAtTheEnd", "1<", "\(path)", how)
+        assertEqual(done.status.code, status)
+        expect(done.errors.contains("sable: standard output could not be written: "), done.errors)
+        expect(!done.errors.contains("expectation failed"), done.errors)
+    }
+}
+
+// But not where no one is there to read it: 'tool | head' says nothing. On
+// POSIX a signal ends such a program first, unless it is ignored, as here.
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"), timeout: .minutes(1))
+fn aPipeWhoseReaderHasGoneIsLeftQuietly() async throws {
+    if Runtime.environment("SABLE_TEST_AGAIN") != none {
+        // The other end is closed by now.
+        _ = try Console.readLine()
+        printToNoAvail()
+        return
+    }
+
+    let me = [Runtime.executablePath(), "--run-test", "ConsoleTests.aPipeWhoseReaderHasGoneIsLeftQuietly"]
+    #if os(windows)
+    let command = Command(me[0]).arguments(me[1...].toArray())
+    #else
+    let command = Command("sh").arguments(["-c", "trap '' PIPE; exec \"$0\" \"$@\""]).arguments(me)
+    #endif
+    let child = try command.environment("SABLE_TEST_AGAIN", "print").stdin(.Piped).stdout(.Piped).stderr(.Piped).spawn()
+    child.stdout!.close()
+    child.stdin!.close()
+    let errors = try await child.stderr!.readText()
+    expect((try await child.wait()).success, errors)
+    expect(!errors.contains("could not be written"), errors)
+}
+
 #if os(linux)
+
+@test(skip(if: Runtime.executablePath().isEmpty || !File.exists("/dev/full"), "no program to run again, or no /dev/full"))
+fn aFullDiskIsSaidAtTheEnd() async throws {
+    if Runtime.environment("SABLE_TEST_AGAIN") != none {
+        printToNoAvail()
+        return
+    }
+
+    let done = try await Command(Runtime.executablePath())
+        .arguments(["--run-test", "ConsoleTests.aFullDiskIsSaidAtTheEnd"])
+        .environment("SABLE_TEST_AGAIN", "flush")
+        .stdout(.File(path: "/dev/full"))
+        .stderr(.Piped)
+        .output()
+    assertEqual(done.status.code, 1)
+    expect(done.errors.contains("sable: standard output could not be written: No space left on device\n"), done.errors)
+}
 
 @extern("c", "fcntl")
 unsafe fn control(_ file: CInt, _ call: CInt, _ argument: Int) -> CInt
@@ -397,7 +476,7 @@ fn outputAndErrorAreRedirectedAndPutBack(temp: TemporaryFiles) async throws {
         require(!first.isActive)
         print("after")
         Console.writeError("after\n")
-        Console.flush()
+        try! Console.flush()
         return
     }
 

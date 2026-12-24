@@ -47,7 +47,7 @@ static char *c_string(const SableString *s) {
 }
 
 void sable_io_write(const SableString *s) {
-    fwrite(s->bytes, 1, (size_t)s->length, stdout);
+    output_wrote(fwrite(s->bytes, 1, (size_t)s->length, stdout) == (size_t)s->length);
 }
 
 void sable_io_write_error(const SableString *s) {
@@ -603,7 +603,7 @@ int64_t sable_file_read_into(int64_t file, char *into, int64_t most, int64_t off
 int64_t sable_file_write(int64_t file, const SableArray *buffer, int64_t start, int64_t count, int64_t offset) {
     FileError *error = file_error_cleared();
     if (is_standard(file, 1)) {
-        fflush(stdout);
+        output_flush();
     } else if (is_standard(file, 2)) {
         fflush(stderr);
     }
@@ -646,7 +646,7 @@ static void file_request_run(BlockingJob *job) {
     if (request->writing) {
         FileError *error = file_error_cleared();
         if (is_standard(request->file, 1)) {
-            fflush(stdout);
+            output_flush();
         } else if (is_standard(request->file, 2)) {
             fflush(stderr);
         }
@@ -763,6 +763,8 @@ int64_t sable_file_standard(int64_t which) {
     return file_standard((int)which);
 }
 
+static void stream_leave(int which);
+
 // Standard output (1) or error (2) made the file, what C's stdio holds back
 // written first where it was: what it was, for sable_io_restore; 0 on
 // failure.
@@ -773,13 +775,13 @@ int64_t sable_io_redirect(int64_t which, int64_t file) {
         return 0;
     }
 
-    fflush(which == 1 ? stdout : stderr);
+    stream_leave((int)which);
     return stream_redirect((int)which, file, error);
 }
 
 // The stream put back as it was before sable_io_redirect gave 'saved'.
 bool sable_io_restore(int64_t which, int64_t saved) {
-    fflush(which == 1 ? stdout : stderr);
+    stream_leave((int)which);
     return stream_restore((int)which, saved, file_error_cleared());
 }
 
@@ -808,9 +810,51 @@ SableString *sable_file_canonical(const SableString *path) {
     return result;
 }
 
-// What stdio holds back for the stream (1 output, 2 error), written now.
+// What stdio holds back for the stream (1 output, 2 error), written now:
+// sable_file_error then says why where it could not be, or what was written
+// before could not.
 void sable_file_flush_standard(int64_t which) {
-    fflush(which == 2 ? stderr : stdout);
+    FileError *error = file_error_cleared();
+    FILE *stream = which == 2 ? stderr : stdout;
+    if (!(which == 2 ? fflush(stderr) == 0 : output_flush())) {
+        stream_failed(errno, error);
+    } else if (ferror(stream)) {
+        int before = which == 2 ? 0 : __atomic_load_n(&output_error, __ATOMIC_RELAXED);
+        stream_failed(before == 0 ? EIO : before, error);
+    }
+}
+
+// Before the stream is made another file's: what is held back is this one's,
+// and so is its failure.
+static void stream_leave(int which) {
+    if (which != 1) {
+        fflush(stderr);
+        return;
+    }
+
+    output_flush();
+    clearerr(stdout);
+}
+
+// As the program ends, all it had to do done: a standard output that did not
+// take what was written is said, and makes the status 1 where Process.exit
+// gave none but 0 (what main gave is not known here). Only in a program: a
+// library's end is not its host's.
+static void output_finish(void) {
+    if (saved_argv == NULL) {
+        return;
+    }
+
+    output_flush();
+    int code = __atomic_load_n(&output_error, __ATOMIC_RELAXED);
+    if (code == 0 && (!ferror(stdout) || stream_unheard(0))) {
+        return;
+    }
+
+    fprintf(stderr, "sable: standard output could not be written%s%s\n", code == 0 ? "" : ": ", code == 0 ? "" : strerror(code));
+    fflush(stderr);
+    terminal_restore();
+    _Exit(exiting_status == 0 ? 1 : exiting_status);
 }
 
 // ---- Mapped files ----------------------------------------------------------

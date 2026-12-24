@@ -135,7 +135,9 @@ static bool fs_set_permissions(const char *name, int permissions, FileError *err
 }
 
 static bool fs_set_time(const char *name, int which, int64_t seconds, int64_t nanoseconds, FileError *error) {
-    if (seconds < -11644473600LL || seconds > 900000000000LL) {
+    // (A time of 0, the first hundred nanoseconds of 1601, is to SetFileTime
+    // no time: it would leave the file's as it is.)
+    if (seconds < -11644473600LL || seconds > 900000000000LL || (seconds == -11644473600LL && nanoseconds < 100)) {
         error->kind = FILE_ERROR_INVALID;
         error->code = ERROR_INVALID_PARAMETER;
         return false;
@@ -161,15 +163,30 @@ static bool fs_set_time(const char *name, int which, int64_t seconds, int64_t na
 }
 
 static bool fs_set_attributes(const char *name, int64_t attributes, FileError *error) {
+    // By a handle, as SetFileAttributesW marks a link and not what it leads to.
     wchar_t *wide = to_wide_path(name);
-    DWORD before = GetFileAttributesW(wide);
-    DWORD after = (before & ~(DWORD)FILE_ATTRIBUTES_SETTABLE) | ((DWORD)attributes & FILE_ATTRIBUTES_SETTABLE);
-    bool set = before != INVALID_FILE_ATTRIBUTES && (after == before || SetFileAttributesW(wide, after == 0 ? FILE_ATTRIBUTE_NORMAL : after));
+    HANDLE handle = fs_open(wide, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, SHARE_ALL, true);
     free(wide);
+    if (handle == INVALID_HANDLE_VALUE) {
+        file_failed(error);
+        return false;
+    }
+
+    FILE_BASIC_INFO info;
+    bool set = GetFileInformationByHandleEx(handle, FileBasicInfo, &info, sizeof info) != FALSE;
+    if (set) {
+        DWORD after = (info.FileAttributes & ~(DWORD)FILE_ATTRIBUTES_SETTABLE) | ((DWORD)attributes & FILE_ATTRIBUTES_SETTABLE);
+        // Times of zero are left as they are.
+        FILE_BASIC_INFO changed = { 0 };
+        changed.FileAttributes = after == 0 ? FILE_ATTRIBUTE_NORMAL : after;
+        set = after == info.FileAttributes || SetFileInformationByHandle(handle, FileBasicInfo, &changed, sizeof changed) != FALSE;
+    }
+
     if (!set) {
         file_failed(error);
     }
 
+    CloseHandle(handle);
     return set;
 }
 
@@ -552,7 +569,22 @@ static char *fs_read_link(const char *name, FileError *error) {
 
     memcpy(target, (const char *)names + offset, units * sizeof(wchar_t));
     target[units] = L'\0';
-    char *result = from_wide(target);
+    // The system keeps an absolute target as its own '\??\C:\x', which is no
+    // path to open or to show: 'C:\x', '\\server\share' and, of a volume with
+    // no letter, '\\?\Volume{…}\'.
+    wchar_t *shown = target;
+    if (data.link.print_length == 0 && wcsncmp(target, L"\\??\\", 4) == 0) {
+        if (_wcsnicmp(target + 4, L"UNC\\", 4) == 0) {
+            shown = target + 6;
+            shown[0] = L'\\';
+        } else if (_wcsnicmp(target + 4, L"Volume{", 7) == 0) {
+            shown[1] = L'\\';
+        } else {
+            shown = target + 4;
+        }
+    }
+
+    char *result = from_wide(shown);
     free(target);
     return result;
 }

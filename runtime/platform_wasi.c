@@ -1510,6 +1510,16 @@ static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
     return -1;
 }
 
+static int64_t process_mark(int64_t id) {
+    (void)id;
+    return -2;
+}
+
+static PlatformPipe process_end(int64_t id) {
+    (void)id;
+    return PIPE_NONE;
+}
+
 static int process_signal_id(int64_t id, int signal) {
     (void)id, (void)signal;
     return 3;

@@ -120,7 +120,19 @@ static void pipe_close(PlatformPipe pipe) {
 }
 
 static bool pipe_watch(PlatformPipe pipe, void *key) {
-    return reactor_add(pipe, key);
+    if (reactor_add(pipe, key)) {
+        return true;
+    }
+
+#if defined(__APPLE__)
+    // A kqueue (process_end's) is only ever readable, and refuses to be
+    // watched for writing.
+    struct kevent reading;
+    EV_SET(&reading, (uintptr_t)pipe, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, key);
+    return kevent(reactor_fd, &reading, 1, NULL, 0, NULL) == 0;
+#else
+    return false;
+#endif
 }
 
 static void pipe_unwatch(PlatformPipe pipe) {
@@ -945,6 +957,16 @@ static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
     return -1;
 }
 
+static int64_t process_mark(int64_t id) {
+    (void)id;
+    return -2;
+}
+
+static PlatformPipe process_end(int64_t id) {
+    (void)id;
+    return PIPE_NONE;
+}
+
 #elif defined(__APPLE__)
 
 #include <mach/mach_time.h>
@@ -952,6 +974,10 @@ static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
 #ifndef SZOMB
 #define SZOMB 5 // sys/proc.h's: ended, and not yet reaped
 #endif
+
+static int64_t apple_mark(const struct proc_bsdinfo *bsd) {
+    return (int64_t)bsd->pbi_start_tvsec * 1000000000 + (int64_t)bsd->pbi_start_tvusec * 1000;
+}
 
 // What libproc and sysctl say of the process: false for one that is no more,
 // or has ended and is not yet reaped.
@@ -970,7 +996,7 @@ static bool process_record_apple(pid_t pid, ProcessFound *found, void *context, 
         record.parent = bsd.pbi_ppid;
         record.started = (int64_t)bsd.pbi_start_tvsec;
         record.started_nanosecond = (int64_t)bsd.pbi_start_tvusec * 1000;
-        record.mark = record.started * 1000000000 + record.started_nanosecond;
+        record.mark = apple_mark(&bsd);
         record.priority = bsd.pbi_nice;
         user = bsd.pbi_uid;
         snprintf(name, sizeof name, "%s", bsd.pbi_name[0] != '\0' ? bsd.pbi_name : bsd.pbi_comm);
@@ -1080,6 +1106,42 @@ static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
 
     free(pids);
     return count < 0 ? -1 : told;
+}
+
+static int64_t process_mark(int64_t id) {
+    struct proc_bsdinfo bsd;
+    struct proc_bsdshortinfo brief;
+    if (id < 0 || id > INT32_MAX) {
+        return -2;
+    }
+
+    if (proc_pidinfo((int)id, PROC_PIDTBSDINFO, 0, &bsd, PROC_PIDTBSDINFO_SIZE) == PROC_PIDTBSDINFO_SIZE) {
+        return bsd.pbi_status == SZOMB ? -2 : apple_mark(&bsd);
+    }
+
+    return proc_pidinfo((int)id, PROC_PIDT_SHORTBSDINFO, 0, &brief, PROC_PIDT_SHORTBSDINFO_SIZE) == PROC_PIDT_SHORTBSDINFO_SIZE
+                   && brief.pbsi_status != SZOMB
+               ? -1
+               : -2;
+}
+
+// A kqueue of its own, told of the end: the reactor's would keep one waiter
+// for a process, and lose the one before.
+static PlatformPipe process_end(int64_t id) {
+    int queue = id <= 0 || id > INT32_MAX ? -1 : kqueue();
+    if (queue < 0) {
+        return PIPE_NONE;
+    }
+
+    fcntl(queue, F_SETFD, FD_CLOEXEC);
+    struct kevent end;
+    EV_SET(&end, (uintptr_t)id, EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, NULL);
+    if (kevent(queue, &end, 1, NULL, 0, NULL) != 0) {
+        close(queue);
+        return PIPE_NONE;
+    }
+
+    return queue;
 }
 
 #else
@@ -1294,6 +1356,35 @@ static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
 
     closedir(processes);
     return told;
+}
+
+static int64_t process_mark(int64_t id) {
+    size_t length;
+    char *fields = id < 0 ? NULL : proc_file(id, "stat", &length);
+    // Its state and start, as process_record_linux reads them.
+    char *closing = fields == NULL ? NULL : strrchr(fields, ')');
+    char state = 0;
+    unsigned long long start_ticks = 0;
+    int parsed = closing == NULL ? 0
+        : sscanf(closing + 1, " %c %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu", &state, &start_ticks);
+    free(fields);
+    return parsed < 1 || state == 'Z' || state == 'X' || state == 'x' ? -2 : parsed < 2 ? -1 : (int64_t)start_ticks;
+}
+
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434 // on every architecture there is a Sable for
+#endif
+
+// A descriptor of the process (Linux 5.3), readable once it has ended.
+static PlatformPipe process_end(int64_t id) {
+#if defined(__ANDROID__)
+    // An app is killed for a call its system's filter does not know.
+    (void)id;
+    return PIPE_NONE;
+#else
+    long process = id <= 0 || id > INT32_MAX ? -1 : syscall(SYS_pidfd_open, (pid_t)id, 0);
+    return process < 0 ? PIPE_NONE : (PlatformPipe)process;
+#endif
 }
 
 #endif

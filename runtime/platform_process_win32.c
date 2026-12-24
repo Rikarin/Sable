@@ -153,6 +153,7 @@ typedef struct WinPipe {
     HANDLE handle; // NULL once closed
     HANDLE event;  // reset by the wait it wakes; each operation's
     HANDLE wait;   // the thread pool's, while watched
+    bool ends;     // 'handle' is a process's (process_end), and no pipe
     void *key;
     bool reads;
     bool pending; // an operation is begun, and not heard of since
@@ -196,6 +197,7 @@ static WinPipe *pipe_make(HANDLE handle, bool reads) {
     pipe->length = pipe->used = 0;
     pipe->lines = 0;
     pipe->wait = NULL;
+    pipe->ends = false;
     ReleaseSRWLockExclusive(&pipe->lock);
     return pipe;
 }
@@ -333,6 +335,11 @@ static VOID CALLBACK pipe_signalled(PVOID context, BOOLEAN timed_out) {
 static bool pipe_watch(PlatformPipe which, void *key) {
     WinPipe *pipe = (WinPipe *)which;
     pipe->key = key;
+    if (pipe->ends) {
+        // Told once: a process that has ended stays so.
+        return RegisterWaitForSingleObject(&pipe->wait, pipe->handle, pipe_signalled, pipe, INFINITE, WT_EXECUTEONLYONCE) != FALSE;
+    }
+
     return RegisterWaitForSingleObject(&pipe->wait, pipe->event, pipe_signalled, pipe, INFINITE, WT_EXECUTEDEFAULT) != FALSE;
 }
 
@@ -1185,6 +1192,29 @@ static char *process_user(HANDLE process, ProcessUsers *users) {
     return name;
 }
 
+// The process opened to be asked about, or NULL. The System Idle Process is
+// not to be opened, and an identifier is a multiple of 4: another would open
+// the process of the one below.
+static HANDLE process_to_ask(DWORD id) {
+    if (id == 0 || id % 4 != 0) {
+        return NULL;
+    }
+
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, id);
+    return process != NULL ? process : OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+}
+
+// Whether it has ended, though something holds it still.
+static bool process_has_ended(HANDLE process) {
+    DWORD code;
+    return WaitForSingleObject(process, 0) == WAIT_OBJECT_0 || (GetExitCodeProcess(process, &code) && code != STILL_ACTIVE);
+}
+
+// From 1601 to 1970, in 100 ns.
+static int64_t ticks_since_1970(FILETIME time) {
+    return filetime_ticks(time) - 116444736000000000LL;
+}
+
 // What the snapshot's entry and the process say of it: false for one that
 // has ended, though something holds it still.
 static bool process_record_win32(const PROCESSENTRY32W *entry, ProcessFound *found, void *context, ProcessUsers *users) {
@@ -1199,16 +1229,10 @@ static bool process_record_win32(const PROCESSENTRY32W *entry, ProcessFound *fou
     }
 
     record.name = name;
-    // The System Idle Process and the System's are not to be opened.
-    HANDLE process = entry->th32ProcessID == 0 ? NULL : OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, entry->th32ProcessID);
-    if (process == NULL && entry->th32ProcessID != 0) {
-        process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry->th32ProcessID);
-    }
-
+    HANDLE process = process_to_ask(entry->th32ProcessID);
     char *path = NULL, *user = NULL, *arguments = NULL;
     if (process != NULL) {
-        DWORD code;
-        if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0 || (GetExitCodeProcess(process, &code) && code != STILL_ACTIVE)) {
+        if (process_has_ended(process)) {
             CloseHandle(process);
             free(name);
             return false;
@@ -1216,8 +1240,7 @@ static bool process_record_win32(const PROCESSENTRY32W *entry, ProcessFound *fou
 
         FILETIME created, exited, kernel, used;
         if (GetProcessTimes(process, &created, &exited, &kernel, &used)) {
-            // From 1601 to 1970, in 100 ns.
-            int64_t since = filetime_ticks(created) - 116444736000000000LL;
+            int64_t since = ticks_since_1970(created);
             record.started = since / 10000000;
             record.started_nanosecond = since % 10000000 * 100;
             record.mark = since * 100;
@@ -1274,6 +1297,55 @@ static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
 
     CloseHandle(snapshot);
     return told;
+}
+
+static int64_t process_mark(int64_t id) {
+    if (id < 0 || id > UINT32_MAX) {
+        return -2;
+    }
+
+    HANDLE process = process_to_ask((DWORD)id);
+    if (process == NULL) {
+        if (id != 0 && (id % 4 != 0 || GetLastError() == ERROR_INVALID_PARAMETER)) {
+            return -2;
+        }
+
+        // One that may not be opened: among the system's, or no more.
+        PROCESSENTRY32W entry = { .dwSize = sizeof entry };
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        int64_t mark = -2;
+        for (BOOL more = snapshot != INVALID_HANDLE_VALUE && Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+            if (entry.th32ProcessID == (DWORD)id) {
+                mark = -1;
+                break;
+            }
+        }
+
+        if (snapshot != INVALID_HANDLE_VALUE) {
+            CloseHandle(snapshot);
+        }
+
+        return mark;
+    }
+
+    FILETIME created, exited, kernel, used;
+    int64_t mark = process_has_ended(process)                                      ? -2
+                   : GetProcessTimes(process, &created, &exited, &kernel, &used) ? ticks_since_1970(created) * 100
+                                                                                   : -1;
+    CloseHandle(process);
+    return mark;
+}
+
+// Its handle, which is signalled as it ends, watched as a pipe is.
+static PlatformPipe process_end(int64_t id) {
+    HANDLE process = id <= 0 || id > UINT32_MAX || id % 4 != 0 ? NULL : OpenProcess(SYNCHRONIZE, FALSE, (DWORD)id);
+    if (process == NULL) {
+        return PIPE_NONE;
+    }
+
+    WinPipe *pipe = pipe_make(process, true);
+    pipe->ends = true;
+    return (PlatformPipe)pipe;
 }
 
 // ---- Signals ---------------------------------------------------------------

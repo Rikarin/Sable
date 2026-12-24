@@ -3999,8 +3999,11 @@ place.
   (`NtQueryInformationProcess`); WASI and iOS throw `Unsupported`. What the
   system withholds is none. A `RunningProcess` is the process of its
   identifier and start, so one whose identifier is another's since is not
-  signalled (`sable_process_signal_id`) and has ended; no system tells any
-  but a parent of an end, so `wait` asks again, at most every 50 ms.
+  signalled (`sable_process_signal_id`) and has ended. That is asked of the
+  one process (`sable_process_mark`), and `wait` waits for the system to say
+  so (`sable_process_end`): Windows by the process's handle, Linux by
+  `pidfd_open`, macOS by a kqueue's `EVFILT_PROC`. Where it cannot, it asks
+  again, at most every 50 ms.
 - **How a program is started.** `detached` starts it in a session of its
   own (`setsid`), or on Windows with no console (`DETACHED_PROCESS`) and out
   of a job this program is in where the job lets it, its unsaid streams

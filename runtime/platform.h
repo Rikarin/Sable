@@ -1072,6 +1072,14 @@ typedef void ProcessFound(void *context, const ProcessRecord *record);
 // 'found': how many, or -1 where the system lists none (WASI, iOS). One
 // that has ended, though it is not yet reaped, is not among them.
 static int64_t processes_list(int64_t id, ProcessFound *found, void *context);
+// Whether a process is there, read of it alone: the mark of the one of the
+// identifier, -1 where the system does not say it, -2 where there is none or
+// it has ended.
+static int64_t process_mark(int64_t id);
+// What is readable once the process of the identifier has ended, for the
+// reactor to watch as a pipe and closed as one: PIPE_NONE where the system
+// has none to give, or there is no such process.
+static PlatformPipe process_end(int64_t id);
 // The process of the identifier, this program's child or not, sent a signal
 // (on Windows 9 and 15 alone, which end it): 0 sent, 1 there is none, 2 it
 // may not be, 3 the signal is not this system's.

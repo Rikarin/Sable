@@ -1443,19 +1443,16 @@ try plugin.unload()     // PluginError.InUse while any of its objects is alive
   them is 92,160 bytes built plainly and 507,904 with `--plugin-host`: the
   table keeps every symbol of the runtime, which a plugin may call.
 
-### The reachability model
+### What is emitted
 
-At link time the compiler computes the reflection closure:
-
-1. Roots: `@reflectable` types (or `extension T: Reflectable {}`, for a
-   type of another package), and types passed to `TypeInfo.of` with a statically known argument.
-2. Closure: field types, parameter and return types, generic arguments, and
-   protocol conformances of everything in the set.
-3. Everything outside the closure has `full == null` and is stripped.
-
-`sable build --explain-reflection` prints the tree with per-type byte costs. A
-type that got pulled in by accident is then visible and fixable, which is
-exactly the problem `ILLink` warnings try and fail to solve.
+No reflection closure is computed at link time, and nothing is stripped after:
+the code that describes a type is made where the type is asked about
+(`SilGenReflection`). The first `Mirror(of:)` or `TypeInfo.of` of a type makes
+a function per question, which later calls share, and a program that never
+reflects carries none. A `@reflectable(callable)` type's descriptor is made
+and registered whether asked about or not (above). `sable build
+--explain-reflection`, which would print what a program carries and what it
+costs, is not built.
 
 **`Runtime.lookupType(String)` would force conservatism** (it is not built;
 a program that loads by name looks among `callableSubtypes()`):

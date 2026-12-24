@@ -1313,9 +1313,10 @@ depth limit does, and exits as a trap does.
   conformances. Always emitted; the runtime needs it anyway.
 - **Full metadata** for `@reflectable` types: member tables, parameter info,
   attribute payloads, dynamic invoke thunks, dynamic construction.
-- **Reflection graph at link time**: start from `@reflectable` roots and the
-  manifest's `reflect` list, compute the closure, and emit only what is
-  reachable. `sable build --explain-reflection` prints the graph and the bytes.
+- **Reflection graph at link time** (planned, not built; docs/06 §6.3): start
+  from `@reflectable` roots and the manifest's `reflect` list, compute the
+  closure, and emit only what is reachable; `sable build --explain-reflection`
+  would print the graph and the bytes.
 - API shape: `Mirror(of:)` for read-only introspection (cheap, works on
   everything), `TypeInfo` for the full `@reflectable` surface.
 

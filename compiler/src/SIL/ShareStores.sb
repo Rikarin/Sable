@@ -32,14 +32,18 @@ import Sable.Collections
 ///   threads from the owner), so no other thread has looked.
 ///
 /// An address a call gives back — a 'modify' accessor's that returns one,
-/// a dictionary's value for a key — is inside storage its receiver reaches.
-/// Given a receiver that is an object's, the call is followed as a part of
-/// it; given one whose owner the caller does not see (a parameter, a
-/// lock's value in a closure), the callee says where it comes from: its
-/// owner, a path from one of its parameters (ShareStoresOwner), which the
-/// caller follows from what it passed there. Without that, what the caller
-/// stores there would be held, unshared, by an object other threads reach,
-/// and a walk that shares stops at that object (#748).
+/// a dictionary's value for a key — is inside storage its arguments reach,
+/// and the callee says where (ShareStoresOrigins): in the place an argument
+/// is the address of, and the call is followed as a part of that; or inside
+/// an object, whose owner is a path from one of its parameters
+/// (ShareStoresOwner), which the caller follows from what it passed there.
+/// One that may be in either of two has both owners, and each is asked.
+/// Without that, what the caller stores there would be held, unshared, by an
+/// object other threads reach, and a walk that shares stops at that object
+/// (#748). Where the callee cannot say — an element of an array inside an
+/// element of another, whose index only the callee knows, or a callee not
+/// known — nothing can be asked, and what is stored there is shared, as what
+/// is moved into raw memory is (#1918).
 ///
 /// Run on the code as it will be built, after the passes: nothing is stored
 /// later, or through an address made later, but into a coroutine's frame,
@@ -47,32 +51,42 @@ import Sable.Collections
 /// taken to store.
 struct ShareStores {
     static fn run(_ silModule: SilModule) {
-        let owners = ShareStores.projectionOwners(silModule)
+        let owners = ShareStores.origins(silModule)
         for function in silModule.functions {
             ShareStoresFunction(function, owners).run()
         }
     }
 
-    /// For each function that gives back an address inside storage one of
-    /// its parameters reaches, where that storage's owner is: as found of
-    /// every 'return', the same each time. A callee is summed up before its
-    /// callers, so one passing on another's address is too.
-    static fn projectionOwners(_ silModule: SilModule) -> [String: ShareStoresOwner] {
-        var found: [String: ShareStoresOwner] = [:]
-        var changed = true
+    /// For each function that gives back an address, where that may be: the
+    /// least that holds of every 'return', a callee's part of it included,
+    /// found by going over them until none grows.
+    static fn origins(_ silModule: SilModule) -> [String: ShareStoresOrigins] {
+        var found: [String: ShareStoresOrigins] = [:]
+        var giving: SilFunction[] = []
+        for function in silModule.functions {
+            if !function.blocks.isEmpty, let result = function.type.result as? AddressType, !result.pointee.isTrivial {
+                found[function.name] = ShareStoresOrigins()
+                giving.append(function)
+            }
+        }
+
+        var changed = !giving.isEmpty
         while changed {
             changed = false
-            for function in silModule.functions {
-                if function.blocks.isEmpty || found[function.name] != none {
-                    continue
+            for function in giving {
+                var origins = found[function.name]!
+                let known = origins.size
+                var seen = Set<SilValue>()
+                for block in function.blocks {
+                    for instruction in block.instructions {
+                        if let returned = instruction as? ReturnInst, returned.operands.count == 1 {
+                            ShareStores.addOrigins(function, returned.operands[0], found, &seen, &origins)
+                        }
+                    }
                 }
 
-                guard let result = function.type.result as? AddressType, !result.pointee.isTrivial else {
-                    continue
-                }
-
-                if let owner = ShareStores.ownerOfResult(function, found) {
-                    found[function.name] = owner
+                if origins.size != known {
+                    found[function.name] = origins
                     changed = true
                 }
             }
@@ -81,145 +95,138 @@ struct ShareStores {
         return found
     }
 
-    static fn ownerOfResult(_ function: SilFunction, _ found: [String: ShareStoresOwner]) -> ShareStoresOwner? {
-        var owner: ShareStoresOwner? = none
-        for block in function.blocks {
-            for instruction in block.instructions {
-                guard let returned = instruction as? ReturnInst, returned.operands.count == 1 else {
-                    continue
-                }
-
-                guard let this = ShareStores.ownerOfAddress(function, returned.operands[0], found) else {
-                    return none
-                }
-
-                if let other = owner, !other.isSame(this) {
-                    return none
-                }
-
-                owner = this
-            }
+    /// The address a call gives back, of what may hold a reference: its
+    /// result, or, of one that may throw, what the block it goes on to is
+    /// handed.
+    static fn givenBack(_ call: SilInstruction) -> SilValue? {
+        var given: SilValue? = none
+        if call is ApplyInst {
+            given = call
+        } else if let throwing = call as? TryApplyInst {
+            given = throwing.normal.arguments.first
         }
 
-        return owner
+        guard let address = given, let type = address.type as? AddressType, !type.pointee.isTrivial else {
+            return none
+        }
+
+        return address
     }
 
-    /// The owner of the storage at an address, as a path from a parameter.
-    static fn ownerOfAddress(_ function: SilFunction, _ address: SilValue, _ found: [String: ShareStoresOwner]) -> ShareStoresOwner? {
-        var seen = Set<SilValue>()
-        var known: Dictionary<SilValue, ShareStoresOwner> = [:]
-        return ShareStores.ownerOfAddress(function, address, found, &seen, &known)
+    /// Where the address a call gives back may be: all is unknown of a
+    /// callee whose code is not seen.
+    static fn originsOf(_ call: SilInstruction, _ found: [String: ShareStoresOrigins]) -> ShareStoresOrigins {
+        if let callee = call.operands[0] as? FunctionRefInst, let origins = found[callee.function] {
+            return origins
+        }
+
+        return ShareStoresOrigins(isUnknown: true)
     }
 
-    /// 'seen' is every address looked at, 'known' the owners found: one
-    /// reached again, by another branch or as another part, has the owner
-    /// it had, and one reached while it is looked at, round a loop, none,
-    /// as then has all that leads to it.
-    static fn ownerOfAddress(
+    /// Adds where an address may be. 'seen' is every address looked at: one
+    /// reached again, by another branch or round a loop, adds nothing.
+    static fn addOrigins(
         _ function: SilFunction,
         _ address: SilValue,
-        _ found: [String: ShareStoresOwner],
+        _ found: [String: ShareStoresOrigins],
         _ seen: inout Set<SilValue>,
-        _ known: inout Dictionary<SilValue, ShareStoresOwner>,
-    ) -> ShareStoresOwner? {
+        _ origins: inout ShareStoresOrigins,
+    ) {
         if !seen.insert(address) {
-            return known[address]
+            return
         }
 
-        let owner = ShareStores.findOwner(function, address, found, &seen, &known)
-        if let has = owner {
-            known[address] = has
-        }
-
-        return owner
-    }
-
-    static fn findOwner(
-        _ function: SilFunction,
-        _ address: SilValue,
-        _ found: [String: ShareStoresOwner],
-        _ seen: inout Set<SilValue>,
-        _ known: inout Dictionary<SilValue, ShareStoresOwner>,
-    ) -> ShareStoresOwner? {
-        // A block's argument: what each branch there passes, the same owner from each.
-        if let argument = address as? SilArgument, !(argument.block === function.entry) {
+        if let argument = address as? SilArgument {
             guard let index = argument.block.arguments.firstIndex(where: { $0 === argument }) else {
-                return none
+                origins.isUnknown = true
+                return
             }
 
-            var owner: ShareStoresOwner? = none
-            for block in function.blocks {
-                guard let last = block.instructions.last else {
-                    continue
-                }
+            if argument.block === function.entry {
+                origins.places.insert(index)
+                return
+            }
 
-                var passed: SilValue[] = []
-                if let branch = last as? BranchInst, branch.target === argument.block {
-                    passed.append(branch.operands[index])
+            // A block's argument: what each branch there passes.
+            for block in function.blocks where block.branchesTo(argument.block) {
+                let last = block.terminator
+                if let branch = last as? BranchInst {
+                    ShareStores.addOrigins(function, branch.operands[index], found, &seen, &origins)
                 } else if let branch = last as? CondBranchInst {
                     if branch.whenTrue === argument.block {
-                        passed.append(branch.trueArguments[index])
+                        ShareStores.addOrigins(function, branch.trueArguments[index], found, &seen, &origins)
                     }
 
                     if branch.whenFalse === argument.block {
-                        passed.append(branch.falseArguments[index])
+                        ShareStores.addOrigins(function, branch.falseArguments[index], found, &seen, &origins)
                     }
-                } else if block.branchesTo(argument.block) {
-                    return none
-                }
-
-                for value in passed {
-                    guard let this = ShareStores.ownerOfAddress(function, value, found, &seen, &known) else {
-                        return none
-                    }
-
-                    if let other = owner, !other.isSame(this) {
-                        return none
-                    }
-
-                    owner = this
+                } else if let call = last as? TryApplyInst, call.normal === argument.block, !(call.error === argument.block) {
+                    ShareStores.addOriginsOfCall(function, call, call.arguments, found, &seen, &origins)
+                } else {
+                    origins.isUnknown = true
                 }
             }
 
-            return owner
+            return
         }
 
-        if let element = address as? StructElementAddrInst {
-            return ShareStores.ownerOfAddress(function, element.address, found, &seen, &known)
+        if let around = HeldStorage.around(address) {
+            ShareStores.addOrigins(function, around, found, &seen, &origins)
+            return
         }
 
-        if let element = address as? TupleElementAddrInst {
-            return ShareStores.ownerOfAddress(function, element.address, found, &seen, &known)
-        }
-
-        if let element = address as? EnumPayloadAddrInst {
-            return ShareStores.ownerOfAddress(function, element.address, found, &seen, &known)
-        }
-
-        if let element = address as? BuiltinInst, element.name == "array_element_addr" || element.name == "array_element_addr_unique" {
-            if ShareStores.inInlineArray(element) {
-                return ShareStores.ownerOfAddress(function, element.operands[0], found, &seen, &known)
+        if let builtin = address as? BuiltinInst {
+            if builtin.name == "opaque_cast" || builtin.name == "opaque_address" || ShareStores.isElement(builtin) && ShareStores.inInlineArray(builtin) {
+                ShareStores.addOrigins(function, builtin.operands[0], found, &seen, &origins)
+            } else if ShareStores.isElement(builtin) || builtin.name == "box_project_unique" {
+                origins.add(ShareStores.pathOf(function, builtin.operands[0]))
+            } else {
+                origins.isUnknown = true
             }
 
-            return ShareStores.pathOf(function, element.operands[0])
+            return
         }
 
         if let element = address as? RefElementAddrInst, let type = element.reference.type as? ClassType, !type.isCoroutineFrame {
-            return ShareStores.pathOf(function, element.reference)
+            origins.add(ShareStores.pathOf(function, element.reference))
+        } else if address is GlobalAddrInst {
+            origins.isGlobal = true
+        } else if let call = address as? ApplyInst {
+            ShareStores.addOriginsOfCall(function, call, call.arguments, found, &seen, &origins)
+        } else {
+            origins.isUnknown = true
+        }
+    }
+
+    /// Adds where the address a call gives back may be, of what it was given.
+    static fn addOriginsOfCall(
+        _ function: SilFunction,
+        _ call: SilInstruction,
+        _ arguments: SilValue[],
+        _ found: [String: ShareStoresOrigins],
+        _ seen: inout Set<SilValue>,
+        _ origins: inout ShareStoresOrigins,
+    ) {
+        let inner = ShareStores.originsOf(call, found)
+        origins.isUnknown = origins.isUnknown || inner.isUnknown
+        origins.isGlobal = origins.isGlobal || inner.isGlobal
+        for place in inner.places where place < arguments.count {
+            ShareStores.addOrigins(function, arguments[place], found, &seen, &origins)
         }
 
-        if let call = address as? ApplyInst, let callee = call.callee as? FunctionRefInst, let inner = found[callee.function], inner.parameter < call.arguments.count {
-            guard let base = ShareStores.pathOf(function, call.arguments[inner.parameter]) else {
-                return none
+        for owner in inner.owners where owner.parameter < arguments.count {
+            guard let base = ShareStores.pathOf(function, arguments[owner.parameter]) else {
+                origins.isUnknown = true
+                continue
             }
 
             var steps = base.steps
-            steps.append(contentsOf: inner.steps)
-            return ShareStoresOwner(parameter: base.parameter, steps: steps)
+            steps.append(contentsOf: owner.steps)
+            origins.add(ShareStoresOwner(parameter: base.parameter, steps: steps))
         }
-
-        return none
     }
+
+    static fn isElement(_ builtin: BuiltinInst) -> Bool => builtin.name == "array_element_addr" || builtin.name == "array_element_addr_unique"
 
     /// A value, or the slot an object or an array's buffer is loaded from,
     /// as a path from a parameter.
@@ -269,7 +276,7 @@ struct ShareStores {
     /// Builtins given an address that store no reference there.
     static fn storesNothing(_ name: String) -> Bool {
         return SharedStorage.isMarker(name)
-            || name == "ref_is_unique" || name == "array_unshare" || name == "address_to_int" || name == "opaque_free" || name == "array_clear" || name == "share_into" || name == "share_into_at" || name == "array_element_ref"
+            || name == "ref_is_unique" || name == "array_unshare" || name == "address_to_int" || name == "opaque_free" || name == "array_clear" || name == "share" || name == "share_at" || name == "share_into" || name == "share_into_at" || name == "array_element_ref"
             // In place, in a buffer that is the only reference: an element is
             // shared into the buffer as it is stored (the code generator), and
             // an element's address is followed as one.
@@ -358,6 +365,44 @@ struct ShareStoresStep {
     let index: Int
 }
 
+/// Where an address a function gives back may be, of what it was given: in
+/// each of these.
+struct ShareStoresOrigins {
+    /// The parameters that are the address of a place it is in.
+    var places = Set<Int>()
+
+    /// The owners of the storage it is in.
+    var owners: ShareStoresOwner[] = []
+
+    /// A global.
+    var isGlobal: Bool = false
+
+    /// Somewhere the function cannot say.
+    var isUnknown: Bool = false
+
+    /// How much is in it: it only grows.
+    var size: Int => places.count + owners.count + (isGlobal ? 1 : 0) + (isUnknown ? 1 : 0)
+
+    /// One owner more; none is one not known. A walk that calls itself for
+    /// the next node has no end of them, and is not known either.
+    mutating fn add(_ owner: ShareStoresOwner?) {
+        guard let one = owner, one.steps.count <= 16 else {
+            isUnknown = true
+            return
+        }
+
+        if owners.contains(where: { $0.isSame(one) }) {
+            return
+        }
+
+        if owners.count == 8 {
+            isUnknown = true
+        } else {
+            owners.append(one)
+        }
+    }
+}
+
 /// Where the owner of the storage a function's result is inside is: the
 /// object a parameter is, or the slot that holds the object or the array's
 /// buffer, reached from a parameter by the steps.
@@ -406,10 +451,10 @@ struct ShareStoresOwner {
             at = instruction
         }
 
-        // An object, or a slot that holds one or an array's buffer: what
-        // 'share_into' looks at the header of.
+        // An object, or a slot that holds one (a box is one), or an
+        // array's or a slice's buffer: what 'share_into' looks at the header of.
         if let address = at.type as? AddressType {
-            if !(address.pointee is ClassType) && !(address.pointee is ArrayType) {
+            if !(address.pointee is ClassType) && !(address.pointee is ArrayType) && !(address.pointee is SliceType) {
                 return none
             }
         } else if !(at.type is ClassType) {
@@ -420,11 +465,14 @@ struct ShareStoresOwner {
     }
 }
 
-/// What owns the storage at an address: the object, the slot that holds the array or the box, or none for a global.
+/// What owns the storage at an address: the object, the slot that holds the
+/// array or the box, or none for a global, and for storage nobody knows the
+/// owner of, 'isUnknown'.
 struct ShareStoresRoot {
-    let address: SilInstruction
+    let address: SilValue
     let owner: SilValue?
     let isLet: Bool
+    var isUnknown: Bool = false
 }
 
 final class ShareStoresFunction {
@@ -438,15 +486,17 @@ final class ShareStoresFunction {
     /// The blocks each block leads to, once asked after.
     var led: Dictionary<SilBlock, Set<SilBlock>> = [:]
     var entered: Dictionary<SilBlock, Int>? = none
-    let owners: [String: ShareStoresOwner]
+    let owners: [String: ShareStoresOrigins]
 
     /// The slots a place's value is in while it is lent, found once.
     let lentSlots: Dictionary<SilValue, (place: SilValue, within: Set<SilInstruction>)>
 
-    /// The calls whose address is followed as a part of a root's.
-    var projectedCalls = Set<SilValue>()
+    /// Which roots' storage is shared once an instruction is done, by the
+    /// order they were followed in: each once.
+    var sharedAfter: Dictionary<SilInstruction, Set<Int>> = [:]
+    var followed: Int = 0
 
-    init(_ function: SilFunction, _ owners: [String: ShareStoresOwner]) {
+    init(_ function: SilFunction, _ owners: [String: ShareStoresOrigins]) {
         self.function = function
         self.owners = owners
         lentSlots = HeldStorage.lentSlots(function)
@@ -476,27 +526,45 @@ final class ShareStoresFunction {
         }
 
         // An address a call gives back, of storage whose owner the callee
-        // says, and the caller would not see: that owner, from what the
-        // caller passed, made where the call is.
+        // says: that owner, from what the caller passed, made where the
+        // call is done.
         for block in function.blocks {
             for instruction in block.instructions {
-                guard let call = instruction as? ApplyInst, let address = call.type as? AddressType, !address.pointee.isTrivial, !projectedCalls.contains(call) else {
+                guard instruction is ApplyInst || instruction is TryApplyInst, let address = ShareStores.givenBack(instruction) else {
                     continue
                 }
 
-                guard let callee = call.callee as? FunctionRefInst, let owner = owners[callee.function], owner.parameter < call.arguments.count else {
+                let origins = ShareStores.originsOf(instruction, owners)
+                var isUnknown = origins.isUnknown
+                var found: ShareStoresRoot[] = []
+                for owner in origins.owners where !isUnknown && owner.parameter + 1 < instruction.operands.count {
+                    let given = instruction.operands[owner.parameter + 1]
+                    guard let made = owner.made(from: given) else {
+                        isUnknown = true
+                        continue
+                    }
+
+                    if let call = instruction as? TryApplyInst {
+                        atStart[call.normal, default: []].append(contentsOf: made)
+                    } else {
+                        after[instruction, default: []].append(contentsOf: made)
+                    }
+
+                    found.append(ShareStoresRoot(address: address, owner: made.isEmpty ? given : made[made.count - 1], isLet: false))
+                }
+
+                if isUnknown {
+                    follow(ShareStoresRoot(address: address, owner: none, isLet: false, isUnknown: true))
                     continue
                 }
 
-                guard let made = owner.made(from: call.arguments[owner.parameter]) else {
-                    continue
+                if origins.isGlobal {
+                    found.append(ShareStoresRoot(address: address, owner: none, isLet: false))
                 }
 
-                var list = made
-                list.append(contentsOf: after[call] ?? [])
-                after[call] = list
-                let ownerValue = made.isEmpty ? call.arguments[owner.parameter] : made[made.count - 1]
-                follow(ShareStoresRoot(address: call, owner: ownerValue, isLet: false))
+                for root in found {
+                    follow(root)
+                }
             }
         }
 
@@ -548,10 +616,26 @@ final class ShareStoresFunction {
     /// or of a part of it (direct), and through what holds it — a closure's
     /// context, the closure, a slot either is in.
     fn follow(_ root: ShareStoresRoot) {
-        var pending: (value: SilValue, direct: Bool)[] = [(value: root.address, direct: true)]
+        followed += 1
+        let order = followed
+        var pending = [(value: root.address, direct: true)]
         var seen = Set<SilValue>()
         seen.insert(root.address)
-        var projected: SilInstruction[] = []
+        var projected: SilValue[] = []
+
+        /// The address a call gives back, where it may be in the place it
+        /// was given here: a part of that, followed as the root's own. Where
+        /// the callee cannot say, all stored there is shared as it is.
+        fn project(_ call: SilInstruction, _ place: SilValue) {
+            guard call is ApplyInst || call is TryApplyInst, let given = ShareStores.givenBack(call) else {
+                return
+            }
+
+            let origins = ShareStores.originsOf(call, owners)
+            if !origins.isUnknown && origins.places.contains(where: { i in i + 1 < call.operands.count && call.operands[i + 1] === place }) && seen.insert(given) {
+                projected.append(given)
+            }
+        }
 
         /// What is in the place moved into a slot for a call that is lent it
         /// (HeldStorage.lend): shared as it is put back. An address the call
@@ -569,9 +653,8 @@ final class ShareStoresFunction {
                 for use in usesOf(address) {
                     if HeldStorage.around(use) != none || ((use as? BuiltinInst)?.name ?? "") == "box_project_unique" {
                         inside.append(use)
-                    } else if use is ApplyInst, let given = use.type as? AddressType, !given.pointee.isTrivial, seen.insert(use) {
-                        projected.append(use)
-                        projectedCalls.insert(use)
+                    } else {
+                        project(use, address)
                     }
                 }
             }
@@ -702,16 +785,20 @@ final class ShareStoresFunction {
                 // accessor's (a dictionary's value for a key) is a part of
                 // the storage it was given, which what is done through it
                 // changes, and is followed as the root's own.
-                shareAfter(use, root)
-                if direct && use is ApplyInst, let address = use.type as? AddressType, !address.pointee.isTrivial, seen.insert(use) {
-                    projected.append(use)
-                    projectedCalls.insert(use)
+                var shared = sharedAfter[use] ?? Set<Int>()
+                if shared.insert(order) {
+                    sharedAfter[use] = shared
+                    shareAfter(use, root)
+                }
+
+                if direct {
+                    project(use, value)
                 }
             }
         }
 
         for address in projected {
-            follow(ShareStoresRoot(address: address, owner: root.owner, isLet: root.isLet))
+            follow(ShareStoresRoot(address: address, owner: root.owner, isLet: root.isLet, isUnknown: root.isUnknown))
         }
     }
 
@@ -737,6 +824,11 @@ final class ShareStoresFunction {
     }
 
     fn shareBefore(_ store: SilInstruction, _ root: ShareStoresRoot, _ value: SilValue) {
+        if root.isUnknown {
+            before[store, default: []].append(BuiltinInst("share", .unit, [value]))
+            return
+        }
+
         let (here, steps) = asked(root, at: store)
         before[store, default: []].append(contentsOf: steps)
         before[store, default: []].append(here.owner.map { BuiltinInst("share_into", .unit, [$0, value]) } ?? BuiltinInst("share_global", .unit, [value]))
@@ -794,7 +886,7 @@ final class ShareStoresFunction {
 
             made = ShareStoresFunction.remade(root.address)
             if made == none {
-                fatalError("in \(function.name), the address a \(root.address.opcode) gives is used where it may not have been made")
+                fatalError("in \(function.name), the address a \(ShareStoresFunction.named(root.address)) gives is used where it may not have been made")
             }
         }
 
@@ -804,15 +896,18 @@ final class ShareStoresFunction {
             atStart[call.normal] = ShareStoresFunction.adding(atStart[call.normal] ?? [], asked(root, at: call), made)
             atStart[call.error] = ShareStoresFunction.adding(atStart[call.error] ?? [], asked(root, at: call), made.flatMap({ ShareStoresFunction.remade($0) }))
         } else if instruction.isTerminator {
-            fatalError("in \(function.name), the address a \(root.address.opcode) gives is used by a \(instruction.opcode)")
+            fatalError("in \(function.name), the address a \(ShareStoresFunction.named(root.address)) gives is used by a \(instruction.opcode)")
         } else {
             after[instruction] = ShareStoresFunction.adding(after[instruction] ?? [], asked(root, at: instruction), made)
         }
     }
 
+    /// What makes an address, for a message.
+    static fn named(_ address: SilValue) -> String => (address as? SilInstruction)?.opcode ?? "call"
+
     /// The address again, of a global or of a field of what a slot keeps;
     /// none for another.
-    static fn remade(_ address: SilInstruction) -> SilInstruction? {
+    static fn remade(_ address: SilValue) -> SilInstruction? {
         if let global = address as? GlobalAddrInst {
             return GlobalAddrInst(global.global, (global.type as! AddressType).pointee)
         }
@@ -831,23 +926,19 @@ final class ShareStoresFunction {
         var root = of.root
         if let again = made {
             added.append(again)
-            root = ShareStoresRoot(address: again, owner: root.owner, isLet: root.isLet)
+            root = ShareStoresRoot(address: again, owner: root.owner, isLet: root.isLet, isUnknown: root.isUnknown)
         }
 
-        if !added.contains(where: { i in
-            i.operands.contains(where: { $0 === root.address })
-        }) {
-            added.append(contentsOf: of.steps)
-            if let owner = root.owner {
-                // The type of what a box holds is known there by its metadata.
-                if let box = root.address as? BuiltinInst, box.name == "box_project_unique", box.operands.count == 2 {
-                    added.append(BuiltinInst("share_into_at", .unit, [owner, root.address, box.operands[1]]))
-                } else {
-                    added.append(BuiltinInst("share_into_at", .unit, [owner, root.address]))
-                }
+        added.append(contentsOf: of.steps)
+        if let owner = root.owner {
+            // The type of what a box holds is known there by its metadata.
+            if let box = root.address as? BuiltinInst, box.name == "box_project_unique", box.operands.count == 2 {
+                added.append(BuiltinInst("share_into_at", .unit, [owner, root.address, box.operands[1]]))
             } else {
-                added.append(BuiltinInst("share_global_at", .unit, [root.address]))
+                added.append(BuiltinInst("share_into_at", .unit, [owner, root.address]))
             }
+        } else {
+            added.append(BuiltinInst(root.isUnknown ? "share_at" : "share_global_at", .unit, [root.address]))
         }
 
         return added
@@ -886,8 +977,9 @@ final class ShareStoresFunction {
     }
 
     /// Whether the one is surely done before the other is.
-    fn dominates(_ first: SilInstruction, _ then: SilInstruction) -> Bool {
-        if first.block === then.block {
+    fn dominates(_ first: SilValue, _ then: SilInstruction) -> Bool {
+        let from = ShareStoresFunction.blockOf(first)
+        if from === then.block! {
             return first !== then && isBefore(first, then)
         }
 
@@ -896,12 +988,25 @@ final class ShareStoresFunction {
         }
 
         // Code that nothing reaches is not run.
-        return !dominators!.reaches(then.block!) || dominators!.dominates(first.block!, then.block!)
+        return !dominators!.reaches(then.block!) || dominators!.dominates(from, then.block!)
+    }
+
+    /// The block a value is made in, or handed to.
+    static fn blockOf(_ value: SilValue) -> SilBlock {
+        if let argument = value as? SilArgument {
+            return argument.block
+        }
+
+        return (value as! SilInstruction).block!
     }
 
     /// Whether the one comes before the other in the block both are in.
-    fn isBefore(_ first: SilInstruction, _ then: SilInstruction) -> Bool {
-        for instruction in first.block!.instructions {
+    fn isBefore(_ first: SilValue, _ then: SilInstruction) -> Bool {
+        if first is SilArgument {
+            return true
+        }
+
+        for instruction in then.block!.instructions {
             if instruction === first {
                 return true
             }
@@ -916,8 +1021,8 @@ final class ShareStoresFunction {
 
     /// Whether the one may be done after the other was, where it is not
     /// surely: by a way from the other's block to its own.
-    fn leads(_ first: SilInstruction, _ then: SilInstruction) -> Bool {
-        let from = first.block!
+    fn leads(_ first: SilValue, _ then: SilInstruction) -> Bool {
+        let from = ShareStoresFunction.blockOf(first)
         if led[from] == none {
             var found = Set<SilBlock>()
             var pending = [from]

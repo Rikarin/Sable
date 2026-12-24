@@ -947,6 +947,12 @@ built; after every pass, so nothing is stored later):
   What the callee itself gives another task crosses as anything does, and is
   shared there. An address inside an address is taken care of by the innermost
   function that sees an owner; the outermost sees the rest.
+- *An address a call gives back*, or a throwing call does where it returns, is
+  within what one of its `inout` arguments lent it: what the callee's code
+  returns shows which places, and every object that may hold the address is
+  asked. Where the code does not show it (a virtual method, a requirement, a
+  path of no form known here), what is stored is shared whatever the owner is,
+  as for raw memory.
 - *A global* is tested for by whether a second thread has been started: as the
   first is, what every global holds is shared (`sable_threads_begin`). A
   program of one thread counts nothing atomically for being in a global.

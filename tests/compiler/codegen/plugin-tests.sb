@@ -126,3 +126,185 @@ fn main() { }
 //@ run: build {file} --emit staticlib --target x86_64-pc-windows-msvc -o made.lib
 //@ requires: os:windows arch:arm64
 //@ timeout: 600
+//=== a-program-loads-calls-unloads-and-reloads-plugins
+//@ steps
+//@ view: stdout
+//@ env: SABLE_CHECK_LEAKS=1
+//@ timeout: 600
+// Two plugins built apart, found by the protocol they implement and called;
+// one unloaded only once none of its objects is alive; a rebuilt one loaded
+// in another's place; one built against another interface of the module they
+// share refused before it runs; one not there not loaded. In an unoptimised
+// and an optimised program alike, with nothing leaked. The module they share
+// is in each image, its types one type by name: that of a Token a plugin
+// made is the program's, and a plugin's filter is one of the program's
+// protocol.
+sable build upper.sb --emit plugin --shared api.sb -o upper.plugin | -
+sable build quote.sb --emit plugin --shared api.sb -o quote.plugin | -
+sable build quote2.sb --emit plugin --shared api.sb -o quote2.plugin | -
+sable build bad.sb --emit plugin --shared changed.sb -o bad.plugin | -
+sable build host.sb -O0 --shared api.sb --plugin-host -o host | -
+$ ./host
+sable build host.sb -O2 --shared api.sb --plugin-host -o host | -
+$ ./host
+//--- api.sb
+module Api
+
+public struct Token: Equatable {
+    public var n: Int
+
+    public init(_ n: Int) { self.n = n }
+
+    public static operator == (a: Token, b: Token) -> Bool => a.n == b.n
+}
+
+public protocol Filter {
+    fn name() -> String
+    fn apply(_ text: String) -> String
+    fn token() -> any Any
+}
+//--- changed.sb
+module Api
+
+public protocol Filter {
+    fn name() -> String
+    fn apply(_ text: String, times: Int) -> String
+    fn token() -> any Any
+}
+//--- upper.sb
+module Upper
+
+import Api
+
+unsafe var applied = 0
+
+@reflectable(callable)
+public final class Upper: Filter {
+    public init() { }
+
+    public fn name() -> String => "upper"
+
+    public fn apply(_ text: String) -> String {
+        unsafe {
+            applied += 1
+            return "\(text.uppercased()) (\(applied))"
+        }
+    }
+
+    public fn token() -> any Any => Token(7)
+}
+//--- quote.sb
+module Quote
+
+import Api
+
+@reflectable(callable)
+public struct Quote: Filter {
+    public init() { }
+
+    public fn name() -> String => "quote"
+
+    public fn apply(_ text: String) -> String => "'\(text)'"
+
+    public fn token() -> any Any => 8
+}
+//--- quote2.sb
+module Quote
+
+import Api
+
+@reflectable(callable)
+public struct Quote: Filter {
+    public init() { }
+
+    public fn name() -> String => "quote"
+
+    public fn apply(_ text: String) -> String => "<<\(text)>>"
+
+    public fn token() -> any Any => 8
+}
+//--- bad.sb
+module Bad
+
+import Api
+
+@reflectable(callable)
+public struct Bad: Filter {
+    public init() { }
+
+    public fn name() -> String => "bad"
+
+    public fn apply(_ text: String, times: Int) -> String => text
+
+    public fn token() -> any Any => 9
+}
+//--- host.sb
+module Host
+
+import Api
+import Sable.Interop
+
+fn filters(_ plugin: PluginContext) throws -> (any Filter)[] {
+    var made: (any Filter)[] = []
+    for type in plugin.subtypes(of: (any Filter).self) {
+        made.append(try type.callable("init")!.call() as! any Filter)
+    }
+
+    return made
+}
+
+fn say(_ plugin: PluginContext) throws {
+    for filter in try filters(plugin) {
+        print("\(filter.name()): \(filter.apply("text")), a Token: \(type(of: filter.token()) == Token.self)")
+    }
+}
+
+@main
+fn main() {
+    do {
+        let upper = try PluginContext.load("./upper.plugin")
+        let quote = try PluginContext.load("./quote.plugin")
+        try say(upper)
+        try say(quote)
+        try say(upper)
+        print(upper.types.map { $0.name }.joined(separator: " "))
+
+        var kept: (any Filter)? = try filters(upper)[0]
+        do {
+            try upper.unload()
+            print("unloaded while in use")
+        } catch .InUse(let objects, let types) {
+            print("in use: \(objects > 0) \(types)")
+        }
+
+        print("kept: \(kept!.name())")
+        kept = none
+        try upper.unload()
+        print("upper unloaded: \(!upper.isLoaded) \(upper.types.count)")
+
+        try quote.unload()
+        let rebuilt = try PluginContext.load("./quote2.plugin")
+        try say(rebuilt)
+        try rebuilt.unload()
+    } catch {
+        print("unexpected \(error)")
+    }
+
+    do {
+        _ = try PluginContext.load("./bad.plugin")
+        print("loaded an incompatible plugin")
+    } catch .Incompatible(_, let reason) {
+        print("incompatible: \(reason.contains("module 'Api'"))")
+    } catch {
+        print("unexpected \(error.description())")
+    }
+
+    do {
+        _ = try PluginContext.load("./missing.plugin")
+        print("loaded a plugin that is not there")
+    } catch .NotLoaded(_, _) {
+        print("not loaded")
+    } catch {
+        print("unexpected \(error.description())")
+    }
+}

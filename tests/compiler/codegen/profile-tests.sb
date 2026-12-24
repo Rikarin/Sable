@@ -844,3 +844,114 @@ fn main() {
     print(outer(1))
     print(outer(5))
 }
+//=== a-counted-run-guides-the-next-build
+//@ steps
+//@ view: stdout
+// Profile-guided devirtualisation end to end (docs/05 §5.1): a build that
+// counts its calls writes what they reached as it ends (each site's calls,
+// and the function that took them), and a build given that prints what the
+// plain one does, whether the guess is right or, with an argument, wrong.
+// What is guessed is compiler/tests/SIL/LoweredPassTests.sb's.
+sable build guess.sb -O2 -o plain | -
+sable build guess.sb -O2 --profile-generate=guess.sableprof -o counting | -
+$ ./plain
+$ ./counting
+file guess.sableprof | grep -o ^sable-\S+.*|site\tGuess\.(?:sum|each)#0@(?=[0-9a-f]{16}\t1000\n)|target\t1000\tGuess\.\S+
+sable build guess.sb -O2 --profile-use guess.sableprof -o guessed | -
+$ ./guessed
+$ ./plain other
+$ ./guessed other
+//--- guess.sb
+module Guess
+
+import Sable.IO
+
+open class Shape {
+    open fn area() -> Int { return 0 }
+}
+
+final class Square: Shape {
+    override fn area() -> Int { return 4 }
+}
+
+final class Circle: Shape {
+    override fn area() -> Int { return 3 }
+}
+
+final class Dot: Shape {
+    override fn area() -> Int { return 1 }
+}
+
+fn sum(_ shapes: Shape[]) -> Int {
+    var total = 0
+    for shape in shapes {
+        total = total + shape.area()
+    }
+    return total
+}
+
+fn each(_ values: Int[], _ f: (Int) -> Int) -> Int {
+    var total = 0
+    for value in values {
+        total = total + f(value)
+    }
+    return total
+}
+
+@main
+fn main() {
+    // With an argument, the other kinds: what the profile did not see.
+    let other = Environment.arguments().count > 0
+    var shapes: Shape[] = []
+    var values: Int[] = []
+    for i in 0..<1000 {
+        if other && i % 2 == 0 {
+            shapes.append(Circle())
+        } else {
+            shapes.append(Square())
+        }
+        values.append(i)
+    }
+    let k = shapes.count
+    if other {
+        print("\(sum(shapes)) \(each(values) { $0 - k })")
+    } else {
+        print("\(sum(shapes)) \(each(values) { $0 + k })")
+    }
+}
+//=== arc-checks-trap-on-an-object-whose-deinit-has-run
+//@ run: run -q --release
+//@ no-file
+//@ stderr: grep -o ^fatal error: .*
+// 'arcChecks': compiled code's retain of an object whose count is zero,
+// whose deinit has run, traps. A safe program cannot reach one: this one
+// makes a header with no count by hand and takes it for an object.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "dead",
+    version: "1.0.0",
+    profiles: [.release(optLevel: 0, arcChecks: true)],
+}
+//--- src/main.sb
+module Main
+
+import Sable.Interop
+
+final class Node {
+    var next: Node?
+}
+
+fn main() {
+    unsafe {
+        let header = RawPtr<Int>.allocate(count: 8)
+        for i in 0..<8 {
+            header.store(0, at: i)
+        }
+
+        print("taken")
+        let node = Unmanaged<Node>.fromOpaque(RawPtr<Opaque>(address: header.address)).takeUnretainedValue()
+        print("not reached \(node.next == none)")
+    }
+}

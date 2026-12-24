@@ -338,3 +338,120 @@ fn main() async throws {
         print("'127.0.0.1:1' could not be used")
     }
 }
+//=== an-accept-with-no-descriptors-left-waits
+//@ steps
+//@ view: stdout
+//@ requires: os:linux|macos
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=1
+// With no descriptor for a connection, accept waits with it: it neither
+// throws nor gives up, has the connection once there is a descriptor, and
+// is woken by being cancelled, or by a close, before. The shell limits the
+// program's descriptors. The yields let the accept be tried first; what is
+// printed is the same if it was not.
+sable build t.sb -o t | -
+$ sh -c "ulimit -n 40; ./t"
+//--- t.sb
+module Test
+
+import Sable.IO
+import Sable.Net
+
+fn waits(_ listener: TcpListener) -> Task<String> {
+    return Task.spawn { () -> String in
+        do {
+            let connection = try await listener.accept()
+            return "accepted \(connection.peerAddress != none)"
+        } catch {
+            return error.description()
+        }
+    }
+}
+
+fn fill() -> FileHandle[] {
+    var files: FileHandle[] = []
+    while let file = try? File.open("/dev/null", options: .reading) {
+        files.append(file)
+    }
+
+    return files
+}
+
+async fn tried() {
+    for _ in 0..<4 {
+        await Task.yield()
+    }
+}
+
+@main
+fn main() async throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let first = try await TcpStream.connect(listener.localAddress)
+    let second = try await TcpStream.connect(listener.localAddress)
+    let third = try await TcpStream.connect(listener.localAddress)
+    var files = fill()
+    print(files.count > 2)
+    let accepting = waits(listener)
+    await tried()
+    for file in files {
+        file.close()
+    }
+
+    print(await accepting.value)
+    files = fill()
+    let cancelled = waits(listener)
+    await tried()
+    cancelled.cancel()
+    print(await cancelled.value)
+    let closed = waits(listener)
+    await tried()
+    listener.close()
+    print(await closed.value)
+    for file in files {
+        file.close()
+    }
+
+    first.close()
+    second.close()
+    third.close()
+}
+//=== blocking-work-runs-off-the-workers
+//@ run: run
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=1
+// On one worker, four tasks each block a thread until all four do, and then
+// until a fifth task, which the worker runs meanwhile, lets them go: on the
+// worker itself neither would end.
+module Test
+
+import Sable.Concurrency
+
+@main
+fn main() async {
+    let together = Barrier(count: 4)
+    let ticked = CountdownLatch(count: 1)
+    var tasks: Task<Int>[] = []
+    for i in 0..<4 {
+        tasks.append(Task.spawn { await Task.blocking { () -> Int in
+            _ = together.wait()
+            ticked.wait()
+            return i
+        } })
+    }
+
+    let ticker = Task.spawn { () -> Int in
+        var ticks = 0
+        for _ in 0..<10 {
+            await Task.yield()
+            ticks += 1
+        }
+
+        ticked.countDown()
+        return ticks
+    }
+    var sum = 0
+    for task in tasks {
+        sum += await task.value
+    }
+
+    print(sum)
+    print(await ticker.value)
+}

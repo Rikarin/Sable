@@ -8,6 +8,9 @@ module Main
 //     sable test compiler/src compiler/tests
 
 import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
 import Sable.Testing
 
 /// What a target cannot do with a profile's settings is a warning, not
@@ -43,4 +46,35 @@ fn whatATargetCannotDoIsWarnedAbout() {
     let wasi = profile.unmetFor(.of("wasm32-wasi"))
     require(wasi.count == 3, "\(wasi)")
     expect(wasi[0].hasPrefix("profile.release.lto: the link for wasm32-wasi cannot take LLVM bitcode"), wasi[0])
+}
+
+/// The SIL and the LLVM IR of a program of one body, built with the checks
+/// given.
+fn builtWith(_ body: String, checkOverflow: Bool = true, checkArc: Bool = false) -> (sil: SilModule, ir: String) {
+    let tree = SourceFile("test.sb", .parse("module Test\n\nfn main() {\n\(body)\n}\n", ParseOptions(targetOs: NativeTarget.host.os, targetArch: NativeTarget.host.arch)))
+    let (compiled, _, errors) = Pipeline.compileCollected([tree], checkOverflow: checkOverflow, checkArc: checkArc)
+    let silModule = require(compiled, errors.joined(separator: "\n"))
+    return (sil: silModule, ir: LlvmEmitter.emit(silModule))
+}
+
+/// Without 'overflow-checks', the SIL says an addition wraps, and the IR
+/// asks for no overflow; with them it does. (What a program without them
+/// computes is integer-tests.sb's.)
+@test
+fn withoutOverflowChecksTheSilSaysItWraps() {
+    let body = "    var x: U8 = 255\n    x = x + 1\n    print(x)"
+    let wrapping = builtWith(body, checkOverflow: false)
+    let main = SilPrinter.print(require(wrapping.sil.find("Test.main")))
+    expect(main.contains("wrapping_add_U8"), main)
+    expect(!wrapping.ir.contains("call { i8, i1 } @llvm.uadd.with.overflow.i8("))
+    expect(builtWith(body).ir.contains("call { i8, i1 } @llvm.uadd.with.overflow.i8("))
+}
+
+/// With 'arc-checks', a retain asks whether the object's deinit has run,
+/// and without them it does not. (That it traps is profile-tests.sb's.)
+@test
+fn arcChecksAreInTheCountingFunctions() {
+    let body = "    print([1, 2].count)"
+    expect(builtWith(body, checkArc: true).ir.contains("call void @sable_arc_dead("))
+    expect(!builtWith(body).ir.contains("sable_arc_dead"))
 }

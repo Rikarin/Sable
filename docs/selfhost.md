@@ -1576,12 +1576,53 @@ The last C# release is 0.9.3. Then:
 
 ### What the C# tests hold that tests/compiler does not
 
-Every xUnit test is accounted for in #695: of 4,086, 3,459 are moved, 554
-are to be ported after `src/` is deleted (#690 unit tests, #687 the runner,
-#691 the interface's guards, #692 fuzzers, #693 debuggers, #694 cases the
-moves missed), 40 are dropped with a reason each and 33 are to be decided.
-The issues read the C# tests as of tag v0.9.3, which must exist before the
-deletion. What follows is the first sorting, by kind.
+Every xUnit test is accounted for in #695: of 4,086, 3,459 were moved before
+`src/` was deleted; 554 were ported after it (#690 unit tests, #687 the
+runner, #691 the interface's guards, #692 the fuzzers, #693 the debuggers,
+#694 cases the moves missed); 40 were dropped with a reason each, which the
+issue lists; and 33 were to be decided, which the table below settles: 12
+were held already (7 of them by cases never recorded, which are now), 17
+are ported, and 4 are dropped. The C# tests are read as of tag v0.9.3
+(`git show v0.9.3:tests/...`).
+
+| C# test | Now |
+| --- | --- |
+| AsyncTests.SleepingTasksSleepTogether | Dropped: a time told by the clock. That sleepers wake in the order of their deadlines, together, is `sleepersWakeInTheOrderOfTheirDeadlines` and `sleepersOfOneDeadlineWakeInTheOrderTheyBegan` of `tests/lib/Sable.Concurrency/TestClockTests.sb` |
+| AsyncTests.AConstrainedExtensionsInitialiserSettlesItsType | Held: `codegen/async-tests.sb`, `overloads-do-not-stand-in-for-defaults` |
+| BenchRunnerTests.ComparedWithACommit | Ported: `cli/bench-runner-tests.sb`, `a-commits-benchmarks-are-compared-with-these` |
+| BrowserTests.AnImportNoPageGivesStopsTheProgram | Ported: `cli/browser-tests.sb`, `an-import-no-page-gives-stops-the-program` |
+| FuzzCommandTests.ATargetTakesArbitraryValuesAndAMutator | Ported: `cli/fuzz-command-tests.sb`, `a-target-of-values-is-a-target` and `a-target-of-values-is-called-with-what-the-bytes-choose`. What a mutator may be is `codegen/test-attribute-tests.sb`, `what-a-fuzz-target-may-be`; that it runs, fuzz.yml's targets of `compiler/fuzz` |
+| FuzzCommandTests.TheProgramsOwnCodeIsUnderAddressSanitizer | Ported: `cli/fuzz-command-tests.sb`, `sables-own-memory-is-under-asan` |
+| IntegerTests.WithoutOverflowChecksTheSilSaysItWraps | Ported: `compiler/tests/Driver/ProfileTests.sb`, `withoutOverflowChecksTheSilSaysItWraps` |
+| JoltExampleTests.TheBoxesFallAndComeToRest | Dropped: Jolt is on no CI machine. The example's own `sable test` holds it where Jolt is; the C++ bindings are `cli/cpp-bindgen-tests.sb` |
+| LocalizationTests.TheAttributeIsOnAStructOrEnumWithItsDefaultLocaleAndResources | Held: `packages/localization-tests.sb`, `the-attribute-is-on-a-struct-or-enum-that-is-not-generic`, `the-attribute-names-its-default-locale`, `the-default-locale-has-messages`, `the-resources-may-be-elsewhere` |
+| MinimumOsTests.APackagesPlatformsAreTheBuildsMinimum | Ported: `codegen/minimum-os-tests.sb`, `a-packages-platforms-are-the-builds-minimum`, a check for macOS from any machine. The version in the program is that file's cases of a Mac |
+| MobileTests.AProgramRunsOnTheIosSimulator | Held by ci.yml's job `ios`: `sable test tests/lib/Sable.Core --target arm64-apple-ios-simulator` on a booted simulator |
+| MobileTests.AnAppLaunchesOnTheIosSimulator | Held by the same job: the tests are an app, installed with `simctl` and started there (`DeviceRun.sb`) |
+| MobileTests.AProgramRunsOnAnAndroidDevice | Held by ci.yml's job `android`: `sable run examples/01-hello.sb`, Sable.Core's tests and an app on an emulator |
+| PluginTests.AProgramLoadsCallsUnloadsAndReloadsPlugins | Ported: `codegen/plugin-tests.sb`, `a-program-loads-calls-unloads-and-reloads-plugins` |
+| ProfileGuidedTests.ACountedRunGuidesTheNextBuild | Ported: `codegen/profile-tests.sb`, `a-counted-run-guides-the-next-build`; what is guessed is `aProfileGuessIsTestedForAndCalledDirectly` of `compiler/tests/SIL/LoweredPassTests.sb` |
+| ProfileTests.ArcChecksTrapOnAnObjectWhoseDeinitHasRun | Ported: `codegen/profile-tests.sb`, `arc-checks-trap-on-an-object-whose-deinit-has-run`, and `arcChecksAreInTheCountingFunctions` of `compiler/tests/Driver/ProfileTests.sb` |
+| RandomSourceTests.ADrawWhoseSourceFailsTraps | Ported: `codegen/random-source-tests.sb`, `a-draw-whose-source-fails-traps` (Linux, its `getrandom` the program's own) |
+| ReactorTests.AnAcceptWithNoDescriptorsLeftWaits | Ported: `codegen/reactor-tests.sb`, `an-accept-with-no-descriptors-left-waits` (Linux and macOS), without the sleeps |
+| ReactorTests.BlockingWorkRunsOffTheWorkers | Ported: `codegen/reactor-tests.sb`, `blocking-work-runs-off-the-workers`, by a barrier and a latch in place of the clock |
+| SourceGeneratorTests.ADependencysTypesResolve | Ported: `codegen/source-generator-tests.sb`, `a-dependencys-types-resolve` |
+| SourceGeneratorTests.ASnapshotCaseMustCompileWithWhatWasWritten | Ported: `codegen/source-generator-tests.sb`, `a-snapshot-case-is-held-to-what-its-written-code-reports` |
+| SysrootTests.ABuildForTheTargetUsesTheSysrootAdded | Ported: `codegen/target-tests.sb`, `a-build-uses-the-sysroot-added-for-its-target` |
+| TypeMetadataTests.TheRegistryFindsAConformanceThroughTheSuperclasses | Dropped as a C program against the runtime, whose records it wrote out by hand. What it held is `codegen/existential-registry-tests.sb`, `casts-through-the-registry` (a class's records, then its superclasses'; a struct's), and, for a protocol of another image found by its name, the plugins' case above |
+| TypeValueTests.TypesFromTwoImagesAreEqualByName | Ported with the plugins' case above: a type of the module that a plugin and the program share is in both images, and is one type |
+| VulkanTriangleTests.TheTriangleIsDrawnPresentedAndValidated | Dropped: no CI machine has Vulkan. The example's own `sable test` holds it where there is a driver |
+| WasiTests.AProgramRunsUnderWasmtime | Held: `codegen/wasi-tests.sb`, `a-program-runs-under-wasmtime`, a case for each target; it was skipped until its output was recorded, and runs in the job `wasi` |
+| WasiTests.AnExistentialCallsItsWitnessesAndReachesItsValue | Held: `codegen/wasi-tests.sb`, `an-existential-calls-its-witnesses-and-reaches-its-value`, a case for each target; it was skipped until its output was recorded, and runs in the job `wasi` |
+| WasiTests.TasksRunOnTheOneThread | Held: `codegen/wasi-tests.sb`, `tasks-run-on-the-one-thread`, a case for each target; it was skipped until its output was recorded, and runs in the job `wasi` |
+| WasiTests.ATrapEndsTheModuleAsAnAbortDoes | Held: `codegen/wasi-tests.sb`, `a-trap-ends-the-module-as-an-abort-does`, a case for each target; it was skipped until its output was recorded, and runs in the job `wasi` |
+| WasiTests.ThreadsRunOnWasiThreads | Held: `codegen/wasi-tests.sb`, `threads-run-on-wasi-threads`; it was skipped until its output was recorded, and runs in the job `wasi` |
+| WasiTests.ATcpConnectionOverLoopback | Held: `codegen/wasi-tests.sb`, `a-tcp-connection-over-loopback`, a case for each target; it was skipped until its output was recorded, and runs in the job `wasi` |
+| WasiTests.ADatagramOverLoopback | Held: `codegen/wasi-tests.sb`, `a-datagram-over-loopback`, a case for each target; it was skipped until its output was recorded, and runs in the job `wasi` |
+| MetadataLoweringTests.FieldDescriptorsAreCarriedOnlyWhenAProgramReadsThem | Ported: `compiler/tests/SIL/LoweredPassTests.sb`, `fieldDescriptorsAreCarriedOnlyWhenAProgramReadsThem` |
+
+The paths are under `tests/compiler/` where they start with a layer. What
+follows is the first sorting, by kind, as it was before the ports.
 
 The moves (tests/compiler/README.md; the commits "Compiler tests ...")
 left out, with a reason each, what no `sable` command prints. By kind,
@@ -1613,13 +1654,14 @@ are these):
   **interpreter counters** (allocations, frames), **IR after clang -O2**.
 - **Fuzzers**: the syntax mutator and random soups, the compiler on
   mutated programs, the differential fuzzer, the resolver's (5).
-- **Whole classes with no file in tests/compiler** when first sorted
-  (DebuggerTests, GdbTests, HostingTests and HotReloadTests have one since):
-  GdbTests (7), InterfaceCompileTests (5), LibrarySymbolsTests (11), LibrarySourceTests
-  (3), LibraryTierTests (7), LineEditorTests (6), NativeModeTests (4),
-  ProfileGuidedTests (1), TestRunnerStopTests (3), and those above.
+- **Whole classes with no file in tests/compiler** when first sorted:
+  DebuggerTests, GdbTests, HostingTests, HotReloadTests, PluginTests and
+  ProfileGuidedTests have cases since (the last in `profile-tests.sb`);
+  InterfaceCompileTests, LibrarySymbolsTests, LibrarySourceTests,
+  LibraryTierTests and LineEditorTests have files under `compiler/tests/`;
+  NativeModeTests and TestRunnerStopTests are dropped.
 
-To be done after the deletion, each in its issue:
+What was to be done after the deletion, each in its issue, and is:
 
 1. **Port as Sable unit tests of the compiler** what tests a function of
    the compiler on values: the parsers and resolvers of the driver
@@ -1676,7 +1718,12 @@ To be done after the deletion, each in its issue:
 4. **Port the fuzzers as `@fuzz` targets** of the compiler (the mutator,
    the parser's round trip, the resolver), run by `sable fuzz` from
    fuzz.yml: with item 1's file mode, `sable fuzz compiler/src
-   compiler/fuzz`.
+   compiler/fuzz`. Done in #692: the targets are `compiler/fuzz/`, run
+   nightly by fuzz.yml's compiler job; what they hold runs bounded as
+   `DifferentialTests.sb` and `ResolverFuzzTests.sb` of
+   `compiler/tests/Driver/`, `compiler/tests/SIL/CompilerFuzzTests.sb`, and
+   `SyntaxMutatorTests.sb`, `FuzzSeedTests.sb` and `ParserSoupTests.sb` of
+   `compiler/tests/Syntax/`.
 5. **Drop**: timing and throughput (no test may depend on the clock),
    harness internals (the port's harness is tested by its output),
    interpreter and SABLE_STATS counters, red-node identity, the C# lint plugins and the visualiser (gone). The debugger

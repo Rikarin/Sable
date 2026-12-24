@@ -2720,6 +2720,9 @@ true      false
 multi-line, leading indentation stripped to the closing delimiter
 """
 #"raw \n string, no escapes"#
+#"""
+raw \n multi-line, its indentation stripped in the same way
+"""#
 [1, 2, 3]                  // array
 [:]                        // empty dictionary
 ["a": 1, "b": 2]           // dictionary

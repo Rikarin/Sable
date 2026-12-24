@@ -1107,24 +1107,7 @@ public final class Lexer {
     fn scanMultilineString() -> Scanned {
         let start = position
         position += 3
-
-        // The opening delimiter is followed by a line break.
-        let afterOpen = position
-        while current == 0x20 || current == 0x09 {
-            position += 1
-        }
-
-        if current == 0x0A || current == 0x0D {
-            if current == 0x0D && next == 0x0A {
-                position += 2
-            } else {
-                position += 1
-            }
-        } else {
-            report(.ERR_MultilineDelimiterMustBeOnOwnLine, TextSpan(start: start, length: 3), "a multi-line string must begin on the line after its opening \"\"\"")
-            position = afterOpen
-        }
-
+        _ = skipOpeningLine(TextSpan(start: start, length: 3))
         var parts: StringPart[] = []
         let builder = TextBuilder()
         var terminated = false
@@ -1132,8 +1115,9 @@ public final class Lexer {
         var rawStart = position
 
         // Where each line of source starts in the value: its part, and the
-        // offset there.
+        // offset there; and where it starts in the source.
         var lineStarts = [(0, 0)]
+        var sourceLines = [position]
         while !atEnd {
             // A closing delimiter is the first text on its line.
             if matches("\"\"\"") {
@@ -1165,6 +1149,7 @@ public final class Lexer {
                     }
 
                     lineStarts.append((parts.count, builder.utf8Count))
+                    sourceLines.append(position)
                     continue
                 }
 
@@ -1178,6 +1163,7 @@ public final class Lexer {
                 position += current == 0x0D && next == 0x0A ? 2 : 1
                 builder.append('\n')
                 lineStarts.append((parts.count, builder.utf8Count))
+                sourceLines.append(position)
                 continue
             }
 
@@ -1189,8 +1175,26 @@ public final class Lexer {
             flushLiteral(&parts, builder, rawStart)
         }
 
-        dedent(&parts, lineStarts, closingIndent, TextSpan(from: start, to: position))
+        dedent(&parts, lineStarts, closingIndent, sourceLines)
         return Lexer.finish(.MultilineStringLiteralToken, parts)
+    }
+
+    /// Goes on to the line after an opening '"""', and says so where there
+    /// is text on its own: false there.
+    fn skipOpeningLine(_ delimiter: TextSpan) -> Bool {
+        let afterOpen = position
+        while current == 0x20 || current == 0x09 {
+            position += 1
+        }
+
+        if current == 0x0A || current == 0x0D {
+            position += current == 0x0D && next == 0x0A ? 2 : 1
+            return true
+        }
+
+        report(.ERR_MultilineDelimiterMustBeOnOwnLine, delimiter, "a multi-line string must begin on the line after its opening \"\"\"")
+        position = afterOpen
+        return false
     }
 
     /// How much white space is between the offset and the start of its
@@ -1207,12 +1211,14 @@ public final class Lexer {
     }
 
     /// Takes the closing delimiter's indentation off every line, and the
-    /// line break before the delimiter.
-    fn dedent(_ parts: inout StringPart[], _ lineStarts: (Int, Int)[], _ indent: Int, _ span: TextSpan) {
+    /// line break before the delimiter. 'sourceLines' is where each line
+    /// starts in the source, for the error of one indented less.
+    fn dedent(_ parts: inout StringPart[], _ lineStarts: (Int, Int)[], _ indent: Int, _ sourceLines: Int[]) {
         if parts.isEmpty {
             return
         }
 
+        var short: TextSpan[] = []
         // The last line first, so that a cut leaves the lines before where
         // they were.
         var s = lineStarts.count - 1
@@ -1235,12 +1241,16 @@ public final class Lexer {
             }
 
             if removed < indent && !blank {
-                report(.ERR_InsufficientIndentation, span, "line is indented less than the closing delimiter (expected \(indent) columns)")
+                short.append(lineText(from: sourceLines[s + 1] + removed))
             }
 
             if removed > 0 {
                 parts[index] = parts[index].with(text: Lexer.slice(line, 0, offset) + Lexer.slice(line, offset + removed, units.count))
             }
+        }
+
+        for span in short.reversed() {
+            report(.ERR_InsufficientIndentation, span, "this line is indented less than the closing '\"\"\"' (expected \(indent) columns)")
         }
 
         // The line break and indentation just before the delimiter go.
@@ -1260,6 +1270,16 @@ public final class Lexer {
 
             parts[parts.count - 1] = last.with(text: Lexer.slice(last.text, 0, cut))
         }
+    }
+
+    /// What is on a line from an offset on.
+    fn lineText(from start: Int) -> TextSpan {
+        var end = start
+        while end < length && bytes[end] != 0x0A && bytes[end] != 0x0D {
+            end += 1
+        }
+
+        return TextSpan(from: start, to: end)
     }
 
     /// Whether the value between two line starts is white space only: no
@@ -1295,41 +1315,86 @@ public final class Lexer {
             position += 1
         }
 
-        let isMultiline = matches("\"\"\"")
-        let openLength = isMultiline ? 3 : 1
-        position += openLength
-        var closing = isMultiline ? "\"\"\"" : "\""
+        var closing = "\""
         for _ in 0..<hashes {
-            closing = closing + "#"
+            closing += "#"
         }
 
-        let contentStart = position
-        while !atEnd && !matches(closing) {
-            if !isMultiline && (current == 0x0A || current == 0x0D) {
-                break
-            }
+        // '#"""#' is one '"' between the delimiters, not three that open a
+        // text of several lines.
+        if matches("\"\"\"") && !matches("\"\"" + closing) {
+            return scanRawMultilineString(start, "\"\"" + closing)
+        }
 
+        position += 1
+        let contentStart = position
+        while !atEnd && !matches(closing) && current != 0x0A && current != 0x0D {
             position += 1
         }
 
-        if !matches(closing) {
+        let content = textBetween(contentStart, position)
+        if matches(closing) {
+            position += closing.utf8Count
+        } else {
             report(.ERR_UnterminatedRawString, TextSpan(from: start, to: position), "unterminated raw string literal; expected '\(closing)'")
-            return Scanned(.RawStringLiteralToken, .Text(Lexer.withLineFeeds(textBetween(contentStart, position))))
         }
 
-        let content = Lexer.withLineFeeds(textBetween(contentStart, position))
-        position += closing.utf8Count
         return Scanned(.RawStringLiteralToken, .Text(content))
     }
 
-    /// The text with each CRLF and lone CR a line feed: a raw string's value,
-    /// whose line breaks are the file's (spec/lexical.md §1).
+    /// The text with each CRLF and lone CR a line feed, as a file's line
+    /// breaks are read (spec/lexical.md §1).
     static fn withLineFeeds(_ text: String) -> String {
         if !text.utf8.contains(0x0D) {
             return text
         }
 
         return text.replacing("\r\n", with: "\n").replacing("\r", with: "\n")
+    }
+
+    /// '#"""', a line break, lines, and '"""#' as the first text of its line:
+    /// '"""' without its escapes and holes, whose lines lose the closing
+    /// delimiter's indentation as those of '"""' do.
+    fn scanRawMultilineString(_ start: Int, _ closing: String) -> Scanned {
+        position += 3
+        let opened = skipOpeningLine(TextSpan(from: start, to: position))
+        let contentStart = position
+        let builder = TextBuilder()
+        var lineStarts = [(0, 0)]
+        var sourceLines = [position]
+        var closingIndent = -1
+        while !atEnd {
+            // One that opened on the line of its text closes there too: that
+            // was said, and the file's next string is another.
+            if matches(closing) {
+                let indent = indentBefore(position)
+                if indent >= 0 || !opened {
+                    closingIndent = indent >= 0 ? indent : 0
+                    break
+                }
+            }
+
+            // A line break is a line feed, however the file writes it.
+            if current == 0x0A || current == 0x0D {
+                position += current == 0x0D && next == 0x0A ? 2 : 1
+                builder.append('\n')
+                lineStarts.append((0, builder.utf8Count))
+                sourceLines.append(position)
+                continue
+            }
+
+            appendScalar(builder)
+        }
+
+        var parts = [StringPart(.Literal, builder.build(), TextSpan(from: contentStart - tokenStart, to: position - tokenStart))]
+        if closingIndent < 0 {
+            report(.ERR_UnterminatedRawString, TextSpan(from: start, to: position), "unterminated raw string literal; expected '\(closing)' on a line of its own")
+        } else {
+            position += closing.utf8Count
+            dedent(&parts, lineStarts, closingIndent, sourceLines)
+        }
+
+        return Scanned(.RawStringLiteralToken, .Text(parts[0].text))
     }
 
     /// A '\(…)' hole: its source as it is, which the parser parses again;

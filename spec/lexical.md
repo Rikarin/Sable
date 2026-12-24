@@ -249,7 +249,7 @@ cluster). `'\u{1F600}'` is a single `Char`.
 
 ### String
 
-Three forms:
+Four forms:
 
 ```sable
 "simple, with \n escapes and \(interpolation)"
@@ -261,13 +261,19 @@ every line. A trailing backslash joins lines. \(interpolation) works.
 
 #"raw: \n is two characters, \(x) is literal, " needs no escape"#
 ##"raw with more hashes, so "# can appear literally"##
+
+#"""
+raw and multi-line: \n is two characters, and the lines are those of """.
+"""#
 ```
 
-A raw string that opens with three quotes, `#"""`, ends only at `"""#`. It is
-not `"""` without the escapes: its value is everything between the two, the
-line break after the opening one and every line's indentation included (a
-CR LF is read as LF). So `#"""#` is not the raw string of one `"`, but an
-unterminated one (S0005).
+The text of a multi-line string, raw or not, starts on the line after its
+opening `"""` (S0023), and the closing one is the first text of its line.
+Neither line break is in the value, and the closing delimiter's indentation is
+taken off every line; one that is not blank and has less of it is an error
+(S0024). A raw one, `#"""` with any number of `#`, takes the backslash and
+`\(` as they are, so nothing in it joins lines. `#"""#` is not its beginning
+but the raw string of one `"`.
 
 Escapes: `\0 \\ \t \n \r \" \' \u{...}` and `\(expr)` for interpolation.
 Interpolation nests arbitrarily; the lexer tracks a brace-depth stack and

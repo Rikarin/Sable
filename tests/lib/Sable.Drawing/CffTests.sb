@@ -316,3 +316,101 @@ fn cff2AndOtherVersionsAreUnsupported() {
     bytes[offset] = 2
     expectThrows(FontError.Unsupported("CFF version 2")) { _ = try Font(bytes) }
 }
+
+fn joined(_ parts: U8[][]) -> U8[] {
+    var bytes: U8[] = []
+    for part in parts {
+        bytes.append(contentsOf: part)
+    }
+
+    return bytes
+}
+
+/// An INDEX of the items, its offsets two bytes each.
+fn index(_ items: U8[][]) -> U8[] {
+    var bytes = [U8(items.count >> 8), U8(items.count & 0xFF)]
+    if items.isEmpty {
+        return bytes
+    }
+
+    bytes.append(2)
+    var offset = 1
+    bytes.append(contentsOf: [0, 1])
+    for item in items {
+        offset += item.count
+        bytes.append(contentsOf: [U8(offset >> 8), U8(offset & 0xFF)])
+    }
+
+    for item in items {
+        bytes.append(contentsOf: item)
+    }
+
+    return bytes
+}
+
+/// SableTestOps with a CFF table of its own: every glyph but the first
+/// moves, calls global subroutine 0 `calls` times and ends; each of the
+/// subroutines but the last calls the next `calls` times, and the last is
+/// `innermost`.
+fn nestedCalls(_ calls: Int, _ innermost: U8[]) -> U8[] {
+    var bytes = bytesOf("SableTestOps")
+    let (record, _, _) = tableRecord(bytes, "CFF ")
+    let (_, maxp, _) = tableRecord(bytes, "maxp")
+    let glyphs = Int(bytes.readU16(at: maxp + 4, endian: .Big))
+    fn repeated(_ subroutine: Int) -> U8[] {
+        var r: U8[] = []
+        for _ in 0..<calls {
+            // The bias of fewer than 1240 subroutines is 107.
+            r.append(contentsOf: [U8(subroutine - 107 + 139), 29])
+        }
+
+        return r
+    }
+
+    var subroutines: U8[][] = []
+    for k in 1...9 {
+        subroutines.append(joined([repeated(k), [11]]))
+    }
+
+    subroutines.append(innermost)
+    var charStrings: U8[][] = [[14]]
+    for _ in 1..<glyphs {
+        charStrings.append(joined([[139, 139, 21], repeated(0), [14]]))
+    }
+
+    let head = joined([[1, 0, 4, 1], index([[0x58]])])
+    let tail = joined([index([]), index(subroutines)])
+    // The Top DICT is one entry, CharStrings, its offset in five bytes.
+    let at = head.count + index([[0, 0, 0, 0, 0, 0]]).count + tail.count
+    let entry = [29, 0, 0, U8(at >> 8), U8(at & 0xFF), 17]
+    let top = index([entry])
+    let table = joined([head, top, tail, index(charStrings)])
+    while bytes.count % 4 != 0 {
+        bytes.append(0)
+    }
+
+    setU32(&bytes, record + 8, bytes.count)
+    setU32(&bytes, record + 12, table.count)
+    bytes.append(contentsOf: table)
+    return bytes
+}
+
+@test(arguments: [true, false])
+fn subroutinesThatCallEachOtherManyTimesEnd(_ draws: Bool) {
+    // 1 1 rlineto, or nothing: 20 to the power of 10 of them.
+    let innermost: U8[] = draws ? [140, 140, 5, 11] : [11]
+    let font = try! Font(nestedCalls(20, innermost))
+    let g = GlyphID(1)
+    let refused = FontError.Corrupt("a glyph of more than 262144 bytes of charstrings and subroutines")
+    expectThrows(refused) { _ = try font.outline(of: g) }
+    expect(font.path(of: [ShapedGlyph(glyph: g, cluster: 0, xAdvance: 300)], at: PointF(x: 0, y: 0), size: 20) == Path2D())
+    expectThrows(refused) { _ = try font.subset([g]) }
+    // Twice at each depth is some thousands of bytes: drawn, and kept.
+    let small = try! Font(nestedCalls(2, innermost))
+    let outline = try! small.outline(of: g)
+    expect(outline.elements.count == (draws ? 1024 : 0) + 2, "\(outline.elements.count) elements")
+    var options = FontSubsetOptions()
+    options.cffFormat = .OpenTypeCff
+    let subset = try! Font((try! small.subset([g], options: options)).data)
+    expect(try! subset.outline(of: g) == outline)
+}

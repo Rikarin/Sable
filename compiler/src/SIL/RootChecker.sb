@@ -2150,7 +2150,7 @@ public struct RootChecker {
         if let argument = block as? SilArgument, argument.block == function.entry {
             let i = function.entry.arguments.firstIndex(where: { $0 === argument }) ?? -1
             let name = i < function.parameterNames.count ? function.parameterNames[i] : "?"
-            return [.Value(argument, "parameter '\(name)', which is passed by value")]
+            return [.Value(argument, RootChecker.byValue(name, argument.type))]
         }
 
         // What a case holds, of the value looked at.
@@ -2872,7 +2872,7 @@ public struct RootChecker {
 
     static fn describe(_ slot: AllocStackInst, _ function: SilFunction) -> String {
         guard let name = slot.variableName else {
-            return "a temporary value"
+            return RootChecker.copiedParameter(slot, function) ?? "a temporary value"
         }
 
         if name == SilBuiltins.keeperName {
@@ -2884,11 +2884,55 @@ public struct RootChecker {
         }
 
         if function.parameterNames.contains(name) {
-            return "parameter '\(name)', which is passed by value"
+            return RootChecker.byValue(name, slot.elementType)
         }
 
         return "local '\(name)'"
     }
+
+    /// A slot of no name that a parameter passed by value was copied into, to
+    /// refer to a part of it: that parameter, 'self' of a member that is not
+    /// 'mutating' above all (#1949). None for another.
+    static fn copiedParameter(_ slot: AllocStackInst, _ function: SilFunction) -> String? {
+        for block in function.blocks {
+            for instruction in block.instructions {
+                guard let store = instruction as? StoreInst, store.address === slot else {
+                    continue
+                }
+
+                // The whole of it, or a part: a field, an array's element.
+                var value = store.value
+                while true {
+                    if let copied = value as? CopyValueInst {
+                        value = copied.value
+                    } else if let field = value as? StructExtractInst {
+                        value = field.value
+                    } else if let element = value as? TupleExtractInst {
+                        value = element.value
+                    } else if let read = value as? BuiltinInst, read.name.hasPrefix("array_get"), !read.operands.isEmpty {
+                        value = read.operands[0]
+                    } else {
+                        break
+                    }
+                }
+
+                guard let index = function.entry.arguments.firstIndex(where: { $0 === value }), index < function.parameterNames.count else {
+                    return none
+                }
+
+                let name = function.parameterNames[index]
+                return RootChecker.byValue(name, value.type)
+            }
+        }
+
+        return none
+    }
+
+    /// A parameter passed by value, as an error names it.
+    static fn byValue(_ name: String, _ type: SilType) -> String =>
+        name == "self" && !(type is ClassType) ? RootChecker.valueSelf : "parameter '\(name)', which is passed by value"
+
+    static let valueSelf: String = "'self', which a member that is not 'mutating' is given by value"
 
     static fn describe(_ anchor: Anchor, _ function: SilFunction) -> String {
         match anchor {
@@ -3027,6 +3071,11 @@ public struct RootChecker {
     }
 
     static fn fix(_ root: String) -> String {
+        if root == RootChecker.valueSelf {
+            return "write a function that takes the value as a 'T&' (fn at(_ s: S&) -> T&), so the reference is rooted in the caller's; or make the member 'mutating', which is lent it; "
+                + "or return an owned copy"
+        }
+
         if root.hasPrefix("parameter") {
             return "take the parameter as a 'T&' (fn f(_ x: T&) -> T&), so the reference is rooted in the caller's value; or return an owned copy"
         }

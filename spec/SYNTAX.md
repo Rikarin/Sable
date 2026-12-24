@@ -435,7 +435,9 @@ fn pick(_ a: Node&, _ b: Node&) -> Node&   // root inferred as {a, b}
 A parameter that refers to its argument says so in its type, `T&`: it reads
 the caller's storage in place for the call. Whether a reference rooted in it
 may be returned is decided by root inference from the body and the result
-type ([docs/02 §2.4](../docs/02-memory-model.md)). Classes and `@noncopy`
+type ([docs/02 §2.4](../docs/02-memory-model.md)). A member that is not
+`mutating` is given `self` by value and returns no reference into it (S3061):
+a function that takes the value as a `T&` does. Classes and `@noncopy`
 values are passed by reference without it, so `T&` is written mostly on large
 structs and on functions that return a reference. `ref T`, `ref a: T` and
 `borrowing h: T` are not Sable; the words are reserved so that the compiler

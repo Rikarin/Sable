@@ -502,6 +502,12 @@ fn latest() -> Note& {
 }
 ```
 
+A member of a struct that is not `mutating` is given `self` by value, so it
+returns no reference into it (S3061), as a function that takes a parameter by
+value returns none into that. A function that takes the struct as a `T&` may
+(`fn at(_ s: S&) -> Int& { return &s.n }`), and so may a `mutating` member,
+which is lent the place itself.
+
 ### What this rejects that Rust accepts
 
 Signatures that need lifetimes *unrelated* to parameters — self-referential

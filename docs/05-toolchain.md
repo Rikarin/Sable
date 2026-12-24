@@ -36,7 +36,7 @@ sable tool <run|list>              run or list the package's tools, built at the
 sable cache <list|prune|clean|warm> the package and build cache: list, collect, fill
 sable registry <serve|token>       run a network registry, issue its tokens
 sable clean                        remove the target directory
-sable bindgen <header.h>           generate .sbi from a C header
+sable bindgen <header.h>           write Sable declarations from C, C++ (--cpp) or Objective-C (--objc) headers
 sable query <what> <place>         where a name is declared, used, called; what is there (below)
 sable refactor <what> <place>      rename, or refactor, across the workspace; a diff, or --apply (below)
 sable repl                         interactive: each entry compiled and run at once

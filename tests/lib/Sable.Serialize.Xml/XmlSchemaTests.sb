@@ -558,3 +558,69 @@ fn oneMomentInTwoZonesIsOneValue() {
     expect(verdict(set, "<v>2024-01-01T00:00:00+02:00</v>") == "ok" && verdict(set, "<v>2023-12-31T10:00:00-12:00</v>") == "ok")
     expect(verdict(set, "<v>2024-01-01T22:00:00Z</v>") != "ok")
 }
+
+// ---- A type whose elements are of a type derived from it (#2966) --------------
+
+let nodeType: String = "<xs:complexType name='Node' mixed='true'><xs:sequence><xs:element name='title' type='xs:string'/>"
+    + "<xs:element name='child' type='Leaf' minOccurs='0'/></xs:sequence><xs:attribute name='id' type='xs:int' use='required'/></xs:complexType>"
+
+let extendedLeaf: String = "<xs:complexType name='Leaf'><xs:complexContent><xs:extension base='Node'><xs:sequence><xs:element name='more' type='Tip' minOccurs='0'/></xs:sequence>"
+    + "<xs:attribute name='size' type='xs:int'/></xs:extension></xs:complexContent></xs:complexType>"
+
+let restrictedLeaf: String = "<xs:complexType name='Leaf'><xs:complexContent><xs:restriction base='Node'><xs:sequence><xs:element name='title' type='xs:string'/>"
+    + "<xs:element name='more' type='Tip' minOccurs='0'/></xs:sequence></xs:restriction></xs:complexContent></xs:complexType>"
+
+// Derived from the derived one, which waits itself.
+let tipType = "<xs:complexType name='Tip'><xs:complexContent><xs:extension base='Leaf'><xs:attribute name='tip' type='xs:int'/></xs:extension></xs:complexContent></xs:complexType>"
+let nodeRoot = "<xs:element name='n' type='Node'/>"
+
+@test(arguments: [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]])
+fn aTypeMayHoldOneDerivedFromIt(_ order: Int[]) {
+    let extended = [nodeType, extendedLeaf, tipType]
+    let set = schemaOf(order.map({ extended[$0] }).joined(separator: "") + nodeRoot)
+    // The inherited elements, attribute and `mixed`, and what is added.
+    assertEqual(verdict(set, "<n id='1'>x<title>a</title><child id='2' size='3'>y<title>b</title>z</child></n>"), "ok")
+    assertEqual(verdict(set, "<n id='1'><title>a</title><child id='2'><title>b</title><more id='3' size='4' tip='5'>w<title>c</title></more></child></n>"), "ok")
+    expect(verdict(set, "<n id='1'><title>a</title><child id='2'/></n>") != "ok")
+    expect(verdict(set, "<n id='1'><title>a</title><child size='3'><title>b</title></child></n>").contains("id"))
+
+    let restricted = [nodeType, restrictedLeaf, tipType]
+    let less = schemaOf(order.map({ restricted[$0] }).joined(separator: "") + nodeRoot)
+    assertEqual(verdict(less, "<n id='1'>x<title>a</title><child id='2'><title>b</title><more id='3' tip='5'><title>c</title></more></child></n>"), "ok")
+    expect(verdict(less, "<n id='1'><title>a</title><child><title>b</title></child></n>").contains("id"))
+    expect(verdict(less, "<n id='1'><title>a</title><child id='2'>y<title>b</title></child></n>") != "ok")
+}
+
+// A simple content restricted from a mixed type that holds an element of it.
+@test(arguments: [false, true])
+fn aSimpleContentWaitsForItsBase(_ reversed: Bool) {
+    let base = "<xs:complexType name='Note' mixed='true'><xs:sequence><xs:element name='mark' type='Mark' minOccurs='0'/></xs:sequence><xs:attribute name='id' type='xs:int' use='required'/></xs:complexType>"
+    let mark = "<xs:complexType name='Mark'><xs:simpleContent><xs:restriction base='Note'><xs:simpleType><xs:restriction base='xs:int'/></xs:simpleType></xs:restriction></xs:simpleContent></xs:complexType>"
+    let set = schemaOf((reversed ? mark + base : base + mark) + "<xs:element name='n' type='Note'/>")
+    assertEqual(verdict(set, "<n id='1'>x<mark id='2'>3</mark></n>"), "ok")
+    expect(verdict(set, "<n id='1'>x<mark>3</mark></n>").contains("id"))
+    expect(verdict(set, "<n id='1'>x<mark id='2'>three</mark></n>") != "ok")
+}
+
+// The same of an element with the type of its group's head, which holds it.
+@test
+fn anElementHasTheTypeOfTheHeadThatHoldsIt() {
+    let head = "<xs:element name='head'><xs:complexType><xs:sequence><xs:element ref='member' minOccurs='0'/></xs:sequence><xs:attribute name='id' type='xs:int' use='required'/></xs:complexType></xs:element>"
+    let member = "<xs:element name='member' substitutionGroup='head'/><xs:element name='last' substitutionGroup='member'/>"
+    for body in [head + member, member + head] {
+        let set = schemaOf(body)
+        assertEqual(verdict(set, "<head id='1'><last id='2'><member id='3'/></last></head>"), "ok")
+        expect(verdict(set, "<head id='1'><member/></head>").contains("id"))
+        expect(verdict(set, "<head id='1'><last id='2'><other/></last></head>") != "ok")
+    }
+}
+
+@test
+fn aTypeDerivedFromItselfIsAnError() {
+    let set = XmlSchemaSet()
+    let derived = "<xs:complexType name='A'><xs:complexContent><xs:extension base='B'/></xs:complexContent></xs:complexType><xs:complexType name='B'><xs:complexContent><xs:extension base='A'/></xs:complexContent></xs:complexType>"
+    expectThrows(XmlSchemaError.self) {
+        try set.add("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>\(derived)</xs:schema>")
+        try set.compile()
+    }
+}

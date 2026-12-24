@@ -17,6 +17,10 @@ final class XsdComplex {
     var attributes: XsdAttributeUse[] = []
     var anyAttribute: XsdWildcard? = none
     var isAbstract: Bool = false
+
+    // Whether its content and attributes are made: a type derived from it
+    // may be asked for before, by an element in it.
+    var isWhole: Bool = false
     var base: XsdComplex? = none
     var automaton: XsdAutomaton? = none
 
@@ -290,6 +294,22 @@ struct XsdSource {
     var document: XsdDocument
 }
 
+// A type that takes the content of its base, which is not whole yet: what it
+// is made of once it is.
+struct XsdDerivation {
+    var made: XsdComplex
+    var base: XsdComplex
+    var definition: XmlElement
+    var document: XsdDocument
+}
+
+// An element with no type of its own, which has that of the head of its
+// substitution group.
+struct XsdHeir {
+    var made: XsdElement
+    var head: XsdElement
+}
+
 // The schema documents added, their global declarations by expanded name
 // ("{namespace}name"), and the components made of them as they are asked
 // for.
@@ -307,6 +327,11 @@ final class XsdLoader {
     // Every complex type made, named or not: what owns them.
     var types: XsdComplex[] = []
 
+    // The types that wait for their base, and the elements for their head's
+    // type: none once the schemas are compiled.
+    var waiting: XsdDerivation[] = []
+    var heirs: XsdHeir[] = []
+
     // Every simple type made, named or not: what owns them.
     var simpleTypes: XsdSimple[] = []
     var attributes: [String: XsdAttribute] = [:]
@@ -323,6 +348,7 @@ final class XsdLoader {
         content.min = 0
         content.max = -1
         content.wildcard = anything
+        anyType.isWhole = true
         anyType.content = 3
         anyType.particle = content
         anyType.anyAttribute = anything
@@ -412,7 +438,36 @@ final class XsdLoader {
             _ = try globalAttribute(key)
         }
 
+        if !waiting.isEmpty {
+            throw fail("the type \(waiting[0].made.name) is derived from itself")
+        }
+
+        typeHeirs()
         compiled = true
+    }
+
+    // Gives the elements with no type that of their group's head, which may
+    // have its own from another's; anyType where the heads go in a circle.
+    fn typeHeirs() {
+        var left = heirs
+        heirs = []
+        while !left.isEmpty {
+            var untyped: XsdHeir[] = []
+            for heir in left {
+                if heir.head.simple == none && heir.head.complex == none {
+                    untyped.append(heir)
+                } else {
+                    heir.made.simple = heir.head.simple
+                    heir.made.complex = heir.head.complex
+                }
+            }
+
+            if untyped.count == left.count {
+                untyped[0].made.complex = anyType
+            }
+
+            left = untyped
+        }
     }
 
     // The expanded name ("{namespace}local") a QName is where it is written.
@@ -632,6 +687,43 @@ final class XsdLoader {
         }
 
         made.isAbstract = definition.attribute("abstract") == "true"
+        try complete(made, definition, document)
+        return made
+    }
+
+    // Makes the content and the attributes of the type, and those of the
+    // types that wait for it: once its own base is whole, whose it takes.
+    fn complete(_ made: XsdComplex, _ definition: XmlElement, _ document: XsdDocument) throws(XmlSchemaError) {
+        if let content = xsChild(definition, "simpleContent") ?? xsChild(definition, "complexContent") {
+            if let derived = xsChild(content, "extension") ?? xsChild(content, "restriction") {
+                let (_, complex) = try type(try qname(derived.attribute("base") ?? "", derived))
+                if let base = complex {
+                    if !base.isWhole {
+                        waiting.append(XsdDerivation { made: made, base: base, definition: definition, document: document })
+                        return
+                    }
+                }
+            }
+        }
+
+        try fillContent(made, definition, document)
+        made.isWhole = true
+        var ready: XsdDerivation[] = []
+        for each in waiting {
+            if each.base === made {
+                ready.append(each)
+            }
+        }
+
+        if !ready.isEmpty {
+            waiting.removeAll { $0.base === made }
+            for each in ready {
+                try complete(each.made, each.definition, each.document)
+            }
+        }
+    }
+
+    fn fillContent(_ made: XsdComplex, _ definition: XmlElement, _ document: XsdDocument) throws(XmlSchemaError) {
         var mixed = definition.attribute("mixed") == "true"
         if let content = xsChild(definition, "simpleContent") {
             made.content = 1
@@ -663,7 +755,8 @@ final class XsdLoader {
 
                 let facets = XmlElement("restriction", namespace: xsdNamespace)
                 for child in xsChildren(restriction) {
-                    if child.localName != "attribute" && child.localName != "attributeGroup" && child.localName != "anyAttribute" {
+                    let kind = child.localName
+                    if kind != "simpleType" && kind != "attribute" && kind != "attributeGroup" && kind != "anyAttribute" {
                         facets.append(XmlElement(child.name, namespace: xsdNamespace, attributes: child.attributes))
                     }
                 }
@@ -677,7 +770,7 @@ final class XsdLoader {
                 try addAttributes(made, restriction, document)
             }
 
-            return made
+            return
         }
 
         if let content = xsChild(definition, "complexContent") {
@@ -722,7 +815,6 @@ final class XsdLoader {
         }
 
         made.content = mixed ? 3 : made.particle != none ? 2 : 0
-        return made
     }
 
     // The particle of a type's content: its sequence, choice, all or group.
@@ -839,9 +931,10 @@ final class XsdLoader {
         try fill(made, definition, source.document)
         if made.simple == none && made.complex == none {
             if let head = definition.attribute("substitutionGroup") {
-                let other = try globalElement(try qname(head, definition))
-                made.simple = other.simple
-                made.complex = other.complex
+                // Once every element is made: the head may be the one this is
+                // made for, its type not known yet.
+                heirs.append(XsdHeir { made: made, head: try globalElement(try qname(head, definition)) })
+                return made
             }
         }
 

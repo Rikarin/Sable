@@ -1221,6 +1221,15 @@ static bool process_record_linux(int64_t id, ProcessFound *found, void *context,
     ssize_t linked = readlink(exe, path, sizeof path - 1);
     if (linked > 0) {
         path[linked] = '\0';
+        // The kernel's mark on a file that has been removed, or replaced, as
+        // an update does (#1965): no part of its path, unless a file has it.
+        static const char mark[] = " (deleted)";
+        size_t before = (size_t)linked - (sizeof mark - 1);
+        struct stat named;
+        if ((size_t)linked >= sizeof mark && strcmp(path + before, mark) == 0 && lstat(path, &named) != 0) {
+            path[before] = '\0';
+        }
+
         record.path = path;
     }
 

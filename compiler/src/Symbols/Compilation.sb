@@ -1090,7 +1090,7 @@ public final class Compilation {
         }
 
         if let existing = Compilation.findExisting(container, name, Compilation.accessibilityOf(modifiers, container)) {
-            reportDuplicate(identifier, name, existing)
+            reportDuplicate(identifier, name, existing, in: container)
             return
         }
 
@@ -1456,6 +1456,10 @@ public final class Compilation {
                 labels.append((parameter.label ?? parameter.name) + ":")
             }
 
+            if reportSeenByEarlier(earlier, function.name + "(\(labels.build()))", declaration.identifier, container, " with the same parameters") {
+                return
+            }
+
             var diagnostic = SableDiagnostic.error(
                 .ERR_DuplicateDeclaration,
                 declaration.identifier.span,
@@ -1674,7 +1678,7 @@ public final class Compilation {
         }
 
         if let existing = Compilation.findExisting(container, name, Compilation.accessibilityOf(declaration.modifiers, container)), !Compilation.isPropertyDefault(declaration, container, existing) {
-            reportDuplicate(binding.identifier, name, existing)
+            reportDuplicate(binding.identifier, name, existing, in: container)
             return
         }
 
@@ -1829,6 +1833,9 @@ public final class Compilation {
                     binding.identifier.span,
                     "'\(name)' keeps its value in 'field', which needs one to start with: give it '= ...'"
                 )
+
+                // Said once: no initialiser is asked to give it one as well.
+                backing.hasInitializer = true
             }
         }
 
@@ -2207,7 +2214,7 @@ public final class Compilation {
         }
 
         if let existing = Compilation.findExisting(container, name, Compilation.accessibilityOf(declaration.modifiers, container)) {
-            reportDuplicate(declaration.identifier, name, existing)
+            reportDuplicate(declaration.identifier, name, existing, in: container)
             return
         }
 
@@ -2239,7 +2246,7 @@ public final class Compilation {
         }
 
         if let existing = Compilation.findExisting(container, name, Compilation.accessibilityOf(declaration.modifiers, container)) {
-            reportDuplicate(declaration.identifier, name, existing)
+            reportDuplicate(declaration.identifier, name, existing, in: container)
             return
         }
 
@@ -2920,6 +2927,30 @@ public final class Compilation {
         return ext.isAtHome || home.isImported(by: before.file!)
     }
 
+    /// Reports a repeated member at the earlier declaration, where its file
+    /// alone sees both: the later one's module knows nothing of the other,
+    /// and the mistake is not there (#2780). False where the later one's
+    /// file sees the earlier, which the caller reports there.
+    fn reportSeenByEarlier(_ earlier: Symbol, _ shown: String, _ identifier: SyntaxToken, _ container: Symbol, _ alike: String = "") -> Bool {
+        guard let ext = container as? ExtensionSymbol, let home = ext.declaringModule, let before = earlier.containingSymbol as? ExtensionSymbol, let other = before.declaringModule, other !== home,
+            !Visibility.sees(ext.file, earlier, earlier.declaredAccessibility, of: other), let written = earlier.declaringSyntax.first else {
+            return false
+        }
+
+        let span = Symbol.nameTokenOf(earlier, written)?.span ?? written.span
+        var diagnostic = SableDiagnostic.error(
+            .ERR_DuplicateDeclaration,
+            span,
+            "'\(shown)' is already given to '\(ext.extendedType.name)' by '\(home.name)', which this file \(home.name == "Sable.Core" ? "sees" : "imports")\(alike.isEmpty ? "" : "," + alike)"
+        )
+        if let there = DiagnosticLocation.at(identifier, "declared here") {
+            diagnostic.related.append(there)
+        }
+
+        reportDeclaration(diagnostic, treeOf(written))
+        return true
+    }
+
     /// A property of a protocol's extension with the name of one of the
     /// protocol's own requirements is the requirement's default, as a method
     /// of the same name is, not a second declaration of it.
@@ -2958,7 +2989,7 @@ public final class Compilation {
         return CoreLibrary.isStandardLibrary(home?.name) ? home?.name : none
     }
 
-    fn reportDuplicate(_ identifier: SyntaxToken, _ name: String, _ existing: Symbol) {
+    fn reportDuplicate(_ identifier: SyntaxToken, _ name: String, _ existing: Symbol, in container: Symbol? = none) {
         // One a generator wrote is not the program's to change: it is the
         // program's own that is told, where it is.
         if let scope = currentScope, Compilation.isGenerated(scope.tree), !existing.declaringSyntax.isEmpty {
@@ -2977,6 +3008,10 @@ public final class Compilation {
                 reportDeclaration(diagnostic, own)
                 return
             }
+        }
+
+        if let ext = container as? ExtensionSymbol, reportSeenByEarlier(existing, name, identifier, ext) {
+            return
         }
 
         if let library = Compilation.libraryOf(existing, currentScope?.tree) {

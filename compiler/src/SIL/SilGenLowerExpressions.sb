@@ -116,10 +116,63 @@ extension FunctionLowering {
                 location = around
             }
 
-            return expressionHere(bound)
+            return holdingRegions(bound)
         }
 
-        return expressionHere(bound)
+        return holdingRegions(bound)
+    }
+
+    /// Lowers an expression, whose regions go as it is done where nothing it
+    /// gives may refer into one: 'frames.beginFrame().alloc(x).count' is a
+    /// number, and the arm or the body it decides may begin the next frame.
+    fn holdingRegions(_ bound: BoundExpression) -> SilValue? {
+        let depth = heldRegions.count
+        let given = holdRegion(bound, expressionHere(bound))
+        if heldRegions.count > depth, let value = given, !RootChecker.holdsReference(value.type) {
+            releaseRegions(depth)
+        }
+
+        return given
+    }
+
+    /// A region that a call gives, and what holds one, is held till the
+    /// statement is done: so is what the statement allocates there, however
+    /// it goes on to use it (docs/02 §2.1).
+    fn holdRegion(_ bound: BoundExpression, _ given: SilValue?) -> SilValue? {
+        guard let value = given, !failed, !scopes.isEmpty, bound is BoundCall || bound is BoundIndirectCall || (bound as? BoundIndexAccess)?.subscriptFunction != none || (bound as? BoundFieldAccess)?.field.isComputed == true,
+            wholeValue !== bound, isOwned(value), !SilGen.isMoveOnly(value.type), RootChecker.holdsRegion(value.type) else {
+            return given
+        }
+
+        let slot = newSlot(value.type)
+        endsWithScope(slot)
+        heldRegions.append(slot)
+        _ = emit(StoreInst(emit(CopyValueInst(value)), slot, .Assign))
+        return value
+    }
+
+    /// Lets go of the regions held since there were 'depth', where they are
+    /// still held: those of an 'if let' went with its own scope.
+    fn releaseRegions(_ depth: Int) {
+        while heldRegions.count > depth {
+            let slot = heldRegions.removeLast()
+            let at = scopes.last.flatMap({ cleanups in
+                cleanups.lastIndex(where: { cleanup in
+                    if case .Slot(let other) = cleanup {
+                        return other === slot
+                    }
+
+                    return false
+                })
+            })
+
+            if let found = at {
+                scopes[scopes.count - 1].remove(at: found)
+                if current != none {
+                    _ = emit(DestroyAddrInst(slot))
+                }
+            }
+        }
     }
 
     /// True for a cast written 'as?' or 'as!'.

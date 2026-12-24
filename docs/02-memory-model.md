@@ -70,10 +70,12 @@ what a reset, a nested block's end or the region's end gives back is
 poisoned (every byte `0xDE`), and each value is followed by guard bytes that
 are checked as it is given back. Sable.Core builds on regions for what
 they do not cover: `FrameAllocator` (a region for each frame in flight,
-reset as its frame comes round, trapping if that frame is still held), and,
-for memory that is not the program's, `BuddyAllocator` and `RangeAllocator`
-(offsets, not memory) and `SlabPool<T>` (values named by generational
-handles, a stale one refused).
+reset as its frame comes round, trapping if that frame is still held; a frame
+is kept in a variable, `let frame = frames.beginFrame()`, as a region that no
+variable holds goes with the statement that got it, and what is in
+it with it, S3061), and, for memory that is not the program's,
+`BuddyAllocator` and `RangeAllocator` (offsets, not memory) and `SlabPool<T>`
+(values named by generational handles, a stale one refused).
 
 Regions are the answer for compilers, parsers, request handlers, frame-scoped
 game state, and every other "allocate a thousand little things, throw them all
@@ -149,7 +151,9 @@ What holds a reference lets go of it at a place the source shows:
   use that takes the value.
 - A **temporary** — what a call gives that no variable takes — goes as the
   call, the operator or the read of a field it is given to is done, the last
-  made first, and before the rest of the statement goes on.
+  made first, and before the rest of the statement goes on. One that holds a
+  region stays while what is made of it may refer into it, until the statement
+  is done at the latest (§2.1).
 
 So `if let g = given { … }` does not end what `given` holds, whether `given` is
 an optional, a union or a struct. The optimiser removes counts, and moves the

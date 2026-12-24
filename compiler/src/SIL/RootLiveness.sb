@@ -136,6 +136,11 @@ final class RootLiveness {
     /// refers to a parameter may then be gone too.
     let resets: Bool
 
+    /// The slot that holds a copy of a value that holds a region, and does
+    /// nothing more: the statement's (FunctionLowering.holdRegion). What is in
+    /// the region goes as that does.
+    var holders: Dictionary<SilValue, AllocStackInst> = [:]
+
     /// What each value may hold, as it is made.
     var values: Dictionary<SilValue, Set<Holding>> = [:]
     var reported = Set<SilValue>()
@@ -152,6 +157,33 @@ final class RootLiveness {
         resets = function.blocks.contains(where: { b in
             b.instructions.contains(where: { RootLiveness.invalidates($0) })
         })
+
+        holders = RootLiveness.regionHolders(function)
+    }
+
+    static fn regionHolders(_ function: SilFunction) -> Dictionary<SilValue, AllocStackInst> {
+        var held: Dictionary<SilValue, AllocStackInst> = [:]
+        var others = Set<AllocStackInst>()
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let store = instruction as? StoreInst, let slot = store.address as? AllocStackInst, slot.variableName == none, let copy = store.value as? CopyValueInst,
+                    RootChecker.holdsRegion(copy.type) {
+                    held[copy.value] = slot
+                } else if !(instruction is DestroyAddrInst || instruction is DeallocStackInst) {
+                    for operand in instruction.operands {
+                        if let slot = operand as? AllocStackInst, slot.variableName == none {
+                            others.insert(slot)
+                        }
+                    }
+                }
+            }
+        }
+
+        for (value, slot) in held where others.contains(slot) {
+            held.remove(value)
+        }
+
+        return held
     }
 
     static fn check(_ function: SilFunction, _ anchors: Dictionary<SilValue, Set<Anchor>>, _ contents: Dictionary<AllocStackInst, Set<Anchor>>, _ source: SourceLines,
@@ -177,7 +209,22 @@ final class RootLiveness {
     }
 
     /// Whether what is rooted there may be gone while the function runs.
-    fn mayGo(_ anchor: Anchor) -> Bool => anchor.isLocal || resets && anchor.root.isParameter
+    fn mayGo(_ anchor: Anchor) -> Bool => anchor.isLocal || resets && anchor.root.isParameter || RootLiveness.temporary(anchor) != none
+
+    /// The value no variable holds that this is rooted in — a region a call
+    /// just gave, 'frames.beginFrame().alloc(x)', what holds one — where the
+    /// function is to let go of it (#2975).
+    static fn temporary(_ anchor: Anchor) -> SilValue? {
+        guard case .Value(let value, _) = anchor, RootChecker.holdsRegion(value.type) else {
+            return none
+        }
+
+        if let argument = value as? SilArgument, argument.block == argument.block.function.entry {
+            return none
+        }
+
+        return value
+    }
 
     /// A region reset, or an inline block changed — copied on write, or
     /// grown and moved — leaves what was taken from it before stale.
@@ -395,8 +442,24 @@ final class RootLiveness {
 
     // --------------------------------------------------------------- the steps
 
+    /// The last hold on a value that holds a region, as far as is seen, goes.
+    fn letGo(_ value: SilValue, _ at: SilInstruction, _ state: inout LivenessState) {
+        for anchor in RootChecker.blockAnchors(value, function, { _ in [] }) where RootLiveness.temporary(anchor) != none {
+            end(anchor, at, &state, regions: false)
+        }
+    }
+
     fn step(_ instruction: SilInstruction, _ state: inout LivenessState) {
-        if instruction is AllocStackInst || instruction is DeallocStackInst || instruction is DestroyValueInst || instruction is EndBorrowInst {
+        if let destroyed = instruction as? DestroyValueInst {
+            // What it was a copy of is there still, as is what a slot holds a copy of.
+            if !(destroyed.value is CopyValueInst), holders[destroyed.value] == none, RootChecker.holdsRegion(destroyed.value.type) {
+                letGo(destroyed.value, destroyed, &state)
+            }
+
+            return
+        }
+
+        if instruction is AllocStackInst || instruction is DeallocStackInst || instruction is EndBorrowInst {
             return
         }
 
@@ -427,6 +490,10 @@ final class RootLiveness {
 
         if let destroyed = instruction as? DestroyAddrInst {
             if let slot = destroyed.address as? AllocStackInst {
+                for (value, holder) in holders where holder === slot {
+                    letGo(value, destroyed, &state)
+                }
+
                 end(.Local(slot), destroyed, &state, regions: true)
                 state.dead[slot] = destroyed
                 state.held.remove(slot)
@@ -715,6 +782,11 @@ final class RootLiveness {
             }
 
             return "\(what), which is gone — the region was reset at \(at); \(type is ThickFunctionType ? "make the closure" : "take the reference") again after the reset"
+        }
+
+        if RootLiveness.temporary(holding.root) != none {
+            return "\(what), a region that no variable holds, which is gone — it was let go of at \(at), as the statement was done. "
+                + "To fix it: keep the region in a variable, 'let frame = …', and allocate from that"
         }
 
         if ended is LoadInst {

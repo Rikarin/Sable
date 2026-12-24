@@ -1470,10 +1470,13 @@ static PlatformSocket socket_datagram(const PlatformAddress *address, int flags)
     }
 
     // A datagram no one took would have a receive fail some time later, as
-    // it does on no other system (SIO_UDP_CONNRESET).
+    // it does on no other system (SIO_UDP_CONNRESET), and so would one that
+    // ran out of hops on its way (SIO_UDP_NETRESET). No test sees the
+    // second: on loopback nothing passes a router that would say so.
     BOOL off = FALSE;
     DWORD ignored = 0;
     WSAIoctl(handle, _WSAIOW(IOC_VENDOR, 12), &off, sizeof off, NULL, 0, &ignored, NULL, NULL);
+    WSAIoctl(handle, _WSAIOW(IOC_VENDOR, 15), &off, sizeof off, NULL, 0, &ignored, NULL, NULL);
     return (PlatformSocket)handle;
 }
 
@@ -1521,7 +1524,17 @@ static bool socket_is_six(SOCKET handle);
 // datagrams of a size the same way. A codepoint of -1 marks nothing, a
 // segment of 0 is one datagram.
 static int64_t socket_send_marked(SOCKET handle, const void *bytes, int64_t size, struct sockaddr_storage *to, int length, int codepoint, int64_t segment) {
-    bool four = length == 0 ? !socket_is_six(handle) : to->ss_family == AF_INET || IN6_IS_ADDR_V4MAPPED(&((struct sockaddr_in6 *)to)->sin6_addr);
+    // Where it goes decides, for a connected socket its peer: IPv4's option is
+    // a dual-stack socket's too for a mapped address.
+    if (length == 0) {
+        int peer = sizeof *to;
+        memset(to, 0, sizeof *to);
+        if (getpeername(handle, (struct sockaddr *)to, &peer) != 0) {
+            return socket_status();
+        }
+    }
+
+    bool four = to->ss_family == AF_INET || IN6_IS_ADDR_V4MAPPED(&((struct sockaddr_in6 *)to)->sin6_addr);
     union {
         WSACMSGHDR align;
         char bytes[WSA_CMSG_SPACE(sizeof(INT)) + WSA_CMSG_SPACE(sizeof(DWORD))];

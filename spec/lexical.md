@@ -263,6 +263,12 @@ every line. A trailing backslash joins lines. \(interpolation) works.
 ##"raw with more hashes, so "# can appear literally"##
 ```
 
+A raw string that opens with three quotes, `#"""`, ends only at `"""#`. It is
+not `"""` without the escapes: its value is everything between the two, the
+line break after the opening one and every line's indentation included (a
+CR LF is read as LF). So `#"""#` is not the raw string of one `"`, but an
+unterminated one (S0005).
+
 Escapes: `\0 \\ \t \n \r \" \' \u{...}` and `\(expr)` for interpolation.
 Interpolation nests arbitrarily; the lexer tracks a brace-depth stack and
 keeps the whole string as one token. The parser then takes that token apart so

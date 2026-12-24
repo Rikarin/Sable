@@ -496,21 +496,33 @@ static bool semaphore_remove(const char *name) {
 // the file is removed as it closes, and the next to lock makes it again; a
 // lock never leaves a file in the temporary directory (#935). One opened
 // while the last holder's closing removes it is denied for that moment: it
-// is tried again, once, after it.
+// is tried again, once, after it, and is another's still if it is being
+// removed then too, by whoever held it between (#1888).
+static HANDLE lock_open(const wchar_t *path, DWORD *code, bool *removing) {
+    typedef LONG(NTAPI * LastStatusCall)(void);
+    LastStatusCall last_status = (LastStatusCall)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetLastNtStatus");
+    HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE | DELETE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    // Windows' code is the same for a directory that may not be written; the
+    // kernel's, which it was made from, is STATUS_DELETE_PENDING.
+    LONG status = last_status == NULL ? 0 : last_status();
+    *code = GetLastError();
+    *removing = file == INVALID_HANDLE_VALUE && *code == ERROR_ACCESS_DENIED && status == (LONG)0xC0000056;
+    return file;
+}
+
 static PlatformHandle lock_try(const char *path) {
     wchar_t *wide = to_wide_path(path);
-    DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE;
-    HANDLE file = CreateFileW(wide, GENERIC_READ | GENERIC_WRITE | DELETE, 0, NULL, OPEN_ALWAYS, flags, NULL);
-    DWORD code = GetLastError();
-    if (file == INVALID_HANDLE_VALUE && code == ERROR_ACCESS_DENIED) {
+    DWORD code;
+    bool removing;
+    HANDLE file = lock_open(wide, &code, &removing);
+    if (removing) {
         Sleep(1);
-        file = CreateFileW(wide, GENERIC_READ | GENERIC_WRITE | DELETE, 0, NULL, OPEN_ALWAYS, flags, NULL);
-        code = GetLastError();
+        file = lock_open(wide, &code, &removing);
     }
 
     free(wide);
     if (file == INVALID_HANDLE_VALUE) {
-        return code == ERROR_SHARING_VIOLATION ? IO_WOULD_BLOCK : ipc_fail_with(code);
+        return removing || code == ERROR_SHARING_VIOLATION ? IO_WOULD_BLOCK : ipc_fail_with(code);
     }
 
     return (PlatformHandle)file;

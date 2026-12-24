@@ -137,6 +137,12 @@ void sable_foreign_enter(void) {
 // last call in it to return, whichever is later.
 enum { CALLBACK_CHUNK = 256, CALLBACK_CHUNKS = 4096, CONTEXT_INDEX_BITS = sizeof(void *) == 8 ? 32 : 20 };
 
+// How many places there are: as many as the table has cells, but where a
+// context's bits, which have the number after an index and 0 for none, hold
+// one fewer, as they do with 32-bit pointers.
+enum { CALLBACK_MOST = CALLBACK_CHUNK * CALLBACK_CHUNKS - (sizeof(void *) == 8 ? 0 : 1) };
+_Static_assert(CALLBACK_MOST < INT64_C(1) << CONTEXT_INDEX_BITS, "a context holds the last place of the table");
+
 #define CALLBACK_GONE UINT64_C(0x80000000)
 
 typedef struct CallbackCell {
@@ -173,10 +179,14 @@ int64_t sable_callback_begin(int64_t closure, bool confined) {
     if (place != 0) {
         callback_free = callback_cell(place)->next_free;
     } else {
+        if (callback_count == CALLBACK_MOST) {
+            sable_trap("too many closures given to C at once");
+        }
+
         if (callback_count % CALLBACK_CHUNK == 0) {
-            CallbackCell *chunk = callback_count / CALLBACK_CHUNK < CALLBACK_CHUNKS ? calloc(CALLBACK_CHUNK, sizeof *chunk) : NULL;
+            CallbackCell *chunk = calloc(CALLBACK_CHUNK, sizeof *chunk);
             if (chunk == NULL) {
-                sable_trap("too many closures given to C at once");
+                no_memory();
             }
 
             __atomic_store_n(&callback_chunks[callback_count / CALLBACK_CHUNK], chunk, __ATOMIC_RELEASE);
@@ -323,7 +333,13 @@ int32_t sable_fd_duplicate(int32_t fd) {
 
 #ifdef _WIN32
 bool sable_handle_close(void *handle) {
-    return CloseHandle(handle) != 0;
+    FileError *error = file_error_cleared();
+    if (!CloseHandle(handle)) {
+        file_failed(error);
+        return false;
+    }
+
+    return true;
 }
 
 void *sable_handle_duplicate(void *handle) {

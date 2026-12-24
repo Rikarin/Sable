@@ -289,6 +289,17 @@ typedef struct ForeignArray {
     bool owned;
 } ForeignArray;
 
+// The release of memory lent for a call (withForeignArray), which stays C's:
+// 'context' is where the lend keeps the array it lent, and is told that none
+// has C's memory any more. It holds no reference, which would have every
+// write by the body copy the array first.
+static void foreign_lend_over(void *context) {
+    *(ForeignArray **)context = NULL;
+}
+
+// What sable_array_foreign is given as the release of memory only lent.
+enum { FOREIGN_LENT = -1 };
+
 static void foreign_array_destroy(void *pointer) {
     ForeignArray *foreign = pointer;
     if (foreign->owned) {
@@ -308,7 +319,7 @@ static bool is_foreign(const SableArray *array) {
 static void foreign_take_over(SableArray *array) {
     ForeignArray *foreign = (ForeignArray *)array;
     int64_t size = foreign->metadata.element_size;
-    char *own = buffer_alloc(array->count * size);
+    char *own = buffer_alloc(elements_size(array->count, size));
     memcpy(own, array->elements, (size_t)(array->count * size));
     array->elements = own;
     array->capacity = array->count;
@@ -323,13 +334,15 @@ static void foreign_take_over(SableArray *array) {
 // destroyed as their bits) at 'elements', which C owns, written to '*cell'
 // (an uninitialised slot of the array's type, which the library then takes
 // the array from): 'release(context)' is called when its last reference
-// goes, if given. Its metadata is its own, in the object.
+// goes, if given. Its metadata is its own, in the object. For FOREIGN_LENT
+// the array is kept in the word after the cell too, for sable_array_foreign_end.
 // (The addresses are integers, as the library passes them.)
 void sable_array_foreign(int64_t at, int64_t start, int64_t count, int64_t size, int64_t alignment, int64_t releasing, int64_t context_at) {
     void **cell = (void **)(intptr_t)at;
     void *elements = (void *)(intptr_t)start;
-    void (*release)(void *) = (void (*)(void *))(intptr_t)releasing;
-    void *context = (void *)(intptr_t)context_at;
+    bool lent = releasing == FOREIGN_LENT;
+    void (*release)(void *) = lent ? foreign_lend_over : (void (*)(void *))(intptr_t)releasing;
+    void *context = lent ? cell + 1 : (void *)(intptr_t)context_at;
     if (count < 0 || size <= 0 || (count > 0 && elements == NULL)) {
         trap_here("a foreign array of no memory, a negative count or no size");
     }
@@ -352,6 +365,10 @@ void sable_array_foreign(int64_t at, int64_t start, int64_t count, int64_t size,
     foreign->release = release;
     foreign->context = context;
     foreign->owned = false;
+    if (lent) {
+        cell[1] = foreign;
+    }
+
     *cell = count == 0 ? NULL : &foreign->array;
     if (count == 0) {
         // The empty array is no buffer: C's memory is let go of at once.
@@ -360,23 +377,21 @@ void sable_array_foreign(int64_t at, int64_t start, int64_t count, int64_t size,
 }
 
 // The end of a lend of C's memory: the array moved out of '*cell', the
-// call's own reference, goes; and if anything else still holds it, the
-// elements are copied to the runtime's own memory first, so that what was
-// kept stays good once C has its memory back. (A copy of it kept by
-// another thread is not safe: lent memory is the thread's it was lent to.)
+// call's own reference, goes. If the one that was lent, in the word
+// after the cell, still has C's memory then, something the body kept holds it,
+// whatever the body left in the cell: its elements are moved to the
+// runtime's own, so that what was kept stays good once C has its memory
+// back. (A copy of it kept by another thread is not safe: lent memory is the
+// thread's it was lent to.)
 void sable_array_foreign_end(int64_t at) {
     void **cell = (void **)(intptr_t)at;
     SableArray *array = *cell;
     *cell = NULL;
-    if (array == NULL) {
-        return;
-    }
-
-    if (is_foreign(array) && !((ForeignArray *)array)->owned && strong_count(&array->header) > 1) {
-        foreign_take_over(array);
-    }
-
     sable_release(array);
+    ForeignArray *lent = cell[1];
+    if (lent != NULL) {
+        foreign_take_over(&lent->array);
+    }
 }
 
 // ---- Region arrays --------------------------------------------------------
@@ -463,9 +478,18 @@ __attribute__((unused)) static void region_array_share(SableObject *object) {
     }
 }
 
+// The size, where the region's sums of it (twice it, and some bytes more) fit.
+static int64_t region_size(int64_t size) {
+    if ((uint64_t)size > SIZE_MAX / 4) {
+        no_memory();
+    }
+
+    return size;
+}
+
 // Room for 'size' bytes of elements in the region: none for none.
 static char *region_elements(SableRegion *region, int64_t size) {
-    return size == 0 ? NULL : sable_region_alloc(region, size, NULL);
+    return size == 0 ? NULL : sable_region_alloc(region, region_size(size), NULL);
 }
 
 // An array of the region, empty, with room for 'capacity' elements.
@@ -479,8 +503,8 @@ static SableArray *region_array_make(SableRegion *region, const SableMetadata *t
         held->older->newer = held;
     }
     region->arrays = held;
+    held->array.elements = region_elements(region, elements_size(capacity, type->element_size));
     held->array.capacity = capacity;
-    held->array.elements = region_elements(region, capacity * type->element_size);
     return &held->array;
 }
 
@@ -547,7 +571,7 @@ static char *region_array_grow(SableArray *array, int64_t old, int64_t size) {
     if (region->mark_count != held->depth) {
         grown = buffer_alloc(size);
         region_array_forget(held);
-    } else if (region_grow_in_place(region, array->elements, old, size)) {
+    } else if (region_grow_in_place(region, array->elements, old, region_size(size))) {
         return array->elements;
     } else {
         grown = region_elements(region, size);
@@ -690,6 +714,12 @@ static void share_copy(SableArray *copy, const SableArray *array) {
     }
 }
 
+// The array's buffer given room for 'capacity' elements.
+static inline void array_resize(SableArray *array, int64_t capacity, int64_t size) {
+    array->elements = resize_elements(array, array->capacity * size, elements_size(capacity, size));
+    array->capacity = capacity;
+}
+
 // The array at '*slot', made the only reference to its buffer, so that it
 // can be changed: a fresh one for the empty array, a copy of a shared one.
 static SableArray *unique(SableArray **slot, const SableMetadata *type, int64_t room) {
@@ -701,8 +731,8 @@ static SableArray *unique(SableArray **slot, const SableMetadata *type, int64_t 
     SableArray *copy = array_alloc(type);
     if (array != NULL) {
         int64_t size = type->element_size;
+        copy->elements = buffer_alloc(elements_size(array->count + room, size));
         copy->capacity = array->count + room;
-        copy->elements = buffer_alloc(copy->capacity * size);
         elements_copy(type, copy->elements, array->elements, array->count);
 
         copy->count = array->count;
@@ -747,9 +777,8 @@ static inline int64_t growth_least(int64_t size) {
 SABLE_SLOW void *sable_array_append_slot(SableArray **slot, const SableMetadata *type) {
     SableArray *array = unique(slot, type, 1);
     if (array->count == array->capacity) {
-        int64_t old = array->capacity * type->element_size;
-        array->capacity = array->capacity < 4 ? growth_least(type->element_size) : array->capacity * 2;
-        array->elements = resize_elements(array, old, array->capacity * type->element_size);
+        int64_t size = type->element_size;
+        array_resize(array, array->capacity < 4 ? growth_least(size) : array->capacity * 2, size);
     }
 
     return array->elements + array->count++ * type->element_size;
@@ -767,14 +796,13 @@ static void frame_array_resize(SableArray **slot, const SableMetadata *type, Sab
     SableArray *array = *slot;
     int64_t size = type->element_size;
     if (array != frame) {
-        array->elements = resize_elements(array, array->capacity * size, capacity * size);
-        array->capacity = capacity;
+        array_resize(array, capacity, size);
         return;
     }
 
     if (sable_heap_tracked) {
         SableArray *heap = array_alloc(type);
-        heap->elements = buffer_alloc(capacity * size);
+        heap->elements = buffer_alloc(elements_size(capacity, size));
         memcpy(heap->elements, frame->elements, (size_t)(frame->count * size));
         heap->count = frame->count;
         heap->capacity = capacity;
@@ -788,11 +816,11 @@ static void frame_array_resize(SableArray **slot, const SableMetadata *type, Sab
     }
 
     if (frame->elements == room) {
-        char *grown = buffer_alloc(capacity * size);
+        char *grown = buffer_alloc(elements_size(capacity, size));
         memcpy(grown, frame->elements, (size_t)(frame->count * size));
         frame->elements = grown;
     } else {
-        frame->elements = buffer_resize(frame->elements, frame->capacity * size, capacity * size);
+        frame->elements = buffer_resize(frame->elements, frame->capacity * size, elements_size(capacity, size));
     }
 
     frame->capacity = capacity;
@@ -921,18 +949,18 @@ int64_t sable_array_capacity(const SableArray *array) {
 }
 
 // Room for at least 'minimum' elements in all, so that appends up to it do
-// not grow the buffer; the array made the only reference to its buffer.
-// Asking for less than it has changes nothing.
+// not grow the buffer. Asking for no more than it holds changes nothing. An
+// array that shares its buffer is copied for more, whatever room the buffer
+// has, which is as much the other references': into one of the size asked.
 void sable_array_reserve(SableArray **slot, const SableMetadata *type, int64_t minimum) {
-    if (minimum <= 0) {
+    int64_t held = sable_array_count(*slot);
+    if (minimum <= held) {
         return;
     }
 
-    SableArray *array = unique(slot, type, 0);
+    SableArray *array = unique(slot, type, minimum - held);
     if (array->capacity < minimum) {
-        int64_t old = array->capacity * type->element_size;
-        array->capacity = minimum;
-        array->elements = resize_elements(array, old, minimum * type->element_size);
+        array_resize(array, minimum, type->element_size);
     }
 }
 
@@ -974,12 +1002,9 @@ void sable_array_append_utf8(SableArray **slot, const SableMetadata *type, const
 
     SableArray *array = unique(slot, type, length);
     if (array->count + length > array->capacity) {
-        int64_t old = array->capacity;
         int64_t wanted = array->capacity + array->capacity / 2;
         wanted = wanted < array->count + length ? array->count + length : wanted;
-        wanted = wanted < 16 ? 16 : wanted;
-        array->capacity = wanted;
-        array->elements = resize_elements(array, old, wanted);
+        array_resize(array, wanted < 16 ? 16 : wanted, 1);
     }
 
     memcpy(array->elements + array->count, text->bytes + from, (size_t)length);
@@ -993,12 +1018,9 @@ static SableArray *with_room(SableArray **slot, const SableMetadata *type, int64
     int64_t size = type->element_size;
     SableArray *array = unique(slot, type, count);
     if (array->count + count > array->capacity) {
-        int64_t old = array->capacity;
         int64_t wanted = array->capacity + array->capacity / 2;
         wanted = wanted < array->count + count ? array->count + count : wanted;
-        wanted = wanted < 4 ? 4 : wanted;
-        array->capacity = wanted;
-        array->elements = resize_elements(array, old * size, wanted * size);
+        array_resize(array, wanted < 4 ? 4 : wanted, size);
     }
 
     return array;
@@ -1428,6 +1450,9 @@ void sable_slice_lend_range(SableSlice *slice, const SableMetadata *type, int64_
 
     uint32_t before = __atomic_fetch_add(&slice->buffer->header.flags, SABLE_UNOWNED_ONE, __ATOMIC_RELAXED);
     *lenders = (int64_t)(before >> SABLE_UNOWNED_SHIFT);
+    if (__builtin_expect(before + SABLE_UNOWNED_ONE < before, 0)) {
+        sable_trap("a range of one array is lent too many times at once");
+    }
 }
 
 // After the call: the slice that came back given back to the slice at
@@ -1625,6 +1650,10 @@ static void destroy_string_element(void *element) {
     sable_release(*(void **)element);
 }
 
+static void visit_string_element(void *element) {
+    sable_heap_visit(*(void **)element);
+}
+
 // ---- Bytes as text (first_invalid_utf8 and make_string are in strings.c)
 
 // A slice of bytes reaches the runtime as its buffer (null when empty),
@@ -1763,7 +1792,7 @@ SableString *sable_string_from_ascii_words(uint64_t a, uint64_t b, uint64_t c, u
 
 static const SableMetadata string_array_metadata = {
     sable_array_destroy, "[String]", sizeof(void *), copy_string_element, destroy_string_element,
-    sizeof(SableArray), _Alignof(SableArray), NULL, NULL,
+    sizeof(SableArray), _Alignof(SableArray), visit_string_element, NULL,
 };
 
 // The first of the byte from 'at' up to 'end', or NULL: what memchr finds, and

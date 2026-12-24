@@ -182,9 +182,9 @@ fn twoProcessesAreNotTheSame() async throws {
     await ended(child)
 }
 
-/// This program's identifier, said to have started at another time: as a
-/// process that has ended would be, whose identifier is another's since.
-fn another() throws -> RunningProcess {
+/// This program's identifier, said to have started at another time, as the
+/// system keeps it or as the clock has it.
+fn started(mark: Int?, at time: UtcDateTime?) throws -> RunningProcess {
     let me = require(try Process.find(id: Process.id()))
     return RunningProcess {
         id: me.id,
@@ -192,7 +192,8 @@ fn another() throws -> RunningProcess {
         name: me.name,
         executablePath: me.executablePath,
         arguments: me.arguments,
-        startTime: UtcDateTime { secondsSinceEpoch: 86_400, nanosecond: 0 },
+        startTime: time,
+        startMark: mark,
         user: me.user,
         processorTime: none,
         residentBytes: none,
@@ -204,7 +205,9 @@ fn another() throws -> RunningProcess {
 
 @test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
 fn anotherWithItsIdentifierIsNotIt() async throws {
-    let gone = try another()
+    // As a process that has ended would be, whose identifier is another's
+    // since.
+    let gone = try started(mark: 1, at: require(try Process.find(id: Process.id())).startTime)
     expect(gone != require(try Process.find(id: Process.id())))
     expect(try gone.refreshed() == none)
     expect(gone.hasExited())
@@ -213,10 +216,22 @@ fn anotherWithItsIdentifierIsNotIt() async throws {
     try await gone.wait()
 }
 
+// Linux works the time out from the clock as it is when asked, so two records
+// of one process differ in it once the clock was set (#1964).
 @test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
-fn aWaitAsksAgainLessOften() async throws {
-    // Ended after the wait has asked several times, its pause grown to the
-    // most (50 ms) by then: what is tested is that it still sees the end.
+fn aProcessIsItselfAfterTheClockIsSet() throws {
+    let me = require(try Process.find(id: Process.id()))
+    let before = try started(mark: require(me.startMark), at: UtcDateTime { secondsSinceEpoch: 86_400, nanosecond: 0 })
+    expect(before == me)
+    expect(before.startTime != me.startTime)
+    expect(!before.hasExited())
+    expect(try before.refreshed() == me)
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn aWaitGoesOnTillTheEnd() async throws {
+    // Ended after the wait has begun, and where it has to ask, has asked
+    // several times, its pause grown to the most (50 ms) by then.
     let child = try reading()
     let found = try await started(child)
     let closing = Task.spawn { () async in
@@ -228,6 +243,28 @@ fn aWaitAsksAgainLessOften() async throws {
     try await found.wait()
     expect(await closing.value)
     expect(found.hasExited())
+    _ = try await child.wait()
+}
+
+// Each is told of the end (#1963): on macOS a kqueue keeps one waiter for a
+// process, so each wait has its own.
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn manyMayWaitForOneProcess() async throws {
+    let child = try reading()
+    let found = try await started(child)
+    let waiting = (0..<8).map { _n in
+        Task.spawn { (try? await found.wait()) != none }
+    }
+
+    // One given up does not take the end from the others.
+    waiting[0].cancel()
+    expect(!(await waiting[0].value))
+    child.stdin!.close()
+    for task in waiting[1...] {
+        expect(await task.value)
+    }
+
+    try await found.wait()
     _ = try await child.wait()
 }
 
@@ -296,5 +333,17 @@ fn anotherUsersProcessMayNotBeSignalled() throws {
 }
 
 #endif
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn aNumberBelowOneIsNoSignal() async throws {
+    let child = try reading()
+    let found = require(try Process.find(id: child.id))
+    for number in [0, -1, -9] {
+        expectThrows(saying: ProcessError.Unsupported.description()) { _ = try found.signal(.Other(number: number)) }
+    }
+
+    expect(!found.hasExited())
+    await ended(child)
+}
 
 #endif

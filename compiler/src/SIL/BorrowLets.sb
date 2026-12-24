@@ -2126,7 +2126,61 @@ public final class BorrowLets: SilFunctionPass {
     /// a parameter lends, or of one a field of such an object holds, which
     /// is alive until that field is written (#1767): 'self.tree.styles', of a
     /// 'var tree'. A destroy of 'slot' changes nothing.
+    ///
+    /// A slot that holds a value without owning it keeps nothing alive: what
+    /// may change where that value is kept counts too, and it is none where
+    /// that is not known (#1937).
     static fn changesOf(_ address: SilValue, _ slot: AllocStackInst?, _ function: SilFunction) -> ((SilInstruction) -> Bool)? {
+        guard let changed = BorrowLets.changesThere(address, slot, function) else {
+            return none
+        }
+
+        guard let holder = BorrowLoads.exclusiveOf(address) as? AllocStackInst, holder.unmanaged else {
+            return changed
+        }
+
+        var all = [changed]
+        var values: SilValue[] = []
+        var holders = [holder]
+        var i = 0
+        while i < holders.count {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    guard let store = instruction as? StoreInst, store.address === holders[i] else {
+                        continue
+                    }
+
+                    guard let kept = KeptBy.of(store.value) else {
+                        return none
+                    }
+
+                    for keeper in kept {
+                        if !(keeper.type is AddressType) {
+                            values.append(keeper)
+                            continue
+                        }
+
+                        guard let there = BorrowLets.changesThere(keeper, slot, function) else {
+                            return none
+                        }
+
+                        all.append(there)
+                        if let next = BorrowLoads.exclusiveOf(keeper) as? AllocStackInst, next.unmanaged, !holders.contains(where: { h in h === next }) {
+                            holders.append(next)
+                        }
+                    }
+                }
+            }
+
+            i += 1
+        }
+
+        return { instruction in
+            all.contains(where: { changes in changes(instruction) }) || values.contains(where: { value in Uses.consumes(instruction, value) })
+        }
+    }
+
+    static fn changesThere(_ address: SilValue, _ slot: AllocStackInst?, _ function: SilFunction) -> ((SilInstruction) -> Bool)? {
         let exclusive = BorrowLoads.exclusiveOf(address)
         var holding = Set<ObjectField>()
         if exclusive == none && !BorrowLets.ofParameter(address, function) {

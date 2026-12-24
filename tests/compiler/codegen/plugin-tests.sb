@@ -451,3 +451,534 @@ fn main() throws {
         }
     }
 }
+//=== generic-code-goes-on-after-a-plugin-whose-types-it-was-given-is-gone
+//@ steps
+//@ view: stdout
+//@ timeout: 600
+// (#1864) Code compiled once keeps at a call the record of the generic class
+// it made there: not one that lies in a plugin's image, which goes with the
+// plugin, nor one made of its types. The same call is given a plugin's type,
+// then the program's own and another plugin's, one loaded where the first
+// was, perhaps; and so for the type of a closure, a tuple, an optional, and a
+// class of an array of it.
+sable build one.sb --emit plugin --shared api.sb -o one.plugin | -
+sable build two.sb --emit plugin --shared api.sb -o two.plugin | -
+sable build host.sb -O0 --shared api.sb --plugin-host -o host | -
+$ ./host
+sable build host.sb -O2 --shared api.sb --plugin-host -o host | -
+$ ./host
+//--- api.sb
+module Api
+
+public protocol Filter {
+    init()
+    fn number() -> Int
+}
+
+public class Cell<T> {
+    public var items: T[]
+
+    public init(_ v: T) { self.items = [v] }
+
+    deinit { print("a cell goes") }
+}
+//--- one.sb
+module Made
+
+import Api
+
+@reflectable(callable)
+public struct Upper1: Filter {
+    let kept: String
+
+    public init() { kept = "one" }
+
+    public fn number() -> Int => kept.count
+}
+
+public fn use() -> Int {
+    let c = Cell(Upper1())
+    return c.items.count + deep(Upper1(), 2)
+}
+
+fn deep<T>(_ x: T, _ n: Int) -> Int {
+    if n == 0 {
+        return Cell(x).items.count
+    }
+
+    return deep([x], n - 1)
+}
+
+fn main() {
+    print("start \(use())")
+}
+//--- two.sb
+module Made2
+
+import Api
+
+@reflectable(callable)
+public struct Upper2: Filter {
+    let kept: Int[]
+
+    public init() { kept = [1, 2] }
+
+    public fn number() -> Int => kept.count
+}
+
+public fn use() -> Int {
+    let c = Cell(Upper2())
+    return c.items.count
+}
+
+fn main() {
+    print("start \(use())")
+}
+//--- host.sb
+module Host
+
+import Api
+import Sable.Interop
+
+struct Next<T> {
+    let run: () -> T
+}
+
+fn work<T: Filter>(_ type: T.Type) -> Int {
+    let c = Cell(T())
+    let next = Next(run: { T() })
+    let both = (T(), T())
+    let maybe: Cell<T>? = Cell(T())
+    let many = Cell([T(), T()])
+    return maybe!.items.count * 1000 + c.items.count * 100 + c.items[0].number() * 10 + both.1.number() + next.run().number() + many.items[0][1].number()
+}
+
+struct Own: Filter {
+    init() { }
+
+    fn number() -> Int => 7
+}
+
+fn round(_ path: String) throws {
+    let plugin = try PluginContext.load(path)
+    for type in plugin.subtypes(of: (any Filter).self) {
+        if let filter = type as? any Filter.Type {
+            print("\(type.name) \(work(filter))")
+            print("again \(work(filter))")
+        }
+    }
+
+    try plugin.unload()
+}
+
+@main
+fn main() throws {
+    for _ in 0..<2 {
+        try round("./one.plugin")
+        try round("./two.plugin")
+        let own: Type = Own.self
+        if let filter = own as? any Filter.Type {
+            print("opened \(work(filter))")
+        }
+    }
+}
+//=== a-plugin-is-loaded-once-at-a-time
+//@ steps
+//@ view: stdout
+//@ timeout: 600
+// (#1913) The system gives a library that is loaded again: a second load,
+// by its path or another way to write it, is refused, and does not start
+// the first over, whose globals keep what they have. It is refused while
+// the first is stopped but in use, too, and done once it is unloaded.
+sable build plugin.sb --emit plugin --shared api.sb -o made.plugin | -
+sable build host.sb --shared api.sb --plugin-host -o host | -
+$ ./host
+//--- api.sb
+module Api
+
+public protocol Filter {
+    fn apply(_ value: String) -> any Any
+}
+//--- plugin.sb
+module Made
+
+import Api
+import Sable.Concurrency
+
+let store: Mutex<String[]> = Mutex(["first", "second"])
+
+@reflectable(callable)
+public final class Upper: Filter {
+    public init() { }
+
+    public fn apply(_ value: String) -> any Any {
+        store.withLock { $0.append(value) }
+        let n = store.withLock { $0.count }
+        return "\(n)"
+    }
+}
+//--- host.sb
+module Host
+
+import Api
+import Sable.Interop
+
+fn filter(_ plugin: PluginContext) throws -> any Filter {
+    let type = plugin.subtypes(of: (any Filter).self)[0]
+    return try type.callable("init")!.call() as! any Filter
+}
+
+fn tryAgain(_ path: String) {
+    do {
+        _ = try PluginContext.load(path)
+        print("loaded twice")
+    } catch {
+        print(error.description())
+    }
+}
+
+@main
+fn main() throws {
+    let a = try PluginContext.load("./made.plugin")
+    print("a: \(try filter(a).apply("x"))")
+    print("a: \(try filter(a).apply("y"))")
+    tryAgain("./made.plugin")
+    tryAgain("././made.plugin")
+    print("a: \(try filter(a).apply("z"))")
+
+    var kept: (any Filter)? = try filter(a)
+    do {
+        try a.unload()
+    } catch .InUse(_, let types) {
+        print("in use: \(types)")
+    }
+
+    tryAgain("./made.plugin")
+    print("kept: \(kept != none)")
+    kept = none
+    try a.unload()
+
+    let b = try PluginContext.load("./made.plugin")
+    print("b: \(try filter(b).apply("x"))")
+    try b.unload()
+}
+//=== other-threads-run-on-as-plugins-are-loaded-and-unloaded
+//@ steps
+//@ view: stdout
+//@ timeout: 600
+// (#1865) What an image registers, its describers, boxers, tables and
+// callable types, is read by other threads as another is loaded and
+// unloaded. Tasks write out existentials, cast them and ask for callable
+// types, of the program's types, a set number of times each, while two
+// others load and unload a plugin each. A type of the module they share that
+// a plugin knows and the program does not write out by itself is written
+// out by the plugin's code or the runtime's.
+sable build one.sb --emit plugin --shared api.sb -o one.plugin | -
+sable build two.sb --emit plugin --shared api.sb -o two.plugin | -
+sable build host.sb -O2 --shared api.sb --plugin-host -o host | -
+$ ./host
+//--- api.sb
+module Api
+
+public protocol Filter {
+    fn apply(_ value: any Any) -> String
+}
+
+public struct Pair<T> {
+    public var a: T
+    public var b: T
+
+    public init(_ a: T, _ b: T) {
+        self.a = a
+        self.b = b
+    }
+}
+//--- one.sb
+module One
+
+import Api
+
+@reflectable(callable)
+public final class Upper: Filter {
+    public init() { }
+
+    public fn apply(_ value: any Any) -> String {
+        let pair: any Any = Pair([1], [2])
+        return "one \(value) \(pair)"
+    }
+}
+//--- two.sb
+module Two
+
+import Api
+
+@reflectable(callable)
+public final class Lower: Filter {
+    public init() { }
+
+    public fn apply(_ value: any Any) -> String {
+        let pair: any Any = Pair([[1]], [[2]])
+        return "two \(value) \(pair)"
+    }
+}
+//--- host.sb
+module Host
+
+import Api
+import Sable.Concurrency
+import Sable.Interop
+
+struct Own {
+    let n: Int
+}
+
+@reflectable(callable)
+struct Doubled: Filter {
+    public init() { }
+
+    public fn apply(_ value: any Any) -> String => "\(value)\(value)"
+}
+
+fn deep<T>(_ x: T, _ n: Int) -> String {
+    if n == 0 {
+        let boxed: any Any = Pair(x, x)
+        return "\(boxed) \(x)"
+    }
+
+    return deep([x], n - 1)
+}
+
+fn reading(_ times: Int) async -> Int {
+    let filters: Type = (any Filter).self
+    let own: Type = Doubled.self
+    var right = 0
+    for i in 0..<times {
+        let value: any Any = Own(n: i % 10)
+        let written = deep(1, i % 3)
+        if "\(value)" == "Own(n: \(i % 10))" && written.hasPrefix("Pair<") && value as? any Filter == none {
+            right += 1
+        }
+
+        // Not looked at: a plugin's may be gone by then.
+        if filters.callableSubtypes().isEmpty || own.callableMembers.count != 2 {
+            print("a callable type is missing")
+        }
+
+        if i % 64 == 0 {
+            await Task.yield()
+        }
+    }
+
+    return right
+}
+
+fn loading(_ path: String, _ times: Int) async -> String {
+    var last = ""
+    for _ in 0..<times {
+        do {
+            let plugin = try PluginContext.load(path)
+            for type in plugin.types {
+                let filter = try type.callable("init")!.call() as! any Filter
+                last = filter.apply(Own(n: 1))
+            }
+
+            var gone = false
+            while !gone {
+                do {
+                    try plugin.unload()
+                    gone = true
+                } catch .InUse(_, _) {
+                    await Task.yield()
+                }
+            }
+        } catch {
+            return "\(error)"
+        }
+
+        await Task.yield()
+    }
+
+    return last
+}
+
+@main
+fn main() async {
+    async let a = reading(4000)
+    async let b = reading(4000)
+    async let c = reading(4000)
+    async let one = loading("./one.plugin", 40)
+    async let two = loading("./two.plugin", 40)
+    print("\(await a) \(await b) \(await c)")
+    print(await one)
+    print(await two)
+}
+//=== a-plugin-is-not-unloaded-from-within-its-own-description
+//@ steps
+//@ view: stdout
+//@ timeout: 600
+// (#1865) An unload waits for the threads that are in a plugin's function
+// writing out a value: from within one it is refused, as is a load, with
+// nothing done. A plugin whose start traps, caught, leaves the program able
+// to load another, on another thread too.
+sable build plugin.sb --emit plugin --shared api.sb -o made.plugin | -
+sable build bad.sb --emit plugin --shared api.sb -o bad.plugin | -
+sable build host.sb --shared api.sb --plugin-host -o host | -
+$ ./host
+//--- api.sb
+module Api
+
+public protocol Said {
+    fn said() -> String
+}
+
+public protocol Filter {
+    fn apply(_ said: any Said) -> any Any
+}
+//--- plugin.sb
+module Made
+
+import Api
+
+struct Saying: Debug {
+    let said: any Said
+
+    fn debugDescription() -> String => "saying \(said.said())"
+}
+
+@reflectable(callable)
+public struct Upper: Filter {
+    public init() { }
+
+    public fn apply(_ said: any Said) -> any Any => Saying(said: said)
+}
+//--- bad.sb
+module Bad
+
+fn number(_ n: Int) -> Int => [1, 2][n]
+
+let bad: Int = number(5)
+
+fn main() {
+    print(bad)
+}
+//--- host.sb
+module Host
+
+import Api
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Interop
+
+struct Unloading: Said {
+    let plugin: PluginContext
+
+    fn said() -> String {
+        do {
+            try plugin.unload()
+            return "unloaded"
+        } catch {
+            return "[\(error.description())]"
+        }
+    }
+}
+
+struct Loading: Said {
+    fn said() -> String {
+        do {
+            _ = try PluginContext.load("./bad.plugin")
+            return "loaded"
+        } catch {
+            return "[\(error.description())]"
+        }
+    }
+}
+
+fn round() throws {
+    let plugin = try PluginContext.load("./made.plugin")
+    do {
+        let filter = try plugin.types[0].callable("init")!.call() as! any Filter
+        print("\(filter.apply(Unloading(plugin: plugin)))")
+        print("\(filter.apply(Loading()))")
+        print("loaded: \(plugin.isLoaded) \(plugin.types.count)")
+    }
+
+    try plugin.unload()
+    print("loaded: \(plugin.isLoaded)")
+}
+
+@main
+fn main() throws {
+    try round()
+    do {
+        _ = try Task.catchingPanic { try? PluginContext.load("./bad.plugin") }
+        print("started")
+    } catch {
+        print("its start trapped")
+    }
+
+    Thread.spawn { try! round() }.join()
+}
+//=== a-plugin-in-use-names-each-type-once-by-its-whole-name
+//@ steps
+//@ view: stdout
+//@ timeout: 600
+// (#1914) 'Made.Box' is the start of 'Made.BoxLarge', and is named beside
+// it: each type once, whatever order the objects are found in.
+sable build plugin.sb --emit plugin --shared api.sb -o made.plugin | -
+sable build host.sb --shared api.sb --plugin-host -o host | -
+$ ./host
+//--- api.sb
+module Api
+
+public protocol Filter {
+    fn apply(_ value: String) -> any Any
+}
+//--- plugin.sb
+module Made
+
+import Api
+
+class Box { }
+
+class BoxLarge { }
+
+class LargeBox { }
+
+@reflectable(callable)
+public final class Boxes: Filter {
+    public init() { }
+
+    public fn apply(_ value: String) -> any Any => value == "large" ? BoxLarge() : value == "small" ? Box() : LargeBox()
+}
+//--- host.sb
+module Host
+
+import Api
+import Sable.Interop
+
+fn box(_ plugin: PluginContext, _ value: String) throws -> any Any {
+    let type = plugin.subtypes(of: (any Filter).self)[0]
+    let filter = try type.callable("init")!.call() as! any Filter
+    return filter.apply(value)
+}
+
+@main
+fn main() throws {
+    let a = try PluginContext.load("./made.plugin")
+    var all: (any Any)[] = []
+    for _ in 0..<30 {
+        all.append(try box(a, "large"))
+        all.append(try box(a, "other"))
+    }
+
+    all.append(try box(a, "small"))
+    do {
+        try a.unload()
+    } catch .InUse(_, let types) {
+        print(types.split(", ").sorted())
+    }
+
+    all = []
+    try a.unload()
+    print("unloaded")
+}

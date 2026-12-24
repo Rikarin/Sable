@@ -174,8 +174,91 @@ final class Synthesis {
 
 extension SilGen {
     /// How many levels deep a description follows a value before writing
-    /// '...': objects may form cycles.
+    /// '...': objects may form cycles. Only what may lead back to its own
+    /// type is a level ('leadsBack').
     static var reflectionDepth: Int => 8
+
+    /// Whether a part of the type is a level of a description's depth: an
+    /// object, or a value that may hold, however far down, another of its
+    /// type. Any other value is as deep as its type is written and no more,
+    /// and is written whole, as it is where its type is only known as the
+    /// program runs (#1860). What an existential holds is not looked into:
+    /// each object of it is counted as it is written ('describe_enter').
+    fn leadsBack(_ type: SilType) -> Bool {
+        if type is ClassType {
+            return true
+        }
+
+        if let known = leadingBack[type] {
+            return known
+        }
+
+        var seen: Set<SilType> = Set()
+        var left = partTypes(type)
+        var leads = false
+        while let part = left.popLast() {
+            if part == type {
+                leads = true
+                break
+            }
+
+            if seen.insert(part) {
+                left.append(contentsOf: partTypes(part))
+            }
+        }
+
+        leadingBack[type] = leads
+        return leads
+    }
+
+    /// The types of what a value of the type is written out as.
+    fn partTypes(_ type: SilType) -> SilType[] {
+        if isExistentialLayout(type) {
+            return []
+        }
+
+        if let array = type as? ArrayType {
+            return [array.element]
+        }
+
+        if let slice = type as? SliceType {
+            return [slice.element]
+        }
+
+        if let fixed = type as? FixedArrayType {
+            return [fixed.element]
+        }
+
+        if let address = type as? AddressType {
+            return [address.pointee]
+        }
+
+        if let weakly = type as? WeakStorageType {
+            return [weakly.optional]
+        }
+
+        if let unownedly = type as? UnownedStorageType {
+            return [unownedly.referent]
+        }
+
+        if let tuple = type as? TupleType {
+            return tuple.elements
+        }
+
+        if let structType = type as? StructType {
+            return structType.fields.map { $0.type }
+        }
+
+        if let classType = type as? ClassType {
+            return classType.fields.map { $0.type }
+        }
+
+        if let enumType = type as? EnumType {
+            return enumType.cases.compactMap { $0.payload }
+        }
+
+        return []
+    }
 
     /// True for a member Sable.Core or Sable.Interop declares '@builtin'
     /// with no builtin named: its body is the compiler's to give.
@@ -888,7 +971,7 @@ extension SilGen {
 
         // An optional is no deeper than what it holds.
         var deeper = depth
-        if !(type is OptionalTypeSymbol) {
+        if !(type is OptionalTypeSymbol) && leadsBack(loweredType) {
             deeper = s.emit(BuiltinInst("add_Int", .int, [depth, s.int(1)]))
         }
 
@@ -1084,7 +1167,7 @@ extension SilGen {
     }
 
     /// Whether a part's name is a position, '0', rather than a label.
-    static fn isPosition(_ name: String) -> Bool {
+    public static fn isPosition(_ name: String) -> Bool {
         if let first = name.first {
             return first.generalCategory == .DecimalNumber
         }
@@ -1109,14 +1192,31 @@ extension SilGen {
         _ = s.emit(ReturnInst(s.text("...")))
         s.block = body
 
+        // As many objects deep on the way here, an existential or a type's
+        // own description between them.
+        let isObject = shape == .Class && value.type is ClassType
+        if isObject {
+            let entered = s.function.addBlock()
+            _ = s.emit(CondBranchInst(s.emit(BuiltinInst("describe_enter", .bool, [])), entered, [], deep, []))
+            s.block = entered
+        }
+
+        fn written(_ text: SilValue) {
+            if isObject {
+                _ = s.emit(BuiltinInst("describe_leave", .unit, []))
+            }
+
+            _ = s.emit(ReturnInst(text))
+        }
+
         // An object a report has written out already ('expect''s, which
         // writes each once), 'Node(...)'; never so of 'print''s.
-        if shape == .Class && value.type is ClassType {
+        if isObject {
             let again = s.function.addBlock()
             let first = s.function.addBlock()
             _ = s.emit(CondBranchInst(s.emit(BuiltinInst("describe_again", .bool, [value])), again, [], first, []))
             s.block = again
-            _ = s.emit(ReturnInst(s.text("\(shown)(...)")))
+            written(s.text("\(shown)(...)"))
             s.block = first
         }
 
@@ -1208,12 +1308,12 @@ extension SilGen {
                     from = to
                 }
 
-                _ = s.emit(ReturnInst(s.join(text, s.text(")"))))
+                written(s.join(text, s.text(")")))
                 return
             }
 
             let text = self.describeParts(s, opening, arm, 0, arm.parts.count, depth, labelled: labelled)
-            _ = s.emit(ReturnInst(s.join(text, s.text(")"))))
+            written(s.join(text, s.text(")")))
         })
     }
 

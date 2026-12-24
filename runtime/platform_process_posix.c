@@ -120,7 +120,19 @@ static void pipe_close(PlatformPipe pipe) {
 }
 
 static bool pipe_watch(PlatformPipe pipe, void *key) {
-    return reactor_add(pipe, key);
+    if (reactor_add(pipe, key)) {
+        return true;
+    }
+
+#if defined(__APPLE__)
+    // A kqueue (process_end's) is only ever readable, and refuses to be
+    // watched for writing.
+    struct kevent reading;
+    EV_SET(&reading, (uintptr_t)pipe, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, key);
+    return kevent(reactor_fd, &reading, 1, NULL, 0, NULL) == 0;
+#else
+    return false;
+#endif
 }
 
 static void pipe_unwatch(PlatformPipe pipe) {
@@ -547,18 +559,21 @@ static bool start_child(const ProcessSpec *spec, const char *program, char **env
 }
 
 #if defined(__linux__)
-// The processors' ids, with ',' between, as a set; false for an id that is
-// none.
+// The processors' ids, with ',' between, as a set, without those past any a
+// set can have; false for an id that is no number.
 static bool processor_set(const char *ids, cpu_set_t *set) {
     CPU_ZERO(set);
     while (*ids != '\0') {
         char *end;
         long id = strtol(ids, &end, 10);
-        if (end == ids || id < 0 || id >= CPU_SETSIZE || (*end != ',' && *end != '\0')) {
+        if (end == ids || id < 0 || (*end != ',' && *end != '\0')) {
             return false;
         }
 
-        CPU_SET((int)id, set);
+        if (id < CPU_SETSIZE) {
+            CPU_SET((int)id, set);
+        }
+
         ids = *end == ',' ? end + 1 : end;
     }
 
@@ -659,16 +674,25 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
     int streams[3] = { -1, -1, -1 };
     pid_t pid = -1;
     bool started = true;
-    pthread_mutex_lock(&spawn_lock);
+    // Files first, with no lock held: a FIFO's open waits for its other end,
+    // which may be the next program's to open (#1970). They are closed on
+    // exec as they are opened, and need none; pipes and the start itself do.
     for (int i = 0; i < 3 && started; i++) {
         // Output and errors to one file: one opening of it, and one
         // position, so that neither writes over the other.
-        if (i == 2 && spec->stdio[1] == STDIO_FILE && spec->stdio[2] == STDIO_FILE && strcmp(spec->files[1], spec->files[2]) == 0) {
+        if (spec->stdio[i] != STDIO_FILE) {
+            continue;
+        } else if (i == 2 && spec->stdio[1] == STDIO_FILE && spec->stdio[2] == STDIO_FILE && strcmp(spec->files[1], spec->files[2]) == 0) {
             streams[2] = fcntl(streams[1], F_DUPFD_CLOEXEC, 3);
             started = streams[2] >= 0 || process_failed(error, PROCESS_ERROR_OTHER, errno);
         } else {
             started = open_stream(spec, i, &streams[i], &pipes[i], error);
         }
+    }
+
+    pthread_mutex_lock(&spawn_lock);
+    for (int i = 0; i < 3 && started; i++) {
+        started = spec->stdio[i] == STDIO_FILE || open_stream(spec, i, &streams[i], &pipes[i], error);
     }
 
     started = started && start_child(spec, program, spec->environment != NULL ? spec->environment : environ, streams, processors, &pid, error);
@@ -732,8 +756,17 @@ static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signa
     }
 }
 
-static bool process_signal(const PlatformProcess *process, int signal) {
-    return kill((pid_t)process->id, signal) == 0;
+static void process_let_go(PlatformProcess *process) {
+    (void)process;
+}
+
+// kill's answer as process_signal_id gives it, of what it returned.
+static int signal_answer(int result) {
+    return result == 0 ? 0 : errno == ESRCH ? 1 : errno == EPERM ? 2 : 3;
+}
+
+static int process_signal(const PlatformProcess *process, int signal) {
+    return signal_answer(kill((pid_t)process->id, signal));
 }
 
 // The process's children now; how many, in memory the caller frees.
@@ -821,10 +854,13 @@ static pid_t *children_of(pid_t parent, size_t *count) {
 }
 
 // Stopped first: a stopped process starts no more, and reaps none, so that
-// its children's identifiers stay theirs while they are killed.
-static void kill_tree(pid_t root) {
-    if (root <= 1 || kill(root, SIGSTOP) != 0) {
-        return;
+// its children's identifiers stay theirs while they are killed. Whether the
+// root was, as process_signal_id says it: one this program may not stop is
+// left, with what it started.
+static int kill_tree(pid_t root) {
+    int stopped = root <= 1 ? 1 : signal_answer(kill(root, SIGSTOP));
+    if (stopped != 0) {
+        return stopped;
     }
 
     size_t count;
@@ -834,12 +870,11 @@ static void kill_tree(pid_t root) {
     }
 
     free(children);
-    kill(root, SIGKILL);
+    return signal_answer(kill(root, SIGKILL));
 }
 
-static bool process_kill_tree(const PlatformProcess *process) {
-    kill_tree((pid_t)process->id);
-    return true;
+static int process_kill_tree(const PlatformProcess *process) {
+    return kill_tree((pid_t)process->id);
 }
 
 static bool parent_watch(int64_t id, bool tree) {
@@ -886,11 +921,7 @@ _Noreturn static void process_end_killed(bool tree) {
 }
 
 static int process_signal_group(const PlatformProcess *process, int signal) {
-    if (kill(-(pid_t)process->group, signal) == 0) {
-        return 0;
-    }
-
-    return errno == ESRCH ? 1 : errno == EPERM ? 2 : 3;
+    return signal_answer(kill(-(pid_t)process->group, signal));
 }
 
 // The system has a program for it, which Sable.Process runs: xdg-open, open.
@@ -902,11 +933,7 @@ static bool process_open(const char *target, const char *verb, ProcessError *err
 // ---- Other processes -------------------------------------------------------
 
 static int process_signal_id(int64_t id, int signal) {
-    if (kill((pid_t)id, signal) == 0) {
-        return 0;
-    }
-
-    return errno == ESRCH ? 1 : errno == EPERM ? 2 : 3;
+    return signal_answer(kill((pid_t)id, signal));
 }
 
 // The name of the user of the identifier, into 'name': NULL where the user
@@ -930,6 +957,16 @@ static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
     return -1;
 }
 
+static int64_t process_mark(int64_t id) {
+    (void)id;
+    return -2;
+}
+
+static PlatformPipe process_end(int64_t id) {
+    (void)id;
+    return PIPE_NONE;
+}
+
 #elif defined(__APPLE__)
 
 #include <mach/mach_time.h>
@@ -938,10 +975,14 @@ static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
 #define SZOMB 5 // sys/proc.h's: ended, and not yet reaped
 #endif
 
+static int64_t apple_mark(const struct proc_bsdinfo *bsd) {
+    return (int64_t)bsd->pbi_start_tvsec * 1000000000 + (int64_t)bsd->pbi_start_tvusec * 1000;
+}
+
 // What libproc and sysctl say of the process: false for one that is no more,
 // or has ended and is not yet reaped.
 static bool process_record_apple(pid_t pid, ProcessFound *found, void *context, const mach_timebase_info_data_t *timebase) {
-    ProcessRecord record = { .id = pid, .parent = -1, .started = -1, .started_nanosecond = -1, .processor = -1,
+    ProcessRecord record = { .id = pid, .parent = -1, .started = -1, .started_nanosecond = -1, .mark = -1, .processor = -1,
         .resident = -1, .private_bytes = -1, .threads = -1, .priority = INT64_MIN };
     char name[2 * MAXCOMLEN + 1];
     uid_t user;
@@ -955,6 +996,7 @@ static bool process_record_apple(pid_t pid, ProcessFound *found, void *context, 
         record.parent = bsd.pbi_ppid;
         record.started = (int64_t)bsd.pbi_start_tvsec;
         record.started_nanosecond = (int64_t)bsd.pbi_start_tvusec * 1000;
+        record.mark = apple_mark(&bsd);
         record.priority = bsd.pbi_nice;
         user = bsd.pbi_uid;
         snprintf(name, sizeof name, "%s", bsd.pbi_name[0] != '\0' ? bsd.pbi_name : bsd.pbi_comm);
@@ -1066,6 +1108,42 @@ static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
     return count < 0 ? -1 : told;
 }
 
+static int64_t process_mark(int64_t id) {
+    struct proc_bsdinfo bsd;
+    struct proc_bsdshortinfo brief;
+    if (id < 0 || id > INT32_MAX) {
+        return -2;
+    }
+
+    if (proc_pidinfo((int)id, PROC_PIDTBSDINFO, 0, &bsd, PROC_PIDTBSDINFO_SIZE) == PROC_PIDTBSDINFO_SIZE) {
+        return bsd.pbi_status == SZOMB ? -2 : apple_mark(&bsd);
+    }
+
+    return proc_pidinfo((int)id, PROC_PIDT_SHORTBSDINFO, 0, &brief, PROC_PIDT_SHORTBSDINFO_SIZE) == PROC_PIDT_SHORTBSDINFO_SIZE
+                   && brief.pbsi_status != SZOMB
+               ? -1
+               : -2;
+}
+
+// A kqueue of its own, told of the end: the reactor's would keep one waiter
+// for a process, and lose the one before.
+static PlatformPipe process_end(int64_t id) {
+    int queue = id <= 0 || id > INT32_MAX ? -1 : kqueue();
+    if (queue < 0) {
+        return PIPE_NONE;
+    }
+
+    fcntl(queue, F_SETFD, FD_CLOEXEC);
+    struct kevent end;
+    EV_SET(&end, (uintptr_t)id, EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, NULL);
+    if (kevent(queue, &end, 1, NULL, 0, NULL) != 0) {
+        close(queue);
+        return PIPE_NONE;
+    }
+
+    return queue;
+}
+
 #else
 
 // The whole of a file of /proc/<id>/ (of /proc for an id -1), a NUL after
@@ -1138,7 +1216,8 @@ static int64_t proc_status_number(const char *status, const char *key) {
 }
 
 // What /proc says of the process: false for one that is no more, or a
-// zombie. 'boot' is when the system started, in seconds since 1970.
+// zombie. 'boot' is when the system started, in seconds since 1970: the
+// clock now less the time since, so another after the clock is set.
 static bool process_record_linux(int64_t id, ProcessFound *found, void *context, int64_t boot) {
     size_t length;
     char *fields = proc_file(id, "stat", &length);
@@ -1162,11 +1241,12 @@ static bool process_record_linux(int64_t id, ProcessFound *found, void *context,
     }
 
     *closing = '\0';
-    ProcessRecord record = { .id = id, .parent = parent, .started = -1, .started_nanosecond = -1, .processor = -1,
+    ProcessRecord record = { .id = id, .parent = parent, .started = -1, .started_nanosecond = -1, .mark = -1, .processor = -1,
         .resident = -1, .private_bytes = -1, .threads = -1, .priority = INT64_MIN, .name = opening + 1 };
     if (parsed == 8) {
         long hertz = sysconf(_SC_CLK_TCK);
         long page = sysconf(_SC_PAGESIZE);
+        record.mark = (int64_t)start_ticks;
         record.threads = threads;
         record.priority = nice;
         record.resident = page > 0 ? resident * page : -1;
@@ -1203,6 +1283,15 @@ static bool process_record_linux(int64_t id, ProcessFound *found, void *context,
     ssize_t linked = readlink(exe, path, sizeof path - 1);
     if (linked > 0) {
         path[linked] = '\0';
+        // The kernel's mark on a file that has been removed, or replaced, as
+        // an update does (#1965): no part of its path, unless a file has it.
+        static const char mark[] = " (deleted)";
+        size_t before = (size_t)linked - (sizeof mark - 1);
+        struct stat named;
+        if ((size_t)linked >= sizeof mark && strcmp(path + before, mark) == 0 && lstat(path, &named) != 0) {
+            path[before] = '\0';
+        }
+
         record.path = path;
     }
 
@@ -1267,6 +1356,35 @@ static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
 
     closedir(processes);
     return told;
+}
+
+static int64_t process_mark(int64_t id) {
+    size_t length;
+    char *fields = id < 0 ? NULL : proc_file(id, "stat", &length);
+    // Its state and start, as process_record_linux reads them.
+    char *closing = fields == NULL ? NULL : strrchr(fields, ')');
+    char state = 0;
+    unsigned long long start_ticks = 0;
+    int parsed = closing == NULL ? 0
+        : sscanf(closing + 1, " %c %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu", &state, &start_ticks);
+    free(fields);
+    return parsed < 1 || state == 'Z' || state == 'X' || state == 'x' ? -2 : parsed < 2 ? -1 : (int64_t)start_ticks;
+}
+
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434 // on every architecture there is a Sable for
+#endif
+
+// A descriptor of the process (Linux 5.3), readable once it has ended.
+static PlatformPipe process_end(int64_t id) {
+#if defined(__ANDROID__)
+    // An app is killed for a call its system's filter does not know.
+    (void)id;
+    return PIPE_NONE;
+#else
+    long process = id <= 0 || id > INT32_MAX ? -1 : syscall(SYS_pidfd_open, (pid_t)id, 0);
+    return process < 0 ? PIPE_NONE : (PlatformPipe)process;
+#endif
 }
 
 #endif

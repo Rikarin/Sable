@@ -1696,3 +1696,1094 @@ fn copies(_ k: K) -> Int {
     o.s = S(a: "", b: "")
     return rs[0].count + k.rs.count
 }
+//=== a-value-that-holds-a-reference-is-not-given-to-a-call-once-its-root-is-gone
+//@ run: check
+//@ view: claims
+// #1953: only an address and a closure were looked at where a call is given
+// one; a struct, an optional, a tuple or a list that holds one reads the same
+// freed memory.
+module Test
+
+struct H {
+    let s: String&
+
+    fn show() -> String => s + ""
+}
+
+struct Node {
+    var v: Int
+}
+
+struct Box {
+    let n: Node&
+}
+
+fn text(_ n: Int) -> String => "a string long enough to be on the heap, number \(n)"
+
+fn show(_ h: H) -> String => h.s + ""
+
+fn len(_ h: H?) -> Int {
+    if let held = h {
+        return held.s.count
+    }
+
+    return 0
+}
+
+fn second(_ h: (Int, H)) -> String => h.1.s + ""
+
+fn join(_ all: String&[]) -> Int {
+    var n = 0
+    for s in all {
+        n += s.count
+    }
+
+    return n
+}
+
+fn eat(_ s: consuming String) -> Int => s.count
+
+fn value(_ b: Box) -> Int => b.n.v
+
+fn inAStruct(_ a: String&) {
+    let q = &a
+    var h = H(s: q)
+    var o: H? = none
+    var t = (1, h)
+    var rs: String&[] = []
+    if a.count > 3 {
+        var inner = text(2)
+        inner += "."
+        let i = &inner
+        h = H(s: i)
+        o = h
+        t.1 = h
+        rs.append(i)
+    }
+
+    print(show(h))  //! S3061 this value holds a reference into local 'inner', which is gone
+    print(h.show())  //! S3061 this value holds a reference into local 'inner'
+    print(len(o))  //! S3061 this value holds a reference into local 'inner'
+    print(second(t))  //! S3061 this value holds a reference into local 'inner'
+    print(join(rs))  //! S3061 this value holds a reference into local 'inner'
+}
+
+fn moved() {
+    let a = text(1)
+    let q = &a
+    let h = H(s: q)
+    print(eat(move a))
+    print(h.show())  //! S3061 this value holds a reference into local 'a', which is gone — its value was moved out
+}
+
+fn wasReset() {
+    region r {
+        let b = Box(n: r.alloc(Node(v: 7)))
+        r.reset()
+        print(r.alloc(Node(v: 8)).v)
+        print(value(b))  //! S3061 this value holds a reference into region 'r', which is gone — the region was reset
+    }
+}
+//=== a-value-that-holds-a-reference-is-given-to-a-call-while-its-root-lives
+//@ agree: interpret
+module Test
+
+struct H {
+    let s: String&
+
+    fn show() -> String => s + ""
+}
+
+struct Node {
+    var v: Int
+}
+
+struct Arena {
+    let r: Region
+    var made: Int = 0
+
+    mutating fn node(_ v: Int) -> Node& {
+        made += 1
+        return r.alloc(Node(v: v))
+    }
+}
+
+struct Box {
+    let n: Node&
+}
+
+fn text(_ n: Int) -> String => "a string long enough to be on the heap, number \(n)"
+
+fn show(_ h: H) -> String => h.s + ""
+
+fn value(_ b: Box) -> Int => b.n.v
+
+fn total(_ a: Arena) -> Int => a.made + a.r.alloc(Node(v: 1)).v
+
+@main
+fn main() {
+    var a = text(1)
+    a += "."
+    var h = H(s: a)
+    if a.count > 3 {
+        let inner = text(2)
+        h = H(s: inner)
+        print(show(h))
+        h = H(s: a)
+    }
+
+    // Given a live reference again.
+    print(show(h))
+    print(h.show())
+
+    // Moved out, and given another value: what refers to the variable reads it.
+    let q = &a
+    print(eat(a))
+    a = "new"
+    print(show(H(s: q)))
+
+    region r {
+        var b = Box(n: r.alloc(Node(v: 7)))
+        print(value(b))
+        r.reset()
+        b = Box(n: r.alloc(Node(v: 8)))
+        print(value(b))
+
+        // The region itself is there after a reset.
+        var arena = Arena(r: r)
+        print(arena.node(3).v)
+        r.reset()
+        print(arena.node(4).v + total(arena))
+    }
+}
+
+fn eat(_ s: consuming String) -> Int => s.count
+//=== a-value-copied-for-a-call-is-not-moved-while-a-struct-or-a-closure-refers-to-it
+//@ agree: interpret
+module Test
+
+struct H {
+    let s: String&
+
+    fn show() -> String => s + ""
+}
+
+fn text(_ n: Int) -> String => "a string long enough to be on the heap, number \(n)"
+
+fn eat(_ s: consuming String) -> Int => s.count
+
+@main
+fn main() {
+    let a = text(1)
+    let h = H(s: a)
+    print(eat(a))
+    print(h.show())
+
+    let b = text(2)
+    let q = &b
+    let all = [q]
+    print(eat(b))
+    print(all[0])
+
+    let c = text(3)
+    let r = &c
+    let f = { r + "." }
+    print(eat(c))
+    print(f())
+}
+//=== a-closure-is-held-to-what-it-captured-however-it-is-wrapped
+//@ run: check
+//@ view: claims
+// #1944: a closure in a struct, a tuple, an array or a union that a function
+// is given is the caller's to answer for, as one given itself is: where the
+// function gives it back, and where it keeps it.
+module Test
+
+struct Action {
+    let run: () -> String
+}
+
+union Task {
+    Later(() -> String)
+    Never
+}
+
+protocol Queue {
+    fn same(_ a: Action) -> Action
+    fn hold(_ a: Action)
+}
+
+final class Store {
+    var all: Action[] = []
+    var pair: (Int, () -> String)? = none
+    var task: Task = .Never
+}
+
+fn same(_ a: Action) -> Action => a
+
+fn sameTuple(_ a: (Int, () -> String)) -> (Int, () -> String) => a
+
+fn first(_ a: (() -> String)[]) -> () -> String => a[0]
+
+fn sameTask(_ a: Task) -> Task => a
+
+fn any<T>(_ t: T) -> T => t
+
+fn keep(_ a: Action, in s: Store) {
+    s.all.append(a)
+}
+
+fn keep2(_ a: (Int, () -> String), in s: Store) {
+    s.pair = a
+}
+
+fn keep3(_ a: (() -> String)[], in s: Store) {
+    for f in a {
+        s.all.append(Action(run: f))
+    }
+}
+
+fn keep4(_ a: Task, in s: Store) {
+    s.task = a
+}
+
+fn text(_ n: Int) -> String => "a string long enough to be on the heap, number \(n)"
+
+fn inAStruct(_ n: Int) -> Action {
+    let p = text(n)
+    let r = &p
+    return same(Action(run: { "\(r)" }))  //! S3061 cannot return a reference rooted in local 'p'
+}
+
+fn inATuple(_ n: Int) -> (Int, () -> String) {
+    let p = text(n)
+    let r = &p
+    return sameTuple((1, { "\(r)" }))  //! S3061 cannot return a reference rooted in local 'p'
+}
+
+fn inAnArray(_ n: Int) -> () -> String {
+    let p = text(n)
+    let r = &p
+    return first([{ "\(r)" }])  //! S3061 cannot return a reference rooted in local 'p'
+}
+
+fn inAUnion(_ n: Int) -> Task {
+    let p = text(n)
+    let r = &p
+    return sameTask(.Later({ "\(r)" }))  //! S3061 cannot return a reference rooted in local 'p'
+}
+
+fn throughAGeneric(_ n: Int) -> Action {
+    let p = text(n)
+    let r = &p
+    return any(Action(run: { "\(r)" }))  //! S3061 cannot return a reference rooted in local 'p'
+}
+
+fn throughARequirement(_ q: any Queue, _ n: Int) -> Action {
+    let p = text(n)
+    let r = &p
+    q.hold(Action(run: { "\(r)" }))  //! S3061 this closure captured a reference into local 'p', and the protocol requirement called here may keep it
+    return Action(run: { "none" })
+}
+
+fn throughAClosure(_ g: (Action) -> Void, _ n: Int) {
+    let p = text(n)
+    let r = &p
+    g(Action(run: { "\(r)" }))  //! S3061 this closure captured a reference into local 'p', and the closure called here may keep it
+}
+
+fn kept(_ s: Store) {
+    let p = text(1)
+    let r = &p
+    keep(Action(run: { "\(r)" }), in: s)  //! S3061 this closure captured a reference into local 'p', and 'Test.keep' keeps it past the call
+    keep2((1, { "\(r)" }), in: s)  //! S3061 this closure captured a reference into local 'p', and 'Test.keep2' keeps it past the call
+    keep3([{ "\(r)" }], in: s)  //! S3061 this closure captured a reference into local 'p', and 'Test.keep3' keeps it past the call
+    keep4(.Later({ "\(r)" }), in: s)  //! S3061 this closure captured a reference into local 'p', and 'Test.keep4' keeps it past the call
+}
+//=== a-closure-that-captured-copies-goes-anywhere-however-it-is-wrapped
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+struct Action {
+    let run: () -> String
+}
+
+union Task {
+    Later(() -> String)
+    Never
+}
+
+final class Store {
+    var all: Action[] = []
+    var pair: (Int, () -> String)? = none
+    var task: Task = .Never
+}
+
+fn same(_ a: Action) -> Action => a
+
+fn call(_ a: Action) -> String => a.run()
+
+fn first(_ a: (() -> String)[]) -> () -> String => a[0]
+
+fn keep(_ a: Action, _ s: Store) {
+    s.all.append(a)
+}
+
+fn keep(_ a: (Int, () -> String), _ t: Task, _ s: Store) {
+    s.pair = a
+    s.task = t
+}
+
+fn make(_ s: Store, _ n: Int) -> Action {
+    let p = "a string long enough to be on the heap, number \(n)"
+    keep(Action(run: { "\(p) kept" }), s)
+    keep((1, { "\(p) in a pair" }), .Later({ "\(p) in a union" }), s)
+
+    // One that captured a reference is given to what only calls it.
+    let r = &p
+    print(call(same(Action(run: { "\(r) called" }))))
+    return same(Action(run: first([{ p + " given" }])))
+}
+
+@main
+fn main() {
+    let s = Store()
+    print(make(s, 1).run())
+    print(s.all[0].run())
+    print(s.pair!.1())
+    if case .Later(let f) = s.task {
+        print(f())
+    }
+}
+//=== what-a-closure-gives-back-is-held-to-it-however-the-closure-is-kept
+//@ run: check
+//@ view: claims
+// #1945: a call of a closure that gives back a reference to what it captured
+// was held to it only where the closure was called as it was made, or read
+// from a plain variable.
+module Test
+
+final class Note {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+}
+
+struct Getter {
+    let get: () -> Note&
+}
+
+fn viaStruct() -> Note& {
+    let n = Note("a")
+    let g = Getter(get: { n })
+    return g.get()  //! S3061 cannot return a reference rooted in local 'g'
+}
+
+fn viaOptional() -> Note& {
+    let n = Note("a")
+    let g: (() -> Note&)? = { n }
+    return g!()  //! S3061 cannot return a reference rooted in local 'g'
+}
+
+fn viaChoice(_ c: Bool) -> Note& {
+    let n = Note("a")
+    let m = Note("b")
+    let g: () -> Note& = c ? { n } : { m }
+    return g()  //! S3061 cannot return a reference rooted in local 'g'
+}
+
+fn viaArray() -> Note& {
+    let n = Note("a")
+    let g: (() -> Note&)[] = [{ n }]
+    return g[0]()  //! S3061 cannot return a reference rooted in local 'g'
+}
+
+fn viaTuple() -> Note& {
+    let n = Note("a")
+    let g: (Int, () -> Note&) = (1, { n })
+    return g.1()  //! S3061 cannot return a reference rooted in local 'g'
+}
+
+fn viaField(_ c: Bool) -> Int& {
+    var n = 1
+    var g: (a: Int, get: () -> Int&) = (a: 1, get: { &n })
+    n += g.a
+    return g.get()  //! S3061 cannot return a reference rooted in local 'n'
+}
+
+fn sharer() -> Getter {
+    let n = Note("a")
+    return Getter(get: { n })
+}
+
+fn sharers() -> Getter?[] {
+    let n = Note("a")
+    return [Getter(get: { n })]
+}
+
+fn viaAnotherFunction() -> Note& {
+    return sharer().get()  //! S3061 cannot return a reference rooted in a temporary value
+}
+
+fn viaAnothersList() -> Note& {
+    let all = sharers()
+    return all[0]!.get()  //! S3061 cannot return a reference rooted in local 'all'
+}
+
+fn ap<T>(_ f: (() -> T)?) -> T => f!()
+
+fn apply(_ g: Getter) -> Note& => g.get()
+
+fn viaAnOptionalParameter() -> Note& {
+    let n = Note("a")
+    return ap({ () -> Note& in n })  //! S3061 cannot return a reference rooted in a temporary value
+}
+
+fn viaAStructGiven() -> Note& {
+    let n = Note("a")
+    let g = Getter(get: { n })
+    return apply(g)  //! S3061 cannot return a reference rooted in local 'g'
+}
+
+fn nested() -> Note& {
+    let n = Note("a")
+    let g = { () -> (() -> Note&) in return { n } }
+    return g()()  //! S3061 cannot return a reference rooted in
+}
+
+fn outlives() -> Int {
+    var kept: Note&? = none
+    do {
+        let n = Note("a")
+        let g = Getter(get: { n })
+        kept = g.get()
+    }
+
+    return kept!.text.count  //! S3061 this reference refers to local 'g', which is gone
+}
+//=== what-a-closure-gives-back-is-used-while-it-lives-however-the-closure-is-kept
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+final class Note {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+}
+
+struct Getter {
+    let get: () -> Note&
+}
+
+struct Counter {
+    let next: () -> Int&
+}
+
+fn sharer(_ text: String) -> Getter {
+    let n = Note(text)
+    return Getter(get: { n })
+}
+
+fn ap<T>(_ f: (() -> T)?) -> T => f!()
+
+fn pick(_ c: Bool) -> Int {
+    let n = Note("one")
+    let m = Note("three")
+    let g: () -> Note& = c ? { n } : { m }
+    return g().text.count
+}
+
+fn count() -> Int {
+    var n = 1
+    let c = Counter(next: { &n })
+    let r = c.next()
+    n += 4
+    return r + n
+}
+
+@main
+fn main() {
+    let n = Note("struct")
+    let g = Getter(get: { n })
+    print(g.get().text)
+    let o: (() -> Note&)? = { n }
+    print(o!().text)
+    let all: (() -> Note&)[] = [{ n }]
+    print(all[0]().text)
+    let pair: (Int, () -> Note&) = (1, { n })
+    let r = pair.1()
+    print(r.text)
+    print(pick(true) + pick(false))
+    print(sharer("given back").get().text)
+    let s = sharer("kept")
+    let k = s.get()
+    print(k.text)
+    print(ap({ () -> Note& in n }).text)
+    print(count())
+}
+//=== a-closure-no-variable-holds-is-kept-while-what-it-gives-is-used
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+final class Note {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+
+    deinit {
+        print("bye \(text)")
+    }
+}
+
+struct Getter {
+    let get: () -> Note&
+
+    fn read() -> Note& => get()
+}
+
+final class Box {
+    var get: (() -> Note&)? = none
+}
+
+fn sharer(_ text: String) -> Getter {
+    let n = Note(text)
+    return Getter(get: { n })
+}
+
+fn use(_ g: Getter) -> Note& => g.get()
+
+fn first(_ all: Getter[]) -> Note& => all[0].get()
+
+fn field(_ b: Box) {
+    let r = b.get!()
+    b.get = none
+    print(r.text)
+}
+
+@main
+fn main() {
+    let r = sharer("given back").get()
+    print(r.text)
+    print(sharer("a call's").get().text)
+    print(sharer("a receiver's").read().text)
+    print(use(sharer("an argument's")).text)
+    print(first([sharer("a list's")]).text)
+    for i in 0..<2 {
+        let turn = sharer("turn \(i)").get()
+        print(turn.text)
+    }
+
+    let b = Box()
+    let n = Note("an object's")
+    b.get = { n }
+    field(b)
+}
+//=== what-a-closure-no-variable-holds-gives-back-is-not-returned
+//@ run: check
+//@ view: claims
+module Test
+
+final class Note {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+}
+
+struct Getter {
+    let get: () -> Note&
+
+    fn read() -> Note& => get()
+}
+
+final class Box {
+    var get: (() -> Note&)? = none
+    var all: Getter[] = []
+}
+
+fn sharer(_ text: String) -> Getter {
+    let n = Note(text)
+    return Getter(get: { n })
+}
+
+fn use(_ g: Getter) -> Note& => g.get()
+
+fn called() -> Note& => sharer("x").get()  //! S3061 cannot return a reference rooted in
+
+fn received() -> Note& => sharer("x").read()  //! S3061 cannot return a reference rooted in
+
+fn given() -> Note& => use(sharer("x"))  //! S3061 cannot return a reference rooted in
+
+fn inObject(_ b: Box) -> Note& {
+    let n = Note("x")
+    b.get = { n }
+    return b.get!()  //! S3061 cannot return a reference rooted in
+}
+
+fn takenOut(_ b: Box) -> Note& {
+    let g = b.all[0]
+    return g.get()  //! S3061 cannot return a reference rooted in local 'g'
+}
+
+fn inObjectsList(_ b: Box) -> Note& => b.all[0].get()  //! S3061 cannot return a reference rooted in
+//=== a-reference-taken-in-one-turn-of-a-loop-is-gone-in-the-next
+//@ run: check
+//@ view: claims
+// #1948: the variable of a loop's body is another in each turn, whatever its
+// storage is: declaring it again brings no older reference back.
+module Test
+
+struct Ref {
+    var s: String&?
+}
+
+struct Node {
+    var v: Int
+}
+
+fn plain() {
+    var last: String&? = none
+    for i in 0..<3 {
+        var n = "turn \(i)"
+        n += "!"
+        if let r = last {
+            print("last \(r), now \(n)")  //! S3061 this reference refers to local 'n', which is gone — its scope ended
+        }
+
+        last = &n
+    }
+}
+
+fn inARegion() {
+    var last: Node&? = none
+    for i in 0..<3 {
+        region a {
+            let n = a.alloc(Node(v: i + 100))
+            if let r = last {
+                print("last \(r.v), now \(n.v)")  //! S3061 this reference refers to region 'a', which is gone — the region ended
+            }
+
+            last = n
+        }
+    }
+}
+
+fn inAField() {
+    var last = Ref(s: none)
+    var i = 0
+    while i < 3 {
+        let n = "turn \(i)"
+        if let r = last.s {
+            print("last \(r), now \(n)")  //! S3061 this reference refers to local 'n', which is gone
+        }
+
+        last.s = &n
+        i += 1
+    }
+}
+
+fn anotherTurn() {
+    var last: Int&? = none
+    var i = 0
+    while i < 3 {
+        let n = i
+        i += 1
+        if i == 2 {
+            last = &n
+            continue
+        }
+
+        if i == 3 {
+            print(last! + 0)  //! S3061 this reference refers to local 'n', which is gone
+        }
+    }
+}
+//=== a-reference-taken-in-the-same-turn-of-a-loop-is-there
+//@ agree: interpret
+module Test
+
+struct Node {
+    var v: Int
+}
+
+@main
+fn main() {
+    let first = "none"
+    var last: String&? = none
+    var sum = 0
+    for i in 0..<3 {
+        var n = "turn \(i)"
+        last = &n
+        n += "!"
+        if i > 0 {
+            last = &first
+        }
+
+        print(last!)
+        last = none
+        region a {
+            var node: Node&? = none
+            for k in 0..<2 {
+                node = a.alloc(Node(v: k + (node == none ? 0 : node!.v)))
+            }
+
+            sum += node!.v
+        }
+    }
+
+    print(sum)
+}
+//=== a-variable-given-a-dead-closure-again-is-not-called
+//@ run: check
+//@ view: claims
+// #1956: what a variable holds is what it was last given: a harmless closure,
+// and then another variable's dead one.
+module Test
+
+fn text(_ n: Int) -> String => "a string long enough to be on the heap, number \(n)"
+
+fn again() {
+    var f = { "f" }
+    var g = { "g" }
+    if f().count == 1 {
+        let inner = text(1)
+        let i = &inner
+        f = { i + "" }
+    }
+
+    g = { "again" }
+    g = f
+    print(g())  //! S3061 this closure captured a reference into local 'inner', which is gone — its scope ended
+}
+
+// The last one it was given is harmless.
+fn harmless() {
+    var f = { "f" }
+    var g = { "g" }
+    if f().count == 1 {
+        let inner = text(1)
+        let i = &inner
+        f = { i + "" }
+        g = f
+    }
+
+    g = f
+    g = { "again" }
+    print(g())
+}
+//=== an-elements-reference-kept-in-a-collection-holds-its-array
+//@ run: check
+//@ view: claims
+// #1954: a reference to an element put in a list, a dictionary or a struct is
+// in use until the last use of what it was put in.
+module Test
+
+final class Scene {
+    var names: String[] = ["one"]
+}
+
+struct Bag {
+    var all: String&[] = []
+}
+
+fn put(_ into: inout String&[], _ r: String&) {
+    into.append(r)
+}
+
+fn all(_ xs: String[]&) -> String&[] => [&xs[0]]
+
+fn bag(_ xs: String[]&) -> Bag => Bag(all: [&xs[0]])
+
+fn appended() {
+    var xs = ["a", "b"]
+    let r = &xs[0]
+    var rs: String&[] = []
+    rs.append(r)
+    xs = ["c"]  //! S3062
+    print(rs[0])
+}
+
+fn inALiteral() {
+    var xs = ["a", "b"]
+    let r = &xs[0]
+    let rs = [(1, r)]
+    xs = ["c"]  //! S3062
+    print(rs[0].1)
+}
+
+fn takenInALiteral() {
+    var xs = ["a", "b"]
+    let rs = [&xs[0]]
+    xs = ["c"]  //! S3062
+    print(rs[0])
+}
+
+fn inADictionary() {
+    var xs = ["a", "b"]
+    let r = &xs[0]
+    var d: Dictionary<Int, String&> = [:]
+    d[1] = r
+    xs = ["c"]  //! S3062
+    print(d[1]!)
+}
+
+fn inAStruct() {
+    var xs = ["a", "b"]
+    let r = &xs[0]
+    var b = Bag()
+    b.all.append(r)
+    xs = ["c"]  //! S3062
+    print(b.all[0])
+}
+
+fn byACall() {
+    var xs = ["a", "b"]
+    let r = &xs[0]
+    var rs: String&[] = []
+    put(&rs, r)
+    xs = ["c"]  //! S3062
+    print(rs[0])
+}
+
+fn byAClosure() {
+    var xs = ["a", "b"]
+    let r = &xs[0]
+    let f = { r + "" }
+    xs = ["c"]  //! S3062
+    print(f())
+}
+
+fn anObjects(_ scene: Scene) {
+    let rs = [&scene.names[0]]  //! S3067 a reference into an object
+    scene.names = ["b"]
+    print(rs[0])
+}
+
+fn anObjectsInALiteral(_ scene: Scene) {
+    let rs = [(1, &scene.names[0])]  //! S3067 a reference into an object
+    scene.names = ["b"]
+    print(rs[0].1)
+}
+
+// #1955: so does what a call gives, however it is wrapped.
+fn givenAList() {
+    var xs = ["a", "b"]
+    let rs = all(xs)
+    print(xs.count)
+    xs = ["c"]  //! S3062
+    print(rs[0])
+}
+
+fn givenAStruct() {
+    var xs = ["a", "b"]
+    let b = bag(xs)
+    xs = ["c"]  //! S3062
+    print(b.all[0])
+}
+//=== an-array-is-changed-after-the-last-use-of-a-collection-of-references-to-it
+//@ agree: interpret
+module Test
+
+struct Bag {
+    var all: String&[] = []
+}
+
+fn all(_ xs: String[]&) -> String&[] => [&xs[0], &xs[1]]
+
+fn put(_ into: inout String&[], _ r: String&) {
+    into.append(r)
+}
+
+@main
+fn main() {
+    var xs = ["a", "b"]
+    let rs = all(xs)
+    print("\(xs.count) \(rs[0])\(rs[1])")
+    xs.append("c")
+    let r = first(xs)
+    var b = Bag()
+    b.all.append(r)
+    put(&b.all, r)
+    print("\(b.all.count) \(b.all[1])")
+    xs = ["d"]
+    print(xs)
+}
+
+fn first(_ xs: String[]&) -> String& => &xs[0]
+//=== a-reference-is-stored-in-a-part-of-a-variable
+//@ agree: interpret
+// #1946: as it may be put in the variable whole.
+module Test
+
+struct Pair {
+    var a: Int
+    var r: Int&?
+}
+
+fn put(_ n: Int&) -> Int {
+    var p = Pair(a: 1, r: none)
+    p.r = n
+    return p.r! + p.a
+}
+
+@main
+fn main() {
+    var n = 1
+    var m = 5
+    var p = Pair(a: 1, r: none)
+    p.r = &n
+    print(p.r! + p.a)
+    var t: (Int, Int&) = (1, &n)
+    t.1 = &m
+    m = 7
+    print(t.0 + t.1)
+    var all = [Pair(a: 1, r: none)]
+    all[0].r = &m
+    print(all[0].r! + 0)
+    print(put(n))
+    n = 2
+    print(p.r! + 0)
+
+    // Shared with a closure.
+    var q = Pair(a: 1, r: none)
+    let read = { q.a += q.r! + 0 }
+    q.r = &n
+    read()
+    print(q.a)
+}
+//=== a-variable-carries-the-root-of-a-reference-stored-in-a-part-of-it
+//@ run: check
+//@ view: claims
+module Test
+
+struct Pair {
+    var a: Int
+    var r: Int&?
+}
+
+fn field() -> Pair {
+    let n = 1
+    var p = Pair(a: 1, r: none)
+    p.r = &n
+    return p  //! S3061 cannot return a reference rooted in local 'n'
+}
+
+fn element(_ a: Int&) -> (Int, Int&) {
+    let n = 1
+    var t: (Int, Int&) = (1, a)
+    t.1 = &n
+    return t  //! S3061 cannot return a reference rooted in local 'n'
+}
+
+fn inAList() -> Pair[] {
+    let n = 1
+    var all = [Pair(a: 1, r: none)]
+    all[0].r = &n
+    return all  //! S3061 cannot return a reference rooted in local 'n'
+}
+
+fn outlives() {
+    var p = Pair(a: 1, r: none)
+    var t: (Int, Int&?) = (1, none)
+    var all = [Pair(a: 1, r: none)]
+    do {
+        let n = p.a
+        p.r = &n
+        t.1 = &n
+        all[0].r = &n
+    }
+
+    print(p.r! + 0)  //! S3061 this reference refers to local 'n', which is gone
+    print(t.1! + 0)  //! S3061 this reference refers to local 'n', which is gone
+    print(all[0].r! + 0)  //! S3061 this reference refers to local 'n', which is gone
+}
+//=== a-stored-reference-that-would-outlive-its-root-says-where-it-went
+//@ run: check
+//@ view: claims
+// #1952: only a region's memory is held to what is in the same region.
+module Test
+
+struct Node {
+    var v: Int&
+}
+
+final class Kept {
+    var r: Int&? = none
+}
+
+fn inTheCallers(_ g: inout Int&?) {
+    let a = 1
+    g = &a  //! S3061 cannot store a reference rooted in local 'a' into the caller's storage, given as parameter 'g': it would be there when what it refers to is gone. To fix it: store a copy of the value instead of a reference to it; or take what it refers to as a 'T&' parameter
+}
+
+fn inAnObject(_ k: Kept) {
+    let a = 1
+    k.r = &a  //! S3061 cannot store a reference rooted in local 'a' into an object's field, which may outlive it: it would be there when what it refers to is gone. To fix it: store a copy of the value instead of a reference to it
+}
+
+fn inARegion(in r: Region, _ n: Node&) {
+    let a = 1
+    let made = r.alloc(Node(v: a))  //! S3061 cannot store a reference rooted in local 'a' into region 'r', passed in: what is stored there may refer only into the same region. To fix it: allocate what it refers to in that region too (r.alloc(…))
+    print(made.v + n.v)
+}
+//=== a-member-that-is-not-mutating-returns-no-reference-into-self
+//@ run: check
+//@ view: claims
+module Test
+
+struct S {
+    var n: Int
+    var names: String[]
+
+    fn at() -> Int& {
+        return &n  //! S3061 cannot return a reference rooted in 'self', which a member that is not 'mutating' is given by value
+    }
+
+    fn first() -> String& {
+        return &names[0]  //! S3061 cannot return a reference rooted in 'self', which a member that is not 'mutating' is given by value
+    }
+
+    fn whole() -> S& {
+        return &self  //! S3061 cannot return a reference rooted in 'self', which a member that is not 'mutating' is given by value
+    }
+
+    mutating fn place() -> Int& {
+        return &n
+    }
+}
+//=== a-function-given-a-struct-as-a-reference-returns-one-into-it
+//@ agree: interpret
+module Test
+
+struct S {
+    var n: Int
+    var names: String[]
+
+    mutating fn place() -> Int& {
+        return &n
+    }
+}
+
+fn at(_ s: S&) -> Int& => &s.n
+
+fn first(_ s: S&) -> String& => &s.names[0]
+
+@main
+fn main() {
+    let s = S(n: 4, names: ["a"])
+    print(at(s))
+    print(first(s))
+    var t = s
+    t.place() += 1
+    print(at(t))
+}

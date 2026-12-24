@@ -512,3 +512,186 @@ fn main() {
         fatalError("F16s widened or tested by their bits wrongly")
     }
 }
+//=== an-existentials-value-is-where-its-box-has-it-on-wasm32
+//@ run: run --target wasm32-wasi
+//@ requires: wasmtime
+// #1863: past a header of 12 bytes, an 'Int' is at 16.
+module Main
+
+protocol Shape {
+    fn area() -> F64
+    mutating fn grow()
+}
+
+struct Square: Shape {
+    var side: Int
+    fn area() -> F64 => F64(side * side)
+    mutating fn grow() { side += 1 }
+}
+
+struct Circle: Shape {
+    var radius: F64
+    fn area() -> F64 => 3.0 * radius * radius
+    mutating fn grow() { radius += 0.5 }
+}
+
+struct Rect: Shape {
+    var a: I32
+    var b: I32
+    fn area() -> F64 => F64(Int(a) * Int(b))
+    mutating fn grow() { a += 1 }
+}
+
+fn made(_ n: Int) -> any Shape {
+    if n == 0 {
+        return Square(side: 3)
+    }
+
+    if n == 1 {
+        return Circle(radius: 1.5)
+    }
+
+    return Rect(a: 2, b: 5)
+}
+
+// Compiled once, as what a call through an existential reaches is.
+protocol Asker {
+    fn holds<T: Shape>(_ value: any Shape, _ type: T.Type) -> Bool
+    fn area<T: Shape>(_ value: any Shape, or other: T) -> F64
+}
+
+struct Plain: Asker {
+    fn holds<T: Shape>(_ value: any Shape, _ type: T.Type) -> Bool => (value as? T) != none
+
+    fn area<T: Shape>(_ value: any Shape, or other: T) -> F64 {
+        if let found = value as? T {
+            return found.area()
+        }
+
+        return other.area() * -1.0
+    }
+}
+
+@main
+fn main() {
+    let asker: any Asker = Plain()
+    for n in 0..<3 {
+        let first = made(n)
+        var shape = first
+        shape.grow()
+        print("\(first.area()) \(shape.area())")
+        print("\(asker.holds(shape, Square.self)) \(asker.holds(shape, Circle.self)) \(asker.holds(shape, Rect.self))")
+        print("\(asker.area(shape, or: Square(side: 1))) \(asker.area(shape, or: Circle(radius: 1))) \(asker.area(shape, or: Rect(a: 1, b: 1)))")
+    }
+}
+//=== more-bytes-than-an-address-can-name-are-out-of-memory-1
+//@ steps
+//@ requires: wasmtime
+// 'Int' has 64 bits there and an address 32: 2^32 + 16 bytes are no 16.
+$ {python} -I ended.py "{sable}" run -q main.sb --target wasm32-wasi
+//--- ended.py
+import subprocess, sys
+run = subprocess.run(sys.argv[1:], capture_output=True, text=True, encoding="utf-8")
+print(run.stdout, end="")
+print("\n".join(line for line in run.stderr.splitlines() if line.startswith("fatal error")))
+print("aborted" if run.returncode in (3, 134) else f"ended with {run.returncode}")
+//--- main.sb
+module Main
+
+fn main() {
+    print("before")
+    var bytes = U8[](repeating: 0, count: (1 << 32) + 16)
+    bytes[1_000_000] = 1
+    print(bytes.count)
+}
+//=== more-bytes-than-an-address-can-name-are-out-of-memory-2
+//@ steps
+//@ requires: wasmtime
+$ {python} -I ended.py "{sable}" run -q main.sb --target wasm32-wasi
+//--- ended.py
+import subprocess, sys
+run = subprocess.run(sys.argv[1:], capture_output=True, text=True, encoding="utf-8")
+print(run.stdout, end="")
+print("\n".join(line for line in run.stderr.splitlines() if line.startswith("fatal error")))
+print("aborted" if run.returncode in (3, 134) else f"ended with {run.returncode}")
+//--- main.sb
+module Main
+
+fn main() {
+    print("before")
+    var bytes: U8[] = [1, 2, 3]
+    bytes.reserveCapacity((1 << 32) + 16)
+    print(bytes.capacity)
+}
+//=== more-bytes-than-an-address-can-name-are-out-of-memory-3
+//@ steps
+//@ requires: wasmtime
+$ {python} -I ended.py "{sable}" run -q main.sb --target wasm32-wasi
+//--- ended.py
+import subprocess, sys
+run = subprocess.run(sys.argv[1:], capture_output=True, text=True, encoding="utf-8")
+print(run.stdout, end="")
+print("\n".join(line for line in run.stderr.splitlines() if line.startswith("fatal error")))
+print("aborted" if run.returncode in (3, 134) else f"ended with {run.returncode}")
+//--- main.sb
+module Main
+
+fn main() {
+    print("before")
+    unsafe {
+        let memory = RawPtr<U8>.allocate(count: (1 << 32) + 16)
+        print(memory.address != 0)
+    }
+}
+//=== a-lock-taken-again-by-its-holder-traps-1
+//@ steps
+//@ requires: wasmtime
+// With one thread a lock found held is held further up the same calls: the
+// closure inside had the value too, moved out a second time.
+$ {python} -I ended.py "{sable}" run -q main.sb --target wasm32-wasi
+//--- ended.py
+import subprocess, sys
+run = subprocess.run(sys.argv[1:], capture_output=True, text=True, encoding="utf-8")
+print(run.stdout, end="")
+print("\n".join(line for line in run.stderr.splitlines() if line.startswith("fatal error")))
+print("aborted" if run.returncode in (3, 134) else f"ended with {run.returncode}")
+//--- main.sb
+module Main
+
+import Sable.Concurrency
+
+fn main() {
+    let names = Mutex(["a"])
+    names.withLock { outer in
+        print("held")
+        names.withLock { inner in inner = ["b"] }
+        outer.append("c")
+    }
+
+    print(names.withLock { $0 })
+}
+//=== a-lock-taken-again-by-its-holder-traps-2
+//@ steps
+//@ requires: wasmtime
+$ {python} -I ended.py "{sable}" run -q main.sb --target wasm32-wasi
+//--- ended.py
+import subprocess, sys
+run = subprocess.run(sys.argv[1:], capture_output=True, text=True, encoding="utf-8")
+print(run.stdout, end="")
+print("\n".join(line for line in run.stderr.splitlines() if line.startswith("fatal error")))
+print("aborted" if run.returncode in (3, 134) else f"ended with {run.returncode}")
+//--- main.sb
+module Main
+
+import Sable.Concurrency
+
+fn main() {
+    let names = RwLock(["a"])
+    names.write { outer in
+        print("held")
+        names.write { inner in inner = ["b"] }
+        outer.append("c")
+    }
+
+    print(names.read { $0 })
+}

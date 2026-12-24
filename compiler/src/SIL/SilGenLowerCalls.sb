@@ -370,6 +370,16 @@ extension FunctionLowering {
                 return fromBytes(call)
             }
 
+            // 'T()' where the T declares no initialiser: the one the compiler
+            // gives it has no code of its own to call, and makes the value
+            // here (#1867).
+            if witnessFunction.functionKind == .Initializer && witnessFunction.isSynthesized, let written = call.receiver as? BoundTypeExpression {
+                let made = sub(written.referencedType)
+                let rebuilt = BoundCall(call.syntax, none, witnessFunction, call.arguments, type: made)
+                rebuilt.substitution = .forType(made)
+                return expression(rebuilt)
+            }
+
             callee = witnessFunction
         }
 
@@ -515,8 +525,8 @@ extension FunctionLowering {
                     // A local the callee knows only as Self: lent where it is.
                     selfArgument = lentInPlace
                 } else {
-                    selfArgument = borrow(receiver)
-                    if let borrowed = selfArgument {
+                    if let lent = borrow(receiver) {
+                        let borrowed = keptForResult(receiver, lent, type.result)
                         borrows.append(borrowed)
                         selfArgument = asSliceReceiver(borrowed, type.parameters[0], &borrows)
                     }
@@ -966,6 +976,11 @@ extension FunctionLowering {
             return missing(call, "initialising '\(sub(call.type).toDisplayString())'")
         }
 
+        // Made through 'init()', which says none of them.
+        if call.arguments.isEmpty && !structType.fields.isEmpty {
+            return madeOfInitialValues(call, structType)
+        }
+
         guard let fields = evaluate(call.arguments) else {
             return none
         }
@@ -982,6 +997,34 @@ extension FunctionLowering {
         for i in 0..<fields.count {
             let fieldType = structType.fields[i].type
             stored.append(intoField(fieldType, asFunction(fields[i], fieldType)))
+        }
+
+        return emit(StructInst(structType, stored))
+    }
+
+    /// A struct each of whose fields has an initial value, made of those.
+    fn madeOfInitialValues(_ call: BoundCall, _ structType: StructType) -> SilValue? {
+        guard let owner = sub(call.type) as? NamedTypeSymbol else {
+            return missing(call, "initialising '\(sub(call.type).toDisplayString())'")
+        }
+
+        var stored: SilValue[] = []
+        for member in owner.originalDefinition.members {
+            guard let field = member as? FieldSymbol, !field.isStatic && !field.isComputed else {
+                continue
+            }
+
+            guard stored.count < structType.fields.count, let initial = generator.fieldInitializer(field),
+                let value = asOwner(owner, { evaluate([initial])?.first }) else {
+                for each in stored {
+                    destroy(each)
+                }
+
+                return missing(call, "a memberwise initialiser that leaves a field to its default")
+            }
+
+            let fieldType = structType.fields[stored.count].type
+            stored.append(intoField(fieldType, asFunction(value, fieldType)))
         }
 
         return emit(StructInst(structType, stored))
@@ -1646,27 +1689,49 @@ extension FunctionLowering {
         return made
     }
 
-    /// A closure made for a call, or given back by another call, that the
-    /// call calls or is given, where what the call gives back holds a
-    /// reference: that may refer into what the closure's context holds
-    /// (#1155, #1156), so the closure is moved into a slot of its own, which
-    /// keeps it as long as a variable would, not let go as the call returns,
-    /// and is lent from there. Root inference holds the reference to that
-    /// slot. Anything else, a closure a variable holds above all, as it is.
+    /// A closure no variable here holds, that the call calls or is given,
+    /// in a struct, an optional or an array too, where what the call gives
+    /// back holds a reference: that may refer into what the closure's context
+    /// holds (#1155, #1156, #1945), so the closure is moved into a slot of its
+    /// own, which keeps it as long as a variable would, not let go as the call
+    /// returns, and is lent from there. Root inference holds the reference to
+    /// that slot. One a variable holds is kept by it, and used as it is.
     fn keptForResult(_ expression: BoundExpression, _ value: SilValue, _ result: SilType) -> SilValue {
-        var made = expression
-        while let conversion = made as? BoundConversion {
-            made = conversion.operand
-        }
-
-        guard made is BoundClosure || made is BoundCall || made is BoundIndirectCall, let thick = value.type as? ThickFunctionType, isOwned(value),
-            RootChecker.holdsReference(result, closures: false) else {
+        guard RootChecker.holdsReference(result, closures: false), isOwned(value), !value.type.isTrivial, RootChecker.holdsReference(value.type),
+            !FunctionLowering.isInVariable(expression) else {
             return value
         }
 
-        let keeper = newSlot(thick, none)
+        let keeper = newSlot(value.type, none)
         store(unhold(value), keeper)
         return hold(emit(LoadBorrowInst(keeper)))
+    }
+
+    /// Whether what is read is a variable's, a parameter's or 'self', or a
+    /// stored part of one: not made here, nor in an object or a global, which
+    /// may be given another while it is used.
+    static fn isInVariable(_ expression: BoundExpression) -> Bool {
+        if let conversion = expression as? BoundConversion {
+            return FunctionLowering.isInVariable(conversion.operand)
+        }
+
+        if let element = expression as? BoundTupleElementAccess {
+            return FunctionLowering.isInVariable(element.receiver)
+        }
+
+        if let access = expression as? BoundFieldAccess {
+            guard let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic else {
+                return false
+            }
+
+            return !ClassBound.isObject(receiver.type) && FunctionLowering.isInVariable(receiver)
+        }
+
+        if let element = expression as? BoundIndexAccess {
+            return element.subscriptFunction == none && element.receiver.type is ArrayTypeSymbol && FunctionLowering.isInVariable(element.receiver)
+        }
+
+        return expression is BoundLocalAccess || expression is BoundParameterAccess || expression is BoundSelfAccess || expression is BoundSuperAccess
     }
 
     /// Of these argument indices, the closures: what a call's

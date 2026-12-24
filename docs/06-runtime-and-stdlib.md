@@ -969,7 +969,10 @@ Q` makes them. The registry finds only the
 tables a program makes, so a call that opens a Type makes, for every type
 of the program that conforms to `T`'s protocols, its table with its generic
 entries, its boxer when the result is erased, and its describer when the
-callee writes a value out; an instance of a generic type made at run time
+callee writes a value out (a value of a type made at run time, a struct, a
+class, a union, an array or a tuple, the runtime writes itself, as where its
+type is known, from its fields' names and their types' describers); an
+instance of a generic type made at run time
 has its declaration's **template** tables (compiler/src/SIL/SilGenTemplates.sb),
 one per conformance for every instance, registered by the generic type's name
 as the image starts (`sable_register_template`): each entry reads the type arguments from `Self`'s metadata
@@ -1306,9 +1309,13 @@ that opens a `Type` as a `T` of no protocol, of any type taken as a `Type`
 (#970). In a program compiled in units no unit knows whether another does (#928): each has the
 describers of all it boxes, and a function that registers them, which the
 build calls only where one of the units may write a value out by its
-describer (docs/05 §5.4). Describers
-called inside one another stop at eight levels with `...`, as objects do, so
-that a cycle through existentials ends.
+describer (docs/05 §5.4). Eight
+objects inside one another are followed, through existentials as through
+fields, and the ninth is `...`, so that a cycle through existentials ends. It
+is only the description the compiler writes for a class that counts: a tree of
+values is written whole, however many existentials deep, and so is whatever a
+`Debug` or `Formattable` of the program's own writes, which must end by itself
+(#1860).
 
 *What it costs* (#75; Windows x64, `sable build`, a struct of two public
 `var`s, an initialiser and a method): 25,600 bytes as a plain type, as
@@ -1386,6 +1393,9 @@ try plugin.unload()     // PluginError.InUse while any of its objects is alive
   (`PluginManifest`). One that differs is `PluginError.Incompatible`, naming
   the module. Version ranges of shared modules (#240) are not part of it:
   the interface must be the same.
+- *Loaded once at a time.* A library that is loaded is refused
+  (`NotLoaded`), by whatever path: the system would give the same image
+  again, and starting it again would reset the globals its code uses.
 - *Unloaded when nothing holds it.* What a plugin registers is tagged with
   its image, and from the first one loaded the runtime tracks the objects
   whose metadata lies in a plugin's image — which hold its code — as the leak
@@ -1398,6 +1408,18 @@ try plugin.unload()     // PluginError.InUse while any of its objects is alive
   registered, which its objects may need to be copied or destroyed, until an
   unload finds none. A rebuilt plugin is loaded again by its path,
   and its types are new ones.
+- *While other threads run.* The registries (runtime/objects.c) are read
+  with no lock: a block of records is only added to past its count, and
+  replaced whole where it grows or loses an image's, the old one freed once
+  no thread reads on (epochs, below). A program built with `--plugin-host`
+  or `--hot` pins the thread for a look-up; any other tests a flag. A
+  function found of a plugin's — a describer, a caster, a boxer — is called
+  pinned, and an unload waits for the threads in one before it counts the
+  objects, and again before the code goes; from within one, loading and
+  unloading are refused (`Unsupported`). Once stopped, a plugin's functions
+  serve its own types and no longer the program's of the same name. One
+  thread at a time loads or unloads. A thread that runs a plugin's own
+  methods, or keeps one of its types, is the program's to stop first.
 - *Measured* (Windows x64, `-O2` program, the C# compiler's PluginTests, at v0.9.3):
   a plugin of one class (216,064 bytes) or one struct (134,144) is mostly
   its copy of the standard library's code it uses. The program that loads
@@ -3999,8 +4021,11 @@ place.
   (`NtQueryInformationProcess`); WASI and iOS throw `Unsupported`. What the
   system withholds is none. A `RunningProcess` is the process of its
   identifier and start, so one whose identifier is another's since is not
-  signalled (`sable_process_signal_id`) and has ended; no system tells any
-  but a parent of an end, so `wait` asks again, at most every 50 ms.
+  signalled (`sable_process_signal_id`) and has ended. That is asked of the
+  one process (`sable_process_mark`), and `wait` waits for the system to say
+  so (`sable_process_end`): Windows by the process's handle, Linux by
+  `pidfd_open`, macOS by a kqueue's `EVFILT_PROC`. Where it cannot, it asks
+  again, at most every 50 ms.
 - **How a program is started.** `detached` starts it in a session of its
   own (`setsid`), or on Windows with no console (`DETACHED_PROCESS`) and out
   of a job this program is in where the job lets it, its unsaid streams
@@ -4404,7 +4429,7 @@ a reference-counted runtime (#244):
 - **The endpoint.** A program run with `SABLE_DIAGNOSTICS=1` listens, from its
   start, on a Unix domain socket in the temporary directory
   (`sable-diagnostics-<pid>.sock`, mode 0700, removed at exit) or a named pipe
-  (`\\.\pipe\sable-diagnostics-<pid>`, local clients only), answered by a
+  (`\\.\pipe\sable-diagnostics-<pid>`, this user's local clients only), answered by a
   thread of its own, one command a connection: `counters`, `trace-start`,
   `trace-take`, `trace-stop`, `heap`. It is the standard runtime's (not the minimal one's),
   and WASI has none: the program says so. `sable diag counters <pid>`
@@ -4505,14 +4530,18 @@ the library calls as builtins; under WASI each throws `Unsupported`.
   own uid (SO_PEERCRED, getpeereid). On Windows a named pipe
   `\\.\pipe\<name>`: duplex and overlapped, its first instance made with
   FILE_FLAG_FIRST_PIPE_INSTANCE (AddressInUse otherwise), a DACL of the user's
-  SID alone for `.CurrentUserOnly` (and the group's, to read and write, for
-  `.Group`, by LookupAccountNameW), the next instance made as one is
+  SID alone for `.CurrentUserOnly` (and the group's, by LookupAccountNameW, for
+  `.Group`, or Authenticated Users' for `.AnyUser`: to read and write, without
+  FILE_CREATE_PIPE_INSTANCE, by which a client could serve the pipe too, and
+  which a client does not ask for), the next instance made as one is
   accepted; the client checks the pipe's owner, and a connected pipe is two
   sources over duplicated handles, one to read and one to write. Messages
   are Windows' alone; a named pipe has no half-close.
 - **SharedMemory, NamedSemaphore.** `shm_open` and `sem_open` with "/name"
-  (macOS takes 31 bytes), mode 0600; on Windows `Local\name`, a paging file's
-  mapping and a semaphore. The mapping is a U8 array as MappedFile's is
+  (macOS takes 31 bytes), mode 0600; on Windows `Local\sable.shm.name`, a
+  paging file's mapping, and `Local\sable.sem.name`, a semaphore. Memory made
+  on Linux is reserved (`posix_fallocate`), so that a full /dev/shm is an error
+  of `create` and no SIGBUS of a write. The mapping is a U8 array as MappedFile's is
   (FILE_MAP_SHARED), written through `write(_:at:)`. The maker removes the
   name as it closes (POSIX); on Windows a name lives while any handle does.
   A wait polls `sem_trywait` / `WaitForSingleObject(0)`, from 50 µs to 10 ms
@@ -6217,7 +6246,12 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   servers, containers and CI have no more; elsewhere
   `CryptoError.Unavailable`. `SecretStore.persistence` says which:
   `Permanent`, `Session` or none. What the keyring has from before is read
-  still, until it is saved again.
+  still, until it is saved again. Windows and the keyring name a secret by one
+  text, service/account, in which every byte of the two but `a-z`, `0-9`, `.`,
+  `_`, `-` and `@` is `%xx`: a slash within a name is no other pair's, and
+  Credential Manager, which compares names without regard to case, is given no
+  upper case. The credential's user is the account as it is, and a credential
+  of another user is not read. A failure carries the system's code.
 - **The Secret Service** is asked over D-Bus by a client of the module's own
   (`SessionBus.sb`, `SecretService.sb`), neither libsecret nor libdbus: a
   Unix socket waited on with a limit (`runtime/keystore.c`), the EXTERNAL

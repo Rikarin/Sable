@@ -278,7 +278,13 @@ static void mutex_init(PlatformMutex *mutex) {
     mutex->held = 0;
 }
 
+// So one found held is held by whoever asks for it, further up its own calls,
+// and would never be let go of: what other systems wait for for ever.
 static void mutex_lock(PlatformMutex *mutex) {
+    if (mutex->held) {
+        sable_trap("a lock is taken that is held already: with one thread running every task, it would never be released");
+    }
+
     mutex->held = 1;
 }
 
@@ -1475,15 +1481,19 @@ static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signa
     *signal = 0;
 }
 
-static bool process_signal(const PlatformProcess *process, int signal) {
+static void process_let_go(PlatformProcess *process) {
     (void)process;
-    (void)signal;
-    return false;
 }
 
-static bool process_kill_tree(const PlatformProcess *process) {
+static int process_signal(const PlatformProcess *process, int signal) {
     (void)process;
-    return false;
+    (void)signal;
+    return 3;
+}
+
+static int process_kill_tree(const PlatformProcess *process) {
+    (void)process;
+    return 3;
 }
 
 static bool parent_watch(int64_t id, bool tree) {
@@ -1504,6 +1514,16 @@ _Noreturn static void process_end_killed(bool tree) {
 static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
     (void)id, (void)found, (void)context;
     return -1;
+}
+
+static int64_t process_mark(int64_t id) {
+    (void)id;
+    return -2;
+}
+
+static PlatformPipe process_end(int64_t id) {
+    (void)id;
+    return PIPE_NONE;
 }
 
 static int process_signal_id(int64_t id, int signal) {

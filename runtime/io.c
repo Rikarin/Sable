@@ -47,13 +47,15 @@ static char *c_string(const SableString *s) {
 }
 
 void sable_io_write(const SableString *s) {
-    fwrite(s->bytes, 1, (size_t)s->length, stdout);
+    output_wrote(fwrite(s->bytes, 1, (size_t)s->length, stdout) == (size_t)s->length);
 }
 
 void sable_io_write_error(const SableString *s) {
     fflush(stdout);
     fwrite(s->bytes, 1, (size_t)s->length, stderr);
 }
+
+static FileError *file_error_cleared(void);
 
 // ---- Standard input ----------------------------------------------------------
 
@@ -94,14 +96,13 @@ static void standard_output_start(void) {
 #endif
 }
 
-// The next byte of standard input, or -1 at its end or on a failure; the
+// The next byte of standard input, -1 at its end, or -2 on a failure; the
 // lock held.
-static int standard_input_byte(void) {
+static int standard_input_byte(FileError *error) {
     if (standard_input.at == standard_input.end) {
-        FileError error;
-        int64_t got = file_read(file_standard(0), standard_input.bytes, (int64_t)sizeof standard_input.bytes, -1, &error);
+        int64_t got = input_read(standard_input.bytes, (int64_t)sizeof standard_input.bytes, error);
         if (got <= 0) {
-            return -1;
+            return got == 0 ? -1 : -2;
         }
 
         standard_input.at = 0;
@@ -122,15 +123,18 @@ static int64_t standard_input_read(char *into, int64_t most, FileError *error) {
         memcpy(into, standard_input.bytes + standard_input.at, (size_t)got);
         standard_input.at += got;
     } else {
-        got = file_read(file_standard(0), into, most, -1, error);
+        got = input_read(into, most, error);
     }
 
     mutex_unlock(&standard_input.lock);
     return got;
 }
 
-// A line of standard input without its line ending; none at the end of input.
+// A line of standard input without its line ending; none at the end of input,
+// and none, sable_file_error saying why, where reading it failed: what came
+// of the line before that is no whole one, and is dropped.
 SableString *sable_io_read_line(void) {
+    FileError *error = file_error_cleared();
     fflush(stdout);
     size_t capacity = 128;
     size_t length = 0;
@@ -142,7 +146,7 @@ SableString *sable_io_read_line(void) {
     int c;
     bool any = false;
     mutex_lock(&standard_input.lock);
-    while ((c = standard_input_byte()) >= 0) {
+    while ((c = standard_input_byte(error)) >= 0) {
         any = true;
         if (c == '\n') {
             break;
@@ -163,6 +167,11 @@ SableString *sable_io_read_line(void) {
     }
 
     mutex_unlock(&standard_input.lock);
+    if (c == -2) {
+        any = false;
+        length = 0;
+    }
+
     if (length > 0 && line[length - 1] == '\r') {
         length--;
     }
@@ -375,7 +384,8 @@ __attribute__((noinline)) SableArray *sable_backtrace_capture(void) {
 //
 // What the frames dropped held is leaked; what the runtime keeps of the
 // thread that they may have changed is put back: the accesses in progress,
-// how deep releases nest, the epoch pinned, the place a trap says. Under
+// how deep releases nest, the epoch pinned, the descriptions being written,
+// the plugins it was loading, the place a trap says. Under
 // WASI the closure is run and nothing caught (trap_report says so).
 SableArray *sable_panic_catch(void (*code)(void *), void *context) {
     PanicCatch point;
@@ -385,7 +395,11 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
     SableThread *thread = current_thread();
     point.release_nesting = thread->release_nesting;
     point.epoch_depth = thread->epoch_depth;
+    point.describing = describing_depth;
+    point.described_once = described_once.scopes;
     point.trap_site = sable_trap_site;
+    point.images = images_held();
+    point.registering_image = registering_image;
 #if SABLE_CAN_JUMP
     if (PLATFORM_JUMP_SET(point.place) == 0) {
         platform_jump_ready(point.place);
@@ -407,6 +421,14 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
         if (point.epoch_depth == 0) {
             __atomic_store_n(&thread->epoch_local, 0, __ATOMIC_RELEASE);
         }
+    }
+
+    describing_as_it_was(point.describing, point.described_once);
+
+    // Out of a plugin's start, or its globals' deinit.
+    if (images_held() > point.images) {
+        registering_image = point.registering_image;
+        images_restore(point.images);
     }
 
     sable_trap_site = point.trap_site;
@@ -594,7 +616,7 @@ int64_t sable_file_read_into(int64_t file, char *into, int64_t most, int64_t off
 int64_t sable_file_write(int64_t file, const SableArray *buffer, int64_t start, int64_t count, int64_t offset) {
     FileError *error = file_error_cleared();
     if (is_standard(file, 1)) {
-        fflush(stdout);
+        output_flush();
     } else if (is_standard(file, 2)) {
         fflush(stderr);
     }
@@ -637,7 +659,7 @@ static void file_request_run(BlockingJob *job) {
     if (request->writing) {
         FileError *error = file_error_cleared();
         if (is_standard(request->file, 1)) {
-            fflush(stdout);
+            output_flush();
         } else if (is_standard(request->file, 2)) {
             fflush(stderr);
         }
@@ -754,6 +776,8 @@ int64_t sable_file_standard(int64_t which) {
     return file_standard((int)which);
 }
 
+static void stream_leave(int which);
+
 // Standard output (1) or error (2) made the file, what C's stdio holds back
 // written first where it was: what it was, for sable_io_restore; 0 on
 // failure.
@@ -764,13 +788,13 @@ int64_t sable_io_redirect(int64_t which, int64_t file) {
         return 0;
     }
 
-    fflush(which == 1 ? stdout : stderr);
+    stream_leave((int)which);
     return stream_redirect((int)which, file, error);
 }
 
 // The stream put back as it was before sable_io_redirect gave 'saved'.
 bool sable_io_restore(int64_t which, int64_t saved) {
-    fflush(which == 1 ? stdout : stderr);
+    stream_leave((int)which);
     return stream_restore((int)which, saved, file_error_cleared());
 }
 
@@ -799,9 +823,51 @@ SableString *sable_file_canonical(const SableString *path) {
     return result;
 }
 
-// What stdio holds back for the stream (1 output, 2 error), written now.
+// What stdio holds back for the stream (1 output, 2 error), written now:
+// sable_file_error then says why where it could not be, or what was written
+// before could not.
 void sable_file_flush_standard(int64_t which) {
-    fflush(which == 2 ? stderr : stdout);
+    FileError *error = file_error_cleared();
+    FILE *stream = which == 2 ? stderr : stdout;
+    if (!(which == 2 ? fflush(stderr) == 0 : output_flush())) {
+        stream_failed(errno, error);
+    } else if (ferror(stream)) {
+        int before = which == 2 ? 0 : __atomic_load_n(&output_error, __ATOMIC_RELAXED);
+        stream_failed(before == 0 ? EIO : before, error);
+    }
+}
+
+// Before the stream is made another file's: what is held back is this one's,
+// and so is its failure.
+static void stream_leave(int which) {
+    if (which != 1) {
+        fflush(stderr);
+        return;
+    }
+
+    output_flush();
+    clearerr(stdout);
+}
+
+// As the program ends, all it had to do done: a standard output that did not
+// take what was written is said, and makes the status 1 where Process.exit
+// gave none but 0 (what main gave is not known here). Only in a program: a
+// library's end is not its host's.
+static void output_finish(void) {
+    if (saved_argv == NULL) {
+        return;
+    }
+
+    output_flush();
+    int code = __atomic_load_n(&output_error, __ATOMIC_RELAXED);
+    if (code == 0 && (!ferror(stdout) || stream_unheard(0))) {
+        return;
+    }
+
+    fprintf(stderr, "sable: standard output could not be written%s%s\n", code == 0 ? "" : ": ", code == 0 ? "" : strerror(code));
+    fflush(stderr);
+    terminal_restore();
+    _Exit(exiting_status == 0 ? 1 : exiting_status);
 }
 
 // ---- Mapped files ----------------------------------------------------------
@@ -991,6 +1057,10 @@ bool sable_os_version_at_least(int64_t major, int64_t minor, int64_t patch) {
 // physical memory in bytes, 3 the size of the vector registers its
 // '@vectorised' functions' builds run with (processor.c).
 int64_t sable_system_number(int64_t which) {
+    if (which == 4 || which == 5) {
+        return check_asked(which == 4 ? "SABLE_CHECK_SHARED" : "SABLE_CHECK_LEAKS");
+    }
+
     return which == 0 ? processor_count() : which == 1 ? page_size() : which == 2 ? physical_memory() : which == 3 ? processor_vector_bytes() : 0;
 }
 

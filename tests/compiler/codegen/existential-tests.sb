@@ -4096,3 +4096,401 @@ fn main() {
 //@ run: run -O2
 //@ env: SABLE_CHECK_LEAKS=1
 //@ agree: interpret
+//=== a-private-protocols-requirements-are-used-where-the-protocol-is
+// #1811: they were private to the protocol's own declaration.
+module Test
+
+private protocol Counted {
+    init(from n: Int)
+    var name: String { get }
+    var count: Int { get set }
+    fn one() -> Int
+    mutating fn grow()
+    static fn kind() -> String
+    subscript(_ i: Int) -> Int { get }
+}
+
+private struct Box: Counted {
+    var count: Int
+    init(from n: Int) { count = n }
+    var name: String => "box"
+    fn one() -> Int => 1
+    mutating fn grow() { count += 10 }
+    static fn kind() -> String => "Box"
+    subscript(_ i: Int) -> Int => count * i
+}
+
+private fn told(_ value: any Counted) -> String => "\(value.one()) \(value.name) \(value[2])"
+
+private fn grown<T: Counted>(_ value: inout T) -> String {
+    value.grow()
+    value.count += 1
+    let other = T(from: value.one())
+    return "\(value.name) \(value.count) \(T.kind()) \(other.count)"
+}
+
+struct Outer {
+    private protocol Inner {
+        var held: Int { get }
+        fn two() -> Int
+    }
+
+    private struct Own: Inner {
+        var held: Int = 4
+        fn two() -> Int => 2
+    }
+
+    private fn sum<T: Inner>(_ value: T) -> Int => value.two() + value.held
+
+    fn both() -> Int {
+        let any: any Inner = Own()
+        return sum(Own()) * 10 + any.two() + any.held
+    }
+}
+
+fn main() {
+    var box = Box(from: 3)
+    print(told(box))
+    print(grown(&box))
+    print(Outer().both())
+}
+//=== an-extensions-generic-method-is-called-on-an-existential-in-a-generic-requirement
+// #1789: it made the type no existential (S7005).
+module Test
+
+protocol Named {
+    fn name() -> String
+}
+
+struct Plain: Named {
+    fn name() -> String => "plain"
+}
+
+union Oops: Error {
+    Bad
+}
+
+protocol Store {
+    var tag: String { get set }
+    fn one<A: Named>(from: A) throws(Oops) -> String
+    fn move<A: Named, B: Named>(from: A, to: B) throws(Oops) -> String
+}
+
+extension Store {
+    fn again(_ from: some Named) throws(Oops) -> String => try one(from: from)
+
+    fn twice<N: Named>(_ from: N) throws(Oops) -> String => "\(try one(from: from)) \(tag)"
+
+    mutating fn rename(_ from: some Named) -> Int {
+        tag += from.name()
+        return tag.count
+    }
+}
+
+struct Inner: Store {
+    var tag: String
+    fn one<A: Named>(from: A) throws(Oops) -> String {
+        if from.name().isEmpty {
+            throw .Bad
+        }
+
+        return from.name()
+    }
+    fn move<A: Named, B: Named>(from: A, to: B) throws(Oops) -> String => from.name() + to.name()
+}
+
+struct Outer: Store {
+    var tag: String = "outer"
+    let inner: any Store
+
+    fn one<A: Named>(from: A) throws(Oops) -> String => try inner.one(from: from)
+
+    fn move<A: Named, B: Named>(from: A, to: B) throws(Oops) -> String {
+        let known = Plain()
+        var other = inner
+        let count = other.rename(to)
+        return "\(try inner.again(known)), \(try inner.again(from)), \(try inner.twice(to)), \(try inner.twice(known)), \(count) \(other.tag) \(inner.tag)"
+    }
+}
+
+struct Word: Named {
+    let text: String
+    fn name() -> String => text
+}
+
+fn main() {
+    let store: any Store = Outer(inner: Inner(tag: "inner"))
+    print((try? store.move(from: Plain(), to: Word(text: "a word"))) ?? "none")
+    print((try? store.move(from: Word(text: ""), to: Plain())) ?? "none")
+}
+//=== an-extensions-generic-method-is-called-on-an-existential-in-a-generic-requirement-optimised
+//@ source: an-extensions-generic-method-is-called-on-an-existential-in-a-generic-requirement
+//@ run: run -O2
+//=== a-field-and-a-global-are-set-to-a-call-of-an-alias
+// #1940: their type was left out, and only the type's own name gave it.
+module Test
+
+struct Pair<T, U> {
+    var a: T? = none
+    var b: U? = none
+    init() { }
+}
+
+alias IntFirst<U> = Pair<Int, U>
+alias Both = Pair<Int, Int>
+alias Again = Both
+
+struct Holder {
+    let one = Pair<Int, String>()
+    let two = Both()
+    var three = IntFirst<String>()
+    var four = Again()
+    static let shared = IntFirst<Bool>()
+}
+
+let plain = Both()
+let generic = IntFirst<String>()
+
+fn main() {
+    var holder = Holder()
+    holder.three.b = "set"
+    holder.four.a = 4
+    print("\(holder.one.b == none) \(holder.two.a == none) \(holder.three.b ?? "none") \(holder.four.a ?? 0)")
+    print("\(plain.b ?? 7) \(generic.b ?? "none") \(Holder.shared.b ?? true)")
+}
+//=== an-existentials-value-is-past-its-boxs-header-rounded-up-on-wasm32
+//@ run: dump ir -O0 --target wasm32-wasi --function Test.area
+//@ view: grep add i64|sub i64|and i64|select
+// #1863: the header is 12 bytes there, and a value aligned to 8 is at 16.
+module Test
+
+protocol Shape {
+    fn area() -> Int
+}
+
+struct Square: Shape {
+    var side: Int
+    fn area() -> Int => side * side
+}
+
+@inline(never)
+fn area(_ shape: any Shape) -> Int => shape.area()
+
+@main
+fn main() {
+    print(area(Square(side: 3)))
+}
+//=== a-description-of-the-programs-own-is-written-whole-through-existentials
+//@ run: run
+//@ agree: interpret
+// Twenty 'any P' deep: what the program's own Debug writes is not cut, nor
+// is a value's, which leads back to itself only through an object (#1860).
+module Test
+
+protocol Expr: Debug {
+    fn value() -> Int
+}
+
+struct Num: Expr {
+    var n: Int
+    fn value() -> Int => n
+    fn debugDescription() -> String => "\(n)"
+}
+
+struct Sum: Expr {
+    var left: any Expr
+    var right: any Expr
+    fn value() -> Int => left.value() + right.value()
+    fn debugDescription() -> String => "(\(left) + \(right))"
+}
+
+struct Plain {
+    var inner: (any Any)?
+}
+
+struct Box<T> {
+    var item: T
+}
+
+// Compiled once, as it calls itself for ever more types.
+fn nest<T>(_ value: T, _ depth: Int) {
+    if depth == 0 {
+        print("\(value) \(value:?)")
+        return
+    }
+
+    nest([value], depth - 1)
+}
+
+fn wrap<T>(_ value: T, _ depth: Int) {
+    if depth == 0 {
+        print("\(value)")
+        return
+    }
+
+    wrap(Box(item: value), depth - 1)
+}
+
+final class Link {
+    var next: (any Any)? = none
+}
+
+struct Shown: Debug {
+    var held: any Any
+    fn debugDescription() -> String => "<\(held)>"
+}
+
+@main
+fn main() {
+    var e: any Expr = Num(n: 1)
+    for i in 2...20 {
+        e = Sum(left: e, right: Num(n: i))
+    }
+
+    print(e.value())
+    print("\(e)")
+    print("\(e:?)")
+    print(e.debugDescription())
+
+    var plain = Plain(inner: 7)
+    for _ in 1..<12 {
+        plain = Plain(inner: plain)
+    }
+
+    print(plain)
+    nest(1, 10)
+    print([[[[[[[[[[1]]]]]]]]]])
+    wrap(1, 10)
+    let three = Box(item: Box(item: Box(item: 1)))
+    let six = Box(item: Box(item: Box(item: three)))
+    let nine = Box(item: Box(item: Box(item: six)))
+    print(Box(item: nine))
+
+    // Cycles through an existential, and through a description of the
+    // program's own besides, still end.
+    let link = Link()
+    link.next = Plain(inner: link)
+    print(link)
+    link.next = Shown(held: link)
+    print(link)
+    link.next = none
+}
+//=== a-description-of-the-programs-own-is-written-whole-through-existentials-optimised
+//@ source: a-description-of-the-programs-own-is-written-whole-through-existentials
+//@ run: run -O3
+//=== panics-caught-in-descriptions-leave-the-next-one-whole
+//@ run: run
+//@ env: SABLE_CHECK_LEAKS=0
+//@ agree: interpret
+// A caught panic puts back how deep the thread was in descriptions: after
+// eight, each object was '...' (#1861).
+module Test
+
+import Sable.Diagnostics
+
+struct Bad: Debug {
+    var n: Int
+    fn debugDescription() -> String {
+        fatalError("bad")
+    }
+}
+
+final class Holder {
+    var held: any Any
+    init(_ held: any Any) { self.held = held }
+}
+
+struct Good: Debug {
+    var n: Int
+    fn debugDescription() -> String => "good \(n)"
+}
+
+fn text(_ v: any Any) -> String => "\(v)"
+
+@main
+fn main() {
+    var caught = 0
+    for i in 0..<10 {
+        do {
+            print(try Task.catchingPanic { text(Holder(Bad(n: i))) })
+        } catch {
+            caught += 1
+        }
+    }
+
+    print(caught)
+    print(text(Good(n: 3)))
+    print(text(Holder(Good(n: 4))))
+    print(text(4))
+}
+//=== an-existentials-value-is-where-its-box-has-it
+//@ run: run
+// #1863, as wasi-tests.sb has it for wasm32.
+module Main
+
+protocol Shape {
+    fn area() -> F64
+    mutating fn grow()
+}
+
+struct Square: Shape {
+    var side: Int
+    fn area() -> F64 => F64(side * side)
+    mutating fn grow() { side += 1 }
+}
+
+struct Circle: Shape {
+    var radius: F64
+    fn area() -> F64 => 3.0 * radius * radius
+    mutating fn grow() { radius += 0.5 }
+}
+
+struct Rect: Shape {
+    var a: I32
+    var b: I32
+    fn area() -> F64 => F64(Int(a) * Int(b))
+    mutating fn grow() { a += 1 }
+}
+
+fn made(_ n: Int) -> any Shape {
+    if n == 0 {
+        return Square(side: 3)
+    }
+
+    if n == 1 {
+        return Circle(radius: 1.5)
+    }
+
+    return Rect(a: 2, b: 5)
+}
+
+// Compiled once, as what a call through an existential reaches is.
+protocol Asker {
+    fn holds<T: Shape>(_ value: any Shape, _ type: T.Type) -> Bool
+    fn area<T: Shape>(_ value: any Shape, or other: T) -> F64
+}
+
+struct Plain: Asker {
+    fn holds<T: Shape>(_ value: any Shape, _ type: T.Type) -> Bool => (value as? T) != none
+
+    fn area<T: Shape>(_ value: any Shape, or other: T) -> F64 {
+        if let found = value as? T {
+            return found.area()
+        }
+
+        return other.area() * -1.0
+    }
+}
+
+@main
+fn main() {
+    let asker: any Asker = Plain()
+    for n in 0..<3 {
+        let first = made(n)
+        var shape = first
+        shape.grow()
+        print("\(first.area()) \(shape.area())")
+        print("\(asker.holds(shape, Square.self)) \(asker.holds(shape, Circle.self)) \(asker.holds(shape, Rect.self))")
+        print("\(asker.area(shape, or: Square(side: 1))) \(asker.area(shape, or: Circle(radius: 1))) \(asker.area(shape, or: Rect(a: 1, b: 1)))")
+    }
+}

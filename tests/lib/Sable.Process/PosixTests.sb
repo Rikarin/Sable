@@ -1,0 +1,172 @@
+module PosixTests
+
+// What Sable.Process does on Linux and macOS where the system refuses it
+// something, or makes it wait, tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Process
+
+#if !os(windows) && !os(wasi)
+
+import ProcessSupport
+import Sable.Concurrency
+import Sable.IO
+import Sable.Interop
+import Sable.Process
+import Sable.Testing
+import Sable.Time
+
+// The interpreter has no program to run again.
+fn interpreted() -> Bool {
+    return Runtime.executablePath().isEmpty
+}
+
+/// Whether this is the test run again as a program of its own.
+fn isTheProgram() -> Bool {
+    return Runtime.environment("SABLE_TEST_AGAIN") != none
+}
+
+// ---- Another user's child ------------------------------------------------------
+
+@extern("c", "setuid")
+unsafe fn setUser(_ id: U32) -> CInt
+
+// A child of root's, started by this program while it was root itself: no
+// other user may signal it (#1967).
+@test(timeout: .minutes(1), skip(if: interpreted(), "no program to run again: the interpreter"))
+fn aChildOfAnotherUsersIsNotSignalled() async throws {
+    if isTheProgram() {
+        let child = try Command("cat").stdin(.Piped).stdout(.Null).spawn()
+        unsafe {
+            require(setUser(65534) == 0)
+        }
+
+        let refused = ProcessError.PermissionDenied(program: "the process \(child.id)").description()
+        expectThrows(saying: refused) { _ = try child.signal(.Terminate) }
+        expectThrows(saying: refused) { _ = try child.signal(.Kill) }
+        expectThrows(saying: ProcessError.Unsupported.description()) { _ = try child.signal(.Other(number: 999)) }
+        expect(!child.kill())
+        expect(!child.kill(tree: true))
+        expect(child.tryWait() == none)
+        child.stdin!.close()
+        expect(try await child.wait() == ExitStatus(code: 0))
+        return
+    }
+
+    let me = [Runtime.executablePath(), "--run-test", "PosixTests.aChildOfAnotherUsersIsNotSignalled"]
+    var command = Command("env").arguments(["SABLE_TEST_AGAIN=1"]).arguments(me)
+    if (try await Command("id").argument("-u").output()).output.trimmed() != "0" {
+        let may = try? await Command("sudo").arguments(["-n", "true"]).output()
+        try skip(if: !(may?.succeeded ?? false), "only root, or who may use sudo without a password, has a child of another user's")
+        command = Command("sudo").arguments(["-n", "env", "SABLE_TEST_AGAIN=1"]).arguments(me)
+    }
+
+    let done = try await command.output()
+    expect(done.succeeded, done.errors)
+}
+
+// ---- No more files to open --------------------------------------------------------
+
+@extern("c", "setrlimit")
+unsafe fn setLimit(_ which: CInt, _ limit: Int) -> CInt
+
+// The most files this program may have open: fewer than it has, no more are.
+fn limitFiles(to most: Int) {
+    #if os(linux)
+    let files: CInt = 7
+    #else
+    let files: CInt = 8
+    #endif
+    var limit = [U64(most), 256]
+    let done = limit.withMutablePointer { start in
+        unsafe {
+            return setLimit(files, start.address)
+        }
+    }
+
+    require(done == 0)
+}
+
+@MainActor
+fn endOnMain(_ child: Child) async -> Bool {
+    return child.kill()
+}
+
+// A wait with nothing to be told by suspends all the same, and the main
+// actor's other tasks run: here the one that ends the child (#1969). The
+// child has no pipes, so that the wait is the first to need the reactor.
+@MainActor
+@test(timeout: .minutes(1), skip(if: interpreted(), "no program to run again: the interpreter"))
+fn aWaitWithNoDescriptorLeftLetsOthersRun() async throws {
+    if isTheProgram() {
+        let child = try Command("sleep").argument("600").spawn()
+        limitFiles(to: 0)
+        let ending = Task.spawn { await endOnMain(child) }
+        let status = try await child.wait()
+        limitFiles(to: 256)
+        expect(await ending.value)
+        expect(status == ExitStatus(signal: .Kill))
+        return
+    }
+
+    let done = try await Command(Runtime.executablePath())
+        .arguments(["--run-test", "PosixTests.aWaitWithNoDescriptorLeftLetsOthersRun"])
+        .environment("SABLE_TEST_AGAIN", "1")
+        .output()
+    expect(done.succeeded, done.errors)
+}
+
+// ---- A FIFO's two ends --------------------------------------------------------------
+
+// Its reader's start waits for a writer, and does not keep the writer from
+// being started on another thread (#1970).
+@test(timeout: .minutes(1))
+fn aReaderAndAWriterOfOneFifoAreStartedByTwoThreads(files: TemporaryFiles) async throws {
+    let fifo = files.path("fifo")
+    require(try await Command("mkfifo").argument(fifo).status().success)
+    let reading = Task.spawn { () async in
+        let child = await Task.blocking { try! Command("sort").stdin(.File(path: fifo)).stdout(.Piped).spawn() }
+        let sorted = try! await child.stdout!.readText()
+        require(try! await child.wait().success)
+        return sorted
+    }
+
+    let writing = Task.spawn { () async in
+        let child = await Task.blocking { try! sh("echo b; echo a").stdout(.File(path: fifo)).spawn() }
+        return try! await child.wait().success
+    }
+
+    expect(await writing.value)
+    assertEqual(await reading.value, "a\nb\n")
+}
+
+// ---- A program whose file is gone -------------------------------------------------
+
+// Linux marks the path of one " (deleted)", which is no part of it (#1965),
+// but may be of another's.
+@test(skip(if: interpreted() || Platform.os != "linux", "macOS gives no path for a file that is gone"))
+fn aProgramRemovedAsItRunsHasThePathItHad(files: TemporaryFiles) async throws {
+    if isTheProgram() {
+        while try! Console.readLine() != none { }
+
+        return
+    }
+
+    let kept = files.path("kept (deleted)")
+    for path in [files.path("copied"), kept] {
+        try File.copy(from: Runtime.executablePath(), to: path)
+        let child = try Command(path)
+            .arguments(["--run-test", "PosixTests.aProgramRemovedAsItRunsHasThePathItHad"])
+            .environment("SABLE_TEST_AGAIN", "1")
+            .stdin(.Piped)
+            .stdout(.Null)
+            .spawn()
+        if path != kept {
+            try File.remove(path)
+        }
+
+        assertEqual(require(try Process.find(id: child.id)).executablePath, path)
+        child.stdin!.close()
+        require(try await child.wait().success)
+    }
+}
+
+#endif

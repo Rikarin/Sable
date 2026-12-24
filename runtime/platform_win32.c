@@ -100,23 +100,36 @@ static wchar_t *to_wide_path(const char *bytes) {
     return whole;
 }
 
-static char *from_wide(const wchar_t *wide) {
+// NULL where there is no memory: for a trap's report, which may be of that.
+static char *from_wide_if_room(const wchar_t *wide) {
     char *bytes = malloc(wide_to_wtf8((const uint16_t *)wide, NULL));
+    if (bytes != NULL) {
+        wide_to_wtf8((const uint16_t *)wide, bytes);
+    }
+
+    return bytes;
+}
+
+static char *from_wide(const wchar_t *wide) {
+    char *bytes = from_wide_if_room(wide);
     if (bytes == NULL) {
         sable_trap("out of memory");
     }
 
-    wide_to_wtf8((const uint16_t *)wide, bytes);
     return bytes;
 }
 
+#include "platform_streams_win32.c"
+
 // Standard streams pass bytes through as they are, as on POSIX: no '\n'
-// written as "\r\n", none read back. A console shows them as UTF-8.
+// written as "\r\n", none read back. A console shows them as UTF-8, whatever
+// its code page.
 static void streams_start(void) {
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
-    SetConsoleOutputCP(CP_UTF8);
+    console_look(1);
+    console_look(2);
 }
 
 // ---- Traps -------------------------------------------------------------------
@@ -136,7 +149,7 @@ __attribute__((noinline)) static int capture_frames(void **frames, int capacity)
 // function holding the address starts at it. A function with no unwind
 // information (one that calls nothing and keeps nothing on the stack) cannot
 // be told from the function before it, so is named by none.
-static bool symbol_holds(const SYMBOL_INFO *symbol, const char *at) {
+static bool symbol_holds(const SYMBOL_INFOW *symbol, const char *at) {
     DWORD64 address = (DWORD64)(uintptr_t)at;
     if (symbol->Size > 0) {
         return address >= symbol->Address && address - symbol->Address < symbol->Size;
@@ -151,29 +164,80 @@ static bool symbol_holds(const SYMBOL_INFO *symbol, const char *at) {
 #endif
 }
 
+// The path of an image's file, the program's for NULL, however long: in
+// memory the caller frees, or NULL.
+static wchar_t *module_path(HMODULE module) {
+    for (DWORD size = MAX_PATH;; size *= 2) {
+        wchar_t *path = malloc((size_t)size * sizeof(wchar_t));
+        DWORD length = path == NULL ? 0 : GetModuleFileNameW(module, path, size);
+        if (length > 0 && length < size) {
+            return path;
+        }
+
+        free(path);
+        if (length == 0) {
+            return NULL;
+        }
+    }
+}
+
+// What is after the last separator of a path.
+static const char *path_file(const char *path) {
+    const char *file = path;
+    for (const char *c = path; *c != '\0'; c++) {
+        if (*c == '\\' || *c == '/') {
+            file = c + 1;
+        }
+    }
+
+    return file;
+}
+
 // A frame no symbol names: the file of the image it is in and its offset
 // there ('program.exe + 0x1a2b'), which a debugger or a symbolizer given the
 // image's PDB turns into a function; its address where no image holds it.
 static void name_frame_unnamed(void *frame, char *text, size_t size) {
     HMODULE module = NULL;
-    char path[MAX_PATH];
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)frame, &module)
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)frame, &module)
         && module != NULL) {
-        DWORD length = GetModuleFileNameA(module, path, MAX_PATH);
-        if (length > 0 && length < MAX_PATH) {
-            const char *file = path;
-            for (const char *c = path; *c != '\0'; c++) {
-                if (*c == '\\' || *c == '/') {
-                    file = c + 1;
-                }
-            }
-
-            snprintf(text, size, "%s + 0x%llx", file, (unsigned long long)((const char *)frame - (const char *)module));
+        wchar_t *wide = module_path(module);
+        char *path = wide == NULL ? NULL : from_wide_if_room(wide);
+        free(wide);
+        if (path != NULL) {
+            snprintf(text, size, "%s + 0x%llx", path_file(path), (unsigned long long)((const char *)frame - (const char *)module));
+            free(path);
             return;
         }
     }
 
     snprintf(text, size, "%p", frame);
+}
+
+// Where DbgHelp looks for a PDB, in memory the caller frees, or NULL for its
+// own path. The program names its PDB by its file name alone (/PDBALTPATH, so
+// that a build is the same bytes wherever it is made, #686), and that path is
+// the working directory and _NT_SYMBOL_PATH: the program's directory goes
+// first, so that a program run from elsewhere still finds the PDB beside it.
+static wchar_t *symbol_path(void) {
+    wchar_t *program = module_path(NULL);
+    size_t length = program == NULL ? 0 : wcslen(program);
+    while (length > 0 && program[length - 1] != L'\\' && program[length - 1] != L'/') {
+        length--;
+    }
+
+    wchar_t *search = NULL;
+    if (length > 0) {
+        program[length - 1] = L'\0';
+        const wchar_t *more = _wgetenv(L"_NT_SYMBOL_PATH");
+        size_t room = length + 4 + (more == NULL ? 0 : wcslen(more));
+        search = malloc(room * sizeof(wchar_t));
+        if (search != NULL) {
+            _snwprintf(search, room, more == NULL ? L"%ls;." : L"%ls;.;%ls", program, more);
+        }
+    }
+
+    free(program);
+    return search;
 }
 
 // A frame as 'sable.Module.function at file:line' where the PDB has its
@@ -191,65 +255,40 @@ static void name_frame(void *frame, char *text, size_t size) {
     if (!started) {
         started = true;
         SymSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
-        // The program names its PDB by its file name alone (/PDBALTPATH,
-        // so that a build is the same bytes wherever it is made, #686),
-        // and DbgHelp's own path is the working directory and
-        // _NT_SYMBOL_PATH: the program's directory goes first, so that a
-        // program run from elsewhere still finds the PDB beside it.
-        char search[MAX_PATH * 2 + 4];
-        DWORD length = GetModuleFileNameA(NULL, search, MAX_PATH);
-        while (length > 0 && search[length - 1] != '\\' && search[length - 1] != '/') {
-            length--;
-        }
-
-        const char *path = NULL;
-        if (length > 0 && length < MAX_PATH) {
-            search[length - 1] = '\0';
-            const char *more = getenv("_NT_SYMBOL_PATH");
-            if (more != NULL && strlen(more) < MAX_PATH) {
-                snprintf(search + length - 1, sizeof search - (length - 1), ";.;%s", more);
-            } else {
-                snprintf(search + length - 1, sizeof search - (length - 1), ";.");
-            }
-
-            path = search;
-        }
-
-        symbols = SymInitialize(process, path, TRUE) != FALSE;
+        wchar_t *path = symbol_path();
+        symbols = SymInitializeW(process, path, TRUE) != FALSE;
+        free(path);
     }
 
     union {
-        SYMBOL_INFO info;
-        char space[sizeof(SYMBOL_INFO) + 512];
+        SYMBOL_INFOW info;
+        char space[sizeof(SYMBOL_INFOW) + 512 * sizeof(WCHAR)];
     } symbol;
     memset(&symbol, 0, sizeof symbol);
-    symbol.info.SizeOfStruct = sizeof(SYMBOL_INFO);
+    symbol.info.SizeOfStruct = sizeof(SYMBOL_INFOW);
     symbol.info.MaxNameLen = 512;
     DWORD64 offset = 0;
     const char *at = (const char *)frame - 1;
-    IMAGEHLP_LINE64 line;
+    IMAGEHLP_LINEW64 line;
     memset(&line, 0, sizeof line);
     line.SizeOfStruct = sizeof line;
     DWORD displacement = 0;
-    if (symbols && SymFromAddr(process, (DWORD64)(uintptr_t)at, &offset, &symbol.info) && symbol_holds(&symbol.info, at)) {
+    if (symbols && SymFromAddrW(process, (DWORD64)(uintptr_t)at, &offset, &symbol.info) && symbol_holds(&symbol.info, at)) {
         char demangled[300];
-        const char *name = symbol_demangle(symbol.info.Name, demangled, sizeof demangled);
-        if (SymGetLineFromAddr64(process, (DWORD64)(uintptr_t)at, &displacement, &line) && line.FileName != NULL && line.LineNumber != 0) {
+        char *mangled = from_wide_if_room(symbol.info.Name);
+        const char *name = mangled == NULL ? "?" : symbol_demangle(mangled, demangled, sizeof demangled);
+        if (SymGetLineFromAddrW64(process, (DWORD64)(uintptr_t)at, &displacement, &line) && line.FileName != NULL && line.LineNumber != 0) {
             // A file's absolute path by its name, as the trap's own place
             // gives it; a relative one (the library's) as it is.
-            const char *file = line.FileName;
-            if (file[0] == '\\' || file[0] == '/' || (file[0] != '\0' && file[1] == ':')) {
-                for (const char *c = line.FileName; *c != '\0'; c++) {
-                    if (*c == '\\' || *c == '/') {
-                        file = c + 1;
-                    }
-                }
-            }
-
-            snprintf(text, size, "%s at %s:%lu", name, file, (unsigned long)line.LineNumber);
+            char *path = from_wide_if_room(line.FileName);
+            bool absolute = path != NULL && (path[0] == '\\' || path[0] == '/' || (path[0] != '\0' && path[1] == ':'));
+            snprintf(text, size, "%s at %s:%lu", name, path == NULL ? "?" : absolute ? path_file(path) : path, (unsigned long)line.LineNumber);
+            free(path);
         } else {
             snprintf(text, size, "%s + %lld", name, (long long)offset + 1);
         }
+
+        free(mangled);
     } else {
         // DbgHelp was told of the images there were as it started: one a
         // session loaded since is named by the session (session.c).
@@ -941,7 +980,15 @@ static void platform_at_thread_exit(void *value) {
 
 // ---- Libraries ---------------------------------------------------------------
 
+// What the system says of an error. Some of its messages have a place for a
+// file's name, '%1', which the caller says itself: 'the file' is put there.
+// The one a file that is no library gives, '%1 is not a valid Win32
+// application.', is said better here.
 static char *windows_error(DWORD code) {
+    if (code == ERROR_BAD_EXE_FORMAT) {
+        return strdup("it is not a library for this processor");
+    }
+
     wchar_t *text = NULL;
     DWORD length = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
         NULL, code, 0, (wchar_t *)&text, 0, NULL);
@@ -955,7 +1002,27 @@ static char *windows_error(DWORD code) {
         return strdup(number);
     }
 
-    char *message = from_wide(text);
+    // 'the file' for each place, four times as long as it.
+    static const wchar_t file[] = L"the file";
+    wchar_t *named = malloc(((size_t)length * 4 + 1) * sizeof *named);
+    if (named == NULL) {
+        sable_trap("out of memory");
+    }
+
+    size_t written = 0;
+    for (DWORD i = 0; i < length; i++) {
+        if (text[i] == L'%' && text[i + 1] >= L'1' && text[i + 1] <= L'9') {
+            memcpy(named + written, file, sizeof file - sizeof *file);
+            written += sizeof file / sizeof *file - 1;
+            i++;
+        } else {
+            named[written++] = text[i];
+        }
+    }
+
+    named[written] = L'\0';
+    char *message = from_wide(named);
+    free(named);
     LocalFree(text);
     return message;
 }
@@ -2220,22 +2287,10 @@ static int64_t process_id(void) {
 static char *executable_path(int argc, char **argv) {
     (void)argc;
     (void)argv;
-    for (DWORD size = MAX_PATH;; size *= 2) {
-        wchar_t *path = malloc((size_t)size * sizeof(wchar_t));
-        DWORD length = GetModuleFileNameW(NULL, path, size);
-        if (length == 0) {
-            free(path);
-            return NULL;
-        }
-
-        if (length < size) {
-            char *result = from_wide(path);
-            free(path);
-            return result;
-        }
-
-        free(path);
-    }
+    wchar_t *path = module_path(NULL);
+    char *result = path == NULL ? NULL : from_wide(path);
+    free(path);
+    return result;
 }
 
 // ---- Randomness ----------------------------------------------------------
@@ -2411,6 +2466,17 @@ static int64_t file_write(PlatformFile file, const void *from, int64_t count, in
     DWORD wanted = count > 0x40000000 ? 0x40000000 : (DWORD)count;
     DWORD put = 0;
     OVERLAPPED at = { 0 };
+    for (int which = 1; which < 3 && offset < 0; which++) {
+        if (__atomic_load_n(&console_streams[which].console, __ATOMIC_RELAXED) && file == file_standard(which)) {
+            if (!console_show(which, from, wanted)) {
+                file_failed(error);
+                return -1;
+            }
+
+            return (int64_t)wanted;
+        }
+    }
+
     if (offset >= 0) {
         at.Offset = (DWORD)((uint64_t)offset & 0xFFFFFFFF);
         at.OffsetHigh = (DWORD)((uint64_t)offset >> 32);
@@ -2545,26 +2611,30 @@ static PlatformFile file_standard(int which) {
     return (PlatformFile)(intptr_t)GetStdHandle(id);
 }
 
-// What a standard stream was: the C library's descriptor of it, kept, and
-// the system's handle.
-typedef struct SavedStream {
-    int descriptor;
-    HANDLE handle;
-} SavedStream;
+static void stream_failed(int code, FileError *error) {
+    errno = code;
+    descriptor_failed(error);
+}
 
-// The stream's C descriptor made one of the file's own handle, and the
-// system's standard handle that one, which a program started then inherits.
+// A pipe's reader gone is said in more than one way.
+static bool stream_unheard(int code) {
+    return code == EPIPE || _fileno(stdout) < 0 || GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_PIPE;
+}
+
+// The system's standard handle made the C descriptor's own: what a program
+// started from then on inherits, and Console.standardOutput writes to.
+static void stream_handle_set(int which) {
+    SetStdHandle(which == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(which));
+    console_look(which);
+}
+
+// The stream's C descriptor made one of the file's own handle. What it was:
+// a copy of the descriptor, kept, and one more, so as not to be 0. (Its
+// handle is not kept: _dup2 closes it, and its number may be another
+// file's by the time the stream is put back, #1905.)
 static int64_t stream_redirect(int which, PlatformFile file, FileError *error) {
-    DWORD id = which == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE;
-    SavedStream *saved = malloc(sizeof *saved);
-    if (saved == NULL) {
-        sable_trap("out of memory");
-    }
-
-    saved->handle = GetStdHandle(id);
-    saved->descriptor = descriptor_duplicate(which, error);
-    if (saved->descriptor < 0) {
-        free(saved);
+    int saved = descriptor_duplicate(which, error);
+    if (saved < 0) {
         return 0;
     }
 
@@ -2573,8 +2643,7 @@ static int64_t stream_redirect(int which, PlatformFile file, FileError *error) {
     if (!DuplicateHandle(GetCurrentProcess(), (HANDLE)(intptr_t)file, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)
         || (descriptor = _open_osfhandle((intptr_t)copy, _O_BINARY)) < 0) {
         file_failed(error);
-        _close(saved->descriptor);
-        free(saved);
+        _close(saved);
         return 0;
     }
 
@@ -2582,29 +2651,30 @@ static int64_t stream_redirect(int which, PlatformFile file, FileError *error) {
     _close(descriptor);
     if (!made) {
         descriptor_failed(error);
-        _close(saved->descriptor);
-        free(saved);
+        _close(saved);
         return 0;
     }
 
     _setmode(which, _O_BINARY);
-    SetStdHandle(id, (HANDLE)_get_osfhandle(which));
-    return (int64_t)(intptr_t)saved;
+    stream_handle_set(which);
+    return (int64_t)saved + 1;
 }
 
 static bool stream_restore(int which, int64_t saved, FileError *error) {
-    SavedStream *was = (SavedStream *)(intptr_t)saved;
-    bool made = _dup2(was->descriptor, which) == 0;
-    if (!made) {
+    int was = (int)(saved - 1);
+    bool made = _dup2(was, which) == 0;
+    if (made) {
+        _setmode(which, _O_BINARY);
+        stream_handle_set(which);
+    } else {
         descriptor_failed(error);
     }
 
-    _setmode(which, _O_BINARY);
-    SetStdHandle(which == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE, was->handle);
-    _close(was->descriptor);
-    free(was);
+    _close(was);
     return made;
 }
+
+#include "platform_console_win32.c"
 
 static char *file_canonical(const char *name, FileError *error) {
     wchar_t *wide = to_wide_path(name);

@@ -8,11 +8,16 @@ static bool is_file(const wchar_t *name) {
     return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
-// 'name' as it is, or with '.exe' or '.com' after it: the first that is a file.
-static wchar_t *with_extension(const wchar_t *name) {
+// Which names of a program's file are looked for: the one given, or that with
+// the extension Windows gives a program after it.
+enum { NAME_AS_GIVEN = 1, NAME_WITH_EXTENSION = 2 };
+
+// 'name' as it is, or with '.exe' or '.com' after it, as 'names' says: the
+// first that is a file.
+static wchar_t *with_extension(const wchar_t *name, int names) {
     static const wchar_t *const extensions[] = { L"", L".exe", L".com" };
     size_t length = wcslen(name);
-    for (size_t i = 0; i < sizeof extensions / sizeof *extensions; i++) {
+    for (size_t i = names & NAME_AS_GIVEN ? 0 : 1; i < (names & NAME_WITH_EXTENSION ? 3 : 1); i++) {
         size_t extra = wcslen(extensions[i]);
         wchar_t *candidate = malloc((length + extra + 1) * sizeof(wchar_t));
         memcpy(candidate, name, length * sizeof(wchar_t));
@@ -27,14 +32,42 @@ static wchar_t *with_extension(const wchar_t *name) {
     return NULL;
 }
 
+// The first file of the name, as 'names' says, in the directories of 'path'.
+static wchar_t *find_on_path(const wchar_t *path, const wchar_t *wide, int names) {
+    size_t name_length = wcslen(wide);
+    wchar_t *found = NULL;
+    for (const wchar_t *entry = path; found == NULL && *entry != L'\0';) {
+        const wchar_t *end = wcschr(entry, L';');
+        size_t length = end == NULL ? wcslen(entry) : (size_t)(end - entry);
+        if (length > 0) {
+            wchar_t *candidate = malloc((length + name_length + 2) * sizeof(wchar_t));
+            memcpy(candidate, entry, length * sizeof(wchar_t));
+            candidate[length] = L'\\';
+            memcpy(candidate + length + 1, wide, (name_length + 1) * sizeof(wchar_t));
+            found = with_extension(candidate, names);
+            free(candidate);
+        }
+
+        if (end == NULL) {
+            break;
+        }
+
+        entry = end + 1;
+    }
+
+    return found;
+}
+
 // The program's path: the name itself when it holds a path, else the first
 // program of that name on PATH — as POSIX finds one, but with the extension
-// Windows gives a program, which the name may leave out. NULL when there is
-// none.
+// Windows gives a program, which the name may leave out. A name with none is
+// looked for with one in every directory first, as CreateProcess does: a file
+// of the bare name is seldom a program, but a shell's script that stands
+// beside one or before it (#1958). NULL when there is none.
 static wchar_t *find_program(const char *name) {
     wchar_t *wide = to_wide(name);
     if (strpbrk(name, "/\\:") != NULL) {
-        wchar_t *found = with_extension(wide);
+        wchar_t *found = with_extension(wide, NAME_AS_GIVEN | NAME_WITH_EXTENSION);
         free(wide);
         return found;
     }
@@ -47,25 +80,14 @@ static wchar_t *find_program(const char *name) {
 
     wchar_t *path = malloc((size_t)size * sizeof(wchar_t));
     GetEnvironmentVariableW(L"PATH", path, size);
-    size_t name_length = wcslen(wide);
-    wchar_t *found = NULL;
-    for (wchar_t *entry = path; found == NULL && *entry != L'\0';) {
-        wchar_t *end = wcschr(entry, L';');
-        size_t length = end == NULL ? wcslen(entry) : (size_t)(end - entry);
-        if (length > 0) {
-            wchar_t *candidate = malloc((length + name_length + 2) * sizeof(wchar_t));
-            memcpy(candidate, entry, length * sizeof(wchar_t));
-            candidate[length] = L'\\';
-            memcpy(candidate + length + 1, wide, (name_length + 1) * sizeof(wchar_t));
-            found = with_extension(candidate);
-            free(candidate);
+    wchar_t *found;
+    if (strchr(name, '.') != NULL) {
+        found = find_on_path(path, wide, NAME_AS_GIVEN | NAME_WITH_EXTENSION);
+    } else {
+        found = find_on_path(path, wide, NAME_WITH_EXTENSION);
+        if (found == NULL) {
+            found = find_on_path(path, wide, NAME_AS_GIVEN);
         }
-
-        if (end == NULL) {
-            break;
-        }
-
-        entry = end + 1;
     }
 
     free(path);
@@ -131,6 +153,7 @@ typedef struct WinPipe {
     HANDLE handle; // NULL once closed
     HANDLE event;  // reset by the wait it wakes; each operation's
     HANDLE wait;   // the thread pool's, while watched
+    bool ends;     // 'handle' is a process's (process_end), and no pipe
     void *key;
     bool reads;
     bool pending; // an operation is begun, and not heard of since
@@ -174,6 +197,7 @@ static WinPipe *pipe_make(HANDLE handle, bool reads) {
     pipe->length = pipe->used = 0;
     pipe->lines = 0;
     pipe->wait = NULL;
+    pipe->ends = false;
     ReleaseSRWLockExclusive(&pipe->lock);
     return pipe;
 }
@@ -311,6 +335,11 @@ static VOID CALLBACK pipe_signalled(PVOID context, BOOLEAN timed_out) {
 static bool pipe_watch(PlatformPipe which, void *key) {
     WinPipe *pipe = (WinPipe *)which;
     pipe->key = key;
+    if (pipe->ends) {
+        // Told once: a process that has ended stays so.
+        return RegisterWaitForSingleObject(&pipe->wait, pipe->handle, pipe_signalled, pipe, INFINITE, WT_EXECUTEONLYONCE) != FALSE;
+    }
+
     return RegisterWaitForSingleObject(&pipe->wait, pipe->event, pipe_signalled, pipe, INFINITE, WT_EXECUTEDEFAULT) != FALSE;
 }
 
@@ -481,21 +510,27 @@ static wchar_t *environment_block(char **environment) {
 }
 
 // The processors' ids, with ',' between, as the mask of the process's
-// processor group: 0 for an id that is none, or past the group's 64.
+// processor group, those the machine has of them, as sched_setaffinity takes
+// a set: the system refuses a mask with another (#1960). 0 for none, or an id
+// that is no number.
 static DWORD_PTR processor_mask(const char *ids) {
     DWORD_PTR mask = 0;
     while (*ids != '\0') {
         char *end;
         long id = strtol(ids, &end, 10);
-        if (end == ids || id < 0 || id >= (long)(8 * sizeof mask) || (*end != ',' && *end != '\0')) {
+        if (end == ids || id < 0 || (*end != ',' && *end != '\0')) {
             return 0;
         }
 
-        mask |= (DWORD_PTR)1 << id;
+        if (id < (long)(8 * sizeof mask)) {
+            mask |= (DWORD_PTR)1 << id;
+        }
+
         ids = *end == ',' ? end + 1 : end;
     }
 
-    return mask;
+    DWORD_PTR own, machine;
+    return GetProcessAffinityMask(GetCurrentProcess(), &own, &machine) && machine != 0 ? mask & machine : mask;
 }
 
 // Sable.Concurrency's ThreadPriority's classes, Lowest to Highest.
@@ -805,27 +840,30 @@ static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signa
     *code = (int64_t)ended;
     *signal = 0;
     CloseHandle(process->process);
-    // Closed, not ended: what the program started and left runs on.
+    process->process = NULL;
+}
+
+// The job closed, not ended: it has no limit that ends what is in it.
+static void process_let_go(PlatformProcess *process) {
     if (process->job != NULL) {
         CloseHandle(process->job);
+        process->job = NULL;
     }
-
-    process->process = process->job = NULL;
 }
 
 // Windows has no signals: what SIGKILL and SIGTERM do, done as it can be.
-static bool process_signal(const PlatformProcess *process, int signal) {
+static int process_signal(const PlatformProcess *process, int signal) {
     if (signal != 9 && signal != 15) {
-        return false;
+        return 3;
     }
 
     // Refused for one that has ended, and is not yet reaped: as on POSIX, done.
-    return TerminateProcess(process->process, 1) || WaitForSingleObject(process->process, 0) == WAIT_OBJECT_0;
+    return TerminateProcess(process->process, 1) || WaitForSingleObject(process->process, 0) == WAIT_OBJECT_0 ? 0 : 2;
 }
 
-static bool process_kill_tree(const PlatformProcess *process) {
+static int process_kill_tree(const PlatformProcess *process) {
     if (process->job != NULL) {
-        return TerminateJobObject(process->job, 1) != FALSE;
+        return TerminateJobObject(process->job, 1) ? 0 : 2;
     }
 
     return process_signal(process, 9);
@@ -883,18 +921,22 @@ _Noreturn static void process_end_killed(bool tree) {
     }
 }
 
-// Its group is its job's: what it started, and they did. Once it has been
-// reaped, its job is let go, and none is left to signal.
+// Its group is its job's: it, what it started, and they did, those that run
+// after it has ended too.
 static int process_signal_group(const PlatformProcess *process, int signal) {
     if (signal != 9 && signal != 15) {
         return 3;
     }
 
     if (process->process == NULL) {
-        return 1;
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION told;
+        if (process->job == NULL
+            || (QueryInformationJobObject(process->job, JobObjectBasicAccountingInformation, &told, sizeof told, NULL) && told.ActiveProcesses == 0)) {
+            return 1;
+        }
     }
 
-    return process_kill_tree(process) ? 0 : 2;
+    return process_kill_tree(process);
 }
 
 // Whether an application opens the file, URL or directory by the verb (NULL
@@ -1150,11 +1192,34 @@ static char *process_user(HANDLE process, ProcessUsers *users) {
     return name;
 }
 
+// The process opened to be asked about, or NULL. The System Idle Process is
+// not to be opened, and an identifier is a multiple of 4: another would open
+// the process of the one below.
+static HANDLE process_to_ask(DWORD id) {
+    if (id == 0 || id % 4 != 0) {
+        return NULL;
+    }
+
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, id);
+    return process != NULL ? process : OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+}
+
+// Whether it has ended, though something holds it still.
+static bool process_has_ended(HANDLE process) {
+    DWORD code;
+    return WaitForSingleObject(process, 0) == WAIT_OBJECT_0 || (GetExitCodeProcess(process, &code) && code != STILL_ACTIVE);
+}
+
+// From 1601 to 1970, in 100 ns.
+static int64_t ticks_since_1970(FILETIME time) {
+    return filetime_ticks(time) - 116444736000000000LL;
+}
+
 // What the snapshot's entry and the process say of it: false for one that
 // has ended, though something holds it still.
 static bool process_record_win32(const PROCESSENTRY32W *entry, ProcessFound *found, void *context, ProcessUsers *users) {
     ProcessRecord record = { .id = entry->th32ProcessID, .parent = entry->th32ParentProcessID, .started = -1,
-        .started_nanosecond = -1, .processor = -1, .resident = -1, .private_bytes = -1,
+        .started_nanosecond = -1, .mark = -1, .processor = -1, .resident = -1, .private_bytes = -1,
         .threads = entry->cntThreads, .priority = entry->pcPriClassBase };
     // Its name as .NET's ProcessName: its file's, without '.exe'.
     char *name = from_wide(entry->szExeFile);
@@ -1164,16 +1229,10 @@ static bool process_record_win32(const PROCESSENTRY32W *entry, ProcessFound *fou
     }
 
     record.name = name;
-    // The System Idle Process and the System's are not to be opened.
-    HANDLE process = entry->th32ProcessID == 0 ? NULL : OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, entry->th32ProcessID);
-    if (process == NULL && entry->th32ProcessID != 0) {
-        process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry->th32ProcessID);
-    }
-
+    HANDLE process = process_to_ask(entry->th32ProcessID);
     char *path = NULL, *user = NULL, *arguments = NULL;
     if (process != NULL) {
-        DWORD code;
-        if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0 || (GetExitCodeProcess(process, &code) && code != STILL_ACTIVE)) {
+        if (process_has_ended(process)) {
             CloseHandle(process);
             free(name);
             return false;
@@ -1181,10 +1240,10 @@ static bool process_record_win32(const PROCESSENTRY32W *entry, ProcessFound *fou
 
         FILETIME created, exited, kernel, used;
         if (GetProcessTimes(process, &created, &exited, &kernel, &used)) {
-            // From 1601 to 1970, in 100 ns.
-            int64_t since = filetime_ticks(created) - 116444736000000000LL;
+            int64_t since = ticks_since_1970(created);
             record.started = since / 10000000;
             record.started_nanosecond = since % 10000000 * 100;
+            record.mark = since * 100;
             record.processor = (filetime_ticks(kernel) + filetime_ticks(used)) * 100;
         }
 
@@ -1238,6 +1297,55 @@ static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
 
     CloseHandle(snapshot);
     return told;
+}
+
+static int64_t process_mark(int64_t id) {
+    if (id < 0 || id > UINT32_MAX) {
+        return -2;
+    }
+
+    HANDLE process = process_to_ask((DWORD)id);
+    if (process == NULL) {
+        if (id != 0 && (id % 4 != 0 || GetLastError() == ERROR_INVALID_PARAMETER)) {
+            return -2;
+        }
+
+        // One that may not be opened: among the system's, or no more.
+        PROCESSENTRY32W entry = { .dwSize = sizeof entry };
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        int64_t mark = -2;
+        for (BOOL more = snapshot != INVALID_HANDLE_VALUE && Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+            if (entry.th32ProcessID == (DWORD)id) {
+                mark = -1;
+                break;
+            }
+        }
+
+        if (snapshot != INVALID_HANDLE_VALUE) {
+            CloseHandle(snapshot);
+        }
+
+        return mark;
+    }
+
+    FILETIME created, exited, kernel, used;
+    int64_t mark = process_has_ended(process)                                      ? -2
+                   : GetProcessTimes(process, &created, &exited, &kernel, &used) ? ticks_since_1970(created) * 100
+                                                                                   : -1;
+    CloseHandle(process);
+    return mark;
+}
+
+// Its handle, which is signalled as it ends, watched as a pipe is.
+static PlatformPipe process_end(int64_t id) {
+    HANDLE process = id <= 0 || id > UINT32_MAX || id % 4 != 0 ? NULL : OpenProcess(SYNCHRONIZE, FALSE, (DWORD)id);
+    if (process == NULL) {
+        return PIPE_NONE;
+    }
+
+    WinPipe *pipe = pipe_make(process, true);
+    pipe->ends = true;
+    return (PlatformPipe)pipe;
 }
 
 // ---- Signals ---------------------------------------------------------------

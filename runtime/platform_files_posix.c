@@ -269,8 +269,37 @@ static PlatformFile file_standard(int which) {
     return which;
 }
 
+static int64_t input_read(void *into, int64_t most, FileError *error) {
+    while (true) {
+        int64_t got = file_read(file_standard(0), into, most, -1, error);
+#if !defined(__wasi__)
+        // Another program that has the same terminal or pipe may have made
+        // it nonblocking: nothing has come yet, and it is waited for.
+        if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd input = { (int)file_standard(0), POLLIN, 0 };
+            poll(&input, 1, -1);
+            error->kind = FILE_ERROR_NONE;
+            error->code = 0;
+            continue;
+        }
+#endif
+
+        return got;
+    }
+}
+
 // What was there is kept as a descriptor of its own, one more than it, so
 // that 0 is never one.
+static void stream_failed(int code, FileError *error) {
+    errno = code;
+    file_failed(error);
+}
+
+static bool stream_unheard(int code) {
+    struct stat output;
+    return code == EPIPE || code == ECONNRESET || (code == 0 && fstat(1, &output) == 0 && (S_ISFIFO(output.st_mode) || S_ISSOCK(output.st_mode)));
+}
+
 static int64_t stream_redirect(int which, PlatformFile file, FileError *error) {
 #ifdef __wasi__
     (void)which, (void)file;

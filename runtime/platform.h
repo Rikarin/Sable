@@ -2,7 +2,11 @@
 // the operating system. platform_posix.c gives it for macOS and Linux,
 // platform_win32.c for Windows, platform_wasi.c for WebAssembly under WASI;
 // sable_runtime.c includes the one for the system it is compiled for,
-// before the parts that use it.
+// before the parts that use it. Each includes in turn the files its larger
+// parts are in, named for them: platform_<part>_posix.c for files, the file
+// system, watching it, processes, the terminal and IPC (WASI's layer has the
+// first two of these too), and platform_<part>_win32.c for the file system,
+// processes, the terminal and IPC.
 //
 // Every name and string crosses as UTF-8, NUL-terminated; a string the
 // layer gives back is in memory the caller frees, and NULL where there is
@@ -387,7 +391,8 @@ static uintptr_t stack_floor(void);
 // Where the executor's parked thread waits (tasks.c): for a socket to be
 // ready, for a timer, or to be woken. kqueue on macOS and the BSDs, epoll
 // on Linux, an I/O completion port on Windows, told of sockets' readiness
-// by ProcessSocketNotifications, and none on WASI, where reactor_open
+// by ProcessSocketNotifications, poll on WASI's preview 2, and none on its
+// preview 1, which has no sockets and where reactor_open
 // fails — the same shape on every system: a socket is added once, with a
 // key, and is reported, edge-triggered, as it becomes readable or
 // writable, until it is removed — and as it is added, for what it is ready
@@ -430,8 +435,9 @@ static void reactor_arm(PlatformSocket socket, void *key, int events);
 // IO_FAILED, net_last_failure saying why.
 enum { IO_WOULD_BLOCK = -1, IO_FAILED = -2 };
 
-// How a call failed, as IoError tells failures apart
-// (lib/Sable.IO/OsCalls.sb has the same numbers), and the system's own code.
+// How a call failed, as IoError tells failures apart (Sable.Net's
+// SocketCalls.sb and Sable.IO's OsCalls.sb have the same numbers), and the
+// system's own code.
 enum {
     NET_ERROR_OTHER = 0,
     NET_ERROR_DISCONNECTED = 1,
@@ -800,6 +806,16 @@ static bool descriptor_close(int descriptor, FileError *error);
 static int descriptor_duplicate(int descriptor, FileError *error);
 // Standard input (0), output (1) or error (2), as a file.
 static PlatformFile file_standard(int which);
+// Up to 'most' bytes of standard input, as file_read gives a file's: what is
+// typed at a Windows console as UTF-8, whatever its code page. One caller at
+// a time (io.c's lock).
+static int64_t input_read(void *into, int64_t most, FileError *error);
+// Why C's stdio did not write, 'code' errno's as it said it.
+static void stream_failed(int code, FileError *error);
+// Whether what standard output did not take is lost with nothing to say: its
+// reader has gone, as a pipe's to 'head' has, or there is none (a program of
+// Windows started without). 'code' is errno's, or 0 where it is not known.
+static bool stream_unheard(int code);
 // Standard output (1) or error (2) made the file, for every write to it,
 // by any part of the program and a program it starts (dup2; on Windows the
 // C library's descriptor and SetStdHandle): what it was, to be given back to
@@ -931,9 +947,9 @@ static void file_map_advise(void *base, int64_t length, int advice);
 // no processes.
 
 // What each of a child's standard streams is: this program's own, nothing,
-// a pipe to this program, or a file.
-// a handle of this program's (ipc.c's child end of a pipe), given as it is.
-// Or the terminal it is started in (ProcessSpec's).
+// a pipe to this program, a file, a handle of this program's (ipc.c's child
+// end of a pipe), given as it is, or the terminal it is started in
+// (ProcessSpec's).
 enum { STDIO_INHERIT = 0, STDIO_NULL = 1, STDIO_PIPED = 2, STDIO_FILE = 3, STDIO_HANDLE = 4, STDIO_TERMINAL = 5 };
 
 // Why a program could not be started, by number: Sable.Process's
@@ -992,7 +1008,7 @@ typedef struct PlatformProcess {
     int64_t group; // the process group it was started in, its own or one given; 0: this program's
 #ifdef _WIN32
     HANDLE process;
-    HANDLE job; // the child and what it starts; NULL if it could not be put in one
+    HANDLE job; // the child and what it starts, till process_let_go; NULL if it could not be put in one
 #endif
 } PlatformProcess;
 
@@ -1011,10 +1027,14 @@ static void process_wait(const PlatformProcess *process);
 // How the ended process ended — its exit code, and the signal that ended
 // it, or 0 — and the system's record of it let go. Once.
 static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signal);
-// A process not yet reaped sent a signal: whether it could be.
-static bool process_signal(const PlatformProcess *process, int signal);
-// A process not yet reaped killed, with every process it started and they did.
-static bool process_kill_tree(const PlatformProcess *process);
+// What is kept of a reaped process for process_signal_group, let go of: what
+// it started and left runs on.
+static void process_let_go(PlatformProcess *process);
+// A process not yet reaped sent a signal: process_signal_id's answer.
+static int process_signal(const PlatformProcess *process, int signal);
+// A process not yet reaped killed, with every process it started and they
+// did: process_signal_id's answer for the process itself.
+static int process_kill_tree(const PlatformProcess *process);
 
 // The process that started this one, or did so by another, watched from now
 // on, and with 'tree' what this one starts gathered to be ended with it
@@ -1042,6 +1062,11 @@ static bool process_open(const char *target, const char *verb, ProcessError *err
 typedef struct ProcessRecord {
     int64_t id, parent;
     int64_t started, started_nanosecond; // seconds since 1970, and into the second
+    // Its start as the system keeps it, which no setting of the clock moves:
+    // what tells it from another of its identifier. In ticks since the system
+    // booted on Linux, which works 'started' out from the clock; else in
+    // nanoseconds since 1970, as the clock was then.
+    int64_t mark;
     int64_t processor;                   // nanoseconds of processor time, the user's and the system's
     int64_t resident, private_bytes;     // its resident set (working set), and what is its own of it
     int64_t threads;
@@ -1059,6 +1084,14 @@ typedef void ProcessFound(void *context, const ProcessRecord *record);
 // 'found': how many, or -1 where the system lists none (WASI, iOS). One
 // that has ended, though it is not yet reaped, is not among them.
 static int64_t processes_list(int64_t id, ProcessFound *found, void *context);
+// Whether a process is there, read of it alone: the mark of the one of the
+// identifier, -1 where the system does not say it, -2 where there is none or
+// it has ended.
+static int64_t process_mark(int64_t id);
+// What is readable once the process of the identifier has ended, for the
+// reactor to watch as a pipe and closed as one: PIPE_NONE where the system
+// has none to give, or there is no such process.
+static PlatformPipe process_end(int64_t id);
 // The process of the identifier, this program's child or not, sent a signal
 // (on Windows 9 and 15 alone, which end it): 0 sent, 1 there is none, 2 it
 // may not be, 3 the signal is not this system's.
@@ -1117,7 +1150,8 @@ static char *local_directory(bool any);
 static bool local_share(const char *path, const char *group);
 
 // A named pipe (Windows): 1 for this user alone, 2 messages kept whole, 4
-// for this user and the group's members.
+// for this user and the group's members; without 1 and 4 for any user who
+// signed in. Others than this user read and write it, and make no instance.
 enum { LOCAL_CURRENT_USER = 1, LOCAL_MESSAGES = 2, LOCAL_GROUP = 4 };
 // An instance of the pipe of that name to accept a client by; 'first'
 // fails if there is one already, another program's perhaps. 'group' is
@@ -1144,6 +1178,7 @@ static bool shared_remove(const char *name);
 // waiting (1, or 0 when there is none to take, -1 failing), and given back.
 static PlatformHandle semaphore_open(const char *name, int64_t count, bool create);
 static int semaphore_try(PlatformHandle semaphore);
+// So many given back, or, failing, none.
 static bool semaphore_release(PlatformHandle semaphore, int64_t count);
 static void semaphore_close(PlatformHandle semaphore);
 static bool semaphore_remove(const char *name);

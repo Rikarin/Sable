@@ -1,0 +1,244 @@
+//@ run: run -O3
+// The runtime's own memory: sizes asked of it, counts, what it shares.
+//=== room-for-more-bytes-than-there-can-be-traps-in-a-frame
+// An array its own frame keeps (sable_frame_array_reserve): (1 << 61) + 4
+// Ints are 32 bytes in 64 bits, which the appends after would write past.
+module P
+
+@inline(never)
+fn grow(_ n: Int) -> Int {
+    var xs: Int[] = []
+    for i in 0..<3 { xs.append(i) }
+    xs.reserveCapacity(n)
+    for i in 0..<3 { xs.append(i) }
+    var sum = 0
+    for x in xs { sum += x }
+    return sum
+}
+
+@main
+fn main() {
+    print(grow(10))
+    print(grow((1 << 61) + 4))
+}
+//=== room-for-more-bytes-than-there-can-be-traps-on-the-heap
+//@ run: run
+module P
+
+final class Holder {
+    var xs: Int[] = []
+}
+
+@main
+fn main() {
+    let held = Holder()
+    for i in 0..<3 { held.xs.append(i) }
+    held.xs.reserveCapacity(10)
+    print(held.xs.capacity)
+    held.xs.reserveCapacity((1 << 61) + 4)
+    for i in 0..<3 { held.xs.append(i) }
+    print(held.xs)
+}
+//=== room-given-to-a-shared-array-is-one-buffer
+//@ run: run
+//@ agree: run -O0
+module P
+
+import Sable.Core
+
+@inline(never)
+fn bytes(_ body: () -> Int) -> (Int, Int) {
+    let before = MemoryStatistics.current()
+    let capacity = body()
+    let after = MemoryStatistics.current()
+    return (capacity, after.bytesAllocated - before.bytesAllocated)
+}
+
+@main
+fn main() {
+    var kept: Int[] = []
+    kept.reserveCapacity(4096)
+    for i in 0..<1000 { kept.append(i) }
+    Runtime.countMemory(true)
+    let more = bytes {
+        var xs = kept
+        xs.reserveCapacity(2000)
+        return xs.capacity
+    }
+    let asMany = bytes {
+        var xs = kept
+        xs.reserveCapacity(1000)
+        return xs.capacity
+    }
+
+    Runtime.countMemory(false)
+    // The array's header, and one buffer of 2000 Ints.
+    print("\(more.0) \(more.1 >= 16000 && more.1 < 16100)")
+    print("\(asMany.0) \(asMany.1)")
+    print(kept.capacity)
+}
+//=== the-strings-of-a-split-array-are-shared-with-it
+//@ run: run
+//@ agree: run -O0
+//@ env: SABLE_CHECK_SHARED=1
+// Two tasks that read one array the runtime made: its strings are counted
+// atomically, as the array is. They were not, and the counts raced.
+module P
+
+import Sable.Concurrency
+
+fn count(_ parts: String[]) -> Int {
+    var held: String[] = []
+    var n = 0
+    for i in 0..<300000 {
+        held.append(parts[i % 3])
+        if held.count > 50 { held.clear() }
+        n += held.count % 2
+    }
+
+    return n
+}
+
+@main
+fn main() async {
+    let parts = "first field,second field,third field".split(',')
+    let a = Task.spawn { count(parts) }
+    let b = Task.spawn { count(parts) }
+    print(await a.value + await b.value)
+    print(parts)
+}
+//=== the-shared-check-sees-the-strings-of-a-split-array
+//@ run: run
+//@ env: SABLE_CHECK_SHARED=1
+// A string counted by one thread put, as bits, into a split array another
+// thread has reached: no store shares it, and the check says so as the array
+// goes.
+module P
+
+import Sable.Concurrency
+
+fn plant(_ text: String) {
+    let shared = text.split(',')
+    _ = Thread.spawn { shared.count }.join()
+    var local = [text + "!"]
+    let bits = local.withMutablePointer { start in
+        unsafe {
+            let bits = start.cast(to: Int.self).load()
+            start.cast(to: Int.self).store(0)
+            return bits
+        }
+    }
+
+    shared.withPointer { start in
+        unsafe { start.cast(to: Int.self).store(bits) }
+    }
+}
+
+@main
+fn main() {
+    plant("a,b")
+}
+//=== a-heap-snapshot-says-what-holds-a-split-arrays-strings
+//@ run: run
+//@ env: SABLE_CHECK_LEAKS=1
+module P
+
+import Sable.Diagnostics
+
+@main
+fn main() {
+    let long = "x".repeated(5000)
+    let parts = (long + ",b").split(',')
+    for each in Heap.snapshot(retainers: true)!.retainers {
+        if each.path.count > 1 && each.retainedBytes > 5000 { print(each) }
+    }
+
+    print(parts.count)
+}
+//=== more-unowned-references-than-an-object-counts-in-place-trap-once-it-is-gone
+//@ run: run
+// 2^21 of them, and past it: the count wrapped to none, the object's memory
+// was another's, and a read through one gave that.
+module P
+
+class Root {
+    let tag: Int
+    init(_ tag: Int) { self.tag = tag }
+    deinit { print("root gone") }
+}
+
+class Holder {
+    unowned let root: Root
+    init(_ root: Root) { self.root = root }
+}
+
+fn fill(_ n: Int) -> Holder[] {
+    let root = Root(7)
+    var all: Holder[] = []
+    for _ in 0..<n { all.append(Holder(root)) }
+    print("alive: \(all[0].root.tag)")
+    return all
+}
+
+@main
+fn main() {
+    let many = fill(1 << 21)
+    var others: Root[] = []
+    for i in 0..<10 { others.append(Root(1000 + i)) }
+    print("read: \(many[0].root.tag)")
+}
+//=== more-unowned-references-than-an-object-counts-in-place-are-read-and-let-go
+//@ run: run -O3
+//@ env: SABLE_CHECK_LEAKS=1
+// While the object lives, as it goes before them, up and down past what is
+// moved out of its flags, from several threads at once.
+module P
+
+import Sable.Concurrency
+
+@immutable
+class Root {
+    let tag: Int
+    init(_ tag: Int) { self.tag = tag }
+    deinit { print("root \(tag) gone") }
+}
+
+struct Holder {
+    unowned let root: Root
+}
+
+fn fill(_ root: Root, _ n: Int) -> Holder[] {
+    var all: Holder[] = []
+    for _ in 0..<n { all.append(Holder(root: root)) }
+    return all
+}
+
+fn upAndDown(_ root: Root) -> Int {
+    var sum = 0
+    for _ in 0..<3 {
+        let all = fill(root, 700_000)
+        sum += all[all.count - 1].root.tag
+    }
+
+    return sum
+}
+
+fn outlived(_ n: Int) -> Holder[] {
+    let root = Root(2)
+    return fill(root, n)
+}
+
+@main
+fn main() {
+    let root = Root(1)
+    var all = fill(root, (1 << 21) + 5)
+    var sum = 0
+    for each in all { sum += each.root.tag }
+    print(sum)
+    let threads = [0, 1, 2, 3].map { _ in Thread.spawn { upAndDown(root) } }
+    print(threads.map { $0.join() })
+    all = []
+    print(root.tag)
+    let kept = outlived((1 << 21) + 5)
+    print(kept.count)
+}

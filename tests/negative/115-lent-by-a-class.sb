@@ -1,0 +1,69 @@
+module Negative.LentByAClass
+
+import Sable.Concurrency
+import Sable.Data
+
+// #1781: a class every task may have lends what the pools and locks among
+// its properties hold, and what has one of those.
+
+fn given(_ s: DataSource) async throws -> Connection {
+    return try await s.withConnection { $0 } //! S3207 given out of 'withConnection'
+}
+
+fn asATransaction(_ s: DataSource) async throws -> DataTransaction {
+    return try await s.transaction { $0 } //! S3207 given out of 'transaction'
+}
+
+fn stored(_ s: DataSource) async throws {
+    var kept: Connection? = none
+    try await s.withConnection { connection in kept = connection } //! S3207 may be reached only in 'withConnection'
+    _ = kept
+}
+
+fn whatIsSendable(_ s: DataSource) async throws -> Int {
+    return try await s.withConnection { try await $0.execute("SELECT 1") }
+}
+
+final class Entry {
+    var n: Int = 0
+}
+
+final class Holder {
+    let entry: Entry
+
+    init(_ entry: Entry) {
+        self.entry = entry
+    }
+}
+
+@immutable
+final class Registry {
+    let entries: Mutex<Entry[]> = Mutex([])
+
+    fn withFirst<R>(_ body: (Entry) -> R) -> R? {
+        return entries.withLock { all in
+            // Looked at where it is given.
+            unsafe {
+                all.first.map { body($0) }
+            }
+        }
+    }
+
+    fn withHolder<R>(_ body: (Holder) -> R) -> R? {
+        return withFirst { entry in
+            unsafe {
+                body(Holder(entry))
+            }
+        }
+    }
+
+    fn withNumber<R>(_ body: (Int) -> R) -> R => body(1)
+}
+
+fn uses(_ r: Registry) {
+    _ = r.withFirst { $0.n }
+    _ = r.withFirst { $0 } //! S3207 may be what the 'Registry' holds
+    _ = r.withHolder { $0 } //! S3207
+    _ = r.withHolder { $0.entry.n }
+    _ = r.withNumber { Entry() }
+}

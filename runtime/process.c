@@ -63,14 +63,21 @@ int64_t sable_process_status_signal(void) {
     return process_last_signal;
 }
 
+// Its bytes as they are, text or not, as sable_process_run's are; handed
+// over, so that none is kept once it has been asked for.
 SableString *sable_process_error_output(void) {
-    return make_text(process_last_errors == NULL ? "" : process_last_errors, (int64_t)process_last_errors_length);
+    SableString *result = make_string(process_last_errors == NULL ? "" : process_last_errors, (int64_t)process_last_errors_length);
+    free(process_last_errors);
+    process_last_errors = NULL;
+    process_last_errors_length = 0;
+    return result;
 }
 
 // Runs the program, found on PATH, to its end: the input written to it and
 // its output and errors read as they come, all three at once, so that
 // neither side waits on a full pipe. Gives what it wrote to standard
-// output; how it ended and its errors are kept for the calls above.
+// output, its bytes as they are, which need not be text (Runtime.runRaw);
+// how it ended and its errors are kept for the calls above.
 SableString *sable_process_run(const SableString *program, const SableArray *arguments, const SableString *input) {
     char **argv = c_strings(program, arguments);
     ProcessSpec spec = { .argv = argv, .stdio = { STDIO_PIPED, STDIO_PIPED, STDIO_PIPED } };
@@ -131,10 +138,11 @@ SableString *sable_process_run(const SableString *program, const SableArray *arg
     free(chunk);
     process_wait(&child);
     process_reap(&child, &process_last_status, &process_last_signal);
+    process_let_go(&child);
     free(process_last_errors);
     process_last_errors = gathered[2].bytes;
     process_last_errors_length = gathered[2].length;
-    SableString *result = make_text(gathered[1].bytes == NULL ? "" : gathered[1].bytes, (int64_t)gathered[1].length);
+    SableString *result = make_string(gathered[1].bytes == NULL ? "" : gathered[1].bytes, (int64_t)gathered[1].length);
     free(gathered[1].bytes);
     io_last_failed = false;
     return result;
@@ -160,6 +168,7 @@ typedef struct ChildProcess {
 
 static void child_release(ChildProcess *child) {
     if (__atomic_sub_fetch(&child->references, 1, __ATOMIC_ACQ_REL) == 0) {
+        process_let_go(&child->process);
         mutex_destroy(&child->lock);
         free(child->events);
         free(child);
@@ -297,6 +306,7 @@ int64_t sable_process_spawn(const SableString *program, const SableArray *argume
         process_signal(&child->process, 9);
         process_wait(&child->process);
         process_reap(&child->process, &child->code, &child->signal);
+        process_let_go(&child->process);
         for (int i = 0; i < 3; i++) {
             io_source_close(child->pipes[i]);
         }
@@ -342,12 +352,15 @@ int64_t sable_process_exit_code(int64_t handle, bool signal) {
 }
 
 // An event of its ending, for one task to wait for, and the caller to
-// close: 0 when it has ended.
+// close: 0 when it has ended, -1 where the system has none to give (this
+// program may open no more, and the reactor is not open yet).
 int64_t sable_process_exit_event(int64_t handle) {
     ChildProcess *child = child_of(handle);
     mutex_lock(&child->lock);
     int64_t event = child->ended ? 0 : io_event_open(false);
-    if (event != 0) {
+    if (event == 0 && !child->ended) {
+        event = -1;
+    } else if (event != 0) {
         // One closed since names nothing, and its place is free again.
         int64_t n = 0;
         for (int64_t i = 0; i < child->event_count; i++) {
@@ -373,13 +386,13 @@ int64_t sable_process_exit_event(int64_t handle) {
 }
 
 // The signal sent, or (-1) it and all it started killed: 0 done, 1 it has
-// ended already, 2 it could not be.
+// ended already, 2 this user may not, 3 the signal is not this system's.
 int64_t sable_process_signal(int64_t handle, int64_t signal) {
     ChildProcess *child = child_of(handle);
     mutex_lock(&child->lock);
     int64_t result = child->ended ? 1
-                     : (signal == -1 ? process_kill_tree(&child->process) : process_signal(&child->process, (int)signal)) ? 0
-                                                                                                                       : 2;
+                     : signal == -1 ? process_kill_tree(&child->process)
+                                    : process_signal(&child->process, (int)signal);
     mutex_unlock(&child->lock);
     return result;
 }
@@ -413,17 +426,32 @@ int64_t sable_process_open(int64_t target, int64_t verb) {
 
 // ---- Other processes -----------------------------------------------------------
 
-// Where sable_process_list writes: as many bytes as fit, all of them counted.
+// Where the records are written, in memory that grows with them.
 typedef struct ProcessWriter {
     uint8_t *bytes;
-    int64_t capacity, length;
+    size_t capacity, length;
 } ProcessWriter;
 
-static void process_write(ProcessWriter *writer, const void *bytes, int64_t length) {
-    if (writer->length <= writer->capacity && length <= writer->capacity - writer->length) {
-        memcpy(writer->bytes + writer->length, bytes, (size_t)length);
+// What this thread listed last, until it takes it.
+static _Thread_local ProcessWriter process_listed;
+
+static void process_write(ProcessWriter *writer, const void *bytes, size_t length) {
+    if (length > writer->capacity - writer->length) {
+        size_t capacity = writer->capacity == 0 ? 4096 : writer->capacity;
+        while (length > capacity - writer->length) {
+            capacity *= 2;
+        }
+
+        uint8_t *grown = realloc(writer->bytes, capacity);
+        if (grown == NULL) {
+            sable_trap("out of memory");
+        }
+
+        writer->bytes = grown;
+        writer->capacity = capacity;
     }
 
+    memcpy(writer->bytes + writer->length, bytes, length);
     writer->length += length;
 }
 
@@ -441,13 +469,13 @@ static void process_write_number(ProcessWriter *writer, int64_t number) {
 static void process_write_text(ProcessWriter *writer, const char *text, size_t length) {
     process_write_number(writer, text == NULL ? -1 : (int64_t)length);
     if (text != NULL) {
-        process_write(writer, text, (int64_t)length);
+        process_write(writer, text, length);
     }
 }
 
 static void process_record_write(void *context, const ProcessRecord *record) {
     ProcessWriter *writer = context;
-    int64_t numbers[] = { record->id, record->parent, record->started, record->started_nanosecond, record->processor,
+    int64_t numbers[] = { record->id, record->parent, record->started, record->started_nanosecond, record->mark, record->processor,
         record->resident, record->private_bytes, record->threads, record->priority };
     for (size_t i = 0; i < sizeof numbers / sizeof numbers[0]; i++) {
         process_write_number(writer, numbers[i]);
@@ -459,26 +487,54 @@ static void process_record_write(void *context, const ProcessRecord *record) {
     process_write_text(writer, record->arguments, record->arguments_length);
 }
 
-// Each process, or (id >= 0) that one alone, written to the 'capacity'
-// bytes at 'buffer' as Sable.Process's RunningProcess reads them: of each,
-// the numbers of a ProcessRecord, eight bytes each, and its name, path, user
-// and arguments, each its length (-1 for none) and its bytes. How many bytes
-// all of them take, which were written only if they fit; or -1 where the
+// Each process, or (id >= 0) that one alone, collected as Sable.Process's
+// RunningProcess reads them: of each, the numbers of a ProcessRecord, eight
+// bytes each, and its name, path, user and arguments, each its length (-1 for
+// none) and its bytes. How many bytes all of them take, for this thread to
+// take with sable_process_list_take before it lists again; or -1 where the
 // system lists none. (Integers alone, so that the library's '@builtin' of it
 // needs no entry in the compiler's table.)
-int64_t sable_process_list(int64_t id, int64_t buffer, int64_t capacity) {
-    ProcessWriter writer = { (uint8_t *)(intptr_t)buffer, capacity < 0 ? 0 : capacity, 0 };
-    if (processes_list(id, process_record_write, &writer) < 0) {
+int64_t sable_process_list(int64_t id) {
+    free(process_listed.bytes);
+    process_listed = (ProcessWriter){ 0 };
+    if (processes_list(id, process_record_write, &process_listed) < 0) {
         return -1;
     }
 
-    return writer.length;
+    return (int64_t)process_listed.length;
+}
+
+// What was listed copied to 'buffer', which has room for it, and let go of.
+void sable_process_list_take(int64_t buffer) {
+    if (process_listed.length > 0) {
+        memcpy((void *)(intptr_t)buffer, process_listed.bytes, process_listed.length);
+    }
+
+    free(process_listed.bytes);
+    process_listed = (ProcessWriter){ 0 };
+}
+
+// The start mark of the process of the identifier: process_mark's answer.
+int64_t sable_process_mark(int64_t id) {
+    return process_mark(id);
+}
+
+// An event of the end of the process of the identifier, for one task to wait
+// for, and the caller to close: 0 where the system has none to give.
+int64_t sable_process_end(int64_t id) {
+    PlatformPipe end = process_end(id);
+    return end == PIPE_NONE ? 0 : io_source_open(end, SOURCE_PIPE, 0);
 }
 
 // The process of the identifier sent the signal: process_signal_id, and
 // what it gives. An identifier of no one process (0 or less: a group, or
-// every process) is none.
+// every process) is none, and a number below 1 no signal: 0 would only ask
+// whether the process is there, and be said to be sent.
 int64_t sable_process_signal_id(int64_t id, int64_t signal) {
+    if (signal < 1 || signal > INT32_MAX) {
+        return 3;
+    }
+
     return id <= 0 || id > INT32_MAX ? 1 : process_signal_id(id, (int)signal);
 }
 
@@ -634,6 +690,7 @@ void sable_signal_end(int64_t signal) {
 // The program ended here, as main returning the status would end it, but
 // for what is still alive, which is no leak.
 _Noreturn void sable_process_exit(int64_t status) {
+    exiting_status = (int)(status & 0xFFFFFFFF);
     __atomic_store_n(&process_exiting, true, __ATOMIC_RELEASE);
     exit((int)(status & 0xFFFFFFFF));
 }

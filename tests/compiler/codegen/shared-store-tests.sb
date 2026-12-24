@@ -737,3 +737,247 @@ fn chain(_ first: Node) -> (count: Int, nodes: Node[])? {
 fn main() {
     print(chain(Node(Node(none)))!.count)
 }
+//=== what-is-put-in-an-element-of-an-elements-array-through-a-returned-reference-is-shared
+// The address a call gives back may be of an array inside another's element:
+// the one that holds the value is not the one the path begins with (#1918).
+module Test
+
+import Sable.Concurrency
+
+final class Node {
+    let n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+}
+
+struct Row {
+    var cells: (Node?)[] = [none, none]
+}
+
+struct Grid {
+    var rows: Row[] = [Row(), Row()]
+
+    @inline(never)
+    mutating fn cell(_ i: Int, _ j: Int) -> Node?& {
+        return &rows[i].cells[j]
+    }
+}
+
+@main
+fn main() {
+    var pool: Mutex<Grid>? = Mutex(Grid())
+    for i in 0..<3 {
+        pool!.withLock { $0.cell(1, 1) = Node(i) }
+    }
+
+    print(pool!.withLock { $0.rows[1].cells[1]!.n })
+    pool = none
+    print("let go")
+}
+//=== what-is-put-in-an-element-of-an-elements-array-through-a-returned-reference-is-shared-unoptimised
+//@ source: what-is-put-in-an-element-of-an-elements-array-through-a-returned-reference-is-shared
+//@ run: run -O0
+//=== what-is-put-in-an-element-of-an-elements-array-through-a-returned-reference-is-shared-fully-optimised
+//@ source: what-is-put-in-an-element-of-an-elements-array-through-a-returned-reference-is-shared
+//@ run: run -O3
+//=== what-is-put-in-one-of-two-arrays-a-call-chose-is-shared
+// Either array may hold what the address is of (#1918).
+module Test
+
+import Sable.Concurrency
+
+final class Node {
+    let n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+}
+
+struct Pair {
+    var left: (Node?)[] = [none]
+    var right: (Node?)[] = [none]
+
+    @inline(never)
+    mutating fn chosen(_ right: Bool) -> Node?& {
+        if right {
+            return &self.right[0]
+        }
+
+        return &left[0]
+    }
+}
+
+@main
+fn main() {
+    var pool: Mutex<Pair>? = Mutex(Pair())
+    for i in 0..<4 {
+        pool!.withLock { $0.chosen(i % 2 == 1) = Node(i) }
+    }
+
+    print(pool!.withLock { "\($0.left[0]!.n) \($0.right[0]!.n)" })
+    pool = none
+    print("let go")
+}
+//=== what-is-put-in-one-of-two-arrays-a-call-chose-is-shared-unoptimised
+//@ source: what-is-put-in-one-of-two-arrays-a-call-chose-is-shared
+//@ run: run -O0
+//=== what-is-put-in-one-of-two-arrays-a-call-chose-is-shared-fully-optimised
+//@ source: what-is-put-in-one-of-two-arrays-a-call-chose-is-shared
+//@ run: run -O3
+//=== what-is-put-through-a-throwing-calls-reference-is-shared
+// The address is the argument of the block a 'try' goes on to (#1920): the
+// receiver a field of an object, then an inout parameter.
+module Test
+
+import Sable.Concurrency
+
+final class Node { }
+
+struct Missing: Error { }
+
+struct Cell {
+    var nodes: Node[] = []
+    var last: Node? = none
+
+    mutating fn set(_ node: Node) {
+        last = node
+    }
+}
+
+struct Grid {
+    var cells: Cell[] = [Cell()]
+
+    @inline(never)
+    mutating fn cell(_ i: Int) throws(Missing) -> Cell& {
+        if i >= cells.count {
+            throw Missing()
+        }
+
+        return &cells[i]
+    }
+}
+
+final class Owner {
+    var grid = Grid()
+
+    init() { }
+}
+
+@inline(never)
+fn put(_ grid: inout Grid, _ at: Int) -> Bool {
+    let node = Node()
+    do {
+        try grid.cell(at).nodes.append(Node())
+        try grid.cell(at).set(node)
+        return true
+    } catch {
+        return false
+    }
+}
+
+@main
+fn main() {
+    var held: Mutex<Owner>? = Mutex(Owner())
+    held!.withLock { owner in
+        do {
+            try owner.grid.cell(0).nodes.append(Node())
+            try owner.grid.cell(1).nodes.append(Node())
+        } catch {
+            print("missing")
+        }
+
+        print(owner.grid.cells[0].nodes.count)
+    }
+
+    held = none
+    var lent: Mutex<Grid>? = Mutex(Grid())
+    lent!.withLock { grid in
+        print("\(put(&grid, 0)) \(put(&grid, 1)) \(grid.cells[0].nodes.count)")
+    }
+
+    lent = none
+    print("let go")
+}
+//=== what-is-put-through-a-throwing-calls-reference-is-shared-unoptimised
+//@ source: what-is-put-through-a-throwing-calls-reference-is-shared
+//@ run: run -O0
+//=== what-is-put-through-a-throwing-calls-reference-is-shared-fully-optimised
+//@ source: what-is-put-through-a-throwing-calls-reference-is-shared
+//@ run: run -O3
+//=== what-threads-take-that-a-returned-reference-put-there-lives
+// Counted unshared, the node one thread takes was freed under another.
+module Test
+
+import Sable.Concurrency
+
+@immutable final class Node {
+    let n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+}
+
+struct Cell {
+    var node: Node? = none
+}
+
+struct Row {
+    var cells: Cell[] = [Cell(), Cell()]
+}
+
+struct Grid {
+    var rows: Row[] = [Row(), Row()]
+
+    @inline(never)
+    mutating fn cell(_ i: Int, _ j: Int) -> Cell& {
+        return &rows[i].cells[j]
+    }
+}
+
+@inline(never)
+fn put(_ pool: Mutex<Grid>, _ node: Int) {
+    pool.withLock { $0.cell(1, 1).node = Node(node) }
+}
+
+@inline(never)
+fn taken(_ pool: Mutex<Grid>) -> Node? => pool.withLock { $0.rows[1].cells[1].node }
+
+@main
+fn main() {
+    let pool = Mutex(Grid())
+    put(pool, 0)
+    var threads: JoinHandle<Int, Never>[] = []
+    for _ in 0..<4 {
+        threads.append(Thread.spawn {
+            var least = 0
+            for i in 0..<2_000 {
+                if i % 100 == 0 {
+                    put(pool, i)
+                }
+
+                if let node = taken(pool), node.n < least {
+                    least = node.n
+                }
+            }
+
+            return least
+        })
+    }
+
+    var total = 0
+    for thread in threads {
+        total += thread.join()
+    }
+
+    print(total)
+}
+//=== what-threads-take-that-a-returned-reference-put-there-lives-unoptimised
+//@ source: what-threads-take-that-a-returned-reference-put-there-lives
+//@ run: run -O0
+//=== what-threads-take-that-a-returned-reference-put-there-lives-fully-optimised
+//@ source: what-threads-take-that-a-returned-reference-put-there-lives
+//@ run: run -O3

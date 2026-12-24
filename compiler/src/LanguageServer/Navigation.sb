@@ -461,7 +461,7 @@ extension LanguageServer {
 
             // And those a generator copied from its input, there (#1211).
             for (other, counterpart, _) in searched {
-                for (input, span) in LanguageServer.mappedUses(other, counterpart) where places.insert(LanguageServer.placeKey(input, span)) {
+                for (input, span, _) in LanguageServer.mappedUses(other, counterpart) where places.insert(LanguageServer.placeKey(input, span)) {
                     locations.append(object([member("uri", text(input.uri)), member("range", Lsp.range(input.lines.rangeOf(span)))]))
                 }
             }
@@ -738,9 +738,11 @@ extension LanguageServer {
         var places = Set<String>()
         var code: (document: LspDocument, span: TextSpan)[] = []
         var declared: (uri: String, start: Int)[] = []
+        var around: Dictionary<String, RenameAround> = [:]
         for found in references {
             if places.insert(LanguageServer.placeKey(found.document, found.span)) {
                 code.append((document: found.document, span: found.span))
+                around[LanguageServer.placeKey(found.document, found.span)] = RenameAround.at(found.document.file.root, found.span.start, symbol!)
                 if found.isDeclaration {
                     declared.append((uri: found.document.uri, start: found.span.start))
                 }
@@ -757,10 +759,11 @@ extension LanguageServer {
         var inputs: (document: LspDocument, span: TextSpan)[] = []
         var unwritable: String[] = []
         for (each, theirEdits, counterparts) in LanguageServer.byAnalysis(searched) {
-            for (old, span) in LanguageServer.exampleReferences(each, counterparts) {
+            for (old, span, written) in LanguageServer.exampleReferences(each, counterparts) {
                 let now = LanguageServer.placeNow(old, span, theirEdits)
                 if places.insert(LanguageServer.placeKey(now.document, now.span)) {
                     code.append(now)
+                    around[LanguageServer.placeKey(now.document, now.span)] = written
                 }
             }
 
@@ -772,14 +775,15 @@ extension LanguageServer {
             }
 
             // A use a generator copied from its input is renamed there (#1211).
-            var mapped: (document: LspDocument, span: TextSpan)[] = []
+            var mapped: (document: LspDocument, span: TextSpan, around: RenameAround?)[] = []
             for counterpart in counterparts {
                 mapped.append(contentsOf: LanguageServer.mappedUses(each, counterpart))
             }
 
             for place in mapped {
                 if places.insert(LanguageServer.placeKey(place.document, place.span)) {
-                    inputs.append(place)
+                    inputs.append((document: place.document, span: place.span))
+                    around[LanguageServer.placeKey(place.document, place.span)] = place.around
                 }
             }
 
@@ -807,6 +811,9 @@ extension LanguageServer {
             }
 
             edited[key]!.spans.append(span)
+            if let written = around[LanguageServer.placeKey(owner, span)] {
+                edited[key]!.around[span.start] = written
+            }
         }
 
         if let problem = try renameCollision(snapshot, keys, symbol!, newName, edited, declared) {
@@ -819,7 +826,7 @@ extension LanguageServer {
         }
 
         code.append(contentsOf: inputs)
-        return LanguageServer.renameEdit(code, prose, newName, changeAnnotations)
+        return LanguageServer.renameEdit(code, prose, newName, around, changeAnnotations)
     }
 
     /// Every reference in the workspace to a symbol and to each member bound
@@ -907,7 +914,7 @@ extension LanguageServer {
     /// the names in prose among them, or apart, to be confirmed, where the
     /// client takes annotated edits.
     static fn renameEdit(_ code: (document: LspDocument, span: TextSpan)[], _ prose: (document: LspDocument, span: TextSpan)[], _ newName: String,
-        _ annotations: Bool) -> JsonValue {
+        _ around: Dictionary<String, RenameAround>, _ annotations: Bool) -> JsonValue {
         var uris: String[] = []
         var documents: Dictionary<String, LspDocument> = [:]
         var renames: Dictionary<String, JsonValue[]> = [:]
@@ -919,7 +926,7 @@ extension LanguageServer {
                 documents[uri] = document
             }
 
-            var edit = [member("range", Lsp.range(document.lines.rangeOf(span))), member("newText", text(newName))]
+            var edit = [member("range", Lsp.range(document.lines.rangeOf(span))), member("newText", text(RenameAround.text(around[LanguageServer.placeKey(document, span)], newName)))]
             if apart {
                 edit.append(member("annotationId", text("prose")))
             }

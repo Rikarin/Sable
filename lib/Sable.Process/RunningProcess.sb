@@ -36,7 +36,8 @@ public struct RunningProcess: Equatable {
     /// that begins with them.
     public let name: String
 
-    /// The path of the program it runs.
+    /// The path of the program it runs. The file may have been removed or
+    /// replaced since: on Linux it is the path the file had.
     public let executablePath: String?
 
     /// The arguments it was started with, its program's name first: as it
@@ -46,8 +47,16 @@ public struct RunningProcess: Equatable {
     /// say them, as for a process Linux is still starting its program in.
     public let arguments: String[]?
 
-    /// When it started: to the system's tick on Linux (10 ms, usually).
+    /// When it started: to the system's tick on Linux (10 ms, usually),
+    /// which has it from the clock as it is now, so another once the clock
+    /// is set.
     public let startTime: UtcDateTime?
+
+    /// Its start as the system keeps it, which no setting of the clock
+    /// moves: what tells it from another process given its identifier since.
+    /// In ticks since the system booted on Linux, elsewhere in nanoseconds
+    /// since 1970 as the clock was then.
+    public let startMark: Int?
 
     /// The name of the user it runs as.
     public let user: String?
@@ -76,7 +85,7 @@ public struct RunningProcess: Equatable {
     /// The same process: the same identifier, started at the same time.
     /// One the system has told no start of is the one of its identifier.
     public operator == (left: RunningProcess, right: RunningProcess) -> Bool {
-        return left.id == right.id && left.startTime == right.startTime
+        return left.id == right.id && left.startMark == right.startMark
     }
 
     /// As it is now: none once it has ended, or its identifier is another
@@ -100,11 +109,10 @@ public struct RunningProcess: Equatable {
     /// One that has ended, and that its parent has not yet waited for (a
     /// zombie), has ended.
     public fn hasExited() -> Bool {
-        do {
-            return try refreshed() == none
-        } catch {
-            return true
-        }
+        // Of it alone, and its start: -1 where the system does not say it, as
+        // it did not when it was asked, and -2 for no process.
+        let mark = processMark(id)
+        return mark == -2 || ProcessRecords.known(mark) != startMark
     }
 
     /// Ended at once, whatever it is doing (SIGKILL; TerminateProcess on
@@ -117,12 +125,17 @@ public struct RunningProcess: Equatable {
 
     /// The signal sent to it: false when it has ended already. Throws
     /// `.PermissionDenied` for one this user may not signal; and
-    /// `.Unsupported` on Windows for any signal but `.Kill` and
-    /// `.Terminate`, which both end it at once, as `Child.signal`.
+    /// `.Unsupported` for a number that is no signal of the system's, on
+    /// Windows any but `.Kill`'s and `.Terminate`'s, which both end it at
+    /// once, as `Child.signal`.
     @discardable
     public fn signal(_ signal: Signal) throws(ProcessError) -> Bool {
+        if signal.number < 1 {
+            throw .Unsupported
+        }
+
         // Not another that has its identifier since.
-        if try refreshed() == none {
+        if hasExited() {
             return false
         }
 
@@ -135,10 +148,11 @@ public struct RunningProcess: Equatable {
     }
 
     /// Waits until it has ended, however it ended: how is its parent's to
-    /// know, and not said. The system is asked again every so often (no
-    /// more than every 50 ms), as no system tells another than its parent
-    /// of its end. A task cancelled while it waits throws `.Cancelled`; the
-    /// limit of a wait is Sable.Concurrency's `withTimeout`.
+    /// know, and not said. The system says so on Windows, macOS and Linux
+    /// (5.3); where it does not, or not of this process, it is asked again
+    /// every so often (no more than every 50 ms). A task cancelled while it
+    /// waits throws `.Cancelled`; the limit of a wait is
+    /// Sable.Concurrency's `withTimeout`.
     ///
     /// ```sable !os(wasi)
     /// fn waitForSort() async throws {
@@ -150,6 +164,14 @@ public struct RunningProcess: Equatable {
     /// }
     /// ```
     public fn wait() async throws(ProcessError) {
+        // Of the process that has the identifier now, which is this one
+        // unless it has ended.
+        let end = ExitEvent(handle: processEnd(id))
+        if end.handle > 0 && !hasExited() {
+            await Runtime.waitForSocket(end.handle, writable: false)
+        }
+
+        // Ended, or cancelled, or never to be told of.
         var pause = 1_000_000
         while !hasExited() {
             do {
@@ -165,25 +187,17 @@ public struct RunningProcess: Equatable {
     // ---- What the runtime says -------------------------------------------------
 
     // Each process, or (id >= 0) that one alone, read from what
-    // sable_process_list writes (runtime/process.c).
+    // sable_process_list collects (runtime/process.c), once.
     static fn listed(id: Int) throws(ProcessError) -> RunningProcess[] {
-        var capacity = 65536
-        while true {
-            var bytes = U8[](repeating: 0, count: capacity)
-            let room = capacity
-            let length = bytes.withMutablePointer { start in listProcesses(id, start.address, room) }
-            if length < 0 {
-                throw .Unsupported
-            }
-
-            if length <= capacity {
-                var records = ProcessRecords(bytes: bytes, end: length)
-                return records.all()
-            }
-
-            // More since it was asked, perhaps: room for some more.
-            capacity = length + length / 2
+        let length = listProcesses(id)
+        if length < 0 {
+            throw .Unsupported
         }
+
+        var bytes = U8[](repeating: 0, count: length)
+        bytes.withMutablePointer { start in takeProcesses(start.address) }
+        var records = ProcessRecords(bytes: bytes, end: length)
+        return records.all()
     }
 
     // As the system names it, to compare a name with: without '.exe', of
@@ -198,7 +212,7 @@ public struct RunningProcess: Equatable {
     }
 }
 
-// The records sable_process_list writes: of each, nine numbers, eight bytes
+// The records sable_process_list collects: of each, ten numbers, eight bytes
 // each, little-endian, then the name, path, user and arguments, each its
 // length (-1 for none) and its bytes.
 struct ProcessRecords {
@@ -220,6 +234,7 @@ struct ProcessRecords {
         let parent = number()
         let seconds = number()
         let nanosecond = number()
+        let mark = number()
         let processor = number()
         let resident = number()
         let own = number()
@@ -236,6 +251,7 @@ struct ProcessRecords {
             executablePath: path.map { $0.toString() },
             arguments: arguments.map { ProcessRecords.split($0) },
             startTime: ProcessRecords.known(nanosecond).map { UtcDateTime { secondsSinceEpoch: seconds, nanosecond: $0 } },
+            startMark: ProcessRecords.known(mark),
             user: user.map { $0.toString() },
             processorTime: ProcessRecords.known(processor).map { Duration.nanoseconds($0) },
             residentBytes: ProcessRecords.known(resident),
@@ -281,11 +297,20 @@ struct ProcessRecords {
     }
 }
 
-// The runtime's sable_process_list and sable_process_signal_id: runtime
-// calls of integers alone (#751), the buffer's address among them, which
-// the interpreter does not have.
+// The runtime's sable_process_list and the rest: runtime calls of integers
+// alone (#751), a buffer's address among them, which the interpreter does
+// not have.
 @builtin("process_list")
-fn listProcesses(_ id: Int, _ buffer: Int, _ capacity: Int) -> Int
+fn listProcesses(_ id: Int) -> Int
+
+@builtin("process_list_take")
+fn takeProcesses(_ buffer: Int)
+
+@builtin("process_mark")
+fn processMark(_ id: Int) -> Int
+
+@builtin("process_end")
+fn processEnd(_ id: Int) -> Int
 
 @builtin("process_signal_id")
 fn signalProcess(_ id: Int, _ signal: Int) -> Int

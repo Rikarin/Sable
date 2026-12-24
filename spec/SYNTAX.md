@@ -435,7 +435,9 @@ fn pick(_ a: Node&, _ b: Node&) -> Node&   // root inferred as {a, b}
 A parameter that refers to its argument says so in its type, `T&`: it reads
 the caller's storage in place for the call. Whether a reference rooted in it
 may be returned is decided by root inference from the body and the result
-type ([docs/02 §2.4](../docs/02-memory-model.md)). Classes and `@noncopy`
+type ([docs/02 §2.4](../docs/02-memory-model.md)). A member that is not
+`mutating` is given `self` by value and returns no reference into it (S3061):
+a function that takes the value as a `T&` does. Classes and `@noncopy`
 values are passed by reference without it, so `T&` is written mostly on large
 structs and on functions that return a reference. `ref T`, `ref a: T` and
 `borrowing h: T` are not Sable; the words are reserved so that the compiler
@@ -527,6 +529,12 @@ referred to where it is too, and the array is neither copied nor changed:
 only reads, and so may anything else meanwhile; changing the variable it is
 rooted in before its last use is S3062. An element of a `T[k]` is where the
 array is, as a field is, and holds nothing.
+
+A reference put in a struct, a tuple, a list or a dictionary, or in a field or
+an element of a variable that holds one (`p.r = &n`, `rs.append(&xs[0])`), is
+held to the same wherever that goes: the array is in use until the last use of
+what the reference was put in, and what it was put in is not used, whole or in
+part, once what it refers to is gone.
 
 ```sable
 let r = chunk.at(0)
@@ -808,6 +816,8 @@ enum cases.
 
 - `mutating` is required on methods that modify `self`.
 - Structs get a memberwise initialiser unless they declare their own `init`.
+  One whose fields all have initial values, or that has none, is made with
+  `S()`, and so meets a protocol's `init()`.
 - An initialiser may be generic, `async`, and throw as a function does:
   `init(_ text: String) throws(ParseError)`, bare `throws`, or `rethrows`. A
   call to one is written with `try`, and a protocol's `init` requirement may
@@ -2887,6 +2897,10 @@ Three constructs open with `{`, and the rule between them is:
    condition, a `for` sequence, a `match` subject — a brace is **always** the
    body. Parentheses and brackets lift that suppression, so
    `if f(Point { x: 1 }) { }` reads as intended.
+   A closure after a call there is written in parentheses, the call's or ones
+   around it: `if (items.contains { $0 > 1 }) { }`. One written without them is
+   an error that says so (S1020), where what follows its `}` on the line shows
+   that it was meant for a closure.
 2. After a name (`Point {`, `Geo.Point {`), the contents decide: `{ }` or
    `{ ident: ...` is a **record literal**, anything else is a **trailing
    closure**.
@@ -3303,6 +3317,10 @@ awaited as the scope ends.
   `let all = $0`, `$0 = []`, with nothing of `all` put back. A closure
   that is not written in the call is `@Sendable`, or a function by its name,
   and gives what is Sendable. `unsafe { }` round the closure vouches for it.
+  A method of an `@immutable` class lends what the locks and pools among its
+  properties hold, as `DataSource.withConnection` does of its
+  `AsyncPool<Connection>`: a closure that takes a `Connection`, or an object
+  that has one, is held to the same.
 - A `@noncopy` struct that is Sendable whatever its type parameter is, as a
   pool's `Lease` is, holds nothing it says: what it lends is taken back as it
   goes, and both rules hold for it as for such a class. `lease.value` and a
@@ -3393,6 +3411,11 @@ rebound along a list, to references that read, would be refused. `r.toOwned()`
 of any reference is what it refers to, copied into a value of its own; a
 value that holds references holds them still, rooted where they were, so
 returning one out of its region is refused as the reference would be.
+
+A region is a value of the type `Region`, passed on (`in: arena`) and put in a
+struct, a tuple, an optional or an array as any other; what holds one, and what
+is allocated through it, is held to the region as a reference into it is
+(S3061), and an object holds only one no block ends, a `FrameAllocator`'s.
 
 Every property of an `@immutable` class is a `let` of a Sendable type, looked
 into through structs, unions, tuples, optionals and collections; one that

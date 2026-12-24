@@ -183,11 +183,63 @@ static void sampler_run(void *argument) {
     __atomic_sub_fetch(&samplers, 1, __ATOMIC_RELEASE);
 }
 
+// The addresses named so far: a hash table by address, half empty at least.
+typedef struct NamedFrames {
+    size_t count, capacity;
+    uintptr_t *slots; // 0: free
+    bool nothing;     // whether 0 was named
+} NamedFrames;
+
+static uintptr_t *frame_slot(const NamedFrames *frames, uintptr_t frame) {
+    uint64_t at = (uint64_t)frame * 0x9E3779B97F4A7C15u;
+    at ^= at >> 32;
+    while (frames->slots[at & (frames->capacity - 1)] != 0 && frames->slots[at & (frames->capacity - 1)] != frame) {
+        at++;
+    }
+
+    return &frames->slots[at & (frames->capacity - 1)];
+}
+
+// Whether the frame is not among them yet: it is now.
+static bool frame_added(NamedFrames *frames, uintptr_t frame) {
+    if (frame == 0) {
+        bool added = !frames->nothing;
+        frames->nothing = true;
+        return added;
+    }
+
+    if (frames->count * 2 >= frames->capacity) {
+        NamedFrames grown = *frames;
+        grown.capacity = frames->capacity == 0 ? 1024 : frames->capacity * 2;
+        grown.slots = calloc(grown.capacity, sizeof *grown.slots);
+        if (grown.slots == NULL) {
+            sable_trap("out of memory");
+        }
+
+        for (size_t i = 0; i < frames->capacity; i++) {
+            if (frames->slots[i] != 0) {
+                *frame_slot(&grown, frames->slots[i]) = frames->slots[i];
+            }
+        }
+
+        free(frames->slots);
+        *frames = grown;
+    }
+
+    uintptr_t *slot = frame_slot(frames, frame);
+    if (*slot == frame) {
+        return false;
+    }
+
+    *slot = frame;
+    frames->count++;
+    return true;
+}
+
 // The samples kept, each frame they hold named once: "frame", the address
 // in hexadecimal and its name (name_frame's), then the samples.
 static void samples_write(Buffer *out, Buffer taken) {
-    void **seen = NULL;
-    size_t seen_count = 0, seen_capacity = 0;
+    NamedFrames named = { 0 };
     for (size_t at = 0; at < taken.length;) {
         char *end = memchr(taken.bytes + at, '\n', taken.length - at);
         size_t stop = end == NULL ? taken.length : (size_t)(end - taken.bytes);
@@ -196,23 +248,7 @@ static void samples_write(Buffer *out, Buffer taken) {
         field = field == NULL ? NULL : memchr(field + 1, '\t', (size_t)(taken.bytes + stop - field - 1));
         while (field != NULL && field < taken.bytes + stop) {
             void *frame = (void *)(uintptr_t)strtoull(field + 1, NULL, 16);
-            bool known = false;
-            for (size_t i = 0; i < seen_count && !known; i++) {
-                known = seen[i] == frame;
-            }
-
-            if (!known) {
-                if (seen_count == seen_capacity) {
-                    seen_capacity = seen_capacity < 256 ? 256 : seen_capacity * 2;
-                    void **grown = realloc(seen, seen_capacity * sizeof(void *));
-                    if (grown == NULL) {
-                        break;
-                    }
-
-                    seen = grown;
-                }
-
-                seen[seen_count++] = frame;
+            if (frame_added(&named, (uintptr_t)frame)) {
                 char name[600];
                 name_frame(frame, name, sizeof name);
                 for (char *c = name; *c != '\0'; c++) {
@@ -234,7 +270,7 @@ static void samples_write(Buffer *out, Buffer taken) {
         at = stop + 1;
     }
 
-    free(seen);
+    free(named.slots);
     buffer_add(out, taken.bytes != NULL ? taken.bytes : "", taken.length);
 }
 

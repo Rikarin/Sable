@@ -7,6 +7,7 @@ module TlsResumptionTests
 
 import Sable.Concurrency
 import Sable.Crypto
+import Sable.Crypto.X509
 import Sable.IO
 import Sable.Net
 import Sable.Net.Tls
@@ -49,7 +50,7 @@ fn aSecondConnectionResumesTheFirstsSession() throws {
     var (client, server) = try connected(clientOptions(pki, cache), options)
     require(client.isHandshakeComplete && server.isHandshakeComplete)
     expect(client.isResumed && server.isResumed)
-    expect(client.peerCertificates.isEmpty)
+    expect(client.peerCertificates == first.peerCertificates && !first.peerCertificates.isEmpty)
     // The ticket offered is spent, and the resumed handshake brought another.
     expect(cache.count(host: "localhost") == 1)
     try client.write([1, 2, 3])
@@ -172,6 +173,123 @@ fn aWrongBinderFailsTheHandshake() throws {
     var server = TlsServerConnection(options: options)
     let error = expectThrows(TlsError.self) { try server.receive(hello) }
     expect(error?.alert == .decryptError)
+}
+
+/// Trusts of the PKI's server, and of servers it is none of, by what they
+/// differ in.
+fn strictTrust(_ pki: TestPki, _ what: String) -> TlsServerTrust {
+    let other = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    return match what {
+        case "another pin"  => .Pinned([other.leaf])
+        case "another root" => other.clientOptions().trust
+        default => .Validated(verifier: pki.clientOptions().trust.verifier!) { _ throws(CertificateError) in
+            throw .Revoked(subject: "localhost")
+        }
+    }
+}
+
+@test(arguments: ["another pin", "another root", "a check that refuses"])
+fn aSessionIsNotResumedByATrustThatRefusesItsServer(_ what: String) throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let cache = TlsSessionCache()
+    let options = serverOptions(pki)
+    var pinning = clientOptions(pki, cache)
+    pinning.trust = .Pinned([pki.leaf])
+    _ = try connected(pinning, options)
+    var strict = clientOptions(pki, cache)
+    strict.trust = strictTrust(pki, what)
+    let error = expectThrows(TlsError.self) { _ = try connected(strict, options) }
+    if case .UntrustedCertificate(_)? = error { } else {
+        expect(false, "\(error:?)")
+    }
+
+    // The session is still there for the client it is of, and for any other
+    // whose trust takes the server.
+    let (client, _) = try connected(clientOptions(pki, cache), options)
+    expect(client.isResumed && client.peerCertificates.first == pki.leaf)
+    let (again, _) = try connected(pinning, options)
+    expect(again.isResumed && again.peerCertificates.first == pki.leaf)
+}
+
+@test
+fn aStrictClientDoesNotResumeTheSessionOfALenientOne() throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let cache = TlsSessionCache()
+    let options = serverOptions(pki)
+    var strict = clientOptions(pki, cache)
+    strict.trust = strictTrust(pki, "another root")
+    var lenient = strict
+    lenient.trust = .Validated(verifier: strict.trust.verifier!, check: { _ in })
+    let (first, _) = try connected(lenient, options)
+    expect(!first.isResumed)
+    let error = expectThrows(TlsError.self) { _ = try connected(strict, options) }
+    if case .UntrustedCertificate(_)? = error { } else {
+        expect(false, "\(error:?)")
+    }
+
+    let (again, _) = try connected(lenient, options)
+    expect(again.isResumed && again.peerCertificates == first.peerCertificates)
+}
+
+@test
+fn aSessionIsNotResumedOnceItsServersCertificateHasExpired() throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let cache = TlsSessionCache()
+    let until = pki.leaf.notAfter
+    var server = serverOptions(pki)
+    server.time = until.adding(.seconds(-60))
+    var client = clientOptions(pki, cache)
+    client.time = server.time
+    _ = try connected(client, server)
+    client.time = until.adding(.seconds(60))
+    server.time = client.time
+    let error = expectThrows(TlsError.self) { _ = try connected(client, server) }
+    if case .UntrustedCertificate(.Expired(_))? = error { } else {
+        expect(false, "\(error:?)")
+    }
+}
+
+/// The server knows a session's client by the certificate it was made with:
+/// another client is not to be taken for it.
+@test
+fn aSessionOfAnotherClientCertificateIsNotResumed() throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let cache = TlsSessionCache()
+    let options = serverOptions(pki)
+    var known = clientOptions(pki, cache)
+    known.certificateChain = pki.serverOptions().certificateChain
+    known.privateKey = pki.serverOptions().privateKey
+    _ = try connected(known, options)
+    let (stranger, _) = try connected(clientOptions(pki, cache), options)
+    expect(stranger.isHandshakeComplete && !stranger.isResumed)
+    let (again, _) = try connected(known, options)
+    expect(again.isResumed)
+}
+
+/// A session the caller offers itself is held to the options once the
+/// server takes it.
+@test
+fn aSessionGivenIsHeldToTheTrustToo() throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let cache = TlsSessionCache()
+    let options = serverOptions(pki)
+    _ = try connected(clientOptions(pki, cache), options)
+    let time = pki.clientOptions().time!
+    let session = cache.take(host: "localhost", at: time)!
+    cache.add(session, host: "localhost")
+    // The hello of a client that trusts the server, sent by one that does not.
+    var trusting = clientOptions(pki, cache)
+    trusting.groups = [.X25519]
+    var sender = TlsClientConnection(host: "localhost", options: trusting)
+    var strict = clientOptions(pki, cache)
+    strict.trust = strictTrust(pki, "another pin")
+    let record = sender.takeOutgoing()
+    var client = TlsClientConnection(host: "localhost", options: strict, clientHello: record[5..<record.count], keyShares: [.X25519(.generate())], session: session)
+    var server = TlsServerConnection(options: options)
+    let error = expectThrows(TlsError.self) { try exchange(&client, &server) }
+    if case .UntrustedCertificate(_)? = error { } else {
+        expect(false, "\(error:?)")
+    }
 }
 
 @test

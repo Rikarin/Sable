@@ -163,6 +163,13 @@ public final class SilGen {
     /// not lowered again; none for none.
     var checkedBefore: CheckedFunctions? = none
 
+    /// Whether the globals being ordered are a module's own (orderOwnGlobals).
+    var ordersOwn: Bool = false
+
+    /// Of a module checked beside those it imports, its place among them
+    /// (check's 'turn').
+    var turn: (turns: ModuleTurns, at: Int)? = none
+
     /// What root inference found of the functions, once they are checked.
     var summaries: RootSummaries? = none
 
@@ -1085,7 +1092,11 @@ public final class SilGen {
     /// 'unit': one module of the program checked by itself
     /// (SilGen.checkByModule), with the program's declarations gathered once
     /// ('program').
-    public static fn check(_ compilation: Compilation, onDemand: ((SourceFile) -> Bool)? = none, before: CheckedFunctions? = none, jobs: Int = 1, unit: SilUnit? = none, program: SilProgram? = none)
+    ///
+    /// 'turn': for a module checked in a compilation of its own beside those
+    /// it imports, by its place among them: what they lowered is waited for
+    /// and not lowered again (ModuleTurns).
+    public static fn check(_ compilation: Compilation, onDemand: ((SourceFile) -> Bool)? = none, before: CheckedFunctions? = none, jobs: Int = 1, unit: SilUnit? = none, program: SilProgram? = none, turn: (turns: ModuleTurns, at: Int)? = none)
         -> (found: (diagnostic: SableDiagnostic, tree: SourceFile?)[], functions: CheckedFunctions?) {
         let generator = SilGen(compilation)
         // A module checked is lowered as the whole is, of its own files: it
@@ -1098,6 +1109,7 @@ public final class SilGen {
 
         generator.onDemand = onDemand
         generator.checkedBefore = before
+        generator.turn = turn
         generator.checking = true
         generator.jobs = jobs
         generator.lowerAll()
@@ -1114,7 +1126,7 @@ public final class SilGen {
             return (found: kept, functions: none)
         }
 
-        return (found: kept, functions: CheckedFunctions(generator.silModule, summaries, before))
+        return (found: kept, functions: CheckedFunctions(generator.silModule, summaries, generator.checkedBefore))
     }
 
     /// Lowers every function, starting the program at the one given rather
@@ -1460,7 +1472,8 @@ public final class SilGen {
             return onDemand?(tree) == true
         }
 
-        return !owner.owns(tree)
+        // A module's check has the library's as the whole program's does.
+        return !owner.owns(tree) || checking && onDemand?(tree) == true
     }
 
     /// The functions of a library's file whose declarations came from its
@@ -1900,6 +1913,9 @@ public final class SilGen {
 
         declareGlobals(globals, all: all)
         entrySymbol = entry
+        if turn != none {
+            orderOwnGlobals()
+        }
 
         // Compile-time evaluation lowers what it runs, as it needs it.
         if evaluation != none {
@@ -1912,6 +1928,9 @@ public final class SilGen {
         var owns = true
         var keepsFile = false
         var ofLibrary = true
+        // Of a module checked beside those before it (turn): the functions
+        // of others' files that any would lower, which the first has.
+        var others: (symbol: FunctionSymbol, syntax: SyntaxNode, model: SemanticModel, name: String, type: FunctionType)[] = []
         for source in functions {
             // A Sable.Core '@builtin' naming no builtin has the body each
             // use is lowered to.
@@ -2007,6 +2026,8 @@ public final class SilGen {
             // copies it in (UnitParts.copies).
             if keeps && SilGen.inlineOf(symbol) != .Always {
                 declareChecked(symbol, name, type, .empty, none)
+            } else if let mine = turn, mine.at > 0, onDemand?(model.tree) == true {
+                others.append((symbol: symbol, syntax: syntax, model: model, name: name, type: type))
             } else {
                 lowerBody(symbol, syntax, model, name, type, .empty)
             }
@@ -2037,6 +2058,16 @@ public final class SilGen {
                     info.copyable.insert(name)
                 }
             }
+        }
+
+        if let mine = turn {
+            waitForLowered(mine.turns, mine.at)
+            for each in others {
+                requester = each.name
+                lowerBody(each.symbol, each.syntax, each.model, each.name, each.type, .empty)
+            }
+
+            requester = ""
         }
 
         // The globals set up on first use, by the unit whose files declare them.
@@ -2079,7 +2110,6 @@ public final class SilGen {
 
         buildVTables()
         SharedStorage.insertChecks(silModule)
-        var started = compilation.phaseStart()
         // What the units lowered before this one said of their functions,
         // for those it calls (#1057).
         var promised: RootSummaries? = none
@@ -2087,8 +2117,17 @@ public final class SilGen {
             promised = .promised(given, silModule)
         }
 
-        let summaries = RootChecker.summarise(silModule, before: checkedBefore?.summaries ?? promised)
+        if let mine = turn {
+            promised = tellLowered(mine.turns, mine.at)
+        }
+
+        var started = compilation.phaseStart()
+        let summaries = RootChecker.summarise(silModule, before: turn == none ? checkedBefore?.summaries ?? promised : promised)
         self.summaries = summaries
+        if let mine = turn {
+            mine.turns.tell(mine.at, found: summaries)
+        }
+
         compilation.phaseEnd("sil: root summaries", started)
         started = compilation.phaseStart()
         RootChecker.check(silModule, summaries, sources, diagnosticBag, { before, source in
@@ -2112,6 +2151,39 @@ public final class SilGen {
             recordAbi(unitInfo)
             recordAsks(unitInfo)
         }
+    }
+
+    /// Waits for what the modules before this one lowered, which it then
+    /// takes without a body: all but its own files' functions.
+    fn waitForLowered(_ turns: ModuleTurns, _ at: Int) {
+        let started = compilation.phaseStart()
+        let known = CheckedFunctions(lowered: turns.functionsBefore(at))
+        for tree in compilation.syntaxTrees {
+            if onDemand?(tree) == true || !ownsOrWhole(tree) {
+                known.files.insert(tree)
+            }
+        }
+
+        checkedBefore = known
+        compilation.phaseEnd("waited for lowering", started)
+    }
+
+    /// Says what this module and those before it lowered, and waits for what
+    /// root inference found of those before it: of what a function here
+    /// calls without its body, theirs.
+    fn tellLowered(_ turns: ModuleTurns, _ at: Int) -> RootSummaries? {
+        let before = checkedBefore?.functions ?? [:]
+        var all = before
+        _ = CheckedFunctions.add(silModule, to: &all)
+        turns.tell(at, lowered: all)
+        let started = compilation.phaseStart()
+        let found = turns.summariesBefore(at)
+        compilation.phaseEnd("waited for roots", started)
+        for (name, _) in before where !(silModule.find(name)?.isSeen ?? false) {
+            silModule.promised.insert(name)
+        }
+
+        return found
     }
 
     /// The symbols grouped by their names, each group in the order its

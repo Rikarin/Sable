@@ -3355,8 +3355,8 @@ to take symbols from. The compile that first checks the library whole with
 a program (Pipeline, LibraryCheck) keeps them instead, written from the
 library declared alone with the constants that compile computed, beside the
 record that the library checks: `$SABLE_HOME/cache/library-symbols/<identity>/`,
-named as that record is, by the library's files, the target and the profile
-(`Library.keepSymbols`). The compile made again after it, and every later
+named as that record is, by the library's files, the target and the profile,
+and by the files' order (`Library.keepSymbols`). The compile made again after it, and every later
 compile of a program whose library is those files, which reaches into none
 of it (`Compilation.reachesIntoLibrary`) and brings none of its files, takes
 the library's declarations from them (`Library.keptSymbols`), as do the
@@ -4462,13 +4462,51 @@ pairs from 0 to 0.8 s apart). What is left of that is each module's
 lowering naming and declaring every function of the program it does not
 lower, as a build's unit does. What is left of the peak is the trees,
 declarations and bodies of the whole (about 1.7 GB)
-with the SIL of the largest module, Compiler.SIL. Bound against the
-interfaces of what it imports (`module_declarations` above, which #1228
-needs too, its fingerprints the same declarations' shapes), a module's
-trees and bodies let go of once it is checked, the peak would be about 1.3
-to 1.5 GB (an estimate); that is not built. A package's check peaks with
-the lints worked out beside it, on a compilation of their own (4,490 MB
-with `-j 1`, which lints after on the check's, before this was built).
+with the SIL of the largest module, Compiler.SIL.
+
+**A check's modules, each against the interfaces of what it imports, as
+built** (#997, #861). `sable check` of a package checks a large program of
+several modules (a megabyte of source and more) a module at a time from its
+declarations on (`ModuleChecks`, Driver/ModuleChecks.sb): each in a
+compilation of its own, which has the module's files and declares what the
+module imports, the standard library's and the program's own modules before
+it, from their symbols (`LibrarySymbols`, as a build does a dependency's).
+Its trees' nodes, bodies and SIL are let go of once it is checked, and
+several modules are checked at once, each on a thread of its own: as many as
+`-j` says, or up to four. (`-j 2` checks the whole on one thread and lints it
+on the other, which is faster there.) Compilations share only the parsed
+files, which nothing changes, so binding needs no lock.
+
+1. *The plan.* The program's declarations are bound once, whole, for what
+   only the whole says: the modules in the order of their imports, each
+   one's symbols, the reference cycles, and what the lints of a module ask
+   of those after it (`Compilation.laterModules`: who imports it, what they
+   conform to or override). That compilation is let go of before any module
+   is checked. A program is checked whole where its modules import each
+   other, a declaration is wrong, or a module after another could tell it
+   something: a file sees nothing of a module it does not import but a
+   conformance (SE-0444), so only a later module's conformance of a type to
+   a protocol that the earlier one knows (`Compilation.standBefore`).
+2. *The turns.* A module binds its bodies and lowers its own functions
+   beside the others; then it waits for what the modules before it lowered
+   (`ModuleTurns`), and lowers what its functions reach of the library and
+   of generic functions' instances, but for what one before it has. So each
+   is lowered once, by the first module that reaches it, whatever thread is
+   first. Its roots are worked out against what those before it found, as
+   above, and its own globals ordered for what surely needs itself (S3411),
+   the bodies of the modules before it that they run read as written.
+3. *What is said.* Each module gives its warnings and lints as text, with
+   their places, and these are put in the order a check of the whole gives
+   them. A module that finds an error, or a lint that cannot answer without
+   the whole (`Lints.runApart`), ends the others, and the program is checked
+   whole, which says what is wrong. `tests/compiler/packages/check-modules-tests.sb`
+   holds the two to the same bytes; `SABLE_CHECK_MODULES=0` checks every
+   program whole, `=1` any program of two modules by module.
+
+Checked so, `compiler/` takes a third of the processor time that 0.25.0
+took, and an eighth of the wall time with `-j 8`; its peak is a fifth below a
+check of the whole with `-j 1`, and above it where many modules are checked
+at once (docs/selfhost.md, "A module at a time", has the numbers).
 `--timings` says, beside each phase's times, the most memory the process
 had held when the phase ended.
 

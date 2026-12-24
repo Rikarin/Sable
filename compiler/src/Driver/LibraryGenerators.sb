@@ -123,9 +123,12 @@ struct LibraryGenerators {
     /// The text is UTF-8 and spans are in bytes, where the C#'s are in
     /// UTF-16 units: the column it names counts those, and the carets the
     /// columns of a terminal (caretLine). Its lines are SourceLines'.
-    static fn format(_ diagnostic: SableDiagnostic, _ tree: SourceFile) -> String {
+    ///
+    /// 'files': the compilation's, where the other places it is about are
+    /// looked for (places); none for a diagnostic of the one file.
+    static fn format(_ diagnostic: SableDiagnostic, _ tree: SourceFile, among files: SourceFile[] = []) -> String {
         let mappings = tree.mappings.isEmpty ? PackageGenerators.mappingsOf(tree.path) : tree.mappings
-        if !mappings.isEmpty, let mapped = LibraryGenerators.formatMapped(diagnostic, tree, mappings) {
+        if !mappings.isEmpty, let mapped = LibraryGenerators.formatMapped(diagnostic, tree, mappings, among: files) {
             return mapped
         }
 
@@ -141,20 +144,20 @@ struct LibraryGenerators {
         let pad = LibraryGenerators.repeated(" ", gutter.utf8Count)
         let carets = LibraryGenerators.caretLine(lineText, start - lineStart, spanEnd - lineStart)
         let level = diagnostic.severity == .Error ? "error" : diagnostic.severity == .Warning ? "warning" : "info"
-        let text = "\(level)[\(diagnostic.id)]: \(diagnostic.message)\n\(pad)--> \(tree.path):\(line):\(column)\n\(pad) |\n\(gutter) | \(lineText)\n\(pad) | \(carets)\(LibraryGenerators.notes(diagnostic, tree, pad))"
+        let text = "\(level)[\(diagnostic.id)]: \(diagnostic.message)\n\(pad)--> \(tree.path):\(line):\(column)\n\(pad) |\n\(gutter) | \(lineText)\n\(pad) | \(carets)\(LibraryGenerators.notes(diagnostic, tree, pad, among: files))"
         if !LibraryGenerators.writesPlaces {
             return text
         }
 
-        return text + "\n" + LibraryGenerators.jsonMarker + LibraryGenerators.places(diagnostic, tree, lines, spanEnd)
+        return text + "\n" + LibraryGenerators.jsonMarker + LibraryGenerators.places(diagnostic, tree, lines, spanEnd, among: files)
     }
 
     /// The other places a diagnostic is about, a line for each that says where
     /// it is (#1704): '= note: declared first here: src/a.sb:3:5'.
-    static fn notes(_ diagnostic: SableDiagnostic, _ tree: SourceFile, _ pad: String) -> String {
+    static fn notes(_ diagnostic: SableDiagnostic, _ tree: SourceFile, _ pad: String, among files: SourceFile[]) -> String {
         var text = ""
         for location in diagnostic.related {
-            guard let file = LibraryGenerators.fileOf(location.anchor, tree) else {
+            guard let file = LibraryGenerators.fileOf(location.anchor, tree, among: files) else {
                 continue
             }
 
@@ -215,7 +218,7 @@ struct LibraryGenerators {
     /// §8.4), written as where it came from (SourceLocation.mappedLineSpan):
     /// the input's line, with a caret under what the span is there. None
     /// outside every mapping, or where the input cannot be read.
-    static fn formatMapped(_ diagnostic: SableDiagnostic, _ tree: SourceFile, _ given: SourceMapping[]) -> String? {
+    static fn formatMapped(_ diagnostic: SableDiagnostic, _ tree: SourceFile, _ given: SourceMapping[], among files: SourceFile[]) -> String? {
         var mappings = given
         mappings.sort(by: { $0.start < $1.start })
         let text = SourceText(tree.text, mappings: mappings)
@@ -239,7 +242,7 @@ struct LibraryGenerators {
         let gutter = "\(at.line + 1)"
         let pad = LibraryGenerators.repeated(" ", gutter.utf8Count)
         let level = diagnostic.severity == .Error ? "error" : diagnostic.severity == .Warning ? "warning" : "info"
-        let written = "\(level)[\(diagnostic.id)]: \(diagnostic.message)\n\(pad)--> \(place.path):\(at.line + 1):\(at.character + 1)\n\(pad) |\n\(gutter) | \(lineText)\n\(pad) | \(LibraryGenerators.caretLine(lineText, from, to))\(LibraryGenerators.notes(diagnostic, tree, pad))"
+        let written = "\(level)[\(diagnostic.id)]: \(diagnostic.message)\n\(pad)--> \(place.path):\(at.line + 1):\(at.character + 1)\n\(pad) |\n\(gutter) | \(lineText)\n\(pad) | \(LibraryGenerators.caretLine(lineText, from, to))\(LibraryGenerators.notes(diagnostic, tree, pad, among: files))"
         if !LibraryGenerators.writesPlaces {
             return written
         }
@@ -266,34 +269,28 @@ struct LibraryGenerators {
     /// Set by a build and a check of a package, whose diagnostics are kept.
     static let keepsPlaces: Atomic<Bool> = Atomic(false)
 
-    /// The compilation whose diagnostics are being written, for the files of
-    /// the places in others they are about.
-    static let writing: Mutex<CompilationWritten> = Mutex(CompilationWritten())
-
-    /// The file a node is in: the diagnostic's own, or another of the
-    /// compilation's; none where that is gone.
-    static fn fileOf(_ anchor: SyntaxNode?, _ tree: SourceFile) -> SourceFile? {
+    /// The file a node is in: the diagnostic's own, or another of 'files';
+    /// none where it is in none of those.
+    static fn fileOf(_ anchor: SyntaxNode?, _ tree: SourceFile, among files: SourceFile[]) -> SourceFile? {
         guard let node = anchor, node.root != tree.root else {
             return tree
         }
 
         let root = node.root
-        return LibraryGenerators.writing.withLock { held in
-            held.compilation?.syntaxTrees.first(where: { $0.isParsed && $0.root == root })
-        }
+        return files.first(where: { $0.isParsed && $0.root == root })
     }
 
     /// Where a diagnostic ends, the other places it is about, each in its
     /// file, and the changes that would answer it, as a JSON object: its
     /// lines and columns from 1, columns in UTF-16 units as the start's.
-    static fn places(_ diagnostic: SableDiagnostic, _ tree: SourceFile, _ lines: SourceLines, _ end: Int) -> String {
+    static fn places(_ diagnostic: SableDiagnostic, _ tree: SourceFile, _ lines: SourceLines, _ end: Int, among files: SourceFile[]) -> String {
         let json = JsonLine()
         let (endLine, endColumn) = lines.linePosition(end)
         json.number("endLine", endLine)
         json.number("endColumn", endColumn)
         var related: String[] = []
         for location in diagnostic.related {
-            guard let file = LibraryGenerators.fileOf(location.anchor, tree) else {
+            guard let file = LibraryGenerators.fileOf(location.anchor, tree, among: files) else {
                 continue
             }
 
@@ -414,11 +411,4 @@ struct LibraryGenerators {
     static fn nameOf(_ file: GeneratedFile) -> String => "\(LibraryGenerators.generatedPrefix)\(file.generator)/\(file.fileName)"
 
     static fn isGenerated(_ name: String) -> Bool => name.hasPrefix(LibraryGenerators.generatedPrefix)
-}
-
-/// The compilation whose diagnostics are being written, not kept by it.
-final class CompilationWritten {
-    weak var compilation: Compilation? = none
-
-    init() { }
 }

@@ -2491,6 +2491,58 @@ is #861's.
 
 Not measured: Linux and macOS; a quiet machine.
 
+**A module at a time, each against its imports' interfaces (23 Dec 2026).**
+Binding and lowering share their tables by design, so neither was made to
+run on several threads: `sable check` gives each module of a large program
+a compilation of its own instead, against the symbols of what it imports,
+and checks several at once (`ModuleChecks`, docs/05 §5.4, "A check's
+modules"). They share the parsed files, and nothing that changes. Before
+that, a profile of the check found:
+
+- **Every object the check made was shared between threads.** A weak
+  reference shares its object and all that it reaches, so the weak ones
+  from an instruction to its block and a block to its module gave the whole
+  SIL atomic reference counts, and a symbol's to its container the whole
+  compilation. They are unowned now: a block's and a module's through an
+  object that says when it is gone (`BlockPlace`, `ModulePlace`), a
+  symbol's trapping if it is (`SymbolContainer`).
+- **The standard library was declared from its source** in a check whose
+  library was known to check only from a build's record: its symbols are
+  made then (`Library.symbolsFor`).
+- **Whether the package's files leave the library as it is** was asked by
+  way of every conformance of every type, and the package's files were read
+  and parsed once for its lints and again for its check (`PackageReads`).
+
+Warm checks of `compiler/` (its generators cached, `target/check` removed),
+run one after the other on Windows, 24 cores, with other agents' builds
+running all the while, which is most of the wall time's spread. "Phases" are
+the bodies and the SIL, or the plan and the modules; "base" is the compiler
+before this. Every run said the same, byte for byte:
+
+| `-j 8`, median (least to most) | process, s | phases, s | processor, 10⁹ cycles | peak, MB |
+|---|---:|---:|---:|---:|
+| 0.25.0 (5 runs) | 769 (364–876) | 630 (305–738) | 1,097 (1,065–1,178) | 5,053 (3,487–5,203) |
+| base (3) | 560 (533–873) | 467 (413–690) | 1,121 (1,095–1,138) | 4,133 (2,733–4,384) |
+| the whole at once (`SABLE_CHECK_MODULES=0`, 4) | 145 (92–201) | 95 (75–113) | 356 (355–368) | 2,805 (2,712–3,070) |
+| a module at a time (6) | 91 (56–146) | 59 (52–85) | 395 (373–421) | 4,217 (2,895–4,401) |
+
+- In the least loaded runs, a module at a time took 56 s and the whole at
+  once 92 s. What a quiet machine would give is seen in the thread that did
+  most: 107 billion cycles (Compiler.SIL's, after 24 of the plan), about
+  36 s on one core, where the whole at once has 178.
+- A module at a time costs a tenth more processor time, for the declarations
+  each compilation makes again. With `-j 1` it peaked at 2.2 GB, and the
+  whole at 2.7 GB (measured before the rebase onto 0.25.0, as was `-j 2`,
+  where the whole was faster, 66 to 86 s against 113 to 135, and is what is
+  done).
+- #861's targets of 1.5 times the processor time and 1.3 times the memory of
+  the release before are met; 25 s for the phases and 45 s for the process
+  are not. What is in the way is one module, Compiler.SIL, of 5.1 MB of
+  source: its bodies, SIL and lints are 107 billion cycles, about 30 s on one
+  core. Its lints on a thread of their own took 12 billion off it, and
+  cost 60 more and 0.7 GB, so that is not done. Two modules made of it, the
+  lowering and the passes, would bring the phases to about 25 s.
+
 ## What the C# compiler uses from .NET
 
 From reading `src/` (bin/ and obj/ left out), not from running it; counts

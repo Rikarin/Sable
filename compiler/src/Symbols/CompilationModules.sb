@@ -1,0 +1,171 @@
+module Compiler.Symbols
+
+// A program's modules, each to be checked by itself against the interfaces
+// of what it imports (#997): what order they are checked in, whether the
+// modules after one leave it as it is, and what linting one asks of those
+// that import it, which the compilation it is checked in does not have.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What the lints of a module's files ask of the program's modules checked
+/// after it, which its compilation does not have.
+public struct LaterModules: Sendable {
+    /// The later files that import each module, by its name: they may write
+    /// the names of what it declares.
+    var importers: Dictionary<String, SourceFile[]> = [:]
+
+    /// The names of the members that the protocols of a class's subclasses
+    /// in later modules have, by where the class is declared: one of them,
+    /// which its base's member may meet, dictates that member's signature.
+    var required: Dictionary<String, Set<String>> = [:]
+
+    /// The names more than one type of the program has.
+    var shared: Set<String> = Set()
+
+    init() { }
+}
+
+extension Compilation {
+    /// Whether the files 'files', all of the program's modules up to one,
+    /// check in this compilation as they do with only the standard library's
+    /// files 'library'. They import none of the modules after them, so no
+    /// name of theirs means what one of those declares or gives a type
+    /// (Visibility, #992); a conformance alone is seen without an import, so
+    /// none of those may conform a type of theirs or the library's to a
+    /// protocol they know. Asked once the signatures are bound. When in
+    /// doubt, no.
+    public fn standBefore(_ files: SourceFile[], library: SourceFile[]) -> Bool {
+        return AddedFiles(self, files, library).areOnlyAfter()
+    }
+
+    /// What the lints of 'files', a module checked by itself, ask of the
+    /// files checked after it, 'later'. Asked once the signatures are bound.
+    public fn laterModules(_ files: SourceFile[], later: SourceFile[], shared: Set<String>) -> LaterModules {
+        var found = LaterModules()
+        found.shared = shared
+        var names = Set<String>()
+        for tree in files {
+            names.insert(tree.header.moduleName ?? Compilation.impliedEntryModule)
+        }
+
+        for name in names {
+            if let unit = getModule(name) {
+                found.importers[name] = later.filter { unit.isImported(by: $0) }
+            }
+        }
+
+        let mine = Set(files)
+        var modules = Set<String>()
+        for tree in later {
+            modules.insert(tree.header.moduleName ?? Compilation.impliedEntryModule)
+        }
+
+        for unit in self.modules where modules.contains(unit.name) {
+            for type in Compilation.typesIn(unit.members) where type.typeKind == .Class {
+                var required: Set<String>? = none
+                var seen = Set<Symbol>()
+                seen.insert(type)
+                var current = CycleChecker.superclass(type)?.originalDefinition
+                while let base = current, seen.insert(base) {
+                    if let tree = fileOf(base), mine.contains(tree), let place = Compilation.placeOf(base, tree) {
+                        let asked = required ?? Compilation.requiredNames(type)
+                        required = asked
+                        found.required[place, default: Set<String>()].formUnion(asked)
+                    }
+
+                    current = CycleChecker.superclass(base)?.originalDefinition
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The names more than one type of the compilation has.
+    public var sharedTypeNames: Set<String> {
+        get {
+            var once = Set<String>()
+            var shared = Set<String>()
+            for unit in modules {
+                for type in Compilation.typesIn(unit.members) {
+                    if !once.insert(type.name) {
+                        shared.insert(type.name)
+                    }
+                }
+            }
+
+            return shared
+        }
+    }
+
+    /// The types among some members, and those declared in them.
+    static fn typesIn(_ members: Symbol[]) -> NamedTypeSymbol[] {
+        var found: NamedTypeSymbol[] = []
+        for member in members {
+            if let type = member as? NamedTypeSymbol {
+                found.append(type)
+                found.append(contentsOf: Compilation.typesIn(type.members))
+            }
+        }
+
+        return found
+    }
+
+    /// Where a type is declared in its file, the same in any compilation of
+    /// it.
+    static fn placeOf(_ type: NamedTypeSymbol, _ tree: SourceFile) -> String? {
+        return type.originalDefinition.declarations.first.map { "\(tree.path)\t\($0.span.start)" }
+    }
+
+    /// The names of what a class's protocols require, by itself, its
+    /// extensions or '@derive', and those they refine.
+    static fn requiredNames(_ type: NamedTypeSymbol) -> Set<String> {
+        var names = Set<String>()
+        var seen = Set<Symbol>()
+        var pending = UnusedParameterLint.conformances(type)
+        pending.append(contentsOf: type.baseTypes.compactMap { $0 as? NamedTypeSymbol }.filter { $0.typeKind == .Protocol })
+        while let next = pending.popLast() {
+            let definition = next.originalDefinition
+            if !seen.insert(definition) {
+                continue
+            }
+
+            for member in definition.members {
+                names.insert(member.name)
+            }
+
+            for associated in definition.associatedTypes {
+                names.insert(associated.name)
+            }
+
+            pending.append(contentsOf: definition.baseTypes.compactMap { $0 as? NamedTypeSymbol })
+        }
+
+        return names
+    }
+}
+
+extension Lints {
+    /// 'runByFile' of the linted files of a module checked by itself: what
+    /// it finds of them, file after file and not put in order ('inOrder'),
+    /// and what they ask of the modules after it answered by 'later'. None
+    /// where that does not say, and they are to be linted with the whole.
+    public static fn runApart(_ compilation: Compilation, _ configuration: LintConfiguration, _ trees: SourceFile[], elsewhere: SourceFile[], later: LaterModules, stop: @escaping () -> Bool) -> (diagnostic: SableDiagnostic, tree: SourceFile)[]? {
+        let names = NameUses(linted: trees, elsewhere: elsewhere)
+        names.later = later
+        let found = Lints.found(compilation, configuration, trees, names, stop: stop)
+        return names.isInDoubt ? none : found
+    }
+
+    /// The order 'runByFile' gives what it found, whose starts these are, in
+    /// the order it was found: the place each had.
+    public static fn inOrder(_ starts: Int[]) -> Int[] {
+        var places = (0..<starts.count).map { $0 }
+        // List<T>.Sort, which is not stable: equal starts are left in the
+        // order its introspective sort leaves them (NetSort.sb).
+        NetSort.sort(&places, { a, b in starts[a] < starts[b] ? -1 : starts[a] > starts[b] ? 1 : 0 })
+        return places
+    }
+}

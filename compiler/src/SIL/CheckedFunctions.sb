@@ -7,6 +7,76 @@ module Compiler.SIL
 
 import Compiler.Symbols
 import Sable.Collections
+import Sable.Concurrency
+
+/// The functions the check of a program's modules by themselves lowered,
+/// and what root inference found of them (CheckedFunctions).
+public struct LoweredFunctions: Sendable {
+    let functions: Dictionary<String, String>
+    let summaries: RootSummaries
+}
+
+/// The modules of a program, each checked in a compilation of its own on a
+/// thread of its own, in the order of their imports: what those before one
+/// lowered and found, which it waits for. A module lowers its own functions
+/// beside the others, then what those reach, but for what the modules before
+/// it reached: so each function of the library and each instance is lowered
+/// once, by the first module that reaches it, as in a check of them one
+/// after another (SilGen.checkByModule), and what is lowered does not depend
+/// on which thread is first.
+@immutable
+public final class ModuleTurns {
+    let functions: Mutex<Dictionary<Int, Dictionary<String, String>>> = Mutex([:])
+    let summaries: Mutex<Dictionary<Int, RootSummaries>> = Mutex([:])
+
+    /// For each a permit once it is told, passed on by each that waits.
+    let lowered: Semaphore[]
+    let summarised: Semaphore[]
+
+    public init(_ count: Int) {
+        lowered = (0..<count).map { _ in Semaphore(permits: 0) }
+        summarised = (0..<count).map { _ in Semaphore(permits: 0) }
+    }
+
+    /// Lets the modules after one go on, which lowers nothing more.
+    public fn end(_ at: Int) {
+        lowered[at].release()
+        summarised[at].release()
+    }
+
+    /// What the modules before one lowered, once they have.
+    fn functionsBefore(_ at: Int) -> Dictionary<String, String> {
+        if at == 0 {
+            return [:]
+        }
+
+        lowered[at - 1].acquire()
+        lowered[at - 1].release()
+        return functions.withLock { $0[at - 1] } ?? [:]
+    }
+
+    /// What root inference found of those, once it has.
+    fn summariesBefore(_ at: Int) -> RootSummaries? {
+        if at == 0 {
+            return none
+        }
+
+        summarised[at - 1].acquire()
+        summarised[at - 1].release()
+        return summaries.withLock { $0[at - 1] }
+    }
+
+    /// One has lowered all it lowers: that, and what those before it did.
+    fn tell(_ at: Int, lowered all: Dictionary<String, String>) {
+        functions.withLock { $0[at] = all }
+        lowered[at].release()
+    }
+
+    fn tell(_ at: Int, found all: RootSummaries) {
+        summaries.withLock { $0[at] = all }
+        summarised[at].release()
+    }
+}
 
 /// The functions a check lowered and found no error in (SilGen.check),
 /// and what root inference found of them, by name: all that a check of
@@ -32,22 +102,52 @@ public final class CheckedFunctions {
     /// found an error.
     let lowered: Set<String>
 
+    /// Those the modules of a program checked apart lowered.
+    public init(_ modules: LoweredFunctions) {
+        functions = modules.functions
+        summaries = modules.summaries
+        again = Set()
+        lowered = Set(modules.functions.map { $0.0 })
+    }
+
+    /// What it has for the check of another module, on another thread.
+    public var forModules: LoweredFunctions => LoweredFunctions(functions: functions, summaries: summaries)
+
     init(_ silModule: SilModule, _ summaries: RootSummaries, _ before: CheckedFunctions?) {
         var functions = before?.functions ?? [:]
         var again = before?.again ?? Set()
-        var lowered = Set<String>()
-        for function in silModule.functions {
-            if !function.blocks.isEmpty {
-                functions[function.name] = function.displayName ?? ""
-                lowered.insert(function.name)
-                again.remove(function.name)
-            }
+        let lowered = CheckedFunctions.add(silModule, to: &functions)
+        for name in lowered {
+            again.remove(name)
         }
 
         self.functions = functions
         self.summaries = summaries
         self.again = again
         self.lowered = lowered
+    }
+
+    /// What another module lowered, before root inference is done with it
+    /// (ModuleTurns): what 'took' answers by.
+    init(lowered: Dictionary<String, String>) {
+        functions = lowered
+        summaries = RootSummaries(summaries: [:], localResults: [:], escapes: [:], stores: [:])
+        again = Set()
+        self.lowered = Set()
+    }
+
+    /// Adds the functions a module has the bodies of to 'functions': their
+    /// names.
+    static fn add(_ silModule: SilModule, to functions: inout Dictionary<String, String>) -> Set<String> {
+        var lowered = Set<String>()
+        for function in silModule.functions {
+            if !function.blocks.isEmpty {
+                functions[function.name] = function.displayName ?? ""
+                lowered.insert(function.name)
+            }
+        }
+
+        return lowered
     }
 
     /// Whether a function lowered before is taken as it was, without its

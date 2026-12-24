@@ -205,6 +205,10 @@ and with `agree: interpret` in the interpreter too. What keeps it quicker:
   its own file of a library module has the whole library checked with it,
   as before; `SABLE_CHECK_LIBRARY=1` does that for every program, to compare
   against.
+- **Both ways of checking a package.** `sable check` checks a large package's
+  modules each by itself, against the interfaces of what it imports
+  (`ModuleChecks`, docs/05 §5.4), and any other whole; `SABLE_CHECK_MODULES=1`
+  checks any package of two modules the first way, and `=0` none, to compare.
 - **Both ways of declaring the library.** A build against the cache takes the
   standard library's declarations from its entry rather than its source
   (docs/05 §5.4, "Declarations from the interface").

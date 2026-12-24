@@ -532,6 +532,38 @@ public final class TypeBinder {
         checkSignatureExposure(function, declaration, parameters, returned: returned)
     }
 
+    /// Reports, once every type is known, a type written at a node of a
+    /// declaration that others see farther than the type: what a constraint,
+    /// a union case's payload, a superclass or an alias names (#1780). What
+    /// an extension asks for is said of its public members, as it is of no
+    /// visibility itself.
+    fn exposes(_ context: Symbol, _ type: TypeSymbol, _ written: SyntaxNode, _ what: String) {
+        guard let least = TypeBinder.leastVisible(type), TypeBinder.less(least.access, .Public) else {
+            return
+        }
+
+        let array = (context as? NamedTypeSymbol).flatMap { $0.extendedArray == none ? none : $0 }
+        let extended = (context as? ExtensionSymbol)?.extendedType ?? array
+        if extended == none && !TypeBinder.less(.Internal, TypeBinder.effectiveAccessibility(context)) {
+            return
+        }
+
+        deferLate(about: context, {
+            var member = context
+            var said = "its \(what)"
+            if let holder = extended {
+                guard let seen = holder.members.first(where: { (array != none || $0.containingSymbol === context) && TypeBinder.less(.Internal, TypeBinder.effectiveAccessibility($0)) }) else {
+                    return
+                }
+
+                member = seen
+                said = "its extension's \(what)"
+            }
+
+            self.anchored(at: written, { self.checkExposure(member, type, written.span, said) })
+        })
+    }
+
     /// Reports a declaration whose signature names a type less visible than
     /// the declaration itself: a public function returning an internal type
     /// could be called from where its result cannot be named, or its members
@@ -766,7 +798,12 @@ public final class TypeBinder {
         let scope = compilation.currentScope
         parameter.typeResolver = { self.givenType(self.bindValueType(syntax.type, parameter.containingSymbol ?? parameter, scope), syntax.type.node.span) }
 
-        self.`defer`(about: parameter, { _ = parameter.type })
+        self.`defer`(about: parameter, {
+            let type = parameter.type
+            if let unionCase = parameter.containingSymbol as? UnionCaseSymbol, let owner = unionCase.containingSymbol {
+                self.exposes(owner, type, syntax.type.node, "case '\(unionCase.name)'")
+            }
+        })
     }
 
     public fn bindFieldType(_ field: FieldSymbol, _ declaration: FieldDeclarationSyntax) {
@@ -1222,7 +1259,7 @@ public final class TypeBinder {
             return recursive
         }
 
-        self.`defer`(about: aliasSymbol, { _ = aliasSymbol.type })
+        self.`defer`(about: aliasSymbol, { self.exposes(aliasSymbol, aliasSymbol.type, target.node, "type") })
     }
 
     /// Whether a value of 'type' holds a 'recursive' inline: it, or a tuple,
@@ -1265,7 +1302,15 @@ public final class TypeBinder {
             if let baseTypes = TypeBinder.baseTypeListOf(declaration) {
                 var bound: TypeSymbol[] = []
                 for syntax in baseTypes.types {
-                    bound.append(type.typeKind == .Protocol ? self.bindConstraint(syntax, type, scope) : self.bindType(syntax, type, scope))
+                    let base = type.typeKind == .Protocol ? self.bindConstraint(syntax, type, scope) : self.bindType(syntax, type, scope)
+                    bound.append(base)
+                    // One that conforms to what is less visible says so to
+                    // those who see it, and to no one else.
+                    if type.typeKind == .Protocol {
+                        self.exposes(type, base, syntax.node, "list of the protocols it refines")
+                    } else if (base as? NamedTypeSymbol)?.typeKind == .Class {
+                        self.exposes(type, base, syntax.node, "superclass")
+                    }
                 }
 
                 bound.append(contentsOf: type.writtenBaseTypes)
@@ -1471,6 +1516,7 @@ public final class TypeBinder {
             for written in constraints {
                 for part in CompositionTypeSymbol.partsOf(bindConstraint(written, context, scope)) {
                     bound.append(part)
+                    exposes(context, part, written.node, "type parameter '\(parameter.name)'")
                 }
             }
 
@@ -1727,6 +1773,7 @@ public final class TypeBinder {
                     var all = lifted.constraints
                     for part in parts {
                         let t = bindConstraint(part, context, scope)
+                        exposes(context, t, part.node, "'where' clause")
                         if !t.isError && !isCircular(lifted, t, context, constraint.right.node) {
                             all.append(t)
                         }
@@ -1744,6 +1791,9 @@ public final class TypeBinder {
             if left.isError || right.isError {
                 continue
             }
+
+            exposes(context, left, constraint.left.node, "'where' clause")
+            exposes(context, right, constraint.right.node, "'where' clause")
 
             // 'S.Element == T' makes two types one; it is not a conformance.
             if isSame {

@@ -1012,9 +1012,25 @@ public final class SilModule {
     /// class: one of the module's fields, slots or values of such a
     /// reference is to the class, a superclass or a subclass of it. Such an
     /// object's last release is seen: the reference reads none, or traps.
+    ///
+    /// So may another unit's, to an object of a class it can name, or of a
+    /// superclass it can: true of those, whatever this module holds, and of
+    /// one this module hands on as an 'AnyObject' or an existential.
     public fn mayBeHeldWeakly(_ classType: ClassType) -> Bool {
+        var at: ClassType? = classType
+        while let each = at {
+            if each.namedElsewhere || loadsImages && each.isOpen {
+                return true
+            }
+
+            at = each.superclass
+        }
+
         return findWeakReferents().contains(where: { $0.isSubclassOf(classType) || classType.isSubclassOf($0) })
     }
+
+    /// Whether other code than the module's runs in the program.
+    var seesPart: Bool => unit != none || isLibrary || loadsImages
 
     /// The classes a weak or unowned reference anywhere in the module refers
     /// to, found from the bodies as they are the first time it is asked and
@@ -1049,6 +1065,15 @@ public final class SilModule {
                 for block in function.blocks {
                     for instruction in block.instructions {
                         SilModule.collectReferent(instruction.type, &found, &anyObject)
+                        // Another unit may refer weakly to what it is given
+                        // as an object of any class.
+                        if seesPart, instruction is UpcastInst || instruction is OwnedUpcastInst || instruction is BuiltinInst, instruction.type == .object {
+                            for operand in instruction.operands {
+                                if let given = ForwardCopies.classHeld(operand.type) {
+                                    found.append(given)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1097,8 +1122,10 @@ public final class SilModule {
 
     /// True when destroying a value of the type may run a 'deinit' — code
     /// of the program's own, which could write any storage. A class may if
-    /// it, a subclass, or anything its fields hold has one; a closure, an
-    /// existential or an 'Object' may hold anything.
+    /// it, a superclass, a subclass, or anything its fields hold has one, or
+    /// where a subclass may be one this module does not see
+    /// (ClassType.subclassedElsewhere); a closure, an existential or an
+    /// 'Object' may hold anything.
     ///
     /// The answer is the same whichever types were asked about before, on
     /// whichever thread: a type that holds itself is taken to run none while
@@ -1161,9 +1188,13 @@ public final class SilModule {
         }
 
         if let classType = type as? ClassType {
+            if classType.runsDeinit || classType.subclassedElsewhere || loadsImages && classType.isOpen {
+                return true
+            }
+
             for c in types {
                 if let candidate = c as? ClassType, candidate.isSubclassOf(classType) {
-                    if candidate.deinitFunction != none {
+                    if candidate.hasDeinit || candidate.subclassedElsewhere || loadsImages && candidate.isOpen {
                         return true
                     }
 

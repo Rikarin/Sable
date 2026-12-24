@@ -927,6 +927,10 @@ extension SilGen {
 
         let classType = begin(named, classBegun(className))
         classes[classType] = named
+        let seen = seenElsewhere(named)
+        classType.subclassedElsewhere = seen.subclassed || !named.originalDefinition.isFinal && SilType.mentionsOpaque(classType)
+        classType.namedElsewhere = seen.named || SilType.mentionsOpaque(classType)
+        classType.isOpen = named.originalDefinition.isOpen
 
         // A superclass's fields come first, where they are in it.
         if let superclass = SilGen.superclassOf(named.originalDefinition) {
@@ -986,6 +990,48 @@ extension SilGen {
         }
 
         return classType
+    }
+
+    /// Whether a subclass of a class may be declared where this lowering
+    /// does not see it, and whether the class may be named there. A program
+    /// lowered whole sees every one. A unit sees those of its own files: an
+    /// 'open' class may have others in any package that depends on its own,
+    /// and one that is not final in the module's other files, where another
+    /// unit has them. What the other units declare is not looked at, though
+    /// the compilation may have it: a unit is kept by what it depends on,
+    /// and would not be compiled again as a subclass is added to it.
+    fn seenElsewhere(_ named: NamedTypeSymbol) -> (subclassed: Bool, named: Bool) {
+        if unit == none && !library {
+            return (subclassed: false, named: false)
+        }
+
+        let declared = named.originalDefinition
+        guard let tree = compilation.fileOf(declared) else {
+            return (subclassed: !declared.isFinal, named: true)
+        }
+
+        // A private one at the top of its file is that file's alone.
+        let access = declared.declaredAccessibility
+        let isOfFile = access == .Private && declared.containingSymbol is ModuleSymbol
+        let whole = ownsOrWhole(tree) && (isOfFile || ownsModule(of: tree))
+        let isSubclassed = !declared.isFinal && (declared.isOpen || !whole)
+        return (subclassed: isSubclassed, named: !whole || access == .Public || access == .Package)
+    }
+
+    /// Whether every file of a file's module is this lowering's.
+    fn ownsModule(of tree: SourceFile) -> Bool {
+        guard unit != none else {
+            return true
+        }
+
+        let name = tree.moduleName ?? ""
+        if let known = modulesOwned[name] {
+            return known
+        }
+
+        let owns = compilation.syntaxTrees.allSatisfy({ other in (other.moduleName ?? "") != name || self.ownsOrWhole(other) })
+        modulesOwned[name] = owns
+        return owns
     }
 
     /// The class to lay out by that name: the one taken back with a type

@@ -6844,6 +6844,12 @@ union Id {
 }
 ```
 
+A property's key is its own name, also where its value is kept in storage of
+the compiler's (`field`, `willSet`, `didSet`). A `lazy` property is left out:
+its value is made when it is first asked for, which a value being written
+cannot do, so it is neither written nor read, and one read back makes it anew;
+`@serialize` on one says nothing but `skip` (S3071).
+
 A missing optional reads as none; unknown keys are ignored, unless decoding is
 asked to refuse them: `rejectUnknownMembers` — JSON's `ParseOptions`, YAML's
 `YamlOptions`, and an argument of `Toml.decode`, `Cbor.decode` and

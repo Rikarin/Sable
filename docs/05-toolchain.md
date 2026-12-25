@@ -4762,7 +4762,8 @@ build: .script("build.sb",
                allowNet: false,
                allowExec: ["pkg-config", "glslc"],
                allowRead: ["$OUT_DIR", "shaders/"],
-               allowWrite: ["$OUT_DIR"]),
+               allowWrite: ["$OUT_DIR"],
+               allowEnv: ["PKG_CONFIG_PATH"]),
 ```
 
 The split is the point of §5.2: what a package *is* stays evaluable data,
@@ -4795,20 +4796,32 @@ the declaration is enforced, not trusted:
   `executables` leaves out is refused, not looked for on `PATH`.
 - It sees only the build's variables: `OUT_DIR`, `SABLE_PACKAGE_DIR`,
   `SABLE_PACKAGE_NAME`, `SABLE_PACKAGE_VERSION`, `SABLE_PROFILE`,
-  `SABLE_FEATURES`, `SABLE_TARGET_OS`, `SABLE_TARGET_ARCH`; and its working
-  directory is its own.
+  `SABLE_FEATURES`, `SABLE_TARGET_OS`, `SABLE_TARGET_ARCH`; and those of the
+  build's environment that `allowEnv` names, one that is not set left out. Its
+  working directory is its own.
+- A program it runs is given the variables the script sees, those the script
+  sets (`Environment.set`, `Command.environment`), and the few that programs
+  need to run at all, as the build began with them, and no other of the
+  build's (#3457): a token in a CI job's environment reaches no such program
+  unless `allowEnv` names it. The few are, on Windows, `PATH`, `PATHEXT`,
+  `SystemRoot`, `windir`, `SystemDrive`, `ComSpec`, `TEMP`, `TMP`,
+  `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `ProgramData`, `ProgramFiles` and
+  `ProgramFiles(x86)`; elsewhere `PATH`, `LD_LIBRARY_PATH`,
+  `DYLD_LIBRARY_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`, `TMPDIR`, `HOME`, `LANG`,
+  `LC_ALL`, `LC_CTYPE` and `TZ`. They are there whatever environment the
+  script gives the program (`Command.environment`, `clearEnvironment`), and the
+  script does not see them itself. What else a program reads
+  (`PKG_CONFIG_PATH`, `SDKROOT`, `HTTPS_PROXY`), the manifest names.
 - It has files, pipes and the standard streams by handles of the
   interpreter's, never by the system's descriptors or handles. The script runs
   in the compiler's process, so a number it names (`OwnedFd`, `OwnedHandle`, in
   `unsafe` code) would be the compiler's: closing or duplicating one is
   refused.
 - A bare name is looked up in the `PATH` the build began with, and the program
-  started with that `PATH`, or with none where the script gives it an
-  environment (`Command.environment`). A variable the script sets reaches the programs it
-  runs, but it may not set `PATH`, nor what the system loads libraries into
+  started with that `PATH`. The script may not set another `PATH`, nor what the system loads libraries into
   every program by: `LD_*` and `DYLD_*` on Linux and macOS, nor `PATHEXT` on
-  Windows. What else a program reads from its environment or its arguments is
-  for who lists it in `allowExec` to know.
+  Windows. What a program makes of its arguments is for who lists it in
+  `allowExec` to know.
 - A refusal stops the build, naming the path or program and the list to add it
   to; so does a trap or a type error in the script, with what it wrote to
   standard error.
@@ -4819,7 +4832,7 @@ the package's library, and what it prints as `sable:link-lib=NAME`,
 `sable:warning=TEXT` goes to the link (and the test harness's), the cache and
 the user. A C library whose name and folder are known needs no script: the
 package names it (§5.2.18). It runs again only when its text, the manifest, the profile, the
-features, the target, the toolchain, a tool it runs (its locked version and
+features, the target, the toolchain, a variable `allowEnv` names, a tool it runs (its locked version and
 source; for a path tool, the executable built), or a file it read or
 directory it listed changed —
 the sandbox records those, so they need not be declared; what a program it ran

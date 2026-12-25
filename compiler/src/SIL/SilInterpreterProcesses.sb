@@ -445,53 +445,68 @@ extension SilInterpreter {
         return name
     }
 
-    /// The environment a child is started with, as "NAME=value": the
-    /// process's, with the sandbox's over it and what the program set in its
-    /// own over that, as a child of a native one would inherit it; none
-    /// when that is the process's as it is.
-    fn programEnvironment() -> String[]? {
-        if sandbox == none && environment.isEmpty {
-            return none
+    /// The environment a child is started with, as "NAME=value": what the
+    /// program gives it ('given'), else what the program has, the process's
+    /// variables with what it set in its own over them, as a child of a
+    /// native one would inherit it; none when that is the process's as it is.
+    /// In a sandbox the program has the variables the sandbox shows it, and
+    /// either way those every program needs are there beneath.
+    fn programEnvironment(_ given: String[]? = none) -> String[]? {
+        if sandbox == none && (given != none || environment.isEmpty) {
+            return given
         }
 
         var all: Dictionary<String, String> = [:]
         var order: String[] = []
-        for entry in Runtime.environmentEntries() {
-            if let (variable, value) = SilInterpreter.variableIn(entry) {
-                if all[variable] == none {
-                    order.append(variable)
-                }
-
-                all[variable] = value
+        fn put(_ variable: String, _ setting: String?) {
+            // On Windows a name is the same in any case.
+            var key = variable
+            #if os(windows)
+            key = variable.uppercased()
+            #endif
+            if all[key] == none && setting != none {
+                order.append(key)
             }
+
+            all[key] = setting.map { "\(variable)=\($0)" }
         }
 
         if let within = sandbox {
-            for (variable, setting) in within.programEnvironment {
-                if all[variable] == none {
-                    order.append(variable)
-                }
+            for (variable, value) in within.programEnvironment {
+                put(variable, value)
+            }
 
-                all[variable] = setting
+            if given == none {
+                for variable in within.environmentNames {
+                    put(variable, within.environment(variable))
+                }
+            }
+        } else {
+            for entry in Runtime.environmentEntries() {
+                if let (variable, value) = SilInterpreter.variableIn(entry) {
+                    put(variable, value)
+                }
             }
         }
 
-        for (variable, setting) in environment {
-            if let value = setting {
-                if all[variable] == none {
-                    order.append(variable)
+        if let entries = given {
+            for entry in entries {
+                if let (variable, value) = SilInterpreter.variableIn(entry) {
+                    put(variable, value)
                 }
-
-                all[variable] = value
-            } else {
-                all.remove(variable)
+            }
+        } else {
+            for (variable, setting) in environment {
+                // One it unset is not there, but for what a program needs.
+                put(variable, setting ?? sandbox?.programEnvironment[variable])
             }
         }
 
         var entries: String[] = []
-        for variable in order {
-            if let value = all[variable] {
-                entries.append("\(variable)=\(value)")
+        var written = Set<String>()
+        for key in order {
+            if let entry = all[key], written.insert(key) {
+                entries.append(entry)
             }
         }
 
@@ -684,19 +699,21 @@ extension SilInterpreter {
         let program = try programFor(operands[0])
         let arguments = try textsOf(operands[1])
         let flags = SilInterpreter.integer(operands[3])
-        var environment = programEnvironment()
+        var given: String[]? = none
         if (flags & 64) != 0 {
             // A name may begin with '=', as cmd's do on Windows.
-            var given: String[] = []
+            var entries: String[] = []
             for variable in try textsOf(operands[2]) {
-                if let (named, _) = SilInterpreter.variableIn(variable) {
-                    try sandbox?.checkVariable(named)
-                    given.append(variable)
+                if let (named, value) = SilInterpreter.variableIn(variable) {
+                    try sandbox?.checkVariable(named, value)
+                    entries.append(variable)
                 }
             }
 
-            environment = given
+            given = entries
         }
+
+        let environment = programEnvironment(given)
 
         processErrorCode = 0
         var directory = sandbox?.currentDirectory ?? ""

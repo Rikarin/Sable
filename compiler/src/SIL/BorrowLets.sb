@@ -99,11 +99,15 @@ public final class BorrowLets: SilFunctionPass {
     }
 
     public fn run(_ function: SilFunction) {
+        run(function, BlockSwitches(function))
+    }
+
+    fn run(_ function: SilFunction, _ switches: BlockSwitches) {
         if function.blocks.isEmpty {
             return
         }
 
-        BorrowLets.holdChosen(function)
+        BorrowLets.holdChosen(function, switches)
         let uses = Uses(function)
 
         // The uses as they are by now: found again only once a slot has changed them.
@@ -134,7 +138,7 @@ public final class BorrowLets: SilFunctionPass {
                 })
 
                 if fromArray {
-                    if BorrowLets.lendBeforeChange(slot, function, current) {
+                    if BorrowLets.lendBeforeChange(slot, function, switches, current) {
                         current.forget()
                     }
                 }
@@ -181,7 +185,7 @@ public final class BorrowLets: SilFunctionPass {
 
             if !others.isEmpty {
                 others.insert(store!, at: 0)
-                if fits, emptied.isEmpty, BorrowLets.lendsEach(others, slot, uses) {
+                if fits, emptied.isEmpty, BorrowLets.lendsEach(others, slot, uses, switches) {
                     current.forget()
                 }
 
@@ -196,15 +200,15 @@ public final class BorrowLets: SilFunctionPass {
             // An element of an array that stays as it is while the binding
             // holds it — 'let p = items[i]' — is read in place, as 'for p in
             // items' reads it: the slot holds it unretained.
-            if let read = copied as? BuiltinInst, read.name == "array_get", BorrowLets.arraySteady(read, stored, slot, emptied, function) {
+            if let read = copied as? BuiltinInst, read.name == "array_get", BorrowLets.arraySteady(read, stored, slot, emptied, function, switches) {
                 BorrowLets.unmanage(slot, uses)
                 BorrowLets.readBorrowed(read, stored)
                 current.forget()
-            } else if BorrowLets.lendBeforeChange(slot, function, current) {
+            } else if BorrowLets.lendBeforeChange(slot, function, switches, current) {
                 // Read where the array holds it until a call may write the
                 // array, its fields of bits read after loaded before (#788).
                 current.forget()
-            } else if let read = copied as? BuiltinInst, read.name == "array_get", emptied.isEmpty, BorrowLets.storedAsRead(read, stored, function),
+            } else if let read = copied as? BuiltinInst, read.name == "array_get", emptied.isEmpty, BorrowLets.storedAsRead(read, stored, function, switches),
                 BorrowLets.bitsAlone(slot, stored, current.get()) {
                 // An element of an array that may change while the binding
                 // holds it — a call between may write the array — of which
@@ -220,7 +224,7 @@ public final class BorrowLets: SilFunctionPass {
                 // A struct of one copied reference and trivial fields beside
                 // it — a view, 'let bytes = text.utf8' (#477) — holds what the
                 // copy is of as a bare copy would.
-                made.borrowed = BorrowLets.borrow(wrapped.copy, made, wrapped.field, stored, slot, emptied, function, uses)
+                made.borrowed = BorrowLets.borrow(wrapped.copy, made, wrapped.field, stored, slot, emptied, function, switches, uses)
                 if made.borrowed {
                     current.forget()
                 }
@@ -235,13 +239,13 @@ public final class BorrowLets: SilFunctionPass {
                 // binding holds it: what an optional in an object's field
                 // holds, 'guard let laid = box.laid' (#1136).
                 if let copy = copied as? CopyValueInst,
-                    SilVerifier.ownershipOf(copy.value) == .Guaranteed && (ForwardCopies.isParameterBorrow(copy.value, lent: true) || BorrowLets.readOf(copy.value) != none) {
-                    if BorrowLets.borrow(copied, stored, 0, stored, slot, emptied, function, uses) {
+                    SilVerifier.ownershipOf(copy.value) == .Guaranteed && (ForwardCopies.isParameterBorrow(copy.value, switches, lent: true) || BorrowLets.readOf(copy.value, switches) != none) {
+                    if BorrowLets.borrow(copied, stored, 0, stored, slot, emptied, function, switches, uses) {
                         current.forget()
                     }
                 }
             } else if copied is CopyValueInst || copied is LoadInst {
-                if BorrowLets.borrow(copied, stored, 0, stored, slot, emptied, function, uses) {
+                if BorrowLets.borrow(copied, stored, 0, stored, slot, emptied, function, switches, uses) {
                     current.forget()
                 }
             }
@@ -259,11 +263,11 @@ public final class BorrowLets: SilFunctionPass {
         // The slots above have changed what uses what: counted again, and
         // again after each read changed.
         for read in reads {
-            if BorrowLets.readInPlace(read, function, current.get()) || BorrowLets.readBitsAlone(read, function, current.get()) {
+            if BorrowLets.readInPlace(read, function, switches, current.get()) || BorrowLets.readBitsAlone(read, function, switches, current.get()) {
                 current.forget()
-            } else if let slot = BorrowLets.bindInSlot(read, function, current.get()) {
+            } else if let slot = BorrowLets.bindInSlot(read, function, switches, current.get()) {
                 current.forget()
-                _ = BorrowLets.lendBeforeChange(slot, function, current)
+                _ = BorrowLets.lendBeforeChange(slot, function, switches, current)
                 current.forget()
             }
         }
@@ -272,7 +276,7 @@ public final class BorrowLets: SilFunctionPass {
         // holds it rather than copied whole into the binding's slot (#643).
         for slot in slots {
             if slot.unmanaged && slot.block != none && SilType.isInMemory(slot.elementType) {
-                if BorrowLets.readWhereItIs(slot, function, current.get()) {
+                if BorrowLets.readWhereItIs(slot, function, switches, current.get()) {
                     current.forget()
                 }
             }
@@ -283,7 +287,7 @@ public final class BorrowLets: SilFunctionPass {
     /// wide ? tree.styles[i] : tree.styles[j]', of which only bits are read:
     /// the slot holds the bits of the one chosen, stored where each is read,
     /// and nothing it refers to, as 'bitsAlone' has it of one read (#1767).
-    static fn holdChosen(_ function: SilFunction) {
+    static fn holdChosen(_ function: SilFunction, _ switches: BlockSwitches) {
         if function.type.isAsync {
             return
         }
@@ -293,7 +297,7 @@ public final class BorrowLets: SilFunctionPass {
             while i >= 0 {
                 let type = block.arguments[i].type
                 if SilType.isInMemory(type) && !type.isTrivial && !SilType.isIndirect(type) && !SilGen.holdsMoveOnly(type) {
-                    BorrowLets.holdChosen(block, i, function)
+                    BorrowLets.holdChosen(block, i, function, switches)
                 }
 
                 i -= 1
@@ -301,7 +305,7 @@ public final class BorrowLets: SilFunctionPass {
         }
     }
 
-    static fn holdChosen(_ block: SilBlock, _ index: Int, _ function: SilFunction) {
+    static fn holdChosen(_ block: SilBlock, _ index: Int, _ function: SilFunction, _ switches: BlockSwitches) {
         var uses = Uses(function)
         let argument = block.arguments[index]
         guard uses.of(argument).count == 1, let stored = uses.of(argument)[0] as? StoreInst, stored.value === argument, let slot = stored.address as? AllocStackInst,
@@ -315,7 +319,7 @@ public final class BorrowLets: SilFunctionPass {
         var reads: BuiltinInst[] = []
         for from in SilEdit.distinct(predecessors) {
             guard let branch = from.terminator as? BranchInst, let read = branch.operands[index] as? BuiltinInst, SilEdit.same(read.block, from), uses.of(read).count == 1,
-                BorrowLets.lendable(read, function), dominators.dominates(slot.block!, from) else {
+                BorrowLets.lendable(read, function, switches), dominators.dominates(slot.block!, from) else {
                 return
             }
 
@@ -395,7 +399,7 @@ public final class BorrowLets: SilFunctionPass {
     /// ends of borrows comes between, so the array is as it was, and alive —
     /// borrowed from storage in the block, or lent by the caller. Not in an
     /// async function, whose frame holds what it keeps across a suspension.
-    static fn storedAsRead(_ read: BuiltinInst, _ stored: StoreInst, _ function: SilFunction) -> Bool {
+    static fn storedAsRead(_ read: BuiltinInst, _ stored: StoreInst, _ function: SilFunction, _ switches: BlockSwitches) -> Bool {
         if function.type.isAsync || !(stored.address is AllocStackInst) {
             return false
         }
@@ -405,7 +409,7 @@ public final class BorrowLets: SilFunctionPass {
             if !SilEdit.same(lent.block, read.block) {
                 return false
             }
-        } else if SilVerifier.ownershipOf(array) != .Guaranteed || !ForwardCopies.isParameterBorrow(array, lent: true) {
+        } else if SilVerifier.ownershipOf(array) != .Guaranteed || !ForwardCopies.isParameterBorrow(array, switches, lent: true) {
             return false
         }
 
@@ -448,7 +452,7 @@ public final class BorrowLets: SilFunctionPass {
     /// the element where the array holds it, which a value held in memory
     /// is, its address. Storing it was copying every byte of it (#643). The
     /// array's borrow lasts to the end of the slot's life instead.
-    static fn readWhereItIs(_ slot: AllocStackInst, _ function: SilFunction, _ uses: Uses) -> Bool {
+    static fn readWhereItIs(_ slot: AllocStackInst, _ function: SilFunction, _ switches: BlockSwitches, _ uses: Uses) -> Bool {
         if function.type.isAsync {
             return false
         }
@@ -486,7 +490,7 @@ public final class BorrowLets: SilFunctionPass {
             }
         }
 
-        if !BorrowLets.steady(lent.address, lent, theStore, slot, [], function) {
+        if !BorrowLets.steady(lent.address, lent, theStore, slot, [], function, switches) {
             return false
         }
 
@@ -533,7 +537,7 @@ public final class BorrowLets: SilFunctionPass {
     /// to functions that read parts of bits of it alone (LentParts), the
     /// element is lent as a slot of its own holding those parts, copied
     /// before the change (#1061).
-    static fn lendBeforeChange(_ slot: AllocStackInst, _ function: SilFunction, _ current: UsesOnce) -> Bool {
+    static fn lendBeforeChange(_ slot: AllocStackInst, _ function: SilFunction, _ switches: BlockSwitches, _ current: UsesOnce) -> Bool {
         if function.type.isAsync || slot.block == none || !SilType.isInMemory(slot.elementType) {
             return false
         }
@@ -559,7 +563,7 @@ public final class BorrowLets: SilFunctionPass {
         }
 
         guard let stored = store, let read = stored.value as? BuiltinInst, read.name == "array_get", uses.of(read).count == 1,
-            ended.contains(where: { $0 is DeallocStackInst }), BorrowLets.storedAsRead(read, stored, function) else {
+            ended.contains(where: { $0 is DeallocStackInst }), BorrowLets.storedAsRead(read, stored, function, switches) else {
             return false
         }
 
@@ -592,7 +596,7 @@ public final class BorrowLets: SilFunctionPass {
             // it: all that is read is copied as the element is bound, and
             // no more than that (#1767).
             theEnd = end
-            changed = ChangedAfter(stored, BorrowLets.changesOf(lent.address, slot, function) ?? { _ in true })
+            changed = ChangedAfter(stored, BorrowLets.changesOf(lent.address, slot, function, switches) ?? { _ in true })
         }
 
         // Each read, down to the loads and borrows of the slot's parts: in
@@ -632,7 +636,7 @@ public final class BorrowLets: SilFunctionPass {
             }
 
             current.forget()
-            return BorrowLets.lendBeforeChange(slot, function, current)
+            return BorrowLets.lendBeforeChange(slot, function, switches, current)
         }
 
         // The loads made early are made after the last read in place in the
@@ -1491,7 +1495,7 @@ public final class BorrowLets: SilFunctionPass {
     /// rule: 'parents[id] === parent' counts nothing, and 'parents[id] ==
     /// parent' only what the operator's call may need (#660). The array's
     /// borrow, ended after the read, lasts to the destroys instead.
-    static fn readInPlace(_ read: BuiltinInst, _ function: SilFunction, _ uses: Uses) -> Bool {
+    static fn readInPlace(_ read: BuiltinInst, _ function: SilFunction, _ switches: BlockSwitches, _ uses: Uses) -> Bool {
         if function.type.isAsync || SilType.isIndirect(read.type) {
             return false
         }
@@ -1531,7 +1535,7 @@ public final class BorrowLets: SilFunctionPass {
         var early: EndBorrowInst? = none
         var changes: (SilInstruction) -> Bool = { _ in false }
         if let borrow = array as? LoadBorrowInst {
-            guard SilEdit.same(borrow.block, block), let changing = BorrowLets.changesOf(borrow.address, none, function) else {
+            guard SilEdit.same(borrow.block, block), let changing = BorrowLets.changesOf(borrow.address, none, function, switches) else {
                 return false
             }
 
@@ -1541,7 +1545,7 @@ public final class BorrowLets: SilFunctionPass {
             if ends.count == 1, let end = ends[0] as? EndBorrowInst, SilEdit.same(end.block, block), SilEdit.indexOf(block.instructions, end) > index {
                 early = end
             }
-        } else if SilVerifier.ownershipOf(array) != .Guaranteed || !ForwardCopies.isParameterBorrow(array, lent: true) {
+        } else if SilVerifier.ownershipOf(array) != .Guaranteed || !ForwardCopies.isParameterBorrow(array, switches, lent: true) {
             return false
         }
 
@@ -1583,8 +1587,8 @@ public final class BorrowLets: SilFunctionPass {
     /// tree.styles[i], tree.measure(i))' with 'scaled' inlined — is not
     /// copied: each field is read as the element is, from the element where
     /// the array holds it (as 'bitsAlone' has it of a binding's slot, #1260).
-    static fn readBitsAlone(_ read: BuiltinInst, _ function: SilFunction, _ uses: Uses) -> Bool {
-        guard BorrowLets.lendable(read, function) else {
+    static fn readBitsAlone(_ read: BuiltinInst, _ function: SilFunction, _ switches: BlockSwitches, _ uses: Uses) -> Bool {
+        guard BorrowLets.lendable(read, function, switches) else {
             return false
         }
 
@@ -1632,7 +1636,7 @@ public final class BorrowLets: SilFunctionPass {
     /// value of a type's own that is copied by copying what it holds. Not in
     /// an async function, whose frame holds what it keeps across a
     /// suspension.
-    static fn lendable(_ read: BuiltinInst, _ function: SilFunction) -> Bool {
+    static fn lendable(_ read: BuiltinInst, _ function: SilFunction, _ switches: BlockSwitches) -> Bool {
         if function.type.isAsync || read.name != "array_get" || SilType.isIndirect(read.type) || SilGen.holdsMoveOnly(read.type) {
             return false
         }
@@ -1642,7 +1646,7 @@ public final class BorrowLets: SilFunctionPass {
             return SilEdit.same(lent.block, read.block)
         }
 
-        return SilVerifier.ownershipOf(array) == .Guaranteed && ForwardCopies.isParameterBorrow(array, lent: true)
+        return SilVerifier.ownershipOf(array) == .Guaranteed && ForwardCopies.isParameterBorrow(array, switches, lent: true)
     }
 
     /// Puts an element held in memory, read out of an array that may change
@@ -1651,8 +1655,8 @@ public final class BorrowLets: SilFunctionPass {
     /// argument that is an element, with a call among the arguments after
     /// it, is a value and no binding (#1260). None where a part of it is
     /// read some other way than lendBeforeChange can read early.
-    static fn bindInSlot(_ read: BuiltinInst, _ function: SilFunction, _ uses: Uses) -> AllocStackInst? {
-        guard SilType.isInMemory(read.type), BorrowLets.lendable(read, function), BorrowLets.partsApart(read, uses) else {
+    static fn bindInSlot(_ read: BuiltinInst, _ function: SilFunction, _ switches: BlockSwitches, _ uses: Uses) -> AllocStackInst? {
+        guard SilType.isInMemory(read.type), BorrowLets.lendable(read, function, switches), BorrowLets.partsApart(read, uses) else {
             return none
         }
 
@@ -1721,12 +1725,12 @@ public final class BorrowLets: SilFunctionPass {
     /// Holds a copy unretained where what it copies stays put while the slot
     /// holds it: operand 'operand' of 'user' — the store, or the struct it
     /// stores — is then what the copy is of, borrowed. False when it is not.
-    static fn borrow(_ copied: SilInstruction, _ user: SilInstruction, _ operand: Int, _ store: StoreInst, _ slot: AllocStackInst, _ emptied: StoreInst[], _ function: SilFunction,
+    static fn borrow(_ copied: SilInstruction, _ user: SilInstruction, _ operand: Int, _ store: StoreInst, _ slot: AllocStackInst, _ emptied: StoreInst[], _ function: SilFunction, _ switches: BlockSwitches,
         _ uses: Uses) -> Bool {
         // A parameter the caller lends, or part of one: alive, and the same,
         // for the whole call. Not one the function owns, which it may
         // destroy while the slot holds it (#463).
-        if let copy = copied as? CopyValueInst, SilVerifier.ownershipOf(copy.value) == .Guaranteed && ForwardCopies.isParameterBorrow(copy.value, lent: true) {
+        if let copy = copied as? CopyValueInst, SilVerifier.ownershipOf(copy.value) == .Guaranteed && ForwardCopies.isParameterBorrow(copy.value, switches, lent: true) {
             BorrowLets.unmanage(slot, uses)
             user.setOperand(operand, copy.value)
             SilEdit.remove(copy.block!, copy)
@@ -1738,9 +1742,9 @@ public final class BorrowLets: SilFunctionPass {
         // it holds, the case switched to of an optional in an object's field
         // ('guard let laid = box.laid', '?.', #1136): the borrow, lasting to
         // the store at least (#477).
-        if let copy = copied as? CopyValueInst, let read = BorrowLets.readOf(copy.value), BorrowLets.lentInto(read, store.block!),
-            let address = (read as? LoadBorrowInst)?.address ?? (read as? LoadInst)?.address, BorrowLets.steady(address, read, store, slot, emptied, function),
-            let lent = read as? LoadBorrowInst ?? BorrowLets.borrowRead(copy, store, slot, uses) {
+        if let copy = copied as? CopyValueInst, let read = BorrowLets.readOf(copy.value, switches), BorrowLets.lentInto(read, store.block!),
+            let address = (read as? LoadBorrowInst)?.address ?? (read as? LoadInst)?.address, BorrowLets.steady(address, read, store, slot, emptied, function, switches),
+            let lent = read as? LoadBorrowInst ?? BorrowLets.borrowRead(copy, store, slot, uses, switches) {
             BorrowLets.unmanage(slot, uses)
             user.setOperand(operand, copy.value)
             let body = store.block!
@@ -1759,7 +1763,7 @@ public final class BorrowLets: SilFunctionPass {
             return true
         }
 
-        if let load = copied as? LoadInst, load.kind == .Copy, BorrowLets.steady(load.address, load, store, slot, emptied, function) {
+        if let load = copied as? LoadInst, load.kind == .Copy, BorrowLets.steady(load.address, load, store, slot, emptied, function, switches) {
             BorrowLets.unmanage(slot, uses)
             let loadBlock = load.block!
             let borrow = SilEdit.placed(LoadBorrowInst(load.address), loadBlock, load.location)
@@ -1772,7 +1776,7 @@ public final class BorrowLets: SilFunctionPass {
         // A copy of a string the function owns, which it lets go of only
         // once the slot holds it no more: 'made().isBlank', whose Substring
         // is of the string made.
-        if let copy = copied as? CopyValueInst, copy.type == .string, SilVerifier.ownershipOf(copy.value) == .Owned, BorrowLets.outlivedBy(copy, slot, function, uses) {
+        if let copy = copied as? CopyValueInst, copy.type == .string, SilVerifier.ownershipOf(copy.value) == .Owned, BorrowLets.outlivedBy(copy, slot, function, switches, uses) {
             BorrowLets.unmanage(slot, uses)
             user.setOperand(operand, copy.value)
             SilEdit.remove(copy.block!, copy)
@@ -1786,11 +1790,11 @@ public final class BorrowLets: SilFunctionPass {
     /// copy, made for it alone, of what a parameter the caller lends holds:
     /// alive, and the same, for the whole call, as with an arm each. The
     /// slot then holds each unretained, as 'borrow' leaves one store's.
-    static fn lendsEach(_ stores: StoreInst[], _ slot: AllocStackInst, _ uses: Uses) -> Bool {
+    static fn lendsEach(_ stores: StoreInst[], _ slot: AllocStackInst, _ uses: Uses, _ switches: BlockSwitches) -> Bool {
         var copies: CopyValueInst[] = []
         for stored in stores {
             guard let copy = stored.value as? CopyValueInst, uses.of(copy).count == 1, copy.block! === stored.block!,
-                SilVerifier.ownershipOf(copy.value) == .Guaranteed && ForwardCopies.isParameterBorrow(copy.value, lent: true) else {
+                SilVerifier.ownershipOf(copy.value) == .Guaranteed && ForwardCopies.isParameterBorrow(copy.value, switches, lent: true) else {
                 return false
             }
 
@@ -1809,8 +1813,8 @@ public final class BorrowLets: SilFunctionPass {
     /// True when what is copied lives, along every path from the copy, until
     /// the slot's end (BorrowHeld). Not across a suspension, over which an
     /// async function's frame keeps what it holds.
-    static fn outlivedBy(_ copy: CopyValueInst, _ slot: AllocStackInst, _ function: SilFunction, _ uses: Uses) -> Bool {
-        guard let keepers = BorrowHeld.keepers(copy.value, function, BlockSwitches(function)) else {
+    static fn outlivedBy(_ copy: CopyValueInst, _ slot: AllocStackInst, _ function: SilFunction, _ switches: BlockSwitches, _ uses: Uses) -> Bool {
+        guard let keepers = BorrowHeld.keepers(copy.value, function, switches) else {
             return false
         }
 
@@ -1828,11 +1832,11 @@ public final class BorrowLets: SilFunctionPass {
     }
 
     /// The borrow of storage a value is, or is a field of.
-    static fn borrowOf(_ value: SilValue) -> LoadBorrowInst? => BorrowLets.readOf(value) as? LoadBorrowInst
+    static fn borrowOf(_ value: SilValue, _ switches: BlockSwitches) -> LoadBorrowInst? => BorrowLets.readOf(value, switches) as? LoadBorrowInst
 
     /// The read of storage a value is, or is a field of, or what the case
     /// switched to holds: a borrow, or a copy ('load [copy]').
-    static fn readOf(_ value: SilValue) -> SilInstruction? {
+    static fn readOf(_ value: SilValue, _ switches: BlockSwitches) -> SilInstruction? {
         if let lent = value as? LoadBorrowInst {
             return lent
         }
@@ -1842,15 +1846,15 @@ public final class BorrowLets: SilFunctionPass {
         }
 
         if let extract = value as? StructExtractInst {
-            return BorrowLets.readOf(extract.value)
+            return BorrowLets.readOf(extract.value, switches)
         }
 
         if let extract = value as? TupleExtractInst {
-            return BorrowLets.readOf(extract.value)
+            return BorrowLets.readOf(extract.value, switches)
         }
 
-        if let payload = value as? SilArgument, let switched = BorrowLets.payloadOf(payload) {
-            return BorrowLets.readOf(switched.value)
+        if let payload = value as? SilArgument, let switched = switches.from(payload), !switched.takes {
+            return BorrowLets.readOf(switched.value, switches)
         }
 
         return none
@@ -1861,22 +1865,15 @@ public final class BorrowLets: SilFunctionPass {
     /// deinit somewhere in it, #1136), where the read is destroyed at the top
     /// of each case: held unretained, the slot's store releases nothing, and
     /// the read is a borrow, which the copy borrows from in turn.
-    static fn borrowRead(_ copy: CopyValueInst, _ store: StoreInst, _ slot: AllocStackInst, _ uses: Uses) -> LoadBorrowInst? {
-        guard let read = BorrowLets.readOf(copy.value) as? LoadInst, let readBlock = read.block, !(readBlock === store.block!), BorrowLets.lentInto(read, store.block!) else {
+    static fn borrowRead(_ copy: CopyValueInst, _ store: StoreInst, _ slot: AllocStackInst, _ uses: Uses, _ switches: BlockSwitches) -> LoadBorrowInst? {
+        guard let read = BorrowLets.readOf(copy.value, switches) as? LoadInst, let readBlock = read.block, !(readBlock === store.block!), BorrowLets.lentInto(read, store.block!) else {
             return none
-        }
-
-        var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
-        for block in readBlock.function.blocks {
-            for successor in block.successors {
-                predecessors[successor, default: []].append(block)
-            }
         }
 
         let wasUnmanaged = slot.unmanaged
         slot.unmanaged = true
         let at = SilEdit.indexOf(readBlock.instructions, read)
-        guard let ends = BorrowLoads.destroyersAcrossBranch(read, readBlock, at, uses, predecessors) else {
+        guard let ends = BorrowLoads.destroyersAcrossBranch(read, readBlock, at, uses, switches.predecessors) else {
             slot.unmanaged = wasUnmanaged
             return none
         }
@@ -1893,28 +1890,6 @@ public final class BorrowLets: SilFunctionPass {
         }
 
         return borrow
-    }
-
-    /// The switch a case's payload is borrowed from: the block's one way in,
-    /// which does not take what it switches on.
-    static fn payloadOf(_ payload: SilArgument) -> SwitchEnumInst? {
-        let target = payload.block
-        guard payload.isGuaranteed, target.arguments.count == 1 else {
-            return none
-        }
-
-        var found: SwitchEnumInst? = none
-        for block in target.function.blocks {
-            if block.successors.contains(where: { $0 === target }) {
-                guard found == none, let switchEnum = block.terminator as? SwitchEnumInst, !switchEnum.takes else {
-                    return none
-                }
-
-                found = switchEnum
-            }
-        }
-
-        return found
     }
 
     /// Whether a borrow is made where a copy stored in the block is: in the
@@ -2046,8 +2021,8 @@ public final class BorrowLets: SilFunctionPass {
     /// in array' as the loop ends, before the array it copied is destroyed).
     /// The storage is a stack slot, an inout parameter, or a field of an
     /// object a parameter lends.
-    static fn steady(_ address: SilValue, _ load: SilInstruction, _ store: StoreInst, _ slot: AllocStackInst, _ emptied: StoreInst[], _ function: SilFunction) -> Bool {
-        guard let changesStorage = BorrowLets.changesOf(address, slot, function) else {
+    static fn steady(_ address: SilValue, _ load: SilInstruction, _ store: StoreInst, _ slot: AllocStackInst, _ emptied: StoreInst[], _ function: SilFunction, _ switches: BlockSwitches) -> Bool {
+        guard let changesStorage = BorrowLets.changesOf(address, slot, function, switches) else {
             return false
         }
 
@@ -2130,7 +2105,7 @@ public final class BorrowLets: SilFunctionPass {
     /// A slot that holds a value without owning it keeps nothing alive: what
     /// may change where that value is kept counts too, and it is none where
     /// that is not known (#1937).
-    static fn changesOf(_ address: SilValue, _ slot: AllocStackInst?, _ function: SilFunction) -> ((SilInstruction) -> Bool)? {
+    static fn changesOf(_ address: SilValue, _ slot: AllocStackInst?, _ function: SilFunction, _ switches: BlockSwitches) -> ((SilInstruction) -> Bool)? {
         guard let changed = BorrowLets.changesThere(address, slot, function) else {
             return none
         }
@@ -2150,7 +2125,7 @@ public final class BorrowLets: SilFunctionPass {
                         continue
                     }
 
-                    guard let kept = KeptBy.of(store.value) else {
+                    guard let kept = KeptBy.of(store.value, switches) else {
                         return none
                     }
 
@@ -2339,17 +2314,17 @@ public final class BorrowLets: SilFunctionPass {
     /// (ForwardCopies' rule for reading one in place), or one borrowed from
     /// storage that steady holds still. An async function's is left alone:
     /// what it holds across a suspension, its frame keeps.
-    static fn arraySteady(_ read: BuiltinInst, _ store: StoreInst, _ slot: AllocStackInst, _ emptied: StoreInst[], _ function: SilFunction) -> Bool {
+    static fn arraySteady(_ read: BuiltinInst, _ store: StoreInst, _ slot: AllocStackInst, _ emptied: StoreInst[], _ function: SilFunction, _ switches: BlockSwitches) -> Bool {
         if function.type.isAsync {
             return false
         }
 
         let array = read.operands[0]
         if let lent = array as? LoadBorrowInst {
-            return lent.block! === store.block! && BorrowLets.steady(lent.address, lent, store, slot, emptied, function)
+            return lent.block! === store.block! && BorrowLets.steady(lent.address, lent, store, slot, emptied, function, switches)
         }
 
-        return SilVerifier.ownershipOf(array) == .Guaranteed && ForwardCopies.isParameterBorrow(array, lent: true)
+        return SilVerifier.ownershipOf(array) == .Guaranteed && ForwardCopies.isParameterBorrow(array, switches, lent: true)
     }
 
     /// True when every address of the exclusive storage the instruction is

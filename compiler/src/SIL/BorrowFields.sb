@@ -37,6 +37,10 @@ public final class BorrowFields: SilFunctionPass {
     }
 
     public fn run(_ function: SilFunction) {
+        run(function, BlockSwitches(function))
+    }
+
+    fn run(_ function: SilFunction, _ switches: BlockSwitches) {
         guard let silModule = function.owningModule, !function.blocks.isEmpty else {
             return
         }
@@ -71,8 +75,8 @@ public final class BorrowFields: SilFunctionPass {
                 }
             }
 
-            guard fits, let stored = store, let copy = stored.value as? CopyValueInst, uses.of(copy).count == 1, BorrowFields.fieldOfParameter(copy.value, function),
-                let ends = BorrowFields.endsBeforeStore(copy.value, stored, uses) else {
+            guard fits, let stored = store, let copy = stored.value as? CopyValueInst, uses.of(copy).count == 1, BorrowFields.fieldOfParameter(copy.value, function, switches),
+                let ends = BorrowFields.endsBeforeStore(copy.value, stored, uses, switches) else {
                 continue
             }
 
@@ -108,7 +112,7 @@ public final class BorrowFields: SilFunctionPass {
     /// borrow, as the value now will not — and is then to be moved after the
     /// store (the ends given); no end on a way to the store from another
     /// block. None when that cannot be so.
-    static fn endsBeforeStore(_ value: SilValue, _ store: StoreInst, _ uses: Uses) -> EndBorrowInst[]? {
+    static fn endsBeforeStore(_ value: SilValue, _ store: StoreInst, _ uses: Uses, _ switches: BlockSwitches) -> EndBorrowInst[]? {
         let block = store.block!
         let at = SilEdit.indexOf(block.instructions, store)
         var early: EndBorrowInst[] = []
@@ -120,19 +124,8 @@ public final class BorrowFields: SilFunctionPass {
                 return early
             }
 
-            if let payload = current as? SilArgument, payload.isGuaranteed {
-                var switches: SwitchEnumInst[] = []
-                for b in payload.block.function.blocks {
-                    if let s = b.terminator as? SwitchEnumInst, s.cases.contains(where: { c in c.target === payload.block }) {
-                        switches.append(s)
-                    }
-                }
-
-                if switches.count != 1 {
-                    return none
-                }
-
-                current = switches[0].value
+            if let payload = current as? SilArgument, let switched = switches.from(payload) {
+                current = switched.value
                 continue
             }
 
@@ -151,7 +144,7 @@ public final class BorrowFields: SilFunctionPass {
                         if SilEdit.indexOf(block.instructions, end) < at {
                             early.append(end)
                         }
-                    } else if BorrowFields.reaches(end.block!, block) {
+                    } else if BorrowFields.reaches(end.block!, block, switches.loops) {
                         return none
                     }
                 }
@@ -175,8 +168,11 @@ public final class BorrowFields: SilFunctionPass {
         }
     }
 
-    /// True when 'to' can be reached from 'from'.
-    static fn reaches(_ from: SilBlock, _ to: SilBlock) -> Bool {
+    /// True when 'to' can be reached from 'from': looked for only in blocks
+    /// it can be reached from by their rank, as few are of a function of
+    /// one 'if let' after another (#2042).
+    static fn reaches(_ from: SilBlock, _ to: SilBlock, _ loops: LoopBlocks) -> Bool {
+        let rank = loops.rank(to)
         var seen = Set<SilBlock>()
         var pending = [from]
         while !pending.isEmpty {
@@ -185,7 +181,8 @@ public final class BorrowFields: SilFunctionPass {
                 return true
             }
 
-            if seen.insert(next) {
+            if loops.rank(next) >= rank && seen.insert(next) {
+                loops.work += 1
                 for successor in next.successors {
                     pending.append(successor)
                 }
@@ -215,21 +212,14 @@ public final class BorrowFields: SilFunctionPass {
     }
 
     /// A value borrowed from a field of an object the caller lends: kept alive by it while the field is unchanged.
-    static fn fieldOfParameter(_ value: SilValue, _ function: SilFunction) -> Bool {
+    static fn fieldOfParameter(_ value: SilValue, _ function: SilFunction, _ switches: BlockSwitches) -> Bool {
         if let borrow = value as? LoadBorrowInst, let field = borrow.address as? RefElementAddrInst, let owner = field.reference as? SilArgument {
             let index = function.entry.arguments.firstIndex(where: { $0 === owner }) ?? -1
             return owner.block === function.entry && !function.type.isOwned(index)
         }
 
-        if let payload = value as? SilArgument, payload.isGuaranteed {
-            var switched: SilValue[] = []
-            for b in payload.block.function.blocks {
-                if let s = b.terminator as? SwitchEnumInst, s.cases.contains(where: { c in c.target === payload.block }) && payload.block.arguments.count == 1 {
-                    switched.append(s.value)
-                }
-            }
-
-            return switched.count == 1 && BorrowFields.fieldOfParameter(switched[0], function)
+        if let payload = value as? SilArgument, let switched = switches.from(payload) {
+            return BorrowFields.fieldOfParameter(switched.value, function, switches)
         }
 
         return false

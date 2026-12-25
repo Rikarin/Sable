@@ -346,28 +346,93 @@ public final class BorrowHeld: SilFunctionPass {
     }
 }
 
-/// For each block a 'switch_enum' leads to, that switch — none for a block
-/// two switches lead to (or one, twice), neither's operand alone being what
-/// it was given.
+/// For each block a 'switch_enum' leads to, that switch, where it is the
+/// block's one way in: what the case's payload is, or is of, is then what
+/// the switch was given. None for a block another block leads to as well,
+/// and for a switch's default.
+///
+/// Found for all of a function's blocks when first asked for, and kept: a
+/// pass that asks this of each payload, and makes no block nor changes
+/// where one leads, makes one of these for its run (#2042).
 final class BlockSwitches {
-    var switches: Dictionary<SilBlock, SwitchEnumInst> = [:]
-    var shared = Set<SilBlock>()
+    let function: SilFunction
+
+    /// Which blocks can be reached from which, as asked of the same payloads.
+    let loops: LoopBlocks
+
+    var found: Dictionary<SilBlock, SwitchEnumInst>? = none
+    var predecessorsFound: Dictionary<SilBlock, SilBlock[]>? = none
+
+    /// How many blocks were gone over to answer: what a test bounds the passes' work by.
+    var work: Int = 0
 
     init(_ function: SilFunction) {
-        for block in function.blocks {
-            if let switched = block.terminator as? SwitchEnumInst {
-                for c in switched.cases {
-                    if switches[c.target] != none || shared.contains(c.target) {
-                        switches.remove(c.target)
-                        shared.insert(c.target)
-                    } else {
-                        switches[c.target] = switched
-                    }
+        self.function = function
+        loops = LoopBlocks(function)
+    }
+
+    /// The switch that leads to the block, alone, or none.
+    fn of(_ block: SilBlock) -> SwitchEnumInst? {
+        if found == none {
+            find()
+        }
+
+        return found![block]
+    }
+
+    /// The switch a case's payload is borrowed from, or none.
+    fn from(_ payload: SilArgument) -> SwitchEnumInst? => payload.isGuaranteed && payload.block.arguments.count == 1 ? of(payload.block) : none
+
+    /// The blocks that lead to each, one that does so twice there twice.
+    var predecessors: Dictionary<SilBlock, SilBlock[]> {
+        get {
+            if let known = predecessorsFound {
+                return known
+            }
+
+            var made: Dictionary<SilBlock, SilBlock[]> = [:]
+            for block in function.blocks {
+                for successor in block.successors {
+                    made[successor, default: []].append(block)
                 }
             }
+
+            work += function.blocks.count
+            predecessorsFound = made
+            return made
         }
     }
 
-    /// The one switch that leads to the block, or none.
-    fn of(_ block: SilBlock) -> SwitchEnumInst? => switches[block]
+    fn find() {
+        var switches: Dictionary<SilBlock, SwitchEnumInst> = [:]
+        var shared = Set<SilBlock>()
+        for block in function.blocks {
+            guard let switched = block.terminator as? SwitchEnumInst else {
+                for successor in block.successors {
+                    shared.insert(successor)
+                }
+
+                continue
+            }
+
+            for c in switched.cases {
+                if let known = switches[c.target], known !== switched {
+                    shared.insert(c.target)
+                }
+
+                switches[c.target] = switched
+            }
+
+            if let fallback = switched.defaultTarget {
+                shared.insert(fallback)
+            }
+        }
+
+        for block in shared {
+            switches.remove(block)
+        }
+
+        work += function.blocks.count
+        found = switches
+    }
 }

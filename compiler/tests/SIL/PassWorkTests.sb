@@ -288,3 +288,145 @@ fn whatFunctionsWriteIsFoundLookingAtEachTwiceAtMost(_ callersFirst: Bool) {
     expect(!writes.valueOrDefault("quiet", true) && !returning.valueOrDefault("quiet", true))
     expect(fields.fields["quiet"]?.count == 0)
 }
+
+/// A function, 'f', of 'n' 'if let's of an optional it is lent, each
+/// copying what the case holds, to look at it.
+fn payloads(_ n: Int) -> SilModule {
+    var text = """
+        sil_enum Optional$Node { Some($Node), None }
+
+        sil_class Node { next: $Optional$Node }
+
+        sil @look : $(Node) -> () {
+        bb0(%0 : $Node):
+          return
+        }
+
+        sil @f : $(Optional$Node) -> () {
+        bb0(%0 : $Optional$Node):
+          %1 = function_ref @look : $(Node) -> ()
+
+        """
+    for i in 0..<n {
+        text += """
+              switch_enum %0, case #Some: bb\(2 * i + 1), default bb\(2 * i + 2)
+            bb\(2 * i + 1)(%\(2 * i + 2) : @guaranteed $Node):
+              %\(2 * i + 3) = copy_value %\(2 * i + 2)
+              apply %1(%\(2 * i + 3)) : $()
+              destroy_value %\(2 * i + 3)
+              br bb\(2 * i + 2)
+            bb\(2 * i + 2):
+
+            """
+    }
+
+    return passInput(text + "  return\n}\n")
+}
+
+// Which switch a payload is of was looked for in every block, for each
+// payload: 4,000 took 17 s of passes (#2042).
+@test
+fn theSwitchesOfPayloadsAreFoundOnceForAPass() {
+    let silModule = payloads(100)
+    let function = require(silModule.find("f"))
+    let switches = BlockSwitches(function)
+    for block in function.blocks where !block.arguments.isEmpty && block !== function.entry {
+        expect(switches.from(block.arguments[0]) != none)
+        expect(ForwardCopies.isParameterBorrow(block.arguments[0], switches))
+    }
+
+    expect(switches.work == function.blocks.count)
+    let passes: ((BlockSwitches) -> Void)[] = [
+        { BorrowLoads().run(function, $0) }, { BorrowLets().run(function, $0) }, { BorrowLocals().run(function, $0) }, { BorrowWalks().run(function, $0) }, { BorrowFields().run(function, $0) },
+    ]
+    for pass in passes {
+        let asked = BlockSwitches(function)
+        pass(asked)
+        expect(asked.work <= 2 * function.blocks.count, "\(asked.work)")
+    }
+
+    let uses = ForwardCopies.forward(function)
+    expect(uses.switches.work <= function.blocks.count)
+    expect(count(function, { $0 is CopyValueInst }) == 0)
+    expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+}
+
+/// A function, 'f', of 'n' 'if let's of a field of an object it is lent,
+/// each binding kept in a slot, and the field let go of after it.
+fn bindings(_ n: Int) -> SilModule {
+    var text = """
+        sil_enum Optional$Node { Some($Node), None }
+
+        sil_class Node { next: $Optional$Node }
+
+        sil @f : $(Node) -> () {
+        bb0(%0 : $Node):
+          %1 = ref_element_addr %0, #next
+
+        """
+    for i in 0..<n {
+        text += "  %\(i + 2) = alloc_stack $Node\n"
+    }
+
+    for i in 0..<n {
+        let v = n + 2 + 3 * i
+        text += """
+              %\(v) = load_borrow %1
+              switch_enum %\(v), case #Some: bb\(2 * i + 1), default bb\(2 * i + 2)
+            bb\(2 * i + 1)(%\(v + 1) : @guaranteed $Node):
+              %\(v + 2) = copy_value %\(v + 1)
+              store %\(v + 2) to [init] %\(i + 2)
+              destroy_addr %\(i + 2)
+              br bb\(2 * i + 2)
+            bb\(2 * i + 2):
+              end_borrow %\(v)
+
+            """
+    }
+
+    for i in 0..<n {
+        text += "  dealloc_stack %\(n + 1 - i)\n"
+    }
+
+    return passInput(text + "  return\n}\n")
+}
+
+// Whether the end of the field's borrow leads to the store was looked for
+// down to the end of the function, for each (#2042).
+@test
+fn aBorrowsEndIsNotFollowedToWhereItCannotLead() {
+    let n = 100
+    let silModule = bindings(n)
+    let function = require(silModule.find("f"))
+    let switches = BlockSwitches(function)
+    BorrowFields().run(function, switches)
+    expect(count(function, { ($0 as? AllocStackInst)?.unmanaged ?? false }) == n, SilPrinter.print(silModule))
+    expect(count(function, { $0 is CopyValueInst || $0 is DestroyAddrInst }) == 0)
+    expect(switches.work + switches.loops.work <= 2 * function.blocks.count, "\(switches.loops.work)")
+    expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+}
+
+// A block a branch leads to as well is given what the branch passes, and
+// one a switch goes to by default is given nothing.
+@test
+fn aBlockReachedAnotherWayThanByItsSwitchHasNone() {
+    let silModule = passInput("""
+        sil_enum Optional$Int { Some($Int), None }
+
+        sil @f : $(Optional$Int, Bool, Int) -> Int {
+        bb0(%0 : $Optional$Int, %1 : $Bool, %2 : $Int):
+          cond_br %1, bb1, bb2
+        bb1:
+          switch_enum %0, case #Some: bb3, default bb4
+        bb2:
+          br bb3(%2)
+        bb3(%3 : $Int):
+          return %3
+        bb4:
+          return %2
+        }
+        """)
+    let function = require(silModule.find("f"))
+    let switches = BlockSwitches(function)
+    expect(function.blocks.allSatisfy({ switches.of($0) == none }))
+}

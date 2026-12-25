@@ -251,6 +251,7 @@ final class UsesOnce {
 final class KeptUses {
     let function: SilFunction
     let uses: Uses
+    let switches: BlockSwitches
 
     /// Each block's place, and its instructions with what each used, as 'uses' has them.
     var position: Dictionary<SilBlock, Int> = [:]
@@ -271,6 +272,7 @@ final class KeptUses {
     init(_ function: SilFunction) {
         self.function = function
         uses = Uses(function)
+        switches = BlockSwitches(function)
         #if DEBUG
         checked = true
         #else
@@ -761,6 +763,10 @@ public final class BorrowLoads: SilFunctionPass {
     public var name: String => "borrow-loads"
 
     public fn run(_ function: SilFunction) {
+        run(function, BlockSwitches(function))
+    }
+
+    fn run(_ function: SilFunction, _ switches: BlockSwitches) {
         let uses = Uses(function)
         var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
         for block in function.blocks {
@@ -779,7 +785,7 @@ public final class BorrowLoads: SilFunctionPass {
         for block in function.blocks {
             var i = 0
             while i < block.instructions.count {
-                if let copy = block.instructions[i] as? CopyValueInst, BorrowLoads.lastsForCopy(copy, block, i, uses) {
+                if let copy = block.instructions[i] as? CopyValueInst, BorrowLoads.lastsForCopy(copy, block, i, uses, switches) {
                     continue
                 }
 
@@ -830,8 +836,8 @@ public final class BorrowLoads: SilFunctionPass {
     /// destroy: the borrow lasts to the destroy instead, and the copy goes,
     /// where nothing on the way from the borrow's end may write the storage
     /// or free it. Its retains were of every reference the value holds.
-    static fn lastsForCopy(_ copy: CopyValueInst, _ block: SilBlock, _ index: Int, _ uses: Uses) -> Bool {
-        guard let lent = BorrowLets.borrowOf(copy.value), BorrowLets.lentInto(lent, block), let destroy = ForwardCopies.onlyLookedAt(block, copy, uses) else {
+    static fn lastsForCopy(_ copy: CopyValueInst, _ block: SilBlock, _ index: Int, _ uses: Uses, _ switches: BlockSwitches) -> Bool {
+        guard let lent = BorrowLets.borrowOf(copy.value, switches), BorrowLets.lentInto(lent, block), let destroy = ForwardCopies.onlyLookedAt(block, copy, uses) else {
             return false
         }
 
@@ -2162,8 +2168,8 @@ public final class ForwardCopies: SilFunctionPass {
             }
 
             let source = copy.value
-            let root = ForwardCopies.root(source)
-            if root == none && !ForwardCopies.isParameterBorrow(source) {
+            let root = ForwardCopies.root(source, uses.switches)
+            if root == none && !ForwardCopies.isParameterBorrow(source, uses.switches) {
                 return false
             }
 
@@ -2261,7 +2267,7 @@ public final class ForwardCopies: SilFunctionPass {
         // what it borrows from may be consumed, or a borrow of it ended —
         // unless that end can wait for the copy's: see sinkable.
         let source = copy.value
-        let root = ForwardCopies.root(source)
+        let root = ForwardCopies.root(source, uses.switches)
         var sunk: SilInstruction? = none
         var k = index + 1
         while k < end {
@@ -2280,7 +2286,7 @@ public final class ForwardCopies: SilFunctionPass {
         }
 
         // A value borrowed from somewhere unknown cannot be trusted to last.
-        if root == none && !ForwardCopies.isParameterBorrow(source) {
+        if root == none && !ForwardCopies.isParameterBorrow(source, uses.switches) {
             return false
         }
 
@@ -2399,8 +2405,8 @@ public final class ForwardCopies: SilFunctionPass {
 
         let end = SilEdit.indexOf(block.instructions, destroy)
         let source = read.operands[0]
-        let root = ForwardCopies.root(source)
-        if root == none && !ForwardCopies.isParameterBorrow(source) {
+        let root = ForwardCopies.root(source, uses.switches)
+        if root == none && !ForwardCopies.isParameterBorrow(source, uses.switches) {
             return false
         }
 
@@ -2570,8 +2576,8 @@ public final class ForwardCopies: SilFunctionPass {
         }
 
         let source = read.operands[0]
-        let root = ForwardCopies.root(source)
-        if root == none && !ForwardCopies.isParameterBorrow(source) {
+        let root = ForwardCopies.root(source, uses.switches)
+        if root == none && !ForwardCopies.isParameterBorrow(source, uses.switches) {
             return false
         }
 
@@ -3589,7 +3595,7 @@ public final class ForwardCopies: SilFunctionPass {
     /// What keeps a value alive: an owned value itself, the load_borrow a
     /// value is borrowed through, or none for a borrow of a parameter, which
     /// outlives the function.
-    static fn root(_ value: SilValue) -> SilValue? {
+    static fn root(_ value: SilValue, _ switches: BlockSwitches) -> SilValue? {
         if SilVerifier.ownershipOf(value) == .Owned {
             return value
         }
@@ -3598,28 +3604,28 @@ public final class ForwardCopies: SilFunctionPass {
             return value
         }
 
-        if let payload = value as? SilArgument, payload.isGuaranteed, let switched = ForwardCopies.switchedFrom(payload) {
-            return ForwardCopies.root(switched)
+        if let payload = value as? SilArgument, let switched = switches.from(payload)?.value {
+            return ForwardCopies.root(switched, switches)
         }
 
         if let element = value as? BuiltinInst, ForwardCopies.isBorrowedPart(element) {
-            return ForwardCopies.root(element.operands[0])
+            return ForwardCopies.root(element.operands[0], switches)
         }
 
         if let extract = value as? StructExtractInst {
-            return ForwardCopies.root(extract.value)
+            return ForwardCopies.root(extract.value, switches)
         }
 
         if let extract = value as? TupleExtractInst {
-            return ForwardCopies.root(extract.value)
+            return ForwardCopies.root(extract.value, switches)
         }
 
         if let upcast = value as? UpcastInst {
-            return ForwardCopies.root(upcast.value)
+            return ForwardCopies.root(upcast.value, switches)
         }
 
         if let cast = value as? UncheckedRefCastInst {
-            return ForwardCopies.root(cast.value)
+            return ForwardCopies.root(cast.value, switches)
         }
 
         return none
@@ -3628,38 +3634,6 @@ public final class ForwardCopies: SilFunctionPass {
     /// 'array_get_borrowed', 'slice_of_borrowed' or 'array_slice_borrowed': a part borrowed from its first operand.
     static fn isBorrowedPart(_ builtin: BuiltinInst) -> Bool => builtin.name == "array_get_borrowed" || builtin.name == "slice_of_borrowed" || builtin.name == "array_slice_borrowed"
 
-    /// For a case's payload, borrowed: the value the one block that leads to
-    /// it switched on.
-    static fn switchedFrom(_ payload: SilArgument) -> SilValue? {
-        let block = payload.block
-        if block === block.function.entry || block.arguments.count != 1 {
-            return none
-        }
-
-        var switched: SilValue? = none
-        for predecessor in block.function.blocks {
-            if !predecessor.branchesTo(block) {
-                continue
-            }
-
-            if switched != none {
-                return none
-            }
-
-            guard let switchEnum = predecessor.terminator as? SwitchEnumInst else {
-                return none
-            }
-
-            if let fallback = switchEnum.defaultTarget, fallback === block {
-                return none
-            }
-
-            switched = switchEnum.value
-        }
-
-        return switched
-    }
-
     /// True for a parameter, or something borrowed from one through fields
     /// and casts.
     ///
@@ -3667,9 +3641,9 @@ public final class ForwardCopies: SilFunctionPass {
     /// the whole call. An owned one is the function's to destroy, and may be
     /// destroyed before it returns — where a copy of it was forwarded, as
     /// soon as the copy's last use (#463).
-    static fn isParameterBorrow(_ value: SilValue, lent: Bool = false) -> Bool {
-        if let payload = value as? SilArgument, payload.isGuaranteed, let switched = ForwardCopies.switchedFrom(payload) {
-            return ForwardCopies.isParameterBorrow(switched, lent: lent)
+    static fn isParameterBorrow(_ value: SilValue, _ switches: BlockSwitches, lent: Bool = false) -> Bool {
+        if let payload = value as? SilArgument, let switched = switches.from(payload)?.value {
+            return ForwardCopies.isParameterBorrow(switched, switches, lent: lent)
         }
 
         if let argument = value as? SilArgument {
@@ -3677,23 +3651,23 @@ public final class ForwardCopies: SilFunctionPass {
         }
 
         if let element = value as? BuiltinInst, ForwardCopies.isBorrowedPart(element) {
-            return ForwardCopies.isParameterBorrow(element.operands[0], lent: lent)
+            return ForwardCopies.isParameterBorrow(element.operands[0], switches, lent: lent)
         }
 
         if let extract = value as? StructExtractInst {
-            return ForwardCopies.isParameterBorrow(extract.value, lent: lent)
+            return ForwardCopies.isParameterBorrow(extract.value, switches, lent: lent)
         }
 
         if let extract = value as? TupleExtractInst {
-            return ForwardCopies.isParameterBorrow(extract.value, lent: lent)
+            return ForwardCopies.isParameterBorrow(extract.value, switches, lent: lent)
         }
 
         if let upcast = value as? UpcastInst {
-            return ForwardCopies.isParameterBorrow(upcast.value, lent: lent)
+            return ForwardCopies.isParameterBorrow(upcast.value, switches, lent: lent)
         }
 
         if let cast = value as? UncheckedRefCastInst {
-            return ForwardCopies.isParameterBorrow(cast.value, lent: lent)
+            return ForwardCopies.isParameterBorrow(cast.value, switches, lent: lent)
         }
 
         return false

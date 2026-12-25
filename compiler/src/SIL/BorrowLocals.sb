@@ -33,6 +33,10 @@ public final class BorrowLocals: SilFunctionPass {
     public var name: String => "borrow-locals"
 
     public fn run(_ function: SilFunction) {
+        run(function, BlockSwitches(function))
+    }
+
+    fn run(_ function: SilFunction, _ switches: BlockSwitches) {
         if function.blocks.isEmpty {
             return
         }
@@ -65,8 +69,8 @@ public final class BorrowLocals: SilFunctionPass {
             }
 
             guard fits, let stored = store, let copy = stored.value as? CopyValueInst, uses.of(copy).count == 1, copy.block! === stored.block!,
-                let owner = BorrowLocals.borrowedSlot(copy.value), let keepers = BorrowLocals.keepers(owner, uses), !keepers.contains(where: { k in k === slot }),
-                let reads = BorrowLocals.reads(slot, slots, uses), BorrowLocals.unchanged(function, stored, copy, keepers, reads) else {
+                let owner = BorrowLocals.borrowedSlot(copy.value, switches), let keepers = BorrowLocals.keepers(owner, uses, switches), !keepers.contains(where: { k in k === slot }),
+                let reads = BorrowLocals.reads(slot, slots, uses, switches), BorrowLocals.unchanged(function, stored, copy, keepers, reads, switches) else {
                 continue
             }
 
@@ -82,24 +86,13 @@ public final class BorrowLocals: SilFunctionPass {
     }
 
     /// The slot a value is borrowed from: a 'load_borrow' of it, or the payload a switch on one hands its case.
-    static fn borrowedSlot(_ value: SilValue) -> AllocStackInst? {
+    static fn borrowedSlot(_ value: SilValue, _ switches: BlockSwitches) -> AllocStackInst? {
         if let borrow = value as? LoadBorrowInst, let slot = borrow.address as? AllocStackInst {
             return slot
         }
 
-        if let payload = value as? SilArgument, payload.isGuaranteed, payload.block.arguments.count == 1 {
-            var switched: SilValue[] = []
-            for b in payload.block.function.blocks {
-                if let s = b.terminator as? SwitchEnumInst, s.cases.contains(where: { c in c.target === payload.block }) {
-                    switched.append(s.value)
-                }
-            }
-
-            if switched.count == 1, let borrow = switched[0] as? LoadBorrowInst, let slot = borrow.address as? AllocStackInst {
-                return slot
-            }
-
-            return none
+        if let payload = value as? SilArgument, let borrow = switches.from(payload)?.value as? LoadBorrowInst {
+            return borrow.address as? AllocStackInst
         }
 
         return none
@@ -123,7 +116,7 @@ public final class BorrowLocals: SilFunctionPass {
     /// The slot, and where it owns nothing what keeps alive what it holds,
     /// to the slot, or the value, that owns it: none where that is not
     /// known, or is not the function's own.
-    static fn keepers(_ owner: AllocStackInst, _ uses: Uses) -> SilValue[]? {
+    static fn keepers(_ owner: AllocStackInst, _ uses: Uses, _ switches: BlockSwitches) -> SilValue[]? {
         var found: SilValue[] = [owner]
         var i = 0
         while i < found.count {
@@ -138,7 +131,7 @@ public final class BorrowLocals: SilFunctionPass {
                             continue
                         }
 
-                        guard let kept = KeptBy.of(store.value) else {
+                        guard let kept = KeptBy.of(store.value, switches) else {
                             return none
                         }
 
@@ -159,7 +152,7 @@ public final class BorrowLocals: SilFunctionPass {
 
     /// The borrows of the slot, and of the slots that hold what is borrowed
     /// from it, unretained: none where one of these is read some other way.
-    static fn reads(_ slot: AllocStackInst, _ slots: AllocStackInst[], _ uses: Uses) -> Set<SilInstruction>? {
+    static fn reads(_ slot: AllocStackInst, _ slots: AllocStackInst[], _ uses: Uses, _ switches: BlockSwitches) -> Set<SilInstruction>? {
         var reads = Set<SilInstruction>()
         var holders = [slot]
         var i = 0
@@ -179,7 +172,7 @@ public final class BorrowLocals: SilFunctionPass {
                     }
 
                     // One whose keeper is not known is some other pass's, of what is no slot's.
-                    if let kept = KeptBy.of(store.value), kept.contains(where: { k in k === holders[i] }) {
+                    if let kept = KeptBy.of(store.value, switches), kept.contains(where: { k in k === holders[i] }) {
                         holders.append(other)
                         break
                     }
@@ -193,22 +186,16 @@ public final class BorrowLocals: SilFunctionPass {
     }
 
     /// True when ending this borrow ends the value: it is the value, or the borrow a switch hands the value from.
-    static fn borrows(_ ended: SilValue, _ value: SilValue) -> Bool {
+    static fn borrows(_ ended: SilValue, _ value: SilValue, _ switches: BlockSwitches) -> Bool {
         if ended === value {
             return true
         }
 
-        guard let payload = value as? SilArgument, payload.isGuaranteed else {
+        guard let payload = value as? SilArgument, let switched = switches.from(payload) else {
             return false
         }
 
-        for b in payload.block.function.blocks {
-            if let s = b.terminator as? SwitchEnumInst, s.value === ended, s.cases.contains(where: { c in c.target === payload.block }) {
-                return true
-            }
-        }
-
-        return false
+        return switched.value === ended
     }
 
     /// Whether an instruction may let go of what the keepers hold: writes one that is a slot, or takes one that is a value.
@@ -243,7 +230,7 @@ public final class BorrowLocals: SilFunctionPass {
     /// to where the borrow it makes ends: 'use(n, if c { p = none; 1 } else
     /// { 2 })'. A forward analysis of "a keeper may have changed since the
     /// binding was stored", true at the entry, where nothing is stored yet.
-    static fn unchanged(_ function: SilFunction, _ store: StoreInst, _ copy: CopyValueInst, _ keepers: SilValue[], _ reads: Set<SilInstruction>) -> Bool {
+    static fn unchanged(_ function: SilFunction, _ store: StoreInst, _ copy: CopyValueInst, _ keepers: SilValue[], _ reads: Set<SilInstruction>, _ switches: BlockSwitches) -> Bool {
         for read in reads where !BorrowLocals.keptWhileRead(read, keepers) {
             return false
         }
@@ -257,7 +244,7 @@ public final class BorrowLocals: SilFunctionPass {
                 return false
             }
 
-            if let ended = instructions[i] as? EndBorrowInst, BorrowLocals.borrows(ended.borrowed, copy.value) {
+            if let ended = instructions[i] as? EndBorrowInst, BorrowLocals.borrows(ended.borrowed, copy.value, switches) {
                 return false
             }
 
@@ -353,12 +340,12 @@ struct KeptBy {
     /// value alive while they are not written or taken: none of them for
     /// what a parameter the caller lends holds, or a case of no payload.
     /// None where it is not known.
-    static fn of(_ value: SilValue) -> SilValue[]? {
+    static fn of(_ value: SilValue, _ switches: BlockSwitches) -> SilValue[]? {
         var kept: SilValue[] = []
-        return KeptBy.add(value, &kept) ? kept : none
+        return KeptBy.add(value, switches, &kept) ? kept : none
     }
 
-    static fn add(_ value: SilValue, _ kept: inout SilValue[]) -> Bool {
+    static fn add(_ value: SilValue, _ switches: BlockSwitches, _ kept: inout SilValue[]) -> Bool {
         if value.type.isTrivial {
             return true
         }
@@ -369,11 +356,11 @@ struct KeptBy {
         }
 
         if let made = value as? EnumInst, made.payload == none || made.borrowed {
-            return made.payload.map { KeptBy.add($0, &kept) } ?? true
+            return made.payload.map { KeptBy.add($0, switches, &kept) } ?? true
         }
 
         if let made = value as? StructInst, made.borrowed {
-            return made.operands.allSatisfy({ part in KeptBy.add(part, &kept) })
+            return made.operands.allSatisfy({ part in KeptBy.add(part, switches, &kept) })
         }
 
         if let builtin = value as? BuiltinInst {
@@ -382,7 +369,7 @@ struct KeptBy {
             }
 
             if builtin.name == "array_get_borrowed" {
-                return KeptBy.add(builtin.operands[0], &kept)
+                return KeptBy.add(builtin.operands[0], switches, &kept)
             }
         }
 
@@ -392,7 +379,7 @@ struct KeptBy {
         }
 
         if value is StructExtractInst || value is TupleExtractInst || value is UpcastInst || value is UncheckedRefCastInst {
-            return KeptBy.add((value as! SilInstruction).operands[0], &kept)
+            return KeptBy.add((value as! SilInstruction).operands[0], switches, &kept)
         }
 
         guard let argument = value as? SilArgument, argument.isGuaranteed || argument.block === argument.block.function.entry else {
@@ -404,10 +391,10 @@ struct KeptBy {
             return SilVerifier.ownershipOf(argument) == .Guaranteed
         }
 
-        guard let switched = BorrowLets.payloadOf(argument) else {
+        guard let switched = switches.from(argument), !switched.takes else {
             return false
         }
 
-        return KeptBy.add(switched.value, &kept)
+        return KeptBy.add(switched.value, switches, &kept)
     }
 }

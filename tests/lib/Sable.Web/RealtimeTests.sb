@@ -472,3 +472,68 @@ fn anEventSequenceThatThrowsIsLoggedOnceOverAConnection() async throws {
     require(sink.records.count == 1)
     expect(sink.records[0].name == "Sable.Web")
 }
+
+/// The head of the answer to a WebSocket's handshake at the path, with the
+/// fields given, sent over a socket; and the socket, read up to its end.
+fn handshake(_ port: Int, _ path: String, _ fields: String = "") async throws -> (String, TcpStream) {
+    let stream = try await TcpStream.connect(SocketAddress(.v4Loopback, port: port))
+    let key = "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+    try await stream.write("GET \(path) HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\(key)\(fields)\r\n".utf8Bytes())
+    var head: U8[] = []
+    while !String.fromUtf8Lossy(head).hasSuffix("\r\n\r\n") {
+        let next = try await stream.read(upTo: 1)
+        if next.isEmpty {
+            break
+        }
+
+        head.append(contentsOf: next)
+    }
+
+    return (.fromUtf8Lossy(head), stream)
+}
+
+@test(timeout: .seconds(60))
+fn aWebSocketBehindATrustedProxyIsUpgraded() async throws {
+    let app = WebApplication()
+    app.use(ForwardedHeadersMiddleware())
+    app.use { context, next in
+        context.request = context.request.replacing(scheme: "https")
+        return try await next.run(context)
+    }
+
+    app.webSocket("/chat") { socket, context in
+        try await socket.send(text: "\(context.request.scheme) \(context.request.connection.remoteAddress!)")
+    }
+
+    let served = await serve(app)
+    let (head, stream) = try await handshake(served.port, "/chat", "X-Forwarded-For: 203.0.113.9\r\n")
+    stream.close()
+    expect(head.hasPrefix("HTTP/1.1 101") && head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), head)
+    for version in [HttpVersion.Http11, .Http2] {
+        var options = direct()
+        options.version = version
+        options.headers.add("X-Forwarded-For", "203.0.113.9")
+        let socket = try await WebSocket.connect(served.url("ws", "/chat"), options: options)
+        expect(try await socket.receive() == .Text("https 203.0.113.9:0"))
+        try await socket.close()
+    }
+
+    var options = WebSocketOptions()
+    options.headers.add("X-Forwarded-For", "203.0.113.9")
+    let inMemory = try await TestServer(app).webSocket("/chat", options: options)
+    expect(try await inMemory.receive() == .Text("https 203.0.113.9:0"))
+    try await inMemory.close()
+    await served.stop()
+}
+
+@test(timeout: .seconds(60))
+fn aResponseThatUpgradesNothingIsAnswered500() async throws {
+    let app = WebApplication()
+    app.get("/chat") { () in HttpResponse(.switchingProtocols) }
+    let served = await serve(app)
+    let (head, stream) = try await handshake(served.port, "/chat")
+    expect(head.hasPrefix("HTTP/1.1 500"), head)
+    stream.close()
+    await expectThrows(saying: "the response was 500 Internal Server Error") { _ = try await TestServer(app).webSocket("/chat") }
+    await served.stop()
+}

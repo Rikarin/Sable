@@ -782,6 +782,20 @@ static inline void array_resize(SableArray *array, int64_t capacity, int64_t siz
     array->capacity = capacity;
 }
 
+// A copy of the array's first 'kept' elements, with room for 'capacity', in
+// its place at '*slot', the other references keeping it.
+static SableArray *replace_by_copy(SableArray **slot, const SableMetadata *type, int64_t kept, int64_t capacity) {
+    SableArray *array = *slot, *copy = array_alloc(type);
+    copy->elements = buffer_alloc(elements_size(capacity, type->element_size));
+    copy->capacity = capacity;
+    elements_copy(type, copy->elements, array->elements, kept);
+    copy->count = kept;
+    share_copy(copy, array);
+    sable_release(array);
+    *slot = copy;
+    return copy;
+}
+
 // The array at '*slot', made the only reference to its buffer, so that it
 // can be changed: a fresh one for the empty array, a copy of a shared one.
 static SableArray *unique(SableArray **slot, const SableMetadata *type, int64_t room) {
@@ -790,20 +804,11 @@ static SableArray *unique(SableArray **slot, const SableMetadata *type, int64_t 
         return array;
     }
 
-    SableArray *copy = array_alloc(type);
     if (array != NULL) {
-        int64_t size = type->element_size;
-        copy->elements = buffer_alloc(elements_size(array->count + room, size));
-        copy->capacity = array->count + room;
-        elements_copy(type, copy->elements, array->elements, array->count);
-
-        copy->count = array->count;
-        share_copy(copy, array);
-        sable_release(array);
+        return replace_by_copy(slot, type, array->count, array->count + room);
     }
 
-    *slot = copy;
-    return copy;
+    return *slot = array_alloc(type);
 }
 
 // No longer marked shared, if this is the only reference to the buffer:
@@ -1033,7 +1038,9 @@ void sable_array_reserve(SableArray **slot, const SableMetadata *type, int64_t m
 
 // The first 'count' elements kept and the rest destroyed, the buffer and its
 // room kept, so the array can be filled again without growing: what a
-// pooled buffer is emptied with. The array made the only reference to it.
+// pooled buffer is emptied with. The array made the only reference to it: of
+// a shared one the elements kept are copied, with room for no more, or where
+// none is kept with as much room as there was.
 void sable_array_truncate(SableArray **slot, const SableMetadata *type, int64_t count) {
     if (*slot == NULL) {
         if (count != 0) {
@@ -1045,7 +1052,12 @@ void sable_array_truncate(SableArray **slot, const SableMetadata *type, int64_t 
         trap_here("array index out of range");
     }
 
-    SableArray *array = unique(slot, type, 0);
+    SableArray *array = *slot;
+    if (!uniquely_held(array)) {
+        replace_by_copy(slot, type, count, count == 0 ? array->capacity : count);
+        return;
+    }
+
     if (type->destroy_element != NULL) {
         for (int64_t i = count; i < array->count; i++) {
             element_destroy(type, array->elements + i * type->element_size);

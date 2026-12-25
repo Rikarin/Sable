@@ -1,0 +1,116 @@
+module Negative.MainActorOperators
+
+// An operator is a function called with its operands: one of the main actor's
+// is called from elsewhere by waiting, as a method is (#3626).
+import Sable.Concurrency
+
+final class Shared { var n = 0
+    init() { } }
+
+struct Point: Sendable {
+    let x: Int
+
+    @MainActor operator + (a: Point, b: Point) -> Point => Point(x: a.x + b.x)
+    @MainActor operator < (a: Point, b: Point) -> Bool => a.x < b.x
+    @MainActor operator == (a: Point, b: Point) -> Bool => a.x == b.x
+    @MainActor operator * <N: BinaryInteger>(a: Point, n: N) -> Point => a
+    @MainActor operator [] (a: Point, i: Int) -> Int => a.x + i
+    @MainActor operator () (a: Point, i: Int) -> Int => a.x + i
+    @MainActor prefix operator - (a: Point) -> Point => Point(x: -a.x)
+    @MainActor postfix operator ! (a: Point) -> Point => a
+    @MainActor operator - (a: Point, s: Shared) -> Point => a
+    @MainActor operator / (a: Point, n: Int) -> Shared => Shared()
+    operator % (a: Point, n: Int) -> Point => a
+}
+
+fn plain(_ p: Point, _ q: Point) -> Bool {
+    _ = p + q  //! S3035 '+', isolated to the main actor, is async
+    return p == q  //! S3035 '==', isolated to the main actor, is async
+}
+
+fn elsewhere(_ p: Point, _ q: Point, _ s: Shared) async {
+    _ = p + q  //! S3034 '+', isolated to the main actor, is async, so the expression needs 'await', 'await (p + q)'
+    _ = p < q  //! S3034 '<', isolated
+    _ = p >= q  //! S3034 '<', isolated
+    _ = p != q  //! S3034 '==', isolated
+    _ = p * 3  //! S3034 '*', isolated
+    _ = p[1]  //! S3034 '[]', isolated
+    _ = p(1)  //! S3034 '()', isolated
+    _ = -p  //! S3034 '-', isolated
+    _ = (p, 1) == (q, 1)  //! S3034 '==', isolated
+    var sum = p
+    sum += q  //! S3034 '+', isolated
+    await (sum += q)
+    _ = await (p - s)  //! S3207 argument 2 of '-' crosses the boundary of the main actor
+    _ = await (p / 2)  //! S3207 the result of '/' crosses the boundary of the main actor
+    _ = await (p + q)
+    _ = await (p >= q)
+    _ = await -p
+    _ = await p[1]
+    _ = await p(1)
+    _ = p % 2
+    _ = Task.detached { () -> Point in p + q }  //! S3034 '+', isolated
+    if case q = p { }  //! S3034 '==', isolated
+}
+
+@MainActor
+fn there(_ p: Point, _ q: Point, _ s: Shared) -> Bool {
+    var sum = p + q
+    sum += q
+    _ = -sum
+    _ = p - s
+    _ = p[1] + p(2)
+    _ = p * 3
+    return p == q || p < q
+}
+
+@MainActor
+final class Track {
+    var at = Point(x: 1)
+
+    fn step(_ by: Point) async {
+        at += by
+        await Task.yield()
+    }
+}
+
+actor Holder {
+    var at = Point(x: 1)
+
+    fn step(_ by: Point) async {
+        await (at += by)  //! S3212 'at' is the state of the actor 'Holder'
+    }
+}
+
+fn runs(_ p: Point) {
+    fn doubled() -> Point => p + p  //! S3035 '+', isolated to the main actor, is async
+    _ = doubled()
+}
+
+// What meets a protocol's requirement is called through it with no wait.
+struct Met: Equatable, Comparable {
+    let x: Int
+    @MainActor operator == (a: Met, b: Met) -> Bool => a.x == b.x  //! S3237 cannot meet 'Equatable'
+    @MainActor operator < (a: Met, b: Met) -> Bool => a.x < b.x  //! S3237 cannot meet 'Comparable'
+}
+
+// A conversion is written as an initialiser, which waits as a call does.
+struct Metres: Sendable {
+    let n: Int
+    @MainActor init(_ point: Point) { n = point.x }
+}
+
+fn converts(_ p: Point) async {
+    _ = Metres(p)  //! S3034 'init', isolated to the main actor, is async
+    _ = await Metres(p)
+}
+
+struct Indexed: Sendable {
+    let x: Int
+    @MainActor subscript(_ i: Int) -> Int => x + i
+}
+
+fn reads(_ i: Indexed) async -> Int {
+    _ = i[1]  //! S3034 the subscript, isolated to the main actor, is async
+    return await i[2]
+}

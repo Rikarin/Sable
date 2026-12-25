@@ -3330,7 +3330,9 @@ awaited as the scope ends.
   actor's own code. A task's closure is not, whatever it is written in: it
   runs beside the actor, and reaches it with `await`. The code of a
   `@MainActor` declaration is the main actor's alike, an implicit `init`
-  among it: made elsewhere, such an object is `await Window()`.
+  among it: made elsewhere, such an object is `await Window()`. So is an
+  operator's: `await (p + q)` and `await (total += p)`, as `await` takes what
+  is right after it, where the main actor's own code writes `p + q`.
 - A function's type does not say whose it is, so an actor's isolated method,
   or a `@MainActor` function, method or `init`, is a value only in that
   actor's own code (S3237); elsewhere write the closure that waits,

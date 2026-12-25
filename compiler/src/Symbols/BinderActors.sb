@@ -116,9 +116,13 @@ struct SharedCapture {
             reach(called, access.receiver, awaited, access.indices, access.type)
         } else if let call = node as? BoundCall {
             use(call.function)
-            if !Binder.isLocalFunction(call.function) && (call.function.functionKind == .Ordinary || call.function.functionKind == .Initializer && call.function.isOnMainActor) {
+            if !Binder.isLocalFunction(call.function) && (call.function.functionKind == .Ordinary || call.function.functionKind == .Initializer && call.function.isOnMainActor || call.function.isIsolatedOperator) {
                 reach(call.function, call.receiver, awaited, call.arguments, call.type)
             }
+        } else if let binary = node as? BoundBinaryOperator, let method = binary.method, method.isIsolatedOperator {
+            reach(method, none, awaited, [binary.left, binary.right], binary.type)
+        } else if let unary = node as? BoundUnaryOperator, let method = unary.method, method.isIsolatedOperator {
+            reach(method, none, awaited, [unary.operand], unary.type)
         } else if let reference = node as? BoundFunctionReference {
             use(reference.function)
             if !Binder.isLocalFunction(reference.function) && reference.function.functionKind == .Ordinary {
@@ -265,11 +269,50 @@ extension Binder {
 
     /// A call into an actor from outside it: the actor runs one call at a
     /// time, so its caller may have to wait its turn (docs/02 §2.7). The main
-    /// actor's initialisers are such calls; an actor's own are not, as nobody
-    /// else has the actor yet.
+    /// actor's initialisers and operators are such calls; an actor's own are
+    /// not: nobody else has it as it is made, and an operator is no one
+    /// actor's.
     fn crossesIntoActor(_ callee: FunctionSymbol, _ receiver: BoundExpression?) -> Bool {
-        let isCall = callee.functionKind == .Ordinary || callee.functionKind == .Initializer && Binder.onMainActor(callee)
+        let isCall = callee.functionKind == .Ordinary || callee.functionKind == .Initializer && Binder.onMainActor(callee) || callee.isIsolatedOperator
         return isCall && Binder.isIsolable(callee) && isolatedFromHere(callee, receiver)
+    }
+
+    /// An operator of the program's own used on its operands, which is a call
+    /// to it (#3626): one of the main actor's waits for it from elsewhere, and
+    /// takes and gives what is Sendable.
+    fn checkIsolatedOperator(_ function: FunctionSymbol, _ operands: BoundExpression[], _ result: TypeSymbol, _ syntax: SyntaxNode) {
+        guard function.isIsolatedOperator else {
+            return
+        }
+
+        if !crossesIntoActor(function, none) {
+            if hopsFromAsyncClosure(function) {
+                suspendedInAwait = true
+            }
+
+            return
+        }
+
+        // 'await' takes what is right after it, 'await p' of 'await p + q'.
+        var hint = ""
+        if BinaryExpressionSyntax.cast(syntax) != none || AssignmentExpressionSyntax.cast(syntax) != none {
+            let written = syntax.text.trimmed()
+            hint = ", 'await (\(written.contains("\n") ? "..." : written))'"
+        }
+
+        markIsolated(syntax.span, "'\(function.name)'", function, hint: hint)
+        checkSendableArguments(function, operands)
+        checkSendable(result, syntax.span, "the result of '\(function.name)'", function)
+    }
+
+    /// 'self.at += step' by an operator that waits: others run on the actor
+    /// meanwhile, and what they store there would be overwritten, as where
+    /// its state is lent to a call that waits.
+    fn checkCompoundWaits(_ target: BoundExpression, _ combined: BoundExpression) {
+        let method = (combined as? BoundBinaryOperator)?.method ?? (combined as? BoundCall)?.function
+        if let function = method, crossesIntoActor(function, none) {
+            checkLent(target, "'\(function.name)' waits")
+        }
     }
 
     /// Whether a member may be isolated at all: an actor's instance members,
@@ -428,9 +471,9 @@ extension Binder {
     /// Records that reaching a member of an actor from here waits for its
     /// turn: an 'await' over it says so, and a closure that cannot wait is
     /// told why it would have to.
-    fn markIsolated(_ span: TextSpan, _ what: String, _ member: Symbol) {
+    fn markIsolated(_ span: TextSpan, _ what: String, _ member: Symbol, hint: String = "") {
         if inAsyncContext || !isInTaskBody {
-            markAsync(span, "\(what), isolated to \(Binder.isolation(member)),")
+            markAsync(span, "\(what), isolated to \(Binder.isolation(member)),", hint: hint)
             return
         }
 

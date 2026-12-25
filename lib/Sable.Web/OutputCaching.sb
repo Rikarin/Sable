@@ -42,64 +42,114 @@ struct CachedResponse: Sendable {
     var body: U8[]
     var contentType: String?
 
-    /// What its tags know it by, and they; 0 and none where it has none.
+    /// What the index knows it by, and its tags.
     var id: Int = 0
     var tags: String[] = []
-}
 
-/// The keys of the responses kept under each tag, by the response, so that
-/// one that leaves the cache leaves its tags, and not what replaced it.
-@immutable
-final class TagIndex {
-    let keys: Mutex<Dictionary<String, Dictionary<Int, String>>> = Mutex(Dictionary())
-    let ids: Atomic<Int> = Atomic(0)
-
-    init() { }
-
-    /// The key under the tags: what they know it by.
-    fn add(_ key: String, _ tags: String[]) -> Int {
-        let id = ids.add(1) + 1
-        keys.withLock { all in
-            for tag in tags {
-                all.modify(tag, default: [:]) { $0[id] = key }
-            }
+    /// The bytes it takes under the key: its body's, its header fields' and
+    /// the key's.
+    fn size(under key: String) -> Int {
+        var size = body.count + key.utf8Count + (contentType?.utf8Count ?? 0)
+        for field in headers {
+            size += field.name.utf8Count + field.value.utf8Count
         }
 
-        return id
+        return size
+    }
+}
+
+/// What is known of the responses kept beside them: how many bytes they
+/// take, which came first, and which are under each tag. Each is known by a
+/// number of its own, not by its key, so that one that leaves the cache
+/// takes nothing of what replaced it.
+struct KeptResponses {
+    /// The key and the bytes of each, by its number.
+    var all: Dictionary<Int, (String, Int)> = Dictionary()
+
+    /// The keys under each tag, by the response's number.
+    var tags: Dictionary<String, Dictionary<Int, String>> = Dictionary()
+    var bytes: Int = 0
+
+    /// The number last given, and one that no response kept is below.
+    var last: Int = 0
+    var first: Int = 1
+}
+
+/// The responses kept, their bytes no more than so many together.
+@immutable
+final class KeptIndex {
+    let maximumSize: Int
+    let kept: Mutex<KeptResponses> = Mutex(KeptResponses())
+
+    init(maximumSize: Int) {
+        self.maximumSize = maximumSize
     }
 
-    /// What is known by the id out of the tags.
-    fn remove(_ id: Int, _ tags: String[]) {
-        keys.withLock { all in
+    /// The key under the tags, of a response of so many bytes, no more than
+    /// `maximumSize`: its number, and the keys of the oldest that make room
+    /// for it, which are known no more and are to leave the cache.
+    fn add(_ key: String, _ tags: String[], _ size: Int) -> (Int, String[]) {
+        return kept.withLock { kept in
+            kept.last += 1
+            let id = kept.last
+            kept.all[id] = (key, size)
+            kept.bytes += size
             for tag in tags {
-                all.modify(tag, default: [:]) { $0[id] = none }
-                if all[tag]?.isEmpty ?? false {
-                    all[tag] = none
+                kept.tags.modify(tag, default: [:]) { $0[id] = key }
+            }
+
+            var leaving: String[] = []
+            while kept.bytes > maximumSize && kept.first < id {
+                if let (oldest, freed) = kept.all[kept.first] {
+                    kept.all[kept.first] = none
+                    kept.bytes -= freed
+                    leaving.append(oldest)
+                }
+
+                kept.first += 1
+            }
+
+            return (id, leaving)
+        }
+    }
+
+    /// The response of the number, and its tags, known no more.
+    fn remove(_ id: Int, _ tags: String[]) {
+        kept.withLock { kept in
+            if let (_, freed) = kept.all[id] {
+                kept.all[id] = none
+                kept.bytes -= freed
+            }
+
+            for tag in tags {
+                kept.tags.modify(tag, default: [:]) { $0[id] = none }
+                if kept.tags[tag]?.isEmpty ?? false {
+                    kept.tags[tag] = none
                 }
             }
         }
     }
 
-    /// Whether every one of the tags still has the id.
+    /// Whether the response is still known, under every one of the tags.
     fn holds(_ id: Int, _ tags: String[]) -> Bool {
-        return keys.withLock { all in
-            tags.allSatisfy { all[$0]?[id] != none }
+        return kept.withLock { kept in
+            kept.all[id] != none && tags.allSatisfy { kept.tags[$0]?[id] != none }
         }
     }
 
     fn count(_ tag: String) -> Int {
-        return keys.withLock { $0[tag]?.count ?? 0 }
+        return kept.withLock { $0.tags[tag]?.count ?? 0 }
     }
 
     /// The tag taken out: the keys it had.
     fn take(_ tag: String) -> String[] {
-        return keys.withLock { all in
+        return kept.withLock { kept in
             var found: String[] = []
-            for (_, key) in all[tag] ?? [:] {
+            for (_, key) in kept.tags[tag] ?? [:] {
                 found.append(key)
             }
 
-            all[tag] = none
+            kept.tags[tag] = none
             return found
         }
     }
@@ -117,7 +167,9 @@ final class TagIndex {
 /// does not vary by (`varyByHeader`), and nothing kept unless the endpoint
 /// (or `basePolicy`) asks. What a middleware outside this one put in
 /// `context.responseHeaders` is its own request's, and is not kept. Kept
-/// responses hold their bodies whole, up to `maximumBodyLength`.
+/// responses hold their bodies whole, up to `maximumBodyLength`, and take
+/// no more than `maximumSize` together: anyone can ask for a page by as many
+/// queries as they like.
 ///
 /// ```sable
 /// let clock = TestClock()
@@ -142,27 +194,39 @@ public final class OutputCacheMiddleware: Middleware {
 
     /// The longest body kept.
     public let maximumBodyLength: Int
-    let entries: MemoryCache<String, CachedResponse>
-    let tagged: TagIndex
 
+    /// The most bytes kept in all, of bodies, header fields and keys: 100 MB
+    /// unless told, as ASP.NET Core's `SizeLimit`. A response that would
+    /// take more takes the place of the oldest; one longer than it is not
+    /// kept.
+    public let maximumSize: Int
+    let entries: MemoryCache<String, CachedResponse>
+    let index: KeptIndex
+
+    /// The middleware of the policies, which keeps no more responses than
+    /// the capacity, and as many bytes as it is told, by the clock's time.
     public init<C: Clock>(
         policies: Dictionary<String, OutputCachePolicy> = ["default": OutputCachePolicy()], basePolicy: OutputCachePolicy? = none, capacity: Int = 10000,
-        maximumBodyLength: Int = 64 * 1024 * 1024, clock: C
+        maximumBodyLength: Int = 64 * 1024 * 1024, maximumSize: Int = 100 * 1024 * 1024, clock: C
     ) {
         self.policies = policies
         self.basePolicy = basePolicy
         self.maximumBodyLength = maximumBodyLength
-        let index = TagIndex()
-        tagged = index
+        self.maximumSize = maximumSize
+        let index = KeptIndex(maximumSize: maximumSize)
+        self.index = index
         entries = MemoryCache(capacity: capacity, clock: clock, name: "output-cache", onEvicted: { _, kept, _ in
-            if !kept.tags.isEmpty {
-                index.remove(kept.id, kept.tags)
-            }
+            index.remove(kept.id, kept.tags)
         })
     }
 
-    public convenience init(policies: Dictionary<String, OutputCachePolicy> = ["default": OutputCachePolicy()], basePolicy: OutputCachePolicy? = none) {
-        self.init(policies: policies, basePolicy: basePolicy, clock: MonotonicClock())
+    /// The middleware by the monotonic clock's time.
+    public convenience init(
+        policies: Dictionary<String, OutputCachePolicy> = ["default": OutputCachePolicy()], basePolicy: OutputCachePolicy? = none, capacity: Int = 10000,
+        maximumBodyLength: Int = 64 * 1024 * 1024, maximumSize: Int = 100 * 1024 * 1024
+    ) {
+        self.init(
+            policies: policies, basePolicy: basePolicy, capacity: capacity, maximumBodyLength: maximumBodyLength, maximumSize: maximumSize, clock: MonotonicClock())
     }
 
     /// The metadata key that names an endpoint's policy.
@@ -171,14 +235,29 @@ public final class OutputCacheMiddleware: Middleware {
     /// How many responses are kept.
     public var count: Int => entries.count
 
+    /// How many bytes the responses kept take: no more than `maximumSize`.
+    ///
+    /// ```sable
+    /// let cache = OutputCacheMiddleware(maximumSize: 2500)
+    /// let app = WebApplication()
+    /// app.use(cache)
+    /// app.get("/") { () in "x".repeated(1000) }.cacheOutput()
+    /// for i in 0..<5 {
+    ///     _ = await app.handle(HttpServerRequest(.get, "/?i=\(i)"))
+    /// }
+    ///
+    /// assert(cache.count == 2 && cache.size > 2000 && cache.size <= 2500)
+    /// ```
+    public var size: Int => index.kept.withLock { $0.bytes }
+
     /// How many responses are kept under the tag.
     public fn count(tag: String) -> Int {
-        return tagged.count(tag)
+        return index.count(tag)
     }
 
     /// Every response kept under the tag taken out.
     public fn evict(tag: String) {
-        for key in tagged.take(tag) {
+        for key in index.take(tag) {
             entries.remove(key)
         }
     }
@@ -306,23 +385,29 @@ public final class OutputCacheMiddleware: Middleware {
             return response
         }
 
-        if length > maximumBodyLength {
+        if length > maximumBodyLength || length > maximumSize {
             return response
         }
 
         let bytes = try await response.body.bytes(limit: maximumBodyLength)
         var kept = CachedResponse(status: response.status, headers: headers, body: bytes, contentType: response.body.contentType)
-        if !policy.tags.isEmpty {
-            // Under its tags before it is kept, so that it cannot leave the
-            // cache first and stay under them.
+        let size = kept.size(under: key)
+        if size <= maximumSize {
+            // Known before it is kept, so that it cannot leave the cache
+            // first and be known still.
             kept.tags = policy.tags
-            kept.id = tagged.add(key, policy.tags)
-        }
+            let (id, leaving) = index.add(key, policy.tags, size)
+            kept.id = id
+            for old in leaving {
+                entries.remove(old)
+            }
 
-        entries.set(key, kept, options: CacheEntryOptions(expiresAfter: policy.duration))
-        if !policy.tags.isEmpty && !tagged.holds(kept.id, policy.tags) {
-            // One of its tags was evicted meanwhile.
-            entries.remove(key)
+            entries.set(key, kept, options: CacheEntryOptions(expiresAfter: policy.duration))
+            if !index.holds(id, policy.tags) {
+                // One of its tags was evicted meanwhile, or it was, for
+                // others' room.
+                entries.remove(key)
+            }
         }
 
         response.body = HttpBody(bytes: bytes, contentType: response.body.contentType)

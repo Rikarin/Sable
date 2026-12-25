@@ -96,31 +96,50 @@ public struct CacheControl: Formattable, Parsable, Sendable {
     /// or `s-maxage`, which is then zero (RFC 9111 §4.2.1 has a response of
     /// a freshness that cannot be read taken as stale). A quote never closed
     /// ends with its directive, so that a `no-store` after it is still one.
+    ///
+    /// The cost is the text's length: past a quote never closed, every quote
+    /// is after a `\\`, or it would have closed that one. So none after it
+    /// closes one either, and the rest is split at each comma.
     static fn received(_ text: String) -> CacheControl {
         var control = CacheControl()
-        var left: String? = text
-        while let part = left {
-            left = none
-            for element in HttpHeaders.listElements(part) {
-                var next = control
-                do {
-                    try next.read(element)
-                    control = next
-                } catch {
-                    var lexer = HeaderLexer(element)
-                    match (lexer.token() ?? "").asciiLowercased() {
-                        case "max-age"  => control.maxAge = .zero
-                        case "s-maxage" => control.sharedMaxAge = .zero
-                        default         => { }
-                    }
+        var left: String? = none
+        for element in HttpHeaders.listElements(text) {
+            if !control.take(element) {
+                // The last element's alone: it goes to the text's end.
+                left = CacheControl.afterOpenQuote(element)
+            }
+        }
 
-                    // The last element's alone: it goes to the text's end.
-                    left = CacheControl.afterOpenQuote(element)
+        if let rest = left {
+            for part in rest.split(',') {
+                let element = part.trimmed(where: HttpHeaders.isBlank).toString()
+                if !element.isEmpty {
+                    control.take(element)
                 }
             }
         }
 
         return control
+    }
+
+    /// The directive read, and set, or passed over as `received` does one
+    /// that cannot be: whether it could.
+    @discardable
+    mutating fn take(_ element: String) -> Bool {
+        do {
+            // What it throws at, it has set nothing of.
+            try read(element)
+            return true
+        } catch {
+            var lexer = HeaderLexer(element)
+            match (lexer.token() ?? "").asciiLowercased() {
+                case "max-age"  => maxAge = .zero
+                case "s-maxage" => sharedMaxAge = .zero
+                default         => { }
+            }
+
+            return false
+        }
     }
 
     /// What follows the first comma after a quote of the element that is
@@ -143,7 +162,8 @@ public struct CacheControl: Formattable, Parsable, Sendable {
             return none
         }
 
-        return .fromUtf8Lossy(bytes[(comma + 1)...])
+        // The comma's place is from the quote.
+        return .fromUtf8Lossy(bytes[(start + comma + 1)...])
     }
 
     /// The directive read, and set.
@@ -170,7 +190,7 @@ public struct CacheControl: Formattable, Parsable, Sendable {
     mutating fn set(_ name: String, _ value: String?, _ lexer: HeaderLexer) throws(ParseError) {
         match name {
             case "no-cache" => {
-                noCacheFields = CacheControl.both(noCache, noCacheFields, CacheControl.fields(value))
+                CacheControl.add(CacheControl.fields(value), to: &noCacheFields, wasGiven: noCache)
                 noCache = true
             }
             case "no-store"     => noStore = true
@@ -194,7 +214,7 @@ public struct CacheControl: Formattable, Parsable, Sendable {
             case "must-understand"  => mustUnderstand = true
             case "public"           => isPublic = true
             case "private" => {
-                privateFields = CacheControl.both(isPrivate, privateFields, CacheControl.fields(value))
+                CacheControl.add(CacheControl.fields(value), to: &privateFields, wasGiven: isPrivate)
                 isPrivate = true
             }
             case "immutable"              => immutable = true
@@ -214,20 +234,16 @@ public struct CacheControl: Formattable, Parsable, Sendable {
         return earlier < now ? earlier : now
     }
 
-    /// The fields a directive is about that was given before, if it was, and
-    /// is again: none, which is the whole response, where either is.
-    static fn both(_ wasGiven: Bool, _ before: String[], _ now: String[]) -> String[] {
+    /// Adds the fields a directive is about to those of it before, if it was
+    /// given: none, which is the whole response, where either is.
+    static fn add(_ now: String[], to fields: inout String[], wasGiven: Bool) {
         if !wasGiven {
-            return now
+            fields = now
+        } else if fields.isEmpty || now.isEmpty {
+            fields = []
+        } else {
+            fields.append(contentsOf: now)
         }
-
-        if before.isEmpty || now.isEmpty {
-            return []
-        }
-
-        var all = before
-        all.append(contentsOf: now)
-        return all
     }
 
     /// A delta-seconds (§1.2.2).

@@ -581,10 +581,8 @@ fn attributeSetsOf(_ count: Int) -> String {
 }
 
 @test
-fn attributeSetsThatUseEachOtherTooDeepAreAnError() throws {
-    expect(try run(attributeSetsOf(249), "<a/>").contains("x=\"end\""))
-    let error = expectThrows(XsltError.self) { _ = try run(attributeSetsOf(20000), "<a/>") }
-    expect(error?.reason.hasSuffix("the attribute set s250: attribute sets nested too deep") == true, "\(error?.reason ?? "")")
+fn anyChainOfAttributeSetsIsUsed() throws {
+    expect(try run(attributeSetsOf(20000), "<a/>").contains("x=\"end\""))
 }
 
 // ---- Many of one value, addresses, spelling, output and depth (#3658 to #3672) --------
@@ -746,4 +744,47 @@ fn indentingAddsNoSpaceThatShows(_ method: String, _ body: String, _ wanted: Str
     if method == "xml" {
         assertEqual(try! Xml.parse(made).root.text.trimmed(), try! Xml.parse(plain).root.text)
     }
+}
+
+// Each set gives its attributes once for each use: asked twice for the next
+// one by each, 60 sets would give them 2^60 times (#5189).
+@test
+fn anAttributeSetIsOpenedOnceAUse() throws {
+    var made: Int[] = []
+    for levels in [10, 60] {
+        var body = "<xsl:attribute-set name='s\(levels)'><xsl:attribute name='x'><xsl:message>given</xsl:message>end</xsl:attribute></xsl:attribute-set>"
+            + "<xsl:template match='/'><xsl:for-each select='*/*'><o xsl:use-attribute-sets='s0 s0'/></xsl:for-each></xsl:template>"
+        for i in 0..<levels {
+            body += "<xsl:attribute-set name='s\(i)' use-attribute-sets='s\(i + 1) s\(i + 1)'/>"
+        }
+
+        var said = 0
+        let transform = try XslTransform(try! Xml.parse(sheet(body)))
+        assertEqual(try transform.transform(try! Xml.parse("<d><a/><a/></d>"), message: { _ in said += 1 }), "<o x=\"end\"/><o x=\"end\"/>")
+        made.append(said)
+    }
+
+    assertEqual(made, [2, 2])
+}
+
+// The last of one name is the one that is there, whichever set it is of.
+@test(arguments: [
+    ("s", "s", "t", "", ""), ("s t", "t", "t", "", ""), ("t s", "s", "t", "", ""), ("s t s", "s", "t", "", ""),
+    ("s", "s", "t", "t", ""), ("t s t", "t", "t", "t", ""), ("s", "s", "u", "t u", "t"), ("s u", "u", "u", "t u", "t"),
+])
+fn aLaterAttributeSetIsBeforeAnEarlier(_ used: String, _ x: String, _ y: String, _ ofS: String, _ ofU: String) throws {
+    let sets = "<xsl:attribute-set name='s' use-attribute-sets='\(ofS)'><xsl:attribute name='x'>s</xsl:attribute></xsl:attribute-set>"
+        + "<xsl:attribute-set name='t'><xsl:attribute name='x'>t</xsl:attribute><xsl:attribute name='y'>t</xsl:attribute></xsl:attribute-set>"
+        + "<xsl:attribute-set name='u' use-attribute-sets='\(ofU)'><xsl:attribute name='x'>u</xsl:attribute><xsl:attribute name='y'>u</xsl:attribute></xsl:attribute-set>"
+    let made = try! Xml.parse(try run(sheet(sets + "<xsl:template match='/'><o xsl:use-attribute-sets='\(used)'/></xsl:template>"), "<d/>")).root
+    assertEqual(made.attribute("x"), x)
+    if used != "s" || !ofS.isEmpty {
+        assertEqual(made.attribute("y"), y)
+    }
+}
+
+@test
+fn attributeSetsThatUseEachOtherAreAnError() {
+    let sets = "<xsl:attribute-set name='s' use-attribute-sets='t'/><xsl:attribute-set name='t' use-attribute-sets='s'/>"
+    expectThrows(XsltError("the attribute set s uses itself")) { _ = try run(sheet(sets + "<xsl:template match='/'><o xsl:use-attribute-sets='s'/></xsl:template>"), "<d/>") }
 }

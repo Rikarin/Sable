@@ -5,6 +5,13 @@ module Sable.Serialize.Xml
 // on), XSLT's functions (§12), and the result tree they make, its nodes
 // those of an XmlDocument fragment.
 
+// What is still to be read of attribute sets, the last first.
+union XsltSetStep {
+    Read(String)
+    Attributes(XsltInstruction[])
+    End(String)
+}
+
 final class XsltContext {
     let sheet: XsltStylesheet
     let resolver: ((String) -> XmlDocument?)?
@@ -51,6 +58,9 @@ final class XsltContext {
     let message: ((String) -> ())?
     var depth: Int = 0
     var evaluator: XPathEvaluator? = none
+
+    // Of each instruction that uses attribute sets, what they give.
+    var expanded: [ObjectIdentity: XsltInstruction[]] = [:]
 
     init(_ sheet: XsltStylesheet, _ resolver: ((String) -> XmlDocument?)?, _ parameters: [String: XPathValue], _ message: ((String) -> ())?) {
         self.sheet = sheet
@@ -448,7 +458,7 @@ final class XsltContext {
                     stack.removeLast()
                 }
 
-                try useAttributeSets(at.attributeSets, node, position, size, [])
+                try useAttributeSets(at, node, position, size)
                 for attribute in at.attributes {
                     let value = try string(attribute.value, node, position, size, at)
                     var name = attribute.name
@@ -558,10 +568,10 @@ final class XsltContext {
                         stack.removeLast()
                     }
 
-                    try useAttributeSets(at.attributeSets, node, position, size, [])
+                    try useAttributeSets(at, node, position, size)
                     try run(at.children, node, position, size)
                 } else if node.kind == .Root {
-                    try useAttributeSets(at.attributeSets, node, position, size, [])
+                    try useAttributeSets(at, node, position, size)
                     try run(at.children, node, position, size)
                 } else {
                     copy(node, false)
@@ -595,7 +605,7 @@ final class XsltContext {
                     stack.removeLast()
                 }
 
-                try useAttributeSets(at.attributeSets, node, position, size, [])
+                try useAttributeSets(at, node, position, size)
                 try run(at.children, node, position, size)
             }
             case .Attribute => {
@@ -725,35 +735,75 @@ final class XsltContext {
         return all
     }
 
-    fn useAttributeSets(_ sets: String[], _ node: XPathNode, _ position: Int, _ size: Int, _ seen: String[]) throws(XsltError) {
-        for name in sets {
-            guard let set = sheet.attributeSets[name] else {
-                throw XsltError("no attribute set \(name)")
-            }
+    // Adds the attributes of the sets to the element, those of a set after
+    // those of the sets it uses, a later one in place of an earlier (§7.1.4).
+    fn useAttributeSets(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        if at.attributeSets.isEmpty {
+            return
+        }
 
-            if seen.contains(name) {
-                throw XsltError("the attribute set \(name) uses itself")
-            }
+        let savedBase = base
+        base = names.count
+        defer {
+            base = savedBase
+        }
 
-            if seen.count == 250 {
-                throw XsltError("the attribute set \(name): attribute sets nested too deep")
-            }
+        for attribute in try attributes(of: at) {
+            try execute(attribute, node, position, size)
+        }
+    }
 
-            var inner = seen
-            inner.append(name)
-            for i in 0..<set.uses.count {
-                try useAttributeSets(set.uses[i], node, position, size, inner)
-                let savedBase = base
-                base = names.count
-                defer {
-                    base = savedBase
+    // The attributes that the sets the instruction uses give, in order. A set
+    // that is used many times, by the sets it uses in turn too, is there
+    // once, where it is last: what it gives before that is replaced. So the
+    // sets are read from the last one back, and each is opened once.
+    fn attributes(of at: XsltInstruction) throws(XsltError) -> XsltInstruction[] {
+        if let known = expanded[ObjectIdentity(at)] {
+            return known
+        }
+
+        var made: XsltInstruction[] = []
+
+        // Whether a set is read whole, or what is after it still is.
+        var isRead: [String: Bool] = [:]
+        var rest: XsltSetStep[] = at.attributeSets.map({ .Read($0) })
+        while let step = rest.popLast() {
+            match step {
+                case .Read(let name) => {
+                    if let done = isRead[name] {
+                        if done {
+                            continue
+                        }
+
+                        throw XsltError("the attribute set \(name) uses itself")
+                    }
+
+                    guard let set = sheet.attributeSets[name] else {
+                        throw XsltError("no attribute set \(name)")
+                    }
+
+                    isRead[name] = false
+                    rest.append(.End(name))
+                    for i in 0..<set.uses.count {
+                        for used in set.uses[i] {
+                            rest.append(.Read(used))
+                        }
+
+                        rest.append(.Attributes(set.attributes[i]))
+                    }
                 }
-
-                for attribute in set.attributes[i] {
-                    try execute(attribute, node, position, size)
+                case .Attributes(let all) => {
+                    for each in all.reversed() {
+                        made.append(each)
+                    }
                 }
+                case .End(let name) => isRead[name] = true
             }
         }
+
+        made.reverse()
+        expanded[ObjectIdentity(at)] = made
+        return made
     }
 
     // The nodes in the order the instruction's xsl:sorts give (§10).

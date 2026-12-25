@@ -35,7 +35,12 @@ import Sable.Text
 // a name of underscores alone is `unnamed`. A type that hides one of the
 // library's, a message `String`, or the enum they are in, keeps its name;
 // the others name what it hides by an alias.
-@generator("protobuf")
+//
+// `using: ["Common"]` names other '@protobuf' enums, of the package or of one
+// it depends on: a file that one of them reads has its types there, and they
+// are not generated again. Those files are read here too, and named as the
+// other's own run names them (`load`).
+@generator("protobuf", with: ["protobuf"])
 fn protobuf(_ pkg: Package, into output: inout Output) {
     for declaration in pkg.declarations {
         if declaration.packageName.isEmpty {
@@ -45,62 +50,42 @@ fn protobuf(_ pkg: Package, into output: inout Output) {
 }
 
 fn writeProtobuf(_ declaration: Declaration, _ pkg: Package, _ output: inout Output) {
-    if declaration.keyword != "enum" || !declaration.typeParameters.isEmpty {
-        output.error("'@protobuf' is put on an enum that is not generic, which holds the generated types; '\(declaration.name)' is not one", at: declaration.location)
+    guard let loaded = load(declaration, pkg, [], &output) else {
         return
     }
 
-    var files: ProtoFileSyntax[] = []
-    if let source = declaration.trigger.string(named: "source") {
-        if !read(source, "source", "\(declaration.name).proto", pkg, declaration, &files, &output) {
-            return
+    var files = loaded.files
+    var types = loaded.types
+    for other in loaded.used {
+        if !other.isTaken {
+            output.warning("'\(declaration.name)' imports no file of '\(other.declaration.name)', which it is said to use", at: declaration.location)
         }
-    } else if let path = declaration.trigger.string(named: "file") {
-        guard let input = pkg.input(path) else {
-            output.error("there is no input '\(path)': list its directory in the manifest's '[generators] inputs'", at: declaration.location)
-            return
-        }
-
-        var name = path
-        if let root = declaration.trigger.string(named: "root") {
-            let under = root.hasSuffix("/") ? root : root + "/"
-            if !path.hasPrefix(under) {
-                output.error("the file '\(path)' is not under its root, '\(root)'", at: declaration.location)
-                return
-            }
-
-            name = .fromUtf8Lossy(path.utf8Bytes()[under.utf8Count...])
-        }
-
-        if !read(input.text, input.path, name, pkg, declaration, &files, &output) {
-            return
-        }
-    } else {
-        output.error("'@protobuf' is given a file, '@protobuf(file: \"protos/x.proto\")', or the text of one, '@protobuf(source: \"...\")'", at: declaration.location)
-        return
     }
 
     let client = declaration.trigger.argument(named: "client") != "false"
     let server = declaration.trigger.argument(named: "server") == "true"
-    var types = ProtoTypes(namespace: declaration.qualifiedName)
-    types.name(&files)
-    for file in files {
-        types.collect(file)
+    var problems: String[] = []
+    // The files of others first: a name twice is said of the file here.
+    for file in files where !file.owner.isEmpty {
+        types.checkNames(file, &problems)
     }
 
-    var problems: String[] = []
-    for file in files {
+    for file in files where file.owner.isEmpty {
         types.checkNames(file, &problems)
     }
 
     for i in 0..<files.count {
-        types.resolve(&files[i], &problems)
+        if files[i].owner.isEmpty {
+            types.resolve(&files[i], &problems)
+        }
     }
 
     types.findRings()
     for i in 0..<files.count {
-        types.markBoxed(&files[i])
-        types.nameExtensions(&files[i])
+        if files[i].owner.isEmpty {
+            types.markBoxed(&files[i])
+            types.nameExtensions(&files[i])
+        }
     }
 
     for problem in problems {
@@ -114,25 +99,249 @@ fn writeProtobuf(_ declaration: Declaration, _ pkg: Package, _ output: inout Out
     // Its module in the name too, as two modules of a package may each declare one of that name.
     let name = declaration.moduleName.replacing(".", with: "_") + "_" + declaration.qualifiedName.replacing(".", with: "_")
     let access = declaration.isPublic ? "public " : ""
-    output.add(file: "\(name).protobuf.sb", messagesFile(files, types, access), inModule: declaration.moduleName)
-    var hasServices = false
-    for file in files {
-        hasServices = hasServices || (!file.services.isEmpty && !file.isLibrary)
-    }
-
+    output.add(file: "\(name).protobuf.sb", messagesFile(files, types, loaded.used, access), inModule: declaration.moduleName)
+    let own = files.filter { $0.isGenerated }
+    let hasServices = own.contains(where: { !$0.services.isEmpty })
     if hasServices && client {
-        output.add(file: "\(name).grpc.sb", clientFile(files, types, access), inModule: declaration.moduleName)
+        output.add(file: "\(name).grpc.sb", clientFile(own, types, access), inModule: declaration.moduleName)
     }
 
     if hasServices && server {
-        output.add(file: "\(name).grpc-server.sb", serverFile(files, types, access), inModule: declaration.moduleName)
+        output.add(file: "\(name).grpc-server.sb", serverFile(own, types, access), inModule: declaration.moduleName)
     }
 }
 
-/// The file and those it imports, each once, read into `files`.
-fn read(_ text: String, _ path: String, _ name: String, _ pkg: Package, _ declaration: Declaration, _ files: inout ProtoFileSyntax[], _ output: inout Output) -> Bool {
+// ---- Files ---------------------------------------------------------------------
+
+/// Another '@protobuf' enum that one says it uses.
+struct ProtoUse {
+    var declaration: Declaration
+    var files: ProtoFileSyntax[]
+
+    /// The names of each of its messages' scopes, by the full name.
+    var scopes: [String: FreeNames]
+
+    /// Whether a file of it is imported.
+    var isTaken: Bool = false
+
+    /// The names of its files that an import calls another: the name of the
+    /// file given to an enum is its path, and an import's its own text.
+    var renamed: (String, String)[] = []
+}
+
+/// What a '@protobuf' enum reads: its files, with their names in the
+/// generated code, and the enums it uses.
+struct ProtoLoaded {
+    var files: ProtoFileSyntax[]
+    var types: ProtoTypes
+    var used: ProtoUse[]
+}
+
+/// Reads the enum's files. `around` are the enums that this one is read for,
+/// each of which uses the next.
+fn load(_ declaration: Declaration, _ pkg: Package, _ around: String[], _ output: inout Output) -> ProtoLoaded? {
+    if declaration.keyword != "enum" || !declaration.typeParameters.isEmpty {
+        output.error("'@protobuf' is put on an enum that is not generic, which holds the generated types; '\(declaration.name)' is not one", at: declaration.location)
+        return none
+    }
+
+    guard var used = usedBy(declaration, pkg, around, &output) else {
+        return none
+    }
+
+    var files: ProtoFileSyntax[] = []
+    if let source = declaration.trigger.string(named: "source") {
+        if !read(source, "source", "\(declaration.name).proto", pkg, declaration, &files, &used, &output) {
+            return none
+        }
+    } else if let path = declaration.trigger.string(named: "file") {
+        guard let input = pkg.input(path, in: declaration.packageName) else {
+            output.error("there is no input '\(path)': list its directory in the manifest's '[generators] inputs'", at: declaration.location)
+            return none
+        }
+
+        var name = path
+        if let root = declaration.trigger.string(named: "root") {
+            let under = root.hasSuffix("/") ? root : root + "/"
+            if !path.hasPrefix(under) {
+                output.error("the file '\(path)' is not under its root, '\(root)'", at: declaration.location)
+                return none
+            }
+
+            name = .fromUtf8Lossy(path.utf8Bytes()[under.utf8Count...])
+        }
+
+        for other in used {
+            if other.files.contains(where: { $0.path == path && $0.packageName == declaration.packageName }) {
+                output.error("the file '\(path)' is one of '\(other.declaration.name)' already, which '\(declaration.name)' uses", at: declaration.location)
+                return none
+            }
+        }
+
+        if !read(input.text, input.path, name, pkg, declaration, &files, &used, &output) {
+            return none
+        }
+    } else {
+        output.error("'@protobuf' is given a file, '@protobuf(file: \"protos/x.proto\")', or the text of one, '@protobuf(source: \"...\")'", at: declaration.location)
+        return none
+    }
+
+    var types = ProtoTypes(namespace: declaration.qualifiedName, moduleName: declaration.moduleName)
+    for other in used {
+        for (name, scope) in other.scopes {
+            types.scopes[name] = scope
+        }
+    }
+
+    types.name(&files)
     for file in files {
-        if file.path == path {
+        types.collect(file)
+    }
+
+    if !around.isEmpty {
+        // Its extensions' names are taken in the messages they are of.
+        for file in files {
+            if file.owner.isEmpty {
+                types.takeExtensions(file)
+            }
+        }
+    }
+
+    return ProtoLoaded(files: files, types: types, used: used)
+}
+
+/// The enums that `using:` names, and what each reads; none where one of them
+/// is not to be used, which is said, or cannot be read, which its own run
+/// says.
+fn usedBy(_ declaration: Declaration, _ pkg: Package, _ around: String[], _ output: inout Output) -> ProtoUse[]? {
+    guard let text = declaration.trigger.argument(named: "using") else {
+        return []
+    }
+
+    guard let names = stringList(text) else {
+        output.error("'using' lists the names of other '@protobuf' enums, as '[\"Common\"]'", at: declaration.location)
+        return none
+    }
+
+    let own = key(declaration)
+    if around.contains(own) {
+        return none
+    }
+
+    var used: ProtoUse[] = []
+    for name in names {
+        guard let other = declared(name, for: declaration, pkg, &output) else {
+            return none
+        }
+
+        if uses(other, declaration, pkg, []) {
+            output.error("'\(declaration.name)' uses itself, by '\(name)'", at: declaration.location)
+            return none
+        }
+
+        if !other.isPublic && other.moduleName != declaration.moduleName {
+            output.error("'\(name)' is not public, and in another module, '\(other.moduleName)'", at: declaration.location)
+            return none
+        }
+
+        if !other.isPublic && declaration.isPublic {
+            output.error("'\(declaration.name)' is public, and '\(name)', whose types it takes, is not", at: declaration.location)
+            return none
+        }
+
+        var said = Output()
+        guard let loaded = load(other, pkg, [around, [own]].flatMap { $0 }.toArray(), &said) else {
+            return none
+        }
+
+        used.append(ProtoUse(declaration: other, files: loaded.files, scopes: loaded.types.scopes))
+    }
+
+    return used
+}
+
+/// What tells the declaration from the others.
+fn key(_ declaration: Declaration) -> String {
+    return "\(declaration.packageName)/\(declaration.moduleName)/\(declaration.qualifiedName)"
+}
+
+/// The '@protobuf' enum of the name, with its module's before it or not:
+/// the module's own, or else the one there is.
+fn declared(_ name: String, for declaration: Declaration, _ pkg: Package, _ output: inout Output) -> Declaration? {
+    var found: Declaration[] = []
+    for other in pkg.declarations {
+        // What a dependency uses is not the package's own.
+        if !declaration.packageName.isEmpty && other.packageName.isEmpty {
+            continue
+        }
+
+        if other.qualifiedName == name || "\(other.moduleName).\(other.qualifiedName)" == name {
+            if other.moduleName == declaration.moduleName && other.packageName == declaration.packageName {
+                return other
+            }
+
+            found.append(other)
+        }
+    }
+
+    if found.count == 1 {
+        return found[0]
+    }
+
+    output.error(found.isEmpty ? "there is no '@protobuf' enum '\(name)' to use" : "more than one '@protobuf' enum is called '\(name)': say which by its module, as '\(found[0].moduleName).\(found[0].qualifiedName)'", at: declaration.location)
+    return none
+}
+
+/// Whether the enum is the other, or uses it, through others or not.
+fn uses(_ declaration: Declaration, _ other: Declaration, _ pkg: Package, _ seen: String[]) -> Bool {
+    let own = key(declaration)
+    if own == key(other) {
+        return true
+    }
+
+    if seen.contains(own) {
+        return false
+    }
+
+    var said = Output()
+    for name in declaration.trigger.argument(named: "using").flatMap({ stringList($0) }) ?? [] {
+        if let next = declared(name, for: declaration, pkg, &said), uses(next, other, pkg, [seen, [own]].flatMap { $0 }.toArray()) {
+            return true
+        }
+    }
+
+    return false
+}
+
+/// The strings of a list as an attribute has it, `["a", "b"]`; none if it is
+/// another expression.
+fn stringList(_ text: String) -> String[]? {
+    let bytes = text.utf8Bytes()
+    if bytes.count < 2 || bytes[0] != 0x5B || bytes[bytes.count - 1] != 0x5D {
+        return none
+    }
+
+    var all: String[] = []
+    for part in String.fromUtf8Lossy(bytes[1..<bytes.count - 1]).split(separator: ',') {
+        let written = part.trimmed().utf8Bytes()
+        if written.isEmpty {
+            continue
+        }
+
+        if written.count < 3 || written[0] != 0x22 || written[written.count - 1] != 0x22 {
+            return none
+        }
+
+        all.append(.fromUtf8Lossy(written[1..<written.count - 1]))
+    }
+
+    return all
+}
+
+/// The file and those it imports, each once, read into `files`.
+fn read(_ text: String, _ path: String, _ name: String, _ pkg: Package, _ declaration: Declaration, _ files: inout ProtoFileSyntax[], _ used: inout ProtoUse[], _ output: inout Output) -> Bool {
+    for file in files {
+        if file.path == path && (file.packageName == declaration.packageName || file.isLibrary) {
             return true
         }
     }
@@ -155,12 +364,13 @@ fn read(_ text: String, _ path: String, _ name: String, _ pkg: Package, _ declar
     // so are the files that declare them.
     file.imports = file.imports.filter { !protoFeatureFiles.contains($0.name) }
     file.name = name
+    file.packageName = declaration.packageName
     file.isLibrary = protoLibraryFiles.contains(path)
     files.append(file)
     for each in file.imports {
         let imported = each.name
         if let text = protoWellKnownFile(imported) {
-            if !read(text, imported, imported, pkg, declaration, &files, &output) {
+            if !read(text, imported, imported, pkg, declaration, &files, &used, &output) {
                 return false
             }
 
@@ -172,12 +382,17 @@ fn read(_ text: String, _ path: String, _ name: String, _ pkg: Package, _ declar
             return false
         }
 
-        guard let input = findImport(imported, path, pkg) else {
+        let found = findImport(imported, path, pkg, declaration.packageName)
+        if take(imported, found, pkg, declaration, &files, &used) {
+            continue
+        }
+
+        guard let input = found else {
             output.error("\(path): the import '\(imported)' is not among the package's inputs", at: declaration.location)
             return false
         }
 
-        if !read(input.text, input.path, imported, pkg, declaration, &files, &output) {
+        if !read(input.text, input.path, imported, pkg, declaration, &files, &used, &output) {
             return false
         }
     }
@@ -185,7 +400,63 @@ fn read(_ text: String, _ path: String, _ name: String, _ pkg: Package, _ declar
     return true
 }
 
-fn findImport(_ imported: String, _ from: String, _ pkg: Package) -> InputFile? {
+/// Whether a file of an enum that is used is the one imported, of which
+/// `input` is the package's own if there is one. The first of its files so
+/// found adds all that the enum reads: what its messages hold is in them.
+fn take(_ imported: String, _ input: InputFile?, _ pkg: Package, _ declaration: Declaration, _ files: inout ProtoFileSyntax[], _ used: inout ProtoUse[]) -> Bool {
+    for u in 0..<used.count {
+        guard let found = used[u].files.first(where: { isImport(imported, $0, input, pkg, declaration) }) else {
+            continue
+        }
+
+        if found.name != imported {
+            used[u].renamed.append((found.name, imported))
+        }
+
+        if used[u].isTaken {
+            return true
+        }
+
+        used[u].isTaken = true
+        for file in used[u].files {
+            if files.contains(where: { $0.name == file.name && ($0.isLibrary == file.isLibrary) && !($0.isGenerated && $0.path == "source") }) {
+                continue
+            }
+
+            var taken = file
+            if taken.owner.isEmpty {
+                taken.owner = used[u].declaration.qualifiedName
+                taken.ownerModule = used[u].declaration.moduleName
+            }
+
+            files.append(taken)
+        }
+
+        return true
+    }
+
+    return false
+}
+
+fn isImport(_ imported: String, _ file: ProtoFileSyntax, _ input: InputFile?, _ pkg: Package, _ declaration: Declaration) -> Bool {
+    if file.isLibrary {
+        return false
+    }
+
+    let isOwn = file.packageName == declaration.packageName
+    if let input = input, isOwn && file.path != "source" {
+        return file.path == input.path
+    }
+
+    if file.name == imported || isOwn || file.path == "source" {
+        return file.name == imported
+    }
+
+    // Another package's, which that package's inputs have by the name.
+    return findImport(imported, "", pkg, file.packageName)?.path == file.path
+}
+
+fn findImport(_ imported: String, _ from: String, _ pkg: Package, _ packageName: String) -> InputFile? {
     var directory = ""
     let bytes = from.utf8Bytes()
     var i = bytes.count - 1
@@ -198,12 +469,12 @@ fn findImport(_ imported: String, _ from: String, _ pkg: Package) -> InputFile? 
         i -= 1
     }
 
-    if let input = pkg.input(directory + imported) {
+    if let input = pkg.input(directory + imported, in: packageName) {
         return input
     }
 
-    for input in pkg.inputs {
-        if input.path == imported || input.path.hasSuffix("/" + imported) {
+    for input in packageName.isEmpty ? pkg.inputs : pkg.dependencyInputs {
+        if input.packageName == packageName && (input.path == imported || input.path.hasSuffix("/" + imported)) {
             return input
         }
     }
@@ -440,6 +711,9 @@ fn scalar(_ name: String) -> Scalar? {
 struct ProtoType {
     var fullName: String
 
+    /// A message as a declaration beside its enum names it, for an extension.
+    var path: String = ""
+
     /// Its Sable type; empty for a message of google/protobuf/descriptor.proto,
     /// which is not generated.
     var sable: String
@@ -494,6 +768,12 @@ struct ProtoTypes {
     /// The enum the generated types are in, as its module names it.
     let namespace: String
 
+    /// The module they are in.
+    let moduleName: String
+
+    /// The modules of the enums whose types are taken, but for that one.
+    var modules: String[] = []
+
     /// The same as the generated types name it: its first name another
     /// where one of them has it, for which each file has its alias.
     var root: String
@@ -524,8 +804,9 @@ struct ProtoTypes {
     /// The full names declared, and the numbers of extensions: each once.
     var declared: [String: Bool] = [:]
 
-    init(namespace: String) {
+    init(namespace: String, moduleName: String) {
         self.namespace = namespace
+        self.moduleName = moduleName
         root = namespace
     }
 
@@ -543,7 +824,7 @@ struct ProtoTypes {
 
         var names = FreeNames(["ProtoTypes", "protoFiles", "protoRegistry"])
         for f in 0..<files.count {
-            if files[f].isLibrary {
+            if !files[f].isGenerated {
                 continue
             }
 
@@ -559,6 +840,10 @@ struct ProtoTypes {
         // A service's protocol is declared beside the namespace, not in it.
         var protocols = FreeNames(["GrpcService", outermost])
         for f in 0..<files.count {
+            if !files[f].isGenerated {
+                continue
+            }
+
             for i in 0..<files[f].services.count {
                 let service = files[f].services[i].name
                 files[f].services[i].client = names.take(service + "Client")
@@ -583,6 +868,40 @@ struct ProtoTypes {
             hidden.append(HiddenName(type: outermost, written: short, short: short))
             root = short + namespace[outermost.endIndex...].toString()
         }
+
+        for f in 0..<files.count {
+            if !files[f].owner.isEmpty {
+                let (written, path) = place(files[f].owner, files[f].ownerModule)
+                files[f].ownerRoot = written
+                files[f].ownerPath = path
+            }
+        }
+    }
+
+    /// Another '@protobuf' enum as the generated types name it, by an alias
+    /// where one of them hides it, and as a declaration beside the namespace
+    /// does: by its module, where that is another.
+    mutating fn place(_ owner: String, _ ownerModule: String) -> (String, String) {
+        var path = owner
+        if ownerModule != moduleName {
+            path = ownerModule + "." + owner
+            if !modules.contains(ownerModule) {
+                modules.append(ownerModule)
+            }
+        }
+
+        if let known = hidden.first(where: { $0.type == path }) {
+            return (known.written, path)
+        }
+
+        let first = path.firstIndex(of: '.').map({ path[..<$0].toString() }) ?? path
+        if generated[first] == none {
+            return (path, path)
+        }
+
+        let short = shortName(path.replacing(".", with: "_"))
+        hidden.append(HiddenName(type: path, written: short, short: short))
+        return (short, path)
     }
 
     /// What the aliases of the name begin with, which no generated type is
@@ -605,7 +924,7 @@ struct ProtoTypes {
     /// what the types hide, their names' ending, and them.
     fn file(_ imports: String[], _ declarations: ProtoText, _ ending: String = "") -> String {
         let t = ProtoText()
-        for name in imports {
+        for name in [imports, modules].flatMap({ $0 }) {
             t.appendLine("import \(name)")
         }
 
@@ -624,12 +943,6 @@ struct ProtoTypes {
         }
 
         return t.build() + aliased(declarations.build(), hidden, ending)
-    }
-
-    /// A generated type's path as a declaration of the file's own names it:
-    /// `extension` takes the namespace, whatever the types in it are.
-    fn outside(_ path: String) -> String {
-        return namespace + path[root.endIndex...].toString()
     }
 
     mutating fn name(_ message: inout ProtoMessageSyntax, _ outer: String, _ around: inout FreeNames) {
@@ -704,6 +1017,22 @@ struct ProtoTypes {
                 if ext.field.defaultBytes != none {
                     file.extensions[i].field.defaultProperty = escaped(scopes[ext.extendeeFull]!.take(made + "Default"))
                 }
+            }
+        }
+    }
+
+    /// The names of a used enum's extensions, which `nameExtensions` gives
+    /// in its own run.
+    mutating fn takeExtensions(_ file: ProtoFileSyntax) {
+        for ext in file.extensions {
+            if let extendee = find(ext.extendee, in: ext.scope), var names = scopes[extendee.fullName] {
+                let made = ext.scopeName.isEmpty ? ext.field.camel : lowerCamel(ext.scopeName) + upperCamel(ext.field.name)
+                _ = names.take(made)
+                if ext.field.defaultBytes != none {
+                    _ = names.take(made + "Default")
+                }
+
+                scopes[extendee.fullName] = names
             }
         }
     }
@@ -795,26 +1124,38 @@ struct ProtoTypes {
 
     mutating fn collect(_ file: ProtoFileSyntax) {
         for message in file.messages {
-            collect(message, file.isLibrary)
+            collect(message, file)
         }
 
         for enumeration in file.enums {
-            let sable = file.isLibrary ? protoLibraryType(enumeration.fullName) : root + "." + enumeration.sablePath
-            add(ProtoType(fullName: enumeration.fullName, sable: sable, isEnum: true, isOpen: enumeration.isOpen, values: enumeration.values))
+            collect(enumeration, file)
         }
     }
 
-    mutating fn collect(_ message: ProtoMessageSyntax, _ isLibrary: Bool) {
-        let sable = isLibrary ? protoLibraryType(message.fullName) : root + "." + message.sablePath
-        add(ProtoType(fullName: message.fullName, sable: sable, isEnum: false, extensionRanges: message.extensionRanges))
+    mutating fn collect(_ message: ProtoMessageSyntax, _ file: ProtoFileSyntax) {
+        let path = (file.owner.isEmpty ? namespace : file.ownerPath) + "." + message.sablePath
+        add(ProtoType(fullName: message.fullName, path: path, sable: written(message.fullName, message.sablePath, file), isEnum: false, extensionRanges: message.extensionRanges))
         for inner in message.messages {
-            collect(inner, isLibrary)
+            collect(inner, file)
         }
 
         for enumeration in message.enums {
-            let inner = isLibrary ? protoLibraryType(enumeration.fullName) : root + "." + enumeration.sablePath
-            add(ProtoType(fullName: enumeration.fullName, sable: inner, isEnum: true, isOpen: enumeration.isOpen, values: enumeration.values))
+            collect(enumeration, file)
         }
+    }
+
+    mutating fn collect(_ enumeration: ProtoEnumSyntax, _ file: ProtoFileSyntax) {
+        let sable = written(enumeration.fullName, enumeration.sablePath, file)
+        add(ProtoType(fullName: enumeration.fullName, sable: sable, isEnum: true, isOpen: enumeration.isOpen, values: enumeration.values))
+    }
+
+    /// A type of the file as the generated types name it.
+    fn written(_ fullName: String, _ path: String, _ file: ProtoFileSyntax) -> String {
+        if file.isLibrary {
+            return protoLibraryType(fullName)
+        }
+
+        return (file.owner.isEmpty ? root : file.ownerRoot) + "." + path
     }
 
     /// The type a name written in the scope means, as protobuf finds it:
@@ -889,7 +1230,7 @@ struct ProtoTypes {
                 problems.append("\(file.path):\(line): the number \(ext.field.number) is given to two extensions of '\(extendee.fullName)'")
             }
 
-            file.extensions[i].extendeeSable = extendee.sable
+            file.extensions[i].extendeeSable = extendee.path
         }
 
         for enumeration in file.enums {
@@ -1196,13 +1537,23 @@ struct ProtoTypes {
 
 // ---- The messages' file ---------------------------------------------------------
 
-fn messagesFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String) -> String {
+fn messagesFile(_ files: ProtoFileSyntax[], _ given: ProtoTypes, _ used: ProtoUse[], _ access: String) -> String {
+    var types = given
+    // Each enum used, as the file names it.
+    var others: (String, (String, String)[])[] = []
+    for other in used {
+        if other.isTaken {
+            let (written, _) = types.place(other.declaration.qualifiedName, other.declaration.moduleName)
+            others.append((written, other.renamed))
+        }
+    }
+
     let t = ProtoText()
     t.appendLine()
     t.appendLine("extension \(types.namespace) {")
     var first = true
     for file in files {
-        if file.isLibrary {
+        if !file.isGenerated {
             continue
         }
 
@@ -1239,7 +1590,7 @@ fn messagesFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: Strin
     t.appendLine("            var messages: ProtoMessageDescriptor[] = []")
     t.appendLine("            var enums: ProtoEnumDescriptor[] = []")
     for file in files {
-        if file.isLibrary {
+        if !file.isGenerated {
             continue
         }
 
@@ -1252,7 +1603,17 @@ fn messagesFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: Strin
         }
     }
 
-    t.appendLine("            return ProtoRegistry(messages: messages, enums: enums)")
+    if others.isEmpty {
+        t.appendLine("            return ProtoRegistry(messages: messages, enums: enums)")
+    } else {
+        t.appendLine("            var registry = ProtoRegistry(messages: messages, enums: enums)")
+        for (other, _) in others {
+            t.appendLine("            registry.add(\(other).protoRegistry())")
+        }
+
+        t.appendLine("            return registry")
+    }
+
     t.appendLine("        }")
     t.appendLine("    }")
     t.appendLine()
@@ -1263,9 +1624,32 @@ fn messagesFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: Strin
     // one literal of every file's bytes can outgrow it.
     t.appendLine("        var files: ProtoFileDescriptor[] = []")
     for file in files {
-        if file.name != "google/protobuf/descriptor.proto" {
+        if file.owner.isEmpty && file.name != "google/protobuf/descriptor.proto" {
             writeBytes(t, fileDescriptor(file), "        ")
         }
+    }
+
+    for (other, renamed) in others {
+        t.appendLine("        for each in \(other).protoFiles() {")
+        t.appendLine("            \(renamed.isEmpty ? "let" : "var") file = each")
+        for (name, imported) in renamed {
+            // The last of two names is the one read.
+            var named = DescriptorBytes()
+            named.string(1, imported)
+            t.appendLine("            if file.name == \(literal(name)) {")
+            t.appendLine("                // As it is imported here: \(imported).")
+            t.appendLine("                var bytes = file.bytes")
+            t.appendLine("                bytes.append(contentsOf: [\(named.bytes.map { "0x" + hexBytes[Int($0)] }.joined(", "))])")
+            t.appendLine("                file = ProtoFileDescriptor(bytes)")
+            t.appendLine("            }")
+            t.appendLine()
+        }
+
+        t.appendLine("            if !files.contains(where: { $0.name == file.name }) {")
+        t.appendLine("                files.append(file)")
+        t.appendLine("            }")
+        t.appendLine("        }")
+        t.appendLine()
     }
 
     t.appendLine("        return files")
@@ -1275,7 +1659,7 @@ fn messagesFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: Strin
         for ext in file.extensions {
             if !ext.extendeeSable.isEmpty {
                 t.appendLine()
-                writeExtension(t, ext, access, types)
+                writeExtension(t, ext, access)
             }
         }
     }
@@ -2259,14 +2643,14 @@ fn writeEnum(_ t: ProtoText, _ enumeration: ProtoEnumSyntax, _ i: String, _ acce
 
 /// The property of an extension's field: what the extended message's
 /// unknown fields hold of its number, read and written there.
-fn writeExtension(_ t: ProtoText, _ ext: ProtoExtensionSyntax, _ access: String, _ types: ProtoTypes) {
+fn writeExtension(_ t: ProtoText, _ ext: ProtoExtensionSyntax, _ access: String) {
     let field = ext.field
     let n = field.number
     let repeated = field.label == "repeated"
     let value = valueType(field)
     let type = repeated ? "\(value)[]" : "\(value)?"
     let full = ext.scope.isEmpty ? field.name : ext.scope + "." + field.name
-    t.appendLine("extension \(types.outside(ext.extendeeSable)) {")
+    t.appendLine("extension \(ext.extendeeSable) {")
     if field.defaultBytes != none {
         t.appendLine("    /// What the extension `\(full)` is where it is not set.")
         t.appendLine("    \(access)static var \(field.defaultProperty): \(value) => \(field.defaultLiteral)")

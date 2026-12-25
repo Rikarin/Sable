@@ -88,7 +88,9 @@ uses, or types generated from input files (§8.3). With `@generator("name",
 with: ["other"])`, it is also given the declarations that carry `@other`, and
 runs for them; and after its own package's, those of every package it depends
 on, directly or not, each with its `packageName`. That is how it reads what a
-dependency declares: the declarations, not a description made of them.
+dependency declares: the declarations, not a description made of them. The
+files those packages list for their generators (§8.3) are its
+`dependencyInputs`, and `pkg.input(path, in: packageName)` is one of them.
 
 The compiler rejects an attribute it does not know (S3092), so a generator
 also names the attributes it reads on members and parameters:

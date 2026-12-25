@@ -1,0 +1,89 @@
+module ProtoUsingTests
+
+// '@protobuf(using:)': the types of a file that another '@protobuf' enum
+// reads are that enum's, in one module and across two.
+
+import Sable.Serialize.Protobuf
+import Sable.Testing
+import ProtoShared
+
+@protobuf(source: """
+    syntax = "proto3";
+    package common;
+    import "google/protobuf/timestamp.proto";
+    message Money { string currency = 1; int64 units = 2; google.protobuf.Timestamp at = 3; Kind kind = 4; enum Kind { CASH = 0; CARD = 1; } }
+    """)
+enum Common { }
+
+@protobuf(source: """
+    syntax = "proto3";
+    package orders;
+    import "Common.proto";
+    message Order { common.Money total = 1; repeated common.Money parts = 2; map<string, common.Money> by = 3; common.Money.Kind kind = 4; }
+    """, using: ["Common"])
+enum Orders { }
+
+@protobuf(source: """
+    syntax = "proto2";
+    package bills;
+    import "Common.proto";
+    import "Shared.proto";
+    message Bill { optional common.Money due = 1; optional shared.Kept kept = 2; message Common { optional int32 a = 1; } optional Common own = 3; oneof x { common.Money m = 4; int32 n = 5; } }
+    """, using: ["Common", "ProtoShared.Shared"])
+enum Bills { }
+
+@test
+fn twoEnumsShareTheTypesOfAThird() throws {
+    var money = Common.Money()
+    money.units = 5
+    money.kind = .card
+    var order = Orders.Order()
+    order.total = money
+    order.parts = [money]
+    order.by = ["a": money]
+    order.kind = .card
+    var bill = Bills.Bill()
+    bill.due = order.total
+    bill.x = .M(money)
+    expect(try Bills.Bill.parse(bill.serializedBytes()) == bill)
+    expect(try Bills.Bill.parse(json: try bill.jsonString()) == bill)
+    expect(try Orders.Order.parse(order.serializedBytes()) == order)
+    expect(try Orders.Order.parse(json: try order.jsonString()) == order)
+}
+
+@test
+fn anEnumSharesTheTypesOfAnotherModules() throws {
+    var kept = Shared.Kept()
+    kept.a = 4
+    var bill = Bills.Bill()
+    bill.kept = kept
+    // A type of its own that has the name of the enum it uses.
+    bill.own = Bills.Bill.Common()
+    expect(bill.serializedBytes() == [0x12, 0x02, 0x08, 0x04, 0x1A, 0x00])
+    expect(try Bills.Bill.parse(bill.serializedBytes()) == bill)
+}
+
+@test
+fn theRegistryAndTheFilesHaveTheOtherEnumsToo() throws {
+    expect(Bills.protoRegistry().messageNames.sorted() == ["bills.Bill", "bills.Bill.Common", "common.Money", "shared.Kept"])
+    expect(Bills.protoRegistry().enumeration("common.Money.Kind") != none)
+    expect(Bills.protoFiles().map({ $0.name }) == ["Bills.proto", "Common.proto", "google/protobuf/timestamp.proto", "Shared.proto"])
+    var money = Common.Money()
+    money.at = ProtoTimestamp(seconds: 1)
+    var bill = Bills.Bill()
+    bill.due = money
+    let message = try ProtoMessage.parse(bill.serializedBytes(), as: Bills.Bill.protoDescriptor, registry: Bills.protoRegistry())
+    expect(message.serialize() == bill.serializedBytes())
+    var registry = ProtoRegistry()
+    try registry.add(Bills.protoFiles())
+    try registry.add(Orders.protoFiles())
+    expect(registry.message("orders.Order") != none)
+}
+
+@test
+fn aRegistryTakesTheTypesOfAnother() {
+    var registry = Orders.protoRegistry()
+    expect(registry.message("shared.Kept") == none)
+    registry.add(Shared.protoRegistry())
+    expect(registry.message("shared.Kept") != none && Orders.protoRegistry().message("shared.Kept") == none)
+}

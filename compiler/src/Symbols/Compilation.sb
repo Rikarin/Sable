@@ -2744,111 +2744,167 @@ public final class Compilation {
         // declared, and so added to the list, while its outer one is
         // attached.
         var i = 0
-        while i < extensions.count {
-            let pending = extensions[i]
-            i += 1
-            let declaration = pending.syntax
-            let scope = pending.scope
-            currentScope = scope
-
-            if isArrayExtension(declaration) {
-                attachArrayExtension(declaration, scope)
-                continue
-            }
-
-            // Parameters after the keyword are for an array or an optional,
-            // which has no name to write them after.
-            let wrapped = wrappedByExtended(declaration)
-            if wrapped == none, let typeParameters = declaration.typeParameters {
-                let bare = unparenthesized(declaration.type)
-                if SimpleNameTypeSyntax.cast(bare.node) != none || QualifiedNameSyntax.cast(bare.node) != none {
-                    reportDeclaration(
-                        .ERR_MalformedArrayExtension,
-                        typeParameters.node.span,
-                        "parameters after 'extension' are an array's or an optional's extension's; a named type's are written after its name: '\(extensionAfterName(declaration, bare, typeParameters))'"
-                    )
+        var waiting: PendingExtension[] = []
+        var isLast = false
+        while i < extensions.count || !waiting.isEmpty {
+            while i < extensions.count {
+                let pending = extensions[i]
+                i += 1
+                if extendsUndeclared(pending) {
+                    waiting.append(pending)
+                } else {
+                    attachExtension(pending)
                 }
             }
 
-            let resolved = wrapped != none ? (type: core.optional, name: none as AliasSymbol?) : resolveExtendedType(declaration, pending.container, scope)
-            guard let (extended, named) = resolved else {
-                continue
-            }
-
-            let ext = ExtensionSymbol(extended, declaration.node, declaringModule: scope?.moduleSymbol, file: scope?.tree)
-            if let element = wrapped {
-                attachOptionalExtension(ext, declaration, element, scope)
-            } else {
-                bindExtendedArguments(ext, declaration, named, pending.container, scope)
-            }
-
-            recordDeclaration(declaration.node, ext)
-            typeBinder.bindExtensionWhereClause(ext, declaration, scope)
-
-            // Once, however many extensions it has.
-            let undeclared = extended.extendedOptional != none ? declaration.baseTypes != none : isTakenFromInterface(extended)
-            if undeclared && checkedForExtensions.insert(extended) {
-                typeBinder.deferConformanceCheck(extended)
-            }
-
-            // ': P' on an extension is retroactive conformance. With a
-            // 'where' clause it is conditional: 'extension Box: P where T: P'
-            // makes a Box<T> a P only where T is one, which the extension
-            // remembers.
-            if let baseTypes = declaration.baseTypes {
-                let written = scope
-                typeBinder.defer(about: ext, [unowned self] {
-                    for baseType in baseTypes.types {
-                        let bound = self.typeBinder.bindType(baseType, ext, written)
-                        self.checkCoherence(extended, bound, written, baseType.node.span)
-                        // Another extension's, whatever the conditions: a type
-                        // that meets both would have two. (A named type's is
-                        // found where its conformances are checked.)
-                        if extended.typeKind == .Protocol && extended.extensions.contains(where: { $0 !== ext && $0.conformances.contains(where: { $0.equals(bound) }) }) {
-                            self.reportDeclaration(.error(.ERR_DuplicateConformance, baseType.node.span, "'\(extended.name)' already conforms to '\(bound.toDisplayString())'"), self.treeOf(declaration.node))
-                        }
-
-                        extended.writtenBaseTypes.append(bound)
-                        ext.conformances.append(bound)
-                        if extended.extendedOptional != none {
-                            Compilation.registerOptionalConformance(ext, bound)
-                        }
-
-                        if extended.typeKind == .Protocol {
-                            Compilation.passOnConformers(of: extended, to: bound)
-                        }
-                    }
-                })
-
-                extended.addConforming(ext)
-            }
-
-            // A value type's extension may add an initializer that gives self
-            // its value, as one in the type's body does (SYNTAX.md §11). A
-            // class's would be a designated one, but may be a convenience
-            // one, which delegates to one of the class's.
-            let kind = extended.typeKind
-            let initializers = kind == .Struct || kind == .Enum || kind == .Union || kind == .Builtin
-            let convenience = kind == .Class || kind == .Actor
-            for member in declaration.members {
-                var allowed = false
-                if let initializer = InitDeclarationSyntax.cast(member) {
-                    allowed = initializers || convenience && initializer.body != none && Symbol.hasModifier(initializer.modifiers, .ConvenienceKeyword)
+            // Those of a type that an extension after them declares, again
+            // while there is one attached; what is left has its errors.
+            let again = waiting
+            waiting = []
+            for pending in again {
+                if !isLast && extendsUndeclared(pending) {
+                    waiting.append(pending)
+                } else {
+                    attachExtension(pending)
                 }
-
-                if !allowed && rejectInExtension(member) {
-                    continue
-                }
-
-                if kind == .Class {
-                    checkDispatched(member, ext, isConstrained: Compilation.isConstrained(ext))
-                }
-
-                declareMember(member, ext)
             }
+
+            isLast = waiting.count == again.count
         }
 
         currentScope = none
+    }
+
+    /// Whether what the extension extends is a type in another, 'Outer.Inner',
+    /// that no extension attached so far has declared.
+    fn extendsUndeclared(_ pending: PendingExtension) -> Bool {
+        guard let qualified = QualifiedNameSyntax.cast(unparenthesized(pending.syntax.type).node) else {
+            return false
+        }
+
+        currentScope = pending.scope
+        return declaredType(TypeSyntax.cast(qualified.node)!, pending.container, pending.scope) == none
+    }
+
+    /// The type a name without arguments names, as far as it is declared,
+    /// with nothing reported.
+    fn declaredType(_ syntax: TypeSyntax, _ container: Symbol, _ scope: FileScope?) -> NamedTypeSymbol? {
+        var found: Symbol? = none
+        if let simple = SimpleNameTypeSyntax.cast(syntax.node) {
+            found = typeBinder.lookup(simple.identifier.name, container, scope, simple.node.span, report: false)
+        } else if let qualified = QualifiedNameSyntax.cast(syntax.node) {
+            let name = qualified.right.identifier.name
+            if let unit = resolveModule(Compilation.nameOf(qualified.left), scope) {
+                found = unit.members(named: name).first
+            } else {
+                found = declaredType(qualified.left, container, scope)?.members(named: name).first
+            }
+        }
+
+        return ((found as? AliasSymbol)?.aliasedType ?? (found as? TypeSymbol)) as? NamedTypeSymbol
+    }
+
+    /// Attaches one extension's members to the type it extends.
+    fn attachExtension(_ pending: PendingExtension) {
+        let declaration = pending.syntax
+        let scope = pending.scope
+        currentScope = scope
+
+        if isArrayExtension(declaration) {
+            attachArrayExtension(declaration, scope)
+            return
+        }
+
+        // Parameters after the keyword are for an array or an optional,
+        // which has no name to write them after.
+        let wrapped = wrappedByExtended(declaration)
+        if wrapped == none, let typeParameters = declaration.typeParameters {
+            let bare = unparenthesized(declaration.type)
+            if SimpleNameTypeSyntax.cast(bare.node) != none || QualifiedNameSyntax.cast(bare.node) != none {
+                reportDeclaration(
+                    .ERR_MalformedArrayExtension,
+                    typeParameters.node.span,
+                    "parameters after 'extension' are an array's or an optional's extension's; a named type's are written after its name: '\(extensionAfterName(declaration, bare, typeParameters))'"
+                )
+            }
+        }
+
+        let resolved = wrapped != none ? (type: core.optional, name: none as AliasSymbol?) : resolveExtendedType(declaration, pending.container, scope)
+        guard let (extended, named) = resolved else {
+            return
+        }
+
+        let ext = ExtensionSymbol(extended, declaration.node, declaringModule: scope?.moduleSymbol, file: scope?.tree)
+        if let element = wrapped {
+            attachOptionalExtension(ext, declaration, element, scope)
+        } else {
+            bindExtendedArguments(ext, declaration, named, pending.container, scope)
+        }
+
+        recordDeclaration(declaration.node, ext)
+        typeBinder.bindExtensionWhereClause(ext, declaration, scope)
+
+        // Once, however many extensions it has.
+        let undeclared = extended.extendedOptional != none ? declaration.baseTypes != none : isTakenFromInterface(extended)
+        if undeclared && checkedForExtensions.insert(extended) {
+            typeBinder.deferConformanceCheck(extended)
+        }
+
+        // ': P' on an extension is retroactive conformance. With a
+        // 'where' clause it is conditional: 'extension Box: P where T: P'
+        // makes a Box<T> a P only where T is one, which the extension
+        // remembers.
+        if let baseTypes = declaration.baseTypes {
+            let written = scope
+            typeBinder.defer(about: ext, [unowned self] {
+                for baseType in baseTypes.types {
+                    let bound = self.typeBinder.bindType(baseType, ext, written)
+                    self.checkCoherence(extended, bound, written, baseType.node.span)
+                    // Another extension's, whatever the conditions: a type
+                    // that meets both would have two. (A named type's is
+                    // found where its conformances are checked.)
+                    if extended.typeKind == .Protocol && extended.extensions.contains(where: { $0 !== ext && $0.conformances.contains(where: { $0.equals(bound) }) }) {
+                        self.reportDeclaration(.error(.ERR_DuplicateConformance, baseType.node.span, "'\(extended.name)' already conforms to '\(bound.toDisplayString())'"), self.treeOf(declaration.node))
+                    }
+
+                    extended.writtenBaseTypes.append(bound)
+                    ext.conformances.append(bound)
+                    if extended.extendedOptional != none {
+                        Compilation.registerOptionalConformance(ext, bound)
+                    }
+
+                    if extended.typeKind == .Protocol {
+                        Compilation.passOnConformers(of: extended, to: bound)
+                    }
+                }
+            })
+
+            extended.addConforming(ext)
+        }
+
+        // A value type's extension may add an initializer that gives self
+        // its value, as one in the type's body does (SYNTAX.md §11). A
+        // class's would be a designated one, but may be a convenience
+        // one, which delegates to one of the class's.
+        let kind = extended.typeKind
+        let initializers = kind == .Struct || kind == .Enum || kind == .Union || kind == .Builtin
+        let convenience = kind == .Class || kind == .Actor
+        for member in declaration.members {
+            var allowed = false
+            if let initializer = InitDeclarationSyntax.cast(member) {
+                allowed = initializers || convenience && initializer.body != none && Symbol.hasModifier(initializer.modifiers, .ConvenienceKeyword)
+            }
+
+            if !allowed && rejectInExtension(member) {
+                continue
+            }
+
+            if kind == .Class {
+                checkDispatched(member, ext, isConstrained: Compilation.isConstrained(ext))
+            }
+
+            declareMember(member, ext)
+        }
     }
 
     /// Gives a protocol, and those it refines, an extension of Optional that

@@ -1977,6 +1977,10 @@ Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
                     made from and read as Sable.Time's UtcDateTime and
                     Duration; custom options are passed over, and
                     what protoc refuses is refused with the file's line.
+                    `using: ["Common"]` takes the types of the files
+                    that another `@protobuf` enum reads, `Common`, from
+                    there, of the module, another or a package this one
+                    depends on.
                     `protoFiles()` is the files' descriptors, for server
                     reflection, with protoc's bytes but for the options
                     passed over (all but `default`, `packed`, `json_name`, features,

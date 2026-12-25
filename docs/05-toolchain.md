@@ -4964,7 +4964,8 @@ the declarations but cannot read, write or run anything.
   implementing a `Lint` protocol against the `SemanticModel` API, are not
   offered: the .NET plugins the C# compiler loaded went with it (#496).
 - `sable fix` applies the fixes lints carry (`var` to `let`, an unused import
-  removed, ...), and `sable fix --check` says what it would change.
+  removed, ...), and `sable fix --check` says what it would change. A file it
+  cannot write is as it was, said with the reason, and the exit status is 1.
 
 ## 5.8 LLVM in the compiler (a design, its stages 2 to 9 built)
 

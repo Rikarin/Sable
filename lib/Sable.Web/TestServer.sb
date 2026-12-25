@@ -28,7 +28,8 @@ import Sable.Web.Server
 public final class TestServer: HttpHandler {
     public let app: WebApplication
 
-    /// The origin the requests seem to be made to.
+    /// The origin the requests seem to be made to, over TLS where it is
+    /// https: the application sees the scheme of each request's URL.
     public let baseAddress: Url
 
     public init(_ app: WebApplication, baseAddress: String = "http://localhost/") {
@@ -65,7 +66,14 @@ public final class TestServer: HttpHandler {
             }
         }
 
-        return HttpServerRequest(request.method, request.target, headers: headers, body: body, version: request.version >= .Http2 ? .Http11 : request.version)
+        let made = HttpServerRequest(request.method, request.target, headers: headers, body: body, version: request.version >= .Http2 ? .Http11 : request.version)
+        return TestServer.over(request.url, made)
+    }
+
+    /// The request as it comes to the URL: over TLS where that is https or
+    /// wss.
+    static fn over(_ url: Url, _ request: HttpServerRequest) -> HttpServerRequest {
+        return url.scheme == "https" || url.scheme == "wss" ? request.replacing(scheme: "https") : request
     }
 
     /// A client of the application, its URLs relative to the base address;
@@ -83,10 +91,7 @@ public final class TestServer: HttpHandler {
     /// pipes: `InvalidRequest` if the application does not upgrade the
     /// request.
     public fn webSocket(_ path: String, options: WebSocketOptions = WebSocketOptions()) async throws(HttpError) -> WebSocket {
-        var url = baseAddress
-        do {
-            url = try Url.parse(path, relativeTo: baseAddress)
-        } catch {
+        guard let url = try? Url.parse(path, relativeTo: baseAddress) else {
             throw .InvalidUrl(path)
         }
 
@@ -96,7 +101,7 @@ public final class TestServer: HttpHandler {
         let serverReader = toServer.reader
         let serverWriter = toClient.writer
         unsafe {
-            _ = Task.detached { await TestServer.serveUpgrade(app, Http1Reader(serverReader), serverWriter) }
+            _ = Task.detached { await TestServer.serveUpgrade(app, url, Http1Reader(serverReader), serverWriter) }
         }
 
         let writer = toServer.writer
@@ -107,17 +112,17 @@ public final class TestServer: HttpHandler {
         })
     }
 
-    /// The upgrade request read off the reader answered by the application:
+    /// The upgrade request to the URL read off the reader answered by the application:
     /// the connection handed to it if it upgrades, else its response's head
     /// written and the connection ended.
-    static fn serveUpgrade(_ app: WebApplication, _ reader: Http1Reader, _ writer: PipeWriter) async {
+    static fn serveUpgrade(_ app: WebApplication, _ url: Url, _ reader: Http1Reader, _ writer: PipeWriter) async {
         let read = try await reader.readRequestHead() catch { none }
         guard let head = read else {
             await writer.complete()
             return
         }
 
-        let request = HttpServerRequest(head.method, head.target, headers: head.headers, body: .empty, version: head.version)
+        let request = TestServer.over(url, HttpServerRequest(head.method, head.target, headers: head.headers, body: .empty, version: head.version))
         let response = await app.handle(request)
         if response.status == .switchingProtocols {
             if let takeOver = request.upgradeHandler {

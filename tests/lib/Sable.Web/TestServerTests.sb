@@ -162,3 +162,40 @@ fn anApplicationOfNoHostIsTestedInMemoryAlone() async throws {
     expect((try? await test.listen()) == none)
     test.stop()
 }
+
+// What the application sees of a request over TLS or not, and does so.
+fn schemes() -> WebApplication {
+    let app = WebApplication()
+    app.use(HttpsRedirectionMiddleware())
+    app.get("/") { (context: RequestContext) in
+        context.setCookie(CookieOptions(name: "a"), "b")
+        return "\(context.request.scheme) \(context.request.authority)"
+    }
+
+    app.webSocket("/chat") { socket, context in try await socket.send(text: context.request.scheme) }
+    return app
+}
+
+@test
+fn anApplicationSeesTheSchemeOfTheRequestsUrl() async throws {
+    let secure = try await TestServer(schemes(), baseAddress: "https://example.org/").client().get("/")
+    expect(secure.status == .ok && secure.headers["Set-Cookie"] == "a=b; Path=/; Secure; HttpOnly; SameSite=Lax")
+    expect(try await secure.body.text() == "https example.org")
+    let plain = TestServer(schemes(), baseAddress: "http://example.org/")
+    let redirected = try await plain.send(HttpRequest(.get, Url.parse("http://example.org/")))
+    expect(redirected.status == .temporaryRedirect && redirected.headers["Location"] == "https://example.org/")
+    // It is the request's URL that says, not the base address.
+    expect(try await (try await plain.send(HttpRequest(.get, Url.parse("https://example.org/")))).body.text() == "https example.org")
+}
+
+@test(arguments: [("https://example.org/", "/chat"), ("http://example.org/", "wss://example.org/chat")])
+fn aWebSocketsApplicationSeesTheSchemeToo(_ base: String, _ path: String) async throws {
+    let socket = try await TestServer(schemes(), baseAddress: base).webSocket(path)
+    guard case .Text(let words)? = try await socket.receive() else {
+        fail("no text came")
+        return
+    }
+
+    expect(words == "https")
+    try await socket.close()
+}

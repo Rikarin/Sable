@@ -877,7 +877,10 @@ extension Binder {
     /// before a closure's result is (bindResolvedCall). Without
     /// 'supertypes', so is what an argument says only by what it derives
     /// from or conforms to, or by the place a 'T&' parameter refers to.
-    fn infer(_ function: FunctionSymbol, _ arguments: BoundExpression[], _ labels: String?[], _ outer: TypeSubstitution, expectedType: TypeSymbol? = none, literals: Bool = true, supertypes: Bool = true) -> TypeSubstitution {
+    /// A closure that gives no value and never ends, '{ throw Bad.A }', says
+    /// nothing of its result: it is Void where nothing else says what it is,
+    /// and open without 'voids' (#2495).
+    fn infer(_ function: FunctionSymbol, _ arguments: BoundExpression[], _ labels: String?[], _ outer: TypeSubstitution, expectedType: TypeSymbol? = none, literals: Bool = true, supertypes: Bool = true, voids: Bool = true) -> TypeSubstitution {
         var inferrable: TypeParameterSymbol[] = []
         for parameter in function.typeParameters {
             inferrable.append(parameter)
@@ -897,6 +900,7 @@ extension Binder {
         var literalArguments: BoundExpression[] = []
         var elementLiterals: ElementLiteral[] = []
         var generics: (wanted: FunctionTypeSymbol, group: BoundFunctionGroup)[] = []
+        var unsaidResults: TypeSymbol[] = []
         for i in 0..<arguments.count {
             if slots[i] >= function.parameters.count {
                 break
@@ -911,6 +915,11 @@ extension Binder {
 
             if supertypes {
                 wanted = Binder.referredTo(wanted, arguments[i])
+            }
+
+            if let closure = arguments[i] as? BoundClosure, closure.givesNothing, let taken = Binder.expand(wanted) as? FunctionTypeSymbol {
+                unsaidResults.append(taken.returnType)
+                wanted = FunctionTypeSymbol(taken.parameterTypes, core.void, isAsync: taken.isAsync, thrownType: taken.thrownType)
             }
 
             // An array literal for a 'T[N]' is of as many elements as it has.
@@ -994,6 +1003,10 @@ extension Binder {
                     break
                 }
 
+                if (arguments[i] as? BoundClosure)?.givesNothing ?? false {
+                    continue
+                }
+
                 let parameter = function.parameters[slots[i]]
                 var wanted = Binder.argumentTypeFor(parameter, outer.apply(parameter.type), arguments[i])
                 if parameter.isVariadic, let variadic = wanted as? ArrayTypeSymbol {
@@ -1060,9 +1073,15 @@ extension Binder {
             Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
         }
 
+        if literals && voids && Binder.anyUnsettled(inferrable, map) {
+            for result in unsaidResults {
+                _ = Binder.unifyWrapping(result, core.void, inferrable, &map)
+            }
+        }
+
         // What only a literal settled says the rest: 'init(each a: A) where
         // B == A[]' of 'Two(each: 8)'.
-        if !literalWanted.isEmpty && Binder.anyUnsettled(inferrable, map) {
+        if !(literalWanted.isEmpty && unsaidResults.isEmpty) && Binder.anyUnsettled(inferrable, map) {
             Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
         }
 

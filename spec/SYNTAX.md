@@ -3026,6 +3026,12 @@ labels: the type `(Int, Int) -> Int` does not say what its parameters are
 called, so `subtract(b: 1, a: 5)` is S3007, and so is a labeled trailing
 closure.
 
+A closure whose result is not written gives what its first `return`, or its
+one expression, gives, and one without either gives `Void`. One that gives no
+value and never reaches its end, `{ throw Bad.A }`, says nothing of its result
+in a generic call: another argument or the type wanted does, and it is `Void`
+where nothing does.
+
 An argument whose type its parameter decides, a closure or an implicit member,
 fits only a parameter of its shape when overloads are chosen: `pick(.Fast)`
 is `pick(_: Mode)` and `pick { .Fast }` is `pick(_: () -> Mode)`, since a

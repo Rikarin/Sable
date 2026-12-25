@@ -2074,6 +2074,11 @@ using var tx = conn.begin()
 Equivalent to `defer` for `@noncopy` resources, but the binding is consumed at
 scope exit so use-after-release is a compile error.
 
+A `defer` body runs as its scope is left already, and nothing in it may leave
+it: a `return`, an error nothing in the body takes, and a `break` or `continue`
+of a loop or a `switch` around it are S3675. A loop, a `do` with its catches, a
+closure and a local function in the body are its own.
+
 `using` has no braced form of its own. `using let f = open(p) { ... }` would be
 read as a call to `open` with a trailing closure, so the resource is scoped to
 the enclosing block and an explicit `{ ... }` is used when a narrower scope is

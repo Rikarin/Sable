@@ -435,3 +435,65 @@ fn npmsHyphenRangeIsItsTwoComparators() {
         expect(npm("\(a) - \(b)").matches(v) == (v >= a && v <= b))
     }
 }
+
+fn bytesMade(_ body: () -> Void) -> Int {
+    Runtime.countMemory(true)
+    let before = MemoryStatistics.current().bytesAllocated
+    body()
+    let after = MemoryStatistics.current().bytesAllocated
+    Runtime.countMemory(false)
+    return after - before
+}
+
+// 'count' comparators that each name a pre-release: of one release, or each
+// of its own.
+fn naming(_ count: Int, apart: Bool, separator: String) -> String {
+    var words: String[] = []
+    for i in 0..<count {
+        words.append("<=7.0.\(apart ? i : 0)-a")
+    }
+
+    return "<0.0.0" + separator + words.joined(separator: separator)
+}
+
+// #3231: reading is linear in the text, in both syntaxes, and so is asking.
+@test(arguments: [(true, true), (true, false), (false, true), (false, false)])
+fn aLongRequirementCostsNoMoreThanItsLength(_ npm: Bool, _ apart: Bool) {
+    fn cost(_ count: Int) -> Int {
+        let text = naming(count, apart: apart, separator: npm ? " " : ",")
+        return bytesMade {
+            let req = npm ? try! VersionRequirement.parse(npm: text) : try! VersionRequirement.parse(text)
+            expect(!req.matches(Version(7, 0, 0)))
+            expect(req.isEmpty)
+        }
+    }
+
+    let once = cost(512)
+    let twice = cost(1024)
+    expect(twice <= once * 5 / 2, "\(once) bytes, then \(twice)")
+}
+
+// #3231: a release many comparators name is kept once: asking goes through
+// each that is kept, and costs the same however many named it.
+@test
+fn aReleaseNamedTwiceIsKeptOnce() {
+    fn cost(_ count: Int) -> Int {
+        let req = try! VersionRequirement.parse(npm: naming(count, apart: false, separator: " "))
+        return bytesMade { expect(req.isEmpty) }
+    }
+
+    assertEqual(cost(1), cost(100))
+}
+
+@test
+fn everyReleaseNamedLetsItsPreReleasesIn() {
+    let req = try! VersionRequirement.parse(npm: ">=1.0.0-a >=1.0.0-b <2.0.0-c <3.0.0-d")
+    for (text, matches) in [("1.0.0-a", false), ("1.0.0-b", true), ("1.0.1-b", false), ("2.0.0-b", true), ("2.0.0-c", false), ("1.5.0", true)] {
+        assertEqual(req.matches(try! Version.parse(text)), matches)
+    }
+
+    let both = req.intersection(try! VersionRequirement.parse(npm: "<1.5.0-z || 1.0.0-c"))
+    assertEqual(both.toString(), ">=1.0.0-a >=1.0.0-b <2.0.0-c <3.0.0-d, <1.5.0-z || >=1.0.0-a >=1.0.0-b <2.0.0-c <3.0.0-d, 1.0.0-c")
+    expect(both.matches(try! Version.parse("1.5.0-y")) && both.matches(try! Version.parse("1.0.0-c")))
+    expect(!both.matches(Version(1, 5, 0)) && !both.matches(try! Version.parse("2.0.0-b")))
+}

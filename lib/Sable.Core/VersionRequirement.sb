@@ -72,7 +72,7 @@ public struct VersionRequirement {
     /// ```
     public static fn exactly(_ version: Version) -> VersionRequirement {
         let bounds = VersionBounds {
-            text: "=\(version)", lower: version, lowerInclusive: true, upper: version, upperInclusive: true, anyPreRelease: version.isPreRelease, preReleases: [],
+            text: "=\(version)", lower: version, lowerInclusive: true, upper: version, upperInclusive: true, anyPreRelease: version.isPreRelease, preReleases: [:],
         }
         return VersionRequirement(text: bounds.text, alternatives: [bounds])
     }
@@ -488,7 +488,7 @@ public struct VersionRequirement {
                 throw .Malformed(at: from, reason: "it has an empty comparator")
             }
 
-            result = result.intersection(try VersionRequirement.single(scalars, from, to, npm: false))
+            result.narrow(to: try VersionRequirement.single(scalars, from, to, npm: false))
             if comma == last {
                 return result
             }
@@ -540,13 +540,13 @@ public struct VersionRequirement {
         var w = 0
         while w < starts.count {
             if w + 2 < starts.count && ends[w + 1] - starts[w + 1] == 1 && scalars[starts[w + 1]] == '-' {
-                result = result.intersection(try VersionRequirement.hyphen(scalars, starts[w], ends[w], starts[w + 2], ends[w + 2]))
+                result.narrow(to: try VersionRequirement.hyphen(scalars, starts[w], ends[w], starts[w + 2], ends[w + 2]))
                 w += 3
             } else if w + 1 < starts.count && VersionRequirement.isOperator(scalars, starts[w], ends[w]) {
-                result = result.intersection(try VersionRequirement.comparator(scalars, starts[w], ends[w + 1], npm: true))
+                result.narrow(to: try VersionRequirement.comparator(scalars, starts[w], ends[w + 1], npm: true))
                 w += 2
             } else {
-                result = result.intersection(try VersionRequirement.single(scalars, starts[w], ends[w], npm: true))
+                result.narrow(to: try VersionRequirement.single(scalars, starts[w], ends[w], npm: true))
                 w += 1
             }
         }
@@ -691,22 +691,22 @@ struct PartialVersion {
 // ('none' for no bound), and which of their pre-releases it lets in.
 struct VersionBounds {
     // The alternative as it was written.
-    let text: String
-    let lower: Version?
-    let lowerInclusive: Bool
-    let upper: Version?
-    let upperInclusive: Bool
+    var text: String
+    var lower: Version?
+    var lowerInclusive: Bool
+    var upper: Version?
+    var upperInclusive: Bool
 
     // Every pre-release between the bounds, as in Cargo's syntax when a
     // comparator names one.
-    let anyPreRelease: Bool
+    var anyPreRelease: Bool
 
     // The releases whose pre-releases it lets in, as in npm's syntax: those
-    // its comparators name a pre-release of.
-    let preReleases: Version[]
+    // its comparators name a pre-release of, each once however many do.
+    var preReleases: [Version: Bool]
 
     static fn everything(_ text: String) -> VersionBounds {
-        return VersionBounds { text: text, lower: none, lowerInclusive: false, upper: none, upperInclusive: false, anyPreRelease: false, preReleases: [] }
+        return VersionBounds { text: text, lower: none, lowerInclusive: false, upper: none, upperInclusive: false, anyPreRelease: false, preReleases: [:] }
     }
 
     // No version: above 1.0.0 and below 0.0.0.
@@ -718,7 +718,7 @@ struct VersionBounds {
 
     static fn bounded(_ lower: Version?, _ lowerInclusive: Bool, _ upper: Version?, _ upperInclusive: Bool) -> VersionBounds {
         return VersionBounds {
-            text: "", lower: lower, lowerInclusive: lowerInclusive, upper: upper, upperInclusive: upperInclusive, anyPreRelease: false, preReleases: [],
+            text: "", lower: lower, lowerInclusive: lowerInclusive, upper: upper, upperInclusive: upperInclusive, anyPreRelease: false, preReleases: [:],
         }
     }
 
@@ -729,9 +729,9 @@ struct VersionBounds {
 
     // These bounds written as the text says.
     fn named(_ text: String) -> VersionBounds {
-        return VersionBounds {
-            text: text, lower: lower, lowerInclusive: lowerInclusive, upper: upper, upperInclusive: upperInclusive, anyPreRelease: anyPreRelease, preReleases: preReleases,
-        }
+        var bounds = self
+        bounds.text = text
+        return bounds
     }
 
     // These bounds with a comparator's version named: if it is a pre-release,
@@ -741,14 +741,14 @@ struct VersionBounds {
             return self
         }
 
-        var releases = preReleases
+        var bounds = self
         if npm {
-            releases.append(version.release)
+            bounds.preReleases[version.release] = true
+        } else {
+            bounds.anyPreRelease = true
         }
 
-        return VersionBounds {
-            text: text, lower: lower, lowerInclusive: lowerInclusive, upper: upper, upperInclusive: upperInclusive, anyPreRelease: anyPreRelease || !npm, preReleases: releases,
-        }
+        return bounds
     }
 
     // Whether no version is between the bounds, whatever its pre-release.
@@ -801,8 +801,10 @@ struct VersionBounds {
                 return false
             }
 
-            for release in preReleases {
-                if !intersection(.bounded(release.firstPreRelease, true, release, false)).isEmptyInterval {
+            for (release, _) in preReleases {
+                var within = VersionBounds.bounded(release.firstPreRelease, true, release, false)
+                within.narrow(lower, lowerInclusive, upper, upperInclusive)
+                if !within.isEmptyInterval {
                     return false
                 }
             }
@@ -812,7 +814,7 @@ struct VersionBounds {
     }
 
     fn contains(_ version: Version) -> Bool {
-        if version.isPreRelease && !anyPreRelease && !preReleases.contains(version.release) {
+        if version.isPreRelease && !anyPreRelease && preReleases[version.release] == none {
             return false
         }
 
@@ -833,42 +835,41 @@ struct VersionBounds {
 
     // What both hold, written as the two joined by ','.
     fn intersection(_ other: VersionBounds) -> VersionBounds {
-        var lower = self.lower
-        var lowerInclusive = self.lowerInclusive
-        if let theirs = other.lower {
-            if let ours = lower {
-                if theirs > ours || (theirs == ours && !other.lowerInclusive) {
-                    lower = theirs
-                    lowerInclusive = other.lowerInclusive
-                }
+        var both = self
+        both.narrow(to: other)
+        both.text = "\(text), \(other.text)"
+        return both
+    }
+
+    // Holds what the other does too, in place, and written as it was: as
+    // each comparator of a text is read, whose bounds are named by the text
+    // once all are.
+    mutating fn narrow(to other: VersionBounds) {
+        narrow(other.lower, other.lowerInclusive, other.upper, other.upperInclusive)
+        anyPreRelease = anyPreRelease || other.anyPreRelease
+        for (release, _) in other.preReleases {
+            preReleases[release] = true
+        }
+    }
+
+    // The nearer of the bounds and those given.
+    mutating fn narrow(_ low: Version?, _ lowInclusive: Bool, _ high: Version?, _ highInclusive: Bool) {
+        if let theirs = low {
+            if let ours = lower, theirs < ours || (theirs == ours && lowInclusive) {
+                // Ours is as near.
             } else {
                 lower = theirs
-                lowerInclusive = other.lowerInclusive
+                lowerInclusive = lowInclusive
             }
         }
 
-        var upper = self.upper
-        var upperInclusive = self.upperInclusive
-        if let theirs = other.upper {
-            if let ours = upper {
-                if theirs < ours || (theirs == ours && !other.upperInclusive) {
-                    upper = theirs
-                    upperInclusive = other.upperInclusive
-                }
+        if let theirs = high {
+            if let ours = upper, theirs > ours || (theirs == ours && highInclusive) {
+                // Ours is as near.
             } else {
                 upper = theirs
-                upperInclusive = other.upperInclusive
+                upperInclusive = highInclusive
             }
-        }
-
-        var releases = preReleases
-        for release in other.preReleases {
-            releases.append(release)
-        }
-
-        return VersionBounds {
-            text: "\(text), \(other.text)", lower: lower, lowerInclusive: lowerInclusive, upper: upper, upperInclusive: upperInclusive,
-            anyPreRelease: anyPreRelease || other.anyPreRelease, preReleases: releases,
         }
     }
 }

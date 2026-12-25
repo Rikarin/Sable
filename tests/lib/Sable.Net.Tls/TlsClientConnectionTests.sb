@@ -635,3 +635,52 @@ fn aHelloRetryRequestForNothingIsRefused() {
     let error = expectThrows(TlsError.self) { try client.receive(retryRequest(group: none, cookie: false)) }
     expect(error?.alert == .illegalParameter, "\(error:?)")
 }
+
+@test
+fn everyHelloSaysThatPkcs1SignaturesOfCertificatesAreTaken() throws {
+    let all: U8[] = [0, 18, 4, 3, 5, 3, 8, 4, 8, 5, 8, 6, 8, 7, 4, 1, 5, 1, 6, 1]
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    var options = pki.clientOptions()
+    for least in [TlsVersion.Tls12, .Tls13] {
+        options.minimumVersion = least
+        var client = TlsClientConnection(host: "localhost", options: options)
+        expect(helloExtensions(client.takeOutgoing())[13] == all, "\(least)")
+    }
+
+    options.applicationProtocols = ["h3"]
+    var client = TlsClientConnection(host: "localhost", options: options, quicTransportParameters: [])
+    expect(holds(client.takeHandshakeData()[0].bytes, joined([0, 13, 0, 20], all)))
+    // A server's CertificateRequest as well.
+    let secrets = Secrets()
+    var serverOptions = pki.verifyingServerOptions()
+    serverOptions.keyLog = TlsKeyLog(secrets)
+    serverOptions.cipherSuites = [.Aes128GcmSha256]
+    options.applicationProtocols = []
+    client = TlsClientConnection(host: "localhost", options: options)
+    var server = TlsServerConnection(options: serverOptions)
+    try server.receive(client.takeOutgoing())
+    let records = server.takeOutgoing()
+    let start = 5 + (Int(records[3]) << 8 | Int(records[4]))
+    let end = start + 5 + (Int(records[start + 3]) << 8 | Int(records[start + 4]))
+    var reader = TlsRecordCipher(.Aes128GcmSha256, trafficSecret: secrets.secret("SERVER_HANDSHAKE_TRAFFIC_SECRET"))
+    let (_, flight) = try reader.open(records[start..<end])
+    expect(holds(flight, joined([0, 13, 0, 20], all)))
+}
+
+@test(arguments: [4, 5, 6])
+fn aCertificateVerifyOfPkcs1IsRefusedInTls13(_ hash: U8) throws {
+    // The trace's server's key, which would make a signature that is right.
+    let key = Rfc8448.serverRsaKey()
+    let before = joined(Rfc8448.encryptedExtensions, Rfc8448.certificate)
+    let transcript = joined(joined(Rfc8448.clientHello, Rfc8448.serverHello), before)
+    var content = U8[](repeating: 0x20, count: 64)
+    content.append(contentsOf: "TLS 1.3, server CertificateVerify".utf8Bytes())
+    content.append(0)
+    content.append(contentsOf: HashAlgorithm.Sha256.digest(of: transcript).bytes)
+    let signature = try key.sign(content, padding: .Pkcs1(hash == 4 ? .Sha256 : (hash == 5 ? .Sha384 : .Sha512)))
+    let verify = message(15, joined([hash, 1, 0, U8(signature.count)], signature))
+    var client = traceClient(pinned())
+    try client.receive(Rfc8448.serverHelloRecord)
+    let error = expectThrows(TlsError.self) { try client.receive(flight(joined(before, verify))) }
+    expect(error?.alert == .decryptError, "\(error:?)")
+}

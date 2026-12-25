@@ -125,3 +125,66 @@ public fn referenceHkdf<H: HashFunction>(_ function: H.Type, secret: U8[:], salt
 
     return derived[..<byteCount].toArray()
 }
+
+/// The memory small arrays gave back, all of it zero as this is made: what a
+/// call then leaves in the arrays it made and let go of is read there. The
+/// runtime hands a thread the blocks it freed last, so a call's arrays of up
+/// to a kilobyte are in these.
+public struct FreedMemory {
+    // Each block's address and its bytes.
+    var blocks: (Int, Int)[] = []
+
+    public init() {
+        // The runtime's sizes of an array's elements (runtime/memory.c).
+        let sizes = [16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024]
+        let each = 48
+        blocks.reserveCapacity(sizes.count * each)
+        var held: (U8[])[] = []
+        held.reserveCapacity(sizes.count * each)
+        for size in sizes {
+            for _ in 0..<each {
+                let made = U8[](repeating: 0, count: size)
+                blocks.append((made.withPointer { (p) in p.address }, size))
+                held.append(made)
+            }
+        }
+    }
+
+    /// How many blocks have sixteen bytes in a row of the secret, which are
+    /// looked for from every sixteenth on. The secret's own array is one
+    /// made before this was.
+    public fn blocks(holding secret: U8[:]) -> Int {
+        precondition(secret.count >= 16, "a secret of \(secret.count) bytes")
+        var found = 0
+        for (address, count) in blocks {
+            if FreedMemory.has(address, count, secret) {
+                found += 1
+            }
+        }
+
+        return found
+    }
+
+    static fn has(_ address: Int, _ count: Int, _ secret: U8[:]) -> Bool {
+        unsafe {
+            let block = RawPtr<U8>(address: address)
+            var from = 0
+            while from + 16 <= secret.count {
+                let first = secret.readU64(at: from, endian: .native)
+                let second = secret.readU64(at: from + 8, endian: .native)
+                var at = 0
+                while at + 16 <= count {
+                    if block.load(as: U64.self, byteOffset: at) == first && block.load(as: U64.self, byteOffset: at + 8) == second {
+                        return true
+                    }
+
+                    at += 1
+                }
+
+                from += 16
+            }
+        }
+
+        return false
+    }
+}

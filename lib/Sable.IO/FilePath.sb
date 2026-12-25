@@ -416,6 +416,16 @@ public struct FilePath {
     /// A `..` at the root is dropped; one a relative path starts with is
     /// kept. A path that comes to nothing is `.`. A verbatim path is the
     /// system's as it is, and is given back unchanged.
+    ///
+    /// On Windows a path without a prefix never becomes one that has one: a
+    /// name such as `C:` that comes to its start is written after a `.\`,
+    /// and so is a `??` that comes to its root, `\??\` being the prefix of the
+    /// system's own names.
+    ///
+    /// ```sable
+    /// let path = FilePath("a/../C:/x", style: .Windows).lexicallyNormalized()
+    /// assert(path.string! == ".\\C:\\x" && !path.isAbsolute)
+    /// ```
     public fn lexicallyNormalized() -> FilePath {
         let parsed = parse()
         if parsed.verbatim {
@@ -454,7 +464,45 @@ public struct FilePath {
             result.append(pathDot)
         }
 
-        return FilePath(bytes: result, style: style)
+        return parsed.leading != none || startsAsObjectPath ? FilePath(bytes: result, style: style) : withoutPrefix(result)
+    }
+
+    // The path of bytes that are to have no prefix, a '.' put before a first
+    // name that would be read as one: 'C:' at the start, and '??' at the root,
+    // where the system reads '\??\' as '\\?\'. Go's `filepath.Clean` does so.
+    fn withoutPrefix(_ text: U8[]) -> FilePath {
+        let path = FilePath(bytes: text, style: style)
+        if style != .Windows {
+            return path
+        }
+
+        let atRoot = !text.isEmpty && isSeparator(text[0], verbatim: false)
+        let start = atRoot ? 1 : 0
+        let end = path.nextSeparator(start, verbatim: false)
+        let isPrefix = atRoot
+            ? end == 3 && text[1] == pathQuestion && text[2] == pathQuestion
+            : text.count >= 2 && isDriveLetter(text[0]) && text[1] == pathColon
+        if !isPrefix {
+            return path
+        }
+
+        var guarded: U8[] = []
+        if atRoot {
+            guarded.append(separatorByte())
+        }
+
+        guarded.append(pathDot)
+        guarded.append(separatorByte())
+        guarded.append(contentsOf: text[start...])
+        return FilePath(bytes: guarded, style: style)
+    }
+
+    // Whether the path starts with '\??\' as it is written.
+    var startsAsObjectPath: Bool {
+        get {
+            return style == .Windows && bytes.count >= 4 && bytes[0] == pathBackslash && bytes[1] == pathQuestion
+                && bytes[2] == pathQuestion && bytes[3] == pathBackslash
+        }
     }
 
     // ---- Comparing paths ---------------------------------------------------
@@ -501,7 +549,9 @@ public struct FilePath {
     }
 
     /// The rest of the path after the other one's components, when they
-    /// start it: `haha/foo.txt` of `/test/haha/foo.txt` after `/test/`.
+    /// start it: `haha/foo.txt` of `/test/haha/foo.txt` after `/test/`. On
+    /// Windows the rest has no prefix, as `lexicallyNormalized()` has it:
+    /// `.\C:/x` of `a/C:/x` after `a`.
     public fn strippingPrefix(_ other: FilePath) -> FilePath? {
         if !starts(with: other) {
             return none
@@ -513,14 +563,32 @@ public struct FilePath {
             return FilePath(bytes: [], style: style)
         }
 
-        return piece(spans[skip].start, spans[spans.count - 1].end)
+        if skip == 0 {
+            return piece(spans[0].start, spans[spans.count - 1].end)
+        }
+
+        // One separator for the root, as two would start a UNC share.
+        var rest: U8[] = []
+        var first = skip
+        if spans[skip].kind == .Root {
+            rest.append(contentsOf: bytes[spans[skip].start..<spans[skip].end])
+            first += 1
+        }
+
+        if first < spans.count {
+            rest.append(contentsOf: bytes[spans[first].start..<spans[spans.count - 1].end])
+        }
+
+        return withoutPrefix(rest)
     }
 
     /// The path from the base to this one, by the bytes alone (.NET's
     /// `GetRelativePath`): `../b/c` from `/a/x` to `/a/b/c`, `.` from a
     /// path to itself. Both are normalized first; none when they have
     /// different roots or prefixes, or when the base climbs past where
-    /// they part with a `..` that cannot be undone.
+    /// they part with a `..` that cannot be undone. On Windows it has no
+    /// prefix, as `lexicallyNormalized()` has it: `.\C:\x` from `a` to
+    /// `a/C:/x`.
     public fn relative(to base: FilePath) -> FilePath? {
         let mine = lexicallyNormalized().namedComponents()
         let theirs = base.lexicallyNormalized().namedComponents()
@@ -570,7 +638,7 @@ public struct FilePath {
             result.append(pathDot)
         }
 
-        return FilePath(bytes: result, style: style)
+        return withoutPrefix(result)
     }
 
     // The components but a "." a relative path starts with.

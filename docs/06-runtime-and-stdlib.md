@@ -5056,7 +5056,11 @@ provider.withScope { scope in
 - **Open generics.** `addScoped(open: Repository.self, SqlRepository.self)`
   takes two `GenericType`s (§6.2). Asked for `any Repository<Order>`, the
   provider reads the type arguments from its metadata, makes
-  `SqlRepository<Order>`'s of the same, and opens it as `Injectable`. The
+  `SqlRepository<Order>`'s of the same, and opens it as `Injectable`. Of
+  several registrations, those whose constraints the arguments do not meet are
+  left out, as `@container` leaves them out, and as .NET does where all are
+  asked for; where .NET then looks only at the last for one, the last that can
+  be made is given, and `ServiceError.Unconstructible` thrown if none can. The
   cast back to `any Repository<Order>` has the tables of every generic type
   of the program that conforms where its arguments are known, so an instance
   no code names is one all the same. `@container` closes them as it is

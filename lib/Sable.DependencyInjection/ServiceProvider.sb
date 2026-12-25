@@ -186,7 +186,7 @@ public final class ServiceProvider {
         }
 
         return state.withLock { (held: inout ProviderState) in
-            if held.closed[entry.key]?.contains(where: { $0 === entry }) ?? false {
+            if held.closed[entry.key]?.entries.contains(where: { $0 === entry }) ?? false {
                 return true
             }
 
@@ -291,7 +291,7 @@ public final class ServiceProvider {
         }
 
         if !generics.isEmpty {
-            let closed = try closed(key)
+            let closed = try closed(key).entries
             if !closed.isEmpty {
                 return closed[closed.count - 1]
             }
@@ -301,12 +301,28 @@ public final class ServiceProvider {
             return found
         }
 
-        if key.key == none {
-            return none
+        let answered = key.key == none ? [] : answering(key)
+        if !answered.isEmpty {
+            return answered[answered.count - 1]
         }
 
-        let answered = answering(key)
-        return answered.isEmpty ? none : answered[answered.count - 1]
+        if let unfit = unfit(key) {
+            throw unfit
+        }
+
+        return none
+    }
+
+    // Why no open generic gives the service, where one would if its type
+    // arguments met the constraints: nothing else gives it either.
+    fn unfit(_ key: ServiceKey) -> ServiceError? {
+        if !generics.isEmpty {
+            if let implementation = (try? closed(key))?.unfit {
+                return .Unconstructible(service: key, implementation: implementation)
+            }
+        }
+
+        return parent?.unfit(key)
     }
 
     // The one a type is that is asked for with no key, where 'unkeyedAt'
@@ -337,7 +353,7 @@ public final class ServiceProvider {
         }
 
         if !generics.isEmpty {
-            let closed = try closed(key)
+            let closed = try closed(key).entries
             if !closed.isEmpty {
                 return closed[closed.count - 1]
             }
@@ -362,7 +378,7 @@ public final class ServiceProvider {
         if let found = entries[key] {
             own = found
         } else if !generics.isEmpty {
-            own = try closed(key)
+            own = try closed(key).entries
         }
 
         guard let parent = parent else {
@@ -433,19 +449,28 @@ public final class ServiceProvider {
         }
     }
 
-    // The open generics' entries for a service, made the first time.
-    fn closed(_ key: ServiceKey) throws(ServiceError) -> ServiceEntry[] {
+    // The open generics' entries for a service, made the first time: those
+    // whose constraints its type arguments meet.
+    fn closed(_ key: ServiceKey) throws(ServiceError) -> ClosedEntries {
         if let found = state.withLock({ (held: inout ProviderState) in held.closed[key] }) {
             return found
         }
 
         let around = decorations.filter { $0.key == key }.toArray()
-        var made: ServiceEntry[] = []
+        var made = ClosedEntries()
         for each in generics {
             let slot = numbering.slots.add(1)
             let place = numbering.places.add(1)
-            if let entry = try each.entry(key, slot: slot, place: place, around) {
-                made.append(entry)
+            do {
+                if let entry = try each.entry(key, slot: slot, place: place, around) {
+                    made.entries.append(entry)
+                }
+            } catch {
+                guard case .Unconstructible(_, let implementation) = error else {
+                    throw error
+                }
+
+                made.unfit = implementation
             }
         }
 
@@ -468,12 +493,19 @@ struct TypeEntries: Sendable {
     let all: ServiceEntry[]
 }
 
+// The open generics' entries for a service, and the last implementation left
+// out because the type arguments do not meet its constraints.
+struct ClosedEntries: Sendable {
+    var entries: ServiceEntry[] = []
+    var unfit: String? = none
+}
+
 struct ProviderState {
     // None once they are being disposed.
     var disposals: Disposals? = Disposals()
 
     // The open generics' entries asked for so far.
-    var closed: [ServiceKey: ServiceEntry[]] = [:]
+    var closed: [ServiceKey: ClosedEntries] = [:]
 
     // What is registered with AnyKey, made for each key asked for so far.
     var answered: [ServiceKey: ServiceEntry[]] = [:]

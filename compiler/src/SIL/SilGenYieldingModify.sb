@@ -175,7 +175,7 @@ extension FunctionLowering {
         }
 
         let callee = call.function
-        guard callee.isMutating, let receiver = call.receiver, let found = yieldedFrom(receiver) else {
+        guard callee.isMutating, let receiver = call.receiver, let found = yieldedFrom(receiver, throughChain: isChainedThrough(receiver, callee, call.syntax)) else {
             return none
         }
 
@@ -207,6 +207,16 @@ extension FunctionLowering {
         }
 
         return YieldingAssignment(found.subscripted, found.modify, [], operands)
+    }
+
+    /// An expression whose value nothing uses: 'd[k]!.append(x)' and
+    /// 'd[k]?.append(x)' through a 'modify' that yields.
+    fn discardedStatement(_ expression: BoundExpression) -> SilValue? {
+        if let call = FunctionLowering.discardedCall(expression), let yielding = throughYield(call) {
+            return calledThroughYield(expression, call, yielding)
+        }
+
+        return discarded(expression)
     }
 
     /// The call a statement is: itself, or wrapped as the optional a call
@@ -275,8 +285,11 @@ extension FunctionLowering {
 
     /// The subscript access a place is part of when that subscript's
     /// 'modify' yields: the place is it, or a stored field, a tuple element
-    /// or the unwrapped value of it.
-    fn yieldedFrom(_ place: BoundExpression) -> (subscripted: BoundIndexAccess, modify: FunctionSymbol)? {
+    /// or the unwrapped value of it. None for one whose receiver is reached
+    /// through '?.' itself, 'o?.d["k"]', which is no place until the chain is
+    /// taken apart, but for a change at the end of that chain, which
+    /// 'calledThroughYield' takes apart (#2222).
+    fn yieldedFrom(_ place: BoundExpression, throughChain: Bool = false) -> (subscripted: BoundIndexAccess, modify: FunctionSymbol)? {
         var at = place
         while true {
             if standIn(at) != none || isInlineMember(at) {
@@ -284,6 +297,10 @@ extension FunctionLowering {
             }
 
             if let subscripted = at as? BoundIndexAccess, let subscriptSymbol = subscripted.subscriptFunction, asArrayIndexing(subscripted) == none {
+                if Binder.chainRoot(subscripted, core.optional) != none && (!throughChain || Binder.chainRoot(place, core.optional) == none) {
+                    return none
+                }
+
                 if let modify = generator.subscriptYield(subscriptWitness(subscriptSymbol, subscripted)) {
                     return (subscripted: subscripted, modify: modify)
                 }
@@ -544,12 +561,44 @@ extension FunctionLowering {
     /// 'd[k]?.append(f())', is asked first whether there is a value: where
     /// there is none, they are not (#2242).
     fn calledThroughYield(_ statement: BoundExpression, _ call: BoundCall, _ parts: YieldingAssignment) -> SilValue? {
-        guard let asked = call.receiver, isChainedThrough(asked, call.function, call.syntax), !parts.operands.allSatisfy({ FunctionLowering.cannotTell($0) }),
-            let made = askedFirst(asked, parts.operands, always: true, none, { _ in self.assignThroughYield(statement, parts) }) else {
+        guard let asked = call.receiver, isChainedThrough(asked, call.function, call.syntax) else {
             return assignThroughYield(statement, parts)
         }
 
-        return made.value
+        let tells = !parts.operands.allSatisfy({ self.evaluated[$0] != none || FunctionLowering.cannotTell($0) })
+        if Binder.chainRoot(parts.subscripted, core.optional) != none {
+            if let made = askedFirst(asked, parts.operands, always: tells, none, { _ in self.chainedYield(statement, call, asked) }) {
+                return made.value
+            }
+
+            return tells ? discarded(statement) : chainedYield(statement, call, asked)
+        }
+
+        if tells, let made = askedFirst(asked, parts.operands, always: true, none, { _ in self.assignThroughYield(statement, parts) }) {
+            return made.value
+        }
+
+        return assignThroughYield(statement, parts)
+    }
+
+    /// 'o?.d["k"]?.append(2)': where the first optional of the chain has a
+    /// value, the same change of what is reached through it,
+    /// 'd["k"]?.append(2)', on its own as this one is (#2222).
+    fn chainedYield(_ statement: BoundExpression, _ call: BoundCall, _ asked: BoundExpression) -> SilValue? {
+        guard let root = Binder.chainRoot(asked, core.optional) else {
+            return discarded(statement)
+        }
+
+        let void = core.void
+        return optionalChain(BoundChainedStatement(statement, OptionalTypeSymbol(void)), root, { through in
+            let reached = BoundCall(call.syntax, self.unchained(asked, root, through) ?? asked, call.function, call.arguments, type: call.type)
+            reached.substitution = call.substitution
+            if let wrapped = statement as? BoundConversion {
+                return BoundChainedStatement(BoundConversion(wrapped.syntax, wrapped.type, reached, wrapped.conversionKind), void)
+            }
+
+            return BoundChainedStatement(reached, void)
+        }, changes: !reachesObject(asked, root))
     }
 
     /// The call through the 'modify': the receiver where it is, the

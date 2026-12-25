@@ -1954,6 +1954,8 @@ An operator takes an access level, `static`, which it is without it too, and
 neither may be `mutating` or `async`, nor may a subscript's `get` be `async`.
 `nonisolated` is an error (S1016) on what no actor would isolate without it,
 such as a struct's member, and on a type, an `init` or a `deinit`.
+A subscript is seen where a method of its access level is: indexing through
+one the code does not see is S3040, and one hidden there hides no other.
 
 An operator takes type parameters of its own, and a `where` clause, as a
 function does, so an operand can be of any type that conforms to a protocol
@@ -2828,6 +2830,8 @@ where nothing else in the call does.
 A record literal sets the fields the code around it sees, and is an error
 where a field it must set is not one of them: outside `Ticket`, one with a
 `private` field and no value for it is made by an initializer (S3040, S3028).
+A field it may read but not write there, `private(set)`, is not set by it
+either (S3010).
 Where it infers its type's arguments, they meet what the type asks of them, as
 a call's do (S3023).
 

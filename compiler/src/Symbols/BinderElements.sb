@@ -146,6 +146,16 @@ extension Binder {
             }
 
             if !candidates.isEmpty {
+                // As a method, one that this code does not see is none of
+                // those meant (#6129).
+                guard let seen = seenSubscripts(candidates, node) else {
+                    var children = [receiver]
+                    children.append(contentsOf: bindUnbound(indices))
+                    return BoundError(node, children)
+                }
+
+                candidates = seen
+
                 // Stored through, 'xs[^1] = v' and 'xs[^1].x = v' want a
                 // subscript with a setter, of those whose labels fit.
                 let use: SubscriptUse = isPlaceBeingWritten(node) ? .Store : .Read
@@ -255,6 +265,20 @@ extension Binder {
         var children = [receiver]
         children.append(contentsOf: bindUnbound(indices))
         return BoundError(node, children)
+    }
+
+    /// Of a type's subscripts, or its 'operator []'s or 'operator ()'s, those
+    /// the code here may see; none, the first reported, when it sees none.
+    fn seenSubscripts(_ declared: FunctionSymbol[], _ node: SyntaxNode) -> FunctionSymbol[]? {
+        let seen = declared.filter { isAccessible($0) }
+        if !seen.isEmpty {
+            return seen
+        }
+
+        let first = declared[0]
+        let what = first.functionKind == .Operator ? "'operator \(first.name)'" : "this subscript"
+        error(.ERR_NotAccessible, node.span, "\(what) is \(Visibility.describe(first, first.declaredAccessibility))")
+        return none
     }
 
     /// The type parameters of a generic type named bare, which one of its own
@@ -521,9 +545,15 @@ extension Binder {
     /// operator's left operand is. None when the type declares no such
     /// operator.
     fn bindOperatorCall(_ syntax: SyntaxNode, _ symbol: String, _ receiver: BoundExpression, _ arguments: BoundExpression[], _ labels: String?[], _ syntaxes: ExpressionSyntax[]) -> BoundExpression? {
-        let candidates = callOperators(receiver.type, symbol)
-        guard let named = receiver.type as? NamedTypeSymbol, !candidates.isEmpty else {
+        let declared = callOperators(receiver.type, symbol)
+        guard let named = receiver.type as? NamedTypeSymbol, !declared.isEmpty else {
             return none
+        }
+
+        guard let candidates = seenSubscripts(declared, syntax) else {
+            var children = [receiver]
+            children.append(contentsOf: bindUnbound(arguments))
+            return BoundError(syntax, children)
         }
 
         let substitution = TypeSubstitution.forType(named)

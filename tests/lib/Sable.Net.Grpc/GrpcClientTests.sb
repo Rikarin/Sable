@@ -387,7 +387,9 @@ fn aRequestIsSentAsGrpcSaysAndItsHeadRead() async throws {
 
     let sent = fake.requests[0]
     expect(sent.method == .post && sent.url.path == method && sent.onlySameOriginRedirects)
-    expect(sent.headers["te"] == "trailers" && sent.headers["grpc-encoding"] == "gzip" && sent.headers["grpc-timeout"] == "30000000u")
+    expect(sent.headers["te"] == "trailers" && sent.headers["grpc-encoding"] == "gzip")
+    let left = GrpcCallOptions.parseTimeout(sent.headers["grpc-timeout"]!)!
+    expect(left > .zero && left <= .seconds(30))
     expect(sent.headers["user-agent"] == "mine/1")
     var frames = GrpcFrameReader(HttpBody(bytes: try await sent.body!.bytes()), encoding: "gzip")
     expect(try GrpcHealthCheckRequest.parse((try await frames.next())!).service == "demo")
@@ -1185,4 +1187,62 @@ fn aCallLetGoOfIsCanceled() async throws {
     }
 
     expect(await server.canceled.receive() == true)
+}
+
+/// An interceptor that waits for a token that never comes, but once it has
+/// said that it was canceled.
+struct WaitingForToken: GrpcClientInterceptor {
+    let canceled: Channel<Bool>
+
+    fn intercept(_ method: String, _ metadata: inout HttpHeaders) async throws(GrpcStatus) {
+        _ = await Oneshot<Bool>().receive()
+        canceled.trySend(Task.isCanceled)
+        metadata.set("authorization", "none")
+    }
+}
+
+/// The deadline is the interceptors' too, of a call of each kind and of one
+/// that may be tried again (#3558).
+@test(arguments: [false, true], [false, true], timeout: .seconds(60))
+fn aDeadlinePassesWhileAnInterceptorRuns(_ retries: Bool, _ streams: Bool) async throws {
+    let canceled = Channel<Bool>()
+    var options = GrpcChannelOptions()
+    options.interceptors = [WaitingForToken(canceled: canceled)]
+    if retries {
+        options.serviceConfig = try .parse(retryConfig(codes: "4"))
+    }
+
+    let fake = FakeHttpHandler()
+    let channel = try GrpcChannel("http://127.0.0.1:1", over: fake, options: options)
+    let limited = GrpcCallOptions(timeout: .milliseconds(20))
+    await expectThrows(GrpcStatus(.deadlineExceeded, "the deadline of 20ms passed")) {
+        if streams {
+            _ = try await Health.start(channel, method, options: limited)
+        } else {
+            _ = try await Health.unary(channel, method, GrpcHealthCheckRequest(), options: limited)
+        }
+    }
+
+    expect(await canceled.receive() == true && fake.requests.isEmpty)
+}
+
+struct SleepingFor: GrpcClientInterceptor {
+    let time: Duration
+
+    fn intercept(_ method: String, _ metadata: inout HttpHeaders) async throws(GrpcStatus) {
+        try? await Task.sleep(for: time)
+    }
+}
+
+/// The server is told what the interceptors have left of the deadline.
+@test
+fn theServerIsToldWhatIsLeftOfTheDeadline() async throws {
+    var options = GrpcChannelOptions()
+    options.interceptors = [SleepingFor(time: .milliseconds(30))]
+    let fake = FakeHttpHandler()
+    serving(fake)
+    let channel = try GrpcChannel("http://127.0.0.1:1", over: fake, options: options)
+    _ = try await Health.unary(channel, method, GrpcHealthCheckRequest(), options: GrpcCallOptions(timeout: .hours(1)))
+    let left = GrpcCallOptions.parseTimeout(fake.requests[0].headers["grpc-timeout"]!)!
+    expect(left <= .hours(1) - .milliseconds(20) && left > .zero, "\(left)")
 }

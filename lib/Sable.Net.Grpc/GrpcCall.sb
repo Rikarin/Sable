@@ -8,6 +8,33 @@ import Sable.Net.Http
 import Sable.Serialize.Protobuf
 import Sable.Time
 
+/// When a call is over, whatever it is at, and how long it was given.
+struct GrpcDeadline: Sendable {
+    let at: Instant
+    let given: Duration
+
+    /// That of a call made now with the timeout, if it has one.
+    static fn after(_ timeout: Duration?) -> GrpcDeadline? {
+        guard let given = timeout else {
+            return none
+        }
+
+        return GrpcDeadline { at: MonotonicClock().now().saturatingAdding(given), given: given }
+    }
+
+    /// What is left of it: a nanosecond once it has passed.
+    var left: Duration {
+        get {
+            let left = at.durationSince(MonotonicClock().now())
+            return left > .zero ? left : .nanoseconds(1)
+        }
+    }
+
+    var hasPassed: Bool => MonotonicClock().now() >= at
+
+    var status: GrpcStatus => GrpcStatus(.deadlineExceeded, "the deadline of \(given) passed")
+}
+
 /// What a call holds as it goes.
 struct GrpcCallState {
     /// The response's head, once it has come.
@@ -27,8 +54,8 @@ struct GrpcCallState {
     /// What ends it at its deadline.
     var deadline: Task<()>? = none
 
-    /// When its deadline passes, and how long it was given.
-    var expires: (Instant, Duration)? = none
+    /// When its deadline passes.
+    var expires: GrpcDeadline? = none
 
     /// What records the call until it ends, where something does.
     var record: GrpcClientRecord? = none
@@ -102,10 +129,8 @@ final class GrpcCallCore {
         // the stream at its own) fails for the deadline.
         var status = given
         if status.code != .ok {
-            if let (expires, timeout) = state.withLock({ $0.expires }) {
-                if MonotonicClock().now() >= expires {
-                    status = GrpcStatus(.deadlineExceeded, "the deadline of \(timeout) passed")
-                }
+            if let expires = state.withLock({ $0.expires }), expires.hasPassed {
+                status = expires.status
             }
         }
 
@@ -224,14 +249,15 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
 
     /// A call of the method begun: its request's head sent, with the
     /// options' metadata after the channel's interceptors have had it.
-    public static fn start(_ channel: GrpcChannel, _ method: String, options: GrpcCallOptions = GrpcCallOptions()) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
-        let options = channel.limited(options, method)
+    public static fn start(_ channel: GrpcChannel, _ method: String, options given: GrpcCallOptions = GrpcCallOptions()) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
+        let options = channel.limited(given, method)
+        let deadline = GrpcDeadline.after(options.timeout)
         if !Instrumentation.isRecording {
-            return try await begin(channel, method, options, none, none)
+            return try await begin(channel, method, options, deadline, none, none)
         }
 
         return try await recorded(channel, method, options) { (options, record) throws(GrpcStatus) in
-            return try await begin(channel, method, options, none, record)
+            return try await begin(channel, method, options, deadline, none, record)
         }
     }
 
@@ -266,13 +292,15 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     }
 
     /// A call begun, as `start`; with its one request, if it is given, sent
-    /// as the request's body, so that no stream is kept for more.
+    /// as the request's body, so that no stream is kept for more. The
+    /// deadline is the call's, made before this: what its interceptors take
+    /// of it is gone.
     static fn begin(
-        _ channel: GrpcChannel, _ method: String, _ options: GrpcCallOptions, _ single: Request?, _ record: GrpcClientRecord?
+        _ channel: GrpcChannel, _ method: String, _ options: GrpcCallOptions, _ deadline: GrpcDeadline?, _ single: Request?, _ record: GrpcClientRecord?
     ) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
         var headers = options.metadata
-        for interceptor in channel.options.interceptors {
-            try await interceptor.intercept(method, &headers)
+        if !channel.options.interceptors.isEmpty {
+            headers = try await intercepted(channel.options.interceptors, method, headers, deadline)
         }
 
         let web = channel.options.web
@@ -292,8 +320,8 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             headers.set("grpc-encoding", "gzip")
         }
 
-        if let timeout = options.timeoutField {
-            headers.set("grpc-timeout", timeout)
+        if let left = deadline?.left {
+            headers.set("grpc-timeout", GrpcCallOptions(timeout: left).timeoutField!)
         }
 
         let contentType = web?.contentType ?? "application/grpc"
@@ -324,11 +352,10 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
 
         let core = GrpcCallCore(writer, requests)
         let call = GrpcCall<Request, Response>(method, core, options.compressed, channel.options.maxReceiveMessageSize, web)
-        // The deadline runs from before the request is sent: the server's
-        // reset at its own may come before this task runs again.
-        if let timeout = options.timeout {
-            let expires = MonotonicClock().now().saturatingAdding(timeout)
-            core.state.withLock { $0.expires = (expires, timeout) }
+        // Known before the request is sent: the server's reset at its own may
+        // come before this task runs again.
+        if deadline != none {
+            core.state.withLock { $0.expires = deadline }
         }
 
         let sender = channel.sender
@@ -364,16 +391,16 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             }
         }
 
-        if let timeout = options.timeout {
+        if let deadline = deadline {
             unsafe {
                 let timer = Task.detached {
                     do {
-                        try await Task.sleep(nanoseconds: timeout.totalNanoseconds)
+                        try await Task.sleep(nanoseconds: deadline.left.totalNanoseconds)
                     } catch {
                         return
                     }
 
-                    core.end(GrpcStatus(.deadlineExceeded, "the deadline of \(timeout) passed"))
+                    core.end(deadline.status)
                 }
 
                 // The call may have ended meanwhile, and nothing would cancel
@@ -394,6 +421,40 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
         }
 
         return call
+    }
+
+    static fn intercepted(_ interceptors: (any GrpcClientInterceptor)[], _ method: String, _ given: HttpHeaders) async throws(GrpcStatus) -> HttpHeaders {
+        var headers = given
+        for interceptor in interceptors {
+            try await interceptor.intercept(method, &headers)
+        }
+
+        return headers
+    }
+
+    /// The metadata as the interceptors leave it, each run in turn; past the
+    /// deadline the one that runs is canceled, and the call has failed.
+    static fn intercepted(
+        _ interceptors: (any GrpcClientInterceptor)[], _ method: String, _ given: HttpHeaders, _ deadline: GrpcDeadline?
+    ) async throws(GrpcStatus) -> HttpHeaders {
+        guard let limit = deadline else {
+            return try await intercepted(interceptors, method, given)
+        }
+
+        var headers = given
+        do {
+            headers = try await withTimeout(limit.left) { try await intercepted(interceptors, method, given) }
+        } catch let refused as GrpcStatus {
+            throw refused
+        } catch {
+            throw limit.hasPassed ? limit.status : GrpcCallState.waitCanceled
+        }
+
+        if limit.hasPassed {
+            throw limit.status
+        }
+
+        return headers
     }
 
     /// A unary call: the request sent, and the one response it is
@@ -442,12 +503,11 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
         _ channel: GrpcChannel, _ method: String, _ request: Request, _ given: GrpcCallOptions, _ record: GrpcClientRecord?
     ) async throws(GrpcStatus) -> GrpcCall<Request, Response> {
         let options = channel.limited(given, method)
+        let deadline = GrpcDeadline.after(options.timeout)
         guard let policy = channel.options.serviceConfig?.method(method)?.retryPolicy else {
-            return try await begin(channel, method, options, request, record)
+            return try await begin(channel, method, options, deadline, request, record)
         }
 
-        let clock = MonotonicClock()
-        let begun = clock.now()
         var attempt = 1
         while true {
             var tried = options
@@ -455,12 +515,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
                 tried.metadata.set("grpc-previous-rpc-attempts", "\(attempt - 1)")
             }
 
-            if let timeout = options.timeout {
-                let left = timeout - clock.now().durationSince(begun)
-                tried.timeout = left > .zero ? left : .nanoseconds(1)
-            }
-
-            let call = try await begin(channel, method, tried, request, record)
+            let call = try await begin(channel, method, tried, deadline, request, record)
             do {
                 try await call.awaitHead()
             } catch {
@@ -493,7 +548,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
                 wait = .milliseconds(Int(millis))
             }
 
-            if let timeout = options.timeout, clock.now().durationSince(begun).saturatingAdd(wait) >= timeout {
+            if let limit = deadline, wait >= limit.left {
                 return call
             }
 

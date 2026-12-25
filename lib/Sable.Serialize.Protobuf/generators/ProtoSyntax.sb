@@ -64,19 +64,9 @@ fn tokenize(_ text: String) -> (ProtoToken[], String?) {
 
         if isLetter(b) || b == 0x5F {
             let start = i
-            while i < bytes.count && (isLetter(bytes[i]) || isDigit(bytes[i]) || bytes[i] == 0x5F || bytes[i] == 0x2E) {
-                i += 1
-            }
-
-            tokens.append(ProtoToken(kind: "ident", text: .fromUtf8Lossy(bytes[start..<i]), line: line))
-            continue
-        }
-
-        if b == 0x2E && i + 1 < bytes.count && isLetter(bytes[i + 1]) {
-            // A fully qualified name: ".pkg.Type".
-            let start = i
-            i += 1
-            while i < bytes.count && (isLetter(bytes[i]) || isDigit(bytes[i]) || bytes[i] == 0x5F || bytes[i] == 0x2E) {
+            // A name alone: a dot is a token of its own, as what follows
+            // one may be an extension in parentheses.
+            while i < bytes.count && (isLetter(bytes[i]) || isDigit(bytes[i]) || bytes[i] == 0x5F) {
                 i += 1
             }
 
@@ -201,6 +191,9 @@ struct ProtoFieldSyntax {
     var fullType: String = ""
     var sableType: String = ""
     var line: Int = 0
+
+    /// Whether it is a map: a message may be named `map` too.
+    var isMap: Bool => !keyType.isEmpty
 }
 
 struct ProtoEnumSyntax {
@@ -370,6 +363,38 @@ struct ProtoParser {
         return text
     }
 
+    /// A name with its dots: a package's, `a.b`.
+    mutating fn dottedName() -> String {
+        var name = ident()
+        while take(".") {
+            name += "." + ident()
+        }
+
+        return name
+    }
+
+    /// A type's name as written: `Type`, `pkg.Type`, or `.pkg.Type`, which
+    /// is looked for in no scope.
+    mutating fn typeName() -> String {
+        return take(".") ? "." + dottedName() : dottedName()
+    }
+
+    /// Whether the token after the current one is the text, a symbol or a
+    /// name.
+    fn isNext(_ text: String) -> Bool {
+        return at + 1 < tokens.count && tokens[at + 1].text == text && tokens[at + 1].kind != "string"
+    }
+
+    /// Editions 2024's `export` or `local` before a type is its visibility,
+    /// which changes nothing generated; whether there was one, gone past.
+    mutating fn takeVisibility() -> Bool {
+        if file.syntax != "editions" || !(isNext("message") || isNext("enum")) {
+            return false
+        }
+
+        return take("export") || take("local")
+    }
+
     mutating fn string() -> String {
         if current.kind != "string" {
             fail("expected a string but found '\(current.text)'")
@@ -445,18 +470,15 @@ struct ProtoParser {
         at += 1
     }
 
-    /// An option's name: `name`, `(ext.name)`, `(ext).name`.
+    /// An option's name: `name`, `(ext.name)`, `(ext).name`,
+    /// `features.(ext).name`.
     mutating fn optionName() -> String {
         var name = ""
         while true {
             if take("(") {
-                name += "(" + ident() + ")"
+                name += "(" + typeName() + ")"
                 expect(")")
             } else {
-                name += ident()
-            }
-
-            if current.kind == "ident" && current.text.hasPrefix(".") {
                 name += ident()
             }
 
@@ -469,7 +491,8 @@ struct ProtoParser {
     }
 
     /// An option's value after its `=`: a feature's kept in the features,
-    /// any other passed over.
+    /// any other passed over, a language's own feature (`features.(pb.go).x`)
+    /// too.
     mutating fn optionValue(_ name: String, _ features: inout ProtoFeatures) {
         if name.hasPrefix("features.") {
             if file.syntax != "editions" {
@@ -477,9 +500,11 @@ struct ProtoParser {
                 return
             }
 
-            let value = ident()
-            _ = features.set(name, value)
-            return
+            if !name.hasPrefix("features.(") {
+                let value = ident()
+                _ = features.set(name, value)
+                return
+            }
         }
 
         skipConstant()
@@ -519,7 +544,7 @@ struct ProtoParser {
 
                 features = .of("editions")
             } else if take("package") {
-                file.protoPackage = ident()
+                file.protoPackage = dottedName()
                 expect(";")
             } else if take("import") {
                 _ = take("public") || take("weak") || take("option")
@@ -541,13 +566,7 @@ struct ProtoParser {
                 var groups: ProtoMessageSyntax[] = []
                 parseExtend(file.protoPackage, "", "", features, &groups)
                 file.messages.append(contentsOf: groups)
-            } else {
-                // Editions 2024's `export` and `local` before a type are
-                // its visibility, which changes nothing generated.
-                if file.syntax == "editions" && (take("export") || take("local")) {
-                    continue
-                }
-
+            } else if !takeVisibility() {
                 fail("expected a declaration but found '\(current.text)'")
             }
         }
@@ -581,8 +600,8 @@ struct ProtoParser {
                 }
 
                 depth -= 1
-            } else if depth == 0 && token.kind == "ident" && token.text == "option" && look + 3 < tokens.count && tokens[look + 2].text == "=" {
-                _ = features.set(tokens[look + 1].text, tokens[look + 3].text)
+            } else if depth == 0 && token.kind == "ident" && token.text == "option" && look + 5 < tokens.count && tokens[look + 1].text == "features" && tokens[look + 4].text == "=" {
+                _ = features.set("features." + tokens[look + 3].text, tokens[look + 5].text)
             }
 
             look += 1
@@ -635,19 +654,20 @@ struct ProtoParser {
                 parseExtensionRanges(&message)
             } else if take("extend") {
                 parseExtend(message.fullName, message.sablePath, message.name, features, &message.messages)
-            } else if take("map") {
+            } else if isAt("map") && isNext("<") {
                 let line = current.line
+                expect("map")
                 expect("<")
                 let key = ident()
                 expect(",")
-                let value = ident()
+                let value = typeName()
                 expect(">")
                 var field = parseFieldRest("repeated", "map", line, features)
                 field.keyType = key
                 field.valueType = value
                 field.delimited = false
                 message.fields.append(field)
-            } else if file.syntax == "editions" && (take("export") || take("local")) {
+            } else if takeVisibility() {
                 continue
             } else {
                 let label = parseLabel()
@@ -736,7 +756,7 @@ struct ProtoParser {
     /// `extend Message { fields }`: each field an extension of the message,
     /// declared in the scope.
     mutating fn parseExtend(_ scope: String, _ sableScope: String, _ scopeName: String, _ features: ProtoFeatures, _ nested: inout ProtoMessageSyntax[]) {
-        let extendee = ident()
+        let extendee = typeName()
         expect("{")
         while !take("}") && problem == none {
             if current.kind == "end" {
@@ -775,7 +795,7 @@ struct ProtoParser {
 
     mutating fn parseField(_ label: String, _ features: ProtoFeatures) -> ProtoFieldSyntax {
         let line = current.line
-        let type = ident()
+        let type = typeName()
         return parseFieldRest(label, type, line, features)
     }
 
@@ -905,12 +925,12 @@ struct ProtoParser {
             let method = ident()
             expect("(")
             let clientStreaming = take("stream")
-            let input = ident()
+            let input = typeName()
             expect(")")
             expect("returns")
             expect("(")
             let serverStreaming = take("stream")
-            let output = ident()
+            let output = typeName()
             expect(")")
             if take("{") {
                 while !take("}") && problem == none {

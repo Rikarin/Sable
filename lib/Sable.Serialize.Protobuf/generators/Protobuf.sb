@@ -134,10 +134,13 @@ fn read(_ text: String, _ path: String, _ name: String, _ pkg: Package, _ declar
     }
 
     var file = parser.file
+    // A language's own features (`features.(pb.go).x`) are passed over, and
+    // so are the files that declare them.
+    file.imports = file.imports.filter { !protoFeatureFiles.contains($0) }
     file.name = name
     file.isLibrary = protoLibraryFiles.contains(path)
     files.append(file)
-    for imported in parser.file.imports {
+    for imported in file.imports {
         if let text = protoWellKnownFile(imported) {
             if !read(text, imported, imported, pkg, declaration, &files, &output) {
                 return false
@@ -499,7 +502,7 @@ struct ProtoTypes {
             }
 
             let resolved = message.fields[i]
-            if resolved.kind == "message" && field.type != "map" && field.label != "repeated" {
+            if resolved.kind == "message" && !field.isMap && field.label != "repeated" {
                 holds.append((message.fullName, resolved.fullType, field.number, !field.oneof.isEmpty))
             }
         }
@@ -512,7 +515,7 @@ struct ProtoTypes {
     /// A field's type found: a scalar's, or a message's or an enum's in
     /// the scope; whether it was.
     fn resolveField(_ field: inout ProtoFieldSyntax, _ scope: String, _ file: ProtoFileSyntax, _ problems: inout String[]) -> Bool {
-        let isMap = field.type == "map"
+        let isMap = field.isMap
         if isMap {
             if scalar(field.keyType) == none || field.keyType == "double" || field.keyType == "float" || field.keyType == "bytes" {
                 problems.append("\(file.path):\(field.line): a map's key is an integer, a bool or a string, not '\(field.keyType)'")
@@ -691,7 +694,7 @@ fn messagesFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: Strin
 fn writeRegistrations(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ namespace: String) {
     t.appendLine("        registry.add(\(namespace).\(message.sablePath).protoDescriptor)")
     for field in message.fields {
-        if field.type == "map" {
+        if field.isMap {
             t.appendLine("        registry.add(\(mapEntryDescriptor(message, field)))")
         }
     }
@@ -730,7 +733,7 @@ fn propertyName(_ field: ProtoFieldSyntax) -> String {
 
 /// The Sable type of a single value of the field (a map's value's).
 fn valueType(_ field: ProtoFieldSyntax) -> String {
-    let type = field.type == "map" ? field.valueType : field.type
+    let type = field.isMap ? field.valueType : field.type
     if let s = scalar(type) {
         return s.sable
     }
@@ -744,7 +747,7 @@ fn hasPresence(_ field: ProtoFieldSyntax) -> Bool {
 }
 
 fn isPacked(_ field: ProtoFieldSyntax) -> Bool {
-    if field.label != "repeated" || field.type == "map" || field.kind == "message" {
+    if field.label != "repeated" || field.isMap || field.kind == "message" {
         return false
     }
 
@@ -858,7 +861,7 @@ fn boxName(_ field: ProtoFieldSyntax) -> String {
 }
 
 fn propertyType(_ field: ProtoFieldSyntax) -> String {
-    if field.type == "map" {
+    if field.isMap {
         return "[\(scalar(field.keyType)!.sable): \(valueType(field))]"
     }
 
@@ -870,7 +873,7 @@ fn propertyType(_ field: ProtoFieldSyntax) -> String {
 }
 
 fn propertyZero(_ field: ProtoFieldSyntax) -> String {
-    if field.type == "map" {
+    if field.isMap {
         return "[:]"
     }
 
@@ -891,7 +894,7 @@ fn propertyZero(_ field: ProtoFieldSyntax) -> String {
 
 fn fieldDescriptor(_ message: ProtoMessageSyntax, _ field: ProtoFieldSyntax) -> String {
     var text = "ProtoField(number: \(field.number), name: \(literal(field.name)), type: "
-    if field.type == "map" {
+    if field.isMap {
         text += ".Message, typeName: \(literal(mapEntryName(message, field))), isRepeated: true"
     } else if let s = scalar(field.type) {
         text += ".\(s.fieldType)"
@@ -899,7 +902,7 @@ fn fieldDescriptor(_ message: ProtoMessageSyntax, _ field: ProtoFieldSyntax) -> 
         text += (field.kind == "enum" ? ".Enum" : field.delimited ? ".Group" : ".Message") + ", typeName: \(literal(field.fullType))"
     }
 
-    if field.label == "repeated" && field.type != "map" {
+    if field.label == "repeated" && !field.isMap {
         text += ", isRepeated: true"
     }
 
@@ -924,7 +927,7 @@ fn fieldDescriptor(_ message: ProtoMessageSyntax, _ field: ProtoFieldSyntax) -> 
 
 /// The statement that writes the value `v` of the field with its tag.
 fn writeValue(_ field: ProtoFieldSyntax, _ number: Int, _ v: String) -> String {
-    let type = field.type == "map" ? field.valueType : field.type
+    let type = field.isMap ? field.valueType : field.type
     if let s = scalar(type) {
         return "writer.write\(s.method)(\(number), \(v))"
     }
@@ -955,7 +958,7 @@ fn tagSize(_ number: Int) -> Int {
 /// The expression for how many bytes one value `v` of the type (a map's
 /// value's for a map) takes, its tag not.
 fn valueSize(_ field: ProtoFieldSyntax, _ v: String) -> String {
-    let type = field.type == "map" ? field.valueType : field.type
+    let type = field.isMap ? field.valueType : field.type
     if let s = scalar(type) {
         if s.method == "String" {
             return "ProtoWriter.lengthDelimitedSize(\(v).utf8Count)"
@@ -1002,7 +1005,7 @@ fn writeSize(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ acc
     for field in message.fields {
         let name = "self." + propertyName(field)
         // A group's end tag is its start's size.
-        let tag = field.delimited && field.type != "map" ? 2 * tagSize(field.number) : tagSize(field.number)
+        let tag = field.delimited && !field.isMap ? 2 * tagSize(field.number) : tagSize(field.number)
         if !field.oneof.isEmpty {
             if doneOneofs.contains(field.oneof) {
                 continue
@@ -1020,9 +1023,10 @@ fn writeSize(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ acc
 
             t.appendLine("\(i)        }")
             t.appendLine("\(i)    }")
-        } else if field.type == "map" {
+        } else if field.isMap {
             var keyField = field
             keyField.type = field.keyType
+            keyField.keyType = ""
             keyField.kind = "scalar"
             t.appendLine("\(i)    for (k, v) in \(name) {")
             t.appendLine("\(i)        size += \(tag) + ProtoWriter.lengthDelimitedSize(1 + \(valueSize(keyField, "k")) + 1 + \(valueSize(field, "v")))")
@@ -1115,7 +1119,7 @@ fn writeSerialize(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, 
             continue
         }
 
-        if field.type == "map" {
+        if field.isMap {
             let key = scalar(field.keyType)!
             t.appendLine("\(i)    for (k, v) in \(name) {")
             t.appendLine("\(i)        writer.beginLengthDelimited(\(field.number))")
@@ -1198,7 +1202,7 @@ fn writeMerge(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ ac
     for field in message.fields {
         let name = "self." + propertyName(field)
         let n = field.number
-        if field.type == "map" {
+        if field.isMap {
             let key = scalar(field.keyType)!
             t.appendLine("\(j)\(keyword) tag.field == \(n) && tag.wire == .LengthDelimited {")
             t.appendLine("\(j)    var entry = try reader.readMessage()")
@@ -1317,7 +1321,7 @@ fn jsonName(_ field: ProtoFieldSyntax) -> String {
 /// The statement that writes one value `v` of the type (a map's value's
 /// for a map) to `json`.
 fn jsonWrite(_ field: ProtoFieldSyntax, _ v: String) -> String {
-    let type = field.type == "map" ? field.valueType : field.type
+    let type = field.isMap ? field.valueType : field.type
     if let s = scalar(type) {
         return match s.proto {
             case "double"                      => "json.double(\(v))"
@@ -1365,7 +1369,7 @@ fn writeJsonWriting(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String
 
             t.appendLine("\(i)        }")
             t.appendLine("\(i)    }")
-        } else if field.type == "map" {
+        } else if field.isMap {
             t.appendLine("\(i)    if json.emitDefaults || !\(name).isEmpty {")
             t.appendLine("\(i)        \(key)")
             t.appendLine("\(i)        json.beginObject()")
@@ -1408,7 +1412,7 @@ fn writeJsonWriting(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String
 /// The expression that reads one value of the type (a map's value's for a
 /// map) from `input`; a message's is read by `jsonReadMessage`.
 fn jsonRead(_ field: ProtoFieldSyntax) -> String {
-    let type = field.type == "map" ? field.valueType : field.type
+    let type = field.isMap ? field.valueType : field.type
     if let s = scalar(type) {
         return match s.proto {
             case "double"                      => "try input.double()"
@@ -1531,7 +1535,7 @@ fn writeJsonReading(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String
             t.appendLine("\(m)\(given) |= \(oneofMask)")
         }
 
-        if field.type == "map" {
+        if field.isMap {
             t.appendLine("\(m)var map = \(name)")
             t.appendLine("\(m)try input.beginObject()")
             t.appendLine("\(m)while let k = try input.nextKey() {")
@@ -1981,7 +1985,7 @@ fn messageDescriptor(_ message: ProtoMessageSyntax, _ file: ProtoFileSyntax) -> 
     }
 
     for field in message.fields {
-        if field.type == "map" {
+        if field.isMap {
             var entry = DescriptorBytes()
             entry.string(1, upperCamel(field.name) + "Entry")
             var key = ProtoFieldSyntax(name: "key", number: 1, label: "", type: field.keyType)
@@ -2043,7 +2047,7 @@ fn fieldDescriptorProto(_ field: ProtoFieldSyntax, _ message: ProtoMessageSyntax
     d.int(3, field.number)
     let label = field.label == "repeated" ? 3 : (field.presence == "required" && file.syntax == "proto2" ? 2 : 1)
     d.int(4, label)
-    let isMap = field.type == "map"
+    let isMap = field.isMap
     if isMap {
         d.int(5, 11)
         d.string(6, "." + mapEntryName(message!, field))

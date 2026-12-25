@@ -179,3 +179,112 @@ fn theStreamsToo() throws {
     var reader = Bzip2Reader(MemoryStream(writer.inner.bytes))
     expect((try reader.readToEnd()) == bytes)
 }
+
+// Everything decompressed, given in pieces of so many bytes, and how many
+// blocks of raw memory that allocated.
+fn inPieces(_ packed: U8[], of size: Int, _ into: inout ByteBuffer) throws(CompressionError) -> Int {
+    let decoder = Bzip2Decoder()
+    Runtime.countMemory(true)
+    let before = Runtime.memoryStatistic(8)
+    var at = 0
+    while at < packed.count {
+        let end = at + size < packed.count ? at + size : packed.count
+        let step = try decoder.decompress(packed[at..<end], into: &into)
+        precondition(step.consumed == end - at)
+        at = end
+    }
+
+    let made = Runtime.memoryStatistic(8) - before
+    Runtime.countMemory(false)
+    expect(decoder.isFinished)
+    return made
+}
+
+// Bytes of every value, each less often than the one before, whose codes are
+// as short as one bit and longer than ten.
+fn unevenBytes(_ count: Int) -> U8[] {
+    var walk = Walk(5)
+    return (0..<count).map { _ in
+        var value = 0
+        while value < 255 && walk.next(16) > 1 {
+            value += walk.next(3)
+        }
+
+        return U8(value < 255 ? value : 255)
+    }
+}
+
+// A block was decoded from its start again at each piece (#3716), which made
+// each of its tables again, with a block of memory for each. Made once, they
+// take as many however the bytes come.
+@test(arguments: [1, 7, 1400, 8192])
+fn aBlockIsDecodedOnceHoweverItComes(_ size: Int) throws {
+    for bytes in [sample(0, 60_000), unevenBytes(120_000), sample(7, 40_000)] {
+        let packed = Bzip2.compress(bytes, level: 1)
+        var whole = ByteBuffer()
+        whole.reserveCapacity(2 * bytes.count)
+        var pieces = ByteBuffer()
+        pieces.reserveCapacity(2 * bytes.count)
+        let once = try inPieces(packed, of: packed.count, &whole)
+        let made = try inPieces(packed, of: size, &pieces)
+        expect(once > 0 && made == once, "\(made) allocations, and \(once) of it whole")
+        expect(whole.bytes == bytes && pieces.bytes == bytes)
+    }
+}
+
+@test
+fn aStreamMayBeCutAtAnyPlace() throws {
+    for kind in 0..<8 {
+        let bytes = kind == 1 ? unevenBytes(3000) : sample(kind, 700)
+        let packed = join(Bzip2.compress(bytes), Bzip2.compress(bytes, level: 1))
+        for cut in 0...packed.count {
+            let decoder = Bzip2Decoder()
+            var buffer = ByteBuffer()
+            let first = try decoder.decompress(packed[..<cut], into: &buffer)
+            let second = try decoder.decompress(packed[cut...], into: &buffer)
+            expect(first.consumed == cut && second.consumed == packed.count - cut && second.status == .Finished, "cut at \(cut)")
+            expect(buffer.bytes == join(bytes, bytes), "cut at \(cut)")
+        }
+    }
+}
+
+// What the bytes come to, given in pieces of so many: what is wrong with
+// them, where something is.
+fn problem(_ packed: U8[], of size: Int, _ into: inout ByteBuffer) -> CompressionError? {
+    let decoder = Bzip2Decoder()
+    var at = 0
+    while at < packed.count {
+        let end = at + size < packed.count ? at + size : packed.count
+        do {
+            let step = try decoder.decompress(packed[at..<end], into: &into)
+            if step.status == .Finished && step.consumed < end - at {
+                return none
+            }
+        } catch {
+            // The next call says the same.
+            expectThrows(error) { try decoder.decompress([0], into: &into) }
+            return error
+        }
+
+        at = end
+    }
+
+    return decoder.isFinished ? none : .Truncated
+}
+
+@test
+fn damageIsTheSameHoweverItComes() {
+    let packed = Bzip2.compress(unevenBytes(3000))
+    var failed = 0
+    for seed in 1...300 {
+        let changed = damaged(packed, seed: U64(seed))
+        var whole = ByteBuffer()
+        var pieces = ByteBuffer()
+        let expected = problem(changed, of: changed.count + 1, &whole)
+        expect(problem(changed, of: 1, &pieces) == expected, "seed \(seed)")
+        expect(whole.bytes == pieces.bytes, "seed \(seed)")
+        failed += expected == none ? 0 : 1
+    }
+
+    expect(failed > 250)
+}

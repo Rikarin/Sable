@@ -19,7 +19,7 @@ public final class Bzip2Decoder: Decompressor {
         /// Before a block's magic, or the end's.
         Magic
 
-        /// In a block, read once it all is there.
+        /// In a block, which keeps its place where the input ends.
         Block
 
         /// Giving a block out.
@@ -43,10 +43,6 @@ public final class Bzip2Decoder: Decompressor {
     var streamCrc: U32
     var hadStream: Bool
 
-    /// How many bytes a block is tried again with, once it was too few; and
-    /// whether there is no more to be had now.
-    var tryAt: Int
-    var isExhausted: Bool
     var totalRead: Int
     var totalWritten: Int
 
@@ -66,8 +62,6 @@ public final class Bzip2Decoder: Decompressor {
         maximumBlock = 0
         streamCrc = 0
         hadStream = false
-        tryAt = 0
-        isExhausted = false
         totalRead = 0
         totalWritten = 0
     }
@@ -118,16 +112,6 @@ public final class Bzip2Decoder: Decompressor {
 
             let taken = consumed < source.count ? input.fill(source, from: consumed) : 0
             if taken == 0 {
-                // A last try with what there is, of a block that waits for more.
-                if !isExhausted && stage == .Block {
-                    isExhausted = true
-                    let done = try self.step()
-                    isExhausted = false
-                    if done {
-                        continue
-                    }
-                }
-
                 let status = isFinished ? .Finished : CompressionStatus.NeedsInput
                 return CompressionProgress(consumed: consumed, produced: produced, status: status)
             }
@@ -199,7 +183,6 @@ public final class Bzip2Decoder: Decompressor {
 
             maximumBlock = level * 100_000
             input.position = at + 4
-            input.reserve(maximumBlock + maximumBlock / 4 + 65536)
         }
 
         bitOffset = 0
@@ -221,7 +204,7 @@ public final class Bzip2Decoder: Decompressor {
             let magic = high << 24 | low
             if magic == 0x3141_5926_5359 {
                 self.advance(to: reader.consumed)
-                tryAt = 0
+                blocks.begin()
                 stage = .Block
                 return true
             }
@@ -254,22 +237,13 @@ public final class Bzip2Decoder: Decompressor {
     }
 
     fn readBlock() throws(CompressionError) -> Bool {
-        if input.count < tryAt && !isExhausted && input.count < input.capacity {
-            return false
-        }
-
         unsafe {
             var reader = BzBits(input.position, end: input.end, skip: bitOffset)
-            if !(try blocks.decode(&reader, most: maximumBlock)) {
-                if input.count >= input.capacity {
-                    throw .Corrupt("a block longer than its level allows")
-                }
-
-                tryAt = input.count * 2
+            let done = try blocks.decode(&reader, most: maximumBlock)
+            self.advance(to: reader.consumed)
+            if !done {
                 return false
             }
-
-            self.advance(to: reader.consumed)
         }
 
         stage = .Emit

@@ -3,15 +3,56 @@ module Sable.IO.Compression
 /// A bzip2 block read, then given out a run at a time: its symbols decoded to
 /// the bytes of the transform, the transform undone, and the runs of RLE1
 /// written out again.
+///
+/// The bits may end anywhere: what is decoded is kept, and goes on where it
+/// was once there are more.
 final class Bzip2Blocks {
+    /// What of a block is read next.
+    enum Part {
+        Header
+        Selectors
+        Lengths
+        Symbols
+    }
+
     let tables: Bzip2Tables
 
     /// For each byte of the block, it in the low 8 bits and, once the
     /// transform is undone, the next one's place above them.
     var tt: Block
+
+    /// The bytes used, the one met last first, and at 'counts' how often each
+    /// byte is in the block.
     let mtf: Block
     let selectors: Block
     let seqToUnseq: Block
+
+    /// Where in the block the reading is, and what was wrong with it.
+    var part: Part
+    var failure: CompressionError?
+
+    /// How many bytes are used, tables there are, and selectors.
+    var used: Int
+    var groups: Int
+    var selectorCount: Int
+
+    /// The selectors read, and the tables' order after them.
+    var selector: Int
+    var order: U64
+
+    /// The table whose lengths are read, how many are, and the length the
+    /// next is told from; then the table symbols are read by.
+    var table: Int
+    var lengthsRead: Int
+    var length: Int
+
+    /// The bytes of the transform decoded, the group of 50 symbols and how
+    /// many of it are left, and the run being read.
+    var count: Int
+    var group: Int
+    var inGroup: Int
+    var runLength: Int
+    var runBit: Int
 
     /// The block's CRC as it says, and where its first byte is.
     var expectedCrc: U32
@@ -27,12 +68,30 @@ final class Bzip2Blocks {
     var run: Int
     var crc: U32
 
+    /// Where the counts are, eight bytes each.
+    var counts: Int => mtf.address &+ 320
+
     init() {
         tables = Bzip2Tables()
         tt = Block(count: 4 * 100_000)
-        mtf = Block(count: 256 + 64)
+        mtf = Block(count: 256 + 64 + 256 * 8)
         selectors = Block(count: 18002 + 64)
         seqToUnseq = Block(count: 256)
+        part = .Header
+        failure = none
+        used = 0
+        groups = 0
+        selectorCount = 0
+        selector = 0
+        order = 0
+        table = 0
+        lengthsRead = 0
+        length = 0
+        count = 0
+        group = 0
+        inGroup = 0
+        runLength = 0
+        runBit = 0
         expectedCrc = 0
         origin = 0
         place = 0
@@ -46,19 +105,46 @@ final class Bzip2Blocks {
     /// Whether everything of the block has been given out.
     var isDrained: Bool => left == 0 && repeats == 0
 
-    /// A block decoded, from just after its magic, of at most 'most' bytes:
-    /// false where the bits end first, with nothing read.
+    /// The block after the magic just read begun.
+    fn begin() {
+        part = .Header
+    }
+
+    /// More of a block decoded, from just after its magic, of at most 'most'
+    /// bytes: whether that was all of it, and where not, the bits have ended,
+    /// and the reader is where to go on from with more. What is wrong with the
+    /// block is thrown again by every call after.
     unsafe fn decode(_ reader: inout BzBits, most: Int) throws(CompressionError) -> Bool {
-        if tt.count < 4 * most {
-            tt = Block(count: 4 * most)
+        if let failure = failure {
+            throw failure
         }
 
-        expectedCrc = (reader.read(16) << 16 | reader.read(16)) unchecked as U32
-        if reader.read(1) != 0 {
-            if reader.isShort {
+        do {
+            if part == .Header && !(try self.readHeader(&reader, most: most)) {
                 return false
             }
 
+            if part == .Selectors && !(try self.readSelectors(&reader)) {
+                return false
+            }
+
+            if part == .Lengths && !(try self.readTables(&reader)) {
+                return false
+            }
+
+            return try self.readSymbols(&reader, most: most)
+        } catch {
+            failure = error
+            throw error
+        }
+    }
+
+    /// What comes before the selectors, of 44 bytes at most: read from its
+    /// start again where it is not all there.
+    unsafe fn readHeader(_ reader: inout BzBits, most: Int) throws(CompressionError) -> Bool {
+        let start = reader
+        expectedCrc = (reader.read(16) << 16 | reader.read(16)) unchecked as U32
+        if reader.read(1) != 0 && !reader.isShort {
             throw .Corrupt("a randomised block, which bzip2 has not written since 0.9.5")
         }
 
@@ -66,7 +152,7 @@ final class Bzip2Blocks {
 
         // Which bytes are used, in 16 ranges of 16.
         let ranges = reader.read(16)
-        var used = 0
+        used = 0
         var range = 0
         while range < 16 {
             if (ranges >> (15 &- range) & 1) != 0 {
@@ -85,19 +171,15 @@ final class Bzip2Blocks {
             range = range &+ 1
         }
 
+        groups = reader.read(3)
+        selectorCount = reader.read(15)
         if reader.isShort {
+            reader = start
             return false
         }
 
         if used == 0 {
             throw .Corrupt("a block that uses no byte")
-        }
-
-        let alphabet = used &+ 2
-        let groups = reader.read(3)
-        let selectorCount = reader.read(15)
-        if reader.isShort {
-            return false
         }
 
         if groups < 2 || groups > 6 {
@@ -108,113 +190,151 @@ final class Bzip2Blocks {
             throw .Corrupt("a block of no selectors")
         }
 
-        // The selectors, moved to the front and written in unary.
-        var order: U64 = 0x0504_0302_0100
-        var s = 0
-        while s < selectorCount {
-            var j = 0
-            while reader.read(1) == 1 {
-                j = j &+ 1
-                if j >= groups {
-                    if reader.isShort {
-                        return false
-                    }
-
-                    throw .Corrupt("a selector of no table")
-                }
-            }
-
-            let shift = (8 &* j) unchecked as U64
-            let chosen = order >> shift & 0xFF
-            let below = order & ((1 << shift) &- 1)
-            order = (order & ~((1 << (shift &+ 8)) &- 1)) | below << 8 | chosen
-            if s < 18002 {
-                store8(chosen unchecked as Int, selectors.address &+ s)
-            }
-
-            s = s &+ 1
+        if tt.count < 4 * most {
+            tt = Block(count: 4 * most)
         }
 
-        let selectorsUsed = selectorCount < 18002 ? selectorCount : 18001
-
-        // Each table's lengths, each from the one before.
-        var t = 0
-        while t < groups {
-            var current = reader.read(5)
-            var i = 0
-            while i < alphabet {
-                while true {
-                    if current < 1 || current > bzip2MaxCode {
-                        if reader.isShort {
-                            return false
-                        }
-
-                        throw .Corrupt("a code of \(current) bits")
-                    }
-
-                    if reader.read(1) == 0 {
-                        break
-                    }
-
-                    current = reader.read(1) == 0 ? current &+ 1 : current &- 1
-                }
-
-                store8(current, tables.lengths.address &+ 258 &* t &+ i)
-                i = i &+ 1
-            }
-
-            if reader.isShort {
-                return false
-            }
-
-            if !tables.make(t, alphabet: alphabet) {
-                throw .Corrupt("a table of more codes than there can be")
-            }
-
-            t = t &+ 1
-        }
-
-        // The symbols: runs of the first byte of the list, and others moved to
-        // the front of it.
         var i = 0
         while i < used {
             store8(i, mtf.address &+ i)
             i = i &+ 1
         }
 
-        let end = alphabet &- 1
-        let counts = Block(count: 256 * 8, zeroed: true)
+        fillBytes(counts, with: 0, 256 * 8)
+        order = 0x0504_0302_0100
+        selector = 0
+        table = 0
+        length = 0
+        lengthsRead = 0
+        count = 0
+        group = -1
+        inGroup = 0
+        runLength = 0
+        runBit = 0
+        part = .Selectors
+        return true
+    }
+
+    /// The selectors, moved to the front and written in unary.
+    unsafe fn readSelectors(_ reader: inout BzBits) throws(CompressionError) -> Bool {
+        while selector < selectorCount {
+            // At most as many ones as there are tables: those are there, as
+            // bits past the end are zeros.
+            let ones = reader.peek(6)
+            var j = 0
+            while j < 6 && (ones >> (5 &- j) & 1) == 1 {
+                j = j &+ 1
+            }
+
+            if j >= groups {
+                throw .Corrupt("a selector of no table")
+            }
+
+            reader.skip(j &+ 1)
+            if reader.isShort {
+                return false
+            }
+
+            let shift = (8 &* j) unchecked as U64
+            let chosen = order >> shift & 0xFF
+            let below = order & ((1 << shift) &- 1)
+            order = (order & ~((1 << (shift &+ 8)) &- 1)) | below << 8 | chosen
+            if selector < 18002 {
+                store8(chosen unchecked as Int, selectors.address &+ selector)
+            }
+
+            selector = selector &+ 1
+        }
+
+        part = .Lengths
+        return true
+    }
+
+    /// Each table's lengths, each from the one before.
+    unsafe fn readTables(_ reader: inout BzBits) throws(CompressionError) -> Bool {
+        let alphabet = used &+ 2
+        while table < groups {
+            // 0 is before the first of the table, being no length.
+            var current = length
+            if current == 0 {
+                current = reader.read(5)
+                if reader.isShort {
+                    return false
+                }
+            }
+
+            var i = lengthsRead
+            while i < alphabet {
+                if current < 1 || current > bzip2MaxCode {
+                    throw .Corrupt("a code of \(current) bits")
+                }
+
+                // A zero, or a one and which way it goes.
+                let step = reader.peek(2)
+                reader.skip(step < 2 ? 1 : 2)
+                if reader.isShort {
+                    length = current
+                    lengthsRead = i
+                    return false
+                }
+
+                if step < 2 {
+                    store8(current, tables.lengths.address &+ 258 &* table &+ i)
+                    i = i &+ 1
+                } else {
+                    current = step == 2 ? current &+ 1 : current &- 1
+                }
+            }
+
+            if !tables.make(table, alphabet: alphabet) {
+                throw .Corrupt("a table of more codes than there can be")
+            }
+
+            length = 0
+            lengthsRead = 0
+            table = table &+ 1
+        }
+
+        part = .Symbols
+        return true
+    }
+
+    /// The symbols: runs of the first byte of the list, and others moved to
+    /// the front of it. After the last, the transform undone.
+    unsafe fn readSymbols(_ reader: inout BzBits, most: Int) throws(CompressionError) -> Bool {
+        let end = used &+ 1
+        let selectorsUsed = selectorCount < 18002 ? selectorCount : 18001
+        let counts = self.counts
         let tt = self.tt.address
-        var count = 0
-        var group = -1
-        var inGroup = 0
-        var table = 0
-        var runLength = 0
-        var runBit = 0
+        var count = self.count
+        var group = self.group
+        var inGroup = self.inGroup
+        var table = self.table
+        var runLength = self.runLength
+        var runBit = self.runBit
         while true {
             if inGroup == 0 {
                 group = group &+ 1
                 if group >= selectorsUsed {
-                    if reader.isShort {
-                        return false
-                    }
-
                     throw .Corrupt("more symbols than selectors")
                 }
 
                 inGroup = 50
                 table = load8(selectors.address &+ group)
-                if table >= groups {
-                    throw .Corrupt("a selector of no table")
-                }
             }
 
-            inGroup = inGroup &- 1
             let symbol = tables.decode(table, &reader)
-            if reader.isShort {
+            if reader.isShort || symbol < 0 && reader.count < bzip2MaxCode {
+                self.count = count
+                self.group = group
+                self.inGroup = inGroup
+                self.table = table
+                self.runLength = runLength
+                self.runBit = runBit
                 return false
             }
 
+            inGroup = inGroup &- 1
             if symbol < 0 {
                 throw .Corrupt("bits that are no code")
             }
@@ -235,7 +355,7 @@ final class Bzip2Blocks {
                 }
 
                 let byte = load8(seqToUnseq.address &+ load8(mtf.address))
-                store64(load64(counts.address &+ 8 &* byte) &+ (runLength unchecked as U64), counts.address &+ 8 &* byte)
+                store64(load64(counts &+ 8 &* byte) &+ (runLength unchecked as U64), counts &+ 8 &* byte)
                 var k = 0
                 while k < runLength {
                     store32(byte unchecked as U32, tt &+ 4 &* (count &+ k))
@@ -260,7 +380,7 @@ final class Bzip2Blocks {
             copyBytes(from: mtf.address, to: mtf.address &+ 1, index)
             store8(front, mtf.address)
             let byte = load8(seqToUnseq.address &+ front)
-            store64(load64(counts.address &+ 8 &* byte) &+ 1, counts.address &+ 8 &* byte)
+            store64(load64(counts &+ 8 &* byte) &+ 1, counts &+ 8 &* byte)
             store32(byte unchecked as U32, tt &+ 4 &* count)
             count = count &+ 1
         }
@@ -273,16 +393,16 @@ final class Bzip2Blocks {
         var start = 0
         var b = 0
         while b < 256 {
-            let n = load64(counts.address &+ 8 &* b)
-            store64(start unchecked as U64, counts.address &+ 8 &* b)
+            let n = load64(counts &+ 8 &* b)
+            store64(start unchecked as U64, counts &+ 8 &* b)
             start = start &+ (n unchecked as Int)
             b = b &+ 1
         }
 
-        i = 0
+        var i = 0
         while i < count {
             let byte = (load32(tt &+ 4 &* i) & 0xFF) unchecked as Int
-            let slot = counts.address &+ 8 &* byte
+            let slot = counts &+ 8 &* byte
             let to = load64(slot) unchecked as Int
             store64((to &+ 1) unchecked as U64, slot)
             store32(load32(tt &+ 4 &* to) | (i unchecked as U32) << 8, tt &+ 4 &* to)

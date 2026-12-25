@@ -3984,7 +3984,9 @@ Every type is `Parsable` as ISO 8601 (calendar, ordinal and week dates,
 basic and extended, reduced times with a fraction on the last part,
 24:00), and `ZonedDateTime` as RFC 9557 (`...+01:00[Europe/Prague]`): an
 offset the zone has not is refused, while `Z` and `-00:00` say that the
-local offset is not known, and the zone gives it.
+local offset is not known, and the zone gives it. The brackets may hold an
+offset (`[+05:30]`, a fixed zone) and, beyond RFC 9557, a POSIX rule, so that
+`parse` reads what `toString()` writes for any zone.
 
 ### The file system
 

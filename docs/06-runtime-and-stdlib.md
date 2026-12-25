@@ -324,7 +324,9 @@ accessors.
   declared, in an extension that holds for every instance, and every
   protocol those refine — by a protocol descriptor, `@"sable.protocol.M.P"`,
   which each unit makes and the linker keeps one of. A superclass's
-  conformances are in the superclass's records.
+  conformances are in the superclass's records; a class has its own too of
+  those to a protocol with a static requirement or an initializer, or one that
+  gives a `Self`, whose witnesses are of the class they are made for.
 - **The registry** is the records themselves, found from a value's
   metadata, with nothing built as the program starts (but the tables of a program built in units, below):
   `sable_type_conformance(type, protocol)` returns the record of the type's

@@ -4,6 +4,9 @@
 #if defined(__APPLE__)
 #if !SABLE_IOS
 #include <libproc.h>
+#ifndef SZOMB
+#define SZOMB 5 // sys/proc.h's: ended, and not yet reaped
+#endif
 #endif
 #else
 #include <sys/syscall.h>
@@ -719,16 +722,30 @@ static void process_wait(const PlatformProcess *process) {
 #if defined(__APPLE__)
     // macOS's waitid is not to be relied on to leave a child unreaped; its
     // kqueue says when one has ended, and that one already has (ESRCH).
-    int queue = kqueue();
-    if (queue >= 0) {
-        fcntl(queue, F_SETFD, FD_CLOEXEC);
-        struct kevent ended, reported;
-        EV_SET(&ended, (uintptr_t)process->id, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
-        while (kevent(queue, &ended, 1, &reported, 1, NULL) < 0 && errno == EINTR) {
+    int queue;
+    while ((queue = kqueue()) < 0) {
+#if !SABLE_IOS
+        // The program may open no more descriptors: asked now and then
+        // instead. To return would have the child reaped, under its lock,
+        // before it has ended, and no signal could end it (#3066). One that
+        // has ended is not found, or is a zombie.
+        struct proc_bsdshortinfo info;
+        if (proc_pidinfo((int)process->id, PROC_PIDT_SHORTBSDINFO, 0, &info, sizeof info) != (int)sizeof info || info.pbsi_status == SZOMB) {
+            return;
         }
+#endif
 
-        close(queue);
+        struct timespec pause = { 0, 10 * 1000 * 1000 };
+        nanosleep(&pause, NULL);
     }
+
+    fcntl(queue, F_SETFD, FD_CLOEXEC);
+    struct kevent ended, reported;
+    EV_SET(&ended, (uintptr_t)process->id, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+    while (kevent(queue, &ended, 1, &reported, 1, NULL) < 0 && errno == EINTR) {
+    }
+
+    close(queue);
 #else
     siginfo_t info;
     while (waitid(P_PID, (id_t)process->id, &info, WEXITED | WNOWAIT) < 0 && errno == EINTR) {
@@ -970,10 +987,6 @@ static PlatformPipe process_end(int64_t id) {
 #elif defined(__APPLE__)
 
 #include <mach/mach_time.h>
-
-#ifndef SZOMB
-#define SZOMB 5 // sys/proc.h's: ended, and not yet reaped
-#endif
 
 static int64_t apple_mark(const struct proc_bsdinfo *bsd) {
     return (int64_t)bsd->pbi_start_tvsec * 1000000000 + (int64_t)bsd->pbi_start_tvusec * 1000;

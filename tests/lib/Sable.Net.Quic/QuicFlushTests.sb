@@ -4,6 +4,9 @@ module QuicFlushTests
 // in any order: a stream is flushed once each byte was, and stays so.
 
 import QuicSupport
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
 import Sable.Net.Quic
 import Sable.Testing
 import Sable.Time
@@ -35,13 +38,13 @@ fn aSecondCopyAcknowledgedLateDoesNotHoldTheStream() throws {
         }
     }
 
-    expect(pair.client.isFlushed(id))
+    expect(try pair.client.isFlushed(id))
     try pair.client.write(id, pattern(1000))
     // Sent now, and then the delayed ACK waited for.
     pair.exchange()
     pair.advance(.seconds(5))
     expect(try pair.server.read(id, upTo: 10_000).count == 3000)
-    expect(pair.client.isFlushed(id), "not flushed")
+    expect(try pair.client.isFlushed(id), "not flushed")
 }
 
 @test
@@ -121,10 +124,90 @@ fn copiesAcknowledgedInAnyOrderAlwaysEndFlushed() throws {
         pair.exchange()
         pair.advance(.seconds(5))
         expect(pair.client.error == none, "\(pair.client.error:?)")
-        expect(pair.client.isFlushed(id), "not flushed")
+        expect(try pair.client.isFlushed(id), "not flushed")
         if written > 0 {
             got.append(contentsOf: try! pair.server.read(id, upTo: .max))
             expect(got == pattern(written))
         }
     }
+}
+
+/// A flush that waits for bytes that will not come says so (#3497).
+@test(arguments: ["stopped", "aborted", "stopped, then gone"], timeout: .seconds(60))
+fn aFlushOfAStreamCutShortThrows(_ how: String) async throws {
+    let identity = QuicTestIdentity()
+    // None of it is read, so no more than this can come.
+    var serverOptions = identity.serverOptions()
+    serverOptions.connection.streamReceiveWindow = 100_000
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: serverOptions)
+    let accepting = Task.spawn { try! await listener.accept() }
+    let client = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: identity.clientOptions())
+    let server = await accepting.value
+    let stream = try await client.openStream(bidirectional: false)
+    try await stream.write(pattern(900_000))
+    stream.finishWriting()
+    if how == "aborted" {
+        stream.abortWrite(errorCode: 3)
+    } else {
+        (try await server.acceptStream()).abortRead(errorCode: 7)
+    }
+
+    for _ in 0..<(how == "stopped, then gone" ? 3 : 1) {
+        do {
+            try await stream.flush()
+            expect(false, "the flush returned")
+        } catch {
+            expect("\(error:?)".contains(how == "aborted" ? "a closed QUIC stream" : "Disconnected"), "\(error:?)")
+        }
+
+        expect(stream.error?.description() == (how == "aborted" ? QuicError.Closed : .StreamAborted(7)).description())
+        // The reset is acknowledged with what is sent after it.
+        let other = try await client.openStream(bidirectional: false)
+        try await other.write([1])
+        try await other.flush()
+    }
+
+    await client.close(errorCode: 0)
+    listener.close()
+}
+
+/// A stop that comes after all that was written takes nothing from it: the
+/// stream is flushed as before, whether or not it is over since.
+@test
+fn aStreamStoppedAfterAllOfItCameIsFlushed() throws {
+    var pair = QuicPair(QuicTestIdentity())
+    pair.advance(.seconds(1))
+    var stopped: Int[] = []
+    for cut in [false, true] {
+        let id = try require(pair.client.openStream(bidirectional: false))
+        stopped.append(id)
+        try pair.client.write(id, pattern(10))
+        pair.exchange()
+        pair.advance(.seconds(1))
+        expect(try pair.client.isFlushed(id))
+        pair.server.abortRead(require(pair.server.acceptStream()), errorCode: 7)
+        if cut {
+            // Written before the stop, which is on its way, is known of.
+            let stop = require(pair.server.poll(now: pair.now))
+            try pair.client.write(id, pattern(10))
+            pair.client.receive(stop, from: serverAddress, now: pair.now)
+        }
+
+        pair.exchange()
+        pair.advance(.seconds(1))
+    }
+
+    expect(pair.client.openStreamCount == 0)
+    expect(try pair.client.isFlushed(stopped[0]))
+    let error = expectThrows(QuicError.self) { () throws(QuicError) in _ = try pair.client.isFlushed(stopped[1]) }
+    expect(error?.code == 7)
+    // Nor does a write forget the stop with the stream (it said Closed).
+    for id in stopped {
+        let refused = expectThrows(QuicError.self) { () throws(QuicError) in try pair.client.write(id, [1]) }
+        expect(refused?.code == 7)
+    }
+
+    // Let go, nothing is kept of it.
+    pair.client.release(stopped[1], errorCode: 0)
+    expect(try pair.client.isFlushed(stopped[1]))
 }

@@ -538,6 +538,19 @@ fn aTextReaderReadsChunksOfItsOwnBuffer() throws {
     expect(try text.readToEnd() == "héllo wörld")
 }
 
+// What `read()` gives until it gives "".
+fn untilEmpty<R: Reader>(_ reader: inout TextReader<R>) -> String {
+    var all = ""
+    while true {
+        let text = try! reader.read()
+        if text.isEmpty {
+            return all
+        }
+
+        all += text
+    }
+}
+
 // What a line's chunk held past it is not passed over (#1638).
 @test
 fn aChunkAfterALineIsWhatFollowsIt() {
@@ -551,13 +564,7 @@ fn aChunkAfterALineIsWhatFollowsIt() {
             rest = rest.splitOnce("\n")?.1 ?? ""
         }
 
-        // A chunk may end within a character, and be of no text yet.
-        var got = ""
-        for _ in 0...text.utf8Bytes().count + 1 {
-            got += try! reader.read()
-        }
-
-        expect(got == rest)
+        expect(untilEmpty(&reader) == rest)
         expect(try! reader.readLine() == none && try! reader.readToEnd() == "")
     }
 
@@ -592,4 +599,41 @@ async fn oneEncodingServesManyTasks() {
     for task in tasks {
         expect(await task.value == 50)
     }
+}
+
+// "" is the end alone, not a chunk that ends no character or is only a byte
+// order mark (#3353).
+let pieceEncodings: (TextEncoding, String)[] = [
+    (.Utf8, "aé€😀z"),
+    (.Latin1, "aéz"),
+    (.Utf16LittleEndian, "aé€😀z"),
+    (.Utf16BigEndian, "aé€😀z"),
+    (.Utf32LittleEndian, "aé€😀z"),
+    (.Utf32BigEndian, "aé€😀z"),
+    (.codePage(.ShiftJis), "a日本z"),
+    (.codePage(.Gb18030), "a日😀z"),
+]
+
+@test(arguments: pieceEncodings)
+fn aTextReadAByteAtATimeIsEmptyOnlyAtItsEnd(_ encoding: TextEncoding, _ text: String) throws {
+    var writer = EncodingWriter(MemoryStream(), encoding: encoding)
+    try writer.write(text)
+    try writer.flush()
+    var plain = TextReader(trickle(writer.inner.bytes, [1]), encoding: encoding, detectingByteOrderMark: false)
+    expect(untilEmpty(&plain) == text)
+
+    // One cut short ends in U+FFFD, and then in "".
+    var short = writer.inner.bytes
+    short.append(contentsOf: short[0...])
+    short.removeLast()
+    var cut = TextReader(trickle(short, [1]), encoding: encoding, detectingByteOrderMark: false)
+    expect(untilEmpty(&cut).hasPrefix(text))
+}
+
+@test
+fn aChunkOfAByteOrderMarkAloneIsNotTheEnd() {
+    var wide = TextReader(trickle([0xFF, 0xFE, 0, 0, 0x69, 0, 0, 0], [4]))
+    expect(try! wide.read() == "i" && try! wide.read() == "")
+    var empty = TextReader(MemoryStream([0xFF, 0xFE]))
+    expect(try! empty.read() == "")
 }

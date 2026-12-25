@@ -817,3 +817,101 @@ fn theLimitOfErrorsIsExact() throws {
     schemas.maxErrorBytes = 0
     expect(try schemas.validate(text).count == 2 && schemas.validate("<a/>").isEmpty)
 }
+
+// ---- Definitions that refer to many others (#3627) -----------------------------
+
+// A named group is made once, and what holds it shares its particles.
+@test
+fn aGroupIsMadeOnce() throws {
+    let block = "<xs:group name='block'><xs:choice><xs:element name='div'><xs:complexType><xs:group ref='block' minOccurs='0'/></xs:complexType></xs:element></xs:choice></xs:group>"
+    let set = schemaOf(block + "<xs:element name='doc'><xs:complexType><xs:group ref='block'/></xs:complexType></xs:element>")
+    assertEqual(verdict(set, "<doc><div><div/></div></doc>"), "ok")
+    expect(verdict(set, "<doc><div><p/></div></doc>") != "ok")
+
+    // Made for each reference, the last of these would be made 2^40 times.
+    var body = "<xs:group name='g0'><xs:sequence><xs:element name='x'/></xs:sequence></xs:group><xs:attributeGroup name='a0'><xs:attribute name='k'/><xs:anyAttribute namespace='urn:a' processContents='skip'/></xs:attributeGroup>"
+    for i in 1...40 {
+        body += "<xs:group name='g\(i)'><xs:sequence><xs:group ref='g\(i - 1)'/><xs:group ref='g\(i - 1)'/></xs:sequence></xs:group>"
+        body += "<xs:attributeGroup name='a\(i)'><xs:attributeGroup ref='a\(i - 1)'/><xs:attributeGroup ref='a\(i - 1)'/></xs:attributeGroup>"
+    }
+
+    let twice = schemaOf(body + "<xs:element name='doc'><xs:complexType><xs:group ref='g40'/></xs:complexType></xs:element><xs:element name='few'><xs:complexType><xs:group ref='g3'/><xs:attributeGroup ref='a40'/></xs:complexType></xs:element>")
+    try twice.compile()
+    assertEqual(verdict(twice, "<few xmlns:a='urn:a' a:b='1' k='2'>" + "<x/>".repeated(8) + "</few>"), "ok")
+    assertEqual(verdict(twice, "<few z='1'>" + "<x/>".repeated(8) + "</few>"), "/few/@z: the attribute z is not allowed")
+    assertEqual(verdict(twice, "<doc/>"), "error a content model of more states than 100000")
+}
+
+// Definitions that each refer to the one after, so many of them, the
+// first that of the element 'doc'.
+fn chained(_ kind: String, _ count: Int, reversed: Bool = false) -> String {
+    var all = ["<xs:element name='doc' type='t0'/>"]
+    let isGroup = kind == "group" || kind == "attributeGroup"
+    if isGroup {
+        all[0] = "<xs:element name='doc'><xs:complexType><xs:\(kind) ref='t0'/></xs:complexType></xs:element>"
+    }
+
+    for i in 0..<count {
+        let next = "t\(i + 1)"
+        all.append(match kind {
+            case "group"          => "<xs:group name='t\(i)'><xs:sequence><xs:group ref='\(next)'/></xs:sequence></xs:group><xs:complexType name='c\(i)'><xs:group ref='t\(i)'/></xs:complexType>"
+            case "attributeGroup" => "<xs:attributeGroup name='t\(i)'><xs:attributeGroup ref='\(next)'/></xs:attributeGroup><xs:complexType name='c\(i)'><xs:attributeGroup ref='t\(i)'/></xs:complexType>"
+            case "union"          => "<xs:simpleType name='t\(i)'><xs:union memberTypes='\(next)'/></xs:simpleType>"
+            case "extension"      => "<xs:complexType name='t\(i)'><xs:complexContent><xs:extension base='\(next)'><xs:sequence/></xs:extension></xs:complexContent></xs:complexType>"
+            case "head"           => "<xs:element name='t\(i)' substitutionGroup='\(next)'/>"
+            default               => "<xs:complexType name='t\(i)'><xs:sequence><xs:element name='e' type='\(next)' minOccurs='0'/></xs:sequence></xs:complexType>"
+        })
+    }
+
+    let end = "t\(count)"
+    all.append(match kind {
+        case "group"          => "<xs:group name='\(end)'><xs:sequence/></xs:group>"
+        case "attributeGroup" => "<xs:attributeGroup name='\(end)'/>"
+        case "union"          => "<xs:simpleType name='\(end)'><xs:restriction base='xs:token'/></xs:simpleType>"
+        case "head"           => "<xs:element name='\(end)' type='xs:token'/>"
+        default               => "<xs:complexType name='\(end)'/>"
+    })
+
+    if kind == "head" {
+        all[0] = "<xs:element name='doc'><xs:complexType><xs:sequence><xs:element ref='\(end)' minOccurs='0'/></xs:sequence></xs:complexType></xs:element>"
+    }
+
+    if reversed {
+        all.reverse()
+    }
+
+    return all.joined(separator: "")
+}
+
+// However many there are, in either order, it is an answer or an error: a
+// stack overflow ended the program.
+@test(arguments: [
+    ("group", "nested deeper than 4000", "is reached through more than 1000 others"),
+    ("attributeGroup", "ok", "is reached through more than 1000 others"),
+    ("union", "nested deeper than 1000", "is reached through more than 1000 others"),
+    ("extension", "derives from more than 1000 others", "derives from more than 1000 others"),
+    ("element", "ok", "ok"),
+    ("head", "ok", "ok"),
+])
+fn aLongChainOfDefinitionsEndsNoProgram(_ kind: String, _ reversed: String, _ forward: String) {
+    assertEqual(verdict(schemaOf(chained(kind, 900)), "<doc/>"), "ok")
+    let backwards = verdict(schemaOf(chained(kind, 12000, reversed: true)), "<doc/>")
+    expect(backwards.contains(reversed), backwards)
+    let forwards = verdict(schemaOf(chained(kind, 12000)), "<doc/>")
+    expect(forwards.contains(forward), forwards)
+}
+
+@test
+fn anElementMayHaveTheTypeOfADistantHead() {
+    let set = schemaOf(chained("head", 3000))
+    assertEqual(verdict(set, "<doc><t0>x</t0></doc>"), "ok")
+    assertEqual(verdict(set, "<doc><t0><e/></t0></doc>"), "/doc/t0: <t0> may hold only text")
+}
+
+// Nothing, two billion times, is nothing.
+@test
+fn anEmptyGroupMayBeThereAnyNumberOfTimes() {
+    let set = schemaOf("<xs:element name='doc'><xs:complexType><xs:sequence minOccurs='1000000000' maxOccurs='2000000000'/></xs:complexType></xs:element>")
+    assertEqual(verdict(set, "<doc/>"), "ok")
+    expect(verdict(set, "<doc><x/></doc>") != "ok")
+}

@@ -5633,6 +5633,12 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   and HTTP/3. It is empty only where an HTTP/1.1 `Host` is, or HTTP/1.0
   has none. A CONNECT names a port. Which hosts are the application's is
   `HostFilteringMiddleware`'s to say.
+- **Schemes.** A request's `scheme` is its connection's, "https" over TLS
+  and QUIC, else "http". One whose `:scheme` says another is malformed, and
+  its stream reset, unless `HttpServerOptions.allowsOtherSchemes`, for a
+  proxy that ends TLS and passes its client's on: `scheme` is then still
+  the connection's, until `ForwardedHeadersMiddleware` reads what a known
+  proxy says.
 - **Paths.** A request's `path` has no dot segments, over any version:
   "." and ".." are removed as RFC 3986 §5.2.4 says, written plainly or as
   "%2E", before the request is routed, as ASP.NET Core's servers do; a

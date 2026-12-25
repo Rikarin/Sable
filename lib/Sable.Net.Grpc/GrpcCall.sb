@@ -33,6 +33,25 @@ struct GrpcCallState {
     /// What records the call until it ends, where something does.
     var record: GrpcClientRecord? = none
 
+    /// How long the end of a gRPC-Web response is waited for once its
+    /// trailers have come, and how many bytes before it are passed over: a
+    /// server that sends more, or nothing, has its connection closed.
+    static var longestEnd: Duration => .milliseconds(500)
+    static var mostPastTrailers: Int => 65536
+
+    /// The body read to its end, if that is near.
+    static fn readOut(_ body: HttpBody) async throws(IoError) {
+        var left = mostPastTrailers
+        while left > 0 {
+            let got = try await body.read(upTo: left).count
+            if got == 0 {
+                return
+            }
+
+            left -= got
+        }
+    }
+
     /// What a wait throws that ended as its task was cancelled, the call
     /// not.
     static var waitCancelled: GrpcStatus => GrpcStatus(.cancelled, "the task was cancelled while it waited")
@@ -398,8 +417,10 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     }
 
     /// The call ended with the status, if it had not ended: its stream
-    /// let go, its deadline with it.
-    fn end(_ given: GrpcStatus) {
+    /// let go, its deadline with it. With `isOver` the server has said the
+    /// status in the response, which is read to its end after (`readOut`)
+    /// rather than closed.
+    fn end(_ given: GrpcStatus, isOver: Bool = false) {
         // What fails once the deadline has passed (the server's reset of
         // the stream at its own) fails for the deadline.
         var status = given
@@ -453,12 +474,32 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
         }
 
         if let head = response {
-            if status.code != .ok {
+            if status.code != .ok && !isOver {
                 head.body.close()
             }
         } else {
             sending?.cancel()
         }
+    }
+
+    /// The call ended with the status the server gave in its response.
+    /// Over HTTP/1.1, which gRPC-Web may be over, a connection is used
+    /// again only once the body has been read to its end, which comes after
+    /// the frame of trailers: that is read then.
+    fn endAsSaid(_ status: GrpcStatus, _ response: HttpResponse) async {
+        if web == none {
+            end(status)
+            return
+        }
+
+        end(status, isOver: true)
+        // Read by this task alone, which waits for it.
+        let body = unsafe { response.body }
+        unsafe {
+            try? await withTimeout(GrpcCallState.longestEnd) { try await GrpcCallState.readOut(body) }
+        }
+
+        body.close()
     }
 
     /// The message sent; once the call has ended, its status is thrown
@@ -645,7 +686,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
 
             // A trailers-only response: its status in its head.
             if let only = GrpcStatus.of(fields: response.headers) {
-                end(only)
+                await endAsSaid(only, response)
                 return try ended(only)
             }
 
@@ -706,7 +747,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
         }
 
         let given = GrpcStatus.of(fields: reader.trailers ?? response.body.trailers) ?? GrpcStatus(.internalError, "the response ended with no status")
-        end(given)
+        await endAsSaid(given, response)
         return try ended(state.withLock { $0.status } ?? given)
     }
 }

@@ -447,6 +447,9 @@ struct ProtoType {
     /// The numbers its extensions may have.
     var extensionRanges: (Int, Int)[] = []
 
+    /// Whether it is an enum that takes numbers it does not name.
+    var isOpen: Bool = false
+
     /// Where it is in `ProtoTypes.all`.
     var index: Int = -1
 }
@@ -631,7 +634,7 @@ struct ProtoTypes {
         generated[message.sable] = true
         // What the generated message has of its own, and the library's
         // functions it calls.
-        var names = FreeNames(["debugDescription", "init", "protoDescriptor", "protoRegistry", "protoRemovingField", "protoZigZag", "unknownFields"])
+        var names = FreeNames(["debugDescription", "init", "protoDescriptor", "protoMembers", "protoRegistry", "protoRemovingField", "protoZigZag", "unknownFields"])
         for i in 0..<message.messages.count {
             name(&message.messages[i], message.sablePath, &names)
         }
@@ -674,7 +677,7 @@ struct ProtoTypes {
         enumeration.sable = around.take(enumeration.name)
         enumeration.sablePath = outer.isEmpty ? escaped(enumeration.sable) : outer + "." + escaped(enumeration.sable)
         generated[enumeration.sable] = true
-        var names = FreeNames(["Self", "debugDescription", "hash", "init", "name", "protoDescriptor", "rawValue", "self"])
+        var names = FreeNames(["Self", "debugDescription", "hash", "init", "name", "protoDescriptor", "protoMembers", "rawValue", "self"])
         let prefix = enumValuePrefix(enumeration.name)
         for i in 0..<enumeration.values.count {
             enumeration.values[i].property = escaped(names.take(enumValueName(enumeration.values[i].name, prefix)))
@@ -784,7 +787,7 @@ struct ProtoTypes {
 
         for enumeration in file.enums {
             let sable = file.isLibrary ? protoLibraryType(enumeration.fullName) : root + "." + enumeration.sablePath
-            add(ProtoType(fullName: enumeration.fullName, sable: sable, isEnum: true))
+            add(ProtoType(fullName: enumeration.fullName, sable: sable, isEnum: true, isOpen: enumeration.isOpen))
         }
     }
 
@@ -797,7 +800,7 @@ struct ProtoTypes {
 
         for enumeration in message.enums {
             let inner = isLibrary ? protoLibraryType(enumeration.fullName) : root + "." + enumeration.sablePath
-            add(ProtoType(fullName: enumeration.fullName, sable: inner, isEnum: true))
+            add(ProtoType(fullName: enumeration.fullName, sable: inner, isEnum: true, isOpen: enumeration.isOpen))
         }
     }
 
@@ -853,6 +856,12 @@ struct ProtoTypes {
             }
 
             file.extensions[i].extendeeFull = extendee.fullName
+            checkFeatures(file.extensions[i].field, true, file, &problems)
+            if file.syntax == "proto3" && !(extendee.fullName.hasPrefix("google.protobuf.") && extendee.fullName.hasSuffix("Options")) {
+                problems.append("\(file.path):\(line): a file of proto3 extends the options of google/protobuf/descriptor.proto alone, not '\(extendee.fullName)'")
+                continue
+            }
+
             if extendee.sable.isEmpty {
                 // A custom option: what it says is not generated.
                 continue
@@ -939,6 +948,7 @@ struct ProtoTypes {
             }
 
             let resolved = message.fields[i]
+            checkFeatures(resolved, false, file, &problems)
             if resolved.kind == "message" && !field.isMap && field.label != "repeated" {
                 holds[holder].append(resolved.typeIndex)
             }
@@ -980,8 +990,54 @@ struct ProtoTypes {
             }
         }
 
+        if let allows = enumeration.given.flag("allow_alias") {
+            if !allows {
+                problems.append("\(file.path):\(enumeration.line): 'allow_alias = false' of '\(enumeration.name)' says nothing")
+            } else if numbers.sorted.count == enumeration.values.count {
+                problems.append("\(file.path):\(enumeration.line): '\(enumeration.name)' says 'allow_alias', and no two of its values have one number")
+            }
+        }
+
         if enumeration.isOpen && enumeration.values[0].number != 0 {
             problems.append("\(file.path):\(enumeration.values[0].line): the first value of '\(enumeration.name)' is \(enumeration.values[0].number), and that of an open enum is 0")
+        }
+    }
+
+    /// What protoc refuses of the field's features and `packed`, now that
+    /// its type is known.
+    fn checkFeatures(_ field: ProtoFieldSyntax, _ isExtension: Bool, _ file: ProtoFileSyntax, _ problems: inout String[]) {
+        let isRepeated = field.label == "repeated"
+        let isPackable = isRepeated && !field.isMap && field.kind != "message" && field.type != "string" && field.type != "bytes"
+        var wrong: String? = none
+        if file.syntax == "proto3" && field.kind == "enum" && !all[field.typeIndex].isOpen {
+            wrong = "'\(field.fullType)' is a closed enum, which a field of proto3 is not of"
+        } else if field.packedGiven == true && !isPackable {
+            wrong = "'packed' is an option of repeated numbers, bools and enums"
+        } else if file.syntax == "editions" {
+            let presence = field.given.feature(1)
+            if presence != none && !field.oneof.isEmpty {
+                wrong = "a field of a oneof has presence, and gives no 'field_presence'"
+            } else if presence != none && isRepeated {
+                wrong = "a repeated field or a map has no presence, and gives no 'field_presence'"
+            } else if presence != none && isExtension {
+                wrong = presence == 3 ? "an extension is not required" : "an extension has presence, and gives no 'field_presence'"
+            } else if presence == 2 && field.kind == "message" {
+                wrong = "a field of a message has presence, which is not IMPLICIT"
+            } else if field.presence == "implicit" && field.kind == "enum" && (!isRepeated || field.isMap) && !all[field.typeIndex].isOpen {
+                wrong = "a field without presence is of an open enum, and '\(field.fullType)' is closed"
+            } else if field.given.feature(3) != none && !isRepeated {
+                wrong = "'repeated_field_encoding' is a feature of repeated fields"
+            } else if field.given.feature(3) == 1 && !isPackable {
+                wrong = "'PACKED' is an encoding of repeated numbers, bools and enums"
+            } else if field.given.feature(4) != none && field.type != "string" && field.keyType != "string" && field.valueType != "string" {
+                wrong = "'utf8_validation' is a feature of strings"
+            } else if field.given.feature(5) != none && (field.kind != "message" || field.isMap) {
+                wrong = "'message_encoding' is a feature of fields of messages"
+            }
+        }
+
+        if let wrong = wrong {
+            problems.append("\(file.path):\(field.line): '\(field.name)': \(wrong)")
         }
     }
 
@@ -1295,12 +1351,7 @@ fn writeMessage(_ t: ProtoText, _ message: ProtoMessageSyntax, _ indent: String,
     t.appendLine()
     t.appendLine("\(i)    \(access)init() { }")
     t.appendLine()
-    t.appendLine("\(i)    \(access)static let protoDescriptor: ProtoMessageDescriptor = ProtoMessageDescriptor(\(quoted(message.fullName)), fields: [")
-    for field in message.fields {
-        t.appendLine("\(i)        \(fieldDescriptor(message, field)),")
-    }
-
-    t.appendLine("\(i)    ])")
+    writeDescriptor(t, i, access, "ProtoMessageDescriptor", quoted(message.fullName), "fields", "ProtoField", message.fields.map { fieldDescriptor(message, $0) })
     t.appendLine()
     t.appendLine("\(i)    \(access)static var protoRegistry: ProtoRegistry => \(namespace).protoRegistry()")
     t.appendLine()
@@ -2082,6 +2133,42 @@ fn writeJsonReading(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, 
     t.appendLine("\(i)}")
 }
 
+/// The descriptor of a message or an enum, of its fields or its values: a
+/// long array is put together a hundred at a time, as the binder's budget is
+/// a statement's (S3038).
+fn writeDescriptor(
+    _ t: ProtoText, _ i: String, _ access: String, _ type: String, _ name: String, _ label: String, _ member: String, _ members: String[]
+) {
+    let head = "\(i)    \(access)static let protoDescriptor: \(type) = \(type)(\(name), \(label): "
+    if members.count <= 200 {
+        t.appendLine(head + "[")
+        for text in members {
+            t.appendLine("\(i)        \(text),")
+        }
+
+        t.appendLine("\(i)    ])")
+        return
+    }
+
+    t.appendLine(head + "protoMembers())")
+    t.appendLine()
+    t.appendLine("\(i)    private static fn protoMembers() -> \(member)[] {")
+    t.appendLine("\(i)        var all: \(member)[] = []")
+    for k in 0..<members.count {
+        if k % 100 == 0 {
+            t.appendLine("\(i)        all.append(contentsOf: [")
+        }
+
+        t.appendLine("\(i)            \(members[k]),")
+        if k % 100 == 99 || k == members.count - 1 {
+            t.appendLine("\(i)        ])")
+        }
+    }
+
+    t.appendLine("\(i)        return all")
+    t.appendLine("\(i)    }")
+}
+
 fn writeEnum(_ t: ProtoText, _ enumeration: ProtoEnumSyntax, _ i: String, _ access: String, _ types: ProtoTypes) {
     let short = types.declared(enumeration.sable)
     let sable = types.root + "." + enumeration.sablePath
@@ -2109,12 +2196,8 @@ fn writeEnum(_ t: ProtoText, _ enumeration: ProtoEnumSyntax, _ i: String, _ acce
     t.appendLine("\(i)    /// The name the `.proto` file gives the value, if it gives one.")
     t.appendLine("\(i)    \(access)var name: String? => \(sable).protoDescriptor.name(of: Int(rawValue))")
     t.appendLine()
-    t.appendLine("\(i)    \(access)static let protoDescriptor: ProtoEnumDescriptor = ProtoEnumDescriptor(\(quoted(enumeration.fullName)), values: [")
-    for value in enumeration.values {
-        t.appendLine("\(i)        ProtoEnumValue(name: \(quoted(value.name)), number: \(value.number)),")
-    }
-
-    t.appendLine("\(i)    ])")
+    let values = enumeration.values.map { "ProtoEnumValue(name: \(quoted($0.name)), number: \($0.number))" }
+    writeDescriptor(t, i, access, "ProtoEnumDescriptor", quoted(enumeration.fullName), "values", "ProtoEnumValue", values)
     t.appendLine("\(i)}")
 }
 

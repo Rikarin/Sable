@@ -1,0 +1,158 @@
+module Sable.Serialize.Xml
+
+// What each element of XSLT may have (§2.2 and Appendix B), so that one that
+// is misspelt or misplaced is an error and not a stylesheet that does
+// something else.
+
+// What an element of XSLT may hold.
+@derive(Equatable)
+enum XsltContent {
+    Nothing
+
+    // The elements its own compiling reads, and no text.
+    Elements
+
+    // Text alone.
+    Text
+    Body
+}
+
+struct XsltShape {
+    let attributes: String[]
+
+    // Those of the attributes that are `yes` or `no`.
+    let switches: String[]
+    let content: XsltContent
+
+    init(_ attributes: String[], _ content: XsltContent, switches: String[] = []) {
+        self.attributes = attributes
+        self.content = content
+        self.switches = switches
+    }
+}
+
+let xsltShapes: [String: XsltShape] = [
+    "stylesheet": XsltShape(["id", "extension-element-prefixes", "exclude-result-prefixes", "version"], .Elements),
+    "transform": XsltShape(["id", "extension-element-prefixes", "exclude-result-prefixes", "version"], .Elements),
+    "import": XsltShape(["href"], .Nothing),
+    "include": XsltShape(["href"], .Nothing),
+    "strip-space": XsltShape(["elements"], .Nothing),
+    "preserve-space": XsltShape(["elements"], .Nothing),
+    "output": XsltShape(["method", "version", "encoding", "omit-xml-declaration", "standalone", "doctype-public", "doctype-system", "cdata-section-elements", "indent", "media-type"], .Nothing, switches: ["omit-xml-declaration", "standalone", "indent"]),
+    "key": XsltShape(["name", "match", "use"], .Nothing),
+    "decimal-format": XsltShape(["name", "decimal-separator", "grouping-separator", "infinity", "minus-sign", "NaN", "percent", "per-mille", "zero-digit", "digit", "pattern-separator"], .Nothing),
+    "namespace-alias": XsltShape(["stylesheet-prefix", "result-prefix"], .Nothing),
+    "attribute-set": XsltShape(["name", "use-attribute-sets"], .Elements),
+    "variable": XsltShape(["name", "select"], .Body),
+    "param": XsltShape(["name", "select"], .Body),
+    "with-param": XsltShape(["name", "select"], .Body),
+    "template": XsltShape(["match", "name", "priority", "mode"], .Body),
+    "apply-templates": XsltShape(["select", "mode"], .Elements),
+    "apply-imports": XsltShape([], .Nothing),
+    "call-template": XsltShape(["name"], .Elements),
+    "for-each": XsltShape(["select"], .Body),
+    "sort": XsltShape(["select", "lang", "data-type", "order", "case-order"], .Nothing),
+    "value-of": XsltShape(["select", "disable-output-escaping"], .Nothing, switches: ["disable-output-escaping"]),
+    "copy-of": XsltShape(["select"], .Nothing),
+    "copy": XsltShape(["use-attribute-sets"], .Body),
+    "number": XsltShape(["level", "count", "from", "value", "format", "lang", "letter-value", "grouping-separator", "grouping-size"], .Nothing),
+    "choose": XsltShape([], .Elements),
+    "when": XsltShape(["test"], .Body),
+    "otherwise": XsltShape([], .Body),
+    "if": XsltShape(["test"], .Body),
+    "text": XsltShape(["disable-output-escaping"], .Text, switches: ["disable-output-escaping"]),
+    "element": XsltShape(["name", "namespace", "use-attribute-sets"], .Body),
+    "attribute": XsltShape(["name", "namespace"], .Body),
+    "comment": XsltShape([], .Body),
+    "processing-instruction": XsltShape(["name"], .Body),
+    "message": XsltShape(["terminate"], .Body, switches: ["terminate"]),
+    "fallback": XsltShape([], .Body),
+]
+
+// An error for an element of XSLT that has an attribute or content it may
+// not, unless a later version's processor is to be imitated (§2.5). One that
+// there is not, and what is wrong with the elements in it, is for those who
+// read it to say.
+fn xsltCheck(_ element: XmlElement) throws(XsltError) {
+    guard let shape = xsltShapes[element.localName] else {
+        return
+    }
+
+    if xsltForwards(element) {
+        return
+    }
+
+    for attribute in element.attributes {
+        if attribute.isNamespaceDeclaration || !attribute.namespace.isEmpty {
+            continue
+        }
+
+        if !shape.attributes.contains(attribute.name) {
+            throw XsltError("xsl:\(element.localName): no such attribute as \(attribute.name)")
+        }
+
+        let value = element.localName == "output" ? xmlTrimmed(attribute.value) : attribute.value
+        if shape.switches.contains(attribute.name) && value != "yes" && value != "no" {
+            throw XsltError("xsl:\(element.localName): the \(attribute.name) '\(value)' is not yes or no")
+        }
+    }
+
+    if shape.content == .Body {
+        return
+    }
+
+    for child in element.children {
+        match child {
+            case .Element(let inner) => {
+                if shape.content == .Nothing {
+                    throw XsltError("xsl:\(element.localName): \(inner.name) in what holds nothing")
+                }
+            }
+            case .Text(let text), .CData(let text) => {
+                if shape.content != .Text && !xsltIsSpace(text) {
+                    throw XsltError("xsl:\(element.localName): text in it")
+                }
+            }
+            default => { }
+        }
+    }
+}
+
+// Whether an xsl:variable, xsl:param or xsl:with-param of a body or of the
+// top may be there: a parameter at the start of its template (§11.6), and
+// what is passed nowhere but where a template is chosen.
+fn xsltMayDeclare(_ element: XmlElement) -> Bool {
+    guard let parent = element.parent, element.localName != "variable" else {
+        return true
+    }
+
+    if element.localName == "with-param" || parent.namespace != xsltNamespace {
+        return false
+    }
+
+    if parent.localName != "template" {
+        return parent.localName == "stylesheet" || parent.localName == "transform"
+    }
+
+    for child in parent.children {
+        match child {
+            case .Element(let other) => {
+                if other === element {
+                    return true
+                }
+
+                if other.namespace != xsltNamespace || other.localName != "param" {
+                    return false
+                }
+            }
+            case .Text(let text), .CData(let text) => {
+                if !xsltIsSpace(text) {
+                    return false
+                }
+            }
+            default => { }
+        }
+    }
+
+    return true
+}

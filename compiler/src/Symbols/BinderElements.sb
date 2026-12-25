@@ -57,7 +57,7 @@ extension Binder {
         let isQuestion = !receiver.hasError && mayTakeAutoclosure(indexing: receiver.type)
         var indices: BoundExpression[] = []
         for argument in syntax.argumentList.arguments {
-            if Binder.isClosure(argument.expression) && !(receiver.type is ArrayTypeSymbol) {
+            if Binder.isClosure(argument.expression) {
                 indices.append(BoundUnboundClosure(argument.expression.node))
             } else {
                 indices.append(isQuestion ? speculate(argument.expression) : bindExpression(argument.expression))
@@ -406,19 +406,45 @@ extension Binder {
     }
 
     /// An index of a subscript an extension gives arrays, not of their own:
-    /// one written with a label, which an array's own has none of, or of a
-    /// type that such a subscript takes and that is no Int.
+    /// one written with a label, which an array's own has none of, one of
+    /// another number of indices, or one that such a subscript takes and that
+    /// is no Int: of its type, or a closure or an implicit member that waits
+    /// for one (#2516).
     fn isDeclaredSubscript(_ syntax: ElementAccessExpressionSyntax, _ array: ArrayTypeSymbol, _ indices: BoundExpression[]) -> Bool {
         if syntax.argumentList.arguments.contains(where: { $0.nameToken != none }) {
             return true
         }
 
-        guard indices.count == 1, indices[0].type is NamedTypeSymbol, !indices[0].hasError, !core.isInteger(indices[0].type), let found = lookupMember(array, "subscript") else {
+        let isOne = indices.count == 1
+        let waiting = isOne && indices[0] is BoundUnboundClosure ? ExpressionSyntax.cast(indices[0].syntax) : none
+        if isOne && waiting == none && (!(indices[0].type is NamedTypeSymbol) || indices[0].hasError || core.isInteger(indices[0].type)) {
+            return false
+        }
+
+        guard let found = lookupMember(array, "subscript") else {
             return false
         }
 
         return found.members.contains(where: { member in
-            (member as? FunctionSymbol).map({ $0.parameters.count == 1 && found.substitution.apply($0.parameters[0].type).equals(indices[0].type) }) ?? false
+            guard let parameters = (member as? FunctionSymbol)?.parameters, !parameters.isEmpty else {
+                return false
+            }
+
+            let needed = parameters.filter({ !$0.hasDefaultValue && !$0.isVariadic }).count
+            if indices.count < needed || indices.count > parameters.count && !parameters[parameters.count - 1].isVariadic {
+                return false
+            }
+
+            if !isOne {
+                return true
+            }
+
+            let wanted = found.substitution.apply(Binder.elementPassed(parameters[0]))
+            if let written = waiting {
+                return !self.core.isInteger(wanted) && !self.core.isFromEnd(wanted) && !(wanted is TypeParameterSymbol) && !(wanted is OpaqueTypeSymbol) && Binder.shapeMismatch(written, wanted) == none
+            }
+
+            return wanted.equals(indices[0].type)
         })
     }
 

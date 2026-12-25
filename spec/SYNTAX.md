@@ -1594,8 +1594,9 @@ extension<Element, N: Int> Element[N] {
   Comparable (in lexicographic order) when its element is, as in Swift:
   `assertEqual(words, ["a", "b"])`, `xs < ys`, an array as a dictionary's key.
   An operator such a conformance declares on `T[:]` takes arrays of any kind.
-- A subscript it gives arrays is reached by its label, `xs[at: 1]`, or by an
-  index of its own type that is no integer; `xs[1]` is always the array's own.
+- A subscript it gives arrays is reached by its label, `xs[at: 1]`, by another
+  number of indices, `xs[1, 2]`, or by one that is no integer: of its own type,
+  a closure or an implicit member. `xs[1]` is always the array's own.
 
 An optional is extended the same way: `extension<T: Debug> T?: P { }` is
 `extension Optional: P where Wrapped: Debug { }`, with `T` for `Wrapped`, and

@@ -463,3 +463,82 @@ fn whatWasReadBeforeAMalformedValueIsThere() throws {
         expect((message.get("repeated_int32") == none) == (count == 0))
     }
 }
+
+fn checkedRegistry() -> ProtoRegistry {
+    let registry = ProtoRegistry()
+    registry.add(ProtoMessageDescriptor("t.M", fields: [
+        ProtoField(number: 1, name: "id", type: .Int64), ProtoField(number: 2, name: "count", type: .Int32),
+        ProtoField(number: 3, name: "tags", type: .String, isRepeated: true),
+        ProtoField(number: 4, name: "at", type: .Message, typeName: "google.protobuf.Timestamp"), ProtoField(number: 5, name: "size", type: .UInt32),
+        ProtoField(number: 6, name: "total", type: .UInt64), ProtoField(number: 7, name: "ratio", type: .Float),
+        ProtoField(number: 8, name: "share", type: .Double), ProtoField(number: 9, name: "color", type: .Enum, typeName: "t.Color"),
+        ProtoField(number: 10, name: "data", type: .Bytes), ProtoField(number: 11, name: "on", type: .Bool),
+        ProtoField(number: 12, name: "ages", type: .Message, typeName: "t.M.AgesEntry", isRepeated: true),
+        ProtoField(number: 13, name: "more", type: .Message, typeName: ".t.M", isRepeated: true),
+    ]))
+    registry.add(ProtoMessageDescriptor("t.M.AgesEntry", fields: [
+        ProtoField(number: 1, name: "key", type: .String), ProtoField(number: 2, name: "value", type: .Int32),
+    ], isMapEntry: true))
+    registry.add(ProtoEnumDescriptor("t.Color", values: [ProtoEnumValue(name: "RED", number: 0)]))
+    return registry
+}
+
+fn checkedMessage() -> ProtoMessage {
+    let registry = checkedRegistry()
+    return ProtoMessage(registry.message("t.M")!, registry: registry)
+}
+
+@test
+fn aValueOfEachTypeIsSet() throws {
+    let message = checkedMessage()
+    message.set("id", .Signed(value: .min))
+    message.set("count", .Signed(value: -2147483648))
+    message.set("tags", .List(items: [.Text(value: "a")]))
+    message.set("at", .Message(value: ProtoMessage(ProtoRegistry().message("google.protobuf.Timestamp")!)))
+    message.set("size", .Unsigned(value: 4294967295))
+    message.set("total", .Unsigned(value: .max))
+    message.set("ratio", .Float(value: .infinity))
+    message.set("share", .Float(value: 1.0e300))
+    message.set("color", .Signed(value: 7))
+    message.set("data", .Bytes(value: [1]))
+    message.set("on", .Bool(value: true))
+    message.set("ages", .Map(entries: [ProtoMapEntry(key: .Text(value: "a"), value: .Signed(value: 2147483647))]))
+    message.set("more", .List(items: [.Message(value: checkedMessage())]))
+    let bytes = message.serialize()
+    expect(try ProtoMessage.parse(bytes, as: message.descriptor, registry: message.registry).serialize() == bytes)
+}
+
+@test
+fn aValueThatIsNotTheFieldsEndsTheProgramNamingIt() {
+    let entry = { (key: ProtoValue, value: ProtoValue) -> ProtoValue in .Map(entries: [ProtoMapEntry(key: key, value: value)]) }
+    let duration = ProtoValue.Message(value: ProtoMessage(ProtoRegistry().message("google.protobuf.Duration")!))
+    expectPanic("t.M.id is of type Int64, and takes a .Signed") { checkedMessage().set("id", .Text(value: "7")) }
+    expectPanic("t.M.id is of type Int64, and takes a .Signed") { checkedMessage().set("id", .Unsigned(value: 7)) }
+    expectPanic("t.M.count is of type Int32, which does not hold 4294967297") { checkedMessage().set("count", .Signed(value: 4294967297)) }
+    expectPanic("t.M.color is of type Enum, which does not hold -2147483649") { checkedMessage().set("color", .Signed(value: -2147483649)) }
+    expectPanic("t.M.size is of type UInt32, which does not hold 4294967296") { checkedMessage().set("size", .Unsigned(value: 4294967296)) }
+    expectPanic("t.M.total is of type UInt64, and takes a .Unsigned") { checkedMessage().set("total", .Signed(value: 1)) }
+    expectPanic("t.M.ratio is of type Float, which does not hold") { checkedMessage().set("ratio", .Float(value: 1.0e300)) }
+    expectPanic("t.M.on is of type Bool, and takes a .Bool") { checkedMessage().set("on", .Signed(value: 1)) }
+    expectPanic("t.M.data is of type Bytes, and takes a .Bytes") { checkedMessage().set("data", .Text(value: "a")) }
+    expectPanic("t.M.tags is repeated, and takes a .List") { checkedMessage().set("tags", .Text(value: "a")) }
+    expectPanic("t.M.tags has at 1 a value that is of type String, and takes a .Text") {
+        checkedMessage().set("tags", .List(items: [.Text(value: "a"), .Bool(value: true)]))
+    }
+
+    expectPanic("t.M.id is one value, and not a .List") { checkedMessage().set("id", .List(items: [.Signed(value: 1)])) }
+    expectPanic("t.M.at is of type Message, and takes a .Message") { checkedMessage().set("at", .Signed(value: 5)) }
+    expectPanic("t.M.at is a google.protobuf.Timestamp, and not a google.protobuf.Duration") { checkedMessage().set("at", duration) }
+    expectPanic("t.M.more has at 0 a value that is a t.M, and not a google.protobuf.Duration") {
+        checkedMessage().set("more", .List(items: [duration]))
+    }
+
+    expectPanic("t.M.ages is a map, and takes a .Map") { checkedMessage().set("ages", .List(items: [])) }
+    expectPanic("t.M.ages has a key that is of type String, and takes a .Text") {
+        checkedMessage().set("ages", entry(.Signed(value: 1), .Signed(value: 1)))
+    }
+
+    expectPanic("t.M.ages has a value that is of type Int32, which does not hold 2147483648") {
+        checkedMessage().set("ages", entry(.Text(value: "a"), .Signed(value: 2147483648)))
+    }
+}

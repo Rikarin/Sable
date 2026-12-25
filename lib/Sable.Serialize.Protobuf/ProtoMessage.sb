@@ -90,8 +90,60 @@ public final class ProtoMessage {
     }
 
     /// Sets the field, and clears the others of its oneof.
+    ///
+    /// The value must be the field's: of its type's case (`.Signed` for a
+    /// signed integer and an enum, `.Unsigned` for an unsigned one, `.Float`
+    /// for a double and a float), an integer or a float in the type's range,
+    /// a message of the field's type; `.List` of such values for a repeated
+    /// field, and `.Map` of such keys and values for a map. Another one is a
+    /// precondition failure that names the field, as a name the message has
+    /// not is.
     public fn set(_ name: String, _ value: ProtoValue) {
-        set(slot(name), value)
+        let index = slot(name)
+        if let reason = refusal(of: value, for: descriptor.fields[index]) {
+            preconditionFailure("\(descriptor.fullName).\(name) \(reason)")
+        }
+
+        set(index, value)
+    }
+
+    // Why the value is not one of the field's; none if it is.
+    fn refusal(of value: ProtoValue, for field: ProtoField) -> String? {
+        if !field.isRepeated {
+            return protoRefusal(of: value, for: field)
+        }
+
+        if field.type == .Message {
+            if let entryType = registry.message(field.typeName), entryType.isMapEntry {
+                guard case .Map(let entries) = value else {
+                    return "is a map, and takes a .Map"
+                }
+
+                for entry in entries {
+                    if let reason = protoRefusal(of: entry.key, for: entryType.fields[0]) {
+                        return "has a key that \(reason)"
+                    }
+
+                    if let reason = protoRefusal(of: entry.value, for: entryType.fields[1]) {
+                        return "has a value that \(reason)"
+                    }
+                }
+
+                return none
+            }
+        }
+
+        guard case .List(let items) = value else {
+            return "is repeated, and takes a .List"
+        }
+
+        for i in 0..<items.count {
+            if let reason = protoRefusal(of: items[i], for: field) {
+                return "has at \(i) a value that \(reason)"
+            }
+        }
+
+        return none
     }
 
     fn set(_ index: Int, _ value: ProtoValue) {
@@ -466,6 +518,72 @@ fn protoWriteRaw(_ type: ProtoFieldType, _ value: ProtoValue, _ writer: inout Pr
         }
         case _ => writer.writeRawVarint(value.uint)
     }
+}
+
+// Why the one value, an element's or a map's key or value too, is not of the
+// field's type; none if it is.
+fn protoRefusal(of value: ProtoValue, for field: ProtoField) -> String? {
+    match value {
+        case .Bool(_) => {
+            if field.type == .Bool {
+                return none
+            }
+        }
+        case .Signed(let number) => {
+            if field.type.isPackable && !field.type.isUnsigned && field.type != .Bool && field.type != .Double && field.type != .Float {
+                let fits = field.type.isWide || (number >= -2147483648 && number <= 2147483647)
+                return fits ? none : "is of type \(field.type), which does not hold \(number)"
+            }
+        }
+        case .Unsigned(let number) => {
+            if field.type.isUnsigned {
+                let fits = field.type.isWide || number <= 4294967295
+                return fits ? none : "is of type \(field.type), which does not hold \(number)"
+            }
+        }
+        case .Float(let number) => {
+            if field.type == .Double {
+                return none
+            }
+
+            if field.type == .Float {
+                let fits = !number.isFinite || F32(number).isFinite
+                return fits ? none : "is of type \(field.type), which does not hold \(number)"
+            }
+        }
+        case .Text(_) => {
+            if field.type == .String {
+                return none
+            }
+        }
+        case .Bytes(_) => {
+            if field.type == .Bytes {
+                return none
+            }
+        }
+        case .Message(let message) => {
+            if field.type == .Message || field.type == .Group {
+                let wanted = protoBareName(field.typeName)
+                let given = protoBareName(message.descriptor.fullName)
+                return given == wanted ? none : "is a \(wanted), and not a \(given)"
+            }
+        }
+        case .List(_) => return "is one value, and not a .List"
+        case .Map(_)  => return "is one value, and not a .Map"
+    }
+
+    let wanted = match field.type {
+        case .Bool    => ".Bool"
+        case .Double  => ".Float"
+        case .Float   => ".Float"
+        case .String  => ".Text"
+        case .Bytes   => ".Bytes"
+        case .Message => ".Message"
+        case .Group   => ".Message"
+        case _        => field.type.isUnsigned ? ".Unsigned" : ".Signed"
+    }
+
+    return "is of type \(field.type), and takes a \(wanted)"
 }
 
 // The value a field has when it is not set.

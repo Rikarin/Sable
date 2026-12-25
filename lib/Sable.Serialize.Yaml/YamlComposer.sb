@@ -12,6 +12,9 @@ final class YamlComposer {
     var anchors: [String: YamlNode] = [:]
     var made: Int = 0
 
+    // The bytes of the scalars and tags of those made.
+    var madeBytes: Int = 0
+
     // The last document's events.
     var documentStart: YamlEvent = YamlEvent(.DocumentStart)
     var documentEnd: YamlEvent = YamlEvent(.DocumentEnd)
@@ -34,6 +37,7 @@ final class YamlComposer {
                 documentStart = event
                 anchors = [:]
                 made = 0
+                madeBytes = 0
                 let root = try node(try next())
                 documentEnd = try next()
                 return root
@@ -76,6 +80,7 @@ final class YamlComposer {
     fn node(_ event: YamlEvent) throws(YamlError) -> YamlNode {
         count(to: event.start)
         let before = made
+        let bytesBefore = madeBytes
         made += 1
         if event.kind == .Alias {
             let name = event.anchor ?? ""
@@ -90,6 +95,7 @@ final class YamlComposer {
             let again = YamlNode(.Alias, anchor: name, line: knownLine, column: knownColumn)
             again.target = target
             again.size = target.size
+            again.bytes = target.bytes
             again.height = target.height
             place(again, event, event.end)
             return again
@@ -97,6 +103,8 @@ final class YamlComposer {
 
         let kind: YamlNodeKind = event.kind == .Scalar ? .Scalar : event.kind == .SequenceStart ? .Sequence : .Mapping
         let made = YamlNode(kind, value: event.value, style: event.style, collectionStyle: event.collectionStyle, tag: event.tag, anchor: event.anchor, line: knownLine, column: knownColumn)
+        made.bytes = event.value.utf8Count + (event.tag?.utf8Count ?? 0)
+        madeBytes += made.bytes
         if let anchor = event.anchor {
             anchors[anchor] = made
         }
@@ -126,7 +134,7 @@ final class YamlComposer {
             }
 
             let child = try node(part)
-            try grow(made, child, part, before)
+            try grow(made, child, part, before, bytesBefore)
             if kind == .Sequence {
                 made.items.append(child)
                 continue
@@ -139,7 +147,7 @@ final class YamlComposer {
 
             let place = try next()
             let value = try node(place)
-            try grow(made, value, place, before)
+            try grow(made, value, place, before, bytesBefore)
             made.entries.append(YamlEntry(child, value))
         }
 
@@ -209,11 +217,16 @@ final class YamlComposer {
     }
 
     // A collection's child counted: its aliases' targets in their places.
-    fn grow(_ node: YamlNode, _ child: YamlNode, _ event: YamlEvent, _ before: Int) throws(YamlError) {
+    fn grow(_ node: YamlNode, _ child: YamlNode, _ event: YamlEvent, _ before: Int, _ bytesBefore: Int) throws(YamlError) {
         node.size += child.size
         // What is written of it is in 'made'; the rest, aliases stand for.
         if node.size - (made - before) > parser.options.maxAliasExpansion {
             throw parser.error(event.start, "the document's aliases stand for more than \(parser.options.maxAliasExpansion) nodes", kind: .TooManyAliases)
+        }
+
+        node.bytes += child.bytes
+        if node.bytes - (madeBytes - bytesBefore) > parser.options.maxAliasBytes {
+            throw parser.error(event.start, "the document's aliases stand for more than \(parser.options.maxAliasBytes) bytes", kind: .TooManyAliases)
         }
 
         if child.height + 1 > node.height {

@@ -5,8 +5,8 @@
 // memory with the square of their length: how often each line of them ran is
 // counted (`--cover`), and the bytes allocated (`SABLE_STATS`), so nothing is
 // timed. Each has some thousands of whatever it was; a line run for each
-// pair of those runs millions of times.
-sable test cost.sb --cover lib/Sable.Serialize.Csv/CsvReader.sb --lcov counts.info | grep ^test result: \w+
+// pair of those runs twelve million times or more.
+sable test cost.sb --cover lib/Sable.Core/Array.sb --cover lib/Sable.Serialize.Csv/CsvReader.sb --cover lib/Sable.Serialize.Protobuf/ProtoMessage.sb --cover lib/Sable.Serialize.Protobuf/ProtoJson.sb --cover lib/Sable.Serialize.Xml/XmlReader.sb --lcov counts.info | grep ^test result: \w+
 $ {python} -I -X utf8 most.py counts.info
 //--- most.py
 import sys
@@ -22,14 +22,16 @@ for record in open(sys.argv[1], encoding="utf-8"):
 for file, (count, line) in sorted(most.items()):
     if count == 0:
         print(f"{file}: nothing of it ran")
-    elif count > 500_000:
+    elif count > 2_000_000:
         print(f"{file}: line {line} ran {count} times")
     else:
-        print(f"{file}: no line ran more than 500,000 times")
+        print(f"{file}: no line ran more than 2,000,000 times")
 //--- cost.sb
 module SerializeCost
 
 import Sable.Serialize.Csv
+import Sable.Serialize.Protobuf
+import Sable.Serialize.Xml
 import Sable.Testing
 
 /// The bytes the body allocates.
@@ -73,4 +75,66 @@ fn aCsvRecordThatDoesNotEnd(_ piece: String) throws {
     }
 
     expect(reader.count == 0)
+}
+
+/// A message of many numbers and a map of many, and the types it needs.
+fn many() -> (ProtoMessageDescriptor, ProtoRegistry) {
+    let registry = ProtoRegistry()
+    registry.add(ProtoMessageDescriptor("Entry", fields: [
+        ProtoField(number: 1, name: "key", type: .UInt32),
+        ProtoField(number: 2, name: "value", type: .UInt32),
+    ], isMapEntry: true))
+    let type = ProtoMessageDescriptor("Many", fields: [
+        ProtoField(number: 1, name: "numbers", type: .UInt32, isRepeated: true),
+        ProtoField(number: 2, name: "map", type: .Message, typeName: "Entry", isRepeated: true),
+    ])
+    registry.add(type)
+    return (type, registry)
+}
+
+@test(arguments: ["unpacked", "packed", "entries"])
+fn aProtobufFieldOfManyValues(_ kind: String) throws {
+    // What was read of the field was copied for each value of it, and each
+    // key of a map looked for among all before it (#3249).
+    var writer = ProtoWriter()
+    for i in 0..<5000 {
+        if kind == "unpacked" {
+            writer.writeUInt32(1, U32(i))
+        } else if kind == "packed" {
+            writer.writeBytes(1, [7])
+        } else {
+            writer.beginLengthDelimited(2)
+            writer.writeUInt32(1, U32(i))
+            writer.endLengthDelimited()
+        }
+    }
+
+    let bytes = writer.bytes
+    let (type, registry) = many()
+    var read: ProtoMessage? = none
+    let allocated = try bytesAllocated {
+        read = try ProtoMessage.parse(bytes, as: type, registry: registry)
+    }
+
+    expect(allocated < 5000 * 2000, "\(allocated) bytes")
+    let count = kind == "entries" ? read!.value("map").entries.count : read!.value("numbers").items.count
+    expect(count == 5000)
+}
+
+@test
+fn aProtobufMapInJsonOfManyKeys() throws {
+    let members = (0..<5000).map({ "\"\($0)\": 1" }).joined(separator: ", ")
+    let (type, registry) = many()
+    let read = try ProtoJson.read("{\"map\": {\(members)}}", as: type, registry: registry)
+    expect(read.value("map").entries.count == 5000)
+}
+
+@test
+fn xmlOfManyAttributes() throws {
+    // Each was looked for among all before it, in a tag and in an ATTLIST
+    // (#3249).
+    let attributes = (0..<5000).map({ " a\($0)='1'" }).joined()
+    let declared = (0..<5000).map({ " a\($0) CDATA 'x'" }).joined()
+    expect(try Xml.parse("<r\(attributes)/>").root.attributes.count == 5000)
+    expect(try Xml.parse("<!DOCTYPE r [<!ATTLIST r\(declared)>]><r/>", XmlOptions(maxEntityExpansion: 10_000_000)).root.attributes.count == 5000)
 }

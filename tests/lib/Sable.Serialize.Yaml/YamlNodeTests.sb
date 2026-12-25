@@ -391,3 +391,39 @@ fn whatANodeHasIsOfItsKind() throws {
     text["x"] = none
     expect(text.string == "text")
 }
+
+// Thousands of aliases of one long scalar are few nodes, and its bytes were
+// decoded for each (#3249).
+@test
+fn aliasesOfALongScalarAreBounded() throws {
+    // 3 KB of bytes in base64, of 4 KB, 5,000 times: 20 MB of 24 KB.
+    let text = "- &a !!binary " + "AAAA".repeated(1000) + "\n" + "- *a\n".repeated(5000)
+    let error = expectThrows(YamlError.self) { _ = try Yaml.parse(text) }
+    expect(error?.kind == .TooManyAliases)
+    expect(error?.description() == "line 4171, column 3: the document's aliases stand for more than 16777216 bytes")
+    expect((try? YamlStream(text)) == none)
+
+    // The tag is in it as it is read: "tag:yaml.org,2002:binary".
+    let each = 4000 + 24
+    expect((try? Yaml.parse(text, YamlOptions(maxAliasBytes: 5000 * each - 1))) == none)
+    let read = try Yaml.parse(text, YamlOptions(maxAliasBytes: 5000 * each))
+    expect(read.count == 5001 && read.items[5000].resolved.binary?.count == 3000)
+}
+
+// What aliases name in keys, in collections and in aliases of those counts
+// where each stands, and what is written does not.
+@test(arguments: [
+    ("[aaaaaaaaaa, bbbbbbbbbb]", 0), ("- &a xyz\n- *a\n- *a\n", 6), ("- &a {k: xyz}\n- *a\n", 4),
+    ("- &a xyz\n- &b [*a, *a]\n- *b\n", 12), ("- &a xyz\n- {*a : 1}\n- {1: *a}\n", 6), ("- &a !!str x\n- *a\n", 22),
+])
+fn bytesThatAliasesStandForAreCounted(text: String, bytes: Int) throws {
+    _ = try Yaml.parse(text, YamlOptions(maxAliasBytes: bytes))
+    if bytes > 0 {
+        let error = expectThrows(YamlError.self) { _ = try Yaml.parse(text, YamlOptions(maxAliasBytes: bytes - 1)) }
+        expect(error?.kind == .TooManyAliases)
+    }
+
+    // Each document has its own.
+    let twice = "---\n" + text + "\n---\n" + text + "\n"
+    expect(try Yaml.parseAll(twice, YamlOptions(maxAliasBytes: bytes)).count == 2)
+}

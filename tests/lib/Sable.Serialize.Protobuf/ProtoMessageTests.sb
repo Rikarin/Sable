@@ -398,3 +398,68 @@ fn unknownGroupsInAGroupCountTowardsTheLimit() {
     expect((try? parseGroups(writer.bytes)) == none)
     expect((try? parseGroups(writer.bytes, maximumDepth: 120)) != none)
 }
+
+@test(arguments: [0, 1, 15, 16, 17, 40])
+fn aMapsKeysAreFoundHoweverManyThereAre(_ count: Int) throws {
+    let message = ProtoMessage(type(), registry: registry)
+    fn read(_ key: Int, _ value: Int) throws {
+        var writer = ProtoWriter()
+        writer.beginLengthDelimited(mapNumber())
+        writer.writeInt32(1, I32(key))
+        writer.writeInt32(2, I32(value))
+        writer.endLengthDelimited()
+        var reader = ProtoReader(writer.bytes)
+        try message.merge(from: &reader)
+    }
+
+    fn entries() -> String[] {
+        return message.value("map_int32_int32").entries.map({ "\($0.key.int)=\($0.value.int)" })
+    }
+
+    for i in 0..<count {
+        try read(i, i)
+    }
+
+    // Each key again replaces its value where it is, and a new one is last.
+    for i in 0..<count {
+        try read(i, i + 1)
+    }
+
+    expect(entries() == (0..<count).map({ "\($0)=\($0 + 1)" }))
+    try read(1000, 5)
+    expect(entries().count == count + 1 && entries().last == "1000=5")
+
+    // Of a field that was set or cleared since, what was known is not used.
+    let kept = message.value("map_int32_int32").entries
+    message.set("map_int32_int32", .Map(entries: U8[](repeating: 0, count: 20).enumerated().map({ (i, _) in
+        ProtoMapEntry(key: .Signed(value: 100 + i), value: .Signed(value: 0))
+    })))
+
+    try read(119, 7)
+    try read(0, 8)
+    expect(entries().count == 21 && entries()[19] == "119=7" && entries()[20] == "0=8")
+    message.clear("map_int32_int32")
+    try read(119, 9)
+    expect(entries() == ["119=9"])
+    expect(kept.count == count + 1)
+}
+
+fn mapNumber() -> Int {
+    return type().fields[type().index(ofName: "map_int32_int32")!].number
+}
+
+// What was read of a repeated field before a malformed value stays.
+@test
+fn whatWasReadBeforeAMalformedValueIsThere() throws {
+    let packed = type().fields.first(where: { $0.name == "repeated_int32" })!.number
+    let message = ProtoMessage(type(), registry: registry)
+    let pieces: (U8[], Int)[] = [([0x80], 0), ([1, 2], 2), ([3, 0x80], 3), ([0x80], 3)]
+    for (piece, count) in pieces {
+        var writer = ProtoWriter()
+        writer.writeBytes(packed, piece)
+        var reader = ProtoReader(writer.bytes)
+        try? message.merge(from: &reader)
+        expect(message.value("repeated_int32").items.count == count)
+        expect((message.get("repeated_int32") == none) == (count == 0))
+    }
+}

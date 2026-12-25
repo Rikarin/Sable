@@ -6425,7 +6425,8 @@ purposes over the same `KeyRing`.
 - **At rest** a key is stored as it is unless the options give a
   `KeyEncryptor`: `SecretKeyEncryptor` (AES-GCM under a key kept elsewhere)
   or `PasswordKeyEncryptor` (under a key Argon2id derives from a password,
-  its parameters stored). The key's id is the associated data. Old
+  its parameters stored, and read back up to 1 GiB or the encryptor's own
+  memory). The key's id is the associated data. Old
   encryptors go in `keyDecryptors`; a key none decrypts is never a default.
 - `Sable.Web`'s `Antiforgery` protects its request tokens with one.
 

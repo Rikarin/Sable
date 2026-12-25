@@ -73,7 +73,8 @@ public struct SecretKeyEncryptor: KeyEncryptor {
 /// Keys encrypted at rest by AES-GCM under a key derived from a password by
 /// Argon2id, with a salt of each key's own: for a ring whose processes are
 /// given a password, and no key. The parameters are stored with each key,
-/// so that a ring of other parameters still reads it.
+/// so that a ring of other parameters still reads it, as long as their memory
+/// is within its limit.
 ///
 /// ```sable
 /// let encryptor = PasswordKeyEncryptor(password: "correct horse", argon2: try! Argon2id(memoryKiB: 64, iterations: 1, parallelism: 1))
@@ -87,14 +88,23 @@ public struct PasswordKeyEncryptor: KeyEncryptor {
     let password: SymmetricKey
     let argon2: Argon2id
 
+    /// The most memory a stored key's parameters may ask for, in bytes: at
+    /// least what this one's own take, so that it reads what it wrote.
+    public let maximumMemory: Int
+
     /// The encryptor of the password, its key derived by the Argon2id
     /// given: by default RFC 9106's second choice, 64 MiB and three passes.
-    /// A stored key's parameters are read back up to 1 GiB of memory.
-    public init(password: String, argon2: Argon2id = PasswordKeyEncryptor.defaultArgon2) {
+    /// A stored key is read whose parameters take up to `maximumMemory`
+    /// bytes, or as many as the Argon2id given takes, if that is more: a
+    /// ring whose old keys were encrypted with more than either needs a
+    /// greater limit, or the old encryptor in its `keyDecryptors`.
+    public init(password: String, argon2: Argon2id = PasswordKeyEncryptor.defaultArgon2, maximumMemory: Int = 1 << 30) {
         var bytes = password.utf8Bytes()
         self.password = SymmetricKey(bytes)
         secureZero(&bytes)
         self.argon2 = argon2
+        let own = argon2.memoryKiB * 1024
+        self.maximumMemory = own > maximumMemory ? own : maximumMemory
     }
 
     /// RFC 9106's parameters for when 2 GiB are too many.
@@ -122,7 +132,7 @@ public struct PasswordKeyEncryptor: KeyEncryptor {
 
         let stored = try Argon2id(
             memoryKiB: Int(encrypted.readU32(at: 0, endian: .Big)), iterations: Int(encrypted.readU32(at: 4, endian: .Big)), parallelism: Int(encrypted.readU32(at: 8, endian: .Big)),
-            maximumMemory: 1 << 30
+            maximumMemory: maximumMemory
         )
         let key = try stored.deriveKey(from: password, salt: encrypted[12..<28], byteCount: 32)
         return try openSecret(encrypted[28...], under: key, associatedData: associatedData)

@@ -1,5 +1,7 @@
 module Compiler.SIL
 
+import Sable.Collections
+
 // Perceus's reuse (#637), limited to a block: a release that may free an
 // object, and an allocation after it of an object of the same size class,
 // are paired, so that the allocation is made in the memory the release
@@ -50,8 +52,16 @@ public final class ReuseMemory: SilFunctionPass {
     }
 
     public fn run(_ function: SilFunction) {
+        _ = ReuseMemory.pairAll(function)
+    }
+
+    /// Pairs the function's releases and allocations. How many instructions
+    /// that looked at, or moved: what a test bounds.
+    static fn pairAll(_ function: SilFunction) -> Int {
         // Nothing here changes an edge.
         let predecessors = OnlyPredecessors(function)
+        let slots = LastSlotUses(predecessors)
+        var work = 0
         for block in function.blocks {
             // Paired already (the pass runs again after later passes).
             if block.instructions.contains(where: { ReuseMemory.isPaired($0) }) {
@@ -59,8 +69,10 @@ public final class ReuseMemory: SilFunctionPass {
             }
 
             // The last release in the block that may give an allocation
-            // after it its memory, and the size class of what it releases.
-            var pending: (release: SilInstruction, sizeClass: Int)? = none
+            // after it its memory, where it is, and the size class of what
+            // it releases.
+            slots.begin(block)
+            var pending: (at: Int, sizeClass: Int)? = none
             var i = 0
             while i < block.instructions.count {
                 let instruction = block.instructions[i]
@@ -68,21 +80,22 @@ public final class ReuseMemory: SilFunctionPass {
                     let wanted = ReuseMemory.sizeClass(alloc.classType)
                     if wanted != 0 {
                         if let before = pending, before.sizeClass == wanted {
-                            i += ReuseMemory.pair(before.release, alloc)
+                            slots.rewind(to: before.at)
+                            i += ReuseMemory.pair(block, before.at, alloc)
                             pending = none
-                        } else if let release = ReuseMemory.releaseAfter(block, i, wanted, predecessors) {
-                            let hoisted = ReuseMemory.hoist(block, release, i)
-                            i += hoisted.added
-                            _ = ReuseMemory.pair(hoisted.release, alloc)
+                        } else if let after = ReuseMemory.releaseAfter(block, i, wanted, slots) {
+                            slots.rewind(to: i)
+                            ReuseMemory.hoist(block, after, i)
+                            i += 1 + ReuseMemory.pair(block, i, alloc)
                             pending = none
                         }
                     }
-                } else if let sizeClass = ReuseMemory.releasedClass(instruction, predecessors, at: i) {
-                    pending = (instruction, sizeClass)
+                } else if let sizeClass = ReuseMemory.releasedClass(instruction, at: i, slots) {
+                    pending = (at: i, sizeClass: sizeClass)
                 } else if instruction is ApplyInst || instruction is PartialApplyInst {
                     // Not held across a call, which may recurse; but for
                     // a case's payload taken apart (Perceus's reuse token).
-                    if let before = pending, ReuseMemory.isTakenApart(before.release, block, predecessors) {
+                    if let before = pending, ReuseMemory.isTakenApart(block.instructions[before.at], block, predecessors) {
                         i += 1
                         continue
                     }
@@ -93,12 +106,27 @@ public final class ReuseMemory: SilFunctionPass {
                 i += 1
             }
 
-            let releases = block.instructions.filter({ $0 is DestroyValueInst || $0 is DestroyAddrInst }).filter({ ReuseMemory.isPaired($0) })
-            for release in releases {
-                ReuseMemory.releaseEarly(function, block, release)
-                ReuseMemory.markTaken(block, release, predecessors)
+            // Moving one up changes no place after it.
+            var releases: Int[] = []
+            for (at, instruction) in block.instructions.enumerated() {
+                if (instruction is DestroyValueInst || instruction is DestroyAddrInst) && ReuseMemory.isPaired(instruction) {
+                    releases.append(at)
+                }
             }
+
+            if releases.isEmpty {
+                continue
+            }
+
+            let readers = ObjectReaders(block, releases)
+            for at in releases {
+                ReuseMemory.markTaken(block, readers.releaseEarly(function, at), predecessors)
+            }
+
+            work += readers.work
         }
+
+        return work + slots.work
     }
 
     /// Whether the release is of the value a switch has just taken apart:
@@ -179,114 +207,14 @@ public final class ReuseMemory: SilFunctionPass {
         return extract.element
     }
 
-    /// Moves a paired release up past the calls before it, to just after
-    /// what last reads the object: 'Node(n.value + 1, bump(n.left),
-    /// bump(n.right))' reads both children of 'n' before either call, and
-    /// releases 'n' then. Where 'n' was the last reference, each child is
-    /// then held by its copy alone, and arrives at the call unique, to be
-    /// rebuilt in its own memory in turn; 'n''s memory is kept across the
-    /// calls for the node made after them (Perceus's reuse of a node below
-    /// the root). Its reads, of fields declared 'let', which no call can
-    /// change, are moved up with it.
-    ///
-    /// Only where nothing can tell the release came sooner: what it may
-    /// free runs no deinit and is held by no weak or unowned reference
-    /// ('ForwardCopies.movesUnseen'), and nothing uses the object, or the
-    /// slot holding it, between but such reads.
-    static fn releaseEarly(_ function: SilFunction, _ block: SilBlock, _ release: SilInstruction) {
-        guard let (root, rootType) = ReuseMemory.released(release), let at = block.instructions.firstIndex(of: release), ForwardCopies.movesUnseen(function, rootType) else {
-            return
-        }
-
-        // Where the object is had from: after its making in the block, or
-        // the last store into its slot before the release; else the block's
-        // start.
-        var start = 0
-        var k = at - 1
-        while k >= 0 {
-            let instruction = block.instructions[k]
-            if instruction == root {
-                start = k + 1
-                break
-            }
-
-            if let store = instruction as? StoreInst, store.address == root {
-                start = k + 1
-                break
-            }
-
-            k -= 1
-        }
-
-        // What reads the object between: borrows of the slot, addresses
-        // of 'let' fields, loads from them and the ends of the borrows.
-        var reads = [root]
-        var isRead: Bool[] = []
-        for j in start..<at {
-            let instruction = block.instructions[j]
-            let read = ReuseMemory.reads(instruction, root, reads)
-            if read {
-                // What is loaded is a copy, or bits: not the object.
-                if instruction is LoadBorrowInst || instruction is RefElementAddrInst {
-                    reads.append(instruction)
-                }
-            } else if instruction.operands.contains(where: { o in
-                reads.contains(where: { $0 == o })
-            }) {
-                return
-            }
-
-            isRead.append(read)
-        }
-
-        // The first instruction that is not a read: the reads after it, and
-        // the release, are moved before it — where a call is passed over.
-        guard let first = isRead.firstIndex(where: { !$0 }) else {
-            return
-        }
-
-        // A release whose object nothing reads gives no call a field: it
-        // stays.
-        var passesACall = false
-        var loads = false
-        for j in 0..<isRead.count {
-            let instruction = block.instructions[start + j]
-            if !isRead[j] && (instruction is ApplyInst || instruction is PartialApplyInst) {
-                passesACall = true
-            }
-
-            if isRead[j] && instruction is LoadInst {
-                loads = true
-            }
-        }
-
-        if !passesACall || !loads {
-            return
-        }
-
-        var moved: SilInstruction[] = []
-        var j = isRead.count - 1
-        while j >= first {
-            if isRead[j] {
-                moved.insert(block.instructions.remove(at: start + j), at: 0)
-            }
-
-            j -= 1
-        }
-
-        block.instructions.remove(at: block.instructions.firstIndex(of: release)!)
-        moved.append(release)
-        for m in 0..<moved.count {
-            block.instructions.insert(moved[m], at: start + first + m)
-        }
-    }
-
     /// Names, on a paired release, the copies of the object's fields read
     /// just before it — the run of reads that ends at it — that hold a
     /// class reference the object owns: where the object turns out unique,
-    /// they are taken rather than copied and released ('taking').
-    static fn markTaken(_ block: SilBlock, _ release: SilInstruction, _ before: OnlyPredecessors) {
-        guard let (root, _) = ReuseMemory.released(release), let at = block.instructions.firstIndex(of: release) else {
+    /// they are taken rather than copied and released ('taking'). The
+    /// release is at 'at'.
+    static fn markTaken(_ block: SilBlock, _ at: Int, _ before: OnlyPredecessors) {
+        let release = block.instructions[at]
+        guard let (root, _) = ReuseMemory.released(release) else {
             return
         }
 
@@ -451,8 +379,8 @@ public final class ReuseMemory: SilFunctionPass {
     /// The size class of what the instruction releases, where it is a
     /// release that can be paired: a counted 'destroy_value' of a class
     /// reference, or a 'destroy_addr' of a slot holding one or a 'store
-    /// [assign]' over it. 'at' is its place in its block, where known.
-    static fn releasedClass(_ instruction: SilInstruction, _ before: OnlyPredecessors, at: Int? = none) -> Int? {
+    /// [assign]' over it. 'at' is its place in the block 'slots' goes through.
+    static fn releasedClass(_ instruction: SilInstruction, at: Int, _ slots: LastSlotUses) -> Int? {
         var type: SilType? = none
         var from: AllocStackInst? = none
         if let destroy = instruction as? DestroyValueInst, !destroy.uncounted {
@@ -470,7 +398,7 @@ public final class ReuseMemory: SilFunctionPass {
         }
 
         let sizeClass = ReuseMemory.sizeClass(classType)
-        if let slot = from, sizeClass != 0, ReuseMemory.isEmpty(slot, instruction, before, at: at) {
+        if let slot = from, sizeClass != 0, slots.isEmpty(slot, at: at) {
             return none
         }
 
@@ -486,23 +414,27 @@ public final class ReuseMemory: SilFunctionPass {
         return none
     }
 
-    /// The first release after the allocation at 'at' of an object of the
+    /// Where the first release is, after the allocation at 'at', of an object of the
     /// size class, with nothing between but what makes the new object —
     /// its fields' addresses, the stores into them, values put together —
     /// none of which uses what is released: a 'destroy_value' of a value
     /// made before the allocation, a 'destroy_addr' of a slot, or a
     /// 'store [assign]' over one that holds a value. Releases between of
     /// what runs no deinit (a string's) are passed over.
-    static fn releaseAfter(_ block: SilBlock, _ at: Int, _ wanted: Int, _ before: OnlyPredecessors) -> SilInstruction? {
+    static fn releaseAfter(_ block: SilBlock, _ at: Int, _ wanted: Int, _ slots: LastSlotUses) -> Int? {
         let alloc = block.instructions[at]
         let silModule = block.function.owningModule
+
+        // What the block has made since, which no release is moved before.
+        var made: Set<SilValue> = Set([alloc])
         var k = at + 1
         while k < block.instructions.count {
             let instruction = block.instructions[k]
+            slots.work += 1
             var released: SilValue? = none
             var type: SilType? = none
             if let destroy = instruction as? DestroyValueInst {
-                if destroy.uncounted || ReuseMemory.madeAfter(destroy.value, block, at, before: k) {
+                if destroy.uncounted || made.contains(destroy.value) {
                     return none
                 }
 
@@ -514,7 +446,7 @@ public final class ReuseMemory: SilFunctionPass {
                 }
 
                 // Of a slot that holds nothing: no release at all.
-                if ReuseMemory.isEmpty(slot, destroy, before, at: k) {
+                if slots.isEmpty(slot, at: k) {
                     k += 1
                     continue
                 }
@@ -522,7 +454,7 @@ public final class ReuseMemory: SilFunctionPass {
                 released = slot
                 type = slot.elementType
             } else if let store = instruction as? StoreInst, store.kind == .Assign {
-                guard let slot = ReuseMemory.ownedSlot(store.address), !ReuseMemory.isEmpty(slot, store, before, at: k) else {
+                guard let slot = ReuseMemory.ownedSlot(store.address), !slots.isEmpty(slot, at: k) else {
                     return none
                 }
 
@@ -549,73 +481,21 @@ public final class ReuseMemory: SilFunctionPass {
                     }
                 }
 
-                return instruction
+                return k
             }
 
             if !ReuseMemory.makesTheObject(instruction, alloc) {
                 return none
             }
 
+            if instruction.hasResult {
+                made.insert(instruction)
+            }
+
             k += 1
         }
 
         return none
-    }
-
-    /// Whether the slot is sure to hold nothing, or none, as the
-    /// instruction runs: what last used it before is its making, or a store
-    /// of none — in the block, or, from its start, in the block that alone
-    /// leads to it, and so on a few blocks back ('held = none' before an
-    /// 'if', the slot's end in each branch). Looked for in the last
-    /// thousand instructions only: a function that ends a thousand slots
-    /// would be gone over for each (#1408). 'at' is the instruction's
-    /// place in its block, where known.
-    static fn isEmpty(_ slot: AllocStackInst, _ instruction: SilInstruction, _ predecessors: OnlyPredecessors, at: Int? = none) -> Bool {
-        guard let first = instruction.block, let place = at ?? first.instructions.firstIndex(of: instruction) else {
-            return false
-        }
-
-        var block = first
-        var j = place - 1
-        var steps = 0
-        var looked = 0
-        while true {
-            while j >= 0 {
-                looked += 1
-                if looked > 1000 {
-                    return false
-                }
-
-                let before = block.instructions[j]
-                if before == slot {
-                    return true
-                }
-
-                if before.operands.contains(where: { $0 == slot }) {
-                    if let store = before as? StoreInst, store.address == slot, let made = store.value as? EnumInst {
-                        return made.operands.isEmpty
-                    }
-
-                    return false
-                }
-
-                j -= 1
-            }
-
-            guard steps < 8, let only = predecessors.only(block) else {
-                return false
-            }
-
-            block = only
-            j = block.instructions.count - 1
-            steps += 1
-        }
-    }
-
-    /// Whether the value is defined in the block at or after 'at', and
-    /// before 'end', where it is used.
-    static fn madeAfter(_ value: SilValue, _ block: SilBlock, _ at: Int, before end: Int) -> Bool {
-        return (at..<end).contains(where: { block.instructions[$0] === value })
     }
 
     /// Whether the instruction only makes the new object, or a value, with
@@ -639,54 +519,348 @@ public final class ReuseMemory: SilFunctionPass {
             || instruction is StructInst || instruction is TupleInst || instruction is UpcastInst || instruction is OwnedUpcastInst
     }
 
-    /// Moves the release, after the allocation at 'at', to just before it:
-    /// a slot's as a 'destroy_addr' of the slot, the store over it then an
-    /// initial one. The release, and the instructions added before 'at',
-    /// which the allocation moves past.
-    static fn hoist(_ block: SilBlock, _ release: SilInstruction, _ at: Int) -> (release: SilInstruction, added: Int) {
-        let index = block.instructions.firstIndex(of: release)!
-        block.instructions.remove(at: index)
+    /// Moves the release at 'from', after the allocation at 'at', to just
+    /// before it: a slot's as a 'destroy_addr' of the slot, the store over
+    /// it then an initial one.
+    static fn hoist(_ block: SilBlock, _ from: Int, _ at: Int) {
+        let release = block.instructions.remove(at: from)
         guard let store = release as? StoreInst else {
             block.instructions.insert(release, at: at)
-            return (release, 1)
+            return
         }
 
-        let initial = StoreInst(store.value, store.address, .Init)
-        initial.intoFresh = store.intoFresh
-        initial.block = block
-        initial.location = store.location
-        block.instructions.insert(initial, at: index)
-        let destroy = DestroyAddrInst(store.address)
-        destroy.block = block
-        destroy.location = store.location
-        block.instructions.insert(destroy, at: at)
-        return (destroy, 1)
+        block.instructions.insert(ReuseMemory.initial(store, block), at: from)
+        block.instructions.insert(ReuseMemory.destroyed(store, block), at: at)
     }
 
-    /// Marks the release — a 'destroy_value' or a 'destroy_addr' — and the
-    /// allocation a pair; a 'store [assign]' made a 'destroy_addr' of the
-    /// slot and an initial store. The instructions it adds before the
-    /// allocation.
-    static fn pair(_ release: SilInstruction, _ alloc: AllocRefInst) -> Int {
+    /// What a store over a slot that holds something is: the slot destroyed, and an initial store.
+    static fn destroyed(_ store: StoreInst, _ block: SilBlock) -> DestroyAddrInst => SilEdit.placed(DestroyAddrInst(store.address), block, store.location)
+
+    static fn initial(_ store: StoreInst, _ block: SilBlock) -> StoreInst {
+        let initial = SilEdit.placed(StoreInst(store.value, store.address, .Init), block, store.location)
+        initial.intoFresh = store.intoFresh
+        return initial
+    }
+
+    /// Marks the release at 'at', a 'destroy_value' or a 'destroy_addr',
+    /// and the allocation a pair; a 'store [assign]' made a 'destroy_addr'
+    /// of the slot and an initial store. How many instructions it adds.
+    static fn pair(_ block: SilBlock, _ at: Int, _ alloc: AllocRefInst) -> Int {
         alloc.reuse = true
+        let release = block.instructions[at]
         if let destroy = release as? DestroyValueInst {
             destroy.reuse = true
         } else if let destroy = release as? DestroyAddrInst {
             destroy.reuse = true
-        } else if let store = release as? StoreInst, let block = store.block, let index = block.instructions.firstIndex(of: store) {
-            let destroy = DestroyAddrInst(store.address)
-            destroy.block = block
-            destroy.location = store.location
+        } else if let store = release as? StoreInst {
+            let destroy = ReuseMemory.destroyed(store, block)
             destroy.reuse = true
-            let initial = StoreInst(store.value, store.address, .Init)
-            initial.intoFresh = store.intoFresh
-            initial.block = block
-            initial.location = store.location
-            block.instructions[index] = destroy
-            block.instructions.insert(initial, at: index + 1)
+            block.instructions[at] = destroy
+            block.instructions.insert(ReuseMemory.initial(store, block), at: at + 1)
             return 1
         }
 
         return 0
+    }
+}
+
+/// What last used each slot of the frame before a place in a block, for
+/// one place after another: the block is gone through once for all of them,
+/// not back from each (#4451).
+final class LastSlotUses {
+    let predecessors: OnlyPredecessors
+
+    /// The block gone through, how far, and the places there each slot is used at so far, or made.
+    var block: SilBlock? = none
+    var count = 0
+    var places: Dictionary<SilValue, Int[]> = [:]
+
+    /// The place each slot is last used at in other blocks asked after.
+    var ends: Dictionary<SilBlock, Dictionary<SilValue, Int>> = [:]
+
+    /// How many instructions were gone over: what a test bounds.
+    var work: Int = 0
+
+    init(_ predecessors: OnlyPredecessors) {
+        self.predecessors = predecessors
+    }
+
+    /// Goes to the start of the block, which may be changed from here on.
+    fn begin(_ block: SilBlock) {
+        self.block = block
+        count = 0
+        places = [:]
+        ends.remove(block)
+    }
+
+    /// The slots an instruction uses, or the one it makes.
+    static fn slots(_ instruction: SilInstruction) -> SilValue[] {
+        if let slot = instruction as? AllocStackInst {
+            return [slot]
+        }
+
+        var slots: SilValue[] = []
+        for operand in instruction.operandList {
+            if operand is AllocStackInst {
+                slots.append(operand)
+            }
+        }
+
+        return slots
+    }
+
+    /// Before the instructions from 'at' on are changed: goes back there.
+    fn rewind(to at: Int) {
+        guard let block = block else {
+            return
+        }
+
+        while count > at {
+            count -= 1
+            work += 1
+            for slot in LastSlotUses.slots(block.instructions[count]) {
+                if places[slot]?.last == count {
+                    places[slot]?.removeLast()
+                }
+            }
+        }
+    }
+
+    /// Whether the slot is sure to hold nothing, or none, as the
+    /// instruction at 'at' runs: what last used it before is its making, or
+    /// a store of none, in the block or, from its start, in the block that
+    /// alone leads to it, and so on a few blocks back ('held = none' before an
+    /// 'if', the slot's end in each branch). Not one further back than a
+    /// thousand instructions.
+    fn isEmpty(_ slot: AllocStackInst, at: Int) -> Bool {
+        guard var block = block else {
+            return false
+        }
+
+        while count < at {
+            for used in LastSlotUses.slots(block.instructions[count]) {
+                places[used, default: []].append(count)
+            }
+
+            count += 1
+            work += 1
+        }
+
+        var place = places[slot]?.last(where: { $0 < at })
+        var looked = at
+        var steps = 0
+        while true {
+            if let found = place {
+                return looked - found <= 1000 && LastSlotUses.empties(block.instructions[found], slot)
+            }
+
+            guard looked < 1000, steps < 8, let only = predecessors.only(block) else {
+                return false
+            }
+
+            block = only
+            place = lastUses(block)[slot]
+            looked += block.instructions.count
+            steps += 1
+        }
+    }
+
+    /// The place each slot is last used at in the block.
+    fn lastUses(_ block: SilBlock) -> Dictionary<SilValue, Int> {
+        if let known = ends[block] {
+            return known
+        }
+
+        var last: Dictionary<SilValue, Int> = [:]
+        for (at, instruction) in block.instructions.enumerated() {
+            work += 1
+            for slot in LastSlotUses.slots(instruction) {
+                last[slot] = at
+            }
+        }
+
+        // The one gone through may change yet.
+        if block !== self.block {
+            ends[block] = last
+        }
+
+        return last
+    }
+
+    /// Whether the slot holds nothing after the instruction, which is its making or uses it.
+    static fn empties(_ instruction: SilInstruction, _ slot: AllocStackInst) -> Bool {
+        if instruction === slot {
+            return true
+        }
+
+        if let store = instruction as? StoreInst, store.address == slot, let made = store.value as? EnumInst {
+            return made.operands.isEmpty
+        }
+
+        return false
+    }
+}
+
+/// What uses the objects a block's paired releases release, to move those
+/// up by: found in one walk of the block, where each release looked for its
+/// object's back to where that was had from (#4451).
+final class ObjectReaders {
+    let block: SilBlock
+
+    /// Where each instruction is.
+    var places: Dictionary<SilValue, Int> = [:]
+
+    /// The instructions of the block that use each value.
+    var users: Dictionary<SilValue, SilInstruction[]> = [:]
+
+    /// How many calls come before each place.
+    var calls: Int[] = [0]
+
+    /// How many instructions were gone over, or moved: what a test bounds.
+    var work: Int = 0
+
+    init(_ block: SilBlock, _ releases: Int[]) {
+        self.block = block
+
+        // Only what reads one of the objects matters.
+        var followed: Set<SilValue> = Set()
+        for at in releases {
+            if let (root, _) = ReuseMemory.released(block.instructions[at]) {
+                followed.insert(root)
+            }
+        }
+
+        for (at, instruction) in block.instructions.enumerated() {
+            work += 1
+            calls.append(calls[at] + (ObjectReaders.isCall(instruction) ? 1 : 0))
+            places[instruction] = at
+            for operand in instruction.operandList {
+                if followed.contains(operand) {
+                    if users[operand]?.last !== instruction {
+                        users[operand, default: []].append(instruction)
+                    }
+
+                    if instruction is LoadBorrowInst || instruction is RefElementAddrInst {
+                        followed.insert(instruction)
+                    }
+                }
+            }
+        }
+    }
+
+    static fn isCall(_ instruction: SilInstruction) -> Bool => instruction is ApplyInst || instruction is PartialApplyInst
+
+    /// Moves the paired release at 'at' up past the calls before it, to just after
+    /// what last reads the object: 'Node(n.value + 1, bump(n.left),
+    /// bump(n.right))' reads both children of 'n' before either call, and
+    /// releases 'n' then. Where 'n' was the last reference, each child is
+    /// then held by its copy alone, and arrives at the call unique, to be
+    /// rebuilt in its own memory in turn; 'n''s memory is kept across the
+    /// calls for the node made after them (Perceus's reuse of a node below
+    /// the root). Its reads, of fields declared 'let', which no call can
+    /// change, are moved up with it.
+    ///
+    /// Only where nothing can tell the release came sooner: what it may
+    /// free runs no deinit and is held by no weak or unowned reference
+    /// ('ForwardCopies.movesUnseen'), and nothing uses the object, or the
+    /// slot holding it, between but such reads. The place it is at then.
+    fn releaseEarly(_ function: SilFunction, _ at: Int) -> Int {
+        let release = block.instructions[at]
+        guard let (root, rootType) = ReuseMemory.released(release) else {
+            return at
+        }
+
+        // Where the object is had from: after its making in the block, or
+        // the last store into its slot before the release; else the block's
+        // start.
+        var start = 0
+        if let made = places[root], made < at {
+            start = made + 1
+        }
+
+        let uses = users[root] ?? []
+        var k = uses.count - 1
+        while k >= 0 {
+            work += 1
+            let place = places[uses[k]]!
+            if place < at, place >= start, let store = uses[k] as? StoreInst, store.address == root {
+                start = place + 1
+            }
+
+            if place < start {
+                break
+            }
+
+            k -= 1
+        }
+
+        // A release whose object nothing reads gives no call a field, and
+        // one with no call since passes none: it stays.
+        if calls[at] == calls[start] {
+            return at
+        }
+
+        // What reads the object between: borrows of the slot, addresses
+        // of 'let' fields, loads from them and the ends of the borrows.
+        // What is loaded is a copy, or bits: not the object.
+        var reads = [root]
+        var reading: Set<SilValue> = Set()
+        var loads = false
+        var i = 0
+        while i < reads.count {
+            for user in users[reads[i]] ?? [] {
+                work += 1
+                let place = places[user]!
+                if place < start || place >= at {
+                    continue
+                }
+
+                guard ReuseMemory.reads(user, root, reads) else {
+                    return at
+                }
+
+                if reading.insert(user) && (user is LoadBorrowInst || user is RefElementAddrInst) {
+                    reads.append(user)
+                }
+
+                loads = loads || user is LoadInst
+            }
+
+            i += 1
+        }
+
+        if !loads || !ForwardCopies.movesUnseen(function, rootType) {
+            return at
+        }
+
+        // The first instruction that is not a read: the reads after it, and
+        // the release, are moved before it, where a call is passed over.
+        var first = start
+        while reading.contains(block.instructions[first]) {
+            first += 1
+        }
+
+        var moved: SilInstruction[] = []
+        var passed: SilInstruction[] = []
+        for j in first..<at {
+            let instruction = block.instructions[j]
+            if reading.contains(instruction) {
+                moved.append(instruction)
+            } else {
+                passed.append(instruction)
+            }
+        }
+
+        let to = first + moved.count
+        moved.append(release)
+        moved.append(contentsOf: passed)
+        for (j, instruction) in moved.enumerated() {
+            work += 1
+            block.instructions[first + j] = instruction
+            places[instruction] = first + j
+            calls[first + j + 1] = calls[first + j] + (ObjectReaders.isCall(instruction) ? 1 : 0)
+        }
+
+        return to
     }
 }

@@ -38,7 +38,32 @@ public struct HappyEyeballs {
     /// How long an attempt is alone before the next begins beside it.
     public var attemptDelay: Duration = .milliseconds(250)
 
+    // The clock it goes by; none for the monotonic one.
+    var clock: ConnectClock? = none
+
     public init() { }
+
+    /// One whose delays and timeout go by the clock: a test gives a
+    /// `TestClock`, on which they are over at once.
+    ///
+    /// ```sable
+    /// import Sable.Concurrency
+    ///
+    /// let eyeballs = HappyEyeballs(clock: TestClock())
+    /// assert(eyeballs.attemptDelay == .milliseconds(250))
+    /// ```
+    public init<C: Clock>(clock: C) {
+        self.clock = ConnectClock(clock)
+    }
+
+    // Waits so long, or until its task is cancelled.
+    static fn wait(_ duration: Duration, _ clock: ConnectClock?) async {
+        if let clock {
+            try? await clock.sleep(duration)
+        } else {
+            try? await Task.sleep(nanoseconds: duration.totalNanoseconds)
+        }
+    }
 
     /// The connection to the host — a name, or a numeric address — and port,
     /// the timeout being for all of it: over what 'resolve' finds, made by
@@ -57,8 +82,7 @@ public struct HappyEyeballs {
         }
 
         let literal = try? IpAddress.parse(host)
-        let attemptDelay = attemptDelay.totalNanoseconds
-        let resolutionDelay = resolutionDelay.totalNanoseconds
+        let (attemptDelay, resolutionDelay, clock) = (attemptDelay, resolutionDelay, clock)
         let outcome = await withTaskGroup(of: ConnectEvent<Connection>.self) { group in
             var attempts = ConnectAttempts(port: port)
             if let literal {
@@ -78,7 +102,7 @@ public struct HappyEyeballs {
 
             if let timeout {
                 group.spawn {
-                    try? await Task.sleep(nanoseconds: timeout.totalNanoseconds)
+                    await HappyEyeballs.wait(timeout, clock)
                     return .TimedOut
                 }
             }
@@ -92,7 +116,7 @@ public struct HappyEyeballs {
 
                 if attempts.waitsForV6() {
                     group.spawn {
-                        try? await Task.sleep(nanoseconds: resolutionDelay)
+                        await HappyEyeballs.wait(resolutionDelay, clock)
                         return .WaitedForV6
                     }
                 }
@@ -108,7 +132,7 @@ public struct HappyEyeballs {
                     }
 
                     group.spawn {
-                        try? await Task.sleep(nanoseconds: attemptDelay)
+                        await HappyEyeballs.wait(attemptDelay, clock)
                         return .Waited(number)
                     }
                 }
@@ -144,6 +168,16 @@ public struct HappyEyeballs {
         }
 
         return try outcome.get()
+    }
+}
+
+// A clock that HappyEyeballs goes by instead of the monotonic one.
+@immutable
+final class ConnectClock: Sendable {
+    let sleep: @Sendable async (Duration) throws(CancellationError) -> ()
+
+    init<C: Clock>(_ clock: C) {
+        sleep = { duration in try await clock.sleep(for: duration) }
     }
 }
 

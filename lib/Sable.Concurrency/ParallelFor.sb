@@ -152,32 +152,18 @@ public fn parallelInvoke<A: Sendable, B: Sendable, C: Sendable, D: Sendable, E: 
 /// assert(total.load() == 10)
 /// ```
 public fn parallelForEach<S: Sequence>(_ elements: S, degree: Int = 0, _ body: @Sendable async (S.Element) throws -> Void) async throws where S.Element: Sendable {
-    precondition(degree >= 0, "a loop cannot be run by \(degree) tasks")
-    let workers = degree == 0 ? Runtime.workerCount() : degree
-    let most = workers < 1 ? 1 : workers
+    let stop = LoopStop()
     var iterator = elements.makeIterator()
-    try await withThrowingTaskGroup(of: Void.self) { group in
-        var running = 0
-        while let element = try iterator.next() {
-            if running == most {
-                try await group.next()
-                running -= 1
-            }
-
-            try Task.checkCancellation()
-            group.spawn { try await body(element) }
-            running += 1
-        }
-
-        while running > 0 {
-            try await group.next()
-            running -= 1
-        }
+    await runRounds(degree, stop, { try iterator.next() }, body)
+    if let error = stop.error {
+        throw error
     }
 }
 
 /// As `parallelForEach` of a sequence, of an async one: each element is asked
-/// for once a place is free.
+/// for once a place is free. A body that throws ends the wait for the next
+/// element too, which is cancelled. That wait is a task of its own, so the
+/// sequence is Sendable, as for `mapConcurrent`.
 ///
 /// ```sable
 /// let channel = Channel<Int>()
@@ -188,31 +174,113 @@ public fn parallelForEach<S: Sequence>(_ elements: S, degree: Int = 0, _ body: @
 /// try! await parallelForEach(channel, degree: 4) { total.add($0) }
 /// assert(total.load() == 42)
 /// ```
-public fn parallelForEach<S: AsyncSequence>(_ elements: S, degree: Int = 0, _ body: @Sendable async (S.Element) throws -> Void) async throws where S.Element: Sendable {
+public fn parallelForEach<S: AsyncSequence>(_ elements: S, degree: Int = 0, _ body: @Sendable async (S.Element) throws -> Void) async throws where S: Sendable, S.Element: Sendable {
+    let stop = LoopStop()
+    let loop = Task.spawn {
+        var iterator = elements.makeAsyncIterator()
+        await runRounds(degree, stop, { try await iterator.next() }, body)
+    }
+
+    stop.cancels(loop)
+    await loop.value
+    stop.cancels(none)
+    if let error = stop.error {
+        throw error
+    }
+}
+
+// Why a loop of async bodies stops: the first error, a body's or the
+// sequence's, and the task that waits for elements, to be cancelled by it.
+@immutable
+final class LoopStop {
+    let stopped: Atomic<Bool>
+    let state: Mutex<((any Error)?, Task<Void>?)>
+
+    init() {
+        stopped = Atomic(false)
+        state = Mutex((none, none))
+    }
+
+    var isStopped: Bool => stopped.load()
+    var error: (any Error)? => state.withLock { $0.0 }
+
+    fn fail(_ error: any Error) {
+        Runtime.share(error)
+        let loop = state.withLock { (state: inout ((any Error)?, Task<Void>?)) in
+            if state.0 == none {
+                state.0 = error
+            }
+
+            return state.1
+        }
+
+        stopped.store(true)
+        loop?.cancel()
+    }
+
+    // The task a failure cancels, at once if there was one.
+    fn cancels(_ loop: Task<Void>?) {
+        let failed = state.withLock { (state: inout ((any Error)?, Task<Void>?)) in
+            state.1 = loop
+            return state.0 != none
+        }
+
+        if failed {
+            loop?.cancel()
+        }
+    }
+}
+
+// The body run for each element 'next' gives, so many at a time, until
+// there are no more or one of them fails: 'stop' then says with what.
+fn runRounds<T: Sendable>(_ degree: Int, _ stop: LoopStop, _ next: async () throws -> T?, _ body: @Sendable async (T) throws -> Void) async {
     precondition(degree >= 0, "a loop cannot be run by \(degree) tasks")
     let workers = degree == 0 ? Runtime.workerCount() : degree
     let most = workers < 1 ? 1 : workers
-    var iterator = elements.makeAsyncIterator()
-    try await withThrowingTaskGroup(of: Void.self) { group in
-        var running = 0
-        while true {
-            if running == most {
+    do {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            var running = 0
+            while true {
+                if running == most {
+                    try await group.next()
+                    running -= 1
+                }
+
+                let element = try await next()
+                // A sequence may end as its wait is cancelled. A body that
+                // failed is what 'stop' says, not this.
+                try Task.checkCancellation()
+                if stop.isStopped {
+                    throw CancellationError()
+                }
+
+                guard let value = element else {
+                    break
+                }
+
+                group.spawn {
+                    // Spawned before another failed, and not begun.
+                    if stop.isStopped {
+                        return
+                    }
+
+                    do {
+                        try await body(value)
+                    } catch {
+                        stop.fail(error)
+                        throw error
+                    }
+                }
+
+                running += 1
+            }
+
+            while running > 0 {
                 try await group.next()
                 running -= 1
             }
-
-            guard let element = try await iterator.next() else {
-                break
-            }
-
-            try Task.checkCancellation()
-            group.spawn { try await body(element) }
-            running += 1
         }
-
-        while running > 0 {
-            try await group.next()
-            running -= 1
-        }
+    } catch {
+        stop.fail(error)
     }
 }

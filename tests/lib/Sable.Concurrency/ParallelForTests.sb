@@ -210,13 +210,20 @@ async fn eachElementIsAwaitedByNoMoreThanTheDegree() throws {
 async fn anAsyncBodysErrorCancelsTheOthers() {
     let cancelled = Atomic(0)
     let begun = Atomic(0)
+    let waiting = AsyncSemaphore(permits: 0)
     await expectThrows(Bad(3)) {
         try await parallelForEach(0..<1000, degree: 4) { n in
             begun.add(1)
             if n == 3 {
+                // Once the others have begun: none does after this.
+                for _ in 0..<3 {
+                    try await waiting.acquire()
+                }
+
                 throw Bad(n)
             }
 
+            waiting.release()
             do {
                 try await Task.sleep(nanoseconds: 60_000_000_000)
             } catch {
@@ -266,4 +273,122 @@ async fn anAsyncSequencesElementsAreTakenAsPlacesComeFree() throws {
 
     await sending.value
     assertEqual(total.load(), 4950)
+}
+
+/// A body's error ends the wait for the next element of a sequence that has
+/// gone quiet (#3276).
+@test(timeout: .seconds(60))
+async fn anErrorEndsTheWaitForTheNextElement() {
+    let channel = Channel<Int>()
+    let begun = Atomic(0)
+    // Open and empty after the first element, for as long as the loop runs.
+    await channel.send(1)
+    await expectThrows(Bad(1)) {
+        try await parallelForEach(channel, degree: 4) { n in
+            begun.add(1)
+            // The loop waits for the second by now.
+            await Task.settle()
+            throw Bad(n)
+        }
+    }
+
+    assertEqual(begun.load(), 1)
+    // Nothing of the loop is left to take what comes.
+    await channel.send(2)
+    assertEqual(await channel.receive(), 2)
+}
+
+@test(timeout: .seconds(60))
+async fn anErrorCancelsTheBodiesGoingOnAsTheSequenceIsQuiet() {
+    let channel = Channel<Int>()
+    let waiting = AsyncSemaphore(permits: 0)
+    let cancelled = Atomic(0)
+    for n in 0..<3 {
+        await channel.send(n)
+    }
+
+    await expectThrows(Bad(2)) {
+        try await parallelForEach(channel, degree: 8) { n in
+            if n == 2 {
+                try await waiting.acquire()
+                try await waiting.acquire()
+                throw Bad(n)
+            }
+
+            waiting.release()
+            do {
+                try await Task.sleep(nanoseconds: 3_600_000_000_000)
+            } catch {
+                cancelled.add(1)
+                throw error
+            }
+        }
+    }
+
+    assertEqual(cancelled.load(), 2)
+}
+
+/// 0, and then 1 once the wait for it is cancelled, which a sequence that
+/// takes its element just then gives all the same.
+struct LateElement: AsyncSequence {
+    alias Element = Int
+
+    fn makeAsyncIterator() -> LateElementIterator {
+        return LateElementIterator { given: 0 }
+    }
+}
+
+struct LateElementIterator: AsyncIterator {
+    alias Element = Int
+
+    var given: Int
+
+    mutating fn next() async -> Int? {
+        if given == 1 {
+            await WaitList().parkCancellably()
+        }
+
+        given += 1
+        return given <= 2 ? given - 1 : none
+    }
+}
+
+@test(timeout: .seconds(60))
+async fn noBodyIsBegunAfterOneHasThrown() {
+    let begun = Atomic(0)
+    await expectThrows(Bad(0)) {
+        try await parallelForEach(LateElement(), degree: 4) { n in
+            begun.add(1)
+            throw Bad(n)
+        }
+    }
+
+    assertEqual(begun.load(), 1)
+}
+
+@test(timeout: .seconds(60))
+async fn aLoopOverAQuietSequenceIsCancelledWithItsTask() {
+    let channel = Channel<Int>()
+    let task = Task.spawn { () -> Void in
+        await expectThrows(CancellationError.self) {
+            try await parallelForEach(channel, degree: 2) { _ in }
+        }
+    }
+
+    await Task.settle()
+    task.cancel()
+    await task.value
+}
+
+@test(timeout: .seconds(60))
+async fn whatTheSequenceThrowsStopsTheLoop() {
+    let channel = ThrowingChannel<Int, Bad>()
+    await channel.send(1)
+    channel.close(error: Bad(9))
+    let total = Atomic(0)
+    await expectThrows(Bad(9)) {
+        try await parallelForEach(channel, degree: 1) { total.add($0) }
+    }
+
+    assertEqual(total.load(), 1)
 }

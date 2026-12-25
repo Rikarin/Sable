@@ -2,10 +2,17 @@ module Sable.IO.Compression
 
 import Sable.IO.Hashing
 
+/// The key of each thread's encoder kept for the next stream.
+let keptDeflateKey: Int = Runtime.threadLocalKey()
+
 /// Raw deflate encoded: what is given gathered in a window, and compressed a
-/// part at a time, each of one block or more.
+/// part at a time, each of one block or more. The window and the tables are
+/// 1.3 MiB for a stream of any length, so a stream's encoder rents one, as a
+/// decoder does its `InflateStream`: streams encoded one after another, a
+/// WebSocket's messages or a server's responses, allocate them once, not
+/// each time.
 final class DeflateCore {
-    let level: Int
+    var level: Int
 
     /// How many bytes a part has, after the 32 KiB before it.
     let part: Int
@@ -40,10 +47,14 @@ final class DeflateCore {
     var writer: BitWriter
     var parser: DeflateBestParse?
     var isFinished: Bool
-    let dictionary: U8[]
+    var dictionary: U8[]
 
     /// What the trailer is to have of the bytes compressed, as they come.
-    let format: DeflateFormat
+    var format: DeflateFormat
+
+    /// Whether it is one a thread keeps: for a stream of any length, and of
+    /// a level whose tables are the others' too.
+    let isKept: Bool
     var crc: Crc32
     var adler: Adler32
 
@@ -56,6 +67,7 @@ final class DeflateCore {
         precondition(level >= 0 && level <= 9, "a deflate level of \(level)")
         self.format = format
         self.level = level
+        isKept = count == .max && !whole && dictionary.isEmpty && level > 0 && level < 9
         crc = Crc32()
         adler = Adler32()
         self.dictionary = dictionary
@@ -105,6 +117,79 @@ final class DeflateCore {
             }
         }
 
+        self.preset()
+    }
+
+    /// One the running thread kept, begun anew, for a stream of any length;
+    /// or a new one.
+    static fn rent(format: DeflateFormat, level: Int, dictionary: U8[]) -> DeflateCore {
+        if level == 0 || level == 9 {
+            return DeflateCore(format: format, level: level, dictionary: dictionary)
+        }
+
+        let found = Runtime.threadLocalFind(keptDeflateKey)
+        let place = found != 0 ? found : DeflateCore.madePlace()
+        unsafe {
+            let cell = RawPtr<DeflateCore?>(address: place)
+            let kept = cell.move()
+            cell.initialize(to: none)
+            if let core = move kept {
+                core.reset(format: format, level: level, dictionary: dictionary)
+                return core
+            }
+        }
+
+        return DeflateCore(format: format, level: level, dictionary: dictionary)
+    }
+
+    /// The core, one that 'isKept', kept by the running thread for the next
+    /// to be rented, in place of any it kept. A thread that keeps none, as
+    /// one that is ending, lets it go.
+    static fn keep(_ core: consuming DeflateCore) {
+        let place = Runtime.threadLocalFind(keptDeflateKey)
+        if place == 0 {
+            return
+        }
+
+        core.dictionary = []
+        unsafe {
+            let cell = RawPtr<DeflateCore?>(address: place)
+            _ = cell.move()
+            cell.initialize(to: move core)
+        }
+    }
+
+    @inline(never)
+    static fn madePlace() -> Int {
+        unsafe {
+            let cell = RawPtr<DeflateCore?>.allocate(count: 1)
+            cell.initialize(to: none)
+            Runtime.setThreadLocal(keptDeflateKey, cell.address) {
+                unsafe {
+                    _ = cell.move()
+                    cell.deallocate()
+                }
+            }
+
+            return cell.address
+        }
+    }
+
+    /// Begun anew, as if made with these. The tables are left as they are:
+    /// the places go on from the last stream's, so that all they have is
+    /// from before `start`, where no match is looked for.
+    fn reset(format: DeflateFormat, level: Int, dictionary: U8[]) {
+        self.format = format
+        self.level = level
+        self.dictionary = dictionary
+        crc = Crc32()
+        adler = Adler32()
+        base -= end - window.address
+        start = window.address
+        next = start
+        end = start
+        writer = BitWriter(bits: 0, count: 0, position: target.address)
+        isFinished = false
         self.preset()
     }
 

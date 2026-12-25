@@ -907,7 +907,8 @@ public final class WebSocket {
     }
 
     /// The bytes compressed as one message: a raw deflate stream flushed,
-    /// without the flush's 00 00 FF FF (RFC 7692 §7.2.1).
+    /// without the flush's 00 00 FF FF (RFC 7692 §7.2.1). The encoder's
+    /// memory is the thread's, not made for each message.
     static fn deflated(_ bytes: U8[:]) -> U8[] {
         var encoder = DeflateEncoder()
         var packed = ByteBuffer()
@@ -1534,15 +1535,7 @@ public final class WebSocket {
     /// the message nor the window (RFC 7692 §7.2.3.4): what follows it goes
     /// on, in this message or the next.
     fn inflated(_ bytes: U8[:]) async throws(HttpError) -> U8[] {
-        if resetInflater {
-            state.withLock { $0.inflater = DeflateDecoder() }
-        }
-
-        // Only what reads the messages has it, one task at a time.
-        let inflater = unsafe {
-            state.withLock { $0.inflater }
-        }
-
+        let inflater = messageInflater()
         var input = bytes.toArray()
         input.append(contentsOf: [0, 0, 0xFF, 0xFF])
         var output = ByteBuffer()
@@ -1574,6 +1567,25 @@ public final class WebSocket {
         }
 
         return output.takeBytes()
+    }
+
+    /// What a message that begins is decompressed by: the one of those
+    /// before it, or, where each starts afresh, one that is let go of with
+    /// the message. An idle WebSocket keeps the memory of one only where the
+    /// other end goes on with its window.
+    fn messageInflater() -> DeflateDecoder {
+        if resetInflater {
+            return DeflateDecoder()
+        }
+
+        // Only what reads the messages has it, one task at a time.
+        return unsafe {
+            state.withLock { all in
+                let inflater = all.inflater ?? DeflateDecoder()
+                all.inflater = inflater
+                return inflater
+            }
+        }
     }
 
     /// Pings sent every interval, on the clock, while the WebSocket is open:
@@ -1959,8 +1971,9 @@ struct WebSocketState {
     /// The buffer frames are made in, by the task that holds the write lock.
     var frame: U8[] = []
 
-    /// Read only by the task that reads.
-    var inflater: DeflateDecoder = DeflateDecoder()
+    /// Read only by the task that reads: made with the first message that
+    /// needs it, where the messages share one.
+    var inflater: DeflateDecoder? = none
 
     /// What a close read, for the task that reads.
     var kept: KeptMessages = KeptMessages()

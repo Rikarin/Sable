@@ -171,7 +171,8 @@ public struct Finished<T: Sendable>: Sendable {
 /// `Task.WhenAny`. The others are not cancelled — they are not this call's
 /// children — and run on, with nothing of this call left on them: a task
 /// may be waited for so again and again, with another each time. Of tasks
-/// that have finished already, the first given. No tasks traps.
+/// that have finished already, the first given. They are raised to the
+/// caller's priority, as a task awaited is. No tasks traps.
 ///
 /// ```sable
 /// let gate = Channel<Int>()
@@ -192,22 +193,35 @@ public fn whenAny<T: Sendable>(_ tasks: Task<T>[]) async -> Finished<T> {
         i += 1
     }
 
-    let first = Promise<Int, Never>()
+    // Not a Promise, whose value is delivered by a task of medium priority.
+    let first = Atomic(-1)
+    let finished = WaitList()
+    let priority = Task.currentPriority
     var waiters: Task<Void>[] = []
     i = 0
     for task in tasks {
         let index = i
-        // No child, so that the caller's cancellation does not end it.
-        waiters.append(Task.detached {
+        // No child, so that the caller's cancellation does not end it; of the
+        // caller's priority, which it raises the task to.
+        waiters.append(Task.detached(priority: priority) {
             if await task.waitUntilFinished() {
-                first.succeed(index)
+                _ = first.compareExchange(-1, index)
+                finished.wakeAll()
             }
         })
 
         i += 1
     }
 
-    let index = await first.value()
+    while true {
+        let ticket = finished.ticket
+        if first.load() >= 0 {
+            break
+        }
+
+        await finished.park(since: ticket)
+    }
+
     for waiter in waiters {
         waiter.cancel()
     }
@@ -216,6 +230,7 @@ public fn whenAny<T: Sendable>(_ tasks: Task<T>[]) async -> Finished<T> {
         await waiter.value
     }
 
+    let index = first.load()
     return Finished<T> { index: index, value: await tasks[index].value }
 }
 
@@ -236,7 +251,8 @@ public fn whenAny<T: Sendable>(_ tasks: Task<T>[]) async -> Finished<T> {
 /// assert(order == [2, 1])
 /// ```
 ///
-/// The tasks are not the loop's children: left early, by `break`, an error
+/// The tasks are raised to the loop's priority, as a task awaited is. They
+/// are not the loop's children: left early, by `break`, an error
 /// or its task's cancellation, it leaves them running, with nothing of its
 /// own left on them.
 public fn whenEach<T: Sendable>(_ tasks: Task<T>[]) -> FinishedTasks<T> {
@@ -252,11 +268,12 @@ public struct FinishedTasks<T: Sendable>: AsyncSequence {
     public fn makeAsyncIterator() -> FinishedTasksIterator<T> {
         let finished = Channel<Finished<T>>()
         let remaining = Atomic(tasks.count)
+        let priority = Task.currentPriority
         var waits: Task<Void>[] = []
         var i = 0
         for task in tasks {
             let index = i
-            waits.append(Task.detached {
+            waits.append(Task.detached(priority: priority) {
                 if await task.waitUntilFinished() {
                     finished.trySend(Finished<T> { index: index, value: await task.value })
                     if remaining.update({ $0 - 1 }) == 1 {

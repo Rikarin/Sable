@@ -139,7 +139,7 @@ fn aWrongStylesheetIsAnError(_ body: String, _ reason: String) {
     ("<xsl:template match='/'><xsl:value-of select='p:f()' xmlns:p='urn:p'/></xsl:template>", "xsl:value-of: no function p:f: there is none of its namespace"),
     ("<xsl:variable name='a' select='$b'/><xsl:variable name='b' select='$a'/><xsl:template match='/'/>", "xsl:variable: the variable $a is defined by itself"),
     ("<xsl:template match='/'><a xsl:use-attribute-sets='none'/></xsl:template>", "no attribute set none"),
-    ("<xsl:template match='/'><xsl:apply-templates select='/'/></xsl:template>", "xsl:template: templates nested too deep"),
+    ("<xsl:template match='/'><xsl:apply-templates select='/'/></xsl:template>", "xsl:template: the template calls itself with nothing changed, and so without end"),
 ])
 fn aTransformationThatCannotFinishIsAnError(_ body: String, _ reason: String) {
     expectThrows(XsltError(reason)) { _ = try run(sheet(body), "<doc/>") }
@@ -356,7 +356,7 @@ fn keysThatUseEachOtherTooDeepAreAnError() {
     }
 
     let error = expectThrows(XsltError.self) { _ = try run(sheet(body), "<a/>") }
-    expect(error?.reason.hasSuffix(": the key k250: keys nested too deep") == true)
+    expect(error?.reason.hasSuffix(": the key k187: variables and keys nested too deep") == true)
 }
 
 @test(arguments: ["decimal-separator", "grouping-separator", "minus-sign", "percent", "per-mille", "zero-digit", "digit", "pattern-separator"])
@@ -566,9 +566,9 @@ fn variablesOf(_ count: Int, inContent: Bool) -> String {
 
 @test(arguments: [false, true])
 fn globalVariablesThatUseEachOtherTooDeepAreAnError(_ inContent: Bool) throws {
-    assertEqual(try run(variablesOf(249, inContent: inContent), "<a/>"), "end")
+    assertEqual(try run(variablesOf(186, inContent: inContent), "<a/>"), "end")
     let error = expectThrows(XsltError.self) { _ = try run(variablesOf(5000, inContent: inContent), "<a/>") }
-    expect(error?.reason.hasSuffix("the variable $v250: variables nested too deep") == true, "\(error?.reason ?? "")")
+    expect(error?.reason.hasSuffix("the variable $v187: variables and keys nested too deep") == true, "\(error?.reason ?? "")")
 }
 
 fn attributeSetsOf(_ count: Int) -> String {
@@ -787,4 +787,72 @@ fn aLaterAttributeSetIsBeforeAnEarlier(_ used: String, _ x: String, _ y: String,
 fn attributeSetsThatUseEachOtherAreAnError() {
     let sets = "<xsl:attribute-set name='s' use-attribute-sets='t'/><xsl:attribute-set name='t' use-attribute-sets='s'/>"
     expectThrows(XsltError("the attribute set s uses itself")) { _ = try run(sheet(sets + "<xsl:template match='/'><o xsl:use-attribute-sets='s'/></xsl:template>"), "<d/>") }
+}
+
+// So many calls of a template by itself, with what is around the call.
+fn countdown(_ count: Int, _ before: String, _ after: String) -> String {
+    return sheet("<xsl:template name='l'><xsl:param name='n'/><xsl:if test='$n &gt; 0'>\(before)<xsl:call-template name='l'><xsl:with-param name='n' select='$n - 1'/></xsl:call-template>\(after)</xsl:if></xsl:template>"
+        + "<xsl:template match='/'><xsl:call-template name='l'><xsl:with-param name='n' select='\(count)'/></xsl:call-template></xsl:template>")
+}
+
+// XSLT has no loop but this. What is open takes no stack, and a call in the
+// last place leaves nothing open.
+@test
+fn aTemplateMayCallItselfThousandsOfTimes() throws {
+    assertEqual(try run(countdown(150000, "", ""), "<a/>"), "")
+    assertEqual(try run(countdown(10000, ".", ""), "<a/>").utf8Count, 10000)
+    assertEqual(try run(countdown(20000, "", "."), "<a/>").utf8Count, 20000)
+    // Through a choice, and by a template rule.
+    let choice = "<xsl:template match='i'><xsl:choose><xsl:when test='following-sibling::i'><xsl:apply-templates select='following-sibling::i[1]'/></xsl:when><xsl:otherwise><xsl:value-of select='@n'/></xsl:otherwise></xsl:choose></xsl:template><xsl:template match='/'><xsl:apply-templates select='d/i[1]'/></xsl:template>"
+    assertEqual(try run(sheet(choice), "<d>" + (0..<300).map({ "<i n='\($0)'/>" }).joined(separator: "") + "</d>"), "299")
+}
+
+@test(arguments: [
+    (countdown(200000, "", "."), "instructions nested deeper than 100000"),
+    (countdown(240, "<w>".repeated(40), "</w>".repeated(40)), "w: the elements of the result nested deeper than 2048"),
+    (sheet("<xsl:template match='/'><a><xsl:apply-templates select='/'/></a></xsl:template>"), "a: the elements of the result nested deeper than 2048"),
+    (sheet("<xsl:template match='/'><xsl:apply-templates select='/'/>.</xsl:template>"), "instructions nested deeper than 100000"),
+    (sheet("<xsl:template match='/'><xsl:call-template name='a'/></xsl:template><xsl:template name='a'><xsl:call-template name='b'/></xsl:template><xsl:template name='b'><xsl:variable name='v'><xsl:call-template name='a'/></xsl:variable></xsl:template>"), "instructions nested deeper than 100000"),
+    (sheet("<xsl:attribute-set name='s'><xsl:attribute name='x'><q xsl:use-attribute-sets='s'/></xsl:attribute></xsl:attribute-set><xsl:template match='/'><o xsl:use-attribute-sets='s'/></xsl:template>"), "instructions nested deeper than 100000"),
+    (sheet("<xsl:variable name='a'><xsl:copy-of select='/'/></xsl:variable>" + (1..<9).map({ "<xsl:variable name='\("a".repeated($0 + 1))'>" + "<w>".repeated(300) + "<xsl:copy-of select='$\("a".repeated($0))'/>" + "</w>".repeated(300) + "</xsl:variable>" }).joined(separator: "") + "<xsl:template match='/'/>"), "xsl:copy-of: the elements of the result nested deeper than 2048"),
+])
+fn whatIsOpenHasABound(_ stylesheet: String, _ reason: String) {
+    let error = expectThrows(XsltError.self) { _ = try run(stylesheet, "<a/>") }
+    expect(error?.reason.hasSuffix(reason) == true, "\(error?.reason ?? "")")
+}
+
+// The expressions of variables and keys that use each other count together,
+// what is in each too.
+@test(arguments: ["not(not(not(not(not(not(not(not(not(not(#))))))))))", "count(key('k', #))", "/*[/*[/*[/*[/*[/*[/*[#]]]]]]]", "----------#", "(1 + (1 + (1 + (1 + (1 + (1 + #))))))"])
+fn whatIsInsideEachVariableCounts(_ around: String) {
+    var body = "<xsl:key name='k' match='a' use='1'/><xsl:variable name='v240' select='1'/><xsl:template match='/'/>"
+    for i in 0..<240 {
+        body += "<xsl:variable name='v\(i)' select=\"\(around.replacing("#", with: "$v\(i + 1)"))\"/>"
+    }
+
+    let error = expectThrows(XsltError.self) { _ = try run(sheet(body), "<a/>") }
+    expect(error?.reason.contains("nested too deep") == true, "\(error?.reason ?? "")")
+}
+
+// As deep as Xml.parse reads, copied node by node, and a stylesheet as deep.
+@test
+fn aDocumentAsDeepAsIsReadIsTransformed() throws {
+    let deep = "<a>".repeated(1023) + "<a/>" + "</a>".repeated(1023)
+    let copy = "<xsl:strip-space elements='*'/><xsl:template match='@*|node()'><xsl:copy><xsl:apply-templates select='@*|node()'/></xsl:copy></xsl:template>"
+    expect(try run(sheet(copy), deep) == deep)
+    let inside = "<a>".repeated(1021) + "<a/>" + "</a>".repeated(1021)
+    expect(try run(sheet("<xsl:template match='/'>\(inside)</xsl:template>"), "<d/>") == inside)
+}
+
+// What a template ends is as it was for the one that called it, though the
+// last of its calls took its place.
+@test(arguments: [
+    ("<xsl:template match='/'><xsl:for-each select='*/i'><xsl:call-template name='a'/><xsl:value-of select='concat(current()/@n, position())'/></xsl:for-each></xsl:template><xsl:template name='a'><xsl:variable name='x' select='7'/><xsl:apply-templates select='/*/j'/></xsl:template><xsl:template match='j'><xsl:value-of select='@n'/><xsl:apply-templates select='..' mode='m'/></xsl:template><xsl:template match='*' mode='m'>(<xsl:value-of select='name(current())'/>)</xsl:template>", "z(d)11z(d)22"),
+    ("<xsl:template match='/'><xsl:variable name='x' select='1'/><xsl:call-template name='a'><xsl:with-param name='p' select='2'/></xsl:call-template><xsl:value-of select='$x'/></xsl:template><xsl:template name='a'><xsl:param name='p'/><xsl:variable name='x' select='3'/><xsl:value-of select='$p + $x'/><xsl:call-template name='b'><xsl:with-param name='q'><i><xsl:value-of select='$x'/></i></xsl:with-param></xsl:call-template></xsl:template><xsl:template name='b'><xsl:param name='p' select='0'/><xsl:param name='q'/><xsl:value-of select='concat($p, $q)'/></xsl:template>", "5031"),
+    ("<xsl:template match='/'><xsl:variable name='v'><xsl:message>in</xsl:message><xsl:for-each select='*/i'><b><xsl:attribute name='n'><xsl:if test='1'><xsl:value-of select='@n'/></xsl:if></xsl:attribute></b></xsl:for-each></xsl:variable><xsl:copy-of select='$v'/><xsl:comment><xsl:if test='1'>c-</xsl:if></xsl:comment></xsl:template>", "<b n=\"1\"/><b n=\"2\"/><!--c- -->"),
+    // The same node again, but at another place: no circle.
+    ("<xsl:template match='/'><xsl:apply-templates select='/d/k'/></xsl:template><xsl:template match='i'/><xsl:template match='j'/><xsl:template match='k'><xsl:if test='position() = 1'><xsl:apply-templates select='/d/*'/></xsl:if><xsl:if test='position() = 4'>end</xsl:if></xsl:template>", "end"),
+])
+fn aCallInTheLastPlaceLeavesTheRestAsItWas(_ body: String, _ wanted: String) throws {
+    assertEqual(try run(sheet(body), "<d><i n='1'/><i n='2'/><j n='z'/><k/></d>"), wanted)
 }

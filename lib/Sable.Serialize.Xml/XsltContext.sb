@@ -5,6 +5,44 @@ module Sable.Serialize.Xml
 // on), XSLT's functions (§12), and the result tree they make, its nodes
 // those of an XmlDocument fragment.
 
+// What an xsl:sort orders nodes by: each one's text, or its number.
+struct XsltSortKeys {
+    var texts: String[] = []
+    var numbers: F64[]? = none
+    var isDescending: Bool = false
+    var isUpperFirst: Bool = true
+}
+
+// The nodes ordered by the first of the keys, those it has no order for by
+// the next, and otherwise as they are.
+fn xsltOrdered(_ nodes: XPathNode[], _ keys: XsltSortKeys[]) -> XPathNode[] {
+    var order = (0..<nodes.count).map({ $0 })
+    order.sort { a, b in
+        for key in keys {
+            var c = 0
+            if let numbers = key.numbers {
+                let x = numbers[a]
+                let y = numbers[b]
+                if x.isNaN || y.isNaN {
+                    c = x.isNaN && y.isNaN ? 0 : x.isNaN ? -1 : 1
+                } else {
+                    c = x < y ? -1 : x > y ? 1 : 0
+                }
+            } else {
+                c = xsltCompareText(key.texts[a], key.texts[b], key.isUpperFirst)
+            }
+
+            if c != 0 {
+                return key.isDescending ? c > 0 : c < 0
+            }
+        }
+
+        return false
+    }
+
+    return order.map({ nodes[$0] })
+}
+
 // What is still to be read of attribute sets, the last first.
 union XsltSetStep {
     Read(String)
@@ -56,7 +94,12 @@ final class XsltContext {
     var indexing: String[] = []
     var documents: [String: XPathNode] = [:]
     let message: ((String) -> ())?
-    var depth: Int = 0
+
+    // What is still to be done (XsltFrame.sb), and how much of it was there
+    // when the expression that is being evaluated was begun: that waits.
+    var work: XsltFrame[] = []
+    var floor: Int = 0
+
     var evaluator: XPathEvaluator? = none
 
     // Of each instruction that uses attribute sets, what they give.
@@ -91,7 +134,8 @@ final class XsltContext {
             }
         }
 
-        try applyTemplates([source], none, [:])
+        try applyTemplates([source], none, [:], none)
+        try finish(0)
         return fragment
     }
 
@@ -121,7 +165,7 @@ final class XsltContext {
         copy.documentType = document.documentType
         copy.idAttributes = document.idAttributes
         for child in document.children {
-            copy.append(xsltClone(child, self, false))
+            copy.append(xsltClone(child, self))
         }
 
         return copy
@@ -253,8 +297,9 @@ final class XsltContext {
             throw XPathError(offset: offset, reason: "the variable $\(name) is defined by itself")
         }
 
-        if evaluating.count == 250 {
-            throw XPathError(offset: offset, reason: "the variable $\(name): variables nested too deep")
+        try enter("the variable $\(name)", offset)
+        defer {
+            leave()
         }
 
         evaluating.append(name)
@@ -269,7 +314,7 @@ final class XsltContext {
             value = parameters[name]!
         } else {
             do {
-                value = try bound(made.instruction, trees[0], 1, 1)
+                value = try bound(made.instruction, trees[0])
             } catch {
                 base = savedBase
                 current = savedCurrent
@@ -287,70 +332,166 @@ final class XsltContext {
         return value
     }
 
-    // The value of a variable or parameter: its select's, its content's
-    // as a result tree fragment, or "".
-    fn bound(_ instruction: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) -> XPathValue {
-        if let select = instruction.select {
-            return try evaluate(select, node, position, size, instruction)
+    // The value of a global variable or parameter: its select's, its
+    // content's as a result tree fragment, or "".
+    fn bound(_ instruction: XsltInstruction, _ node: XPathNode) throws(XsltError) -> XPathValue {
+        if let value = try value(instruction, node, 1, 1) {
+            return value
         }
 
-        if instruction.children.isEmpty {
-            return .Text("")
-        }
-
-        return .Nodes([XPathNode(try made(instruction.children, node, position, size))])
+        let start = work.count
+        try pushTree(instruction, node, 1, 1)
+        try finish(start)
+        names.removeLast()
+        return values.removeLast()
     }
 
-    // The result tree fragment the instructions make.
-    fn made(_ body: XsltInstruction[], _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) -> XmlDocument {
-        let savedFragment = fragment
-        let savedStack = stack
-        fragment = XmlDocument(fragment: true)
-        stack = []
-        do {
-            try run(body, node, position, size)
-        } catch {
-            fragment = savedFragment
-            stack = savedStack
-            throw error
+    // One more variable or key is evaluated for the expression of another, on
+    // the stack, until 'leave': as many bytes of it as a few expressions take.
+    fn enter(_ what: String, _ offset: Int) throws(XPathError) {
+        if evaluator!.open + 3 > xsltMaxExpressions {
+            throw XPathError(offset: offset, reason: "\(what): variables and keys nested too deep")
         }
 
-        let made = fragment
-        fragment = savedFragment
-        stack = savedStack
-        return made
+        evaluator!.open += 3
     }
 
-    // The text the instructions make: of their text nodes (§7.3).
-    fn text(_ body: XsltInstruction[], _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) -> String {
-        let made = try made(body, node, position, size)
-        var text = ""
-        for child in made.children {
-            match child {
-                case .Text(let each)  => text += each
-                case .CData(let each) => text += each
-                default               => { }
-            }
-        }
-
-        return text
+    fn leave() {
+        evaluator!.open -= 3
     }
 
     // ---- Templates (§5) --------------------------------------------------
 
-    fn applyTemplates(_ nodes: XPathNode[], _ mode: String?, _ params: [String: XPathValue]) throws(XsltError) {
-        var i = 0
-        for node in nodes {
-            i += 1
-            try applyTemplate(node, mode, i, nodes.count, params, none)
+    fn push(_ frame: consuming XsltFrame) throws(XsltError) {
+        if work.count >= xsltMaxFrames {
+            throw XsltError("\(frame.at?.at ?? "xsl:template"): instructions nested deeper than \(xsltMaxFrames)")
         }
+
+        work.append(move frame)
+    }
+
+    // Does what is pushed from here on, until it is done.
+    fn finish(_ start: Int) throws(XsltError) {
+        let saved = floor
+        floor = start
+        while work.count > start {
+            try step()
+        }
+
+        floor = saved
+    }
+
+    fn step() throws(XsltError) {
+        let last = work.count - 1
+        match work[last].step {
+            case .Body       => try runBody(last)
+            case .Nodes      => try applyNext(last)
+            case .Each       => try eachNext(last)
+            case .Template   => endTemplate()
+            case .Params     => try callWithParams()
+            case .Attributes => try attributesAfterSets()
+            case .Element => {
+                work.removeLast()
+                stack.removeLast()
+            }
+            case .Sets => {
+                base = work[last].mark
+                work.removeLast()
+            }
+            case .Tree => try endTree()
+        }
+    }
+
+    // The instructions of a body up to the first that has something to do in
+    // frames of its own, or to the last: what that one calls may be in the
+    // place of the frame.
+    fn runBody(_ last: Int) throws(XsltError) {
+        var index = work[last].index
+        let body = work[last].body
+        if index == body.count {
+            endBody()
+            return
+        }
+
+        let node = work[last].node!
+        let position = work[last].position
+        let size = work[last].size
+        while index < body.count && work.count == last + 1 {
+            let each = body[index]
+            index += 1
+            work[last].index = index
+            try execute(each, node, position, size)
+        }
+    }
+
+    fn endBody() {
+        let mark = work[work.count - 1].mark
+        names.removeLast(names.count - mark)
+        values.removeLast(values.count - mark)
+        work.removeLast()
+    }
+
+    fn pushBody(_ body: XsltInstruction[], _ at: XsltInstruction?, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        if body.isEmpty {
+            return
+        }
+
+        var frame = XsltFrame(.Body, at, node, position, size, body)
+        frame.mark = names.count
+        try push(move frame)
+    }
+
+    fn applyTemplates(_ nodes: XPathNode[], _ mode: String?, _ params: [String: XPathValue], _ at: XsltInstruction?) throws(XsltError) {
+        if nodes.isEmpty {
+            return
+        }
+
+        var frame = XsltFrame(.Nodes, at, none, 1, nodes.count)
+        frame.nodes = nodes
+        frame.mode = mode
+        frame.values = params
+        try push(move frame)
+    }
+
+    // The next of the nodes; with the last one the frame is done with, so
+    // that a template that ends by applying others takes no more room.
+    fn applyNext(_ last: Int) throws(XsltError) {
+        let index = work[last].index
+        let size = work[last].nodes.count
+        let node = work[last].nodes[index]
+        let mode = work[last].mode
+        let params = work[last].values
+        if index + 1 == size {
+            work.removeLast()
+        } else {
+            work[last].index = index + 1
+        }
+
+        try applyTemplate(node, mode, index + 1, size, params, none)
     }
 
     // Runs the template rule for the node: of the highest precedence and
     // priority, the last of those; or, with `imports`, one of a stylesheet
     // the template imports.
     fn applyTemplate(_ node: XPathNode, _ mode: String?, _ position: Int, _ size: Int, _ params: [String: XPathValue], _ imports: XsltTemplate?) throws(XsltError) {
-        var found: XsltTemplate? = none
+        guard let template = try template(node, mode, imports) else {
+            // The built-in template rules (§5.8).
+            match node.kind {
+                case .Root, .Element   => try applyTemplates(node.children, mode, params, none)
+                case .Text, .Attribute => addText(node.value, false)
+                default                => { }
+            }
+
+            return
+        }
+
+        try run(template, node, position, size, params, "xsl:template")
+        rule = template
+        self.mode = mode
+        current = node
+    }
+
+    fn template(_ node: XPathNode, _ mode: String?, _ imports: XsltTemplate?) throws(XsltError) -> XsltTemplate? {
         for each in sheet.rules {
             if each.template.mode != mode {
                 continue
@@ -370,281 +511,439 @@ final class XsltContext {
             }
 
             if holds {
-                found = each.template
-                break
+                return each.template
             }
         }
 
-        guard let template = found else {
-            try builtIn(node, mode, params)
-            return
-        }
-
-        depth += 1
-        if depth > 250 {
-            throw XsltError("xsl:template: templates nested too deep")
-        }
-
-        let savedRule = rule
-        let savedMode = self.mode
-        let savedCurrent = current
-        let savedBase = base
-        let savedPassed = passed
-        rule = template
-        self.mode = mode
-        current = node
-        base = names.count
-        passed = params
-        defer {
-            rule = savedRule
-            self.mode = savedMode
-            current = savedCurrent
-            names.removeLast(names.count - base)
-            values.removeLast(values.count - base)
-            base = savedBase
-            passed = savedPassed
-            depth -= 1
-        }
-
-        try run(template.body, node, position, size)
+        return none
     }
 
-    // The built-in template rules (§5.8).
-    fn builtIn(_ node: XPathNode, _ mode: String?, _ params: [String: XPathValue]) throws(XsltError) {
-        match node.kind {
-            case .Root, .Element => {
-                let savedCurrent = current
-                defer {
-                    current = savedCurrent
-                }
-
-                try applyTemplates(node.children, mode, params)
-            }
-            case .Text, .Attribute => addText(node.value, false)
-            default                => { }
+    // Runs the template, with its own variables. Where nothing is left to do
+    // in the one that calls it, it takes that one's place.
+    fn run(_ template: XsltTemplate, _ node: XPathNode, _ position: Int, _ size: Int, _ params: [String: XPathValue], _ at: String) throws(XsltError) {
+        while work.count > floor && work[work.count - 1].step == .Body && work[work.count - 1].index == work[work.count - 1].body.count {
+            endBody()
         }
+
+        if work.count > floor, let saved = work[work.count - 1].saved, work[work.count - 1].step == .Template {
+            // Called again as it was, from the second time on it is as it was
+            // in everything, and will be called again.
+            let isSame = saved.template === template && params.isEmpty && passed.isEmpty && saved.position == position && saved.size == size && saved.node.isSame(as: node)
+            saved.repeats = isSame ? saved.repeats + 1 : 0
+            if saved.repeats > 1 {
+                throw XsltError("\(at): the template calls itself with nothing changed, and so without end")
+            }
+
+            saved.calls += 1
+            if saved.calls > xsltMaxTailCalls {
+                throw XsltError("\(at): more than \(xsltMaxTailCalls) templates, each called as the last of the one before")
+            }
+
+            saved.template = template
+            saved.node = node
+            saved.position = position
+            saved.size = size
+            names.removeLast(names.count - base)
+            values.removeLast(values.count - base)
+        } else {
+            var frame = XsltFrame(.Template, none, none, 1, 1)
+            let saved = XsltSaved(self, node)
+            saved.template = template
+            saved.position = position
+            saved.size = size
+            frame.saved = saved
+            try push(move frame)
+            base = names.count
+        }
+
+        passed = params
+        try pushBody(template.body, none, node, position, size)
+    }
+
+    fn endTemplate() {
+        let saved = work.removeLast().saved!
+        rule = saved.rule
+        mode = saved.mode
+        current = saved.current
+        names.removeLast(names.count - base)
+        values.removeLast(values.count - base)
+        base = saved.base
+        passed = saved.passed
     }
 
     // ---- Instructions (§7) -----------------------------------------------
 
-    fn run(_ body: XsltInstruction[], _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
-        let mark = names.count
-        defer {
-            names.removeLast(names.count - mark)
-            values.removeLast(values.count - mark)
+    // The next node of an xsl:for-each.
+    fn eachNext(_ last: Int) throws(XsltError) {
+        let index = work[last].index
+        if index == work[last].nodes.count {
+            let saved = work.removeLast().saved!
+            current = saved.current
+            rule = saved.rule
+            return
         }
 
-        for each in body {
-            try execute(each, node, position, size)
+        work[last].index = index + 1
+        let node = work[last].nodes[index]
+        current = node
+        try pushBody(work[last].at!.children, work[last].at, node, index + 1, work[last].nodes.count)
+    }
+
+    // The rest of the xsl:with-params, one of which had content whose tree
+    // endTree has put among the values.
+    fn callWithParams() throws(XsltError) {
+        let frame = work.removeLast()
+        try pass(frame.at!, frame.node!, frame.position, frame.size, frame.values, frame.index)
+    }
+
+    // The xsl:with-params from the index on, evaluated where the call is, and
+    // then the call.
+    fn pass(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int, _ given: [String: XPathValue], _ start: Int) throws(XsltError) {
+        var all = given
+        for i in start..<at.params.count {
+            let param = at.params[i]
+            guard let value = try value(param, node, position, size) else {
+                var frame = XsltFrame(.Params, at, node, position, size)
+                frame.values = all
+                frame.index = i + 1
+                try push(move frame)
+                try pushTree(param, node, position, size)
+                return
+            }
+
+            all[param.text] = value
+        }
+
+        try call(at, node, position, size, all)
+    }
+
+    // The xsl:call-template or xsl:apply-templates, with what is passed.
+    fn call(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int, _ params: [String: XPathValue]) throws(XsltError) {
+        if at.kind == .ApplyTemplates {
+            try applyTemplates(try selected(at, node, position, size), at.mode, params, at)
+            return
+        }
+
+        guard let template = sheet.named[at.text] else {
+            throw XsltError("\(at.at): no template is named \(at.text)")
+        }
+
+        try run(template, node, position, size, params, at.at)
+    }
+
+    // The nodes the xsl:apply-templates or xsl:for-each selects, in order.
+    fn selected(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) -> XPathNode[] {
+        guard let select = at.select else {
+            return try sorted(node.children, at)
+        }
+
+        guard let nodes = try evaluate(select, node, position, size, at).nodes else {
+            throw XsltError("\(at.at): the select gives no nodes")
+        }
+
+        return try sorted(nodes, at)
+    }
+
+    // Opens the element of the result: what is done until its frame is come
+    // to again is in it.
+    fn open(_ element: XmlElement, _ at: XsltInstruction) throws(XsltError) {
+        if stack.count >= xsltMaxNesting {
+            throw XsltError("\(at.at): the elements of the result nested deeper than \(xsltMaxNesting)")
+        }
+
+        addNode(.Element(element))
+        stack.append(element)
+        try push(XsltFrame(.Element, at, none, 1, 1))
+    }
+
+    // The attributes of the sets the instruction uses, in which no variable of
+    // the template's is seen; what is to be done after them is pushed before.
+    fn pushSets(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        if at.attributeSets.isEmpty {
+            return
+        }
+
+        let all = try attributes(of: at)
+        var frame = XsltFrame(.Sets, at, none, 1, 1)
+        frame.mark = base
+        try push(move frame)
+        base = names.count
+        try pushBody(all, at, node, position, size)
+    }
+
+    // The literal result element, with its namespaces.
+    fn literalElement(_ at: XsltInstruction) -> XmlElement {
+        let (lead, namespace) = aliased(xmlPrefix(at.text), at.uri)
+        let element = XmlElement(lead.isEmpty ? xmlLocalName(at.text) : "\(lead):\(xmlLocalName(at.text))", namespace: namespace)
+        for (each, bound) in at.namespaces {
+            let (p, n) = aliased(each, bound)
+            if p != lead || n == namespace {
+                addNamespace(element, p, n)
+            }
+        }
+
+        return element
+    }
+
+    fn literal(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        try open(literalElement(at), at)
+        if at.attributeSets.isEmpty {
+            try literalAttributes(at, node, position, size)
+        } else {
+            try push(XsltFrame(.Attributes, at, node, position, size))
+            try pushSets(at, node, position, size)
         }
     }
 
+    fn attributesAfterSets() throws(XsltError) {
+        let frame = work.removeLast()
+        try literalAttributes(frame.at!, frame.node!, frame.position, frame.size)
+    }
+
+    // The element's own attributes, and then what it holds.
+    fn literalAttributes(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        for attribute in at.attributes {
+            let value = try string(attribute.value, node, position, size, at)
+            var name = attribute.name
+            var space = attribute.namespace
+            if !space.isEmpty {
+                let (p, n) = aliased(xmlPrefix(name), space)
+                name = p.isEmpty ? xmlLocalName(name) : "\(p):\(xmlLocalName(name))"
+                space = n
+            }
+
+            addAttribute(name, space, value)
+        }
+
+        try pushBody(at.children, at, node, position, size)
+    }
+
+    // An xsl:copy of an element or the document; of another node, the node.
+    fn copyOne(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        if node.kind == .Element {
+            let source = node.element!
+            let element = XmlElement(source.name, namespace: source.namespace)
+            for each in node.namespaces() {
+                addNamespace(element, each.name, each.value)
+            }
+
+            try open(element, at)
+        } else if node.kind != .Root {
+            try copy(node)
+            return
+        }
+
+        try pushBody(at.children, at, node, position, size)
+        try pushSets(at, node, position, size)
+    }
+
+    fn element(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        let name = try string(at.name!, node, position, size, at)
+        var namespace = ""
+        if !xmlIsQName(name) {
+            // Not a QName: the content alone (§7.1.2).
+            try pushBody(at.children, at, node, position, size)
+            return
+        }
+
+        if let given = at.namespace {
+            namespace = try string(given, node, position, size, at)
+        } else {
+            guard let bound = at.scope[xmlPrefix(name)] ?? (xmlPrefix(name).isEmpty ? "" : none) else {
+                // A prefix with no namespace: the content alone.
+                try pushBody(at.children, at, node, position, size)
+                return
+            }
+
+            namespace = bound
+        }
+
+        try open(XmlElement(try named(name, namespace, at), namespace: namespace), at)
+        try pushBody(at.children, at, node, position, size)
+        try pushSets(at, node, position, size)
+    }
+
+    // Does the instruction, or puts what it is to do in frames. A variable
+    // that is evaluated for an expression has this on the stack, so what each
+    // kind does is in functions of its own.
     fn execute(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
         match at.kind {
-            case .Text => addText(at.text, at.flag)
-            case .Literal => {
-                let (lead, namespace) = aliased(xmlPrefix(at.text), at.uri)
-                let element = XmlElement(lead.isEmpty ? xmlLocalName(at.text) : "\(lead):\(xmlLocalName(at.text))", namespace: namespace)
-                for (each, bound) in at.namespaces {
-                    let (p, n) = aliased(each, bound)
-                    if p != lead || n == namespace {
-                        addNamespace(element, p, n)
-                    }
-                }
+            case .Text                                                  => addText(at.text, at.flag)
+            case .Literal                                               => try literal(at, node, position, size)
+            case .ApplyTemplates, .CallTemplate                         => try callOrPass(at, node, position, size)
+            case .ApplyImports                                          => try applyImports(at, node, position, size)
+            case .ForEach                                               => try forEach(at, node, position, size)
+            case .ValueOf                                               => try valueOf(at, node, position, size)
+            case .CopyOf                                                => try copyOf(at, node, position, size)
+            case .Copy                                                  => try copyOne(at, node, position, size)
+            case .Element                                               => try element(at, node, position, size)
+            case .If                                                    => try when(at, node, position, size)
+            case .Choose                                                => try choose(at, node, position, size)
+            case .Variable, .Param                                      => try declare(at, node, position, size)
+            case .Number                                                => addText(try number(at, node, position, size), false)
+            case .Unknown                                               => try fallBack(at, node, position, size)
+            case .Attribute, .Comment, .ProcessingInstruction, .Message => try write(at, node, position, size)
+            default                                                     => { }
+        }
+    }
 
-                addNode(.Element(element))
-                stack.append(element)
-                defer {
-                    stack.removeLast()
-                }
+    fn callOrPass(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        if at.params.isEmpty {
+            try call(at, node, position, size, [:])
+        } else {
+            try pass(at, node, position, size, [:], 0)
+        }
+    }
 
-                try useAttributeSets(at, node, position, size)
-                for attribute in at.attributes {
-                    let value = try string(attribute.value, node, position, size, at)
-                    var name = attribute.name
-                    var space = attribute.namespace
-                    if !space.isEmpty {
-                        let (p, n) = aliased(xmlPrefix(name), space)
-                        name = p.isEmpty ? xmlLocalName(name) : "\(p):\(xmlLocalName(name))"
-                        space = n
-                    }
+    fn applyImports(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        guard let template = rule else {
+            throw XsltError("\(at.at): no template rule is being run")
+        }
 
-                    addAttribute(name, space, value)
-                }
+        try applyTemplate(node, mode, position, size, [:], template)
+    }
 
-                try run(at.children, node, position, size)
+    fn forEach(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        var frame = XsltFrame(.Each, at, none, 1, 1)
+        frame.nodes = try selected(at, node, position, size)
+        frame.saved = XsltSaved(self, node)
+        try push(move frame)
+        rule = none
+    }
+
+    fn valueOf(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        addText(try evaluate(at.select!, node, position, size, at).string, at.flag)
+    }
+
+    fn copyOf(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        let value = try evaluate(at.select!, node, position, size, at)
+        if let nodes = value.nodes {
+            for each in nodes {
+                try copy(each)
             }
-            case .ApplyTemplates => {
-                var nodes: XPathNode[] = []
-                if let select = at.select {
-                    guard let all = try evaluate(select, node, position, size, at).nodes else {
-                        throw XsltError("\(at.at): the select gives no nodes")
-                    }
+        } else {
+            addText(value.string, false)
+        }
+    }
 
-                    nodes = all
-                } else {
-                    nodes = node.children
-                }
+    // What an attribute, a comment, a processing instruction or a message says.
+    fn write(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        if let text = try plainText(at.children, node, position, size) {
+            try give(text, at, node, position, size)
+        } else {
+            try pushTree(at, node, position, size)
+        }
+    }
 
-                let params = try parameters(at, node, position, size)
-                nodes = try sorted(nodes, at)
-                try applyTemplates(nodes, at.mode, params)
+    fn when(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        if try evaluate(at.select!, node, position, size, at).boolean {
+            try pushBody(at.children, at, node, position, size)
+        }
+    }
+
+    fn choose(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        for branch in at.children {
+            if branch.kind == .Otherwise || try evaluate(branch.select!, node, position, size, branch).boolean {
+                try pushBody(branch.children, branch, node, position, size)
+                return
             }
-            case .CallTemplate => {
-                guard let template = sheet.named[at.text] else {
-                    throw XsltError("\(at.at): no template is named \(at.text)")
-                }
+        }
+    }
 
-                let params = try parameters(at, node, position, size)
-                depth += 1
-                if depth > 250 {
-                    throw XsltError("\(at.at): templates nested too deep")
-                }
+    // Shadowing a variable of the same template is an error (§11.5);
+    // processors take the inner one.
+    fn declare(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        if at.kind == .Param, let given = passed[at.text] {
+            names.append(at.text)
+            values.append(given)
+        } else if let value = try value(at, node, position, size) {
+            names.append(at.text)
+            values.append(value)
+        } else {
+            try pushTree(at, node, position, size)
+        }
+    }
 
-                let savedBase = base
-                let savedPassed = passed
-                base = names.count
-                passed = params
-                defer {
-                    names.removeLast(names.count - base)
-                    values.removeLast(values.count - base)
-                    base = savedBase
-                    passed = savedPassed
-                    depth -= 1
-                }
+    fn fallBack(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        if at.children.isEmpty {
+            throw XsltError("\(at.at): no such instruction, and no xsl:fallback")
+        }
 
-                try run(template.body, node, position, size)
+        for fallback in at.children.reversed() {
+            try pushBody(fallback.children, fallback, node, position, size)
+        }
+    }
+
+    // The value of a variable or parameter that has no content; none for one
+    // that has, whose tree is to be made.
+    fn value(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) -> XPathValue? {
+        if let select = at.select {
+            return try evaluate(select, node, position, size, at)
+        }
+
+        return at.children.isEmpty ? .Text("") : none
+    }
+
+    // The text the instructions make (§7.3), where they make nothing else and
+    // need no tree for it; or none.
+    fn plainText(_ body: XsltInstruction[], _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) -> String? {
+        if !body.allSatisfy({ $0.kind == .Text || $0.kind == .ValueOf }) {
+            return none
+        }
+
+        var text = ""
+        for each in body {
+            text += each.kind == .Text ? each.text : try evaluate(each.select!, node, position, size, each).string
+        }
+
+        return text
+    }
+
+    // A tree of the instruction's content, given to it once it is made.
+    fn pushTree(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        var frame = XsltFrame(.Tree, at, node, position, size)
+        frame.saved = XsltSaved(self, node)
+        try push(move frame)
+        fragment = XmlDocument(fragment: true)
+        stack = []
+        try pushBody(at.children, at, node, position, size)
+    }
+
+    fn endTree() throws(XsltError) {
+        let frame = work.removeLast()
+        let made = fragment
+        fragment = frame.saved!.fragment
+        stack = frame.saved!.stack
+        let at = frame.at!
+        if at.kind == .Variable || at.kind == .Param {
+            names.append(at.text)
+            values.append(.Nodes([XPathNode(made)]))
+            return
+        }
+
+        if at.kind == .WithParam {
+            work[work.count - 1].values[at.text] = .Nodes([XPathNode(made)])
+            return
+        }
+
+        var text = ""
+        for child in made.children {
+            match child {
+                case .Text(let each), .CData(let each) => text += each
+                default                                => { }
             }
-            case .ApplyImports => {
-                guard let template = rule else {
-                    throw XsltError("\(at.at): no template rule is being run")
-                }
+        }
 
-                try applyTemplate(node, mode, position, size, [:], template)
-            }
-            case .ForEach => {
-                guard let all = try evaluate(at.select!, node, position, size, at).nodes else {
-                    throw XsltError("\(at.at): the select gives no nodes")
-                }
+        try give(text, at, frame.node!, frame.position, frame.size)
+    }
 
-                let nodes = try sorted(all, at)
-                let savedCurrent = current
-                let savedRule = rule
-                rule = none
-                defer {
-                    current = savedCurrent
-                    rule = savedRule
-                }
-
-                var i = 0
-                for each in nodes {
-                    i += 1
-                    current = each
-                    try run(at.children, each, i, nodes.count)
-                }
-            }
-            case .ValueOf => addText(try evaluate(at.select!, node, position, size, at).string, at.flag)
-            case .CopyOf => {
-                let value = try evaluate(at.select!, node, position, size, at)
-                if let nodes = value.nodes {
-                    for each in nodes {
-                        copy(each, true)
-                    }
-                } else {
-                    addText(value.string, false)
-                }
-            }
-            case .Copy => {
-                if node.kind == .Element {
-                    let source = node.element!
-                    let element = XmlElement(source.name, namespace: source.namespace)
-                    for each in node.namespaces() {
-                        addNamespace(element, each.name, each.value)
-                    }
-
-                    addNode(.Element(element))
-                    stack.append(element)
-                    defer {
-                        stack.removeLast()
-                    }
-
-                    try useAttributeSets(at, node, position, size)
-                    try run(at.children, node, position, size)
-                } else if node.kind == .Root {
-                    try useAttributeSets(at, node, position, size)
-                    try run(at.children, node, position, size)
-                } else {
-                    copy(node, false)
-                }
-            }
-            case .Element => {
-                let name = try string(at.name!, node, position, size, at)
-                var namespace = ""
-                if !xmlIsQName(name) {
-                    // Not a QName: the content alone (§7.1.2).
-                    try run(at.children, node, position, size)
-                    return
-                }
-
-                if let given = at.namespace {
-                    namespace = try string(given, node, position, size, at)
-                } else {
-                    guard let bound = at.scope[xmlPrefix(name)] ?? (xmlPrefix(name).isEmpty ? "" : none) else {
-                        // A prefix with no namespace: the content alone.
-                        try run(at.children, node, position, size)
-                        return
-                    }
-
-                    namespace = bound
-                }
-
-                let element = XmlElement(try named(name, namespace, at), namespace: namespace)
-                addNode(.Element(element))
-                stack.append(element)
-                defer {
-                    stack.removeLast()
-                }
-
-                try useAttributeSets(at, node, position, size)
-                try run(at.children, node, position, size)
-            }
-            case .Attribute => {
-                let name = try string(at.name!, node, position, size, at)
-                if !xmlIsQName(name) || name == "xmlns" {
-                    return
-                }
-
-                var namespace = ""
-                if let given = at.namespace {
-                    namespace = try string(given, node, position, size, at)
-                } else if !xmlPrefix(name).isEmpty {
-                    guard let bound = at.scope[xmlPrefix(name)] else {
-                        // A prefix with no namespace: no attribute.
-                        return
-                    }
-
-                    namespace = bound
-                }
-
-                if xmlPrefix(name) == "xmlns" && at.namespace == none {
-                    return
-                }
-
-                var written = try named(name, namespace, at)
-                if !namespace.isEmpty && xmlColon(written) < 0 {
-                    written = "ns0:\(written)"
-                }
-
-                addAttribute(written, namespace, try text(at.children, node, position, size))
-            }
+    // The attribute, comment, processing instruction or message of the text.
+    fn give(_ text: String, _ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        match at.kind {
+            case .Attribute => try attribute(text, at, node, position, size)
             case .Comment => {
-                var text = try text(at.children, node, position, size)
-                text = xsltSeparated(text, 0x2D, 0x2D)
-                if text.hasSuffix("-") {
-                    text += " "
-                }
-
-                addNode(.Comment(text))
+                let apart = xsltSeparated(text, 0x2D, 0x2D)
+                addNode(.Comment(apart.hasSuffix("-") ? apart + " " : apart))
             }
             case .ProcessingInstruction => {
                 let name = try string(at.name!, node, position, size, at)
@@ -652,10 +951,9 @@ final class XsltContext {
                     return
                 }
 
-                var text = try text(at.children, node, position, size)
-                text = xsltSeparated(text, 0x3F, 0x3E)
+                let apart = xsltSeparated(text, 0x3F, 0x3E)
                 var start = 0
-                for b in text.utf8 {
+                for b in apart.utf8 {
                     if !xmlIsSpace(b) {
                         break
                     }
@@ -663,46 +961,9 @@ final class XsltContext {
                     start += 1
                 }
 
-                addNode(.ProcessingInstruction(name, xmlSlice(text, start, text.utf8Count)))
+                addNode(.ProcessingInstruction(name, xmlSlice(apart, start, apart.utf8Count)))
             }
-            case .If => {
-                if try evaluate(at.select!, node, position, size, at).boolean {
-                    try run(at.children, node, position, size)
-                }
-            }
-            case .Choose => {
-                for branch in at.children {
-                    if branch.kind == .Otherwise || try evaluate(branch.select!, node, position, size, branch).boolean {
-                        try run(branch.children, node, position, size)
-                        return
-                    }
-                }
-            }
-            case .Variable, .Param => {
-                var i = names.count - 1
-                while i >= base {
-                    if names[i] == at.text && at.kind == .Variable {
-                        // Shadowing a variable of the same template is an
-                        // error (§11.5); processors take the inner one.
-                        break
-                    }
-
-                    i -= 1
-                }
-
-                var value: XPathValue = .Text("")
-                if at.kind == .Param && passed[at.text] != none {
-                    value = passed[at.text]!
-                } else {
-                    value = try bound(at, node, position, size)
-                }
-
-                names.append(at.text)
-                values.append(value)
-            }
-            case .Number => addText(try number(at, node, position, size), false)
-            case .Message => {
-                let text = try text(at.children, node, position, size)
+            default => {
                 if let message = message {
                     message(text)
                 }
@@ -711,46 +972,37 @@ final class XsltContext {
                     throw XsltError("xsl:message: \(text)")
                 }
             }
-            case .Fallback => { }
-            case .Unknown => {
-                if at.children.isEmpty {
-                    throw XsltError("\(at.at): no such instruction, and no xsl:fallback")
-                }
-
-                for fallback in at.children {
-                    try run(fallback.children, node, position, size)
-                }
-            }
-            default => { }
         }
     }
 
-    // The xsl:with-params, evaluated where the call is.
-    fn parameters(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) -> [String: XPathValue] {
-        var all: [String: XPathValue] = [:]
-        for param in at.params {
-            all[param.text] = try bound(param, node, position, size)
-        }
-
-        return all
-    }
-
-    // Adds the attributes of the sets to the element, those of a set after
-    // those of the sets it uses, a later one in place of an earlier (§7.1.4).
-    fn useAttributeSets(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
-        if at.attributeSets.isEmpty {
+    fn attribute(_ text: String, _ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        let name = try string(at.name!, node, position, size, at)
+        if !xmlIsQName(name) || name == "xmlns" {
             return
         }
 
-        let savedBase = base
-        base = names.count
-        defer {
-            base = savedBase
+        var namespace = ""
+        if let given = at.namespace {
+            namespace = try string(given, node, position, size, at)
+        } else if !xmlPrefix(name).isEmpty {
+            guard let bound = at.scope[xmlPrefix(name)] else {
+                // A prefix with no namespace: no attribute.
+                return
+            }
+
+            namespace = bound
         }
 
-        for attribute in try attributes(of: at) {
-            try execute(attribute, node, position, size)
+        if xmlPrefix(name) == "xmlns" && at.namespace == none {
+            return
         }
+
+        var written = try named(name, namespace, at)
+        if !namespace.isEmpty && xmlColon(written) < 0 {
+            written = "ns0:\(written)"
+        }
+
+        addAttribute(written, namespace, text)
     }
 
     // The attributes that the sets the instruction uses give, in order. A set
@@ -812,70 +1064,35 @@ final class XsltContext {
             return nodes
         }
 
-        var texts: String[][] = []
-        var numbers: F64[][] = []
-        var descending: Bool[] = []
-        var isNumber: Bool[] = []
-        var upperFirst: Bool[] = []
-        let savedCurrent = current
-        defer {
-            current = savedCurrent
-        }
-
+        var keys: XsltSortKeys[] = []
         for sort in at.sorts {
-            var keys: String[] = []
-            var values: F64[] = []
-            var i = 0
-            for node in nodes {
-                i += 1
-                current = node
-                let text = try evaluate(sort.select, node, i, nodes.count, at).string
-                keys.append(text)
-                values.append(xpathNumber(text))
-            }
-
-            current = savedCurrent
-            let order = sort.order == none ? "ascending" : try string(sort.order!, savedCurrent, 1, 1, at)
-            let type = sort.dataType == none ? "text" : try string(sort.dataType!, savedCurrent, 1, 1, at)
-            let caseOrder = sort.caseOrder == none ? "upper-first" : try string(sort.caseOrder!, savedCurrent, 1, 1, at)
-            texts.append(keys)
-            numbers.append(values)
-            descending.append(order == "descending")
-            isNumber.append(type == "number")
-            upperFirst.append(caseOrder != "lower-first")
+            keys.append(try sortKeys(sort, nodes, at))
         }
 
-        var order: Int[] = []
-        for i in 0..<nodes.count {
-            order.append(i)
+        return xsltOrdered(nodes, keys)
+    }
+
+    fn sortKeys(_ sort: XsltSort, _ nodes: XPathNode[], _ at: XsltInstruction) throws(XsltError) -> XsltSortKeys {
+        let savedCurrent = current
+        var made = XsltSortKeys()
+        var i = 0
+        for node in nodes {
+            i += 1
+            current = node
+            made.texts.append(try evaluate(sort.select, node, i, nodes.count, at).string)
         }
 
-        order.sort { a, b in
-            for k in 0..<texts.count {
-                var c = 0
-                if isNumber[k] {
-                    let x = numbers[k][a]
-                    let y = numbers[k][b]
-                    if x.isNaN || y.isNaN {
-                        c = x.isNaN && y.isNaN ? 0 : x.isNaN ? -1 : 1
-                    } else {
-                        c = x < y ? -1 : x > y ? 1 : 0
-                    }
-                } else {
-                    c = xsltCompareText(texts[k][a], texts[k][b], upperFirst[k])
-                }
-
-                if c != 0 {
-                    return descending[k] ? c > 0 : c < 0
-                }
-            }
-
-            return false
+        current = savedCurrent
+        if let order = sort.order {
+            made.isDescending = try string(order, savedCurrent, 1, 1, at) == "descending"
         }
 
-        var made: XPathNode[] = []
-        for i in order {
-            made.append(nodes[i])
+        if let type = sort.dataType, try string(type, savedCurrent, 1, 1, at) == "number" {
+            made.numbers = made.texts.map({ xpathNumber($0) })
+        }
+
+        if let caseOrder = sort.caseOrder {
+            made.isUpperFirst = try string(caseOrder, savedCurrent, 1, 1, at) != "lower-first"
         }
 
         return made
@@ -887,7 +1104,8 @@ final class XsltContext {
         if stack.isEmpty {
             fragment.append(node)
         } else {
-            stack[stack.count - 1].append(node)
+            // What is added is new, and in no tree.
+            stack[stack.count - 1].adopt(node)
         }
     }
 
@@ -974,33 +1192,40 @@ final class XsltContext {
         return (lead, namespace)
     }
 
-    // Copies the node to the result: deep, or for xsl:copy, the node alone.
-    fn copy(_ node: XPathNode, _ deep: Bool) {
+    // Copies the node to the result, with what is in it.
+    fn copy(_ node: XPathNode) throws(XsltError) {
+        if node.kind != .Element && node.kind != .Root {
+            copyLeaf(node)
+            return
+        }
+
+        if node.kind == .Element {
+            try copyStart(node)
+        }
+
+        var open = [(node.children, 0)]
+        while let (nodes, index) = open.last {
+            if index == nodes.count {
+                open.removeLast()
+                if !open.isEmpty || node.kind == .Element {
+                    stack.removeLast()
+                }
+
+                continue
+            }
+
+            open[open.count - 1].1 = index + 1
+            if nodes[index].kind == .Element {
+                try copyStart(nodes[index])
+                open.append((nodes[index].children, 0))
+            } else {
+                copyLeaf(nodes[index])
+            }
+        }
+    }
+
+    fn copyLeaf(_ node: XPathNode) {
         match node.kind {
-            case .Root => {
-                for child in node.children {
-                    copy(child, deep)
-                }
-            }
-            case .Element => {
-                let source = node.element!
-                let element = XmlElement(source.name, namespace: source.namespace)
-                for each in node.namespaces() {
-                    addNamespace(element, each.name, each.value)
-                }
-
-                addNode(.Element(element))
-                stack.append(element)
-                for attribute in node.attributes {
-                    addAttribute(attribute.name, attribute.namespace, attribute.value)
-                }
-
-                for child in node.children {
-                    copy(child, deep)
-                }
-
-                stack.removeLast()
-            }
             case .Attribute => addAttribute(node.name, node.namespace, node.value)
             case .Namespace => {
                 if !stack.isEmpty && stack[stack.count - 1].children.isEmpty {
@@ -1009,27 +1234,87 @@ final class XsltContext {
             }
             case .Text => {
                 var raw = false
-                if let child = node.childNode {
-                    match child {
-                        case .CData(_) => raw = node.document?.isFragment ?? false
-                        default        => { }
-                    }
+                if let child = node.childNode, case .CData(_) = child {
+                    raw = node.document?.isFragment ?? false
                 }
 
                 addText(node.value, raw)
             }
-            case .Comment => {
-                addNode(.Comment(node.value))
-            }
-            case .ProcessingInstruction => {
-                addNode(.ProcessingInstruction(node.name, node.value))
-            }
+            case .Comment               => addNode(.Comment(node.value))
+            case .ProcessingInstruction => addNode(.ProcessingInstruction(node.name, node.value))
+            default                     => { }
+        }
+    }
+
+    fn copyStart(_ node: XPathNode) throws(XsltError) {
+        if stack.count >= xsltMaxNesting {
+            throw XsltError("xsl:copy-of: the elements of the result nested deeper than \(xsltMaxNesting)")
+        }
+
+        let source = node.element!
+        let element = XmlElement(source.name, namespace: source.namespace)
+        for each in node.namespaces() {
+            addNamespace(element, each.name, each.value)
+        }
+
+        addNode(.Element(element))
+        stack.append(element)
+        for attribute in node.attributes {
+            addAttribute(attribute.name, attribute.namespace, attribute.value)
         }
     }
 
     // ---- Functions (§12) -------------------------------------------------
 
     fn call(_ index: Int, _ values: XPathValue[], _ node: XPathNode, _ offset: Int) throws(XPathError) -> XPathValue {
+        if xpathFunctions[index] == "key" {
+            return try keyed(values, node, offset)
+        }
+
+        return try function(index, values, node, offset)
+    }
+
+    // The nodes of key() (§12.2).
+    fn keyed(_ values: XPathValue[], _ node: XPathNode, _ offset: Int) throws(XPathError) -> XPathValue {
+        guard let keyName = xsltExpand(values[0].string, scope) else {
+            throw XPathError(offset: offset, reason: "no namespace for the key \(values[0].string)")
+        }
+
+        guard let definitions = sheet.keys[keyName] else {
+            throw XPathError(offset: offset, reason: "no key \(values[0].string)")
+        }
+
+        let index = tree(node)
+        let slot = "\(keyName)#\(index)"
+        if keyed[slot] == none {
+            if indexing.contains(keyName) {
+                throw XPathError(offset: offset, reason: "the key \(values[0].string) is defined by itself")
+            }
+
+            try enter("the key \(values[0].string)", offset)
+            indexing.append(keyName)
+            defer {
+                leave()
+                indexing.removeLast()
+            }
+
+            keyed[slot] = try keyIndex(definitions, index)
+        }
+
+        let table = keyed[slot]!
+        var found: XPathNode[] = []
+        if let nodes = values[1].nodes {
+            for each in nodes {
+                found.append(contentsOf: table[each.value] ?? [])
+            }
+        } else {
+            found.append(contentsOf: table[values[1].string] ?? [])
+        }
+
+        return .Nodes(xpathSorted(found))
+    }
+
+    fn function(_ index: Int, _ values: XPathValue[], _ node: XPathNode, _ offset: Int) throws(XPathError) -> XPathValue {
         let name = xpathFunctions[index]
         match name {
             case "current" => return .Nodes([current])
@@ -1064,46 +1349,6 @@ final class XsltContext {
                     if let loaded = try document(values[0].string, from, offset) {
                         found.append(loaded)
                     }
-                }
-
-                return .Nodes(xpathSorted(found))
-            }
-            case "key" => {
-                guard let keyName = xsltExpand(values[0].string, scope) else {
-                    throw XPathError(offset: offset, reason: "no namespace for the key \(values[0].string)")
-                }
-
-                guard let definitions = sheet.keys[keyName] else {
-                    throw XPathError(offset: offset, reason: "no key \(values[0].string)")
-                }
-
-                let index = tree(node)
-                let slot = "\(keyName)#\(index)"
-                if keyed[slot] == none {
-                    if indexing.contains(keyName) {
-                        throw XPathError(offset: offset, reason: "the key \(values[0].string) is defined by itself")
-                    }
-
-                    if indexing.count == 250 {
-                        throw XPathError(offset: offset, reason: "the key \(values[0].string): keys nested too deep")
-                    }
-
-                    indexing.append(keyName)
-                    defer {
-                        indexing.removeLast()
-                    }
-
-                    keyed[slot] = try keyIndex(definitions, index)
-                }
-
-                let table = keyed[slot]!
-                var found: XPathNode[] = []
-                if let nodes = values[1].nodes {
-                    for each in nodes {
-                        found.append(contentsOf: table[each.value] ?? [])
-                    }
-                } else {
-                    found.append(contentsOf: table[values[1].string] ?? [])
                 }
 
                 return .Nodes(xpathSorted(found))
@@ -1446,31 +1691,57 @@ final class XsltContext {
     }
 }
 
-// The node deep-copied, white space stripped where the context says.
-fn xsltClone(_ node: XmlNode, _ context: XsltContext, _ preserve: Bool) -> XmlNode {
-    match node {
-        case .Element(let element) => {
-            let copy = XmlElement(element.name, namespace: element.namespace, attributes: element.attributes)
-            var keep = preserve
-            if let space = element.attribute("space", namespace: xmlNamespaceXml) {
-                keep = space == "preserve"
-            }
+// An element being copied: its children, of which one is next, and whether
+// white space among them is kept, and in what it holds.
+struct XsltCloning {
+    let copy: XmlElement
+    let nodes: XmlNode[]
+    let keeps: Bool
+    let strips: Bool
+    var space: XsltSpace
+    var index: Int = 0
 
-            let strip = !keep && context.strips(element)
-            var space = XsltSpace(element.children)
-            var i = 0
-            for child in element.children {
-                if !(strip && space.isSpace(i)) {
-                    copy.append(xsltClone(child, context, keep))
-                }
-
-                i += 1
-            }
-
-            return .Element(copy)
-        }
-        default => return node
+    init(_ element: XmlElement, _ context: XsltContext, _ inherited: Bool) {
+        copy = XmlElement(element.name, namespace: element.namespace, attributes: element.attributes)
+        nodes = element.children
+        keeps = if let given = element.attribute("space", namespace: xmlNamespaceXml) { given == "preserve" } else { inherited }
+        strips = !keeps && context.strips(element)
+        space = XsltSpace(nodes)
     }
+}
+
+// The node deep-copied, white space stripped where the context says.
+fn xsltClone(_ node: XmlNode, _ context: XsltContext) -> XmlNode {
+    guard let element = node.element else {
+        return node
+    }
+
+    let top = XsltCloning(element, context, false)
+    var open = [top]
+    while !open.isEmpty {
+        let last = open.count - 1
+        let index = open[last].index
+        if index == open[last].nodes.count {
+            open.removeLast()
+            continue
+        }
+
+        open[last].index = index + 1
+        if open[last].strips && open[last].space.isSpace(index) {
+            continue
+        }
+
+        let child = open[last].nodes[index]
+        if let inner = child.element {
+            let next = XsltCloning(inner, context, open[last].keeps)
+            open[last].copy.adopt(.Element(next.copy))
+            open.append(next)
+        } else {
+            open[last].copy.adopt(child)
+        }
+    }
+
+    return .Element(top.copy)
 }
 
 // The text with a space put between the two bytes wherever `first` is

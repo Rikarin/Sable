@@ -13,6 +13,16 @@ import Sable.Text
 /// and MSXML's `node-set()`. Expressions are XPath 1.0, as `XPath` reads
 /// them.
 ///
+/// Templates call each other to any depth in what they end with, so a loop
+/// may be written as a template whose last instruction calls it: the call
+/// takes the place of the one that makes it, up to 1,000,000 times. What is
+/// open otherwise has these bounds, past which there is an `XsltError`:
+/// 100,000 instructions nested as they run, of which a call that is not the
+/// last takes four or so; elements of a result, 2,048 deep; and variables and
+/// keys whose expressions use others, some 180 deep, and less where the
+/// expressions are nested. None of them depends on the stack, of which a
+/// transformation takes at most half of a thread's 8 MB.
+///
 /// A module the stylesheet imports or includes, and a document `document()`
 /// names, is read by `resolver` from its URI, resolved against the URI of
 /// the module or document that names it. So the resolver decides what a
@@ -172,6 +182,14 @@ let xsltInstructions: String[] = [
     "text",
 ]
 
+// An instruction whose children are still to be read, from the element's.
+struct XsltUnread {
+    let instruction: XsltInstruction
+    let element: XmlElement
+    let base: String
+    let preserve: Bool
+}
+
 // Reads a stylesheet's modules into an XsltStylesheet.
 final class XsltCompiler {
     let sheet: XsltStylesheet = XsltStylesheet()
@@ -179,6 +197,9 @@ final class XsltCompiler {
     var precedence: Int = 0
     var templates: XsltTemplate[] = []
     var patterns: Int = 0
+
+    // What is read and has a body that is not.
+    var bodies: XsltUnread[] = []
 
     // The modules being read, against an include or import of itself.
     var reading: String[] = []
@@ -243,6 +264,7 @@ final class XsltCompiler {
         templates.append(template)
         template.pattern = try pattern("/", root, "the stylesheet")
         template.body = [try instruction(root, uri, false)]
+        try readBodies()
         addRules(template)
     }
 
@@ -280,6 +302,7 @@ final class XsltCompiler {
         let own = precedence
         for (element, base) in tops {
             try topLevel(element, base, own, least)
+            try readBodies()
         }
 
         reading.removeLast()
@@ -649,7 +672,38 @@ final class XsltCompiler {
 
     // ---- Bodies ----------------------------------------------------------
 
-    // The instructions of the element's children.
+    // The instruction's children are the element's, read by readBodies: not
+    // here, so that no stylesheet is too deep to be read.
+    fn later(_ made: XsltInstruction, _ element: XmlElement, _ base: String, _ preserve: Bool) {
+        bodies.append(XsltUnread(instruction: made, element: element, base: base, preserve: preserve))
+    }
+
+    fn readBodies() throws(XsltError) {
+        var i = 0
+        while i < bodies.count {
+            let next = bodies[i]
+            i += 1
+            var children = try body(next.element, next.base, next.preserve)
+            if next.instruction.kind == .ForEach {
+                var sorting = true
+                for each in children {
+                    if each.at != "xsl:sort" {
+                        sorting = false
+                    } else if !sorting {
+                        throw XsltError("xsl:for-each: an xsl:sort after the body begins")
+                    }
+                }
+
+                children = children.filter({ $0.at != "xsl:sort" })
+            }
+
+            next.instruction.children = children
+        }
+
+        bodies = []
+    }
+
+    // The instructions of the element's children, theirs still to be read.
     fn body(_ element: XmlElement, _ base: String, _ preserve: Bool) throws(XsltError) -> XsltInstruction[] {
         var keep = preserve
         if let space = element.attribute("space", namespace: xmlNamespaceXml) {
@@ -750,26 +804,13 @@ final class XsltCompiler {
             case "for-each" => {
                 made = XsltInstruction(.ForEach, at)
                 made.select = try expression(try attributeValue(element, "select"), element, at)
-                var rest: XsltInstruction[] = []
-                var sorting = true
-                for each in try body(element, base, preserve) {
-                    if each.at == "xsl:sort" {
-                        if !sorting {
-                            throw XsltError("\(at): an xsl:sort after the body begins")
-                        }
-                    } else {
-                        sorting = false
-                        rest.append(each)
-                    }
-                }
-
                 for child in element.elements {
                     if child.namespace == xsltNamespace && child.localName == "sort" {
                         made.sorts.append(try sort(child))
                     }
                 }
 
-                made.children = rest
+                later(made, element, base, preserve)
             }
             case "sort" => {
                 // Read by its xsl:for-each or xsl:apply-templates.
@@ -791,7 +832,7 @@ final class XsltCompiler {
             case "copy" => {
                 made = XsltInstruction(.Copy, at)
                 made.attributeSets = try attributeSets(element.attribute("use-attribute-sets"), scope)
-                made.children = try body(element, base, preserve)
+                later(made, element, base, preserve)
             }
             case "element" => {
                 made = XsltInstruction(.Element, at)
@@ -801,7 +842,7 @@ final class XsltCompiler {
                 }
 
                 made.attributeSets = try attributeSets(element.attribute("use-attribute-sets"), scope)
-                made.children = try body(element, base, preserve)
+                later(made, element, base, preserve)
             }
             case "attribute" => {
                 made = XsltInstruction(.Attribute, at)
@@ -810,16 +851,16 @@ final class XsltCompiler {
                     made.namespace = try avt(namespace, element, at)
                 }
 
-                made.children = try body(element, base, preserve)
+                later(made, element, base, preserve)
             }
             case "comment" => {
                 made = XsltInstruction(.Comment, at)
-                made.children = try body(element, base, preserve)
+                later(made, element, base, preserve)
             }
             case "processing-instruction" => {
                 made = XsltInstruction(.ProcessingInstruction, at)
                 made.name = try avt(try attributeValue(element, "name"), element, at)
-                made.children = try body(element, base, preserve)
+                later(made, element, base, preserve)
             }
             case "text" => {
                 made = XsltInstruction(.Text, at)
@@ -839,7 +880,7 @@ final class XsltCompiler {
             case "if" => {
                 made = XsltInstruction(.If, at)
                 made.select = try expression(try attributeValue(element, "test"), element, at)
-                made.children = try body(element, base, preserve)
+                later(made, element, base, preserve)
             }
             case "choose" => {
                 made = XsltInstruction(.Choose, at)
@@ -864,7 +905,7 @@ final class XsltCompiler {
                         otherwise = true
                     }
 
-                    branch.children = try body(child, base, preserve)
+                    later(branch, child, base, preserve)
                     made.children.append(branch)
                 }
 
@@ -911,11 +952,11 @@ final class XsltCompiler {
             case "message" => {
                 made = XsltInstruction(.Message, at)
                 made.flag = element.attribute("terminate") == "yes"
-                made.children = try body(element, base, preserve)
+                later(made, element, base, preserve)
             }
             case "fallback" => {
                 made = XsltInstruction(.Fallback, at)
-                made.children = try body(element, base, preserve)
+                later(made, element, base, preserve)
             }
             default => {
                 if !forwards {
@@ -941,7 +982,7 @@ final class XsltCompiler {
     fn parameter(_ element: XmlElement, _ base: String, _ preserve: Bool) throws(XsltError) -> XsltInstruction {
         let at = "xsl:\(element.localName)"
         try xsltCheck(element)
-        let made = XsltInstruction(element.localName == "param" ? .Param : .Variable, at)
+        let made = XsltInstruction(element.localName == "param" ? .Param : element.localName == "with-param" ? .WithParam : .Variable, at)
         let scope = xsltScope(element)
         let name = try attributeValue(element, "name")
         guard let expanded = xsltExpand(name, scope) else {
@@ -955,7 +996,7 @@ final class XsltCompiler {
                 throw XsltError("\(at): \(name) has a select and content")
             }
         } else {
-            made.children = try body(element, base, preserve)
+            later(made, element, base, preserve)
         }
 
         made.uri = expanded
@@ -1031,7 +1072,7 @@ final class XsltCompiler {
             made.attributes.append(XsltLiteralAttribute(name: attribute.name, namespace: attribute.namespace, value: try avt(attribute.value, element, element.name)))
         }
 
-        made.children = try body(element, base, preserve)
+        later(made, element, base, preserve)
         return made
     }
 

@@ -4,6 +4,10 @@ module Sable.Serialize.Xml
 // position among the nodes it was chosen from, and how many those were
 // (XPath 1.0 §1).
 
+// How many expressions may be open: see XPathEvaluator.open, and
+// xsltMaxExpressions, which is less.
+const xpathMaxOpen = 760
+
 final class XPathEvaluator {
     let variables: [String: XPathValue]
 
@@ -15,90 +19,162 @@ final class XPathEvaluator {
         self.host = host
     }
 
+    // How many expressions are being evaluated, each in another: the variables
+    // and keys of a transformation make it more than one has in it, and each
+    // counts for some (XsltContext.enter).
+    var open: Int = 0
+
+    // The value of the expression. It is on the stack once for each that is in
+    // another, so what each kind does, its parts too, is in functions of its
+    // own.
     fn evaluate(_ expression: XPathExpression, _ node: XPathNode, _ position: Int, _ size: Int) throws(XPathError) -> XPathValue {
+        open += 1
+        defer {
+            open -= 1
+        }
+
+        if open > xpathMaxOpen {
+            throw tooDeep()
+        }
+
+        match expression {
+            case .Function(_, _, _) => return try called(expression, node, position, size)
+            case .Path(_, _, _, _)  => return try path(expression, node, position, size)
+            case .Compare(_, _)     => return try compare(expression, node, position, size)
+            case .Arithmetic(_, _)  => return try arithmetic(expression, node, position, size)
+            case .Or(_), .And(_)    => return try any(expression, node, position, size)
+            case .Union(_, _)       => return try united(expression, node, position, size)
+            case .Filter(_, _, _)   => return try filtered(expression, node, position, size)
+            case .Negate(_)         => return try negated(expression, node, position, size)
+            case .Variable(_, _)    => return try variable(expression)
+            default                 => return literal(expression)
+        }
+    }
+
+    fn tooDeep() -> XPathError {
+        return XPathError(offset: 0, reason: "expressions nested too deep, with those of the variables and keys they use")
+    }
+
+    fn literal(_ expression: XPathExpression) -> XPathValue {
         match expression {
             case .Literal(let text)  => return .Text(text)
             case .Number(let number) => return .Number(number)
-            case .Variable(let name, let offset) => {
-                if let host = host {
-                    return try host.variable(name, offset)
-                }
+            default                  => return .Text("")
+        }
+    }
 
-                guard let value = variables[name] else {
-                    throw XPathError(offset: offset, reason: "no variable $\(name)")
-                }
+    fn variable(_ expression: XPathExpression) throws(XPathError) -> XPathValue {
+        guard case .Variable(let name, let offset) = expression else {
+            return .Text("")
+        }
 
-                return value
+        if let host = host {
+            return try host.variable(name, offset)
+        }
+
+        guard let value = variables[name] else {
+            throw XPathError(offset: offset, reason: "no variable $\(name)")
+        }
+
+        return value
+    }
+
+    // Whether one of the operands is as asked, `or`'s true or `and`'s false:
+    // then that is the value, and otherwise it is the other.
+    fn any(_ expression: XPathExpression, _ node: XPathNode, _ position: Int, _ size: Int) throws(XPathError) -> XPathValue {
+        var operands: XPathExpression[] = []
+        var wanted = false
+        match expression {
+            case .Or(let all) => {
+                operands = all
+                wanted = true
             }
-            case .Function(let index, let arguments, let offset) => return try call(index, arguments, offset, node, position, size)
-            case .Or(let operands) => {
-                for operand in operands {
-                    if try evaluate(operand, node, position, size).boolean {
-                        return .Boolean(true)
-                    }
-                }
+            case .And(let all) => operands = all
+            default            => { }
+        }
 
-                return .Boolean(false)
-            }
-            case .And(let operands) => {
-                for operand in operands {
-                    if !(try evaluate(operand, node, position, size).boolean) {
-                        return .Boolean(false)
-                    }
-                }
-
-                return .Boolean(true)
-            }
-            case .Compare(let first, let rest) => {
-                var value = try evaluate(first, node, position, size)
-                for operand in rest {
-                    value = .Boolean(xpathCompare(operand.op, value, try evaluate(operand.expression, node, position, size)))
-                }
-
-                return value
-            }
-            case .Arithmetic(let first, let rest) => {
-                var value = try evaluate(first, node, position, size).number
-                for operand in rest {
-                    value = xpathArithmetic(operand.op, value, try evaluate(operand.expression, node, position, size).number)
-                }
-
-                return .Number(value)
-            }
-            case .Negate(let inner) => return .Number(-try evaluate(inner, node, position, size).number)
-            case .Union(let first, let rest) => {
-                var all = try nodes(first, node, position, size, rest[0].offset, "|")
-                for operand in rest {
-                    all.append(contentsOf: try nodes(operand.expression, node, position, size, operand.offset, "|"))
-                }
-
-                return .Nodes(xpathSorted(all))
-            }
-            case .Filter(let primary, let predicates, let offset) => {
-                var all = try nodes(primary, node, position, size, offset, "a predicate")
-                for predicate in predicates {
-                    all = try filter(all, predicate)
-                }
-
-                return .Nodes(all)
-            }
-            case .Path(let start, let absolute, let steps, let offset) => {
-                var all: XPathNode[] = []
-                if let start = start {
-                    all = try nodes(start, node, position, size, offset, "/")
-                } else if absolute {
-                    all = [xpathRoot(node)]
-                } else {
-                    all = [node]
-                }
-
-                for step in steps {
-                    all = try apply(step, all)
-                }
-
-                return .Nodes(all)
+        for operand in operands {
+            if try evaluate(operand, node, position, size).boolean == wanted {
+                return .Boolean(wanted)
             }
         }
+
+        return .Boolean(!wanted)
+    }
+
+    fn number(_ expression: XPathExpression, _ node: XPathNode, _ position: Int, _ size: Int) throws(XPathError) -> F64 {
+        return try evaluate(expression, node, position, size).number
+    }
+
+    fn compare(_ expression: XPathExpression, _ node: XPathNode, _ position: Int, _ size: Int) throws(XPathError) -> XPathValue {
+        guard case .Compare(let first, let rest) = expression else {
+            return .Text("")
+        }
+
+        var value = try evaluate(first, node, position, size)
+        for operand in rest {
+            value = .Boolean(xpathCompare(operand.op, value, try evaluate(operand.expression, node, position, size)))
+        }
+
+        return value
+    }
+
+    fn arithmetic(_ expression: XPathExpression, _ node: XPathNode, _ position: Int, _ size: Int) throws(XPathError) -> XPathValue {
+        guard case .Arithmetic(let first, let rest) = expression else {
+            return .Text("")
+        }
+
+        var value = try number(first, node, position, size)
+        for operand in rest {
+            value = xpathArithmetic(operand.op, value, try number(operand.expression, node, position, size))
+        }
+
+        return .Number(value)
+    }
+
+    fn united(_ expression: XPathExpression, _ node: XPathNode, _ position: Int, _ size: Int) throws(XPathError) -> XPathValue {
+        guard case .Union(let first, let rest) = expression else {
+            return .Text("")
+        }
+
+        var all = try nodes(first, node, position, size, rest[0].offset, "|")
+        for operand in rest {
+            all.append(contentsOf: try nodes(operand.expression, node, position, size, operand.offset, "|"))
+        }
+
+        return .Nodes(xpathSorted(all))
+    }
+
+    fn filtered(_ expression: XPathExpression, _ node: XPathNode, _ position: Int, _ size: Int) throws(XPathError) -> XPathValue {
+        guard case .Filter(let primary, let predicates, let offset) = expression else {
+            return .Text("")
+        }
+
+        var all = try nodes(primary, node, position, size, offset, "a predicate")
+        for predicate in predicates {
+            all = try filter(all, predicate)
+        }
+
+        return .Nodes(all)
+    }
+
+    fn path(_ expression: XPathExpression, _ node: XPathNode, _ position: Int, _ size: Int) throws(XPathError) -> XPathValue {
+        guard case .Path(let start, let absolute, let steps, let offset) = expression else {
+            return .Text("")
+        }
+
+        var all: XPathNode[] = []
+        if let start = start {
+            all = try nodes(start, node, position, size, offset, "/")
+        } else {
+            all.append(absolute ? xpathRoot(node) : node)
+        }
+
+        for step in steps {
+            all = try apply(step, all)
+        }
+
+        return .Nodes(all)
     }
 
     // What the expression gives, which must be nodes.
@@ -112,6 +188,12 @@ final class XPathEvaluator {
 
     // The nodes the predicate holds of, each at its position among them.
     fn filter(_ nodes: XPathNode[], _ predicate: XPathExpression) throws(XPathError) -> XPathNode[] {
+        // A predicate has more of the stack than another part of an expression.
+        open += 1
+        defer {
+            open -= 1
+        }
+
         var kept: XPathNode[] = []
         var i = 0
         for node in nodes {
@@ -158,8 +240,18 @@ final class XPathEvaluator {
 
     // ---- Functions (§4) --------------------------------------------------
 
-    fn call(_ index: Int, _ arguments: XPathExpression[], _ offset: Int, _ node: XPathNode, _ position: Int, _ size: Int) throws(XPathError) -> XPathValue {
-        let name = xpathFunctions[index]
+    fn negated(_ expression: XPathExpression, _ node: XPathNode, _ position: Int, _ size: Int) throws(XPathError) -> XPathValue {
+        guard case .Negate(let inner) = expression else {
+            return .Text("")
+        }
+
+        return .Number(-(try number(inner, node, position, size)))
+    }
+
+    fn called(_ expression: XPathExpression, _ node: XPathNode, _ position: Int, _ size: Int) throws(XPathError) -> XPathValue {
+        guard case .Function(let index, let arguments, let offset) = expression else {
+            return .Text("")
+        }
 
         var values: XPathValue[] = []
         for each in arguments {
@@ -169,6 +261,13 @@ final class XPathEvaluator {
         if index >= xpathCoreFunctions {
             return try host!.call(index, values, node, offset)
         }
+
+        return try call(index, values, offset, node, position, size)
+    }
+
+    // The function of those values.
+    fn call(_ index: Int, _ values: XPathValue[], _ offset: Int, _ node: XPathNode, _ position: Int, _ size: Int) throws(XPathError) -> XPathValue {
+        let name = xpathFunctions[index]
 
         match name {
             case "last"     => return .Number(F64(size))
@@ -190,7 +289,7 @@ final class XPathEvaluator {
             case "string" => return .Text(xpathText(values, node, 0))
             case "concat" => {
                 var made = ""
-                for i in 0..<arguments.count {
+                for i in 0..<values.count {
                     made += xpathText(values, node, i)
                 }
 
@@ -212,7 +311,7 @@ final class XPathEvaluator {
             case "substring" => {
                 let codes = xpathScalars(xpathText(values, node, 0))
                 let start = xpathRound(xpathArgument(values, 1).number)
-                let end = arguments.count > 2 ? start + xpathRound(xpathArgument(values, 2).number) : .infinity
+                let end = values.count > 2 ? start + xpathRound(xpathArgument(values, 2).number) : .infinity
                 var kept: Int[] = []
                 for i in 0..<codes.count {
                     let at = F64(i + 1)
@@ -246,7 +345,7 @@ final class XPathEvaluator {
             case "true"    => return .Boolean(true)
             case "false"   => return .Boolean(false)
             case "lang"    => return .Boolean(xpathLang(node, xpathText(values, node, 0)))
-            case "number"  => return .Number(arguments.isEmpty ? xpathNumber(node.value) : xpathArgument(values, 0).number)
+            case "number"  => return .Number(values.isEmpty ? xpathNumber(node.value) : xpathArgument(values, 0).number)
             case "sum" => {
                 var total: F64 = 0
                 for each in try xpathArgumentNodes(values, node, name, offset, 0) {

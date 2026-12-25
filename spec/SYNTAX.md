@@ -2990,6 +2990,15 @@ Rule 2 is why a record literal has **no field shorthand**: `Point { x }` would
 be indistinguishable from a closure returning `x`, so a field always carries
 its value.
 
+### A reference to a function
+
+`f: ((Int) -> Int)&` refers to a function kept somewhere, and is called as that
+is: `f(1)`, `try f(1)` or `await f(1)` where it throws or is async, `f?(1)` of
+an optional one. `@Sendable` is said of a closure parameter or a property, not
+of a type, so no reference says it (S3093): one to a `@Sendable` property is of
+the function's type, and a function that is to cross to another task is taken
+by value, `f: @Sendable (Int) -> Int`.
+
 ### Capture semantics
 
 Closures capture by reference for `var`, by value for `let`, with an explicit

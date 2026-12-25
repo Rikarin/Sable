@@ -134,18 +134,64 @@ fn aDynamicReferenceFindsTheOutermostAnchor() {
     assertEqual(violations(schema, "[1]"), #"/0: number is not of the type "string" (/$ref/items/$dynamicRef/type)"#)
 }
 
-@test
-fn aSchemaThatRefersToItselfEndsAsAViolation() {
-    assertEqual(violations(##"{"$ref": "#"}"##, "1"), ": the schema refers to itself without end (" + repeatedRef(257) + ")")
+// A schema that comes back to itself at the same value has no end: refused,
+// where it does so whatever the value is.
+@test(arguments: [
+    (##"{"$ref": "#"}"##, "/$ref"),
+    (##"{"not": {"$ref": "#"}}"##, "/not/$ref"),
+    (##"{"allOf": [{"$ref": "#"}, {"$ref": "#"}]}"##, "/allOf/0/$ref"),
+    (##"{"$ref": "#/$defs/a", "$defs": {"a": {"anyOf": [true, {"$ref": "#/$defs/b"}]}, "b": {"if": {"oneOf": [{"$ref": "#/$defs/a"}]}}}}"##, "/$defs/b/if/oneOf/0/$ref"),
+])
+fn aSchemaThatRefersToItselfIsRefused(_ schema: String, _ place: String) {
+    assertEqual(refusal(schema), place + ": the schema refers to itself without end")
 }
 
-fn repeatedRef(_ count: Int) -> String {
-    var all = ""
-    for _ in 0..<count {
-        all = all + "/$ref"
+// Where it does for some values only, such a value is not valid, whatever a
+// 'not' or an 'anyOf' makes of it.
+@test(arguments: [
+    (##"{"if": {"type": "object"}, "then": {"$ref": "#"}}"##, "/then/$ref/if"),
+    (##"{"not": {"if": {"type": "object"}, "then": {"$ref": "#/not"}}}"##, "/not/then/$ref/if"),
+    (##"{"anyOf": [{"dependentSchemas": {"a": {"$ref": "#/anyOf/0"}}}, true]}"##, "/anyOf/0/dependentSchemas/a/$ref/dependentSchemas/a"),
+    (##"{"$dynamicAnchor": "a", "$dynamicRef": "#a"}"##, "/$dynamicRef"),
+])
+fn aValueASchemaHasNoEndForIsNotValid(_ schema: String, _ place: String) {
+    let compiled = schemaOf(schema)
+    let object = try! parse(#"{"a": 1}"#)
+    let found = compiled.validate(object)
+    assertEqual(found.map((v) => v.message), ["the schema refers to itself without end"])
+    assertEqual(found[0].keywordLocation, place)
+    expect(!compiled.isValid(object))
+}
+
+fn nested(_ depth: Int, _ last: String) -> JsonValue {
+    return try! parse("{\"next\": ".repeated(depth) + last + "}".repeated(depth))
+}
+
+@test
+fn aRecursiveSchemaIsAppliedAsDeepAsTheParserReads() {
+    let list = schemaOf(##"{"$ref": "#/$defs/N", "$defs": {"N": {"type": "object", "properties": {"next": {"anyOf": [{"$ref": "#/$defs/N"}, {"type": "null"}]}}}}}"##)
+    expect(list.isValid(nested(512, "null")) && list.validate(nested(512, "null")).isEmpty)
+    expect(!list.isValid(nested(511, "1")))
+    let not = schemaOf(##"{"not": {"$ref": "#/$defs/N"}, "$defs": {"N": {"type": "object", "properties": {"next": {"$ref": "#/$defs/N"}, "x": {"type": "integer"}}}}}"##)
+    expect(!not.isValid(nested(511, "{}")) && !not.validate(nested(511, "{}")).isEmpty)
+    expect(not.isValid(nested(511, "1")))
+}
+
+// One that nests past what can be checked is said to, and is not valid.
+@test(arguments: [
+    ##"{"properties": {"next": {"$ref": "#"}}}"##,
+    ##"{"not": {"$ref": "#/$defs/n"}, "$defs": {"n": {"required": ["next"], "properties": {"next": {"$ref": "#/$defs/n"}}}}}"##,
+    ##"{"anyOf": [{"$ref": "#/$defs/n"}, true], "$defs": {"n": {"properties": {"next": {"$ref": "#/$defs/n"}}}}}"##,
+])
+fn aLimitThatIsMetIsReported(_ schema: String) {
+    let compiled = schemaOf(schema)
+    var value = JsonValue.Null
+    for _ in 0..<5000 {
+        value = object([member("next", value)])
     }
 
-    return all
+    expect(!compiled.isValid(value))
+    assertEqual(compiled.validate(value).map((v) => v.message), ["nested too deep to check: more than 3072 schemas in one another"])
 }
 
 @test

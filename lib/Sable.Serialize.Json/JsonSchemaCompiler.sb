@@ -147,6 +147,7 @@ struct SchemaCompiler {
     // The node of the schema at each place, and those whose rules are still
     // to be made.
     var nodes: [String: Int] = [:]
+    var places: String[] = []
     var pending: (Int, SchemaTarget)[] = []
 
     // The number of each resource entered, by its URI.
@@ -179,6 +180,61 @@ struct SchemaCompiler {
 
             try findDynamicTargets()
         } while !pending.isEmpty
+    }
+
+    // A schema that applies itself to the same value, whatever the value is, has
+    // no end. One that does for some values only is found where it does.
+    fn refuseEndless() throws(JsonSchemaError) {
+        // For each node, whether it is being gone through (1), or was (2).
+        var states: Int[] = []
+        for _ in program.nodes {
+            states.append(0)
+        }
+
+        for start in 0..<program.nodes.count {
+            if states[start] != 0 {
+                continue
+            }
+
+            var path = [(start, always(start), 0)]
+            states[start] = 1
+            while let (index, targets, next) = path.popLast() {
+                if next == targets.count {
+                    states[index] = 2
+                    continue
+                }
+
+                path.append((index, targets, next + 1))
+                let (keyword, target) = targets[next]
+                if states[target] == 1 {
+                    throw JsonSchemaError(location: places[index] + "/" + keyword, reason: "the schema refers to itself without end")
+                }
+
+                if states[target] == 0 {
+                    states[target] = 1
+                    path.append((target, always(target), 0))
+                }
+            }
+        }
+    }
+
+    // What the node applies to every value it is applied to, each with its
+    // keyword.
+    fn always(_ index: Int) -> (String, Int)[] {
+        var all: (String, Int)[] = []
+        for rule in program.nodes[index].rules {
+            match rule.check {
+                case .Reference(let node) => all.append((rule.keyword, node))
+                case .Not(let node)       => all.append((rule.keyword, node))
+                case .If(let node, _, _)  => all.append((rule.keyword, node))
+                case .AllOf(let nodes)    => all.append(contentsOf: nodes.map { (rule.keyword, $0) })
+                case .AnyOf(let nodes)    => all.append(contentsOf: nodes.map { (rule.keyword, $0) })
+                case .OneOf(let nodes)    => all.append(contentsOf: nodes.map { (rule.keyword, $0) })
+                default                   => { }
+            }
+        }
+
+        return all
     }
 
     // A vocabulary a schema needs and this is none of the draft's cannot be
@@ -215,6 +271,7 @@ struct SchemaCompiler {
         let index = program.nodes.count
         program.nodes.append(node)
         nodes[target.place] = index
+        places.append(target.place)
         if isObject(target.schema) {
             pending.append((index, target))
         }

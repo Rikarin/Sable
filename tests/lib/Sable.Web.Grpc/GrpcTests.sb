@@ -1318,3 +1318,49 @@ fn aMethodSendsFromAnotherTaskWhileItWaits() async throws {
     channel.close()
     await served.stop()
 }
+
+// ---- Policies ----------------------------------------------------------------------
+
+/// Who has the key is known.
+struct KeyScheme: AuthenticationScheme {
+    var name: String => "Key"
+
+    async fn authenticate(_ context: RequestContext) throws -> AuthenticateResult {
+        if context.header("X-Key") != "k" {
+            return .NoResult
+        }
+
+        return .Success(principal: .authenticated("ada", scheme: name), properties: AuthenticationProperties())
+    }
+
+    async fn challenge(_ context: RequestContext, _ properties: AuthenticationProperties) throws -> HttpResponse {
+        return HttpResponse(.unauthorized)
+    }
+}
+
+/// A policy of a service holds for its methods, and one of a method for that
+/// alone.
+@test
+fn aServiceAndAMethodMayHaveAPolicy() async throws {
+    let app = WebApplication()
+    app.use(AuthenticationMiddleware(Authentication([KeyScheme()])))
+    app.use(AuthorizationMiddleware())
+    let guarded = app.mapGrpcService(Given(method: .unary("/demo.Given/Run", { (request: Demo.Number, context: GrpcContext) throws in request }))).requireAuthorization()
+    expect(guarded.endpoints.count == 1)
+    app.group("/v1").mapGrpcService(Calculator()).method("Fail").requireAuthorization()
+    let call = { (path: String, key: String?) async -> Bool in
+        var headers = HttpHeaders([HttpField("content-type", "application/grpc")])
+        if let key {
+            headers.add("X-Key", key)
+        }
+
+        let response = await app.handle(HttpServerRequest(.post, path, headers: headers, body: HttpBody(bytes: GrpcFrame.encode(message: number(1)), contentType: "application/grpc")))
+        return response.isSuccess
+    }
+
+    expect(!(await call("/demo.Given/Run", none)))
+    expect(await call("/demo.Given/Run", "k"))
+    expect(await call("/v1/demo.Calculator/Echo", none))
+    expect(!(await call("/v1/demo.Calculator/Fail", none)))
+    expect(await call("/v1/demo.Calculator/Fail", "k"))
+}

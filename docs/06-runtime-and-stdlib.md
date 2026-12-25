@@ -5902,7 +5902,10 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   `@protobuf(file: "greeter.proto", server: true)` generates, each method at
   "/package.Service/Method", over HTTP/2: a unary method returns its
   response, a stream's reads `GrpcRequests` and writes to a
-  `GrpcResponseWriter`. A `GrpcStatus` thrown is the call's status,
+  `GrpcResponseWriter`, from any task. The group its endpoints are in is
+  returned: `app.mapGrpcService(Admin()).requireAuthorization()`, and
+  `.method("Delete").requireAuthorization("owner")` for one of them.
+  A `GrpcStatus` thrown is the call's status,
   its message the client's to read; any other error is `unknown`, of which
   the client is told no more unless `GrpcServiceOptions.detailedErrors`, and
   is logged under "Sable.Web.Grpc" with the call's trace, and noted by its

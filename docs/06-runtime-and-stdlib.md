@@ -5789,8 +5789,11 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   `@protobuf(file: "greeter.proto", server: true)` generates, each method at
   "/package.Service/Method", over HTTP/2: a unary method returns its
   response, a stream's reads `GrpcRequests` and writes to a
-  `GrpcResponseWriter`. A `GrpcStatus` thrown is the call's status (any
-  other error is `unknown`); the deadline the client sends, or the client
+  `GrpcResponseWriter`. A `GrpcStatus` thrown is the call's status,
+  its message the client's to read; any other error is `unknown`, of which
+  the client is told no more unless `GrpcServiceOptions.detailedErrors`, and
+  is logged under "Sable.Web.Grpc" with the call's trace, and noted by its
+  span; the deadline the client sends, or the client
   going away, cancels the method's task. A method that runs on after that
   can still use its `GrpcContext`, which is its own: its `request`, the
   route and rates in it, the metadata and the services are there, but what

@@ -6382,7 +6382,12 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   of roots. Both libraries are loaded when
   asked for (runtime/trust.c), so no program links with them. Elsewhere, and in
   the interpreter, the distribution's bundle is read. SSL_CERT_FILE and
-  SSL_CERT_DIR, where they are set, are read instead on every system.
+  SSL_CERT_DIR, where they are set, are read instead on every system. A
+  certificate of a bundle that cannot be read, its Base64 or its DER, is left
+  out and the rest taken. Where that leaves none, or the file cannot be read,
+  the store says why (`TrustStore.whyEmpty`), and so does what a verifier
+  then throws (`CertificateError.NoRoots`, in a TLS client's error);
+  `TrustStore.parse(contentsOf:)` throws it for a file of one's own.
 - **The system's other stores** (`TrustStore.system(_:)`, read, never
   changed): Personal, Intermediate, Root and Distrusted are Windows' MY, CA,
   ROOT and Disallowed, and on macOS the keychains' identities, every

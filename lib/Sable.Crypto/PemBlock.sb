@@ -78,8 +78,11 @@ public struct PemBlock: Equatable, Sendable {
 
     /// Gives each block's label and bytes, in order, up to where the text is
     /// no PEM, which it throws for. The Base64 is copied to one array, which is
-    /// zeroed after, and so are the bytes the closure does not take out.
-    package static fn read(_ text: String, _ take: (String, inout U8[]) -> Void) throws(CryptoError) {
+    /// zeroed after, and so are the bytes the closure does not take out. Where
+    /// it is told to leave out what is damaged, a block that ends and has no
+    /// good Base64, or has headers, or whose first line has no label, is
+    /// passed over; one that does not end is thrown for still.
+    package static fn read(_ text: String, leavingOutDamaged: Bool = false, _ take: (String, inout U8[]) -> Void) throws(CryptoError) {
         var label: String? = none
         var content: U8[] = []
         defer {
@@ -99,19 +102,24 @@ public struct PemBlock: Equatable, Sendable {
                         bytes.zeroSecurely()
                     }
 
+                    label = none
                     do {
                         try Base64.append(decoding: content, to: &bytes, padding: .Required)
                     } catch {
+                        if leavingOutDamaged {
+                            continue
+                        }
+
                         throw .InvalidEncoding(reason: "PEM whose \(name) is not Base64")
                     }
 
                     take(name, &bytes)
-                    label = none
                 } else if line.hasPrefix("-----") {
                     throw .InvalidEncoding(reason: "PEM whose \(name) does not end")
                 } else {
-                    // RFC 7468 has no headers; OpenSSL's encrypted keys do.
-                    if line.contains(':') {
+                    // RFC 7468 has no headers; OpenSSL's encrypted keys do. A ':'
+                    // is no Base64, so where they are left out, the end is.
+                    if !leavingOutDamaged && line.contains(':') {
                         throw .InvalidEncoding(reason: "PEM whose \(name) has headers")
                     }
 
@@ -127,6 +135,10 @@ public struct PemBlock: Equatable, Sendable {
 
                 let name = bytes[11..<(bytes.count - 5)]
                 if !PemBlock.isLabel(name) {
+                    if leavingOutDamaged {
+                        continue
+                    }
+
                     throw .InvalidEncoding(reason: "PEM whose first line has no label RFC 7468 lets be one, as where its line ends are gone")
                 }
 

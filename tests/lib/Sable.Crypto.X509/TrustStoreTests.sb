@@ -33,13 +33,26 @@ fn theSystemsIsReadOrTheOneTheEnvironmentNames() throws {
     unsafe {
         Environment.set("SSL_CERT_FILE", file)
         assertEqual(TrustStore.system().certificates.count, 1)
+        expect(TrustStore.system().whyEmpty == none)
         Environment.set("SSL_CERT_FILE", "\(directory.path)/none")
         assertEqual(TrustStore.system().certificates.count, 0)
+        // A verifier with it says what is at fault, and not that the issuer
+        // is unknown.
+        let missing = TrustStore.system()
+        let why = missing.whyEmpty!
+        expect(why.hasPrefix("'\(directory.path)/none' cannot be read: "), "\(why)")
+        let leaf = try Certificate.parse(pem: rootPem)
+        expectThrows(CertificateError.NoRoots(reason: why)) { _ = try CertificateVerifier(roots: missing).verify(leaf, purpose: none, at: leaf.notBefore) }
+        // One's own beside it are roots, and the reason is gone.
+        let own = missing.adding([leaf])
+        expect(own.whyEmpty == none)
+        assertEqual(try CertificateVerifier(roots: own).verify(leaf, purpose: none, at: leaf.notBefore), [leaf])
         Environment.remove("SSL_CERT_FILE")
         Environment.set("SSL_CERT_DIR", "\(directory.path)")
         assertEqual(TrustStore.system().certificates.count, 2)
         Environment.set("SSL_CERT_DIR", "\(directory.path)/none")
         assertEqual(TrustStore.system().certificates.count, 0)
+        expect(TrustStore.system().whyEmpty!.hasPrefix("'\(directory.path)/none' cannot be read: "))
         Environment.remove("SSL_CERT_DIR")
     }
 
@@ -65,4 +78,36 @@ fn aLimitIsKeptAndTheEarlierOfTwoHolds() {
     assertEqual(more.certificates.count, 4)
     assertEqual(more.lastIssue(of: root), early)
     assertEqual(TrustStore([other]).limiting(root, toIssuedUntil: early).lastIssue(of: root), none)
+}
+
+/// Bundles with a block that ends and cannot be read between two that can.
+@test(arguments: [
+    "-----BEGIN CERTIFICATE-----\nAQID!\n-----END CERTIFICATE-----\n",
+    "-----BEGIN CERTIFICATE-----\nAQI\n-----END CERTIFICATE-----\n",
+    "-----BEGIN CERTIFICATE-----\nProc-Type: 4,ENCRYPTED\n\nAQID\n-----END CERTIFICATE-----\n",
+    "-----BEGIN A--LABEL-----\nAQID\n-----END A--LABEL-----\n",
+])
+fn aDamagedBlockIsLeftOutAlone(_ damaged: String) throws {
+    let both = [try Certificate.parse(pem: rootPem), try Certificate.parse(pem: edPem)]
+    assertEqual((try TrustStore.parse(bundle: rootPem + "\n" + damaged + edPem)).certificates, both)
+    let directory = try Temp.directory()
+    let file = "\(directory.path)/cut.pem"
+    try File.write(file, rootPem + "\n" + damaged + edPem)
+    assertEqual((try TrustStore.parse(contentsOf: file)).certificates, both)
+    // What cannot be read is no certificate, and nothing else is one for it.
+    expect((try TrustStore.parse(bundle: damaged)).certificates.isEmpty)
+    try File.write(file, damaged)
+    expectThrows(CertificateError.NoRoots(reason: "'\(file)' has no certificate that can be read")) { _ = try TrustStore.parse(contentsOf: file) }
+    // One that is asked for alone is still an error.
+    expectThrows { _ = try Certificate.parse(pem: damaged) }
+}
+
+@test
+fn aBlockThatDoesNotEndIsAnError() throws {
+    let cut = rootPem + "\n-----BEGIN CERTIFICATE-----\nAQID\n" + edPem
+    expectThrows(CertificateError.Malformed(reason: "PEM whose CERTIFICATE does not end")) { _ = try TrustStore.parse(bundle: cut) }
+    let directory = try Temp.directory()
+    let file = "\(directory.path)/cut.pem"
+    try File.write(file, cut)
+    expectThrows(CertificateError.NoRoots(reason: "'\(file)' cannot be read: PEM whose CERTIFICATE does not end")) { _ = try TrustStore.parse(contentsOf: file) }
 }

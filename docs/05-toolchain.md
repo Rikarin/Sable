@@ -773,7 +773,10 @@ any other those whose names contain it (#2919). What follows
 `-handle_*`) to each replay and minimizing too. A shell starts the fuzzer each
 time, not `sable`: libFuzzer holds `-rss_limit_mb` to the peak `getrusage`
 gives, which on Linux a program inherits from the process that started it,
-here `sable` after compiling the harness (#853). Unless `ASAN_OPTIONS` is
+here `sable` after compiling the harness (#853). libFuzzer starts itself
+through a shell too where it fuzzes for a time, with nothing quoted, so it is
+given its paths from the current directory: a program whose own path has a
+space is fuzzed from its directory, and refused from elsewhere (#2921). Unless `ASAN_OPTIONS` is
 set, the target runs with `detect_leaks=0:quarantine_size_mb=64:malloc_context_size=8`:
 the runtime checks leaks itself (so libFuzzer is told `-detect_leaks=0` too:
 it runs an input again to look for one, each input of a target that keeps

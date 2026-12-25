@@ -438,6 +438,34 @@ struct FuzzCommand {
         return count * scale
     }
 
+    /// A path as libFuzzer's fork mode can be given it: it starts itself
+    /// again through a shell, with a command line of its arguments as they
+    /// are, which a space or another character of the shell's breaks. From
+    /// this directory where the whole path has one, as it then mostly has
+    /// none.
+    static fn forShell(_ path: String) -> String {
+        if FuzzCommand.isShellSafe(path) {
+            return path
+        }
+
+        return Path.relative(NativeBuild.fullPath(path), to: NativeBuild.fullPath(".")) ?? path
+    }
+
+    /// Whether a shell, POSIX's or Windows', reads the path as one word and
+    /// nothing in it as its own.
+    static fn isShellSafe(_ path: String) -> Bool {
+        for byte in path.utf8 {
+            let isWord = byte >= 48 && byte <= 58 || byte >= 64 && byte <= 90 || byte >= 97 && byte <= 122 || byte >= 128
+            // '_', '-', '.', '/', '\', '~', '+', ',' and '='.
+            let others: U8[] = [95, 45, 46, 47, 92, 126, 43, 44, 61]
+            if !isWord && !others.contains(byte) {
+                return false
+            }
+        }
+
+        return true
+    }
+
     /// What libFuzzer is run with to fuzz: the corpus first, where it
     /// writes what it keeps, then the seed directories; where failures go;
     /// fork mode with 'jobs' processes, which outlives a failure, unless it
@@ -447,9 +475,9 @@ struct FuzzCommand {
         var arguments = [layout.corpus]
         arguments.append(contentsOf: seeds)
         #if os(windows)
-        arguments.append("-artifact_prefix=\(layout.crashes)\\")
+        arguments.append("-artifact_prefix=\(FuzzCommand.forShell(layout.crashes))\\")
         #else
-        arguments.append("-artifact_prefix=\(layout.crashes)/")
+        arguments.append("-artifact_prefix=\(FuzzCommand.forShell(layout.crashes))/")
         #endif
         if let count = runs {
             arguments.append("-runs=\(count)")
@@ -464,7 +492,7 @@ struct FuzzCommand {
         arguments.append(FuzzCommand.noLeaks)
         arguments.append("-print_final_stats=1")
         if let file = dictionary {
-            arguments.append("-dict=\(file)")
+            arguments.append("-dict=\(FuzzCommand.forShell(file))")
         }
 
         if let time = milliseconds {
@@ -841,6 +869,18 @@ struct FuzzCommand {
             dictionary = written
         }
 
+        // Fork mode's shell reads the fuzzer's path and these in its words.
+        if options.runs == none && !FuzzCommand.isShellSafe(FuzzCommand.forShell(layout.crashes)) {
+            Lines.error("sable fuzz: fuzzing for a time starts the fuzzer through a shell, which cannot be given '\(FuzzCommand.forShell(layout.crashes))'; run it from the program's own directory, or with --runs")
+            return 1
+        }
+
+        if let given = dictionary, !FuzzCommand.isShellSafe(FuzzCommand.forShell(given)), let text = try? File.readBytes(given) {
+            let copy = Path.join(layout.directory, "given.dict")
+            _ = try? File.writeBytes(copy, text)
+            dictionary = copy
+        }
+
         var before = Set<String>()
         for crash in layout.savedCrashes() {
             before.insert(crash)
@@ -856,7 +896,7 @@ struct FuzzCommand {
         var seeds = FuzzCommand.seeds(directory, layout.target)
         seeds.append(contentsOf: options.seeds)
         let watch = FuzzWatch(layout, options.duration, before: before, events: options.json)
-        let code = FuzzCommand.runEngine(binary, FuzzCommand.engineArguments(layout, seeds, options.duration, GlobalOptions.current.jobs ?? 1, options.engineArguments, runs: options.runs, dictionary: dictionary), FuzzCommand.environment(target, fuzzing: true), watching: watch)
+        let code = FuzzCommand.runEngine(FuzzCommand.forShell(binary), FuzzCommand.engineArguments(layout, seeds, options.duration, GlobalOptions.current.jobs ?? 1, options.engineArguments, runs: options.runs, dictionary: dictionary), FuzzCommand.environment(target, fuzzing: true), watching: watch)
         let bounded = options.runs != none || options.engineArguments.contains(where: { $0.hasPrefix("-runs=") || $0.hasPrefix("-max_total_time=") })
         watch.end(Interrupts.isAsked ? .Stopped : .of(code, after: watch.clock.elapsed.totalMilliseconds, of: options.duration, bounded: bounded))
         let summary = FuzzCommand.summarize(layout, binary, target, before, options.runs == none ? FuzzCommand.minimizeSeconds : FuzzCommand.quickMinimizeSeconds, options.engineArguments, quiet: options.json)

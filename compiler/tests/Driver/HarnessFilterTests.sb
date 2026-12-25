@@ -1,0 +1,171 @@
+module Main
+
+// Which tests a harness is built with for a filter (#5896, HarnessFilter,
+// TestHarness.lower): never fewer than the harness itself would select, and
+// of the others' files only what those reach.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Testing
+
+/// Tests in four files, the names the harness gives each and its cases
+/// beside them.
+static let filteredFiles: (path: String, text: String)[] = [
+    ("tests/parser.sb", """
+        module Words
+        import Sable.Testing
+        @suite(tags: ["fast"])
+        struct ParserTests {
+            let held: Held
+            init() { held = Held(2) }
+            @test fn readsOne() { expect(held.n == 2) }
+            @test(tags: ["slow"]) fn readsAll() { expect(held.n > 1) }
+        }
+        """),
+    ("tests/more.sb", """
+        module Words
+        import Sable.Testing
+        extension ParserTests {
+            @test fn readsTwo() { expect(held.n + one() == 3) }
+        }
+        """),
+    ("tests/cases.sb", """
+        module Words
+        import Sable.Testing
+        @test(arguments: [("apple", 1), ("a.pear", 20)])
+        fn eats(_ what: String, _ n: Int) { expect(what.count > n - 20) }
+        @test(arguments: made())
+        fn guesses(_ what: String) { expect(!what.isEmpty) }
+        fn made() -> String[] { return ["plum"] }
+        """),
+    ("tests/other.sb", """
+        module Words
+        import Sable.Testing
+        struct Held {
+            let n: Int
+            init(_ n: Int) { self.n = n }
+        }
+        fn unused() -> Int { return 7 }
+        @test fn isAlone() { expect(unused() == 7) }
+        """),
+]
+
+static let filteredNames: String[] = [
+    "Words.ParserTests.readsOne", "Words.ParserTests.readsAll", "Words.ParserTests.readsTwo", "Words.eats(apple, 1)", "Words.eats(a.pear, 20)",
+    "Words.guesses(plum)", "Words.isAlone",
+]
+
+fn filteredTrees(_ replaced: (path: String, text: String)? = none) -> SourceFile[] {
+    let host = NativeTarget.host
+    let options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set(["DEBUG"]))
+    var trees = [SourceFile("src/words.sb", .parse("module Words\npublic fn one() -> Int => 1\n", options))]
+    for file in filteredFiles {
+        trees.append(SourceFile(file.path, .parse(file.path == replaced?.path ? replaced!.text : file.text, options)))
+    }
+
+    return trees
+}
+
+fn filterOf(_ arguments: String...) -> HarnessFilter {
+    let (filter, problem) = HarnessFilter.of(arguments.toArray())
+    return require(filter, problem ?? "")
+}
+
+/// The harness built for a filter, and the functions of the files of tests
+/// it has.
+fn filteredHarness(_ arguments: String[], _ replaced: (path: String, text: String)? = none) -> (result: HarnessResult, functions: String[]) {
+    let filter = require(HarnessFilter.of(arguments).filter)
+    let selection = HarnessSelection(filter: filter, testFiles: Set(filteredFiles.map { $0.path }))
+    let result = TestHarness.compile(filteredTrees(replaced), kind: .Test, selecting: selection)
+    let functions = result.silModule?.functions.filter({ $0.sourceFile?.hasPrefix("tests/") == true }).map({ $0.name }) ?? []
+    return (result: result, functions: functions)
+}
+
+/// Every part of every name: what the harness would select is chosen.
+@test
+fn aFilterLeavesOutNothingItSelects() {
+    let tests = Compilation(filteredTrees(), filteredTrees()[0].options).getTestFunctions(.Test)
+    expect(tests.count == 6)
+    var asked = 0
+    var parts = Set<String>()
+    for name in filteredNames {
+        let letters = name.toArray()
+        for from in 0..<letters.count {
+            for to in (from + 1)...letters.count {
+                parts.insert(String(letters[from..<to]))
+            }
+        }
+    }
+
+    for part in parts {
+        let chosen = Set(filterOf(part).chosen(tests).map { $0.qualifiedName })
+        for name in filteredNames where name.contains(part) {
+            asked += 1
+            let function = name.split(separator: '(')[0]
+            expect(chosen.contains(function), "'\(part)' selects \(name)")
+        }
+    }
+
+    expect(asked > parts.count / 2)
+    for name in filteredNames {
+        expect(filterOf("--exact", name).chosen(tests).map({ $0.qualifiedName }) == [name.split(separator: '(')[0]], name)
+    }
+}
+
+@test(arguments: [
+    (["ParserTests"], ["readsAll", "readsOne", "readsTwo", "guesses"]),
+    (["readsTwo"], ["readsTwo", "guesses"]),
+    (["apple"], ["eats", "guesses"]),
+    (["eats(a"], ["eats", "guesses"]),
+    (["isAlone", "readsOne"], ["readsOne", "isAlone", "guesses"]),
+    (["nothingOfTheKind"], ["guesses"]),
+    (["--exact", "Words.isAlone"], ["isAlone"]),
+    (["--exact", "isAlone"], []),
+    (["--filter", "tag:slow"], ["readsAll"]),
+    (["--filter", "tag:fast & !name:*Two"], ["readsAll", "readsOne"]),
+    (["--filter", "file:other | name:Words.eats*"], ["eats", "isAlone"]),
+    (["--filter", "!name:reads & !file:cases"], ["isAlone"]),
+    (["reads", "--filter", "tag:slow"], ["readsAll"]),
+])
+fn aFilterChoosesWhatItMaySelect(_ arguments: String[], _ expected: String[]) {
+    let tests = Compilation(filteredTrees(), filteredTrees()[0].options).getTestFunctions(.Test)
+    let chosen = require(HarnessFilter.of(arguments).filter).chosen(tests).map { $0.symbol.name }
+    expect(chosen.sorted() == expected.sorted(), "\(chosen)")
+}
+
+/// Of the files of other tests, what those chosen reach, and nothing else.
+@test
+fn aHarnessForAFilterHasWhatItsTestsReach() {
+    let (result, functions) = filteredHarness(["--exact", "Words.ParserTests.readsTwo"])
+    require(result.succeeded, result.errors.joined(separator: "\n"))
+    expect(result.testsLeft == 5)
+    expect(functions.contains(where: { $0.contains("readsTwo") }))
+    expect(functions.contains(where: { $0.contains("Held") }), "the helper in a file of other tests: \(functions)")
+    expect(!functions.contains(where: { $0.contains("isAlone") || $0.contains("unused") || $0.contains("eats") || $0.contains("made") }), "\(functions)")
+}
+
+/// With every test chosen it is the whole harness.
+@test
+fn aHarnessForAFilterOfEverythingIsTheWholeOne() {
+    let (result, _) = filteredHarness(["Words"])
+    require(result.succeeded, result.errors.joined(separator: "\n"))
+    expect(result.testsLeft == 0)
+}
+
+/// A file left out is not checked, unless something of it is reached: then
+/// what is wrong with it is said.
+@test
+fn anErrorInAFileIsSaidWhereItIsReached() {
+    let broken = (path: "tests/other.sb", text: filteredFiles[3].text.replacing("return 7", with: "return \"seven\""))
+    let (apart, _) = filteredHarness(["eats"], broken)
+    require(apart.succeeded, apart.errors.joined(separator: "\n"))
+    expect(apart.testsLeft > 0)
+
+    let (reached, _) = filteredHarness(["readsTwo"], broken)
+    expect(!reached.succeeded)
+    require(reached.errors.count == 1, reached.errors.joined(separator: "\n"))
+    expect(reached.errors[0].contains("tests/other.sb:7"), reached.errors[0])
+}

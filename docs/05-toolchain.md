@@ -544,6 +544,30 @@ selects, as `|` between them would (`--filter tag:fast --filter parse` is
 `--filter '(tag:fast) | (parse)'`), as several names do; a test the
 expressions select must still have one of the names given, if any.
 
+*Only what a filter can select is built* (#5896). A run with names or
+`--filter` writes a harness of the tests they can select, and of the other
+test files checks the bodies of, and compiles, only what those tests reach: a
+helper, a fixture or an extension comes along from whichever file it is in.
+The result says so: `test result: ok. 164 passed; 0 failed; 52636 filtered
+out, 52636 of them not built` (`notBuilt` in the JSON `ended` event and the
+last line of `--list --json -`). What a filter selects is what it would of the
+whole harness:
+
+- A test whose name, tags or file rule it out is left. One that a filter may
+  select by an argument of its cases is built, unless its arguments are
+  written as numbers, strings and truth values that rule it out too; whoever
+  computes them (`@test(arguments: cases())`) has it built for any name.
+- A test not built counts once among those filtered out, however many cases
+  it has: they are not worked out, as `--exact` does not work them out.
+- Every file is still parsed and its declarations checked, so an error there
+  fails a filtered run. An error in a body of a test file is said where the
+  file has a test the filter can select or something in it is reached; else
+  the run passes, saying how many tests it did not build. A run with no
+  filter, and `sable check`, check them all.
+- The package's `src/` and the files no test is in are built as before.
+- With `--coverage`, `--harness-out` or `--emit`, everything is built. Where
+  the whole harness is up to date already, it is run, and nothing is built.
+
 `--junit <path>` and `--trx <path>` write the results as JUnit's XML and as
 Visual Studio's TRX, for a CI to show; `--json <path>` as JSON, an object a line
 (`event` is `run`, `started`, `finished` or `ended`; a `finished` has `name`,
@@ -3205,7 +3229,8 @@ registers their describers and the runtime. The key's salt is the
 compiler's executable and the options (`--doc`, `--exclusivity`, the
 target), not a library read from a checkout, whose code the keys already
 have. As with a unit, a harness is built whole the first time, and in parts
-from its next build on: each package's harness for itself, as a workspace's
+from its next build on (a large one in a few groups of files the first time,
+below): each package's harness for itself, as a workspace's
 packages share one cache (from nothing, in parts costs two to three times
 the whole, #1421). The tests run as before: the program is the same,
 in other objects. `unit-parts-tests.sb`'s
@@ -3224,6 +3249,42 @@ with nothing changed):
 | a body of a test changed | 13.5 s, 2 parts | 8.9 s, 1 part |
 | a body of `Sable.Text/Base64.sb` changed (`SABLE_LIBRARY_SOURCE`) | 22.1 s, 2 parts | 16.5 s, 1 part |
 | the first build in parts, once | 18.8 s, every part | 13.0 s, every part |
+
+**The memory of a large harness** (#5896). The first build of a harness of
+more than some 40,000 SIL instructions (`UnitParts.harnessSize`; a test's
+`SABLE_HARNESS_PART_SIZE` sets another) is written in groups of files of about
+that size, one after another, each compiled as soon as it is written
+(`PartsCompiler`) and let go of then: as one module, its IR and what LLVM
+makes of it were most of what a build of thousands of tests held. No more
+wait than `-j` compiles at once. The parts of a later build go the same way.
+What the compiler writes for the tests themselves, their closures and cases,
+is in files of 512 tests each (`TestHarness.testsPerFile`), so that it is
+split too.
+The trees, the declarations and the bound bodies are let go of before the
+first is written (`TestHarness.lower` gives the SIL alone). On a package
+of N tests of the usual shapes, 20 a file, one in five with three cases
+(Windows, `-j 2`, peak of memory committed by a clean `sable test`):
+
+| tests | before | the whole harness | one class of 20 tests |
+|---|---|---|---|
+| 1,000 | 1.4 GB | 0.9 GB | 0.7 GB |
+| 2,000 | 2.2 GB | 1.0 GB | 0.7 GB |
+| 4,000 | 3.7 GB | 1.4 GB | 0.8 GB |
+| 8,000 | | 2.3 GB | 1.0 GB |
+
+before being the same with a filter and without; at 4,000 the class took 7 s
+from nothing rather than 63 s. What is left of the whole is the front end's and
+the SIL's, about 0.2 MB a test; of a class, the syntax and the declarations
+of every file, about 0.05 MB a test.
+
+**The harness of a filter** (§5.1) is kept beside the package's whole one
+(`target/harness/<package>/filtered-<key>`), its key the sources, the options
+and the filter as it was written; a run looks for the whole one first, and one
+without a filter never takes a filter's. Its parts are in the same
+`target/test-parts/objects`, keyed by what they hold, as the whole one's are.
+`HarnessFilter` says which tests a filter may select, as `runTests` would; the
+files of the others are lowered on demand, as the standard library's are, and
+checked when the first of their functions is reached (`SilGen.reaches`).
 
 What is left is the front end, once: the program checked and lowered with
 its harness and its passes run, and the tests' own 2.7 s. A change to the

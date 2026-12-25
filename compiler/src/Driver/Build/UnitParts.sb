@@ -90,6 +90,72 @@ final class UnitPartsContext {
     fn seen(_ unit: String) -> Bool => File.exists(seenPath(unit))
 }
 
+/// The parts of a unit compiled as they are written, each let go of once its
+/// object is: what is held at once is the parts being compiled and the one
+/// being written, however many the unit has (#5896). 'CodegenPool.start'
+/// waits while as many as '-j' run.
+final class PartsCompiler {
+    let context: UnitPartsContext
+    let native: NativeOptions
+    let packageName: String
+    let name: String
+    let pool: CodegenPool
+
+    /// A fuzz harness's, compiled for the engine in place of as 'native' says.
+    let fuzzing: FuzzEngine?
+
+    /// Whether the unit was never compiled before, so that nothing of it can
+    /// be kept.
+    let isFirst: Bool
+    var objects: UnitObjects? = none
+
+    /// Every part's key and object, in order, those kept among them.
+    var keys: String[] = []
+    var paths: String[] = []
+
+    init(_ context: UnitPartsContext, _ native: NativeOptions, _ packageName: String, _ name: String, _ pool: CodegenPool, fuzzing: FuzzEngine? = none, isFirst: Bool = false) {
+        self.context = context
+        self.native = native
+        self.packageName = packageName
+        self.name = name
+        self.pool = pool
+        self.fuzzing = fuzzing
+        self.isFirst = isFirst
+    }
+
+    /// So many parts are about to be written.
+    fn begin(_ written: Int) {
+        objects = pool.unit(packageName, name, objects: written)
+    }
+
+    /// The next part, in order: compiled to its object where it was written,
+    /// and its marker written once it is, naming for the shared part the
+    /// unit's describers' registration.
+    fn take(_ part: UnitPart, _ emitted: EmittedIr?, describers: String?) {
+        let object = context.objectPath(part.key)
+        keys.append(part.key)
+        paths.append(object)
+        guard let partModule = emitted else {
+            return
+        }
+
+        let marker = context.markerPath(part.key)
+        var lines = [part.file.isEmpty ? describers ?? "" : ""]
+        lines.append(contentsOf: partModule.names)
+        let said = lines.joined(separator: "\n")
+        let partName = part.file.isEmpty ? name : "\(name) \(part.file)"
+        let (engine, options) = (fuzzing, native)
+        pool.start(partName, objects, library: false) {
+            let made = engine.map({ FuzzBuild.compileHarness(partModule, object, $0, part: partName) }) ?? LlvmCompile.compile(partModule, object, options, unit: partName)
+            if made.succeeded {
+                _ = try? File.write(marker, said + "\n")
+            }
+
+            return made
+        }
+    }
+}
+
 /// A part of an optimized unit (UnitParts.groups): the first of the files
 /// whose functions it has, and those.
 struct UnitGroup {
@@ -286,6 +352,11 @@ struct UnitParts {
     /// size with SABLE_OPTIMIZED_PART_SIZE, to split a small program.
     static var optimizedSize: Int => Environment.variable("SABLE_OPTIMIZED_PART_SIZE")?.toInt() ?? 60_000
     static var optimizedMost: Int => 8
+
+    /// The instructions of a group of the parts of a test harness built for
+    /// the first time: few enough that what LLVM holds of those compiled at
+    /// once is not what a large package's build needs its memory for (#5896).
+    static var harnessSize: Int => Environment.variable("SABLE_HARNESS_PART_SIZE")?.toInt() ?? 40_000
 
     /// The unit's functions by the part they are in ('plan'), and the parts'
     /// files, the shared part's ("") first. With 'reached', those parts
@@ -553,7 +624,8 @@ struct UnitParts {
     /// compiled ('check'): the problem, where a key missed what the code
     /// depends on. 'groups': an optimized unit's parts, where it is one's. 'prepared' is told of the module once it is lowered for
     /// the emitter (LlvmEmitter.prepareParts), before it is split.
-    static fn emit(_ silModule: SilModule, _ context: UnitPartsContext, debugDirectory: String?, target: NativeTarget, optimized: Bool, sources: Dictionary<String, String>?, jobs: Int, timings: BuildTimings?, prepared: ((SilModule) -> ())? = none, keepsSil: Bool = false, groups: UnitGroup[] = []) -> (parts: (part: UnitPart, ir: EmittedIr?)[], problem: String?) {
+    /// 'compiling' takes each part as it is written, and none is given back.
+    static fn emit(_ silModule: SilModule, _ context: UnitPartsContext, debugDirectory: String?, target: NativeTarget, optimized: Bool, sources: Dictionary<String, String>?, jobs: Int, timings: BuildTimings?, prepared: ((SilModule) -> ())? = none, keepsSil: Bool = false, groups: UnitGroup[] = [], compiling: PartsCompiler? = none) -> (parts: (part: UnitPart, ir: EmittedIr?)[], problem: String?) {
         let started = BuildTimings.start(timings)
         // What a later build lowers the bodies it keeps of a part written
         // from (KeptParts), and the functions in an order that does not
@@ -582,6 +654,10 @@ struct UnitParts {
         }
 
         var parts: (part: UnitPart, ir: EmittedIr?)[] = []
+        var written: (file: String, key: String)[] = []
+        // Which are kept, asked once: one compiled meanwhile stays written.
+        let kept = Set(planned.filter({ context.kept($0.key) }).map({ $0.key }))
+        compiling?.begin(planned.count(where: { !kept.contains($0.key) }))
         let checks = UnitParts.checking
         defer {
             context.found = facts.found
@@ -601,12 +677,13 @@ struct UnitParts {
                 }
             }
 
-            if context.kept(part.key) {
+            if kept.contains(part.key) {
                 if part.file.isEmpty, let said = try? File.readLines(context.markerPath(part.key)), let first = said.first, !first.isEmpty {
                     silModule.unit!.describers = first
                 }
 
                 timings?.count("parts reused")
+                compiling?.take(part, none, describers: none)
                 parts.append((part: part, ir: none))
                 continue
             }
@@ -616,17 +693,17 @@ struct UnitParts {
                 timings?.count("emitted: \(part.file.isEmpty ? "(shared)" : part.file)")
             }
 
-            parts.append((part: part, ir: LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target, optimized: optimized, sources: sources, part: only, facts: facts)))
+            let made = LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target, optimized: optimized, sources: sources, part: only, facts: facts)
+            written.append((file: part.file, key: part.key))
+            if let taking = compiling {
+                taking.take(part, made, describers: silModule.unit?.describers)
+                parts.append((part: part, ir: none))
+            } else {
+                parts.append((part: part, ir: made))
+            }
         }
 
         if let made = texts {
-            var written: (file: String, key: String)[] = []
-            for (part, ir) in parts {
-                if ir != none {
-                    written.append((file: part.file, key: part.key))
-                }
-            }
-
             KeptParts.writeSil(context.directory, made, written)
         }
 
@@ -656,39 +733,17 @@ struct UnitParts {
         return made
     }
 
-    /// Each part written ('emit') compiled to its object, on 'pool',
-    /// and its marker written once it is, naming for the shared part the
-    /// unit's describers' registration: every part's key and object, in
-    /// order, those kept among them. 'fuzzing': a fuzz harness's, compiled
-    /// for the engine in place of as 'native' says.
+    /// Each part written ('emit') compiled to its object, on 'pool'
+    /// (PartsCompiler): every part's key and object, in order, those kept
+    /// among them.
     static fn compile(_ parts: (part: UnitPart, ir: EmittedIr?)[], _ context: UnitPartsContext, describers: String?, _ native: NativeOptions, _ packageName: String, _ name: String, _ pool: CodegenPool, fuzzing: FuzzEngine? = none) -> (keys: String[], paths: String[]) {
-        let objects = pool.unit(packageName, name, objects: parts.count(where: { $0.ir != none }))
-        var keys: String[] = []
-        var paths: String[] = []
+        let compiler = PartsCompiler(context, native, packageName, name, pool, fuzzing: fuzzing)
+        compiler.begin(parts.count(where: { $0.ir != none }))
         for (part, emitted) in parts {
-            keys.append(part.key)
-            paths.append(context.objectPath(part.key))
-            guard let partModule = emitted else {
-                continue
-            }
-
-            let object = context.objectPath(part.key)
-            let marker = context.markerPath(part.key)
-            var lines = [part.file.isEmpty ? describers ?? "" : ""]
-            lines.append(contentsOf: partModule.names)
-            let said = lines.joined(separator: "\n")
-            let partName = part.file.isEmpty ? name : "\(name) \(part.file)"
-            pool.start(partName, objects, library: false) {
-                let made = fuzzing.map({ FuzzBuild.compileHarness(partModule, object, $0, part: partName) }) ?? LlvmCompile.compile(partModule, object, native, unit: partName)
-                if made.succeeded {
-                    _ = try? File.write(marker, said + "\n")
-                }
-
-                return made
-            }
+            compiler.take(part, emitted, describers: describers)
         }
 
-        return (keys: keys, paths: paths)
+        return (keys: compiler.keys, paths: compiler.paths)
     }
 
     /// Under SABLE_CHECK_PARTS, the IR's hash of a part just written: kept
@@ -750,7 +805,10 @@ struct UnitParts {
             _ = try? File.setModified(context.markerPath(key), now)
         }
 
-        let limit = 1024 > 4 * used.count ? 1024 : 4 * used.count
+        // A harness built for a filter uses few of the parts its package's
+        // whole one has.
+        let whole = used.count > context.fileHashes.count ? used.count : context.fileHashes.count
+        let limit = 1024 > 4 * whole ? 1024 : 4 * whole
         IncrementalBuild.removeOldest(context.directory, ".part", limit, { marker in
             _ = try? File.remove(Path.withoutExtension(marker) + ".o")
             _ = try? File.remove(Path.withoutExtension(marker) + ".ir")

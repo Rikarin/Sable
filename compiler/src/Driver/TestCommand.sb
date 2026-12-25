@@ -553,6 +553,10 @@ struct TestCommand {
         // A package's harness built before from the same sources, with the
         // same options, is run again (TestCommandMembers.sb).
         let kept = options.emits.isAsked ? none : TestCommand.keptHarness(options, trees, cache)
+        // Else one built for the run's filter alone, without what it cannot
+        // select (#5896).
+        let selection = TestCommand.selection(options, testFiles)
+        let filtered = selection == none ? none : TestCommand.keptHarness(options, trees, cache, filter: selection!.filter)
         var measuring: CoverageMap? = none
         let steps = BuildSteps.current
         steps.start()
@@ -563,18 +567,24 @@ struct TestCommand {
             steps.finish()
         }
 
-        if options.emitsIr || !TestCommand.reuseHarness(kept, executable) {
+        if options.emitsIr || !TestCommand.reuseHarness(kept, executable) && !TestCommand.reuseHarness(filtered, executable) {
             var native = NativeOptions.of(options.optimize, options.debug)
             native.target = options.target
             native.linkArguments = options.linkArguments
             native.linkInputs = options.linkInputs
             // Built before, in parts, of which only those a change reached
-            // are compiled again (HarnessParts); the first time, whole.
+            // are compiled again (HarnessParts); the first time, whole, or
+            // a large one in a few groups. One for a filter is known by it:
+            // the package's whole one may never have been built.
             let partsContext = HarnessParts.context(options, targetDirectory, native)
             let harnessName = HarnessParts.name(directory, cache, own, options)
+            let filteredName = harnessName + " filter=" + (selection?.filter.text ?? "")
             plan.add(3)
-            let inParts = partsContext?.seen(harnessName) == true ? partsContext : none
-            var result = TestHarness.compile(trees, docExamples: options.docExamples, coverage: coverage, documented: { own.contains($0) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimize), debugDirectory: options.debug ? directory : none, apart: options.emits.isAsked, target: options.target, parts: inParts)
+            let compiler = partsContext.map { context in
+                PartsCompiler(context, native, steps.packageName, "tests", CodegenPool(none, plan), isFirst: !context.seen(harnessName) && (selection == none || !context.seen(filteredName)))
+            }
+
+            var result = TestHarness.compile(trees, docExamples: options.docExamples, coverage: coverage, documented: { own.contains($0) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimize), debugDirectory: options.debug ? directory : none, apart: options.emits.isAsked, target: options.target, compiling: compiler, selecting: selection)
 
             plan.step()
             plan.step()
@@ -583,6 +593,7 @@ struct TestCommand {
             }
 
             if !result.succeeded {
+                _ = compiler?.pool.finish()
                 for error in PackageBuilder.unsaid(result.errors) {
                     Lines.writeError("\(error)\(Platform.newline)\(Platform.newline)")
                 }
@@ -607,17 +618,19 @@ struct TestCommand {
             }
 
             if let problem = NativeBuild.missingRuntimeCompiler(native) {
+                _ = compiler?.pool.finish()
                 Lines.writeError("sable: \(problem)\(Platform.newline)")
                 return 1
             }
 
-            let build = inParts != none && result.emitted == none ? HarnessParts.build(result, inParts!, executable, native, steps.packageName, plan) : BuildSteps.wholeProgram { NativeBuild.build(result.emitted!, executable, native) }
+            let build = compiler != none && result.emitted == none ? HarnessParts.build(result, compiler!, executable, native) : BuildSteps.wholeProgram { NativeBuild.build(result.emitted!, executable, native) }
             if !options.emits.isAsked {
                 result.emitted = none
             }
 
             if build.succeeded, let context = partsContext {
-                _ = try? File.write(context.seenPath(harnessName), harnessName + "\n")
+                let name = result.testsLeft == 0 ? harnessName : filteredName
+                _ = try? File.write(context.seenPath(name), name + "\n")
             }
 
             if let said = LinkErrors.of(build, trees, native) {
@@ -644,7 +657,7 @@ struct TestCommand {
                 return TestCommand.emit(options, executable, result, native)
             }
 
-            kept?.keep(executable, result.warnings)
+            (result.testsLeft == 0 ? kept : filtered)?.keep(executable, result.warnings)
             measuring = result.coverage
         }
 

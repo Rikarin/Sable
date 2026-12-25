@@ -6732,7 +6732,9 @@ What holds it together:
   a message, and runs nothing. `withCallback` lends one for a call, with
   anything captured, to this thread alone, which is checked; `CCallback` holds
   one whose captures are Sendable (S3236), callable from any thread until it
-  goes. A call in progress as it goes keeps the closure until it returns.
+  goes. A call in progress as it goes keeps the closure until it returns. The
+  closure's type has the context's `RawPtr<Opaque>` last, or first; one that
+  has none there is refused as it is compiled (S3228).
 - **A thread the runtime did not make** is taken up the first time it enters
   Sable, by an exported function or a callback: it gets an allocator's state
   and a task of its own (so that it is not the main task's, and what it spawns

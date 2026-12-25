@@ -690,3 +690,56 @@ fn aReadThatThrowsLosesNoByte(_ failAt: Int) {
         expect(all == "abcde" && threw == 1, "\(all) of \(bytes)")
     }
 }
+
+/// Gives a piece a read, as a terminal or a socket does, and counts them;
+/// one past the last is a failure, as nothing more is typed yet.
+struct Pieces: Reader {
+    let pieces: U8[][]
+    var reads = 0
+
+    mutating fn read(into buffer: inout U8[:]) throws(IoError) -> Int {
+        if reads == pieces.count {
+            throw .Cancelled
+        }
+
+        let piece = pieces[reads]
+        reads += 1
+        buffer[0..<piece.count] = piece
+        return piece.count
+    }
+}
+
+// What cannot become a byte order mark is not waited past (#3352).
+@test(arguments: ["\n", "y\n", "no\n"])
+fn aShortFirstPieceIsGivenBeforeMoreIsRead(_ first: String) throws {
+    var lines = TextReader(Pieces(pieces: [first.utf8Bytes()]))
+    assertEqual(try lines.readLine(), first.trimmed().toString())
+    var text = TextReader(Pieces(pieces: [first.utf8Bytes()]))
+    assertEqual(try text.read(), first)
+}
+
+@test(arguments: [
+    ([0xEF, 0xBB, 0xBF], [0x79], .Utf8),
+    ([0xFE, 0xFF], [0, 0x79], .Utf16BigEndian),
+    ([0xFF, 0xFE], [0x79, 0], .Utf16LittleEndian),
+    ([0xFF, 0xFE, 0, 0], [0x79, 0, 0, 0], .Utf32LittleEndian),
+    ([0, 0, 0xFE, 0xFF], [0, 0, 0, 0x79], .Utf32BigEndian),
+])
+fn aMarkIsFoundThoughItComesAByteAtATime(_ mark: U8[], _ letter: U8[], _ encoding: TextEncoding) throws {
+    var pieces: U8[][] = []
+    for byte in mark {
+        pieces.append([byte])
+    }
+
+    for byte in letter {
+        pieces.append([byte])
+    }
+
+    var text = TextReader(Pieces(pieces: pieces))
+    assertEqual(try text.read(), "y")
+    expect(text.encoding == encoding)
+
+    // Only the start of a mark: it is text, with what follows.
+    var cut = TextReader(Pieces(pieces: [[0xEF], [0x79]]))
+    assertEqual(try cut.read(), "\u{FFFD}y")
+}

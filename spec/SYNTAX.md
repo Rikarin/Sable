@@ -1008,7 +1008,9 @@ public open class Document: Serializable, Equatable {
   is not its own.
 - `override` is mandatory when overriding, of a method, a property and a
   subscript alike (S3042), and a call through a base class runs the override.
-  An `abstract` class may leave any of the three without a body, `abstract
+  A subscript's index may have another name than in the base class,
+  `subscript(index: Int)` for `subscript(i: Int)`, unless the base class has
+  several that only the names tell apart. An `abstract` class may leave any of the three without a body, `abstract
   subscript(i: Int) -> Int { get }`, which each class under it that is not
   `abstract` has overridden (S3676).
   A class in another module overrides only what is `open` (S3044). A member the

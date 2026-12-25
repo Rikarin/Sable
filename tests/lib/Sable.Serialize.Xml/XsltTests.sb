@@ -8,6 +8,7 @@ import Sable.IO
 import Sable.Net
 import Sable.Serialize.Xml
 import Sable.Testing
+import Sable.Text
 
 let xslOpen = "<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>"
 
@@ -682,4 +683,67 @@ fn whatIsMisspeltOrMisplacedIsAnError(_ body: String, _ reason: String) throws {
 ])
 fn whatMayStandWhereItDoesIsNoError(_ body: String, _ wanted: String) throws {
     assertEqual(try run(sheet(body), "<d/>"), wanted)
+}
+
+@test(arguments: ["UTF-8", "utf-16", "UTF-16LE", "UTF-16BE", "US-ASCII", "ISO-8859-1", "windows-1252", "windows-1251"])
+fn theBytesAreInTheEncodingDeclared(_ encoding: String) throws {
+    let text = "a\u{E9}\u{20AC}\u{1F600}<"
+    let body = "<xsl:output encoding='\(encoding)' cdata-section-elements='c'/><xsl:template match='/'><a b='{.}'><xsl:value-of select='.'/><c>x<xsl:value-of select='.'/></c></a></xsl:template>"
+    let transform = try XslTransform(try! Xml.parse(xslOpen + body + "</xsl:stylesheet>"))
+    assertEqual(transform.output.encoding, encoding)
+    let bytes = try transform.transformToBytes(try! Xml.parse("<d>a\u{E9}\u{20AC}\u{1F600}&lt;</d>"))
+    var read: XmlDocument? = none
+    if encoding.hasPrefix("windows") {
+        // The reader has it not; all past ASCII is references.
+        read = try! Xml.parse(String.fromAscii(bytes)!.replacing(encoding, with: "UTF-8"))
+    } else {
+        read = try! Xml.parse(bytes: bytes)
+    }
+
+    assertEqual(read!.root.attribute("b"), text)
+    assertEqual(read!.root.text, text + "x" + text)
+    let latin = try XslTransform(try! Xml.parse(xslOpen + "<xsl:output method='text' encoding='\(encoding)'/></xsl:stylesheet>"))
+    let count = (try? latin.transformToBytes(try! Xml.parse("<d>\u{E9}</d>")).count) ?? 0
+    assertEqual(count, match encoding {
+        case "UTF-8", "UTF-16LE", "UTF-16BE" => 2
+        case "utf-16"                        => 4
+        case "US-ASCII", "windows-1251"      => 0
+        default                              => 1
+    })
+}
+
+@test
+fn theOutputsSettingsAreRead() throws {
+    let plain = try XslTransform(try! Xml.parse(xslOpen + "</xsl:stylesheet>")).output
+    expect(plain.method == none && plain.mediaType == none && plain.encoding == "UTF-8" && !plain.indent && !plain.omitsDeclaration)
+    let text = try XslTransform(try! Xml.parse(sheet("<xsl:output method='text' indent='yes'/>"))).output
+    expect(text.method == "text" && text.mediaType == "text/plain" && text.indent && text.omitsDeclaration)
+    let typed = try XslTransform(try! Xml.parse(sheet("<xsl:output method='html' media-type='application/xhtml+xml'/>"))).output
+    expect(typed.mediaType == "application/xhtml+xml")
+    let odd = try XslTransform(try! Xml.parse(sheet("<xsl:output encoding='utf-7'/>")))
+    expectThrows(XsltError("xsl:output: the encoding utf-7 is not written")) { _ = try odd.transformToBytes(try! Xml.parse("<d/>")) }
+    let name = try XslTransform(try! Xml.parse(sheet("<xsl:output encoding='US-ASCII'/><xsl:template match='/'><\u{E9}/></xsl:template>")))
+    expectThrows(XsltError("xsl:output: a character that US-ASCII has not, where none can be written as a reference")) { _ = try name.transformToBytes(try! Xml.parse("<d/>")) }
+}
+
+// What a stylesheet writes with `indent` is what it writes without, but for
+// white space where it shows nowhere.
+@test(arguments: [
+    ("xml", "<p>text<b><i>x</i></b></p>", "<p>text<b><i>x</i></b></p>"),
+    ("xml", "<p xml:space='preserve'><b/><i><u/></i></p>", "<p xml:space=\"preserve\"><b/><i><u/></i></p>"),
+    ("xml", "<a><b><c/></b><xsl:comment>n</xsl:comment><d>x</d></a>", "<a>\n  <b>\n    <c/>\n  </b><!--n-->\n  <d>x</d>\n</a>"),
+    ("xml", "<a><xsl:comment>n</xsl:comment></a>", "<a><!--n--></a>"),
+    ("html", "<div><p><b>a</b><i>b</i></p><pre><b>x</b><b>y</b></pre></div>", "<div><p><b>a</b><i>b</i></p><pre><b>x</b><b>y</b></pre></div>"),
+    ("html", "<div><p><b>a</b><i>b</i></p><ul><li/><li>x<div><p/></div></li></ul></div>", "<div>\n  <p><b>a</b><i>b</i></p>\n  <ul>\n    <li></li>\n    <li>x<div><p></p></div></li>\n  </ul>\n</div>"),
+    ("html", "<div><textarea/></div>", "<div><textarea></textarea></div>"),
+    ("html", "<table><tr><td/><td><img/></td></tr></table>", "<table>\n  <tr>\n    <td></td>\n    <td><img></td>\n  </tr>\n</table>"),
+    ("html", "<head><script src='a.js'/></head>", "<head><META http-equiv=\"Content-Type\" content=\"text/html; charset=UTF-8\"><script src=\"a.js\"></script></head>"),
+])
+fn indentingAddsNoSpaceThatShows(_ method: String, _ body: String, _ wanted: String) throws {
+    let made = try run(sheet("<xsl:output method='\(method)' indent='yes'/><xsl:template match='/'>\(body)</xsl:template>"), "<d/>")
+    assertEqual(made, wanted)
+    let plain = try run(sheet("<xsl:output method='\(method)'/><xsl:template match='/'>\(body)</xsl:template>"), "<d/>")
+    if method == "xml" {
+        assertEqual(try! Xml.parse(made).root.text.trimmed(), try! Xml.parse(plain).root.text)
+    }
 }

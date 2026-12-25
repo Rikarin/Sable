@@ -171,7 +171,7 @@ public final class RateLimitingMiddleware: Middleware {
 
         let response = try await next.run(context)
         if !leases.isEmpty {
-            areHandedOn = RateLimitingMiddleware.handOn(leases, response, context.request)
+            areHandedOn = RateLimitingMiddleware.handOn(leases, response, context)
         }
 
         return response
@@ -179,19 +179,33 @@ public final class RateLimitingMiddleware: Middleware {
 
     /// The leases left to what the server does with the response after this:
     /// false where that is nothing that lasts.
-    static fn handOn(_ leases: RateLimitLease[], _ response: HttpResponse, _ request: HttpServerRequest) -> Bool {
+    static fn handOn(_ leases: RateLimitLease[], _ response: HttpResponse, _ context: RequestContext) -> Bool {
+        let request = context.request
         if response.status == .switchingProtocols {
             guard let takeOver = request.upgradeHandler else {
                 return false
             }
 
             // The server calls it, once, as it would have the handler's own.
+            let held = HeldLeases(leases)
             unsafe {
                 _ = request.upgrade { connection in
                     await takeOver(connection)
-                    RateLimitingMiddleware.release(leases)
+                    held.release()
                 }
             }
+
+            return true
+        }
+
+        // Over HTTP/2 and HTTP/3 the handler is run once the middleware are
+        // done, and may run on after its stream is over.
+        if request.method == .connect, let accepted = context.item(AcceptedWebSocket.itemKey, as: AcceptedWebSocket.self) {
+            let held = HeldLeases(leases)
+            context.setItem(AcceptedWebSocket.itemKey, AcceptedWebSocket({
+                await accepted.run()
+                held.release()
+            }))
 
             return true
         }
@@ -323,5 +337,31 @@ public final class RequestTimeoutMiddleware: Middleware {
         }
 
         return response
+    }
+}
+
+/// The leases of a WebSocket, given back once its handler has returned, or as
+/// this is let go of with the handler never run: a middleware answered
+/// otherwise after all.
+@immutable
+final class HeldLeases {
+    let leases: Mutex<RateLimitLease[]>
+
+    init(_ leases: RateLimitLease[]) {
+        self.leases = Mutex(leases)
+    }
+
+    deinit {
+        release()
+    }
+
+    fn release() {
+        let held = leases.withLock { all in
+            let held = all
+            all = []
+            return held
+        }
+
+        RateLimitingMiddleware.release(held)
     }
 }

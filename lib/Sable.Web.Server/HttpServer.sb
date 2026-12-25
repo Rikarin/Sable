@@ -793,6 +793,10 @@ public final class HttpServer: HostedService {
     fn answer(_ request: HttpServerRequest) async -> HttpResponse {
         do {
             let response = try await app.handle(request)
+            if response.status == .switchingProtocols && !HttpServer.upgrades(request) {
+                return refuseUpgrade(response, request)
+            }
+
             if HttpServer.isSendable(response) {
                 return response
             }
@@ -812,6 +816,22 @@ public final class HttpServer: HostedService {
             HttpServer.note(error, of: request, options.logger)
             return HttpServer.errorResponse(.internalServerError)
         }
+    }
+
+    /// Whether a 101 to the request has something to follow it. Over HTTP/2
+    /// and HTTP/3 none is sent, and the connection says so itself.
+    static fn upgrades(_ request: HttpServerRequest) -> Bool {
+        return request.upgradeHandler != none || request.version == .Http2 || request.version == .Http3
+    }
+
+    /// The 500 in place of a 101 that upgrades nothing, after which the
+    /// connection is closed: the client is not told that something follows.
+    fn refuseUpgrade(_ response: HttpResponse, _ request: HttpServerRequest) -> HttpResponse {
+        options.logger?.error("a response of 101 upgrades nothing", [field("method", request.method.name), field("path", request.path)])
+        response.body.close()
+        var refused = HttpServer.errorResponse(.internalServerError)
+        refused.headers.add("Connection", "close")
+        return refused
     }
 
     /// What the handling of a request threw, told to the operator: an `Error`

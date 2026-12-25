@@ -5,27 +5,72 @@ import Sable.DependencyInjection
 import Sable.Net.Http
 import Sable.Web.Server
 
+/// What uses the services of a request's scope beside its response, and may do
+/// so once that is over: a gRPC method that runs on past its deadline. They
+/// are disposed once it has ended too.
+package protocol ScopeUser: AnyObject, Sendable {
+    /// Whether it has ended.
+    var isOver: Bool { get }
+
+    /// Waits until it has.
+    fn waitUntilOver() async
+}
+
+/// A `ScopeUser` as the request's context keeps it.
+struct KeptScopeUser: Sendable {
+    let user: any ScopeUser
+
+    static var itemKey: String => "Sable.Web.ScopeUser"
+}
+
+extension RequestContext {
+    /// The request's services kept until the user has ended, as well as the
+    /// response. The request is a POST, as gRPC's are: no other is looked at.
+    package fn keepServices(for user: any ScopeUser) {
+        if services != none {
+            setItem(KeptScopeUser.itemKey, KeptScopeUser(user: user))
+        }
+    }
+}
+
 /// The scope of a request's services, held by what is still to come of its
 /// response: a body that is read as it is sent, what takes the connection
 /// over. It is disposed as that ends, or as it is let go of without having
 /// begun.
 final class RequestScope {
     let scope: ServiceScope
+    let user: (any ScopeUser)?
     var isOver = false
 
-    init(_ scope: ServiceScope) {
+    init(_ scope: ServiceScope, _ user: (any ScopeUser)? = none) {
         self.scope = scope
+        self.user = user
     }
 
     deinit {
         end()
     }
 
-    /// The scope disposed, unless it was.
+    /// The scope disposed, unless it was: by a task of its own where its user
+    /// is waited for.
     fn end() {
-        if !isOver {
-            isOver = true
+        if isOver {
+            return
+        }
+
+        isOver = true
+        guard let user = self.user, !user.isOver else {
             scope.disposeSoon()
+            return
+        }
+
+        let services = scope
+        // Nothing else has the scope but its user, which has ended by then.
+        unsafe {
+            _ = Task.detached {
+                await user.waitUntilOver()
+                await services.disposeAsync()
+            }
         }
     }
 
@@ -66,6 +111,15 @@ final class RequestScope {
             return true
         }
 
+        var user: (any ScopeUser)? = none
+        if request.method == .post {
+            user = context.item(KeptScopeUser.itemKey, as: KeptScopeUser.self)?.user
+            if user != none {
+                // It holds the context, which would hold it.
+                context.items[KeptScopeUser.itemKey] = none
+            }
+        }
+
         if response.status == .switchingProtocols {
             // Only a connection of HTTP/1.1 is taken over.
             guard request.version == .Http11, let takeOver = request.upgradeHandler else {
@@ -84,11 +138,16 @@ final class RequestScope {
             return true
         }
 
-        if response.body.isInMemory {
+        if response.body.isInMemory && (user?.isOver ?? true) {
             return false
         }
 
-        let held = RequestScope(services)
+        let held = RequestScope(services, user)
+        if response.body.isInMemory {
+            held.end()
+            return true
+        }
+
         unsafe {
             response.body.whenOver { held.end() }
         }

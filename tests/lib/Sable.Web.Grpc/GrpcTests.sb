@@ -10,6 +10,7 @@ module GrpcTests
 //     tools/stdlib-coverage.sh Sable.Web.Grpc
 
 import Sable.Concurrency
+import Sable.DependencyInjection
 import Sable.IO
 import Sable.Net
 import Sable.Net.Grpc
@@ -1076,4 +1077,72 @@ fn aMethodsRequestIsTheServersWhileItsCallGoesOn() async throws {
     let frames = try await response.body.bytes()
     expect(frames == GrpcFrame.encode(message: number(GrpcFrame.encode(message: number(1)).count)))
     expect(request.minResponseDataRate == 7 && request.maxBodySize == 9 && request.route != "/the/method's")
+}
+
+/// A service of a call's scope, which says when it is disposed.
+final class Ledger: Disposable {
+    var isOpen: Bool = true
+    let over: Oneshot<Bool>
+
+    init(_ over: Oneshot<Bool>) {
+        self.over = over
+    }
+
+    fn dispose() {
+        isOpen = false
+        over.send(true)
+    }
+}
+
+/// Uses a service before and after its call ends, whose canceling it does
+/// not notice.
+async fn workLate(_ context: GrpcContext, _ reached: Oneshot<Bool>, _ answered: Oneshot<Bool>, _ after: Oneshot<Bool>) throws {
+    let ledger = try context.request.service(Ledger.self)
+    reached.send(true)
+    // On a task of its own, which nothing cancels.
+    _ = await Task.detached { await answered.receive() }.value
+    after.send(ledger.isOpen && (try? context.request.service(Ledger.self)) != none)
+}
+
+/// A method that takes no notice of its canceling has its services until it
+/// ends, though its call has: they are disposed after it.
+@test(timeout: .seconds(60), arguments: ["client's stream", "both ways", "both ways, unsent"])
+fn aMethodPastItsCallHasItsServicesStill(_ kind: String) async throws {
+    let gone = CancellationTokenSource()
+    let (reached, answered, over) = (Oneshot<Bool>(), Oneshot<Bool>(), Oneshot<Bool>())
+    let after = Oneshot<Bool>()
+    let method: GrpcMethod = kind == "client's stream"
+        ? .clientStreaming("/demo.Given/Run", { (_requests: GrpcRequests<Demo.Number>, context: GrpcContext) throws in
+            try await workLate(context, reached, answered, after)
+            return number(1)
+        })
+        : .duplex("/demo.Given/Run", { (_requests: GrpcRequests<Demo.Number>, responses: GrpcResponseWriter<Demo.Number>, context: GrpcContext) throws in
+            if kind == "both ways" {
+                try await responses.send(number(1))
+            }
+
+            try await workLate(context, reached, answered, after)
+        })
+
+    var services = ServiceCollection()
+    services.addScoped(Ledger.self) { _ in Ledger(over) }
+    let app = WebApplication(services: try services.build())
+    app.use { context, next in
+        context.cancellation = gone.token
+        return try await next.run(context)
+    }
+
+    app.mapGrpcService(Given(method: method))
+    let call = Task.detached {
+        let response = await app.handle(asked())
+        _ = try? await response.body.bytes()
+        return response.headers["grpc-status"] ?? response.body.trailers["grpc-status"]
+    }
+
+    _ = await reached.receive()
+    gone.cancel()
+    expect(await call.value == "1")
+    answered.send(true)
+    expect(await after.receive() == true)
+    expect(await over.receive() == true)
 }

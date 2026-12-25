@@ -1946,7 +1946,16 @@ Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
                     well-known types are the library's (ProtoTimestamp,
                     ProtoDuration, ProtoAny, ProtoStruct and
                     ProtoStructValue, the wrappers…), which an import of
-                    their file names; custom options are passed over
+                    their file names; custom options are passed over, and
+                    what protoc refuses is refused with the file's line. A
+                    name that is taken in its scope, or is the generated
+                    code's own, has a `_` after it (`name_` of an enum's
+                    SORT_BY_NAME, `tag_` of an extension beside a field
+                    `tag`), types before fields and oneofs before what is
+                    made up; the union of a oneof `kind` is KindOneof where
+                    a type is Kind; one that begins with a digit has a `_`
+                    before it; a message may be String or have the enum's
+                    own name
 Sable.Serialize.Asn1 ASN.1 (X.690): AsnReader and AsnWriter by BER, CER
                     and DER, as .NET's, for every universal type (REAL, the
                     ISO 8601 times, RELATIVE-OID and the IRIs too), tagged

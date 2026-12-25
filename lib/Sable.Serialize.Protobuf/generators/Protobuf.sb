@@ -24,6 +24,17 @@ import Sable.Text
 // library's: `google.protobuf.Timestamp` is `ProtoTimestamp`, `Value` is
 // `ProtoStructValue`; type.proto's, api.proto's and source_context.proto's
 // types are generated with the file's.
+//
+// Each scope's names are given out in one place (`ProtoTypes.name`, by
+// `FreeNames`): the types first, in the order they are declared, then the
+// fields, the oneofs and what is made up. A name that is taken, or that the
+// generated code has for itself, has a `_` after it: `name_` of an enum's
+// value SORT_BY_NAME, `red_` of the second of COLOR_RED and RED, `Item_` of
+// another package's Item. The union of the oneof `kind` is `KindOneof` where
+// `Kind` is taken. `_1` is as it is, though in lowerCamelCase it is `1`, and
+// a name of underscores alone is `unnamed`. A type that hides one of the
+// library's, a message `String`, or the enum they are in, keeps its name;
+// the others name what it hides by an alias.
 @generator("protobuf")
 fn protobuf(_ pkg: Package, into output: inout Output) {
     for declaration in pkg.declarations {
@@ -72,6 +83,7 @@ fn writeProtobuf(_ declaration: Declaration, _ pkg: Package, _ output: inout Out
     let client = declaration.trigger.argument(named: "client") != "false"
     let server = declaration.trigger.argument(named: "server") == "true"
     var types = ProtoTypes(namespace: declaration.qualifiedName)
+    types.name(&files)
     for file in files {
         types.collect(file)
     }
@@ -88,6 +100,7 @@ fn writeProtobuf(_ declaration: Declaration, _ pkg: Package, _ output: inout Out
     types.checkCycles(&problems)
     for i in 0..<files.count {
         types.markBoxed(&files[i])
+        types.nameExtensions(&files[i])
     }
 
     for problem in problems {
@@ -362,7 +375,23 @@ struct ProtoType {
 }
 
 struct ProtoTypes {
+    /// The enum the generated types are in, as its module names it.
     let namespace: String
+
+    /// The same as the generated types name it: its first name another
+    /// where one of them has it, for which each file has its alias.
+    var root: String
+
+    /// The types that a generated type has the name of: the library's, and
+    /// the namespace.
+    var hidden: HiddenName[] = []
+
+    /// The names of the generated types, nested ones too.
+    var generated: [String: Bool] = [:]
+
+    /// The names of each message's scope, by its full name.
+    var scopes: [String: FreeNames] = [:]
+
     var all: ProtoType[] = []
 
     /// Each message's message fields that are neither repeated nor maps:
@@ -382,6 +411,183 @@ struct ProtoTypes {
 
     init(namespace: String) {
         self.namespace = namespace
+        root = namespace
+    }
+
+    // ---- Names of the generated code -----------------------------------------------
+
+    /// Gives every declaration of the files its name in the generated code.
+    /// A scope's types are named first, then its fields and its oneofs, and
+    /// what the generator makes up last: who comes to a name that is taken
+    /// has a `_` after it.
+    mutating fn name(_ files: inout ProtoFileSyntax[]) {
+        var outermost = namespace
+        if let dot = namespace.firstIndex(of: '.') {
+            outermost = namespace[..<dot].toString()
+        }
+
+        var names = FreeNames(["protoFiles", "protoRegistry"])
+        for f in 0..<files.count {
+            if files[f].isLibrary {
+                continue
+            }
+
+            for i in 0..<files[f].messages.count {
+                name(&files[f].messages[i], "", &names)
+            }
+
+            for i in 0..<files[f].enums.count {
+                name(&files[f].enums[i], "", &names)
+            }
+        }
+
+        // A service's protocol is declared beside the namespace, not in it.
+        var protocols = FreeNames(["GrpcService", outermost])
+        for f in 0..<files.count {
+            for i in 0..<files[f].services.count {
+                let service = files[f].services[i].name
+                files[f].services[i].client = names.take(service + "Client")
+                files[f].services[i].server = protocols.take(service + "Service")
+                generated[files[f].services[i].client] = true
+                var functions = FreeNames(["channel", "grpcFiles", "grpcMethods", "init", "options"])
+                for m in 0..<files[f].services[i].methods.count {
+                    files[f].services[i].methods[m].function = escaped(functions.take(lowerCamel(files[f].services[i].methods[m].name)))
+                }
+            }
+        }
+
+        // What a generated type hides has an alias in each generated file.
+        for name in libraryNames {
+            if generated[name] != none {
+                hidden.append(HiddenName(type: name, written: name, short: shortName(name)))
+            }
+        }
+
+        if generated[outermost] != none {
+            let short = shortName(outermost)
+            hidden.append(HiddenName(type: outermost, written: short, short: short))
+            root = short + namespace[outermost.endIndex...].toString()
+        }
+    }
+
+    /// What the aliases of the name begin with, which no generated type is
+    /// named: the namespace's name and the name, as another namespace of the
+    /// module may hide it too.
+    fn shortName(_ name: String) -> String {
+        var short = namespace.replacing(".", with: "_") + "_" + name
+        while generated[short] != none {
+            short += "_"
+        }
+
+        return short
+    }
+
+    fn hides(_ name: String) -> Bool {
+        return hidden.contains(where: { $0.type == name })
+    }
+
+    /// A generated file of the declarations: its imports, the aliases of
+    /// what the types hide, their names' ending, and them.
+    fn file(_ imports: String[], _ declarations: TextBuilder, _ ending: String = "") -> String {
+        let t = TextBuilder()
+        for name in imports {
+            t.appendLine("import \(name)")
+        }
+
+        if !hidden.isEmpty {
+            t.appendLine()
+        }
+
+        for each in hidden {
+            if each.type == "GrpcCall" {
+                if imports.contains("Sable.Net.Grpc") {
+                    t.appendLine("private alias \(each.short)\(ending)<Request: ProtoCodable, Response: ProtoCodable> = GrpcCall<Request, Response>")
+                }
+            } else if !each.type.hasPrefix("Grpc") || imports.contains("Sable.Net.Grpc") {
+                t.appendLine("private alias \(each.short)\(ending) = \(each.type)")
+            }
+        }
+
+        return t.build() + aliased(declarations.build(), hidden, ending)
+    }
+
+    /// A generated type's path as a declaration of the file's own names it:
+    /// `extension` takes the namespace, whatever the types in it are.
+    fn outside(_ path: String) -> String {
+        return namespace + path[root.endIndex...].toString()
+    }
+
+    mutating fn name(_ message: inout ProtoMessageSyntax, _ outer: String, _ around: inout FreeNames) {
+        message.sable = around.take(message.name)
+        message.sablePath = outer.isEmpty ? escaped(message.sable) : outer + "." + escaped(message.sable)
+        generated[message.sable] = true
+        // What the generated message has of its own, and the library's
+        // functions it calls.
+        var names = FreeNames(["debugDescription", "init", "protoDescriptor", "protoRegistry", "protoRemovingField", "protoZigZag", "unknownFields"])
+        for i in 0..<message.messages.count {
+            name(&message.messages[i], message.sablePath, &names)
+        }
+
+        for i in 0..<message.enums.count {
+            name(&message.enums[i], message.sablePath, &names)
+        }
+
+        for i in 0..<message.fields.count {
+            if message.fields[i].oneof.isEmpty {
+                message.fields[i].property = escaped(names.take(message.fields[i].camel))
+            }
+        }
+
+        for o in 0..<message.oneofs.count {
+            let oneof = message.oneofs[o].name
+            let property = escaped(names.take(lowerCamel(oneof)))
+            message.oneofs[o].property = property
+            var cases = FreeNames()
+            for i in 0..<message.fields.count {
+                if message.fields[i].oneof == oneof {
+                    message.fields[i].oneofProperty = property
+                    message.fields[i].caseName = escaped(cases.take(upperCamel(message.fields[i].name)))
+                }
+            }
+        }
+
+        // The union of the oneof 'kind' is `Kind`, or `KindOneof` where that
+        // is another's.
+        for o in 0..<message.oneofs.count {
+            let wanted = upperCamel(message.oneofs[o].name)
+            message.oneofs[o].sable = names.take(names.isFree(wanted) ? wanted : wanted + "Oneof")
+            generated[message.oneofs[o].sable] = true
+        }
+
+        scopes[message.fullName] = names
+    }
+
+    mutating fn name(_ enumeration: inout ProtoEnumSyntax, _ outer: String, _ around: inout FreeNames) {
+        enumeration.sable = around.take(enumeration.name)
+        enumeration.sablePath = outer.isEmpty ? escaped(enumeration.sable) : outer + "." + escaped(enumeration.sable)
+        generated[enumeration.sable] = true
+        var names = FreeNames(["Self", "debugDescription", "hash", "init", "name", "protoDescriptor", "rawValue", "self"])
+        for i in 0..<enumeration.values.count {
+            enumeration.values[i].property = escaped(names.take(enumValueName(enumeration.values[i].name, enumeration.name)))
+        }
+    }
+
+    /// The extensions' properties named, each in the message it extends.
+    mutating fn nameExtensions(_ file: inout ProtoFileSyntax) {
+        for i in 0..<file.extensions.count {
+            let ext = file.extensions[i]
+            if !ext.extendeeSable.isEmpty {
+                let made = ext.scopeName.isEmpty ? ext.field.camel : lowerCamel(ext.scopeName) + upperCamel(ext.field.name)
+                file.extensions[i].property = escaped(scopes[ext.extendeeFull]!.take(made))
+            }
+        }
+    }
+
+    /// The name as a type's or a case's declaration has it: in backticks
+    /// where a type of the library's is hidden by it, so that `aliased`
+    /// leaves it alone.
+    fn declared(_ name: String) -> String {
+        return hides(name) ? "`\(name)`" : escaped(name)
     }
 
     /// Each name of the file declared once in its scope: a message's, a
@@ -419,7 +625,7 @@ struct ProtoTypes {
         }
 
         for oneof in message.oneofs {
-            declare(oneof, in: message.fullName, message.line, file, &problems)
+            declare(oneof.name, in: message.fullName, oneof.line, file, &problems)
         }
 
         for inner in message.messages {
@@ -451,20 +657,20 @@ struct ProtoTypes {
         }
 
         for enumeration in file.enums {
-            let sable = file.isLibrary ? protoLibraryType(enumeration.fullName) : namespace + "." + enumeration.sablePath
+            let sable = file.isLibrary ? protoLibraryType(enumeration.fullName) : root + "." + enumeration.sablePath
             all.append(ProtoType(fullName: enumeration.fullName, sable: sable, isEnum: true))
         }
     }
 
     mutating fn collect(_ message: ProtoMessageSyntax, _ isLibrary: Bool) {
-        let sable = isLibrary ? protoLibraryType(message.fullName) : namespace + "." + message.sablePath
+        let sable = isLibrary ? protoLibraryType(message.fullName) : root + "." + message.sablePath
         all.append(ProtoType(fullName: message.fullName, sable: sable, isEnum: false, extensionRanges: message.extensionRanges))
         for inner in message.messages {
             collect(inner, isLibrary)
         }
 
         for enumeration in message.enums {
-            let inner = isLibrary ? protoLibraryType(enumeration.fullName) : namespace + "." + enumeration.sablePath
+            let inner = isLibrary ? protoLibraryType(enumeration.fullName) : root + "." + enumeration.sablePath
             all.append(ProtoType(fullName: enumeration.fullName, sable: inner, isEnum: true))
         }
     }
@@ -740,6 +946,7 @@ struct ProtoTypes {
             for (holder, number) in cyclic {
                 if holder == message.fullName && number == field.number {
                     message.fields[i].boxed = true
+                    message.fields[i].box = scopes[message.fullName]!.take(field.camel + "Box")
                 }
             }
 
@@ -758,7 +965,6 @@ struct ProtoTypes {
 
 fn messagesFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String) -> String {
     let t = TextBuilder()
-    t.appendLine("import Sable.Serialize.Protobuf")
     t.appendLine()
     t.appendLine("extension \(types.namespace) {")
     var first = true
@@ -782,7 +988,7 @@ fn messagesFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: Strin
             }
 
             first = false
-            writeEnum(t, enumeration, "    ", access, types.namespace)
+            writeEnum(t, enumeration, "    ", access, types)
         }
     }
 
@@ -796,11 +1002,11 @@ fn messagesFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: Strin
         }
 
         for message in file.messages {
-            writeRegistrations(t, message, types.namespace)
+            writeRegistrations(t, message, types.root)
         }
 
         for enumeration in file.enums {
-            t.appendLine("        registry.add(\(types.namespace).\(enumeration.sablePath).protoDescriptor)")
+            t.appendLine("        registry.add(\(types.root).\(enumeration.sablePath).protoDescriptor)")
         }
     }
 
@@ -826,12 +1032,12 @@ fn messagesFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: Strin
         for ext in file.extensions {
             if !ext.extendeeSable.isEmpty {
                 t.appendLine()
-                writeExtension(t, ext, access)
+                writeExtension(t, ext, access, types)
             }
         }
     }
 
-    return t.build()
+    return types.file(["Sable.Serialize.Protobuf"], t)
 }
 
 fn writeRegistrations(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ namespace: String) {
@@ -872,12 +1078,6 @@ fn mapEntryDescriptor(_ message: ProtoMessageSyntax, _ field: ProtoFieldSyntax) 
     return "ProtoMessageDescriptor(\(literal(mapEntryName(message, field))), fields: [ProtoField(number: 1, name: \"key\", type: .\(key.fieldType)), \(value)], isMapEntry: true)"
 }
 
-/// The property's name of a field.
-fn propertyName(_ field: ProtoFieldSyntax) -> String {
-    let name = field.camel
-    return name == "unknownFields" ? "unknownFields_" : escaped(name)
-}
-
 /// The Sable type of a single value of the field (a map's value's).
 fn valueType(_ field: ProtoFieldSyntax) -> String {
     let type = field.isMap ? field.valueType : field.type
@@ -909,35 +1109,35 @@ fn isPacked(_ field: ProtoFieldSyntax) -> Bool {
 
 fn writeMessage(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ indent: String, _ access: String, _ types: ProtoTypes) {
     let i = indent
-    let namespace = types.namespace
-    let sable = escaped(message.name)
+    let namespace = types.root
+    let sable = types.declared(message.sable)
     t.appendLine("\(i)/// The message `\(message.fullName)`.")
     t.appendLine("\(i)@derive(Equatable, Debug)")
     t.appendLine("\(i)\(access)struct \(sable): ProtoCodable, Sendable {")
     for field in message.fields {
         if field.oneof.isEmpty && field.boxed {
             // Held in an array: the message holds, through it, itself.
-            let name = propertyName(field)
-            t.appendLine("\(i)    var \(boxName(field)): \(valueType(field))[] = []")
+            let name = field.property
+            t.appendLine("\(i)    var \(field.box): \(valueType(field))[] = []")
             t.appendLine()
             t.appendLine("\(i)    \(access)var \(name): \(valueType(field))? {")
-            t.appendLine("\(i)        get => \(boxName(field)).isEmpty ? none : \(boxName(field))[0]")
+            t.appendLine("\(i)        get => \(field.box).isEmpty ? none : \(field.box)[0]")
             t.appendLine("\(i)        set {")
             t.appendLine("\(i)            if let value = newValue {")
-            t.appendLine("\(i)                \(boxName(field)) = [value]")
+            t.appendLine("\(i)                \(field.box) = [value]")
             t.appendLine("\(i)            } else {")
-            t.appendLine("\(i)                \(boxName(field)) = []")
+            t.appendLine("\(i)                \(field.box) = []")
             t.appendLine("\(i)            }")
             t.appendLine("\(i)        }")
             t.appendLine("\(i)    }")
             t.appendLine()
         } else if field.oneof.isEmpty {
-            t.appendLine("\(i)    \(access)var \(propertyName(field)): \(propertyType(field)) = \(propertyZero(field))")
+            t.appendLine("\(i)    \(access)var \(field.property): \(propertyType(field)) = \(propertyZero(field))")
         }
     }
 
     for oneof in message.oneofs {
-        t.appendLine("\(i)    \(access)var \(escaped(lowerCamel(oneof))): \(namespace).\(message.sablePath).\(upperCamel(oneof))? = none")
+        t.appendLine("\(i)    \(access)var \(oneof.property): \(namespace).\(message.sablePath).\(escaped(oneof.sable))? = none")
     }
 
     t.appendLine("\(i)    \(access)var unknownFields: U8[] = []")
@@ -969,12 +1169,12 @@ fn writeMessage(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ indent: Strin
 
     for oneof in message.oneofs {
         t.appendLine()
-        t.appendLine("\(i)    /// The oneof `\(oneof)`: which of its fields is set.")
+        t.appendLine("\(i)    /// The oneof `\(oneof.name)`: which of its fields is set.")
         t.appendLine("\(i)    @derive(Equatable, Debug)")
 
-        t.appendLine("\(i)    \(access)union \(upperCamel(oneof)): Sendable {")
+        t.appendLine("\(i)    \(access)union \(types.declared(oneof.sable)): Sendable {")
         for field in message.fields {
-            if field.oneof == oneof {
+            if field.oneof == oneof.name {
                 var indirect = ""
                 for (holder, number) in types.cyclicOneofs {
                     if holder == message.fullName && number == field.number {
@@ -982,7 +1182,7 @@ fn writeMessage(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ indent: Strin
                     }
                 }
 
-                t.appendLine("\(i)        \(indirect)\(upperCamel(field.name))(\(valueType(field)))")
+                t.appendLine("\(i)        \(indirect)\(types.declared(field.caseName))(\(valueType(field)))")
             }
         }
 
@@ -996,15 +1196,10 @@ fn writeMessage(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ indent: Strin
 
     for enumeration in message.enums {
         t.appendLine()
-        writeEnum(t, enumeration, i + "    ", access, namespace)
+        writeEnum(t, enumeration, i + "    ", access, types)
     }
 
     t.appendLine("\(i)}")
-}
-
-/// The array a field through which a message holds itself is kept in.
-fn boxName(_ field: ProtoFieldSyntax) -> String {
-    return field.camel + "Box"
 }
 
 fn propertyType(_ field: ProtoFieldSyntax) -> String {
@@ -1150,7 +1345,7 @@ fn writeSize(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ acc
     t.appendLine("\(i)    var size = unknownFields.count")
     var doneOneofs: String[] = []
     for field in message.fields {
-        let name = "self." + propertyName(field)
+        let name = "self." + field.property
         // A group's end tag is its start's size.
         let tag = field.delimited && !field.isMap ? 2 * tagSize(field.number) : tagSize(field.number)
         if !field.oneof.isEmpty {
@@ -1159,12 +1354,12 @@ fn writeSize(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ acc
             }
 
             doneOneofs.append(field.oneof)
-            t.appendLine("\(i)    if let set = self.\(escaped(lowerCamel(field.oneof))) {")
+            t.appendLine("\(i)    if let set = self.\(field.oneofProperty) {")
             t.appendLine("\(i)        match set {")
             for member in message.fields {
                 if member.oneof == field.oneof {
                     let memberTag = member.delimited ? 2 * tagSize(member.number) : tagSize(member.number)
-                    t.appendLine("\(i)            case .\(upperCamel(member.name))(let v) => { size += \(memberTag) + \(valueSize(member, "v")) }")
+                    t.appendLine("\(i)            case .\(member.caseName)(let v) => { size += \(memberTag) + \(valueSize(member, "v")) }")
                 }
             }
 
@@ -1237,7 +1432,7 @@ fn writeSerialize(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, 
     // in a run of its fields for each gap, each run matching only its own.
     for at in 0..<fields.count {
         let field = fields[at]
-        let name = "self." + propertyName(field)
+        let name = "self." + field.property
         if !field.oneof.isEmpty {
             if at > 0 && fields[at - 1].oneof == field.oneof {
                 continue
@@ -1250,10 +1445,10 @@ fn writeSerialize(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, 
                 next += 1
             }
 
-            t.appendLine("\(i)    if let set = self.\(escaped(lowerCamel(field.oneof))) {")
+            t.appendLine("\(i)    if let set = self.\(field.oneofProperty) {")
             t.appendLine("\(i)        match set {")
             for member in run {
-                t.appendLine("\(i)            case .\(upperCamel(member.name))(let v) => { \(writeValue(member, member.number, "v")) }")
+                t.appendLine("\(i)            case .\(member.caseName)(let v) => { \(writeValue(member, member.number, "v")) }")
             }
 
             if run.count < message.fields.filter({ $0.oneof == field.oneof }).count {
@@ -1347,7 +1542,7 @@ fn writeMerge(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ ac
     let j = i + "        "
     var keyword = "if"
     for field in message.fields {
-        let name = "self." + propertyName(field)
+        let name = "self." + field.property
         let n = field.number
         if field.isMap {
             let key = scalar(field.keyType)!
@@ -1383,8 +1578,8 @@ fn writeMerge(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ ac
                 t.appendLine("\(j)    \(mergeValue(field, "reader"))")
                 t.appendLine("\(j)    \(name).append(value)")
             } else if !field.oneof.isEmpty {
-                let oneof = "self." + escaped(lowerCamel(field.oneof))
-                let member = upperCamel(field.name)
+                let oneof = "self." + field.oneofProperty
+                let member = field.caseName
                 t.appendLine("\(j)    var value = \(field.sableType)()")
                 t.appendLine("\(j)    if let set = \(oneof) {")
                 t.appendLine("\(j)        if case .\(member)(let old) = set {")
@@ -1405,7 +1600,7 @@ fn writeMerge(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ ac
             } else if field.boxed {
                 // Merged where it is held, as what is copied out first would
                 // be copied for each piece of a field sent in many.
-                let box = "self." + boxName(field)
+                let box = "self." + field.box
                 t.appendLine("\(j)    if \(box).isEmpty {")
                 t.appendLine("\(j)        \(box) = [\(field.sableType)()]")
                 t.appendLine("\(j)    }")
@@ -1435,7 +1630,7 @@ fn writeMerge(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ ac
             t.appendLine("\(j)    \(name).append(\(readValue(field, field.type, "reader")))")
         } else if !field.oneof.isEmpty {
             t.appendLine("\(j)\(keyword) tag.field == \(n) && tag.wire == .\(wireOf(field, field.type)) {")
-            t.appendLine("\(j)    self.\(escaped(lowerCamel(field.oneof))) = .\(upperCamel(field.name))(\(readValue(field, field.type, "reader")))")
+            t.appendLine("\(j)    self.\(field.oneofProperty) = .\(field.caseName)(\(readValue(field, field.type, "reader")))")
         } else {
             t.appendLine("\(j)\(keyword) tag.field == \(n) && tag.wire == .\(wireOf(field, field.type)) {")
             t.appendLine("\(j)    \(name) = \(readValue(field, field.type, "reader"))")
@@ -1489,7 +1684,7 @@ fn writeJsonWriting(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String
     t.appendLine("\(i)    json.beginObject()")
     var doneOneofs: String[] = []
     for field in message.fields {
-        let name = "self." + propertyName(field)
+        let name = "self." + field.property
         let key = "json.key(\(literal(field.json)), \(literal(field.name)))"
         if !field.oneof.isEmpty {
             if doneOneofs.contains(field.oneof) {
@@ -1497,12 +1692,12 @@ fn writeJsonWriting(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String
             }
 
             doneOneofs.append(field.oneof)
-            t.appendLine("\(i)    if let set = self.\(escaped(lowerCamel(field.oneof))) {")
+            t.appendLine("\(i)    if let set = self.\(field.oneofProperty) {")
             t.appendLine("\(i)        match set {")
             for member in message.fields {
                 if member.oneof == field.oneof {
                     let memberKey = "json.key(\(literal(member.json)), \(literal(member.name)))"
-                    t.appendLine("\(i)            case .\(upperCamel(member.name))(let v) => {")
+                    t.appendLine("\(i)            case .\(member.caseName)(let v) => {")
                     t.appendLine("\(i)                \(memberKey)")
                     t.appendLine("\(i)                \(jsonWrite(member, "v"))")
                     t.appendLine("\(i)            }")
@@ -1631,7 +1826,7 @@ fn writeJsonReading(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String
     for field in message.fields {
         let bit = index
         index += 1
-        let name = "self." + propertyName(field)
+        let name = "self." + field.property
         var test = "key == \(literal(field.json))"
         if field.json != field.name {
             test += " || key == \(literal(field.name))"
@@ -1654,7 +1849,7 @@ fn writeJsonReading(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String
             if field.oneof.isEmpty {
                 t.appendLine("\(k)    \(name) = \(field.sableType)(rawValue: 0)")
             } else {
-                t.appendLine("\(k)    self.\(escaped(lowerCamel(field.oneof))) = .\(upperCamel(field.name))(\(field.sableType)(rawValue: 0))")
+                t.appendLine("\(k)    self.\(field.oneofProperty) = .\(field.caseName)(\(field.sableType)(rawValue: 0))")
             }
 
             t.appendLine("\(k)} else {")
@@ -1666,7 +1861,7 @@ fn writeJsonReading(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String
 
         let m = k + "    "
         if !field.oneof.isEmpty {
-            let o = message.oneofs.firstIndex(of: field.oneof)!
+            let o = message.oneofs.firstIndex(where: { $0.name == field.oneof })!
             let given = bitsName("oneofs", o / 64)
             let oneofMask = U64(1) << U64(o % 64)
             t.appendLine("\(m)if (\(given) & \(oneofMask)) != 0 {")
@@ -1697,8 +1892,8 @@ fn writeJsonReading(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String
             t.appendLine()
             t.appendLine("\(m)\(name) = items")
         } else if !field.oneof.isEmpty {
-            let oneof = "self." + escaped(lowerCamel(field.oneof))
-            let member = upperCamel(field.name)
+            let oneof = "self." + field.oneofProperty
+            let member = field.caseName
             if field.kind == "message" {
                 t.appendLine("\(m)var start = \(field.sableType)()")
                 t.appendLine("\(m)if let set = \(oneof) {")
@@ -1734,9 +1929,9 @@ fn writeJsonReading(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String
     t.appendLine("\(i)}")
 }
 
-fn writeEnum(_ t: TextBuilder, _ enumeration: ProtoEnumSyntax, _ i: String, _ access: String, _ namespace: String) {
-    let short = escaped(enumeration.name)
-    let sable = namespace + "." + enumeration.sablePath
+fn writeEnum(_ t: TextBuilder, _ enumeration: ProtoEnumSyntax, _ i: String, _ access: String, _ types: ProtoTypes) {
+    let short = types.declared(enumeration.sable)
+    let sable = types.root + "." + enumeration.sablePath
     let first = enumeration.values[0].number
     t.appendLine("\(i)/// The enum `\(enumeration.fullName)`: a value's number, which may be one")
     t.appendLine("\(i)/// the `.proto` file does not name.")
@@ -1752,16 +1947,9 @@ fn writeEnum(_ t: TextBuilder, _ enumeration: ProtoEnumSyntax, _ i: String, _ ac
     t.appendLine("\(i)    \(access)init() {")
     t.appendLine("\(i)        rawValue = \(first)")
     t.appendLine("\(i)    }")
-    var names: String[] = []
     for value in enumeration.values {
-        let name = enumValueName(value.name, enumeration.name)
-        if names.contains(name) {
-            continue
-        }
-
-        names.append(name)
         t.appendLine()
-        t.appendLine("\(i)    \(access)static var \(escaped(name)): \(sable) => \(sable)(rawValue: \(value.number))")
+        t.appendLine("\(i)    \(access)static var \(value.property): \(sable) => \(sable)(rawValue: \(value.number))")
     }
 
     t.appendLine()
@@ -1781,21 +1969,16 @@ fn writeEnum(_ t: TextBuilder, _ enumeration: ProtoEnumSyntax, _ i: String, _ ac
 
 /// The property of an extension's field: what the extended message's
 /// unknown fields hold of its number, read and written there.
-fn writeExtension(_ t: TextBuilder, _ ext: ProtoExtensionSyntax, _ access: String) {
+fn writeExtension(_ t: TextBuilder, _ ext: ProtoExtensionSyntax, _ access: String, _ types: ProtoTypes) {
     let field = ext.field
     let n = field.number
-    var name = lowerCamel(field.name)
-    if !ext.scopeName.isEmpty {
-        name = lowerCamel(ext.scopeName) + upperCamel(field.name)
-    }
-
     let repeated = field.label == "repeated"
     let value = valueType(field)
     let type = repeated ? "\(value)[]" : "\(value)?"
     let full = ext.scope.isEmpty ? field.name : ext.scope + "." + field.name
-    t.appendLine("extension \(ext.extendeeSable) {")
+    t.appendLine("extension \(types.outside(ext.extendeeSable)) {")
     t.appendLine("    /// The extension `\(full)` (\(n)), kept in the unknown fields.")
-    t.appendLine("    \(access)var \(escaped(name)): \(type) {")
+    t.appendLine("    \(access)var \(ext.property): \(type) {")
     t.appendLine("        get {")
     t.appendLine("            var found: \(type) = \(repeated ? "[]" : "none")")
     t.appendLine("            var reader = ProtoReader(unknownFields)")
@@ -1876,14 +2059,12 @@ fn writeExtension(_ t: TextBuilder, _ ext: ProtoExtensionSyntax, _ access: Strin
 
 fn clientFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String) -> String {
     let t = TextBuilder()
-    t.appendLine("import Sable.Net.Grpc")
-    t.appendLine("import Sable.Serialize.Protobuf")
     for file in files {
         for service in file.services {
             t.appendLine()
             t.appendLine("extension \(types.namespace) {")
             t.appendLine("    /// A client of the service `\(service.fullName)`, over a channel.")
-            t.appendLine("    \(access)struct \(escaped(service.name))Client: Sendable {")
+            t.appendLine("    \(access)struct \(types.declared(service.client)): Sendable {")
             t.appendLine("        \(access)let channel: GrpcChannel")
             t.appendLine()
             t.appendLine("        /// What each call is given unless it is given its own.")
@@ -1897,12 +2078,14 @@ fn clientFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String)
                 let path = literal("/\(service.fullName)/\(method.name)")
                 let q = method.inputSable
                 let r = method.outputSable
-                let name = escaped(lowerCamel(method.name))
+                let name = method.function
                 t.appendLine()
                 t.appendLine("        /// `\(method.name)`.")
                 if !method.clientStreaming && !method.serverStreaming {
                     t.appendLine("        \(access)fn \(name)(_ request: \(q), options: GrpcCallOptions? = none) async throws(GrpcStatus) -> \(r) {")
-                    t.appendLine("            return try await GrpcCall.unary(channel, \(path), request, options: options ?? self.options)")
+                    // An alias has no arguments of its own to infer.
+                    let call = types.hides("GrpcCall") ? "GrpcCall<\(q), \(r)>" : "GrpcCall"
+                    t.appendLine("            return try await \(call).unary(channel, \(path), request, options: options ?? self.options)")
                 } else if !method.clientStreaming {
                     t.appendLine("        \(access)fn \(name)(_ request: \(q), options: GrpcCallOptions? = none) async throws(GrpcStatus) -> GrpcCall<\(q), \(r)> {")
                     t.appendLine("            return try await .serverStreaming(channel, \(path), request, options: options ?? self.options)")
@@ -1919,16 +2102,14 @@ fn clientFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String)
         }
     }
 
-    return t.build()
+    return types.file(["Sable.Net.Grpc", "Sable.Serialize.Protobuf"], t, "Client")
 }
 
 fn serverFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String) -> String {
     let t = TextBuilder()
-    t.appendLine("import Sable.Serialize.Protobuf")
-    t.appendLine("import Sable.Web.Grpc")
     for file in files {
         for service in file.services {
-            let protocolName = "\(escaped(service.name))Service"
+            let protocolName = service.server
             t.appendLine()
             t.appendLine("/// The service `\(service.fullName)`, as a server implements it: what")
             t.appendLine("/// `mapGrpcService` serves.")
@@ -1936,7 +2117,7 @@ fn serverFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String)
             for method in service.methods {
                 let q = method.inputSable
                 let r = method.outputSable
-                let name = escaped(lowerCamel(method.name))
+                let name = method.function
                 if !method.clientStreaming && !method.serverStreaming {
                     t.appendLine("    fn \(name)(_ request: \(q), _ context: GrpcContext) async throws -> \(r)")
                 } else if !method.clientStreaming {
@@ -1965,7 +2146,7 @@ fn serverFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String)
                 let path = literal("/\(service.fullName)/\(method.name)")
                 let q = method.inputSable
                 let r = method.outputSable
-                let name = escaped(lowerCamel(method.name))
+                let name = method.function
                 if !method.clientStreaming && !method.serverStreaming {
                     t.appendLine("                GrpcMethod.unary(\(path), { (request: \(q), context: GrpcContext) throws -> \(r) in try await service.\(name)(request, context) }),")
                 } else if !method.clientStreaming {
@@ -1984,7 +2165,7 @@ fn serverFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String)
         }
     }
 
-    return t.build()
+    return types.file(["Sable.Serialize.Protobuf", "Sable.Web.Grpc"], t, "Server")
 }
 
 // ---- Descriptors -----------------------------------------------------------------
@@ -2108,7 +2289,7 @@ fn messageDescriptor(_ message: ProtoMessageSyntax, _ file: ProtoFileSyntax) -> 
         var index = -1
         if !field.oneof.isEmpty {
             for k in 0..<message.oneofs.count {
-                if message.oneofs[k] == field.oneof {
+                if message.oneofs[k].name == field.oneof {
                     index = k
                 }
             }
@@ -2165,7 +2346,7 @@ fn messageDescriptor(_ message: ProtoMessageSyntax, _ file: ProtoFileSyntax) -> 
 
     for oneof in message.oneofs {
         var o = DescriptorBytes()
-        o.string(1, oneof)
+        o.string(1, oneof.name)
         d.message(8, o.bytes)
     }
 

@@ -341,7 +341,25 @@ let owned = move buffer   // forces a move of a copyable type; 'buffer' is dead 
 ```
 
 Useful to suppress a retain when you know the source is dead, and to express
-transfer in APIs.
+transfer in APIs. `f(move x)` and `f(x: move x)` are the same `move`.
+
+What it takes a value out of is this function's own to empty, and is dead
+after, so that a use of it is an error (S3057):
+
+- a local, and a parameter taken as `consuming`;
+- a stored field of a struct in one of those, or in a field of it, at any
+  depth, and an element of a tuple in one: `move p.a`, `move p.inner.a`,
+  `move t.0`. The other fields and elements stay usable.
+
+Any other place goes on having its value, so `move` of it is an error that says
+why (S3461, and S3058 or S3059 of a `@noncopy` value), never a copy: a parameter
+that is only lent, an `inout` one, `self` and its fields, a field of an object,
+a `static`, an element of an array, what a closure captures or a `T&` refers to,
+and a field of a struct that is `@noncopy` or is laid out inline.
+Of a value that holds no reference, an `Int` or a struct of them, `move` is a
+copy, as there is nothing to hand over, and the place may still be read; and of
+what is no place, the result of a call, it is the value itself. An array a closure
+shares is taken where no closure has it any more, and copied where one does.
 
 Of an optional a test has narrowed (docs/03 §3.5), `move p` gives what it holds,
 and `p` is dead after it: the way to take a `@noncopy` value out of a local or

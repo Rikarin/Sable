@@ -3,8 +3,9 @@
 tools/library-tests.py leaves out, and how it stops what hangs; and what
 tools/conformance/drawing/run.py makes of a TIFF too large for its reader;
 what tools/affected-tests.py plans and runs; what
-tools/selfhost/baseline.py --hold compares; and how tools/spelling/ respells
-files and a branch's commits.
+tools/selfhost/baseline.py --hold compares; which answers of a language server
+tools/lsp-bench.py takes no times of; and how tools/spelling/ respells files and
+a branch's commits.
 
     python -I tools/tools_tests.py
 """
@@ -39,6 +40,7 @@ def load(path):
 library_tests = load("library-tests.py")
 affected_tests = load("affected-tests.py")
 baseline = load("selfhost/baseline.py")
+lsp_bench = load("lsp-bench.py")
 
 
 class WhatTheLibrarysTestsLeaveOut(unittest.TestCase):
@@ -268,6 +270,84 @@ class TheCompilerHeldToTheCSharp(unittest.TestCase):
 # What tools/spelling/ makes of words, files and a branch's commits: in a file
 # of their own, which is one of us.py's exceptions.
 USSpelling = load("spelling/us_tests.py").USSpelling
+
+
+# A language server that answers at once: with what its argument, a JSON
+# object, gives for a method, and with nothing for any other.
+SERVER = """
+import json, sys
+answers = json.loads(sys.argv[1])
+def send(message):
+    body = json.dumps(message).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\\r\\n\\r\\n" % len(body) + body)
+    sys.stdout.buffer.flush()
+while True:
+    length = 0
+    while line := sys.stdin.buffer.readline().strip():
+        length = int(line.split(b":")[1])
+    message = json.loads(sys.stdin.buffer.read(length))
+    method = message["method"]
+    if method == "exit":
+        break
+    if method == "textDocument/didOpen":
+        send({"method": "textDocument/publishDiagnostics", "params": {"uri": message["params"]["textDocument"]["uri"], "diagnostics": answers.get("diagnostics", [])}})
+    if "id" in message:
+        send({"id": message["id"], "result": answers.get(method, [])})
+"""
+
+
+class ALanguageServerThatAnswersWrongly(unittest.TestCase):
+    RIGHT = {
+        "textDocument/completion": [{"label": name} for name in lsp_bench.NAMES],
+        "textDocument/hover": {"contents": {"kind": "markdown", "value": "fn total(_ quantity: Int) -> Int"}},
+        "textDocument/references": [{}, {}],
+    }
+
+    def measured(self, answers):
+        """The benchmark's exit code and errors, of a server with these answers."""
+        with tempfile.TemporaryDirectory() as folder:
+            script = os.path.join(folder, "server.py")
+            with open(script, "w", encoding="utf-8") as out:
+                out.write(SERVER)
+
+            begin = subprocess.Popen
+            told = io.StringIO()
+            arguments = ["lsp-bench.py", "--files", "2", "--sites", "1", "--asks", "2", "--pause", "0", "--server", "it"]
+            with mock.patch.object(sys, "argv", arguments), mock.patch.object(lsp_bench.time, "sleep"), \
+                    mock.patch.object(lsp_bench.subprocess, "Popen", lambda _, **given: begin([sys.executable, "-I", script, json.dumps(answers)], **given)), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(told):
+                return lsp_bench.main(), told.getvalue()
+
+    def test_right_answers_are_measured(self):
+        self.assertNotEqual(self.measured(self.RIGHT)[0], 2)
+
+    def test_a_server_that_answers_nothing_fails(self):
+        status, said = self.measured({})
+        self.assertEqual(status, 2)
+        self.assertIn("a completion after 'let probe0 = o' lacks 'other'", said)
+        self.assertIn("2 of 2 hovers", said)
+        self.assertIn("2 of 2 references", said)
+
+    def test_a_member_list_without_the_member_fails(self):
+        names = [{"label": name} for name in lsp_bench.NAMES if name != "total"]
+        status, said = self.measured({**self.RIGHT, "textDocument/completion": names})
+        self.assertEqual(status, 2)
+        self.assertIn("a completion after 'let probe0 = other.' lacks 'total'", said)
+
+    def test_errors_before_the_first_edit_fail(self):
+        status, said = self.measured({**self.RIGHT, "diagnostics": [{}, {}]})
+        self.assertEqual(status, 2)
+        self.assertIn("2 diagnostics in the open file", said)
+
+    def test_a_name_being_declared_may_have_no_completion(self):
+        statement = "let probe1 = other.total(mine + theirs)"
+        self.assertIsNone(lsp_bench.expected(statement, len("let pro")))
+        self.assertIsNone(lsp_bench.expected(statement, len("let probe1 =")))
+        self.assertEqual(lsp_bench.expected(statement, len("let probe1 = other.to")), "total")
+        self.assertEqual(lsp_bench.expected(statement, len("let probe1 = other.total(m")), "mine")
+
+    def test_one_late_answer_is_not_the_percentile(self):
+        self.assertEqual(lsp_bench.percentile([1.0] * 38 + [50.0] * 2, 95), 1.0)
 
 
 if __name__ == "__main__":

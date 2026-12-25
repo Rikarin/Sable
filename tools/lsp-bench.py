@@ -2,7 +2,7 @@
 """Completion latency of `sable lsp` on a generated 200,000-line project
 (docs/04 Phase 5's exit criterion: < 50 ms at p95).
 
-    tools/lsp-bench.py [--files 180] [--sites 24] [--seed 1] [--keep] [--server <sable>]
+    tools/lsp-bench.py [--files 180] [--sites 24] [--asks 40] [--pause 1.5] [--seed 1] [--keep] [--server <sable>]
 
 It writes a multi-file, multi-module project to a temporary folder, starts
 `sable lsp` as a separate process, as an editor does, opens one file and
@@ -15,8 +15,15 @@ response, so framing, JSON and the pipe are in it.
 '--server <sable>' is another compiler's server, such as one written in
 Sable (tools/selfhost/baseline.py); by default, tools/sable_executable.py's
 Release one, built.
+'--asks' is how often hover and references are asked, each after an edit and
+with '--pause' seconds after it: with 40, a 95th percentile leaves out the
+two slowest answers.
+
 Exits 0 when the completions' p95 is under 50 ms, 1 otherwise, and 2 when
-the run failed: a server that did not answer, or did not exit after 'exit'.
+the run failed: a server that did not answer, or did not exit after 'exit',
+or one whose answers are wrong, whose times say nothing: errors in the
+project before the first edit, a completion that lacks the name being typed,
+or a hover or references that found nothing. It says which.
 """
 
 import json
@@ -195,6 +202,28 @@ def percentile(samples, p):
     return ordered[min(max(rank, 0), len(ordered) - 1)]
 
 
+NAMES = ["other", "total", "mine", "theirs"]
+
+
+def expected(statement, end):
+    """The name a completion after `statement[:end]` has to offer: the one of
+    the project's being typed there, or 'total' after 'other.'. None where no
+    name is certain: in one being declared, which rightly has no completion."""
+    start = end
+    while start > 0 and (statement[start - 1].isalnum() or statement[start - 1] == "_"):
+        start -= 1
+    if statement[:start].endswith("other."):
+        return "total"
+    if start == end or "=" not in statement[:start]:
+        return None
+    return next((name for name in NAMES if statement.startswith(name, start)), None)
+
+
+def says(hover, name):
+    """Whether a hover's answer names what is hovered over."""
+    return hover is not None and name in json.dumps(hover)
+
+
 def report(name, samples):
     if samples:
         print(f"  {name:<10} n={len(samples):4}  p50 {percentile(samples, 50):6.1f} ms  p95 {percentile(samples, 95):6.1f} ms"
@@ -315,6 +344,8 @@ def insert(client, uri, version, text, at, typed):
 def main():
     files = int(argument("--files", 180))
     sites = int(argument("--sites", 24))
+    asks = int(argument("--asks", 40))
+    pause = float(argument("--pause", 1.5))
     seed = int(argument("--seed", 1))
     keep = "--keep" in sys.argv
     server_path = argument("--server", None) or sable_executable.sable("Release")
@@ -345,6 +376,9 @@ def main():
     version = 1
     every, after_dot = [], []
     empty = missing = 0
+    wrong = []
+    if first:
+        wrong.append(f"{first} diagnostics in the open file before the first edit, of a project that has none")
     bodies = len(body_starts(text))
     for site in range(sites + 1):
         warm_up = site == 0
@@ -369,8 +403,11 @@ def main():
                 empty += 1
 
             dot = statement[:i + 1].endswith("other.")
-            if dot and "total" not in labels:
+            name = expected(statement, i + 1)
+            if name is not None and name not in labels:
                 missing += 1
+                if missing == 1:
+                    wrong.append(f"a completion after '{statement[:i + 1]}' lacks '{name}'")
 
             if not warm_up:
                 every.append(elapsed)
@@ -385,25 +422,30 @@ def main():
         time.sleep((400 + random.next(600)) / 1000)
 
     print()
-    print(f"completion, {len(every)} requests after a warm-up site ({empty} empty, {missing} member lists missing 'total'),")
+    print(f"completion, {len(every)} requests after a warm-up site ({empty} empty, {missing} missing the name being typed),")
     print(f"while the server rebuilt its compilation {client.published - published_before} times in the background:")
     report("all", every)
     report("after '.'", after_dot)
 
-    # For contrast: a hover right after an edit asks about declarations, so it
-    # waits for a compilation of the edited workspace — the path a completion
-    # takes only when the member it is in is new.
+    # A hover right after an edit, in the member after the edited one: like a
+    # completion, it is answered from the newest compilation there is.
     hovers = []
-    for i in range(6):
-        at = body_starts(text)[i]
+    unsaid = 0
+    for i in range(asks):
+        at = body_starts(text)[i % (bodies - 1)]
         version += 1
         text = insert(client, uri, version, text, at, " ")
         timer = time.perf_counter()
-        client.request("textDocument/hover", {"textDocument": {"uri": uri}, "position": position(text, text.find("other.total(2)", at) + 7)})
+        result = client.request("textDocument/hover", {"textDocument": {"uri": uri}, "position": position(text, text.find("other.total(2)", at) + 7)})
         hovers.append((time.perf_counter() - timer) * 1000)
-        time.sleep(1.5)
+        if not says(result, "total"):
+            unsaid += 1
+        time.sleep(pause)
 
-    print("hover just after an edit, which waits for a new compilation:")
+    if unsaid:
+        wrong.append(f"{unsaid} of {asks} hovers over 'total' do not say what it is")
+
+    print("hover just after an edit:")
     report("hover", hovers)
 
     # References right after an edit inside a body: every file's uses of a
@@ -411,8 +453,9 @@ def main():
     # no declaration.
     references = []
     found = 0
-    for i in range(6):
-        at = body_starts(text)[i + 6]
+    unfound = 0
+    for i in range(asks):
+        at = body_starts(text)[(i + asks) % (bodies - 1)]
         version += 1
         text = insert(client, uri, version, text, at, " ")
         timer = time.perf_counter()
@@ -423,7 +466,12 @@ def main():
         })
         references.append((time.perf_counter() - timer) * 1000)
         found = len(result or [])
-        time.sleep(1.5)
+        if not found:
+            unfound += 1
+        time.sleep(pause)
+
+    if unfound:
+        wrong.append(f"{unfound} of {asks} references to 'total' found nothing")
 
     print(f"references just after an edit ({found} found; {', '.join(f'{r:.0f}' for r in references)} ms):")
     report("references", references)
@@ -438,6 +486,10 @@ def main():
         raise RuntimeError(f"the server did not exit in {WAIT} s after 'exit'")
     if not keep:
         shutil.rmtree(root)
+
+    if wrong:
+        print("lsp-bench: the server's answers are wrong, so its times say nothing: " + "; ".join(wrong), file=sys.stderr, flush=True)
+        return 2
 
     return 0 if every and percentile(every, 95) < 50 else 1
 

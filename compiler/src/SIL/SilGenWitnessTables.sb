@@ -143,10 +143,8 @@ extension SilGen {
             return none
         }
 
-        if field.isAsyncGetter {
-            return none
-        }
-
+        // One that waits, 'var v: Int { async get }', is awaited through its
+        // entry, as an async method is.
         let opaque = OpaqueType(selfParameter.name)
         var taken: SilType[] = []
         if !field.isStatic {
@@ -158,7 +156,7 @@ extension SilGen {
             var parameters = taken
             parameters.append(.address(held))
             parameters.append(.metadata)
-            return FunctionType(parameters, .unit)
+            return FunctionType(parameters, .unit, isAsync: field.isAsyncGetter)
         }
 
         var own = [selfParameter]
@@ -170,7 +168,7 @@ extension SilGen {
 
         var parameters = taken
         parameters.append(.metadata)
-        return FunctionType(parameters, result)
+        return FunctionType(parameters, result, isAsync: field.isAsyncGetter)
     }
 
     /// 'genericEntryType' of a method, an operator, an initialiser or an
@@ -182,7 +180,9 @@ extension SilGen {
             return none
         }
 
-        if requirement.isRethrows || !SilGen.ownParameters(requirement).isEmpty && ownShape(requirement) == none {
+        // Nor a 'rethrows' one generic over parameters of its own, 'throws(E)'
+        // of its closure's, which no member meets compiled once.
+        if !SilGen.ownParameters(requirement).isEmpty && (requirement.isRethrows || ownShape(requirement) == none) {
             return none
         }
 
@@ -224,11 +224,10 @@ extension SilGen {
             parameters.append(requirement.isMutating ? .address(opaque) : opaque)
         }
 
+        // A variadic one is the array of what it is given, gathered by the
+        // caller.
+        var consumed: Int[] = []
         for parameter in requirement.parameters {
-            if parameter.isVariadic {
-                return none
-            }
-
             guard let type = slot(parameter.type) else {
                 return none
             }
@@ -241,13 +240,25 @@ extension SilGen {
             }
 
             // An inout one is the address of the caller's storage, whatever
-            // its type: one of Self's, or made of it, too.
+            // its type: one of Self's, or made of it, too. So is an out one,
+            // which the witness writes.
             if parameter.modifier == .None || parameter.modifier == .In {
                 parameters.append(type)
-            } else if parameter.modifier == .InOut {
+            } else if parameter.modifier == .InOut || parameter.modifier == .Out {
                 parameters.append(.address(type))
             } else {
-                return none
+                // A 'consuming' one is the witness's, as it is any callee's:
+                // not one of a type only the witness knows, which arrives
+                // where the caller holds it.
+                if SilType.isIndirect(type) || SilType.mentionsOpaque(type) {
+                    return none
+                }
+
+                if !type.isTrivial {
+                    consumed.append(parameters.count)
+                }
+
+                parameters.append(type)
             }
         }
 
@@ -264,7 +275,9 @@ extension SilGen {
         }
 
         // So is an error of an associated type, 'throws(Failure)': the
-        // caller says where, and is thrown that address.
+        // caller says where, and is thrown that address. A 'rethrows' one's
+        // is what its closures may throw: a caller that gives it none that
+        // does takes the call to throw nothing.
         var thrown: SilType? = none
         if let thrownType = requirement.thrownType, !thrownType.equals(core.never) {
             guard let error = slot(thrownType) else {
@@ -296,7 +309,8 @@ extension SilGen {
         // value in the caller's frame, where its result goes — outlives the
         // call.
         parameters.append(.metadata)
-        return FunctionType(parameters, result, thrown: thrown, isAsync: requirement.isAsync)
+        let owned = consumed.isEmpty ? [] : (0..<parameters.count).map({ i in consumed.contains(i) })
+        return FunctionType(parameters, result, thrown: thrown, owned: owned, isAsync: requirement.isAsync)
     }
 
     /// What a requirement generic over type parameters of its own takes of
@@ -717,9 +731,13 @@ extension SilGen {
         // C#'s Select makes them.
         fn accesses() -> BoundExpression[] {
             var all: BoundExpression[] = []
-            for parameter in requirement.parameters {
+            let selfCount = SilGen.hasSelf(requirement) ? 1 : 0
+            for (i, parameter) in requirement.parameters.enumerated() {
                 let access = BoundParameterAccess(syntax, parameter)
-                if let given = converting, !given.apply(parameter.type).equals(asked.apply(parameter.type)) {
+                if type.isOwned(selfCount + i) {
+                    // A 'consuming' one is handed on, not copied.
+                    all.append(BoundUnaryOperator(syntax, parameter.type, .Move, access))
+                } else if let given = converting, !given.apply(parameter.type).equals(asked.apply(parameter.type)) {
                     all.append(variantValue(BoundConversion(syntax, asked.apply(parameter.type), access, .Identity), given.apply(parameter.type)))
                 } else {
                     all.append(access)
@@ -732,6 +750,9 @@ extension SilGen {
         let result = SilGen.resultOf(requirement)!
         let made = BoundCall(syntax, receiver, requirement, accesses(), type: converting?.apply(result) ?? result)
         made.substitution = substitution
+
+        // A variadic one's arrive gathered.
+        made.givesVariadicArray = requirement.parameters.last?.isVariadic ?? false
         if let given = variant {
             made.substitution = SilGen.withAssociatedTypes(requirement, TypeSubstitution(SilGen.withProtocolArguments(given, bound)))
         }

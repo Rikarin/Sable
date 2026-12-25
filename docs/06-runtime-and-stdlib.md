@@ -476,7 +476,9 @@ The entries are every method, operator, property getter and setter and
 subscript P itself declares, in declaration order, in one calling
 convention — the one unspecialised code calls them in, and a call through
 an existential too: `self` (the address of its storage, for a `mutating`
-one) unless the requirement is static, its parameters, the address a
+one) unless the requirement is static, its parameters (the caller's storage
+for an `inout` or an `out` one, the array of its arguments for a variadic
+one, and a `consuming` one handed over), the address a
 result of `Self` is written to, the address an error of an associated type
 is written to, and `Self`'s metadata last; a value of `Self` or of one of
 its associated types (`next() -> Element?`, `index(after: Index) ->
@@ -492,17 +494,22 @@ compiled once calls one on an existential it holds as other code does,
 opening the existential and passing the metadata it has (#813). Where the
 member cannot be compiled once, the entry traps, and a value of the type
 put in an existential of the protocol is an error at the type's declaration
-(S7005), which shows what in the member's body is the reason. A requirement that convention cannot pass yet (an initialiser,
-async with a value of `Self` or an associated type other than `self`, or
-`Self` inside another type than an optional or a tuple) has an empty entry,
-and a call of it through an existential is not lowered (S7000). Each witness
+(S7005), which shows what in the member's body is the reason. The entry of a
+`rethrows` requirement throws what its closures may, and a caller that gives
+it none that does takes the call to throw nothing; that of an `async get` is
+awaited as an async method's is. A requirement that convention cannot pass yet
+(an initialiser, a `rethrows` one generic over parameters of its own, a
+`consuming` value of `Self` or of a type made of it, async with a value of
+`Self` or an associated type other than `self`, or `Self` inside another type
+than an optional or a tuple) has an empty entry, and a call of it through an
+existential is not lowered (S7000). Each witness
 (`$generic$witness$T$P$i$name`) is the requirement lowered as if its body
-called itself on the conforming type, so it is met as code that knows the
-type meets it: the type's member — through its vtable for a class a
-subclass may override — a default, a builtin. That is the one function per
-requirement: the existential-convention slots, their thunks and the thunks
-bridging the two conventions of before #299 are gone, in specialised builds
-as in unspecialised ones.
+called itself on the conforming type, so it is met as code that knows the type
+meets it: the type's member — through its vtable for a class a subclass may
+override — a default, a builtin. That is the one function per requirement: the
+existential-convention slots, their thunks and the thunks bridging the two
+conventions of before #299 are gone, in specialised builds as in unspecialised
+ones.
 
 A type that conforms to several instances of a generic protocol has a table
 for each, known by the protocol's name and the instance's arguments

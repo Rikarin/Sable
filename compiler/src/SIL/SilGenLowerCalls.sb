@@ -923,12 +923,8 @@ extension FunctionLowering {
             errorSlot = place.slot
         }
 
-        if !cannotThrow && callee.isRethrows && FunctionLowering.rethrownBy(call) == none {
-            if let also = callee.rethrownAlso {
-                cannotThrow = throwsNothing(sub(call.substitution.apply(also)))
-            } else {
-                cannotThrow = true
-            }
+        if !cannotThrow {
+            cannotThrow = rethrowsNothing(call, callee)
         }
 
         let invoked = invoke(code, type, arguments, &borrows, call.syntax, cannotThrow: cannotThrow, hopBack: back, errorSlot: errorSlot, lent: lentArguments, reads: readArguments, outs: outArguments)
@@ -1563,10 +1559,12 @@ extension FunctionLowering {
     /// closures its witnesses do not keep.
     fn existentialCall(_ receiver: BoundExpression, _ slot: String, _ argumentExpressions: BoundExpression[], _ at: BoundNode, _ requirement: FunctionSymbol? = none, of instance: NamedTypeSymbol? = none) -> SilValue? {
         let layout = lowerType(receiver.type) as? StructType
+        let gathers = gathersVariadic(argumentExpressions, requirement, at)
         guard let existentialLayout = layout, let requiredEntry = generator.requirementOf(existentialLayout, slot, of: instance), let type = requiredEntry.type,
-            type.parameters.count == argumentExpressions.count + 2, !(type.thrown is AddressType),
+            type.parameters.count == (gathers ? requirement!.parameters.count : argumentExpressions.count) + 2, !(type.thrown is AddressType),
             type.parameters[0] is OpaqueType || ((type.parameters[0] as? AddressType)?.pointee is OpaqueType) else {
-            return missing(at, "calling '\(slot)' through '\(sub(receiver.type).toDisplayString())'")
+            let named = requirement?.name ?? (at as? BoundFieldAccess)?.field.name ?? slot
+            return missing(at, "calling '\(named)' through '\(sub(receiver.type).toDisplayString())'")
         }
 
         let changes = type.parameters[0] is AddressType
@@ -1582,7 +1580,21 @@ extension FunctionLowering {
             borrows.append(borrowed)
         }
 
-        for i in 0..<argumentExpressions.count {
+        var handed: SilValue[] = []
+        for i in 0..<(gathers ? type.parameters.count - 3 : argumentExpressions.count) {
+            // A 'consuming' one is the witness's to keep: a value of its
+            // own, held until the call.
+            if type.isOwned(i + 1) {
+                guard let own = expression(argumentExpressions[i]) else {
+                    endAll(borrows)
+                    return none
+                }
+
+                handed.append(hold(owned(own)))
+                arguments.append(handed[handed.count - 1])
+                continue
+            }
+
             // An 'inout' one is where it is; a 'T&' one is a reference already.
             let refers = lowerType(argumentExpressions[i].type) is AddressType
             let argument = type.parameters[i + 1] is AddressType && !refers ? inoutArgument(argumentExpressions[i], &borrows) : lentArgument(argumentExpressions[i], type, &borrows)
@@ -1592,6 +1604,15 @@ extension FunctionLowering {
             }
 
             arguments.append(given)
+        }
+
+        if gathers {
+            guard let rest = gathered(argumentExpressions, type.parameters[arguments.count + 1], from: arguments.count, &borrows) else {
+                endAll(borrows)
+                return missing(at, "the variadic arguments of this call")
+            }
+
+            arguments.append(rest)
         }
 
         // The main actor's, from code that runs elsewhere: there, as a call
@@ -1650,7 +1671,60 @@ extension FunctionLowering {
             lentIndices = FunctionLowering.lentOf(passed, indices)
         }
 
-        return invoke(code, type, passed, &borrows, at.syntax, hopBack: back, lent: lentIndices, outs: outIndices)
+        for each in handed {
+            _ = unhold(each)
+        }
+
+        return invoke(code, type, passed, &borrows, at.syntax, cannotThrow: rethrowsNothing(at, requirement), hopBack: back, lent: lentIndices, outs: outIndices)
+    }
+
+    /// Whether a requirement's last parameter is variadic and the call
+    /// writes what it takes one by one, for the call to gather.
+    fn gathersVariadic(_ arguments: BoundExpression[], _ requirement: FunctionSymbol?, _ at: BoundNode) -> Bool {
+        guard let called = requirement, let last = called.parameters.last, last.isVariadic else {
+            return false
+        }
+
+        if let call = at as? BoundCall, call.givesVariadicArray {
+            return false
+        }
+
+        // A subscript's indices the binder gathers.
+        if at is BoundIndexAccess {
+            return false
+        }
+
+        if arguments.count == called.parameters.count, let pack = arguments[arguments.count - 1] as? BoundArray, pack.isVariadicPack {
+            return false
+        }
+
+        return true
+    }
+
+    /// The arguments from a position on, in the array a variadic parameter
+    /// of a requirement takes, borrowed for the call.
+    fn gathered(_ arguments: BoundExpression[], _ taken: SilType, from: Int, _ borrows: inout SilValue[]) -> SilValue? {
+        guard !SilType.mentionsOpaque(taken), let made = gather(taken, arguments[from..<arguments.count].toArray()) else {
+            return none
+        }
+
+        let list = hold(made)
+        borrows.append(list)
+        return list
+    }
+
+    /// Whether a call of a 'rethrows' requirement throws nothing, as it is
+    /// given no function that throws: the binder asked for no 'try'.
+    fn rethrowsNothing(_ at: BoundNode, _ requirement: FunctionSymbol?) -> Bool {
+        guard let called = requirement, called.isRethrows, let call = at as? BoundCall, FunctionLowering.rethrownBy(call) == none else {
+            return false
+        }
+
+        if let also = called.rethrownAlso {
+            return throwsNothing(sub(call.substitution.apply(also)))
+        }
+
+        return true
     }
 
     /// A call to a variadic C function: the fixed arguments as any C call

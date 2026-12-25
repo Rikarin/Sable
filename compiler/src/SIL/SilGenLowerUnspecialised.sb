@@ -707,10 +707,24 @@ extension FunctionLowering {
         // Where each of the call's arguments is passed: the closures the
         // requirement only lends.
         var positions: Int[] = []
-        for i in 0..<call.arguments.count {
+        var outs: Int[] = []
+        var handed: SilValue[] = []
+        let gathers = gathersVariadic(call.arguments, callee, call)
+        for i in 0..<(gathers ? callee.parameters.count - 1 : call.arguments.count) {
             var argument: SilValue? = none
             positions.append(arguments.count)
-            if callee.parameters[i].modifier == .InOut {
+            if type.isOwned(arguments.count) {
+                // A 'consuming' one: a value of its own, held until the call.
+                if let value = expression(call.arguments[i]) {
+                    let own = hold(owned(value))
+                    handed.append(own)
+                    argument = own
+                }
+            } else if callee.parameters[i].modifier == .InOut || callee.parameters[i].modifier == .Out {
+                if callee.parameters[i].modifier == .Out {
+                    outs.append(arguments.count)
+                }
+
                 // One of the requirement's own type parameter's type, of a
                 // type known here: the same storage, seen as the witness's
                 // (#1688).
@@ -753,6 +767,15 @@ extension FunctionLowering {
             }
 
             arguments.append(given)
+        }
+
+        if gathers {
+            guard let rest = gathered(call.arguments, type.parameters[arguments.count], from: callee.parameters.count - 1, &borrows) else {
+                endAll(borrows)
+                return missing(call, "the variadic arguments of this call")
+            }
+
+            arguments.append(rest)
         }
 
         // Self's metadata: what a metatype receiver holds, or the type
@@ -874,7 +897,15 @@ extension FunctionLowering {
             errorSlot = place.slot
         }
 
-        let invoked = invoke(code, type, arguments, &borrows, call.syntax, cannotThrow: cannotThrow, errorSlot: errorSlot, lent: lentPositions)
+        if !cannotThrow {
+            cannotThrow = rethrowsNothing(call, callee)
+        }
+
+        for each in handed {
+            _ = unhold(each)
+        }
+
+        let invoked = invoke(code, type, arguments, &borrows, call.syntax, cannotThrow: cannotThrow, errorSlot: errorSlot, lent: lentPositions, outs: outs)
         if let buffer = openedBuffer {
             if invoked == none || current == none {
                 return invoked

@@ -112,7 +112,45 @@ final class XsdWildcard {
     var allowed: String[] = []
     var process: Int = 0
 
+    // Of one made of two: what both let in, or what either does.
+    var both: (XsdWildcard, XsdWildcard)? = none
+    var either: (XsdWildcard, XsdWildcard)? = none
+
+    // The wildcard of an attribute list and one of its groups': the first's
+    // way of checking, and the namespaces of both.
+    static fn intersection(_ first: XsdWildcard?, _ second: XsdWildcard?) -> XsdWildcard? {
+        guard let one = first, let other = second else {
+            return first ?? second
+        }
+
+        let made = XsdWildcard()
+        made.process = one.process
+        made.both = (one, other)
+        return made
+    }
+
+    // The wildcard of an extension: its own way of checking, and the
+    // namespaces of its own and its base's.
+    static fn union(_ own: XsdWildcard?, _ base: XsdWildcard?) -> XsdWildcard? {
+        guard let one = own, let other = base else {
+            return own ?? base
+        }
+
+        let made = XsdWildcard()
+        made.process = one.process
+        made.either = (one, other)
+        return made
+    }
+
     fn allows(_ namespace: String) -> Bool {
+        if let (first, second) = both {
+            return first.allows(namespace) && second.allows(namespace)
+        }
+
+        if let (first, second) = either {
+            return first.allows(namespace) || second.allows(namespace)
+        }
+
         if anyNamespace {
             return true
         }
@@ -832,12 +870,11 @@ final class XsdLoader {
                     made.base = complex
                     made.simple = complex.simple
                     made.attributes = complex.attributes
-                    made.anyAttribute = complex.anyAttribute
                 } else {
                     made.simple = simple
                 }
 
-                try addAttributes(made, extending, document)
+                made.anyAttribute = .union(try addAttributes(made, extending, document), made.base?.anyAttribute)
             } else if let restriction = xsChild(content, "restriction") {
                 let (_, complex) = try type(try qname(restriction.attribute("base") ?? "", restriction))
                 guard let base = complex else {
@@ -846,7 +883,6 @@ final class XsdLoader {
 
                 made.base = base
                 made.attributes = base.attributes
-                made.anyAttribute = base.anyAttribute
                 let simple = XsdSimple("", "")
                 if let inherited = base.simple {
                     simple.restrict(inherited)
@@ -866,7 +902,7 @@ final class XsdLoader {
 
                 try restrict(simple, facets, document)
                 made.simple = simple
-                try addAttributes(made, restriction, document)
+                made.anyAttribute = try addAttributes(made, restriction, document)
             }
 
             return
@@ -886,7 +922,6 @@ final class XsdLoader {
 
             made.base = base
             made.attributes = base.attributes
-            made.anyAttribute = base.anyAttribute
             let own = try contentParticle(derived, document)
             if derived.localName == "extension" {
                 mixed = mixed || base.content == 3
@@ -906,11 +941,13 @@ final class XsdLoader {
                 made.particle = own
             }
 
-            try addAttributes(made, derived, document)
+            // A restriction has the wildcard it declares, and no other.
+            let wildcard = try addAttributes(made, derived, document)
+            made.anyAttribute = derived.localName == "extension" ? .union(wildcard, base.anyAttribute) : wildcard
         } else {
             made.base = anyType
             made.particle = try contentParticle(definition, document)
-            try addAttributes(made, definition, document)
+            made.anyAttribute = try addAttributes(made, definition, document)
         }
 
         made.content = mixed ? 3 : made.particle != none ? 2 : 0
@@ -1158,9 +1195,12 @@ final class XsdLoader {
         return made
     }
 
-    // The attributes the definition declares, its groups' and its wildcard
-    // added to the type's, an attribute of the same name replaced.
-    fn addAttributes(_ type: XsdComplex, _ definition: XmlElement, _ document: XsdDocument) throws(XmlSchemaError) {
+    // The attributes the definition declares and its groups' added to the
+    // type's, an attribute of the same name replaced; the wildcard it
+    // declares, and its groups', which lets in what all of them do.
+    fn addAttributes(_ type: XsdComplex, _ definition: XmlElement, _ document: XsdDocument) throws(XmlSchemaError) -> XsdWildcard? {
+        var own: XsdWildcard? = none
+        var groups: XsdWildcard? = none
         for child in xsChildren(definition) {
             let kind = child.localName
             if kind == "attribute" {
@@ -1190,12 +1230,14 @@ final class XsdLoader {
                 }
 
                 openAttributeGroups.append(key)
-                try addAttributes(type, source.definition, source.document)
+                groups = .intersection(groups, try addAttributes(type, source.definition, source.document))
                 openAttributeGroups.removeLast()
             } else if kind == "anyAttribute" {
-                type.anyAttribute = wildcard(child, document)
+                own = wildcard(child, document)
             }
         }
+
+        return .intersection(own, groups)
     }
 }
 

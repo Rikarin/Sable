@@ -388,3 +388,59 @@ fn aFloodOfRenegotiationsOfTls12EndsTheConnection() throws {
     expect(server.takeOutgoing().count == 5 + 8 + 2 + 16)
     expect(expectThrows(TlsError.self) { try server.receive(try! writer.seal([0, 0, 0, 0], type: 22)) }?.alert == .unexpectedMessage)
 }
+
+@test(arguments: [TlsVersion.Tls12, .Tls13])
+fn whatComesAfterACloseIsNotRead(_ version: TlsVersion) throws {
+    let pki = testPki()
+    var clientOptions = pki.clientOptions()
+    clientOptions.maximumVersion = version
+    var client = TlsClientConnection(host: "localhost", options: clientOptions)
+    var server = TlsServerConnection(options: pki.serverOptions())
+    try exchange(&client, &server)
+    require(client.isHandshakeComplete && server.isHandshakeComplete && server.version == version)
+    // Each end closes after its last data; another of the same keys, that
+    // sends in the place of the close, gives the record that would be next.
+    var laterClient = client
+    var laterServer = server
+    try client.write("last".utf8Bytes())
+    client.close()
+    try server.write("last".utf8Bytes())
+    server.close()
+    let fromClient = client.takeOutgoing()
+    let fromServer = server.takeOutgoing()
+    for _ in 0..<2 {
+        try laterClient.write("one".utf8Bytes())
+        try laterServer.write("one".utf8Bytes())
+    }
+
+    _ = (laterClient.takeOutgoing(), laterServer.takeOutgoing())
+    try laterClient.write("late".utf8Bytes())
+    try laterServer.write("late".utf8Bytes())
+    let lateClient = laterClient.takeOutgoing()
+    let lateServer = laterServer.takeOutgoing()
+    // In one read with the close, in the next, a byte at a time, and as
+    // bytes that are no record.
+    for how in 0..<4 {
+        var (a, b) = (client, server)
+        try a.receive(how == 0 ? [fromServer, lateServer].flatMap { $0 } : fromServer)
+        try b.receive(how == 0 ? [fromClient, lateClient].flatMap { $0 } : fromClient)
+        if how == 1 {
+            try a.receive(lateServer)
+            try b.receive(lateClient)
+        } else if how == 2 {
+            for i in 0..<lateServer.count {
+                try a.receive(lateServer[i..<i + 1])
+            }
+
+            for i in 0..<lateClient.count {
+                try b.receive(lateClient[i..<i + 1])
+            }
+        } else if how == 3 {
+            try a.receive("GET / HTTP/1.1".utf8Bytes())
+            try b.receive("GET / HTTP/1.1".utf8Bytes())
+        }
+
+        expect(a.isPeerClosed && a.takeReceived() == "last".utf8Bytes(), "\(how)")
+        expect(b.isPeerClosed && b.takeReceived() == "last".utf8Bytes(), "\(how)")
+    }
+}

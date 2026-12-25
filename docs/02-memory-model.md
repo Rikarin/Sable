@@ -474,6 +474,15 @@ optionals inside it, an array's elements being one. `two(&t.0, &t.1)` is two
 places; `grow(&t.0, &t.0)`, `take(&t, &t.0)` and `o?.absorb(&o!.xs)` are
 refused (S3062), generic code given an `any P` as any other.
 
+What a closure given to a call reads and changes counts with what the call
+itself is given, by the same paths, whether through `self` or a captured
+variable: `with(&p.a) { p.a = 2 }` is refused, `with(&p.a) { p.b = 2 }` is not.
+A `mutating` method, a setter or an `inout` argument in the closure changes
+what it is given. An object is a place apart from the variable it is found by:
+`with(&b.items) { b.n += 1 }` only reads `b`, and `lend(b) { b.n = 1 }` leaves
+`b` the object it was; `with(&b.items) { b = Box() }` is refused. What a method
+the closure calls does to the object is checked as it runs.
+
 **When a place is evaluated.** What is written is evaluated from left to right,
 each part once, and an access begins after all of it:
 

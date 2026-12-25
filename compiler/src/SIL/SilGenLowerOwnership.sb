@@ -594,6 +594,67 @@ extension FunctionLowering {
         return false
     }
 
+    /// The value of a stored field, or a tuple's element, of a variable
+    /// closures share, or of a part of one, read where it is in the box:
+    /// what else is in the variable may be being changed, by the call that is
+    /// lent another part of it. None for anything else.
+    fn readInBox(_ part: BoundExpression) -> SilValue? {
+        guard standIns == none, genericMetadata.isEmpty, isShared(part), !isAnyones(part), !isMoveOnly(part) else {
+            return none
+        }
+
+        // The parts, the outermost variable's last.
+        var parts: BoundExpression[] = []
+        var at = part
+        while true {
+            if evaluated[at] != none || isStoredOtherwise(at) || narrowedUnion(at) != none || narrowedClass(at) != none || narrowedExistential(at) != none
+                || narrowedCast(at) != none {
+                return none
+            }
+
+            if let access = at as? BoundFieldAccess, let receiver = access.receiver {
+                parts.append(at)
+                at = receiver
+            } else if let element = at as? BoundTupleElementAccess, sub(element.receiver.type) is TupleTypeSymbol {
+                parts.append(at)
+                at = element.receiver
+            } else {
+                break
+            }
+        }
+
+        // Where each part is in the one it is of, found before anything is read.
+        guard !parts.isEmpty, var type = lowerType(at.type) else {
+            return none
+        }
+
+        var indices: Int[] = []
+        for each in parts.reversed() {
+            if let access = each as? BoundFieldAccess, let held = type as? StructType, held.fieldIndex(access.field.name) >= 0 {
+                indices.append(held.fieldIndex(access.field.name))
+                type = held.fields[indices.last!].type
+            } else if let element = each as? BoundTupleElementAccess, let held = type as? TupleType {
+                indices.append(element.index)
+                type = held.elements[element.index]
+            } else {
+                return none
+            }
+        }
+
+        var boxes: SilValue[] = []
+        guard var address = address(at, &boxes) else {
+            return none
+        }
+
+        for (i, each) in parts.reversed().enumerated() {
+            address = each is BoundFieldAccess ? emit(StructElementAddrInst(address, indices[i])) : emit(TupleElementAddrInst(address, indices[i]))
+        }
+
+        let read = readField(address, part)
+        endAll(boxes)
+        return read
+    }
+
     /// A stored field's index in an object: its place in the class that
     /// declares it, as a subclass may declare a field of the name of one of
     /// its superclass's that it cannot see (another module's).

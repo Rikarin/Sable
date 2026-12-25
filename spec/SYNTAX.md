@@ -2101,7 +2101,8 @@ let area = match shape {
 ```
 
 Exhaustiveness is checked. A non-exhaustive match without `default` is an error
-that names the missing cases.
+that names the missing cases. One too complex to be checked to the end — a wide
+tuple whose arms each look at a few of its elements — asks for a `default` too.
 
 ### Pattern forms
 

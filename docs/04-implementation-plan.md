@@ -186,7 +186,7 @@ Copy Roslyn's **red/green tree** design exactly:
       deliberately not Sable would be marked `<!-- not-sable: why -->` in the
       spec, and none is
 - [ ] Round-trip invariant holds on a 2,000-file corpus — it holds on all
-      the corpus there is: `RoundTripCorpusTests` takes every `.sb` file
+      the corpus there is: `roundtrip-corpus.sb` takes every `.sb` file
       (140) and every `sable` block in the Markdown (418), broken ones
       included, each whole and cut short at seven points, and requires the
       text back exactly and spans that tile (it found the lexer dropping a
@@ -195,7 +195,7 @@ Copy Roslyn's **red/green tree** design exactly:
       completes in < 2 ms — about 1 ms in Release (0.9 ms at best, 1.2-1.5 ms
       median under heavy load), against 20-35 ms for a full parse
 - [x] `sable fmt` is idempotent and reproduces the corpus modulo normalization
-      — `FormatterRepositoryTests` holds `lib/`, `examples/`, `tests/corpus/`
+      — `formatter-repository.sb` holds `lib/`, `examples/`, `tests/corpus/`
       and `tests/programs/` to being formatted already
 - [x] A syntax-tree visualizer exists (Roslyn's Syntax Visualizer equivalent)
       — `tools/Sable.Visualizer`
@@ -434,7 +434,7 @@ Order matters; each of these is a self-contained lowering:
       `tests/corpus`, `tests/programs` and `examples` lowers, and the
       verifier is clean before and after the passes, ownership included
       (every owned value consumed exactly once on every path).
-      `CorpusLoweringTests` now fails on any construct that does not lower,
+      `corpus-lowering.sb` now fails on any construct that does not lower,
       not only on what lowers wrong, and `tools/lowering-probe` lists type
       errors and lowering gaps across the corpus (none). Closing the last
       24 gaps and the examples' 47 type errors took:
@@ -468,7 +468,7 @@ Order matters; each of these is a self-contained lowering:
       rejects them, and they read the element. The three examples were
       rewritten against the library that exists: no `Files`, HTTP or JSON
       module of their imagining. They run natively and interpreted, and
-      `ExampleProgramTests` checks their output. Classes are complete as docs/03 describes them (`tests/.../ClassTests.cs`):
+      `example-program-tests.sb` checks their output. Classes are complete as docs/03 describes them (`tests/compiler/codegen/class-tests.sb`):
       inheritance, overrides and `super`, `abstract` methods (a trapping
       vtable slot), protocol requirements with defaults in extensions
       (dispatch falls back to the default), stored properties with initial
@@ -1187,7 +1187,7 @@ allocations stay as they are; reuse across frames would be its own change.
       orders, down from 1.45–1.9× and 4.7×; binary trees' remainder is
       layout, a 16-byte object header on a 16-byte node
 - [x] Root inference rejects no program in the corpus that should compile —
-      `CorpusLoweringTests` holds every corpus file, example and the JSON
+      `corpus-lowering.sb` holds every corpus file, example and the JSON
       program to producing no diagnostic but "not lowered yet": root
       inference, the move checker and the exclusivity check reject none of
       them
@@ -1339,8 +1339,8 @@ A first slice, in `lib/Sable.Core` (`Reflect.sb`, `Mirror.sb`, `TypeInfo.sb`) ov
 of `@builtin` members naming no builtin, whose bodies the compiler writes, per type (unlike
 `@builtin("name")`, which names one SIL builtin; see "Sable.Core in Sable")
 (`src/Sable.SIL/SilGen.Reflection.cs`; tests in
-`tests/Sable.CodeGen.Tests/ReflectionTests.cs` and
-`tests/Sable.Symbols.Tests/ReflectionTests.cs`):
+`tests/compiler/codegen/reflection-tests.sb` and
+`tests/compiler/symbols/reflection.sb`):
 
 - `Mirror(of: value)` on any value: `typeName`, `kind` (struct, class,
   actor, union, enum, optional, tuple, array, dictionary, function,
@@ -1365,7 +1365,7 @@ of `@builtin` members naming no builtin, whose bodies the compiler writes, per t
   (`attributes(of: Route.self)`, `attribute(of:)` for the first); generic
   code reaches it through `T: Reflectable`.
 - `@reflectable(callable)` (tests in
-  `tests/Sable.CodeGen.Tests/CallableTests.cs`) makes the type's public
+  `tests/compiler/codegen/callable-tests.sb`) makes the type's public
   initializers, methods and operators, and its public instance properties'
   getters and public setters (`CallableKind.Getter`, `.Setter`:
   `callable("x", kind: .Setter)`), callable with boxed arguments, and
@@ -1440,7 +1440,7 @@ those import in turn. Only what the entry point, the globals and the deinits
 reach is emitted, so hello world stays at 51 KB unstripped with the prelude.
 An error inside the library is reported as such, not against the program.
 
-Written so far (`tests/Sable.CodeGen.Tests/LibraryTests.cs`):
+Written so far (`tests/compiler/codegen/library-tests.sb`):
 
 - `Sable.Core`: `Equatable`, `Comparable` (refining it) and `Hashable` as
   Sable protocols with operator requirements; the integer types, floats,
@@ -1451,7 +1451,7 @@ Written so far (`tests/Sable.CodeGen.Tests/LibraryTests.cs`):
   `isPrime`, `squareRoot`, `floor`/`ceiling`/`round`, and `Random`.
 - `Sable.Text`: `repeating`, `joined`, `reversed`, `hasPrefix`/`hasSuffix`,
   `find`, `contains`, `replacing`, `splitting`, padding, case mapping, and
-  `TextBuilder`. Formatting and parsing (`TextLibraryTests.cs`): integers
+  `TextBuilder`. Formatting and parsing (`text-library-tests.sb`): integers
   in any radix from 2 to 36 with a width, a fill (a '0' goes after the
   sign) and a letter case, `parseInt` in a radix (none on overflow), and
   `formatted(x, decimals: n)` for F64 — the digits of `%.*f`, rounded half
@@ -1472,7 +1472,7 @@ Written so far (`tests/Sable.CodeGen.Tests/LibraryTests.cs`):
   dictionary; removal closes the order up), `BitSet` (64 to a word, with
   union, intersection, subtraction and subset), and a stable merge sort —
   `sort(&values)` in place, `sorted(values)` a copy, either by `<` or by a
-  predicate (`tests/Sable.CodeGen.Tests/CollectionLibraryTests.cs`). (Since
+  predicate (`tests/compiler/codegen/collection-library-tests.sb`). (Since
   #12 the sort is the arrays' own, `values.sort()` and `values.sorted()`,
   and the free functions are gone.)
 - `Sable.IO`: `File` (read, readLines, write, append, exists, remove),
@@ -1508,7 +1508,7 @@ Written so far (`tests/Sable.CodeGen.Tests/LibraryTests.cs`):
   column, and compact, pretty and canonical printing. It also covers JSON
   Pointer, Merge Patch, comparing, measuring and transforming documents. The
   program's own 237-case suite runs against the module as well
-  (`JsonProgramTests`). Its text helpers are internal, so that it imports
+  (`json-program-tests.sb`). Its text helpers are internal, so that it imports
   cleanly beside Sable.Text and Sable.Collections. Not yet: the `Encoder` and
   `Decoder` protocols, binary formats, and namespacing the free functions
   (`parse`, `render`) under a type.
@@ -1596,8 +1596,8 @@ one string literal, a body, a generic, a property other than a lone bodiless
 `get`); and, from SIL lowering, which owns the table, S7001 for a name
 `SilBuiltins` does not have and S7002 for a declaration whose receiver,
 parameters and result do not lower to the builtin's operands and result
-(`tests/Sable.Symbols.Tests/BuiltinTests.cs`,
-`tests/Sable.SIL.Tests/BuiltinLoweringTests.cs`).
+(`tests/compiler/symbols/builtin.sb`,
+`tests/compiler/sil/builtins.sb`).
 
 `@builtin` with no name is the other kind: a body the compiler writes per
 type or per call, not one builtin — reflection's, `type(of:)`,
@@ -1670,7 +1670,7 @@ renders a pragmatic Markdown subset (headings with unique ids, paragraphs,
 emphasis, code, links and images, nested lists, quotes, rules, fenced code)
 and writes a page each, an index newest first, a page of tags, and the
 static files; `sable run examples/ssg/ssg.sb -- <site> <out>` (`run` now
-passes what follows `--` to the program). `StaticSiteTests.cs` builds the
+passes what follows `--` to the program). `static-site-tests.sb` builds the
 sample site in `examples/ssg/site` both ways and requires the same output
 and the same files, byte for byte, with nothing leaked. Writing it found:
 default arguments were checked but never passed (now filled in by the
@@ -1683,8 +1683,8 @@ String's hash overflowed past a dozen characters.
 ### `@derive`, as implemented
 
 `@derive(Equatable, Hashable, Comparable, Debug)` on a struct or a union
-(docs/06 §6.5; `tests/Sable.CodeGen.Tests/DeriveTests.cs`,
-`tests/Sable.Symbols.Tests/DeriveTests.cs`). It is conformance synthesis,
+(docs/06 §6.5; `tests/compiler/codegen/derive-tests.sb`,
+`tests/compiler/symbols/derive.sb`). It is conformance synthesis,
 not source generation: once every type is declared, the compilation adds the
 members (`==`, `<`, `hash(into:)`, `debugDescription()`) as symbols on the type and
 the protocols to its base list, and builds their bodies as bound trees from
@@ -2204,8 +2204,8 @@ arrays of references, #228's borrowed element access.
 ### Async, as implemented
 
 Stackless, as #276 decided, in the shape of Swift's runtime; this is its
-first stage (`tests/Sable.SIL.Tests/AsyncLoweringTests.cs`,
-`tests/Sable.CodeGen.Tests/AsyncTests.cs`).
+first stage (`tests/compiler/sil/async.sb`,
+`tests/compiler/codegen/async-tests.sb`).
 
 **The coroutine split.** Lowering marks an async function's SIL type
 `async` and otherwise lowers it, and every call to one, as an ordinary
@@ -2271,7 +2271,7 @@ longer go on. A class or actor whose fields all have initial values is
 made with `init()`.
 
 **Structured concurrency** — the second stage, still on the one executor
-(`tests/Sable.CodeGen.Tests/StructuredConcurrencyTests.cs`,
+(`tests/compiler/codegen/structured-concurrency-tests.sb`,
 `tests/lib/Sable.Core/TaskTests.sb` and `TaskGroupTests.sb`). A task spawned
 from another is its child: it takes its parent's priority unless given one
 (`Task.spawn(priority:)`; `Task.currentPriority`), starts canceled if its
@@ -2312,7 +2312,7 @@ so what the frames held is given back — an async generator held part-way
 through runs its defers — and a program that ends with tasks stuck on each
 other leaks nothing.
 
-**Many cores** — the third stage (`tests/Sable.CodeGen.Tests/MultiCoreTests.cs`,
+**Many cores** — the third stage (`tests/compiler/codegen/multi-core-tests.sb`,
 `AsyncLoweringTests.ACallIntoAnActorFromOutsideItHopsThereAndBack`).
 
 - *The pool.* Tasks run on one worker thread per core (`SABLE_WORKERS`
@@ -2406,7 +2406,7 @@ the actor hops (a yielding ping-pong hops four times a round); many pay
 for handing tasks between cores, which a task that does little between
 spawns and awaits cannot win back.
 
-**I/O** — the fourth stage (`tests/Sable.CodeGen.Tests/ReactorTests.cs`,
+**I/O** — the fourth stage (`tests/compiler/codegen/reactor-tests.sb`,
 `tests/lib/Sable.Net/`'s socket tests).
 
 - *The reactor* is the platform layer's (`platform.h`): kqueue on macOS and
@@ -2474,7 +2474,7 @@ of a release and an acquire fence after, which it does not model: a task
 object dropped by its spawner while the task ran looked like a race.
 
 **What crosses, checked** — the fourth stage (`tests/negative/85-task-captures.sb`,
-`86-actor-isolation-holes.sb`, `MultiCoreTests`).
+`86-actor-isolation-holes.sb`, `multi-core-tests.sb`).
 
 - *A task's captures.* What `Task.spawn`'s, `Task.detached`'s, a group's
   `spawn`'s, `Task.blocking`'s or an `async let`'s closure captures must
@@ -2704,7 +2704,7 @@ branches on the state. Nothing but slots may live across a yield, which
 lowering checks. Storage that holds nothing is all zeros, so the iterator
 starts with every slot's field empty, and copying or dropping it copies or
 drops exactly what the body holds: no allocation, and a generator over a
-range, specialized, inlines to a loop (`GeneratorLoweringTests`). A body with
+range, specialized, inlines to a loop (`tests/compiler/sil/generators.sb`). A body with
 a `defer` keeps its state in an object instead, whose deinit resumes the body
 to leave it from where it stopped — `return` there, running the pending
 defers — when the last iterator holding it goes. An async generator is the
@@ -3315,7 +3315,7 @@ member at a time.
   only when the requested range has a function returning a reference or a `&`.
 
 The semantic model grew what an editor needs (`SemanticModel.Tooling.cs`,
-`tests/Sable.Symbols.Tests/ToolingTests.cs`): member models, which bind one
+`tests/compiler/symbols/tooling.sb`): member models, which bind one
 declaration; speculative member models, which bind a declaration's new text
 against the symbols an older compilation has; `LookupSymbols(position)`
 (the binder records its scope where asked); `GetMembersOf(type)`;
@@ -3687,13 +3687,19 @@ Steps.triple` finds one that is no generic's; `sable-break Demo.describe`
 sets a breakpoint in every instance of a generic (`rbreak` by a POSIX basic
 regular expression). A cycle of objects is shown to gdb's `print
 max-depth`. Not in gdb: `p` in Sable's syntax (gdb's `print` reads C), and
-an unspecialized frame named for its type arguments. `GdbTests` drives gdb
+an unspecialized frame named for its type arguments. `gdb-tests.sb` drives gdb
 on Linux and is skipped, with why, where there is none.
-`tests/Sable.CodeGen.Tests/DebuggerFormatterTests.cs` drives the real lldb;
-it passes vacuously where lldb cannot trace a process — as in the emulated
-x64 container on an arm64 Mac, where lldb 21 launches the program but it
-stops at once with SIGILL. There only the DWARF check runs, with
-`llvm-dwarfdump-21 --verify`; the formatters are verified on macOS.
+`debugger-formatter-tests.sb` and `debugger-editor-tests.sb`, beside it in
+`tests/compiler/codegen/`, drive the real lldb, on Linux, macOS and Windows,
+and are skipped where it is not there or has no Python.
+
+gdb warns that it ignores a program's `.debug_names` ("not created by gdb",
+or that its length is not the section's). The section is right: DWARF 5 has
+one hold an index for each unit, one after the other, which is what a link
+leaves, and `llvm-dwarfdump --verify` finds nothing wrong with it. gdb reads
+only an index it wrote itself, by the augmentation string, and only one in a
+section; it reads the units themselves instead, so nothing is missing. lldb
+reads it, so it stays.
 
 *Where an error is thrown* (#1186). A build with debug information calls a
 runtime function that does nothing, `sable_will_throw`, at each `throw`, with
@@ -3818,9 +3824,9 @@ a function by its public symbol (`sable.Steps.triple`). The plugin names the
 rest as Sable writes them — a list, a union, an optional, a class, a closure
 by its type less its suffix (`Int[]$list` is `Int[]`), `SableString *` as
 `String` — and a function without the `sable.`, and its `b` allows it; an
-enum's enumeration is named as the enum in CodeView. lldb does not find
-`sable.debug.types` in a PDB (its `S_LDATA32` is there), so an existential
-shows its dynamic type and not its value. The tests a PDB cannot pass are
+enum's enumeration is named as the enum in CodeView. lldb reads
+`sable.debug.types` from a PDB too, so an existential shows its value, and a
+static variable is found by its type's name. The tests a PDB cannot pass are
 skipped on Windows, each with its reason.
 
 *Values whose type only metadata knows* (#297 stage 9). In code compiled once
@@ -4046,7 +4052,7 @@ Sable.CodeGen. `sable build` and `sable run` on a package go through it;
   getter's symbol without binding its file's bodies; the resolver asked
   the package source for versions, and built every candidate list, at
   every step.
-- **Proved** by `tests/Sable.CodeGen.Tests/IncrementalTests.cs`: after a
+- **Proved** by `tests/compiler/packages/incremental-tests.sb`: after a
   private body change, a public signature change, a generic function's
   change, a global's initial value changing, adding and removing a file
   (removing one still used fails the build), pointing a dependency
@@ -4123,8 +4129,8 @@ program; `sable clean` removes them); `sable test` and
 
 ### Source generators, as implemented
 
-docs/08 (`tests/Sable.CodeGen.Tests/SourceGeneratorTests.cs`,
-`tests/Sable.LanguageServer.Tests/GeneratorTests.cs`). The files under a
+docs/08 (`tests/compiler/codegen/source-generator-tests.sb`,
+`tests/compiler/lsp/generators.sb`). The files under a
 package's `generators/` directory are one program, compiled with
 `Sable.Generators` (`lib/Sable.Generators`), a `main` the compiler writes,
 and a public thunk per module that calls each `@generator` function

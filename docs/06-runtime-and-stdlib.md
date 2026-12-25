@@ -1801,12 +1801,14 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     table, HTTP/3 server push
 Sable.Net.Grpc      gRPC's client over HTTP/2: GrpcChannel (an address
                     and its connections, or any HttpHandler, as a
-                    FakeHttpHandler in tests), GrpcCall (unary, a server's
+                    FakeHttpHandler in tests), GrpcCall (unary, its
+                    response alone or the call, unaryCall; a server's
                     stream, a client's stream and both ways; its headers,
                     trailers and status; canceled, or ended at its
                     deadline, which `grpc-timeout` tells the server),
                     GrpcCallOptions (metadata, `-bin` keys as base64, gzip),
-                    GrpcClientInterceptor, GrpcStatus and GrpcStatusCode
+                    GrpcClientInterceptor (before a call, and told how
+                    it ended), GrpcStatus and GrpcStatusCode
                     (`grpc-message` percent-encoded, rich details), the
                     framing (GrpcFrame, GrpcFrameReader) and the health
                     check's messages; the clients `@protobuf` generates

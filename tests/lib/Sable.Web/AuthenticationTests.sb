@@ -11,6 +11,7 @@ module AuthenticationTests
 // endpoint (which checks the code, the PKCE verifier and the client's
 // secret). Nothing goes on the network, and every clock is a TestClock.
 
+import Sable.Caching
 import Sable.Concurrency
 import Sable.Crypto
 import Sable.Crypto.DataProtection
@@ -1425,4 +1426,193 @@ fn aSignInWhoseProvidersKeysCannotBeFetchedIsNotCalledBad() async throws {
     let answer = try await browser.get(try await throughProvider(try await browser.get("/account"), client))
     let text = try await told(answer)
     expect(answer.status == .serviceUnavailable && !text.contains("keys"), text)
+}
+
+// A cookie sign-in checked again, and one ended (#3787).
+
+/// Asks the closure, which is told when the sign-in was issued.
+@immutable
+final class AskedValidator: SignInValidator {
+    let answer: @Sendable (Principal, AuthenticationProperties) -> SignInValidation
+
+    init(_ answer: @escaping @Sendable (Principal, AuthenticationProperties) -> SignInValidation) {
+        self.answer = answer
+    }
+
+    async fn validate(_ principal: Principal, _ properties: AuthenticationProperties, _ context: RequestContext) throws -> SignInValidation {
+        return answer(principal, properties)
+    }
+}
+
+@test
+fn aValidatorEndsASignInThatIsNoLongerGood() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let disabled = Mutex(false)
+    let issued = Mutex<UtcDateTime?>(none)
+    let validator = AskedValidator { principal, properties in
+        issued.withLock { $0 = properties.issuedAt }
+        return principal.name == "ada" && disabled.withLock { $0 } ? .Invalid(reason: "ada is disabled") : .Valid
+    }
+
+    let app = cookieApp(CookieScheme(validator: validator, clock: clock))
+    let cookie = cookieOf(await app.handle(HttpServerRequest(.post, "/login")))
+    await clock.advance(by: .hours(1))
+    let good = await withCookie(app, cookie)
+    expect(good.status == .ok && good.headers["Set-Cookie"] == none)
+    expect(issued.withLock { $0 } == UtcDateTime.fromUnix(1000))
+    disabled.withLock { $0 = true }
+    let refused = await withCookie(app, cookie)
+    expect(refused.status == .unauthorized && refused.headers["Set-Cookie"]!.contains("; Max-Age=0"))
+    expect(!(try await told(refused)).contains("disabled"))
+}
+
+@test(arguments: [false, true])
+fn aValidatorReplacesThePrincipalOfASignIn(_ isStored: Bool) async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let asked = Mutex(0)
+    // Looks again each hour.
+    let validator = AskedValidator { principal, properties in
+        if clock.now().durationSince(properties.issuedAt!) < .hours(1) {
+            return .Valid
+        }
+
+        let count = asked.withLock { all in
+            all += 1
+            return all
+        }
+
+        var changed = properties
+        changed.items["seen"] = "\(count)"
+        return .Replaced(principal: .authenticated("ada \(count)", scheme: "Cookies"), properties: changed)
+    }
+
+    let cookies = CookieScheme(validator: validator, store: isStored ? MemoryDistributedCache(clock: clock) : none, clock: clock)
+    for slides in [true, false] {
+        asked.withLock { $0 = 0 }
+        var given = AuthenticationProperties()
+        given.allowsRenewal = slides
+        given.expiresAt = clock.now().adding(.hours(3))
+        let first = try await signedIn(cookies, given)
+        await clock.advance(by: .hours(1))
+        let context = RequestContext(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("Cookie", first.split(';')[0].toString())])))
+        let result = try await cookies.authenticate(context)
+        expect(result.principal?.name == "ada 1")
+        // Issued again, for as long as it may be: a second request does not
+        // ask again.
+        let (properties, _) = try await authenticated(cookies, context.responseHeaders["Set-Cookie"]!)
+        expect(properties?.issuedAt == clock.now() && properties?.items["seen"] == "1")
+        expect(properties?.expiresAt == clock.now().adding(.hours(slides ? 3 : 2)))
+        expect(asked.withLock { $0 } == 1)
+    }
+}
+
+@test
+fn aSignOutEndsEveryCopyOfAStoredSignIn() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let store = MemoryDistributedCache(clock: clock)
+    let app = cookieApp(CookieScheme(store: store, clock: clock))
+    let cookie = cookieOf(await app.handle(HttpServerRequest(.post, "/login")))
+    let other = cookieOf(await app.handle(HttpServerRequest(.post, "/login")))
+    expect((await withCookie(app, cookie)).status == .ok && store.entries.count == 2)
+    let headers = HttpHeaders([HttpField("Cookie", cookie)])
+    let left = await app.handle(HttpServerRequest(.post, "/logout", headers: headers))
+    expect(left.status == .noContent && left.headers["Set-Cookie"]!.contains("; Max-Age=0"))
+    expect((await withCookie(app, cookie)).status == .unauthorized)
+    // The other device's goes on, until its user signs in again there.
+    expect((await withCookie(app, other)).status == .ok)
+    let again = await app.handle(HttpServerRequest(.post, "/login", headers: HttpHeaders([HttpField("Cookie", other)])))
+    expect((await withCookie(app, other)).status == .unauthorized)
+    expect((await withCookie(app, cookieOf(again))).status == .ok && store.entries.count == 1)
+}
+
+@test
+fn aSignOutInTheSignInsOwnRequestEndsIt() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let store = MemoryDistributedCache(clock: clock)
+    let cookies = CookieScheme(store: store, clock: clock)
+    let context = RequestContext(HttpServerRequest(.post, "/login"))
+    try await cookies.signIn(.authenticated("ada"), context, AuthenticationProperties())
+    expect(store.entries.count == 1)
+    try await cookies.signOut(context, AuthenticationProperties())
+    expect(store.entries.count == 0)
+}
+
+@test
+fn aStoredSignInHasAPrincipalOfAnySize() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    var roles: String[] = []
+    for i in 0..<500 {
+        roles.append("role number \(i)")
+    }
+
+    let ada = Principal.authenticated("ada", roles: roles, scheme: "Cookies")
+    let alone = await expectThrows(AuthenticationError.self) {
+        try await CookieScheme(clock: clock).signIn(ada, RequestContext(HttpServerRequest(.post, "/login")), AuthenticationProperties())
+    }
+    expect(alone?.description().contains("4096") == true)
+    let store = MemoryDistributedCache(clock: clock)
+    let cookies = CookieScheme(store: store, clock: clock)
+    let context = RequestContext(HttpServerRequest(.post, "/login"))
+    try await cookies.signIn(ada, context, AuthenticationProperties())
+    let cookie = context.responseHeaders["Set-Cookie"]!
+    expect(cookie.utf8Count < 512)
+    let next = RequestContext(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("Cookie", cookie.split(';')[0].toString())])))
+    expect(try await cookies.authenticate(next).principal?.isInRole("role number 499") == true)
+    // One of another store, or of a scheme of none, is no sign-in.
+    let (elsewhere, _) = try await authenticated(CookieScheme(protector: DataProtector(purpose: "Other"), store: store, clock: clock), cookie)
+    let (unstored, _) = try await authenticated(CookieScheme(clock: clock), cookie)
+    expect(elsewhere == none && unstored == none)
+}
+
+@test
+fn aStoredSignInSlidesAndExpiresAsACookiesDoes() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let store = MemoryDistributedCache(clock: clock)
+    let cookies = CookieScheme(store: store, clock: clock)
+    var cookie = try await signedIn(cookies, AuthenticationProperties())
+    let copy = cookie
+    for _ in 0..<3 {
+        await clock.advance(by: .days(8))
+        let (properties, renewed) = try await authenticated(cookies, cookie)
+        expect(properties?.expiresAt == clock.now().adding(.days(14)))
+        cookie = renewed!
+    }
+
+    // A copy of before holds no longer than it was set for.
+    expect(try await authenticated(cookies, copy).0 == none)
+    await clock.advance(by: .days(15))
+    expect(try await authenticated(cookies, cookie).0 == none)
+    expect(store.entries.get("Sable.Web.SignIn:x") == none)
+
+    var short = AuthenticationProperties()
+    short.expiresAt = clock.now().adding(.hours(1))
+    short.allowsRenewal = false
+    let fixed = try await signedIn(cookies, short)
+    await clock.advance(by: .minutes(59))
+    let (kept, again) = try await authenticated(cookies, fixed)
+    expect(kept?.expiresAt == short.expiresAt && again == none)
+    await clock.advance(by: .minutes(1))
+    expect(try await authenticated(cookies, fixed).0 == none)
+}
+
+@test
+fn aSignInEndedWhileItIsValidatedIsNotKeptAgain() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let store = MemoryDistributedCache(clock: clock)
+    let ends = Mutex(false)
+    // The sign-out of another request comes while this one is validated.
+    let validator = AskedValidator { principal, properties in
+        if ends.withLock({ $0 }) {
+            store.entries.clear()
+        }
+
+        return .Replaced(principal: principal, properties: properties)
+    }
+
+    let cookies = CookieScheme(validator: validator, store: store, clock: clock)
+    let cookie = try await signedIn(cookies, AuthenticationProperties())
+    expect(try await authenticated(cookies, cookie).0 != none)
+    ends.withLock { $0 = true }
+    expect(try await authenticated(cookies, cookie).0 == none)
+    expect(store.entries.count == 0)
 }

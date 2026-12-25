@@ -5880,7 +5880,10 @@ and `JsonWebKeySetCache`, and Sable.Crypto.DataProtection's `DataProtector`.
   not, at most once each refetch interval), `CookieScheme` (the principal
   in a cookie protected by a `DataProtector` of the scheme's purpose, its
   lifetime protected with it, sliding by the span it was issued for unless
-  the sign-in says it is not renewed), `CertificateScheme` (the client
+  the sign-in says it is not renewed; a `SignInValidator` asked of each
+  request's may refuse it or replace its principal, and with a store, any
+  `DistributedCache`, the cookie holds only the sign-in's name there, so
+  that a sign-out ends every copy of it), `CertificateScheme` (the client
   certificate the server's TLS verified, `ConnectionInfo.clientCertificates`)
   and `OpenIdConnectScheme` (the authorization code flow with PKCE, the state
   and the nonce, signing in by a cookie scheme). Each takes a `Clock` of UTC
@@ -5911,6 +5914,7 @@ The security review the issue asks for, each point a test of
 | The provider's URLs | Its JWK Set's and its endpoints' must be https ones unless told, of a configuration parsed as of one fetched: the code and the client's secret are sent to one of them, which has no redirect to another origin followed. |
 | Tokens elsewhere | A bearer token is read from `Authorization` alone, never from the query; a client certificate from the connection alone, never from a field a proxy could set. |
 | Tampered cookies | A sign-in cookie is AES-256-GCM under a key of the scheme's purposes (`DataProtector`): a changed byte, or a cookie of another scheme or application, is refused. |
+| Sign-ins that must end | A cookie alone is good until it expires. A `SignInValidator` ends one whose user is disabled or whose security stamp changed (`UserManager.validate`); with a store a sign-out, or a sign-in in its place, takes it out of the store, where it is protected as a cookie is, and one renewed meanwhile is not put back. |
 | Cookie flags | `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS, of the browser's session unless persistent; a sign-in cookie over 4096 bytes is refused at sign-in rather than dropped by the browser; the correlation cookie of OpenID Connect is `HttpOnly`, `SameSite=Lax`, of the callback path and of 15 minutes. |
 | CSRF | `SameSite=Lax` keeps the sign-in cookie from a cross-site POST, and `AntiforgeryMiddleware` still refuses an unsafe form request without the page's token, which is the signed-in user's own, and any unsafe request of an endpoint that `requireAntiforgery()`; OpenID Connect's state is 32 random bytes kept in the correlation cookie and compared in constant time, so a callback started in another browser (login CSRF) is refused, and the cookie is removed whatever the outcome, so a callback is answered once. |
 | Replay and injection | The ID token's nonce must be the one sent; the code is exchanged with the PKCE verifier (S256); an ID token of several audiences must name the client as `azp`. |
@@ -5921,7 +5925,7 @@ Not here: token acquisition as a client beyond the code flow's one token
 request (#280; refresh tokens, `private_key_jwt`, `client_secret_basic`),
 RP-initiated logout at the provider's `end_session_endpoint`, a
 `form_post` response mode, issuing tokens (#282), SAML (#283), a cookie
-split into chunks or kept in a store, and a certificate forwarded by a
+split into chunks (a large sign-in has a store), and a certificate forwarded by a
 proxy that ends TLS.
 
 ### Command line

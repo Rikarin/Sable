@@ -555,7 +555,9 @@ instance written with them is given, and a false one is S3421.
 A value parameter may also be given a constant by name, `SIMD<F32, lanes>`
 or `Buf<Int, Platform.vectorBytes>`, whose value the compiler works out as it
 reads the type: integer literals, other such constants, and the integer
-operators over them (`const lanes = Platform.vectorBytes / 4`). A constant
+operators over them (`const lanes = Platform.vectorBytes / 4`), as the
+constant's own type has them: a `U8` of `~0xF0` is 15. One that is not of an
+integer type, `const Half: F64 = 5`, has no value a type can be given. A constant
 computed by a call is worked out only later, when constants are evaluated,
 which is too late for a type (S3420). An expression is not written in the
 angle brackets themselves, where `>` would end them: a constant names it.

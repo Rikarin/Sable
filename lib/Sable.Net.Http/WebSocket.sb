@@ -104,8 +104,9 @@ public struct WebSocketOptions: Sendable {
     /// none (`WebSocket.keepAlive`).
     public var keepAliveInterval: Duration? = none
 
-    /// How long the other end may send nothing — no pong, no message —
-    /// before the WebSocket is closed as gone; none waits for ever.
+    /// How long after a ping the other end may send nothing — no pong, no
+    /// message — before the WebSocket is closed as gone; none waits for
+    /// ever. It may be shorter than the interval, or longer.
     public var keepAliveTimeout: Duration? = none
 
     /// The `Origin`s a server accepts a WebSocket from, compared without
@@ -1181,32 +1182,42 @@ public final class WebSocket {
 
     /// Pings sent every interval, on the clock, while the WebSocket is open:
     /// what keeps a connection that carries few messages alive through
-    /// proxies, and finds one that is gone. Once nothing has come from the
-    /// other end for the timeout — no pong, no message — the WebSocket is
-    /// closed with 1001 and its connection ended, and what reads it ends.
+    /// proxies, and finds one that is gone. The timeout runs from a ping: once
+    /// nothing has come from the other end — no pong, no message — for so
+    /// long after one, however often others are sent, the WebSocket is
+    /// closed with 1001 and its connection ended, and what reads it ends. It
+    /// may be shorter than the interval, or longer.
     /// A ping that waits, behind a message the other end does not take,
     /// holds none of this up: no other is sent meanwhile, and the
     /// connection is ended without the close, which would wait as well.
-    /// Returns once it is closed; run it beside what reads.
+    /// Returns once it is closed; run it beside what reads, without which no
+    /// pong is seen.
     ///
     /// ```sable ignore
-    /// let keeping = Task.spawn { await socket.keepAlive(every: Duration.seconds(30), timeout: Duration.seconds(60), clock: MonotonicClock()) }
+    /// let keeping = Task.spawn { await socket.keepAlive(every: Duration.seconds(30), timeout: Duration.seconds(10), clock: MonotonicClock()) }
     /// for try await message in socket.messages { ... }
     /// ```
     public fn keepAlive<C: Clock>(every interval: Duration, timeout: Duration? = none, clock: C) async {
         var seen = framesReceived.load()
-        var heardAt = clock.now()
-        // The ping being written, if one is; whether one could not be.
+        var pingAt = clock.now().saturatingAdding(interval)
+        // The first ping since something came.
+        var askedAt: C.Instant? = none
+        // Whether a ping is being written.
         let pinging = Atomic(false)
-        let broken = Atomic(false)
         while !isClosed {
+            var next = pingAt
+            if let asked = askedAt, let most = timeout {
+                let last = asked.saturatingAdding(most)
+                next = last < next ? last : next
+            }
+
             do {
-                try await clock.sleep(for: interval)
+                try await clock.sleep(until: next)
             } catch {
                 return
             }
 
-            if isClosed || broken.load() {
+            if isClosed {
                 return
             }
 
@@ -1214,9 +1225,9 @@ public final class WebSocket {
             let count = framesReceived.load()
             if count != seen {
                 seen = count
-                heardAt = now
-            } else if let most = timeout {
-                if now.durationSince(heardAt) >= most {
+                askedAt = none
+            } else if let asked = askedAt, let most = timeout {
+                if now.durationSince(asked) >= most {
                     if writeLock.isLocked {
                         closeSent = true
                         closed(.goingAway)
@@ -1229,6 +1240,17 @@ public final class WebSocket {
                 }
             }
 
+            if now < pingAt {
+                continue
+            }
+
+            // On from when it was due, but for a clock that went far past.
+            pingAt = pingAt.saturatingAdding(interval)
+            if pingAt <= now {
+                pingAt = now.saturatingAdding(interval)
+            }
+
+            askedAt = askedAt ?? now
             if pinging.exchange(true) {
                 continue
             }
@@ -1236,12 +1258,8 @@ public final class WebSocket {
             let socket = self
             unsafe {
                 _ = Task.detached {
-                    do {
-                        try await socket.ping()
-                    } catch {
-                        broken.store(true)
-                    }
-
+                    // One that fails has ended the connection.
+                    try? await socket.ping()
                     pinging.store(false)
                 }
             }

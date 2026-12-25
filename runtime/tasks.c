@@ -2889,6 +2889,41 @@ static void complete(SableTask *task) {
     }
 }
 
+// The list of children from here, the other way about. Under tree_lock, where
+// all go through it; a child pushed meanwhile is before the first, which it
+// names, and is not in it.
+static SableTask *siblings_reversed(SableTask *at) {
+    SableTask *before = NULL;
+    while (at != NULL) {
+        SableTask *next = at->next_sibling;
+        at->next_sibling = before;
+        before = at;
+        at = next;
+    }
+
+    return before;
+}
+
+// The task's children raised, or those of one group (NULL: of any): the one
+// spawned first before the others, as they go to the back of a queue in turn,
+// and the list has the last first. Nothing comes to the same list again
+// meanwhile: the task has the priority itself. Under tree_lock.
+static void escalate_children(SableTask *task, const SableGroup *group, int64_t priority) {
+    SableTask *last = __atomic_load_n(&task->children, __ATOMIC_ACQUIRE);
+    if (last == NULL) {
+        return;
+    }
+
+    SableTask *first = siblings_reversed(last);
+    for (SableTask *child = first; child != NULL; child = child->next_sibling) {
+        if (group == NULL || __atomic_load_n(&child->group, __ATOMIC_ACQUIRE) == group) {
+            escalate(child, priority);
+        }
+    }
+
+    siblings_reversed(first);
+}
+
 // Raised to at least this priority, with what it waits for and its
 // children: a higher-priority task waits for it. One queued already moves
 // to its new band now. Under tree_lock.
@@ -2900,10 +2935,7 @@ static void escalate(SableTask *task, int64_t priority) {
             requeue(task);
         }
 
-        for (SableTask *child = __atomic_load_n(&task->children, __ATOMIC_ACQUIRE); child != NULL; child = child->next_sibling) {
-            escalate(child, priority);
-        }
-
+        escalate_children(task, NULL, priority);
         task = task->waiting_on;
     }
 }
@@ -4016,12 +4048,7 @@ void sable_group_add(void *group_handle, void *task_handle) {
 // priority than its own: they are raised to it, as a task awaited is.
 static SABLE_SLOW void group_raise(SableGroup *group, int64_t priority) {
     spin_lock(&hot.tree_lock);
-    for (SableTask *child = __atomic_load_n(&current_task->children, __ATOMIC_ACQUIRE); child != NULL; child = child->next_sibling) {
-        if (__atomic_load_n(&child->group, __ATOMIC_ACQUIRE) == group) {
-            escalate(child, priority);
-        }
-    }
-
+    escalate_children(current_task, group, priority);
     spin_unlock(&hot.tree_lock);
     group->raised = group->least = priority;
 }

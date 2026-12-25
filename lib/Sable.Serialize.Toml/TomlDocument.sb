@@ -146,8 +146,24 @@ public struct TomlDocument {
     /// Makes the value that, in place of the one there or, where there is
     /// none, as a new one: after the last of its table's values, under its
     /// table's header, which is written at the document's end if there is
-    /// none. Throws, with nothing changed, when a value on the way is not a
-    /// table, or the value is not one TOML has.
+    /// none. A new table is a section of its own there, unless the table it
+    /// is in is an inline one or made of dotted keys.
+    ///
+    /// A table set over a section, or over dotted keys, is written into them:
+    /// each value that is the same keeps its text and its comments, one that
+    /// is not is set in the same way, and one that is gone is taken out with
+    /// its comments.
+    ///
+    /// Throws, with nothing changed, when a value on the way is not a table,
+    /// or the value is not one TOML has.
+    ///
+    /// ```sable
+    /// var document = try! TomlDocument.parse("# The server.\n[server]\nhost = 'a' # here\nport = 1\n")
+    /// var server = document.get(["server"])!.table!
+    /// server["port"] = .Integer(value: 2)
+    /// try! document.set(["server"], .Table(table: server))
+    /// assert(document.text() == "# The server.\n[server]\nhost = 'a' # here\nport = 2\n")
+    /// ```
     public mutating fn set(_ path: String[], _ value: TomlValue) throws(SerializeError) {
         if path.isEmpty {
             throw fault(path, "the document itself cannot be set")
@@ -162,6 +178,8 @@ public struct TomlDocument {
             if let node = find(path) {
                 if node.start >= 0 {
                     try splice(node.start, node.end, tomlInline(value), path)
+                } else if let table = value.table, node.isTable {
+                    try merge(path, node, table)
                 } else if find(path[0..<(path.count - 1)].toArray())!.isTableArray {
                     throw fault(path, "is a table under its own header: set its values, or take it out and add another")
                 } else {
@@ -178,6 +196,35 @@ public struct TomlDocument {
         } catch {
             self = before
             throw error
+        }
+    }
+
+    // The table written into the lines there are of the one there. What is
+    // new is written before what is gone is taken out, so that a table that
+    // has none left has a place still.
+    mutating fn merge(_ path: String[], _ node: TomlNode, _ table: TomlTable) throws(SerializeError) {
+        var below = path
+        below.append("")
+        for entry in table.entries {
+            if let old = node.child(entry.key) {
+                if old.value == entry.value {
+                    continue
+                }
+            }
+
+            below[path.count] = entry.key
+            try self.set(below, entry.value)
+        }
+
+        for key in node.keys {
+            if table[key] == none {
+                below[path.count] = key
+                try remove(below)
+            }
+        }
+
+        if find(path) == none {
+            try insert(path, .Table(table: TomlTable()))
         }
     }
 
@@ -218,15 +265,25 @@ public struct TomlDocument {
             return
         }
 
-        if parent.state == .Dotted || parent.state != .Implicit && rest.count == 1 {
+        let table = value.table
+        if parent.state == .Dotted || parent.state != .Implicit && rest.count == 1 && table == none {
             dotted.append(contentsOf: rest)
             try insertStatement(section, dotted, value, path)
             return
         }
 
+        let at = element?.bodyEnd ?? bytes.count
+        if let table = table {
+            names.append(contentsOf: rest)
+            var body: U8[] = []
+            body.append(utf8: "[" + tomlPath(names) + "]" + newline)
+            writeTomlTable(&body, table, names, newline)
+            try insertSection(asciiText(body, 0), at, path)
+            return
+        }
+
         names.append(contentsOf: rest[0..<(rest.count - 1)])
         let entry = TomlText.key(rest[rest.count - 1]) + " = " + tomlInline(value)
-        let at = element?.bodyEnd ?? bytes.count
         try insertSection("[" + tomlPath(names) + "]" + newline + entry + newline, at, path)
     }
 

@@ -493,8 +493,13 @@ let first = &bag.items[0]           // an 'Item&'
 A reference is read as what it refers to: a member of an `Item&` is the
 item's, and a reference to an optional, `Int?&` or `T?&`, unwraps as the
 optional does — `value!`, `if let`, `guard let`, `while let`, `value?.count`,
-`switch`, `match` and `if case let v?`. `&value!` is refused (S3060), as
-`&x!` of an optional is: what the optional holds is read out as a copy.
+`switch`, `match` and `if case let v?`. So does every other use: a pattern
+takes apart what it refers to (`match s { case .Circle(let r) => … }` of a
+`Shape&`, `let (a, b) = pair`), `for` goes over it, `as?` and `is` ask of it,
+a call calls it, and it is given where what it refers to could be, an `Int[]&`
+for an `Int[:]` and a `P&` for an `any Q`. `.A` where a `U&` is wanted is a
+case of `U`. `&value!` is refused (S3060), as `&x!` of an optional is: what the
+optional holds is read out as a copy.
 
 What an `&` argument names must be a place an assignment could write — a
 `var`, a field or an element of one, a property or a subscript with a setter

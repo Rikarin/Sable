@@ -19,6 +19,7 @@ import Sable.Crypto.Jose
 import Sable.Crypto.X509
 import Sable.DependencyInjection
 import Sable.Diagnostics
+import Sable.IO
 import Sable.Net
 import Sable.Net.Http
 import Sable.Net.Tls
@@ -1615,4 +1616,140 @@ fn aSignInEndedWhileItIsValidatedIsNotKeptAgain() async throws {
     ends.withLock { $0 = true }
     expect(try await authenticated(cookies, cookie).0 == none)
     expect(store.entries.count == 0)
+}
+
+/// A repository of keys that can be away.
+@immutable
+final class AwayRepository: KeyRepository {
+    let isAway: Mutex<Bool> = Mutex(false)
+    let kept: Mutex<KeyDocument[]> = Mutex([])
+
+    init() { }
+
+    fn documents() throws -> KeyDocument[] {
+        if isAway.withLock({ $0 }) {
+            throw IoError.InvalidData(what: "the vault at vault.internal is away")
+        }
+
+        return kept.withLock { $0 }
+    }
+
+    fn store(_ document: U8[:], name: String) throws {
+        let made = KeyDocument(name: name, bytes: document.toArray())
+        kept.withLock { $0.append(made) }
+    }
+}
+
+/// A store that can be away.
+@immutable
+final class AwayStore: DistributedCache {
+    let isAway: Mutex<Bool> = Mutex(false)
+    let inner: MemoryDistributedCache
+
+    init(_ inner: MemoryDistributedCache) {
+        self.inner = inner
+    }
+
+    async fn get(_ key: String) throws -> U8[]? {
+        if isAway.withLock({ $0 }) {
+            throw IoError.InvalidData(what: "the store at store.internal is away")
+        }
+
+        return try await inner.get(key)
+    }
+
+    async fn set(_ key: String, _ value: U8[], options: CacheEntryOptions) throws {
+        try await inner.set(key, value, options: options)
+    }
+
+    async fn refresh(_ key: String) throws {
+        try await inner.refresh(key)
+    }
+
+    async fn remove(_ key: String) throws {
+        try await inner.remove(key)
+    }
+}
+
+// Whether the cookie is good is not known (#4543): its user is not sent to
+// sign in again, by a provider either.
+@test(arguments: [false, true])
+fn aSignInIsNotCalledBadWhileItsKeysOrItsStoreCannotBeRead(_ isOfStore: Bool) async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let repository = AwayRepository()
+    let store = AwayStore(MemoryDistributedCache(clock: clock))
+    let sink = InMemoryLogSink()
+    let ring = KeyRing(repository: repository, clock: clock)
+    _ = try ring.defaultKey()
+    fn application(_ ring: KeyRing) throws -> WebApplication {
+        let cookies = CookieScheme(protector: DataProtector(purpose: "App", keyRing: ring), store: isOfStore ? store : none, clock: clock)
+        let oidc = try OpenIdConnectScheme(try OpenIdConfiguration.parse(fakeConfiguration), options: oidcOptions(), client: HttpClient(FakeHttpHandler()), clock: clock)
+        let app = WebApplication(services: try logging(sink))
+        app.use(AuthenticationMiddleware(Authentication([cookies, oidc], challengeScheme: "OpenIdConnect")))
+        app.use(AuthorizationMiddleware())
+        app.post("/login") { (context: RequestContext) in
+            try await context.signIn(.authenticated("ada", scheme: "Cookies"))
+            return HttpResponse(.noContent)
+        }
+
+        app.get("/me") { (principal: Principal) in principal.name ?? "" }.requireAuthorization()
+        app.get("/open") { (principal: Principal) in principal.name ?? "nobody" }
+        return app
+    }
+
+    let app = try application(ring)
+    let cookie = cookieOf(await app.handle(HttpServerRequest(.post, "/login")))
+    expect((await withCookie(app, cookie)).status == .ok)
+    (isOfStore ? store.isAway : repository.isAway).withLock { $0 = true }
+    // A process begun meanwhile, which has read no key.
+    let asked = isOfStore ? app : try application(KeyRing(repository: repository, clock: clock))
+    for path in ["/me", "/open"] {
+        let before = sink.records.count
+        let answer = await withCookie(asked, cookie, path)
+        expect(answer.status == .serviceUnavailable && answer.headers["Location"] == none && answer.headers["Set-Cookie"] == none)
+        let text = try await told(answer)
+        expect(!text.contains("internal") && !text.contains("away"), text)
+        let last = sink.records[sink.records.count - 1]
+        expect(sink.records.count == before + 1 && last.name == "Sable.Web.Authentication" && last.level == .Error)
+        expect(last.field("scheme") == "Cookies" && last.field("error")!.contains("away"))
+    }
+
+    // One of no cookie is served, and one of no cookie of the scheme's is as
+    // it was.
+    expect((await asked.handle(HttpServerRequest(.get, "/open"))).status == .ok)
+    expect((await withCookie(asked, ".Sable.Authentication=junk")).status == .found)
+    (isOfStore ? store.isAway : repository.isAway).withLock { $0 = false }
+    await clock.advance(by: .minutes(1))
+    expect((await withCookie(asked, cookie)).status == .ok)
+}
+
+@test
+fn aTokenOrACallbackIsNotCalledBadWhileTheKeysCannotBeRead() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let repository = AwayRepository()
+    fn protector() -> DataProtector => DataProtector(purpose: "App", keyRing: KeyRing(repository: repository, clock: clock))
+    fn application() throws -> WebApplication {
+        let shared = protector()
+        let configuration = try OpenIdConfiguration.parse(fakeConfiguration)
+        let oidc = try OpenIdConnectScheme(configuration, options: oidcOptions(), client: HttpClient(FakeHttpHandler()), protector: shared, clock: clock)
+        let app = WebApplication(services: try logging(InMemoryLogSink()))
+        app.use(AuthenticationMiddleware(Authentication([CookieScheme(protector: shared, clock: clock), oidc], challengeScheme: "OpenIdConnect")))
+        app.use(AntiforgeryMiddleware(Antiforgery(protector: shared)))
+        app.get("/signin") { (context: RequestContext) in try await context.challenge() }
+        app.post("/send") { () in "sent" }.requireAntiforgery()
+        return app
+    }
+
+    let antiforgery = Antiforgery(protector: protector())
+    let page = RequestContext(HttpServerRequest(.get, "/form"))
+    let token = try antiforgery.tokens(for: page)
+    let send = HttpHeaders([HttpField("Cookie", page.responseHeaders["Set-Cookie"]!.split(';')[0].toString()), HttpField(token.headerName, token.requestToken)])
+    let challenge = await (try application()).handle(HttpServerRequest(.get, "/signin"))
+    let callback = "/signin-oidc?code=c&state=" + queryValue(challenge.headers["Location"]!, "state")!
+    let back = HttpHeaders([HttpField("Cookie", cookieOf(challenge))])
+    expect((await (try application()).handle(HttpServerRequest(.post, "/send", headers: send))).status == .ok)
+    repository.isAway.withLock { $0 = true }
+    expect((await (try application()).handle(HttpServerRequest(.post, "/send", headers: send))).status == .internalServerError)
+    let answer = await (try application()).handle(HttpServerRequest(.get, callback, headers: back))
+    expect(answer.status == .serviceUnavailable && answer.headers["Set-Cookie"] == none)
 }

@@ -182,6 +182,11 @@ struct StoredSignIn {
 ///   sign-in in place of another ends that one. ASP.NET Core's
 ///   `ITicketStore`.
 ///
+/// While the key ring or the store cannot be read, whether a cookie is good
+/// is not known: the request of one is answered 503
+/// (`AuthenticationError.Unavailable`), rather than its user sent to sign in
+/// again, and the reason is logged under "Sable.Web.Authentication".
+///
 /// A cookie is sent with every request the browser makes to the site,
 /// those another site's page makes it make too: `SameSite=Lax` keeps it
 /// from a cross-site POST, and `AntiforgeryMiddleware` should still check
@@ -243,7 +248,7 @@ public final class CookieScheme: AuthenticationScheme {
             return .NoResult
         }
 
-        guard let text = try? protector.unprotect(value) else {
+        guard let text = try read(value, context) else {
             return CookieScheme.notGood
         }
 
@@ -260,7 +265,7 @@ public final class CookieScheme: AuthenticationScheme {
             }
 
             id = entry.id
-            found = try await stored(entry.id, in: kept)
+            found = try await stored(entry.id, in: kept, context)
             if found == none {
                 return .Failure(reason: "the sign-in was ended")
             }
@@ -400,11 +405,20 @@ public final class CookieScheme: AuthenticationScheme {
             return none
         }
 
-        guard let text = try? protector.unprotect(value) else {
+        guard let text = try read(value, context) else {
             return none
         }
 
         return (try? Json.decode(StoredSignIn.self, from: text))?.id
+    }
+
+    /// What the cookie holds; none if it is not one of this scheme's.
+    fn read(_ value: String, _ context: RequestContext) throws(AuthenticationError) -> String? {
+        do {
+            return try unprotected(value, by: protector)
+        } catch {
+            throw unavailable(context, name, error)
+        }
     }
 
     // What protects the sign-ins in the store: of a purpose of its own, so
@@ -413,16 +427,20 @@ public final class CookieScheme: AuthenticationScheme {
 
     /// The sign-in of the name; none if it is not there, or is not one this
     /// scheme kept.
-    fn stored(_ id: String, in store: any DistributedCache) async throws -> CookieTicket? {
-        guard let bytes = try await store.get(CookieScheme.key(id)) else {
-            return none
-        }
+    fn stored(_ id: String, in store: any DistributedCache, _ context: RequestContext) async throws(AuthenticationError) -> CookieTicket? {
+        do {
+            guard let bytes = try await store.get(CookieScheme.key(id)) else {
+                return none
+            }
 
-        guard let plain = try? storeProtector.unprotect(bytes) else {
-            return none
-        }
+            guard let text = try? String.fromUtf8(bytes), let plain = try unprotected(text, by: storeProtector) else {
+                return none
+            }
 
-        return try? Json.decode(CookieTicket.self, fromBytes: plain)
+            return try? Json.decode(CookieTicket.self, from: plain)
+        } catch {
+            throw unavailable(context, name, error)
+        }
     }
 
     /// The sign-in kept under the name: for as long as it lasts, or, if it
@@ -431,7 +449,7 @@ public final class CookieScheme: AuthenticationScheme {
         let ticket = CookieScheme.ticket(principal, properties)
         let span = properties.expiresAt!.durationSince(properties.issuedAt!)
         let expiration = slides(properties) ? CacheEntryOptions(sliding: span) : CacheEntryOptions(expiresAfter: span)
-        try await store.set(CookieScheme.key(id), try storeProtector.protect(try Json.encodeBytes(ticket)), options: expiration)
+        try await store.set(CookieScheme.key(id), try storeProtector.protect(try Json.encode(ticket)).utf8Bytes(), options: expiration)
     }
 
     fn forget(_ id: String?) async throws {

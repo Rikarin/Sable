@@ -1,6 +1,8 @@
 module Sable.Web
 
 import Sable.Concurrency
+import Sable.Crypto.DataProtection
+import Sable.Diagnostics
 import Sable.Net.Http
 import Sable.Security
 import Sable.Text
@@ -103,11 +105,17 @@ public union AuthenticationError: Error {
     /// The sign-in could not be kept: why.
     SignInFailed(reason: String)
 
+    /// The scheme cannot tell now whether the credentials are good, for a
+    /// fault of the server's (its key ring's repository, its store): the
+    /// request is answered 503, and why is in the application's log.
+    Unavailable(scheme: String)
+
     public fn description() -> String {
         return match self {
             case .UnknownScheme(let name)                 => "no authentication scheme '\(name)' is registered"
             case .NotSupported(let scheme, let operation) => "the authentication scheme '\(scheme)' does not \(operation)"
             case .SignInFailed(let reason)                => "the sign-in failed: \(reason)"
+            case .Unavailable(let scheme)                 => "the authentication scheme '\(scheme)' cannot tell now who is calling"
         }
     }
 }
@@ -487,6 +495,28 @@ extension TypedResults {
     public static fn localRedirect(_ url: String, fallback: String = "/") -> HttpResponse {
         return redirect(isLocalUrl(url) ? url : fallback)
     }
+}
+
+/// What the text protects; none where it is not one of the protector's, or
+/// was changed. `KeyStorage` alone is thrown: whether the text is good is not
+/// known then.
+fn unprotected(_ text: String, by protector: DataProtector) throws(DataProtectionError) -> String? {
+    do {
+        return try protector.unprotect(text)
+    } catch {
+        if case .KeyStorage(_) = error {
+            throw error
+        }
+
+        return none
+    }
+}
+
+/// The scheme could not read a sign-in for a fault of the server's: logged,
+/// as the client is not told why.
+fn unavailable(_ context: RequestContext, _ scheme: String, _ error: any Error) -> AuthenticationError {
+    context.logger("Sable.Web.Authentication").error("the sign-in could not be read", [field("scheme", scheme), field("error", error.description())])
+    return .Unavailable(scheme: scheme)
 }
 
 /// A clock of UTC time, of any kind, as the schemes keep it: what a token's

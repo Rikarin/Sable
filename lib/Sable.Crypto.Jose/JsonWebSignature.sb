@@ -18,7 +18,8 @@ public struct JwsSignature {
     /// The protected header in Base64url, as it was written: what is signed.
     let encodedHeader: String
 
-    /// Both headers' members, which may not share a name.
+    /// Both headers' members, which may not share a name. The signature
+    /// covers only the protected one's: anyone can have added the others.
     public var header: JoseHeader => try! protectedHeader.joined(unprotectedHeader, "a JWS")
 
     init(encodedHeader: String, unprotectedHeader: JoseHeader?, signature: U8[]) throws(JoseError) {
@@ -56,8 +57,8 @@ public struct JwsSignature {
 /// var jws = JsonWebSignature(payload: "hello".utf8.toArray())
 /// try! jws.sign(with: key, algorithm: .Hs256)
 /// let read = try! JsonWebSignature.parse(compact: try! jws.compact())
-/// _ = try! read.verify(with: key, algorithms: [.Hs256])
-/// assert(read.payload == "hello".utf8.toArray())
+/// let verified = try! read.verify(with: key, algorithms: [.Hs256])
+/// assert(verified.protectedHeader.algorithm == "HS256" && read.payload == "hello".utf8.toArray())
 /// ```
 public struct JsonWebSignature {
     /// What is signed.
@@ -246,20 +247,37 @@ public struct JsonWebSignature {
 
     /// Verifies a signature with the key, by an algorithm of those allowed:
     /// the first signature whose header names one of them and that the key
-    /// verifies, whose header it returns. Throws if none does; an algorithm
-    /// the key is not for, or a key that says it is for another, does not
-    /// verify.
-    public fn verify(with key: JsonWebKey, algorithms: JwsAlgorithm[:]) throws(JoseError) -> JoseHeader {
+    /// verifies, which it returns. Throws if none does; an algorithm the key
+    /// is not for, or a key that says it is for another, does not verify.
+    ///
+    /// What is signed is the payload and the signature's `protectedHeader`.
+    /// Its `unprotectedHeader`, which only the JSON forms have, is not: who
+    /// sends the message can write anything there, and in `header`, which
+    /// has both.
+    ///
+    /// ```sable
+    /// let key = JsonWebKey(.random(byteCount: 32))
+    /// var jws = JsonWebSignature(payload: [1])
+    /// try! jws.sign(with: key, algorithm: .Hs256)
+    /// let changed = "{\"header\":{\"role\":\"admin\"}," + (try! jws.json(flattened: true)).dropFirst(1)
+    /// let verified = try! JsonWebSignature.parse(json: changed).verify(with: key, algorithms: [.Hs256])
+    /// assert(verified.protectedHeader.json == "{\"alg\":\"HS256\"}")
+    /// assert(verified.unprotectedHeader!.json == "{\"role\":\"admin\"}")
+    /// ```
+    @discardable
+    public fn verify(with key: JsonWebKey, algorithms: JwsAlgorithm[:]) throws(JoseError) -> JwsSignature {
         return try verify(with: JsonWebKeySet([key]), algorithms: algorithms, choosing: false)
     }
 
     /// Verifies a signature with a key of the set: of the signature's
-    /// 'kid' if it has one, else any.
-    public fn verify(with keys: JsonWebKeySet, algorithms: JwsAlgorithm[:]) throws(JoseError) -> JoseHeader {
+    /// 'kid' if it has one, else any. It returns the signature, whose
+    /// protected header alone is signed.
+    @discardable
+    public fn verify(with keys: JsonWebKeySet, algorithms: JwsAlgorithm[:]) throws(JoseError) -> JwsSignature {
         return try verify(with: keys, algorithms: algorithms, choosing: true)
     }
 
-    fn verify(with keys: JsonWebKeySet, algorithms: JwsAlgorithm[:], choosing: Bool) throws(JoseError) -> JoseHeader {
+    fn verify(with keys: JsonWebKeySet, algorithms: JwsAlgorithm[:], choosing: Bool) throws(JoseError) -> JwsSignature {
         var refused: JoseError? = none
         for one in signatures {
             let header = one.header
@@ -275,7 +293,7 @@ public struct JsonWebSignature {
 
             if algorithm == .Unsecured {
                 if one.signature.isEmpty {
-                    return header
+                    return one
                 }
 
                 refused = .InvalidSignature
@@ -291,7 +309,7 @@ public struct JsonWebSignature {
             for key in candidates {
                 do {
                     if try algorithm.isValid(one.signature, for: input, key: key) {
-                        return header
+                        return one
                     }
 
                     refused = .InvalidSignature

@@ -278,13 +278,35 @@ public final class YamlNode {
     public var count: Int {
         get {
             let node = resolved
-            return node.kind == .Mapping ? node.entries.count : node.items.count
+            return node.kind == .Mapping ? node.entries.count : node.kind == .Sequence ? node.items.count : 0
         }
     }
 
     // ---- Its parts -----------------------------------------------------------
 
+    // The node to put a part into: one of the kind already, or an empty value,
+    // which becomes one. A part of any other would be kept and never written.
+    fn asCollection(_ wanted: YamlNodeKind) -> YamlNode {
+        let node = resolved
+        if node.kind != wanted {
+            precondition(node.isNull, wanted == .Mapping ? "a key set on a YamlNode that is no mapping" : "an element added to a YamlNode that is no sequence")
+            node.kind = wanted
+            node.value = ""
+            node.style = .Plain
+            node.tag = none
+            node.items = []
+            node.entries = []
+            node.keyHash = 0
+        }
+
+        return node
+    }
+
     fn indexOf(_ key: String) -> Int {
+        if kind != .Mapping {
+            return -1
+        }
+
         var i = 0
         while i < entries.count {
             if entries[i].key.text == key {
@@ -299,7 +321,15 @@ public final class YamlNode {
 
     /// The value of a mapping's key, by the key's text: none when it has
     /// none, or this is no mapping. Setting one changes it or adds it at the
-    /// end; setting none removes the entry.
+    /// end; setting none removes the entry. A null, as the empty value of
+    /// `web:`, becomes a mapping of what is set; a key set on any other
+    /// scalar, or on a sequence, ends the program.
+    ///
+    /// ```sable
+    /// let node = try! Yaml.parse("web:\n")
+    /// node["web"]!["port"] = .int(80)
+    /// assert(try! Yaml.print(node) == "web:\n  port: 80\n")
+    /// ```
     public subscript(key: String) -> YamlNode? {
         get {
             let node = resolved
@@ -307,15 +337,21 @@ public final class YamlNode {
             return i < 0 ? none : node.entries[i].value
         }
         set {
-            let node = resolved
-            let i = node.indexOf(key)
             if let value = newValue {
+                let node = asCollection(.Mapping)
+                let i = node.indexOf(key)
                 if i < 0 {
                     node.entries.append(YamlEntry(.string(key), value))
                 } else {
                     node.entries[i].value = value
                 }
-            } else if i >= 0 {
+
+                return
+            }
+
+            let node = resolved
+            let i = node.indexOf(key)
+            if i >= 0 {
                 node.remove(at: i)
             }
         }
@@ -325,18 +361,20 @@ public final class YamlNode {
     public subscript(index: Int) -> YamlNode? {
         get {
             let node = resolved
-            return index < 0 || index >= node.items.count ? none : node.items[index]
+            return node.kind != .Sequence || index < 0 || index >= node.items.count ? none : node.items[index]
         }
     }
 
-    /// An element added to a sequence.
+    /// An element added to a sequence. A null becomes a sequence of it; on
+    /// any other scalar, or a mapping, it ends the program.
     public fn append(_ item: YamlNode) {
-        resolved.items.append(item)
+        asCollection(.Sequence).items.append(item)
     }
 
-    /// An element put into a sequence at the position.
+    /// An element put into a sequence at the position, a null as `append`
+    /// has it.
     public fn insert(_ item: YamlNode, at index: Int) {
-        let node = resolved
+        let node = asCollection(.Sequence)
         var all: YamlNode[] = []
         all.append(contentsOf: node.items[0..<index])
         all.append(item)
@@ -344,9 +382,10 @@ public final class YamlNode {
         node.items = all
     }
 
-    /// An entry put into a mapping at the position.
+    /// An entry put into a mapping at the position, a null as a key set on
+    /// it has it.
     public fn insert(_ entry: YamlEntry, at index: Int) {
-        let node = resolved
+        let node = asCollection(.Mapping)
         var all: YamlEntry[] = []
         all.append(contentsOf: node.entries[0..<index])
         all.append(entry)

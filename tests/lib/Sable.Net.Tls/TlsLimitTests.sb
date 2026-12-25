@@ -1,0 +1,149 @@
+module TlsLimitTests
+
+// What the other end of a TLS connection may make this one keep and do
+// (Sable.Net.Tls): how long a handshake message may say it is, before the
+// handshake and after it. A peer that keeps to no rule is played with the
+// secrets a key log gives. Run with
+//     tools/stdlib-coverage.sh Sable.Net.Tls
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Net.Tls
+import Sable.Testing
+import TlsSupport
+
+/// The secrets of a connection, by their labels.
+@immutable
+final class Secrets: TlsKeyLogSink {
+    let all: Mutex<[String: U8[]]> = Mutex([String: U8[]]())
+
+    fn log(_ label: String, clientRandom: U8[:], secret: U8[:]) {
+        all.withLock { $0[label] = secret.toArray() }
+    }
+
+    fn secret(_ label: String) -> SymmetricKey {
+        return SymmetricKey(all.withLock { $0[label]! })
+    }
+}
+
+/// A plaintext handshake record, of as much of a message of the type as there
+/// is in the bytes, its header saying the length.
+fn begun(_ type: U8, saying length: Int, _ bytes: Int = 0) -> U8[] {
+    var record: U8[] = [22, 3, 3, U8((bytes + 4) >> 8), U8((bytes + 4) & 0xFF), type, U8(length >> 16 & 0xFF), U8(length >> 8 & 0xFF), U8(length & 0xFF)]
+    record.append(repeating: 0, count: bytes)
+    return record
+}
+
+fn testPki() -> TestPki {
+    return TestPki(key: .Ed25519(.generate()))
+}
+
+/// A client and a server of TLS 1.3 whose handshake is done, and what seals
+/// records as either.
+struct Connected {
+    var client: TlsClientConnection
+    var server: TlsServerConnection
+    var asClient: TlsRecordCipher
+    var asServer: TlsRecordCipher
+
+    init() throws {
+        let pki = testPki()
+        let secrets = Secrets()
+        var options = pki.serverOptions()
+        // No ticket, so that nothing is sealed after the handshake but by the
+        // test.
+        options.ticketKey = none
+        options.cipherSuites = [.Aes128GcmSha256]
+        options.keyLog = TlsKeyLog(secrets)
+        client = TlsClientConnection(host: "localhost", options: pki.clientOptions())
+        server = TlsServerConnection(options: options)
+        try exchange(&client, &server)
+        asClient = TlsRecordCipher(.Aes128GcmSha256, trafficSecret: secrets.secret("CLIENT_TRAFFIC_SECRET_0"))
+        asServer = TlsRecordCipher(.Aes128GcmSha256, trafficSecret: secrets.secret("SERVER_TRAFFIC_SECRET_0"))
+    }
+}
+
+@test
+fn aHandshakeMessageThatSaysItIsTooLongIsRefusedAtItsHeader() {
+    // The length was believed up to 16 MB, and the bytes kept as they came,
+    // of one who had proved nothing.
+    let pki = testPki()
+    var server = TlsServerConnection(options: pki.serverOptions())
+    let hello = expectThrows(TlsError.self) { try server.receive(begun(1, saying: 0xFF_FFFF)) }
+    expect(hello?.alert == .illegalParameter, "\(hello:?)")
+    expect(server.takeOutgoing() == [21, 3, 3, 0, 2, 2, 47])
+    var client = TlsClientConnection(host: "localhost", options: pki.clientOptions())
+    expect(expectThrows(TlsError.self) { try client.receive(begun(2, saying: 0xFF_FFFF)) }?.alert == .illegalParameter)
+    // A Certificate is no longer than another before the hellos.
+    for type in [1, 11] as U8[] {
+        var most = TlsServerConnection(options: pki.serverOptions())
+        try! most.receive(begun(type, saying: 65536))
+        var over = TlsServerConnection(options: pki.serverOptions())
+        expect(expectThrows(TlsError.self) { try over.receive(begun(type, saying: 65537)) }?.alert == .illegalParameter)
+    }
+}
+
+@test
+fn aCertificateMessageIsTakenAsLongAsTheOptionsSay() throws {
+    let pki = testPki()
+    expect(pki.clientOptions().maxCertificateMessageSize == 262_144 && pki.serverOptions().maxCertificateMessageSize == 262_144)
+    var chain = [pki.leaf]
+    while chain.count * pki.root.der.count < 300_000 {
+        chain.append(pki.root)
+    }
+
+    let serverOptions = TlsServerOptions(certificateChain: chain, privateKey: pki.key)
+    var options = TlsClientOptions(trust: .Pinned([pki.leaf]))
+    var server = TlsServerConnection(options: serverOptions)
+    var client = TlsClientConnection(host: "localhost", options: options)
+    expect(expectThrows(TlsError.self) { try exchange(&client, &server) }?.alert == .illegalParameter)
+
+    options.maxCertificateMessageSize = 1 << 20
+    server = TlsServerConnection(options: serverOptions)
+    client = TlsClientConnection(host: "localhost", options: options)
+    try exchange(&client, &server)
+    expect(client.isHandshakeComplete && client.peerCertificates.count == chain.count)
+}
+
+@test
+fn aClientsCertificateMessageIsTakenAsLongAsTheServersOptionsSay() throws {
+    let pki = testPki()
+    var options = pki.clientOptions()
+    options.certificateChain = [pki.clientCertificate("alice", key: pki.key)]
+    options.privateKey = pki.key
+    for (most, isTaken) in [(100, false), (262_144, true)] {
+        var serverOptions = pki.verifyingServerOptions()
+        serverOptions.maxCertificateMessageSize = most
+        var server = TlsServerConnection(options: serverOptions)
+        var client = TlsClientConnection(host: "localhost", options: options)
+        if isTaken {
+            try exchange(&client, &server)
+        } else {
+            expect(expectThrows(TlsError.self) { try exchange(&client, &server) }?.alert == .illegalParameter)
+        }
+
+        expect(server.isHandshakeComplete == isTaken)
+    }
+}
+
+@test
+fn aMessageAfterTheHandshakeIsShort() throws {
+    // What a record holds, but for a server's ticket.
+    var ends = try Connected()
+    let update: U8[] = [24, 0, 0x40, 1]
+    let atServer = try ends.asClient.seal(update, type: .Handshake)
+    expect(expectThrows(TlsError.self) { try ends.server.receive(atServer) }?.alert == .illegalParameter)
+    let atClient = try ends.asServer.seal(update, type: .Handshake)
+    expect(expectThrows(TlsError.self) { try ends.client.receive(atClient) }?.alert == .illegalParameter)
+
+    for (last, isTaken) in [(0, true), (1, false)] as (U8, Bool)[] {
+        ends = try Connected()
+        let ticket = try ends.asServer.seal([4, 1, 0, last], type: .Handshake)
+        if isTaken {
+            try ends.client.receive(ticket)
+        } else {
+            expect(expectThrows(TlsError.self) { try ends.client.receive(ticket) }?.alert == .illegalParameter)
+        }
+    }
+}

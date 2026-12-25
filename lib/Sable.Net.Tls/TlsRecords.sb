@@ -37,10 +37,31 @@ struct TlsRecords: Sendable {
     var isPeerClosed = false
     var isClosedForWriting = false
 
+    /// The longest Certificate taken, once the hellos have been exchanged:
+    /// the options' of an end that takes any.
+    var maxCertificateSize: Int = TlsRecords.maxMessageSize
+
     /// The handshake carried by QUIC, if it is: no records then.
     var quic: TlsQuic? = none
 
     init() { }
+
+    /// The longest handshake message taken but for a Certificate, 64 KiB as
+    /// Go's crypto/tls takes, and the longest after the handshake but for a
+    /// ticket: a record's.
+    static var maxMessageSize: Int => 65536
+    static var maxLateMessageSize: Int => TlsRecordCipher.maximumContentByteCount
+
+    /// The longest message of the type taken now. Its length is what the
+    /// other end says, who has proved nothing yet: what is over the limit is
+    /// refused at its header, not gathered.
+    fn sizeLimit(_ type: U8) -> Int {
+        if isConnected {
+            return type == 4 ? TlsRecords.maxMessageSize : TlsRecords.maxLateMessageSize
+        }
+
+        return type == 11 && suite != none ? maxCertificateSize : TlsRecords.maxMessageSize
+    }
 
     /// The records queued, taken. With none, the room kept (reuseOutgoing)
     /// stays where it is: a flush that looks again after sending finds none,
@@ -118,6 +139,10 @@ struct TlsRecords: Sendable {
         while true {
             if handshakeBytes.count >= 4 {
                 let length = Int(handshakeBytes[1]) << 16 | Int(handshakeBytes[2]) << 8 | Int(handshakeBytes[3])
+                if length > sizeLimit(handshakeBytes[0]) {
+                    throw .Failed(.illegalParameter, reason: "a handshake message of type \(handshakeBytes[0]) and \(length) bytes, more than the \(sizeLimit(handshakeBytes[0])) taken")
+                }
+
                 if handshakeBytes.count >= 4 + length {
                     let message = handshakeBytes[0..<4 + length].toArray()
                     if handshakeBytes.count == 4 + length {

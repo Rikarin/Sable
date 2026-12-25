@@ -106,6 +106,32 @@ Header layout (64-bit):
 16 bytes. Swift's is 16. .NET's is 16 (sync block + MT pointer). This is the
 price of identity and it is not negotiable if you want reflection and weak refs.
 
+**`Self` in a static function** of a class that is not `final` is the class
+the function is called through. There is no object to ask, so a static
+function, or a static property only read, whose result or body says `Self` is
+compiled for each class it is called on, as a generic function is for each
+type: in it, in its closures and in its local functions `Self.self` is that
+class and `Self()` makes one of it, which needs a `required` initializer
+(S3045), as a subclass need not have any other. So is `Self` in what it gives a
+closure it takes, `(Self.Type) -> String`; anywhere else in its parameters
+`Self` is the class it is declared in.
+
+```sable
+open class Shape {
+    public required init() { }
+    static fn title() -> String => "\(Self.self)"
+    static fn shout() -> String => Self.title() + "!"
+}
+
+class Round: Shape { }
+Round.title()   // Round: also through a `T.Type`, and as a protocol's requirement
+Round.shout()   // Round!
+```
+
+A static function that says `Self` nowhere is compiled once, for the class it
+is declared in, and what it calls by a bare name is that class's: `Self.title()`
+rather than `title()` hands on the class it was called through.
+
 ---
 
 ## 2.2 Automatic reference counting

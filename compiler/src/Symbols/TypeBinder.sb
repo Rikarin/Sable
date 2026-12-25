@@ -2426,12 +2426,12 @@ public final class TypeBinder {
     }
 
     /// The 'dynamicSelf' of the class code is in, where 'Self' is that there:
-    /// in a member whose result says it.
+    /// in a member whose result says it, or a static one whose body does.
     static fn dynamicSelf(_ context: Symbol) -> TypeParameterSymbol? {
         let member = TypeBinder.memberAround(context)
         if let property = member as? FieldSymbol {
             let owner = (property.containingSymbol as? ExtensionSymbol)?.extendedType ?? property.containingSymbol as? NamedTypeSymbol
-            guard property.isComputed, let own = owner?.dynamicSelf, TypeSubstitution.mentions(property.type, own) else {
+            guard property.isComputed, let own = owner?.dynamicSelf, property.saysSelf || TypeSubstitution.mentions(property.type, own) else {
                 return none
             }
 
@@ -2443,8 +2443,10 @@ public final class TypeBinder {
 
     /// 'Self' written in a class that is not 'final': its 'dynamicSelf' in
     /// the result of a method, or of a property or subscript only read, and
-    /// in the body of a member with such a result. None anywhere else, as in
-    /// a parameter, where any object of the class may come: the class.
+    /// in the body of a member with such a result, or of a static one, and in
+    /// what a static one that says it gives a closure it takes. None anywhere
+    /// else, as in a parameter, where any object of the class may come: the
+    /// class.
     static fn dynamicSelf(_ written: SelfTypeSyntax, _ enclosing: NamedTypeSymbol, _ context: Symbol) -> TypeParameterSymbol? {
         guard let own = enclosing.dynamicSelf, let member = TypeBinder.memberAround(context), let declaration = member.declarations.first else {
             return none
@@ -2459,10 +2461,25 @@ public final class TypeBinder {
             at = Compilation.syntaxParent(qualified.node)
         }
 
+        var within: SyntaxNode? = none
         while let around = at,
             OptionalTypeSyntax.cast(around) != none || FixedSizeArrayTypeSyntax.cast(around) != none || SliceTypeSyntax.cast(around) != none
             || ParenthesizedTypeSyntax.cast(around) != none || TupleTypeSyntax.cast(around) != none || TupleTypeElementSyntax.cast(around) != none {
+            within = around
             at = Compilation.syntaxParent(around)
+        }
+
+        // '(Self.Type) -> Int' of 'static fn asked(_ count: …)', which its
+        // body calls with its Self (#3028).
+        if let closure = at.flatMap({ FunctionTypeSyntax.cast($0) }), let taken = within, closure.parameters.node == taken, let function = member as? FunctionSymbol, function.saysSelf {
+            var around = Compilation.syntaxParent(closure.node)
+            while let wrapper = around, OptionalTypeSyntax.cast(wrapper) != none || ParenthesizedTypeSyntax.cast(wrapper) != none || AttributedTypeSyntax.cast(wrapper) != none {
+                around = Compilation.syntaxParent(wrapper)
+            }
+
+            if let parameter = around, ParameterSyntax.cast(parameter) != none {
+                return own
+            }
         }
 
         if let around = at, let holder = Compilation.syntaxParent(around) {

@@ -230,6 +230,7 @@ public struct ConformanceChecker {
         ConformanceChecker.checkInheritedConditions(type, diagnostics, ConformanceChecker.hasBuiltins(type, core), program)
         ConformanceChecker.checkInheritance(type, diagnostics)
         ConformanceChecker.checkOverrides(type, diagnostics)
+        ConformanceChecker.checkLeftAbstract(type, diagnostics)
         ConformanceChecker.checkRequiredInitializers(type, diagnostics)
         ConformanceChecker.checkExplicitImplementations(type, diagnostics)
     }
@@ -622,6 +623,44 @@ public struct ConformanceChecker {
     /// 'Drawable.render'; a subscript by its indices, 'subscript(row: Int)'.
     static fn memberName(_ function: FunctionSymbol) -> String {
         return function.functionKind == .Subscript ? Binder.signature(function) : function.writtenName
+    }
+
+    /// A class that is not 'abstract' gives every member its base classes
+    /// leave to it: a call would find no code (#2650).
+    static fn checkLeftAbstract(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        guard type.typeKind == .Class, !type.isAbstract else {
+            return
+        }
+
+        var given = Set<Symbol>()
+        var at: NamedTypeSymbol? = type.originalDefinition
+        while let current = at {
+            for member in current.members {
+                if member.isAbstractMember && current !== type.originalDefinition && !given.contains(member) {
+                    let name = (member as? FunctionSymbol).map({ ConformanceChecker.memberName($0) }) ?? member.name
+                    ConformanceChecker.report(
+                        diagnostics,
+                        .ERR_AbstractMemberLeftOut,
+                        type,
+                        "'\(type.name)' leaves out '\(current.name).\(name)', which is 'abstract': override it, or make '\(type.name)' 'abstract' too",
+                        member.declaredHere("declared 'abstract' here")
+                    )
+                }
+
+                guard (member as? FunctionSymbol)?.isOverride ?? (member as? FieldSymbol)?.isOverride ?? false else {
+                    continue
+                }
+
+                // One that overrides nothing was reported: it was meant for one of these.
+                guard let replaced = ConformanceChecker.overridden(current, member) else {
+                    return
+                }
+
+                given.insert(replaced)
+            }
+
+            at = current.baseTypes.compactMap({ $0 as? NamedTypeSymbol }).first(where: { $0.typeKind == .Class })?.originalDefinition
+        }
     }
 
     /// 'override' is required where a member replaces a base one, and

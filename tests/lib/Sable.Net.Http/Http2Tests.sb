@@ -2071,3 +2071,55 @@ fn aListOfBytesThatAreNotUtf8IsAsLongAsItWasSent() throws {
     field.append(repeating: 0xE9, count: 100)
     expect(try decoder.decode(field).count == 1)
 }
+
+/// The field as a literal of a literal name, never to be indexed.
+fn neverIndexed(_ name: String, _ value: String) -> U8[] {
+    var encoder = HpackEncoder()
+    var literal = encoder.encode(HttpHeaders([HttpField(name, value)]))
+    literal[0] = 0x10
+    return literal
+}
+
+// A secret put in the connection's table could be guessed by whoever can
+// send requests on it (RFC 7541 §7.1, #4485).
+@test
+fn aFieldNamedAsSecretIsInNoHpackTable() throws {
+    var encoder = HpackEncoder()
+    var decoder = HpackDecoder()
+    let fields = HttpHeaders([HttpField("x-api-key", "s3cret"), HttpField(":path", "/")])
+    for _ in 0..<3 {
+        let block = encoder.encode(fields, secret: ["X-Tenant", "X-API-Key"])
+        expect(block.starts(with: neverIndexed("x-api-key", "s3cret")) && block.last == 0x84)
+        expect(try decoder.decode(block) == fields && decoder.tableSize == 0)
+    }
+
+    // One the static table has whole is a literal too, its name by index; and
+    // so is one a request that did not say so put in the table.
+    expect(encoder.encode(HttpHeaders([HttpField("accept-encoding", "gzip, deflate")]), secret: ["accept-encoding"])[..<2] == [0x1F, 0x01])
+    _ = encoder.encode(fields)
+    let after = encoder.encode(fields, secret: ["x-api-key"])
+    expect(after[..<2] == [0x1F, 0x2F])
+}
+
+@test
+fn aSecretFieldIsSentNeverIndexedOverHttp2() async throws {
+    let listener = listen()
+    let seen = Channel<Http2Frame>()
+    let server = Task.spawn { await telling(listener, Http2Settings(), seen) }
+    let connections = directHandler()
+    let client = HttpClient(connections, secretHeaders: ["X-Tenant"])
+    for _ in 0..<3 {
+        var request = priorKnowledge(.get, base(listener) + "/fast")
+        request.headers.add("X-Api-Key", "s3cret")
+        request.headers.add("X-Tenant", "t-42")
+        request.secretHeaders = ["X-Api-Key"]
+        expect(try await client.send(request).status == .ok)
+        let block = (await next(.headers, seen)).payload
+        expect(block.firstRange(of: neverIndexed("x-api-key", "s3cret")) != none)
+        expect(block.firstRange(of: neverIndexed("x-tenant", "t-42")) != none)
+    }
+
+    connections.closeConnections()
+    listener.close()
+    await server.value
+}

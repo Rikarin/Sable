@@ -813,10 +813,11 @@ fn writeReply(_ request: Http3Incoming, _ reply: Reply, hints: Bool, _ qpack: Ht
 }
 
 /// The sizes of the sections of the client's, and of the server's, in
-/// order.
+/// order, and the client's sections themselves.
 @immutable
 final class Http3Sizes {
     let all: Mutex<(Int[], Int[])> = Mutex((Int[](), Int[]()))
+    let sections: Mutex<U8[][]> = Mutex(U8[][]())
 
     init() { }
 }
@@ -860,6 +861,7 @@ final class Http3ServerQpack {
 
     fn decode(_ section: U8[], _ stream: Int) async -> HttpHeaders? {
         sizes.all.withLock { $0.0.append(section.count) }
+        sizes.sections.withLock { $0.append(section) }
         let (fields, reply) = state.withLock { (all: inout (QpackEncoder, QpackDecoder)) in
             let fields = try? all.1.decode(section, stream: stream)
             return (fields, all.1.takeInstructions())
@@ -3102,4 +3104,68 @@ fn aRequestThatWaitsForAStreamGoesToANewConnectionAtAGoaway() async throws {
     connections.closeConnections()
     await server.value
     listener.close()
+}
+
+/// The field as a literal line of a literal name, never to be indexed.
+fn neverIndexedLine(_ name: String, _ value: String) -> U8[] {
+    var encoder = QpackEncoder()
+    var line = encoder.encode(fieldsOf([(name, value)]))[2...].toArray()
+    line[0] |= 0x10
+    return line
+}
+
+// A secret put in the connection's table could be guessed by whoever can
+// send requests on it (RFC 9204 §7.1, #4485).
+@test
+fn aFieldNamedAsSecretIsInNoQpackTable() throws {
+    var encoder = QpackEncoder()
+    encoder.useDynamicTable(capacity: 1024, maximum: 4096)
+    _ = encoder.takeInstructions()
+    let fields = fieldsOf([("x-api-key", "s3cret"), (":path", "/")])
+    for stream in 0..<3 {
+        let section = encoder.encode(fields, stream: stream * 4, secret: ["X-Tenant", "X-API-Key"])
+        // No index, N, Huffman, and seven bytes of name.
+        expect(section[..<3] == [0x00, 0x00, 0x3F] && section[2...].starts(with: neverIndexedLine("x-api-key", "s3cret")))
+        expect(encoder.takeInstructions().isEmpty)
+    }
+
+    // Its name by the static table's index, its value never, though the table
+    // has it.
+    expect(encoder.encode(fieldsOf([("accept", "*/*")]), secret: ["accept"])[2] == 0x7F)
+    // Inserted by a request that did not say so, its name alone is used.
+    var decoder = QpackDecoder(maxTableCapacity: 4096)
+    var known = QpackEncoder()
+    known.useDynamicTable(capacity: 1024, maximum: 4096)
+    _ = known.encode(fields)
+    try decoder.receive(instructions: known.takeInstructions())
+    try known.receive(instructions: decoder.takeInstructions())
+    let section = known.encode(fields, stream: 4, secret: ["x-api-key"])
+    expect(section[2] == 0x60)
+    expect(try decoder.decode(section, stream: 4) == fields)
+}
+
+@test
+fn aSecretFieldIsSentNeverIndexedOverHttp3() async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    var script = Http3Script()
+    script.dynamic = true
+    let sizes = script.sizes
+    let scripted = script
+    let server = Task.spawn { await serveHttp3(listener, scripted) { request in Reply(.ok, text: request.fields["x-api-key"] ?? "") } }
+    let connections = http3Handler(pki)
+    let client = HttpClient(connections, secretHeaders: ["X-Api-Key"])
+    for _ in 0..<4 {
+        var request = http3Request(.get, "https://localhost:\(listener.localAddress.port)/")
+        request.headers.add("X-Api-Key", "s3cret")
+        let response = try await client.send(request)
+        expect(try await response.body.text() == "s3cret")
+    }
+
+    connections.closeConnections()
+    expect(await server.value == 4)
+    listener.close()
+    let line = neverIndexedLine("x-api-key", "s3cret")
+    let sections = sizes.sections.withLock { $0 }
+    expect(sections.count == 4 && sections.allSatisfy { $0.firstRange(of: line) != none })
 }

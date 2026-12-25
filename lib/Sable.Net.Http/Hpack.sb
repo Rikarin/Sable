@@ -228,9 +228,10 @@ public struct Hpack {
 
 /// Header fields made a header block, for HTTP/2's HEADERS frames: a field
 /// of the static table by its index, any other literal, its name by index
-/// where the table has it; added to the dynamic table, unless it is one
-/// never to be (`authorization`, `cookie`, `set-cookie`) or the table is
-/// too small for it. Strings are Huffman-coded where that is shorter.
+/// where the table has it; added to the dynamic table, unless it is a secret
+/// (`authorization`, `cookie`, `set-cookie`, `proxy-authorization` and those
+/// named so), sent as one no table may have, or the table is too small for
+/// it. Strings are Huffman-coded where that is shorter.
 ///
 /// ```sable
 /// var encoder = HpackEncoder()
@@ -268,8 +269,18 @@ public struct HpackEncoder {
     }
 
     /// The fields as a header block. Names are sent as they are: HTTP/2's
-    /// must be in lower case.
-    public mutating fn encode(_ fields: HttpHeaders) -> U8[] {
+    /// must be in lower case. Those named `secret`, whatever the case, are
+    /// never put in a table, here or by a proxy, where one who can send
+    /// requests of their own on the connection could guess them by the
+    /// blocks' lengths (RFC 7541 §7.1).
+    ///
+    /// ```sable
+    /// var encoder = HpackEncoder()
+    /// let fields = HttpHeaders([HttpField("x-api-key", "s3cret")])
+    /// let first = encoder.encode(fields, secret: ["X-Api-Key"])
+    /// assert(first[0] == 0x10 && encoder.encode(fields, secret: ["X-Api-Key"]) == first)
+    /// ```
+    public mutating fn encode(_ fields: HttpHeaders, secret: String[] = []) -> U8[] {
         var sink: U8[] = []
         if let least = smallestSize {
             if least < table.maxSize {
@@ -281,17 +292,17 @@ public struct HpackEncoder {
         }
 
         for field in fields {
-            encodeField(&sink, field)
+            encodeField(&sink, field, isSecret: HttpHeaders.isSecret(field.name, named: secret))
         }
 
         return sink
     }
 
-    mutating fn encodeField(_ sink: inout U8[], _ field: HttpField) {
+    mutating fn encodeField(_ sink: inout U8[], _ field: HttpField, isSecret: Bool) {
         var nameIndex = 0
         for i in 0..<61 {
             if hpackStaticNames[i] == field.name {
-                if hpackStaticValues[i] == field.value {
+                if !isSecret && hpackStaticValues[i] == field.value {
                     hpackAppendInteger(&sink, i + 1, bits: 7, first: 0x80)
                     return
                 }
@@ -306,7 +317,7 @@ public struct HpackEncoder {
             // Looked at in place: a copy of each entry would retain its text.
             let at = table.entries.count - 1 - i
             if table.entries[at].field.name == field.name {
-                if table.entries[at].field.value == field.value {
+                if !isSecret && table.entries[at].field.value == field.value {
                     hpackAppendInteger(&sink, 62 + i, bits: 7, first: 0x80)
                     return
                 }
@@ -317,10 +328,9 @@ public struct HpackEncoder {
             }
         }
 
-        let sensitive = field.name == "authorization" || field.name == "cookie" || field.name == "set-cookie" || field.name == "proxy-authorization"
         let entry = HeaderEntry(field)
-        let indexed = !sensitive && entry.size <= table.maxSize / 2
-        if sensitive {
+        let indexed = !isSecret && entry.size <= table.maxSize / 2
+        if isSecret {
             hpackAppendInteger(&sink, nameIndex, bits: 4, first: 0x10)
         } else if indexed {
             hpackAppendInteger(&sink, nameIndex, bits: 6, first: 0x40)

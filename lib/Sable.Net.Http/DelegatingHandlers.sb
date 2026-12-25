@@ -369,8 +369,7 @@ public struct HttpLoggingOptions: Sendable {
 
     /// Whether the field is logged as it is, of the list.
     public fn shows(_ name: String, in list: String[:]) -> Bool {
-        let lowered = name.asciiLowercased()
-        if lowered == "authorization" || lowered == "cookie" || lowered == "set-cookie" || lowered == "proxy-authorization" {
+        if HttpHeaders.isSecret(name, named: []) {
             return false
         }
 
@@ -384,15 +383,17 @@ public struct HttpLoggingOptions: Sendable {
     }
 
     /// The fields of the headers, each named by the prefix and its name,
-    /// its value or "[Redacted]".
-    public fn fields(of headers: HttpHeaders, named label: String, showing list: String[:]) -> Field[] {
+    /// its value or "[Redacted]", which those named `secret` are whatever the
+    /// list says.
+    public fn fields(of headers: HttpHeaders, named label: String, showing list: String[:], secret: String[] = []) -> Field[] {
         var all: Field[] = []
         if !logHeaders {
             return all
         }
 
         for header in headers {
-            all.append(field("\(label).\(header.name.asciiLowercased())", shows(header.name, in: list) ? shown(header) : "[Redacted]"))
+            let isShown = shows(header.name, in: list) && !HttpHeaders.isSecret(header.name, named: secret)
+            all.append(field("\(label).\(header.name.asciiLowercased())", isShown ? shown(header) : "[Redacted]"))
         }
 
         return all
@@ -432,7 +433,9 @@ public struct HttpLoggingOptions: Sendable {
 
 /// A handler that logs a record of each request once it is answered:
 /// method, URL (its query only if the options say), status, how long it
-/// took, and the fields the options show, others redacted. .NET's
+/// took, and the fields the options show, others redacted, and so are those
+/// the request names as secret (`HttpRequest.secretHeaders`), in the response
+/// too. .NET's
 /// `LoggingHttpMessageHandler` with header redaction. A request that
 /// throws is logged at `Error`, and goes on throwing.
 ///
@@ -478,7 +481,7 @@ public final class HttpLoggingHandler: HttpHandler {
         let url = request.url
         let shown = url.protocolText + "//" + url.hostAndPort + url.path + (options.logQuery ? url.search : "")
         var fields = [field("method", request.method.name), field("url", shown)]
-        fields.append(contentsOf: options.fields(of: request.headers, named: "request", showing: options.requestHeaders))
+        fields.append(contentsOf: options.fields(of: request.headers, named: "request", showing: options.requestHeaders, secret: request.secretHeaders))
         var response = HttpResponse(.internalServerError)
         do {
             response = try await inner.send(request)
@@ -490,7 +493,7 @@ public final class HttpLoggingHandler: HttpHandler {
         }
 
         fields.append(field("status", response.status.code))
-        fields.append(contentsOf: options.fields(of: response.headers, named: "response", showing: options.responseHeaders))
+        fields.append(contentsOf: options.fields(of: response.headers, named: "response", showing: options.responseHeaders, secret: request.secretHeaders))
         fields.append(field("duration", "\((clock.elapsed() - start).inMilliseconds)ms"))
         write(options.level, fields)
         return response

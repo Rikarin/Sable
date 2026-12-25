@@ -86,7 +86,7 @@ static PlatformFile file_open(const char *name, int flags, int permissions, File
 
     // POSIX opens a directory for reading: it is not a file to read.
     struct stat info;
-    if (fstat(fd, &info) == 0 && S_ISDIR(info.st_mode)) {
+    if (!(flags & FILE_DIRECTORY) && fstat(fd, &info) == 0 && S_ISDIR(info.st_mode)) {
         close(fd);
         error->kind = FILE_ERROR_IS_DIRECTORY;
         error->code = EISDIR;

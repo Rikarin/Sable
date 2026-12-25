@@ -2404,6 +2404,20 @@ static bool handle_set_length(HANDLE file, int64_t length, bool opening) {
 
 static PlatformFile file_open(const char *name, int flags, int permissions, FileError *error) {
     (void)permissions;
+    if (flags & FILE_DIRECTORY) {
+        // FlushFileBuffers wants a handle that may write.
+        wchar_t *directory = to_wide_path(name);
+        HANDLE opened = CreateFileW(directory, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        free(directory);
+        if (opened == INVALID_HANDLE_VALUE) {
+            file_failed(error);
+            return -1;
+        }
+
+        return (PlatformFile)(intptr_t)opened;
+    }
+
     DWORD access = 0;
     if (flags & FILE_READ) {
         access |= GENERIC_READ;

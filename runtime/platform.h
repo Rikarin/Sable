@@ -708,6 +708,8 @@ enum {
     FILE_CREATE = 8,
     FILE_CREATE_NEW = 16,
     FILE_TRUNCATE = 32,
+    // A directory, opened for its names to be synced and nothing else.
+    FILE_DIRECTORY = 64,
 };
 
 // Why a file call failed: IoError's cases, by number.

@@ -16,12 +16,12 @@ import Sable.IO
 ///
 /// ```sable
 /// struct Documents: KeyRepository {
-///     let stored = Mutex<U8[][]>([])
-///     fn documents() throws -> U8[][] {
+///     let stored = Mutex<KeyDocument[]>([])
+///     fn documents() throws -> KeyDocument[] {
 ///         return stored.withLock { $0 }
 ///     }
 ///     fn store(_ document: U8[:], name: String) throws {
-///         stored.withLock { $0.append(document.toArray()) }
+///         stored.withLock { $0.append(KeyDocument(name: name, bytes: document.toArray())) }
 ///     }
 /// }
 /// let documents = Documents()
@@ -30,19 +30,45 @@ import Sable.IO
 /// assert(try! documents.documents().count == 1)
 /// ```
 public protocol KeyRepository: Sendable {
-    /// Every document stored, in any order.
-    fn documents() throws -> U8[][]
+    /// Every document stored, in any order. Where one is there and cannot be
+    /// read it throws, rather than leave it out: it may be a revocation.
+    fn documents() throws -> KeyDocument[]
 
     /// Keeps the document, which no other has the name of: a name of
-    /// letters, digits and '-'.
+    /// letters, digits and '-'. Once this returns, the document should
+    /// outlast a power failure: what a lost key protected cannot be read
+    /// again, and a key whose revocation is lost is good again.
     fn store(_ document: U8[:], name: String) throws
+}
+
+/// A document of a `KeyRepository`: what the ring stored, and the name it
+/// gave it, "key-" or "revocation-" and an id.
+///
+/// ```sable
+/// let files = InMemoryFileSystem()
+/// let repository = DirectoryKeyRepository("keys", files: files)
+/// let key = try! KeyRing(repository: repository).defaultKey()
+/// assert(try! repository.documents()[0].name == "key-\(key.id)")
+/// ```
+public struct KeyDocument: Sendable {
+    /// The name it was stored under.
+    public let name: String
+
+    /// What was stored.
+    public let bytes: U8[]
+
+    public init(name: String, bytes: U8[]) {
+        self.name = name
+        self.bytes = bytes
+    }
 }
 
 /// A key repository of a directory's files, one a document, named
 /// `<name>.json`: what several processes of one machine, or of a shared
 /// volume, share. The directory is made as the first document is stored.
-/// Each file is written whole under another name and then renamed, so that
-/// a ring that reads meanwhile sees all of it or nothing.
+/// Each file is put in its place whole (`FileSystem.replaceBytes`), so that a
+/// ring that reads meanwhile sees all of it or nothing, and on disk it is
+/// there after a power failure too.
 ///
 /// Keys are kept as they are, readable by whoever reads the files, unless
 /// the ring encrypts them (`KeyRingOptions.keyEncryptor`). On Unix each file
@@ -74,15 +100,19 @@ public struct DirectoryKeyRepository: KeyRepository {
         self.files = files
     }
 
-    public fn documents() throws -> U8[][] {
-        var found: U8[][] = []
+    public fn documents() throws -> KeyDocument[] {
+        var found: KeyDocument[] = []
         if !files.directoryExists(directory) {
             return found
         }
 
         for name in try files.list(directory) {
             if name.hasSuffix(".json") {
-                found.append(try files.readBytes(directory.appending(name)))
+                do {
+                    found.append(KeyDocument(name: name.dropLast(".json".count).toString(), bytes: try files.readBytes(directory.appending(name))))
+                } catch .NotFound(_) {
+                    // Deleted since it was listed.
+                }
             }
         }
 
@@ -91,8 +121,6 @@ public struct DirectoryKeyRepository: KeyRepository {
 
     public fn store(_ document: U8[:], name: String) throws {
         try files.createDirectory(directory, recursive: true, permissions: FilePermissions(mode: 0o700))
-        let partial = directory.appending(name + ".partial")
-        try files.writeBytes(partial, document, permissions: FilePermissions(mode: 0o600))
-        try files.rename(from: partial, to: directory.appending(name + ".json"), overwrite: true)
+        try files.replaceBytes(directory.appending(name + ".json"), document, permissions: FilePermissions(mode: 0o600))
     }
 }

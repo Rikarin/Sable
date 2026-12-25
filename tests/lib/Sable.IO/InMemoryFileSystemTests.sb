@@ -4,6 +4,7 @@ module InMemoryFileSystemTests
 // answer alike. Run with
 //     tools/stdlib-coverage.sh Sable.IO
 
+import Sable.Concurrency
 import Sable.IO
 import Sable.Testing
 import Sable.Text
@@ -165,4 +166,93 @@ fn filesAProgramCarriesAreUnderTheirRoot() throws {
     expect(files.paths == ["/wwwroot", "/wwwroot/css", "/wwwroot/css/site.css", "/wwwroot/logo.png"])
     let bare = InMemoryFileSystem(embedded: [(path: "a/b.txt", bytes: [0x41])])
     expect(try bare.read("a/b.txt") == "A")
+}
+
+// A file system that says nothing of its own but what it must.
+struct Plain: FileSystem {
+    let files: InMemoryFileSystem
+
+    fn readBytes(_ path: some PathLike) throws(IoError) -> U8[] => try files.readBytes(path)
+
+    fn writeBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try files.writeBytes(path, bytes)
+    }
+
+    fn writeBytes(_ path: some PathLike, _ bytes: U8[:], permissions: FilePermissions) throws(IoError) {
+        try files.writeBytes(path, bytes, permissions: permissions)
+    }
+
+    fn appendBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try files.appendBytes(path, bytes)
+    }
+
+    fn metadata(_ path: some PathLike, followLinks: Bool) throws(IoError) -> FileMetadata => try files.metadata(path, followLinks: followLinks)
+
+    fn createDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try files.createDirectory(path, recursive: recursive)
+    }
+
+    fn list(_ path: some PathLike) throws(IoError) -> String[] => try files.list(path)
+
+    fn removeFile(_ path: some PathLike) throws(IoError) {
+        try files.removeFile(path)
+    }
+
+    fn removeDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try files.removeDirectory(path, recursive: recursive)
+    }
+
+    fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try files.rename(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try files.copy(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn watch(_ filter: String) throws(IoError) -> CancellationToken => try files.watch(filter)
+}
+
+// The new file in the old one's place, whole, and nothing left beside it
+// (#3567).
+@test
+fn aFileIsReplacedWhole() throws {
+    let temp = try Temp.directory()
+    let root = temp.path.string!
+    let memory = InMemoryFileSystem()
+    try memory.createDirectory("/x")
+    let under = InMemoryFileSystem()
+    try under.createDirectory("/x")
+    let plain = InMemoryFileSystem()
+    try plain.createDirectory("/x")
+    let all: ((any FileSystem), String)[] = [(memory, "/x"), (DiskFileSystem(), root), (CompositeFileSystem([under, memory]), "/x"), (Plain(files: plain), "/x")]
+    for (files, directory) in all {
+        let path = directory + "/state"
+        try files.replaceBytes(path, "one".utf8Bytes(), permissions: FilePermissions(mode: 0o600))
+        expect(try files.read(path) == "one")
+        try files.replaceBytes(path, "two!".utf8Bytes(), permissions: FilePermissions(mode: 0o640))
+        expect(try files.read(path) == "two!")
+        if Platform.operatingSystem != .Windows && Platform.operatingSystem != .Wasi || !(files is DiskFileSystem) {
+            expect((try files.metadata(path)).permissions.mode == 0o640)
+        }
+
+        assertEqual(try files.list(directory), ["state"])
+        // What cannot be replaced is left, and so is nothing of the new.
+        try files.createDirectory(directory + "/taken")
+        expectThrows(IoError.self) { try files.replaceBytes(directory + "/taken", [1], permissions: FilePermissions(mode: 0o600)) }
+        expect(files.directoryExists(directory + "/taken"))
+        assertEqual(try files.list(directory), ["state", "taken"])
+        try files.removeDirectory(directory + "/taken")
+        expectThrows(IoError.self) { try files.replaceBytes(directory + "/none/state", [1], permissions: FilePermissions(mode: 0o600)) }
+    }
+
+    assertEqual(try memory.read("/x/state"), "two!", "a composite writes to its first layer")
+    // A name alone is of the working directory.
+    let name = "sable-replaced-example.txt"
+    try File.replaceBytes(name, [1, 2])
+    defer {
+        try? File.remove(name)
+    }
+
+    expect(try File.readBytes(name) == [1, 2])
 }

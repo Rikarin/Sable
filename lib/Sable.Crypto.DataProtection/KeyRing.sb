@@ -71,7 +71,7 @@ public final class KeyRing: Sendable {
     /// Every key of the ring, revoked or not, by their activation.
     public fn keys() throws(DataProtectionError) -> DataProtectionKey[] {
         let now = clock.now()
-        return try state.withLock { (state: inout KeyRingState) throws(DataProtectionError) in
+        return try withState { (state: inout KeyRingState) throws(DataProtectionError) in
             if state.isStale(at: now) {
                 try self.reload(&state, at: now)
             }
@@ -86,7 +86,7 @@ public final class KeyRing: Sendable {
     /// one activated last. A key is made first where the options say.
     public fn defaultKey() throws(DataProtectionError) -> DataProtectionKey {
         let now = clock.now()
-        return try state.withLock { (state: inout KeyRingState) throws(DataProtectionError) in
+        return try withState { (state: inout KeyRingState) throws(DataProtectionError) in
             if state.isStale(at: now) {
                 try self.reload(&state, at: now)
             }
@@ -131,7 +131,7 @@ public final class KeyRing: Sendable {
             throw .KeyStorage(reason: "a key expires after it is activated: \(from) is not before \(until)")
         }
 
-        return try state.withLock { (state: inout KeyRingState) throws(DataProtectionError) in
+        return try withState { (state: inout KeyRingState) throws(DataProtectionError) in
             if state.isStale(at: now) {
                 try self.reload(&state, at: now)
             }
@@ -171,7 +171,7 @@ public final class KeyRing: Sendable {
         revocation["kind"] = "revocation"
         revocation["revoked"] = now.toString()
         revocation["reason"] = reason
-        try state.withLock { (state: inout KeyRingState) throws(DataProtectionError) in
+        try withState { (state: inout KeyRingState) throws(DataProtectionError) in
             try self.store(revocation, name: name)
             state.apply(revocation)
         }
@@ -181,7 +181,7 @@ public final class KeyRing: Sendable {
     /// the repository again where the ring does not have it.
     fn unprotecting(_ id: UUID) throws(DataProtectionError) -> SymmetricKey {
         let now = clock.now()
-        let key = try state.withLock { (state: inout KeyRingState) throws(DataProtectionError) in
+        let key = try withState { (state: inout KeyRingState) throws(DataProtectionError) in
             if state.isStale(at: now) || state.find(id) == none {
                 try self.reload(&state, at: now)
             }
@@ -202,6 +202,28 @@ public final class KeyRing: Sendable {
         }
 
         return secret
+    }
+
+    /// The body run with the state, and then, with the lock let go of, so that
+    /// it may ask the ring, `onFailure` told what the body met.
+    fn withState<R>(_ body: (inout KeyRingState) throws(DataProtectionError) -> R) throws(DataProtectionError) -> R {
+        var failures: DataProtectionError[] = []
+        defer {
+            for failure in failures {
+                options.onFailure(failure)
+            }
+        }
+
+        return try state.withLock { (state: inout KeyRingState) throws(DataProtectionError) in
+            defer {
+                if !state.failures.isEmpty {
+                    failures = state.failures
+                    state.failures = []
+                }
+            }
+
+            return try body(&state)
+        }
     }
 
     /// Whether the ring needs a key now: none is active, or the default
@@ -299,9 +321,10 @@ public final class KeyRing: Sendable {
 
     /// The repository's documents read into the state: its keys, decrypted
     /// where they were encrypted, and its revocations applied. A document
-    /// that is not one of a key or a revocation is passed over.
+    /// that is not one of a key or a revocation is passed over; one that is,
+    /// by its name or its kind, and is damaged, is said to `onFailure`.
     fn reload(_ state: inout KeyRingState, at now: UtcDateTime) throws(DataProtectionError) {
-        var documents: U8[][] = []
+        var documents: KeyDocument[] = []
         do {
             documents = try repository.documents()
         } catch {
@@ -310,17 +333,20 @@ public final class KeyRing: Sendable {
 
         var keys: DataProtectionKey[] = []
         var revocations: Dictionary<String, String>[] = []
-        for bytes in documents {
-            guard let document = try? Json.decode(Dictionary<String, String>.self, fromBytes: bytes) else {
-                continue
-            }
-
-            if document["kind"] == "revocation" {
+        for stored in documents {
+            let document = (try? Json.decode(Dictionary<String, String>.self, fromBytes: stored.bytes)) ?? [:]
+            if document["kind"] == "revocation" && KeyRing.isRevocation(document) {
                 revocations.append(document)
-            } else if document["kind"] == "key" {
-                if let key = readKey(document) {
-                    keys.append(key)
-                }
+            } else if document["kind"] == "key", let key = readKey(document) {
+                keys.append(key)
+            } else if stored.name.hasPrefix("revocation-") {
+                // The name of one key's is the key's: that is revoked still.
+                // Of another's it is no key's.
+                let key = stored.name.dropFirst("revocation-".count).toString()
+                revocations.append(["key": key])
+                state.failures.append(.KeyStorage(reason: "the key ring's document '\(stored.name)' is damaged (\(stored.bytes.count) bytes): a revocation, of the key it is named for or of many"))
+            } else if stored.name.hasPrefix("key-") || document["kind"] == "key" || document["kind"] == "revocation" {
+                state.failures.append(.KeyStorage(reason: "the key ring's document '\(stored.name)' is damaged (\(stored.bytes.count) bytes), and is passed over"))
             }
         }
 
@@ -333,6 +359,11 @@ public final class KeyRing: Sendable {
 
         state.loaded = now
         state.refresh = now.saturatingAdding(options.refreshInterval)
+    }
+
+    /// Whether the document says what it revokes.
+    static fn isRevocation(_ document: Dictionary<String, String>) -> Bool {
+        return (try? UUID.parse(document["key"] ?? "")) != none || (try? UtcDateTime.parse(document["createdBefore"] ?? "")) != none
     }
 
     /// The key of a document, its secret decrypted where it can be; none
@@ -403,6 +434,9 @@ struct KeyRingState {
     /// The keys revoked by id, and the instant those made before are.
     var revokedIds: UUID[] = []
     var revokedBefore: UtcDateTime? = none
+
+    /// What `onFailure` is still to be told.
+    var failures: DataProtectionError[] = []
 
     fn isStale(at now: UtcDateTime) -> Bool {
         guard let due = refresh else {

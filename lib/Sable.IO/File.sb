@@ -87,6 +87,76 @@ public struct File {
         file.close()
     }
 
+    /// The bytes put in the whole file's place in one step, and made to reach
+    /// the disk: who reads meanwhile reads the old file or the new one, and
+    /// so does who reads after a power failure; once this returns, the new.
+    /// They are written beside it, under a name that starts with
+    /// ".sable-write-", synced, renamed there, and then the directory is
+    /// synced, where the system and the file system can. The new file has
+    /// the permissions, less the process's umask, whatever the old one's
+    /// were; a link at the path is replaced, and not what it leads to. Where
+    /// this throws before the rename, the old file is as it was; after it, the
+    /// new one is there and may not outlast a power failure.
+    ///
+    /// ```sable
+    /// let temp = try! Temp.directory()
+    /// let path = temp.path.appending("state")
+    /// try! File.write(path, "old")
+    /// try! File.replaceBytes(path, "new".utf8Bytes())
+    /// assert(try! File.read(path) == "new")
+    /// ```
+    public static fn replaceBytes(_ path: some PathLike, _ bytes: U8[:], permissions: FilePermissions = FilePermissions(mode: 0o644)) throws(IoError) {
+        let target = path.filePath
+        let directory = try target.absolute().parent ?? target
+        let beside = try Temp.path(".sable-write-", "", directory)
+        var options = OpenOptions.writing
+        options.createNew = true
+        options.permissions = permissions.mode
+        let file = try File.open(beside, options: options)
+        do {
+            defer {
+                file.close()
+            }
+
+            try file.write(bytes)
+            try file.sync()
+        } catch {
+            _ = Runtime.removePath(beside.systemString, false)
+            throw error
+        }
+
+        do {
+            try File.rename(from: beside, to: target)
+        } catch {
+            _ = Runtime.removePath(beside.systemString, false)
+            throw error
+        }
+
+        try File.syncDirectory(directory)
+    }
+
+    // The directory's names made to reach the disk. A system or a file system
+    // that syncs no directory, or will not let this program open it for that,
+    // has nothing better to be asked.
+    static fn syncDirectory(_ path: FilePath) throws(IoError) {
+        // platform.h's FILE_DIRECTORY.
+        let handle = Runtime.fileOpen(try path.named(), 64, 0)
+        if handle == -1 {
+            return
+        }
+
+        defer {
+            _ = Runtime.fileClose(handle)
+        }
+
+        if !Runtime.fileSync(handle) {
+            match IoError.lastFileError(Path.text(path)) {
+                case .Unsupported(_), .InvalidInput(_), .PermissionDenied(_) => { }
+                case let error                                               => throw error
+            }
+        }
+    }
+
     /// The bytes added at the end of the file, made if it is not there, in
     /// one write that other processes appending at once cannot split.
     public static fn appendBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {

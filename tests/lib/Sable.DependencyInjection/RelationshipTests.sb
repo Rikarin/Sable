@@ -158,3 +158,66 @@ fn aTagIsOnlyAScopedServices() {
     assertEqual((described.metadata as? Weight)?.grams, 3)
     expect(ServiceDescriptor.of(Int.self, .Scoped) { _scope in 1 }.tag == none)
 }
+
+// Holds what leads back to its scope, which holds it.
+final class Holding: Disposable {
+    let record: Record
+    let what: String
+    let held: any Any
+
+    init(_ record: Record, _ what: String, _ held: any Any) {
+        self.record = record
+        self.what = what
+        self.held = held
+    }
+
+    fn dispose() { record.add("closed \(what)") }
+}
+
+/// What the service holds may lead back to its scope: letting go of the Owned
+/// ends it all the same (#3867).
+@test(arguments: ["nothing", "closure", "lazy", "factory", "scope", "owned"])
+fn anOwnedServiceLetGoIsDisposedWhateverItHolds(_ what: String) {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addTransient(Int.self) { _scope in 7 }
+    services.addFactory(Int.self, taking: String.self) { scope, text in try scope.resolve(Int.self) + text.count }
+    services.addScoped(Holding.self) { scope in
+        match what {
+            case "closure" => {
+                let make = scope.factory(Int.self)
+                expect(make() == 7)
+                return Holding(record, what, make)
+            }
+            case "lazy" => {
+                return Holding(record, what, scope.lazily(Int.self))
+            }
+            case "factory" => {
+                return Holding(record, what, try scope.factory(Int.self, taking: String.self))
+            }
+            case "scope" => {
+                return Holding(record, what, scope)
+            }
+            case "owned" => {
+                return Holding(record, what, try scope.owned(Int.self))
+            }
+            case _ => {
+                return Holding(record, what, 0)
+            }
+        }
+    }
+
+    let provider = try! services.build()
+    provider.withScope { scope in
+        do {
+            let owned = try! scope.owned(Holding.self)
+            assertEqual(owned.value.what, what)
+            assertEqual(record.all, "")
+        }
+
+        assertEqual(record.all, "closed \(what)")
+    }
+
+    // Once.
+    assertEqual(record.all, "closed \(what)")
+}

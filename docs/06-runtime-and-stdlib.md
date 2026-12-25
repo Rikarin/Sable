@@ -5072,12 +5072,16 @@ provider.withScope { scope in
   lifetime is `.Singleton` traps for one that is not, and
   `addSingleton(open:)` is `unsafe`, as nothing says of a type made as the
   program runs whether it is Sendable (#2990).
-- **Disposal.** A scope disposes what it made (`Disposable`,
-  `AsyncDisposable`), the last first, and then lets go of what it held, as its
-  closure ends; the provider its singletons. A container's `withScope` waits
-  where it must be awaited; a `ServiceProvider`'s is `withAsyncScope`. What is
-  transient is its scope's to dispose; asked of the provider, the provider's,
-  as in .NET. A singleton's `Lazy` and factories do not keep their provider.
+- **Disposal.** There is one rule: what is made is owned by the one it was
+  made in, and by nothing else. That is the scope that was asked for a scoped
+  or transient service, the provider for a singleton and for what is asked of
+  the provider itself, as in .NET, and an `Owned`'s own scope for all that is
+  made for it. The owner disposes it (`Disposable`, `AsyncDisposable`) as it
+  ends, the last made first, and then lets go of what it held. A scope ends as
+  its closure does, a provider as it is disposed or let go, an `Owned`
+  likewise, whatever its service holds. A container's `withScope` waits
+  where it must be awaited; a `ServiceProvider`'s is `withAsyncScope`. A
+  singleton's `Lazy` and factories do not keep their provider.
 
 What Autofac has beyond Microsoft.Extensions.DependencyInjection (#82) is
 the collection's, as it runs. From Autofac's idioms:

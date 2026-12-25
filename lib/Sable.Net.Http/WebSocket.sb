@@ -159,7 +159,8 @@ public struct WebSocketOptions: Sendable {
 ///
 /// It is Sendable: one task may read it while others send — a send waits
 /// for the one before it, so that messages do not interleave — and a
-/// keep-alive pings it beside them. Read it from one task at a time.
+/// keep-alive pings it beside them, and any of them may close it. Read it
+/// from one task at a time.
 ///
 /// A send canceled as it waits for another sends nothing, and the WebSocket
 /// goes on. One canceled once its message is being written may have sent a
@@ -200,6 +201,10 @@ public final class WebSocket {
 
     let ending: @Sendable () -> ()
     let writeLock: AsyncMutex = AsyncMutex()
+
+    /// Held while a message is read: by `receive`, or by a `close` that
+    /// waits for the other end's.
+    let readLock: AsyncMutex = AsyncMutex()
 
     /// Whether this end masks its frames: a client's does.
     let masks: Bool
@@ -904,8 +909,12 @@ public final class WebSocket {
     }
 
     /// The WebSocket closed: the close sent with the status and reason, the
-    /// other end's waited for — messages that come meanwhile are dropped —
-    /// and the connection ended, whether or not the close could be sent. The
+    /// other end's waited for, and the connection ended, whether or not the
+    /// close could be sent. Another task may be reading the messages: it
+    /// gets those that come before the other end's close, and then their
+    /// end. What it does not take meanwhile is kept for it, up to
+    /// `maxMessageSize` bytes; where more comes than that, what `receive`
+    /// gives after it is an error. The
     /// timeout, 10 seconds unless given, is for all of it: once it is over
     /// the connection is ended without the other end's answer, or, with an
     /// error, without the close where the other end did not take even that.
@@ -932,9 +941,7 @@ public final class WebSocket {
 
             while !socket.closeReceived {
                 do {
-                    if try await socket.receive() == none {
-                        break
-                    }
+                    try await socket.readAhead()
                 } catch {
                     break
                 }
@@ -946,6 +953,47 @@ public final class WebSocket {
         end()
         if !isSent.load() {
             throw failure ?? (Task.isCanceled ? .Canceled : .Timeout(timeout))
+        }
+    }
+
+    /// A message read for a close, once no other task reads one, and kept
+    /// for the task that reads them, if there is one; as is what ends them,
+    /// if not a close.
+    fn readAhead() async throws(HttpError) {
+        do {
+            try await readLock.lock()
+        } catch {
+            throw .Canceled
+        }
+
+        defer {
+            readLock.unlock()
+        }
+
+        if closeReceived {
+            return
+        }
+
+        var bytes: U8[] = []
+        var head = U8[](repeating: 0, count: 14)
+        do {
+            guard let type = try await receiveFrames(into: &bytes, &head) else {
+                return
+            }
+
+            let message = KeptMessage { bytes: bytes, type: type }
+            let most = maxMessageSize
+            state.withLock { $0.kept.append(message, most: most) }
+        } catch {
+            if case .Canceled = error {
+                // At the close's timeout, a part of a frame read maybe:
+                // nothing is read after it.
+                closed(.abnormalClosure)
+            } else {
+                state.withLock { $0.kept.end(error) }
+            }
+
+            throw error
         }
     }
 
@@ -1115,7 +1163,8 @@ public final class WebSocket {
     /// The next message's bytes in place of the buffer's, its capacity
     /// kept, and whether they are text (UTF-8, checked) or binary; none
     /// once the other end has closed. What reads many messages without
-    /// making each its own array, as `receive()` does.
+    /// making each its own array, as `receive()` does. Called while another
+    /// task reads, it waits for that one's message first.
     ///
     /// ```sable
     /// fn echo(_ socket: WebSocket) async throws(HttpError) {
@@ -1127,21 +1176,59 @@ public final class WebSocket {
     /// ```
     public fn receive(into message: inout U8[]) async throws(HttpError) -> WebSocketMessageType? {
         message.removeAll(keepingCapacity: true)
+        if !readLock.tryLock() {
+            // A close may be waiting for the other end's, with messages it
+            // read already.
+            if let type = try takeKept(into: &message) {
+                return type
+            }
+
+            do {
+                try await readLock.lock()
+            } catch {
+                throw .Canceled
+            }
+        }
+
+        defer {
+            readLock.unlock()
+        }
+
         // A frame's head: its two bytes, then up to eight of its length
-        // and four of its mask's key, in the bytes kept for it.
-        var head = state.withLock { all in
+        // and four of its mask's key, in the bytes kept for it: none of them
+        // where a close has read messages.
+        var head: U8[] = state.withLock { all in
+            if !all.kept.isEmpty {
+                return []
+            }
+
             let kept = all.head
             all.head = []
             return kept
         }
 
         if head.count != 14 {
+            if let type = try takeKept(into: &message) {
+                return type
+            }
+
             head = U8[](repeating: 0, count: 14)
         }
 
         let type = try await receiveFrames(into: &message, &head)
         state.withLock { $0.head = head }
         return type
+    }
+
+    /// The next message that a close read, in place of the buffer's bytes;
+    /// none if there is none. Throws, once, what ended them, if not a close.
+    fn takeKept(into message: inout U8[]) throws(HttpError) -> WebSocketMessageType? {
+        guard let next = try state.withLock({ all throws(HttpError) in try all.kept.take() }) else {
+            return none
+        }
+
+        message = next.bytes
+        return next.type
     }
 
     /// The frames of the next message read into it, each frame's head into
@@ -1493,9 +1580,11 @@ public final class WebSocket {
         if beginClose() {
             let echoed = status == .noStatus ? .normalClosure : status
             await within(WebSocket.closeTimeout, MonotonicClock()) { socket in try? await socket.sendClose(echoed, "") }
+            end()
         }
 
-        end()
+        // Else the task that closes may be writing its close still, and ends
+        // the connection itself.
     }
 }
 
@@ -1506,6 +1595,76 @@ enum WebSocketEvent: Sendable {
 
     /// What was waited for is done, or its time over.
     Done
+}
+
+/// A message a close read, for the task that reads the messages.
+struct KeptMessage {
+    var bytes: U8[]
+    let type: WebSocketMessageType
+}
+
+/// The messages a close read as it waited for the other end's, for the task
+/// that reads them, if there is one.
+struct KeptMessages {
+    var messages: KeptMessage[] = []
+
+    /// The first not yet taken.
+    var next: Int = 0
+
+    /// The bytes of those kept, and some for each of them.
+    var byteCount: Int = 0
+
+    /// What ended them, if not a close.
+    var error: HttpError? = none
+
+    /// Whether what ended them has come: nothing after it is kept.
+    var isOver: Bool = false
+
+    var isEmpty: Bool => messages.isEmpty && error == none
+
+    mutating fn append(_ message: KeptMessage, most: Int) {
+        if isOver {
+            return
+        }
+
+        let count = message.bytes.count + 64
+        if byteCount > most - message.bytes.count {
+            end(.WebSocket(.messageTooBig, "messages that came as it closed, more than \(most) bytes that were not taken, are lost"))
+            return
+        }
+
+        byteCount += count
+        messages.append(message)
+    }
+
+    mutating fn end(_ why: HttpError) {
+        if !isOver {
+            isOver = true
+            error = why
+        }
+    }
+
+    mutating fn take() throws(HttpError) -> KeptMessage? {
+        if next == messages.count {
+            guard let why = error else {
+                return none
+            }
+
+            error = none
+            throw why
+        }
+
+        let message = messages[next]
+        messages[next].bytes = []
+        byteCount -= message.bytes.count + 64
+        next += 1
+        if next == messages.count {
+            messages.removeAll(keepingCapacity: true)
+            next = 0
+        }
+
+        return message
+    }
 }
 
 /// What changes of a WebSocket as it is read and written.
@@ -1529,6 +1688,9 @@ struct WebSocketState {
 
     /// Read only by the task that reads.
     var inflater: DeflateDecoder = DeflateDecoder()
+
+    /// What a close read, for the task that reads.
+    var kept: KeptMessages = KeptMessages()
 
     /// The bytes a frame's head is read into, by the task that reads.
     var head: U8[] = []

@@ -1184,3 +1184,147 @@ fn aMessageWhoseDeflateStreamEndsIsFollowedByOthers() async throws {
         expect(try await socket.receive() == .Text(text))
     }
 }
+
+/// A client's text frame, whole, its mask zeros.
+fn textFrame(_ text: String) -> U8[] {
+    var frame = [0x81, U8(0x80 | text.utf8Count), 0, 0, 0, 0]
+    frame.append(contentsOf: text.utf8Bytes())
+    return frame
+}
+
+let clientsClose: U8[] = [0x88, 0x82, 0, 0, 0, 0, 0x03, 0xE8]
+
+/// What reads the messages, as one that goes through them does: each, and
+/// how they ended.
+fn readAll(_ socket: WebSocket, waitingFor gate: Channel<Int>? = none) async -> String[] {
+    var all: String[] = []
+    do {
+        for try await message in socket.messages {
+            if case .Text(let text) = message {
+                all.append(text)
+            }
+
+            // The reader is slow with its first one.
+            _ = await gate?.receive()
+        }
+
+        all.append("end")
+    } catch {
+        all.append(error.description())
+    }
+
+    return all
+}
+
+/// A task goes through the messages, and another closes: the reader has
+/// those on their way and then the end, wherever the close comes between
+/// the bytes, also in the middle of a frame (#3483).
+@test(arguments: [0, 1, 7, 9, 18, 26], timeout: .seconds(60))
+fn aCloseBesideAReaderLeavesItTheMessages(at: Int) async throws {
+    let piped = Piped()
+    let socket = piped.socket
+    let reading = Task.spawn { await readAll(socket) }
+    var bytes: U8[] = []
+    for text in ["one", "two", "three", "four"] {
+        bytes.append(contentsOf: textFrame(text))
+    }
+
+    bytes.append(contentsOf: clientsClose)
+    try await piped.input.writer.write(bytes[0..<at])
+    await Task.settle()
+    let closing = Task.spawn { (try? await socket.close()) != none }
+    expect(await piped.written(4) == [0x88, 2, 0x03, 0xE8])
+    await Task.settle()
+    try await piped.input.writer.write(bytes[at...])
+    expect(await reading.value == ["one", "two", "three", "four", "end"])
+    expect(await closing.value)
+    expect(socket.closeStatus == .normalClosure)
+}
+
+/// The reader is busy with a message as another task closes, which reads
+/// the rest itself: it is kept, and what ends it.
+@test(arguments: [true, false], timeout: .seconds(60))
+fn whatACloseReadsIsKeptForTheReader(isAnswered: Bool) async throws {
+    let piped = Piped()
+    let socket = piped.socket
+    let gate = Channel<Int>()
+    let reading = Task.spawn { await readAll(socket, waitingFor: gate) }
+    try await piped.input.writer.write(textFrame("one"))
+    await Task.settle()
+    let closing = Task.spawn { (try? await socket.close()) != none }
+    expect(await piped.written(4) == [0x88, 2, 0x03, 0xE8])
+    try await piped.input.writer.write(textFrame("two"))
+    try await piped.input.writer.write(textFrame("three"))
+    if isAnswered {
+        try await piped.input.writer.write(clientsClose)
+    }
+
+    await piped.input.writer.complete()
+    expect(await closing.value)
+    gate.close()
+    expect(await reading.value == ["one", "two", "three", isAnswered ? "end" : "the WebSocket failed (1006 abnormal closure): the connection ended without a close"])
+    expect(try await socket.receive() == none)
+}
+
+/// No more is kept than the largest message has, and a reader is told.
+@test(timeout: .seconds(60))
+fn aCloseKeepsNoMoreThanTheLargestMessage() async throws {
+    let input = Pipe()
+    let socket = WebSocket.over(input.reader, writer: Pipe().writer, WebSocket.agree(HttpHeaders()), maxMessageSize: 100)
+    for text in ["one", "x".repeated(50), "three"] {
+        try await input.writer.write(textFrame(text))
+    }
+
+    try await input.writer.write(clientsClose)
+    try await socket.close()
+    expect(await readAll(socket) == ["one", "the WebSocket failed (1009 message too big): messages that came as it closed, more than 100 bytes that were not taken, are lost"])
+    expect(socket.closeStatus == .normalClosure && (try await socket.receive()) == none)
+}
+
+/// Two tasks close at once, one of them reading, and both are done with the
+/// one answer.
+@test(timeout: .seconds(60))
+fn twoTasksMayCloseBesideAReader() async throws {
+    let piped = Piped()
+    let socket = piped.socket
+    let reading = Task.spawn { await readAll(socket) }
+    let first = Task.spawn { (try? await socket.close()) != none }
+    let second = Task.spawn { (try? await socket.close(.goingAway)) != none }
+    expect(await piped.written(2) == [0x88, 2])
+    await Task.settle()
+    try await piped.input.writer.write(textFrame("last"))
+    try await piped.input.writer.write(clientsClose)
+    expect(await reading.value == ["last", "end"])
+    expect(await first.value && await second.value)
+}
+
+/// Whichever of the two reads each message, however they are scheduled.
+@test(timeout: .seconds(60))
+fn aReaderAndACloseShareTheMessagesInOrder() async throws {
+    var bytes: U8[] = []
+    var expected: String[] = []
+    for i in 0..<20 {
+        bytes.append(contentsOf: textFrame("message \(i)"))
+        expected.append("message \(i)")
+    }
+
+    bytes.append(contentsOf: clientsClose)
+    expected.append("end")
+    for round in 0..<200 {
+        let piped = Piped()
+        let socket = piped.socket
+        let reading = Task.spawn { await readAll(socket) }
+        let closing = Task.spawn { (try? await socket.close()) != none }
+        var at = 0
+        while at < bytes.count {
+            let step = round % 40 + 1
+            let end = bytes.count - at > step ? at + step : bytes.count
+            try await piped.input.writer.write(bytes[at..<end])
+            at = end
+        }
+
+        let all = await reading.value
+        let isClosed = await closing.value
+        require(all == expected && isClosed, "round \(round): \(all)")
+    }
+}

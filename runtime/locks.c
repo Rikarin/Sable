@@ -234,6 +234,14 @@ void sable_condition_broadcast(void *condition) {
 // again and waits for the writers to be gone. So a writer waiting goes
 // before readers that come after it.
 //
+// Nor do writers that follow one another keep the readers out (#1849): one
+// that is done, alone still, lets in the readers that sleep by then. It
+// counts them in 'readers' itself, before the next writer can look, which so
+// waits for them, and says so by a new 'turn'. Those that come after that
+// wait for the next writer, or the one after it: a reader waits for the
+// writes that begin before it sleeps, and one more, however many there are,
+// and a writer for the readers of one turn.
+//
 // 'writers' counts those waiting and the one writing; 'exclusive', a lock,
 // lets one in at a time. Readers count themselves in 'readers' until
 // several are found there at once often: then in 'slots', one for each core
@@ -245,7 +253,8 @@ void sable_condition_broadcast(void *condition) {
 // is seen by it: the writer reads 'slots' after, in that one order.
 //
 // Whoever finds it must wait looks again a few times, then sleeps: the
-// readers until no writer is left, the writer until no reader is. Each says
+// readers until no writer is left or they are let in, the writer until no
+// reader is. Each says
 // it sleeps ('readers_asleep', 'writer_asleep') and then looks once more,
 // under 'inner'; whoever changes what is waited for does so and then looks
 // who sleeps: again one sees the other.
@@ -264,12 +273,13 @@ typedef struct SableRwLock {
     RwSlot *slots;
     int32_t writers;
     int32_t crowded;        // how often a reader found another
-    int32_t writer_asleep;  // both under 'inner', and read without it
+    int32_t writer_asleep;  // these three under 'inner', and but for 'turn' read without it
     int32_t readers_asleep;
+    uint32_t turn;          // how often a writer has let in the readers asleep
     PlatformMutex inner;
     PlatformCondition readers_go, writer_goes;
-    PlatformMutex exclusive;
-    TimedWaiters *exclusive_waiters; // its timed_slot
+    _Alignas(void *) PlatformMutex exclusive; // Android's is aligned to 4 bytes alone
+    TimedWaiters *exclusive_waiters;          // its timed_slot
 } SableRwLock;
 
 _Static_assert(offsetof(SableRwLock, exclusive_waiters) - offsetof(SableRwLock, exclusive) == TIMED_OFFSET, "a timed acquire finds 'exclusive_waiters' after 'exclusive'");
@@ -366,30 +376,55 @@ static __attribute__((noinline)) void rw_make_slots(SableRwLock *lock) {
     __atomic_store_n(&lock->slots, slots, __ATOMIC_SEQ_CST);
 }
 
-// Waits until no writer is there — or, 'until' not negative, until that
-// time of the monotonic clock at the latest: whether none is.
-static __attribute__((noinline)) bool rw_await_writers(SableRwLock *lock, int64_t until) {
+// How a reader's wait for the writers ended.
+typedef enum { RW_GONE, RW_LET_IN, RW_LATE } RwWait;
+
+// Waits until no writer is there, or one has let this reader in: counted in
+// 'readers', it reads. Or, 'until' not negative, until that time of the
+// monotonic clock at the latest.
+static __attribute__((noinline)) RwWait rw_await_writers(SableRwLock *lock, int64_t until) {
     for (int round = 0; spin_backoff(&round);) {
         if (__atomic_load_n(&lock->writers, __ATOMIC_RELAXED) == 0) {
-            return true;
+            return RW_GONE;
         }
     }
 
-    bool gone = true;
+    RwWait ended = RW_GONE;
     mutex_lock(&lock->inner);
+    uint32_t turn = lock->turn;
     __atomic_fetch_add(&lock->readers_asleep, 1, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&lock->writers, __ATOMIC_SEQ_CST) != 0) {
         if (until >= 0 && sable_time_monotonic() >= until) {
-            gone = false;
+            ended = RW_LATE;
             break;
         }
 
         condition_wait(&lock->readers_go, &lock->inner, until);
+        if (lock->turn != turn) {
+            // Counted no longer among those asleep, whatever else is so.
+            mutex_unlock(&lock->inner);
+            return RW_LET_IN;
+        }
     }
 
     __atomic_fetch_sub(&lock->readers_asleep, 1, __ATOMIC_RELAXED);
     mutex_unlock(&lock->inner);
-    return gone;
+    return ended;
+}
+
+// The readers asleep, let in by the writer that is done, while 'exclusive'
+// is its own still.
+static SABLE_SLOW void rw_let_readers_in(SableRwLock *lock) {
+    mutex_lock(&lock->inner);
+    int32_t asleep = __atomic_load_n(&lock->readers_asleep, __ATOMIC_RELAXED);
+    if (asleep > 0) {
+        __atomic_fetch_add(&lock->readers, asleep, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&lock->readers_asleep, 0, __ATOMIC_RELAXED);
+        lock->turn++;
+        condition_broadcast(&lock->readers_go);
+    }
+
+    mutex_unlock(&lock->inner);
 }
 
 // Counted in to read, if no writer is there: where, for
@@ -420,7 +455,9 @@ void *sable_rwlock_read(void *pointer) {
             return counted;
         }
 
-        rw_await_writers(lock, -1);
+        if (rw_await_writers(lock, -1) == RW_LET_IN) {
+            return &lock->readers;
+        }
     }
 }
 
@@ -461,6 +498,10 @@ static void rw_writer_gone(SableRwLock *lock) {
 
 void sable_rwlock_write_done(void *pointer) {
     SableRwLock *lock = pointer;
+    if (__builtin_expect(__atomic_load_n(&lock->readers_asleep, __ATOMIC_SEQ_CST) > 0, 0)) {
+        rw_let_readers_in(lock);
+    }
+
     mutex_unlock(&lock->exclusive);
     lock_wake_timed(&lock->exclusive);
     rw_writer_gone(lock);
@@ -581,8 +622,13 @@ int64_t sable_rwlock_read_within(int64_t pointer, int64_t nanoseconds) {
             return (int64_t)(intptr_t)counted;
         }
 
-        if (nanoseconds <= 0 || sable_time_monotonic() >= until || !rw_await_writers(lock, until)) {
+        if (nanoseconds <= 0 || sable_time_monotonic() >= until) {
             return 0;
+        }
+
+        RwWait ended = rw_await_writers(lock, until);
+        if (ended != RW_GONE) {
+            return ended == RW_LET_IN ? (int64_t)(intptr_t)&lock->readers : 0;
         }
     }
 }

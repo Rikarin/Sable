@@ -8,7 +8,8 @@ operation, each mutex and each condition is a step of its own, and every
 interleaving of a few threads' steps is gone through, with 'slots' made by
 any reader that finds another, timed acquires giving up at any time, and
 tries. It fails if a state is reached where a thread has not finished and none can go
-on (a lost wake-up), or a writer is in with another. Change it with the lock.
+on (a lost wake-up), a writer is in with another, or a second write begins
+while a reader sleeps (writers that keep the readers out). Change it with the lock.
 
 All that the lock orders by is SEQ_CST in locks.c, so the steps are in one
 order that all threads agree on, which is what is gone through here. The
@@ -17,7 +18,7 @@ operations that are RELAXED there are a waiter's own count taken back, under
 before a sleep, which nothing relies on.
 
 --fault breaks one step, to see that the model finds what it is for; 'all'
-(each in turn) must find a hang in each. 'kept-wake' is not a fault of the
+(each in turn) must find what is wrong with each. 'kept-wake' is not a fault of the
 lock but of a condition: what macOS does with one made where another was
 freed, never destroyed (#1249). It ends as that report's process did, one
 reader asleep, 'writers' 0.
@@ -28,15 +29,18 @@ import sys
 
 # What the threads share, by its place in the state.
 FIELDS = [
-    "readers", "slot0", "slot1", "slots", "writers", "writer_asleep", "readers_asleep",
+    "readers", "slot0", "slot1", "slots", "writers", "writer_asleep", "readers_asleep", "turn",
     "inner", "exclusive",      # who holds it, -1 for no one
     "readers_go", "writer_goes",  # who waits on it, a frozenset
     "kept",                    # wakes of 'readers_go' that will miss one waiter
     "reading", "writing",      # how many are in
+    "asleep", "passed",        # the readers counted in 'readers_asleep', and those a write has begun since
+    "kept_out",                # whether one of these saw a second begin
 ]
 AT = {name: index for index, name in enumerate(FIELDS)}
 FREE = -1
-FAULTS = ["reader-looks-first", "writer-looks-first", "wake-without-inner", "last-reader-looks-first", "slots-not-seen", "kept-wake"]
+FAULTS = ["reader-looks-first", "writer-looks-first", "wake-without-inner", "last-reader-looks-first", "slots-not-seen", "kept-wake",
+          "none-let-in", "let-in-late"]
 
 
 class Model:
@@ -130,17 +134,22 @@ class Model:
         return "await-count-late", s[AT["writers"]] != 0
 
     def at_await_count_late(self, s, me, memory, kind):
-        s[AT["readers_asleep"]] += 1
-        return "await-sleep" if memory else "await-up", None
+        self.count_asleep(s, me)
+        return "await-sleep" if memory else "await-up", s[AT["turn"]]
 
+    # What it remembers from here on is the turn it began to sleep in.
     def at_await_count(self, s, me, memory, kind):
+        self.count_asleep(s, me)
+        return "await-look", s[AT["turn"]]
+
+    def count_asleep(self, s, me):
         s[AT["readers_asleep"]] += 1
-        return "await-look", None
+        s[AT["asleep"]] |= {me}
 
     def at_await_look(self, s, me, memory, kind):
         if s[AT["writers"]] == 0:
             return "await-up", None
-        after = [("await-sleep", None)]
+        after = [("await-sleep", memory)]
         if kind == "read-within":
             after.append(("await-give-up", None))
         return after
@@ -148,25 +157,36 @@ class Model:
     def at_await_sleep(self, s, me, memory, kind):
         s[AT["readers_go"]] |= {me}
         s[AT["inner"]] = FREE
-        return "await-asleep", None
+        return "await-asleep", memory
 
     def at_await_asleep(self, s, me, memory, kind):
         if me in s[AT["readers_go"]]:
             if kind != "read-within":
                 return None
             s[AT["readers_go"]] -= {me}
-        return "await-woken", None
+        return "await-woken", memory
 
     def at_await_woken(self, s, me, memory, kind):
-        return self.lock(s, me, "inner", "await-look", None)
+        return self.lock(s, me, "inner", "await-look" if s[AT["turn"]] == memory else "await-let-in", memory)
+
+    # A writer has counted it in.
+    def at_await_let_in(self, s, me, memory, kind):
+        s[AT["inner"]] = FREE
+        s[AT["reading"]] += 1
+        return "read-in", "readers"
 
     def at_await_up(self, s, me, memory, kind):
-        s[AT["readers_asleep"]] -= 1
+        self.count_awake(s, me)
         return "await-unlock", "read"
 
     def at_await_give_up(self, s, me, memory, kind):
-        s[AT["readers_asleep"]] -= 1
+        self.count_awake(s, me)
         return "await-unlock", "end"
+
+    def count_awake(self, s, me):
+        s[AT["readers_asleep"]] -= 1
+        s[AT["asleep"]] -= {me}
+        s[AT["passed"]] -= {me}
 
     def at_await_unlock(self, s, me, memory, kind):
         s[AT["inner"]] = FREE
@@ -250,15 +270,47 @@ class Model:
 
     def at_write_in(self, s, me, memory, kind):
         s[AT["writing"]] += 1
+        s[AT["kept_out"]] |= bool(s[AT["asleep"]] & s[AT["passed"]])
+        s[AT["passed"]] |= s[AT["asleep"]]
         return "write-out", None
 
     def at_write_out(self, s, me, memory, kind):
         s[AT["writing"]] -= 1
         return "write-done", None
 
+    # sable_rwlock_write_done
     def at_write_done(self, s, me, memory, kind):
+        if s[AT["readers_asleep"]] > 0 and self.fault != "none-let-in":
+            return ("let-go" if self.fault == "let-in-late" else "let-in-lock"), "let-in-lock"
+        return "let-go", "leave"
+
+    def at_let_go(self, s, me, memory, kind):
         s[AT["exclusive"]] = FREE
-        return "leave", None
+        return memory, None
+
+    # rw_let_readers_in
+    def at_let_in_lock(self, s, me, memory, kind):
+        return self.lock(s, me, "inner", "let-in", None)
+
+    def at_let_in(self, s, me, memory, kind):
+        if s[AT["readers_asleep"]] > 0:
+            return "let-in-count", None
+        return "let-in-unlock", None
+
+    def at_let_in_count(self, s, me, memory, kind):
+        s[AT["readers"]] += s[AT["readers_asleep"]]
+        return "let-in-turn", None
+
+    def at_let_in_turn(self, s, me, memory, kind):
+        s[AT["readers_asleep"]] = 0
+        s[AT["asleep"]] = s[AT["passed"]] = frozenset()
+        s[AT["turn"]] += 1
+        self.wake_readers(s)
+        return "let-in-unlock", None
+
+    def at_let_in_unlock(self, s, me, memory, kind):
+        s[AT["inner"]] = FREE
+        return ("leave", None) if self.fault == "let-in-late" else ("let-go", "leave")
 
     # rw_writer_gone
     def at_leave(self, s, me, memory, kind):
@@ -280,12 +332,12 @@ class Model:
         return self.lock(s, me, "inner", "leave-wake", None)
 
     def at_leave_wake(self, s, me, memory, kind):
-        waiting = s[AT["readers_go"]]
-        if s[AT["kept"]] and waiting:
-            s[AT["readers_go"]] = frozenset({min(waiting)})
-        else:
-            s[AT["readers_go"]] = frozenset()
+        self.wake_readers(s)
         return "end" if self.fault == "wake-without-inner" else "leave-unlock", None
+
+    def wake_readers(self, s):
+        waiting = s[AT["readers_go"]]
+        s[AT["readers_go"]] = frozenset({min(waiting)}) if s[AT["kept"]] and waiting else frozenset()
 
     def at_leave_unlock(self, s, me, memory, kind):
         s[AT["inner"]] = FREE
@@ -310,7 +362,8 @@ def explore(threads, fault):
     steps = {name.replace("_", "-"): step for name, step in model.steps.items()}
     shared = [0] * len(FIELDS)
     shared[AT["inner"]] = shared[AT["exclusive"]] = FREE
-    shared[AT["readers_go"]] = shared[AT["writer_goes"]] = frozenset()
+    for name in ["readers_go", "writer_goes", "asleep", "passed"]:
+        shared[AT[name]] = frozenset()
     shared[AT["kept"]] = fault == "kept-wake"
     first = (tuple(shared), tuple((0, start_of(kinds[0]), None) for kinds in threads))
     before = {first: None}
@@ -348,6 +401,8 @@ def explore(threads, fault):
 
         if shared[AT["writing"]] > 1 or (shared[AT["writing"]] and shared[AT["reading"]]):
             return len(before), ("a writer is in with another", state, path(state))
+        if shared[AT["kept_out"]]:
+            return len(before), ("a second write begins while a reader sleeps", state, path(state))
         if not moved and any(step != "end" for _, step, _ in places):
             return len(before), ("a thread sleeps with nothing left to wake it", state, path(state))
 
@@ -368,6 +423,9 @@ CASES = [
     [[READ, READ], ["write-within", "write-within"], [WRITE]],
     [["read-within", READ], [READ], ["write-within"], ["try-write"]],
     [[READ], ["try-read", "try-read"], [WRITE], ["try-write"]],
+    # Writers that follow one another, past a reader that sleeps.
+    [[READ], [WRITE, WRITE], [WRITE, WRITE]],
+    [[READ], ["read-within"], [WRITE, WRITE], [WRITE]],
 ]
 
 

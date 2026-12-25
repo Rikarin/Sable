@@ -1983,7 +1983,9 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     HTTP client's connections need),
                     Mutex RwLock (each tried, and timed: glibc's
                     pthread_mutex_clocklock, elsewhere a condition the
-                    release wakes, runtime/locks.c)
+                    release wakes, runtime/locks.c; an RwLock's writer goes
+                    before readers that come after it, and the readers that
+                    wait as a write ends before the next writer)
                     Condition Semaphore Barrier (phase
                     action, participants joining and leaving)
                     CountdownLatch (add, reset) ManualResetEvent

@@ -1850,9 +1850,11 @@ Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     for a Retry past 128 (maxUnvalidatedHandshakes), and
                     refuses one it has no place for. It can stop taking
                     clients and go on for those it has (stopAccepting);
-                    close tells each connection's peer. QuicEngine is the
-                    same with no I/O, driven by hand with a clock of its
-                    own
+                    close tells each connection's peer. The tokens it
+                    makes, those of stateless resets too, outlive it and
+                    are other servers' as well where they are given the
+                    same key (tokenKey). QuicEngine is the same with no
+                    I/O, driven by hand with a clock of its own
 Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     the primitives, UUID, optionals, arrays, Set, String-keyed
                     dictionaries, Duration, UtcDateTime, Date, TimeOfDay,

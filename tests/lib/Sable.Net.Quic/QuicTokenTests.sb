@@ -25,7 +25,7 @@ fn aServerGivesItsClientATokenForNextTime() {
     let cache = QuicTokenCache()
     var clientOptions = identity.clientOptions()
     clientOptions.tokenCache = cache
-    var pair = QuicPair(clientOptions: clientOptions, serverOptions: identity.serverOptions(), resetKey: SymmetricKey(pattern(32)))
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: identity.serverOptions(), tokenKey: SymmetricKey(pattern(32)))
     expect(pair.run { pair in pair.client.isEstablished && cache.count(server: "localhost:4433") == 1 })
 
     // The next connection's first Initial carries it, once.
@@ -38,19 +38,14 @@ fn aServerGivesItsClientATokenForNextTime() {
 }
 
 @test
-fn aServerWithNoKeyOrToldNotToGivesNoToken() {
+fn aServerToldNotToGivesNoToken() {
     let identity = QuicTestIdentity()
     let cache = QuicTokenCache()
     var clientOptions = identity.clientOptions()
     clientOptions.tokenCache = cache
-    var pair = QuicPair(clientOptions: clientOptions, serverOptions: identity.serverOptions())
-    expect(pair.run { pair in pair.client.isEstablished && pair.server.isEstablished })
-    pair.advance(.milliseconds(100))
-    expect(cache.count(server: "localhost:4433") == 0)
-
     var serverOptions = identity.serverOptions()
     serverOptions.issuesTokens = false
-    var told = QuicPair(clientOptions: clientOptions, serverOptions: serverOptions, resetKey: SymmetricKey(pattern(32)))
+    var told = QuicPair(clientOptions: clientOptions, serverOptions: serverOptions, tokenKey: SymmetricKey(pattern(32)))
     expect(told.run { pair in pair.client.isEstablished && pair.server.isEstablished })
     told.advance(.milliseconds(100))
     expect(cache.count(server: "localhost:4433") == 0)
@@ -64,7 +59,7 @@ fn aTokenLostIsSentAgain() {
     clientOptions.tokenCache = cache
     // Two of the server's datagrams after its first flight are lost; the
     // token may come twice, where it was taken for lost too soon.
-    var pair = QuicPair(clientOptions: clientOptions, serverOptions: identity.serverOptions(), resetKey: SymmetricKey(pattern(32)), lose: { fromClient, number in !fromClient && (number == 2 || number == 3) })
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: identity.serverOptions(), tokenKey: SymmetricKey(pattern(32)), lose: { fromClient, number in !fromClient && (number == 2 || number == 3) })
     expect(pair.run { pair in cache.count(server: "localhost:4433") >= 1 })
     expect(pair.dropped == 2)
 }
@@ -122,4 +117,109 @@ fn theCacheForgetsTheServerUsedLongestAgo() {
 
     expect(cache.count(server: "a") == 2 && cache.count(server: "b") == 0 && cache.count(server: "c") == 1)
     expect(cache.take(server: "a") == [5] && cache.take(server: "a") == [3] && cache.take(server: "a") == none)
+}
+
+// ---- The listener's key (#3502) ------------------------------------------------
+
+/// A listener that validates addresses, its tokens made under the key, by a
+/// clock that shows the time.
+fn sharing(_ key: SymmetricKey, at time: UtcDateTime? = none, _ identity: QuicTestIdentity = QuicTestIdentity()) throws -> QuicListener {
+    var options = identity.serverOptions()
+    options.validatesAddress = true
+    options.tokenKey = key
+    options.tls.time = time
+    return try .bind(SocketAddress(.v4Loopback, port: 0), options: options)
+}
+
+/// Whether the listener makes a connection for a client that has the token,
+/// and sends it no Retry.
+fn takes(_ listener: QuicListener, _ token: U8[], source: U8 = 9) async throws -> Bool {
+    let answer = try require(try await ask(listener, initialDatagram(destination: SecureRandom.bytes(8), source: [9, 9, 9, source], frames: [0x01], token: token)))
+    return (answer[0] & 0xF0) == 0xC0
+}
+
+@test
+fn aTokenIsTakenByAnotherListenerOfTheSameKey() async throws {
+    let identity = QuicTestIdentity()
+    let key = SymmetricKey(pattern(32))
+    let made = UtcDateTime.fromUnix(1800000000)
+    // One that has gone since: the second is as the first started anew.
+    let first = try sharing(key, at: made, identity)
+    let cache = QuicTokenCache()
+    var options = identity.clientOptions()
+    options.tokenCache = cache
+    let connection = try await QuicConnection.connect(to: first.localAddress, host: "localhost", options: options)
+    // The token comes ahead of what the server writes.
+    let stream = try await (try await first.accept()).openStream(bidirectional: false)
+    try await stream.write([1])
+    stream.finishWriting()
+    expect(try await (try await connection.acceptStream()).readAll() == [1])
+    let token = try require(cache.take(server: "localhost:\(first.localAddress.port)"))
+    await connection.close(errorCode: 0)
+    await first.close()
+    // Another's clock may be behind, but not by much, and it goes stale.
+    for (key, seconds, isTaken) in [(key, 0, true), (key, -4, true), (key, -60, false), (key, 86000, true), (key, 86401, false), (SymmetricKey(pattern(33)), 0, false)] {
+        let second = try sharing(key, at: .fromUnix(1800000000 + seconds), identity)
+        expect(try await takes(second, token) == isTaken, "\(seconds)")
+        await second.close()
+    }
+}
+
+@test
+fn aConnectionOfAListenerIsResetByAnotherOfTheSameKey() async throws {
+    let identity = QuicTestIdentity()
+    for (shares, resets) in [(true, true), (false, false)] {
+        let key = SymmetricKey(pattern(32))
+        let first = try sharing(key, identity)
+        let second = try sharing(shares ? key : .random(byteCount: 32), identity)
+        let socket = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+        var client = QuicEngine(host: "localhost", address: first.localAddress, options: identity.clientOptions(), now: .now())
+        while !client.isEstablished {
+            while let datagram = client.poll(now: .now()) {
+                try await socket.send(datagram, to: first.localAddress)
+            }
+
+            let got = try await socket.receive()
+            client.receive(got.bytes, from: got.source, now: .now())
+        }
+
+        // The end of the handshake, whose first packet is a long one.
+        while let datagram = client.poll(now: .now()) {
+            try await socket.send(datagram, to: first.localAddress)
+        }
+
+        // What comes next goes to the second, as if it had the address now.
+        let id = try require(client.openStream(bidirectional: false))
+        try client.write(id, pattern(100))
+        var answer: U8[]? = none
+        while answer == none {
+            let datagram = try require(client.poll(now: .now()))
+            try await socket.send(datagram, to: second.localAddress)
+            // The first may have more to say of the handshake.
+            while let got = await Task.limited(nanoseconds: Duration.seconds(1).totalNanoseconds, { try? await socket.receive() }) {
+                if got.source == second.localAddress {
+                    answer = got.bytes
+                    break
+                }
+
+                client.receive(got.bytes, from: got.source, now: .now())
+            }
+        }
+
+        client.receive(answer!, from: first.localAddress, now: .now())
+        expect(client.isClosing == resets)
+        if resets {
+            expect(same(client.error, .StatelessReset))
+        }
+
+        socket.close()
+        await first.close()
+        await second.close()
+    }
+}
+
+@test
+fn aKeyTooShortToBeSecretIsRefused() {
+    let failure = expectThrows(QuicError.self) { _ = try sharing(SymmetricKey(pattern(15))) }
+    expect(failure?.description().contains("tokenKey") == true, "\(failure:?)")
 }

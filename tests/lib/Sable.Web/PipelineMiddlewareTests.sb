@@ -21,6 +21,7 @@ import Sable.Security
 import Sable.Testing
 import Sable.Text
 import Sable.Time
+import Sable.Validation
 import Sable.Web
 import Sable.Web.Server
 
@@ -1364,4 +1365,57 @@ fn aKeptPageIsAnswered304ToWhoHasIt() async throws {
     expect((await call(app, .get, "/page", both)).status == .ok)
     let plain = await call(app, .get, "/plain", [HttpField("If-None-Match", "\"v1\""), HttpField("If-Modified-Since", "Wed, 01 Jan 2020 00:00:00 GMT")])
     expect(plain.status == .ok && plain.headers.values(for: "Age") == ["107"])
+}
+
+@controller("many")
+final class ManyController {
+    init() { }
+
+    @post("list")
+    fn list(@body all: Amount[]) -> Int {
+        return all.count
+    }
+
+    @post("list-or-none")
+    fn listOrNone(@body all: Amount[]?) -> Int {
+        return all?.count ?? -1
+    }
+
+    @post("map")
+    fn map(@body all: Dictionary<String, Amount>) -> Int {
+        return all.count
+    }
+
+    @post("found")
+    fn found(@body _all: Amount[], found: ValidationResult) -> String {
+        return found.failures.map(\.path).joined(separator: ",")
+    }
+}
+
+@test
+fn eachOfABodysValuesIsValidated() async throws {
+    let app = WebApplication()
+    app.post("/minimal/list") { (all: JsonBody<Amount[]>) in "\(all.value.count)" }
+    app.post("/minimal/list-or-none") { (all: JsonBody<Amount[]?>) in "\(all.value?.count ?? -1)" }
+    app.post("/minimal/map") { (all: JsonBody<Dictionary<String, Amount>>) in "\(all.value.count)" }
+    app.post("/plain") { (all: JsonBody<Int[]>) in "\(all.value.count)" }
+    try app.mapActions(ManyController.actions())
+    let json = [HttpField("Content-Type", "application/json")]
+    for base in ["/minimal", "/many"] {
+        for (path, valid, invalid, at) in [
+            ("list", "[{\"quantity\":1},{\"quantity\":2}]", "[{\"quantity\":1},{\"quantity\":0}]", "[1].quantity"),
+            ("list-or-none", "[{\"quantity\":1},{\"quantity\":2}]", "[{\"quantity\":0}]", "[0].quantity"),
+            ("map", "{\"a\":{\"quantity\":1},\"b\":{\"quantity\":2}}", "{\"a\":{\"quantity\":1},\"b\":{\"quantity\":0}}", "[b].quantity"),
+        ] {
+            let taken = await call(app, .post, "\(base)/\(path)", json, body: HttpBody(text: valid))
+            expect(taken.status == .ok && try await taken.body.text() == "2", "\(base)/\(path)")
+            let refused = await call(app, .post, "\(base)/\(path)", json, body: HttpBody(text: invalid))
+            let text = try await refused.body.text()
+            expect(refused.status == .badRequest && text.contains("\"\(at)\""), text)
+        }
+    }
+
+    expect((await call(app, .post, "/plain", json, body: HttpBody(text: "[0]"))).status == .ok)
+    let found = await call(app, .post, "/many/found", json, body: HttpBody(text: "[{\"quantity\":0},{\"quantity\":0}]"))
+    expect((try await found.body.text()).contains("[0].quantity,[1].quantity"))
 }

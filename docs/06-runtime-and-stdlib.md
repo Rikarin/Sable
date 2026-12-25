@@ -5785,7 +5785,8 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   itself, a `Parsable` is the route's value of its name or the query's, any
   other the body (JSON, or XML where the action reads it) — and the
   controller is made for each request, its initialiser given the request's
-  services. What is `Validatable` is validated (Sable.Validation), and an
+  services. What is `Validatable`, or an array or a dictionary of such, is
+  validated (Sable.Validation), and an
   action of invalid arguments is answered 400 with the fields' messages
   unless it takes the `ValidationResult`. `ActionFilter`s — the
   application's (`ControllerOptions.filters`), the controller's, the

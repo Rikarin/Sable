@@ -161,6 +161,11 @@ public struct WebSocketOptions: Sendable {
 /// for the one before it, so that messages do not interleave — and a
 /// keep-alive pings it beside them. Read it from one task at a time.
 ///
+/// A send canceled as it waits for another sends nothing, and the WebSocket
+/// goes on. One canceled once its message is being written may have sent a
+/// part of it, which nothing can follow: the WebSocket is broken then, its
+/// connection ended, and every later send throws, as after one that failed.
+///
 /// ```sable
 /// fn chat(_ url: String) async throws(HttpError) -> String {
 ///     let socket = try await WebSocket.connect(url)
@@ -367,6 +372,32 @@ public final class WebSocket {
         closed(.abnormalClosure)
         end()
         return .of(error)
+    }
+
+    /// What a write that failed throws. Where its task was canceled, a part
+    /// of its frame, or of its message, may have gone, which no other frame
+    /// can follow: the connection is let go of then too.
+    fn broken(_ error: IoError) -> HttpError {
+        guard case .Canceled = error else {
+            return lost(error)
+        }
+
+        state.withLock { all in
+            all.failure = all.failure ?? .WebSocket(.abnormalClosure, "a write was canceled with a part of its message sent, which nothing can follow")
+        }
+
+        closed(.abnormalClosure)
+        end()
+        return .Canceled
+    }
+
+    /// What a send of a WebSocket that is over throws.
+    fn over() -> HttpError {
+        if let failure = state.withLock({ $0.failure }), case .WebSocket(_, _) = failure {
+            return failure
+        }
+
+        return .WebSocket(.normalClosure, "the WebSocket is closed")
     }
 
     init(_ reader: any AsyncReader, _ writer: any AsyncWriter, _ ending: @escaping @Sendable () -> (), masks: Bool, subprotocol: String?, compressed: Bool, resetInflater: Bool, deflateWindow: Int = Int.max, maxMessageSize: Int) {
@@ -807,7 +838,7 @@ public final class WebSocket {
     /// other end's window holds it, in fragments if they were asked for.
     fn send(opcode: Int, _ payload: U8[:]) async throws(HttpError) {
         if closeSent || isEnded {
-            throw .WebSocket(.normalClosure, "the WebSocket is closed")
+            throw over()
         }
 
         if isCompressed && !payload.isEmpty && payload.count <= deflateWindow {
@@ -835,8 +866,9 @@ public final class WebSocket {
             do {
                 try await writeHeld(first ? opcode : 0, payload[at..<end], compressed: first && compressed, fin: end == payload.count)
             } catch {
+                let failure = broken(error)
                 writeLock.unlock()
-                throw lost(error)
+                throw failure
             }
 
             at = end
@@ -941,12 +973,19 @@ public final class WebSocket {
     }
 
     /// The write lock taken, once no other task writes: nothing is written
-    /// where the task is canceled as it waits, and the WebSocket goes on.
+    /// where the task is canceled by then, and the WebSocket goes on, nor
+    /// where the write waited for broke the connection.
     fn lockWrites() async throws(HttpError) {
         do {
             try await writeLock.lock()
         } catch {
             throw .Canceled
+        }
+
+        if isEnded || Task.isCanceled {
+            let failure = isEnded ? over() : .Canceled
+            writeLock.unlock()
+            throw failure
         }
     }
 
@@ -957,8 +996,11 @@ public final class WebSocket {
         do {
             try await writeHeld(opcode, payload, compressed: compressed, fin: true)
         } catch {
+            // A close canceled is at its timeout, and ends the connection
+            // itself.
+            let failure = opcode == 8 ? lost(error) : broken(error)
             writeLock.unlock()
-            throw lost(error)
+            throw failure
         }
 
         writeLock.unlock()

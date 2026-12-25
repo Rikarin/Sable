@@ -950,12 +950,11 @@ fn aWebSocketWhoseConnectionFailsIsClosedAndLetsItGo(_ how: String) async throws
 }
 
 @test
-fn aReadOrAWriteThatIsCanceledLeavesTheWebSocketOpen() async {
+fn aReadThatIsCanceledLeavesTheWebSocketOpen() async {
     let ended = Atomic(false)
     let ends = Broken(isCanceled: true)
     let socket = WebSocket.over(ends, writer: ends, WebSocket.agree(HttpHeaders()), ending: { ended.store(true) })
     await expectThrows { _ = try await socket.receive() }
-    await expectThrows { try await socket.send(text: "hello") }
     expect(!socket.isClosed && socket.closeStatus == none && !ended.load())
 }
 
@@ -1051,4 +1050,101 @@ fn aCloseThatIsNotTakenThrowsAtItsTimeout() async throws {
     try await clock.waitForSleepers()
     await clock.advance(by: .seconds(5))
     expect(!(await closing.value) && ended.load())
+}
+
+/// A writer that takes so many whole writes, then half of the next, and
+/// waits to be canceled, or for the gate to end, after which it takes all.
+@immutable
+final class Halting: AsyncWriter {
+    let written: Mutex<U8[]> = Mutex([])
+    let whole: Atomic<Int>
+
+    /// Told as a write waits.
+    let waiting: Channel<Int> = Channel()
+    let gate: Channel<Int> = Channel()
+
+    init(whole: Int) {
+        self.whole = Atomic(whole)
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        if whole.add(-1) != 0 {
+            written.withLock { $0.append(contentsOf: bytes) }
+            return
+        }
+
+        written.withLock { $0.append(contentsOf: bytes[0..<bytes.count / 2]) }
+        waiting.trySend(1)
+        _ = await gate.receive()
+        if Task.isCanceled {
+            throw .Canceled
+        }
+
+        written.withLock { $0.append(contentsOf: bytes[bytes.count / 2..<bytes.count]) }
+    }
+
+    var bytes: U8[] => written.withLock { $0 }
+}
+
+/// A send canceled with half of a frame written, the message's only one or
+/// one of its fragments: nothing is written after it, by one that waited
+/// for it or by a later one, and the connection is ended (#3484).
+@test(arguments: [0, 1], timeout: .seconds(60))
+fn aSendCanceledHalfWayBreaksTheWebSocket(whole: Int) async throws {
+    let endings = Atomic(0)
+    let writer = Halting(whole: whole)
+    let socket = WebSocket.over(Pipe().reader, writer: writer, WebSocket.agree(HttpHeaders()), ending: { endings.add(1) })
+    socket.fragmentSize = whole == 0 ? none : 4
+    let sending = Task.spawn { await thrownBy { () throws(HttpError) in try await socket.send(text: "hello world") } }
+    _ = await writer.waiting.receive()
+    let behind = Task.spawn { await thrownBy { () throws(HttpError) in try await socket.send(text: "small") } }
+    await Task.settle()
+    sending.cancel()
+    expect(await sending.value == "the request was canceled")
+    let why = "the WebSocket failed (1006 abnormal closure): a write was canceled with a part of its message sent, which nothing can follow"
+    expect(await behind.value == why)
+    expect(await thrownBy { () throws(HttpError) in try await socket.send(binary: [1]) } == why)
+    expect(await thrownBy { () throws(HttpError) in try await socket.ping() } == why)
+    expect(await thrownBy { () throws(HttpError) in try await socket.close() } == why)
+    expect(socket.isClosed && socket.closeStatus == .abnormalClosure && endings.load() == 1)
+    expect(writer.bytes == (whole == 0 ? [0x81, 11, 104, 101, 108, 108] : [0x01, 4, 104, 101, 108, 108, 0x00, 4, 111]))
+}
+
+/// What the call throws, said; "none" if it returned.
+fn thrownBy(_ call: async () throws(HttpError) -> ()) async -> String {
+    do {
+        try await call()
+        return "none"
+    } catch {
+        return error.description()
+    }
+}
+
+/// A send canceled as it waits for another, or before it began, sends
+/// nothing, and the WebSocket goes on.
+@test(timeout: .seconds(60))
+fn aSendCanceledBeforeItWritesLeavesTheWebSocketOpen() async throws {
+    let writer = Halting(whole: 0)
+    let socket = WebSocket.over(Pipe().reader, writer: writer, WebSocket.agree(HttpHeaders()))
+    let first = Task.spawn { await thrownBy { () throws(HttpError) in try await socket.send(text: "ab") } }
+    _ = await writer.waiting.receive()
+    let behind = Task.spawn { await thrownBy { () throws(HttpError) in try await socket.send(text: "small") } }
+    await Task.settle()
+    behind.cancel()
+    expect(await behind.value == "the request was canceled")
+    writer.gate.close()
+    expect(await first.value == "none")
+    // One whose task is canceled before it calls.
+    let begin = Channel<Int>()
+    let late = Task.spawn {
+        _ = await begin.receive()
+        return await thrownBy { () throws(HttpError) in try await socket.send(text: "late") }
+    }
+
+    late.cancel()
+    begin.close()
+    expect(await late.value == "the request was canceled")
+    expect(!socket.isClosed)
+    try await socket.send(text: "cd")
+    expect(writer.bytes == [0x81, 2, 97, 98, 0x81, 2, 99, 100])
 }

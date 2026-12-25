@@ -1109,3 +1109,48 @@ fn theSchemeOfARequestOverHttp2IsItsConnections(_ scheme: String, _ allowed: Boo
     raw.close()
     await running.stop()
 }
+
+// What a client had sent of a request the server refused, or passed over as
+// it came after its GOAWAY, is dropped (RFC 9113 §5.1, §6.8), and the window
+// it took of the connection's given back: the other streams go on (#3820).
+@test(arguments: ["past the most streams", "malformed", "past the GOAWAY"], timeout: .seconds(60))
+fn whatComesOfARequestRefusedEndsNoOther(_ why: String) async {
+    var options = HttpServerOptions()
+    options.limits.http2ConnectionWindow = 65535
+    options.limits.http2StreamWindow = 65535
+    if why == "past the most streams" {
+        options.limits.maxConcurrentStreams = 1
+    }
+
+    let gate = Gate()
+    let running = await start(options) { request in
+        await gate.pass()
+        return text(request.path)
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.get(1, "/kept"))
+    await gate.waitedAt()
+    var stopping: Task<()>? = none
+    if why == "past the GOAWAY" {
+        stopping = Task.spawn { await running.stop() }
+        expect(await raw.goaway() == .noError)
+    }
+
+    let path = why == "malformed" ? "/a\\b" : "/refused"
+    await raw.send(raw.headers(3, [":method", "POST", ":scheme", "http", ":path", path, ":authority", "a"], end: false))
+    await sendData(raw, 3, 40000, end: false)
+    await raw.send(raw.headers(3, ["x-trailer", "1"]))
+    expect(await credited(raw, 32768))
+    // All of it read: bytes unread as the server closes would reset it.
+    await raw.send(Http2Frame(.ping, payload: U8[](repeating: 0, count: 8)))
+    expect(await raw.next(.ping) != none)
+    gate.open()
+    expect((await raw.response(1))?.1 == "/kept")
+    raw.close()
+    if let task = stopping {
+        await task.value
+    } else {
+        await running.stop()
+    }
+}

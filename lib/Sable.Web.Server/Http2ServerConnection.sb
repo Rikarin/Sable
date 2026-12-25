@@ -63,8 +63,8 @@ struct Http2ServerState {
     var closed: Int[] = []
 
     /// The streams let go lately while the client could still send on them
-    /// (reset, or answered before its request ended): what it had sent
-    /// already is ignored (RFC 9113 §5.1), not an error.
+    /// (reset, refused, or answered before its request ended): what it had
+    /// sent already is ignored (RFC 9113 §5.1, §6.8), not an error.
     var abandoned: Int[] = []
 
     /// The highest stream the client opened.
@@ -125,10 +125,25 @@ struct Http2ServerState {
         }
     }
 
-    mutating fn forget(_ id: Int) {
-        let ended = streams[id]?.remoteClosed ?? true
+    /// The stream let go of. One that was never kept, as it was refused, is
+    /// closed only where its request had 'ended'.
+    mutating fn forget(_ id: Int, ended: Bool = false) {
+        guard let stream = streams[id] else {
+            if closed.contains(id) || abandoned.contains(id) {
+                return
+            }
+
+            if ended {
+                Http2ServerState.remember(&closed, id)
+            } else {
+                Http2ServerState.remember(&abandoned, id)
+            }
+
+            return
+        }
+
         streams[id] = none
-        if ended {
+        if stream.remoteClosed {
             Http2ServerState.remember(&closed, id)
         } else {
             Http2ServerState.remember(&abandoned, id)
@@ -472,12 +487,13 @@ final class Http2ServerConnection: ServerConnection {
 
     /// The stream reset: the client told, its request told. For a fault of
     /// the client's (`isClients`) it counts as one the client reset, and one
-    /// too many is the connection's fault.
-    fn reset(_ id: Int, _ code: Http2ErrorCode, isClients: Bool = false) async throws(HttpError) {
+    /// too many is the connection's fault. 'ended' says of a stream refused
+    /// whether its request had ended.
+    fn reset(_ id: Int, _ code: Http2ErrorCode, isClients: Bool = false, ended: Bool = false) async throws(HttpError) {
         let most = limits.maxRapidResets
         let stream = try state.withLock { (all: inout Http2ServerState) throws(HttpError) in
             let found = all.streams[id]
-            all.forget(id)
+            all.forget(id, ended: ended)
             all.wake()
             if isClients, let live = found {
                 try all.countReset(live, most: most)
@@ -669,7 +685,7 @@ final class Http2ServerConnection: ServerConnection {
         }
 
         if dependsOnItself {
-            try await reset(id, .protocolError, isClients: true)
+            try await reset(id, .protocolError, isClients: true, ended: end)
             return
         }
 
@@ -711,26 +727,28 @@ final class Http2ServerConnection: ServerConnection {
 
         let (going, streamCount, active) = state.withLock { all in (all.goaway, all.streams.count, all.active) }
         if let last = going {
+            // Past the GOAWAY's last one: what comes of it is ignored too.
             if id > last {
+                state.withLock { $0.forget(id, ended: end) }
                 return
             }
         }
 
         guard let request = Http2ServerConnection.requestFields(fields, secure: info.isSecure, anyScheme: server.options.allowsOtherSchemes) else {
-            try await reset(id, .protocolError)
+            try await reset(id, .protocolError, ended: end)
             return
         }
 
         // The handler of a stream reset runs till it sees it: there are no
         // more than of the streams open and of as many as may be reset.
         if streamCount >= limits.maxConcurrentStreams || active - limits.maxConcurrentStreams >= limits.maxRapidResets {
-            try await reset(id, .refusedStream)
+            try await reset(id, .refusedStream, ended: end)
             return
         }
 
         let declared = request.length
         if end && (declared ?? 0) != 0 {
-            try await reset(id, .protocolError)
+            try await reset(id, .protocolError, ended: true)
             return
         }
 

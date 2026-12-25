@@ -187,6 +187,10 @@ tools/affected-tests.py --run
 tools/affected-tests.py --files runtime/tasks.c --modes default
 ```
 
+It tests the checkout's `lib/` and `runtime/`, whatever library the `sable`
+it runs was built with: it sets `SABLE_LIBRARY_SOURCE` to the checkout,
+unless you have set it.
+
 It maps by layer, by name and by use, so it is a floor: tests whose expected
 text a change alters still need a grep, and CI runs everything.
 

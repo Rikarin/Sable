@@ -48,7 +48,9 @@ module that imports it, and those whose own folder changed.
 
 The compiler's test files run with tools/compiler-tests.py, the rest with
 `sable` (tools/sable_executable.py's: $SABLE, else compiler/target/dev/sable,
-else the release one's). The plan is a floor, not a ceiling: AGENTS.md still
+else the release one's). They test this checkout's lib/ and runtime/, not
+the copies the `sable` was built with: SABLE_LIBRARY_SOURCE is set to the
+checkout, unless it is set already. The plan is a floor, not a ceiling: AGENTS.md still
 asks for every test whose expected text a change alters (grep tests/ for the
 old text), and CI runs the rest. A file nothing maps is listed, so it is
 seen rather than skipped. Runs under `nice`, one after another; exits 1 if
@@ -502,6 +504,7 @@ def run(plan: Plan, modes: list[str]) -> int:
     if not SABLE.exists() and not SABLE.with_suffix(".exe").exists():
         print(f"no compiler at {SABLE}: build it in compiler/ (`sable build`), or set SABLE", file=sys.stderr)
         return 1
+    print(f"\nThe library tested: {os.environ.get('SABLE_LIBRARY_SOURCE') or 'the one in ' + str(SABLE)}")
     if plan.tests:
         tests = [f"{TESTS}/{test}" for test in sorted(plan.tests)]
         step(f"compiler tests: {len(tests)} files or directories",
@@ -541,6 +544,8 @@ def main() -> int:
     unknown = [m for m in modes if m not in MODES]
     if unknown:
         parser.error(f"unknown mode {unknown[0]!r}: the modes are {', '.join(MODES)}")
+    # What `sable` embeds is the library it was built with, not the changed one.
+    os.environ.setdefault("SABLE_LIBRARY_SOURCE", str(ROOT))
     files = args.files if args.files else changed_files(args.base)
     if not files:
         print("Nothing has changed.")

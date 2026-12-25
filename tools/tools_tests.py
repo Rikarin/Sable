@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Tests of the scripts that run the tests, with no `sable`: what
 tools/library-tests.py leaves out, and how it stops what hangs; and what
-tools/conformance/drawing/run.py makes of a TIFF too large for its reader.
+tools/conformance/drawing/run.py makes of a TIFF too large for its reader;
+and what tools/affected-tests.py plans and runs.
 
     python -I tools/tools_tests.py
 """
@@ -33,6 +34,7 @@ def load(path):
 
 
 library_tests = load("library-tests.py")
+affected_tests = load("affected-tests.py")
 
 
 class WhatTheLibrarysTestsLeaveOut(unittest.TestCase):
@@ -152,6 +154,44 @@ class ATiffTooLargeForTheReader(unittest.TestCase):
     def test_one_that_nothing_compares_is_skipped(self):
         self.assertEqual(self.tallied("1 2000x1000", None), [(0, 0, 1), (0, 0, 1)])
         self.assertEqual(self.tallied("1 2000x1000", True, extra=[(338, 1)]), [(0, 0, 1), (0, 0, 0)])
+
+
+class WhatAChangeRuns(unittest.TestCase):
+    def ran(self, *arguments, environment=None, answers=None):
+        """What `affected-tests.py <arguments>` said, and each command it ran,
+        with the library it ran on; git's and `sable`'s answers are 'answers',
+        by the last directory each was run in and its first argument."""
+        commands = []
+
+        def run(command, cwd=None, env=None, **_):
+            commands.append(([str(part) for part in command], (env or os.environ).get("SABLE_LIBRARY_SOURCE")))
+            answer = (answers or {}).get((pathlib.Path(cwd).name, command[1]), "")
+            return subprocess.CompletedProcess(command, 0, answer, "")
+
+        said = io.StringIO()
+        with mock.patch.object(affected_tests.subprocess, "run", run), \
+                mock.patch.object(affected_tests, "SABLE", pathlib.Path(sys.executable)), \
+                mock.patch.object(sys, "argv", ["affected-tests.py", *arguments]), \
+                mock.patch.dict(os.environ, environment or {}), contextlib.redirect_stdout(said):
+            if environment is None:
+                os.environ.pop("SABLE_LIBRARY_SOURCE", None)
+            self.assertEqual(affected_tests.main(), 0)
+        return said.getvalue(), commands
+
+    def test_every_step_tests_the_checkouts_library(self):
+        _, commands = self.ran("--files", "lib/Sable.Mediator/Mediator.sb", "--run")
+        self.assertTrue(any("tests/lib/Sable.Mediator" in command for command, _ in commands))
+        self.assertEqual({library for _, library in commands}, {str(affected_tests.ROOT)})
+
+    def test_the_selections_are_made_with_it_too(self):
+        _, commands = self.ran("--base", "HEAD", answers={(affected_tests.ROOT.name, "diff"): "lib/Sable.Mediator/Mediator.sb\n",
+                                                          ("lib", "test"): '{"everything": "a test", "tests": []}'})
+        selections = [library for command, library in commands if "--affected" in command]
+        self.assertEqual(selections, [str(affected_tests.ROOT)] * 2)
+
+    def test_a_library_the_caller_names_is_kept(self):
+        _, commands = self.ran("--files", "lib/Sable.Mediator/Mediator.sb", "--run", environment={"SABLE_LIBRARY_SOURCE": "elsewhere"})
+        self.assertEqual({library for _, library in commands}, {"elsewhere"})
 
 
 if __name__ == "__main__":

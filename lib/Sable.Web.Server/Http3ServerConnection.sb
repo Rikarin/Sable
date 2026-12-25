@@ -529,6 +529,29 @@ final class Http3ServerConnection: ServerConnection {
         let promising = AsyncMutex()
         let began = Mutex(false)
         let connection = self
+        if !tunnel && request.headers.contains("expect") {
+            // Nothing interim comes once the response has begun.
+            let rate = limits.minResponseDataRate
+            body.beforeFirst = {
+                do {
+                    try await promising.lock()
+                } catch {
+                    throw .Cancelled
+                }
+
+                do {
+                    if !began.withLock({ $0 }) {
+                        try await connection.sendContinue(stream, rate)
+                    }
+                } catch {
+                    promising.unlock()
+                    throw error
+                }
+
+                promising.unlock()
+            }
+        }
+
         let (scheme, authority) = (request.scheme, request.authority)
         served.pusher = { target, fields in
             // Cancelled as it waits, the handler's task promises nothing.
@@ -563,6 +586,15 @@ final class Http3ServerConnection: ServerConnection {
         }
 
         await finish(stream, unread: !source.ended)
+    }
+
+    /// `100 Continue` written to a client that waits for it before it sends
+    /// its body: an interim response (RFC 9114 §4.1).
+    fn sendContinue(_ stream: QuicStream, _ rate: Int?) async throws(IoError) {
+        var fields = HttpHeaders()
+        fields.add(":status", "100")
+        var encoder = QpackEncoder()
+        try await send(stream, Http3Frame(Http3Frame.headers, payload: encoder.encode(fields)).encoded(), rate)
     }
 
     /// A response of the status to a request no handler has, and what is

@@ -21,6 +21,18 @@ union Http2BodyEvent: Sendable {
     Trailers(HttpHeaders)
 }
 
+/// What a header block sent on a stream is.
+enum HeadersKind {
+    /// The response's head, or its trailer fields.
+    Response
+
+    /// An interim response, before that.
+    Interim
+
+    /// The whole response to a request that is not kept.
+    Refusal
+}
+
 /// The events of a request's body, in the order they came.
 @immutable
 final class Http2BodyEvents {
@@ -53,6 +65,9 @@ struct ServerStream {
 
     /// Whether the client has ended its side (END_STREAM).
     var remoteClosed: Bool = false
+
+    /// Whether the response's head has gone: no `100 Continue` comes after.
+    var answered: Bool = false
 
     /// Whether the response has been sent whole.
     var responded: Bool = false
@@ -846,7 +861,7 @@ final class Http2ServerConnection: ServerConnection {
             return .requestHeaderFieldsTooLarge
         }
 
-        return none
+        return Http1ServerConnection.isExpectationKnown(request.headers) ? none : .expectationFailed
     }
 
     /// A response of the status on a stream that is not kept, as no handler
@@ -862,7 +877,7 @@ final class Http2ServerConnection: ServerConnection {
             fields.add(field.name.asciiLowercased(), field.value)
         }
 
-        try await sendHeaders(id, fields, end: true, isRefusal: true)
+        try await sendHeaders(id, fields, end: true, as: .Refusal)
         if !ended {
             try await send(Http2Frame.rstStream(id, .noError).encoded())
         }
@@ -1031,6 +1046,17 @@ final class Http2ServerConnection: ServerConnection {
         let outer = HttpBody(stream: body, length: length, contentType: fields.headers["content-type"])
         body.outer = outer
         stream.trailersTo = outer
+        if !ended && !tunnel && fields.headers.contains("expect") {
+            let connection = self
+            body.beforeFirst = {
+                do {
+                    try await connection.sendContinue(id)
+                } catch {
+                    throw error.asIoError
+                }
+            }
+        }
+
         let request = HttpServerRequest(
             fields.method, target: fields.path, headers: fields.headers, body: outer, bodyState: bodyState, version: .Http2, scheme: fields.scheme,
             authority: fields.authority, connection: info, aborted: abort.token)
@@ -1256,13 +1282,30 @@ final class Http2ServerConnection: ServerConnection {
         }
     }
 
+    /// `100 Continue` sent to a client that waits for it before it sends its
+    /// body, whose first read this is: an interim response (RFC 9113 §8.1).
+    fn sendContinue(_ id: Int) async throws(HttpError) {
+        var fields = HttpHeaders()
+        fields.add(":status", "100")
+        try await sendHeaders(id, fields, end: false, as: .Interim)
+    }
+
     /// A header block sent: HEADERS, and CONTINUATION frames past the
-    /// client's largest frame. Nothing is sent on a stream reset meanwhile;
-    /// one refused is not kept, and its response is sent.
-    fn sendHeaders(_ id: Int, _ fields: HttpHeaders, end: Bool, isRefusal: Bool = false) async throws(HttpError) {
+    /// client's largest frame. Nothing is sent on a stream reset meanwhile,
+    /// nor an interim response after the response's own; one refused is not
+    /// kept, and its response is sent.
+    fn sendHeaders(_ id: Int, _ fields: HttpHeaders, end: Bool, as kind: HeadersKind = .Response) async throws(HttpError) {
         let most = state.withLock { $0.peer.maxFrameSize }
         await lockWrites()
-        if !isRefusal && state.withLock({ $0.streams[id] == none }) {
+        let isSent = state.withLock { (all: inout Http2ServerState) in
+            return match kind {
+                case .Refusal  => true
+                case .Interim  => all.streams[id]?.answered == false
+                case .Response => all.streams.modify(id) { $0.answered = true }
+            }
+        }
+
+        if !isSent {
             writeLock.unlock()
             return
         }

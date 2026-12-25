@@ -1621,3 +1621,68 @@ fn aHeadPastTheLimitsIsA431AndTheOthersGoOn(_ version: HttpVersion) async throws
     connections.closeConnections()
     await running.stop()
 }
+
+// RFC 9114 §4.1 (#3827): as over HTTP/2.
+@test(arguments: ["/read", "/answered", "/echo"], timeout: .seconds(60))
+fn aClientThatExpectsContinueIsToldToGoOnOverHttp3(_ path: String) async throws {
+    let pki = TestPki()
+    let running = await start(http3Options(pki, .http3Only)) { request in
+        if request.path == "/echo" {
+            return HttpResponse(.ok, body: HttpBody(stream: request.body))
+        }
+
+        return text(request.path == "/read" ? "got \(try await request.body.text())" : "no need")
+    }
+
+    let quic = try await rawHttp3(running.port, pki)
+    let control = try await openControl(quic, Http3Settings().frame().encoded())
+    let stream = try await quic.openStream(bidirectional: true)
+    try await stream.write(http3Head("POST", path, ["content-length", "5", "expect", "100-continue"]))
+    let reader = Http3FrameReader(stream)
+    if path == "/read" {
+        var decoder = QpackDecoder()
+        expect(try decoder.decode((try await reader.next())!.payload)[":status"] == "100")
+    }
+
+    if path != "/answered" {
+        try await stream.write(Http3Frame(Http3Frame.data, payload: "hello".utf8Bytes()).encoded())
+        stream.finishWriting()
+    }
+
+    var body = ""
+    var heads = 0
+    while let frame = try await reader.next() {
+        if frame.type == Http3Frame.data {
+            body += .fromUtf8Lossy(frame.payload)
+        } else {
+            var decoder = QpackDecoder()
+            expect(try decoder.decode(frame.payload)[":status"] == "200")
+            heads += 1
+        }
+    }
+
+    expect(heads == 1 && body == (path == "/read" ? "got hello" : path == "/echo" ? "hello" : "no need"))
+    _ = control.id
+    await quic.close(errorCode: 0)
+    await running.stop()
+}
+
+@test(arguments: [HttpVersion.Http11, .Http2, .Http3], timeout: .seconds(60))
+fn anExpectationNotKnownIsA417(_ version: HttpVersion) async throws {
+    let pki = TestPki()
+    let running = await start(http3Options(pki, protocols(of: version))) { _ in text("ok") }
+    let connections = pki.trustingHandler()
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(running.port)/"
+    for method in [HttpMethod.get, .post] {
+        var other = versioned(version, method, url, body: method == .post ? HttpBody(text: "abc") : none)
+        other.headers.add("Expect", "something-else")
+        expect(try await client.send(other).status == .expectationFailed)
+    }
+
+    var known = versioned(version, .post, url, body: HttpBody(text: "abc"))
+    known.headers.add("Expect", "100-Continue")
+    expect(try await client.send(known).body.text() == "ok")
+    connections.closeConnections()
+    await running.stop()
+}

@@ -1364,3 +1364,45 @@ fn aHeadTooLargeKeepsTheTableInStep() async {
     raw.close()
     await running.stop()
 }
+
+// RFC 9110 §10.1.1, RFC 9113 §8.1 (#3827): the client is told to go on as
+// the handler first reads the body, and not once the response has begun.
+@test(arguments: ["/read", "/answered", "/echo"], timeout: .seconds(60))
+fn aClientThatExpectsContinueIsToldToGoOnOverHttp2(_ path: String) async {
+    let running = await start { request in
+        if request.path == "/echo" {
+            return HttpResponse(.ok, body: HttpBody(stream: request.body))
+        }
+
+        return text(request.path == "/read" ? "got \(try await request.body.text())" : "no need")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    let fields = [":method", "POST", ":scheme", "http", ":path", path, ":authority", "a", "content-length", "5", "expect", "100-continue"]
+    await raw.send(raw.headers(1, fields, end: false))
+    let head = (await raw.next(.headers))!
+    let status = try! raw.decoder.decode(try! head.headerBlock())[":status"]
+    expect(status == (path == "/read" ? "100" : "200") && !head.has(Http2Frame.endStream))
+    if path != "/answered" {
+        await raw.send(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1, payload: "hello".utf8Bytes()))
+    }
+
+    var body = ""
+    var heads = 1
+    while let frame = try? await raw.frames.next() {
+        if frame.type == .headers {
+            expect(try! raw.decoder.decode(try! frame.headerBlock())[":status"] == "200")
+            heads += 1
+        } else if frame.type == .data {
+            body += .fromUtf8Lossy(frame.payload)
+        }
+
+        if frame.streamId == 1 && frame.has(Http2Frame.endStream) {
+            break
+        }
+    }
+
+    expect(body == (path == "/read" ? "got hello" : path == "/echo" ? "hello" : "no need") && heads == (path == "/read" ? 2 : 1))
+    raw.close()
+    await running.stop()
+}

@@ -26,6 +26,9 @@ final class BodyEnd {
     var finished: Bool
     var continueSent: Bool = false
 
+    /// Whether the response has begun: no `100 Continue` comes in it.
+    var answered: Bool = false
+
     init(finished: Bool = false) {
         self.finished = finished
     }
@@ -173,13 +176,17 @@ final class Http1ServerConnection: ServerConnection {
             }
         }
 
-        if let expect = head.headers["Expect"] {
-            if !HttpHeaders.sameName(expect, "100-continue") {
-                return .expectationFailed
-            }
+        return isExpectationKnown(head.headers) ? none : .expectationFailed
+    }
+
+    /// Whether the request expects nothing, or what is known: 100-continue
+    /// (RFC 9110 §10.1.1).
+    static fn isExpectationKnown(_ headers: HttpHeaders) -> Bool {
+        guard let expect = headers["Expect"] else {
+            return true
         }
 
-        return none
+        return HttpHeaders.sameName(expect, "100-continue")
     }
 
     /// Whether the target is of a form RFC 9112 §3.2 has: origin ("/…"),
@@ -274,6 +281,10 @@ final class Http1ServerConnection: ServerConnection {
         if expects {
             let transport = self.transport
             body.beforeFirst = {
+                if end.answered {
+                    return
+                }
+
                 end.continueSent = true
                 try await transport.write("HTTP/1.1 100 Continue\r\n\r\n".utf8Bytes())
             }
@@ -312,6 +323,10 @@ final class Http1ServerConnection: ServerConnection {
         let unread = !end.finished
         if unread && (state.tooLarge || state.malformed || (expects && !end.continueSent)) {
             keep = false
+        }
+
+        if expects {
+            end.answered = true
         }
 
         do {

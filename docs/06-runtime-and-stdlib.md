@@ -5624,6 +5624,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   what the handler gives, which writes its own 101 (`WebSocket.accept`).
   A body of no known length is written a read at a time, as it comes, so
   that server-sent events are sent as they happen.
+- **`Expect`.** `100 Continue` is sent before the first read of the body of
+  a request that says `100-continue`, over every version, unless its
+  response has begun; one that expects something else is 417.
 - **Heads too large.** One past `maxRequestHeadSize` or
   `maxRequestHeaderCount` is 431 over every version. Over HTTP/2 and
   HTTP/3 the other requests go on, HPACK's table kept in step; a header

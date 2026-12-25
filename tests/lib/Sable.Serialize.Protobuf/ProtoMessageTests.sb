@@ -347,7 +347,7 @@ fn nestedGroups(_ rounds: Int, _ groups: Int) -> U8[] {
 }
 
 fn parseGroups(_ bytes: U8[], maximumDepth: Int = 100) throws(ProtoError) -> ProtoMessage {
-    let registry = ProtoRegistry()
+    var registry = ProtoRegistry()
     let type = ProtoMessageDescriptor("t.M", fields: [
         ProtoField(number: 1, name: "g", type: .Group, typeName: "t.M"),
         ProtoField(number: 2, name: "child", type: .Message, typeName: "t.M"),
@@ -465,7 +465,7 @@ fn whatWasReadBeforeAMalformedValueIsThere() throws {
 }
 
 fn checkedRegistry() -> ProtoRegistry {
-    let registry = ProtoRegistry()
+    var registry = ProtoRegistry()
     registry.add(ProtoMessageDescriptor("t.M", fields: [
         ProtoField(number: 1, name: "id", type: .Int64), ProtoField(number: 2, name: "count", type: .Int32),
         ProtoField(number: 3, name: "tags", type: .String, isRepeated: true),
@@ -626,4 +626,52 @@ fn aDescriptorMadeByHandFindsItsFirstField() {
     held.set("b", .Signed(value: 1))
     held.set("c", .Signed(value: 1))
     expect(!held.has("a") && held.has("b") && held.whichOneof("one") == "c")
+}
+
+// A type and a registry a program makes once, for every task.
+let sharedPoint: ProtoMessageDescriptor = ProtoMessageDescriptor("t.Point", fields: [
+    ProtoField(number: 1, name: "x", type: .SInt32), ProtoField(number: 2, name: "color", type: .Enum, typeName: "t.Color"),
+    ProtoField(number: 3, name: "next", type: .Message, typeName: "t.Point"),
+])
+
+let sharedTypes: ProtoRegistry = ProtoRegistry(messages: [sharedPoint], enums: [
+    ProtoEnumDescriptor("t.Color", values: [ProtoEnumValue(name: "RED", number: 0), ProtoEnumValue(name: "BLUE", number: 1)]),
+])
+
+@test
+async fn oneRegistryIsReadInSeveralTasks() {
+    let type = sharedPoint
+    let types = sharedTypes
+    let read = await withTaskGroup(of: String.self) { group in
+        for i in 1...8 {
+            group.spawn {
+                let message = (try? ProtoJson.read("{\"x\":\(i),\"next\":{\"color\":\"BLUE\"}}", as: type, registry: types))!
+                return (try? ProtoJson.write((try? ProtoMessage.parse(message.serialize(), as: type, registry: types))!))!
+            }
+        }
+
+        var read: String[] = []
+        for await text in group {
+            read.append(text)
+        }
+
+        return read
+    }
+
+    for i in 1...8 {
+        expect(read.contains("{\"x\":\(i),\"next\":{\"color\":\"BLUE\"}}"))
+    }
+}
+
+@test
+fn aRegistryIsAValue() {
+    var types = sharedTypes
+    let message = ProtoMessage(sharedPoint, registry: types)
+    types.add(ProtoMessageDescriptor("t.Point", fields: []))
+    types.add(ProtoMessageDescriptor("t.More", fields: []))
+    types.add(ProtoEnumDescriptor("t.Kind", values: [ProtoEnumValue(name: "NONE", number: 0)]))
+    expect(types.message("t.Point")!.fields.isEmpty && types.message(".t.More") != none && types.enumeration("t.Kind") != none)
+    expect(types.enumeration("t.Color") != none)
+    // What the others have is as it was.
+    expect(message.registry.message("t.Point")! === sharedPoint && sharedTypes.message("t.More") == none && message.registry.enumeration("t.Kind") == none)
 }

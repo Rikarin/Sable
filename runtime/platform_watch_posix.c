@@ -523,9 +523,13 @@ static void watch_forget(WatchState *state, size_t i) {
     state->directories[i] = state->directories[--state->count];
 }
 
-// The directory watched, and, when recursive, those in it, 'report'ing what
-// they hold. A link is not followed, but to the root itself.
-static bool watch_add(WatchState *state, const char *relative, bool report) {
+// What watch_add reports of what the directories hold: nothing; what those
+// hold that were not watched before, which nothing else tells of; or all.
+enum { SAY_NOTHING, SAY_NEW, SAY_ALL };
+
+// The directory watched, and, when recursive, those in it, what they hold
+// reported as 'say' has it. A link is not followed, but to the root itself.
+static bool watch_add(WatchState *state, const char *relative, int say) {
     char *path = watch_join(state->root, relative);
     bool root = relative[0] == '\0';
     int descriptor = inotify_add_watch(state->inotify, path, INOTIFY_WANTED | (root ? 0 : IN_ONLYDIR | IN_DONT_FOLLOW));
@@ -553,6 +557,9 @@ static bool watch_add(WatchState *state, const char *relative, bool report) {
         }
 
         state->directories[state->count++] = (WatchedDirectory){ descriptor, watch_copy(relative) };
+        if (say == SAY_NEW) {
+            say = SAY_ALL;
+        }
     }
 
     bool added = true;
@@ -565,14 +572,14 @@ static bool watch_add(WatchState *state, const char *relative, bool report) {
             }
 
             char *inside = watch_join(relative, entry->d_name);
-            if (report) {
+            if (say == SAY_ALL) {
                 watch_report(state->watch, WATCH_CREATED, inside, strlen(inside));
             }
 
             if (entry->d_type == DT_DIR || entry->d_type == DT_UNKNOWN) {
                 char *directory = watch_join(state->root, inside);
                 if (watch_is_directory(directory)) {
-                    added = watch_add(state, inside, report);
+                    added = watch_add(state, inside, say);
                 }
                 free(directory);
             }
@@ -601,12 +608,42 @@ static void watch_close(void *handle) {
     free(state);
 }
 
-// What was moved from, with nothing read of where to: moved out, removed.
+// Whether the path is the directory 'length' bytes long, or in it.
+static bool watch_is_inside(const char *path, const char *directory, size_t length) {
+    return strncmp(path, directory, length) == 0 && (path[length] == '\0' || path[length] == '/');
+}
+
+// What was moved from, with nothing read of where to: moved out, removed,
+// and, a directory, no longer watched, nor those in it.
 static void watch_moved_out(WatchState *state) {
-    if (state->moved != NULL) {
-        watch_report(state->watch, WATCH_REMOVED, state->moved, strlen(state->moved));
-        free(state->moved);
-        state->moved = NULL;
+    if (state->moved == NULL) {
+        return;
+    }
+
+    size_t length = strlen(state->moved);
+    watch_report(state->watch, WATCH_REMOVED, state->moved, length);
+    for (size_t i = state->count; i-- > 0;) {
+        if (watch_is_inside(state->directories[i].relative, state->moved, length)) {
+            inotify_rm_watch(state->inotify, state->directories[i].descriptor);
+            watch_forget(state, i);
+        }
+    }
+
+    free(state->moved);
+    state->moved = NULL;
+}
+
+// A directory moved from one path in the root to another: watched on, as
+// those in it are, by their new paths, which what already happened in them
+// and is still to be read is then told by.
+static void watch_renamed(WatchState *state, const char *from, const char *to) {
+    size_t length = strlen(from);
+    for (size_t i = 0; i < state->count; i++) {
+        char *old = state->directories[i].relative;
+        if (watch_is_inside(old, from, length)) {
+            state->directories[i].relative = watch_join(to, old[length] == '/' ? old + length + 1 : "");
+            free(old);
+        }
     }
 }
 
@@ -644,7 +681,7 @@ static void *watch_open(void *watch, const char *name, bool recursive, FileError
 
     state->inotify = descriptor;
     errno = 0;
-    if (!watch_add(state, "", false)) {
+    if (!watch_add(state, "", SAY_NOTHING)) {
         file_failed(error);
         watch_close(state);
         return NULL;
@@ -658,10 +695,17 @@ static PlatformSocket watch_descriptor(void *state) {
 }
 
 static void watch_event(WatchState *state, const struct inotify_event *event) {
+    bool renamed = (event->mask & IN_MOVED_TO) && state->moved != NULL && state->moved_cookie == event->cookie;
+    if (!renamed) {
+        // Said, and what was moved no longer watched, before anything else:
+        // this event may be of what is in it.
+        watch_moved_out(state);
+    }
+
     if (event->mask & IN_Q_OVERFLOW) {
         // A directory made meanwhile may be watched by no one.
         if (state->recursive) {
-            (void)!watch_add(state, "", false);
+            (void)!watch_add(state, "", SAY_NOTHING);
         }
         watch_report(state->watch, WATCH_RESCAN, "", 0);
         return;
@@ -699,41 +743,33 @@ static void watch_event(WatchState *state, const struct inotify_event *event) {
 
     char *inside = state->only != NULL ? watch_copy("") : watch_join(found->relative, event->name);
     size_t length = strlen(inside);
-    bool renamed = (event->mask & IN_MOVED_TO) && state->moved != NULL && state->moved_cookie == event->cookie;
-    if (!renamed) {
-        watch_moved_out(state);
-    }
-
     if (renamed) {
         watch_report_renamed(state->watch, state->moved, inside);
+        if (event->mask & IN_ISDIR) {
+            watch_renamed(state, state->moved, inside);
+        }
+
         free(state->moved);
         state->moved = NULL;
-        if ((event->mask & IN_ISDIR) && state->recursive && !watch_add(state, inside, false)) {
+        // Gone through all the same: one made in it just before the move was
+        // not found by its old path.
+        if ((event->mask & IN_ISDIR) && state->recursive && !watch_add(state, inside, SAY_NEW)) {
             watch_report(state->watch, WATCH_RESCAN, inside, length);
         }
     } else if (event->mask & (IN_CREATE | IN_MOVED_TO)) {
         watch_report(state->watch, WATCH_CREATED, inside, length);
-        if ((event->mask & IN_ISDIR) && state->recursive && !watch_add(state, inside, true)) {
+        if ((event->mask & IN_ISDIR) && state->recursive && !watch_add(state, inside, SAY_ALL)) {
             // No more can be watched: what is in it must be looked for.
             watch_report(state->watch, WATCH_RESCAN, inside, length);
         }
     } else if (event->mask & (IN_DELETE | IN_MOVED_FROM)) {
         if ((event->mask & IN_MOVED_FROM) && state->only == NULL) {
-            // Said once where it went is read: a rename, or out.
+            // Said once where it went is read: a rename, or out. Until then
+            // a directory is watched on.
             state->moved = watch_copy(inside);
             state->moved_cookie = event->cookie;
         } else {
             watch_report(state->watch, WATCH_REMOVED, inside, length);
-        }
-        if ((event->mask & (IN_ISDIR | IN_MOVED_FROM)) == (IN_ISDIR | IN_MOVED_FROM)) {
-            // Moved out, or to where it is found again, by its new name.
-            for (size_t i = state->count; i-- > 0;) {
-                const char *relative = state->directories[i].relative;
-                if (strncmp(relative, inside, length) == 0 && (relative[length] == '\0' || relative[length] == '/')) {
-                    inotify_rm_watch(state->inotify, state->directories[i].descriptor);
-                    watch_forget(state, i);
-                }
-            }
         }
     } else if ((event->mask & IN_MODIFY) && !(event->mask & IN_ISDIR)) {
         watch_report(state->watch, WATCH_MODIFIED, inside, length);
@@ -750,7 +786,10 @@ static bool watch_read(void *handle) {
         got = read(state->inotify, buffer, sizeof buffer);
     } while (got < 0 && errno == EINTR);
     if (got <= 0) {
-        return false;
+        // Nothing follows what was moved from: it moved out.
+        bool moved = state->moved != NULL;
+        watch_moved_out(state);
+        return moved;
     }
 
     for (char *at = buffer; at < buffer + got;) {
@@ -759,8 +798,8 @@ static bool watch_read(void *handle) {
         at += sizeof *event + event->len;
     }
 
-    // The kernel puts a move's two halves together: one alone moved out.
-    watch_moved_out(state);
+    // A move's two halves come one after the other, but the second may be
+    // in the next read.
     return true;
 }
 

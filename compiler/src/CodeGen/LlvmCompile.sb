@@ -376,36 +376,70 @@ public struct LlvmCompile {
     /// function is compiled as at '-O0', what it calls as ever. One as large
     /// whose values are each used in a few blocks, a switch of many cases,
     /// is not one.
+    ///
+    /// A call counts as the blocks LLVM makes of it, as it inlines the
+    /// runtime's functions and the library's ('callBlocks'): two thousand
+    /// objects made in a row and held to the end are one block written, and
+    /// took the register allocator half of 33 seconds (#5413).
     static fn work(_ n: LlvmNative, _ function: LlvmRef) -> Int {
         let c = n.c
-        var places: Dictionary<Int, Int> = [:]
+        var size = 0
         var block = c.getFirstBasicBlock(function)
         while !block.isNull {
-            places[block.address] = places.count
+            size += 1
+            var instruction = c.getFirstInstruction(block)
+            while !instruction.isNull {
+                size += c.getInstructionOpcode(instruction) == LlvmCompile.call ? LlvmCompile.callBlocks : 0
+                instruction = c.getNextInstruction(instruction)
+            }
+
             block = c.getNextBasicBlock(block)
         }
 
         // Of so few blocks none takes long.
-        if places.count < 1000 {
+        if size < 1000 {
             return 0
         }
 
-        // Each value from the block that makes it to the last that uses it,
-        // in the order the function is written.
-        var across = 0
+        // Where each instruction is, by how many blocks are before it.
+        var places: Dictionary<Int, Int> = [:]
+        var intrinsics: Dictionary<Int, Bool> = [:]
         var here = 0
+        block = c.getFirstBasicBlock(function)
+        while !block.isNull {
+            var instruction = c.getFirstInstruction(block)
+            while !instruction.isNull {
+                places[instruction.address] = here
+                if c.getInstructionOpcode(instruction) == LlvmCompile.call {
+                    // What is called is its last operand; one of LLVM's own makes no blocks.
+                    let callee = c.getOperand(instruction, CUnsignedInt(c.getNumOperands(instruction) - 1))
+                    let known = intrinsics[callee.address] ?? n.name(of: callee).hasPrefix("llvm.")
+                    intrinsics[callee.address] = known
+                    here += known ? 0 : LlvmCompile.callBlocks
+                }
+
+                instruction = c.getNextInstruction(instruction)
+            }
+
+            here += 1
+            block = c.getNextBasicBlock(block)
+        }
+
+        // Each value from where it is made to the last that uses it, in the
+        // order the function is written.
+        var across = 0
         block = c.getFirstBasicBlock(function)
         while !block.isNull {
             var instruction = c.getFirstInstruction(block)
             while !instruction.isNull {
                 // A slot is live from its first use, not from where all
                 // are made.
-                let isSlot = !c.isAAllocaInst(instruction).isNull
-                var first = isSlot ? .max : here
-                var last = here
+                let made = places[instruction.address] ?? 0
+                var first = c.isAAllocaInst(instruction).isNull ? made : .max
+                var last = made
                 var use = c.getFirstUse(instruction)
                 while !use.isNull {
-                    let place = places[c.getInstructionParent(c.getUser(use)).address] ?? here
+                    let place = places[c.getUser(use).address] ?? made
                     first = first.min(other: place)
                     last = last.max(other: place)
                     use = c.getNextUse(use)
@@ -415,12 +449,17 @@ public struct LlvmCompile {
                 instruction = c.getNextInstruction(instruction)
             }
 
-            here += 1
             block = c.getNextBasicBlock(block)
         }
 
         return across
     }
+
+    /// LLVMOpcode's call.
+    static let call: CInt = 45
+
+    /// How many blocks a call of a function counts as in 'work'.
+    static let callBlocks: Int = 2
 
     /// The functions said to be left unoptimized, by their names: several
     /// units may each have a copy of one.

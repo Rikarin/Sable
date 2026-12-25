@@ -1722,7 +1722,9 @@ from taking a time that grows with the square of their size, or worse:
   and joins the rest, so that no pass sees the square either.
 - A function whose values are live across more than 6,000,000 of its blocks,
   added up (`LlvmCompile.mostWork`), is compiled as at `-O0` whatever the
-  level: LLVM's time grows with that sum. A thousand lines that each make a
+  level: LLVM's time grows with that sum. A call counts as two blocks, for
+  what LLVM inlines there: 2,000 objects made one after another and all held
+  to the end are such a function too (#5413). A thousand lines that each make a
   node and a closure and add one to the other took LLVM more than 80
   seconds; they take 5. The build says which function it is (`note: 'M.f'
   is too large to optimize, …`; not with `-q`). No function of the compiler

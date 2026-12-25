@@ -27,12 +27,12 @@ public struct LayoutChecker {
         }
 
         var path: String[] = []
-        var visiting: NamedTypeSymbol[] = []
+        var walk = StructWalk()
         var aliases: RecursiveUnionTypeSymbol[] = []
 
         for field in LayoutChecker.storedFields(type) {
             path.append("\(type.name).\(field.name)")
-            if LayoutChecker.reaches(field.type, type.originalDefinition, &path, &visiting, &aliases) {
+            if LayoutChecker.reaches(field.type, type.originalDefinition, &path, &walk, &aliases) {
                 let span = field.location ?? type.location ?? TextSpan(start: 0, length: 0)
                 var anchor: SyntaxNode? = none
                 if !field.declarations.isEmpty {
@@ -96,16 +96,16 @@ public struct LayoutChecker {
         _ type: TypeSymbol,
         _ target: NamedTypeSymbol,
         _ path: inout String[],
-        _ visiting: inout NamedTypeSymbol[],
+        _ walk: inout StructWalk,
         _ aliases: inout RecursiveUnionTypeSymbol[]
     ) -> Bool {
         if let optional = type as? OptionalTypeSymbol {
-            return LayoutChecker.reaches(optional.underlyingType, target, &path, &visiting, &aliases)
+            return LayoutChecker.reaches(optional.underlyingType, target, &path, &walk, &aliases)
         }
 
         if let tuple = type as? TupleTypeSymbol {
             for element in tuple.elementTypes {
-                if LayoutChecker.reaches(element, target, &path, &visiting, &aliases) {
+                if LayoutChecker.reaches(element, target, &path, &walk, &aliases) {
                     return true
                 }
             }
@@ -114,7 +114,7 @@ public struct LayoutChecker {
         }
 
         if let array = type as? ArrayTypeSymbol {
-            return array.holdsInline && LayoutChecker.reaches(array.elementType, target, &path, &visiting, &aliases)
+            return array.holdsInline && LayoutChecker.reaches(array.elementType, target, &path, &walk, &aliases)
         }
 
         // 'Int | Node', whose values are what it joins, has no case to box.
@@ -129,7 +129,7 @@ public struct LayoutChecker {
 
         if let structural = StructuralUnionTypeSymbol.of(type) {
             for member in structural.cases {
-                if LayoutChecker.reaches(member, target, &path, &visiting, &aliases) {
+                if LayoutChecker.reaches(member, target, &path, &walk, &aliases) {
                     return true
                 }
             }
@@ -147,37 +147,79 @@ public struct LayoutChecker {
 
         // A cycle that does not pass through the target is some other
         // struct's problem, and is reported there.
-        let definition = named.originalDefinition
-        if visiting.contains(where: { $0.equals(definition) }) {
+        let outer = walk.begin()
+        if !walk.enter(named, outer) {
             return false
         }
 
-        visiting.append(definition)
-
         let substitution = TypeSubstitution.forType(named)
-        for field in LayoutChecker.storedFields(definition) {
+        for field in LayoutChecker.storedFields(named.originalDefinition) {
             path.append("\(named.name).\(field.name)")
-            if LayoutChecker.reaches(substitution.apply(field.type), target, &path, &visiting, &aliases) {
+            if LayoutChecker.reaches(substitution.apply(field.type), target, &path, &walk, &aliases) {
                 return true
             }
 
             path.removeLast()
         }
 
-        LayoutChecker.forget(definition, &visiting)
+        walk.leave(outer)
+        return false
+    }
+}
+
+/// A walk through what structs and unions hold by value, for a question that
+/// ends where the answer is yes: which is being gone through, and which was,
+/// with nothing found. One held by many fields is gone through once, where
+/// each way to it made the time double (#2614, #2621).
+///
+/// A type is not gone into again within itself, whatever its arguments. What
+/// was found inside one so left out, of other arguments, hangs on the way
+/// there, so a type that holds it is done with only for as long as the outer
+/// one is: 'cut' is the place on the way of the outermost such.
+struct StructWalk {
+    var path: (type: NamedTypeSymbol, inArray: Bool)[] = []
+
+    /// Those done with, and those done with in an array, where the question tells the two apart.
+    var done: ClassSet = ClassSet()
+    var doneInArray: ClassSet = ClassSet()
+    var cut: Int = .max
+
+    /// How many types were gone into.
+    var work: Int = 0
+
+    init() { }
+
+    /// Before a type is asked about: what was cut on the way to it, which 'enter' or 'leave' is given.
+    mutating fn begin() -> Int {
+        let outer = cut
+        cut = .max
+        return outer
+    }
+
+    /// Whether the type is to be gone into; 'leave' is then called after it, if nothing was found.
+    mutating fn enter(_ type: NamedTypeSymbol, _ outer: Int, inArray: Bool = false) -> Bool {
+        let definition = type.originalDefinition
+        if let at = path.firstIndex(where: { $0.type.originalDefinition === definition }) {
+            if at < cut && !(path[at].inArray == inArray && path[at].type.equals(type)) {
+                cut = at
+            }
+        } else if !(inArray ? doneInArray : done).contains(type) {
+            path.append((type: type, inArray: inArray))
+            work += 1
+            return true
+        }
+
+        cut = cut.min(other: outer)
         return false
     }
 
-    /// Takes 'definition' out of 'visiting' (the C#'s HashSet.Remove).
-    static fn forget(_ definition: NamedTypeSymbol, _ visiting: inout NamedTypeSymbol[]) {
-        var i = visiting.count - 1
-        while i >= 0 {
-            if visiting[i].equals(definition) {
-                visiting.remove(at: i)
-                return
-            }
-
-            i -= 1
+    mutating fn leave(_ outer: Int) {
+        let last = path.removeLast()
+        if cut >= path.count {
+            _ = last.inArray ? doneInArray.add(last.type) : done.add(last.type)
+            cut = outer
+        } else {
+            cut = cut.min(other: outer)
         }
     }
 }

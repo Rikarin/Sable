@@ -945,6 +945,9 @@ struct Authenticator {
     // Whether it counts its signatures; many passkeys' providers' do not.
     var counts: Bool = true
 
+    // Whether it verifies its user, by a PIN say, or only asks for a touch.
+    var verifies: Bool = true
+
     fn coseKey() -> U8[] {
         let point = key.publicKey.bytes
         return WebAuthnTests.coseKey([(1, .integer(2)), (3, .integer(-7)), (-1, .integer(1)), (-2, .Bytes(value: point[1..<33].toArray())), (-3, .Bytes(value: point[33...].toArray()))])
@@ -970,7 +973,7 @@ struct Authenticator {
         }
 
         var data = Sha256.hash(utf8: "example.org").bytes
-        data.append(0x05)
+        data.append(verifies ? 0x05 : 0x01)
         var counter = U8[](repeating: 0, count: 4)
         counter.writeU32(count, at: 0, endian: .Big)
         data.append(contentsOf: counter)
@@ -1293,4 +1296,35 @@ fn theOptionsAreWebAuthnsJson() throws {
     party.requiresAttestation = false
     assertEqual(asked(party), "direct")
     assertEqual(UserVerification.Discouraged.name, "discouraged")
+}
+
+// A passkey of a user only present is one factor, as a password is.
+@test
+async fn aPasskeyOfAUserNotVerifiedAsksForTheSecondFactor() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock)
+    var ada = try await users.create(userName: "ada")
+    var authenticator = Authenticator()
+    authenticator.verifies = false
+    ada = try await users.addPasskey(ada, authenticator.register(users.passkeyCreationOptions(for: ada)))
+    // It is all there is to ask of a user of no second factor.
+    expect(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())).succeeded)
+    let setup = try await users.setUpAuthenticator(try await users.findById(ada.id)!, issuer: "Example")
+    let totp = try Totp(secret: setup.secret)
+    let enrolled = try await users.enableTwoFactor(setup.user, code: totp.code(at: users.now))
+    let captured = authenticator.assert(users.passkeyRequestOptions())
+    guard case .RequiresTwoFactor(let challenge) = try await users.signIn(passkey: captured) else {
+        fail("signed in by one factor")
+        return
+    }
+
+    let after = try await users.findById(ada.id)!
+    expect(!after.passkeys[0].isUserVerified && after.passkeys[0].signCount == 2)
+    // The passkey's own challenge is used up.
+    await expectThrows(IdentityError.ChallengeUsed) { _ = try await users.signIn(passkey: captured) }
+    assertEqual(try await users.signIn(challenge: challenge, code: "not one"), .Failed)
+    expect(try await users.signIn(challenge: challenge, code: enrolled.codes[0], method: .RecoveryCode).succeeded)
+    // The same passkey, its user verified, is two.
+    authenticator.verifies = true
+    expect(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())).succeeded)
 }

@@ -22,6 +22,7 @@ it is:
     T[:]            -> T[:]$slice             $array (a T[], the buffer viewed), start, count
     class C         -> C$ref                  $object -> header, then the fields
     union U         -> U$union                $tag (an enumeration of the cases), $payload (a C union)
+    a case of it that holds U -> U.C$boxed    $box -> header, value (what the case holds)
     T?              -> T?$optional            the same; an optional class is the reference, null for none
     Bool?, Char?    -> Bool?$niche            the payload, under its case's name, over $tag (an enumeration of the other
                                               cases, values the payload never has); a union or an optional of an enum may be too
@@ -65,6 +66,10 @@ SIZE_LIMIT = 1 << 32
 # How many of a list's or a dictionary's elements are shown, and how deep a description goes.
 ENTRY_LIMIT = 4096
 DEPTH_LIMIT = 12
+
+# How many values one description has, at most: a tree's, with the values in
+# those, are more at each level.
+VALUE_LIMIT = 256
 
 # Sable.Core's Dictionary: a struct of its entries (in the order the keys
 # were added, a hole where one was removed) and its table: the index's 2^n
@@ -452,14 +457,18 @@ def _quote(text):
 
 
 _depth = 0
+_described = 0
 
 
 def _describe(value):
     """A short text for any value: its printer's, its scalar, or its fields'."""
-    global _depth
+    global _depth, _described
     if value is None:
         return "?"
-    if _depth >= DEPTH_LIMIT:
+    if _depth == 0:
+        _described = 0
+    _described += 1
+    if _depth >= DEPTH_LIMIT or _described > VALUE_LIMIT:
         return "..."
     _depth += 1
     try:
@@ -750,7 +759,14 @@ def _active_case(value):
         return None, None
     payload = value["$payload"]
     names = [f.name for f in payload.type.strip_typedefs().fields()]
-    return case, payload[case] if case in names else None
+    if case not in names:
+        return case, None
+    payload = payload[case]
+    if _canonical_name(payload).endswith("$boxed"):
+        if _metadata_name(_unsigned(payload["$box"])) is None:
+            return None, None
+        payload = payload["$box"].dereference()["value"]
+    return case, payload
 
 
 def _is_dynamic(value):

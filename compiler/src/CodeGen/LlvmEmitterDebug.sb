@@ -71,6 +71,9 @@ extension LlvmEmitter {
 ///   which keeps no typedef of a variable's type, 'Box<Int>$ref'.
 /// - A union 'U': 'U$union' — '$tag', an enumeration of the case names,
 ///   then '$payload', a C union of the cases' payloads.
+///   A case that holds the union itself holds it in a box, and is
+///   'U.Case$boxed': '$box', a pointer to the box, whose 'value' is what
+///   the case holds.
 /// - A union that is no larger than what one case holds, whose other cases
 ///   are values that is never ('Bool?', 'Char?', an optional of an enum):
 ///   'U$niche', a C union of the one case's payload, under the case's name,
@@ -924,8 +927,29 @@ final class DebugInfo {
 
     /// A union case's payload: the value or tuple it is — or, when its
     /// fields have names, a struct of them laid out as that is, named
-    /// 'U.Case$case' for the plugin to show as the case's fields.
+    /// 'U.Case$case' for the plugin to show as the case's fields. One that
+    /// is in a box, as the case holds the union, is 'U.Case$boxed', which
+    /// the plugin reads that through.
     fn payload(_ unionType: EnumType, _ caseName: String, _ payload: SilType) -> LlvmMetadata? {
+        guard let box = payload as? ClassType, box.name.hasPrefix(ClassType.boxPrefix), !box.isLaidOutAtRunTime else {
+            return unboxed(unionType, caseName, payload)
+        }
+
+        let name = "\(DebugInfo.displayName(unionType)).\(caseName)"
+        var members = [member("$header", objectHeader, LlvmEmitter.objectHeaderSize, 0, artificial: true)]
+        var end = LlvmEmitter.objectHeaderSize
+        for (fieldName, fieldType, offset) in LlvmEmitter.objectFields(box) {
+            end = offset + LlvmEmitter.size(fieldType)
+            if let held = unboxed(unionType, caseName, fieldType) {
+                members.append(member(fieldName, held, LlvmEmitter.size(fieldType), offset))
+            }
+        }
+
+        return structure(name + "$boxed", 8, [member("$box", pointer(structure(name + "$box", (end + 7) / 8 * 8, members)), 8, 0)])
+    }
+
+    /// A case's payload where it is, in the union or in its box.
+    fn unboxed(_ unionType: EnumType, _ caseName: String, _ payload: SilType) -> LlvmMetadata? {
         guard let labels = unionType.payloadLabels[caseName], !labels.contains(where: { SilGen.isPosition($0) }) else {
             return self.type(payload)
         }

@@ -3599,7 +3599,8 @@ whose name says its kind, which the formatters match by regex: `String` →
 `SableString *`; `[T]` → `[T]$list`, holding the buffer pointer (dictionaries
 are `[(K, V)]`); a class → `C$ref`, holding a pointer to `C$object` (header,
 then fields); a union → `U$union`, a `$tag` enumeration of the case names and
-a `$payload` C union; `T?` →
+a `$payload` C union, where a case that holds the union itself is
+`U.Case$boxed`, a `$box` whose `value` is what the case holds; `T?` →
 `T?$optional` (an optional class is the nullable reference); a union or an
 optional whose other cases are values its payload never has (`Bool?`,
 `Char?`, #4238) → `U$niche`, a C union of the payload, named for its case,
@@ -3636,7 +3637,7 @@ gdb's `print 'Demo.Config.shared'` take them.
 
 A class reference shows its dynamic class's fields and `[strong]`, its
 reference count; an existential its dynamic type and `[value]`; a closure its
-function, and its captures as children. Load it with `command script import
+function, and its captures as children. A tree's text names at most 256 values. Load it with `command script import
 tools/lldb/sable_lldb.py`. On macOS `sable build -g` also copies it into the
 `.dSYM` (`Contents/Resources/Python`), which lldb loads after `settings set
 target.load-script-from-symbol-file true`. Linux has no such place: lldb

@@ -28,6 +28,7 @@ in a suffix saying what kind of thing it is:
     T[:]            -> T[:]$slice             $array (a T[], the buffer viewed), start, count
     class C         -> C$ref                  $object -> header, then the fields
     union U         -> U$union                $tag (an enumeration of the cases), $payload (a C union)
+    a case of it that holds U -> U.C$boxed    $box -> header, value (what the case holds)
     T?              -> T?$optional            the same; an optional class is the reference, null for none
     Bool?, Char?    -> Bool?$niche            the payload, under its case's name, over $tag (an enumeration of the other
                                               cases, values the payload never has); a union or an optional of an enum may be too
@@ -91,6 +92,10 @@ SIZE_LIMIT = 1 << 32
 ENTRY_LIMIT = 4096
 ARGUMENT_LIMIT = 256
 DEPTH_LIMIT = 12
+
+# How many values one summary describes, at most: a tree's, with the values
+# in those, are more at each level.
+VALUE_LIMIT = 256
 
 # What a dictionary's type is called: '[Key: Value]' is Sable.Core's
 # Dictionary, a struct of its entries (in the order the keys
@@ -631,14 +636,18 @@ def _reference_of_type(valobj, name, address):
 
 
 _depth = 0
+_described = 0
 
 
 def _describe(value):
     """A short text for any value: its summary, its scalar, or its children's."""
-    global _depth
+    global _depth, _described
     if not value or not value.IsValid():
         return "?"
-    if _depth >= DEPTH_LIMIT:
+    if _depth == 0:
+        _described = 0
+    _described += 1
+    if _depth >= DEPTH_LIMIT or _described > VALUE_LIMIT:
         return "..."
     _depth += 1
     try:
@@ -994,7 +1003,14 @@ def _active_case(valobj):
     if case is None or not any(m.GetName() == case for m in tag.GetType().GetEnumMembers()):
         return None, None
     payload = raw.GetChildMemberWithName("$payload").GetChildMemberWithName(case)
-    return case, _provided(payload) if payload.IsValid() else None
+    if not payload.IsValid():
+        return case, None
+    if _canonical_name(payload).endswith("$boxed"):
+        box = _raw(payload).GetChildMemberWithName("$box")
+        if _metadata_name(valobj.GetProcess(), box.GetValueAsUnsigned(0)) is None:
+            return None, None
+        payload = box.Dereference().GetChildMemberWithName("value")
+    return case, _provided(payload)
 
 
 def _is_dynamic(value):

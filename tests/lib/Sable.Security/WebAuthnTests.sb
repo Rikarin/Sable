@@ -685,11 +685,13 @@ fn anEd448KeyIsRefused() {
 
 @test
 fn aCeremonyInAFrameOfAnotherOriginIsRefusedUnlessTaken() throws {
-    for name in ["none-es256-crossOrigin", "none-es256-topOrigin"] {
+    // The second names the top page's origin, https://example.com.
+    for (name, reason) in [("none-es256-crossOrigin", "the ceremony was in a frame of another origin"), ("none-es256-topOrigin", "the ceremony was in a frame of https://example.com, which is not one that may")] {
         let v = vector(name)
-        assertEqual(rejection { _ = try site().verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start) }, "the ceremony was in a frame of another origin")
+        assertEqual(rejection { _ = try site().verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start) }, reason)
         var framed = site()
-        framed.allowCrossOrigin = true
+        framed.allowCrossOrigin = name == "none-es256-crossOrigin"
+        framed.topOrigins = framed.allowCrossOrigin ? [] : ["https://example.com"]
         let passkey = try framed.verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start)
         _ = try framed.verifyAssertion(assertion(v), of: passkey, challenge: hex(v.assertionChallenge), at: start)
     }
@@ -1423,4 +1425,58 @@ async fn aPasskeySignsInToTheUserAsSavedMeanwhile() throws {
     store.change.withLock { $0 = .PasskeyRemoved }
 
     assertEqual(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())), .Failed)
+}
+
+// ---- Pages that frame a ceremony ----------------------------------------------------------------
+
+// The client's data of a ceremony of the challenge [7], and this besides.
+fn framedClientData(_ type: String, _ extra: String) -> U8[] {
+    return "{\"type\":\"\(type)\",\"challenge\":\"Bw\",\"origin\":\"https://example.org\"\(extra)}".utf8Bytes()
+}
+
+@test(arguments: [
+    ("", true),
+    (",\"crossOrigin\":false", true),
+    (",\"crossOrigin\":true,\"topOrigin\":\"https://partner.example\"", true),
+    (",\"topOrigin\":\"https://partner.example\"", true),
+    (",\"crossOrigin\":true,\"topOrigin\":\"https://evil.example\"", false),
+    // Whatever is said beside it.
+    (",\"crossOrigin\":false,\"topOrigin\":\"https://evil.example\"", false),
+    (",\"topOrigin\":\"https://evil.example\"", false),
+    (",\"topOrigin\":\"https://partner.example.evil.example\"", false),
+    (",\"topOrigin\":null", false),
+    (",\"topOrigin\":[\"https://partner.example\"]", false),
+])
+fn aCeremonyIsFramedByTheOriginsListedAlone(_ extra: String, _ isTaken: Bool) throws {
+    let key = EcdsaPrivateKey<P256>.generate()
+    let v = vector("none-es256")
+    let own = try site().verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start)
+    let object = attestationObject("none", attestedData(p256Key(key)))
+    // Of a browser that says it is framed and not by whom, or of any.
+    for allowed in [false, true] {
+        var party = site()
+        party.topOrigins = ["https://partner.example"]
+        party.allowCrossOrigin = allowed
+        let registered = rejection { _ = try party.verifyRegistration(PasskeyRegistration(clientDataJson: framedClientData("webauthn.create", extra), attestationObject: object), challenge: [7], at: start) }
+        // A signature that is not the credential's is what is looked at next.
+        let assertion = PasskeyAssertion(credentialId: own.credentialId, clientDataJson: framedClientData("webauthn.get", extra), authenticatorData: hex(v.authenticatorData), signature: [1])
+        let asserted = rejection { _ = try party.verifyAssertion(assertion, of: own, challenge: [7], at: start) }
+        if isTaken {
+            assertEqual(registered, "accepted")
+            assertEqual(asserted, "the assertion's signature is not the credential's")
+        } else {
+            expect(registered == asserted && registered.contains("frame of https://") || registered == "the client's data's top origin is not text", registered)
+        }
+    }
+}
+
+@test
+fn aFrameNotNamedIsTakenOnlyWhereAnyIs() {
+    let key = EcdsaPrivateKey<P256>.generate()
+    let given = PasskeyRegistration(clientDataJson: framedClientData("webauthn.create", ",\"crossOrigin\":true"), attestationObject: attestationObject("none", attestedData(p256Key(key))))
+    var party = site()
+    party.topOrigins = ["https://partner.example"]
+    assertEqual(rejection { _ = try party.verifyRegistration(given, challenge: [7], at: start) }, "the ceremony was in a frame of another origin")
+    party.allowCrossOrigin = true
+    assertEqual(rejection { _ = try party.verifyRegistration(given, challenge: [7], at: start) }, "accepted")
 }

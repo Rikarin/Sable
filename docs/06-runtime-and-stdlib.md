@@ -5867,7 +5867,8 @@ and `JsonWebKeySetCache`, and Sable.Crypto.DataProtection's `DataProtector`.
   (`AuthenticateResult`: nothing of its own, a principal, or credentials
   that are not good), challenges one that must authenticate (401, or a
   redirect), forbids one that may not (403), and, where it keeps a sign-in,
-  signs in and out; one that is a round trip elsewhere answers its own
+  signs in and out (a sign-out may give the response that takes the browser
+  to where it goes on); one that is a round trip elsewhere answers its own
   callback (`handleRequest`). `Authentication` holds the schemes, the
   default one (the first) and the challenge's and forbidding's, and a
   `ClaimsTransformation` run on every principal a scheme authenticates.
@@ -5886,7 +5887,10 @@ and `JsonWebKeySetCache`, and Sable.Crypto.DataProtection's `DataProtector`.
   that a sign-out ends every copy of it), `CertificateScheme` (the client
   certificate the server's TLS verified, `ConnectionInfo.clientCertificates`)
   and `OpenIdConnectScheme` (the authorization code flow with PKCE, the state
-  and the nonce, signing in by a cookie scheme). Each takes a `Clock` of UTC
+  and the nonce, signing in by a cookie scheme; the client's secret sent as
+  the provider says it takes it, the userinfo endpoint's claims and the
+  provider's tokens where asked, and a sign-out that goes to the provider's
+  `end_session_endpoint` and back). Each takes a `Clock` of UTC
   time, a `TestClock` in tests.
 - **Authorization of endpoints** is by conventions, as CORS and rate
   limiting are: `requireAuthorization()` (the default policy, authenticated),
@@ -5909,6 +5913,7 @@ The security review the issue asks for, each point a test of
 |---|---|
 | Algorithm confusion | A bearer scheme or an OpenID Connect scheme allows the algorithms named and no other, never "none" (a validator allowing it is a programming error), and the provider's asymmetric ones where none is named, never its HMACs; a key is used only by the algorithm of its type, so an RSA or EC public key is never taken as an HMAC secret, even where HS256 is allowed too. |
 | Audience | A token that names whom it is for (`aud`) is refused by a validator without `audiences`, unless `JwtValidator.acceptsAnyAudience` says that any will do; `JwtBearerScheme.discover` asks for the audience it is given, `OpenIdConnectScheme` for its client. |
+| Userinfo | Its `sub` must be the ID token's (OpenID Connect Core §5.3.2), and what the ID token says stands over it. |
 | Clock skew | A token's `exp`, `nbf` and `iat` are held to the scheme's clock, a minute of skew allowed (`JwtValidator.clockSkew`); a cookie's and a correlation's lifetimes are protected with them and read by the scheme's clock, with no skew. |
 | Keys | The JWK Set is fetched over https unless told, kept as its `Cache-Control` says (a day at most), fetched again for a key id it has not at most once each five minutes, so a flood of made-up key ids cannot hammer the issuer. A set past its age is used for an hour more at most (`maximumStaleAge`) while a new one is fetched, so an issuer that is slow stalls no request, and a key it withdrew is not taken for longer. A fetch that failed is tried again after ten seconds. A fetch is no one request's: one given up while it waits ends its own wait, not the fetch. |
 | The provider's URLs | Its JWK Set's and its endpoints' must be https ones unless told, of a configuration parsed as of one fetched: the code and the client's secret are sent to one of them, which has no redirect to another origin followed. |
@@ -5918,13 +5923,13 @@ The security review the issue asks for, each point a test of
 | Cookie flags | `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS, of the browser's session unless persistent; a sign-in cookie over 4096 bytes is refused at sign-in rather than dropped by the browser; the correlation cookie of OpenID Connect is `HttpOnly`, `SameSite=Lax`, of the callback path and of 15 minutes. |
 | CSRF | `SameSite=Lax` keeps the sign-in cookie from a cross-site POST, and `AntiforgeryMiddleware` still refuses an unsafe form request without the page's token, which is the signed-in user's own, and any unsafe request of an endpoint that `requireAntiforgery()`; OpenID Connect's state is 32 random bytes kept in the correlation cookie and compared in constant time, so a callback started in another browser (login CSRF) is refused, and the cookie is removed whatever the outcome, so a callback is answered once. |
 | Replay and injection | The ID token's nonce must be the one sent; the code is exchanged with the PKCE verifier (S256); an ID token of several audiences must name the client as `azp`. |
-| Open redirects | A challenge's return URL is the request's own path; after a sign-in, only a path of this site is followed (`TypedResults.isLocalUrl`: a single leading `/`, no `\`, no control character), else `/`. |
-| What is said | A challenge says `invalid_token` and why the token was refused, nothing of the keys. While the issuer's keys cannot be fetched and none came before, a token is not called bad: a challenge, and an OpenID Connect callback, is 503 with nothing of why, which is logged under "Sable.Web.Authentication"; so is a request of a cookie while the key ring or the sign-ins' store cannot be read, whose user is not sent to sign in again. A 403 says nothing of the policy. A policy named and not in the options is answered 500, never let through. |
+| Open redirects | A challenge's return URL is the request's own path; after a sign-in, only a path of this site is followed (`TypedResults.isLocalUrl`: a single leading `/`, no `\`, no control character), else `/`; so after a sign-out at the provider, whose state is protected. |
+| The provider's tokens | Kept only where asked (`savesTokens`), among the sign-in's items and encrypted with it; `AuthenticationProperties` printed says the items' names alone. Past a cookie's 4096 bytes the sign-in fails, and says to give the `CookieScheme` a store. |
+| What is said | A challenge says `invalid_token` and why the token was refused, nothing of the keys. While the issuer's keys cannot be fetched and none came before, a token is not called bad: a challenge, and an OpenID Connect callback, is 503 with nothing of why, which is logged under "Sable.Web.Authentication"; so is a request of a cookie while the key ring or the sign-ins' store cannot be read, whose user is not sent to sign in again. A 403 says nothing of the policy. A policy named and not in the options is answered 500, never let through. The `error` a token endpoint gives is logged by its name and status, and the user told only that the code was not exchanged. |
 
 Not here: token acquisition as a client beyond the code flow's one token
-request (#280; refresh tokens, `private_key_jwt`, `client_secret_basic`),
-RP-initiated logout at the provider's `end_session_endpoint`, a
-`form_post` response mode, issuing tokens (#282), SAML (#283), a cookie
+request (#280; refresh tokens, `private_key_jwt`), a sign-out the provider
+begins (front- and back-channel logout), a `form_post` response mode, issuing tokens (#282), SAML (#283), a cookie
 split into chunks (a large sign-in has a store), and a certificate forwarded by a
 proxy that ends TLS.
 

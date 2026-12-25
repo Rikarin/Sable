@@ -29,8 +29,10 @@ import Sable.Web.Server
 /// properties.isPersistent = true
 /// properties.items["tenant"] = "acme"
 /// assert(properties.redirectUri == "/orders" && properties.items["tenant"] == "acme")
+/// // Printed, the items are named and no more: a provider's tokens are ones.
+/// assert("\(properties)".contains("tenant") && !"\(properties)".contains("acme"))
 /// ```
-@derive(Equatable, Debug)
+@derive(Equatable)
 public struct AuthenticationProperties: Sendable {
     /// Where the user goes once the sign-in, or a challenge's round trip,
     /// is done: a local path alone is followed (`TypedResults.isLocalUrl`).
@@ -57,6 +59,27 @@ public struct AuthenticationProperties: Sendable {
 
     public init(redirectUri: String? = none) {
         self.redirectUri = redirectUri
+    }
+}
+
+extension AuthenticationProperties: Debug {
+    /// The properties with their items' names alone, as an item may be a
+    /// token (`OpenIdConnectOptions.savesTokens`).
+    public fn debugDescription() -> String {
+        var names: String[] = []
+        for (name, _) in items {
+            names.append(name)
+        }
+
+        names.sort()
+        var parts: String[] = []
+        parts.append("redirectUri: " + redirectUri.debugDescription())
+        parts.append("isPersistent: \(isPersistent)")
+        parts.append("issuedAt: " + issuedAt.debugDescription())
+        parts.append("expiresAt: " + expiresAt.debugDescription())
+        parts.append("allowsRenewal: \(allowsRenewal)")
+        parts.append("items: " + names.debugDescription())
+        return "AuthenticationProperties(" + parts.joined(separator: ", ") + ")"
     }
 }
 
@@ -181,8 +204,9 @@ public protocol AuthenticationScheme: Sendable {
     async fn signIn(_ principal: Principal, _ context: RequestContext, _ properties: AuthenticationProperties) throws
 
     /// What `signIn` kept forgotten: `NotSupported` unless the scheme keeps
-    /// one.
-    async fn signOut(_ context: RequestContext, _ properties: AuthenticationProperties) throws
+    /// one. The response is the one to answer with, where the sign-out goes
+    /// on elsewhere (at the user's provider); none where it is done.
+    async fn signOut(_ context: RequestContext, _ properties: AuthenticationProperties) throws -> HttpResponse?
 
     /// The response to a request that is the scheme's own (a provider's
     /// callback), before anything else answers it; none for any other.
@@ -198,7 +222,7 @@ extension AuthenticationScheme {
         throw AuthenticationError.NotSupported(scheme: name, operation: "sign in")
     }
 
-    public async fn signOut(_ context: RequestContext, _ properties: AuthenticationProperties) throws {
+    public async fn signOut(_ context: RequestContext, _ properties: AuthenticationProperties) throws -> HttpResponse? {
         throw AuthenticationError.NotSupported(scheme: name, operation: "sign out")
     }
 
@@ -326,12 +350,15 @@ public final class Authentication: Sendable {
     }
 
     /// The scheme's sign-in forgotten (the default's if none is named), and
-    /// the context's principal anonymous from now on.
-    public fn signOut(_ context: RequestContext, scheme name: String? = none, properties: AuthenticationProperties = AuthenticationProperties()) async throws {
+    /// the context's principal anonymous from now on. The response, where
+    /// there is one, is what to answer with (`AuthenticationScheme.signOut`).
+    @discardable
+    public fn signOut(_ context: RequestContext, scheme name: String? = none, properties: AuthenticationProperties = AuthenticationProperties()) async throws -> HttpResponse? {
         let scheme = try resolve(name, defaultScheme)
-        try await scheme.signOut(context, properties)
+        let response = try await scheme.signOut(context, properties)
         context.items[Authentication.cacheKey(scheme.name)] = none
         context.principal = Principal()
+        return response
     }
 }
 
@@ -438,9 +465,23 @@ extension RequestContext {
         try await requireAuthentication().signIn(principal, self, scheme: scheme, properties: properties)
     }
 
-    /// The scheme's sign-in forgotten (the default's if none is named).
-    public fn signOut(scheme: String? = none, properties: AuthenticationProperties = AuthenticationProperties()) async throws {
-        try await requireAuthentication().signOut(self, scheme: scheme, properties: properties)
+    /// The scheme's sign-in forgotten (the default's if none is named). A
+    /// scheme whose sign-out goes on elsewhere, as `OpenIdConnectScheme`'s
+    /// does at the provider, gives the response that sends the browser there,
+    /// for the handler to return; one that keeps the sign-in itself, as
+    /// `CookieScheme`, gives none.
+    ///
+    /// ```sable
+    /// let app = WebApplication()
+    /// app.use(AuthenticationMiddleware(Authentication([CookieScheme()])))
+    /// app.post("/logout") { (context: RequestContext) in
+    ///     try await context.signOut() ?? TypedResults.redirect("/")
+    /// }
+    /// assert((await app.handle(HttpServerRequest(.post, "/logout"))).headers["Location"] == "/")
+    /// ```
+    @discardable
+    public fn signOut(scheme: String? = none, properties: AuthenticationProperties = AuthenticationProperties()) async throws -> HttpResponse? {
+        return try await requireAuthentication().signOut(self, scheme: scheme, properties: properties)
     }
 
     /// The request's path and query, as a URL of this site: where a

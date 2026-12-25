@@ -75,6 +75,11 @@ struct OidcCorrelation {
     var returnUrl: String
     var expires: Int
     var persistent: Bool
+
+    // What the challenge said of the sign-in to come: until when it holds
+    // (Unix milliseconds), and whether it is renewed; none where it did not.
+    var signInExpires: Int?
+    var signInRenewed: Bool?
 }
 
 /// The scheme of a sign-in at an OpenID Provider by the authorization code
@@ -214,12 +219,14 @@ public final class OpenIdConnectScheme: AuthenticationScheme {
     /// A redirect to the provider's authorization endpoint, of a new
     /// state, nonce and PKCE challenge, kept in a cookie for the callback;
     /// the user comes back to the properties' redirect URI, or to the
-    /// request's path.
+    /// request's path. The sign-in after it is persistent, ends and is
+    /// renewed as the properties say.
     public async fn challenge(_ context: RequestContext, _ properties: AuthenticationProperties) throws -> HttpResponse {
         let state = OpenIdConnectScheme.random()
         let correlation = OidcCorrelation(
             state: state, nonce: OpenIdConnectScheme.random(), verifier: OpenIdConnectScheme.random(), returnUrl: properties.redirectUri ?? context.pathAndQuery,
-            expires: clock.now().adding(options.correlationLifetime).unixMilliseconds, persistent: properties.isPersistent)
+            expires: clock.now().adding(options.correlationLifetime).unixMilliseconds, persistent: properties.isPersistent,
+            signInExpires: properties.expiresAt?.unixMilliseconds, signInRenewed: properties.allowsRenewal ? none : false)
         context.setCookie(correlationCookie(state), try protector.protect(try Json.encode(correlation)))
         let query = QueryItem.serialize([
             QueryItem("response_type", "code"), QueryItem("client_id", options.clientId), QueryItem("redirect_uri", redirectUri(context)),
@@ -296,6 +303,8 @@ public final class OpenIdConnectScheme: AuthenticationScheme {
         let identity = options.mapping.identity(from: object(claims.members), scheme: name)!
         var properties = AuthenticationProperties(redirectUri: correlation.returnUrl)
         properties.isPersistent = correlation.persistent
+        properties.expiresAt = correlation.signInExpires.map { UtcDateTime.fromUnixMilliseconds($0) }
+        properties.allowsRenewal = correlation.signInRenewed ?? true
         try await authentication.signIn(Principal(identity), context, scheme: options.signInScheme, properties: properties)
         return TypedResults.localRedirect(correlation.returnUrl)
     }

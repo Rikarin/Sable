@@ -1150,6 +1150,87 @@ fn aParsedConfigurationOfAnHttpEndpointIsRefusedUnlessTold(_ name: String) throw
     expect(try OpenIdConnectScheme(try configuration("https://id.test/x"), options: oidcOptions(), clock: clock).name == "OpenIdConnect")
 }
 
+// The scheme's sign-in for so long, and what a request with its cookie is
+// told.
+fn signedIn(_ cookies: CookieScheme, _ properties: AuthenticationProperties) async throws -> String {
+    let login = RequestContext(HttpServerRequest(.post, "/login"))
+    try await cookies.signIn(.authenticated("ada", scheme: "Cookies"), login, properties)
+    return login.responseHeaders["Set-Cookie"]!
+}
+
+fn authenticated(_ cookies: CookieScheme, _ setCookie: String) async throws -> (AuthenticationProperties?, String?) {
+    let context = RequestContext(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("Cookie", setCookie.split(';')[0].toString())])))
+    guard case .Success(_, let properties) = try await cookies.authenticate(context) else {
+        return (none, none)
+    }
+
+    return (properties, context.responseHeaders["Set-Cookie"])
+}
+
+// A renewed sign-in lasts as long as the one it replaces (#3774).
+@test
+fn aSignInOfItsOwnExpirationIsRenewedForAsLong() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let cookies = CookieScheme(clock: clock)
+    var asked = AuthenticationProperties()
+    asked.expiresAt = clock.now().adding(.hours(1))
+    asked.isPersistent = true
+    var cookie = try await signedIn(cookies, asked)
+    expect(cookie.contains("; Max-Age=3600;"))
+    for _ in 0..<2 {
+        await clock.advance(by: .minutes(31))
+        let (properties, renewed) = try await authenticated(cookies, cookie)
+        expect(properties?.issuedAt == clock.now() && properties?.expiresAt == clock.now().adding(.hours(1)))
+        expect(renewed?.contains("; Max-Age=3600;") == true)
+        cookie = renewed ?? cookie
+    }
+
+    await clock.advance(by: .hours(1))
+    let (ended, _) = try await authenticated(cookies, cookie)
+    expect(ended == none)
+}
+
+@test
+fn aSignInThatIsNotToBeRenewedEndsWhenItSaid() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let cookies = CookieScheme(clock: clock)
+    var asked = AuthenticationProperties()
+    asked.allowsRenewal = false
+    asked.expiresAt = clock.now().adding(.hours(1))
+    let cookie = try await signedIn(cookies, asked)
+    await clock.advance(by: .minutes(59))
+    let (properties, renewed) = try await authenticated(cookies, cookie)
+    expect(properties?.allowsRenewal == false && properties?.expiresAt == asked.expiresAt && renewed == none)
+    await clock.advance(by: .minutes(1))
+    let (ended, _) = try await authenticated(cookies, cookie)
+    expect(ended == none)
+}
+
+// What the challenge says of the sign-in is what the provider's callback
+// signs in by.
+@test
+fn aProvidersSignInEndsWhenItsChallengeSaid() async throws {
+    let state = Mutex(ProviderState([newKey("k1")]))
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let client = providerClient(state, clock)
+    let oidc = try await OpenIdConnectScheme.discover(authority: issuer, options: oidcOptions(), client: client, clock: clock)
+    let app = oidcApp(oidc, clock)
+    app.get("/short") { (context: RequestContext) in
+        var properties = AuthenticationProperties(redirectUri: "/account")
+        properties.expiresAt = clock.now().adding(.hours(1))
+        properties.allowsRenewal = false
+        return try await context.challenge(properties: properties)
+    }
+
+    let browser = TestServer(app, baseAddress: "https://app.test/").client()
+    let callback = try await throughProvider(try await browser.get("/short"), client)
+    expect((try await browser.get(callback)).status == .found)
+    await clock.advance(by: .minutes(59))
+    expect((try await browser.get("/account")).status == .ok)
+    await clock.advance(by: .minutes(1))
+    expect((try await browser.get("/account")).status == .found)
+}
+
 // A server on a port of loopback, which the body is run with.
 fn serving(_ answer: @escaping @Sendable async (HttpServerRequest) -> HttpResponse, _ body: async (Int) throws -> Void) async throws {
     var options = HttpServerOptions()

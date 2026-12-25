@@ -5840,7 +5840,8 @@ and `JsonWebKeySetCache`, and Sable.Crypto.DataProtection's `DataProtector`.
   configuration, the keys fetched again when a token names one the set has
   not, at most once each refetch interval), `CookieScheme` (the principal
   in a cookie protected by a `DataProtector` of the scheme's purpose, its
-  lifetime protected with it, sliding), `CertificateScheme` (the client
+  lifetime protected with it, sliding by the span it was issued for unless
+  the sign-in says it is not renewed), `CertificateScheme` (the client
   certificate the server's TLS verified, `ConnectionInfo.clientCertificates`)
   and `OpenIdConnectScheme` (the authorization code flow with PKCE, the state
   and the nonce, signing in by a cookie scheme). Each takes a `Clock` of UTC

@@ -221,3 +221,116 @@ fn anUnderscoreIsACharacterOfAHost() {
         expect(!isFor(name, host), "\(name) and \(host)")
     }
 }
+
+/// A certificate whose RSASSA-PSS parameters are the hash, the mask and
+/// then what is given, signed with a salt of so many bytes.
+fn pssCertificate(_ key: RsaPrivateKey, _ more: (Int, Int)[], signedWithSalt salt: Int, hashes: Bool = true) throws -> Certificate {
+    let algorithm = AsnWriter(rules: .Der)
+    let sha256 = ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 2, 1])
+    try algorithm.beginSequence()
+    try algorithm.writeObjectIdentifier(ObjectIdentifier([1, 2, 840, 113549, 1, 1, 10]))
+    try algorithm.beginSequence()
+    if hashes {
+        try algorithm.beginExplicit(.context(0))
+        try algorithm.beginSequence()
+        try algorithm.writeObjectIdentifier(sha256)
+        try algorithm.writeNull()
+        try algorithm.endSequence()
+        try algorithm.endExplicit()
+        try algorithm.beginExplicit(.context(1))
+        try algorithm.beginSequence()
+        try algorithm.writeObjectIdentifier(ObjectIdentifier([1, 2, 840, 113549, 1, 1, 8]))
+        try algorithm.beginSequence()
+        try algorithm.writeObjectIdentifier(sha256)
+        try algorithm.writeNull()
+        try algorithm.endSequence()
+        try algorithm.endSequence()
+        try algorithm.endExplicit()
+    }
+
+    for (tag, value) in more {
+        try algorithm.beginExplicit(.context(tag))
+        try algorithm.writeInt(value)
+        try algorithm.endExplicit()
+    }
+
+    try algorithm.endSequence()
+    try algorithm.endSequence()
+    let identifier = try algorithm.bytes()
+
+    // The library's own certificate, its algorithm replaced and signed anew.
+    let plain = try CertificateBuilder(subject: DistinguishedName(commonName: "pss")).selfSigned(with: key.anyKey)
+    var reader = AsnReader(plain.der, rules: .Der)
+    var whole = try reader.readSequence()
+    var contents = try whole.readSequence()
+    let signed = AsnWriter(rules: .Der)
+    try signed.beginSequence()
+    try signed.writeEncoded(try contents.readEncoded())
+    try signed.writeEncoded(try contents.readEncoded())
+    _ = try contents.readEncoded()
+    try signed.writeEncoded(identifier)
+    while !contents.isAtEnd {
+        try signed.writeEncoded(try contents.readEncoded())
+    }
+
+    try signed.endSequence()
+    let bytes = try signed.bytes()
+    let writer = AsnWriter(rules: .Der)
+    try writer.beginSequence()
+    try writer.writeEncoded(bytes)
+    try writer.writeEncoded(identifier)
+    try writer.writeBitString(AsnBitString(bytes: key.sign(bytes, padding: .PssParameters(.Sha256, maskHash: .Sha256, saltByteCount: salt))))
+    try writer.endSequence()
+    return try .parse(der: try writer.bytes())
+}
+
+// RFC 4055 §3.1: a salt that is left out is of 20 bytes, and a trailer field
+// of 1 may be written or not.
+@test
+fn pssParametersAreReadAsTheyMayBeWritten() throws {
+    let key = RsaPrivateKey.generate(bits: 2048)
+    let own = key.anyKey.publicKey
+    for (more, salt) in [([(2, 32)], 32), ([(2, 32), (3, 1)], 32), ([], 20), ([(3, 1)], 20), ([(2, 20)], 20), ([(2, 0)], 0)] as ((Int, Int)[], Int)[] {
+        let certificate = try pssCertificate(key, more, signedWithSalt: salt)
+        assertEqual(certificate.signatureAlgorithm, .RsaPss(.Sha256, maskHash: .Sha256, saltByteCount: salt))
+        expect(certificate.isSigned(by: own), "\(more)")
+        // A salt of another length than the parameters say is refused.
+        let other = try pssCertificate(key, more, signedWithSalt: salt == 20 ? 32 : 20)
+        assertEqual(other.signatureAlgorithm, certificate.signatureAlgorithm)
+        expect(!other.isSigned(by: own), "\(more)")
+    }
+
+    for more in [[(3, 2)], [(2, 32), (3, 0)], [(2, 32), (3, 188)], [(3, 1), (2, 32)], [(2, 32), (4, 1)], [(2, -1)], [(2, 257)], [(2, 32), (2, 32)]] as (Int, Int)[][] {
+        let certificate = try pssCertificate(key, more, signedWithSalt: 32)
+        assertEqual(certificate.signatureAlgorithm, .Unknown(ObjectIdentifier([1, 2, 840, 113549, 1, 1, 10])))
+        expect(!certificate.isSigned(by: own), "\(more)")
+    }
+
+    // The hashes that are left out are SHA-1, which is not taken.
+    assertEqual((try pssCertificate(key, [], signedWithSalt: 20, hashes: false)).signatureAlgorithm, .Unknown(ObjectIdentifier([1, 2, 840, 113549, 1, 1, 10])))
+
+    // DER leaves out what is the default, and the library writes so.
+    let made = try CertificateBuilder(subject: DistinguishedName(commonName: "pss")).selfSigned(with: key.anyKey, algorithm: .RsaPss(.Sha256, maskHash: .Sha256, saltByteCount: 20))
+    let left = try pssCertificate(key, [], signedWithSalt: 20)
+    let written = try pssCertificate(key, [(2, 20)], signedWithSalt: 20)
+    expect(made.isSigned(by: own) && made.signatureAlgorithm == left.signatureAlgorithm)
+    expect(contains(left.der, algorithmOf(made)) && !contains(written.der, algorithmOf(made)))
+}
+
+/// The AlgorithmIdentifier after what is signed.
+fn algorithmOf(_ certificate: Certificate) -> U8[] {
+    var reader = AsnReader(certificate.der, rules: .Der)
+    var whole = try! reader.readSequence()
+    _ = try! whole.readEncoded()
+    return (try! whole.readEncoded()).toArray()
+}
+
+fn contains(_ bytes: U8[], _ part: U8[]) -> Bool {
+    for at in 0...bytes.count - part.count {
+        if bytes[at..<at + part.count] == part {
+            return true
+        }
+    }
+
+    return false
+}

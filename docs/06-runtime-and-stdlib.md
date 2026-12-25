@@ -6317,7 +6317,9 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   comparisons of names.
 - **Asked of every certificate:** its time, in whole seconds (the caller's
   clock: `at:`), no critical extension that is not known, a key and a
-  signature the library has (RSA of 2048 bits or more, SHA-2). Of one that
+  signature the library has (RSA of 2048 bits or more, SHA-2; RSASSA-PSS with
+  its hashes written, its salt as written or of 20 bytes, and no trailer field
+  or 1, RFC 4055). Of one that
   issued another: basic constraints, the path's length, the key's usage, the
   purpose, where it says one, and the names it permits and excludes, of
   domains, addresses, mailboxes, URIs and directories; a name of another kind

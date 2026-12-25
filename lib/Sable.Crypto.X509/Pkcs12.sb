@@ -49,7 +49,8 @@ public struct Pkcs12: Sendable {
 
     /// The file's key and certificates, in DER (or BER, as Windows and Java
     /// write some), under its password. InvalidPassword where the password
-    /// is not the file's; LimitExceeded where the file asks for more
+    /// is not the file's; Unsupported, with the reason, where it is and the
+    /// key is one the library does not read; LimitExceeded where the file asks for more
     /// iterations than the limit, those of its MAC, its certificates and its
     /// key added up. The limit lets each of the three have a million.
     ///
@@ -362,6 +363,9 @@ struct Pkcs12Reading {
 
     // The iterations of what was derived so far.
     var iterations = 0
+
+    // Whether the MAC has shown the password to be the file's.
+    var isAuthentic = false
     var keys: Pkcs12Item<PrivateKey>[] = []
     var certificates: Pkcs12Item<Certificate>[] = []
 
@@ -397,6 +401,8 @@ struct Pkcs12Reading {
             if !(try self.checkMac(&macData, content)) {
                 return
             }
+
+            isAuthentic = true
         }
 
         var parts = AsnReader(content, rules: .Ber)
@@ -647,10 +653,13 @@ struct Pkcs12Reading {
                 }
 
                 do {
-                    keys.append(Pkcs12Item(value: try PrivateKey.parse(pkcs8: plain), keyId: keyId, friendlyName: friendlyName))
+                    // Without a MAC, a wrong password may decipher to what
+                    // has padding.
+                    let isSure = isAuthentic || kind == Pkcs12Identifiers.keyBag
+                    let key = isSure ? try PrivateKey.parse(pkcs8: plain) : try .parse(deciphered: plain)
+                    keys.append(Pkcs12Item(value: key, keyId: keyId, friendlyName: friendlyName))
                 } catch {
-                    // A wrong password may decipher to what has padding.
-                    failure = kind == Pkcs12Identifiers.keyBag ? .Unsupported(reason: "the key of a PKCS #12 file: \(error.description())") : .InvalidPassword
+                    failure = error == .AuthenticationFailed ? .InvalidPassword : .Unsupported(reason: "the key of a PKCS #12 file: \(error.description())")
                 }
 
                 secureZero(&plain)

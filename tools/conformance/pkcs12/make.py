@@ -89,6 +89,13 @@ def main():
     (directory / "password2.txt").write_bytes(PASSWORD.encode() + b"\n")
     make("pkcs12", "-in", "pkcs12/ec-aes256.p12", "-passin", password, "-passout", "file:password2.txt", "-out", "pkcs12/ec-bundle.pem")
 
+    # A key of an algorithm the library does not have, encrypted, and in
+    # files with a MAC and without.
+    make("genpkey", "-algorithm", "ED448", "-out", "ed448.key")
+    make("pkcs8", "-topk8", "-in", "ed448.key", "-out", "pkcs8/ed448.pem", "-passout", password)
+    for name, arguments in (("ed448", []), ("ed448-nomac", ["-nomac"])):
+        make("pkcs12", "-export", "-nocerts", "-inkey", "ed448.key", "-out", f"pkcs12/{name}.p12", "-passout", password, *arguments)
+
     # CMS: SignedData of each key, with the content and without, with and
     # without signed attributes, and EnvelopedData to each.
     (directory / "cms" / "content.txt").write_bytes(b"Signed and sealed by OpenSSL's cms.\r\n")

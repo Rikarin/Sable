@@ -165,7 +165,7 @@ fn whatIsNoFileIsRefused() throws {
     // A file of two keys.
     let first = keyBag(key)
     let two = pfx([dataInfo(bags([first, keyBag(X25519PrivateKey.generate().anyKey)]))])
-    expectThrows(CertificateError.Unsupported(reason: "a PKCS #12 file of 2 private keys")) { _ = try Pkcs12.parse(der: two, password: "") }
+    expectThrows(CertificateError.Unsupported(reason: "a PKCS #12 file of more private keys than one")) { _ = try Pkcs12.parse(der: two, password: "") }
     // Bags in a bag of bags, and of kinds that are passed over.
     let nested = pfx([dataInfo(bags([bagOfBags(bags([first])), otherBag()]))])
     expect(try Pkcs12.parse(der: nested, password: "").privateKey == key)
@@ -272,5 +272,65 @@ fn pfxWithMac(_ content: U8[:], _ hash: String, iterations: Int) -> U8[] {
         try writer.writeInt(iterations)
         try writer.endSequence()
         try writer.endSequence()
+    }
+}
+
+// An encrypted private key is a shrouded bag's value.
+fn shroudedBag(_ key: PrivateKey, _ password: String, _ encryption: PasswordEncryption) -> U8[] {
+    return bag("1.2.840.113549.1.12.10.1.2", key.pkcs8(password: password, encryption: encryption))
+}
+
+// The part of a file that has its certificates, encrypted.
+fn encryptedCertificates(_ certificate: Certificate, _ password: String, _ encryption: PasswordEncryption) throws(AsnError) -> U8[] {
+    let der = Pkcs12(privateKey: none, certificate: certificate).der(password: password, encryption: encryption)
+    var reader = AsnReader(der, rules: .Der)
+    var file = try reader.readSequence()
+    _ = try file.readInt()
+    var info = try file.readSequence()
+    _ = try info.readObjectIdentifier()
+    var content = try info.readExplicit(.context(0))
+    var parts = AsnReader(try content.readOctetString(), rules: .Der)
+    var first = try parts.readSequence()
+    return (try first.readEncoded()).toArray()
+}
+
+// The second of the bags is under another password, which a reader that
+// deciphered it would say (#3533).
+@test
+fn aSecondPrivateKeyIsRefusedBeforeItIsDeciphered() throws {
+    let key = Ed25519PrivateKey.generate().anyKey
+    let encryption = PasswordEncryption(iterations: 10)
+    var items = [shroudedBag(key, "p", encryption)]
+    expect(try Pkcs12.parse(der: pfx([dataInfo(bags(items))]), password: "p", iterationLimit: 10).privateKey == key)
+    items.append(repeating: shroudedBag(key, "another", encryption), count: 50)
+    let refusal = CertificateError.Unsupported(reason: "a PKCS #12 file of more private keys than one")
+    expectThrows(refusal) { _ = try Pkcs12.parse(der: pfx([dataInfo(bags(items))]), password: "p", iterationLimit: 10) }
+    // In parts of their own, and in a bag of bags.
+    expectThrows(refusal) { _ = try Pkcs12.parse(der: pfx(items.map({ dataInfo(bags([$0])) })), password: "p", iterationLimit: 10) }
+    expectThrows(refusal) { _ = try Pkcs12.parse(der: pfx([dataInfo(bags(items.map({ bagOfBags(bags([$0])) })))]), password: "p", iterationLimit: 10) }
+}
+
+@test
+fn theLimitIsOfAllTheIterationsOfAFile() throws {
+    let encryption = PasswordEncryption(iterations: 1000)
+    let key = Ed25519PrivateKey.generate().anyKey
+    let certificate = try CertificateBuilder(subject: DistinguishedName(commonName: "Limit")).selfSigned(with: key)
+    let part = try encryptedCertificates(certificate, "p", encryption)
+    expect(try Pkcs12.parse(der: pfx([part, part]), password: "p", iterationLimit: 2000).chain.count == 2)
+    expectThrows(CertificateError.LimitExceeded(reason: "an encryption of 1000 iterations after 2000 others, more than the 2999 allowed")) {
+        _ = try Pkcs12.parse(der: pfx([part, part, part]), password: "p", iterationLimit: 2999)
+    }
+
+    // The MAC's, the certificates' and the key's: a million each may be
+    // asked for unless the caller says otherwise.
+    let file = Pkcs12(privateKey: key, certificate: certificate)
+    let der = file.der(password: "p", encryption: encryption)
+    expect(try Pkcs12.parse(der: der, password: "p", iterationLimit: 3000) == file)
+    expectThrows(CertificateError.LimitExceeded(reason: "an encryption of 1000 iterations after 2000 others, more than the 2999 allowed")) {
+        _ = try Pkcs12.parse(der: der, password: "p", iterationLimit: 2999)
+    }
+
+    expectThrows(CertificateError.LimitExceeded(reason: "a PKCS #12 file of 1000 iterations, more than the 999 allowed")) {
+        _ = try Pkcs12.parse(der: der, password: "p", iterationLimit: 999)
     }
 }

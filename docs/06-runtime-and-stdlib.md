@@ -6317,8 +6317,9 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
 - **PKCS #12** (`Pkcs12`) reads what OpenSSL, .NET, Java and Windows write —
   PBES2, PKCS #12's own schemes of SHA-1 with Triple DES, RC2 or RC4, a MAC
   of HMAC or PBMAC1, or none — with a limit on the iterations a file may ask
-  for, so that an untrusted file cannot make reading it last for ever, and
-  refuses a file of more keys than one. It writes PBES2 with AES and
+  for, its MAC's and all its encrypted parts' together (three million), so
+  that an untrusted file cannot make reading it last for ever, and refuses a
+  file of more keys than one before it deciphers the second. It writes PBES2 with AES and
   HMAC-SHA-256 alone, as OpenSSL 3 does. A PEM bundle (a key, encrypted or
   not, and certificates, as `openssl pkcs12` gives them) is read and
   written by the same type.

@@ -568,3 +568,41 @@ fn aPreflightIsHeldToThePolicyOfTheEndpointItAsksFor() async throws {
     let put = await send(app, .put, "/orders/7", [HttpField("Origin", partner)])
     expect(put.status == .ok && put.headers["Access-Control-Allow-Origin"] == partner)
 }
+
+// Inside or outside of what answers errors, or with nothing that does.
+@test(arguments: ["none", "outside", "inside"])
+fn aResponseMadeFromAnErrorHasItsCorsFields(_ place: String) async throws {
+    var policy = CorsPolicy()
+    policy.origins = ["https://app.example"]
+    policy.exposedHeaders = ["X-Total"]
+    let app = WebApplication()
+    if place == "outside" {
+        app.use(ExceptionHandlerMiddleware())
+    }
+
+    app.use(try CorsMiddleware(defaultPolicy: policy))
+    if place == "inside" {
+        app.use(ExceptionHandlerMiddleware())
+    }
+
+    app.post("/orders") { (order: JsonBody<Int[]>) in "made" }
+    app.get("/fails") { () throws -> String in
+        throw ParseError.Empty
+    }
+
+    let json = HttpField("Content-Type", "application/json")
+    for (method, path, text, status) in [
+        (HttpMethod.post, "/orders", "[1]", HttpStatus.ok), (.post, "/orders", "{", .badRequest), (.get, "/fails", "", .internalServerError),
+    ] {
+        let body = HttpBody(text: text, contentType: "application/json")
+        let fields = HttpHeaders([json, HttpField("Origin", "https://app.example")])
+        let ours = await app.handle(HttpServerRequest(method, path, headers: fields, body: body))
+        expect(ours.status == status)
+        expect(ours.headers.values(for: "Access-Control-Allow-Origin") == ["https://app.example"])
+        expect(ours.headers.values(for: "Vary") == ["Origin"] && ours.headers.values(for: "Access-Control-Expose-Headers") == ["X-Total"])
+        let other = HttpHeaders([json, HttpField("Origin", "https://evil.example")])
+        let theirs = await app.handle(HttpServerRequest(method, path, headers: other, body: HttpBody(text: text, contentType: "application/json")))
+        expect(theirs.headers["Access-Control-Allow-Origin"] == none && theirs.headers["Access-Control-Expose-Headers"] == none)
+        expect(theirs.headers.values(for: "Vary") == ["Origin"])
+    }
+}

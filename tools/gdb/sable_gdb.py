@@ -76,6 +76,11 @@ VALUE_LIMIT = 256
 # slots, then the entries' hashes, a hole's not negative.
 DICTIONARY = r"^Sable\.Core\.Dictionary<.*>$"
 
+# What the types of Sable.Collections are called, and which of them are
+# structs: the others are classes, whose objects say what they are.
+COLLECTIONS = "Sable.Collections."
+STRUCT_COLLECTIONS = r"^Sable\.Collections\.(Set|SmallVec|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary)<.*>$"
+
 
 # ---------------------------------------------------------------------------
 # Reading the program
@@ -883,6 +888,171 @@ class WeakPrinter(_Printer):
 
 
 # ---------------------------------------------------------------------------
+# The collections of Sable.Collections
+# ---------------------------------------------------------------------------
+
+class Collection(object):
+    """What a collection holds: how many, and each with its key, None where it has none; and a marker, where it cannot be read."""
+
+    def __init__(self, count, items, marker=None, keyed=False):
+        self.count = 0 if marker else count
+        self.items = (lambda: []) if marker else items
+        self.marker = marker
+        self.keyed = keyed
+
+
+def _collection(value):
+    """What a value holds that is one of the collections; None for any other."""
+    name = _canonical_name(value)
+    if name.endswith("$ref"):
+        address = _object_address(value)
+        name = _metadata_name(address) if address else None
+        read = _COLLECTIONS.get(name[len(COLLECTIONS):].split("$of$")[0]) if name is not None and name.startswith(COLLECTIONS) else None
+        reference = _reference_of_type(address) if read is not None and _object_info(address) is not None else None
+        return read(reference["$object"].dereference()) if reference is not None else None
+    read = _COLLECTIONS.get(name[len(COLLECTIONS):].split("<")[0]) if re.match(STRUCT_COLLECTIONS, name) else None
+    return read(value) if read is not None else None
+
+
+def _of_dictionary(map, keys_only=False):
+    """A collection that is a dictionary inside."""
+    marker = _list_elements(map["entries"]).marker
+    return Collection(_signed(map["tally"]) & 0xFFFFFFFF, lambda: [(None, key) if keys_only else (key, value) for key, value in _dictionary_entries(map)], marker, not keys_only)
+
+
+def _of_list(value):
+    """A collection that is an array inside, in its order."""
+    elements = _list_elements(value)
+    return Collection(elements.count, lambda: [(None, elements.child(i)) for i in range(min(elements.count, ENTRY_LIMIT))], elements.marker)
+
+
+def _deque(fields):
+    """A ring of a power of two of slots, the elements in those numbered from head up to tail, a number's slot its low bits."""
+    slots, head, tail = _list_elements(fields["slots"]), _unsigned(fields["head"]), _unsigned(fields["tail"])
+    used, room = (tail - head) & 0xFFFFFFFFFFFFFFFF, slots.count
+    marker = slots.marker
+    if marker is None and (used > room or room & (room - 1)):
+        marker = "<invalid deque: head = %d, tail = %d, %d slots>" % (head, tail, room)
+    return Collection(used, lambda: [(None, slots.child((head + i) & (room - 1))) for i in range(min(used, ENTRY_LIMIT))], marker)
+
+
+def _small_vec(fields):
+    if _unsigned(fields["spilled"]) & 1:
+        return _of_list(fields["heap"])
+    count, elements = _signed(fields["inline"]["count"]), fields["inline"]["elements"]
+    low, high = elements.type.strip_typedefs().range()
+    marker = None if 0 <= count <= high - low + 1 else "<invalid count: %d>" % count
+    return Collection(count, lambda: [(None, elements[i]) for i in range(count)], marker)
+
+
+def _bit_set(fields):
+    words, members = _list_elements(fields["words"]), fields["members"]
+
+    def items():
+        found = []
+        data = _read(words.base, 8 * words.count) or b""
+        for i, word in enumerate(struct.unpack("<%dQ" % (len(data) // 8), data)):
+            while word != 0 and len(found) < ENTRY_LIMIT:
+                bit = word & -word
+                found.append((None, gdb.Value(64 * i + bit.bit_length() - 1).cast(members.type)))
+                word ^= bit
+        return found
+    return Collection(_signed(members), items, words.marker)
+
+
+def _frozen_dictionary(fields):
+    keys, held = _list_elements(fields["table"]["keys"]), _list_elements(fields["held"])
+    marker = keys.marker or held.marker or ("<invalid dictionary: %d keys, %d values>" % (keys.count, held.count) if keys.count != held.count else None)
+    return Collection(keys.count, lambda: [(keys.child(i), _or_unit(held.child(i))) for i in range(min(keys.count, ENTRY_LIMIT))], marker, True)
+
+
+def _weak_dictionary(fields):
+    """The entries whose keys are there still."""
+    entries = [entry for _, entry in _dictionary_entries(fields["map"])]
+    alive = [e for e in entries if WeakPrinter(e["key"]).to_string() != "none"]
+    return Collection(len(alive), lambda: [(e["key"], _or_unit(_member(e, "value"))) for e in alive], _list_elements(fields["map"]["entries"]).marker, True)
+
+
+def _sorted(tree, keyed):
+    """A B-tree's keys in order, each with its value (Sable.Collections, BTree.sb).
+
+    Its nodes are numbered, with the same room for each in the arrays of
+    keys, values and children; a leaf's first child is -1.
+    """
+    keys, values, children, counts, sizes = [_list_elements(tree[name]) for name in ("keys", "values", "children", "counts", "sizes")]
+    root, nodes = _signed(tree["root"]), counts.count
+    marker = keys.marker or children.marker or counts.marker or sizes.marker or (values.marker if keyed else None)
+    if marker is None and root >= 0 and not (root < nodes == sizes.count and keys.count % nodes == 0 and children.count % nodes == 0):
+        marker = "<invalid tree: root = %d, %d nodes>" % (root, nodes)
+
+    def numbers(elements):
+        data = _read(elements.base, 4 * elements.count) if elements.count else b""
+        return struct.unpack("<%di" % elements.count, data) if data is not None else ()
+
+    def items():
+        found, below, held, room, branches = [], numbers(children), numbers(counts), keys.count // max(nodes, 1), children.count // max(nodes, 1)
+        seen = set()
+
+        def walk(node):
+            if not 0 <= node < len(held) or node in seen or not 0 <= held[node] <= room or not below or len(found) >= ENTRY_LIMIT:
+                return
+            seen.add(node)
+            leaf = below[node * branches] < 0
+            for i in range(held[node]):
+                if not leaf:
+                    walk(below[node * branches + i])
+                at = node * room + i
+                if len(found) < ENTRY_LIMIT:
+                    found.append((keys.child(at), _or_unit(values.child(at))) if keyed else (None, keys.child(at)))
+            if not leaf:
+                walk(below[node * branches + held[node]])
+        walk(root)
+        return found
+    return Collection(_signed(sizes.child(root)) if marker is None and root >= 0 else 0, items, marker, keyed)
+
+
+# How each is read. A PriorityQueue is a heap: the first is the one that
+# comes out next, and the others are in the order it keeps them, as only the
+# program's own '<' says which is before which.
+_COLLECTIONS = {
+    "Set": lambda f: _of_dictionary(f["map"], keys_only=True),
+    "Deque": _deque,
+    "SmallVec": _small_vec,
+    "PriorityQueue": lambda f: _of_list(f["items"]),
+    "OrderedSet": lambda f: _of_list(f["elements"]),
+    "OrderedDictionary": lambda f: _of_dictionary(f["map"]),
+    "SortedSet": lambda f: _sorted(f["tree"], False),
+    "SortedDictionary": lambda f: _sorted(f["tree"], True),
+    "BitSet": _bit_set,
+    "FrozenSet": lambda f: _of_list(f["table"]["keys"]),
+    "FrozenDictionary": _frozen_dictionary,
+    "WeakKeyDictionary": _weak_dictionary,
+}
+
+
+class CollectionPrinter(_Printer):
+    """A collection: 'count = 3', and its elements, or its keys and values."""
+
+    def __init__(self, value):
+        super(CollectionPrinter, self).__init__(value)
+        self.collection = _collection(value)
+
+    def to_string(self):
+        return self.collection.marker or "count = %d" % self.collection.count
+
+    def children(self):
+        for i, (key, value) in enumerate(self.collection.items()):
+            if self.collection.keyed:
+                yield "[%d]" % (2 * i), key
+                yield "[%d]" % (2 * i + 1), value
+            else:
+                yield "[%d]" % i, value
+
+    def display_hint(self):
+        return "map" if self.collection.keyed else "array"
+
+
+# ---------------------------------------------------------------------------
 # @inline_layout values
 # ---------------------------------------------------------------------------
 #
@@ -1262,6 +1432,7 @@ PRINTERS = [(re.compile(regex), printer) for regex, printer in [
     (r"^Type$", TypePrinter),
     (r"\$list$", ListPrinter),
     (DICTIONARY, DictionaryPrinter),
+    (STRUCT_COLLECTIONS, CollectionPrinter),
     (r"\$slice$", SlicePrinter),
     (r"\$bounded$", BoundedPrinter),
     (r"\$inline_(bounded[0-9]+|grow)$", InlineArrayPrinter),
@@ -1292,6 +1463,8 @@ def lookup(value):
     for name in names:
         for regex, printer in PRINTERS:
             if name and regex.search(name):
+                if printer is ObjectPrinter and _collection(value) is not None:
+                    return CollectionPrinter(value)
                 if printer is OptionalPrinter:
                     # One that holds what has elements shows them.
                     case, payload = _active_case(value)

@@ -103,6 +103,10 @@ VALUE_LIMIT = 256
 # slots, then the entries' hashes, a hole's not negative.
 DICTIONARY = "^Sable\\.Core\\.Dictionary<.*>$"
 
+# What the types of Sable.Collections are called, and which of them are
+# structs: the others are classes, whose objects say what they are.
+COLLECTIONS = "Sable.Collections."
+STRUCT_COLLECTIONS = "^Sable\\.Collections\\.(Set|SmallVec|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary)<.*>$"
 # What an optional of what has elements is called, under its count shown with
 # them as that is: 'Int[]?', '[String: Int]?', 'Set<Int>?'.
 OPTIONAL_COLLECTION = "(\\[\\]|\\[:\\]|\\[\\.\\.[0-9]+\\]|^Sable\\.(Core\\.Dictionary|Collections\\.(Set|SmallVec|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary))<.*>)\\?\\$optional$"
@@ -1164,7 +1168,7 @@ def _value_depth(valobj):
 
 
 class ObjectProvider(object):
-    """An object's fields, as its dynamic class has them, then [strong], its reference count."""
+    """An object's fields, as its dynamic class has them, then [strong], its reference count; a collection's elements."""
 
     def get_type_name(self):
         return _type_name(self.valobj)
@@ -1182,6 +1186,10 @@ class ObjectProvider(object):
         dynamic = _metadata_name(process, address)
         info = _object_info(process, address)
         if dynamic is None or info is None:
+            return False
+        collection = _collection(self.valobj)
+        if collection is not None:
+            self.children = collection.children()
             return False
         reference = self.valobj
         made = False
@@ -1450,6 +1458,183 @@ def dictionary_summary(valobj, internal_dict):
     return marker or "count = %d" % (raw.GetChildMemberWithName("tally").GetValueAsSigned(0) & 0xFFFFFFFF)
 
 
+# ---------------------------------------------------------------------------
+# The collections of Sable.Collections
+# ---------------------------------------------------------------------------
+
+class Collection(object):
+    """What a collection holds: how many, and each with its key, None where it has none; what it is subscripted by, "index", "key" or None; its fields; and a marker, where it cannot be read."""
+
+    def __init__(self, fields, count, items, by=None, marker=None):
+        self.fields = fields
+        self.count = 0 if marker else count
+        self.items = (lambda: []) if marker else items
+        self.by = by
+        self.marker = marker
+
+    def summary(self):
+        return self.marker or "count = %d" % self.count
+
+    def children(self):
+        """The values, each named by its key, or by its number."""
+        return [value.Clone("[%s]" % (i if key is None else _describe(key))) for i, (key, value) in enumerate(self.items()) if value is not None and value.IsValid()]
+
+
+def _collection(valobj):
+    """What a value holds that is one of the collections; None for any other."""
+    name = _canonical_name(valobj)
+    if name.endswith("$ref"):
+        address = _object_address(valobj)
+        name = _metadata_name(valobj.GetProcess(), address) if address else None
+        read = _COLLECTIONS.get(name[len(COLLECTIONS):].split("$of$")[0]) if name is not None and name.startswith(COLLECTIONS) else None
+        reference = _reference_of_type(valobj, "collection", address) if read is not None else None
+        return read(_object_body(reference)) if reference is not None else None
+    read = _COLLECTIONS.get(name[len(COLLECTIONS):].split("<")[0]) if re.match(STRUCT_COLLECTIONS, name) else None
+    return read(_raw(valobj)) if read is not None else None
+
+
+def _run(elements, start, count):
+    """Some of a buffer's elements, with no keys."""
+    return [(None, elements.child("value", start + i)) for i in range(min(count, ENTRY_LIMIT))]
+
+
+def _of_dictionary(fields, map, by=None, keys_only=False):
+    """A collection that is a dictionary inside."""
+    map = _raw(map)
+    marker = _list_elements(map.GetChildMemberWithName("entries")).marker
+    count = map.GetChildMemberWithName("tally").GetValueAsSigned(0) & 0xFFFFFFFF
+    return Collection(fields, count, lambda: [(None, key) if keys_only else (key, value) for key, value in _dictionary_pairs(map)[0]], by, marker)
+
+
+def _of_list(fields, name, by=None):
+    """A collection that is an array inside, in its order."""
+    elements = _list_elements(fields.GetChildMemberWithName(name))
+    return Collection(fields, elements.count, lambda: _run(elements, 0, elements.count), by, elements.marker)
+
+
+def _deque(fields):
+    """A ring of a power of two of slots, the elements in those numbered from head up to tail, a number's slot its low bits."""
+    slots = _list_elements(fields.GetChildMemberWithName("slots"))
+    head, tail = [fields.GetChildMemberWithName(name).GetValueAsUnsigned(0) for name in ("head", "tail")]
+    used, room = (tail - head) & 0xFFFFFFFFFFFFFFFF, slots.count
+    marker = slots.marker
+    if marker is None and (used > room or room & (room - 1)):
+        marker = "<invalid deque: head = %d, tail = %d, %d slots>" % (head, tail, room)
+    return Collection(fields, used, lambda: [(None, slots.child("value", (head + i) & (room - 1))) for i in range(min(used, ENTRY_LIMIT))], "index", marker)
+
+
+def _small_vec(fields):
+    if fields.GetChildMemberWithName("spilled").GetValueAsUnsigned(0) & 1:
+        return _of_list(fields, "heap", "index")
+    inline = fields.GetChildMemberWithName("inline")
+    count, elements = inline.GetChildMemberWithName("count").GetValueAsSigned(0), inline.GetChildMemberWithName("elements")
+    marker = None if 0 <= count <= elements.GetNumChildren() else "<invalid count: %d>" % count
+    return Collection(fields, count, lambda: [(None, _provided(elements.GetChildAtIndex(i))) for i in range(count)], "index", marker)
+
+
+def _bit_set(fields):
+    words, members = _list_elements(fields.GetChildMemberWithName("words")), fields.GetChildMemberWithName("members")
+    target = fields.GetTarget()
+
+    def items():
+        found = []
+        data = _read(fields.GetProcess(), words.base, 8 * words.count) or b""
+        for i, word in enumerate(struct.unpack("<%dQ" % (len(data) // 8), data)):
+            while word != 0 and len(found) < ENTRY_LIMIT:
+                bit = word & -word
+                number = lldb.SBData.CreateDataFromUInt64Array(target.GetByteOrder(), target.GetAddressByteSize(), [64 * i + bit.bit_length() - 1])
+                found.append((None, fields.CreateValueFromData("value", number, members.GetType())))
+                word ^= bit
+        return found
+    return Collection(fields, members.GetValueAsSigned(0), items, None, words.marker)
+
+
+def _frozen_dictionary(fields):
+    keys, held = _list_elements(fields.GetChildMemberWithName("table").GetChildMemberWithName("keys")), _list_elements(fields.GetChildMemberWithName("held"))
+    marker = keys.marker or held.marker or ("<invalid dictionary: %d keys, %d values>" % (keys.count, held.count) if keys.count != held.count else None)
+    return Collection(fields, keys.count, lambda: [(keys.child("key", i), _or_unit(fields, held.child("value", i))) for i in range(min(keys.count, ENTRY_LIMIT))], "key", marker)
+
+
+def _weak_dictionary(fields):
+    """The entries whose keys are there still."""
+    map = _raw(fields.GetChildMemberWithName("map"))
+    entries = [entry for _, entry in _dictionary_pairs(map)[0]]
+    alive = [e for e in entries if weak_summary(e.GetChildMemberWithName("key"), None) != "none"]
+    marker = _list_elements(map.GetChildMemberWithName("entries")).marker
+    return Collection(fields, len(alive), lambda: [(_provided(_raw(e).GetChildMemberWithName("key")), _or_unit(fields, _provided(_raw(e).GetChildMemberWithName("value")))) for e in alive], None, marker)
+
+
+def _sorted(fields, keyed):
+    """A B-tree's keys in order, each with its value (Sable.Collections, BTree.sb).
+
+    Its nodes are numbered, with the same room for each in the arrays of
+    keys, values and children; a leaf's first child is -1.
+    """
+    tree = fields.GetChildMemberWithName("tree")
+    keys, values, children, counts, sizes = [_list_elements(tree.GetChildMemberWithName(name)) for name in ("keys", "values", "children", "counts", "sizes")]
+    root, nodes, process = tree.GetChildMemberWithName("root").GetValueAsSigned(-1), counts.count, fields.GetProcess()
+    marker = keys.marker or children.marker or counts.marker or sizes.marker or (values.marker if keyed else None)
+    if marker is None and root >= 0 and not (root < nodes == sizes.count and keys.count % nodes == 0 and children.count % nodes == 0):
+        marker = "<invalid tree: root = %d, %d nodes>" % (root, nodes)
+
+    def numbers(elements):
+        data = _read(process, elements.base, 4 * elements.count) if elements.count else b""
+        return struct.unpack("<%di" % elements.count, data) if data is not None else ()
+
+    def items():
+        found, below, held, room, branches = [], numbers(children), numbers(counts), keys.count // max(nodes, 1), children.count // max(nodes, 1)
+        seen = set()
+
+        def walk(node):
+            if not 0 <= node < len(held) or node in seen or not 0 <= held[node] <= room or not below or len(found) >= ENTRY_LIMIT:
+                return
+            seen.add(node)
+            leaf = below[node * branches] < 0
+            for i in range(held[node]):
+                if not leaf:
+                    walk(below[node * branches + i])
+                at = node * room + i
+                if len(found) < ENTRY_LIMIT:
+                    key = keys.child("value", at)
+                    found.append((key, _or_unit(fields, values.child("value", at))) if keyed else (None, key))
+            if not leaf:
+                walk(below[node * branches + held[node]])
+        walk(root)
+        return found
+    count = sizes.child("size", root).GetValueAsSigned(0) if marker is None and root >= 0 else 0
+    return Collection(fields, count, items, "key" if keyed else None, marker)
+
+
+# How each is read. A PriorityQueue is a heap: the first is the one that
+# comes out next, and the others are in the order it keeps them, as only the
+# program's own '<' says which is before which.
+_COLLECTIONS = {
+    "Set": lambda f: _of_dictionary(f, f.GetChildMemberWithName("map"), keys_only=True),
+    "Deque": _deque,
+    "SmallVec": _small_vec,
+    "PriorityQueue": lambda f: _of_list(f, "items"),
+    "OrderedSet": lambda f: _of_list(f, "elements", "index"),
+    "OrderedDictionary": lambda f: _of_dictionary(f, f.GetChildMemberWithName("map")),
+    "SortedSet": lambda f: _sorted(f, False),
+    "SortedDictionary": lambda f: _sorted(f, True),
+    "BitSet": _bit_set,
+    "FrozenSet": lambda f: _of_list(f.GetChildMemberWithName("table"), "keys"),
+    "FrozenDictionary": _frozen_dictionary,
+    "WeakKeyDictionary": _weak_dictionary,
+}
+
+
+class CollectionProvider(DictionaryProvider):
+    """A collection's values as children: a Set's, a SortedDictionary's."""
+
+    def update(self):
+        self.children = _collection(self.valobj).children()
+        return False
+
+
+def collection_summary(valobj, internal_dict):
+    return _collection(valobj).summary()
+
 
 def object_summary(valobj, internal_dict):
     raw = _raw(valobj)
@@ -1461,6 +1646,9 @@ def object_summary(valobj, internal_dict):
     name = _metadata_name(process, address)
     if name is None or _object_info(process, address) is None:
         return "<invalid object at 0x%x>" % address
+    collection = _collection(raw)
+    if collection is not None:
+        return collection.summary()
     # The metadata names a generic class's instance as its symbols do,
     # Box$of$String; its type is named as Sable writes it.
     sbtype = _find_type(valobj.GetTarget(), name)
@@ -1907,6 +2095,7 @@ def _register(debugger, module):
         ("^Type$", "type_summary", "-v"),
         ("\\$list$", "list_summary", "-e"),
         (DICTIONARY, "dictionary_summary", "-e"),
+        (STRUCT_COLLECTIONS, "collection_summary", "-e"),
         ("\\$slice$", "slice_summary", "-e"),
         ("\\$bounded$", "bounded_summary", "-e"),
         ("\\$inline_(bounded[0-9]+|grow)$", "inline_array_summary", "-e"),
@@ -1925,6 +2114,7 @@ def _register(debugger, module):
     synthetics = [
         ("\\$list$", "ListProvider"),
         (DICTIONARY, "DictionaryProvider"),
+        (STRUCT_COLLECTIONS, "CollectionProvider"),
         ("\\$slice$", "SliceProvider"),
         ("\\$bounded$", "BoundedProvider"),
         ("\\$union$", "UnionProvider"),
@@ -2379,7 +2569,7 @@ def _scalar(value, shown="the value"):
 
 
 def _sequence(value, shown):
-    """How many elements a list, a slice, an inline array or a dictionary has; None for any other value."""
+    """How many elements a list, a slice, an inline array, a dictionary or another collection has; None for any other value."""
     raw = _raw(value)
     canonical = _canonical_name(value)
     if _is_dynamic(value):
@@ -2404,7 +2594,10 @@ def _sequence(value, shown):
     elif raw.GetType().GetCanonicalType().GetTypeClass() == lldb.eTypeClassArray:
         count, marker = raw.GetNumChildren(), None
     else:
-        return None
+        collection = _collection(value)
+        if collection is None:
+            return None
+        count, marker = collection.count, collection.marker
     if marker:
         raise SableExpressionError("%s cannot be read: %s" % (shown, marker))
     return count
@@ -2445,6 +2638,9 @@ def _child(value, name, shown):
             child = value.GetChildAtIndex(i)
             if child.GetName() == name:
                 return child
+    collection = _collection(value)
+    if collection is not None and collection.fields.GetChildMemberWithName(name).IsValid():
+        return _provided(collection.fields.GetChildMemberWithName(name))
     raise SableExpressionError("%s has no field '%s' (only what is stored can be read, not computed)" % (shown, name))
 
 
@@ -2463,6 +2659,23 @@ def _dictionary_pairs(value):
     return pairs, elements.count <= ENTRY_LIMIT
 
 
+def _keyed_pairs(value):
+    """The entries of what is subscripted by a key, and whether they are all of them; None for any other value."""
+    if re.match(DICTIONARY, _canonical_name(value)):
+        return _dictionary_pairs(value)
+    collection = _collection(value)
+    if collection is None or collection.by != "key":
+        return None
+    pairs = collection.items()
+    return pairs, len(pairs) == collection.count
+
+
+def _is_indexed(value):
+    """Whether what has elements is subscripted by their numbers."""
+    collection = _collection(value)
+    return collection is None or collection.by == "index"
+
+
 def _subscript(value, index, shown):
     value = _held(value, shown)
     if value is None:
@@ -2473,15 +2686,18 @@ def _subscript(value, index, shown):
     count = _sequence(value, shown)
     if count is None:
         raise SableExpressionError("%s cannot be subscripted here" % shown)
-    if re.match(DICTIONARY, _canonical_name(value)):
-        held = re.match(r"^Sable\.Core\.Dictionary<(.*)>$", _type_name(value))
-        pairs, all_of_them = _dictionary_pairs(value)
+    keyed = _keyed_pairs(value)
+    if keyed is not None:
+        held = re.match(r"^[\w.]+<(.*)>$", _type_name(value))
+        pairs, all_of_them = keyed
         for key, found in pairs:
             if _operate("==", _scalar(key, "a key"), index, "a key of %s == the subscript" % shown):
                 return _Optional(_type_of(found) + "?", found)
         if not all_of_them:
             raise SableExpressionError("the key is not among the first %d of %s, the ones that are looked at" % (ENTRY_LIMIT, shown))
         return _Optional(_last_argument(held.group(1)) + "?" if held else "none", None)
+    if not _is_indexed(value):
+        raise SableExpressionError("%s cannot be subscripted here" % shown)
     if not isinstance(index, _Number) or not isinstance(index.value, int) or index.type not in (None, "Int"):
         raise SableExpressionError("%s is subscripted by an Int" % shown)
     if index.value < 0 or index.value >= count:
@@ -2766,7 +2982,7 @@ def _field_of_self(value, name):
         return None
     if value.GetType().GetCanonicalType().IsPointerType() and not _is_string(value):
         value = value.Dereference()
-    if _is_string(value) or _sequence_or_none(value) is not None:
+    if _is_string(value) or _collection(value) is None and _sequence_or_none(value) is not None:
         return None
     try:
         return _child(value, name, "self")
@@ -2957,8 +3173,9 @@ def _json_children(value, tree, start, count):
     if value is None or not isinstance(value, lldb.SBValue):
         return children
     keys = None
-    if re.match(DICTIONARY, _canonical_name(value)):
-        keys = [key for key, _ in _dictionary_pairs(value)[0]]
+    keyed = _keyed_pairs(value)
+    if keyed is not None:
+        keys = [key for key, _ in keyed[0]]
     first = {}
     for i in range(start, min(_count_of(value), start + count)):
         child = value.GetChildAtIndex(i)
@@ -2970,7 +3187,7 @@ def _json_children(value, tree, start, count):
             if isinstance(key, (_Number, _Char, str)):
                 path = ("force", ("index", tree, ("literal", key)))
         elif re.match(r"^\[\d+\]$", name):
-            path = ("index", tree, ("literal", _Number(int(name[1:-1])))) if _sequence(value, "") is not None else numbered
+            path = ("index", tree, ("literal", _Number(int(name[1:-1])))) if _sequence(value, "") is not None and _is_indexed(value) else numbered
         elif re.match(r"^(?:[^\W\d]\w*|\d+)$", name) and first.setdefault(name, i) == i:
             path = ("member", tree, name)
         children.append(dict({"name": name}, **_json_value(child, _text(path))))

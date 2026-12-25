@@ -3639,7 +3639,11 @@ gdb's `print 'Demo.Config.shared'` take them.
 
 A class reference shows its dynamic class's fields and `[strong]`, its
 reference count; an existential its dynamic type and `[value]`; a closure its
-function, and its captures as children. A tree's text names at most 256 values. Load it with `command script import
+function, and its captures as children. The types of Sable.Collections show
+as `count = 3` and their elements: a `Set`'s, a `Deque`'s from its first, a
+sorted one's in order, a `PriorityQueue`'s as its heap keeps them (#4235);
+their stored fields are still read by name (`p queue.head`). A tree's text
+names at most 256 values. Load it with `command script import
 tools/lldb/sable_lldb.py`. On macOS `sable build -g` also copies it into the
 `.dSYM` (`Contents/Resources/Python`), which lldb loads after `settings set
 target.load-script-from-symbol-file true`. Linux has no such place: lldb

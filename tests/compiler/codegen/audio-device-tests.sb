@@ -76,6 +76,11 @@ int snd_pcm_recover(void *pcm, int error, int silent) {
     return error;
 }
 
+int snd_pcm_delay(void *pcm, long *frames) {
+    *frames = 0;
+    return 0;
+}
+
 int snd_pcm_drop(void *pcm) {
     return 0;
 }
@@ -90,16 +95,18 @@ $ clang -w -shared -fPIC asound.c -o libasound.so.2
 sable build record.sb -o record | -
 env LD_LIBRARY_PATH={case}
 $ ./record
-//=== a-device-that-goes-ends-its-stream
+//=== a-stream-ends-with-its-device-and-after-its-sound
 //@ steps: device.steps
 //@ requires: clang
 // The runtime's part of it (runtime/audio.c) on every system, on a stand-in
 // for the calls of its own system: WASAPI, Audio Queue Services or ALSA. The
-// device goes at each of them in turn, and what waits for it ends (#1804).
+// device goes at each of them in turn, and what waits for it ends (#1804);
+// and one that stays has played all that was drained as it is closed (#1806).
 //--- device.c
 // runtime/audio.c, which is included, driving a device that is not there: the
-// system's calls it looks up are the ones below. Nothing here waits for a
-// time: a device plays or records as it is asked, and goes when it is told to.
+// system's calls it looks up are the ones below. What is right does not hang
+// on a time: a device plays or records as it is asked, and goes when it is
+// told to.
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -147,7 +154,9 @@ static int64_t sounding(int64_t frames) {
     return sound;
 }
 
+// Not at once, so that a close that comes too early finds some left.
 static void play(int64_t frames) {
+    sable_time_sleep(3000000);
     frames = frames < held_count ? frames : held_count;
     heard += sounding(frames);
     held_count -= frames;
@@ -615,6 +624,26 @@ int main(void) {
     }
 
     printf("a device gone as it plays: %s\n", right ? "right" : "WRONG");
+    fflush(stdout);
+
+    // With a device that stays, what was drained was heard, all of it, before
+    // the close: shorter than the device's buffer, longer than the ring, and
+    // more after it.
+    right = true;
+    start_over(0, -1);
+    int64_t output = sable_audio_output_open(48000, 1, 1000);
+    int64_t frames[] = { 1, 700, 7000, 480 }, total = 0;
+    for (int i = 0; i < 4; i++) {
+        sable_audio_output_write(output, sound, frames[i]);
+        sable_audio_output_drain(output);
+        total += frames[i];
+        right = right && sable_audio_running(output) && sable_audio_output_played(output) == total;
+    }
+
+    sable_audio_output_drain(output);
+    sable_audio_output_close(output);
+    right = right && heard == total && lost == 0;
+    printf("what is drained is heard: %s\n", right ? "right" : "WRONG");
     return 0;
 }
 

@@ -2843,7 +2843,9 @@ bound.
   allocating or locking, playing silence when it runs dry: runtime/audio.c,
   on WASAPI (Windows, ole32 loaded as the program runs, rate and channels
   converted by the system), Audio Queue Services (macOS and iOS,
-  AudioToolbox loaded) and ALSA (Linux, libasound.so.2 loaded). WASI,
+  AudioToolbox loaded) and ALSA (Linux, libasound.so.2 loaded). `drain`
+  waits until the last frame has been played, not only handed to the
+  device, so that `close` after it cuts nothing off. WASI,
   Android and the interpreter have none: `AudioError.Unsupported`. A device
   test skips where the runner has no device.
 - **Input.** `AudioInput` opens the default input the same three ways, the

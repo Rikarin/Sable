@@ -47,6 +47,9 @@ enum {
     AUDIO_STOPPED = 3,
 };
 
+// How many buffers macOS's queue goes through.
+enum { AUDIO_QUEUE_BUFFERS = 3 };
+
 typedef struct AudioStream AudioStream;
 
 // The system's status at the calling thread's last failure to open.
@@ -73,6 +76,14 @@ struct AudioStream {
     uint64_t written;
     uint64_t read;
 
+    // Playing, frames read that have been played too, as far as the system
+    // says. On Windows and Linux, which say how many frames handed to them
+    // are still to be played, silence among them: how many were ever, and how
+    // many up to the last that came from the ring, the device side's own.
+    uint64_t heard;
+    uint64_t handed;
+    uint64_t sounding;
+
     // Recording, frames the device gave that found the ring full.
     uint64_t dropped;
 
@@ -85,14 +96,17 @@ struct AudioStream {
     HANDLE wake;
 #elif defined(__APPLE__)
     void *queue;
+    // For each of the queue's buffers, 'read' as it was filled.
+    uint64_t filled[AUDIO_QUEUE_BUFFERS];
 #else
     void *pcm;
 #endif
 };
 
 // Up to 'frames' queued frames into the device's buffer, silence after
-// them, every sample clipped to -1..1: the device side's one step.
-static void audio_pull(AudioStream *out, float *into, int64_t frames) {
+// them, every sample clipped to -1..1: how many were queued. The device
+// side's one step.
+static int64_t audio_pull(AudioStream *out, float *into, int64_t frames) {
     uint64_t read = out->read;
     uint64_t written = __atomic_load_n(&out->written, __ATOMIC_ACQUIRE);
     int64_t queued = (int64_t)(written - read);
@@ -108,7 +122,27 @@ static void audio_pull(AudioStream *out, float *into, int64_t frames) {
 
     memset(into + take * channels, 0, (size_t)((frames - take) * channels) * sizeof(float));
     __atomic_store_n(&out->read, read + (uint64_t)take, __ATOMIC_RELEASE);
+    return take;
 }
+
+#if !defined(__APPLE__)
+// So many frames handed to the device, the first 'queued' of them the ring's.
+static void audio_handed(AudioStream *out, int64_t frames, int64_t queued) {
+    if (queued > 0) {
+        out->sounding = out->handed + (uint64_t)queued;
+    }
+
+    out->handed += (uint64_t)frames;
+}
+
+// The device has so many of the frames handed to it still to play: with none
+// of the ring's among them, all that was read is heard.
+static void audio_waiting(AudioStream *out, int64_t frames) {
+    if (out->handed - out->sounding >= (uint64_t)frames) {
+        __atomic_store_n(&out->heard, out->read, __ATOMIC_RELEASE);
+    }
+}
+#endif
 
 // The device's frames into the ring, as many as there is room for, the rest
 // counted as dropped; silence where 'from' is NULL: the device side's one
@@ -249,10 +283,11 @@ static void audio_render(AudioStream *out, IAudioClient *client, IAudioRenderCli
             continue;
         }
 
+        audio_waiting(out, padding);
         UINT32 room = size - padding;
         BYTE *data = NULL;
         if (room > 0 && SUCCEEDED(result = IAudioRenderClient_GetBuffer(render, room, &data))) {
-            audio_pull(out, (float *)data, room);
+            audio_handed(out, room, audio_pull(out, (float *)data, room));
             result = IAudioRenderClient_ReleaseBuffer(render, room, 0);
         }
     }
@@ -489,6 +524,7 @@ static void audio_queue_changed(void *user, void *queue, uint32_t property) {
 // Playing, a buffer filled and given to the queue: the system's status.
 static int audio_queue_put(AudioStream *out, void *queue, AudioQueueBufferRecord *buffer) {
     audio_pull(out, buffer->data, AUDIO_QUEUE_FRAMES);
+    *(uint64_t *)buffer->user = out->read;
     buffer->size = (uint32_t)(AUDIO_QUEUE_FRAMES * out->channels * sizeof(float));
     return audio_calls.enqueue(queue, buffer, 0, NULL);
 }
@@ -500,6 +536,8 @@ static void audio_queue_fill(void *user, void *queue, AudioQueueBufferRecord *bu
         return;
     }
 
+    // The queue gives its buffers back in the order it played them.
+    __atomic_store_n(&out->heard, *(uint64_t *)buffer->user, __ATOMIC_RELEASE);
     if (audio_queue_put(out, queue, buffer) != 0) {
         audio_queue_ended(out);
     }
@@ -538,12 +576,13 @@ static bool audio_start(AudioStream *out) {
     };
     int status = out->capture ? audio_calls.create_input(&description, audio_queue_take, out, NULL, NULL, 0, &out->queue)
                               : audio_calls.create(&description, audio_queue_fill, out, NULL, NULL, 0, &out->queue);
-    for (int i = 0; status == 0 && i < 3; i++) {
+    for (int i = 0; status == 0 && i < AUDIO_QUEUE_BUFFERS; i++) {
         AudioQueueBufferRecord *buffer = NULL;
         status = audio_calls.allocate(out->queue, (uint32_t)(AUDIO_QUEUE_FRAMES * out->channels * sizeof(float)), &buffer);
         if (status == 0 && out->capture) {
             status = audio_calls.enqueue(out->queue, buffer, 0, NULL);
         } else if (status == 0) {
+            buffer->user = &out->filled[i];
             status = audio_queue_put(out, out->queue, buffer);
         }
     }
@@ -588,6 +627,7 @@ typedef struct {
     long (*write)(void *, const void *, unsigned long);
     long (*read)(void *, void *, unsigned long);
     int (*recover)(void *, int, int);
+    int (*delay)(void *, long *);
     int (*drop)(void *);
     int (*close)(void *);
 } AudioAlsa;
@@ -607,10 +647,11 @@ static bool audio_alsa_calls(AudioAlsa *calls) {
     *(void **)&calls->write = dlsym(library, "snd_pcm_writei");
     *(void **)&calls->read = dlsym(library, "snd_pcm_readi");
     *(void **)&calls->recover = dlsym(library, "snd_pcm_recover");
+    *(void **)&calls->delay = dlsym(library, "snd_pcm_delay");
     *(void **)&calls->drop = dlsym(library, "snd_pcm_drop");
     *(void **)&calls->close = dlsym(library, "snd_pcm_close");
     return calls->open != NULL && calls->set_params != NULL && calls->write != NULL && calls->read != NULL && calls->recover != NULL
-        && calls->drop != NULL && calls->close != NULL;
+        && calls->delay != NULL && calls->drop != NULL && calls->close != NULL;
 }
 
 // The device side: periods written as the device takes them, or read as it
@@ -654,12 +695,24 @@ static void audio_run(void *argument) {
         }
     }
 
-    while (audio_state(out) == AUDIO_RUNNING && !out->capture) {
-        audio_pull(out, period, AUDIO_ALSA_FRAMES);
-        long written = audio_alsa.write(out->pcm, period, AUDIO_ALSA_FRAMES);
-        if (written < 0 && audio_alsa.recover(out->pcm, (int)written, 1) < 0) {
-            break;
+    bool plays = !out->capture;
+    while (plays && audio_state(out) == AUDIO_RUNNING) {
+        // The whole period, also where the device takes a part of it, or none
+        // of it as it had run dry.
+        int64_t queued = audio_pull(out, period, AUDIO_ALSA_FRAMES);
+        for (long done = 0; plays && done < AUDIO_ALSA_FRAMES && audio_state(out) == AUDIO_RUNNING;) {
+            long written = audio_alsa.write(out->pcm, period + done * out->channels, (unsigned long)(AUDIO_ALSA_FRAMES - done));
+            if (written >= 0) {
+                done += written;
+            } else {
+                plays = audio_alsa.recover(out->pcm, (int)written, 1) >= 0;
+            }
         }
+
+        // One that has run dry again says so rather than how many are left.
+        audio_handed(out, AUDIO_ALSA_FRAMES, queued);
+        long waiting = 0;
+        audio_waiting(out, audio_alsa.delay(out->pcm, &waiting) == 0 && waiting > 0 ? waiting : 0);
     }
 
     audio_alsa.drop(out->pcm);
@@ -807,9 +860,11 @@ int64_t sable_audio_output_played(int64_t output) {
     return (int64_t)__atomic_load_n(&out->read, __ATOMIC_ACQUIRE);
 }
 
+// Until every frame queued has been played, not only handed to the device,
+// or the device side has stopped.
 void sable_audio_output_drain(int64_t output) {
     AudioStream *out = (AudioStream *)(intptr_t)output;
-    while (sable_audio_output_queued(output) > 0 && audio_state(out) == AUDIO_RUNNING) {
+    while (__atomic_load_n(&out->heard, __ATOMIC_ACQUIRE) < out->written && audio_state(out) == AUDIO_RUNNING) {
         sable_time_sleep(1000000);
     }
 }

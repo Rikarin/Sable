@@ -230,3 +230,34 @@ fn aTaskCancelledAlreadyDoesNotWaitForAPipe() async {
     task.cancel()
     assertEqual(await task.value, "nothing IoError.Cancelled IoError.Cancelled")
 }
+
+// A read cut short by cancelPendingRead is no end of the stream (#3354):
+// it throws, as it waits or as the next to come, and what is written after
+// is read.
+@test
+fn aReadCanceledThroughThePipeIsNoEnd() async throws {
+    let pipe = Pipe()
+    for way in 0..<4 {
+        await pipe.reader.cancelPendingRead()
+        assertEqual(await thrown { try await readSomehow(pipe.reader, way) }, "IoError.Cancelled")
+
+        let waiting = Task.spawn { await thrown { try await readSomehow(pipe.reader, way) } }
+        await Task.settle()
+        expect(!waiting.isFinished)
+        await pipe.reader.cancelPendingRead()
+        assertEqual(await waiting.value, "IoError.Cancelled")
+    }
+
+    // With bytes there, they are there still.
+    try await pipe.writer.write([1, 2, 3])
+    await pipe.reader.cancelPendingRead()
+    assertEqual(await thrown { try await readSomehow(pipe.reader, 0) }, "IoError.Cancelled")
+    assertEqual(try await pipe.reader.read(upTo: 2), [1, 2])
+    var room = U8[](repeating: 0, count: 4)
+    await pipe.reader.cancelPendingRead()
+    assertEqual(await thrown { _ = try await pipe.reader.read(into: &room[0...]) }, "IoError.Cancelled")
+    try await pipe.writer.write([4])
+    await pipe.writer.complete()
+    assertEqual(try await pipe.reader.read(upTo: 10), [3, 4])
+    expect((try await pipe.reader.read(upTo: 10)).isEmpty)
+}

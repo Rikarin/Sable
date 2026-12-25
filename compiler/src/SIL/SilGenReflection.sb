@@ -99,18 +99,27 @@ final class Synthesis {
 
     fn int(_ value: Int) -> SilValue => emit(IntegerLiteralInst(.int, value))
 
-    /// Two strings joined; both were owned, and are consumed.
-    fn join(_ owned: SilValue, _ alsoOwned: SilValue) -> SilValue {
-        let joined = emit(BuiltinInst("string_concat", .string, [owned, alsoOwned]))
-        _ = emit(DestroyValueInst(owned))
-        _ = emit(DestroyValueInst(alsoOwned))
+    /// Strings joined end to end in one allocation; all were owned, and are
+    /// consumed.
+    fn join(_ owned: SilValue[]) -> SilValue {
+        if owned.count == 1 {
+            return owned[0]
+        }
+
+        let joined = emit(BuiltinInst("string_concat_many", .string, owned))
+        for piece in owned {
+            _ = emit(DestroyValueInst(piece))
+        }
+
         return joined
     }
 
-    /// A string slot: what is in it, with more on the end.
+    /// A string slot: what is in it, with more on the end, in the slot's own
+    /// buffer, which grows by a factor: what is there already is not copied
+    /// for each piece (#2193).
     fn append(_ slot: SilValue, _ owned: SilValue) {
-        let before = emit(LoadInst(slot, .Take))
-        _ = emit(StoreInst(join(before, owned), slot, .Init))
+        _ = emit(BuiltinInst("string_append", .unit, [slot, owned]))
+        _ = emit(DestroyValueInst(owned))
     }
 
     fn slot(_ type: SilType, _ initial: SilValue) -> SilValue {
@@ -965,7 +974,7 @@ extension SilGen {
 
             // A core library with no 'Debug', a test's.
             let quote = loweredType == .string ? "\"" : "'"
-            return s.join(s.join(s.text(quote), loweredType == .string ? s.emit(CopyValueInst(value)) : textOf(s, value)), s.text(quote))
+            return s.join([s.text(quote), loweredType == .string ? s.emit(CopyValueInst(value)) : textOf(s, value), s.text(quote)])
         }
 
         if loweredType == .unit {
@@ -1397,22 +1406,25 @@ extension SilGen {
             let labelled = shape != .Tuple || arm.parts.contains(where: { !SilGen.isPosition($0.name) })
             let opening = s.text(shape == .Tuple ? "(" : head + "(")
             if arm.caseName == none && arm.parts.count > SilGen.describedAtOnce {
-                var text = opening
+                var pieces = [opening]
                 var from = 0
                 while from < arm.parts.count {
                     let to = (from + SilGen.describedAtOnce).min(other: arm.parts.count)
                     let few = self.partsDescriber(type, value.type, shape, from, labelled: labelled)
                     let callee = s.emit(FunctionRefInst(few, SilGen.reflectorType("describe", value.type, none)))
-                    text = s.join(text, s.emit(ApplyInst(callee, .string, [value, depth])))
+                    pieces.append(s.emit(ApplyInst(callee, .string, [value, depth])))
                     from = to
                 }
 
-                written(s.join(text, s.text(")")))
+                pieces.append(s.text(")"))
+                written(s.join(pieces))
                 return
             }
 
-            let text = self.describeParts(s, opening, arm, 0, arm.parts.count, depth, labelled: labelled)
-            written(s.join(text, s.text(")")))
+            var pieces = [opening]
+            self.describeParts(s, &pieces, arm, 0, arm.parts.count, depth, labelled: labelled)
+            pieces.append(s.text(")"))
+            written(s.join(pieces))
         })
     }
 
@@ -1422,10 +1434,9 @@ extension SilGen {
     /// what is live across them (LlvmCompile.mostWork, #1707).
     static var describedAtOnce: Int => 64
 
-    /// The parts of 'arm' from 'from' up to 'to', labelled, after 'before',
-    /// which is consumed.
-    fn describeParts(_ s: Synthesis, _ before: SilValue, _ arm: ReflectedArm, _ from: Int, _ to: Int, _ depth: SilValue, labelled: Bool) -> SilValue {
-        var text = before
+    /// The parts of 'arm' from 'from' up to 'to', labelled: the pieces of
+    /// their text, each owned, added to 'pieces', to be joined once.
+    fn describeParts(_ s: Synthesis, _ pieces: inout SilValue[], _ arm: ReflectedArm, _ from: Int, _ to: Int, _ depth: SilValue, labelled: Bool) {
         for i in from..<to {
             let part = arm.parts[i]
             var label = i > 0 ? ", " : ""
@@ -1434,13 +1445,11 @@ extension SilGen {
             }
 
             if !label.isEmpty {
-                text = s.join(text, s.text(label))
+                pieces.append(s.text(label))
             }
 
-            text = s.join(text, describePart(s, part, depth))
+            pieces.append(describePart(s, part, depth))
         }
-
-        return text
     }
 
     /// The function that writes out some of the parts of a struct, class or
@@ -1458,7 +1467,9 @@ extension SilGen {
         let depth = s.block.addArgument(.int)
         forEachArm(s, value, type, shape, { arm in
             let few = SilGen.partsFrom(from, arm)
-            _ = s.emit(ReturnInst(self.describeParts(s, s.text(""), arm, few.lowerBound, few.upperBound, depth, labelled: labelled)))
+            var pieces: SilValue[] = []
+            self.describeParts(s, &pieces, arm, few.lowerBound, few.upperBound, depth, labelled: labelled)
+            _ = s.emit(ReturnInst(pieces.isEmpty ? s.text("") : s.join(pieces)))
         })
 
         return function.name

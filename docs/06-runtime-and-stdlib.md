@@ -1227,7 +1227,8 @@ thunks — is emitted only for `@reflectable` types.
 ## 6.3 Reflection API
 
 ```sable
-// Always available, on any type. Read-only, cheap.
+// Always available, on any type. Read-only. Making one writes the value out
+// twice, each part and the whole: its cost is that of printing the value.
 let m = Mirror(of: value)
 for field in m.fields {
     print("\(field.name): \(field.typeName) = \(field.description)")

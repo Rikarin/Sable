@@ -117,14 +117,22 @@ void sable_lent_kept(SableLent *lent, void *place, const void *from, int64_t siz
     lent_places = lent;
 }
 
-// The last, but where a call is lent several places, put back in any order.
-void sable_lent_back(SableLent *lent) {
+// One that is not the last lent, which nearly all are as they are put back.
+__attribute__((noinline, cold)) static void lent_back_among(SableLent *lent) {
     SableLent **at = &lent_places;
     while (*at != lent) {
         at = &(*at)->previous;
     }
 
     *at = lent->previous;
+}
+
+void sable_lent_back(SableLent *lent) {
+    if (lent_places == lent) {
+        lent_places = lent->previous;
+    } else {
+        lent_back_among(lent);
+    }
 }
 
 // As a panic is caught, and the frames that hold what was lent since are there

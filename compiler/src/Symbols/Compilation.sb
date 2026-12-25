@@ -1040,9 +1040,13 @@ public final class Compilation {
         }
 
         if let declaration = DeinitDeclarationSyntax.cast(member) {
-            if let type = container as? NamedTypeSymbol {
-                declareDeinitializer(declaration, type)
+            guard let type = container as? NamedTypeSymbol else {
+                reportNoDeinit(declaration, "here is no type's")
+                return
             }
+
+            checkRuns(declaration, type)
+            declareDeinitializer(declaration, type)
 
             return
         }
@@ -2517,6 +2521,28 @@ public final class Compilation {
         Compilation.addTo(container, function)
     }
 
+    /// Reports a 'deinit' in a type that never runs one, or, of a struct that
+    /// is copied, runs it for a copy or not at all: only an object and a
+    /// '@noncopy struct' end once, where one runs (SYNTAX.md §6, #2204).
+    fn checkRuns(_ declaration: DeinitDeclarationSyntax, _ type: NamedTypeSymbol) {
+        let kind = type.typeKind
+        if kind == .Class || kind == .Actor || kind == .Struct && type.isNoncopyable {
+            return
+        }
+
+        if kind == .Struct {
+            reportNoDeinit(declaration, "of '\(type.name)' has no one end to run at, as the struct is copied; make it '@noncopy'")
+        } else if kind == .Union && type.isNoncopyable {
+            reportNoDeinit(declaration, "of the union '\(type.name)' never runs; put the union in a '@noncopy struct' that has it")
+        } else {
+            reportNoDeinit(declaration, "of '\(type.name)' never runs")
+        }
+    }
+
+    fn reportNoDeinit(_ declaration: DeinitDeclarationSyntax, _ why: String) {
+        reportDeclaration(.ERR_DeinitNeverRuns, declaration.deinitKeyword.span, "a 'deinit' \(why): a class, an actor and a '@noncopy struct' have one")
+    }
+
     fn declareDeinitializer(_ declaration: DeinitDeclarationSyntax, _ type: NamedTypeSymbol) {
         let function = FunctionSymbol("deinit", type, declaration.node, .Internal, .Deinitializer)
         // A struct's is given it where it is, as a 'mutating' method is: it
@@ -2856,6 +2882,11 @@ public final class Compilation {
 
         if InitDeclarationSyntax.cast(member) != none {
             reportDeclaration(.ERR_ExtensionInitializer, member.span, "an extension cannot add a designated initialiser")
+            return true
+        }
+
+        if let declaration = DeinitDeclarationSyntax.cast(member) {
+            reportNoDeinit(declaration, "in an extension never runs; write it in the type's own declaration")
             return true
         }
 

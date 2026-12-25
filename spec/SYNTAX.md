@@ -867,7 +867,8 @@ enum cases.
   that throws part way through made nothing: the fields it had set are
   destroyed, those it had not are left alone, and no `deinit` runs.
 - Structs may conform to protocols, be generic, and nest other types.
-- `@noncopy struct` makes the type move-only and may declare `deinit`. The
+- `@noncopy struct` makes the type move-only and may declare `deinit`, which no
+  other value type, nor an extension, may (S3674): it has no one end. The
   value is the `deinit`'s own until it ends: it may set the struct's fields,
   call `mutating` methods of them and of the struct, and lend them `inout`.
   What it leaves in them is destroyed after it.

@@ -553,3 +553,66 @@ fn aTargetOverTlsHasItsHostsCertificateChecked() async throws {
     listed.close()
     await served.stop()
 }
+
+// ---- Streams the server resets --------------------------------------------------
+
+/// A server of HTTP/2 that resets the one request it takes with the code:
+/// at once, or with the response begun and half of a message sent.
+fn resetting(_ listener: TcpListener, _ code: Http2ErrorCode, inBody: Bool) async throws {
+    let tcp = try await listener.accept()
+    let frames = Http2FrameReader(tcp)
+    expect(try await frames.readPreface())
+    try await tcp.write(Http2Settings().frame().encoded())
+    while let frame = try await frames.next() {
+        if frame.type != .headers {
+            continue
+        }
+
+        if inBody {
+            var encoder = HpackEncoder()
+            var fields = HttpHeaders()
+            fields.add(":status", "200")
+            fields.add("content-type", "application/grpc")
+            let head = encoder.encode(fields)
+            try await tcp.write(Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: frame.streamId, payload: head).encoded())
+            try await tcp.write(Http2Frame(.data, streamId: frame.streamId, payload: [0, 0, 0, 0, 9, 1]).encoded())
+        }
+
+        try await tcp.write(Http2Frame.rstStream(frame.streamId, code).encoded())
+    }
+}
+
+@test(arguments: [
+    // PROTOCOL-HTTP2.md's table, "HTTP2 Transport Mapping". In the body each
+    // was unavailable, which says that the call may be tried again.
+    (Http2ErrorCode.noError, GrpcStatusCode.internalError), (.protocolError, .internalError), (.internalError, .internalError),
+    (.flowControlError, .internalError), (.settingsTimeout, .internalError), (.streamClosed, .internalError), (.frameSizeError, .internalError),
+    (.refusedStream, .unavailable), (.cancel, .cancelled), (.compressionError, .internalError), (.connectError, .internalError),
+    (.enhanceYourCalm, .resourceExhausted), (.inadequateSecurity, .permissionDenied), (.http11Required, .internalError),
+], [false, true])
+fn aStreamResetGivesTheStatusOfItsCode(_ reset: (Http2ErrorCode, GrpcStatusCode), inBody: Bool) async throws {
+    let (code, status) = reset
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let server = Task.spawn { try? await resetting(listener, code, inBody: inBody) }
+    var options = GrpcChannelOptions()
+    options.connection.useEnvironmentProxy = false
+    let channel = try GrpcChannel("http://127.0.0.1:\(listener.port)", options: options)
+    let thrown = await expectThrows(GrpcStatus.self) { _ = try await who(channel) }
+    expect(thrown?.code == status, "\(code): \(thrown:?)")
+    channel.close()
+    _ = await server.value
+    listener.close()
+}
+
+@test
+fn aBodyThatIsNotBase64IsNoServerToTryAgain() async throws {
+    let fake = FakeHttpHandler()
+    var headers = HttpHeaders()
+    headers.add("content-type", GrpcWebMode.Text.contentType)
+    fake.respond(.ok, headers: headers, bytes: "AAAA*!".utf8Bytes())
+    var options = GrpcChannelOptions()
+    options.web = .Text
+    let channel = try GrpcChannel("http://web.example", over: fake, options: options)
+    let thrown = await expectThrows(GrpcStatus.self) { _ = try await who(channel) }
+    expect(thrown?.code == .internalError, "\(thrown:?)")
+}

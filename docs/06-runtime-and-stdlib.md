@@ -1961,7 +1961,9 @@ Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
                     well-known types are the library's (ProtoTimestamp,
                     ProtoDuration, ProtoAny, ProtoStruct and
                     ProtoStructValue, the wrappers…), which an import of
-                    their file names; custom options are passed over, and
+                    their file names, a ProtoTimestamp and a ProtoDuration
+                    made from and read as Sable.Time's UtcDateTime and
+                    Duration; custom options are passed over, and
                     what protoc refuses is refused with the file's line.
                     `protoFiles()` is the files' descriptors, for server
                     reflection, with protoc's bytes but for the options

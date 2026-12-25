@@ -179,3 +179,100 @@ async fn anF32IsTheNearestToItsTextAndInItsRange() {
     expectThrows(saying: "B: 1e40 is out of range") { _ = try configuration.section("B").bind(F32.self) }
     expectThrows(saying: "D: 'x' is not a number") { _ = try configuration.section("D").bind(F32.self) }
 }
+
+@serialize(tag: "kind")
+@derive(Serializable)
+union Tagged {
+    Card(last: Int)
+    Cash(sum: Int)
+}
+
+// A type whose own words of what it refuses are given.
+struct Picky: Serializable {
+    let text: String
+
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        try encoder.encodeString(text)
+    }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Picky {
+        let text = try decoder.decodeString()
+        throw decoder.invalid(match text {
+            case "bare-hunter2"  => "\(text) is too short"
+            case "inner-hunter2" => "it may not end in hunter2"
+            case "plain-hunter2" => "it is too short"
+            case _               => "of '\(text)', '\(text)' is wrong"
+        })
+    }
+
+    static fn describe<S: Describer>(to describer: S) {
+        describer.describeString(format: none)
+    }
+}
+
+fn refusal<T: Serializable>(_ type: T.Type, _ section: ConfigurationSection) -> String {
+    do {
+        _ = try section.bind(type)
+        return "bound"
+    } catch {
+        return error.description()
+    }
+}
+
+// #3893: an error of binding says which key is wrong and why, and no value
+// the view would hide: by its key, by its section's, or by its provider.
+@test
+async fn anErrorOfBindingHasNoSecretInIt() {
+    let tries: (String, String, (ConfigurationSection) -> String)[] = [
+        ("hunter2", "[redacted] is not an integer", { refusal(Int.self, $0) }),
+        ("hunter2", "[redacted] is not an unsigned integer", { refusal(U64.self, $0) }),
+        ("hunter2", "[redacted] is not true or false", { refusal(Bool.self, $0) }),
+        ("hunter2", "[redacted] is not a number", { refusal(F64.self, $0) }),
+        ("hunter2", "[redacted] is not a number", { refusal(F32.self, $0) }),
+        ("31415e999", "[redacted] is out of range", { refusal(F64.self, $0) }),
+        ("31415e999", "[redacted] is out of range", { refusal(F32.self, $0) }),
+        ("31415", "out of an I8's range", { refusal(I8.self, $0) }),
+        ("hunter2", "[redacted] is not one character", { refusal(Char.self, $0) }),
+        ("hunter2", "[redacted] is not a UUID", { refusal(UUID.self, $0) }),
+        (" hunter2 ", "[redacted] is not a semantic version", { refusal(Version.self, $0) }),
+        ("hunter2", "expected a sequence, found [redacted]", { refusal(U8[].self, $0) }),
+        ("hunter2", "expected a section (Pool), found [redacted]", { refusal(Pool.self, $0) }),
+        ("hunter2", "no case '[redacted]'", { refusal(Mode.self, $0) }),
+        ("bare-hunter2", "[redacted] is too short", { refusal(Picky.self, $0) }),
+        ("inner-hunter2", "[redacted] is not a value of its type", { refusal(Picky.self, $0) }),
+        ("plain-hunter2", "it is too short", { refusal(Picky.self, $0) }),
+        ("quoted-hunter2", "of [redacted], [redacted] is wrong", { refusal(Picky.self, $0) }),
+        ("Pw=a", "[redacted] is not an integer", { refusal(Int.self, $0) }),
+    ]
+
+    for (value, why, bind) in tries {
+        for key in ["Db:Password", "ConnectionStrings:Main"] {
+            assertEqual(bind((await built([[key: value]])).section(key)), "\(key): \(why)")
+        }
+
+        assertEqual(bind((await builtWith(Holding(["Api:Id": value]))).section("Api:Id")), "Api:Id: \(why)")
+    }
+}
+
+// One that looks as if it held a secret is hidden whatever its key.
+@test(arguments: ["Host=db;Password=hunter2", "postgres://app:hunter2@db/parts"])
+async fn aConnectionStringIsInNoErrorOfBinding(_ value: String) {
+    let section = (await built([["Db:Main": value]])).section("Db:Main")
+    assertEqual(refusal(Int.self, section), "Db:Main: [redacted] is not an integer")
+    assertEqual(refusal(String[].self, section), "Db:Main: expected a sequence, found [redacted]")
+}
+
+@test
+async fn aValueThatIsNoSecretIsInTheError() {
+    let configuration = await built([["Pool:Size": "many", "Mode": "Odd", "Pay:Kind": "Coin"]])
+    assertEqual(refusal(Int.self, configuration.section("Pool:Size")), "Pool:Size: 'many' is not an integer")
+    assertEqual(refusal(String[].self, configuration.section("Pool:Size")), "Pool:Size: expected a sequence, found 'many'")
+    assertEqual(refusal(Mode.self, configuration.section("Mode")), "Mode: no case 'Odd'")
+    assertEqual(refusal(Tagged.self, configuration.section("Pay")), "Pay: no case 'Coin'")
+}
+
+@test
+async fn aUnionsTagThatIsASecretIsInNoError() {
+    let configuration = await builtWith(Holding(["Pay:Kind": "hunter2"]))
+    assertEqual(refusal(Tagged.self, configuration.section("Pay")), "Pay: no case '[redacted]'")
+}

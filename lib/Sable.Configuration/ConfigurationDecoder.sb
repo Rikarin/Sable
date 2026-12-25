@@ -11,7 +11,11 @@ import Sable.Text
 /// empty array or table of a file — is an empty sequence, map or struct,
 /// and so is one that is not there: a struct's fields are each missing,
 /// and say so by their keys, where they are not `@serialize(defaulted)`.
-/// Errors name the key: `Pool:Size: 'many' is not an integer`.
+/// Errors name the key: `Pool:Size: 'many' is not an integer`. The value is
+/// in them where `Configuration.debugView` would show it, and is
+/// "[redacted]" where it would not: `Api:Token: [redacted] is not an
+/// integer`. What a type's own `decode` says of a value that is not shown
+/// (`invalid`) is said without it, or, where some of it is left, not at all.
 ///
 /// ```sable
 /// var builder = ConfigurationBuilder()
@@ -73,15 +77,45 @@ public final class ConfigurationDecoder: Decoder {
             return .MissingField(path: path)
         }
 
-        return .TypeMismatch(path: path, expected: expected, found: node.children.isEmpty ? "'\(node.value ?? "")'" : "a section")
+        return .TypeMismatch(path: path, expected: expected, found: node.children.isEmpty ? quoted(node.value ?? "") : "a section")
     }
 
     public fn invalid(_ reason: String) -> SerializeError {
-        return .InvalidValue(path: path, reason: reason)
+        guard let node = node, let value = node.value, node.isHidden else {
+            return .InvalidValue(path: path, reason: reason)
+        }
+
+        return .InvalidValue(path: path, reason: withoutSecret(reason, value))
     }
 
     public fn unknownCase(_ name: String) -> SerializeError {
-        return .UnknownCase(path: path, name: name)
+        // The name is a value: this one, or, of a union told apart by a
+        // field, one in it. A section's key is none, and is shown.
+        let folded = name.trimmed()
+        var isSecret = node?.isHidden ?? false
+        for child in node?.children ?? [] {
+            isSecret = isSecret || (child.value ?? "").trimmed() == folded && child.isHidden
+        }
+
+        return .UnknownCase(path: path, name: isSecret ? redactedText : name)
+    }
+
+    // The value as an error shows it.
+    fn quoted(_ value: String) -> String {
+        return node?.isHidden ?? false ? redactedText : "'\(value)'"
+    }
+
+    fn refused(_ value: String, _ why: String) -> SerializeError {
+        return .InvalidValue(path: path, reason: "\(quoted(value)) \(why)")
+    }
+
+    // What is no number of the type: no number at all, or one past its range.
+    fn notNumber(_ value: String) -> SerializeError {
+        if (try? F64.parse(value)) == none {
+            return refused(value, "is not a number")
+        }
+
+        return invalid("\(value) is out of range")
     }
 
     // The value, when this is one; a mismatch otherwise.
@@ -108,13 +142,13 @@ public final class ConfigurationDecoder: Decoder {
             return false
         }
 
-        throw invalid("'\(value)' is not true or false")
+        throw refused(value, "is not true or false")
     }
 
     public fn decodeInt() throws(SerializeError) -> Int {
         let value = try text("an integer").trimmed()
         guard let parsed = try? Int.parse(value) else {
-            throw invalid("'\(value)' is not an integer")
+            throw refused(value, "is not an integer")
         }
 
         return parsed
@@ -123,7 +157,7 @@ public final class ConfigurationDecoder: Decoder {
     public fn decodeUInt() throws(SerializeError) -> U64 {
         let value = try text("an unsigned integer").trimmed()
         guard let parsed = try? U64.parse(value) else {
-            throw invalid("'\(value)' is not an unsigned integer")
+            throw refused(value, "is not an unsigned integer")
         }
 
         return parsed
@@ -135,7 +169,7 @@ public final class ConfigurationDecoder: Decoder {
             return parsed
         }
 
-        throw invalid((try? F64.parse(value)) == none ? "'\(value)' is not a number" : "\(value) is out of range")
+        throw notNumber(value)
     }
 
     public fn decodeF32() throws(SerializeError) -> F32 {
@@ -144,7 +178,7 @@ public final class ConfigurationDecoder: Decoder {
             return parsed
         }
 
-        throw invalid((try? F64.parse(value)) == none ? "'\(value)' is not a number" : "\(value) is out of range")
+        throw notNumber(value)
     }
 
     /// The number with every digit the value has.
@@ -164,7 +198,7 @@ public final class ConfigurationDecoder: Decoder {
     public fn decodeBytes() throws(SerializeError) -> U8[] {
         let value = try text("a base64 string").trimmed()
         guard let bytes = try? Base64.decode(value) else {
-            throw invalid("'\(value)' is not base64")
+            throw refused(value, "is not base64")
         }
 
         return bytes
@@ -275,4 +309,37 @@ public final class ConfigurationDecoder: Decoder {
 
         return ConfigurationDecoder(none, path: at)
     }
+}
+
+// What is shown for a value that is not.
+let redactedText: String = "[redacted]"
+
+// What a type says of a value no one should see, without it: cut out where
+// it is quoted or begins the text, as the library's types write it. Where
+// any four characters in a row of it, or all of a shorter one, are still
+// there, only that it is wrong.
+fn withoutSecret(_ reason: String, _ value: String) -> String {
+    let trimmed = value.trimmed()
+    if trimmed.isEmpty {
+        return reason
+    }
+
+    var left = reason
+    for each in [value, trimmed] {
+        left = left.replacing("'\(each)'", with: redactedText)
+        if left.hasPrefix(each + " ") {
+            left = redactedText + left.slice(from: each.count, to: left.count)
+        }
+    }
+
+    let said = left.replacing(redactedText, with: "").lowercased()
+    let secret = trimmed.lowercased().toArray()
+    let run = secret.count < 4 ? secret.count : 4
+    for i in 0...(secret.count - run) {
+        if said.contains(String(secret[i..<(i + run)])) {
+            return "\(redactedText) is not a value of its type"
+        }
+    }
+
+    return left
 }

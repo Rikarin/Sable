@@ -5992,7 +5992,8 @@ into a `Configuration`.
   provider — a cloud secret store — is a conformance of its own.
 - **Binding.** `ConfigurationSection.bind` is `T.decode` from a
   `ConfigurationDecoder`: a field is a key however cased, a number or a Bool
-  is parsed from text, and an error names the key. A field with no key
+  is parsed from text, and an error names the key, and shows the value where
+  the view does ("Seeing it"). A field with no key
   keeps its initial value where it is `@serialize(defaulted)`, as for any
   format. No reflection.
 - **Versions.** The values are an immutable tree, replaced as a whole when
@@ -6014,7 +6015,9 @@ into a `Configuration`.
   provider it came from; a key that looks secret or is in a section that
   does, a value that may hold a secret whatever its key (a connection string
   with a password, a URL with a user), or a provider's that are all secrets,
-  shows "[redacted]".
+  shows "[redacted]". The errors of binding go by the same rule
+  (`ConfigurationNode.isHidden`), as they end in logs; what a type's own
+  `decode` says of such a value is kept only without it.
 
 ### Cryptography
 

@@ -6415,7 +6415,9 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   the call throws, not falling back to a store that forgets. So does one to
   a service that is slow, does not start or refuses: only where there is no
   bus, or the bus knows no such service (`ServiceUnknown`), is the kernel's
-  keyring the store. The tests have
+  keyring the store. Where several collections have an item of the service and
+  account, `load` takes the default's, which is where `save` puts it. The
+  tests have
   a bus and a service of their own (`SecretServiceTests`).
 - **Keys held in hardware** (the Secure Enclave, a TPM through CNG,
   PKCS #11) are not had. A `PrivateKey` is its numbers, which such keys

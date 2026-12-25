@@ -92,6 +92,10 @@ final class InterpretedTask {
     // sable:allow reference_cycle
     var parkedIn: InterpretedWaitList? = none
 
+    /// Whether its last park for a grant ended with one, and not with its
+    /// cancellation.
+    var granted: Bool = false
+
     /// The task-locals bound where it is, the innermost first.
     var locals: TaskLocal? = none
 
@@ -667,6 +671,22 @@ extension SilInterpreter {
         }
     }
 
+    /// A grant for the task parked first, or the next to park for one; for
+    /// none where one was taken back before it came.
+    fn grant(_ handle: Int) {
+        let list = waitLists[handle]!
+        let grants = waitListGrants[handle] ?? 0
+        if grants < 0 || list.parked.isEmpty {
+            waitListGrants[handle] = grants + 1
+            return
+        }
+
+        let parked = list.parked.remove(at: 0)
+        parked.parkedIn = none
+        parked.granted = true
+        enqueue(parked)
+    }
+
     fn task(_ name: String, _ operands: AnyValue[], _ depth: Int) throws(SilTrap) -> AnyValue {
         match name {
             case "task_spawn" => {
@@ -779,16 +799,43 @@ extension SilInterpreter {
             case "async_park_cancellable" => {
                 let handle = SilInterpreter.integer(operands[0])
                 let ticket = SilInterpreter.integer(operands[1])
-                // The least there is: for a grant, taken at once if one was
-                // given.
-                if ticket == .min {
+                // The least there are, as the runtime's TICKET_GRANT and
+                // those after it: a grant, taken at once if one was given; one
+                // or a cancellation; the grant that ended the last such park
+                // given on; and one taken back.
+                if ticket <= .min + 3 {
                     let grants = waitListGrants[handle] ?? 0
-                    if grants > 0 {
+                    if ticket == .min + 2 {
+                        if current.granted {
+                            current.granted = false
+                            grant(handle)
+                        }
+
+                        return false
+                    }
+
+                    if ticket == .min + 3 {
                         waitListGrants[handle] = grants - 1
                         return false
                     }
 
-                    waitLists[handle]!.parked.append(current)
+                    let cancellable = ticket == .min + 1
+                    current.granted = grants > 0 && !(cancellable && current.cancelled)
+                    if current.granted {
+                        waitListGrants[handle] = grants - 1
+                        return false
+                    }
+
+                    if cancellable && current.cancelled {
+                        return false
+                    }
+
+                    let list = waitLists[handle]!
+                    list.parked.append(current)
+                    if cancellable {
+                        current.parkedIn = list
+                    }
+
                     return true
                 }
 
@@ -818,16 +865,7 @@ extension SilInterpreter {
             }
 
             case "task_waitlist_grant" => {
-                let handle = SilInterpreter.integer(operands[0])
-                let list = waitLists[handle]!
-                if !list.parked.isEmpty {
-                    let parked = list.parked.remove(at: 0)
-                    parked.parkedIn = none
-                    enqueue(parked)
-                } else {
-                    waitListGrants[handle] = (waitListGrants[handle] ?? 0) + 1
-                }
-
+                grant(SilInterpreter.integer(operands[0]))
                 return none
             }
 

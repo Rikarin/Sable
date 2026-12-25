@@ -144,7 +144,8 @@ final class Http3ServerConnection: ServerConnection {
         }
 
         if let stream = control.withLock({ $0 }) {
-            await writeLock.lock()
+            // Sent whether or not the task is cancelled: it is sent once.
+            await withTaskCancellationShield { try! await writeLock.lock() }
             _ = try? await stream.write(Http3Frame.goaway(id: id).encoded())
             writeLock.unlock()
         }
@@ -513,7 +514,11 @@ final class Http3ServerConnection: ServerConnection {
         let connection = self
         let (scheme, authority) = (request.scheme, request.authority)
         served.pusher = { target, fields in
-            await promising.lock()
+            // Cancelled as it waits, the handler's task promises nothing.
+            guard (try? await promising.lock()) != none else {
+                return false
+            }
+
             var pushed = false
             if !began.withLock({ $0 }) {
                 pushed = await connection.push(stream, scheme, authority, target, fields)
@@ -524,7 +529,7 @@ final class Http3ServerConnection: ServerConnection {
         }
 
         let response = await server.respond(to: served)
-        await promising.lock()
+        await withTaskCancellationShield { try! await promising.lock() }
         began.withLock { $0 = true }
         promising.unlock()
         do {

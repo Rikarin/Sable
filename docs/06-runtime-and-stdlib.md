@@ -7067,6 +7067,9 @@ never reads what it was moved from (#3131):
   AsyncStream's, which any thread yields to without waiting) misses none
   either. Both are decided as the task suspends, under the lock a wake and
   a cancellation take.
+  So every wait of the library ends with the task's cancellation, an
+  `AsyncSemaphore`'s and an `AsyncMutex`'s too: they throw
+  `CancellationError`, and those that wait behind keep their order.
 - Priorities are inherited by children and order the run queues, by band. A
   lower band waits while a higher one has tasks ready, but not for ever: every
   64 tasks a worker takes (the main thread, with no pool), a lower band that

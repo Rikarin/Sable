@@ -215,6 +215,7 @@ typedef struct SableTask {
     uint16_t made_in;                // its parent's shield it was made in, or 0
     int64_t park_ticket;             // PENDING_PARK: not parked if the list was woken since (-1: no ticket)
     bool park_cancellable;           // PENDING_PARK: not parked if cancelled, and woken by a cancellation
+    bool granted;                    // its last park for a grant ended with one, and not with a cancellation
     uint16_t shield;                 // the outermost shield it is in, or was in last, numbered from 1 and round again: a child
                                      // of one 65 535 shields ago is at worst cancelled as this one ends
     struct SableWaitList *parked_in; // the list it is parked in so that a cancellation wakes it; changed under the list's lock
@@ -248,11 +249,19 @@ typedef struct SableWaitList {
     int32_t kept; // how many have it beside the WaitList (executors.c)
     SableTask *head, *tail;
     int64_t ticket;
-    int64_t grants; // given while no task was parked to take one; under the lock
+    int64_t grants; // given while no task was parked to take one, less those taken back before they came; under the lock
 } SableWaitList;
 
 // A park's ticket that is none: it ends with a grant, its own.
 enum { PARK_GRANT = -3 };
+
+// The least tickets there are ask for something else (WaitList): a grant; a
+// grant or a cancellation; and, without a park, that a grant the last such
+// park ended with is given on, or that one is taken back.
+#define TICKET_GRANT INT64_MIN
+#define TICKET_GRANT_CANCELLABLE (INT64_MIN + 1)
+#define TICKET_GIVE_ON (INT64_MIN + 2)
+#define TICKET_TAKE_BACK (INT64_MIN + 3)
 
 // Out of a wait list. Under its lock.
 static void waitlist_remove(SableWaitList *list, SableTask *task) {
@@ -2966,6 +2975,7 @@ static void after_suspend(SableTask *task) {
             spin_lock(&list->lock);
             if (ticket == PARK_GRANT && list->grants > 0) {
                 list->grants--;
+                task->granted = true;
                 spin_unlock(&list->lock);
                 schedule(task);
                 break;
@@ -4030,21 +4040,41 @@ int64_t sable_waitlist_ticket(void *pointer) {
     return __atomic_load_n(&list->ticket, __ATOMIC_ACQUIRE);
 }
 
+void sable_waitlist_grant(void *pointer);
+
 // The running task parks in the list until it is woken, or cancelled —
 // unless it is cancelled already, or the list has been woken since the
 // ticket (-1: no ticket). Decided as it suspends, once it is in the list
-// (after_suspend): neither is missed. The least ticket there is asks for a
-// grant (sable_waitlist_grant). Under
-// -1, the ticket is that much under -2, and a cancellation is nothing to it.
+// (after_suspend): neither is missed. Under -1, the ticket is that much
+// under -2, and a cancellation is nothing to it; the least are TICKET_GRANT
+// and those after it.
 bool sable_task_park_cancellable(void *list, int64_t ticket) {
-    bool cancellable = ticket >= -1;
+    if (ticket == TICKET_GIVE_ON) {
+        if (current_task->granted) {
+            current_task->granted = false;
+            sable_waitlist_grant(list);
+        }
+
+        return false;
+    }
+
+    if (ticket == TICKET_TAKE_BACK) {
+        SableWaitList *given = list;
+        spin_lock(&given->lock);
+        given->grants--;
+        spin_unlock(&given->lock);
+        return false;
+    }
+
+    bool cancellable = ticket >= -1 || ticket == TICKET_GRANT_CANCELLABLE;
+    current_task->granted = false;
     if (cancellable && __atomic_load_n(&current_task->cancelled, __ATOMIC_ACQUIRE)) {
         return false;
     }
 
     current_task->pending = PENDING_PARK;
     current_task->pending_on = list;
-    current_task->park_ticket = cancellable ? ticket : ticket == INT64_MIN ? PARK_GRANT : -2 - ticket;
+    current_task->park_ticket = ticket <= TICKET_GRANT_CANCELLABLE ? PARK_GRANT : cancellable ? ticket : -2 - ticket;
     current_task->park_cancellable = cancellable;
     return true;
 }
@@ -4077,14 +4107,16 @@ void sable_waitlist_wake(void *pointer) {
 }
 
 // A grant, for one task: the one that parked first, or the next to park for
-// one. The tasks parked in a list that is given grants all park for one.
+// one; for none where one was taken back before it came. The tasks parked in
+// a list that is given grants all park for one.
 void sable_waitlist_grant(void *pointer) {
     SableWaitList *list = pointer;
     spin_lock(&list->lock);
-    SableTask *task = list->head;
+    SableTask *task = list->grants < 0 ? NULL : list->head;
     if (task != NULL) {
         waitlist_remove(list, task);
         __atomic_store_n(&task->parked_in, NULL, __ATOMIC_RELAXED);
+        task->granted = true;
     } else {
         list->grants++;
     }

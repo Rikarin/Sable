@@ -1,5 +1,7 @@
 module Sable.Concurrency
 
+import Sable.Time
+
 /// A lock a task holds across suspensions, and waits for by suspending: for
 /// work between awaits that no other task may interleave with, which an
 /// actor's own reentrancy would let in. `withLock` holds it for an async
@@ -7,9 +9,13 @@ module Sable.Concurrency
 ///
 /// ```sable
 /// let gate = AsyncMutex()
-/// let n = await gate.withLock { 42 }
+/// let n = try! await gate.withLock { 42 }
 /// assert(n == 42)
 /// ```
+///
+/// A wait ends with the task's cancellation, and so with a `withTimeout`
+/// around it. One that must not be cut short, a clean-up's, is written in a
+/// `withTaskCancellationShield`.
 @immutable
 public final class AsyncMutex {
     let gate: AsyncSemaphore
@@ -19,9 +25,24 @@ public final class AsyncMutex {
     }
 
     /// Takes the lock, suspending until it is free. Those that wait get it
-    /// in the order they came.
-    public fn lock() async {
-        await gate.acquire()
+    /// in the order they came. Throws `CancellationError` if the task is
+    /// cancelled before or while it waits: it does not hold the lock then,
+    /// and those behind it keep their order. A free lock is taken without a
+    /// look at the cancellation.
+    public fn lock() async throws(CancellationError) {
+        try await gate.acquire()
+    }
+
+    /// As `lock()`, waiting no longer than the duration: whether it took the
+    /// lock.
+    ///
+    /// ```sable
+    /// let gate = AsyncMutex()
+    /// assert(try! await gate.lock(within: .seconds(5)))
+    /// assert(!(try! await gate.lock(within: .milliseconds(1))))
+    /// ```
+    public fn lock(within duration: Duration) async throws(CancellationError) -> Bool {
+        return try await gate.acquire(within: duration)
     }
 
     /// Takes the lock if it is free now: whether it did.
@@ -41,16 +62,14 @@ public final class AsyncMutex {
 
 extension AsyncMutex {
     /// What the closure gives, the lock held while it runs, however many
-    /// times it suspends; let go whether it returns or throws.
-    public fn withLock<R, E: Error>(_ body: async () throws(E) -> R) async throws(E) -> R {
-        await lock()
-        do {
-            let result = try await body()
+    /// times it suspends; let go whether it returns or throws. Waits for the
+    /// lock, and throws, as `lock()` does.
+    public fn withLock<R>(_ body: async () throws -> R) async throws -> R {
+        try await lock()
+        defer {
             unlock()
-            return result
-        } catch {
-            unlock()
-            throw error
         }
+
+        return try await body()
     }
 }

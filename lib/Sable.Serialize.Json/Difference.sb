@@ -80,12 +80,10 @@ public fn same(_ a: JsonValue, _ b: JsonValue) -> Bool {
                 return false
             }
 
+            var pairs = MemberPairs(xs, ys)
             for i in 0..<xs.count {
-                guard let other = pairOf(xs, i, in: ys) else {
-                    return false
-                }
-
-                if !same(xs[i].value, other) {
+                let j = pairs.next()
+                if j < 0 || !same(xs[i].value, ys[j].value) {
                     return false
                 }
             }
@@ -182,30 +180,83 @@ fn firstTheSame(_ items: JsonValue[]) -> (Int, Int)? {
     return found
 }
 
-// The value of the member of 'ys' that the member of 'xs' at 'i' is paired
-// with: the one with its key that has as many before it with that key, or
-// none. With the counts equal, it pairs every member of each with one of the
-// other, so that 'same' answers the same either way round.
-fn pairOf(_ xs: Member[], _ i: Int, in ys: Member[]) -> JsonValue? {
-    let key = xs[i].key
-    var earlier = 0
-    for j in 0..<i {
-        if xs[j].key == key {
-            earlier += 1
-        }
+// Pairs the members of one object with the other's, in the first one's order:
+// a member with the one of its key that has as many before it with that key.
+// With the counts equal, it pairs every member of each with one of the other,
+// so that 'same' answers the same either way round. While the keys are alike
+// in place nothing is looked for; from the first that is not, the rest are
+// found by walking where they are few, and in a dictionary where they are more.
+struct MemberPairs {
+    let xs: Member[]
+    let ys: Member[]
+    var at = 0
+
+    // Where the keys stop being alike in place, or -1 while they are.
+    var apart = -1
+
+    // Of the keys of 'ys' from there on, the first place not yet paired; and
+    // for each place the next of its key, or -1.
+    var firsts: [String: Int] = [:]
+    var nexts: Int[] = []
+
+    // Or, where they are few, a bit for each that is paired.
+    var taken = 0
+
+    init(_ xs: Member[], _ ys: Member[]) {
+        self.xs = xs
+        self.ys = ys
     }
 
-    for m in ys {
-        if m.key == key {
-            if earlier == 0 {
-                return m.value
+    // Where in 'ys' the next member of 'xs' has its pair, or -1.
+    mutating fn next() -> Int {
+        let i = at
+        at += 1
+        if apart < 0 {
+            if i < ys.count && xs[i].key == ys[i].key {
+                return i
             }
 
-            earlier -= 1
+            apart = i
+            if ys.count - apart > 8 {
+                index()
+            }
+        }
+
+        if ys.count - apart <= 8 {
+            return walk(xs[i].key)
+        }
+
+        let found = firsts[xs[i].key] ?? -1
+        if found >= 0 {
+            firsts[xs[i].key] = nexts[found - apart]
+        }
+
+        return found
+    }
+
+    mutating fn index() {
+        firsts.reserveCapacity(ys.count - apart)
+        nexts = Int[](repeating: -1, count: ys.count - apart)
+        var j = ys.count - 1
+        while j >= apart {
+            nexts[j - apart] = firsts[ys[j].key] ?? -1
+            firsts[ys[j].key] = j
+            j -= 1
         }
     }
 
-    return none
+    // The first of the few of 'ys' left that has the key and no pair yet.
+    mutating fn walk(_ key: String) -> Int {
+        for j in apart..<ys.count {
+            let bit = 1 << (j - apart)
+            if (taken & bit) == 0 && ys[j].key == key {
+                taken = taken | bit
+                return j
+            }
+        }
+
+        return -1
+    }
 }
 
 /// The JSON Pointers at which two documents differ, in document order: a
@@ -248,17 +299,21 @@ fn collectDifferences(_ a: JsonValue, _ b: JsonValue, _ at: String, _ found: ino
         }
         case .Object(let xs) => {
             let ys = membersOf(b)
+            var pairs = MemberPairs(xs, ys)
+            var paired = Bool[](repeating: false, count: ys.count)
             for i in 0..<xs.count {
                 let path = at + "/" + escapePointerToken(xs[i].key)
-                if let other = pairOf(xs, i, in: ys) {
-                    collectDifferences(xs[i].value, other, path, &found)
+                let j = pairs.next()
+                if j >= 0 {
+                    paired[j] = true
+                    collectDifferences(xs[i].value, ys[j].value, path, &found)
                 } else {
                     found.append(path)
                 }
             }
 
             for i in 0..<ys.count {
-                if pairOf(ys, i, in: xs) == none {
+                if !paired[i] {
                     found.append(at + "/" + escapePointerToken(ys[i].key))
                 }
             }

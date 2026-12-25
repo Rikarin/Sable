@@ -6,10 +6,13 @@ module GrpcChannelTests
 //     tools/stdlib-coverage.sh Sable.Net.Grpc
 
 import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.X509
 import Sable.IO
 import Sable.Net
 import Sable.Net.Grpc
 import Sable.Net.Http
+import Sable.Net.Tls
 import Sable.Serialize.Protobuf
 import Sable.Testing
 import Sable.Text
@@ -49,11 +52,12 @@ struct Named: GrpcService {
     }
 }
 
-fn serve(named: String) async -> Served {
+fn serve(named: String, tls: TlsServerOptions? = none) async -> Served {
     let app = WebApplication()
     app.mapGrpcService(Named(name: named))
     var serverOptions = HttpServerOptions()
-    serverOptions.endpoints = [.loopback(port: 0)]
+    let endpoint = ServerEndpoint.loopback(port: 0)
+    serverOptions.endpoints = [tls != none ? endpoint.tls(tls!) : endpoint]
     let server = HttpServer(options: serverOptions, app: ClosureHandler({ request in await app.handle(request) }), clock: MonotonicClock())
     try! await server.start(cancellation: .never)
     let source = CancellationTokenSource()
@@ -304,6 +308,7 @@ fn balanced(_ target: String, _ policy: GrpcLoadBalancing? = none) -> GrpcChanne
     var options = GrpcChannelOptions()
     options.connection.useEnvironmentProxy = false
     options.loadBalancing = policy
+    options.security = .Plaintext
     return try! GrpcChannel(target, options: options)
 }
 
@@ -340,6 +345,7 @@ fn aDnsTargetIsResolvedAndAServiceConfigCanBalanceIt() async throws {
     let a = await serve(named: "a")
     var options = GrpcChannelOptions()
     options.connection.useEnvironmentProxy = false
+    options.security = .Plaintext
     options.serviceConfig = try .parse("{\"loadBalancingConfig\": [{\"weighted\": {}}, {\"round_robin\": {}}]}")
     expect(options.serviceConfig!.loadBalancing == .RoundRobin)
     for target in ["dns:///localhost:\(a.server.ports[0])", "dns://8.8.8.8/localhost:\(a.server.ports[0])", "dns:127.0.0.1:\(a.server.ports[0])"] {
@@ -370,7 +376,9 @@ fn aTargetNoneAnswersFailsUnavailable() async {
 fn aTargetNotAsGrpcSaysIsRefused(_ target: String) {
     var code: GrpcStatusCode? = none
     do {
-        _ = try GrpcChannel(target)
+        var options = GrpcChannelOptions()
+        options.security = .Plaintext
+        _ = try GrpcChannel(target, options: options)
     } catch {
         code = error.code
     }
@@ -472,4 +480,76 @@ fn reflectionsMessagesKeepFieldsOfAnotherWireType() {
     expect(keptAsUnknown(GrpcReflection.ListServiceResponse.self))
     expect(keptAsUnknown(GrpcReflection.ServiceResponse.self))
     expect(keptAsUnknown(GrpcReflection.ErrorResponse.self))
+}
+
+// ---- What a target says of TLS -------------------------------------------------
+
+/// A server certificate for the host by an authority of its own, and what
+/// a client trusts it by.
+fn tlsOptions(for host: String) throws -> (TlsServerOptions, TlsClientOptions) {
+    let begin = UtcDateTime.of(year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0)!
+    let end = UtcDateTime.of(year: 2036, month: 1, day: 1, hour: 0, minute: 0, second: 0)!
+    let rootKey = EcdsaPrivateKey<P256>.generate().anyKey
+    var authority = CertificateBuilder(subject: DistinguishedName(commonName: "gRPC test root"), isAuthority: true)
+    authority.notBefore = begin
+    authority.notAfter = end
+    let root = try authority.selfSigned(with: rootKey)
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: host), host: host)
+    builder.notBefore = begin
+    builder.notAfter = end
+    builder.purposes = [.serverAuth]
+    let leaf = try builder.issued(to: key.publicKey, by: root, signingKey: rootKey)
+    var client = TlsClientOptions(trust: .Verified(CertificateVerifier(roots: TrustStore([root]))))
+    client.time = UtcDateTime.of(year: 2026, month: 12, day: 15, hour: 0, minute: 0, second: 0)!
+    return (TlsServerOptions(certificateChain: [leaf], privateKey: key), client)
+}
+
+@test(arguments: ["dns:///localhost:50051", "dns:localhost", "ipv4:127.0.0.1:50051", "ipv6:[::1]:50051"])
+fn aTargetThatDoesNotSayWhetherItIsTlsIsRefused(_ target: String) throws {
+    // Each was sent in the clear, and nothing said so.
+    let error = require(expectThrows(GrpcStatus.self) { _ = try GrpcChannel(target) })
+    expect(error.code == .invalidArgument && error.message.contains("GrpcChannelOptions.security"), "\(error)")
+    var options = GrpcChannelOptions()
+    for (security, scheme) in [(GrpcChannelSecurity.Tls, "https"), (.Plaintext, "http")] {
+        options.security = security
+        let channel = try GrpcChannel(target, options: options)
+        expect(channel.address.scheme == scheme)
+        channel.close()
+    }
+}
+
+@test
+fn anAddressSaysByItsSchemeWhetherItIsTls() throws {
+    var options = GrpcChannelOptions()
+    options.security = .Tls
+    let refused = require(expectThrows(GrpcStatus.self) { _ = try GrpcChannel("http://localhost:1", options: options) })
+    expect(refused.code == .invalidArgument, "\(refused)")
+    let over = require(expectThrows(GrpcStatus.self) { _ = try GrpcChannel("http://localhost:1", over: FakeHttpHandler(), options: options) })
+    expect(over.code == .invalidArgument, "\(over)")
+
+    try GrpcChannel("https://localhost:1", options: options).close()
+    // The port of a target without one is the scheme's.
+    let named = try GrpcChannel("dns:///localhost", options: options)
+    expect(named.address.effectivePort == 443)
+    named.close()
+}
+
+@test
+fn aTargetOverTlsHasItsHostsCertificateChecked() async throws {
+    let (serverTls, clientTls) = try tlsOptions(for: "localhost")
+    let served = await serve(named: "a", tls: serverTls)
+    var options = GrpcChannelOptions()
+    options.connection.useEnvironmentProxy = false
+    options.connection.tls = clientTls
+    options.security = .Tls
+    let port = served.server.ports[0]
+    let channel = try GrpcChannel("dns:///localhost:\(port)", options: options)
+    expect(try await who(channel) == "a")
+    channel.close()
+    // The certificate is localhost's, not the address's.
+    let listed = try GrpcChannel("ipv4:127.0.0.1:\(port)", options: options)
+    await expectThrows(GrpcStatus.self) { _ = try await who(listed) }
+    listed.close()
+    await served.stop()
 }

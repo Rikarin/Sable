@@ -1771,7 +1771,8 @@ Sable.Net.Grpc      gRPC's client over HTTP/2: GrpcChannel (an address
                     timeout and GrpcRetryPolicy, GrpcRetryThrottling, the
                     load balancing), retries before the server answers
                     (`grpc-previous-rpc-attempts`, pushback); targets
-                    "dns:///host:port", "ipv4:a,b" and "ipv6:", a
+                    "dns:///host:port", "ipv4:a,b" and "ipv6:" (TLS or
+                    not said by GrpcChannelOptions.security), a
                     GrpcResolver (GrpcDnsResolver, GrpcStaticResolver) and
                     GrpcLoadBalancing (PickFirst, RoundRobin); the
                     reflection service's messages (GrpcReflection) and the

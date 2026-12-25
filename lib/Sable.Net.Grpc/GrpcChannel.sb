@@ -17,11 +17,20 @@ import Sable.Text
 /// unless the options or the service config say otherwise. An address
 /// is balanced too where they say how.
 ///
+/// A target has no scheme to say whether its connections are TLS's, so
+/// `GrpcChannelOptions.security` must; one without it is refused, rather
+/// than sent in the clear. With TLS a certificate is checked for the
+/// target's host, and at every address of a list for the first of them:
+/// servers of one name are listed by "https://name" and a
+/// `GrpcStaticResolver`.
+///
 /// ```sable
 /// let channel = try! GrpcChannel("http://127.0.0.1:50051")
 /// assert(channel.address.port == 50051)
 /// channel.close()
-/// let both = try! GrpcChannel("ipv4:127.0.0.1:50051,127.0.0.1:50052")
+/// var options = GrpcChannelOptions()
+/// options.security = .Plaintext
+/// let both = try! GrpcChannel("ipv4:127.0.0.1:50051,127.0.0.1:50052", options: options)
 /// assert(both.address.port == 50051)
 /// both.close()
 /// ```
@@ -45,9 +54,11 @@ public final class GrpcChannel {
     /// `retryThrottling` says.
     let tokens: Mutex<F64> = Mutex(0.0)
 
-    /// A channel of its own connections, as the options say.
+    /// A channel of its own connections, as the options say:
+    /// InvalidArgument for what is no address or target, a target without
+    /// `security`, or an address whose scheme says other than it.
     public init(_ address: String, options: GrpcChannelOptions = GrpcChannelOptions()) throws(GrpcStatus) {
-        let (url, listed) = try GrpcChannel.target(address)
+        let (url, listed) = try GrpcChannel.target(address, options.security)
         self.address = url
         self.options = options
         let policy = options.loadBalancing ?? options.serviceConfig?.loadBalancing
@@ -70,7 +81,7 @@ public final class GrpcChannel {
 
     /// A channel whose requests the sender (any handler) sends.
     public init(_ address: String, over sender: any HttpHandler, options: GrpcChannelOptions = GrpcChannelOptions()) throws(GrpcStatus) {
-        self.address = try GrpcChannel.parse(address)
+        self.address = try GrpcChannel.parse(address, options.security)
         self.sender = sender
         self.options = options
         owned = none
@@ -78,7 +89,9 @@ public final class GrpcChannel {
         tokens.withLock { $0 = F64(options.serviceConfig?.retryThrottling?.maxTokens ?? 0) }
     }
 
-    static fn parse(_ address: String) throws(GrpcStatus) -> Url {
+    /// The URL of the address, whose scheme says no other than the
+    /// security, if that is given.
+    static fn parse(_ address: String, _ security: GrpcChannelSecurity?) throws(GrpcStatus) -> Url {
         var url: Url? = none
         do {
             url = try Url.parse(address)
@@ -88,6 +101,10 @@ public final class GrpcChannel {
 
         if url!.scheme != "http" && url!.scheme != "https" {
             throw GrpcStatus(.invalidArgument, "a channel's address is http or https, not '\(url!.scheme)'")
+        }
+
+        if let given = security, given.scheme != url!.scheme {
+            throw GrpcStatus(.invalidArgument, "the address '\(address)' is \(url!.scheme)'s, and GrpcChannelOptions.security says \(given)")
         }
 
         return url!
@@ -113,9 +130,19 @@ public final class GrpcChannel {
     }
 
     /// The address of the target: a URL as it is, or a gRPC target's
-    /// as HTTP's, with the addresses it lists, if it lists them.
-    static fn target(_ text: String) throws(GrpcStatus) -> (Url, SocketAddress[]?) {
-        if text.hasPrefix("dns:") {
+    /// as HTTP's of the security, with the addresses it lists, if it lists
+    /// them.
+    static fn target(_ text: String, _ security: GrpcChannelSecurity?) throws(GrpcStatus) -> (Url, SocketAddress[]?) {
+        let isNamed = text.hasPrefix("dns:")
+        if !isNamed && !text.hasPrefix("ipv4:") && !text.hasPrefix("ipv6:") {
+            return (try parse(text, security), none)
+        }
+
+        guard let scheme = security?.scheme else {
+            throw GrpcStatus(.invalidArgument, "the target '\(text)' does not say whether its connections are TLS's: set GrpcChannelOptions.security to .Tls or .Plaintext")
+        }
+
+        if isNamed {
             var rest = String.fromUtf8Lossy(text.utf8Bytes()[4...])
             if rest.hasPrefix("//") {
                 // An authority, the DNS server to ask, is not asked: the
@@ -129,29 +156,25 @@ public final class GrpcChannel {
                 rest = slash < after.count ? .fromUtf8Lossy(after[slash + 1...]) : ""
             }
 
-            return (try parse("http://" + rest), none)
+            return (try parse(scheme + "://" + rest, security), none)
         }
 
-        if text.hasPrefix("ipv4:") || text.hasPrefix("ipv6:") {
-            var addresses: SocketAddress[] = []
-            for part in String.fromUtf8Lossy(text.utf8Bytes()[5...]).split(",", omittingEmpty: true) {
-                do {
-                    addresses.append(try SocketAddress.parse(part))
-                } catch {
-                    throw GrpcStatus(.invalidArgument, "'\(part)' is not an address and port")
-                }
+        var addresses: SocketAddress[] = []
+        for part in String.fromUtf8Lossy(text.utf8Bytes()[5...]).split(",", omittingEmpty: true) {
+            do {
+                addresses.append(try SocketAddress.parse(part))
+            } catch {
+                throw GrpcStatus(.invalidArgument, "'\(part)' is not an address and port")
             }
-
-            if addresses.isEmpty {
-                throw GrpcStatus(.invalidArgument, "the target '\(text)' lists no address")
-            }
-
-            let first = addresses[0]
-            let host = first.ip.isV6 ? "[\(first.ip)]" : "\(first.ip)"
-            return (try parse("http://\(host):\(first.port)"), addresses)
         }
 
-        return (try parse(text), none)
+        if addresses.isEmpty {
+            throw GrpcStatus(.invalidArgument, "the target '\(text)' lists no address")
+        }
+
+        let first = addresses[0]
+        let host = first.ip.isV6 ? "[\(first.ip)]" : "\(first.ip)"
+        return (try parse("\(scheme)://\(host):\(first.port)", security), addresses)
     }
 
     /// The URL a method's calls are sent to.

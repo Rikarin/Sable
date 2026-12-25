@@ -317,6 +317,45 @@ public final class ThrowingChannel<Element: Sendable, Failure: Error>: AsyncSequ
         }
     }
 
+    // What a waiting receiver would find, the value left where it is: for a
+    // dataflow block, which offers it before it takes it.
+    fn peek() -> ChannelPoll<Element, Failure> {
+        Runtime.lockAcquire(receiveLock)
+        unsafe {
+            // Bounded, all its values are at the back.
+            let isBounded = capacity != none
+            if isBounded || front.count() == 0 {
+                Runtime.lockAcquireLater(sendLock)
+                if !isBounded {
+                    front.swap(with: back)
+                }
+
+                let ring = isBounded ? back : front
+                let found = ring.count() == 0 ? nothing(true) : .Value(ring.first())
+                Runtime.lockRelease(sendLock)
+                Runtime.lockRelease(receiveLock)
+                return found
+            }
+
+            let value = front.first()
+            Runtime.lockRelease(receiveLock)
+            return .Value(value)
+        }
+    }
+
+    // A value received given back, to be the next, though the channel be full
+    // or closed by now. Receivers that wait are not told.
+    fn putBack(_ value: Element) {
+        Runtime.lockAcquire(receiveLock)
+        Runtime.lockAcquireLater(sendLock)
+        unsafe {
+            (capacity == none ? front : back).prepend(value)
+        }
+
+        Runtime.lockRelease(sendLock)
+        Runtime.lockRelease(receiveLock)
+    }
+
     // What a receiver finds that finds no value. Under the senders' lock.
     fn nothing(_ waiting: Bool) -> ChannelPoll<Element, Failure> {
         unsafe {

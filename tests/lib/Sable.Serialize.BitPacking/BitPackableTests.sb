@@ -825,3 +825,97 @@ fn hostileBytesAreRefusedNeverTrapped() {
         }
     }
 }
+
+// ---- A range wider than its type (#3679) -----------------------------------
+
+/// The value packed as an I64 in the range, as a peer may send it, and
+/// read as a T: with a bit before it when against a baseline.
+fn readsRanged<T: BitPackable>(
+    _ value: I64,
+    _ range: ClosedRange<I64>,
+    _ baseline: T,
+    _ plain: (inout BitReader) throws(BitReadError) -> T,
+    _ against: (inout BitReader, T) throws(BitReadError) -> T
+) -> (T?, T?) {
+    var writer = BitWriter()
+    value.pack(.Ranged(range), into: &writer)
+    var reader = BitReader(writer.takeBytes())
+    let first = try? plain(&reader)
+    if first == none {
+        expect(reader.position == 0, "the reader is back where it was")
+    }
+
+    writer = BitWriter()
+    writer.write(true)
+    value.pack(.Ranged(range), into: &writer)
+    reader = BitReader(writer.takeBytes())
+    let second = try? against(&reader, baseline)
+    if second == none {
+        expect(reader.position == 0, "the reader is back where it was, before the bit for a change")
+    }
+
+    return (first, second)
+}
+
+@test
+fn aRangedValueWiderThanItsTypeIsInvalid() {
+    for (value, fits) in [(300 as I64, false), (-129, false), (128, false), (127, true), (-128, true)] {
+        let range: ClosedRange<I64> = -400...400
+        let (plain, against) = readsRanged(value, range, 0 as I8, { (r) in try I8.unpack(.Ranged(range), from: &r) }, { (r, b) in try I8.unpack(.Ranged(range), from: &r, against: b) })
+        expect(plain == (fits ? I8(value) : none) && against == plain, "\(value) as an I8")
+    }
+
+    for (value, fits) in [(32768 as I64, false), (-32769, false), (32767, true), (-32768, true)] {
+        let range: ClosedRange<I64> = -40000...40000
+        let (plain, against) = readsRanged(value, range, 0 as I16, { (r) in try I16.unpack(.Ranged(range), from: &r) }, { (r, b) in try I16.unpack(.Ranged(range), from: &r, against: b) })
+        expect(plain == (fits ? I16(value) : none) && against == plain, "\(value) as an I16")
+    }
+
+    for (value, fits) in [(I64.max, false), (I64.min, false), (2147483648, false), (2147483647, true), (-2147483648, true)] {
+        let range = I64.min...I64.max
+        let (plain, against) = readsRanged(value, range, 0 as I32, { (r) in try I32.unpack(.Ranged(range), from: &r) }, { (r, b) in try I32.unpack(.Ranged(range), from: &r, against: b) })
+        expect(plain == (fits ? I32(value) : none) && against == plain, "\(value) as an I32")
+    }
+
+    // An unsigned one with a baseline goes back before its bit too.
+    let range: ClosedRange<I64> = -400...400
+    let (plain, against) = readsRanged(300, range, 0 as U8, { (r) in try U8.unpack(.Ranged(range), from: &r) }, { (r, b) in try U8.unpack(.Ranged(range), from: &r, against: b) })
+    expect(plain == none && against == none)
+
+    // As the issue has it: nine bits for 0...300, and 300 sent.
+    var reader = BitReader([0x2C, 0x01])
+    let error = expectThrows(BitReadError.self) { _ = try I8.unpack(.Ranged(0...300), from: &reader) }
+    expect(error == .Invalid(at: 0, reason: "300 is wider than 8 bits"))
+}
+
+@test
+fn aVariableLengthValueWiderThanItsTypeIsInvalid() {
+    for (value, fits) in [(300 as I64, false), (-129, false), (128, false), (256, false), (I64.min, false), (127, true), (-128, true)] {
+        var writer = BitWriter()
+        writer.writeVarInt(value)
+        var reader = BitReader(writer.takeBytes())
+        let plain = try? I8.unpack(.VarInt, from: &reader)
+        expect(plain == (fits ? I8(value) : none), "\(value) as an I8")
+        expect(fits || reader.position == 0)
+
+        writer = BitWriter()
+        writer.write(true)
+        writer.writeVarInt(value)
+        let changed = writer.takeBytes()
+        for precision in [IntegerPrecision.Full, .VarInt] {
+            reader = BitReader(changed)
+            let against = try? I8.unpack(precision, from: &reader, against: 0)
+            expect(against == plain, "\(value) as an I8's change")
+            expect(fits || reader.position == 0)
+        }
+    }
+
+    var writer = BitWriter()
+    writer.writeVarInt(40000)
+    writer.writeVarInt(1 << 40)
+    let bytes = writer.takeBytes()
+    var reader = BitReader(bytes)
+    expectThrows(BitReadError.self) { _ = try I16.unpack(.VarInt, from: &reader) }
+    expect((try? I32.unpack(.VarInt, from: &reader)) == 40000)
+    expectThrows(BitReadError.self) { _ = try I32.unpack(.VarInt, from: &reader) }
+}

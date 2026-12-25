@@ -1970,6 +1970,56 @@ static bool aggregate_matches(const SableAggregateInstance *at, const SableAggre
     return true;
 }
 
+// Whether a value of a type holds, in itself, a union of that name whose case
+// is in a box, as the compiler lays one out that leads back to itself through
+// its type arguments (TypeMetadata.boxedUnions): among the conformances of a
+// type the compiler describes, and in the parts of one made here.
+static bool holds_boxed_union(const SableTypeMetadata *type, const char *name) {
+    if (type == NULL) {
+        return false;
+    }
+
+    static const char prefix[] = "$boxed$";
+    for (int64_t i = 0; i < type->conformance_count; i++) {
+        const char *recorded = protocol_name(conformance_protocol(&type_conformances(type)[i]));
+        if (recorded != NULL && strncmp(recorded, prefix, sizeof prefix - 1) == 0 && strcmp(recorded + sizeof prefix - 1, name) == 0) {
+            return true;
+        }
+    }
+
+    if (type->witnesses != &aggregate_witnesses) {
+        return false;
+    }
+
+    const SableAggregateInstance *instance = aggregate_of(type);
+    for (int64_t i = 0; i < instance->part_count; i++) {
+        if (holds_boxed_union(instance->parts[i], name)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// Code compiled once lays a union out with no case in a box: one the compiler
+// put a case of in a box, for the type arguments it has, is not that union.
+static void refuse_boxed_union(const SableAggregateInstance *made) {
+    const char *name = type_name_of(&made->type);
+    for (int64_t i = 0; i < made->part_count; i++) {
+        if (holds_boxed_union(made->parts[i], name)) {
+            size_t length = strlen(name) + name_length(made->parts[i]) + 160;
+            char *message = malloc(length);
+            if (message == NULL) {
+                sable_trap("out of memory");
+            }
+
+            snprintf(message, length, "'%s' has a case in a box, since '%s' holds one, so it cannot be opened: code compiled once for any type has none in a box",
+                     name, name_of(made->parts[i]));
+            trap_here(message);
+        }
+    }
+}
+
 static SableAggregateInstance *aggregate_make(const SableAggregateShape *shape, int64_t count, const SableTypeMetadata *const *parts) {
     SableAggregateInstance *made = calloc(1, sizeof *made);
     const SableTypeMetadata **kept = calloc((size_t)(count > 0 ? count : 1), sizeof *kept);
@@ -1998,6 +2048,10 @@ static SableAggregateInstance *aggregate_make(const SableAggregateShape *shape, 
     }
 
     sable_set_ref(&made->type.name, aggregate_name(made));
+    if (enumeration) {
+        refuse_boxed_union(made);
+    }
+
     made->type.argument_count = optional ? 1 : shape == NULL ? part_count : shape->argument_count;
     sable_set_ref(&made->type.arguments, sable_ref_array((const void *const *)(optional ? &kept[made->some] : shape == NULL ? kept : kept + part_count), made->type.argument_count));
     made->type.stride = round_up(made->type.size, made->type.alignment);

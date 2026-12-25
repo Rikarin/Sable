@@ -417,7 +417,11 @@ Three optimisations, all required for the standard library to be efficient:
    holds an `Either<Chain>` is boxed, of an `Either<Int>` it is not. Code
    compiled once for every type holds an `Either<T>` without the box, so a
    `Chain` whose requirement takes or gives an `Either<Self>` cannot be an
-   existential of that protocol (S7005).
+   existential of that protocol (S7005). Where such code is given the type
+   only as the program runs, `use(t)` for a `t: Type` that is `Chain`, making
+   an `Either<Chain>` there, or asking whether a value is one, traps:
+   "'M.Either<M.Chain>' has a case in a box, since 'M.Chain' holds one, so it
+   cannot be opened: code compiled once for any type has none in a box".
 
    The declarations alone decide it (`UnionBoxes.sb`), never which type the
    compiler meets first, so every unit that sees the types agrees. Where

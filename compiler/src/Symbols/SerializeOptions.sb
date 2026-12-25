@@ -96,6 +96,8 @@ final class SerializeOptions {
         return argument.expression.node.text.trimmed()
     }
 
+    /// The string a key's literal means, its escapes read (#2730); none for
+    /// anything else, an interpolated string among it.
     static fn stringValue(_ argument: ArgumentSyntax) -> String? {
         return Compilation.stringLiteral(argument.expression.node)
     }
@@ -176,7 +178,8 @@ final class SerializeOptions {
 
     /// The keys a struct's fields are written under, leaving out 'but': a
     /// flattened field's own members' where its type is a struct that
-    /// derives them, which is when they are known.
+    /// derives them, which is when they are known, and what a flattened
+    /// union writes whichever its case is.
     static fn keys(_ type: NamedTypeSymbol, _ substitution: TypeSubstitution, _ but: FieldSymbol? = none) -> String[] {
         var found: String[] = []
         let options = SerializeOptions.of(type.originalDefinition)
@@ -192,12 +195,30 @@ final class SerializeOptions {
 
             if !member.flatten {
                 found.append(member.key)
-            } else if let inner = substitution.apply(field.type) as? NamedTypeSymbol, inner.typeKind == .Struct, SerializeOptions.derives(inner) {
-                found.append(contentsOf: SerializeOptions.keys(inner, .forType(inner)))
+            } else {
+                found.append(contentsOf: SerializeOptions.flattenedKeys(substitution.apply(field.type)))
             }
         }
 
         return found
+    }
+
+    /// The keys a flattened value of the type writes, as far as the type
+    /// says: a derived struct's, and a tagged union's tag and content.
+    static fn flattenedKeys(_ type: TypeSymbol) -> String[] {
+        guard let inner = type as? NamedTypeSymbol, SerializeOptions.derives(inner) else {
+            return []
+        }
+
+        if inner.typeKind == .Struct {
+            return SerializeOptions.keys(inner, .forType(inner))
+        }
+
+        guard inner.typeKind == .Union, let tag = SerializeOptions.of(inner.originalDefinition).tag else {
+            return []
+        }
+
+        return SerializeOptions.of(inner.originalDefinition).content.map({ [tag, $0] }) ?? [tag]
     }
 
     static fn derives(_ type: NamedTypeSymbol) -> Bool {
@@ -424,27 +445,66 @@ final class SerializeOptions {
             }
         }
 
-        // A flattened field's members are beside the struct's own: no key twice.
-        if ok && type.typeKind == .Struct {
-            var flattens: FieldSymbol? = none
-            for field in DerivedConformance.storedFields(type) {
-                if options.ofField(field).flatten {
-                    flattens = field
-                    break
-                }
+        return ok && SerializeOptions.checkKeys(type, options, members, report)
+    }
+
+    /// That no key is written twice, which could not be read back: of two
+    /// fields, or of two cases, the tag's and the content's, or the tag's and
+    /// a label of what is written beside it (#2630).
+    static fn checkKeys(_ type: NamedTypeSymbol, _ options: SerializeOptions, _ members: Symbol[], _ report: (TextSpan, String) -> Void) -> Bool {
+        var ok = true
+        if type.typeKind == .Union, let tag = options.tag {
+            if options.content == tag, let argument = SerializeOptions.allArguments(type).first(where: { SerializeOptions.label($0) == "content" }) {
+                report(argument.node.span, "'tag:' and 'content:' are both \"\(tag)\", so what is written could not be read back; give one another key")
+                ok = false
             }
 
-            if let flattened = flattens {
-                var seen = Set<String>()
-                for key in SerializeOptions.keys(type, .empty) {
-                    if seen.contains(key) {
-                        report(SerializeOptions.serializeAttributes(flattened)[0].node.span, "flattened, '\(type.name)' has the key \"\(key)\" twice; rename one of them")
+            if options.content == none {
+                for member in members {
+                    if let unionCase = member as? UnionCaseSymbol, unionCase.payload.contains(where: { $0.label == tag }) {
+                        report(
+                            SerializeOptions.spanOf(unionCase, type),
+                            "'\(unionCase.name)' has a '\(tag)', which is written beside the tag under the same key, so it could not be read back; give one of them another name"
+                        )
                         ok = false
-                        break
                     }
-
-                    seen.insert(key)
                 }
+            }
+        }
+
+        // An untagged case's name is not written, nor is a '@flags' enum's.
+        if options.untagged || type.isFlags {
+            return ok
+        }
+
+        var seen: Dictionary<String, Symbol> = [:]
+        for member in members {
+            let field = member as? FieldSymbol
+            let written = field.map({ options.ofField($0) }) ?? options.memberOf(member, member.name)
+            if written.skip {
+                continue
+            }
+
+            // A flattened field's members are beside the struct's own.
+            for key in written.flatten ? SerializeOptions.flattenedKeys(field!.type) : [written.key] {
+                guard let other = seen[key] else {
+                    seen[key] = member
+                    continue
+                }
+
+                let otherField = other as? FieldSymbol
+                let flattens = otherField.map({ options.ofField($0).flatten }) ?? false
+                if let flattened = written.flatten ? field : flattens ? otherField : none {
+                    report(SerializeOptions.serializeAttributes(flattened)[0].node.span, "flattened, '\(type.name)' has the key \"\(key)\" twice; rename one of them")
+                    return false
+                }
+
+                let own = SerializeOptions.allArguments(member).first(where: { SerializeOptions.label($0) == "rename" })
+                report(
+                    own?.node.span ?? SerializeOptions.spanOf(member, type),
+                    "'\(field?.displayName ?? member.name)' is written as \"\(key)\", and so is '\(otherField?.displayName ?? other.name)', so what is written could not be read back; rename one of them"
+                )
+                ok = false
             }
         }
 

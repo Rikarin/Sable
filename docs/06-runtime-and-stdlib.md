@@ -5901,6 +5901,10 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   closed or let go of; 1001 once nothing comes), and the origins taken
   (403 otherwise). Any other request is 426 (400 over HTTP/2). Once the
   handler returns the WebSocket is closed, 1011 if it threw.
+  A message too long to hold is sent from a reader (`send(from:)`) and read
+  as it comes (`receiveStream`); `finishSending` closes this end alone,
+  `abort` ends the connection at once, and `responseHeaders`, or the
+  headers of the `HttpError.Status` thrown, are the handshake's answer.
   `context.acceptWebSocket` is the same from any handler or middleware.
   `tools/conformance/websocket` is the server the Autobahn testsuite's
   fuzzingclient is pointed at, and the reader of its report; the suite is a

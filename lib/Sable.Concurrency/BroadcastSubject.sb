@@ -143,34 +143,56 @@ final class SubjectCore<T: Sendable, Failure: Error> {
     let replay: Int
     let policy: StreamBufferingPolicy
 
+    // Whether what a subscriber's full buffer drops is an older value.
+    let keepsNewest: Bool
+
     init(_ replay: Int, _ policy: StreamBufferingPolicy) {
         state = Mutex(SubjectState())
         self.replay = replay
         self.policy = policy
+        keepsNewest = match policy {
+            case .BufferingNewest(_) => true
+            case _                   => false
+        }
     }
 
     fn send(_ value: T) -> Bool {
         Runtime.share(value)
         let replay = self.replay
-        return state.withLock { (state: inout SubjectState<T, Failure>) in
+        // The values dropped, the oldest replayed and what a subscriber's
+        // full buffer let go of for this one, go once the lock is let go:
+        // their deinits may do anything, and use the subject.
+        let keepsNewest = self.keepsNewest
+        let (sent, _oldest, _dropped) = state.withLock { (state: inout SubjectState<T, Failure>) -> (Bool, T?, T[]) in
             if state.ended {
-                return false
+                return (false, none, [])
             }
 
+            var oldest: T? = none
             if replay > 0 {
                 if state.replayed.count == replay {
-                    _ = state.replayed.removeFirst()
+                    oldest = state.replayed.removeFirst()
                 }
 
                 state.replayed.append(value)
             }
 
+            var dropped: T[] = []
             for (_, subscriber) in state.subscribers {
-                subscriber.yield(value)
+                match subscriber.yield(value) {
+                    case .Dropped(let late) => {
+                        if keepsNewest {
+                            dropped.append(late)
+                        }
+                    }
+                    case _ => { }
+                }
             }
 
-            return true
+            return (true, oldest, dropped)
         }
+
+        return sent
     }
 
     // The newest value replayed, if any.

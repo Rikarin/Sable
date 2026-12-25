@@ -10,6 +10,7 @@ import Sable.Serialize.Toml
 import Sable.Serialize.Xml
 import Sable.Serialize.Yaml
 import Sable.Testing
+import Sable.Time
 
 // What the formats' modules share, through each of them: one type written
 // and read by all, the paths and places of their errors, the numbers of the
@@ -696,8 +697,9 @@ fn whatIsFlattenedCannotWriteAKeyOfTheStructAroundItInAnyFormat() throws {
     let later = encodingErrors(Stamped<Placed> { value: Placed { at: 1 }, at: 2 })
     let free = encodingErrors(Account { role: "user", extra: ["Role": "admin", "team": "a"] })
     for name in format {
-        assertEqual(taken[name], "$: the key 'role' was written twice")
-        assertEqual(later[name], "$: the key 'at' was written twice")
+        let at = name == "CSV" ? "$[0]" : "$"
+        assertEqual(taken[name], "\(at): the key 'role' was written twice")
+        assertEqual(later[name], "\(at): the key 'at' was written twice")
         assertEqual(free[name], "none")
     }
 
@@ -1009,4 +1011,162 @@ fn whatIsLeftOutIsReadBackAsNoneInEveryFormat() throws {
     let sparse = Sparse<Caller> { count: 1, lastValue: Caller { name: "z" }, retries: none }
     assertEqual(try Cbor.decode(Sparse<Caller>.self, from: try Cbor.encode(sparse)), sparse)
     assertEqual(try MessagePack.decode(Sparse<Caller>.self, from: try MessagePack.encode(sparse)), sparse)
+}
+
+// ---- Where a value is that is not encoded ---------------------------------------
+
+@derive(Serializable)
+struct Moment {
+    var name: String
+    var at: UtcDateTime
+}
+
+@derive(Serializable)
+union Entry {
+    Note(String)
+    Seen(moment: Moment)
+}
+
+@derive(Serializable)
+struct Calendar {
+    var id: Int
+    var held: [String: Int[]]
+
+    @serialize(flatten)
+    var more: More
+}
+
+@derive(Serializable)
+struct More {
+    var entries: Entry[]
+    var years: [String: Moment[]]
+}
+
+fn pathOf(_ body: () throws(SerializeError) -> Void) -> String {
+    do {
+        try body()
+    } catch .InvalidValue(let path, _) {
+        return path
+    } catch { }
+
+    return "no error"
+}
+
+/// The paths of the error, by each format that has one.
+fn pathsOf<T: Serializable>(_ value: T) -> String[] {
+    return [
+        pathOf(() throws(SerializeError) => { _ = try Json.encode(value) }),
+        pathOf(() throws(SerializeError) => { _ = try Json.encode(value, indent: 2) }),
+        pathOf(() throws(SerializeError) => { _ = try Toml.encode(value) }),
+        pathOf(() throws(SerializeError) => { _ = try Yaml.encode(value) }),
+        pathOf(() throws(SerializeError) => { _ = try Yaml.encode(value, YamlPrintOptions(flow: true)) }),
+        pathOf(() throws(SerializeError) => { _ = try Cbor.encode(value) }),
+        pathOf(() throws(SerializeError) => { _ = try Cbor.encode(value, conformance: .Deterministic) }),
+        pathOf(() throws(SerializeError) => { _ = try MessagePack.encode(value) }),
+        pathOf(() throws(SerializeError) => { _ = try Xml.encode(value) }),
+    ]
+}
+
+// The path of what is not encoded is that of what is not decoded, though a
+// conformance written by hand asks the encoder for the error.
+@test
+fn anErrorsPathIsTheSameWhereItIsNotEncoded() {
+    let good = Moment(name: "a", at: .unixEpoch)
+    let bad = Moment(name: "b", at: UtcDateTime.fromUnix(400000000000))
+    fn calendar(_ entries: Entry[], _ years: [String: Moment[]]) -> Calendar {
+        return Calendar(id: 1, held: ["a": [1, 2], "b": []], more: More(entries: entries, years: years))
+    }
+
+    let inCase = calendar([.Note("n"), .Seen(moment: good), .Seen(moment: bad)], [:])
+    // A payload of one value with a name is a struct of it.
+    assertEqual(pathsOf(inCase).filter { $0 != "$.entries[2].Seen.moment.at" }, [])
+    let inMap = calendar([.Note("n")], ["it's <2>": [good, good, bad]])
+    assertEqual(pathsOf(inMap).filter { $0 != "$.years['it\\'s <2>'][2].at" }, [])
+    assertEqual(pathsOf(calendar([], ["y": [bad]])).filter { $0 != "$.years.y[0].at" }, [])
+    assertEqual(pathOf(() throws(SerializeError) => { _ = try Csv.encode([good, good, bad]) }), "$[2].at")
+    assertEqual(pathOf(() throws(SerializeError) => { _ = try Csv.encode([[good.at], [good.at, bad.at]], dialect: CsvDialect(hasHeader: false)) }), "$[1][1]")
+}
+
+@test
+fn anEncoderSaysWhereTheNextValueGoes() {
+    fn paths<E: Encoder>(_ encoder: E) -> String[] {
+        var all: String[] = []
+        all.append(encoder.path)
+        try! encoder.beginMap(count: 2)
+        try! encoder.encodeKey("a")
+        all.append(encoder.path)
+        try! encoder.encodeInt(1)
+        try! encoder.encodeKey("b c")
+        try! encoder.beginSequence(count: 3)
+        all.append(encoder.path)
+        try! encoder.encodeInt(100000)
+        try! encoder.beginSequence(count: 1)
+        try! encoder.encodeString("x")
+        try! encoder.endSequence()
+        all.append(encoder.path)
+        try! encoder.encodeInt(3)
+        try! encoder.endSequence()
+        all.append(encoder.path)
+        try! encoder.endMap()
+        return all
+    }
+
+    let wanted = ["$", "$.a", "$['b c'][0]", "$['b c'][2]", "$"]
+    assertEqual(paths(JsonEncoder()), wanted)
+    assertEqual(paths(TomlEncoder()), wanted)
+    assertEqual(paths(YamlEncoder()), wanted)
+    assertEqual(paths(YamlEncoder(YamlPrintOptions(flow: true))), wanted)
+    assertEqual(paths(CborEncoder()), wanted)
+    assertEqual(paths(MessagePackEncoder()), wanted)
+    assertEqual(paths(XmlEncoder()), wanted)
+}
+
+@derive(Serializable)
+struct Priced {
+    var name: String
+    var price: F64
+}
+
+@derive(Serializable)
+struct Priceds {
+    var id: Int
+    var items: Priced[]
+}
+
+// What a format has not is said to be where it is.
+@test
+fn aValueAFormatHasNotIsSaidWhereItIs() {
+    let order = Priceds(id: 7, items: [Priced(name: "a", price: 1.5), Priced(name: "b", price: .nan)])
+    expectThrows(SerializeError.InvalidValue(path: "$.items[1].price", reason: "JSON has no nan")) {
+        _ = try Json.encode(order)
+    }
+    expectThrows(SerializeError.InvalidValue(path: "$.a[1].b", reason: "TOML has no integer as large as 18446744073709551615")) {
+        _ = try Toml.encode(["a": [["b": U64(1)], ["b": U64.max]]])
+    }
+    expectThrows(SerializeError.InvalidValue(path: "$.a[1]", reason: "TOML has no null")) {
+        _ = try Toml.encode(["a": [1, none]] as [String: Int?[]])
+    }
+    assertEqual(pathOf(() throws(SerializeError) => { _ = try Xml.encode(["a": ["b", "\u{1}"]]) }), "$.a[1]")
+    assertEqual(pathOf(() throws(SerializeError) => { _ = try Xml.encode(["a": ["\u{1}": 1]]) }), "$.a['\u{1}']")
+    assertEqual(pathOf(() throws(SerializeError) => { _ = try Csv.encode([["a": [1]]]) }), "$[0].a")
+}
+
+/// More arrays in one another than a word has bits.
+@test
+fn aPathIsAsDeepAsWhatIsOpen() {
+    let encoder = JsonEncoder()
+    var wanted = "$"
+    for i in 0..<150 {
+        if i % 3 == 0 {
+            try! encoder.beginMap(count: 1)
+            try! encoder.encodeKey("k")
+            wanted += ".k"
+        } else {
+            try! encoder.beginSequence(count: 2)
+            try! encoder.encodeNull()
+            wanted += "[1]"
+        }
+    }
+
+    assertEqual(encoder.path, wanted)
 }

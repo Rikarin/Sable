@@ -56,24 +56,36 @@ public final class CborEncoder: Encoder {
     /// is an error.
     public fn bytes() throws(SerializeError) -> U8[] {
         if !frames.isEmpty || !flattened.isEmpty {
-            throw fault("an array or a map was begun and not ended")
+            throw .InvalidValue(path: "$", reason: "an array or a map was begun and not ended")
         }
 
         if afterTag {
-            throw fault("a tag was written without its value")
+            throw invalid("a tag was written without its value")
         }
 
         return written
     }
 
-    fn fault(_ reason: String) -> SerializeError {
-        return .InvalidValue(path: "$", reason: reason)
+    /// Where the value encoded next goes: `$.items[3].name`.
+    public var path: String => path(isCounted: afterTag)
+
+    // That, or where the value goes that is counted already.
+    fn path(isCounted: Bool) -> String {
+        let bytes = written
+        return binaryPath(frames, isCounted: isCounted, itemEnd: { cborItemEnd(bytes, $0) }, keyName: { (start, end) in
+            (try? CborParser.parse(bytes[start..<end].toArray(), .max, .Lax))?.name(0)
+        })
+    }
+
+    // What is wrong with the value just counted.
+    fn counted(_ reason: String) -> SerializeError {
+        return .InvalidValue(path: path(isCounted: true), reason: reason)
     }
 
     // Counts the value about to be written in what is open.
     fn beginItem() throws(SerializeError) {
         if flattening {
-            throw fault("only a struct or a map can be flattened")
+            throw invalid("only a struct or a map can be flattened")
         }
 
         if afterTag {
@@ -113,7 +125,7 @@ public final class CborEncoder: Encoder {
     /// are 20 to 23.
     public fn encodeSimple(_ value: U8) throws(SerializeError) {
         if value >= 24 && value < 32 {
-            throw fault("CBOR has no simple value \(value)")
+            throw invalid("CBOR has no simple value \(value)")
         }
 
         try beginItem()
@@ -177,7 +189,7 @@ public final class CborEncoder: Encoder {
         let number = JsonDecimal(bytes, 0, bytes.count)
         let power = number.exponent - number.digits.count
         if number.isHuge {
-            throw fault("\(text) is past what a decimal fraction holds")
+            throw invalid("\(text) is past what a decimal fraction holds")
         }
 
         // An integer has its zeros written out, where they are few.
@@ -194,7 +206,7 @@ public final class CborEncoder: Encoder {
         }
 
         guard let magnitude = try? BigInt.parse(String.fromUtf8Lossy(digits)) else {
-            throw fault("\(text) is not a number")
+            throw invalid("\(text) is not a number")
         }
 
         try encodeInteger(number.negative ? -magnitude : magnitude)
@@ -281,7 +293,7 @@ public final class CborEncoder: Encoder {
         try beginItem()
         if let count = count {
             if count < 0 {
-                throw fault("CBOR has no array or map of \(count)")
+                throw counted("CBOR has no array or map of \(count)")
             }
 
             appendHead(U8(isMap ? 5 : 4), U64(count))
@@ -297,16 +309,16 @@ public final class CborEncoder: Encoder {
 
     fn close(_ isMap: Bool) throws(SerializeError) {
         if afterTag {
-            throw fault("a tag was written without its value")
+            throw invalid("a tag was written without its value")
         }
 
         if frames.isEmpty || frames[frames.count - 1].isMap != isMap {
-            throw fault("ended what was not begun")
+            throw invalid("ended what was not begun")
         }
 
         let frame = frames.removeLast()
         if let reason = frameFault(frame) {
-            throw fault(reason)
+            throw counted(reason)
         }
 
         if conformance != .Lax && isMap {
@@ -352,7 +364,7 @@ public final class CborEncoder: Encoder {
             }
 
             if (try repeatedKey(written, ranges)) != none {
-                throw fault("a map has the same key twice")
+                throw counted("a map has the same key twice")
             }
 
             return
@@ -367,7 +379,7 @@ public final class CborEncoder: Encoder {
             let a = order[i - 1]
             let b = order[i]
             if compareBytes(written, starts[a], starts[a + 1], starts[b], starts[b + 1]) == 0 {
-                throw fault("a map has the same key twice")
+                throw counted("a map has the same key twice")
             }
         }
 
@@ -400,7 +412,7 @@ public final class CborEncoder: Encoder {
 
     fn closeAnyMap() throws(SerializeError) {
         if flattened.isEmpty {
-            throw fault("ended what was not begun")
+            throw invalid("ended what was not begun")
         }
 
         let isPart = flattened.removeLast()
@@ -412,10 +424,13 @@ public final class CborEncoder: Encoder {
 
     fn key(_ name: String) throws(SerializeError) {
         if frames.isEmpty || !frames[frames.count - 1].isMap || frames[frames.count - 1].written % 2 != 0 {
-            throw fault("the key '\(name)' is not where a key goes")
+            throw invalid("the key '\(name)' is not where a key goes")
         }
 
-        try names.add(name)
+        if !names.add(name) {
+            throw invalid(MemberNames.twice(name))
+        }
+
         try encodeString(name)
     }
 
@@ -455,7 +470,10 @@ public final class CborEncoder: Encoder {
     }
 
     public fn flattenNext() throws(SerializeError) {
-        try names.flattenNext()
+        if !names.flattenNext() {
+            throw invalid(MemberNames.counted)
+        }
+
         flattening = true
     }
 

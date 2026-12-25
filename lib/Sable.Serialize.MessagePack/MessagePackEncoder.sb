@@ -38,20 +38,32 @@ public final class MessagePackEncoder: Encoder {
     /// The MessagePack written: an array or a map still open is an error.
     public fn bytes() throws(SerializeError) -> U8[] {
         if !frames.isEmpty || !flattened.isEmpty {
-            throw fault("an array or a map was begun and not ended")
+            throw .InvalidValue(path: "$", reason: "an array or a map was begun and not ended")
         }
 
         return written
     }
 
-    fn fault(_ reason: String) -> SerializeError {
-        return .InvalidValue(path: "$", reason: reason)
+    /// Where the value encoded next goes: `$.items[3].name`.
+    public var path: String => path(isCounted: false)
+
+    // That, or where the value goes that is counted already.
+    fn path(isCounted: Bool) -> String {
+        let bytes = written
+        return binaryPath(frames, isCounted: isCounted, itemEnd: { messagePackItemEnd(bytes, $0) }, keyName: { (start, end) in
+            (try? MessagePackParser.parse(bytes[start..<end].toArray(), .max))?.name(0)
+        })
+    }
+
+    // What is wrong with the value just counted.
+    fn counted(_ reason: String) -> SerializeError {
+        return .InvalidValue(path: path(isCounted: true), reason: reason)
     }
 
     // Counts the value about to be written in what is open.
     fn beginItem() throws(SerializeError) {
         if flattening {
-            throw fault("only a struct or a map can be flattened")
+            throw invalid("only a struct or a map can be flattened")
         }
 
         if !frames.isEmpty {
@@ -153,7 +165,7 @@ public final class MessagePackEncoder: Encoder {
 
     fn appendLength(_ count: Int, _ one: U8, _ two: U8, _ four: U8) throws(SerializeError) {
         if count > 0xFFFFFFFF {
-            throw fault("MessagePack holds at most 4294967295 bytes in one value")
+            throw invalid("MessagePack holds at most 4294967295 bytes in one value")
         }
 
         appendSized(U64(count), one, two, four, four)
@@ -194,7 +206,7 @@ public final class MessagePackEncoder: Encoder {
     fn header(_ isMap: Bool, _ count: Int) throws(SerializeError) -> U8[] {
         var bytes: U8[] = []
         if count < 0 || count > 0xFFFFFFFF {
-            throw fault("MessagePack has no array or map of \(count)")
+            throw counted("MessagePack has no array or map of \(count)")
         }
 
         if count < 16 {
@@ -222,12 +234,12 @@ public final class MessagePackEncoder: Encoder {
 
     fn close(_ isMap: Bool) throws(SerializeError) {
         if frames.isEmpty || frames[frames.count - 1].isMap != isMap {
-            throw fault("ended what was not begun")
+            throw invalid("ended what was not begun")
         }
 
         let frame = frames.removeLast()
         if let reason = frameFault(frame) {
-            throw fault(reason)
+            throw counted(reason)
         }
 
         if frame.count == none {
@@ -250,7 +262,7 @@ public final class MessagePackEncoder: Encoder {
 
     fn closeMap() throws(SerializeError) {
         if flattened.isEmpty {
-            throw fault("ended what was not begun")
+            throw invalid("ended what was not begun")
         }
 
         let isPart = flattened.removeLast()
@@ -262,10 +274,13 @@ public final class MessagePackEncoder: Encoder {
 
     fn key(_ name: String) throws(SerializeError) {
         if frames.isEmpty || !frames[frames.count - 1].isMap || frames[frames.count - 1].written % 2 != 0 {
-            throw fault("the key '\(name)' is not where a key goes")
+            throw invalid("the key '\(name)' is not where a key goes")
         }
 
-        try names.add(name)
+        if !names.add(name) {
+            throw invalid(MemberNames.twice(name))
+        }
+
         try encodeString(name)
     }
 
@@ -305,7 +320,10 @@ public final class MessagePackEncoder: Encoder {
     }
 
     public fn flattenNext() throws(SerializeError) {
-        try names.flattenNext()
+        if !names.flattenNext() {
+            throw invalid(MemberNames.counted)
+        }
+
         flattening = true
     }
 

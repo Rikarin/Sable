@@ -983,7 +983,9 @@ public open class Document: Serializable, Equatable {
   superclass's own `f()`, in a closure and a local function too, and so are
   `super.name` and `super[i]`. In a static member, a static property's initial
   value too, there is no `self` (S3019), and `super` reaches the superclass's
-  static members alone: an instance member through it is an error (S3019). A
+  static members alone: an instance member through it is an error (S3019).
+  It reaches no more than `self` does: a superclass's `private` member is S3040
+  through either. A
   static member that gives `Self` gives this class through `super`, and the
   superclass through the superclass's name. In an instance member a static one
   is not reached through `super`, nor through `self` (S3039): it is `A.f()`, or

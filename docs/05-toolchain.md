@@ -1318,6 +1318,14 @@ let manifest = Package {
   levels.
 - `linkedLibraries:` are the C libraries the package's `@extern("c")`
   functions are in, with their folders (§5.2.18).
+- What a dependency's files embed with `#embed` is in its own directory
+  (#4562): a path that leads out of it is an error at the path, whether it
+  does so by `..`, is absolute or, in a package from a registry or git, is
+  or goes through a link. So no dependency puts a file of the user's into the
+  program. A package of the user's own, the one built or another member of the
+  workspace, may embed any file, and needs to say nothing for it; `sable
+  publish` checks it as a dependency, its tests aside, since that is what it
+  becomes.
 - What `sable publish` does with the package is said in it too:
   `readme: "README.md"` (a file inside the package, always published, an
   error at publish if it is missing); `keywords:` (at most five, lower-case,

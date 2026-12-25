@@ -3651,6 +3651,14 @@ which comes inside the compiler), are S3690. An embedded file is part of the
 build: changing it builds the files that embed it again. A global's type may be
 left out when its value is an `#embed`, as for any literal.
 
+The package being built, and every other member of its workspace, may embed any
+file, `#embed("../shared/notes.txt")` or one named by its whole path. A
+dependency embeds files of its own directory alone: a path that leads out of it,
+by `..` or whole, is S3690, whether the file is there or not, and so, in a
+package from a registry or git, is a link that leads out. What its build script
+and its generators write may embed what they write beside it, too
+([docs/05](../docs/05-toolchain.md) §5.2.2).
+
 ### 21.2 Closures read while compiling
 
 ```sable

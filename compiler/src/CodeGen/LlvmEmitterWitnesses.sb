@@ -346,7 +346,17 @@ extension LlvmEmitter {
             return
         }
 
-        builder.call(witness(type, what), .void, [value])
+        // One with a vector in it is given where it is: the witness is
+        // compiled once, for the baseline, and a function compiled for AVX
+        // passes a vector in other registers (buildCopies).
+        var given = value
+        if LlvmEmitter.holdsVector(type) {
+            let llvmType = LlvmEmitter.llvmType(type)
+            given = builder.slot(llvmType, align: LlvmEmitter.storageAlign(type), whereUsed: true)
+            builder.store(value, given)
+        }
+
+        builder.call(witness(type, what), .void, [given])
     }
 
     /// The function that does so to one counted reference.
@@ -601,7 +611,8 @@ extension LlvmEmitter {
     }
 
     /// The function that copies, destroys or visits a value of an aggregate
-    /// type, written the first time it is needed.
+    /// type, written the first time it is needed. It takes the value, or the
+    /// address of one that has a vector in it (ownership).
     fn witness(_ type: SilType, _ what: Witnessing) -> String {
         let name = "\"sable.\(LlvmEmitter.witnessingName(what)).\(LlvmEmitter.mangled(type))\""
         if !emitted.insert(name) {
@@ -609,8 +620,9 @@ extension LlvmEmitter {
         }
 
         let llvmType = LlvmEmitter.llvmType(type)
-        let (body, given, _) = helper(name, .void, [(type: llvmType, name: "v")])
-        var value = given[0]
+        let byAddress = LlvmEmitter.holdsVector(type)
+        let (body, given, _) = helper(name, .void, [byAddress ? (type: .pointer, name: "at") : (type: llvmType, name: "v")])
+        var value = byAddress ? body.load(llvmType, given[0], as: .Given("v")) : given[0]
         var temporaries = 0
         fn fresh() -> LlvmName {
             temporaries += 1

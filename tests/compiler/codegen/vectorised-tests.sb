@@ -1436,3 +1436,99 @@ fn main() {
 //@ source: a-wide-vector-in-a-union-held-in-memory-is-16-bytes-in-1
 //@ run: run -O3
 //@ env: SABLE_CHECK_LEAKS=1
+//=== what-holds-a-wide-vector-is-copied-and-destroyed-by-any-build-1
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// The functions that copy and destroy a value are compiled for the baseline,
+// and are given one that holds a vector where it is (#2370).
+module Witnesses
+
+@noncopy
+struct Scratch {
+    var lanes: SIMD<F32, 8>
+    var width: Int
+
+    @inline(never)
+    deinit {
+        print("dropped \(lanes.reduceAdd()) \(width)")
+    }
+}
+
+union Name {
+    Text(String)
+    Pair(a: String, b: Int)
+    Many(Int[])
+}
+
+struct Row {
+    var lanes: SIMD<F32, 8>
+    var a: Name
+    var b: Name
+    var c: Name
+    var d: Name
+}
+
+@inline(never)
+fn make(_ i: Int) -> Int => i * 3
+
+@vectorised
+fn total(_ values: F32[:]) -> F32 {
+    var sum = SIMD<F32, 8>()
+    let scratch = Scratch(lanes: SIMD<F32, 8>(repeating: values[0]), width: make(values.count))
+    for v in values {
+        sum = sum + scratch.lanes * v
+    }
+    return sum.reduceAdd()
+}
+
+@vectorised
+fn rowed(_ rows: Row[], _ into: inout Row[]) -> F32 {
+    var sum: F32 = 0
+    for i in 0..<rows.count {
+        var row = rows[i]
+        row.lanes = row.lanes + row.lanes
+        sum += row.lanes.reduceAdd()
+        into[i] = row
+        into.append(row)
+    }
+    return sum
+}
+
+/// Compiled for AVX by its instructions, not by '@vectorised'.
+@inline(never)
+fn rounds(_ a: SIMD<U8, 32>, _ row: Row) -> Int {
+    let scratch = Scratch(lanes: row.lanes + row.lanes, width: make(5))
+    var copy = row
+    copy.lanes = copy.lanes + scratch.lanes
+    let kept = [copy, row]
+    let b = a.aesEncryptRound(key: a)
+    print("\(kept[0].lanes.reduceAdd()) \(kept[1].lanes.reduceAdd())")
+    if case .Text(let t) = kept[0].d { print(t) }
+    return b[lane: 0] == b[lane: 16] ? 1 : 0
+}
+
+@main
+fn main() {
+    print(total([1, 2, 3]))
+    var rows: Row[] = []
+    for i in 0..<3 {
+        rows.append(Row(lanes: SIMD<F32, 8>(repeating: 1), a: .Text("row number \(i) of the table"), b: .Many([i]), c: .Pair(a: "x\(i)", b: 1), d: .Text("d\(i)")))
+    }
+    var into = rows
+    print("\(rowed(rows, &into)) \(into.count)")
+    if case .Text(let t) = into[5].d { print(t) }
+    if Platform.processorHas(.Aes256) {
+        print(rounds(SIMD<U8, 32>(repeating: 7), rows[1]))
+    } else {
+        print("24.0 8.0\nd1\ndropped 16.0 15\n1")
+    }
+}
+//=== what-holds-a-wide-vector-is-copied-and-destroyed-by-any-build-2
+//@ source: what-holds-a-wide-vector-is-copied-and-destroyed-by-any-build-1
+//@ run: run
+//@ env: SABLE_CHECK_LEAKS=1
+//=== what-holds-a-wide-vector-is-copied-and-destroyed-by-any-build-3
+//@ source: what-holds-a-wide-vector-is-copied-and-destroyed-by-any-build-1
+//@ run: run -O3
+//@ env: SABLE_CHECK_LEAKS=1

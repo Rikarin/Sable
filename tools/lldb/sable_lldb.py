@@ -96,6 +96,10 @@ DEPTH_LIMIT = 12
 # slots, then the entries' hashes, a hole's not negative.
 DICTIONARY = "^Sable\\.Core\\.Dictionary<.*>$"
 
+# What an optional of what has elements is called, under its count shown with
+# them as that is: 'Int[]?', '[String: Int]?', 'Set<Int>?'.
+OPTIONAL_COLLECTION = "(\\[\\]|\\[:\\]|\\[\\.\\.[0-9]+\\]|^Sable\\.(Core\\.Dictionary|Collections\\.(Set|SmallVec|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary))<.*>)\\?\\$optional$"
+
 
 
 # ---------------------------------------------------------------------------
@@ -110,6 +114,12 @@ def _raw(valobj):
     """The value as DWARF describes it, past any synthetic children."""
     raw = valobj.GetNonSyntheticValue()
     return raw if raw.IsValid() else valobj
+
+
+def _provided(valobj):
+    """A member of a value that _raw gave, with its own children and type's name: lldb reads each member of a raw value raw too."""
+    valobj.SetPreferSyntheticValue(True)
+    return valobj
 
 
 def _read(process, address, size):
@@ -975,7 +985,7 @@ def _active_case(valobj):
     if case is None or not any(m.GetName() == case for m in tag.GetType().GetEnumMembers()):
         return None, None
     payload = raw.GetChildMemberWithName("$payload").GetChildMemberWithName(case)
-    return case, payload if payload.IsValid() else None
+    return case, _provided(payload) if payload.IsValid() else None
 
 
 def _is_dynamic(value):
@@ -1854,6 +1864,7 @@ def _register(debugger, module):
         ("\\$inline_(bounded[0-9]+|grow)$", "inline_array_summary", "-e"),
         ("\\$union$", "union_summary", ""),
         ("\\$optional$", "optional_summary", ""),
+        (OPTIONAL_COLLECTION, "optional_summary", "-e"),
         ("\\$some$", "some_summary", ""),
         ("\\$ref$", "object_summary", "-e"),
         ("\\$closure$", "closure_summary", ""),
@@ -2218,6 +2229,16 @@ def _is_optional(value):
     return name.endswith("?") and (not canonical.endswith("$closure") or re.match(r"^\(.* -> .*\)\?$", name) is not None)
 
 
+def _named_unwrapped(value):
+    """An optional reference that is one, by the type without the '?': its bits are the same."""
+    name = value.GetTypeName() or ""
+    sbtype = value.GetTarget().FindFirstType(name[:-1]) if name.endswith("?") else None
+    if sbtype is None or not sbtype.IsValid() or sbtype.GetCanonicalType() != value.GetType().GetCanonicalType():
+        return value
+    unwrapped = value.Cast(sbtype)
+    return unwrapped if unwrapped.IsValid() and unwrapped.GetError().Success() else value
+
+
 def _held(value, shown):
     """What an optional holds, itself or None for none; any other value, itself."""
     if isinstance(value, _Optional):
@@ -2231,13 +2252,13 @@ def _held(value, shown):
     canonical = _canonical_name(value)
     if canonical.endswith("$some"):
         held = raw.GetChildMemberWithName("$some")
-        return held if held.GetValueAsUnsigned(0) != 0 else None
+        return _provided(held) if held.GetValueAsUnsigned(0) != 0 else None
     if raw.GetType().GetCanonicalType().IsPointerType():
-        return value if raw.GetValueAsUnsigned(0) != 0 else None
+        return _named_unwrapped(value) if raw.GetValueAsUnsigned(0) != 0 else None
     if canonical.endswith("$ref"):
-        return value if _object_address(value) != 0 else None
+        return _named_unwrapped(value) if _object_address(value) != 0 else None
     if canonical.endswith("$closure"):
-        return value if raw.GetChildMemberWithName("$function").GetValueAsUnsigned(0) != 0 else None
+        return _named_unwrapped(value) if raw.GetChildMemberWithName("$function").GetValueAsUnsigned(0) != 0 else None
     case, payload = _active_case(value)
     if case not in ("none", "None", "Some"):
         raise SableExpressionError("%s holds no value of its type" % shown)

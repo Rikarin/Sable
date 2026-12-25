@@ -1249,6 +1249,12 @@ def lookup(value):
     for name in names:
         for regex, printer in PRINTERS:
             if name and regex.search(name):
+                if printer is OptionalPrinter:
+                    # One that holds what has elements shows them.
+                    case, payload = _active_case(value)
+                    held = lookup(payload) if case == "Some" and payload is not None else None
+                    if hasattr(held, "display_hint"):
+                        return held
                 return printer(value)
     return None
 

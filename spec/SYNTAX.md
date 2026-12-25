@@ -1638,6 +1638,9 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   compiled for its types.
 - Constraints: protocol conformance (`T: P`), class inheritance (`T: Widget`),
   same-type (`where S.Element == T`), `Sized`, `Copyable`, `Sendable`.
+- A type parameter has no default: `struct G<T = Int>` is an error (S1022), of
+  every declaration that has type parameters. An `alias` names a type with its
+  arguments written, `alias IntG = G<Int>`.
 - A method's `where Self: P` is asked of each call of it, and known in its
   body: `fn resolve<T>(_: T.Type) -> T where Self: Provides<T>`.
 - **Explicit type arguments** name a generic function's or method's type

@@ -568,7 +568,13 @@ extension Binder {
     /// 's.a.append(2)' and 'change(&s.a[0])' all write the property 'a' as
     /// 's.a = …' does.
     static fn writtenProperties(_ place: BoundExpression) -> BoundFieldAccess[] {
-        var written: BoundFieldAccess[] = []
+        return Binder.writtenMembers(place).compactMap({ $0 as? BoundFieldAccess })
+    }
+
+    /// The properties a write changes in place (writtenProperties), and the
+    /// subscripts it writes through.
+    static fn writtenMembers(_ place: BoundExpression) -> BoundExpression[] {
+        var written: BoundExpression[] = []
         var at = place
         while true {
             if let access = at as? BoundFieldAccess {
@@ -579,6 +585,10 @@ extension Binder {
 
                 at = receiver
             } else if let index = at as? BoundIndexAccess {
+                if index.subscriptFunction != none {
+                    written.append(index)
+                }
+
                 if index.writesObject {
                     return written
                 }
@@ -598,12 +608,21 @@ extension Binder {
         }
     }
 
-    /// The property a write to a place would write whose setter this code
-    /// does not see.
-    fn unseenSetter(_ place: BoundExpression) -> BoundFieldAccess? {
-        return Binder.writtenProperties(place).first(where: { access in
-            access.field.setterAccessibility.map({ !isAccessible(access.field, $0) }) ?? false
-        })
+    /// The property or the subscript a write to a place would write whose
+    /// setter this code does not see.
+    fn unseenSetter(_ place: BoundExpression) -> Symbol? {
+        for access in Binder.writtenMembers(place) {
+            var member: Symbol? = (access as? BoundIndexAccess)?.subscriptFunction
+            if let property = access as? BoundFieldAccess {
+                member = property.field
+            }
+
+            if let used = member, let setter = used.setterAccessibility, !isAccessible(used, setter) {
+                return used
+            }
+        }
+
+        return none
     }
 
     /// The part of a place that is an actor's state, or the main actor's,
@@ -664,8 +683,8 @@ extension Binder {
         noteWrite(place)
 
         // 'private(set) var count': readable here, but not writable.
-        if let access = unseenSetter(place), let setter = access.field.setterAccessibility {
-            error(.ERR_NotAssignable, at.span, "'\(access.field.name)' can be read here but not written: its setter is \(Binder.accessibilityWord(setter))")
+        if let member = unseenSetter(place), let setter = member.setterAccessibility {
+            error(.ERR_NotAssignable, at.span, "\(member is FunctionSymbol ? "this subscript" : "'\(member.name)'") can be read here but not written: its setter is \(Binder.accessibilityWord(setter))")
             return
         }
 

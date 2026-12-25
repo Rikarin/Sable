@@ -6853,7 +6853,10 @@ no such option. What is
 flattened is anything written as a struct or a map — a derived struct, an
 internally or adjacently tagged union, a dictionary, a type parameter's value,
 which is asked as it is encoded — and a field of another type, or one that
-would write a key twice, is an error where it is declared (S3071).
+would write a key twice, is an error where it is declared (S3071). A key that
+only the value tells — a dictionary's, or a type parameter's field — that the
+struct around it has too is `InvalidValue` as it is encoded, in every format:
+a map of keys from outside cannot replace the struct's own fields.
 
 A conformance, derived or not, is generic over the format:
 `encode<E: Encoder>(to encoder: E)` and `static decode<D: Decoder>(from

@@ -1,0 +1,110 @@
+module Sable.Serialize
+
+// The keys of the structs and maps an encoder has open, kept so that what is
+// flattened into one cannot write a key that is there already: a reader
+// takes the last of the two, and a map of keys from outside would replace
+// the struct's own fields. Only those begun without a count have keys kept,
+// as only into them can anything be flattened, and only where something was
+// is a key looked for.
+package struct MemberNames {
+    // How many structs and maps are open, flattened ones among them.
+    var level: Int = 0
+    var kept: KeptMembers[] = []
+
+    // The keys so far of each in 'kept' that nothing is flattened into yet.
+    var names: String[] = []
+
+    package init() { }
+
+    /// A struct or a map is begun, into the one open where it is flattened.
+    @inline(always)
+    package mutating fn open(flattened: Bool, count: Int?) {
+        if flattened {
+            if let last = kept.last {
+                if last.level == level {
+                    kept[kept.count - 1].level += 1
+                }
+            }
+        } else if count == none {
+            kept.append(KeptMembers { level: level + 1, start: names.count, flattens: false, known: [:] })
+        }
+
+        level += 1
+    }
+
+    /// The struct or map begun last is ended.
+    @inline(always)
+    package mutating fn close(flattened: Bool) {
+        if !kept.isEmpty && kept[kept.count - 1].level == level {
+            if flattened {
+                kept[kept.count - 1].level -= 1
+            } else {
+                names.removeLast(names.count - kept[kept.count - 1].start)
+                kept.removeLast()
+            }
+        }
+
+        level -= 1
+    }
+
+    /// A key is written in the struct or map open: an error where it is there
+    /// already and something was flattened into it.
+    @inline(always)
+    package mutating fn add(_ name: String) throws(SerializeError) {
+        if !kept.isEmpty {
+            try keep(name)
+        }
+    }
+
+    mutating fn keep(_ name: String) throws(SerializeError) {
+        let last = kept.count - 1
+        if kept[last].level != level {
+            return
+        }
+
+        if !kept[last].flattens {
+            names.append(name)
+            return
+        }
+
+        if kept[last].known[name] != none {
+            throw .InvalidValue(path: "$", reason: "the key '\(name)' was written twice")
+        }
+
+        kept[last].known[name] = true
+    }
+
+    /// What is begun next is flattened into the struct or map open, which has
+    /// to have been begun without a count.
+    package mutating fn flattenNext() throws(SerializeError) {
+        if level == 0 {
+            return
+        }
+
+        let last = kept.count - 1
+        if last < 0 || kept[last].level != level {
+            throw .InvalidValue(path: "$", reason: "only a struct or a map begun without a count can have another flattened into it")
+        }
+
+        if kept[last].flattens {
+            return
+        }
+
+        kept[last].flattens = true
+        for name in names[kept[last].start...] {
+            kept[last].known[name] = true
+        }
+
+        names.removeLast(names.count - kept[last].start)
+    }
+}
+
+// A struct or map begun without a count: the level of the innermost one
+// flattened into it (its own, with none), where its keys start in 'names',
+// and once something is flattened into it, the keys.
+struct KeptMembers {
+    var level: Int
+    let start: Int
+    var flattens: Bool
+    var known: [String: Bool]
+}

@@ -2795,7 +2795,9 @@ static const SableClassInstance *class_instance_of(const void *object) {
 static void class_destroy(void *object) {
     const SableClassInstance *instance = class_instance_of(object);
     if (instance->deinit != NULL && (__atomic_load_n(&((SableObject *)object)->flags, __ATOMIC_RELAXED) & SABLE_UNMADE) == 0) {
+        int64_t scope = sable_deinit_begin();
         instance->deinit(object);
+        sable_deinit_end(scope);
     }
 
     for (int64_t i = instance->shape->part_count - 1; i >= 0; i--) {

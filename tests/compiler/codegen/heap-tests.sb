@@ -842,3 +842,184 @@ fn make() {
 fn main() {
     print(Heap.watch { make() }.description())
 }
+//=== what-a-deinit-lets-go-of-is-destroyed-there-however-deep-it-is
+//@ run: run
+//@ agree: interpret
+//@ stderr: none
+// (#1847) Past 64 releases inside one another what an object's fields hold
+// waits, but not what a deinit's own code lets go of.
+module Test
+
+final class Guard {
+    let id: Int
+    init(_ id: Int) { self.id = id }
+    deinit { print("  guard \(id) let go") }
+}
+@inline(never) fn take(_ id: Int) -> Guard { return Guard(id) }
+
+final class Node {
+    let depth: Int
+    let next: Node?
+    init(_ depth: Int, _ next: Node?) {
+        self.depth = depth
+        self.next = next
+    }
+    deinit {
+        if depth == 0 {
+            var held: Guard? = take(1)
+            print("  guard \(held!.id) held")
+            held = none
+            print("  after")
+        }
+    }
+}
+
+// Its deinit's own code lets go of the next, and what it holds of a guard is a move-only struct's.
+@noncopy
+struct Permit {
+    let id: Int
+    deinit {
+        var held: Guard? = take(id)
+        if held != none { held = none }
+        print("  permit \(id) given back")
+    }
+}
+
+final class Link {
+    var next: Link?
+    let permit: Permit?
+    init(_ next: Link?, _ permit: consuming Permit?) {
+        self.next = next
+        self.permit = permit
+    }
+}
+
+// Each lets go of a chain of its own within its deinit, before it goes on.
+final class Owner {
+    let next: Owner?
+    let id: Int
+    init(_ id: Int, _ next: Owner?) {
+        self.id = id
+        self.next = next
+    }
+    deinit {
+        if id % 50 == 0 {
+            var chain: Tail? = none
+            for i in 0..<100 { chain = Tail(i == 0 ? id : -1, chain) }
+            chain = none
+            print("  owner \(id) after its chain")
+        }
+    }
+}
+
+final class Tail {
+    let id: Int
+    let next: Tail?
+    init(_ id: Int, _ next: Tail?) {
+        self.id = id
+        self.next = next
+    }
+    deinit {
+        if id >= 0 { print("  the end of \(id)'s chain") }
+    }
+}
+
+unsafe var gone = 0
+
+// Its deinit's code lets go of the next one, as no field's end does.
+final class Bare {
+    var next: Bare?
+    init(_ next: Bare?) { self.next = next }
+    deinit {
+        unsafe { gone += 1 }
+        next = none
+    }
+}
+
+fn chain(_ length: Int) {
+    print("a chain of \(length)")
+    var node: Node? = none
+    for depth in 0..<length { node = Node(depth, node) }
+    node = none
+}
+
+fn main() {
+    for length in [63, 64, 65, 1000] { chain(length) }
+
+    for depth in [62, 63, 64, 100] {
+        print("a permit \(depth) deep")
+        var link: Link? = Link(none, Permit(id: depth))
+        for _ in 0..<depth { link = Link(link, none) }
+        link = none
+    }
+
+    print("owners")
+    var owner: Owner? = none
+    for id in 0..<151 { owner = Owner(id, owner) }
+    owner = none
+
+    var bare: Bare? = none
+    for _ in 0..<5000 { bare = Bare(bare) }
+    bare = none
+    print("\(unsafe { gone }) gone")
+}
+//=== what-a-deinit-lets-go-of-is-destroyed-there-however-deep-it-is-unoptimised
+//@ source: what-a-deinit-lets-go-of-is-destroyed-there-however-deep-it-is
+//@ run: run -O0
+//@ stderr: none
+//=== a-million-objects-whose-deinits-lock-or-let-go-of-the-next
+//@ run: run -O0
+//@ stderr: none
+// Nothing waits for a lock its own thread holds, and no stack overflows, the
+// main one's or a thread's.
+module Test
+
+import Sable.Concurrency
+
+final class Guard {
+    let gate: Semaphore
+    init(_ gate: Semaphore) {
+        self.gate = gate
+        gate.acquire()
+    }
+    deinit { gate.release() }
+}
+@inline(never) fn hold(_ gate: Semaphore) -> Guard { return Guard(gate) }
+
+// Each takes the lock in its deinit and gives it back there.
+final class Node {
+    let next: Node?
+    let gate: Semaphore
+    init(_ next: Node?, _ gate: Semaphore) {
+        self.next = next
+        self.gate = gate
+    }
+    deinit {
+        var guard1: Guard? = hold(gate)
+        if guard1 != none { guard1 = none }
+    }
+}
+
+// Its deinit's code lets go of the next one, as no field's end does.
+final class Bare {
+    var next: Bare?
+    init(_ next: Bare?) { self.next = next }
+    deinit { next = none }
+}
+
+fn letGo() {
+    let gate = Semaphore(1)
+    var node: Node? = none
+    for _ in 0..<100_000 { node = Node(node, gate) }
+    node = none
+    print("a chain that locks let go of")
+    var bare: Bare? = none
+    for _ in 0..<1_000_000 { bare = Bare(bare) }
+    bare = none
+    print("a million let go of by deinits")
+}
+
+fn main() {
+    letGo()
+    Thread.spawn { letGo() }.join()
+}

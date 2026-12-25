@@ -56,8 +56,10 @@ typedef struct SableThread {
     // (memory.c): here rather than a _Thread_local, which on Apple's systems
     // is reached through a call, each last release.
     int32_t release_nesting;
+    int32_t release_outer; // how deep outside the deinit that runs (sable_deinit_begin)
     int64_t release_deferred_count, release_deferred_capacity;
     struct SableObject **release_deferred;
+    int64_t release_base; // how many were put off outside it
 } SableThread;
 
 static SableThread *all_threads;

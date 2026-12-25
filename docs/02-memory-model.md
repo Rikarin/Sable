@@ -141,6 +141,15 @@ feature, not an implementation detail — it is why `defer`-free RAII works and
 why file handles close when you expect. Release order within a deinit is
 field-declaration order, reversed.
 
+What an object's fields hold goes with it, and what those hold in turn. Past 64
+objects let go of so inside one another, the rest wait until those are gone,
+the last to wait first: a chain a million long takes no deeper a stack, and is
+destroyed in the same order, but a branch off it that deep goes after its
+siblings. What the code of a `deinit` itself lets go of does not wait, however
+deep the object is, so a guard it takes is given back where it says. Only
+where deinits let go of one another in their code, 256 releases inside one
+another, do those past that wait too.
+
 What holds a reference lets go of it at a place the source shows:
 
 - A **local** holds its value until its scope ends, the last declared first,

@@ -1068,7 +1068,14 @@ static inline void release_destroyed(SableObject *object) {
 // along each chain, but a subtree past the limit after its siblings.
 // Weak references to an object on the list already read as none, and an
 // unowned one traps, as its count is zero (sable_unowned_load).
-enum { RELEASE_NESTING = 64 };
+//
+// Only what an object's fields hold is put off so. The code of a deinit
+// counts from none again (sable_deinit_begin), with what it puts off
+// destroyed before the release in it that did: a lock's guard it makes and
+// drops is let go of there, however deep the object is. Deinits that let go
+// of one another in their code nest too, and past RELEASE_DEPTH releases in
+// all theirs are put off as the fields' are.
+enum { RELEASE_NESTING = 64, RELEASE_DEPTH = 256 };
 
 __attribute__((noinline, cold)) static void release_defer(SableThread *thread, SableObject *object) {
     if (thread->release_deferred_count == thread->release_deferred_capacity) {
@@ -1086,13 +1093,47 @@ __attribute__((noinline, cold)) static void release_defer(SableThread *thread, S
 }
 
 __attribute__((noinline, cold)) static void release_deferred_destroy(SableThread *thread) {
-    while (thread->release_deferred_count > 0) {
+    // Those from before the deinit that runs wait for the release outside it.
+    while (thread->release_deferred_count > thread->release_base) {
         release_destroyed(thread->release_deferred[--thread->release_deferred_count]);
+    }
+
+    if (thread->release_deferred_count > 0) {
+        return;
     }
 
     free(thread->release_deferred);
     thread->release_deferred = NULL;
     thread->release_deferred_capacity = 0;
+}
+
+// Around the code of a deinit, by what destroys its object: the releases in
+// it nest from none, and leave those put off outside it. What it was is given
+// back at the end: a word of how deep, how deep outside, and how many were
+// put off; negative where nothing changed.
+enum { SCOPE_BITS = 12 };
+_Static_assert(RELEASE_DEPTH + RELEASE_NESTING < 1 << SCOPE_BITS, "a word holds how deep releases nest");
+
+int64_t sable_deinit_begin(void) {
+    SableThread *thread = this_thread_get();
+    if (thread == NULL || thread->release_nesting == 0 || thread->release_outer + thread->release_nesting >= RELEASE_DEPTH) {
+        return -1;
+    }
+
+    int64_t scope = thread->release_base << (2 * SCOPE_BITS) | (int64_t)thread->release_outer << SCOPE_BITS | thread->release_nesting;
+    thread->release_outer += thread->release_nesting;
+    thread->release_nesting = 0;
+    thread->release_base = thread->release_deferred_count;
+    return scope;
+}
+
+void sable_deinit_end(int64_t scope) {
+    if (scope >= 0) {
+        SableThread *thread = this_thread_get();
+        thread->release_nesting = (int32_t)(scope & ((1 << SCOPE_BITS) - 1));
+        thread->release_outer = (int32_t)(scope >> SCOPE_BITS & ((1 << SCOPE_BITS) - 1));
+        thread->release_base = scope >> (2 * SCOPE_BITS);
+    }
 }
 
 // The last strong reference gone: its count is zero, and it is counted.

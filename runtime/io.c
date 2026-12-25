@@ -394,6 +394,8 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
     point.accesses = sable_access_state.count;
     SableThread *thread = current_thread();
     point.release_nesting = thread->release_nesting;
+    point.release_outer = thread->release_outer;
+    point.release_base = thread->release_base;
     point.epoch_depth = thread->epoch_depth;
     point.describing = describing_depth;
     point.described_once = described_once.scopes;
@@ -420,6 +422,8 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
 
     thread = current_thread();
     thread->release_nesting = point.release_nesting;
+    thread->release_outer = point.release_outer;
+    thread->release_base = point.release_base;
     if (thread->epoch_depth > point.epoch_depth) {
         thread->epoch_depth = point.epoch_depth;
         if (point.epoch_depth == 0) {

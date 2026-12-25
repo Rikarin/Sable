@@ -499,6 +499,11 @@ public final class SilInterpreter {
     var releaseNesting: Int = 0
     var releaseDeferred: Counted[] = []
 
+    /// How deep they nest outside the deinit that runs, and how many
+    /// objects were put off there (runDeinit).
+    var releaseOuter: Int = 0
+    var releaseBase: Int = 0
+
     /// What is out of its place for a call (HeldStorage.lend), the last lent
     /// last: the slot it is in, or the array itself, and the place.
     var lentOut: (note: SilValue, value: AnyValue, place: StorageReference, view: Bool)[] = []
@@ -1283,7 +1288,7 @@ extension SilInterpreter {
 
                 let place = Slot()
                 place.held = fields
-                _ = try call(function, [place], depth + 1)
+                try runDeinit(function, place, depth)
                 fields = place.held as? AnyValue[] ?? fields
             }
 
@@ -1328,6 +1333,31 @@ extension SilInterpreter {
     /// objects long is let go of without a million frames.
     static var releaseNestingLimit: Int => 64
 
+    /// The releases there may be inside one another in all, those of the
+    /// deinits' own code too, for a deinit's to nest from none again
+    /// (runtime/memory.c's RELEASE_DEPTH).
+    static var releaseDepthLimit: Int => 256
+
+    /// A deinit's code run on a value: what it lets go of is destroyed there,
+    /// however deep the release that runs it is, as natively
+    /// (sable_deinit_begin).
+    fn runDeinit(_ function: SilFunction, _ value: AnyValue, _ depth: Int) throws(SilTrap) {
+        let (nesting, outer, base) = (releaseNesting, releaseOuter, releaseBase)
+        if nesting > 0 && outer + nesting < SilInterpreter.releaseDepthLimit {
+            releaseOuter = outer + nesting
+            releaseNesting = 0
+            releaseBase = releaseDeferred.count
+        }
+
+        defer {
+            releaseNesting = nesting
+            releaseOuter = outer
+            releaseBase = base
+        }
+
+        _ = try call(function, [value], depth + 1)
+    }
+
     fn free(_ counted: Counted, _ depth: Int) throws(SilTrap) {
         // Weak references to one that waits read as none, and unowned ones trap.
         if releaseNesting >= SilInterpreter.releaseNestingLimit && !counted.onStack {
@@ -1348,7 +1378,7 @@ extension SilInterpreter {
 
         try destroy(counted, depth)
         if releaseNesting == 1 {
-            while !releaseDeferred.isEmpty {
+            while releaseDeferred.count > releaseBase {
                 let waiting = releaseDeferred.removeLast()
                 waiting.deferred = false
                 try destroy(waiting, depth)
@@ -1391,7 +1421,7 @@ extension SilInterpreter {
                     throw SilTrap("call to undefined @\(deinitName)")
                 }
 
-                _ = try call(function, [instance], depth + 1)
+                try runDeinit(function, instance, depth)
             }
 
             // A field held without being owned (BorrowCaptures) is not released.

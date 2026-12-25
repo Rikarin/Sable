@@ -191,7 +191,8 @@ typedef struct PanicCatch {
 #endif
     // What the thread's runtime state was as it was set, to put back.
     int64_t accesses;
-    int32_t release_nesting;
+    int32_t release_nesting, release_outer;
+    int64_t release_base;
     int32_t epoch_depth;
     int32_t images; // images_held, objects.c
     int64_t registering_image;

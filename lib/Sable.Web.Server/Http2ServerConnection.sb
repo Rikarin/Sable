@@ -39,8 +39,10 @@ struct ServerStream {
     /// How many more bytes of DATA may be sent on it.
     var sendWindow: Int
 
-    /// How many more bytes of DATA the client may send on it.
+    /// How many more bytes of DATA the client may send on it, and how many
+    /// that were read, or were padding, are not given back to it yet.
     var receiveWindow: Int
+    var uncredited: Int = 0
 
     /// The fewest bytes a second the client must take its response at.
     var responseRate: Int?
@@ -632,12 +634,12 @@ final class Http2ServerConnection: ServerConnection {
 
         // Padding is credited at once; the data, as it is read.
         if length > data.count {
-            await credit(none, connectionCount: length - data.count, streamCount: 0)
+            await credit(id, connectionCount: length - data.count, streamCount: length - data.count)
         }
     }
 
-    /// So many bytes read of the stream's body credited back: the windows
-    /// opened again once half of them is used.
+    /// So many bytes read of the stream's body credited back: each window
+    /// opened again by what was read, once that is half of it.
     fn credit(_ id: Int?, connectionCount: Int, streamCount: Int) async {
         let connectionWindow = limits.http2ConnectionWindow
         let streamWindow = limits.http2StreamWindow
@@ -656,11 +658,12 @@ final class Http2ServerConnection: ServerConnection {
 
             var forStream = 0
             if let stream = id {
-                if var live = all.streams[stream] {
-                    if streamCount > 0 && !live.remoteClosed && streamWindow - live.receiveWindow >= streamWindow / 2 {
-                        forStream = streamWindow - live.receiveWindow
-                        live.receiveWindow = streamWindow
-                        all.streams[stream] = live
+                all.streams.modify(stream) { live in
+                    live.uncredited += streamCount
+                    if !live.remoteClosed && live.uncredited >= streamWindow / 2 {
+                        forStream = live.uncredited
+                        live.receiveWindow += forStream
+                        live.uncredited = 0
                     }
                 }
             }
@@ -1464,7 +1467,8 @@ struct Http2RequestFields {
 }
 
 /// A request's body on its stream: DATA as it comes, credited back as it
-/// is read, and trailer fields at its end.
+/// is read, to the connection as a frame is begun and to the stream once it
+/// is read whole, and trailer fields at its end.
 final class Http2RequestStream: AsyncReader {
     let connection: Http2ServerConnection
     let id: Int
@@ -1488,7 +1492,10 @@ final class Http2RequestStream: AsyncReader {
             return []
         }
 
-        return buffer.take(upTo: count)
+        let (size, isBegun) = (buffer.frameCount, !buffer.isUntouched)
+        let taken = buffer.take(upTo: count)
+        await took(of: size, isBegun: isBegun)
+        return taken
     }
 
     /// Up to as many bytes as the slice has, copied from the DATA come.
@@ -1497,7 +1504,19 @@ final class Http2RequestStream: AsyncReader {
             return 0
         }
 
-        return buffer.take(into: &bytes)
+        let (size, isBegun) = (buffer.frameCount, !buffer.isUntouched)
+        let count = buffer.take(into: &bytes)
+        await took(of: size, isBegun: isBegun)
+        return count
+    }
+
+    /// Bytes taken of the frame of 'size' bytes: the first of it, unless it
+    /// was begun before, and the last, if none are left.
+    fn took(of size: Int, isBegun: Bool) async {
+        let isWhole = !buffer.hasBytes
+        if !isBegun || isWhole {
+            await connection.credit(isWhole ? id : none, connectionCount: isBegun ? 0 : size, streamCount: isWhole ? size : 0)
+        }
     }
 
     /// Whether there are bytes to read, waiting for the next DATA if none
@@ -1536,7 +1555,6 @@ final class Http2RequestStream: AsyncReader {
             match got {
                 case .Data(let bytes, let end) => {
                     buffer.hold(bytes, end: end)
-                    await connection.credit(id, connectionCount: bytes.count, streamCount: bytes.count)
                 }
                 case .Trailers(let fields) => {
                     if let body = trailersTo {

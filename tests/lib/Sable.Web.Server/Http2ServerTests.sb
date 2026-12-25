@@ -1233,3 +1233,99 @@ fn aFloodWhileAResponseIsSentEndsTheConnection(_ what: String) async {
     raw.close()
     await running.stop()
 }
+
+/// What the frames read so far leave of a stream's window and the
+/// connection's: how much more each lets a client send.
+@discardable
+fn windowsGiven(_ raw: RawHttp2, _ id: Int, until isDone: (Http2Frame) -> Bool) async -> (Int, Int) {
+    var (stream, connection) = (0, 0)
+    while let frame = try? await raw.frames.next() {
+        if frame.type == .windowUpdate {
+            let count = Int(frame.payload[0]) << 24 | Int(frame.payload[1]) << 16 | Int(frame.payload[2]) << 8 | Int(frame.payload[3])
+            if frame.streamId == id {
+                stream += count
+            } else if frame.streamId == 0 {
+                connection += count
+            }
+        }
+
+        if isDone(frame) {
+            break
+        }
+    }
+
+    return (stream, connection)
+}
+
+// A stream's window is given back for what the handler read of it, not for
+// all that came (#3822): what may come and is not read is never more than the
+// window, and other requests' bodies have the rest of the connection's.
+@test(timeout: .seconds(60))
+fn aSlowUploadHoldsNoMoreThanItsWindow() async throws {
+    var options = HttpServerOptions()
+    options.limits.http2StreamWindow = 65535
+    options.limits.http2ConnectionWindow = 200_000
+    let steps = Channel<Int>()
+    let read = Channel<Int>()
+    let running = await start(options) { request in
+        if request.path == "/other" {
+            return text("\(try await request.body.bytes().count)")
+        }
+
+        while let count = await steps.receive() {
+            await read.send(try await request.body.read(upTo: count).count)
+        }
+
+        return text("slow")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.headers(1, [":method", "POST", ":scheme", "http", ":path", "/slow", ":authority", "a"], end: false))
+    // As much as the client may send is sent, each time after a read.
+    var (allowed, sent, taken) = (65535, 0, 0)
+    for count in [100, 16283, 1, 20000, 5000, 20000, 11384, 16384] {
+        await sendData(raw, 1, allowed - sent, end: false)
+        sent = allowed
+        await steps.send(count)
+        taken += (await read.receive())!
+        await raw.send(Http2Frame(.ping, payload: U8[](repeating: 0, count: 8)))
+        allowed += (await windowsGiven(raw, 1, until: { $0.type == .ping })).0
+        // An update may come after the PING's answer, being sent aside.
+        expect(allowed - taken <= 65535, "\(allowed) may be sent and \(taken) are read")
+    }
+
+    expect(allowed > 65535)
+    await raw.send(raw.headers(3, [":method", "POST", ":scheme", "http", ":path", "/other", ":authority", "a"], end: false))
+    await sendData(raw, 3, 50000, end: true)
+    expect((await raw.response(3))?.1 == "50000")
+    steps.close()
+    expect((await raw.response(1))?.1 == "slow")
+    raw.close()
+    await running.stop()
+}
+
+// Padding is read by nobody: it is given back to the stream as well.
+@test(timeout: .seconds(60))
+fn paddingIsGivenBackToItsStream() async {
+    var options = HttpServerOptions()
+    options.limits.http2StreamWindow = 1000
+    let gate = Gate()
+    let running = await start(options) { _ in
+        await gate.pass()
+        return text("ok")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.headers(1, [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a"], end: false))
+    // A byte, and 254 of padding with their length.
+    var payload = U8[](repeating: 0, count: 256)
+    payload[0] = 254
+    for _ in 0..<2 {
+        await raw.send(Http2Frame(.data, flags: 0x8, streamId: 1, payload: payload))
+    }
+
+    expect((await windowsGiven(raw, 1, until: { $0.type == .windowUpdate && $0.streamId == 1 })).0 == 510)
+    gate.open()
+    raw.close()
+    await running.stop()
+}

@@ -1880,8 +1880,12 @@ Sable.Serialize.Json JSON (RFC 8259; JSONTestSuite passes whole):
                     strings and white space scanned 16 bytes a step; and
                     JsonWriter, compact or indented, flushed to a Writer, an
                     AsyncWriter or a ByteBuffer, its structure checked in a
-                    debug build. On them JsonValue (Serializable itself), its
-                    parser and printer, JsonEncoder, and JsonDecoder over a one-pass index of
+                    debug build. On them JsonValue (Serializable itself): made
+                    by JsonValue.parse, printed by text(), compared by ==, and
+                    asked as every format's tree is (TomlValue, CborValue,
+                    MessagePackValue, YamlNode): value["key"], value[0],
+                    count, items, bool, int, float, string, kindName, none
+                    where it is something else. And JsonEncoder, and JsonDecoder over a one-pass index of
                     the document, every error at its path ($.items[3].name);
                     Json.encode/decode, JsonLines, JsonPath (RFC 9535),
                     JsonSchema, JSON Pointer, merge patches, JsonLogFormatter

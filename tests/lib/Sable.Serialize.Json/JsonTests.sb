@@ -42,8 +42,8 @@ let everyOption: PrintOptions[] = [
 @test
 fn aValueIsWrittenAsItsTreeIs() throws {
     for options in everyOption {
-        assertEqual(try Json.encode(outer, options: options), renderWith(try Json.tree(of: outer), options))
-        assertEqual(try Json.encode(Choice.Second(b: 1, a: 2), options: options), renderWith(try Json.tree(of: Choice.Second(b: 1, a: 2)), options))
+        assertEqual(try Json.encode(outer, options: options), (try Json.tree(of: outer)).text(options: options))
+        assertEqual(try Json.encode(Choice.Second(b: 1, a: 2), options: options), (try Json.tree(of: Choice.Second(b: 1, a: 2))).text(options: options))
         assertEqual(try Json.encodeBytes(outer, options: options), (try Json.encode(outer, options: options)).utf8Bytes())
         assertEqual(try Json.decode(Outer.self, from: Json.encode(outer, options: options)), outer)
     }
@@ -54,7 +54,7 @@ fn aValueIsWrittenAsItsTreeIs() throws {
 
 @test
 fn membersOfOneKeyStayInOrder() throws {
-    let tree = try parse(#"{"b": 1, "a": 2, "b": 3, "a": {"d": 1, "c": 2}, "": 4}"#)
+    let tree = try JsonValue.parse(#"{"b": 1, "a": 2, "b": 3, "a": {"d": 1, "c": 2}, "": 4}"#)
     assertEqual(try Json.encode(tree, options: PrintOptions(sortKeys: true)), #"{"":4,"a":2,"a":{"c":2,"d":1},"b":1,"b":3}"#)
     assertEqual(try Json.encode([[:] as [String: Int]], options: PrintOptions(indent: 2, sortKeys: true)), "[\n  {}\n]")
 }
@@ -74,15 +74,15 @@ fn anEncoderHasTheOptions() throws {
 @test
 fn aTreeIsMadeOfAValueAndAValueOfATree() throws {
     let tree = try Json.tree(of: outer)
-    expect(same(tree, try parse(Json.encode(outer))))
+    expect(tree == (try JsonValue.parse(Json.encode(outer))))
     assertEqual(try Json.decode(Outer.self, from: tree), outer)
     expectThrows(saying: "$.z: expected an integer, found a string") {
-        _ = try Json.decode(Inner.self, from: try parse(#"{"z": "1", "a": ""}"#))
+        _ = try Json.decode(Inner.self, from: try JsonValue.parse(#"{"z": "1", "a": ""}"#))
     }
     expectThrows(saying: "$.map.k: JSON has no nan") {
         _ = try Json.tree(of: Outer(name: "", held: [], map: ["k": .nan], more: Inner(z: 1, a: "")))
     }
-    expectThrows { _ = try Json.decode(Inner.self, from: try parse(#"{"z": 1, "a": "", "b": 2}"#), options: ParseOptions(rejectUnknownMembers: true)) }
+    expectThrows { _ = try Json.decode(Inner.self, from: try JsonValue.parse(#"{"z": 1, "a": "", "b": 2}"#), options: ParseOptions(rejectUnknownMembers: true)) }
 }
 
 @test
@@ -131,6 +131,77 @@ fn aDocumentIsWrittenAndReadByATask() async throws {
     let loop = Loop()
     try await Json.write(outer, to: loop, options: canonical())
     assertEqual(loop.bytes.toString(), try Json.encode(outer, options: canonical()))
+    try await loop.flush()
     loop.bytes.append(contentsOf: " /* end */ ".utf8Bytes())
     assertEqual(try await Json.read(Outer.self, from: loop, options: relaxed()), outer)
+}
+
+/// A sink that takes nothing.
+struct Full: Writer {
+    var tried = 0
+
+    mutating fn write(_ bytes: U8[:]) throws(IoError) {
+        tried += bytes.count
+        throw .UnexpectedEof
+    }
+
+    mutating fn flush() throws(IoError) { }
+}
+
+final class FullLater: AsyncWriter {
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        throw .UnexpectedEof
+    }
+
+    fn flush() async throws(IoError) { }
+}
+
+@test
+fn aSinkThatFailsIsAnError() async throws {
+    var full = Full()
+    expectThrows(saying: "the stream ended before what was needed") { try Json.write([1], to: &full) }
+    expect(full.tried == 3)
+    let later = FullLater()
+    try await later.flush()
+    do {
+        try await Json.write([1], to: later)
+        fail("written")
+    } catch {
+        guard case .Write(.UnexpectedEof) = error else {
+            fail("\(error)")
+            return
+        }
+    }
+}
+
+// The options may let there be more after a value than one document has.
+@test
+fn aSecondValueIsNotTheDocuments() async throws {
+    let two = ParseOptions(allowMultipleValues: true)
+    var source = MemoryStream("[1] [2]".utf8Bytes())
+    expectThrows(saying: "line 1, column 5: text after the value") { _ = try Json.read(Int[].self, from: &source, options: two) }
+    var commented = MemoryStream("[1] /* a */ // b".utf8Bytes())
+    assertEqual(try Json.read(Int[].self, from: &commented, options: ParseOptions(allowComments: true, reportComments: true)), [1])
+    let loop = Loop()
+    loop.bytes = "[1] [2]".utf8Bytes()
+    do {
+        _ = try await Json.read(Int[].self, from: loop, options: two)
+        fail("read")
+    } catch {
+        expect("\(error.description())".contains("text after the value"))
+    }
+}
+
+@test
+fn eachSetOfOptionsTakesWhatItSays() throws {
+    let extra = "[1, /* two */ 2,]"
+    assertEqual(try Json.decode(Int[].self, from: extra, options: relaxed()), [1, 2])
+    let twice = #"{"z": 1, "a": "", "z": 2}"#
+    let unknown = #"{"z": 1, "a": "", "b": 2}"#
+    for text in [twice, unknown] {
+        expect((try? Json.decode(Inner.self, from: text, options: strict())) != none)
+        expect((try? Json.decode(Inner.self, from: text, options: exact())) == none)
+    }
+
+    expect((try? Json.decode(Int[].self, from: extra, options: strict())) == none)
 }

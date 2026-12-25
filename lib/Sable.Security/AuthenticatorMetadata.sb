@@ -99,17 +99,17 @@ public struct MetadataStatement: Sendable {
     static fn read(_ value: JsonValue) throws(IdentityError) -> MetadataStatement {
         var statement = value
         var statuses: String[] = []
-        if let inner = field(value, "metadataStatement") {
+        if let inner = value["metadataStatement"] {
             statement = inner
             statuses = statusesOf(value)
         }
 
-        if kindOf(statement) != "object" {
+        if statement.members == none {
             throw .InvalidMetadata(reason: "the metadata statement is not an object")
         }
 
         var aaguid: U8[]? = none
-        if let text = field(statement, "aaguid").flatMap({ asText($0) }) {
+        if let text = statement["aaguid"]?.string {
             aaguid = aaguidOf(text)
             if aaguid == none {
                 throw .InvalidMetadata(reason: "the metadata statement's AAGUID '\(text)' is not one")
@@ -117,8 +117,8 @@ public struct MetadataStatement: Sendable {
         }
 
         var roots: Certificate[] = []
-        for item in itemsOf(field(statement, "attestationRootCertificates") ?? .Null) {
-            guard let encoded = asText(item) else {
+        for item in statement["attestationRootCertificates"]?.items ?? [] {
+            guard let encoded = item.string else {
                 throw .InvalidMetadata(reason: "an attestation root of the metadata statement is not text")
             }
 
@@ -130,10 +130,10 @@ public struct MetadataStatement: Sendable {
         }
 
         return MetadataStatement(
-            description: field(statement, "description").flatMap({ asText($0) }) ?? "",
+            description: statement["description"]?.string ?? "",
             aaguid: aaguid,
-            attestationCertificateKeyIdentifiers: jsonTexts(field(statement, "attestationCertificateKeyIdentifiers")),
-            attestationTypes: jsonTexts(field(statement, "attestationTypes")),
+            attestationCertificateKeyIdentifiers: jsonTexts(statement["attestationCertificateKeyIdentifiers"]),
+            attestationTypes: jsonTexts(statement["attestationTypes"]),
             attestationRoots: roots,
             statusReports: statuses
         )
@@ -183,12 +183,12 @@ public struct SkippedMetadata: Sendable {
     // Of the BLOB's entry, which names its model itself, beside what it has
     // of a statement.
     init(entry: JsonValue, reason: String) {
-        let statement = field(entry, "metadataStatement") ?? .Null
-        var identifiers = jsonTexts(field(entry, "attestationCertificateKeyIdentifiers"))
-        identifiers.append(contentsOf: jsonTexts(field(statement, "attestationCertificateKeyIdentifiers")))
-        let named = [entry, statement].map { field($0, "aaguid").flatMap({ asText($0) }).flatMap({ aaguidOf($0) }) }
+        let statement = entry["metadataStatement"] ?? .Null
+        var identifiers = jsonTexts(entry["attestationCertificateKeyIdentifiers"])
+        identifiers.append(contentsOf: jsonTexts(statement["attestationCertificateKeyIdentifiers"]))
+        let named = [entry, statement].map { $0["aaguid"]?.string.flatMap({ aaguidOf($0) }) }
         self.init(
-            description: field(statement, "description").flatMap({ asText($0) }) ?? "",
+            description: statement["description"]?.string ?? "",
             reason: reason,
             aaguid: named[0] ?? named[1],
             attestationCertificateKeyIdentifiers: identifiers,
@@ -402,9 +402,9 @@ public struct AuthenticatorMetadata: Sendable {
 
         let header = jws.signatures[0].header
         var chain: Certificate[] = []
-        for item in itemsOf(header["x5c"] ?? .Null) {
+        for item in header["x5c"]?.items ?? [] {
             do {
-                chain.append(try Certificate.parse(der: try Base64.decode(asText(item) ?? "", padding: .Either)))
+                chain.append(try Certificate.parse(der: try Base64.decode(item.string ?? "", padding: .Either)))
             } catch {
                 throw .InvalidMetadata(reason: "a certificate of the BLOB's x5c is not one")
             }
@@ -454,18 +454,18 @@ public struct AuthenticatorMetadata: Sendable {
 
         var payload = JsonValue.Null
         do {
-            payload = try parse(bytes: jws.payload)
+            payload = try .parse(bytes: jws.payload)
         } catch {
             throw .InvalidMetadata(reason: "the BLOB's payload is not JSON")
         }
 
-        guard let number = field(payload, "no").flatMap({ asInteger($0, as: Int.self) }) else {
+        guard let number = payload["no"]?.int else {
             throw .InvalidMetadata(reason: "the BLOB has no serial number")
         }
 
         var nextUpdate = Date.unixEpoch
         do {
-            nextUpdate = try .parse(field(payload, "nextUpdate").flatMap({ asText($0) }) ?? "")
+            nextUpdate = try .parse(payload["nextUpdate"]?.string ?? "")
         } catch {
             throw .InvalidMetadata(reason: "the BLOB does not say when the next is due")
         }
@@ -476,14 +476,14 @@ public struct AuthenticatorMetadata: Sendable {
             }
         }
 
-        guard let entries = field(payload, "entries"), kindOf(entries) == "array" else {
+        guard let entries = payload["entries"], entries.items != none else {
             throw .InvalidMetadata(reason: "the BLOB has no entries")
         }
 
         var read: MetadataStatement[] = []
         var skipped: SkippedMetadata[] = []
-        for entry in itemsOf(entries) {
-            if field(entry, "metadataStatement") == none {
+        for entry in entries.items ?? [] {
+            if entry["metadataStatement"] == none {
                 skipped.append(SkippedMetadata(entry: entry, reason: "the entry has no metadata statement"))
                 continue
             }
@@ -504,7 +504,7 @@ public struct AuthenticatorMetadata: Sendable {
 // The JSON of the text, if it is JSON.
 fn metadataJson(_ json: String) -> JsonValue? {
     do {
-        return try parse(json)
+        return try .parse(json)
     } catch {
         return none
     }
@@ -526,8 +526,8 @@ fn isZero(_ aaguid: U8[:]) -> Bool => !aaguid.contains { $0 != 0 }
 // The statuses a BLOB's entry reports.
 fn statusesOf(_ entry: JsonValue) -> String[] {
     var statuses: String[] = []
-    for report in itemsOf(field(entry, "statusReports") ?? .Null) {
-        if let status = field(report, "status").flatMap({ asText($0) }) {
+    for report in entry["statusReports"]?.items ?? [] {
+        if let status = report["status"]?.string {
             statuses.append(status)
         }
     }
@@ -538,8 +538,8 @@ fn statusesOf(_ entry: JsonValue) -> String[] {
 // The texts of a JSON array; none of another value.
 fn jsonTexts(_ value: JsonValue?) -> String[] {
     var all: String[] = []
-    for item in itemsOf(value ?? .Null) {
-        if let text = asText(item) {
+    for item in value?.items ?? [] {
+        if let text = item.string {
             all.append(text)
         }
     }

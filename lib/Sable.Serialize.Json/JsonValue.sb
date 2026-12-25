@@ -25,26 +25,28 @@ import Sable.Text
 /// A number an F64 holds in its shortest form is a `Number`; any other —
 /// an integer past 2^53 that no F64 is, more digits than an F64 keeps, past
 /// its range — is a `BigNumber`, with every digit, so that nothing is lost reading and
-/// writing it. `asNumber`, `asInteger` and `asDecimal` read either.
+/// writing it. `float`, `int`, `integer(as:)` and `decimal` read either.
 ///
 /// ```sable
-/// let value = try! parse("[9007199254740993, 0.1, 1e400]")
-/// assert(render(value) == "[9007199254740993,0.1,1e+400]")
-/// assert(asInteger(element(value, 0)!, as: Int.self) == 9007199254740993)
-/// assert(asNumber(element(value, 1)!) == 0.1)
-/// assert(asNumber(element(value, 2)!) == none)
+/// let value = try! JsonValue.parse("{\"ids\": [9007199254740993, 0.1, 1e400], \"name\": \"a\"}")
+/// assert(value["name"]!.string == "a")
+/// let ids = value["ids"]!
+/// assert(ids[0]!.int == 9007199254740993 && ids[1]!.float == 0.1 && ids[2]!.float == none)
+/// assert(ids.text() == "[9007199254740993,0.1,1e+400]")
+/// assert(ids == .Array(items: [.integer(9007199254740993), .Number(value: 0.1), ids[2]!]))
 /// ```
 ///
 /// It has every kind of value JSON has, so a `match` of all of them needs
 /// no `default`.
 @frozen
+@derive(Debug)
 public union JsonValue {
     Null
     Bool(value: Bool)
     Number(value: F64)
 
     /// A number no F64 is in its shortest form, as JSON writes it with all
-    /// its digits; made by `parse`, `integer` and `decimal`, never for a
+    /// its digits; made by `parse`, `integer(_:)` and `decimal(_:)`, never for a
     /// number a `Number` is.
     BigNumber(text: String)
     Text(value: String)
@@ -52,63 +54,22 @@ public union JsonValue {
     Object(members: Member[])
 }
 
-// An object keeps its members in the order they were written; lookups take
-// the first with the key.
+/// A member of a JSON object, which keeps them in the order they were
+/// written.
+///
+/// ```sable
+/// let point = JsonValue.Object(members: [Member("x", .integer(1)), Member("y", .Null)])
+/// assert(point.text() == "{\"x\":1,\"y\":null}")
+/// ```
+@derive(Equatable, Debug)
 public struct Member {
     public var key: String
     public var value: JsonValue
-}
 
-public fn kindOf(_ value: JsonValue) -> String {
-    return match value {
-        case .Null         => "null"
-        case .Bool(_)      => "boolean"
-        case .Number(_)    => "number"
-        case .BigNumber(_) => "number"
-        case .Text(_)      => "string"
-        case .Array(_)     => "array"
-        case .Object(_)    => "object"
+    public init(_ key: String, _ value: JsonValue) {
+        self.key = key
+        self.value = value
     }
-}
-
-public fn null() -> JsonValue {
-    return .Null
-}
-
-public fn boolean(_ value: Bool) -> JsonValue {
-    return .Bool(value: value)
-}
-
-public fn number(_ value: F64) -> JsonValue {
-    return .Number(value: value)
-}
-
-/// The integer, exactly, as `parse` reads its digits: past 2^53, one that no
-/// F64 is in its shortest form is a BigNumber.
-///
-/// ```sable
-/// assert(render(integer(.max)) == "9223372036854775807")
-/// assert(same(integer(9007199254740994), try! parse("9007199254740994")))
-/// ```
-public fn integer(_ value: Int) -> JsonValue {
-    if value >= -9007199254740992 && value <= 9007199254740992 {
-        return .Number(value: value as F64)
-    }
-
-    let text = "\(value)".utf8Bytes()
-    return exactNumber(text, 0, text.count)
-}
-
-/// The decimal, exactly: one an F64 is not is a BigNumber.
-///
-/// ```sable
-/// let price = decimal(try! Decimal.parse("19.990000000000000001"))
-/// assert(render(price) == "19.990000000000000001")
-/// assert(render(decimal(Decimal(125, scale: 2))) == "1.25")
-/// ```
-public fn decimal(_ value: Decimal) -> JsonValue {
-    let text = "\(value)".utf8Bytes()
-    return exactNumber(text, 0, text.count)
 }
 
 // The number the bytes write, in JSON's grammar: a Number where an F64 is
@@ -127,29 +88,6 @@ fn exactNumber(_ bytes: U8[:], _ start: Int, _ end: Int) -> JsonValue {
     }
 
     return .BigNumber(text: number.text())
-}
-
-public fn text(_ value: String) -> JsonValue {
-    return .Text(value: value)
-}
-
-public fn array(_ items: JsonValue[]) -> JsonValue {
-    return .Array(items: items)
-}
-
-public fn member(_ key: String, _ value: JsonValue) -> Member {
-    return Member { key: key, value: value }
-}
-
-public fn object(_ members: Member[]) -> JsonValue {
-    return .Object(members: members)
-}
-
-public fn asBool(_ value: JsonValue) -> Bool? {
-    return match value {
-        case .Bool(let b) => b
-        default           => none
-    }
 }
 
 // The number's digits; none for what is no number.
@@ -180,135 +118,6 @@ fn numberOrder(_ a: JsonValue, _ b: JsonValue) -> Int? {
     return x.compare(y)
 }
 
-/// The number, as the nearest F64: none for one past an F64's range, or
-/// for a value that is not a number.
-public fn asNumber(_ value: JsonValue) -> F64? {
-    return match value {
-        case .Number(let n) => n
-        case .BigNumber(let text) => {
-            if let n = text.toF64() {
-                return n.isFinite ? n : none
-            }
-
-            return none
-        }
-        default => none
-    }
-}
-
-/// The number, exactly, as an integer of the type: none for one with a
-/// fraction or that does not fit, as .NET's `JsonElement.TryGetInt64` has
-/// it.
-///
-/// ```sable
-/// let value = try! parse("[18446744073709551615, 2.5, 1e3]")
-/// assert(asInteger(element(value, 0)!, as: U64.self) == .max)
-/// assert(asInteger(element(value, 0)!, as: Int.self) == none)
-/// assert(asInteger(element(value, 1)!, as: Int.self) == none)
-/// assert(asInteger(element(value, 2)!, as: I16.self) == 1000)
-/// ```
-public fn asInteger<T: FixedWidthInteger>(_ value: JsonValue, as type: T.Type) -> T? {
-    var text = ""
-    match value {
-        case .Number(let n) => {
-            // Within 2^53 an integral F64 is the integer; past it, the
-            // number is its shortest form's.
-            if n.abs() <= 9007199254740992.0 {
-                return T.exactly(n)
-            }
-
-            text = formatNumber(n)
-        }
-        case .BigNumber(let written) => {
-            text = written
-        }
-        default => {
-            return none
-        }
-    }
-
-    let bytes = text.utf8Bytes()
-    return JsonDecimal(bytes, 0, bytes.count).integer(as: T.self)
-}
-
-/// The number, exactly, as a Decimal: none for one with more digits than a
-/// Decimal keeps, or past its range, as .NET's `JsonElement.TryGetDecimal`
-/// has it.
-///
-/// ```sable
-/// let value = try! parse("[0.1, 79228162514264337593543950335, 1e-40]")
-/// assert(asDecimal(element(value, 0)!) == Decimal(1, scale: 1))
-/// assert(asDecimal(element(value, 1)!) == .max)
-/// assert(asDecimal(element(value, 2)!) == none)
-/// ```
-public fn asDecimal(_ value: JsonValue) -> Decimal? {
-    let text = match value {
-        case .Number(let n)       => formatNumber(n)
-        case .BigNumber(let text) => text
-        default => {
-            return none
-        }
-    }
-
-    guard let parsed = try? Decimal.parse(text) else {
-        return none
-    }
-
-    // Exact only where nothing was rounded away.
-    let written = text.utf8Bytes()
-    let read = "\(parsed)".utf8Bytes()
-    return JsonDecimal(written, 0, written.count) == JsonDecimal(read, 0, read.count) ? parsed : none
-}
-
-public fn asText(_ value: JsonValue) -> String? {
-    return match value {
-        case .Text(let t) => t
-        default           => none
-    }
-}
-
-public fn isNull(_ value: JsonValue) -> Bool {
-    return match value {
-        case .Null => true
-        default    => false
-    }
-}
-
-public fn itemsOf(_ value: JsonValue) -> JsonValue[] {
-    return match value {
-        case .Array(let items) => items
-        default                => []
-    }
-}
-
-public fn membersOf(_ value: JsonValue) -> Member[] {
-    return match value {
-        case .Object(let members) => members
-        default                   => []
-    }
-}
-
-/// The value of the object's member of the key: of its last, if it has more
-/// than one (`ParseOptions.rejectDuplicateKeys`). None if it has none, or the
-/// value is no object.
-public fn field(_ value: JsonValue, _ key: String) -> JsonValue? {
-    match value {
-        case .Object(let members) => {
-            var i = members.count - 1
-            while i >= 0 {
-                if members[i].key == key {
-                    return members[i].value
-                }
-
-                i -= 1
-            }
-        }
-        default => { }
-    }
-
-    return none
-}
-
 // Where the last member of the key is.
 fn lastMember(_ members: Member[], _ key: String) -> Int? {
     var i = members.count - 1
@@ -323,28 +132,257 @@ fn lastMember(_ members: Member[], _ key: String) -> Int? {
     return none
 }
 
-public fn element(_ value: JsonValue, _ index: Int) -> JsonValue? {
-    let items = itemsOf(value)
-    if index < 0 || index >= items.count {
-        return none
+extension JsonValue {
+    // ---- Made of a number ----------------------------------------------------
+
+    /// The integer, exactly, as `parse` reads its digits: past 2^53, one that
+    /// no F64 is in its shortest form is a BigNumber.
+    ///
+    /// ```sable
+    /// assert(JsonValue.integer(.max).text() == "9223372036854775807")
+    /// assert(try! JsonValue.integer(9007199254740994) == .parse("9007199254740994"))
+    /// ```
+    public static fn integer(_ value: Int) -> JsonValue {
+        if value >= -9007199254740992 && value <= 9007199254740992 {
+            return .Number(value: value as F64)
+        }
+
+        let text = "\(value)".utf8Bytes()
+        return exactNumber(text, 0, text.count)
     }
 
-    return items[index]
-}
-
-public fn keysOf(_ value: JsonValue) -> String[] {
-    var keys: String[] = []
-    for m in membersOf(value) {
-        keys.append(m.key)
+    /// The decimal, exactly: one an F64 is not is a BigNumber.
+    ///
+    /// ```sable
+    /// let price = JsonValue.decimal(try! Decimal.parse("19.990000000000000001"))
+    /// assert(price.text() == "19.990000000000000001")
+    /// assert(JsonValue.decimal(Decimal(125, scale: 2)).text() == "1.25")
+    /// ```
+    public static fn decimal(_ value: Decimal) -> JsonValue {
+        let text = "\(value)".utf8Bytes()
+        return exactNumber(text, 0, text.count)
     }
 
-    return keys
-}
+    // ---- What it is ----------------------------------------------------------
 
-public fn countOf(_ value: JsonValue) -> Int {
-    return match value {
-        case .Array(let items)    => items.count
-        case .Object(let members) => members.count
-        default                   => 0
+    /// What the value is, as an error says it: "a string", "an object", …
+    public var kindName: String {
+        get {
+            return match self {
+                case .Null         => "null"
+                case .Bool(_)      => "a Bool"
+                case .Number(_)    => "a number"
+                case .BigNumber(_) => "a number"
+                case .Text(_)      => "a string"
+                case .Array(_)     => "an array"
+                case .Object(_)    => "an object"
+            }
+        }
+    }
+
+    public var isNull: Bool {
+        get {
+            if case .Null = self {
+                return true
+            }
+
+            return false
+        }
+    }
+
+    /// The Bool, if this is one.
+    public var bool: Bool? {
+        get {
+            if case .Bool(let value) = self {
+                return value
+            }
+
+            return none
+        }
+    }
+
+    /// The number, exactly, if this is one that is an integer and fits an
+    /// Int: `integer(as: Int.self)`.
+    public var int: Int? => integer(as: Int.self)
+
+    /// The number, exactly, as an integer of the type: none for one with a
+    /// fraction or that does not fit, as .NET's `JsonElement.TryGetInt64` has
+    /// it.
+    ///
+    /// ```sable
+    /// let value = try! JsonValue.parse("[18446744073709551615, 2.5, 1e3]")
+    /// assert(value[0]!.integer(as: U64.self) == .max && value[0]!.int == none)
+    /// assert(value[1]!.int == none)
+    /// assert(value[2]!.integer(as: I16.self) == 1000)
+    /// ```
+    public fn integer<T: FixedWidthInteger>(as type: T.Type) -> T? {
+        var text = ""
+        match self {
+            case .Number(let n) => {
+                // Within 2^53 an integral F64 is the integer; past it, the
+                // number is its shortest form's.
+                if n.abs() <= 9007199254740992.0 {
+                    return T.exactly(n)
+                }
+
+                text = formatNumber(n)
+            }
+            case .BigNumber(let written) => {
+                text = written
+            }
+            default => {
+                return none
+            }
+        }
+
+        let bytes = text.utf8Bytes()
+        return JsonDecimal(bytes, 0, bytes.count).integer(as: T.self)
+    }
+
+    /// The number, integer or not, as the nearest F64: none for one past an
+    /// F64's range, or for a value that is not a number.
+    public var float: F64? {
+        get {
+            return match self {
+                case .Number(let n) => n
+                case .BigNumber(let text) => {
+                    if let n = text.toF64() {
+                        return n.isFinite ? n : none
+                    }
+
+                    return none
+                }
+                default => none
+            }
+        }
+    }
+
+    /// The number, exactly, as a Decimal: none for one with more digits than a
+    /// Decimal keeps, or past its range, as .NET's `JsonElement.TryGetDecimal`
+    /// has it.
+    ///
+    /// ```sable
+    /// let value = try! JsonValue.parse("[0.1, 79228162514264337593543950335, 1e-40]")
+    /// assert(value[0]!.decimal == Decimal(1, scale: 1))
+    /// assert(value[1]!.decimal == .max)
+    /// assert(value[2]!.decimal == none)
+    /// ```
+    public var decimal: Decimal? {
+        get {
+            let text = match self {
+                case .Number(let n)       => formatNumber(n)
+                case .BigNumber(let text) => text
+                default => {
+                    return none
+                }
+            }
+
+            guard let parsed = try? Decimal.parse(text) else {
+                return none
+            }
+
+            // Exact only where nothing was rounded away.
+            let written = text.utf8Bytes()
+            let read = "\(parsed)".utf8Bytes()
+            return JsonDecimal(written, 0, written.count) == JsonDecimal(read, 0, read.count) ? parsed : none
+        }
+    }
+
+    /// The text of a string, if this is one; `text()` is any value's JSON.
+    public var string: String? {
+        get {
+            if case .Text(let value) = self {
+                return value
+            }
+
+            return none
+        }
+    }
+
+    // ---- Its parts -----------------------------------------------------------
+
+    /// The elements, if this is an array.
+    public var items: JsonValue[]? {
+        get {
+            if case .Array(let items) = self {
+                return items
+            }
+
+            return none
+        }
+    }
+
+    /// The members, if this is an object, in the order they were written; a
+    /// key it repeats is there each time.
+    public var members: Member[]? {
+        get {
+            if case .Object(let members) = self {
+                return members
+            }
+
+            return none
+        }
+    }
+
+    /// The keys of an object's members, in their order; none of anything
+    /// else.
+    public var keys: String[] {
+        get {
+            var keys: String[] = []
+            for m in members ?? [] {
+                keys.append(m.key)
+            }
+
+            return keys
+        }
+    }
+
+    /// How many elements or members it has: 0 for any other value.
+    public var count: Int {
+        get {
+            return match self {
+                case .Array(let items)    => items.count
+                case .Object(let members) => members.count
+                default                   => 0
+            }
+        }
+    }
+
+    /// The value of the object's member of the key: of its last, if it has
+    /// more than one (`ParseOptions.rejectDuplicateKeys`). None if it has
+    /// none, or this is no object.
+    ///
+    /// ```sable
+    /// let value = try! JsonValue.parse("{\"a\": {\"b\": [true]}}")
+    /// assert(value["a"]!["b"]![0]!.bool == true)
+    /// assert(value["b"] == none)
+    /// ```
+    public subscript(key: String) -> JsonValue? {
+        get {
+            // The loop is here and not 'lastMember', which costs a retain.
+            if case .Object(let members) = self {
+                var i = members.count - 1
+                while i >= 0 {
+                    if members[i].key == key {
+                        return members[i].value
+                    }
+
+                    i -= 1
+                }
+            }
+
+            return none
+        }
+    }
+
+    /// The array's element: none past its end, or if this is no array.
+    public subscript(index: Int) -> JsonValue? {
+        get {
+            if case .Array(let items) = self {
+                return index < 0 || index >= items.count ? none : items[index]
+            }
+
+            return none
+        }
     }
 }

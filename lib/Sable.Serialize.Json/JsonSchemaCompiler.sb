@@ -23,7 +23,7 @@ struct SchemaRegistry {
 
     // The document added, under its URI and its own '$id'.
     mutating fn add(_ document: JsonValue, uri: String, place: String) {
-        let base = withoutFragment(resolveUri(uri, field(document, "$id").flatMap(asText) ?? ""))
+        let base = withoutFragment(resolveUri(uri, document["$id"]?.string ?? ""))
         let target = SchemaTarget { schema: document, base: uri, place: place }
         resources[base] = target
         if base != uri {
@@ -40,32 +40,32 @@ struct SchemaRegistry {
         }
 
         var base = target.base
-        if let id = field(target.schema, "$id").flatMap(asText) {
+        if let id = target.schema["$id"]?.string {
             base = withoutFragment(resolveUri(base, id))
             if resources[base] == none {
                 resources[base] = target
             }
         }
 
-        if let anchor = field(target.schema, "$anchor").flatMap(asText) {
+        if let anchor = target.schema["$anchor"]?.string {
             anchors[base + "#" + anchor] = target
         }
 
-        if let anchor = field(target.schema, "$dynamicAnchor").flatMap(asText) {
+        if let anchor = target.schema["$dynamicAnchor"]?.string {
             anchors[base + "#" + anchor] = target
             dynamicAnchors[base + "#" + anchor] = true
         }
 
-        for m in withoutRepeated(membersOf(target.schema)) {
+        for m in withoutRepeated(target.schema.members ?? []) {
             let at = target.place + "/" + m.key
             if isSubschemaKeyword(m.key) {
                 scan(SchemaTarget { schema: m.value, base: base, place: at })
             } else if isSubschemaArrayKeyword(m.key) {
-                for (i, item) in itemsOf(m.value).enumerated() {
+                for (i, item) in (m.value.items ?? []).enumerated() {
                     scan(SchemaTarget { schema: item, base: base, place: at + "/\(i)" })
                 }
             } else if isSubschemaMapKeyword(m.key) {
-                for entry in withoutRepeated(membersOf(m.value)) {
+                for entry in withoutRepeated(m.value.members ?? []) {
                     scan(SchemaTarget { schema: entry.value, base: base, place: at + "/" + escapePointerToken(entry.key) })
                 }
             }
@@ -95,7 +95,7 @@ struct SchemaRegistry {
             }
 
             var inner = at.base
-            if let id = field(at.schema, "$id").flatMap(asText) {
+            if let id = at.schema["$id"]?.string {
                 inner = withoutFragment(resolveUri(inner, id))
             }
 
@@ -167,8 +167,8 @@ struct SchemaCompiler {
             registry.add(document, uri: uri, place: uri + "#")
         }
 
-        if let meta = field(schema, "$schema").flatMap(asText) {
-            if let vocabularies = registry.find(meta, schemaRootUri).flatMap((m) => field(m.schema, "$vocabulary")) {
+        if let meta = schema["$schema"]?.string {
+            if let vocabularies = registry.find(meta, schemaRootUri).flatMap((m) => m.schema["$vocabulary"]) {
                 try readVocabularies(vocabularies)
             }
         }
@@ -241,11 +241,11 @@ struct SchemaCompiler {
     // applied (§8.1.2).
     mutating fn readVocabularies(_ vocabularies: JsonValue) throws(JsonSchemaError) {
         validates = false
-        for m in membersOf(vocabularies) {
+        for m in vocabularies.members ?? [] {
             let name = m.key.trimmingPrefix("https://").trimmingPrefix(schemaDialect + "vocab/").toString()
             if name == "validation" {
                 validates = true
-            } else if asBool(m.value) == true && !["core", "applicator", "unevaluated", "meta-data", "format-annotation", "content"].contains(name) {
+            } else if m.value.bool == true && !["core", "applicator", "unevaluated", "meta-data", "format-annotation", "content"].contains(name) {
                 throw JsonSchemaError(location: "/$schema", reason: "the vocabulary '\(m.key)', which it requires, is not known")
             }
         }
@@ -264,7 +264,7 @@ struct SchemaCompiler {
                 node.isFalse = !holds
             }
             default => {
-                throw JsonSchemaError(location: target.place, reason: "a schema is an object or a boolean, not \(kindOf(target.schema))")
+                throw JsonSchemaError(location: target.place, reason: "a schema is an object or a boolean, not \(schemaTypeName(target.schema))")
             }
         }
 
@@ -292,14 +292,14 @@ struct SchemaCompiler {
 
     mutating fn fill(_ index: Int, _ target: SchemaTarget) throws(JsonSchemaError) {
         var base = target.base
-        if let id = field(target.schema, "$id").flatMap(asText) {
+        if let id = target.schema["$id"]?.string {
             base = withoutFragment(resolveUri(base, id))
         }
 
         var rules: SchemaRule[] = []
         var items: SchemaRule? = none
         var properties: SchemaRule? = none
-        for m in withoutRepeated(membersOf(target.schema)) {
+        for m in withoutRepeated(target.schema.members ?? []) {
             let place = SchemaKeywordPlace { key: m.key, value: m.value, schema: target.schema, base: base, at: target.place + "/" + escapePointerToken(m.key), of: target.place }
             guard let check = try check(place) else {
                 continue
@@ -403,7 +403,7 @@ struct SchemaCompiler {
                     throw k.error("must be a schema, not array: 'prefixItems' is what draft 2020-12 has for one for each element")
                 }
 
-                return .Items(node: try node(k.target), start: itemsOf(field(k.schema, "prefixItems") ?? JsonValue.Null).count)
+                return .Items(node: try node(k.target), start: (k.schema["prefixItems"]?.items ?? []).count)
             }
             case "contains" => {
                 return try contains(k)
@@ -632,7 +632,7 @@ struct SchemaCompiler {
     }
 
     fn typeBits(_ k: SchemaKeywordPlace) throws(JsonSchemaError) -> Int {
-        let names = asText(k.value).map { [$0] } ?? (try k.strings(k.value, k.at))
+        let names = k.value.string.map { [$0] } ?? (try k.strings(k.value, k.at))
         var bits = 0
         for name in names {
             guard let bit = schemaTypeBit(name) else {
@@ -689,7 +689,7 @@ struct SchemaKeywordPlace {
 
     // The keyword beside it, where the schema has it.
     fn sibling(_ key: String) -> SchemaKeywordPlace? {
-        guard let other = field(schema, key) else {
+        guard let other = schema[key] else {
             return none
         }
 
@@ -701,11 +701,11 @@ struct SchemaKeywordPlace {
     }
 
     fn mismatch(_ wanted: String) -> JsonSchemaError {
-        return error("must be \(wanted), not \(kindOf(value))")
+        return error("must be \(wanted), not \(schemaTypeName(value))")
     }
 
     fn string() throws(JsonSchemaError) -> String {
-        guard let text = asText(value) else {
+        guard let text = value.string else {
             throw mismatch("a string")
         }
 
@@ -713,7 +713,7 @@ struct SchemaKeywordPlace {
     }
 
     fn boolean() throws(JsonSchemaError) -> Bool {
-        guard let holds = asBool(value) else {
+        guard let holds = value.bool else {
             throw mismatch("a boolean")
         }
 
@@ -721,7 +721,7 @@ struct SchemaKeywordPlace {
     }
 
     fn requireNumber() throws(JsonSchemaError) {
-        if kindOf(value) != "number" {
+        if schemaTypeName(value) != "number" {
             throw mismatch("a number")
         }
     }
@@ -734,7 +734,7 @@ struct SchemaKeywordPlace {
             throw error("must be a whole number, 0 or more, not \(numberShown(value))")
         }
 
-        return asNumber(value) ?? F64.infinity
+        return value.float ?? F64.infinity
     }
 
     fn list() throws(JsonSchemaError) -> JsonValue[] {
@@ -742,7 +742,7 @@ struct SchemaKeywordPlace {
             throw mismatch("an array")
         }
 
-        return itemsOf(value)
+        return value.items ?? []
     }
 
     fn entries() throws(JsonSchemaError) -> Member[] {
@@ -750,19 +750,19 @@ struct SchemaKeywordPlace {
             throw mismatch("an object")
         }
 
-        return withoutRepeated(membersOf(value))
+        return withoutRepeated(value.members ?? [])
     }
 
     // An array of strings, the value or in it.
     fn strings(_ value: JsonValue, _ place: String) throws(JsonSchemaError) -> String[] {
         if !isArray(value) {
-            throw JsonSchemaError(location: place, reason: "must be an array of strings, not \(kindOf(value))")
+            throw JsonSchemaError(location: place, reason: "must be an array of strings, not \(schemaTypeName(value))")
         }
 
         var all: String[] = []
-        for item in itemsOf(value) {
-            guard let text = asText(item) else {
-                throw JsonSchemaError(location: place, reason: "must be an array of strings, not with \(kindOf(item))")
+        for item in value.items ?? [] {
+            guard let text = item.string else {
+                throw JsonSchemaError(location: place, reason: "must be an array of strings, not with \(schemaTypeName(item))")
             }
 
             all.append(text)

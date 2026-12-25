@@ -3045,3 +3045,61 @@ fn aRequestUnderWayThatAGoawayRefusesIsSentAgain(_ what: String) async throws {
     await server.value
     listener.close()
 }
+
+// A server that takes one request at a time holds the first and says that it
+// answers no other: the second, which waits for a stream, goes to a new
+// connection while the first is still held.
+@test(timeout: .seconds(60))
+fn aRequestThatWaitsForAStreamGoesToANewConnectionAtAGoaway() async throws {
+    let pki = TestPki()
+    var options = QuicListenerOptions(tls: pki.serverOptions(["h3"]))
+    options.connection.maxInboundUnidirectionalStreams = 3
+    options.connection.maxInboundBidirectionalStreams = 1
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
+    let first = Promise<Bool, Never>()
+    let leave = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let server = Task.spawn {
+        do {
+            let connection = try await listener.accept()
+            let control = try await opensControl(connection)
+            guard let (kept, others) = await nextRequest(connection) else {
+                return
+            }
+
+            first.succeed(true)
+            _ = await leave.value()
+            try await control.write(Http3Frame.goaway(id: kept.id + 4).encoded())
+            let another = try await listener.accept()
+            let itsControl = try await opensControl(another)
+            guard let (second, itsOthers) = await nextRequest(another) else {
+                return
+            }
+
+            try await second.write(frames([Http3Frame(Http3Frame.headers, payload: statusSection("200")), Http3Frame(Http3Frame.data, payload: "second".utf8Bytes())]))
+            second.finishWriting()
+            _ = await gate.value()
+            try await kept.write(frames([Http3Frame(Http3Frame.headers, payload: statusSection("200")), Http3Frame(Http3Frame.data, payload: "first".utf8Bytes())]))
+            kept.finishWriting()
+            while (try? await connection.acceptStream()) != none { }
+            _ = others.count + itsControl.id + itsOthers.count
+        } catch { }
+    }
+
+    let connections = http3Handler(pki)
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(listener.localAddress.port)/"
+    let before = Task.spawn { (try? await client.send(http3Request(.get, url)).body.text()) ?? "none" }
+    _ = await first.value()
+    let after = Task.spawn { (try? await client.send(http3Request(.get, url)).body.text()) ?? "none" }
+    // Most often it waits by now; one that does not goes to a new connection
+    // all the same.
+    await Task.settle()
+    leave.succeed(true)
+    expect(await after.value == "second")
+    gate.succeed(true)
+    expect(await before.value == "first")
+    connections.closeConnections()
+    await server.value
+    listener.close()
+}

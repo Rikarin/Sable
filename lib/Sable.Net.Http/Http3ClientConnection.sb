@@ -162,6 +162,10 @@ final class Http3ClientConnection {
     let maxPushes: Int
     let state: Mutex<Http3State>
 
+    /// Whether the server sent GOAWAY: what a request that waits for a stream
+    /// asks with QUIC's lock held, so not under the state's.
+    let isGoingAway: Atomic<Bool> = Atomic(false)
+
     init(_ quic: QuicConnection, control: QuicStream, encoder: QuicStream, decoder: QuicStream, maxFieldSectionSize: Int, maxPushes: Int, sendsEarly: Bool) {
         self.quic = quic
         self.sendsEarly = sendsEarly
@@ -740,6 +744,11 @@ final class Http3ClientConnection {
                 for stream in refused {
                     giveUp(stream)
                 }
+
+                // Those that wait for a stream go to another connection now,
+                // not once a stream of this one is over.
+                isGoingAway.store(true)
+                quic.recheck()
             }
         }
     }
@@ -950,7 +959,9 @@ final class Http3ClientConnection {
                 try await quic.waitForHandshake()
             }
 
-            return try await quic.openStream(bidirectional: true)
+            if let stream = try await quic.openStream(bidirectional: true, unless: { isGoingAway.load() }) {
+                return stream
+            }
         } catch {
             if case .Application(let code, _, let byPeer) = error, !byPeer && code != Http3ErrorCode.noError.code {
                 throw .of(error)
@@ -958,6 +969,8 @@ final class Http3ClientConnection {
 
             throw .Http3(.requestRejected, "the connection ended before the request was sent: \(error.description())")
         }
+
+        throw .Http3(.requestRejected, "the server is ending the connection")
     }
 
     /// The new stream one of a request's that a GOAWAY may end, until it is

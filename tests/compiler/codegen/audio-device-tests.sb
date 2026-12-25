@@ -6,7 +6,7 @@
 // heard, and what the stand-in does depends on no clock.
 //
 // A microphone whose frames are numbered: more of them than the ring has room
-// for are recorded (#1803).
+// for are recorded (#1803), and fewer where the device goes first.
 //--- record.sb
 module Record
 
@@ -22,10 +22,17 @@ fn main() throws {
 
     print("recorded \(sound.frameCount), in order: \(rising), still recording: \(input.isRecording)")
     input.close()
+
+    // One that is gone after 1440 frames, all of which the ring holds.
+    let short = try AudioInput(sampleRate: 8000, channels: 1, bufferFrames: 2000)
+    print("recorded \(short.record(frames: 5000).frameCount), still recording: \(short.isRecording)")
+    print("recorded \(short.record(frames: 1).frameCount)")
+    short.close()
 }
 
 //--- asound.c
-// The calls runtime/audio.c makes of ALSA.
+// The calls runtime/audio.c makes of ALSA. A microphone at 8000 a second is
+// gone after 1440 frames.
 #include <stdlib.h>
 
 typedef struct {
@@ -48,6 +55,10 @@ int snd_pcm_set_params(void *pcm, int format, int access, unsigned channels, uns
 
 long snd_pcm_readi(void *pcm, void *into, unsigned long frames) {
     Pcm *in = pcm;
+    if (in->rate == 8000 && in->frames >= 1440) {
+        return -19;
+    }
+
     for (unsigned long i = 0; i < frames; i++, in->frames++) {
         for (int c = 0; c < in->channels; c++) {
             ((float *)into)[i * in->channels + c] = (float)in->frames / 16777216;
@@ -79,3 +90,534 @@ $ clang -w -shared -fPIC asound.c -o libasound.so.2
 sable build record.sb -o record | -
 env LD_LIBRARY_PATH={case}
 $ ./record
+//=== a-device-that-goes-ends-its-stream
+//@ steps: device.steps
+//@ requires: clang
+// The runtime's part of it (runtime/audio.c) on every system, on a stand-in
+// for the calls of its own system: WASAPI, Audio Queue Services or ALSA. The
+// device goes at each of them in turn, and what waits for it ends (#1804).
+//--- device.c
+// runtime/audio.c, which is included, driving a device that is not there: the
+// system's calls it looks up are the ones below. Nothing here waits for a
+// time: a device plays or records as it is asked, and goes when it is told to.
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// What the runtime's other parts give audio.c.
+void sable_time_sleep(int64_t nanoseconds);
+static bool thread_start_sized(void (*run)(void *argument), void *argument, size_t stack);
+static void thread_set_name(const char *name) {
+    (void)name;
+}
+static bool thread_set_priority(int priority) {
+    (void)priority;
+    return true;
+}
+
+// The device: which of the calls below, counted from 0, fails once 'goes'
+// buffers have gone through it (-1 for never); how many frames it gave; how
+// many of those played were sound rather than silence, and how many were still
+// to be played as it was stopped.
+static int failing;
+static int goes = -1;
+static int64_t passed, given, heard, lost;
+
+static bool gone(int call) {
+    return goes >= 0 && passed >= goes && call == failing;
+}
+
+// The frames handed to the device and not yet played, one channel of them.
+static float held[1 << 16];
+static int64_t held_count;
+
+static void hold(const float *samples, int64_t frames) {
+    memcpy(held + held_count, samples, (size_t)frames * sizeof(float));
+    held_count += frames;
+}
+
+static int64_t sounding(int64_t frames) {
+    int64_t sound = 0;
+    for (int64_t i = 0; i < frames; i++) {
+        sound += held[i] != 0;
+    }
+
+    return sound;
+}
+
+static void play(int64_t frames) {
+    frames = frames < held_count ? frames : held_count;
+    heard += sounding(frames);
+    held_count -= frames;
+    memmove(held, held + frames, (size_t)held_count * sizeof(float));
+}
+
+static void stop(void) {
+    lost += sounding(held_count);
+    held_count = 0;
+}
+
+#if defined(_WIN32)
+#include <windows.h>
+
+static HMODULE device_library(const wchar_t *name, HANDLE file, DWORD flags);
+static FARPROC device_call(HMODULE library, const char *name);
+#define LoadLibraryExW device_library
+#define GetProcAddress device_call
+#include "runtime/audio.c"
+#undef LoadLibraryExW
+#undef GetProcAddress
+
+enum { RECORDING_CALLS = 3, PLAYING_CALLS = 3, PACKET = 100, ROOM = 2400 };
+
+// AUDCLNT_E_DEVICE_INVALIDATED, and AUDCLNT_E_BUFFER_ERROR, which passes.
+#define GONE ((HRESULT)0x88890004)
+#define LATER ((HRESULT)0x88890018)
+
+static HANDLE signal_event;
+static int calls;
+static float device_buffer[ROOM];
+
+static ULONG STDMETHODCALLTYPE released(void *self) {
+    return 0;
+}
+
+static HRESULT STDMETHODCALLTYPE next_packet(IAudioCaptureClient *self, UINT32 *frames) {
+    SetEvent(signal_event);
+    *frames = PACKET;
+    return gone(0) ? GONE : S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE take_packet(IAudioCaptureClient *self, BYTE **data, UINT32 *frames, DWORD *flags, UINT64 *at, UINT64 *time) {
+    if (gone(1)) {
+        return GONE;
+    }
+
+    if (calls++ % 3 == 0) {
+        return LATER;
+    }
+
+    *data = (BYTE *)device_buffer;
+    *frames = PACKET;
+    *flags = 0;
+    given += PACKET;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE leave_packet(IAudioCaptureClient *self, UINT32 frames) {
+    passed++;
+    return gone(2) ? GONE : S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE padding_now(IAudioClient *self, UINT32 *frames) {
+    SetEvent(signal_event);
+    play(480);
+    *frames = (UINT32)held_count;
+    return gone(0) ? GONE : S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE take_room(IAudioRenderClient *self, UINT32 frames, BYTE **data) {
+    if (gone(1)) {
+        return GONE;
+    }
+
+    *data = (BYTE *)device_buffer;
+    return calls++ % 3 == 0 ? LATER : S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE leave_room(IAudioRenderClient *self, UINT32 frames, DWORD flags) {
+    hold(device_buffer, frames);
+    passed++;
+    return gone(2) ? GONE : S_OK;
+}
+
+static IAudioCaptureClientVtbl capture_calls = {
+    .Release = (void *)released, .GetNextPacketSize = next_packet, .GetBuffer = take_packet, .ReleaseBuffer = leave_packet,
+};
+static IAudioCaptureClient capture_client = { &capture_calls };
+static IAudioRenderClientVtbl render_calls = { .Release = (void *)released, .GetBuffer = take_room, .ReleaseBuffer = leave_room };
+static IAudioRenderClient render_client = { &render_calls };
+
+static HRESULT STDMETHODCALLTYPE initialize(IAudioClient *self, AUDCLNT_SHAREMODE mode, DWORD flags, REFERENCE_TIME length, REFERENCE_TIME period, const WAVEFORMATEX *format, const GUID *session) {
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE buffer_size(IAudioClient *self, UINT32 *frames) {
+    *frames = ROOM;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE set_event(IAudioClient *self, HANDLE event) {
+    signal_event = event;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE get_service(IAudioClient *self, REFIID id, void **made) {
+    *made = memcmp(id, &audio_iid_capture, sizeof(GUID)) == 0 ? (void *)&capture_client : (void *)&render_client;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE start_client(IAudioClient *self) {
+    SetEvent(signal_event);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE stop_client(IAudioClient *self) {
+    stop();
+    return S_OK;
+}
+
+static IAudioClientVtbl client_calls = {
+    .Release = (void *)released, .Initialize = initialize, .GetBufferSize = buffer_size, .GetCurrentPadding = padding_now,
+    .Start = start_client, .Stop = stop_client, .SetEventHandle = set_event, .GetService = get_service,
+};
+static IAudioClient client = { &client_calls };
+
+static HRESULT STDMETHODCALLTYPE activate(IMMDevice *self, REFIID id, DWORD context, PROPVARIANT *parameters, void **made) {
+    *made = &client;
+    return S_OK;
+}
+
+static IMMDeviceVtbl device_calls = { .Release = (void *)released, .Activate = activate };
+static IMMDevice device = { &device_calls };
+
+static HRESULT STDMETHODCALLTYPE default_device(IMMDeviceEnumerator *self, EDataFlow flow, ERole role, IMMDevice **made) {
+    *made = &device;
+    return S_OK;
+}
+
+static IMMDeviceEnumeratorVtbl enumerator_calls = { .Release = (void *)released, .GetDefaultAudioEndpoint = default_device };
+static IMMDeviceEnumerator enumerator = { &enumerator_calls };
+
+static HRESULT WINAPI com_initialize(LPVOID reserved, DWORD flags) {
+    return S_OK;
+}
+
+static void WINAPI com_uninitialize(void) {}
+
+static HRESULT WINAPI com_create(REFCLSID class, LPUNKNOWN outer, DWORD context, REFIID id, LPVOID *made) {
+    *made = &enumerator;
+    return S_OK;
+}
+
+static HMODULE device_library(const wchar_t *name, HANDLE file, DWORD flags) {
+    return GetModuleHandleW(NULL);
+}
+
+static FARPROC device_call(HMODULE library, const char *name) {
+    return strcmp(name, "CoInitializeEx") == 0 ? (FARPROC)com_initialize
+           : strcmp(name, "CoUninitialize") == 0 ? (FARPROC)com_uninitialize : (FARPROC)com_create;
+}
+
+void sable_time_sleep(int64_t nanoseconds) {
+    Sleep(1);
+}
+
+typedef struct {
+    void (*run)(void *);
+    void *argument;
+} Started;
+
+static DWORD WINAPI started(LPVOID argument) {
+    Started it = *(Started *)argument;
+    free(argument);
+    it.run(it.argument);
+    return 0;
+}
+
+static bool thread_start_sized(void (*run)(void *argument), void *argument, size_t stack) {
+    Started *it = malloc(sizeof *it);
+    *it = (Started){ run, argument };
+    HANDLE thread = CreateThread(NULL, stack, started, it, 0, NULL);
+    return thread != NULL && CloseHandle(thread);
+}
+
+#else
+#include <dlfcn.h>
+#include <pthread.h>
+#include <time.h>
+
+static void *device_library(const char *name, int flags);
+static void *device_call(void *library, const char *name);
+#define dlopen device_library
+#define dlsym device_call
+#include "runtime/audio.c"
+#undef dlopen
+#undef dlsym
+
+void sable_time_sleep(int64_t nanoseconds) {
+    nanosleep(&(struct timespec){ .tv_nsec = (long)nanoseconds }, NULL);
+}
+
+typedef struct {
+    void (*run)(void *);
+    void *argument;
+} Started;
+
+static void *started(void *argument) {
+    Started it = *(Started *)argument;
+    free(argument);
+    it.run(it.argument);
+    return NULL;
+}
+
+static bool thread_start_sized(void (*run)(void *argument), void *argument, size_t stack) {
+    Started *it = malloc(sizeof *it);
+    *it = (Started){ run, argument };
+    pthread_t thread;
+    return pthread_create(&thread, NULL, started, it) == 0 && pthread_detach(thread) == 0;
+}
+
+static void *device_library(const char *name, int flags) {
+    return &failing;
+}
+
+#if defined(__APPLE__)
+enum { RECORDING_CALLS = 2, PLAYING_CALLS = 2, PACKET = AUDIO_QUEUE_FRAMES };
+
+// The one queue there is at a time: its buffers in the order they were given,
+// gone through by a thread of its own from its start to its stop. Failing the
+// first way it takes no buffer back; the second, it says that it stopped.
+static AudioQueueCallback playing;
+static AudioQueueInputCallback taking;
+static AudioQueueListener listener;
+static void *listener_user, *queue_user;
+static AudioQueueBufferRecord *line[8];
+static int line_count;
+static int queue_runs;
+static pthread_t queue_thread;
+
+static void *queue_main(void *unused) {
+    while (__atomic_load_n(&queue_runs, __ATOMIC_ACQUIRE) != 0 && line_count > 0) {
+        AudioQueueBufferRecord *buffer = line[0];
+        memmove(line, line + 1, (size_t)--line_count * sizeof *line);
+        if (gone(1)) {
+            __atomic_store_n(&queue_runs, 0, __ATOMIC_RELEASE);
+            listener(listener_user, &failing, AUDIO_QUEUE_IS_RUNNING);
+            break;
+        }
+
+        passed++;
+        if (taking != NULL) {
+            buffer->size = PACKET * sizeof(float);
+            memset(buffer->data, 0, buffer->size);
+            given += PACKET;
+            taking(queue_user, &failing, buffer, NULL, 0, NULL);
+        } else {
+            play(PACKET);
+            playing(queue_user, &failing, buffer);
+        }
+    }
+
+    return NULL;
+}
+
+static int queue_create(const AudioDescription *description, AudioQueueCallback callback, void *user, void *loop, void *mode, uint32_t flags, void **made) {
+    playing = callback;
+    taking = NULL;
+    queue_user = user;
+    line_count = 0;
+    *made = &failing;
+    return 0;
+}
+
+static int queue_create_input(const AudioDescription *description, AudioQueueInputCallback callback, void *user, void *loop, void *mode, uint32_t flags, void **made) {
+    queue_create(description, NULL, user, loop, mode, flags, made);
+    taking = callback;
+    return 0;
+}
+
+static int queue_allocate(void *queue, uint32_t size, AudioQueueBufferRecord **made) {
+    *made = calloc(1, sizeof **made);
+    (*made)->data = calloc(1, size);
+    (*made)->capacity = size;
+    return 0;
+}
+
+static int queue_enqueue(void *queue, void *buffer, uint32_t count, const void *descriptions) {
+    if (gone(0)) {
+        __atomic_store_n(&queue_runs, 0, __ATOMIC_RELEASE);
+        return -66681;
+    }
+
+    line[line_count++] = buffer;
+    if (taking == NULL) {
+        hold(((AudioQueueBufferRecord *)buffer)->data, PACKET);
+    }
+
+    return 0;
+}
+
+static int queue_start(void *queue, const void *time) {
+    __atomic_store_n(&queue_runs, 1, __ATOMIC_RELEASE);
+    pthread_create(&queue_thread, NULL, queue_main, NULL);
+    return 0;
+}
+
+static int queue_stop(void *queue, unsigned char now) {
+    __atomic_store_n(&queue_runs, 0, __ATOMIC_RELEASE);
+    pthread_join(queue_thread, NULL);
+    stop();
+    return 0;
+}
+
+static int queue_dispose(void *queue, unsigned char now) {
+    return 0;
+}
+
+static int queue_listen(void *queue, uint32_t property, AudioQueueListener called, void *user) {
+    listener = called;
+    listener_user = user;
+    return 0;
+}
+
+static int queue_property(void *queue, uint32_t property, void *into, uint32_t *size) {
+    *(uint32_t *)into = (uint32_t)__atomic_load_n(&queue_runs, __ATOMIC_ACQUIRE);
+    return 0;
+}
+
+static void *device_call(void *library, const char *name) {
+    static const struct {
+        const char *name;
+        void *call;
+    } all[] = {
+        { "AudioQueueNewOutput", queue_create },     { "AudioQueueNewInput", queue_create_input },
+        { "AudioQueueAllocateBuffer", queue_allocate }, { "AudioQueueEnqueueBuffer", queue_enqueue },
+        { "AudioQueueStart", queue_start },          { "AudioQueueStop", queue_stop },
+        { "AudioQueueDispose", queue_dispose },      { "AudioQueueAddPropertyListener", queue_listen },
+        { "AudioQueueGetProperty", queue_property },
+    };
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) {
+        if (strcmp(all[i].name, name) == 0) {
+            return all[i].call;
+        }
+    }
+
+    return NULL;
+}
+
+#else
+enum { RECORDING_CALLS = 1, PLAYING_CALLS = 1, PACKET = AUDIO_ALSA_FRAMES, ROOM = 4800 };
+
+// A buffer of ROOM frames, played as far as another write needs room in it.
+static int pcm_open(void **pcm, const char *name, int stream, int mode) {
+    *pcm = &failing;
+    return 0;
+}
+
+static int pcm_set_params(void *pcm, int format, int access, unsigned channels, unsigned rate, int resample, unsigned latency) {
+    return 0;
+}
+
+static long pcm_write(void *pcm, const void *from, unsigned long frames) {
+    if (gone(0)) {
+        return -19;
+    }
+
+    if (held_count + (long)frames > ROOM) {
+        play(held_count + (long)frames - ROOM);
+    }
+
+    hold(from, (long)frames);
+    passed++;
+    return (long)frames;
+}
+
+static long pcm_read(void *pcm, void *into, unsigned long frames) {
+    if (gone(0)) {
+        return -19;
+    }
+
+    memset(into, 0, frames * sizeof(float));
+    given += (int64_t)frames;
+    passed++;
+    return (long)frames;
+}
+
+static int pcm_recover(void *pcm, int error, int silent) {
+    return error;
+}
+
+static int pcm_delay(void *pcm, long *frames) {
+    *frames = held_count;
+    return 0;
+}
+
+static int pcm_drop(void *pcm) {
+    stop();
+    return 0;
+}
+
+static int pcm_close(void *pcm) {
+    return 0;
+}
+
+static void *device_call(void *library, const char *name) {
+    static const struct {
+        const char *name;
+        void *call;
+    } all[] = {
+        { "snd_pcm_open", pcm_open },   { "snd_pcm_set_params", pcm_set_params }, { "snd_pcm_writei", pcm_write },
+        { "snd_pcm_readi", pcm_read },  { "snd_pcm_recover", pcm_recover },       { "snd_pcm_delay", pcm_delay },
+        { "snd_pcm_drop", pcm_drop },   { "snd_pcm_close", pcm_close },
+    };
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) {
+        if (strcmp(all[i].name, name) == 0) {
+            return all[i].call;
+        }
+    }
+
+    return NULL;
+}
+#endif
+#endif
+
+
+static void start_over(int call, int after) {
+    failing = call;
+    goes = after;
+    passed = given = heard = lost = 0;
+}
+
+int main(void) {
+    static float sound[50000], back[50000];
+    for (int i = 0; i < 50000; i++) {
+        sound[i] = 0.5f;
+    }
+
+    // The device goes while it records: a wait for more than it gave ends,
+    // what it gave is there, and the stream says that it does not run.
+    bool right = true;
+    for (int call = 0; call < RECORDING_CALLS; call++) {
+        start_over(call, 10);
+        int64_t input = sable_audio_input_open(48000, 1, 100000);
+        right = right && input > 0 && !sable_audio_input_wait(input, 90000) && !sable_audio_running(input) && given == 10 * PACKET
+                && sable_audio_input_available(input) == given && sable_audio_input_read(input, back, 50000) == given;
+        sable_audio_output_close(input);
+    }
+
+    printf("a device gone as it records: %s\n", right ? "right" : "WRONG");
+    fflush(stdout);
+
+    // As it plays: neither a write of more than the ring holds nor a wait for
+    // the end lasts.
+    right = true;
+    for (int call = 0; call < PLAYING_CALLS; call++) {
+        start_over(call, 10);
+        int64_t output = sable_audio_output_open(48000, 1, 1000);
+        right = right && output > 0;
+        sable_audio_output_write(output, sound, 50000);
+        sable_audio_output_drain(output);
+        right = right && !sable_audio_running(output);
+        sable_audio_output_close(output);
+    }
+
+    printf("a device gone as it plays: %s\n", right ? "right" : "WRONG");
+    return 0;
+}
+
+//--- device.steps
+$ clang -w -I{root} device.c -o device | -
+$ ./device

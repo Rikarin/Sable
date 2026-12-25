@@ -513,3 +513,65 @@ fn requestsThatWaitForAConnectionHaveItInTheOrderTheyCame() async throws {
 
     expect(order == (1..<300).toArray().filter { $0 % 3 != 1 }, "\(order)")
 }
+
+// ---- First requests to a server without HTTP/2 (#3468) -----------------------------
+
+/// A server's end of a connection under TLS, HTTP/1.1 alone, and the first
+/// request on it read.
+fn greeted(_ tcp: TcpStream, _ options: TlsServerOptions) async throws -> TlsStream<TcpStream> {
+    let secured = try await TlsStream.accept(tcp, options: options)
+    _ = try await Http1Reader(secured).readRequestHead()
+    return secured
+}
+
+// The first tells the others that there is no HTTP/2 to share, and they
+// connect at once: the server takes the handshake of none before it has the
+// connections of all.
+@test(timeout: .seconds(60))
+fn theFirstRequestsToAServerWithoutHttp2ConnectSideBySide() async throws {
+    let pki = TestPki()
+    let listener = listen()
+    let options = pki.serverOptions(["http/1.1"])
+    let server = Task.spawn {
+        do {
+            var all = [try await listener.accept()]
+            // The other requests wait for this one's connection by now.
+            await Task.settle()
+            var secured = [try await greeted(all[0], options)]
+            for _ in 1..<4 {
+                all.append(try await listener.accept())
+            }
+
+            for tcp in all.dropFirst(1) {
+                secured.append(try await greeted(tcp, options))
+            }
+
+            for connection in secured {
+                try await connection.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".utf8Bytes())
+            }
+
+            for tcp in all {
+                while !(try await tcp.read(upTo: 100)).isEmpty { }
+
+                tcp.close()
+            }
+        } catch { }
+    }
+
+    let connections = directHandler { $0.tls = pki.clientOptions() }
+    let client = HttpClient(connections, timeout: none)
+    let url = "https://localhost:\(listener.port)/"
+    var asked: Task<String>[] = []
+    for _ in 0..<4 {
+        asked.append(Task.spawn { (try? await client.getText(url)) ?? "none" })
+    }
+
+    for each in asked {
+        expect(await each.value == "ok")
+    }
+
+    expect(connections.idleConnectionCount == 4)
+    connections.closeConnections()
+    await server.value
+    listener.close()
+}

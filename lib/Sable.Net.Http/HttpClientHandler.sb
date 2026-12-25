@@ -448,15 +448,7 @@ public final class HttpClientHandler: HttpHandler {
             }
 
             if let idle = kept {
-                // The server may close it just as the request goes,
-                // which it may then have acted on, or not.
-                let repeats = request.isRepeatable && HttpClientHandler.isReplayable(request)
-                if let response = try await sendHttp1(idle, request, key, proxy, repeats: repeats) {
-                    return response
-                }
-
-                idle.close()
-                return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt)
+                return try await sendKept(idle, request, key, proxy, attempt: attempt)
             }
 
             reserved = true
@@ -488,6 +480,17 @@ public final class HttpClientHandler: HttpHandler {
                 }
 
                 return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt + 1)
+            }
+
+            // Learnt by the request this one waited for: there is nothing to
+            // share, and the others need not wait for this one's connection.
+            if reserved && pool.knowsNoHttp2(key) {
+                pool.leaveOpening(key)
+                isOpening = false
+                if let idle = pool.takeIdle(key, pool.now()) {
+                    pool.release(key)
+                    return try await sendKept(idle, request, key, proxy, attempt: attempt)
+                }
             }
         }
 
@@ -541,6 +544,20 @@ public final class HttpClientHandler: HttpHandler {
         }
 
         return response
+    }
+
+    /// The response to the request over a connection that was idle; sent
+    /// again where that turns out to have been closed.
+    fn sendKept(_ idle: Http1ClientConnection, _ request: HttpRequest, _ key: String, _ proxy: HttpProxy?, attempt: Int) async throws(HttpError) -> HttpResponse {
+        // The server may close it just as the request goes, which it may
+        // then have acted on, or not.
+        let repeats = request.isRepeatable && HttpClientHandler.isReplayable(request)
+        if let response = try await sendHttp1(idle, request, key, proxy, repeats: repeats) {
+            return response
+        }
+
+        idle.close()
+        return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt)
     }
 
     /// Whether the request can be sent again: it has no body, or one that

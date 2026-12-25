@@ -877,3 +877,71 @@ fn aFormatsValueRoundsNoInteger() throws {
     assertEqual(try Cbor.decode(TomlValue.self, from: try Cbor.encode(1e19)), .Float(value: 1e19))
     assertEqual(try Cbor.decode(TomlValue.self, from: try Cbor.encode(F64.infinity)), .Float(value: .infinity))
 }
+
+/// A struct that keeps the keys it does not know as a value of a format.
+@derive(Serializable)
+struct Keeping<T: Serializable> {
+    var name: String
+
+    @serialize(flatten)
+    var rest: T
+}
+
+/// Another around it, whose own key it does not hold either.
+@derive(Serializable)
+struct Around<T: Serializable> {
+    var id: Int
+
+    @serialize(flatten)
+    var inner: Keeping<T>
+}
+
+@test
+fn aFlattenedValueOfAFormatHoldsOnlyWhatIsLeft() throws {
+    let all = #"{"id":1,"name":"n","x":"1","deep":{"name":"m"}}"#
+    let wanted = #"{"x":"1","deep":{"name":"m"}}"#
+    let tree = try parse(all)
+
+    let json = try Json.decode(Around<JsonValue>.self, from: all)
+    assertEqual(render(json.inner.rest), wanted)
+    assertEqual(try Json.encode(json), all)
+
+    let yaml = try Yaml.decode(Around<YamlNode>.self, from: try Yaml.encode(tree))
+    assertEqual(try Json.encode(yaml.inner.rest), wanted)
+    assertEqual(render(try Yaml.decode(JsonValue.self, from: try Yaml.encode(yaml))), all)
+
+    let toml = try Toml.decode(Around<TomlValue>.self, from: try Toml.encode(tree))
+    assertEqual(try Json.encode(toml.inner.rest), wanted)
+    assertEqual(render(try Toml.decode(JsonValue.self, from: try Toml.encode(toml))), all)
+
+    let cbor = try Cbor.decode(Around<CborValue>.self, from: try Cbor.encode(tree))
+    assertEqual(try Json.encode(cbor.inner.rest), wanted)
+    assertEqual(render(try Cbor.decode(JsonValue.self, from: try Cbor.encode(cbor))), all)
+
+    let pack = try MessagePack.decode(Around<MessagePackValue>.self, from: try MessagePack.encode(tree))
+    assertEqual(try Json.encode(pack.inner.rest), wanted)
+    assertEqual(render(try MessagePack.decode(JsonValue.self, from: try MessagePack.encode(pack))), all)
+
+    // Every key counts as read, of a field or of the rest.
+    _ = try Toml.decode(Around<TomlValue>.self, from: try Toml.encode(tree), rejectUnknownMembers: true)
+}
+
+// A key that no name is stays, and a tag, which is the whole map's, does not.
+@test
+fn theRestOfABinaryMapKeepsItsOtherKeys() throws {
+    let entries = [
+        CborEntry(key: .Text(value: "name"), value: .Text(value: "n")), CborEntry(key: .Null, value: .Bool(value: true)),
+        CborEntry(key: .Unsigned(value: 7), value: .Null),
+    ]
+    let bytes = try CborValue.Tagged(tag: 55799, value: .Map(entries: entries)).bytes()
+    let read = try Cbor.decode(Keeping<CborValue>.self, from: bytes)
+    expect(read.rest == .Map(entries: [entries[1], entries[2]]))
+    expect(try Cbor.decode(CborValue.self, from: try Cbor.encode(read)) == .Map(entries: entries))
+
+    let packed = [
+        MessagePackEntry(key: .Null, value: .Bool(value: true)), MessagePackEntry(key: .Text(value: "name"), value: .Text(value: "n")),
+        MessagePackEntry(key: .Integer(value: -7), value: .Null),
+    ]
+    let unpacked = try MessagePack.decode(Keeping<MessagePackValue>.self, from: try MessagePackValue.Map(entries: packed).bytes())
+    expect(unpacked.rest == .Map(entries: [packed[0], packed[2]]))
+}

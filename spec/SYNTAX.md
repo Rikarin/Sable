@@ -747,6 +747,7 @@ extension Sequence {                     // for every sequence, each its own
   `finally` on `Dispose`. A `defer` body cannot `yield` (S3481), nor, in an
   `async` generator, `await` (S3484): dropping an iterator waits for nothing,
   whether a loop left early drops it or code that called `next()` itself.
+  The locals go then too, the last made first, as at the end of their scope.
 - **`async`.** An `async` generator's result is `some AsyncSequence<T>` (or
   `some AsyncIterator<T>`); its body may `await`, and `for await` goes
   through it.

@@ -3982,7 +3982,9 @@ the point before an `F` may be missing, as `format` leaves it out where the
 fraction is zero.
 Every type is `Parsable` as ISO 8601 (calendar, ordinal and week dates,
 basic and extended, reduced times with a fraction on the last part,
-24:00), and `ZonedDateTime` as RFC 9557 (`...+01:00[Europe/Prague]`).
+24:00), and `ZonedDateTime` as RFC 9557 (`...+01:00[Europe/Prague]`): an
+offset the zone has not is refused, while `Z` and `-00:00` say that the
+local offset is not known, and the zone gives it.
 
 ### The file system
 

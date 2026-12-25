@@ -5067,7 +5067,12 @@ provider.withScope { scope in
   compiled, for the uses there are.
 - **Sharing.** A singleton's service is Sendable, so a provider is; a scope is
   not, and what is scoped or transient need not be. Two threads that want one
-  singleton wait for one of them to make it. A generic `@injectable(.Singleton)`
+  singleton wait for one of them to make it. A round that only shows as it is
+  made (a `Lazy` read while its owner is being made, two threads that go into
+  one from its two ends) is `ServiceError.Circular` too, where .NET waits for
+  ever: the collection knows which thread makes which singleton and what each
+  waits for. A container's traps where one thread asks again, and does not see
+  one of two threads. A generic `@injectable(.Singleton)`
   is registered for every type it is asked for as, so it is Sendable whatever
   its type arguments are (S3232), those its constraints allow. A container
   keeps each singleton in a `SingletonCell`, which is of a Sendable type only,

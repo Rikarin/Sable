@@ -1,0 +1,68 @@
+module Sable.DependencyInjection
+
+import Sable.Concurrency
+
+// Which thread makes which singleton, and which each waits for: what finds a
+// round that no scope sees, as one through a Lazy read while its owner is
+// being made, which asks through a scope of its own, or one that two threads
+// go into from its two ends. A maker does not wait for a task, so a thread
+// makes one from beginning to end. Only what is not made yet comes here.
+@immutable
+final class SingletonRounds {
+    static let all: SingletonRounds = SingletonRounds()
+
+    let held: Mutex<State>
+
+    init() {
+        held = Mutex(State())
+    }
+
+    struct State {
+        // The thread that makes each, by the entry's identity.
+        var makers: [ObjectIdentity: Int] = [:]
+
+        // What each thread waits for, while it waits.
+        var waits: [Int: ObjectIdentity] = [:]
+    }
+
+    // The calling thread is to wait for the entry's lock: false, and it must
+    // not, where who has it waits, in the end, for this thread.
+    fn wait(for entry: ServiceEntry) -> Bool {
+        let thread = Runtime.threadIndex()
+        let wanted = ObjectIdentity(entry)
+        return held.withLock { (all: inout State) in
+            var at = wanted
+            while let by = all.makers[at] {
+                if by == thread {
+                    return false
+                }
+
+                guard let next = all.waits[by] else {
+                    break
+                }
+
+                at = next
+            }
+
+            all.waits[thread] = wanted
+            return true
+        }
+    }
+
+    // The thread has the entry's lock, to make it or, where another thread
+    // has by now, not to.
+    fn enter(_ entry: ServiceEntry) {
+        let thread = Runtime.threadIndex()
+        held.withLock { (all: inout State) in
+            all.waits[thread] = none
+            all.makers[ObjectIdentity(entry)] = thread
+        }
+    }
+
+    // It is about to let go of the lock.
+    fn leave(_ entry: ServiceEntry) {
+        held.withLock { (all: inout State) in
+            all.makers[ObjectIdentity(entry)] = none
+        }
+    }
+}

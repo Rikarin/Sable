@@ -212,3 +212,66 @@ fn aSingletonIsMadeOnceByManyThreads() async {
     assertEqual(sum, 3200)
     assertEqual(made.all, "made")
 }
+
+/// A round through what is read while its owner is made is said, not waited
+/// for (#3933).
+@test(arguments: ["lazy", "factory", "shared", "provider"], timeout: .seconds(60))
+fn aRoundThroughALazyReadTooEarlyIsSaid(_ way: String) {
+    let said = Record()
+    let its = Mutex<ServiceProvider?>(none)
+    var services = ServiceCollection()
+    services.addSingleton(Int.self) { scope in
+        return match way {
+            case "lazy"    => scope.lazily(String.self).value.count
+            case "factory" => scope.factory(String.self)().count
+            case "shared"  => scope.sharedLazy(String.self).value.count
+            case _         => (try its.withLock({ $0 })!.resolve(String.self)).count
+        }
+    }
+
+    services.addSingleton(String.self) { scope in
+        do {
+            _ = try scope.resolve(Int.self)
+        } catch {
+            said.add("\(error)")
+        }
+
+        return "four"
+    }
+
+    let provider = try! services.build()
+    its.withLock { $0 = provider }
+    assertEqual(try! provider.resolve(Int.self), 4)
+    assertEqual(said.all, "a service needs itself: Int -> String -> Int")
+    its.withLock { $0 = none }
+}
+
+/// Threads that each make one of a round and want the next one's.
+@test(arguments: [2, 3, 5], timeout: .seconds(60))
+fn aRoundOfSeveralThreadsIsSaid(_ count: Int) {
+    let begun = CountdownLatch(count: count)
+    var services = ServiceCollection()
+    for i in 0..<count {
+        services.addSingleton(Int.self, key: i) { scope in
+            begun.countDown()
+            begun.wait()
+            return try scope.resolve(Int.self, key: (i + 1) % count) + 1
+        }
+    }
+
+    let provider = try! services.build()
+    let threads = (0..<count).map { i in
+        Thread.spawn {
+            do {
+                return "\(try provider.resolve(Int.self, key: i))"
+            } catch {
+                return error.description()
+            }
+        }
+    }.toArray()
+
+    for each in threads {
+        let said = each.join()
+        expect(said.hasPrefix("a service needs itself: "), said)
+    }
+}

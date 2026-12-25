@@ -23,6 +23,8 @@ it is:
     class C         -> C$ref                  $object -> header, then the fields
     union U         -> U$union                $tag (an enumeration of the cases), $payload (a C union)
     T?              -> T?$optional            the same; an optional class is the reference, null for none
+    Bool?, Char?    -> Bool?$niche            the payload, under its case's name, over $tag (an enumeration of the other
+                                              cases, values the payload never has); a union or an optional of an enum may be too
     (A) -> R        -> (A) -> R$closure       $function, $context
     any P           -> any P$existential      box (the value, in an any$box$of$T), type (its metadata), a witness table per protocol
     T, T?, (T, Int) -> SableValue$dynamic     in unspecialized code: $address (where it is), $metadata (its type's)
@@ -735,6 +737,14 @@ def _active_case(value):
         return view.case, view.payload
     tag = value["$tag"]
     number = _signed(tag)
+    if _canonical_name(value).endswith("$niche"):
+        # The others' values are all past the payload's own.
+        empty = {f.enumval: f.name for f in tag.type.strip_typedefs().fields()}
+        number &= (1 << 8 * tag.type.sizeof) - 1
+        if not empty or number >= min(empty):
+            return empty.get(number), None
+        held = _fields(value.type)[0]
+        return held.name, value[held]
     case = next((f.name for f in tag.type.strip_typedefs().fields() if f.enumval == number), None)
     if case is None:
         return None, None
@@ -774,6 +784,14 @@ class OptionalPrinter(_Printer):
         if case is None:
             return "<invalid case>"
         return "none" if case != "Some" else _describe(payload)
+
+
+class NichePrinter(_Printer):
+    """A union or an optional kept in a payload's spare values."""
+
+    def to_string(self):
+        optional = _canonical_name(self.value).endswith("?$niche")
+        return (OptionalPrinter if optional else UnionPrinter)(self.value).to_string()
 
 
 # ---------------------------------------------------------------------------
@@ -1227,6 +1245,7 @@ PRINTERS = [(re.compile(regex), printer) for regex, printer in [
     (r"\$inline$", InlinePrinter),
     (r"\$union$", UnionPrinter),
     (r"\$optional$", OptionalPrinter),
+    (r"\$niche$", NichePrinter),
     (r"\$ref$", ObjectPrinter),
     (r"\$closure$", ClosurePrinter),
     (r"\$existential$", ExistentialPrinter),

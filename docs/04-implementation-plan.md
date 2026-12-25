@@ -3599,8 +3599,11 @@ whose name says its kind, which the formatters match by regex: `String` →
 `SableString *`; `[T]` → `[T]$list`, holding the buffer pointer (dictionaries
 are `[(K, V)]`); a class → `C$ref`, holding a pointer to `C$object` (header,
 then fields); a union → `U$union`, a `$tag` enumeration of the case names and
-a `$payload` C union; `T?` → `T?$optional` (an optional class is the nullable
-reference); a closure → `$closure` (`$function`, `$context`); `any P` →
+a `$payload` C union; `T?` →
+`T?$optional` (an optional class is the nullable reference); a union or an
+optional whose other cases are values its payload never has (`Bool?`,
+`Char?`, #4238) → `U$niche`, a C union of the payload, named for its case,
+and `$tag`, an enumeration of the others' values; a closure → `$closure` (`$function`, `$context`); `any P` →
 `any P$existential`. An enum without payloads is a DWARF enumeration; a tuple
 a struct with members `0`, `1`, …; `Char` is `char32_t`. Every class's type,
 and every type the program has metadata of, is also a member of an unread

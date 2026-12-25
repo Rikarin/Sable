@@ -71,6 +71,10 @@ extension LlvmEmitter {
 ///   which keeps no typedef of a variable's type, 'Box<Int>$ref'.
 /// - A union 'U': 'U$union' — '$tag', an enumeration of the case names,
 ///   then '$payload', a C union of the cases' payloads.
+/// - A union that is no larger than what one case holds, whose other cases
+///   are values that is never ('Bool?', 'Char?', an optional of an enum):
+///   'U$niche', a C union of the one case's payload, under the case's name,
+///   and '$tag', an enumeration of the other cases.
 /// - 'T?': 'T?$optional', laid out as a union; an optional class reference
 ///   is the reference, null for none: in CodeView 'C?$ref', as the class's
 ///   own typedef is not kept there. An optional String is the String, null
@@ -867,31 +871,22 @@ final class DebugInfo {
             return typedef(DebugInfo.displayName(enumType), self.type(enumType.cases[LlvmEmitter.someCase(enumType)].payload!))
         }
 
-        // In a Bool's niche: an enumeration of the byte's values, the
-        // payload's and the other cases'. In a Char's, the Char.
-        if let niche = LlvmEmitter.niche(enumType) {
-            if niche.payload != .bool {
-                return typedef(DebugInfo.displayName(enumType), self.type(niche.payload)!)
-            }
-
-            var values = [
-                builder.enumerator(enumType.cases[niche.someIndex].name + "(false)", 0),
-                builder.enumerator(enumType.cases[niche.someIndex].name + "(true)", 1),
-            ]
+        // In a Bool's or a Char's niche, or in its payload's tag's spare
+        // values: the payload, over an enumeration of the values that are
+        // the other cases.
+        if let niche = LlvmEmitter.niche(enumType) ?? LlvmEmitter.tagNiche(enumType) {
+            var values: LlvmMetadata[] = []
             for i in 0..<enumType.cases.count {
                 if i != niche.someIndex {
                     values.append(builder.enumerator(enumType.cases[i].name, niche.valueOf(enumType, i)))
                 }
             }
 
-            let byte = basic("uint8_t", 8, .Unsigned)
-            return typedef(DebugInfo.displayName(enumType), builder.enumeration(DebugInfo.displayName(enumType) + "$niche", bits: 8, base: byte, values))
-        }
-
-        // In its payload's tag's spare values: the payload's type, as a
-        // Char's niche is; the formatters tell none by the metadata.
-        if let niche = LlvmEmitter.tagNiche(enumType), let payload = self.type(niche.payload) {
-            return typedef(DebugInfo.displayName(enumType), payload)
+            let carrying = enumType.cases[niche.someIndex].name
+            let held = member(carrying, payload(enumType, carrying, niche.payload), LlvmEmitter.size(niche.payload), 0)
+            let base = basic("uint\(niche.bytes * 8)_t", niche.bytes * 8, .Unsigned)
+            let tag = member("$tag", builder.enumeration(DebugInfo.displayName(enumType) + "$tag", bits: niche.bytes * 8, base: base, values), niche.bytes, 0)
+            return typedef(DebugInfo.displayName(enumType), structure(DebugInfo.displayName(enumType) + "$niche", LlvmEmitter.size(enumType), [held, tag], overlapping: true))
         }
 
         let tagBits = LlvmEmitter.tagBytes(enumType) * 8

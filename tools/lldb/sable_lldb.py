@@ -29,6 +29,8 @@ in a suffix saying what kind of thing it is:
     class C         -> C$ref                  $object -> header, then the fields
     union U         -> U$union                $tag (an enumeration of the cases), $payload (a C union)
     T?              -> T?$optional            the same; an optional class is the reference, null for none
+    Bool?, Char?    -> Bool?$niche            the payload, under its case's name, over $tag (an enumeration of the other
+                                              cases, values the payload never has); a union or an optional of an enum may be too
     (A) -> R        -> (A) -> R$closure       $function, $context
     any P           -> any P$existential      box (the value, in an any$box$of$T), type (its metadata), a witness table per protocol
     M.Holder<T>     -> M.Holder<T>$generic    a struct of unspecialized code's: its fields
@@ -540,7 +542,7 @@ def _substitute(text, arguments):
 
 # What a type's name ends in that says what kind of thing it is: a PDB names
 # a value's type by it, where DWARF has the typedef over it, the Sable name.
-KIND_SUFFIX = re.compile(r"\$(list|slice|bounded|ref|union|optional|some|closure|existential|inline|generic)$")
+KIND_SUFFIX = re.compile(r"\$(list|slice|bounded|ref|union|optional|niche|some|closure|existential|inline|generic)$")
 
 
 def _sable_name(name):
@@ -981,6 +983,13 @@ def _active_case(valobj):
         return view.case, view.payload
     raw = _raw(valobj)
     tag = raw.GetChildMemberWithName("$tag")
+    if _canonical_name(valobj).endswith("$niche"):
+        # The others' values are all past the payload's own.
+        number, empty = tag.GetValueAsUnsigned(0), {m.GetValueAsUnsigned(): m.GetName() for m in tag.GetType().GetEnumMembers()}
+        if not empty or number >= min(empty):
+            return empty.get(number), None
+        payload = raw.GetChildAtIndex(0)
+        return payload.GetName(), _provided(payload)
     case = tag.GetValue()
     if case is None or not any(m.GetName() == case for m in tag.GetType().GetEnumMembers()):
         return None, None
@@ -1081,6 +1090,17 @@ class OptionalProvider(object):
 
     def get_child_at_index(self, index):
         return self.payload.GetChildAtIndex(index) if self.payload is not None else None
+
+
+class NicheProvider(object):
+    """A union or an optional kept in a payload's spare values: what the one or the other shows."""
+
+    def __new__(cls, valobj, internal_dict):
+        return (OptionalProvider if _is_optional(valobj) else UnionProvider)(valobj, internal_dict)
+
+
+def niche_summary(valobj, internal_dict):
+    return (optional_summary if _is_optional(valobj) else union_summary)(valobj, internal_dict)
 
 
 def optional_summary(valobj, internal_dict):
@@ -1864,6 +1884,7 @@ def _register(debugger, module):
         ("\\$inline_(bounded[0-9]+|grow)$", "inline_array_summary", "-e"),
         ("\\$union$", "union_summary", ""),
         ("\\$optional$", "optional_summary", ""),
+        ("\\$niche$", "niche_summary", ""),
         (OPTIONAL_COLLECTION, "optional_summary", "-e"),
         ("\\$some$", "some_summary", ""),
         ("\\$ref$", "object_summary", "-e"),
@@ -1880,6 +1901,7 @@ def _register(debugger, module):
         ("\\$bounded$", "BoundedProvider"),
         ("\\$union$", "UnionProvider"),
         ("\\$optional$", "OptionalProvider"),
+        ("\\$niche$", "NicheProvider"),
         ("\\$some$", "SomeProvider"),
         ("\\$ref$", "ObjectProvider"),
         ("\\$closure$", "ClosureProvider"),

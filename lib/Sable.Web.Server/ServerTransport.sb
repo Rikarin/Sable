@@ -341,68 +341,47 @@ final class BoundListener {
     }
 
     /// TCP's listener at the address, and QUIC's where there are
-    /// certificates for it.
+    /// certificates for it, on the UDP port of TCP's.
     static fn bind(_ endpoint: ServerEndpoint, at address: SocketAddress, _ certificates: ServerCertificates?) throws(IoError) -> BoundListener {
-        let protocols = endpoint.protocols
-        // HTTP/3 listens on the UDP port of TCP's. Where the system chooses
-        // the port, one free for TCP may be another socket's for UDP, or
-        // one the system keeps (Windows' excluded ranges, which ports given
-        // one after the other can fall in a run of): another is chosen, a
-        // bounded number of times, every other time by UDP and taken by TCP.
-        let attempts = address.port == 0 && (protocols.http1 || protocols.http2) && protocols.http3 ? 16 : 1
-        var attempt = 0
-        while true {
-            attempt += 1
-            var quic: QuicListener? = none
-            var at = address
-            if attempt % 2 == 0 {
-                if let given = certificates {
-                    do {
-                        let listener = try BoundListener.bindQuic(at, given, endpoint)
-                        quic = listener
-                        at = SocketAddress(address.ip, port: listener.localAddress.port)
-                    } catch {
-                        if attempt < attempts {
-                            continue
-                        }
+        let isTcp = endpoint.protocols.http1 || endpoint.protocols.http2
+        if let certificates, isTcp && address.port == 0 {
+            var generator = SystemRandomNumberGenerator()
+            let both = try SharedPort.bind(
+                tcp: { (port) throws(IoError) in
+                    let listener = try TcpListener.bind(SocketAddress(address.ip, port: port), backlog: endpoint.backlog, dualStack: endpoint.dualStack)
+                    return (listener, listener.port)
+                },
+                udp: { (port) throws(IoError) in
+                    let listener = try BoundListener.quic(SocketAddress(address.ip, port: port), certificates, endpoint)
+                    return (listener, listener.localAddress.port)
+                },
+                closeTcp: { $0.close() },
+                closeUdp: { $0.close() },
+                using: &generator
+            )
 
-                        throw failure(error, at: at)
-                    }
-                }
-            }
+            return BoundListener(endpoint, tcp: both.tcp, unix: none, quic: both.udp)
+        }
 
-            var tcp: TcpListener? = none
-            if protocols.http1 || protocols.http2 {
-                do {
-                    let listener = try TcpListener.bind(at, backlog: endpoint.backlog, dualStack: endpoint.dualStack)
-                    tcp = listener
-                    at = SocketAddress(address.ip, port: listener.port)
-                } catch {
-                    quic?.close()
-                    if quic != none && attempt < attempts {
-                        continue
-                    }
+        let tcp = isTcp ? try TcpListener.bind(address, backlog: endpoint.backlog, dualStack: endpoint.dualStack) : none
+        guard let certificates else {
+            return BoundListener(endpoint, tcp: tcp, unix: none, quic: none)
+        }
 
-                    throw error
-                }
-            }
+        do {
+            return BoundListener(endpoint, tcp: tcp, unix: none, quic: try BoundListener.quic(address, certificates, endpoint))
+        } catch {
+            tcp?.close()
+            throw error
+        }
+    }
 
-            if quic == none {
-                if let given = certificates {
-                    do {
-                        quic = try BoundListener.bindQuic(at, given, endpoint)
-                    } catch {
-                        tcp?.close()
-                        if attempt < attempts {
-                            continue
-                        }
-
-                        throw failure(error, at: at)
-                    }
-                }
-            }
-
-            return BoundListener(endpoint, tcp: tcp, unix: none, quic: quic)
+    /// QUIC's listener at the address, or what its bind failed with.
+    static fn quic(_ address: SocketAddress, _ certificates: ServerCertificates, _ endpoint: ServerEndpoint) throws(IoError) -> QuicListener {
+        do {
+            return try BoundListener.bindQuic(address, certificates, endpoint)
+        } catch {
+            throw failure(error, at: address)
         }
     }
 

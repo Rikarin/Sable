@@ -52,6 +52,11 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
     var escaped = false
     var dropped = 0
 
+    // Within a comment, where the options let there be any: 0 in none, 1
+    // after its '/', 2 in one to the line's end, 3 in one to a '*/' and 4
+    // after a '*' in that.
+    var comment = 0
+
     init(source: R, options: ParseOptions) {
         self.source = source
         self.options = options
@@ -68,11 +73,15 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
                 return value
             }
 
-            if state == 4 && ended && at == buffer.count {
-                return none
-            }
-
             if ended {
+                if comment == 1 || comment > 2 {
+                    throw syntax("the text ends inside a comment")
+                }
+
+                if state == 4 && at == buffer.count {
+                    return none
+                }
+
                 throw syntax(state == 4 ? "text after the array" : "the text ends inside the array")
             }
 
@@ -95,9 +104,13 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
 
     // An element, if one ends in the bytes there are; none when more are needed.
     mutating fn step() throws(JsonStreamError) -> T? {
+        if comment != 0 && elementStart < 0 && !(try passComment()) {
+            return none
+        }
+
         while at < buffer.count {
             if elementStart >= 0 {
-                if let end = scanElement() {
+                if let end = try scanElement() {
                     let start = elementStart
                     elementStart = -1
                     state = 3
@@ -117,6 +130,10 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
             let b = buffer[at]
             if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
                 at += 1
+            } else if b == 0x2F && options.allowComments {
+                if !(try beginComment()) {
+                    return none
+                }
             } else if state == 0 {
                 // A byte order mark the source begins with, once all of it
                 // is there.
@@ -137,7 +154,7 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
 
                 at += 1
                 state = 1
-            } else if state == 1 && b == 0x5D || state == 3 && b == 0x5D {
+            } else if b == 0x5D && (state == 1 || state == 3 || state == 2 && options.allowTrailingCommas) {
                 at += 1
                 state = 4
             } else if state == 3 {
@@ -164,6 +181,38 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
         return none
     }
 
+    // Past the comment whose '/' is at 'at'; false where its end is not in the
+    // bytes there are.
+    mutating fn beginComment() throws(JsonStreamError) -> Bool {
+        comment = 1
+        at += 1
+        return try passComment()
+    }
+
+    // Past the rest of the comment 'at' is in, in the same way.
+    mutating fn passComment() throws(JsonStreamError) -> Bool {
+        while at < buffer.count {
+            let b = buffer[at]
+            if comment == 1 {
+                if b != 0x2F && b != 0x2A {
+                    throw syntax("'/' or '*' was expected after '/'")
+                }
+
+                comment = b == 0x2F ? 2 : 3
+            } else if comment == 2 ? b == 0x0A : comment == 4 && b == 0x2F {
+                comment = 0
+                at += 1
+                return true
+            } else if comment != 2 {
+                comment = b == 0x2A ? 4 : 3
+            }
+
+            at += 1
+        }
+
+        return false
+    }
+
     fn checkLength(_ count: Int, _ index: Int) throws(JsonStreamError) {
         if let limit = options.maxTokenBytes, count > limit {
             throw .Value(at: "$[\(index)]", error: .Syntax(reason: "longer than \(limit) bytes"))
@@ -171,8 +220,13 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
     }
 
     // Where the element being scanned ends, if it does in the bytes there
-    // are: at the ',' or ']' after it, or its last byte's end.
-    mutating fn scanElement() -> Int? {
+    // are: at the ',' or ']' after it, or its last byte's end. What a comment
+    // holds ends nothing.
+    mutating fn scanElement() throws(JsonStreamError) -> Int? {
+        if comment != 0 && !(try passComment()) {
+            return none
+        }
+
         while at < buffer.count {
             let b = buffer[at]
             if inString {
@@ -195,6 +249,12 @@ public struct JsonArrayIterator<T: Serializable, R: AsyncReader>: AsyncIterator 
                 depth -= 1
             } else if b == 0x2C && depth == 0 {
                 return trimmedEnd()
+            } else if b == 0x2F && options.allowComments {
+                if !(try beginComment()) {
+                    return none
+                }
+
+                continue
             }
 
             at += 1

@@ -426,3 +426,58 @@ fn theLimitIsTheSameHoweverTheBytesCome(size: Int) async throws {
         while try held.next() != none { }
     }
 }
+
+// What `Json.elements` reads, each element rendered; or the error.
+fn relaxedElements(_ text: String, size: Int, _ options: ParseOptions = relaxed()) async -> String {
+    var all: JsonValue[] = []
+    do {
+        for try await value in Json.elements(of: JsonValue.self, reading: Pieces(text, size: size), options: options) {
+            all.append(value)
+        }
+    } catch {
+        return error.description()
+    }
+
+    return render(.Array(items: all))
+}
+
+/// Comments and a last comma are where `Json.decode` lets them be, however
+/// the bytes come.
+@test(arguments: [
+    "[1, 2,]", "[1 /* one, or so */, 2]", "[1 /* ] */, 2]", "[{\"a\": 1 // the \" sign\n}, 2]", "[ /* none */ ]", "/* x */ [1]", "[1] // x",
+    "[1] /* x */ ", "// a\n// b\n[// c\n1// d\n,// e\n2,// f\n]// g\n", "[/**/1/***/,/*/ , */2/* **/]", "[\"/* , \", \"//]\", {\"a/*\": [1, /*]}*/ 2,],}]",
+    "[[1,],[],{/*}*/},]", "[1 /* a */ /* b */ // c\n , 2]",
+])
+fn elementsAreReadAsTheWholeArrayIs(_ text: String) async throws {
+    let whole = render(try Json.decode(JsonValue.self, from: text, options: relaxed()))
+    for size in [1, 2, 3, 1000] {
+        assertEqual(await relaxedElements(text, size: size), whole, "\(size) bytes at a time")
+    }
+}
+
+@test(arguments: [
+    ("[,]", "byte 1: a value was expected"),
+    ("[1,,]", "byte 3: a value was expected"),
+    ("[1,] 2", "byte 5: text after the array"),
+    ("[1, / 2]", "byte 5: '/' or '*' was expected after '/'"),
+    ("[1 / 2]", "byte 4: '/' or '*' was expected after '/'"),
+    ("[1] /", "byte 5: the text ends inside a comment"),
+    ("[1] /* x *", "byte 10: the text ends inside a comment"),
+    ("[1, /* x ]", "byte 10: the text ends inside a comment"),
+    ("[1 // x ]", "byte 9: the text ends inside the array"),
+])
+fn whatNoCommentOrCommaMakesRightIsRefused(_ text: String, _ why: String) async {
+    expectThrows { _ = try Json.decode(JsonValue.self, from: text, options: relaxed()) }
+    for size in [1, 3, 1000] {
+        assertEqual(await relaxedElements(text, size: size), why)
+    }
+}
+
+/// None of it without the options, one by one.
+@test
+fn aCommentAndALastCommaAreForTheOptions() async {
+    assertEqual(await relaxedElements("[1,]", size: 1, ParseOptions(allowComments: true)), "byte 3: a value was expected")
+    assertEqual(await relaxedElements("[1,/**/2]", size: 1, ParseOptions(allowComments: true)), "[1,2]")
+    assertEqual(await relaxedElements("/**/[1]", size: 1, ParseOptions(allowTrailingCommas: true)), "byte 0: found something other than an array")
+    assertEqual(await relaxedElements("[1]//", size: 1, strict()), "byte 3: text after the array")
+}

@@ -1574,3 +1574,125 @@ fn aMemberIsAskedOfEachText() {
 
     expect(verdict(set, "<v>1 x 2</v>") != "ok")
 }
+
+// ---- What is refused, or told apart (#5143) -------------------------------------------
+
+let pairGroup = "<xs:group name='g'><xs:all><xs:element name='x'/><xs:element name='y'/></xs:all></xs:group>"
+
+fn extended(_ base: String, _ added: String) -> String {
+    return pairGroup + "<xs:complexType name='b'>\(base)</xs:complexType><xs:element name='a'><xs:complexType><xs:complexContent><xs:extension base='b'>\(added)</xs:extension></xs:complexContent></xs:complexType></xs:element>"
+}
+
+@test(arguments: [
+    ("<xs:element name='a'><xs:complexType><xs:sequence><xs:all><xs:element name='x'/></xs:all><xs:element name='z'/></xs:sequence></xs:complexType></xs:element>", "error an <xs:all> in an <xs:sequence>: it must be all that a type's content is"),
+    ("<xs:element name='a'><xs:complexType><xs:choice><xs:all/></xs:choice></xs:complexType></xs:element>", "error an <xs:all> in an <xs:choice>: it must be all that a type's content is"),
+    (pairGroup + "<xs:element name='a'><xs:complexType><xs:sequence><xs:group ref='g'/></xs:sequence></xs:complexType></xs:element>", "error an <xs:all> in an <xs:sequence>: it must be all that a type's content is"),
+    (pairGroup + "<xs:element name='a'><xs:complexType><xs:group ref='g' maxOccurs='2'/></xs:complexType></xs:element>", "error the group g of an <xs:all> may be there once at most"),
+    (extended("<xs:group ref='g'/>", "<xs:sequence><xs:element name='z'/></xs:sequence>"), "error the type  adds to its base's content where one of them is an <xs:all>, which must be all of it"),
+    (extended("<xs:sequence><xs:element name='z'/></xs:sequence>", "<xs:group ref='g'/>"), "error the type  adds to its base's content where one of them is an <xs:all>, which must be all of it"),
+    (extended("<xs:group ref='g'/>", ""), "ok"),
+    (extended("<xs:group ref='g'/>", "<xs:sequence/>"), "ok"),
+    (extended("<xs:sequence/>", "<xs:group ref='g'/>"), "ok"),
+    (extended("", "<xs:group ref='g'/>"), "ok"),
+])
+fn anAllIsAllOfATypesContent(_ body: String, _ expected: String) {
+    assertEqual(verdict(schemaOf(body), "<a><y/><x/></a>"), expected)
+}
+
+// Of the type, two texts, and whether they are one key.
+@test(arguments: [
+    ("xs:int", "1", "01", true),
+    ("xs:decimal", "-0.0", "0", true),
+    ("xs:decimal", "1.50", "+1.5", true),
+    ("xs:decimal", "1", "-1", false),
+    ("xs:double", "1e2", "100", true),
+    ("xs:double", "-0", "0", true),
+    ("xs:double", "NaN", "NaN", true),
+    ("xs:boolean", "true", "1", true),
+    ("xs:hexBinary", "0a", "0A", true),
+    ("xs:dateTime", "2024-01-01T00:00:00Z", "2024-01-01T01:00:00+01:00", true),
+    ("xs:dateTime", "2024-01-01T00:00:00Z", "2024-01-01T00:00:00", false),
+    ("xs:duration", "P1Y", "P12M", true),
+    ("xs:duration", "P1M", "P30D", false),
+    ("xs:string", "a", " a", false),
+    ("xs:token", "a", " a", true),
+    ("ints", "1 2", "01 2", true),
+    ("ints", "1 2", "12", false),
+    ("either", "1", "01", true),
+    ("xs:QName", "p:n", "q:n", true),
+])
+fn aKeyIsAValue(_ type: String, _ first: String, _ second: String, _ isSame: Bool) {
+    // As an attribute, as an element's text, and by a reference.
+    let field = "<xs:selector xpath='*'/>"
+    let set = schemaOf(valueTypes + "<xs:element name='r'><xs:complexType><xs:choice maxOccurs='unbounded'><xs:element name='a'><xs:complexType><xs:attribute name='k' type='\(type)'/></xs:complexType></xs:element><xs:element name='e' type='\(type)'/></xs:choice></xs:complexType><xs:unique name='ua'>\(field)<xs:field xpath='@k'/></xs:unique><xs:unique name='ue'><xs:selector xpath='e'/><xs:field xpath='.'/></xs:unique></xs:element>"
+        + "<xs:element name='s'><xs:complexType><xs:sequence><xs:element name='a'><xs:complexType><xs:attribute name='k' type='\(type)'/></xs:complexType></xs:element><xs:element name='e' type='\(type)'/></xs:sequence></xs:complexType><xs:key name='k'><xs:selector xpath='a'/><xs:field xpath='@k'/></xs:key><xs:keyref name='f' refer='k'><xs:selector xpath='e'/><xs:field xpath='.'/></xs:keyref></xs:element>")
+    let bound = "xmlns:p='urn:p' xmlns:q='urn:p'"
+    let shown = second.trimmed()
+    assertEqual(verdict(set, "<r \(bound)><a k='\(first)'/><a k='\(second)'/></r>"), isSame ? "/r/a[2]: '\(shown)' is not unique in ua" : "ok")
+    assertEqual(verdict(set, "<r \(bound)><e>\(first)</e><e>\(second)</e></r>"), isSame ? "/r/e[2]: '\(shown)' is not unique in ue" : "ok")
+    assertEqual(verdict(set, "<s \(bound)><a k='\(first)'/><e>\(second)</e></s>"), isSame ? "ok" : "/s/e: no k is '\(shown)', as f refers to")
+}
+
+// The type is the one the document says, or that of what a wildcard let in.
+@test
+fn aKeysTypeIsTheOneItWasCheckedBy() {
+    let set = schemaOf("<xs:attribute name='k' type='xs:int'/><xs:element name='r'><xs:complexType><xs:sequence><xs:any processContents='lax' maxOccurs='unbounded'/></xs:sequence></xs:complexType><xs:unique name='u'><xs:selector xpath='*'/><xs:field xpath='@k'/></xs:unique></xs:element><xs:element name='v'><xs:complexType><xs:sequence><xs:element name='e' type='xs:anySimpleType' maxOccurs='unbounded'/></xs:sequence></xs:complexType><xs:unique name='w'><xs:selector xpath='e'/><xs:field xpath='.'/></xs:unique></xs:element>")
+    assertEqual(verdict(set, "<r><n k='1'/><m k='01'/></r>"), "/r/m: '01' is not unique in u")
+    let typed = "xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance' \(xs)"
+    assertEqual(verdict(set, "<v \(typed)><e>1</e><e>01</e></v>"), "ok")
+    assertEqual(verdict(set, "<v \(typed)><e xsi:type='xs:int'>1</e><e xsi:type='xs:int'>01</e></v>"), "/v/e[2]: '01' is not unique in w")
+    assertEqual(verdict(set, "<v \(typed)><e xsi:type='xs:int'>1</e><e xsi:type='xs:string'>1</e></v>"), "ok")
+}
+
+@test
+fn aKeyOfSeveralFieldsIsEachOfThem() {
+    let set = schemaOf("<xs:element name='r'><xs:complexType><xs:sequence><xs:element name='p' maxOccurs='unbounded'><xs:complexType><xs:attribute name='a' type='xs:string'/><xs:attribute name='b' type='xs:string'/></xs:complexType></xs:element></xs:sequence></xs:complexType><xs:unique name='u'><xs:selector xpath='p'/><xs:field xpath='@a'/><xs:field xpath='@b'/></xs:unique></xs:element>")
+    assertEqual(verdict(set, "<r><p a=\"1', '2\" b='3'/><p a='1' b=\"2', '3\"/></r>"), "ok")
+    assertEqual(verdict(set, "<r><p a='1' b='2'/><p a='1' b='2'/></r>"), "/r/p[2]: '1', '2' is not unique in u")
+}
+
+@test(arguments: [
+    ("<a>x</a>", "ok"),
+    ("<a/>", "ok"),
+    ("<a><!--c--></a>", "ok"),
+    ("<a>x<!--c--></a>", "ok"),
+    ("<a>y</a>", "/a: 'y' is not the fixed value 'x'"),
+    ("<a> x</a>", "/a: ' x' is not the fixed value 'x'"),
+    ("<a>x<b/></a>", "/a: <a> has a fixed value and may hold only text"),
+])
+fn mixedContentMayBeFixed(_ document: String, _ expected: String) {
+    let mixed = schemaOf("<xs:element name='a' fixed='x'><xs:complexType mixed='true'><xs:sequence><xs:element name='b' minOccurs='0'/></xs:sequence></xs:complexType></xs:element>")
+    assertEqual(verdict(mixed, document), expected)
+    let untyped = schemaOf("<xs:element name='a' fixed='x'/>")
+    assertEqual(verdict(untyped, document), expected)
+}
+
+@test(arguments: [
+    (bound("maxLength", "-1"), "", "the facet maxLength of '-1', which is less than 0"),
+    (bound("minLength", "-1"), "", "the facet minLength of '-1', which is less than 0"),
+    (bound("length", "-1"), "", "the facet length of '-1', which is less than 0"),
+    (bound("maxLength", "3"), bound("maxLength", "4"), "the facet maxLength of '4', which is outside the 3 of a b"),
+    (bound("minLength", "3"), bound("minLength", "2"), "the facet minLength of '2', which is outside the 3 of a b"),
+    (bound("length", "3"), bound("length", "2"), "the facet length of '2', which is outside the 3 of a b"),
+    (bound("minLength", "3"), bound("maxLength", "2"), "the facet minLength of '3', which is more than the maxLength 2"),
+    (bound("length", "3"), bound("maxLength", "2"), "the facet length of '3', which is outside the maxLength 2"),
+    (bound("length", "3"), bound("minLength", "4"), "the facet length of '3', which is outside the minLength 4"),
+    (bound("minLength", "1") + bound("maxLength", "9"), bound("minLength", "2") + bound("maxLength", "8"), ""),
+    (bound("maxLength", "3"), bound("length", "3"), ""),
+])
+fn aCountIsNoLooserThanTheBases(_ first: String, _ second: String, _ why: String) {
+    assertEqual(verdict(narrowed(first, second, "string"), "<v>abc</v>"), why.isEmpty ? "ok" : "error " + why)
+}
+
+@test(arguments: [
+    ("decimal", bound("totalDigits", "0"), "", "the facet totalDigits of '0', which is less than 1"),
+    ("decimal", bound("fractionDigits", "-1"), "", "the facet fractionDigits of '-1', which is less than 0"),
+    ("decimal", bound("totalDigits", "3"), bound("totalDigits", "4"), "the facet totalDigits of '4', which is outside the 3 of a b"),
+    ("integer", bound("fractionDigits", "1"), "", "the facet fractionDigits of '1', which is outside the 0 of a b"),
+    ("decimal", bound("totalDigits", "3"), bound("fractionDigits", "4"), "the facet fractionDigits of '4', which is more than the totalDigits 3"),
+    ("decimal", bound("totalDigits", "3") + bound("fractionDigits", "2"), bound("fractionDigits", "0"), ""),
+    ("NMTOKENS", bound("minLength", "0"), "", "the facet minLength of '0', which is outside the 1 of a b"),
+])
+fn aCountOfDigitsIsNoLooserThanTheBases(_ base: String, _ first: String, _ second: String, _ why: String) {
+    assertEqual(verdict(narrowed(first, second, base), "<v>7</v>"), why.isEmpty ? "ok" : "error " + why)
+}

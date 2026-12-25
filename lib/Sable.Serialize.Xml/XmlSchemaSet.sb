@@ -140,6 +140,12 @@ final class XsdKeys {
     }
 }
 
+// The type an element was checked by.
+struct XsdChecked {
+    let simple: XsdSimple?
+    let complex: XsdComplex?
+}
+
 // One document checked: the errors found, its IDs, and its keys' values.
 final class XsdRun {
     let loader: XsdLoader
@@ -158,6 +164,11 @@ final class XsdRun {
     // element being checked have left any.
     var tables: XsdKeys[] = []
     var holders: Int = 0
+
+    // The types of the elements in one with a constraint, whose fields are
+    // compared as values; and how many such elements are open.
+    var checked: [ObjectIdentity: XsdChecked] = [:]
+    var constrained: Int = 0
 
     // The places of the elements that a path asked for, and of their
     // siblings: each one's among those of its name, from 1, or 0 where it
@@ -261,8 +272,16 @@ final class XsdRun {
         let first = tables.count
         let around = holders
         holders = 0
+        let isConstrained = !declared.constraints.isEmpty
+        constrained += isConstrained ? 1 : 0
         try self.declared(element, declared, first)
         leave(first, around)
+        if isConstrained {
+            constrained -= 1
+            if constrained == 0 {
+                checked = [:]
+            }
+        }
     }
 
     // An element of a wildcard that no schema declares.
@@ -270,6 +289,10 @@ final class XsdRun {
         let first = tables.count
         let around = holders
         holders = 0
+        if constrained > 0 {
+            checked[ObjectIdentity(element)] = XsdChecked(simple: none, complex: loader.anyType)
+        }
+
         try complex(element, loader.anyType, none)
         leave(first, around)
     }
@@ -378,6 +401,10 @@ final class XsdRun {
                 error(element, "the type of <\(element.name)> is abstract")
                 return
             }
+        }
+
+        if constrained > 0 {
+            checked[ObjectIdentity(element)] = XsdChecked(simple: complex == none ? simple : complex!.simple, complex: complex)
         }
 
         let nilled = element.attribute("nil", namespace: xsdXsi)
@@ -566,6 +593,20 @@ final class XsdRun {
             return
         }
 
+        if let fixed = declared?.fixed, type.content == 3 && !element.children.allSatisfy({ xsdIsMarkupAside($0) }) {
+            // Its text is as it is written, and nothing else (Part 1,
+            // §3.3.4).
+            if !element.elements.isEmpty {
+                error(element, "<\(element.name)> has a fixed value and may hold only text")
+                return
+            }
+
+            if element.text != fixed {
+                error(element, "'\(element.text)' is not the fixed value '\(fixed)'")
+                return
+            }
+        }
+
         if type.content == 2 {
             for child in element.children {
                 let text = match child {
@@ -733,6 +774,41 @@ final class XsdRun {
         return names.joined(separator: " or ") + " is expected"
     }
 
+    // A text for the value of a constraint's field, the same for the same
+    // value: that of the type it was checked by, or its text where it has
+    // none or is not of it.
+    fn key(_ node: XPathNode) -> String {
+        if let element = node.holder, let types = checked[ObjectIdentity(element)] {
+            var type: XsdSimple? = none
+            if node.kind == .Element {
+                type = types.simple
+            } else if node.kind == .Attribute, let complex = types.complex {
+                type = attributeType(complex, node.localName, node.namespace)
+            }
+
+            if let value = type?.value(node.value, element) {
+                return value.key()
+            }
+        }
+
+        return XsdValue(primitive: xsdString, text: xsdWhiteSpace(node.value, 2)).key()
+    }
+
+    // The type that an attribute of the name has in an element of the type.
+    fn attributeType(_ type: XsdComplex, _ name: String, _ namespace: String) -> XsdSimple? {
+        for each in type.attributes {
+            if each.attribute.name == name && each.attribute.namespace == namespace && !each.prohibited {
+                return each.attribute.type
+            }
+        }
+
+        if let wildcard = type.anyAttribute, wildcard.process != 2 && wildcard.allows(namespace) {
+            return loader.attributes["{\(namespace)}\(name)"]?.type
+        }
+
+        return none
+    }
+
     // The element's unique, key and keyref constraints: keys and uniques
     // first, then the references to keys, which it or the elements in it
     // have, and no other (Part 1, §3.11.4).
@@ -770,6 +846,7 @@ final class XsdRun {
 
                 for node in selected {
                     var values: String[] = []
+                    var keys: String[] = []
                     var complete = true
                     for field in constraint.fields {
                         var value: XPathValue? = none
@@ -787,6 +864,7 @@ final class XsdRun {
                             complete = false
                         } else {
                             values.append(xsdWhiteSpace(value!.string, 2))
+                            keys.append(key(nodes[0]))
                         }
                     }
 
@@ -800,20 +878,21 @@ final class XsdRun {
                     }
 
                     let tuple = values.joined(separator: "', '")
+                    let same = keys.count == 1 ? keys[0] : keys.map({ xsdCounted($0) }).joined(separator: "")
                     if constraint.kind == 2 {
-                        if table?.nodes[tuple] == none {
+                        if table?.nodes[same] == none {
                             error(place, "no \(constraint.referred!.name) is '\(tuple)', as \(constraint.name) refers to")
                         }
 
                         continue
                     }
 
-                    if seen[tuple] != none {
+                    if seen[same] != none {
                         error(place, "'\(tuple)' is not unique in \(constraint.name)")
                         continue
                     }
 
-                    seen[tuple] = ObjectIdentity(place)
+                    seen[same] = ObjectIdentity(place)
                 }
 
                 if constraint.isReferred && !seen.isEmpty {

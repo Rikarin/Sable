@@ -63,11 +63,11 @@ fn wrongStreamsAreSaid() {
 // the output written (#852: the length of a literal in the input's last 1 to
 // 3 bytes was read four bytes at a time, past its end).
 @test(arguments: [
-    ("40f03f", "an element cut short"),
+    ("2af03f", "an element cut short"),
     ("40f43f00", "an element cut short"),
     ("40f83f0000", "an element cut short"),
     ("40fc3f000000", "an element cut short"),
-    ("40f43f", "an element cut short"),
+    ("2af43f", "an element cut short"),
     ("40f83f00", "an element cut short"),
     ("40fc3f0000", "an element cut short"),
     ("080c6162636401", "an element cut short"),
@@ -108,7 +108,9 @@ fn damagedElementsAmongOthersAreRefused(_ length: String, _ element: String, _ p
 }
 
 /// The inputs on which the nightly fuzz run (#852) found the decoder reading
-/// past its input: each refused, raw and framed, as what it is.
+/// past its input: each refused, raw and framed, as what it is; one whose
+/// length is more than its elements can make, as that, and with the most they
+/// can as what it is.
 let fuzzedInputs: (String, String, String)[] = [
     ("6e642053619e97652c20616a64207768372053619e97652c70615070f061", "an element cut short", "no Snappy stream"),
     ("ff000001010101010101010101010101010101010101010101010101f025", "an element cut short", "a chunk of a length it cannot have"),
@@ -151,10 +153,30 @@ let fuzzedInputs: (String, String, String)[] = [
     ("ff646464646464646464642b00bfd3000000ffff501000096f6b06f24f0061ff06000000004f0061ff060000000000000000000001004f0061ff060000000000000000000000000000000000000000000000ff06000000fc0000000000004f0061ff060000000001ff060000000000000000000000730600000000fff8069720", "an element cut short", "a chunk of a length it cannot have"),
 ]
 
+/// Elements after a length, as a raw stream has them.
+fn withLength(_ length: Int, _ elements: U8[:]) -> U8[] {
+    var output = ByteBuffer()
+    output.writeVarUInt(U64(length))
+    output.write(elements)
+    return output.takeBytes()
+}
+
 @test(arguments: fuzzedInputs)
 fn fuzzedInputsAreRefused(_ input: String, _ raw: String, _ framed: String) {
     let bytes = hex(input)
-    expectThrows(CompressionError.Corrupt(raw), input) { _ = try Snappy.decompress(bytes) }
+    var start = 1
+    while bytes[start - 1] >= 0x80 {
+        start += 1
+    }
+
+    var believed = bytes
+    let most = (bytes.count - start) * 64 / 3
+    if try! Snappy.decompressedLength(bytes) > most {
+        expectThrows(CompressionError.Corrupt("fewer bytes than the length says"), input) { _ = try Snappy.decompress(bytes) }
+        believed = withLength(most, bytes[start...])
+    }
+
+    expectThrows(CompressionError.Corrupt(raw), input) { _ = try Snappy.decompress(believed) }
     expectThrows(CompressionError.Corrupt(framed), input) { _ = try Snappy.decompress(bytes, framed: true) }
     var decoder = SnappyDecoder()
     var output = ByteBuffer()
@@ -264,4 +286,25 @@ fn theStreamsToo() throws {
     try writer.finish()
     var reader = SnappyReader(MemoryStream(writer.inner.bytes))
     expect((try reader.readToEnd()) == bytes)
+}
+
+@test
+fn aLengthTheBytesCannotMakeIsRefusedFirst() throws {
+    // Room was made and zeroed for whatever was said (#3738): five bytes that
+    // say 64 MiB, and, only where those have none, six that say 4 GiB. The
+    // element after the length is one cut short, which is not come to.
+    for bytes in ["8080802000", "ffffffff0f00"] {
+        var output = ByteBuffer()
+        expectThrows(CompressionError.Corrupt("fewer bytes than the length says")) { try Snappy.decompress(hex(bytes), into: &output) }
+        require(output.capacity == 0)
+    }
+
+    // 64 bytes is what three may make, and no more: a literal of one byte,
+    // and copies of 64 from one byte back.
+    var elements: U8[] = [0x00, 0x07]
+    for _ in 0..<1000 {
+        elements.append(contentsOf: [0xFE, 0x01, 0x00])
+    }
+
+    expect((try Snappy.decompress(withLength(64_001, elements))) == U8[](repeating: 7, count: 64_001))
 }

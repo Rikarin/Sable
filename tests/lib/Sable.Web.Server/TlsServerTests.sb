@@ -112,14 +112,14 @@ fn aClientIsSentTheCertificateOfTheNameItAsksFor() async {
 }
 
 @test
-fn reloadedCertificatesAreSentToNewConnections() async {
+fn reloadedCertificatesAreSentToNewConnections() async throws {
     let pki = TestPki()
     let certificates = ServerCertificates(pki.serverOptions())
     let endpoint = ServerEndpoint.loopback(port: 0).tls(certificates)
     let running = await start(HttpServerOptions(endpoints: [endpoint])) { request in text("ok") }
     expect(await certificateFor("localhost", running.port, pki) == pki.leaf)
     let renewed = pki.certificate(for: "localhost")
-    certificates.reload(TlsServerOptions(certificateChain: [renewed], privateKey: pki.key))
+    try certificates.reload(TlsServerOptions(certificateChain: [renewed], privateKey: pki.key))
     expect(await certificateFor("localhost", running.port, pki) == renewed)
     await running.stop()
 }
@@ -391,4 +391,37 @@ fn aClientClosesItsConnectionInOrderOverTls() async throws {
     connections.closeConnections()
     expect(try await read.value == 0)
     listener.close()
+}
+
+// #3433: a key of another certificate fails where it was given, and not
+// each client that comes.
+@test
+fn aServerOfAKeyThatIsNotItsCertificatesDoesNotStart() async throws {
+    let pki = TestPki()
+    let other = TestPki().key
+    var named = pki.serverOptions()
+    named.namedCertificates = [TlsNamedCertificate(names: ["api.localhost"], certificateChain: [pki.certificate(for: "api.localhost")], privateKey: other)]
+    let wrong = [
+        (TlsServerOptions(certificateChain: [pki.leaf], privateKey: other), "the private key of the server is not that of its certificate"),
+        (TlsServerOptions(certificateChain: [], privateKey: pki.key), "the server has no certificate"),
+        (named, "the private key of api.localhost is not that of its certificate"),
+    ]
+    for (options, why) in wrong {
+        let server = HttpServer(options: HttpServerOptions(endpoints: [ServerEndpoint.loopback(port: 0).tls(options)]), app: ClosureHandler({ _ in text("ok") }), clock: TestClock())
+        let error = await expectThrows { try await server.start(cancellation: .never) }
+        expect((error?.description() ?? "").contains(why), "\(error:?)")
+    }
+}
+
+@test
+fn aReloadOfAKeyThatIsNotTheCertificatesKeepsTheOldOne() async throws {
+    let pki = TestPki()
+    let certificates = ServerCertificates(pki.serverOptions())
+    let running = await start(HttpServerOptions(endpoints: [ServerEndpoint.loopback(port: 0).tls(certificates)])) { request in text("ok") }
+    let renewed = pki.certificate(for: "localhost")
+    let error = expectThrows(TlsError.self) { try certificates.reload(TlsServerOptions(certificateChain: [renewed], privateKey: TestPki().key)) }
+    expect(error?.description() == "internal_error: the private key of the server is not that of its certificate")
+    expectThrows { try certificates.reload(TlsServerOptions(certificateChain: [], privateKey: pki.key)) }
+    expect(await certificateFor("localhost", running.port, pki) == pki.leaf)
+    await running.stop()
 }

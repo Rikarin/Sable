@@ -120,6 +120,45 @@ public struct TlsServerOptions: Sendable {
         self.ticketKey = .random(byteCount: 32)
     }
 
+    /// Throws if these can answer no client, or none of a name: the chain,
+    /// or that of a named certificate, is empty, or the private key beside it
+    /// is not that of its first certificate, as where a renewed one was
+    /// paired with the old key. Sable.Web.Server's `HttpServer` asks this as
+    /// it starts and `ServerCertificates` as it is reloaded, and
+    /// Sable.Net.Quic's `QuicListener` as it is made; who accepts connections
+    /// with `TlsStream` does it once, before the first.
+    ///
+    /// ```sable
+    /// let key = EcdsaPrivateKey<P256>.generate().anyKey
+    /// let certificate = try! CertificateBuilder(subject: DistinguishedName([]), host: "localhost").selfSigned(with: key)
+    /// try! TlsServerOptions(certificateChain: [certificate], privateKey: key).validate()
+    /// let other = EcdsaPrivateKey<P256>.generate().anyKey
+    /// assert((try? TlsServerOptions(certificateChain: [certificate], privateKey: other).validate()) == none)
+    /// ```
+    public fn validate() throws(TlsError) {
+        try TlsServerOptions.validate(certificateChain, privateKey, of: "the server")
+        for named in namedCertificates {
+            try TlsServerOptions.validate(named.certificateChain, named.privateKey, of: named.names.joined(separator: ", "))
+        }
+    }
+
+    static fn validate(_ chain: Certificate[], _ key: PrivateKey, of whose: String) throws(TlsError) {
+        guard let certificate = chain.first else {
+            throw .Failed(.internalError, reason: "\(whose) has no certificate")
+        }
+
+        let certified: PublicKey
+        do {
+            certified = try certificate.publicKey()
+        } catch {
+            throw .Failed(.internalError, reason: "the certificate of \(whose) cannot be used: \(error.description())")
+        }
+
+        if certified != key.publicKey {
+            throw .Failed(.internalError, reason: "the private key of \(whose) is not that of its certificate")
+        }
+    }
+
     /// The named certificate for the server name a client asked for; none
     /// if none has it, and the options' own is sent.
     public fn certificate(for serverName: String?) -> TlsNamedCertificate? {

@@ -708,3 +708,77 @@ fn anHttp3ConnectionWithNoRequestIsClosedAfterTheIdleTimeout() async throws {
     expect(clock.sleeperCount == 0)
     listener.close()
 }
+
+// ---- The time a connection may take to be made (#3465) -----------------------------
+
+/// A handler on the clock whose connections are to be made in ten seconds.
+fn connectingForTenSeconds(_ clock: TestClock<Instant>, _ configure: (inout HttpConnectionOptions) -> () = { _ in }) -> HttpClientHandler {
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    options.connectTimeout = .seconds(10)
+    configure(&options)
+    return HttpClientHandler(options: options, clock: clock)
+}
+
+/// What a GET of the URL in the version alone throws, in words.
+fn failing(_ connections: HttpClientHandler, _ url: String, _ version: HttpVersion = .Http11) async -> String {
+    var request = HttpRequest(.get, try! Url.parse(url))
+    request.version = version
+    request.versionPolicy = version == .Http11 ? .OrLower : .Exact
+    do {
+        _ = try await HttpClient(connections, timeout: none).send(request)
+        return "nothing"
+    } catch {
+        return error.description()
+    }
+}
+
+// The server, or the proxy, takes the TCP connection and what is sent on it,
+// and says nothing.
+@test(arguments: ["", "http", "https", "socks5h", "socks4"], timeout: .seconds(60))
+fn aServerOrAProxyThatSaysNothingIsLeftAfterTheConnectTimeout(_ proxy: String) async throws {
+    let listener = listen()
+    let greeted = Oneshot<Bool>()
+    let server = Task.spawn {
+        guard let tcp = try? await listener.accept() else {
+            return
+        }
+
+        while let bytes = try? await tcp.read(upTo: 65536), !bytes.isEmpty {
+            greeted.send(true)
+        }
+
+        tcp.close()
+    }
+
+    let clock = TestClock()
+    let port = listener.port
+    let connections = connectingForTenSeconds(clock) { options in
+        if !proxy.isEmpty {
+            options.proxy = try! HttpProxy(try! Url.parse("\(proxy)://127.0.0.1:\(port)"))
+        }
+    }
+
+    let asked = Task.spawn { await failing(connections, "https://127.0.0.1:\(port)/") }
+    _ = await greeted.receive()
+    await clock.advance(by: .seconds(9))
+    expect(!asked.isFinished)
+    await clock.advance(by: .seconds(1))
+    expect(await asked.value == IoError.TimedOut.description())
+    // It sees the connection's end.
+    await server.value
+    listener.close()
+}
+
+@test(timeout: .seconds(60))
+fn aPortThatDoesNotAnswerQuicIsLeftAfterTheConnectTimeout() async throws {
+    let silent = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let clock = TestClock()
+    let connections = connectingForTenSeconds(clock)
+    let url = "https://127.0.0.1:\(silent.localAddress.port)/"
+    let asked = Task.spawn { await failing(connections, url, .Http3) }
+    _ = try await silent.receive()
+    await clock.advance(by: .seconds(10))
+    expect(await asked.value == IoError.TimedOut.description())
+    silent.close()
+}

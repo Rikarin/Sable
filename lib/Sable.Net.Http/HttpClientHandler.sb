@@ -593,7 +593,11 @@ public final class HttpClientHandler: HttpHandler {
         }
 
         do {
-            let connection = try await Http3ClientConnection.connect(host: HttpClientHandler.bare(url.hostname), port: port, options: options, now: pool.now, timing: timing)
+            let host = HttpClientHandler.bare(url.hostname)
+            let connection = try await within(options.connectTimeout, pool.sleep, { _ in .Io(.TimedOut) }) {
+                try await Http3ClientConnection.connect(host: host, port: port, options: self.options, now: self.pool.now, timing: timing)
+            }
+
             pool.adoptHttp3(key, connection)
             pool.leaveOpening(opening)
             return connection
@@ -683,8 +687,15 @@ public final class HttpClientHandler: HttpHandler {
 
     /// A transport to the URL's host, through the proxy if one is given — a
     /// tunnel for https and wss, or where asked for — and under TLS,
-    /// offering the protocols, for https and wss.
-    fn connect(_ url: Url, _ proxy: HttpProxy?, _ protocols: String[:], tunnel: Bool = false, onlyGlobal: Bool = false, timing: HttpTimingRun? = none) async throws(HttpError) -> Transport {
+    /// offering the protocols, for https and wss; all of it within the
+    /// options' `connectTimeout`, `TimedOut` once that is over.
+    fn connect(_ url: Url, _ proxy: HttpProxy?, _ protocols: String[], tunnel: Bool = false, onlyGlobal: Bool = false, timing: HttpTimingRun? = none) async throws(HttpError) -> Transport {
+        return try await within(options.connectTimeout, pool.sleep, { _ in .Io(.TimedOut) }) {
+            try await self.connectNow(url, proxy, protocols, tunnel: tunnel, onlyGlobal: onlyGlobal, timing: timing)
+        }
+    }
+
+    fn connectNow(_ url: Url, _ proxy: HttpProxy?, _ protocols: String[], tunnel: Bool, onlyGlobal: Bool, timing: HttpTimingRun?) async throws(HttpError) -> Transport {
         let secure = url.scheme == "https" || url.scheme == "wss"
         let host = HttpClientHandler.bare(url.hostname)
 
@@ -706,7 +717,7 @@ public final class HttpClientHandler: HttpHandler {
 
                 tcp = try await dial(proxyHost, through.url.effectivePort ?? (through.isSocks ? 1080 : 80), timing)
             } else if let address = options.connectTo {
-                tcp = try await .connect(address, timeout: options.connectTimeout)
+                tcp = try await .connect(address)
             } else {
                 tcp = try await dial(host, port, timing)
             }
@@ -738,7 +749,7 @@ public final class HttpClientHandler: HttpHandler {
 
         if secure {
             var tls = options.tls
-            tls.applicationProtocols = protocols.toArray()
+            tls.applicationProtocols = protocols
             do {
                 if reached.tls != none {
                     let secured = try await TlsStream.connect(reached, host: host, options: tls)
@@ -784,7 +795,7 @@ public final class HttpClientHandler: HttpHandler {
     /// that no second lookup can give another.
     fn connectGlobally(_ host: String, _ port: Int, _ timing: HttpTimingRun?) async throws(IoError) -> TcpStream? {
         if let address = options.connectTo {
-            return address.ip.isGlobal ? try await .connect(address, timeout: options.connectTimeout) : none
+            return address.ip.isGlobal ? try await .connect(address) : none
         }
 
         let isTried = Mutex(false)
@@ -792,7 +803,6 @@ public final class HttpClientHandler: HttpHandler {
             return try await HappyEyeballs().connect(
                 host: host,
                 port: port,
-                timeout: options.connectTimeout,
                 resolve: { (name, family) throws(IoError) in try await HttpClientHandler.resolve(name, family, timing) },
                 connect: { (address) throws(IoError) in
                     if !address.ip.isGlobal {
@@ -816,13 +826,12 @@ public final class HttpClientHandler: HttpHandler {
     /// resolved noted.
     fn dial(_ host: String, _ port: Int, _ timing: HttpTimingRun?) async throws(IoError) -> TcpStream {
         guard let timing = timing else {
-            return try await .connect(host: host, port: port, timeout: options.connectTimeout)
+            return try await .connect(host: host, port: port)
         }
 
         return try await HappyEyeballs().connect(
             host: host,
             port: port,
-            timeout: options.connectTimeout,
             resolve: { (name, family) throws(IoError) in try await HttpClientHandler.resolve(name, family, timing) },
             connect: { (address) throws(IoError) in try await TcpStream.connect(address) }
         )
@@ -868,7 +877,15 @@ public final class HttpClientHandler: HttpHandler {
         }
 
         let reader = Http1Reader(connection)
-        let head = try await reader.readResponseHead()
+        var answer: Http1ResponseHead? = none
+        do {
+            answer = try await reader.readResponseHead()
+        } catch {
+            connection.close()
+            throw error
+        }
+
+        let head = answer!
         if !head.status.isSuccess {
             connection.close()
             throw .InvalidResponse("the proxy answered CONNECT with \(head.status)")

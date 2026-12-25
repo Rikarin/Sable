@@ -148,7 +148,7 @@ fn deflateInPieces() throws {
 //@ env: SABLE_TEST_STABLE=1
 // Headers given a byte at a time, which were read again from their start for
 // each: how often each line ran is counted, as above.
-sable test pieces.sb --cover lib/Sable.IO.Compression/GzipHeaderReader.sb --cover lib/Sable.IO.Compression/InflateStream.sb --lcov counts.info | grep ^test result: \w+
+sable test pieces.sb --cover lib/Sable.IO.Compression/BrotliCore.sb --cover lib/Sable.IO.Compression/GzipHeaderReader.sb --cover lib/Sable.IO.Compression/InflateStream.sb --lcov counts.info | grep ^test result: \w+
 $ {python} -I -X utf8 most.py counts.info
 //--- most.py
 import sys
@@ -195,4 +195,103 @@ fn gzipHeader() throws {
     }
 
     expect(output.bytes == [1, 2, 3] && decoder.header == header)
+}
+
+/// Bits, the lowest of each number first.
+struct BitsOut {
+    var bytes: U8[] = []
+    var count = 0
+
+    mutating fn put(_ value: Int, _ width: Int) {
+        for i in 0..<width {
+            if count % 8 == 0 {
+                bytes.append(0)
+            }
+
+            if (value >> i & 1) == 1 {
+                bytes[count / 8] |= 1 << U8(count % 8)
+            }
+
+            count += 1
+        }
+    }
+}
+
+/// Meta-blocks of one byte each, an "A", that have 256 types of literals and
+/// 4 codes for them, so a context map of 16,384 entries of two bits, moved to
+/// the front or not.
+fn mapped(blocks: Int, isMoved: Bool) -> U8[] {
+    var bits = BitsOut()
+    bits.put(0, 1)
+    for _ in 0..<blocks {
+        // One byte, not the last.
+        bits.put(0, 1)
+        bits.put(0, 2)
+        bits.put(0, 16)
+        bits.put(0, 1)
+        // 256 types, the codes of the types and of the counts, and a count.
+        bits.put(1 | 7 << 1, 4)
+        bits.put(127, 7)
+        bits.put(1, 2)
+        bits.put(0, 2)
+        bits.put(0, 9)
+        bits.put(1, 2)
+        bits.put(0, 2)
+        bits.put(0, 5)
+        bits.put(0, 2)
+        // One type of commands and of distances, and the literals' modes.
+        bits.put(0, 2)
+        bits.put(0, 6)
+        for _ in 0..<256 {
+            bits.put(0, 2)
+        }
+
+        // Four codes, no runs, and the map's code: two bits for each.
+        bits.put(1 | 1 << 1, 4)
+        bits.put(1, 1)
+        bits.put(0, 1)
+        bits.put(1, 2)
+        bits.put(3, 2)
+        for symbol in 0..<4 {
+            bits.put(symbol, 2)
+        }
+
+        bits.put(0, 1)
+        for i in 0..<16384 {
+            bits.put(i % 4, 2)
+        }
+
+        bits.put(isMoved ? 1 : 0, 1)
+        bits.put(0, 1)
+        // The codes: four of "A" alone, a command's, a distance's.
+        for _ in 0..<4 {
+            bits.put(1, 2)
+            bits.put(0, 2)
+            bits.put(65, 8)
+        }
+
+        bits.put(1, 2)
+        bits.put(0, 2)
+        bits.put(136, 10)
+        bits.put(1, 2)
+        bits.put(0, 2)
+        bits.put(0, 6)
+    }
+
+    bits.put(3, 2)
+    return bits.bytes
+}
+
+// 33 KB with eight maps, each of whose entries was read for every byte of it
+// that came after, 270 million times in all (#3730).
+@test
+fn brotliContextMaps() throws {
+    let bytes = mapped(blocks: 8, isMoved: true)
+    let decoder = BrotliDecoder()
+    var output = ByteBuffer()
+    for i in 0..<bytes.count {
+        try decoder.decompress(bytes[i..<i + 1], into: &output)
+    }
+
+    expect(output.count == 8)
 }

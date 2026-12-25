@@ -77,6 +77,16 @@ final class BrotliCore {
     var literalTrees: Int
     var distanceTrees: Int
 
+    /// How far a context map has been read: how many of its entries, or -1
+    /// before its code has been, and the longest run of zeros in it. A header
+    /// whose end has not come is read again from what was saved, which a map's
+    /// entries move on.
+    var mapped: Int
+    var longestRun: Int
+    var savedPosition: Int
+    var savedBits: U64
+    var savedCount: Int
+
     /// The last four distances, the last first.
     var distance1: Int
     var distance2: Int
@@ -126,6 +136,11 @@ final class BrotliCore {
         direct = 0
         literalTrees = 1
         distanceTrees = 1
+        mapped = -1
+        longestRun = 0
+        savedPosition = 0
+        savedBits = 0
+        savedCount = 0
         distance1 = 4
         distance2 = 11
         distance3 = 15
@@ -206,6 +221,14 @@ final class BrotliCore {
         bits = bits & (((1 as U64) << (bitCount unchecked as U64)) &- 1)
     }
 
+    /// The place a header is read again from, where its end has not come.
+    fn save() {
+        self.putBack()
+        savedPosition = input.position
+        savedBits = bits
+        savedCount = bitCount
+    }
+
     /// The symbol that comes next in a code.
     @inline(always)
     unsafe fn symbol(_ table: Int) -> Int {
@@ -255,15 +278,12 @@ final class BrotliCore {
             }
 
             // A part of a header, from where it starts if it is not all there.
-            self.putBack()
-            let position = input.position
-            let savedBits = bits
-            let savedCount = bitCount
+            self.save()
             overran = false
             unsafe {
                 let wrong = self.readHeader()
                 if self.isPastEnd {
-                    input.position = position
+                    input.position = savedPosition
                     bits = savedBits
                     bitCount = savedCount
                     overran = false
@@ -500,14 +520,36 @@ final class BrotliCore {
         if trees == 1 {
             fillBytes(map, with: 0, size)
         } else {
-            let longest = self.take(1) == 0 ? 0 : 1 + self.take(4)
+            // The map's code stays in the room to work in until all of the
+            // map has been read, over as many pieces of input as it takes.
             let table = work + 4096
-            if let wrong = self.readPrefixCode(table, trees + longest, brotliLiteralEntries + 256) {
-                return wrong
+            if mapped < 0 {
+                longestRun = self.take(1) == 0 ? 0 : 1 + self.take(4)
+                if let wrong = self.readPrefixCode(table, trees + longestRun, brotliLiteralEntries + 256) {
+                    return wrong
+                }
+
+                if self.isPastEnd {
+                    return none
+                }
+
+                mapped = 0
+                self.save()
             }
 
-            var i = 0
+            let longest = longestRun
+            var i = mapped
             while i < size {
+                // Near the input's end, each entry that is all there is kept.
+                if input.position &+ 16 > input.end {
+                    if self.isPastEnd {
+                        return none
+                    }
+
+                    mapped = i
+                    self.save()
+                }
+
                 if bitCount < 32 {
                     self.refill()
                 }
@@ -532,17 +574,30 @@ final class BrotliCore {
                 i += run
             }
 
-            if self.take(1) == 1 {
+            let isMoved = self.take(1) == 1
+            if self.isPastEnd {
+                return none
+            }
+
+            // What follows the map is read before the map is changed.
+            if isLiteral {
+                distanceTrees = self.takeCount()
+                if self.isPastEnd {
+                    return none
+                }
+            }
+
+            mapped = -1
+            if isMoved {
                 self.moveToFront(map, size)
             }
         }
 
-        if isLiteral {
+        if isLiteral && trees == 1 {
             distanceTrees = self.takeCount()
-        }
-
-        if self.isPastEnd {
-            return none
+            if self.isPastEnd {
+                return none
+            }
         }
 
         if isLiteral {
@@ -587,9 +642,14 @@ final class BrotliCore {
             var index = load8(map + i)
             let value = load8(order + index)
             store8(value, map + i)
-            while index > 0 {
-                store8(load8(order + index - 1), order + index)
-                index -= 1
+            if index >= 16 {
+                // A map may be made of the last of 256 for no bits an entry.
+                copyBytes(from: order, to: order + 1, index)
+            } else {
+                while index > 0 {
+                    store8(load8(order + index - 1), order + index)
+                    index -= 1
+                }
             }
 
             store8(value, order)

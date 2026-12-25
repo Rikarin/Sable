@@ -298,3 +298,54 @@ fn whatIsNotTakenInTimeIsARescan(temp: TemporaryFiles) async throws {
     try File.write(temp.path.appending("late/x"), "x")
     expect(await comes(watcher, .Created, temp.path.appending("late/x")))
 }
+
+#if !os(windows) && !os(wasi)
+// Whether the directory may be read all the same, as root may.
+fn readable(_ path: FilePath) -> Bool {
+    do {
+        for try _ in try Directory.entries(path) { }
+
+        return true
+    } catch {
+        return false
+    }
+}
+
+// One directory that may not be read keeps none of the others from being
+// watched (#2028).
+@test
+fn aDirectoryThatMayNotBeReadIsPassedOver(temp: TemporaryFiles) async throws {
+    var secrets: FilePath[] = []
+    for name in ["a", "b", "c"] {
+        try Directory.create(temp.path.appending("\(name)-ok"))
+        let secret = temp.path.appending("\(name)-secret")
+        try Directory.create(secret)
+        try File.setPermissions(secret, FilePermissions(mode: 0))
+        secrets.append(secret)
+    }
+
+    defer {
+        for secret in secrets {
+            try? File.setPermissions(secret, FilePermissions(mode: 0o700))
+        }
+    }
+
+    if readable(secrets[0]) {
+        try skip("this user may read any directory")
+    }
+
+    let watcher = try FileWatcher.watch(temp.path)
+    for name in ["a", "b", "c"] {
+        let path = temp.path.appending("\(name)-ok/x")
+        try File.write(path, "x")
+        expect(await comes(watcher, .Created, path), name)
+    }
+
+    #if os(linux)
+    // The path itself is another matter.
+    expectIoError("PermissionDenied", "it may not be read") {
+        _ = try FileWatcher.watch(secrets[0])
+    }
+    #endif
+}
+#endif

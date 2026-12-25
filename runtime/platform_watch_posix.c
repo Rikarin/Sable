@@ -533,8 +533,9 @@ static bool watch_add(WatchState *state, const char *relative, bool report) {
         int code = errno;
         free(path);
         errno = code;
-        // Gone already, it is no failure.
-        return !root && (code == ENOENT || code == ENOTDIR || code == ELOOP);
+        // Gone already, it is no failure; nor one that may not be read, or
+        // whose path is too long: it is passed over, and the rest watched.
+        return !root && (code == ENOENT || code == ENOTDIR || code == ELOOP || code == EACCES || code == EPERM || code == ENAMETOOLONG);
     }
 
     WatchedDirectory *known = watch_find(state, descriptor);

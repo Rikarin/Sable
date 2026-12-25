@@ -515,11 +515,11 @@ reads `c.window`.
 
 A reference writes where it is made of a place that may be written: `&x`
 of a `var`, an `inout` parameter, `self` in a `mutating` member, or a field
-or element of one, and what a `mutating` member returns. Every other one
-only reads — a `T&` parameter, `&` of a `let`, what any other function
-returns — and a write through it is S3010. A local holds what it is given:
-`let r = c.at(0)` writes through, and a `var` that writes is given only
-references that write.
+or element of one, and what a `mutating` member returns, which may be only one
+that writes (S3010). Every other one only reads — a `T&` parameter, `&` of a
+`let`, what any other function returns — and a write through it is S3010. A
+local holds what it is given: `let r = c.at(0)` writes through, and a `var`
+that writes is given only references that write.
 
 ```sable
 struct Chunk {

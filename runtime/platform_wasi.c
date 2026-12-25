@@ -18,6 +18,7 @@
 // off its end is an out-of-bounds access, which the engine stops.
 
 #include <dirent.h>
+#include <malloc.h>
 #include <sched.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -118,6 +119,10 @@ static inline void *alloc_aligned(size_t alignment, size_t size) {
 
 static inline void free_aligned(void *block) {
     free(block);
+}
+
+static inline size_t block_size(void *block) {
+    return malloc_usable_size(block);
 }
 
 // Linear memory never shrinks: its size now is the most there has been.

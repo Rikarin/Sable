@@ -15,6 +15,7 @@
 #include <tlhelp32.h>
 #include <fcntl.h>
 #include <io.h>
+#include <malloc.h>
 #include <signal.h>
 #include <shellapi.h>
 #include <psapi.h>
@@ -527,6 +528,10 @@ static inline void *alloc_aligned(size_t alignment, size_t size) {
 
 static inline void free_aligned(void *block) {
     _aligned_free(block);
+}
+
+static inline size_t block_size(void *block) {
+    return _msize(block);
 }
 
 // Kernel32's own name for it, which needs no psapi library to link.

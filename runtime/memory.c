@@ -257,6 +257,8 @@ static Slab *spare_slabs;
 static int64_t spare_count;
 static _Alignas(128) SpinLock spare_slabs_lock;
 
+static bool spare_let_go(void);
+
 // A slab carving from its start, owned by no thread and on no list: its
 // class's lock held.
 __attribute__((noinline)) static Slab *slab_new(void) {
@@ -269,7 +271,9 @@ __attribute__((noinline)) static Slab *slab_new(void) {
 
     spin_unlock(&spare_slabs_lock);
     if (slab == NULL) {
-        slab = map_slab(SLAB_SIZE);
+        do {
+            slab = map_slab(SLAB_SIZE);
+        } while (slab == NULL && spare_let_go());
         if (slab == NULL) {
             sable_trap("out of memory");
         }
@@ -557,10 +561,13 @@ static void cache_flush(SableThread *thread) {
 // program that builds a large array, drops it and builds another — as a
 // loop over batches does — would otherwise have the system map and zero the
 // same memory afresh each time, which costs more than filling it. A
-// collected heap keeps its memory the same way. Its size is what its last
-// owner asked for: the block may be larger, never smaller.
+// collected heap keeps its memory the same way. Its size is the block's own,
+// not what its last owner asked for, which may have been half as much. One
+// past SPARE_MOST goes back to the system: a program that held one array of
+// a gigabyte does not hold the gigabyte after. An array of ten million words
+// grown by appending is within it (128 MiB, and what malloc rounds that to).
 // Not with AddressSanitizer, which would not see it freed.
-enum { LARGE_BUFFER = SABLE_ASAN ? 0x7fffffff : 1 << 20 };
+enum { LARGE_BUFFER = SABLE_ASAN ? 0x7fffffff : 1 << 20, SPARE_MOST = (128 << 20) + (64 << 10) };
 static void *large_spare;
 static int64_t large_spare_size;
 static _Alignas(128) SpinLock large_spare_lock;
@@ -579,7 +586,13 @@ static void *take_spare(int64_t size) {
 }
 
 // A large buffer let go: kept as the spare if it is the larger, freed otherwise.
-static void keep_spare(void *buffer, int64_t size) {
+static void keep_spare(void *buffer) {
+    int64_t size = (int64_t)block_size(buffer);
+    if (size > SPARE_MOST) {
+        free(buffer);
+        return;
+    }
+
     spin_lock(&large_spare_lock);
     void *freed = buffer;
     if (large_spare == NULL || large_spare_size < size) {
@@ -590,6 +603,17 @@ static void keep_spare(void *buffer, int64_t size) {
 
     spin_unlock(&large_spare_lock);
     free(freed);
+}
+
+// The spare given back, as the system has no memory left; false where there
+// is none, and nothing to try again for.
+__attribute__((noinline, cold)) static bool spare_let_go(void) {
+    spin_lock(&large_spare_lock);
+    void *spare = large_spare;
+    large_spare = NULL;
+    spin_unlock(&large_spare_lock);
+    free(spare);
+    return spare != NULL;
 }
 
 // The same where allocations are looked at: counted, and all zero where
@@ -610,7 +634,9 @@ __attribute__((noinline, cold)) static void *buffer_alloc_observed(int64_t size,
     }
 
     size_t room = size == 0 ? 1 : (size_t)memory_size(size);
-    buffer = tracking ? calloc(1, room) : malloc(room);
+    do {
+        buffer = tracking ? calloc(1, room) : malloc(room);
+    } while (buffer == NULL && spare_let_go());
     if (buffer == NULL) {
         no_memory();
     }
@@ -630,12 +656,11 @@ static void *buffer_alloc(int64_t size) {
     }
 
     void *buffer = size >= LARGE_BUFFER ? take_spare(size) : NULL;
-    if (buffer == NULL) {
+    while (buffer == NULL) {
         buffer = malloc(size == 0 ? 1 : memory_size(size));
-    }
-
-    if (buffer == NULL) {
-        no_memory();
+        if (buffer == NULL && !spare_let_go()) {
+            no_memory();
+        }
     }
 
     return buffer;
@@ -650,7 +675,7 @@ static void buffer_free(void *buffer, int64_t size) {
     if (class != 0) {
         small_release(current_thread(), buffer, class);
     } else if (size >= LARGE_BUFFER) {
-        keep_spare(buffer, size);
+        keep_spare(buffer);
     } else {
         free(buffer);
     }
@@ -674,7 +699,10 @@ static void *buffer_resize(void *buffer, int64_t old, int64_t size) {
 
         // Never of nothing, which is not to have a buffer: an array of
         // elements of no size has one, and has no need of it.
-        void *grown = realloc(buffer, size == 0 ? 1 : memory_size(size));
+        void *grown;
+        do {
+            grown = realloc(buffer, size == 0 ? 1 : memory_size(size));
+        } while (grown == NULL && spare_let_go());
         if (grown == NULL) {
             no_memory();
         }
@@ -745,7 +773,10 @@ static inline void *object_begin(SableThread *thread, SableObject *object, const
 
 // From malloc: an object too large for a class.
 __attribute__((noinline)) static void *large_object(const SableMetadata *type, int64_t size, bool zero) {
-    SableObject *object = zero || tracking ? calloc(1, memory_size(size)) : malloc(memory_size(size));
+    SableObject *object;
+    do {
+        object = zero || tracking ? calloc(1, memory_size(size)) : malloc(memory_size(size));
+    } while (object == NULL && spare_let_go());
     if (object == NULL) {
         no_memory();
     }
@@ -1251,7 +1282,10 @@ void *sable_raw_alloc(int64_t size, int64_t alignment) {
 #if SABLE_ASAN
     // Nothing after the room, which ASan would take for part of it.
     size_t whole = memory_size(alignment + size);
-    void *start = alloc_aligned((size_t)alignment, whole);
+    void *start;
+    do {
+        start = alloc_aligned((size_t)alignment, whole);
+    } while (start == NULL && spare_let_go());
     if (start == NULL) {
         sable_trap("out of memory");
     }
@@ -1264,7 +1298,10 @@ void *sable_raw_alloc(int64_t size, int64_t alignment) {
     return place;
 #endif
 
-    char *block = malloc(memory_size(size + alignment + (int64_t)sizeof(void *)));
+    char *block;
+    do {
+        block = malloc(memory_size(size + alignment + (int64_t)sizeof(void *)));
+    } while (block == NULL && spare_let_go());
     if (block == NULL) {
         sable_trap("out of memory");
     }

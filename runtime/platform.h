@@ -172,6 +172,9 @@ static void unmap_slab(void *slab, size_t size);
 static inline void *alloc_aligned(size_t alignment, size_t size);
 static inline void free_aligned(void *block);
 
+// How many bytes a block of malloc's holds: what was asked for, or more.
+static inline size_t block_size(void *block);
+
 // The most memory the process has held at once, in bytes, as the system
 // counts it (its peak resident set); 0 where the system does not say.
 static int64_t peak_memory(void);

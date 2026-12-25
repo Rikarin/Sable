@@ -10,6 +10,11 @@
 #include <unwind.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#else
+#include <malloc.h>
+#endif
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -1014,6 +1019,14 @@ static inline void *alloc_aligned(size_t alignment, size_t size) {
 
 static inline void free_aligned(void *block) {
     free(block);
+}
+
+static inline size_t block_size(void *block) {
+#if defined(__APPLE__)
+    return malloc_size(block);
+#else
+    return malloc_usable_size(block);
+#endif
 }
 
 // The most this program's memory has held. On Linux, getrusage's ru_maxrss

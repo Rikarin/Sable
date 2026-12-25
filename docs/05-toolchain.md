@@ -2923,8 +2923,9 @@ whole. Each part emitted also saves its functions' SIL beside its object
 declarations it is read with (`<hash>.head`).
 
 The next build of the unit with the same settings reaches: each body that
-is new, whose text or column changed, that was warned of, or that uses a
-name whose fingerprint (above) changed; each instance of a generic function whose code names
+is new, whose text or column changed, that was warned of, that takes a
+`#line` (written in it, or the default of what it calls: `precondition`'s) and
+moved (#3065), or that uses a name whose fingerprint (above) changed; each instance of a generic function whose code names
 a type of the program declared otherwise now, whose layout it has though the
 generic's body names no such type, with its part and what asks for it, and
 the shared part where its functions, or what it registers, name one

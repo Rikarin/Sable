@@ -153,7 +153,7 @@ What holds a reference lets go of it at a place the source shows:
   call, the operator or the read of a field it is given to is done, the last
   made first, and before the rest of the statement goes on. One that holds a
   region stays while what is made of it may refer into it, until the statement
-  is done at the latest (§2.1).
+  is done at the latest (§2.1), given to a call or called on alike.
 - What a **field** of an object holds, read for a call, is held until the call
   returns, whoever stores another in the field meanwhile: the call itself, a
   `deinit`, another task over a wait, or another thread that a lock let go of,

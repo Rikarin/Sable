@@ -224,6 +224,17 @@ __attribute__((noinline)) static void track(SableObject *object, bool born) {
     free(gone);
 }
 
+// A walk of the heap holds the lock throughout and reads what other threads
+// go on writing. So one that has let go of memory a walk may have come to —
+// an array's elements, put elsewhere or destroyed — calls this before it
+// frees it: a walk begun before has ended, and a later one sees what was
+// written before. Where objects are tracked alone.
+static void walks_passed(void) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    spin_lock(&tracked_lock);
+    spin_unlock(&tracked_lock);
+}
+
 // A watch opened, or the innermost closed: when the last closes, its set
 // goes, and objects are tracked only as SABLE_CHECK_LEAKS asks.
 // 'how': 0 closes the innermost, 1 opens one, 2 opens one that wants to
@@ -443,10 +454,17 @@ static void visit_object(SableObject *object) {
     }
 
     if (type->destroy == sable_array_destroy) {
+        // Another thread may be growing it, or taking elements out, while the
+        // heap is walked: as many as were there both before and after it is
+        // seen where they are, which are there still (walks_passed).
         SableArray *array = (SableArray *)object;
-        for (int64_t i = 0; i < array->count; i++) {
+        int64_t count = __atomic_load_n(&array->count, __ATOMIC_ACQUIRE);
+        char *elements = __atomic_load_n(&array->elements, __ATOMIC_ACQUIRE);
+        int64_t after = __atomic_load_n(&array->count, __ATOMIC_ACQUIRE);
+        count = elements == NULL ? 0 : after < count ? after : count;
+        for (int64_t i = 0; i < count; i++) {
             // An array of a type known only at run time visits by the element's witnesses.
-            element_visit(type, array->elements + i * type->element_size);
+            element_visit(type, elements + i * type->element_size);
         }
     } else {
         type->visit(object);
@@ -473,18 +491,9 @@ static const char *type_name(const SableObject *object) {
 }
 
 // The objects of the set made after 'after' to look at, at most 'most' of
-// them: copied out under the lock, and sorted by address.
-static bool heap_gather_locked(const ObjectSet *set, uint64_t after, int64_t most);
-
+// them, sorted by address. Under the set's lock, which whoever looks at them
+// keeps until it is done: an object leaves the set before its memory goes.
 static bool heap_gather(const ObjectSet *set, uint64_t after, int64_t most) {
-    spin_lock(&tracked_lock);
-    bool gathered = heap_gather_locked(set, after, most);
-    spin_unlock(&tracked_lock);
-    return gathered;
-}
-
-// The same, the set's lock held.
-static bool heap_gather_locked(const ObjectSet *set, uint64_t after, int64_t most) {
     NumberedObject *found = malloc((set->capacity > 0 ? set->capacity : 1) * sizeof(NumberedObject));
     int64_t count = 0;
     for (size_t i = 0; i < set->capacity && found != NULL && count < most; i++) {
@@ -739,14 +748,12 @@ enum { CYCLES_SHOWN = 5, CYCLE_LENGTH_SHOWN = 8 };
 static void write_birth(Buffer *out, const SableObject *object, const char *prefix, const char *suffix, int most) {
     void *frames[BIRTH_FRAMES];
     int count = 0;
-    spin_lock(&tracked_lock);
     void **kept = (void **)(uintptr_t)set_find(&birth_set, object);
     if (kept != NULL) {
         count = (int)(intptr_t)kept[0];
         memcpy(frames, kept + 1, (size_t)count * sizeof(void *));
     }
 
-    spin_unlock(&tracked_lock);
     char names[BIRTH_FRAMES][320];
     int first = count > 2 ? 2 : count;
     for (int i = 0; i < count; i++) {
@@ -850,7 +857,7 @@ static void write_cycle(Buffer *out, const int64_t *path, int64_t length, bool h
 }
 
 // What the gathered objects are: each type and how many, then the cycles
-// that keep them, written as write_cycle says.
+// that keep them, written as write_cycle says. Under the set's lock.
 static void heap_write(Buffer *out, bool human, bool cycles) {
     // By type, the most first.
     LeakedType *types = calloc((size_t)leaked_count + 1, sizeof(LeakedType));
@@ -991,10 +998,12 @@ static SpinLock walk_lock;
 static void report_leaks(void) {
     spin_lock(&walk_lock);
     Buffer out = { 0 };
+    spin_lock(&tracked_lock);
     if (heap_gather(&leak_set, 0, live_object_count())) {
         heap_write(&out, true, true);
     }
 
+    spin_unlock(&tracked_lock);
     heap_forget();
     spin_unlock(&walk_lock);
     if (out.length > 0) {
@@ -1310,7 +1319,10 @@ static int64_t object_bytes(const SableObject *object) {
 // and field as a cycle's are, its own type last with an empty field: the
 // RETAINERS_SHOWN that keep the most. Read with every allocation and free
 // held at the set's lock, but other threads still store to the objects: a
-// program at rest is read right, a busy one roughly.
+// program at rest is read right, a busy one roughly. What is read is memory
+// of the objects' own all the same: an object is empty as it enters the set,
+// a buffer's room as it is made, and neither is freed while the walk holds
+// the lock (track, buffer_alloc_observed, walks_passed).
 static void heap_snapshot(Buffer *out, bool retained) {
     heap_types(out);
     if (!tracking_all) {
@@ -1319,7 +1331,7 @@ static void heap_snapshot(Buffer *out, bool retained) {
 
     spin_lock(&walk_lock);
     spin_lock(&tracked_lock);
-    if (!heap_gather_locked(&leak_set, 0, INT64_MAX) || leaked_count == 0) {
+    if (!heap_gather(&leak_set, 0, INT64_MAX) || leaked_count == 0) {
         spin_unlock(&tracked_lock);
         heap_forget();
         spin_unlock(&walk_lock);
@@ -1417,15 +1429,16 @@ static void heap_snapshot(Buffer *out, bool retained) {
 // 0 is what the innermost watch saw made and still alive, with its cycles
 // and, last, "total" and the bytes those objects take (object_bytes);
 // 1 every object alive, by type, with their bytes, and 2 with the objects
-// that keep the most alive too (heap_snapshot). A watch's report, taken while
-// other threads change what is looked at, may be wrong: it is for objects
-// at rest.
+// that keep the most alive too (heap_snapshot). Taken while other threads
+// change what is looked at, a report may be wrong, but it is safe
+// (walks_passed).
 SableString *sable_heap_report(int64_t which) {
     Buffer out = { 0 };
     if (which == 1 || which == 2) {
         heap_snapshot(&out, which == 2);
     } else if (which == 0 && __atomic_load_n(&watch_depth, __ATOMIC_ACQUIRE) > 0) {
         spin_lock(&walk_lock);
+        spin_lock(&tracked_lock);
         if (heap_gather(&watch_set, watch_starts[watch_depth - 1], INT64_MAX)) {
             heap_write(&out, false, true);
             int64_t total = 0;
@@ -1438,6 +1451,7 @@ SableString *sable_heap_report(int64_t which) {
             buffer_text(&out, "\n");
         }
 
+        spin_unlock(&tracked_lock);
         heap_forget();
         spin_unlock(&walk_lock);
     }
@@ -1522,6 +1536,8 @@ static void forget_immortal_reach(void) {
         return;
     }
 
+    // Other threads may still run, as the program ends.
+    spin_lock(&tracked_lock);
     visit_hook = reach_from_immortal;
     for (int64_t i = 0; i < immortal_count; i++) {
         visit_object(immortals[i]);
@@ -1532,4 +1548,5 @@ static void forget_immortal_reach(void) {
     }
 
     visit_hook = NULL;
+    spin_unlock(&tracked_lock);
 }

@@ -1028,6 +1028,7 @@ _Noreturn static void trap_here(const char *message);
 static void sable_weak_object_died(SableObject *object);
 
 static void track(SableObject *object, bool born);
+static void walks_passed(void);
 static void object_born(SableObject *object);
 static void object_gone(SableObject *object);
 static inline void object_gone_on(SableThread *thread, SableObject *object);

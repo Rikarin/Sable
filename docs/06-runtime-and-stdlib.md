@@ -4507,6 +4507,10 @@ a reference-counted runtime (#244):
   the depth-first walk from the root the way to it, field by field. It is
   read with every allocation and free held at the set's lock, but other
   threads' stores go on: right for a program at rest, rough for a busy one.
+  A busy one is safe to look at: where objects are tracked, one is empty as
+  it enters the set, and an array's old elements are freed only once a walk
+  that may be reading them has ended, so the walk reads no memory that is
+  not the objects' (#1897).
 - **Cycles.** `Heap.watch { … }` reports what its body made that outlives it:
   by type, and each reference cycle among those objects, by Tarjan's
   algorithm over the strong references the compiler's visitors give, written

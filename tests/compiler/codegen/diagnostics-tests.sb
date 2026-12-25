@@ -307,3 +307,76 @@ fn main() async throws {
     let status = try await child.wait()
     print(status == ExitStatus(signal: .SegmentationFault))
 }
+//=== a-program-whose-threads-grow-arrays-is-safe-to-look-at
+//@ run: run
+//@ timeout: 600
+// #1897: a snapshot with its retainers visits the elements of arrays other
+// threads are growing and letting go of: it once read them where they had
+// been freed.
+module Test
+
+import Sable.Concurrency
+import Sable.Diagnostics
+
+protocol Shape {
+    fn area() -> Int
+}
+
+final class Square: Shape {
+    let side: Int
+
+    init(_ side: Int) {
+        self.side = side
+    }
+
+    fn area() -> Int => side * side
+}
+
+struct Row: Shape {
+    let length: Int
+    let first: Square
+
+    fn area() -> Int => length
+}
+
+fn shapes(_ count: Int) -> Int {
+    var made: (any Shape)[] = []
+    for i in 0..<count {
+        if i % 2 == 0 {
+            made.append(Square(i))
+        } else {
+            made.append(Row(length: i, first: Square(i)))
+        }
+    }
+
+    return made.count
+}
+
+@main
+fn main() {
+    let stop = Atomic<Bool>(false)
+    var threads: JoinHandle<Bool, Never>[] = []
+    for _ in 0..<4 {
+        threads.append(Thread.spawn {
+            var whole = shapes(20_000) == 20_000
+            while !stop.load() {
+                whole = shapes(20_000) == 20_000 && whole
+            }
+
+            return whole
+        })
+    }
+
+    var seen = 0
+    for _ in 0..<400 {
+        seen += Heap.snapshot(retainers: true) == none ? 0 : 1
+    }
+
+    stop.store(true)
+    var whole = true
+    for thread in threads {
+        whole = thread.join() && whole
+    }
+
+    print("\(seen) \(whole)")
+}

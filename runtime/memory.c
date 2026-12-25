@@ -592,11 +592,37 @@ static void keep_spare(void *buffer, int64_t size) {
     free(freed);
 }
 
+// The same where allocations are looked at: counted, and all zero where
+// objects are tracked, as a walk of the heap may come to an element before
+// it is stored (visit_object).
+__attribute__((noinline, cold)) static void *buffer_alloc_observed(int64_t size, unsigned class) {
+    if (sable_counting) {
+        count_allocated(class != 0 ? small_sizes[class] : size);
+    }
+
+    void *buffer = class != 0 ? small_alloc(current_thread(), class) : size >= LARGE_BUFFER ? take_spare(size) : NULL;
+    if (buffer != NULL) {
+        if (tracking) {
+            memset(buffer, 0, (size_t)size);
+        }
+
+        return buffer;
+    }
+
+    size_t room = size == 0 ? 1 : (size_t)memory_size(size);
+    buffer = tracking ? calloc(1, room) : malloc(room);
+    if (buffer == NULL) {
+        no_memory();
+    }
+
+    return buffer;
+}
+
 // An array's elements: 'size' bytes, uninitialised.
 static void *buffer_alloc(int64_t size) {
     unsigned class = buffer_class(size);
-    if (__builtin_expect(sable_counting, 0)) {
-        count_allocated(class != 0 ? small_sizes[class] : size);
+    if (__builtin_expect(observing, 0)) {
+        return buffer_alloc_observed(size, class);
     }
 
     if (class != 0) {
@@ -687,9 +713,15 @@ static inline void object_free(SableThread *thread, SableObject *object) {
 }
 
 // What is asked of an allocation but the memory: leaks' list, and the bytes
-// (a large object's counted by its maker, who knows its size).
+// (a large object's counted by its maker, who knows its size). A walk of the
+// heap may come to it from now on, before its maker has written its fields:
+// they are empty (a large object's maker has seen to it).
 __attribute__((noinline)) static void observe_born(SableObject *object, unsigned class) {
     if (tracking) {
+        if (class != 0) {
+            memset(object + 1, 0, (size_t)small_sizes[class] - sizeof(SableObject));
+        }
+
         track(object, true);
     }
 
@@ -713,7 +745,7 @@ static inline void *object_begin(SableThread *thread, SableObject *object, const
 
 // From malloc: an object too large for a class.
 __attribute__((noinline)) static void *large_object(const SableMetadata *type, int64_t size, bool zero) {
-    SableObject *object = zero ? calloc(1, memory_size(size)) : malloc(memory_size(size));
+    SableObject *object = zero || tracking ? calloc(1, memory_size(size)) : malloc(memory_size(size));
     if (object == NULL) {
         no_memory();
     }
@@ -1187,6 +1219,7 @@ void *sable_alloc_reusing(void *token, const SableMetadata *type, int64_t size) 
     object->strong = 1;
     object->flags = small_class(size) << SABLE_CLASS_SHIFT;
     if (__builtin_expect(tracking, 0)) {
+        memset(object + 1, 0, (size_t)size - sizeof(SableObject));
         track(object, true);
     }
 

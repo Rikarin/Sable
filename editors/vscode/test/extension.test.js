@@ -971,6 +971,25 @@ test("a built program becomes lldb-dap's configuration, with the formatters", { 
   assert.equal(result.initCommands[2], "mine");
 });
 
+test("a breakpoint's condition in a Sable session is marked as Sable's", () => {
+  const { modules, recorded } = load({ folders: [tree({})] });
+  modules.debug.register(context(os.tmpdir()));
+  const initCommands = ["settings set target.load-script-from-symbol-file false", 'command script import "/tmp/sable_lldb.py"'];
+  const sent = (type, command, conditions) => {
+    const message = { type: "request", command, arguments: { breakpoints: conditions.map((condition) => ({ line: 1, condition })) } };
+    recorded.debugTrackers.get(type).createDebugAdapterTracker({ configuration: { type, initCommands } }).onWillReceiveMessage(message);
+    return message.arguments.breakpoints.map((b) => b.condition);
+  };
+  assert.deepEqual(sent("lldb-dap", "setBreakpoints", ["a == b", undefined, "", "1 // sable: a", "a\n  && b"]), ["1 // sable: a == b", undefined, "", "1 // sable: a", "1 // sable: a && b"]);
+  assert.deepEqual(sent("lldb-dap", "setFunctionBreakpoints", ["n > 2"]), ["1 // sable: n > 2"]);
+  assert.deepEqual(sent("lldb", "setBreakpoints", ["a == b", "/py $a"]), ["/nat 1 // sable: a == b", "/py $a"]);
+  assert.deepEqual(sent("lldb-dap", "evaluate", ["a == b"]), ["a == b"]);
+
+  // Another program's session, or one without the plugin, to which the mark would be a condition that always holds.
+  assert.equal(recorded.debugTrackers.get("lldb-dap").createDebugAdapterTracker({ configuration: { type: "lldb-dap", initCommands: [] } }), undefined);
+  assert.equal(recorded.debugTrackers.get("lldb").createDebugAdapterTracker({ configuration: { type: "lldb" } }), undefined);
+});
+
 test("a package without a manifest cannot be debugged, and says so", async () => {
   const empty = tree({});
   const { modules, recorded } = load({ folders: [empty], extensions: ["vadimcn.vscode-lldb"] });

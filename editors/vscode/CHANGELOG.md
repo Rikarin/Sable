@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A breakpoint's condition in a `sable` session is read as Sable alone. lldb read it as C where it
+  could, so that `a == b` of two Strings compared addresses and never stopped.
 - Refactorings: a call or a function inlined, a parameter or a constant extracted, a signature
   changed with every call, a declaration moved to another file or module, a protocol, an extension
   or a superclass extracted, members generated, and conversions between the forms of a function,

@@ -3734,11 +3734,14 @@ in the program and write nothing to it (#1174, #1187):
 
 A breakpoint's condition is read as Sable where lldb, which reads it as C,
 cannot (`box.items.count > 2`): a stop hook of the plugin's has the program
-run on where it does not hold. lldb says once that it could not read it. An
-editor that sends the condition as `1 // sable: box.items.count > 2` has it
-read as Sable alone and nothing said, and should send each so: one that C
-reads too may be another one there (C's `name == "ann"` compares two
-addresses, and never holds; a `U8` that would overflow does not). A condition that cannot be evaluated stops the program, saying why.
+run on where it does not hold. lldb says once that it could not read it. One
+that C reads too may be another one there: C's `a == b` of two Strings
+compares two addresses, and never holds; a `U8` that would overflow does not.
+So the plugin's `b` takes a condition that is read as Sable alone,
+`b main.sb:30 if a == b` (or `b Demo.same if a == b`), which
+`breakpoint set -c` does not say it is. An editor sends one as
+`1 // sable: a == b`, with the same meaning, as the VS Code extension does
+with each. A condition that cannot be evaluated stops the program, saying why.
 
 *The callers of an async function* (#1187). While a task runs, its calls are
 on its thread's stack, each polled by the one before; a task that waits is on

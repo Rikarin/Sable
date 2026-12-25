@@ -111,7 +111,8 @@ the file alone if it is in no package. To keep a configuration, add one of type 
 
 The extension builds the program with debug information (`sable build`, whose dev profile carries
 it, or `sable build <file> -g`). It writes Sable's lldb plugin with `sable debug --write-plugin`, and
-starts the debug adapter with the plugin imported.
+starts the debug adapter with the plugin imported. A breakpoint's condition is read as Sable, by the
+plugin: `name == other` compares two Strings, and `box.items.count > 2` counts a list.
 
 ## Settings
 

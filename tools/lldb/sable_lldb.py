@@ -2227,7 +2227,26 @@ def break_pattern(name, symbols=False):
 
 
 def break_command(debugger, command, result, internal_dict):
-    """'b', as lldb's own, but for a function's Sable name: every instance of it, 'Demo.describe<Int>' and 'Demo.describe<T>' alike."""
+    """'b', as lldb's own, but for a function's Sable name: every instance of it, 'Demo.describe<Int>' and 'Demo.describe<T>' alike. With a condition after it, 'b main.sb:30 if name == other', which is read as Sable alone."""
+    match = re.match(r"(?s)^\s*(\S.*?)\s+if\s+(\S.*?)\s*$", command)
+    if match is None:
+        _break(debugger, command, result)
+        return
+    try:
+        _parsed(match.group(2))
+    except SableExpressionError as error:
+        result.SetError("error: no breakpoint is set, as its condition cannot be read, '%s': %s" % (match.group(2), error))
+        return
+    target = debugger.GetSelectedTarget()
+    target = target if target.IsValid() else debugger.GetDummyTarget()
+    before = {target.GetBreakpointAtIndex(i).GetID() for i in range(target.GetNumBreakpoints())}
+    _break(debugger, match.group(1), result)
+    for i in range(target.GetNumBreakpoints()):
+        if target.GetBreakpointAtIndex(i).GetID() not in before:
+            target.GetBreakpointAtIndex(i).SetCondition(_sable_condition(match.group(2)))
+
+
+def _break(debugger, command, result):
     text = command.strip()
     bare = text[1:-1] if len(text) > 1 and text[0] == text[-1] and text[0] in "'\"" else text
     target = debugger.GetSelectedTarget()
@@ -3243,9 +3262,16 @@ def eval_command(debugger, command, exe_ctx, result, internal_dict):
 # also writes the condition again, as one that C reads as true and that says
 # the Sable one after it, for lldb not to say so at every hit; an editor
 # that gives the condition that way itself, '1 // sable: name == "ann"', has
-# it read as Sable alone, where C would read it too, and otherwise.
+# it read as Sable alone, where C would read it too, and otherwise: C reads
+# 'a == b' of two Strings, and holds it false, as it compares where they are;
+# then there is no stop to ask at. 'b main.sb:30 if a == b' sets one so.
 
 SABLE_CONDITION = "1 // sable: "
+
+
+def _sable_condition(text):
+    """A condition that lldb has read as Sable alone."""
+    return SABLE_CONDITION + " ".join(text.split("\n"))
 
 
 def _condition_holds(place, frame, stream):
@@ -3266,7 +3292,7 @@ def _condition_holds(place, frame, stream):
         stream.Print("stopped at a condition that cannot be evaluated, '%s': %s\n" % (text, error))
         return True
     if text == condition:
-        place.SetCondition(SABLE_CONDITION + " ".join(text.split("\n")))
+        place.SetCondition(_sable_condition(text))
     return value
 
 

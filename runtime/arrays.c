@@ -1340,6 +1340,15 @@ SableArray *sable_array_of_slice(SableArray *buffer, int64_t start, int64_t coun
     return copy;
 }
 
+static SableArray *array_of_view(const SableSlice *view, const SableMetadata *type) {
+    SableArray *buffer = view->buffer;
+    if (buffer == NULL || (view->start == 0 && view->count == buffer->count && buffer->header.type == type)) {
+        return buffer;
+    }
+
+    return sable_array_of_slice(buffer, view->start, view->count, type);
+}
+
 void *sable_slice_mutable_element(SableSlice *slice, const SableMetadata *type, int64_t index) {
     if (index < 0 || index >= slice->count) {
         trap_here("array index out of range");

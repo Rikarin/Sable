@@ -50,8 +50,8 @@ final class Holder<T> {
     var items: T[] = []
 
     // What changes an array's elements and not their number is a function of
-    // a view, and an array it is called on is empty after a panic yet: the
-    // compiler moves it into a view for the call (#3548).
+    // a view, which an array is given to as one: 'items' is changed so by a
+    // change named "own ...".
     var view: T[:] = []
 
     var all: T[] => items.isEmpty ? view.toArray() : items
@@ -76,6 +76,11 @@ fn keys(_ count: Int, _ shape: String) -> Int[] {
 
 /// The change made to what the holder has, in an array of its own or a view.
 fn apply<T>(_ change: String, to holder: Holder<T>, _ key: @escaping (T) -> Int, _ fuse: Fuse) {
+    if change.hasPrefix(own) {
+        apply(String(change.dropFirst(own.count)), &holder.items, key, fuse)
+        return
+    }
+
     switch change {
         case "removeAll":
             holder.items.removeAll(where: {
@@ -102,7 +107,12 @@ fn panicked(_ body: () -> Void) -> Bool {
     }
 }
 
-let changes: String[] = ["sort", "sortUnstable", "partialSort", "selectNth", "makeHeap", "heaps", "partition", "removeAll", "retain"]
+let own: String = "own "
+
+let changes: String[] = [
+    "sort", "sortUnstable", "partialSort", "selectNth", "makeHeap", "heaps", "partition", "removeAll", "retain",
+    "own sort", "own sortUnstable", "own partialSort", "own selectNth", "own makeHeap", "own heaps", "own partition"
+]
 
 fn apply<T>(_ change: String, _ items: inout T[:], _ key: @escaping (T) -> Int, _ fuse: Fuse) {
     let before: (T, T) -> Bool = (a, b) => {
@@ -131,7 +141,7 @@ fn apply<T>(_ change: String, _ items: inout T[:], _ key: @escaping (T) -> Int, 
 }
 
 fn fill<T>(_ holder: Holder<T>, _ items: T[], _ change: String) {
-    if change == "removeAll" || change == "retain" {
+    if change == "removeAll" || change == "retain" || change.hasPrefix(own) {
         holder.items = items
     } else {
         holder.view = items[0...]
@@ -424,4 +434,66 @@ fn aComparisonThatThrowsLosesNoElement(_ change: String) {
             expect(last > 1)
         }
     }
+}
+
+@test(leaks: "a caught panic leaks what its calls held")
+fn anArrayChangedInPlaceIsWholeAfterAPanic() {
+    let holder: Holder<String> = Holder()
+    holder.items = ["b", "a", "c"]
+    expect(panicked { holder.items.sort { (_, _) in fatalError("burnt") } })
+    expect(holder.items == ["b", "a", "c"])
+
+    // An index that is out of range, which nothing of the call is left of.
+    do {
+        try Task.catchingPanic { holder.items.swapAt(0, holder.items.count) }
+        expect(false)
+    } catch { }
+
+    expect(holder.items == ["b", "a", "c"])
+    holder.items.swapAt(0, 2)
+    expect(holder.items == ["c", "a", "b"])
+
+    // One another has a copy of keeps its own.
+    let before = holder.items
+    expect(panicked {
+        holder.items.sort {
+            if $0 == "b" || $1 == "b" {
+                fatalError("burnt")
+            }
+
+            return $0 < $1
+        }
+    })
+
+    expect(before == ["c", "a", "b"] && holder.items.sorted() == ["a", "b", "c"])
+
+    // A variable a closure took, and one element's own array.
+    var names = ["b", "a", "c"]
+    expect(panicked { names.sort { (_, _) in fatalError("burnt") } })
+    expect(names == ["b", "a", "c"])
+    let rows: Holder<Int[]> = Holder()
+    rows.items = [[3, 1], [2, 5, 4]]
+    expect(panicked { rows.items[1].sort { (_, _) in fatalError("burnt") } })
+    expect(rows.items == [[3, 1], [2, 5, 4]])
+}
+
+fn replaces(_ view: inout Int[:], _ other: Int[]) {
+    view = other[1..<3]
+    fatalError("burnt")
+}
+
+fn grows(_ items: inout Int[]) {
+    items.append(9)
+    items.sort { (_, _) in fatalError("burnt") }
+}
+
+@test(leaks: "a caught panic leaks what its calls held")
+fn anArrayWhoseViewWasReplacedHasWhatItWasGiven() {
+    let holder: Holder<Int> = Holder()
+    holder.items = [1, 2, 3, 4]
+    let other = [5, 6, 7, 8]
+    expect(panicked { replaces(&holder.items, other) })
+    expect(holder.items == [6, 7] && other == [5, 6, 7, 8])
+    expect(panicked { grows(&holder.items) })
+    expect(holder.items == [6, 7, 9])
 }

@@ -97,6 +97,12 @@ typedef struct SableHandler SableHandler;
 static _Thread_local SableHandler *handlers_running;
 static void handlers_leave(SableHandler *outer);
 
+// The array a view was made of, or, where the call put another in its place,
+// a copy of that one's run (arrays.c).
+typedef struct SableArray SableArray;
+typedef struct SableSlice SableSlice;
+static SableArray *array_of_view(const SableSlice *view, const SableMetadata *type);
+
 // What is out of its place for a call (HeldStorage.sb's lend and move), in
 // the frame of the function that moved it, the last lent first on each thread.
 // The call returns, and it is put back; or panics, to a place that catches it
@@ -108,12 +114,18 @@ typedef struct SableLent {
     const void *from;
     int64_t size;
     int32_t moves; // it may hold addresses of its own parts
+    const SableMetadata *view; // the array's, where 'from' is a view of the whole of it (keepViews); else null
 } SableLent;
 
 static _Thread_local SableLent *lent_places;
 
 void sable_lent_kept(SableLent *lent, void *place, const void *from, int64_t size, int32_t moves) {
-    *lent = (SableLent){ lent_places, place, from, size, moves };
+    *lent = (SableLent){ lent_places, place, from, size, moves, NULL };
+    lent_places = lent;
+}
+
+void sable_lent_view_kept(SableLent *lent, void *place, const SableSlice *view, const SableMetadata *array) {
+    *lent = (SableLent){ lent_places, place, view, sizeof(SableArray *), 0, array };
     lent_places = lent;
 }
 
@@ -141,6 +153,11 @@ void sable_lent_back(SableLent *lent) {
 static void lent_put_back(SableLent *outer) {
     for (; lent_places != outer; lent_places = lent_places->previous) {
         SableLent *lent = lent_places;
+        if (lent->view != NULL) {
+            *(SableArray **)lent->place = array_of_view(lent->from, lent->view);
+            continue;
+        }
+
         memcpy(lent->place, lent->from, (size_t)lent->size);
         if (!lent->moves) {
             continue;

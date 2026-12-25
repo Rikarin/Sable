@@ -160,7 +160,7 @@ typedef struct SableTask {
     void *frame;                     // the root frame, once begun
     struct SableTask *next;          // in the main queue, or in its own executor's
     struct LocalTask *local;         // a LocalExecutor's: its place there (executors.c); else NULL
-    struct SableTask *next_injected; // in an injection queue
+    struct SableTask *next_injected, *previous_injected; // in an injection queue
     struct SableTask *next_mail;     // in an actor's inbox or queue
     struct SableTask *waiters;       // tasks waiting for this one, through 'next_waiter'; WAITERS_DONE once it has finished
     struct SableWaitList *finish_list; // tasks waiting for this one until they are cancelled; made for the first
@@ -1195,25 +1195,13 @@ static void leave_time(void) {
 // Off the injection queue's band it is in. Under inject_lock.
 static void inject_unlink(SableTask *task) {
     int band = task->inject_band;
-    SableTask *previous = NULL;
-    for (SableTask *at = hot.inject_head[band]; at != NULL; previous = at, at = at->next_injected) {
-        if (at != task) {
-            continue;
-        }
-
-        if (previous != NULL) {
-            previous->next_injected = task->next_injected;
-        } else {
-            __atomic_store_n(&hot.inject_head[band], task->next_injected, __ATOMIC_RELAXED);
-        }
-
-        if (hot.inject_tail[band] == task) {
-            hot.inject_tail[band] = previous;
-        }
-
-        break;
+    if (task->previous_injected != NULL) {
+        task->previous_injected->next_injected = task->next_injected;
+    } else {
+        __atomic_store_n(&hot.inject_head[band], task->next_injected, __ATOMIC_RELAXED);
     }
 
+    *(task->next_injected != NULL ? &task->next_injected->previous_injected : &hot.inject_tail[band]) = task->previous_injected;
     hot.inject_count[band]--;
     __atomic_store_n(&hot.injected, hot.injected - 1, __ATOMIC_RELAXED);
     task->inject_band = -1;
@@ -1231,6 +1219,7 @@ static bool inject_push(SableTask *task) {
     }
 
     task->next_injected = NULL;
+    task->previous_injected = hot.inject_tail[band];
     if (hot.inject_tail[band] != NULL) {
         hot.inject_tail[band]->next_injected = task;
     } else {
@@ -1280,9 +1269,7 @@ static SableTask *inject_take(int band, Worker *self) {
         __atomic_store_n(&hot.inject_head[band], rest, __ATOMIC_RELAXED);
         hot.inject_count[band] -= count + 1;
         __atomic_store_n(&hot.injected, hot.injected - count - 1, __ATOMIC_RELAXED);
-        if (rest == NULL) {
-            hot.inject_tail[band] = NULL;
-        }
+        *(rest != NULL ? &rest->previous_injected : &hot.inject_tail[band]) = NULL;
     }
 
     spin_unlock(&hot.inject_lock);

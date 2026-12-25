@@ -15,6 +15,11 @@ import Sable.Web.Server
 /// ```
 @derive(Equatable, Debug)
 public struct FormOptions: Sendable {
+    /// The most fields a form of either kind may have: ASP.NET Core's
+    /// `ValueCountLimit`. A body of a few megabytes would else be millions
+    /// of them, and many times its size in memory.
+    public var maxFields: Int = 1024
+
     /// The most parts (fields and files) a multipart body may have.
     public var maxParts: Int = 100
 
@@ -82,6 +87,26 @@ public struct FormData: Sendable {
         return none
     }
 
+    /// Whether the urlencoded text has more fields than so many, as
+    /// `QueryItem.parse` would make them: counted, before any is made.
+    static fn hasMoreFields(_ text: String, than most: Int) -> Bool {
+        var count = 0
+        var isInField = false
+        for byte in text.utf8 {
+            if byte == 0x26 {
+                isInField = false
+            } else if !isInField {
+                isInField = true
+                count += 1
+                if count > most {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
     /// The request's form, read whole within the limits.
     static fn read(_ request: HttpServerRequest, _ options: FormOptions) async throws(BindingError) -> FormData {
         let type = request.headers["Content-Type"] ?? ""
@@ -92,6 +117,10 @@ public struct FormData: Sendable {
                 text = try await request.body.text(limit: options.maxFieldSize)
             } catch {
                 throw .Body(error.description())
+            }
+
+            if FormData.hasMoreFields(text, than: options.maxFields) {
+                throw .Body("more than \(options.maxFields) fields")
             }
 
             return FormData(fields: QueryItem.parse(text), files: [])
@@ -110,6 +139,10 @@ public struct FormData: Sendable {
                     let bytes = try await part.bytes(limit: options.maxFileSize)
                     files.append(FormFile(name: part.name ?? "", fileName: fileName, contentType: part.contentType ?? "application/octet-stream", bytes: bytes))
                 } else {
+                    if fields.count >= options.maxFields {
+                        throw IoError.InvalidData(what: "more than \(options.maxFields) fields")
+                    }
+
                     let bytes = try await part.bytes(limit: options.maxFieldSize)
                     fields.append(QueryItem(part.name ?? "", .fromUtf8Lossy(bytes)))
                 }

@@ -131,6 +131,10 @@ final class BlockOutlet<T: Sendable> {
     let links: Mutex<OutletLinks<T>>
     let linked: WaitList
     let drained: Promise<Bool, Never>
+
+    // Whether no more items will be made: set once the buffer is closed, so
+    // that whoever takes the last after it, or 'finish' itself, finds it both.
+    let ended: Atomic<Bool>
     let toEvery: Bool
 
     init(_ capacity: Int?, toEvery: Bool) {
@@ -143,6 +147,7 @@ final class BlockOutlet<T: Sendable> {
         links = Mutex(OutletLinks())
         linked = WaitList()
         drained = Promise()
+        ended = Atomic(false)
         self.toEvery = toEvery
     }
 
@@ -155,30 +160,40 @@ final class BlockOutlet<T: Sendable> {
     fn finish(_ error: (any Error)?) {
         if let failure = error {
             buffer.close(error: failure)
+            drained.succeed(true)
         } else {
             buffer.close()
+        }
+
+        ended.store(true)
+        tookLast()
+    }
+
+    // Drained, if no more items come and none is left: asked by whoever took
+    // one, and as the block ends. While a task gives items to the links it may
+    // hold one, and says itself when it is done.
+    fn tookLast() {
+        if ended.load() && buffer.isEmpty && !links.withLock({ $0.dispatching }) {
+            drained.succeed(true)
         }
     }
 
     fn receive() async throws -> T? {
-        do {
-            if let item = try await buffer.receive() {
-                return item
-            }
-        } catch {
-            drained.succeed(true)
-            throw error
+        guard let item = try await buffer.receive() else {
+            return none
         }
 
-        if buffer.isClosed {
-            drained.succeed(true)
-        }
-
-        return none
+        tookLast()
+        return item
     }
 
     fn tryReceive() -> T? {
-        return buffer.tryReceive()
+        guard let item = buffer.tryReceive() else {
+            return none
+        }
+
+        tookLast()
+        return item
     }
 
     // A link added; the task that gives items to the links started with

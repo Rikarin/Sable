@@ -1848,9 +1848,11 @@ Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     under way (QuicListenerOptions.maxHandshakes), each
                     for 15 s at most (handshakeTimeout), asks a client
                     for a Retry past 128 (maxUnvalidatedHandshakes), and
-                    refuses one it has no place for. QuicEngine is the
-                    same with no I/O,
-                    driven by hand with a clock of its own
+                    refuses one it has no place for. It can stop taking
+                    clients and go on for those it has (stopAccepting);
+                    close tells each connection's peer. QuicEngine is the
+                    same with no I/O, driven by hand with a clock of its
+                    own
 Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     the primitives, UUID, optionals, arrays, Set, String-keyed
                     dictionaries, Duration, UtcDateTime, Date, TimeOfDay,
@@ -5789,8 +5791,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   codecs (Http3Frame, QPACK of the static table: no dynamic table is
   offered). An endpoint of HTTP/3 needs certificates, and listens on the UDP
   port of its TCP one, which its TCP connections offer by `Alt-Svc`. As the
-  server stops, GOAWAY refuses later requests; QUIC's listener is closed
-  last, as its connections share its socket.
+  server stops, GOAWAY refuses later requests, and QUIC's listener new
+  clients (`QuicListener.stopAccepting`); it is closed last, as its
+  connections share its socket.
 - **Files and descriptors.** A body of a file (`HttpBody(file:)`,
   `HttpBody.file(path)`) goes by `TcpStream.sendFile` over plain TCP:
   sendfile on Linux and macOS, the bytes read and written where the system

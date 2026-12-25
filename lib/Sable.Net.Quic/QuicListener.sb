@@ -27,6 +27,10 @@ struct QuicRoutes {
     /// closing; and how many done wait for `accept`.
     var handshakes: Int = 0
     var waiting: Int = 0
+
+    /// Whether new clients are refused (`stopAccepting`), and whether its
+    /// socket is closed.
+    var isStopped: Bool = false
     var isClosed: Bool = false
 }
 
@@ -54,7 +58,7 @@ struct QuicRoutes {
 /// assert(connection.applicationProtocol == "hq-interop")
 /// assert(await server.value == "localhost")
 /// await connection.close(errorCode: 0)
-/// listener.close()
+/// await listener.close()
 /// ```
 @immutable
 public final class QuicListener {
@@ -190,7 +194,7 @@ public final class QuicListener {
     /// let connection = try! await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: options)
     /// assert(connection.peerCertificates[0] == second)
     /// await connection.close(errorCode: 0)
-    /// listener.close()
+    /// await listener.close()
     /// ```
     public fn reload(_ tls: TlsServerOptions) throws(QuicError) {
         do {
@@ -208,7 +212,8 @@ public final class QuicListener {
     }
 
     /// The next connection a client made, once its handshake is done.
-    /// QuicError.Closed once the listener is closed, and Io once a socket of
+    /// QuicError.Closed once the listener is closed, or takes no more
+    /// clients and those it took are accepted (`stopAccepting`), and Io once a socket of
     /// its failed, which closes it.
     public fn accept() async throws(QuicError) -> QuicConnection {
         guard let connection = try await accepted.receive() else {
@@ -219,19 +224,101 @@ public final class QuicListener {
         return connection
     }
 
-    /// Whether its socket is closed.
+    /// Whether its socket is closed, or is to be with its last connection.
     var isClosed: Bool => routes.withLock { $0.isClosed }
+    var isStopped: Bool => routes.withLock { $0.isStopped }
 
-    /// No more connections are accepted, and the socket closes: those
-    /// accepted, which share it, end too.
-    public fn close() {
-        end(none)
+    /// No client is taken from now on: one that comes is told at once, with
+    /// CONNECTION_REFUSED, as is one whose handshake is under way. The
+    /// connections there are go on, over the listener's socket, which
+    /// closes once the last of them has ended: what a server that shuts
+    /// down does first. `close` ends them all.
+    ///
+    /// ```sable
+    /// /// Those that are served finish what they do, and nobody else comes.
+    /// fn drain(_ listener: QuicListener, _ serving: Task<Void>[]) async {
+    ///     listener.stopAccepting()
+    ///     for each in serving {
+    ///         await each.value
+    ///     }
+    ///
+    ///     await listener.close()
+    /// }
+    /// ```
+    public fn stopAccepting() {
+        let all = routes.withLock { state in
+            state.isStopped = true
+            return state.connections
+        }
+
+        accepted.close()
+        endIfOver()
+        for (_, connection) in all {
+            // One that only keeps its ids for a while need not any more.
+            connection.kick()
+        }
+    }
+
+    /// The listener and every connection it accepted closed, each peer told
+    /// with the application's code, from 0 to `QuicVarint.max`, and a reason
+    /// for its logs, as `QuicConnection.close` does; and the socket they
+    /// share, once that is sent. A task canceled as it waits for that goes
+    /// on at once, and the closing without it.
+    ///
+    /// ```sable
+    /// let key = EcdsaPrivateKey<P256>.generate().anyKey
+    /// let certificate = try! CertificateBuilder(subject: DistinguishedName([]), host: "localhost").selfSigned(with: key)
+    /// var tls = TlsServerOptions(certificateChain: [certificate], privateKey: key)
+    /// tls.applicationProtocols = ["hq-interop"]
+    /// let listener = try! QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: QuicListenerOptions(tls: tls))
+    /// var options = QuicClientOptions(tls: TlsClientOptions(trust: .Pinned([certificate])))
+    /// options.tls.applicationProtocols = ["hq-interop"]
+    /// let connection = try! await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: options)
+    /// _ = try! await listener.accept()
+    /// await listener.close(errorCode: 3, reason: "restarting")
+    /// assert((try? await connection.acceptStream()) == none)
+    /// assert(connection.error?.code == 3)
+    /// ```
+    public fn close(errorCode: Int = 0, reason: String = "") async {
+        checkErrorCode(errorCode)
+        stopAccepting()
+        let all = routes.withLock { state in
+            var all: QuicConnection[] = []
+            for (_, connection) in state.connections {
+                // One has several ids.
+                if !all.contains(where: { $0 === connection }) {
+                    all.append(connection)
+                }
+            }
+
+            return all
+        }
+
+        let closing = Task.detached {
+            await withTaskGroup(of: Void.self) { group in
+                for connection in all {
+                    group.spawn { await connection.close(errorCode: errorCode, reason: reason) }
+                }
+            }
+
+            self.end(none)
+        }
+
+        await closing.value
+    }
+
+    /// The socket closed once no client is taken and no connection is left.
+    fn endIfOver() {
+        if routes.withLock({ $0.isStopped && !$0.isClosed && $0.connections.isEmpty && $0.handshakes == 0 }) {
+            end(none)
+        }
     }
 
     /// The listener closed, its connections ended, and `accept` told, with
     /// the error if a socket failed.
     fn end(_ failure: QuicError?) {
         let all = routes.withLock { state in
+            state.isStopped = true
             state.isClosed = true
             let all = state.connections
             state.connections = Dictionary()
@@ -433,7 +520,7 @@ public final class QuicListener {
             return
         }
 
-        let (isClosed, isFull, handshakes) = routes.withLock { ($0.isClosed, $0.handshakes >= options.maxHandshakes || $0.waiting >= options.backlog, $0.handshakes) }
+        let (isClosed, isFull, handshakes) = routes.withLock { ($0.isClosed, $0.isStopped || $0.handshakes >= options.maxHandshakes || $0.waiting >= options.backlog, $0.handshakes) }
         if isClosed {
             return
         }
@@ -481,7 +568,7 @@ public final class QuicListener {
         }
 
         let isOpen = routes.withLock { state in
-            if state.isClosed {
+            if state.isStopped {
                 return false
             }
 
@@ -554,7 +641,7 @@ public final class QuicListener {
             if !hasRoom {
                 connection.refuse()
             } else if accepted.trySend(connection) != .Sent {
-                connection.abandon()
+                connection.refuse()
             }
         }
     }
@@ -579,6 +666,8 @@ public final class QuicListener {
                 state.connections.remove(id)
             }
         }
+
+        endIfOver()
     }
 
     // ---- Retry tokens -----------------------------------------------------------------

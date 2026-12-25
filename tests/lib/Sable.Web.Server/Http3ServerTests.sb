@@ -1960,3 +1960,37 @@ fn aKeepAliveDoesNotHoldAConnectionThatIsEnding(_ version: HttpVersion) async th
 
     expect(clock.now() - Instant.origin < .days(300))
 }
+
+// While a server that stops waits for its requests, a client of HTTP/3 that
+// comes is told so at once, as one of TCP is, not taken and let go of.
+@test(timeout: .seconds(30))
+fn aNewClientOfHttp3IsRefusedWhileTheServerStops() async throws {
+    let pki = TestPki()
+    let gate = Gate()
+    let running = await start(http3Options(pki, .http3Only)) { _ in
+        await gate.pass()
+        return text("finished")
+    }
+
+    let connections = pki.trustingHandler()
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(running.port)/"
+    let asked = Task.spawn { await textOf(client, http3Request(.get, url)) }
+    await gate.waitedAt()
+    let stopping = Task.spawn { await running.stop() }
+    var isRefused = false
+    for _ in 0..<200 {
+        do {
+            await (try await rawHttp3(running.port, pki)).close(errorCode: 0)
+        } catch let error as QuicError {
+            isRefused = error.code == QuicTransportError.connectionRefused.code
+            break
+        }
+    }
+
+    expect(isRefused)
+    gate.open()
+    expect(await asked.value == "finished")
+    await stopping.value
+    connections.closeConnections()
+}

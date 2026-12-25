@@ -1017,3 +1017,99 @@ fn anOperationSaysOfItsMethodsActionsAlone() throws {
     expect(render(operation(document, "/versions/{id}", "get")!) == #"{"tags":["versions"],"operationId":"versions_find","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"area","in":"query","required":true,"schema":{"type":"string"}},{"name":"page","in":"query","schema":{"type":"integer"}}],"responses":{"200":{"description":"OK","content":{"application/json":{"schema":{"type":"integer"}}}}}}"#)
     expect(render(operation(document, "/versions/{id}", "post")!) == ##"{"tags":["versions"],"operationId":"versions_save","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"page","in":"query","schema":{"type":"integer"}}],"requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/NewPet"}}},"required":true},"responses":{"200":{"description":"OK","content":{"application/json":{"schema":{"type":"integer"}}}}}}"##)
 }
+
+// ---- Types of one name ---------------------------------------------------------------
+
+struct First {
+    @derive(Serializable)
+    struct Line {
+        var sku: Int
+    }
+
+    @derive(Serializable)
+    struct Order {
+        var lines: Line[]
+        var parent: Order[]
+    }
+}
+
+struct Second {
+    @derive(Serializable)
+    struct Line {
+        var name: String
+    }
+
+    // As the first's but for what its lines are.
+    @derive(Serializable)
+    struct Order {
+        var lines: Line[]
+        var parent: Order[]
+    }
+}
+
+struct Third {
+    @derive(Serializable)
+    struct Line {
+        var sku: Int
+    }
+
+    @derive(Serializable)
+    struct Order {
+        var lines: Line[]
+        var parent: Order[]
+    }
+}
+
+@derive(Serializable)
+struct Order2 {
+    var n: Int
+}
+
+/// The schemas' names and what each is, in the order of their names.
+fn schemasOf(_ document: JsonValue) -> String[] {
+    var all = membersOf(field(field(document, "components")!, "schemas")!).map((m) => "\(m.key) \(render(field(m.value, "properties")!))")
+    all.sort()
+    return all
+}
+
+// Which has the name does not depend on what was mapped first, and what says
+// the same is there once.
+@test(arguments: [false, true])
+fn typesOfOneNameInTwoOperationsHaveASchemaEach(_ isReversed: Bool) throws {
+    let app = WebApplication()
+    let maps = [
+        { app.get("/a") { () in JsonBody(First.Order(lines: [], parent: [])) } }, { app.get("/b") { () in JsonBody(Second.Order(lines: [], parent: [])) } },
+        { app.post("/b") { () in JsonBody(Third.Order(lines: [], parent: [])) } }, { app.get("/c") { () in JsonBody(Order2(n: 1)) } },
+    ]
+    for i in 0..<maps.count {
+        maps[isReversed ? maps.count - 1 - i : i]()
+    }
+
+    let document = try app.openApiDocument()
+    expect(at(document, "/a", "get", "responses").contains(##""#/components/schemas/Order""##))
+    expect(at(document, "/b", "get", "responses").contains(##""#/components/schemas/Order3""##))
+    expect(at(document, "/b", "post", "responses").contains(##""#/components/schemas/Order""##))
+    expect(at(document, "/c", "get", "responses").contains(##""#/components/schemas/Order2""##))
+    assertEqual(schemasOf(document), [
+        #"Line {"sku":{"type":"integer"}}"#, #"Line2 {"name":{"type":"string"}}"#,
+        ##"Order {"lines":{"type":"array","items":{"$ref":"#/components/schemas/Line"}},"parent":{"type":"array","items":{"$ref":"#/components/schemas/Order"}}}"##,
+        #"Order2 {"n":{"type":"integer"}}"#,
+        ##"Order3 {"lines":{"type":"array","items":{"$ref":"#/components/schemas/Line2"}},"parent":{"type":"array","items":{"$ref":"#/components/schemas/Order3"}}}"##,
+    ])
+}
+
+@test
+fn typesOfOneNameInOneOperationHaveASchemaEach() throws {
+    let app = WebApplication()
+    app.post("/orders") { (order: JsonBody<First.Order>) in JsonBody(Second.Order(lines: [], parent: [])) }.produces(First.Line.self, status: 201).produces(Third.Line.self, status: 202)
+    let document = try app.openApiDocument()
+    expect(at(document, "/orders", "post", "requestBody").contains(##""#/components/schemas/Order""##))
+    let responses = operation(document, "/orders", "post").flatMap((o) => field(o, "responses"))!
+    expect(render(field(responses, "200")!).contains(##""#/components/schemas/Order2""##))
+    expect(render(field(responses, "201")!).contains(##""#/components/schemas/Line""##) && render(field(responses, "202")!).contains(##""#/components/schemas/Line""##))
+    assertEqual(schemasOf(document), [
+        #"Line {"sku":{"type":"integer"}}"#, #"Line2 {"name":{"type":"string"}}"#,
+        ##"Order {"lines":{"type":"array","items":{"$ref":"#/components/schemas/Line"}},"parent":{"type":"array","items":{"$ref":"#/components/schemas/Order"}}}"##,
+        ##"Order2 {"lines":{"type":"array","items":{"$ref":"#/components/schemas/Line2"}},"parent":{"type":"array","items":{"$ref":"#/components/schemas/Order2"}}}"##,
+    ])
+}

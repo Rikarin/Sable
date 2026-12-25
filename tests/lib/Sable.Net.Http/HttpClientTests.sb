@@ -1147,3 +1147,113 @@ fn aBodysFramingIsTheClientsToSay(_ method: String, _ name: String, _ value: Str
     expect(framing == (want.isEmpty ? [] : [want]))
     expect(got.body == text.utf8Bytes())
 }
+
+/// A body of so many bytes, 64 KiB at a time, of a length or in chunks.
+fn largeBody(_ count: Int, chunked: Bool) -> HttpBody {
+    let bytes = HttpBody(bytes: U8[](repeating: 7, count: count))
+    return chunked ? HttpBody(stream: bytes) : bytes
+}
+
+// RFC 9112 §9.5: more than the sockets hold is still to be sent when the
+// answer comes, and is not sent.
+@test(arguments: [false, true], timeout: .seconds(60))
+fn aResponseBeforeTheBodyWasSentIsGiven(_ chunked: Bool) async throws {
+    let listener = listen()
+    let done = Channel<Bool>()
+    let server = Task.spawn {
+        guard let tcp = try? await listener.accept() else {
+            return
+        }
+
+        _ = try? await Http1Reader(tcp).readRequestHead()
+        try? await tcp.write("HTTP/1.1 413 Too Large\r\nContent-Length: 5\r\n\r\nlarge".utf8Bytes())
+        // The rest never read, the connection open until the client's done.
+        _ = await done.receive()
+        tcp.close()
+    }
+
+    let connections = directHandler()
+    let response = try await HttpClient(connections).post(base(listener) + "/", body: largeBody(50_000_000, chunked: chunked))
+    expect(response.status.code == 413)
+    expect(try await response.body.text() == "large")
+    expect(connections.idleConnectionCount == 0)
+    done.close()
+    await server.value
+    connections.closeConnections()
+    listener.close()
+}
+
+@test(timeout: .seconds(60))
+fn aPipeIsLetGoOfWhereTheServerRefusesTheRequest() async throws {
+    let refusing = listen()
+    let refuser = Task.spawn {
+        guard let tcp = try? await refusing.accept() else {
+            return
+        }
+
+        _ = try? await Http1Reader(tcp).readRequestHead()
+        try? await tcp.write("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".utf8Bytes())
+        while let bytes = try? await tcp.read(upTo: 4096), !bytes.isEmpty { }
+        tcp.close()
+    }
+
+    let pipe = Pipe(pauseWriterThreshold: 16, resumeWriterThreshold: 8)
+    let writer = pipe.writer
+    let writing = Task.spawn {
+        // Until the client takes no more.
+        while (try? await writer.write(U8[](repeating: 1, count: 100))) != none { }
+    }
+
+    let connections = directHandler()
+    let response = try await HttpClient(connections).post(base(refusing) + "/", body: HttpBody(stream: pipe.reader))
+    expect(response.status == .unauthorized)
+    _ = try await response.body.bytes()
+    await writing.value
+    await refuser.value
+    connections.closeConnections()
+    refusing.close()
+}
+
+// It answers as it reads: neither end may wait for the other to be done.
+@test(arguments: [false, true], timeout: .seconds(60))
+fn aServerThatEchoesMoreThanTheSocketsHoldIsReadWhileItIsSentTo(_ chunked: Bool) async throws {
+    let count = 30_000_000
+    let listener = listen()
+    let server = Task.spawn {
+        guard let tcp = try? await listener.accept() else {
+            return
+        }
+
+        let reader = Http1Reader(tcp)
+        guard let head = try? await reader.readRequestHead(), let framing = try? Http1.requestFraming(head) else {
+            return
+        }
+
+        try? await tcp.write("HTTP/1.1 200 OK\r\nContent-Length: \(count)\r\n\r\n".utf8Bytes())
+        let body = reader.body(framing)
+        while let bytes = try? await body.read(upTo: 65536), !bytes.isEmpty {
+            try? await tcp.write(bytes)
+        }
+
+        tcp.close()
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.post(base(listener) + "/", body: largeBody(count, chunked: chunked))
+    var got = 0
+    while true {
+        let bytes = try await response.body.read(upTo: 65536)
+        if bytes.isEmpty {
+            break
+        }
+
+        got += bytes.count
+    }
+
+    expect(response.status == .ok && got == count)
+
+    connections.closeConnections()
+    await server.value
+    listener.close()
+}

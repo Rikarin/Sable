@@ -888,75 +888,63 @@ public final class HttpClientHandler: HttpHandler {
             throw error
         }
 
-        // Expect: 100-continue: the head alone, the body once the server
-        // says to go on, or the time is up (RFC 9110 §10.1.1).
-        var continuing: ContinueGate? = none
-        var timer: Task<HttpError?>? = none
-        var bodyUnsent = false
+        // A short body at hand goes with the head. Any other is sent by a
+        // task of its own while this one reads: a server may answer before
+        // it has the body, and close or send no less than it takes (RFC
+        // 9112 §9.5). Expect: 100-continue: the head alone, the body once
+        // the server says to go on, or the time is up (RFC 9110 §10.1.1).
+        var sending: Http1Sending? = none
+        var timer: Task<()>? = none
         defer {
             timer?.cancel()
         }
 
+        let expects = toSend != none && options.expect100ContinueTimeout > Duration.zero && headers.hasToken("100-continue", in: "Expect")
+        if let body = toSend {
+            if !expects && !chunked, let whole = body.bytesAtHand, whole.count <= 65536 {
+                bytes.append(contentsOf: whole)
+            } else {
+                sending = Http1Sending(body, chunked, connection.transport, request.timing)
+            }
+        }
+
+        // Why the request could not be written, if it could not: the server
+        // may have said why before it closed.
+        var unsent: HttpError? = none
         do {
-            if let body = toSend, options.expect100ContinueTimeout > Duration.zero && headers.hasToken("100-continue", in: "Expect") {
-                try await connection.transport.send(bytes)
-                let gate = ContinueGate()
-                let transport = connection.transport
+            try await connection.transport.send(bytes)
+        } catch {
+            guard case .Io(_) = error else {
+                sending?.stop()
+                connection.close()
+                throw error
+            }
+
+            unsent = error
+        }
+
+        if let own = sending {
+            if unsent == none && !expects {
+                own.start()
+            } else if unsent == none {
                 let wait = options.expect100ContinueTimeout
-                let isChunked = chunked
-                let timing = request.timing
-                continuing = gate
-                // The body and the connection's writing are the timer's
-                // alone once it claims the gate: this task then only reads,
-                // and waits for it before going on.
+                // Whoever starts it first does so alone.
                 unsafe {
                     timer = Task.spawn {
-                        do {
-                            try await Task.sleep(for: wait)
-                        } catch {
-                            return none
-                        }
-
-                        return gate.claim() ? await gate.sendLate(body, isChunked, transport, timing) : none
-                    }
-                }
-            } else if let body = toSend {
-                var sent = false
-                if !chunked {
-                    if let whole = body.bytesAtHand {
-                        if whole.count <= 65536 {
-                            bytes.append(contentsOf: whole)
-                            try await connection.transport.send(bytes)
-                            sent = true
+                        if (try? await Task.sleep(for: wait)) != none {
+                            own.start()
                         }
                     }
                 }
-
-                if !sent {
-                    try await connection.transport.send(bytes)
-                    try await Http1.writeBody(body, chunked: chunked, to: connection.transport)
-                }
-            } else {
-                try await connection.transport.send(bytes)
             }
-
-            if continuing == none {
-                request.timing?.sent()
-            }
-        } catch {
-            if repeats {
-                if case .Io(_) = error {
-                    return none
-                }
-            }
-
-            connection.close()
-            throw error
+        } else if unsent == none {
+            request.timing?.sent()
         }
 
         var head: Http1ResponseHead? = none
         while head == none {
             var got: Http1ResponseHead? = none
+            var failed: HttpError? = none
             do {
                 if let timing = request.timing {
                     if try await connection.reader.waitForByte() {
@@ -966,55 +954,55 @@ public final class HttpClientHandler: HttpHandler {
 
                 got = try await connection.reader.readResponseHeadIfAny(limit: options.maxResponseHeadersLength)
             } catch {
+                failed = error
+            }
+
+            guard let received = got else {
+                sending?.stop()
                 connection.close()
-                if let failed = continuing?.failure {
-                    throw failed
+                if let fault = sending?.fault {
+                    throw fault
                 }
 
                 if repeats {
-                    if case .Io(_) = error {
+                    let isLost = match failed {
+                        case none          => true
+                        case .Some(.Io(_)) => true
+                        default            => false
+                    }
+
+                    if isLost {
                         return none
                     }
                 }
 
-                throw error
-            }
-
-            guard let received = got else {
-                connection.close()
-                if let failed = continuing?.failure {
-                    throw failed
-                }
-
-                if repeats {
-                    return none
-                }
-
-                throw .InvalidResponse("the connection was closed before a response came")
-            }
-
-            if let gate = continuing {
-                if received.status.code == 100 || !received.status.isInformational {
-                    continuing = none
-                    if gate.claim() {
-                        timer?.cancel()
-                        if received.status.code == 100 {
-                            if let failed = await ContinueGate.send(toSend!, chunked, connection.transport, request.timing) {
-                                connection.close()
-                                throw failed
-                            }
-                        } else {
-                            bodyUnsent = true
-                        }
-                    } else if let failed = await timer!.value {
-                        connection.close()
-                        throw failed
+                if let error = failed {
+                    guard case .Io(_) = error else {
+                        throw error
                     }
                 }
+
+                throw unsent ?? sending?.failure ?? failed ?? .InvalidResponse("the connection was closed before a response came")
+            }
+
+            if received.status.code == 100 {
+                sending?.start()
             }
 
             if !received.status.isInformational || received.status.code == 101 {
                 head = received
+            }
+        }
+
+        // The task that sent the last of the body may not have come to say
+        // so. Of a body of which more is to come, a server that takes the
+        // request may want it, and send as it reads; one that refuses it
+        // wants no more.
+        timer?.cancel()
+        if let own = sending {
+            await own.settle()
+            if !head!.status.isSuccess {
+                own.stop()
             }
         }
 
@@ -1023,18 +1011,21 @@ public final class HttpClientHandler: HttpHandler {
         do {
             framing = try Http1.responseFraming(response, method: request.method)
         } catch {
+            sending?.stop()
             connection.close()
             throw error
         }
 
-        let keep = Http1.keepsAlive(response.version, response.headers) && framing != .UntilClose && response.status.code != 101 && !bodyUnsent
+        let keep = Http1.keepsAlive(response.version, response.headers) && framing != .UntilClose && response.status.code != 101 && unsent == none
         let pool = self.pool
         let body = connection.reader.body(framing, contentType: response.headers["Content-Type"], onEnd: { finished in
             // Bytes past the response's end answer no request of this end's,
-            // and would be given to the next as its response.
-            if finished && keep && connection.reader.bufferedCount == 0 {
+            // and would be given to the next as its response. A body not
+            // sent whole by now is not wanted.
+            if finished && keep && connection.reader.bufferedCount == 0 && (sending?.isWhole ?? true) {
                 pool.giveBack(key, connection)
             } else {
+                sending?.stop()
                 connection.close()
             }
         })
@@ -1049,51 +1040,161 @@ public final class HttpClientHandler: HttpHandler {
     }
 }
 
-/// Who sends the body of a request that expects `100 Continue`: the
-/// response that comes, or the time running out, whichever claims it
-/// first.
-@immutable
-final class ContinueGate {
-    let decided: Mutex<Bool> = Mutex(false)
-    let failed: Mutex<HttpError?> = Mutex(none)
+/// How far the body of an HTTP/1.1 request is.
+enum Http1SendingStage: Sendable {
+    /// Not begun.
+    Waiting,
 
-    /// Whether this caller is the one: the first to ask.
-    fn claim() -> Bool {
-        return decided.withLock { taken in
-            if taken {
+    /// Being sent.
+    Begun,
+
+    /// Its last bytes being written.
+    Ending,
+
+    /// Sent whole.
+    Whole,
+
+    /// Its reader failed, or it was closed or not as long as it says.
+    Faulty,
+
+    /// The connection takes no more.
+    Lost,
+
+    /// Given up: no more of it is wanted.
+    Stopped
+}
+
+/// The body of an HTTP/1.1 request, sent by a task of its own while the
+/// response is read, once it is started.
+final class Http1Sending {
+    let state: Mutex<(Http1SendingStage, HttpError?)> = Mutex((.Waiting, none))
+
+    /// Closed as the task is done.
+    let over: Channel<Bool> = Channel()
+    let transport: Transport
+    let timing: HttpTimingRun?
+    let chunked: Bool
+
+    /// The body, and what says of it that it is being sent: the task's
+    /// alone once it is started.
+    let body: HttpBody
+    let aside: Mutex<HttpBodySending?> = Mutex(none)
+
+    init(_ body: HttpBody, _ chunked: Bool, _ transport: Transport, _ timing: HttpTimingRun?) {
+        self.body = body
+        self.chunked = chunked
+        self.transport = transport
+        self.timing = timing
+    }
+
+    var stage: Http1SendingStage => state.withLock { $0.0 }
+
+    var isWhole: Bool => stage == .Whole
+
+    /// The error that stopped it, if one did.
+    var failure: HttpError? => state.withLock { $0.1 }
+
+    /// The error, where it is the body's own and why the connection closed.
+    var fault: HttpError? => state.withLock { $0.0 == .Faulty ? $0.1 : none }
+
+    /// The stage noted, unless it was given up or failed before.
+    fn note(_ next: Http1SendingStage) {
+        state.withLock { all in
+            if all.0 == .Begun || all.0 == .Ending {
+                all.0 = next
+            }
+        }
+    }
+
+    /// The error that stopped it noted, if it is the first.
+    fn fail(_ error: HttpError) {
+        state.withLock { all in all.1 = all.1 ?? error }
+    }
+
+    /// Sent from now on, by the first to ask.
+    fn start() {
+        let first = state.withLock { all in
+            if all.0 != .Waiting {
                 return false
             }
 
-            taken = true
+            all.0 = .Begun
             return true
         }
-    }
 
-    /// What was wrong with the body the timer sent, where that is why the
-    /// connection closed.
-    var failure: HttpError? => failed.withLock { $0 }
-
-    /// The body written by the timer. Where the body itself is at fault,
-    /// the server waits for the rest of it and the request's task for the
-    /// server: the connection is closed, which ends both.
-    fn sendLate(_ body: HttpBody, _ chunked: Bool, _ transport: Transport, _ timing: HttpTimingRun?) async -> HttpError? {
-        let error = await ContinueGate.send(body, chunked, transport, timing)
-        if case .InvalidRequest(_)? = error {
-            failed.withLock { $0 = error }
-            transport.close()
+        if !first {
+            return
         }
 
-        return error
+        let own = self
+        unsafe {
+            // Closed by the program as it is sent, it is cut off, and the
+            // connection with it: the server waits for the rest.
+            let sent = body.sendAside(reset: {
+                if own.stage != .Stopped {
+                    own.note(.Faulty)
+                    own.fail(.InvalidRequest("the request's body was closed before its end"))
+                    own.transport.close()
+                }
+            })
+
+            aside.withLock { $0 = sent }
+            // Given up meanwhile.
+            if stage == .Stopped {
+                _ = sent.cut()
+            }
+
+            _ = Task.detached {
+                do {
+                    try await Http1.writeBody(own.body, chunked: own.chunked, to: own.transport, telling: own)
+                    own.note(.Whole)
+                    own.timing?.sent()
+                } catch {
+                    own.fail(error)
+                    own.note(.Lost)
+                    own.body.letGo()
+                    if own.stage == .Faulty {
+                        // The server waits for the rest of it, and what
+                        // reads the response for the server.
+                        own.transport.close()
+                    }
+                }
+
+                sent.end()
+                own.over.close()
+            }
+        }
     }
 
-    /// The body written; the error that stopped it, if one did.
-    static fn send(_ body: HttpBody, _ chunked: Bool, _ transport: Transport, _ timing: HttpTimingRun?) async -> HttpError? {
-        do {
-            try await Http1.writeBody(body, chunked: chunked, to: transport)
-            timing?.sent()
-            return none
-        } catch {
-            return error
+    /// No more of it sent, and what writes it let go. What is being written
+    /// ends with the connection.
+    fn stop() {
+        let was = state.withLock { all in
+            let was = all.0
+            if was == .Waiting || was == .Begun || was == .Ending {
+                all.0 = .Stopped
+            }
+
+            return was
+        }
+
+        if was == .Waiting {
+            // One of bytes may yet be sent again.
+            if !body.isReplayable {
+                body.close()
+            }
+        } else if let sent = aside.withLock({ $0 }) {
+            _ = sent.cut()
+        }
+    }
+
+    /// Waited for, though not for long, where its last bytes are being
+    /// written: they are with the system mostly, and the task that sent
+    /// them about to say so.
+    fn settle() async {
+        if stage == .Ending {
+            let over = self.over
+            _ = try? await withTimeout(.milliseconds(100)) { await over.receive() }
         }
     }
 }

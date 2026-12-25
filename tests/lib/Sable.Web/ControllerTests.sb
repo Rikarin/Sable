@@ -553,7 +553,7 @@ fn everyControllersActionsAreRoutesOfOneRouter() throws {
     let app = application()
     let endpoints = try app.mapControllers()
     _ = try app.routes()
-    expect(endpoints.count == 22)
+    expect(endpoints.count == 23)
     expect(app.url(name: "order", ["id": "5"]) == "/api/orders/5")
 }
 
@@ -594,4 +594,101 @@ fn anArrayParameterIsNoneOrItsDefaultWhereTheQueryHasNoSuchItem(_ target: String
     let response = await app.handle(HttpServerRequest(.get, "/arrays/\(target)"))
     expect(response.status == .ok)
     expect(try await response.body.text() == expected)
+}
+
+@controller("w")
+struct RenamedController {
+    @get("{id}/{part=all}")
+    @apiVersion("1.0")
+    fn one(id: Int, part: String) -> String {
+        return "one \(id) \(part)"
+    }
+
+    @get("{part}/{id=5}")
+    @apiVersion("2.0")
+    fn two(part: String, id: Int) -> String {
+        return "two \(part) \(id)"
+    }
+}
+
+fn versioned(_ methods: HttpMethod[], _ template: String, _ name: String, _ versions: ApiVersion[]) -> ControllerAction {
+    var action = ControllerAction(controller: "w", name: name, methods: methods, base: "m", template: template) { action in
+        try await action.execute { try action.value(name) }
+    }
+
+    action.versions = versions
+    return action
+}
+
+@test
+fn versionsOfARouteMayNameItsParametersOtherwise() async throws {
+    let app = WebApplication()
+    var given = ControllerOptions()
+    given.versioning.readers = [.Query("v")]
+    let endpoints = try app.group("/{tenant}").mapActions(RenamedController.actions(), given)
+    expect(endpoints.count == 1)
+    app.get("/other") { () in "other" }
+    for (target, expected) in [("/a/w/7/x?v=1", "one 7 x"), ("/a/w/x/7?v=2", "two x 7"), ("/a/w/7?v=1", "one 7 all"), ("/a/w/x?v=2", "two x 5"), ("/other", "other")] {
+        let response = await app.handle(HttpServerRequest(.get, target))
+        expect(try await response.body.text().contains(expected), target)
+    }
+}
+
+@test
+fn versionsOfARouteMayAnswerOtherMethods() async throws {
+    let app = WebApplication()
+    var given = ControllerOptions()
+    given.versioning.readers = [.Query("v")]
+    let actions = [versioned([.get], "{a}", "one", [ApiVersion(1)]), versioned([.post], "{b}", "posted", [ApiVersion(1)]), versioned([.get, .post], "{c}", "two", [ApiVersion(2)])]
+    let endpoints = try app.mapActions(actions, given)
+    expect(endpoints.count == 1)
+    for (method, target, expected) in [(HttpMethod.get, "/m/1?v=1", "one"), (.post, "/m/1?v=1", "posted"), (.get, "/m/1?v=2", "two"), (.post, "/m/1?v=2", "two")] {
+        let response = await app.handle(HttpServerRequest(method, target))
+        expect(try await response.body.text().contains(expected), "\(method) \(target)")
+        expect(response.headers["api-supported-versions"] == "1.0, 2.0")
+    }
+
+    expect((await app.handle(HttpServerRequest(.head, "/m/1?v=1"))).status == .ok)
+    expect((await app.handle(HttpServerRequest(.put, "/m/1?v=1"))).status == .methodNotAllowed)
+}
+
+@test
+fn actionsOfOneRouteThatNothingTellsApartAreAmbiguousWhateverTheirNames() {
+    for other in [versioned([.get, .post], "{key}", "two", [ApiVersion(1)]), versioned([.get], "{key}", "two", [])] {
+        let error = expectThrows(ControllerError.self) { _ = try WebApplication().mapActions([versioned([.get], "{id}", "one", [ApiVersion(1)]), other]) }
+        expect(error == .Ambiguous("/m/{key}"))
+    }
+}
+
+struct OwnsPath: ResourceHandler {
+    var requirement: String => "own path"
+
+    async fn decide(_ principal: Principal, _ request: RequestResource) throws -> AuthorizationDecision {
+        return request.routeValues["owner"] == principal.name ? .Allow : .Deny(reason: "another's")
+    }
+}
+
+// A policy sees the values under the names of the version asked for.
+@test
+fn aPolicySeesTheRouteValuesAsTheActionOfTheVersionNamesThem() async throws {
+    let app = WebApplication()
+    app.use { context, next in
+        context.principal = .authenticated("ann")
+        return try await next.run(context)
+    }
+
+    let authorizer = Authorizer()
+    authorizer.add(OwnsPath())
+    var options = AuthorizationOptions()
+    options.addPolicy("mine", .requirement("own path"))
+    app.use(AuthorizationMiddleware(options, authorizer: authorizer))
+    var given = ControllerOptions()
+    given.versioning.readers = [.Query("v")]
+    var actions = [versioned([.get], "{user}", "one", [ApiVersion(1)]), versioned([.get], "{owner}", "two", [ApiVersion(2)])]
+    actions[0].policies = ["mine"]
+    actions[1].policies = ["mine"]
+    try app.mapActions(actions, given)
+    expect((await app.handle(HttpServerRequest(.get, "/m/ann?v=2"))).status == .ok)
+    expect((await app.handle(HttpServerRequest(.get, "/m/ann?v=1"))).status == .forbidden)
+    expect((await app.handle(HttpServerRequest(.get, "/m/bob?v=2"))).status == .forbidden)
 }

@@ -5835,7 +5835,7 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   `Accept` takes, or as `@produces` says, else 406; `@consumes` is 415.
   Asp.Versioning's API versions: a controller's `versions:` and an
   action's `@apiVersion`; the actions of one route and methods are one
-  endpoint, which answers by the version the request asks for in its query,
+  endpoint, whatever each names the route's parameters, which answers by the version the request asks for in its query,
   a header or its route (`ApiVersioning`), and says `api-supported-versions`.
   `ControllerConvention`s change actions before they are mapped. The
   `web-controllers` benchmark holds a controller's action to the minimal

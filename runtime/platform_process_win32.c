@@ -1352,13 +1352,34 @@ static PlatformPipe process_end(int64_t id) {
 
 // The console's events, as .NET reads them: Ctrl+C an interrupt, Ctrl+Break
 // a quit, the window closed a hangup, the system shut down a terminate. The
-// system runs the handler on a thread of its own.
+// system runs the handler on a thread of its own. It says nothing there of a
+// shutdown or a logoff to a process that has user32.dll loaded, which every
+// program has (shell32.dll brings it): a window hears of those (end_window).
 enum { WIN_SIGHUP = 1, WIN_SIGINT = 2, WIN_SIGQUIT = 3, WIN_SIGTERM = 15 };
 
 static volatile LONG signal_caught[16];
 static bool signal_handling;
 
+// Whether a user's logoff is nothing to this program: a service, in the
+// session no user has, is told of every user's.
+static bool outlives_logoff(void) {
+    DWORD session = 1;
+    return ProcessIdToSessionId(GetCurrentProcessId(), &session) && session == 0;
+}
+
+// The process ends as what heard of its end returns to the system: the
+// program is given the seconds the system allows to end by itself.
+_Noreturn static void await_end(void) {
+    for (;;) {
+        Sleep(INFINITE);
+    }
+}
+
 static BOOL WINAPI on_console_event(DWORD event) {
+    if (event == CTRL_LOGOFF_EVENT && outlives_logoff()) {
+        return TRUE;
+    }
+
     int number = event == CTRL_C_EVENT ? WIN_SIGINT : event == CTRL_BREAK_EVENT ? WIN_SIGQUIT : event == CTRL_CLOSE_EVENT ? WIN_SIGHUP : WIN_SIGTERM;
     if (!InterlockedCompareExchange(&signal_caught[number], 0, 0)) {
         // It ends the program.
@@ -1368,9 +1389,7 @@ static BOOL WINAPI on_console_event(DWORD event) {
 
     signal_arrived(number);
     if (number == WIN_SIGHUP || number == WIN_SIGTERM) {
-        // The process ends as this returns: the program is given the
-        // seconds the system allows to end by itself.
-        Sleep(INFINITE);
+        await_end();
     }
 
     return TRUE;
@@ -1385,6 +1404,93 @@ static bool console_events(void) {
     return signal_handling;
 }
 
+// What user32.dll has for a window, asked of it by name: no program links it
+// for this.
+typedef struct WindowCalls {
+    __typeof__(&RegisterClassExW) register_class;
+    __typeof__(&CreateWindowExW) create;
+    __typeof__(&DefWindowProcW) otherwise;
+    __typeof__(&GetMessageW) next;
+    __typeof__(&DispatchMessageW) dispatch;
+} WindowCalls;
+
+static WindowCalls window_calls;
+
+static LRESULT CALLBACK on_window_message(HWND window, UINT message, WPARAM wide, LPARAM wider) {
+    switch (message) {
+    case WM_QUERYENDSESSION:
+        return TRUE;
+    case WM_ENDSESSION:
+        // Not said of a shutdown called off, whose word is zero.
+        if (wide != 0 && !((wider & ENDSESSION_LOGOFF) != 0 && outlives_logoff())
+            && InterlockedCompareExchange(&signal_caught[WIN_SIGTERM], 0, 0)) {
+            signal_arrived(WIN_SIGTERM);
+            await_end();
+        }
+
+        return 0;
+    case WM_CLOSE:
+        // Its end would leave the program deaf.
+        return 0;
+    default:
+        return window_calls.otherwise(window, message, wide, wider);
+    }
+}
+
+// The window the system tells of its end, never shown, its messages this
+// thread's. Not one of messages alone (HWND_MESSAGE), which is told nothing
+// that is told to all. Its name is the process's id, for a test to find it.
+static DWORD WINAPI end_window(LPVOID unused) {
+    (void)unused;
+    HMODULE user = LoadLibraryExW(L"user32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (user == NULL) {
+        return 0;
+    }
+
+    window_calls = (WindowCalls){
+        (__typeof__(&RegisterClassExW))(void *)GetProcAddress(user, "RegisterClassExW"),
+        (__typeof__(&CreateWindowExW))(void *)GetProcAddress(user, "CreateWindowExW"),
+        (__typeof__(&DefWindowProcW))(void *)GetProcAddress(user, "DefWindowProcW"),
+        (__typeof__(&GetMessageW))(void *)GetProcAddress(user, "GetMessageW"),
+        (__typeof__(&DispatchMessageW))(void *)GetProcAddress(user, "DispatchMessageW"),
+    };
+    if (window_calls.register_class == NULL || window_calls.create == NULL || window_calls.otherwise == NULL || window_calls.next == NULL
+        || window_calls.dispatch == NULL) {
+        return 0;
+    }
+
+    WNDCLASSEXW class = { .cbSize = sizeof class };
+    class.lpfnWndProc = on_window_message;
+    // The image's this is in: two of the runtime in a process have a class each.
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)(void *)on_window_message, &class.hInstance);
+    class.lpszClassName = L"SableSessionEnd";
+    wchar_t name[16];
+    _snwprintf_s(name, 16, _TRUNCATE, L"%lu", GetCurrentProcessId());
+    if (window_calls.register_class(&class) == 0
+        || window_calls.create(0, class.lpszClassName, name, WS_OVERLAPPED, 0, 0, 0, 0, NULL, NULL, class.hInstance, NULL) == NULL) {
+        return 0;
+    }
+
+    MSG message;
+    while (window_calls.next(&message, NULL, 0, 0) > 0) {
+        window_calls.dispatch(&message);
+    }
+
+    return 0;
+}
+
+// The window made, once, as the program first listens for its end. Not waited
+// for: a library may listen as it is loaded, when no thread begins.
+static void watch_session_end(void) {
+    static volatile LONG begun;
+    if (InterlockedExchange(&begun, 1) == 0) {
+        HANDLE thread = CreateThread(NULL, 0, end_window, NULL, 0, NULL);
+        if (thread != NULL) {
+            CloseHandle(thread);
+        }
+    }
+}
+
 static bool signal_catch(int number) {
     if (number != WIN_SIGHUP && number != WIN_SIGINT && number != WIN_SIGQUIT && number != WIN_SIGTERM) {
         return false;
@@ -1395,6 +1501,10 @@ static bool signal_catch(int number) {
     }
 
     InterlockedExchange(&signal_caught[number], 1);
+    if (number == WIN_SIGTERM) {
+        watch_session_end();
+    }
+
     return true;
 }
 

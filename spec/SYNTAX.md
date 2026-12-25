@@ -3159,7 +3159,9 @@ whose value replaces the failed expression, or an expression after `catch`.
 
 `throw e` is also an expression, where a value is wanted: it leaves, so it
 never gives one, and its type is `Never`, which fits any type. It takes the
-whole expression after it, as the statement does.
+whole expression after it, as the statement does. A `try?`, `try!` or
+`try e catch` it is written in takes it, as it takes a call's error:
+`try? (s ?? throw Missing())` is `none` where `s` is.
 
 ```sable
 let n = match fit {

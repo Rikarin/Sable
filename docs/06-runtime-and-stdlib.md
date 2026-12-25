@@ -613,10 +613,15 @@ so it is held indirectly, and nothing is allocated on the heap for it.
   `destroy`; a move is a copy of its bits, as every type's take is.
 - `T.self` is the metadata, `T.self == Int.self` asks `metadata_equal`,
   `type(of: x)` the metadata or an object's own class (`sable_opaque_type`).
-  `x as! U` from one type parameter or associated type to another (a range's
-  bound made a collection's index, `lowerBound as! C.Index`) is the same
-  value, seen as the other, when the two metadata are the same, and a trap
-  when not.
+  `x as? U` and `x as! U` from one type parameter or associated type to
+  another, or to a type made of them (`U?`, `U[]`), gives what the function
+  specialised for the two types gives. Where the two metadata are the same (a
+  range's bound made a collection's index, `lowerBound as! C.Index`) it is
+  the same value, seen as the other; where they are not, the value is boxed
+  as an `any Any` is and the box asked (`existential_cast`): a subclass's
+  object is its base class's, what an optional holds is asked, a value is an
+  optional of itself and an existential of a protocol it conforms to, and
+  any other is `none` or a trap (FunctionLowering.opaqueCast, #2203).
   A requirement is called through the table's generic entry; one of a
   protocol a given one refines, through the table's bases.
 - `"\(x)"` asks the runtime for the **describer** of the type
@@ -1123,7 +1128,11 @@ type's boxer boxes (`opaque_box`), or, of one that is an existential already,
 as the box it holds, and of one that is a structural union (`Int | String`),
 as the value it holds, its metadata and tables then asked of the box
 (docs/03 §3.1); `x as? any P`, `x as? Dog` and `x is P` ask the box or the
-dynamic type of what the value holds (`opaque_held_type`). A value of a struct, a class, a union or a
+dynamic type of what the value holds (`opaque_held_type`). So do they for an
+array of any kind, a tuple, a closure, an optional or a union (`x as? U8[]`,
+`x is (Int | String)`): the box is asked by the cast function an `any Any`'s
+is, an optional asked for of the value whole, any other of what an optional
+holds (FunctionLowering.opaqueAsked, #2207). A value of a struct, a class, a union or a
 tuple made of them, laid out at run time (`Box<T>`, `(T, String)`), is erased
 the same way, its metadata made at run time and boxed as a value of the type
 known is, so `as? Box<Int[]>` where the types are known finds it; for `any P`

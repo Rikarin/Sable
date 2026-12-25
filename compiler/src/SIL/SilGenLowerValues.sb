@@ -186,18 +186,7 @@ extension FunctionLowering {
         // 'x is Named' of a value only its metadata knows: its dynamic type
         // asked, or of an optional, what it holds, as 'as?' asks it.
         if isOpaqueHere(test.operand.type), let operandMetadata = metadataOf(sub(test.operand.type)), let wantedType = lowerType(castTarget(test.testedType)) {
-            if !(sub(test.testedType) is OptionalTypeSymbol) {
-                return opaqueTest(test, operandMetadata, wantedType)
-            }
-
-            guard let opaqueValue = borrow(test.operand) else {
-                return none
-            }
-
-            let dynamicType = emit(BuiltinInst("opaque_held_type", .metadata, [opaqueValue, operandMetadata]))
-            let isSubtype = emit(BuiltinInst("metadata_is_subtype", .bool, [dynamicType, emit(MetadataInst(wantedType))]))
-            end(opaqueValue)
-            return isSubtype
+            return opaqueTest(test, operandMetadata, wantedType)
         }
 
         // 't is any P.Type': whether the type conforms.
@@ -380,7 +369,8 @@ extension FunctionLowering {
     /// 'x is Named', 'x is Name' of a value only its metadata knows: of an
     /// optional, at any depth, and of an existential, which may hold one
     /// (#1386), whether what it holds is one, none not, as 'x as? Named'
-    /// asks; of any other, whether its dynamic type is one.
+    /// asks; of any other, whether its dynamic type is one. An optional or a
+    /// union asked for is asked as 'as?' asks it.
     fn opaqueTest(_ test: BoundTypeTest, _ metadata: SilValue, _ wanted: SilType) -> SilValue? {
         guard let value = borrow(test.operand), let opaque = value.type as? OpaqueType else {
             return missing(test, "'is \(test.testedType.toDisplayString())' on '\(test.operand.type.toDisplayString())'")
@@ -390,16 +380,25 @@ extension FunctionLowering {
         let plain = function.addBlock()
         let after = function.addBlock()
         let answer = after.addArgument(.bool)
-        let kind = emit(BuiltinInst("metadata_kind", .int, [metadata]))
-        let optional = emit(BuiltinInst("cmp_eq_Int", .bool, [kind, emit(IntegerLiteralInst(.int, MetadataKind.Optional.value))]))
-        let existential = emit(BuiltinInst("cmp_eq_Int", .bool, [kind, emit(IntegerLiteralInst(.int, MetadataKind.Existential.value))]))
-        jump(CondBranchInst(emit(BuiltinInst("or_Bool", .bool, [optional, existential])), held, [], plain, []))
+
+        // An optional asked for, or a union, which may be of what a value
+        // of any type is: always asked as a cast is (#2207).
+        let target = castTarget(test.testedType)
+        let asksWhole = target is OptionalTypeSymbol || StructuralUnionTypeSymbol.of(target) != none
+        if asksWhole {
+            branch(held)
+        } else {
+            let kind = emit(BuiltinInst("metadata_kind", .int, [metadata]))
+            let optional = emit(BuiltinInst("cmp_eq_Int", .bool, [kind, emit(IntegerLiteralInst(.int, MetadataKind.Optional.value))]))
+            let existential = emit(BuiltinInst("cmp_eq_Int", .bool, [kind, emit(IntegerLiteralInst(.int, MetadataKind.Existential.value))]))
+            jump(CondBranchInst(emit(BuiltinInst("or_Bool", .bool, [optional, existential])), held, [], plain, []))
+        }
 
         current = held
         generator.erasesAny()
         let buffer = emit(BuiltinInst("opaque_alloc", .address(opaque), [metadata]))
         _ = emit(StoreInst(emit(CopyValueInst(value)), buffer, .Init))
-        guard let found = unwrapped(castTarget(test.testedType), test.syntax, buffer, metadata) else {
+        guard let found = opaqueAsked(target, test.syntax, buffer, metadata) else {
             return missing(test, "'is \(test.testedType.toDisplayString())' on '\(test.operand.type.toDisplayString())'")
         }
 
@@ -414,9 +413,11 @@ extension FunctionLowering {
         destroy(found.result)
         branch(after, emit(IntegerLiteralInst(.bool, 0)))
 
-        current = plain
-        let dynamicType = emit(BuiltinInst("opaque_held_type", .metadata, [value, metadata]))
-        branch(after, emit(BuiltinInst("metadata_is_subtype", .bool, [dynamicType, emit(MetadataInst(wanted))])))
+        if !asksWhole {
+            current = plain
+            let dynamicType = emit(BuiltinInst("opaque_held_type", .metadata, [value, metadata]))
+            branch(after, emit(BuiltinInst("metadata_is_subtype", .bool, [dynamicType, emit(MetadataInst(wanted))])))
+        }
 
         current = after
         end(value)

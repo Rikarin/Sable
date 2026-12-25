@@ -2824,6 +2824,8 @@ elements are the set's: `Set<F64>([1, 2.5])`.
 A record literal sets the fields the code around it sees, and is an error
 where a field it must set is not one of them: outside `Ticket`, one with a
 `private` field and no value for it is made by an initializer (S3040, S3028).
+Where it infers its type's arguments, they meet what the type asks of them, as
+a call's do (S3023).
 
 ### Interpolation and format specs
 

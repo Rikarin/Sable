@@ -129,32 +129,105 @@ public fn protoJsonName(_ name: String) -> String {
 /// ])
 /// assert(point.name == "Point" && point.field(named: "y")!.number == 2)
 /// ```
+@immutable
 public final class ProtoMessageDescriptor {
     public let fullName: String
     public let fields: ProtoField[]
     public let isMapEntry: Bool
 
-    // Each field's index in 'fields', by its number, for the numbers below
-    // 'dense'; the others are looked for.
-    var byNumber: Int[] = []
+    // What the fields are looked up by, made once: each field's name in
+    // JSON, its index by its number (below 'byNumber.count', and past it)
+    // and by its name and its JSON name.
+    let jsonNames: String[]
+    let byNumber: Int[]
+    let byLargeNumber: [Int: Int]
+    let byName: [String: Int]
+
+    // The indices in the order of the fields' numbers, which they are
+    // written in.
+    let numberOrder: Int[]
+
+    // Each oneof's fields, and each field's oneof among them, or -1; empty
+    // where there is no oneof.
+    let oneofFields: Int[][]
+    let oneofOf: Int[]
 
     public init(_ fullName: String, fields: ProtoField[], isMapEntry: Bool = false) {
         self.fullName = fullName
         self.fields = fields
         self.isMapEntry = isMapEntry
-        var largest = 0
-        for field in fields {
-            if field.number < 256 && field.number > largest {
-                largest = field.number
+        var largest = -1
+        var order = Int[](capacity: fields.count)
+        var inOrder = true
+        for i in 0..<fields.count {
+            let number = fields[i].number
+            if number >= 0 && number < 256 && number > largest {
+                largest = number
+            }
+
+            inOrder = inOrder && (i == 0 || fields[i - 1].number <= number)
+            order.append(i)
+        }
+
+        if !inOrder {
+            order.sort(by: { fields[$0].number < fields[$1].number })
+        }
+
+        numberOrder = order
+        var names = String[](capacity: fields.count)
+        var small = Int[](repeating: -1, count: largest + 1)
+        var large: [Int: Int] = [:]
+        var named: [String: Int] = [:]
+        named.reserveCapacity(fields.count)
+        var oneofs: Int[][] = []
+        var oneofNames: String[] = []
+        var oneofIndices: Int[] = []
+        for i in 0..<fields.count {
+            let field = fields[i]
+            let json = field.jsonName
+            names.append(json)
+            // The first field of a name or a number is the one found.
+            if named[field.name] == none {
+                named[field.name] = i
+            }
+
+            if named[json] == none {
+                named[json] = i
+            }
+
+            if field.number >= 0 && field.number < small.count {
+                if small[field.number] < 0 {
+                    small[field.number] = i
+                }
+            } else if large[field.number] == none {
+                large[field.number] = i
+            }
+
+            if let oneof = field.oneof {
+                if oneofIndices.isEmpty {
+                    oneofIndices = Int[](repeating: -1, count: fields.count)
+                }
+
+                // A oneof's fields follow one another, but for a descriptor
+                // made by hand.
+                let last = oneofNames.count - 1
+                let found = last >= 0 && oneofNames[last] == oneof ? last : oneofNames.firstIndex(of: oneof) ?? oneofNames.count
+                if found == oneofNames.count {
+                    oneofNames.append(oneof)
+                    oneofs.append([])
+                }
+
+                oneofs[found].append(i)
+                oneofIndices[i] = found
             }
         }
 
-        byNumber = Int[](repeating: -1, count: largest + 1)
-        for i in 0..<fields.count {
-            if fields[i].number <= largest {
-                byNumber[fields[i].number] = i
-            }
-        }
+        jsonNames = names
+        byNumber = small
+        byLargeNumber = large
+        byName = named
+        oneofFields = oneofs
+        oneofOf = oneofIndices
     }
 
     /// The name after the last dot.
@@ -175,24 +248,12 @@ public final class ProtoMessageDescriptor {
             return found < 0 ? none : found
         }
 
-        for i in 0..<fields.count {
-            if fields[i].number == number {
-                return i
-            }
-        }
-
-        return none
+        return byLargeNumber[number]
     }
 
     /// Where the field of the name, or the JSON name, is in `fields`.
     public fn index(ofName name: String) -> Int? {
-        for i in 0..<fields.count {
-            if fields[i].name == name || fields[i].jsonName == name {
-                return i
-            }
-        }
-
-        return none
+        return byName[name]
     }
 
     /// The field of the name, or the JSON name.
@@ -213,6 +274,7 @@ public struct ProtoEnumValue {
 
 /// An enum type: its full name and values. Proto3's enums are open: a
 /// number none of them has is kept as it is.
+@immutable
 public final class ProtoEnumDescriptor {
     public let fullName: String
     public let values: ProtoEnumValue[]

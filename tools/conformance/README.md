@@ -390,7 +390,8 @@ and tiles of 16; chunky and planar; little- and big-endian), and each copy
 compared the same way (tiffcp refuses some, the predictor at fewer than 8
 bits); where `tiff2rgba` is, each of one page without extra samples is
 compared with what libtiff's TIFFRGBAImage makes of it, within 1/255. The
-two of more than 2^20 pixels are compared with tiff2rgba alone. The TIFFs
+two of more than 2^20 pixels are compared with tiff2rgba alone, and fail
+where Sable refuses one it reads. The TIFFs
 of `tests/lib/Sable.Drawing/images/` are made by `drawing/tiff-fixtures.py`
 with tiffcp, and its icons by `drawing/ico-fixtures.py` with macOS's sips.
 

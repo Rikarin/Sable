@@ -111,9 +111,16 @@ public final class UserManager: Sendable {
     }
 
     /// The user, its name and address checked, saved over what the store
-    /// has: its claims, roles or phone number changed, say. Throws
-    /// `ConcurrencyFailure` if the store's copy has changed since this one
-    /// was read.
+    /// has: its claims or roles changed, say. Throws `ConcurrencyFailure` if
+    /// the store's copy has changed since this one was read.
+    ///
+    /// An address or phone number that is not the stored user's is saved as
+    /// not confirmed, whatever the copy says: nobody has shown it is
+    /// theirs, as they do by `changeEmail` and `changePhoneNumber`. An
+    /// administrator who knows that it is confirms it by another update.
+    /// Either gives a new security stamp, as do another password hash,
+    /// authenticator key, second factor on or off, and passkey added or
+    /// taken away: tokens sent to the old address are no longer good.
     ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
@@ -121,6 +128,14 @@ public final class UserManager: Sendable {
     /// ada.roles.append("admin")
     /// ada = try! await users.update(ada)
     /// assert(try! await users.findByName("ada")!.isInRole("admin"))
+    ///
+    /// ada.email = "ada@example.com"
+    /// ada.emailConfirmed = true
+    /// ada = try! await users.update(ada)
+    /// assert(!ada.emailConfirmed)
+    /// ada.emailConfirmed = true
+    /// ada = try! await users.update(ada)
+    /// assert(ada.emailConfirmed)
     /// ```
     public fn update(_ user: User) async throws(IdentityError) -> User {
         try validate(user)
@@ -137,7 +152,20 @@ public final class UserManager: Sendable {
             try await checkNames(user)
         }
 
-        return try await save(user)
+        var changed = user
+        if user.email != stored.email {
+            changed.emailConfirmed = false
+        }
+
+        if user.phoneNumber != stored.phoneNumber {
+            changed.phoneNumberConfirmed = false
+        }
+
+        if credentialsChanged(user, since: stored) {
+            changed.securityStamp = newStamp()
+        }
+
+        return try await save(changed)
     }
 
     /// Takes the user out of the store.
@@ -807,6 +835,25 @@ public final class UserManager: Sendable {
             }
         }
     }
+}
+
+// Whether what the user signs in by, or is reached at, is not the copy's:
+// what a security stamp is of.
+fn credentialsChanged(_ user: User, since before: User) -> Bool {
+    if user.email != before.email || user.phoneNumber != before.phoneNumber {
+        return true
+    }
+
+    if user.passwordHash != before.passwordHash || user.authenticatorKey != before.authenticatorKey || user.twoFactorEnabled != before.twoFactorEnabled {
+        return true
+    }
+
+    if user.passkeys.count != before.passkeys.count {
+        return true
+    }
+
+    // Not what the user calls one, or when it was used.
+    return user.passkeys.contains { before.passkey($0.credentialId) == none }
 }
 
 // A clock's reading, kept as an object's so that a manager is Sendable.

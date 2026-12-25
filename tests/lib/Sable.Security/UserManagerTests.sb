@@ -653,3 +653,63 @@ async fn anAddressIsAnothersOnlyInCaseAndForm(_ typed: String, _ own: String, _ 
     let normalized = User(userName: typed).normalizedUserName
     assertEqual(User(userName: normalized).normalizedUserName, normalized)
 }
+
+@test(arguments: ["never.confirmed@example.net", none])
+async fn anAddressSetByAnUpdateIsNotConfirmed(_ address: String?) throws {
+    let users = manager(TestClock(at: start), options: IdentityOptions(requireConfirmedEmail: true))
+    var ada = try await users.create(userName: "ada", email: "ada@example.com", password: "correct horse")
+    ada = try await users.confirmEmail(ada, token: users.emailConfirmationToken(for: ada))
+    let reset = users.passwordResetToken(for: ada)
+    let stamp = ada.securityStamp
+    // Another change leaves both be.
+    ada.claims = [Claim("tenant", "acme")]
+    ada = try await users.update(ada)
+    expect(ada.emailConfirmed && ada.securityStamp == stamp)
+    ada.email = address
+    ada = try await users.update(ada)
+    expect(!ada.emailConfirmed && ada.securityStamp != stamp)
+    assertEqual(try await users.findById(ada.id), ada)
+    expect(!users.verifyToken(reset, for: ada, purpose: "ResetPassword"))
+    assertEqual(try await users.signIn("ada", password: "correct horse"), .NotAllowed(reason: "the address is not confirmed"))
+    // An administrator confirms it on purpose.
+    ada.emailConfirmed = true
+    ada = try await users.update(ada)
+    expect(ada.emailConfirmed && try await users.signIn("ada", password: "correct horse").succeeded)
+}
+
+@test
+async fn aPhoneNumberSetByAnUpdateIsNotConfirmed() throws {
+    let users = manager(TestClock(at: start))
+    var ada = try await users.create(userName: "ada")
+    ada = try await users.changePhoneNumber(ada, to: "+15555550100", code: users.changePhoneNumberCode(for: ada, to: "+15555550100"))
+    let stamp = ada.securityStamp
+    ada.phoneNumber = "+15555550199"
+    ada = try await users.update(ada)
+    expect(!ada.phoneNumberConfirmed && ada.securityStamp != stamp && ada.phoneNumber == "+15555550199")
+    ada.phoneNumberConfirmed = true
+    ada = try await users.update(ada)
+    expect(ada.phoneNumberConfirmed)
+}
+
+@test
+async fn aCredentialSetByAnUpdateGivesANewStamp() throws {
+    let users = manager(TestClock(at: start))
+    let stamps = { (user: User) async throws in
+        let saved = try await users.update(user)
+        return saved.securityStamp != user.securityStamp
+    }
+
+    var ada = try await users.create(userName: "ada", password: "correct horse")
+    ada.twoFactorEnabled = true
+    expect(try await stamps(ada))
+    ada = try await users.findByName("ada")!
+    ada.passwordHash = cheap().hash(password: "battery staple")
+    expect(try await stamps(ada))
+    ada = try await users.findByName("ada")!
+    ada.authenticatorKey = Totp.generate().secret
+    expect(try await stamps(ada))
+    ada = try await users.findByName("ada")!
+    ada.roles = ["reader"]
+    ada.lockoutEnabled = false
+    expect(!(try await stamps(ada)))
+}

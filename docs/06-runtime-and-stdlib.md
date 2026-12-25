@@ -4821,7 +4821,8 @@ the query layer, `sable-db`, which no driver is part of.
 - **A connection string is redacted by what is harmless.**
   `ConnectionString.redacted()` shows the values of the keys it knows to say
   where, who and how, and hides every other, as a driver may name a secret
-  anything. A configuration's view, whose keys are the program's own, can
+  anything. Printing one gives that text, and only `description()` the
+  whole; an error of parsing one has no value in it. A configuration's view, whose keys are the program's own, can
   only go by a list of what looks secret (`ConfigurationPath.isSecret`, of
   the key and of the sections it is in) for them; of their values it hides
   each that may be a connection string or URL with a secret in it, by the

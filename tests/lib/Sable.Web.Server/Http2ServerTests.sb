@@ -358,8 +358,8 @@ fn aShutdownSendsGoawayAndAnswersTheStreamUnderWay() async {
     expect(goaway.errorCode == .noError)
     gate.open()
     expect((await raw.response(1))?.1 == "finished")
-    await stopping.value
     raw.close()
+    await stopping.value
 }
 
 @test
@@ -1442,4 +1442,33 @@ fn aClientThatExpectsContinueIsToldToGoOnOverHttp2(_ path: String) async {
     expect(body == (path == "/read" ? "got hello" : path == "/echo" ? "hello" : "no need") && heads == (path == "/read" ? 2 : 1))
     raw.close()
     await running.stop()
+}
+
+@test
+fn aServerThatStopsReadsPastWhatAnHttp2ClientStillSends() async throws {
+    let gate = Gate()
+    let running = await start { request in
+        await gate.pass()
+        return text("last")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.get(1))
+    await gate.waitedAt()
+    let stopping = Task.spawn { await running.stop() }
+    expect(await raw.goaway() == .noError)
+    gate.open()
+    expect(await raw.response(1)!.1 == "last")
+    // The server's end, and no reset, whatever the client sends meanwhile.
+    expect((try await raw.frames.next()) == none)
+    let ping = Http2Frame(.ping, payload: U8[](repeating: 1, count: 8)).encoded()
+    for _ in 0..<1000 {
+        try await raw.stream.write(ping)
+    }
+
+    expect(running.server.connectionCount == 1)
+    expect((try await raw.stream.read(upTo: 1)).isEmpty)
+    raw.close()
+    await stopping.value
+    expect(running.server.connectionCount == 0)
 }

@@ -9,6 +9,7 @@ import Sable.Concurrency
 import Sable.IO
 import Sable.Net
 import Sable.Net.Http
+import Sable.Net.Tls
 import Sable.Testing
 import Sable.Text
 import Sable.Time
@@ -411,10 +412,10 @@ fn aShutdownAnswersTheRequestUnderWayAndClosesTheIdle() async {
     let answered = await busy.response()!
     expect(answered.1 == "done /slow" && answered.0.headers["Connection"] == "close")
     expect(await busy.isClosed())
+    busy.close()
     await stopping.value
     expect(running.server.connectionCount == 0)
     idle.close()
-    busy.close()
 }
 
 @test
@@ -1069,5 +1070,59 @@ fn everyShutdownUnderWayReturnsOnceTheLastConnectionHasEnded() async {
     }
 
     expect(server.connectionCount == 0)
+    await running.stop()
+}
+
+// The client sends all of its body before it reads: what the server says
+// before it has read that is there still.
+@test(arguments: [("/read", 413, false), ("/refused", 401, false), ("/read", 413, true), ("/refused", 401, true)])
+fn anAnswerBeforeTheBodyIsReadReachesAClientThatSendsOn(_ path: String, _ code: Int, _ isTls: Bool) async throws {
+    let pki = TestPki()
+    var options = HttpServerOptions(endpoints: [isTls ? ServerEndpoint.loopback(port: 0).tls(ServerCertificates(pki.serverOptions())) : .loopback(port: 0)])
+    options.limits.maxRequestBodySize = 1000
+    let running = await start(options) { request in
+        if request.path == "/refused" {
+            return HttpResponse(.unauthorized)
+        }
+
+        return text("read \((try await request.body.bytes()).count)")
+    }
+
+    let tcp = try await TcpStream.connect(SocketAddress(.v4Loopback, port: running.port))
+    let head = "POST \(path) HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000000\r\n\r\n".utf8Bytes()
+    let bytes = U8[](repeating: 120, count: 1000000)
+    if isTls {
+        let tls = try await TlsStream.connect(tcp, host: "localhost", options: pki.clientOptions(["http/1.1"]))
+        try await tls.write(head)
+        try await tls.write(bytes)
+        expect((try await Http1Reader(tls).readResponseHead()).status.code == code)
+    } else {
+        try await tcp.write(head)
+        try await tcp.write(bytes)
+        let reader = Http1Reader(tcp)
+        let answered = try await reader.readResponseHead()
+        expect(answered.status.code == code && answered.headers["Connection"] == "close")
+        // Its end, and no reset.
+        expect((try await reader.read(upTo: 1)).isEmpty)
+    }
+
+    tcp.close()
+    await running.stop()
+}
+
+@test
+fn aClientThatSendsOnIsNotWaitedForForEver() async {
+    let clock = TestClock()
+    var options = HttpServerOptions()
+    options.limits.maxRequestBodySize = 10
+    let running = await start(options, clock: clock) { request in text("read \((try await request.body.bytes()).count)") }
+    let raw = await RawClient.connect(running.port)
+    await raw.send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000\r\n\r\n12345678901234567890")
+    expect(await raw.response()!.0.status == .contentTooLarge)
+    // The server has ended its side, and waits for the client to.
+    expect(await raw.isClosed())
+    expect(running.server.connectionCount == 1)
+    await advance(clock, until: { running.server.connectionCount == 0 })
+    raw.close()
     await running.stop()
 }

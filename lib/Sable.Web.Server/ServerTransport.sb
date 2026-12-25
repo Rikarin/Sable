@@ -221,32 +221,55 @@ final class ServerTransport: AsyncReader, AsyncWriter {
         raw.close()
     }
 
-    /// How long a connection ended for a fault waits for the client to
-    /// close, its bytes read past (nginx's lingering_timeout).
-    static var lingerTimeout: Duration => .seconds(5)
+    // ---- The end of a connection whose client may still be sending --------
+    //
+    // A socket closed with bytes unread is reset, and the reset may take with
+    // it what was written last, before the client has read it. So the server
+    // ends its side, reads past what the client still sends until it closes
+    // too, and closes then (nginx's lingering close). `linger` is all of it;
+    // HTTP/2, whose frames another task reads meanwhile, does the two parts
+    // by themselves.
 
-    /// The end sent (TLS's close_notify, then TCP's), and what the client
-    /// still sends read past, up to 64 KiB, until it closes or the read
-    /// fails (the connection's timer closing it): a socket closed with
-    /// bytes unread is reset, and what was written last may be lost before
-    /// the client reads it.
-    fn readPastBeforeClosing() async {
+    /// How long the client may send nothing before it is waited for no more,
+    /// how long all of it may take, and the most bytes that are read past.
+    static var lingerTimeout: Duration => .seconds(5)
+    static var lingerTime: Duration => .seconds(30)
+    static var lingerByteCount: Int => 64 << 20
+
+    /// This end's side ended, what was written read to its end by the client,
+    /// and what it sends read past for a while. The connection is the
+    /// caller's to close then.
+    fn linger() async {
+        await finishWriting()
+        await readPast()
+    }
+
+    /// The end sent: TLS's close_notify, then TCP's. A client that does not
+    /// take what is written before it is waited for as long as one that sends
+    /// nothing is.
+    fn finishWriting() async {
+        timer.expire(after: ServerTransport.lingerTimeout)
         if let secure = tls {
             try? await secure.close()
         }
 
         raw.finishWriting()
-        var left = 65536
+    }
+
+    /// What the client still sends read past, until it closes or has had its
+    /// time or its bytes, which the connection's timer closes it for, too.
+    fn readPast() async {
+        let last = timer.deadline(after: ServerTransport.lingerTime)!
+        var left = ServerTransport.lingerByteCount
+        var room = U8[](repeating: 0, count: 16384)
         while left > 0 {
-            guard let bytes = try? await raw.read(upTo: left) else {
+            let next = timer.deadline(after: ServerTransport.lingerTimeout)!
+            timer.expire(at: next < last ? next : last)
+            guard let count = try? await raw.read(into: &room[0...]), count > 0 else {
                 return
             }
 
-            if bytes.isEmpty {
-                return
-            }
-
-            left -= bytes.count
+            left -= count
         }
     }
 }

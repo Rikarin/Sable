@@ -52,6 +52,10 @@ final class Http1ServerConnection: ServerConnection {
     /// The Alt-Svc its responses offer HTTP/3 by, if its endpoint has it.
     var altSvc: String? = none
 
+    /// Whether the client may still be sending as the connection ends, by
+    /// this end's will, and is waited for (`ServerTransport.linger`).
+    var lingers: Bool = false
+
     /// Why the response being written was cut off, where it is its body's
     /// fault and not the connection's.
     var bodyFault: IoError? = none
@@ -156,6 +160,10 @@ final class Http1ServerConnection: ServerConnection {
             flags.withLock { $0.idle = true }
         }
 
+        if lingers {
+            await transport.linger()
+        }
+
         close()
     }
 
@@ -249,10 +257,7 @@ final class Http1ServerConnection: ServerConnection {
             try? await transport.write(bytes)
         }
 
-        // Read past what the client still sends, so that closing with it
-        // unread does not reset the connection before the answer is read.
-        timer.expire(after: ServerTransport.lingerTimeout)
-        await transport.readPastBeforeClosing()
+        lingers = true
     }
 
     /// The request answered: whether the connection is kept for another.
@@ -331,9 +336,10 @@ final class Http1ServerConnection: ServerConnection {
 
         // A body left unread is read past, unless the client was never told
         // to send it, or it ran past its limit.
-        var keep = Http1.keepsAlive(head.version, head.headers) && !closing && !server.isStopping
+        let asked = Http1.keepsAlive(head.version, head.headers)
+        var keep = asked && !closing && !server.isStopping
         let unread = !end.finished
-        if unread && (state.tooLarge || state.malformed || (expects && !end.continueSent)) {
+        if unread && (state.tooLarge || state.malformed || state.isDeclaredTooLarge || (expects && !end.continueSent)) {
             keep = false
         }
 
@@ -358,10 +364,14 @@ final class Http1ServerConnection: ServerConnection {
             do {
                 try await outer.discard()
             } catch {
+                lingers = true
                 return false
             }
         }
 
+        // A client that would keep the connection may have sent another
+        // request, and one whose body is not read whole sends on.
+        lingers = !keep && (asked || !end.finished || reader.bufferedCount > 0)
         return keep
     }
 

@@ -5720,6 +5720,13 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   sent only if the socket takes it at once: a client that does not read
   holds nothing. A connection closed in the middle of a response sends
   none, so that what was cut short does not look whole.
+- **Closing on a client that still sends.** A socket closed with bytes
+  unread is reset, and the client may lose the response it has not read yet:
+  the 413 of a body past its limit, or the last one as the server stops.
+  Where the client may still be sending, the server ends its own side only,
+  over HTTP/1.1 and HTTP/2 alike, reads past what comes until the client
+  closes, and closes then: after 5 s without a byte, or 30 s or 64 MiB in
+  all, at the latest.
 - **Shutdown.** As its host stops, the server stops listening, closes idle
   connections, lets those answering a request finish it (HTTP/1.1 with
   `Connection: close`, HTTP/2 after GOAWAY), and closes what is left once

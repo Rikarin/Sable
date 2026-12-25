@@ -98,6 +98,10 @@ struct Http2ServerState {
 
     /// The last stream taken, once GOAWAY was sent.
     var goaway: Int? = none
+
+    /// Whether this end's side is ended, all that was to be said being so:
+    /// what the client still sends is read past.
+    var ended: Bool = false
     var failure: HttpError? = none
 
     /// Senders waiting for a window.
@@ -278,15 +282,37 @@ final class Http2ServerConnection: ServerConnection {
 
         if let id = last {
             try? await write(Http2Frame.goaway(lastStreamId: id, code, debug: why).encoded())
-            closeIfDone()
+            await endIfDone()
         }
     }
 
-    /// Closed if it is ending and nothing is left to answer.
-    fn closeIfDone() {
-        if state.withLock({ $0.goaway != none && $0.streams.isEmpty && $0.active == 0 }) {
-            transport.close()
+    /// This end's side ended if the connection is ending and nothing is left
+    /// to answer. The task that reads the frames closes it once the client
+    /// has closed its own, or is waited for no more: closed here, with the
+    /// client's frames unread, the socket would be reset, and the last
+    /// response lost with what the client had not read.
+    fn endIfDone() async {
+        let isDone = state.withLock { (all: inout Http2ServerState) in
+            if all.goaway == none || !all.streams.isEmpty || all.active != 0 || all.ended || all.failure != none {
+                return false
+            }
+
+            all.ended = true
+            return true
         }
+
+        if isDone {
+            await finishWriting()
+        }
+    }
+
+    /// This end's side ended, after what is being written.
+    fn finishWriting() async {
+        // A client that takes nothing of that is not waited for for ever.
+        timer.expire(after: ServerTransport.lingerTimeout)
+        await lockWrites()
+        await transport.finishWriting()
+        writeLock.unlock()
     }
 
     /// The write lock taken, whether or not the task is cancelled: what is
@@ -317,6 +343,7 @@ final class Http2ServerConnection: ServerConnection {
         do {
             if !(try await frames.readPreface()) {
                 try? await transport.write(Http2Frame.goaway(lastStreamId: 0, .protocolError, debug: "no preface").encoded())
+                await transport.linger()
                 transport.close()
                 return
             }
@@ -338,16 +365,20 @@ final class Http2ServerConnection: ServerConnection {
         do {
             try await send(bytes)
             try await readFrames()
+            if state.withLock({ $0.ended }) {
+                await transport.readPast()
+            }
+
             fail(.Io(.UnexpectedEof))
         } catch {
-            if case .Protocol(let code, let why) = error {
+            if state.withLock({ $0.ended }) {
+                await transport.readPast()
+            } else if case .Protocol(let code, let why) = error {
                 let last = state.withLock { $0.lastStreamId }
                 try? await write(Http2Frame.goaway(lastStreamId: last, code, debug: why).encoded())
-                // Closed with the client's frames unread, the socket would be
-                // reset, and the GOAWAY lost with what the client had not
-                // read: they are read past first, for a while.
-                timer.expire(after: ServerTransport.lingerTimeout)
-                await transport.readPastBeforeClosing()
+                state.withLock { $0.ended = true }
+                await finishWriting()
+                await transport.readPast()
             }
 
             fail(error)
@@ -412,7 +443,8 @@ final class Http2ServerConnection: ServerConnection {
         return flood > most
     }
 
-    /// Frames read until the client closes, or a fault of the connection.
+    /// Frames read until the client closes, this end's side is ended, or a
+    /// fault of the connection.
     fn readFrames() async throws(HttpError) {
         var blockStream = 0
         var block: U8[] = []
@@ -432,6 +464,10 @@ final class Http2ServerConnection: ServerConnection {
         idle()
         while true {
             guard let frame = try await frames.next() else {
+                return
+            }
+
+            if state.withLock({ $0.ended }) {
                 return
             }
 
@@ -1136,7 +1172,7 @@ final class Http2ServerConnection: ServerConnection {
         }
 
         idle()
-        closeIfDone()
+        await endIfDone()
         if let told = ending.1 {
             told.send(true)
         }
@@ -1148,7 +1184,7 @@ final class Http2ServerConnection: ServerConnection {
     fn idle() {
         let at = timer.deadline(after: limits.keepAliveTimeout)
         state.withLock { all in
-            if all.streams.isEmpty && all.active == 0 {
+            if all.streams.isEmpty && all.active == 0 && !all.ended {
                 timer.expire(at: at)
             }
         }

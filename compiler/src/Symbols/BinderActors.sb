@@ -622,9 +622,10 @@ extension Binder {
     /// parentheses, 'body: ' or nothing, which the fix of S3236 writes when
     /// it moves a trailing closure into them.
     fn checkSendableClosure(_ argument: BoundExpression, _ spawner: String, scoped: Bool = false, label: String = "") {
+        // '&run' given to an 'inout' '@Sendable' parameter: the closure it has.
         var unconverted = argument
-        while let conversion = unconverted as? BoundConversion {
-            unconverted = conversion.operand
+        while let inside = (unconverted as? BoundConversion)?.operand ?? Binder.lentPlace(unconverted) {
+            unconverted = inside
         }
 
         // A thunk that converts a function is as Sendable as the function.
@@ -672,8 +673,8 @@ extension Binder {
     /// parameter's, a payload's a pattern took ('.Validated(let check)'), a
     /// property's ('work.run'), or that of a 'let' made of one.
     static fn isSendableClosure(_ closure: BoundExpression) -> Bool {
-        if let conversion = closure as? BoundConversion {
-            return Binder.isSendableClosure(conversion.operand)
+        if let inside = (closure as? BoundConversion)?.operand ?? Binder.lentPlace(closure) {
+            return Binder.isSendableClosure(inside)
         }
 
         if let access = closure as? BoundParameterAccess {
@@ -779,13 +780,65 @@ extension Binder {
         }
     }
 
-    /// The '@Sendable' property a place is, if it is one.
-    static fn sendableProperty(_ target: BoundExpression) -> FieldSymbol? {
+    /// The '@Sendable' property a place is, what an optional one holds, or an
+    /// 'inout' parameter that is '@Sendable', if it is one.
+    static fn sendableProperty(_ target: BoundExpression) -> Symbol? {
         if let access = target as? BoundFieldAccess, access.field.isSendable {
             return access.field
         }
 
+        if let access = target as? BoundParameterAccess, access.parameter.isSendable, access.parameter.modifier == .InOut || access.parameter.modifier == .Out {
+            return access.parameter
+        }
+
+        if let conversion = target as? BoundConversion, conversion.isForceUnwrap {
+            return Binder.sendableProperty(conversion.operand)
+        }
+
         return none
+    }
+
+    /// The place '&x' lends.
+    static fn lentPlace(_ expression: BoundExpression) -> BoundExpression? {
+        guard let unary = expression as? BoundUnaryOperator, unary.operatorKind == .AddressOf else {
+            return none
+        }
+
+        return unary.operand
+    }
+
+    /// A '@Sendable' property lent to an 'inout' parameter: the call stores
+    /// what closure it likes in it, so the parameter has to be '@Sendable'
+    /// itself, whose stores and arguments are looked into (#2429).
+    fn checkSendableLent(_ argument: BoundExpression, _ taking: String) {
+        guard let lent = Binder.sendableProperty(Binder.lentPlace(argument) ?? argument), !ScopeChecker.inUnsafe(argument.syntax) else {
+            return
+        }
+
+        error(
+            .ERR_TaskCaptureNotSendable,
+            argument.syntax.span,
+            "'\(lent.name)' is '@Sendable', and \(taking), which may store another closure in it, is not, so what that captures would not be seen to be Sendable; declare the parameter 'inout @Sendable', or store the closure here"
+        )
+    }
+
+    /// A 'mutating' method of an optional '@Sendable' property given what is
+    /// not Sendable, which may be a closure to store in it.
+    fn checkSendableChanged(_ changed: BoundExpression, _ function: FunctionSymbol, _ arguments: BoundExpression[]) {
+        guard let lent = Binder.sendableProperty(changed), !ScopeChecker.inUnsafe(changed.syntax) else {
+            return
+        }
+
+        for (i, argument) in arguments.enumerated() where i >= function.parameters.count || !function.parameters[i].isSendable {
+            var walked = HeldTypes(in: conversions.equivalence)
+            if let reason = Sendability.why(argument.type, &walked) {
+                error(
+                    .ERR_TaskCaptureNotSendable,
+                    argument.syntax.span,
+                    "'\(lent.name)' is '@Sendable', and '\(function.name)' may store this in it, so it must be Sendable, and '\(argument.type.toDisplayString())' is not: \(reason); store the closure in '\(lent.name)' here"
+                )
+            }
+        }
     }
 
     /// What a task's closure captures (SYNTAX.md §19): it runs alongside

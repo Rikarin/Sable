@@ -3369,6 +3369,9 @@ awaited as the scope ends.
   checks its closure as a call of `start` does, and neither is a value of the
   type without it. A function that does not ask for it fits where one that
   does is wanted.
+- A `@Sendable` property is lent by `&` only to an `inout @Sendable`
+  parameter (S3236): any other may store a closure in it that nobody has
+  looked into.
 - What a task gives back crosses too: the result of `Task.spawn`,
   `Task.detached`, `Task.blocking`, `Task.limited` and a group's children is
   `T: Sendable`, and so is that of an `async let`, and what it throws

@@ -149,7 +149,7 @@ fn token(_ key: JsonWebKey, issuer: String) -> String {
 }
 
 fn cache(_ issuer: TestIssuer, _ time: TestClock<UtcDateTime>, refetch: Duration = .minutes(5)) -> JsonWebKeySetCache {
-    return JsonWebKeySetCache(uri: issuer.issuer + "/keys", client: client(), clock: time, refetchInterval: refetch)
+    return JsonWebKeySetCache(uri: issuer.issuer + "/keys", client: client(), clock: time, refetchInterval: refetch, requiresHttps: false)
 }
 
 // ---- Discovery ---------------------------------------------------------------
@@ -561,7 +561,7 @@ fn theCacheOfADiscoveredIssuerFetchesItsJwksUri() async throws {
     issuer.publish([key.publicJwk!])
     let time = clock()
     let configuration = try await OpenIdConfiguration.fetch(issuer: issuer.issuer, client: client(), requiresHttps: false)
-    let keys = JsonWebKeySetCache(configuration, client: client(), clock: time)
+    let keys = JsonWebKeySetCache(configuration, client: client(), clock: time, requiresHttps: false)
     var validator = JwtValidator(algorithms: configuration.signingAlgorithms.isEmpty ? [.EdDsa] : configuration.signingAlgorithms)
     validator.issuers = [configuration.issuer]
     let read = try await validator.validate(token(key, issuer: issuer.issuer), keys: keys, clock: time)
@@ -575,4 +575,31 @@ fn theSystemsClockIsTheDefault() {
     let keys = JsonWebKeySetCache(uri: "https://id.example.com/keys")
     expect(keys.uri == "https://id.example.com/keys" && keys.defaultMaxAge == .hours(1))
     expect(keys.maximumMaxAge == .days(1) && keys.refetchInterval == .minutes(5) && keys.retryInterval == .seconds(10))
+}
+
+// Keys came over http, which whoever is between can change (#3552).
+@test
+fn aCacheOfAnHttpUriFetchesNothingUnlessTold() async throws {
+    let uri = "http://id.example.com/keys"
+    let configuration = try OpenIdConfiguration.parse("{\"issuer\":\"https://id.example.com\",\"jwks_uri\":\"\(uri)\"}")
+    let fake = FakeHttpHandler()
+    for keys in [JsonWebKeySetCache(uri: uri, client: HttpClient(fake), clock: clock()), JsonWebKeySetCache(uri: uri, client: HttpClient(fake)), JsonWebKeySetCache(configuration, client: HttpClient(fake), clock: clock())] {
+        let error = await failure { _ = try await keys.keys(forKeyId: "a") }
+        expect(error == .Unsupported(reason: "the JWK Set's URI is not an https URL: '\(uri)'"))
+        expect(keys.requiresHttps && keys.current == none)
+    }
+
+    let notUrl = JsonWebKeySetCache(uri: "keys", client: HttpClient(fake), clock: clock())
+    let error = await failure { _ = try await notUrl.keys() }
+    expect(error == .Malformed(reason: "the JWK Set's URI is not a URL: 'keys'"))
+    expect(fake.requests.isEmpty)
+
+    let set = JsonWebKeySet([signingKey("a").publicJwk!]).json
+    fake.respond(.ok, text: set)
+    fake.respond(.ok, text: set)
+    for told in [JsonWebKeySetCache(uri: uri, client: HttpClient(fake), clock: clock(), requiresHttps: false), JsonWebKeySetCache(configuration, client: HttpClient(fake), clock: clock(), requiresHttps: false)] {
+        expect(try await told.keys(forKeyId: "a").key(id: "a") != none)
+    }
+
+    expect(fake.requests.count == 2 && fake.requests[1].url.href == uri)
 }

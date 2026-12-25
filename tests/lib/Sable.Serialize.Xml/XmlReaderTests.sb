@@ -407,3 +407,72 @@ fn namesMadeToHaveOneHashAreTakenOnce() throws {
 
     assertEqual(i, count + 2)
 }
+
+// The attributes of the document's elements, counted.
+fn attributeCount(_ text: String) throws(XmlError) -> Int {
+    let reader = XmlReader(text)
+    var count = 0
+    while let kind = try reader.next() {
+        if kind == .StartElement {
+            count += reader.attributes.count
+        }
+    }
+
+    return count
+}
+
+fn joined(_ count: Int, _ each: (Int) -> String) -> String {
+    var text = ""
+    for i in 0..<count {
+        text += each(i)
+    }
+
+    return text
+}
+
+// Each looked for among all the others, these would be tens of billions of
+// names compared (#3609).
+@test
+fn manyAttributesAndDeclarationsAreFoundAtOnce() throws {
+    let n = 100000
+    assertEqual(try attributeCount("<a" + joined(n) { " a\($0)=''" } + "/>"), n)
+    assertEqual(try attributeCount("<a xmlns:p='u'" + joined(n) { " p:a\($0)=''" } + "/>"), n + 1)
+    assertEqual(try attributeCount("<a" + joined(n) { " xmlns:a\($0)='u\($0)'" } + ">" + "<b/>".repeated(n) + "<a7:b a8:c=''/></a>"), n + 1)
+    assertEqual(try attributeCount("<!DOCTYPE a [<!ATTLIST b" + joined(n) { " a\($0) CDATA #IMPLIED" } + ">]><a>" + "<b c=''/>".repeated(n) + "</a>"), n)
+    assertEqual(try attributeCount("<!DOCTYPE a [" + joined(n) { "<!ATTLIST b a\($0) CDATA #IMPLIED>" } + "]><a><b/></a>"), 0)
+    assertEqual(try attributeCount("<!DOCTYPE b [<!ATTLIST b" + joined(n) { " a\($0) NMTOKEN #IMPLIED" } + ">]><b" + joined(n) { " a\($0)=' x '" } + "/>"), n)
+}
+
+// What is found among many attributes is what is among few.
+@test(arguments: [0, 14, 15, 16, 17, 40])
+fn aTagOfAnyNumberOfAttributesIsReadAlike(_ others: Int) throws {
+    let more = joined(others) { " o\($0)='\($0)'" }
+    expect(error("<a" + more + " x='1' x='2'/>").hasSuffix("the attribute x twice"))
+    expect(error("<a xmlns:p='u' xmlns:q='u'" + more + " p:x='1' q:x='2'/>").hasSuffix("the attribute {u}x twice"))
+    assertEqual(try attributeCount("<a xmlns:p='u' xmlns:q='v'" + more + " x='' p:x='1' q:x='2' p:y=''/>"), others + 6)
+
+    // A list's defaults, and its tokenized values.
+    let list = "<!DOCTYPE a [<!ATTLIST a t NMTOKENS #IMPLIED d CDATA ' d  d '><!ATTLIST a t CDATA 'no' x CDATA 'no' e NMTOKENS ' e  e '>]>"
+    let root = try Xml.parse(list + "<a u='  u ' t='  t   t '" + more + " x=' x '><a d='1'/></a>").root
+    assertEqual(root.attributes.count, others + 5)
+    assertEqual(root.attributes.map({ $0.name }).suffix(3).joined(separator: " "), "x d e")
+    for (name, value) in [("u", "  u "), ("t", "t t"), ("x", " x "), ("d", " d  d "), ("e", "e e")] {
+        assertEqual(root.attribute(name), value)
+    }
+
+    for i in 0..<others {
+        assertEqual(root.attribute("o\(i)"), "\(i)")
+    }
+
+    assertEqual(root.elements[0].attributes.map({ $0.name + $0.value }), ["d1", "xno", "ee e"])
+}
+
+// A prefix is the innermost declaration's, and the outer's again after it.
+@test(arguments: [0, 14, 15, 16, 17, 40])
+fn aPrefixIsFoundAmongAnyNumber(_ others: Int) throws {
+    let more = joined(others) { " xmlns:o\($0)='o\($0)'" }
+    let text = "<p:a xmlns:p='1' xmlns='d'><b" + more + "><p:c xmlns:p='2' xmlns='' xmlns:q='q'><p:d/><e/><q:e xml:lang='x'/></p:c><p:f/><g/></b><p:h/></p:a>"
+    let all = try Xml.parse(text).root.descendants.map { $0.name + "{" + $0.namespace + "}" }
+    assertEqual(all, ["b{d}", "p:c{2}", "p:d{2}", "e{}", "q:e{q}", "p:f{1}", "g{d}", "p:h{1}"])
+    expect(error("<a" + more + "><b xmlns:q='q'/><q:c/></a>").hasSuffix("the prefix q, which is not bound to a namespace"))
+}

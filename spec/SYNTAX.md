@@ -734,7 +734,9 @@ extension Sequence {                     // for every sequence, each its own
   pending defers run, and `next()` gives none.
 - **`defer`.** A `defer` runs as its scope is left, which may be when the
   generator finishes or when its iterator is dropped before it does — C#'s
-  `finally` on `Dispose`. A `defer` body cannot `yield` (S3481).
+  `finally` on `Dispose`. A `defer` body cannot `yield` (S3481), nor, in an
+  `async` generator, `await` (S3484): dropping an iterator waits for nothing,
+  whether a loop left early drops it or code that called `next()` itself.
 - **`async`.** An `async` generator's result is `some AsyncSequence<T>` (or
   `some AsyncIterator<T>`); its body may `await`, and `for await` goes
   through it.

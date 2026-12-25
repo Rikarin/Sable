@@ -4252,6 +4252,10 @@ never the embedded library instead. It is what lets a released compiler
 build `compiler/` against the checkout's library (docs/selfhost.md,
 Bootstrapping).
 
+A file on disk may declare a module `Sable` or `Sable.*` only in the `lib/` of
+that checkout, or of the one a command is run in, or that an editor has open;
+any other is refused (S2012, #2666), whatever its package is.
+
 ### Dependencies by name (#182, stage 9)
 
 Keying a unit by the whole interfaces of the units it depends on compiles
@@ -4735,12 +4739,6 @@ with a `.sable-checksum`: a package copied before that no dependency needs any
 more, naming it. A folder of the user's own where a package is to go is an
 error, and is left as it is (#2943).
 
-`sable install --path <dir>` installs the package in that directory as it is
-there (#1422), whether or not its manifest lets it be published: it is built
-where `sable build --release` builds it, in its own workspace with that
-one's lock file, and installed as a registry's package is, `--bin` and
-`--force` among it. `$SABLE_HOME/installed.json` has the directory as its
-`path`, which `sable install --list` says; `uninstall` takes the package's
 A build compares the files of each registry package it uses with those the
 archive had when its checksum was checked, whose hashes are kept beside them
 in `.sable-files` (#3107). In `vendor/` a file changed, missing or added is an
@@ -4750,6 +4748,12 @@ fetched again. Lines that git ends as Windows does, in a checkout there, are no
 change. The list guards against an edit nobody noticed, not against someone who
 writes the list too.
 
+`sable install --path <dir>` installs the package in that directory as it is
+there (#1422), whether or not its manifest lets it be published: it is built
+where `sable build --release` builds it, in its own workspace with that
+one's lock file, and installed as a registry's package is, `--bin` and
+`--force` among it. `$SABLE_HOME/installed.json` has the directory as its
+`path`, which `sable install --list` says; `uninstall` takes the package's
 name. A binary is recorded as its package's that installed it last: one
 replaced with `--force` is the other package's no more, one installed alone
 (`--bin`) joins those its package has there, and one the package no longer

@@ -57,7 +57,9 @@ requirement. The modules of one package may import one another, in a cycle too,
 as the files of a module may name one another: they are compiled together.
 A type has no module's name: beside a module `App.Color`, `App` declares no type
 `Color`, nor a function `color` with types in its body beside an `App.color`,
-as what each declares would have one name (S2011). Packages may not depend on one another in a cycle (docs/05 §5.2).
+as what each declares would have one name (S2011). `Sable` and the names that
+start with `Sable.` are the standard library's modules: no other file declares
+one (S2012). Packages may not depend on one another in a cycle (docs/05 §5.2).
 
 Re-export:
 

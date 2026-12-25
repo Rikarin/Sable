@@ -57,6 +57,109 @@ public struct LibrarySource {
         return LibrarySource.located.getOrInit { LibrarySource.locate() }.problem
     }
 
+    /// The environment variable that lets any file declare a module 'Sable.*'
+    /// when it is 'any': for the compiler's own tests.
+    static let modulesVariable: String = "SABLE_LIBRARY_MODULES"
+
+    /// The directories, by their real paths, with the library's files beside
+    /// those of the checkout the variable or the current directory is of:
+    /// the language server's (allow).
+    static let allowed: Mutex<Set<FilePath>> = Mutex(Set())
+
+    /// The 'lib/' of the checkout the variable names, and of the one the
+    /// command is run in; worked out once.
+    static let checkouts: OnceCell<FilePath[]> = OnceCell()
+
+    /// Whether a file in 'directory' is one of the standard library's: by
+    /// where it is, not by the name of its module, which it says itself.
+    static fn holds(_ directory: String) -> Bool {
+        if Environment.variable(LibrarySource.modulesVariable) == "any" {
+            return true
+        }
+
+        guard let real = try? FilePath(directory.isEmpty ? "." : directory).canonical() else {
+            return false
+        }
+
+        let known = LibrarySource.checkouts.getOrInit { LibrarySource.findCheckouts() }
+        return known.contains(where: { real.starts(with: $0) }) || LibrarySource.allowed.withLock({ $0.contains(where: { real.starts(with: $0) }) })
+    }
+
+    static fn findCheckouts() -> FilePath[] {
+        var found: FilePath[] = []
+        if let root = LibrarySource.root(), let lib = try? FilePath(root).appending("lib").canonical() {
+            found.append(lib)
+        }
+
+        if let lib = LibrarySource.libraryAbove(".") {
+            found.append(lib)
+        }
+
+        return found
+    }
+
+    /// The 'lib/' of the checkout that 'start' is, or is in; none where it is
+    /// in none.
+    static fn libraryAbove(_ start: String) -> FilePath? {
+        guard var directory = try? FilePath(start).canonical() else {
+            return none
+        }
+
+        while true {
+            if let lib = LibrarySource.libraryOf(directory) {
+                return lib
+            }
+
+            let above = directory.removingLastComponent()
+            if above == directory {
+                return none
+            }
+
+            directory = above
+        }
+    }
+
+    /// The 'lib/' of a checkout at 'root'; none where that is not one.
+    static fn libraryOf(_ root: FilePath) -> FilePath? {
+        guard LibrarySource.missing(root) == none else {
+            return none
+        }
+
+        return try? root.appending("lib").canonical()
+    }
+
+    /// Takes the files of 'directory' for the library's: the copies of them
+    /// an editor is shown.
+    public static fn allow(_ directory: String) {
+        if let real = try? FilePath(directory).canonical() {
+            LibrarySource.allowed.withLock({ (known: inout Set<FilePath>) in
+                known.insert(real)
+            })
+        }
+    }
+
+    /// Takes the 'lib/' of the checkout 'folder' is, or is in, for the
+    /// library's: a folder an editor has open.
+    public static fn allowCheckout(_ folder: String) {
+        if let lib = LibrarySource.libraryAbove(folder) {
+            LibrarySource.allow("\(lib)")
+        }
+    }
+
+    /// What 'root' lacks to be a checkout; none when it is one.
+    static fn missing(_ root: FilePath) -> String? {
+        for (directory, name) in [("lib", "package.sb"), ("lib", "Sable.Core"), ("runtime", "sable_runtime.c")] {
+            // One part at a time: '\\?\C:\...', as Windows gives a real path,
+            // is taken with no '/' in it.
+            let path = root.appending(directory).appending(name)
+            if !File.exists(path) && !Directory.exists(path) {
+                return "\(directory)/\(name)"
+            }
+        }
+
+        return none
+    }
+
     static fn locate() -> (root: String?, problem: String?) {
         guard let given = Environment.variable(LibrarySource.variable), !given.isEmpty else {
             return (root: none, problem: none)
@@ -67,11 +170,8 @@ public struct LibrarySource {
             return (root: none, problem: "\(LibrarySource.variable) is '\(given)', which is not a directory")
         }
 
-        for needed in ["lib/package.sb", "lib/Sable.Core", "runtime/sable_runtime.c"] {
-            let path = Path.join(root, needed)
-            if !File.exists(path) && !Directory.exists(path) {
-                return (root: none, problem: "\(LibrarySource.variable) is '\(given)', which has no \(needed): it names a checkout of Sable, whose library and runtime the compiler reads")
-            }
+        if let needed = LibrarySource.missing(FilePath(root)) {
+            return (root: none, problem: "\(LibrarySource.variable) is '\(given)', which has no \(needed): it names a checkout of Sable, whose library and runtime the compiler reads")
         }
 
         if (try? File.readBytes(Path.join(root, "lib/package.sb"))) == none {

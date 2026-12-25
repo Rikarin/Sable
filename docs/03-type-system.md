@@ -435,11 +435,12 @@ Three optimizations, all required for the standard library to be efficient:
 
    The declarations alone decide it (`UnionBoxes.sb`), never which type the
    compiler meets first, so every unit that sees the types agrees. Where
-   unions hold one another, one box on each way round is enough: they are
-   taken in the order of their qualified names, and a case is boxed where it
-   still leads back to its own union through none of the cases boxed so far.
-   Of `union A { End, B(B) }` and `union B { End, A(A) }`, `A.B` has the box
-   and `B.A` holds an `A` inline.
+   unions hold one another, each case on a way round is boxed: of
+   `union A { End, B(B) }` and `union B { End, A(A) }`, `A.B` and `B.A` both
+   are. One box on each way round would do to end it, but then the other
+   unions of the ring hold one another inline, and the size of a value
+   multiplies with their number (#2776). So a value is never larger than the
+   fields written in its own cases, and no size depends on a type's name.
 
    A cycle that no declared union is in has no case to box, and stays an
    error (S3052): a struct in itself, also through a tuple, an optional, an

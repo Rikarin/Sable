@@ -1265,8 +1265,8 @@ struct Typed {
 ```
 
 Nothing is written for it; `@indirect` on a case asks for a box where none is
-needed. Where unions hold one another, the first by qualified name has the box
-(docs/03 §3.3). A struct that holds itself with no union on the way is an error
+needed. Where unions hold one another, each case that leads back to its own
+union is boxed (docs/03 §3.3). A struct that holds itself with no union on the way is an error
 (S3052).
 
 A closure a payload carries may be `@Sendable`, as a parameter's may (§19):

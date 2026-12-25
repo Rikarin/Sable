@@ -8,12 +8,14 @@ module FileAndDescriptorTests
 
 import ServerSupport
 import Sable.Concurrency
+import Sable.Diagnostics
 import Sable.Interop
 import Sable.IO
 import Sable.Net
 import Sable.Net.Http
 import Sable.Testing
 import Sable.Text
+import Sable.Time
 import Sable.Web.Server
 
 fn makeFile(_ count: Int) -> String {
@@ -150,4 +152,71 @@ fn anEndpointOfAGivenUnixSocketIsServed() async throws {
 fn aDescriptorOfNoListenerIsNotServed() async {
     let server = HttpServer(options: HttpServerOptions(endpoints: [ServerEndpoint(descriptor: 0)])) { _ in text("") }
     expect((try? await server.start(cancellation: CancellationToken.never)) == none)
+}
+
+// An accept that fails is tried again in a while, longer each time, and not
+// at once and for ever (#4772): here for a socket that does not
+// listen, put in the listener's place for a time.
+@test(timeout: .seconds(60))
+fn anAcceptThatFailsIsTriedAgainInAWhile() async throws {
+    try skip(if: Platform.os == "windows" || Platform.os == "wasi", "the system hands no socket down by descriptor")
+    var (descriptor, kept) = (-1, -1)
+    unsafe {
+        let socket: (CInt, CInt, CInt) -> CInt = try! DynamicLibrary.program.function("socket")
+        let listen: (CInt, CInt) -> CInt = try! DynamicLibrary.program.function("listen")
+        let dup: (CInt) -> CInt = try! DynamicLibrary.program.function("dup")
+        let fd = socket(2, 1, 0)
+        require(fd >= 0 && listen(fd, 16) == 0)
+        descriptor = Int(fd)
+        kept = Int(dup(fd))
+    }
+
+    let clock = TestClock<Instant>()
+    let sink = InMemoryLogSink()
+    var options = HttpServerOptions(endpoints: [ServerEndpoint(descriptor: descriptor)])
+    options.logger = Logger("server", sinks: [sink])
+    let server = HttpServer(options: options, app: ClosureHandler({ request in text("back") }), clock: clock)
+    try await server.start(cancellation: .never)
+    unsafe {
+        let socket: (CInt, CInt, CInt) -> CInt = try! DynamicLibrary.program.function("socket")
+        let dup2: (CInt, CInt) -> CInt = try! DynamicLibrary.program.function("dup2")
+        let close: (CInt) -> CInt = try! DynamicLibrary.program.function("close")
+        let deaf = socket(2, 1, 0)
+        require(deaf >= 0 && dup2(deaf, CInt(descriptor)) >= 0 && close(deaf) == 0)
+    }
+
+    let source = CancellationTokenSource()
+    let token = source.token
+    let running = Task.spawn { try! await server.run(cancellation: token) }
+    // The heartbeat's second, and the accept's pause: 5 ms and twice as long
+    // each time, to a second.
+    var waited = 5
+    while waited < 2000 {
+        try await clock.waitForSleepers(2)
+        let before = clock.now()
+        let next = clock.nextDeadline!.durationSince(before)
+        expect(next <= .milliseconds(waited < 1000 ? waited : 1000))
+        if waited == 5 {
+            expect(next == .milliseconds(5))
+        }
+
+        await clock.advance(by: .milliseconds(waited < 1000 ? waited : 1000))
+        waited *= 2
+    }
+
+    try await clock.waitForSleepers(2)
+    expect(sink.records.count == 1 && sink.records[0].message == "a connection could not be accepted")
+    unsafe {
+        let dup2: (CInt, CInt) -> CInt = try! DynamicLibrary.program.function("dup2")
+        let close: (CInt) -> CInt = try! DynamicLibrary.program.function("close")
+        require(dup2(CInt(kept), CInt(descriptor)) >= 0 && close(CInt(kept)) == 0)
+    }
+
+    await clock.advance(by: .seconds(1))
+    let raw = await RawClient.connect(server.ports[0])
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect(await raw.response()?.1 == "back")
+    raw.close()
+    source.cancel()
+    await running.value
 }

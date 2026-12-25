@@ -5606,7 +5606,8 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   certificates, then HTTP/2 if ALPN chose `h2`, or, over cleartext, if
   the client opens with HTTP/2's preface (read and given back), else
   HTTP/1.1. A connection past `maxConcurrentConnections` is closed as it
-  is accepted. TLS's certificates are read as each connection is made, so
+  is accepted. An accept that fails is tried again after 5 ms, then twice
+  as long each time, to a second. TLS's certificates are read as each connection is made, so
   `ServerCertificates.reload` reaches new ones; a client that names a
   server (SNI) is sent the first of `TlsServerOptions.namedCertificates`
   that has the name.

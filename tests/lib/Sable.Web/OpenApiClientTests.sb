@@ -303,3 +303,125 @@ fn anEmptyListOfThePathMakesNoRequest() async throws {
     await expectThrows(HttpError.self) { try await ListsApi.Client(http).many(ids: []) }
     expect(fake.requests.isEmpty)
 }
+
+// ---- Forms, files and cookies -----------------------------------------------------
+
+@openApiClient(source: """
+    {
+      "openapi": "3.0.3",
+      "paths": {
+        "/form": {
+          "post": {
+            "operationId": "form",
+            "requestBody": {
+              "required": true,
+              "content": {
+                "application/x-www-form-urlencoded": {
+                  "schema": {
+                    "type": "object",
+                    "required": ["a"],
+                    "properties": {
+                      "a": { "type": "string" },
+                      "n": { "type": "integer" },
+                      "tags": { "type": "array", "items": { "type": "string" } },
+                      "ids": { "type": "array", "items": { "type": "integer" } },
+                      "at": { "$ref": "#/components/schemas/Point" }
+                    }
+                  },
+                  "encoding": { "ids": { "explode": false } }
+                }
+              }
+            }
+          }
+        },
+        "/free": { "post": { "operationId": "free", "requestBody": { "content": { "application/x-www-form-urlencoded": { "schema": { "type": "object", "additionalProperties": true } } } } } },
+        "/upload": {
+          "post": {
+            "operationId": "upload",
+            "requestBody": {
+              "required": true,
+              "content": {
+                "multipart/form-data": {
+                  "schema": {
+                    "type": "object",
+                    "required": ["title", "photo"],
+                    "properties": {
+                      "title": { "type": "string" },
+                      "photo": { "type": "string", "format": "binary" },
+                      "more": { "type": "array", "items": { "type": "string", "format": "binary" } },
+                      "at": { "$ref": "#/components/schemas/Point" },
+                      "count": { "type": "integer" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "/parts": { "post": { "operationId": "parts", "requestBody": { "content": { "multipart/form-data": {} } } } },
+        "/photo": {
+          "get": {
+            "operationId": "photo",
+            "parameters": [
+              { "name": "sid", "in": "cookie", "required": true, "schema": { "type": "string" } },
+              { "name": "size", "in": "cookie", "schema": { "type": "integer" } }
+            ],
+            "responses": { "200": { "content": { "image/png": { "schema": { "type": "string", "format": "binary" } } } } }
+          },
+          "put": { "operationId": "setPhoto", "requestBody": { "required": true, "content": { "image/png": {} } } }
+        }
+      },
+      "components": { "schemas": { "Point": { "type": "object", "required": ["x"], "properties": { "x": { "type": "integer" } } } } }
+    }
+    """)
+enum FormsApi { }
+
+@test
+fn aFormIsAnArgumentForEachOfItsFields() async throws {
+    let (fake, http) = answered("")
+    let api = FormsApi.Client(http)
+    try await api.form(a: "x y", n: 2, tags: ["p", "q"], ids: [1, 2], at: FormsApi.Point(x: 3))
+    try await api.form(a: "z")
+    try await api.free(body: [QueryItem("k", "v")])
+    try await api.free()
+    expect(fake.requests[0].body?.contentType == "application/x-www-form-urlencoded")
+    expect(try await sentBody(fake) == "a=x+y&n=2&tags=p&tags=q&ids=1%2C2&at=%7B%22x%22%3A3%7D")
+    expect(try await sentBody(fake, 1) == "a=z")
+    expect(try await sentBody(fake, 2) == "k=v")
+    expect(fake.requests[3].body == none)
+}
+
+@test
+fn aFormOfPartsIsReadByAServer() async throws {
+    let app = WebApplication()
+    app.post("/upload") { (context: RequestContext) async in
+        let form = try await context.form()
+        let files = form.files.map((f) => "\(f.name) \(f.fileName) \(f.contentType) \(f.bytes)")
+        return form.fields.map((f) => "\(f.name)=\(f.value)").joined(separator: " ") + " | " + files.joined(separator: ", ")
+    }
+    let (fake, http) = answered("")
+    let photo = HttpBody(bytes: [1, 2], contentType: "image/png")
+    let sent = FormsApi.Client(http)
+    try await sent.upload(title: "me", photo: photo, more: [HttpBody(bytes: [3])], at: FormsApi.Point(x: 4), count: 5)
+    let read = try await TestServer(app).send(fake.requests[0]).body.text()
+    expect(read == #"title=me at={"x":4} count=5 | photo photo image/png [1, 2], more more application/octet-stream [3]"#)
+
+    var parts = MultipartBody(boundary: "b")
+    parts.add(name: "a", text: "1")
+    try await sent.parts(body: parts)
+    expect(fake.requests[1].body?.contentType == "multipart/form-data; boundary=b")
+}
+
+@test
+fn anyOtherBodyIsAnHttpBodyBothWays() async throws {
+    let (fake, http) = answered("PNG", type: "image/png")
+    let api = FormsApi.Client(http)
+    let photo = try await api.photo(sid: "a b", size: 3)
+    expect(photo.contentType == "image/png")
+    expect(try await photo.bytes() == [0x50, 0x4E, 0x47])
+    expect(fake.requests[0].headers.values(for: "Cookie") == ["sid=a%20b; size=3"])
+    try await api.setPhoto(body: HttpBody(bytes: [1]))
+    try await api.setPhoto(body: HttpBody(bytes: [2], contentType: "image/gif"))
+    expect(fake.requests[1].headers["Content-Type"] == "image/png")
+    expect(fake.requests[2].body?.contentType == "image/gif" && fake.requests[2].headers["Content-Type"] == none)
+}

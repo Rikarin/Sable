@@ -15,9 +15,9 @@ import Sable.Text
 // else a `JsonValue` — and a
 // `Client` over an `HttpClient`, whose methods are the operations, named by
 // their `operationId` (else their method and path): the path's parameters
-// first, then the query's and the headers' (those not required optional),
-// then the body; each returns the value of its success's JSON (or text),
-// and throws `HttpError.Status` for a status that is none. Its success is
+// first, then the query's, the headers' and the cookies' (those not required
+// optional), then the body; each returns the value of its success's JSON,
+// its text, or the `HttpBody` of any other type to read, and throws `HttpError.Status` for a status that is none. Its success is
 // the response of the lowest code of 200 to 299 that has one of its own,
 // else that of '2XX', else 'default': where no success is said, 'default'
 // is what answers one too, as it is of every code not said. The document
@@ -27,6 +27,13 @@ import Sable.Text
 // A list among the parameters is sent as its 'style' and 'explode' say, and
 // an object of the query is a dictionary of its members' texts, sent each as
 // an item, of its own name or as 'deepObject' names it.
+//
+// The body is one argument, `body`, of what JSON it is of, where it may be
+// JSON; an argument for each property of a form, a file of
+// 'multipart/form-data' an `HttpBody`, sent with the property's name for the
+// file's, and an object as JSON; the form whole, as `QueryItem`s or a
+// `MultipartBody`, where its schema does not name all its fields; and an
+// `HttpBody` for any other type.
 //
 // What the document says that has no type here (a schema of several, any
 // other parameter that is an object) is a `JsonValue`, or text.
@@ -653,10 +660,39 @@ struct ApiParameter {
     var isDeep: Bool = false
 
     var isList: Bool => type.hasSuffix("[]")
-    var isMap: Bool => type.hasPrefix("[")
+    var isMap: Bool => location == "query" && type.hasPrefix("[")
+
+    /// As it is written among a method's.
+    var written: String {
+        get {
+            if isRequired {
+                return "\(argument): \(type)"
+            }
+
+            return isList || isMap ? "\(argument): \(type) = \(isMap ? "[:]" : "[]")" : "\(argument): \(type)? = none"
+        }
+    }
 
     /// A list as its values' texts.
     var texts: String => type == "String[]" ? argument : "\(argument).map((item) => \"\\(item)\")"
+}
+
+/// What an operation's request carries.
+struct ApiBody {
+    /// `json`, `form` and `multipart`, of the fields or, where these are not
+    /// known, of the one argument `body`; `other` for any other.
+    var kind: String
+
+    /// Its media type.
+    var media: String
+
+    /// The type of the argument `body`; empty where it is its fields.
+    var type: String
+    var isRequired: Bool
+
+    /// A form's fields: each a parameter whose location says how it is
+    /// sent, as a `field` of text, one of `json` or a `file`.
+    var fields: ApiParameter[] = []
 }
 
 struct ApiWriter {
@@ -680,6 +716,7 @@ struct ApiWriter {
     }
 
     mutating fn write(_ source: String) {
+        text.appendLine("import Sable.Net")
         text.appendLine("import Sable.Net.Http")
         text.appendLine("import Sable.Serialize")
         text.appendLine("import Sable.Serialize.Json")
@@ -999,19 +1036,13 @@ struct ApiWriter {
             }
 
             let location = apiString(apiField(parameter, "in")) ?? "query"
-            if location != "path" && location != "query" && location != "header" {
+            let what = "the parameter '\(given)' of \(at)"
+            if !["path", "query", "header", "cookie"].contains(location) {
+                problems.append("\(what) is in the '\(location)', which is not one of path, query, header and cookie")
                 continue
             }
 
-            let what = "the parameter '\(given)' of \(at)"
-            var argument = apiEscaped(camel(given, upper: false))
-            for p in parameters {
-                if p.argument == argument {
-                    argument = argument + "_" + location
-                }
-            }
-
-            var next = ApiParameter(name: given, argument: argument, location: location, type: textType(of: apiField(parameter, "schema")), isRequired: location == "path" || apiTrue(apiField(parameter, "required")))
+            var next = ApiParameter(name: given, argument: argument(given, location, parameters), location: location, type: textType(of: apiField(parameter, "schema")), isRequired: location == "path" || apiTrue(apiField(parameter, "required")))
             style(&next, parameter, what)
             var replaced = false
             for i in 0..<parameters.count {
@@ -1040,35 +1071,16 @@ struct ApiWriter {
             }
         }
 
-        var arguments: String[] = []
-        for p in ordered {
-            if p.isRequired {
-                arguments.append("\(p.argument): \(p.type)")
-            } else if p.isList || p.isMap {
-                arguments.append("\(p.argument): \(p.type) = \(p.isMap ? "[:]" : "[]")")
-            } else {
-                arguments.append("\(p.argument): \(p.type)? = none")
-            }
-        }
-
-        // The body, of JSON.
-        var bodyType: String? = none
-        var bodyRequired = false
-        if let asked = apiField(operation, "requestBody"), let body = resolved(asked, "the body of \(at)") {
-            for content in apiMembers(apiField(body, "content")) {
-                if bodyType == none && isJson(content.key) {
-                    bodyType = type(of: apiField(content.value, "schema"))
-                }
+        var arguments = ordered.map((p) => p.written)
+        var body: ApiBody? = none
+        if let asked = apiField(operation, "requestBody"), let given = resolved(asked, "the body of \(at)") {
+            let made = self.body(given, at, ordered)
+            if !made.type.isEmpty {
+                arguments.append(made.isRequired ? "body: \(made.type)" : "body: \(made.type.hasSuffix("?") ? made.type : made.type + "?") = none")
             }
 
-            bodyRequired = apiTrue(apiField(body, "required"))
-            if let given = bodyType {
-                if bodyRequired {
-                    arguments.append("body: \(given)")
-                } else {
-                    arguments.append("body: \(given.hasSuffix("?") ? given : given + "?") = none")
-                }
-            }
+            arguments.append(contentsOf: made.fields.map((p) => p.written))
+            body = made
         }
 
         // What its success answers.
@@ -1083,6 +1095,11 @@ struct ApiWriter {
                     returned = "String"
                     reads = "text"
                 }
+            }
+
+            if reads.isEmpty && !apiMembers(apiField(answer, "content")).isEmpty {
+                returned = "HttpBody"
+                reads = "body"
             }
         }
 
@@ -1124,25 +1141,164 @@ struct ApiWriter {
             }
         }
 
-        if bodyType != none {
-            if bodyRequired {
-                text.appendLine("            try request.json(body)")
-            } else {
-                text.appendLine("            if let given = body {")
-                text.appendLine("                try request.json(given)")
-                text.appendLine("            }")
-            }
+        if let given = body {
+            writeBody(given)
         }
 
         if reads == "json" {
             text.appendLine("            return try await request.send(with: http).body.json(\(grouped(returned)).self)")
         } else if reads == "text" {
             text.appendLine("            return try await request.send(with: http).body.text()")
+        } else if reads == "body" {
+            text.appendLine("            return try await request.send(with: http).body")
         } else {
             text.appendLine("            try await request.send(with: http).body.discard()")
         }
 
         text.appendLine("        }")
+    }
+
+    // The name of a parameter's argument, none of the others' before it.
+    fn argument(_ given: String, _ location: String, _ others: ApiParameter[]) -> String {
+        let name = apiEscaped(camel(given, upper: false))
+        return others.contains(where: { $0.argument == name }) ? name + "_" + location : name
+    }
+
+    // What a request carries of its content: JSON, else a form, else a form
+    // of several parts, else the first there is.
+    fn body(_ given: ApiJson, _ at: String, _ parameters: ApiParameter[]) -> ApiBody {
+        let isRequired = apiTrue(apiField(given, "required"))
+        let contents = apiMembers(apiField(given, "content"))
+        if let json = contents.first(where: { isJson($0.key) }) {
+            return ApiBody(kind: "json", media: json.key, type: type(of: apiField(json.value, "schema")), isRequired: isRequired)
+        }
+
+        let forms = [("application/x-www-form-urlencoded", "form", "QueryItem[]"), ("multipart/form-data", "multipart", "MultipartBody")]
+        for (media, kind, type) in forms {
+            guard let form = contents.first(where: { mediaBase($0.key) == media }) else {
+                continue
+            }
+
+            let fields = self.fields(form.value, isRequired, kind == "multipart", parameters)
+            return ApiBody(kind: kind, media: form.key, type: fields.isEmpty ? type : "", isRequired: isRequired, fields: fields)
+        }
+
+        return ApiBody(kind: "other", media: contents.first?.key ?? "", type: "HttpBody", isRequired: isRequired)
+    }
+
+    // The fields of a form, of its schema's properties; none where these are
+    // not all it may have, or not known.
+    fn fields(_ content: ApiJson, _ isRequired: Bool, _ isMultipart: Bool, _ parameters: ApiParameter[]) -> ApiParameter[] {
+        guard let schema = target(apiField(content, "schema")), mapType(schema) == none else {
+            return []
+        }
+
+        for key in ["allOf", "anyOf", "oneOf"] {
+            if apiField(schema, key) != none {
+                return []
+            }
+        }
+
+        let required = apiItems(apiField(schema, "required"))
+        var made: ApiParameter[] = []
+        var others = parameters
+        for property in apiMembers(apiField(schema, "properties")) {
+            let needed = isRequired && required.contains(where: { apiString($0) == property.key })
+            let encoding = apiField(apiField(content, "encoding"), property.key)
+            var field = ApiParameter(name: property.key, argument: argument(property.key, "field", others), location: "field", type: "String", isRequired: needed)
+            let given = target(property.value)
+            let isList = given.map({ kind($0) == "array" }) ?? false
+            let named = isList ? apiField(given, "items") : property.value
+            let element = target(named)
+            let media = mediaBase(apiString(apiField(encoding, "contentType")) ?? "")
+            if isMultipart && (element.map({ isBinary($0) }) ?? false || !media.isEmpty && !isJson(media) && !media.hasPrefix("text/")) {
+                field.location = "file"
+                field.type = isList ? "HttpBody[]" : "HttpBody"
+            } else if isJson(media) || !["string", "integer", "number", "boolean"].contains(element.flatMap({ kind($0) }) ?? "") {
+                field.location = "json"
+                field.type = named.map((e) => valueType(of: e)) ?? "JsonValue"
+                field.type += isList ? "[]" : ""
+            } else {
+                field.type = textType(of: given)
+                let explodes = apiField(encoding, "explode").map({ apiTrue($0) }) ?? true
+                field.separator = isList && !isMultipart && !explodes ? "," : ""
+            }
+
+            made.append(field)
+            others.append(field)
+        }
+
+        return made
+    }
+
+    // Whether a form's part of the schema is bytes: OpenAPI 3.0's format, or
+    // 3.1's media type of no text's encoding.
+    fn isBinary(_ schema: ApiJson) -> Bool {
+        return apiString(apiField(schema, "format")) == "binary" || apiField(schema, "contentMediaType") != none && apiField(schema, "contentEncoding") == none
+    }
+
+    // The lines that give a request its body.
+    mutating fn writeBody(_ body: ApiBody) {
+        if !body.type.isEmpty {
+            let given = body.isRequired ? "body" : "given"
+            var line = "try request.json(\(given))"
+            if body.kind == "form" || body.kind == "multipart" {
+                line = "request.body = .\(body.kind)(\(given))"
+            } else if body.kind == "other" {
+                // A range of types, or one with a boundary, is its body's to say.
+                let isKnown = !body.media.isEmpty && !body.media.contains("*") && !body.media.hasPrefix("multipart/")
+                line = isKnown ? "request.content(\(given), type: \(apiLiteral(body.media)))" : "request.body = \(given)"
+            }
+
+            if body.isRequired {
+                text.appendLine("            \(line)")
+            } else {
+                text.appendLine("            if let given = body {")
+                text.appendLine("                \(line)")
+                text.appendLine("            }")
+            }
+
+            return
+        }
+
+        let isMultipart = body.kind == "multipart"
+        text.appendLine(isMultipart ? "            var form = MultipartBody()" : "            var form: QueryItem[] = []")
+        for p in body.fields {
+            let name = apiLiteral(p.name)
+            if !p.separator.isEmpty {
+                text.appendLine("            if !\(p.argument).isEmpty {")
+                text.appendLine("                form.append(QueryItem(\(name), \(p.texts).joined(separator: \(apiLiteral(p.separator)))))")
+                text.appendLine("            }")
+                continue
+            }
+
+            let value = p.isList ? "item" : p.isRequired ? p.argument : "given"
+            var line = ""
+            if p.location == "file" {
+                line = "form.add(name: \(name), body: \(value), fileName: \(name))"
+            } else if p.location == "json" {
+                line = isMultipart ? "form.add(name: \(name), body: try HttpBody.json(\(value)))" : "form.append(QueryItem(\(name), try await HttpBody.json(\(value)).text()))"
+            } else {
+                let written = p.type == "String" || p.type == "String[]" ? value : "\"\\(\(value))\""
+                line = isMultipart ? "form.add(name: \(name), text: \(written))" : "form.append(QueryItem(\(name), \(written)))"
+            }
+
+            if p.isList || !p.isRequired {
+                text.appendLine(p.isList ? "            for item in \(p.argument) {" : "            if let given = \(p.argument) {")
+                text.appendLine("                \(line)")
+                text.appendLine("            }")
+            } else {
+                text.appendLine("            \(line)")
+            }
+        }
+
+        if body.isRequired {
+            text.appendLine("            request.body = .\(body.kind)(form)")
+        } else {
+            text.appendLine("            if \(isMultipart ? "form.count > 0" : "!form.isEmpty") {")
+            text.appendLine("                request.body = .\(body.kind)(form)")
+            text.appendLine("            }")
+        }
     }
 
     // The type of an argument that is sent as text: a list of numbers, flags
@@ -1226,8 +1382,13 @@ struct ApiWriter {
         return best
     }
 
+    // The media type without its parameters.
+    fn mediaBase(_ media: String) -> String {
+        return media.split(';').first?.trimmed().toString().asciiLowercased() ?? ""
+    }
+
     fn isJson(_ media: String) -> Bool {
-        let base = media.split(';')[0].trimmed().toString().asciiLowercased()
+        let base = mediaBase(media)
         return base == "application/json" || base.hasSuffix("+json")
     }
 }

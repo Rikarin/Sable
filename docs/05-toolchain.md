@@ -4704,7 +4704,7 @@ release's package is a user's: the release profile's units unverified.
 **As built.** A registry is a directory or a URL (`$SABLE_REGISTRY`, a
 manifest's `[registry] path`, or `--registry`). A directory registry is a
 private or local one: `index/<name>.json` (the owners' keys, every key that
-ever owned it, and each version with its checksum, dependencies and ECDSA
+ever owned it, the signed changes of the owners, and each version with its checksum, dependencies and ECDSA
 P-256 signature) and `blobs/<sha256>.tar`. A network registry serves the same
 files, and an API for writing:
 
@@ -4727,7 +4727,8 @@ unprefixed name. The package's own key says who owns the package, and signs
 every version, yank and owner change — the last two over text naming the
 state they change, so a request cannot be replayed. The client verifies
 every entry and archive as it does a directory's, so the server is trusted
-to keep packages, not to vouch for them; the server checks besides that an
+to keep packages, not to vouch for them, but for who the owners are the first
+time a package is used (below); the server checks besides that an
 archive's `package.sb`, evaluated, is the package and version its entry claims.
 `sable registry serve --root <dir>` is the reference server, and `sable
 registry token` issues its tokens (only their hashes are kept). It listens at
@@ -4739,6 +4740,27 @@ A path in the URL is one it serves under; a host's name is refused. A request
 that writes is refused before its body is read where there is no such endpoint
 or its token is not the registry's (#3096), and one to yank or change owners has
 at most 16 KB of it.
+
+A signature is worth what is known of its key, and the index that has the
+signature has the owners' keys too (#3098). So the first use of a package,
+the resolution that puts it into `sable.lock`, trusts the keys the registry has
+for it then, and keeps them there as its `owners`. From then on a version is
+taken only where one of these keys signed it, or a key that one of them added
+with `sable owner --add`, directly or through another so added: the index keeps
+each change of the owners with its signature (`changes`), and a client follows
+them. The lock file gains the new keys when it takes such a version. A version
+by any other key is an error of `sable update`, and of every command that
+resolves; so is an entry whose signature does not verify, whether or not the
+package is in the cache already.
+
+Where a package's owner truly is another, or has lost the key, the error is
+right to ask: find out from the owner you know, take the package's
+`[[package]]` out of `sable.lock` and run `sable update`, a first use again. A
+lock file written before `owners` were kept gains them at the next command that
+writes it; `--locked` does not ask for them. What this does not protect
+against: a registry that is wrong at the first use (`sable install`, which has no
+lock file, is always one), a key that was stolen, and a removed owner's key,
+which the registry refuses and a client does not.
 
 What a registry says is printed on one line, a line break as a space and any
 other control character as an escape (`\u{1B}`): the descriptions `sable search`

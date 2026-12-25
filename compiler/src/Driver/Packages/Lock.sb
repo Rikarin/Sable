@@ -1,7 +1,8 @@
 module Main
 
 // src/Sable.Driver/Packages/Lock.cs: 'sable.lock', the exact version of
-// every package a workspace uses, and each registry package's checksum.
+// every package a workspace uses, and each registry package's checksum and
+// the keys of its owners.
 // Written deterministically — sorted, nothing that depends on the machine
 // or the time — so the same resolution always writes the same bytes.
 
@@ -23,6 +24,12 @@ struct LockedPackage {
 
     /// The packages it depends on, as "name version".
     let dependencies: String[]
+
+    /// For a registry package, the keys its owners are known by, sorted: a
+    /// new version is signed by one of them, or by one they added
+    /// (PackageIndex.ownersKept). None in a lock file written before they
+    /// were kept.
+    var owners: String[] = []
 
     var isRegistry: Bool => source == "registry"
 }
@@ -70,19 +77,34 @@ final class LockFile {
                 builder.append("checksum = \(TomlText.quote(checksum))\n")
             }
 
-            if !pkg.dependencies.isEmpty {
-                builder.append("dependencies = [\n")
-                var dependencies = pkg.dependencies
-                dependencies.sort()
-                for dependency in dependencies {
-                    builder.append("    \(TomlText.quote(dependency)),\n")
-                }
-
-                builder.append("]\n")
-            }
+            LockFile.write("owners", pkg.owners, builder)
+            LockFile.write("dependencies", pkg.dependencies, builder)
         }
 
         return builder.build()
+    }
+
+    /// A list, sorted, a line each; nothing for an empty one.
+    static fn write(_ key: String, _ values: String[], _ builder: TextBuilder) {
+        if values.isEmpty {
+            return
+        }
+
+        builder.append("\(key) = [\n")
+        for value in values.sorted() {
+            builder.append("    \(TomlText.quote(value)),\n")
+        }
+
+        builder.append("]\n")
+    }
+
+    /// The strings of a package's list; none of what is not one.
+    static fn strings(_ table: TomlValue, _ key: String) -> String[] {
+        guard let listed = table.get(key), listed.isArray else {
+            return []
+        }
+
+        return listed.items.filter { $0.isString }.map { $0.text }
     }
 
     /// The lock file 'text' says; or that it cannot be read.
@@ -111,16 +133,7 @@ final class LockFile {
                     throw PackageError("\(file): the lock file is damaged: '\(versionText)' is not a version: \(error.description())")
                 }
 
-                var dependencies: String[] = []
-                if let listed = table.get("dependencies"), listed.isArray {
-                    for item in listed.items {
-                        if item.isString {
-                            dependencies.append(item.text)
-                        }
-                    }
-                }
-
-                packages.append(LockedPackage(name: name, version: packageVersion, source: source, checksum: table.string("checksum"), dependencies: dependencies))
+                packages.append(LockedPackage(name: name, version: packageVersion, source: source, checksum: table.string("checksum"), dependencies: LockFile.strings(table, "dependencies"), owners: LockFile.strings(table, "owners")))
             }
         }
 

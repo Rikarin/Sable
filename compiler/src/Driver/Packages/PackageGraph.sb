@@ -336,6 +336,7 @@ final class PackageGraph {
         store.vendoring = options.vendoring
         let source = GraphSource(workspace, locals.packages, registry, previous, store)
         source.git = git.checkouts
+        source.isLocked = options.locked
 
         // The lock file holds what every feature of every member could need.
         var preferred: Dictionary<String, Version> = [:]
@@ -630,7 +631,10 @@ final class GraphSource: PackageSource {
 
     /// The packages that came from git, by name (GitCheckouts.checkouts).
     var git: Dictionary<String, GitCheckout> = [:]
-    var entryCache: Dictionary<String, IndexEntry[]> = [:]
+    var indexCache: Dictionary<String, PackageIndex?> = [:]
+
+    /// Whether the lock file is to stay as it is ('--locked').
+    var isLocked: Bool = false
     var members = Set<String>()
     var root: String = ""
     var rootVersion: Version = Version(0, 0, 0)
@@ -704,14 +708,20 @@ final class GraphSource: PackageSource {
         return pkg
     }
 
-    fn entries(_ name: String) throws(PackageError) -> IndexEntry[] {
-        if let known = entryCache[name] {
+    /// A package's index, read once; none where the registry has no such
+    /// package or cannot be read.
+    fn index(_ name: String) throws(PackageError) -> PackageIndex? {
+        if let known = indexCache[name] {
             return known
         }
 
-        let entries = registry.isAvailable ? try registry.entries(name) : []
-        entryCache[name] = entries
-        return entries
+        let index = registry.isAvailable ? try registry.index(name) : none
+        indexCache[name] = index
+        return index
+    }
+
+    fn entries(_ name: String) throws(PackageError) -> IndexEntry[] {
+        return (try index(name))?.versions ?? []
     }
 
     fn locked(_ name: String) -> LockedPackage? {
@@ -953,7 +963,7 @@ final class GraphSource: PackageSource {
     }
 
     /// The lock file for a resolution: each real package, its source,
-    /// checksum and dependencies.
+    /// checksum, owners and dependencies.
     fn lockFor(_ decisions: Dictionary<String, Version>) throws(PackageError) -> LockFile {
         var packages: LockedPackage[] = []
         for (name, version) in GraphSource.real(decisions) {
@@ -967,24 +977,28 @@ final class GraphSource: PackageSource {
             } else if let local = locals[name] {
                 packages.append(LockedPackage(name: name, version: version, source: "path+\(workspace.relative(local.directory))", checksum: none, dependencies: dependencies))
             } else {
-                var lockedChecksum: String? = none
-                if let held = locked(name), held.version == version {
-                    lockedChecksum = held.checksum
-                }
-
-                var checksum = lockedChecksum
-                for entry in try entries(name) {
-                    if entry.version == version {
-                        checksum = entry.checksum
-                        break
-                    }
-                }
+                let held = locked(name)
+                let isHeld = held?.version == version
+                let lockedChecksum = isHeld ? held?.checksum : none
+                let index = try self.index(name)
+                let entry = index?.versions.first(where: { $0.version == version })
+                let checksum = entry?.checksum ?? lockedChecksum
 
                 if let expected = lockedChecksum, checksum != expected {
                     throw PackageError("\(name) \(version) in the registry has checksum \(checksum ?? ""), but \(Workspace.lockName) has \(expected): the registry has been tampered with, or the lock file has")
                 }
 
-                packages.append(LockedPackage(name: name, version: version, source: "registry", checksum: checksum, dependencies: dependencies))
+                // What the index says of the version, its dependencies above
+                // among it, is its owner's to say: also of one fetched before.
+                var owners = held?.owners ?? []
+                if let found = index, let chosen = entry {
+                    try found.verify(chosen)
+                    if !(isLocked && isHeld && owners.isEmpty) {
+                        owners = try found.ownersKept(chosen, held: owners)
+                    }
+                }
+
+                packages.append(LockedPackage(name: name, version: version, source: "registry", checksum: checksum, dependencies: dependencies, owners: owners))
             }
         }
 

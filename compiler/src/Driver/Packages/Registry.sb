@@ -5,7 +5,10 @@ module Main
 // (HttpRegistry.sb) — its index of each package's signed versions, and the
 // archives of their files. Either way the index is signed by the packages'
 // owners and checked by whoever reads it, so a registry is trusted to keep
-// what it is given, not to vouch for it.
+// what it is given, not to vouch for it: but for who the owners are, which
+// it is asked for a package's first version alone. 'sable.lock' keeps their
+// keys from then on, and a key is taken for an owner's only where an owner
+// let it in (PackageIndex.ownersKept, #3098).
 //
 // The C#'s .NET ECDSA is Sable.Crypto's P-256 here (a signature is r and s
 // one after the other, as .NET's SignData writes it; a public key a
@@ -199,6 +202,40 @@ struct SearchHit {
     let description: String?
 }
 
+/// A change to a package's owners as the index keeps it, signed by an owner
+/// of then (RegistryRequests.ownerChange), so that whoever trusts that owner
+/// can follow it.
+struct OwnerChange {
+    let adds: Bool
+    let owner: String
+
+    /// The owners it was made to.
+    let owners: String[]
+    let signer: String
+    let signature: String
+
+    static fn text(_ adds: Bool) -> String => adds ? "add" : "remove"
+
+    fn isSigned(_ name: String) -> Bool => Registry.verifySignature(signer, RegistryRequests.ownerChange(name, OwnerChange.text(adds), owner, owners), signature)
+
+    static fn read(_ c: ClangNode) -> OwnerChange? {
+        guard let action = ClangJson.string(c, "action"), action == "add" || action == "remove", let owner = ClangJson.string(c, "owner"),
+            let owners = RegistryJson.stringsOf(ClangJson.get(c, "owners")), let signer = ClangJson.string(c, "key"), let signature = ClangJson.string(c, "signature") else {
+            return none
+        }
+
+        return OwnerChange(adds: action == "add", owner: owner, owners: owners, signer: signer, signature: signature)
+    }
+
+    fn write() -> ClangNode => RegistryJson.object([
+        ("action", RegistryJson.string(OwnerChange.text(adds))),
+        ("owner", RegistryJson.string(owner)),
+        ("owners", RegistryJson.strings(owners)),
+        ("key", RegistryJson.string(signer)),
+        ("signature", RegistryJson.string(signature)),
+    ])
+}
+
 /// A package's index: who may publish it, the keys that ever could, and its
 /// versions — the same JSON in a directory registry's 'index/<name>.json'
 /// and at a network registry's '/index/<name>.json'.
@@ -214,6 +251,9 @@ struct PackageIndex {
     var keys: String[]
 
     var versions: IndexEntry[]
+
+    /// Each change of the owners, in the order made.
+    var changes: OwnerChange[] = []
 
     static fn parse(_ name: String, _ json: String) throws(PackageError) -> PackageIndex {
         let (parsed, why) = RegistryJson.parse(json)
@@ -243,19 +283,63 @@ struct PackageIndex {
             versions.append(read)
         }
 
-        return PackageIndex(name: name, owners: owners, keys: keys, versions: versions)
+        var changes: OwnerChange[] = []
+        for c in ClangJson.items(ClangJson.get(root, "changes")) {
+            guard let change = OwnerChange.read(c) else {
+                throw PackageError("the registry's index for '\(name)' is damaged: a change of its owners lacks a field")
+            }
+
+            changes.append(change)
+        }
+
+        return PackageIndex(name: name, owners: owners, keys: keys, versions: versions, changes: changes)
     }
 
     fn write() -> String {
-        let root = RegistryJson.object([
+        var members = [
             ("name", RegistryJson.string(name)),
             // The first owner, as the index had it before there could be several.
             ("owner", owners.isEmpty ? RegistryJson.nothing : RegistryJson.string(owners[0])),
             ("owners", RegistryJson.strings(owners)),
             ("keys", RegistryJson.strings(keys)),
             ("versions", RegistryJson.list(versions.map { $0.write() })),
-        ])
-        return RegistryJson.indented(root) + "\n"
+        ]
+        if !changes.isEmpty {
+            members.append(("changes", RegistryJson.list(changes.map { $0.write() })))
+        }
+
+        return RegistryJson.indented(RegistryJson.object(members)) + "\n"
+    }
+
+    /// The owners' keys a lock file keeps with the version 'entry' chosen,
+    /// where it 'held' these: the same, while one of them signed it; with
+    /// those that one of them let in, or one let in so, where one of these
+    /// did. Any other key is another's, whom the registry alone vouches for
+    /// (#3098). Where none are held, the package's first use, they are every
+    /// key the index has: there is nothing yet to tell a wrong one by.
+    ///
+    /// An owner removed is still trusted: the registry takes no version of
+    /// theirs, and the index does not say which came before.
+    fn ownersKept(_ entry: IndexEntry, held: String[]) throws(PackageError) -> String[] {
+        if held.contains(entry.publicKey) {
+            return held
+        }
+
+        var trusted = held.isEmpty ? keys : held
+        if !held.isEmpty {
+            for change in changes {
+                if change.adds && trusted.contains(change.signer) && !trusted.contains(change.owner) && change.isSigned(name) {
+                    trusted.append(change.owner)
+                }
+            }
+
+            if !trusted.contains(entry.publicKey) {
+                throw PackageError("\(name) \(entry.version) is signed by a key that is not among the owners \(Workspace.lockName) has for it, nor added by one of them: its owner has changed, or the registry has been tampered with. Ask the owner you know; if the new key is right, take the [[package]] of \(name) out of \(Workspace.lockName) and run 'sable update', which trusts the keys the registry has now")
+            }
+        }
+
+        trusted.sort()
+        return trusted
     }
 
     /// Checks a version's signature, and that the key that made it is, or
@@ -528,6 +612,7 @@ final class Registry: PackageRegistry {
         }
 
         var updated = index
+        updated.changes.append(OwnerChange(adds: add, owner: owner, owners: index.owners, signer: signer, signature: signature))
         if add {
             if index.owners.contains(owner) {
                 return

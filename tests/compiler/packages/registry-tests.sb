@@ -238,7 +238,7 @@ sable publish --allow-dirty --allow-untagged --no-verify -q | -
 cd app
 sable check -q
 $ {python} -I -c "import shutil; shutil.copy('sable.lock', 'first.lock')"
-$ {python} -I -c "import re; print(re.sub('sha256:[0-9a-f]{64}', 'sha256:<hash>', open('sable.lock', encoding='utf-8').read()), end='')"
+$ {python} -I -c "import re; print(re.sub('"[A-Za-z0-9+/=]{124}"', '"<key>"', re.sub('sha256:[0-9a-f]{64}', 'sha256:<hash>', open('sable.lock', encoding='utf-8').read())), end='')"
 sable check -q
 $ {python} -I -c "print(open('sable.lock','rb').read() == open('first.lock','rb').read())"
 delete app/sable.lock
@@ -959,4 +959,146 @@ import Sable.Testing
 @test
 fn itIsNotTheSharedOne() {
     expect(own != #embed("../../shared.txt"))
+}
+//=== a-new-owner-is-not-taken-unnoticed
+//@ steps
+//@ env: SABLE_HOME={case}/user SABLE_REGISTRY={case}/registry
+//@ timeout: 1200
+// #3098: the keys a signature is checked by came with it, so that whoever
+// writes the registry could publish any package. Another registry, where
+// another key published 1.0.1, is put in the place of the first: an update,
+// a build with that version already locked by its checksum and a changed
+// entry of the locked version are refused. Taken out of the lock file, the
+// package is trusted anew.
+env SABLE_HOME={case}/first
+cd lib-1.0.0
+sable publish --allow-dirty --allow-untagged --no-verify -q | grep ^error
+env SABLE_HOME={case}/user
+cd app
+sable run -q
+file sable.lock | grep -c ^    "[A-Za-z0-9+/=]{124}",$
+env SABLE_HOME={case}/second SABLE_REGISTRY={case}/other
+cd lib-1.0.0
+sable publish --allow-dirty --allow-untagged --no-verify -q | grep ^error
+cd lib-1.0.1
+sable publish --allow-dirty --allow-untagged --no-verify -q | grep ^error
+env SABLE_HOME={case}/user SABLE_REGISTRY={case}/registry
+cd app
+$ {python} -I {case}/tamper.py {case}/registry/index/acme/lib.json
+sable run -q
+$ {python} -I -c "import os; os.rename('../registry', '../gone'); os.rename('../other', '../registry')"
+sable update
+sable run -q
+$ {python} -I -c "import re; t = open('sable.lock', encoding='utf-8').read(); open('sable.lock', 'w', encoding='utf-8', newline='').write(re.sub(r'\[\[package\]\]\nname = .acme/lib.*?(?=\n\[\[|\Z)', '', t, flags=re.S))"
+sable update | -
+sable run -q
+//--- tamper.py
+import json, sys
+
+with open(sys.argv[1], encoding="utf-8") as f:
+    index = json.load(f)
+index["versions"][0]["dependencies"] = [{"name": "acme/evil", "req": "1", "kind": "normal", "optional": True, "default-features": True, "features": []}]
+with open(sys.argv[1], "w", encoding="utf-8", newline="") as f:
+    json.dump(index, f)
+//--- lib-1.0.0/package.sb
+import Sable.Build
+
+let manifest = Package { name: "acme/lib", version: "1.0.0" }
+//--- lib-1.0.0/src/lib.sb
+module Lib
+
+public fn whose() -> String => "of the first key"
+//--- lib-1.0.1/package.sb
+import Sable.Build
+
+let manifest = Package { name: "acme/lib", version: "1.0.1" }
+//--- lib-1.0.1/src/lib.sb
+module Lib
+
+public fn whose() -> String => "of another key"
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "1.0.0",
+    dependencies: [.registry("acme/lib", "1")],
+}
+//--- app/src/main.sb
+module App
+
+import Lib
+
+fn main() {
+    print(whose())
+}
+//=== an-owner-an-owner-added-is-followed
+//@ steps
+//@ env: SABLE_HOME={case}/user SABLE_REGISTRY={case}/registry
+//@ timeout: 1200
+// #3098: the index keeps the signed changes of the owners, so a version by
+// the key that the first owner added is taken, also once the first is
+// removed; the lock file then has both keys. One written before it kept
+// them is as it was with '--locked', and gains them otherwise.
+env SABLE_HOME={case}/first
+cd lib-1.0.0
+sable publish --allow-dirty --allow-untagged --no-verify -q | grep ^error
+start mine sable owner --key
+wait mine ^(?P<first>\S+)$
+end mine
+env SABLE_HOME={case}/second
+start theirs sable owner --key
+wait theirs ^(?P<second>\S+)$
+end theirs
+env SABLE_HOME={case}/user
+cd app
+sable run -q
+$ {python} -I -c "import re; t = open('sable.lock', encoding='utf-8').read(); open('sable.lock', 'w', encoding='utf-8', newline='').write(re.sub(r'owners = \[.*?\]\n', '', t, flags=re.S))"
+sable run -q --locked
+file sable.lock | grep -c ^    "[A-Za-z0-9+/=]{124}",$
+sable run -q
+file sable.lock | grep -c ^    "[A-Za-z0-9+/=]{124}",$
+env SABLE_HOME={case}/first
+sable owner acme/lib --add {second} | -
+env SABLE_HOME={case}/second
+sable owner acme/lib --remove {first} | -
+cd lib-1.0.1
+sable publish --allow-dirty --allow-untagged --no-verify -q | grep ^error
+env SABLE_HOME={case}/user
+cd app
+sable run -q --locked
+sable update
+sable run -q
+file sable.lock | grep -c ^    "[A-Za-z0-9+/=]{124}",$
+//--- lib-1.0.0/package.sb
+import Sable.Build
+
+let manifest = Package { name: "acme/lib", version: "1.0.0" }
+//--- lib-1.0.0/src/lib.sb
+module Lib
+
+public fn whose() -> String => "of the first key"
+//--- lib-1.0.1/package.sb
+import Sable.Build
+
+let manifest = Package { name: "acme/lib", version: "1.0.1" }
+//--- lib-1.0.1/src/lib.sb
+module Lib
+
+public fn whose() -> String => "of the second key"
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "1.0.0",
+    dependencies: [.registry("acme/lib", "1")],
+}
+//--- app/src/main.sb
+module App
+
+import Lib
+
+fn main() {
+    print(whose())
 }

@@ -23,7 +23,7 @@ VB and C# share a layer that neither quite fits.
 `github.com/swiftlang/swift`, `docs/SIL/` (formerly `docs/SIL.rst`).
 
 The single most important document for Phase 2–3. SIL exists precisely because
-ARC optimisation and ownership checking cannot be done on LLVM IR, which is the
+ARC optimization and ownership checking cannot be done on LLVM IR, which is the
 same reason Sable needs it.
 
 **Take:** the ownership model (`@owned` / `@guaranteed` / `@trivial`), the
@@ -35,9 +35,9 @@ ABI stability commitments.
 `rustc-dev-guide.rust-lang.org`
 
 **Take:** the query-based incremental compilation chapters (the model for
-`05-toolchain.md §5.4`), the MIR borrow-check chapters, and the monomorphisation
+`05-toolchain.md §5.4`), the MIR borrow-check chapters, and the monomorphization
 and codegen-unit discussion — which is the clearest public account of the
-compile-time cost of monomorphisation and what to do about it.
+compile-time cost of monomorphization and what to do about it.
 
 ### LLVM
 `llvm.org/docs/LangRef.html`, `llvm.org/docs/tutorial/` (Kaleidoscope),
@@ -96,14 +96,14 @@ Sable's design is least settled.
 
 - **Swift's ARC**: the Swift book's *Automatic Reference Counting* chapter for
   semantics; `SILOptimizer/Mandatory/` and `SILOptimizer/ARC/` in the compiler
-  for the optimiser. **Take:** the whole model, including `weak`/`unowned`, the
+  for the optimizer. **Take:** the whole model, including `weak`/`unowned`, the
   side table, and the `@guaranteed` calling convention.
 - **Shahriyar, Blackburn, Frampton et al., "Down for the Count? Getting
   Reference Counting Back in the Ring" (ISMM 2012)** and **"Taking Off the
   Gloves with Reference Counting Immix" (OOPSLA 2013)** — the empirical case
   that reference counting is competitive with tracing once you apply deferral,
   coalescing, and non-atomic counts for thread-local objects. Directly informs
-  the ARC optimisation list in `02-memory-model.md §2.2`.
+  the ARC optimization list in `02-memory-model.md §2.2`.
 - **Lobster's compile-time reference counting** — `strlen.it/lobster` and the
   language's memory-management page. Van Oortmerssen's earlier language does
   static analysis to eliminate most refcount operations; it is the direct
@@ -183,7 +183,7 @@ Sable's design is least settled.
 | **Zig** | `comptime`, explicit allocators, and a build system as a library. Read `comptime` before designing `const fn`. | `ziglang.org` |
 | **Odin** | Implicit context pointer carrying an allocator — an alternative to `region` as a parameter. | `odin-lang.org` |
 | **Mojo** | MLIR-based, ARC-ish, with `owned`/`borrowed`/`inout` conventions almost identical to the proposed ones. | `modular.com/mojo` |
-| **Koka** | Perceus: precise, garbage-free reference counting with reuse analysis. If ARC optimisation stalls, Perceus is the published way forward. | `koka-lang.github.io` |
+| **Koka** | Perceus: precise, garbage-free reference counting with reuse analysis. If ARC optimization stalls, Perceus is the published way forward. | `koka-lang.github.io` |
 | **Crystal** | What a Ruby-shaped language with LLVM and whole-program type inference costs in compile time. A cautionary tale about global inference. | `crystal-lang.org` |
 | **Carbon** | Explicit, well-documented reasoning about generics (checked vs templated) and ABI. | `github.com/carbon-language/carbon-lang` |
 

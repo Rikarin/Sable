@@ -9,17 +9,17 @@ semantics and the representation decisions that follow from them.
 
 Sable is nominally typed. Two structs with identical fields are distinct types.
 The single exception is **structural unions** (`Int | String`), which are
-compared by their case set after normalisation:
+compared by their case set after normalization:
 
 1. Flatten nested unions: `(A | B) | C` → `A | B | C`
 2. Deduplicate by nominal identity
 3. Sort by a stable type ordering (module path, then name, then generic args)
 4. Collapse subsumption: `Int | Never` → `Int`; `T | T?` → `T?`
 
-Two structural unions are the same type iff their normalised case lists are
-equal. They are lowered to a compiler-synthesised nominal union whose cases are
+Two structural unions are the same type iff their normalized case lists are
+equal. They are lowered to a compiler-synthesized nominal union whose cases are
 named after the member types, so there is exactly one runtime representation
-per normalised set.
+per normalized set.
 
 **Bounded, not open.** A structural union may not contain `any P` for a
 protocol with open conformance, because the case set would not be closed. This
@@ -120,7 +120,7 @@ conformance is of. The checker and the code generator ask one rule
 (`ConformanceRoute.sb`). A member is one where:
 
 - it is of the requirement's kind: a method, a property, a subscript, an
-  initialiser or an operator, `static` where the requirement is and not where
+  initializer or an operator, `static` where the requirement is and not where
   it is not;
 - it takes and gives the requirement's types, `Self` being the type and each
   associated type the one the type has;
@@ -130,7 +130,7 @@ conformance is of. The checker and the code generator ask one rule
 - a parameter is `inout` or `out` where the requirement's is, and not where it
   is not. One that is `consuming` where the requirement's is not takes a copy,
   so its type may not be `@noncopy`, nor a type parameter that is `~Copyable`:
-  the caller still has the value, and destroys it. (An initialiser owns what it
+  the caller still has the value, and destroys it. (An initializer owns what it
   is given either way.) An override's parameters are
   `inout`, `out` and `consuming` exactly where the base's are (S3065);
 - a closure parameter of it is `@escaping` or `@Sendable` only where the
@@ -195,7 +195,7 @@ fn makeIterator() -> some Iterator<Int>
 ```
 
 The concrete type is fixed at the definition site and hidden from the caller.
-The caller monomorphises against the real type, so this costs nothing — it is an
+The caller monomorphizes against the real type, so this costs nothing — it is an
 abstraction barrier, not an indirection. Two calls to the same function return
 the same concrete type; the compiler knows it, the programmer does not. The
 function's `return`s say which it is, so one that gives only what the function
@@ -267,7 +267,7 @@ type parameter, `Box<any P>`. That needs `any P` to be a type that conforms to
 of the conforming type itself. Then every requirement is a call through the
 value. It is not one where `P` has
 
-- a `static` member or an initialiser, as an existential is no type that has
+- a `static` member or an initializer, as an existential is no type that has
   one;
 - a requirement that takes `Self`, as two existentials may hold values of two
   types: as a parameter, or as what a property or a subscript of a type that
@@ -406,12 +406,12 @@ For a fixed-mode union with cases `C0..Cn`:
   payload: max over cases of their payload size, aligned to max alignment
 ```
 
-Three optimisations, all required for the standard library to be efficient:
+Three optimizations, all required for the standard library to be efficient:
 
 1. **Spare-bit packing.** If every payload leaves unused bits (pointer
    alignment bits, `Bool` padding, invalid enum values), the tag goes in those
    bits. `T?` for a class `T` is one pointer, with `none` as the null pointer.
-2. **Single-payload optimisation.** A union with one payload case and `k`
+2. **Single-payload optimization.** A union with one payload case and `k`
    empty cases uses the payload's extra inhabitants for the empty cases.
    `Outcome<T, Never>` is exactly `T`.
 3. **Indirect cases.** A recursive case is boxed automatically; the box is a
@@ -515,10 +515,10 @@ is worth having from day one.
 
 ## 3.4 Generics
 
-### Monomorphisation by default
+### Monomorphization by default
 
 Every distinct instantiation gets its own code. Pros: zero-cost abstraction,
-inlining across the boundary, layout specialisation (a `List<Vec3>` stores
+inlining across the boundary, layout specialization (a `List<Vec3>` stores
 `Vec3` inline). Cons: code size, compile time.
 
 Mitigations, in the order they should be implemented:
@@ -528,7 +528,7 @@ Mitigations, in the order they should be implemented:
 2. **`@polymorphic`** — an opt-in single boxed instantiation taking witness
    tables as runtime arguments, for generic code that is cold or deeply nested.
 3. **Layout-equivalence classes.** Two instantiations whose type arguments have
-   the same size, alignment and value-witness behaviour share a body. A pass in
+   the same size, alignment and value-witness behavior share a body. A pass in
    the mid-end, not the linker, so it works before inlining decisions.
 
 ### Constraint kinds
@@ -657,7 +657,7 @@ Producer<Cat>` that holds a `Cats` is a `Cats`. A function a requirement takes
 or gives, `(T) -> Int`, `() -> T` or `(() -> T)?`, is wrapped in a closure that
 converts likewise. That is not possible for a protocol with a requirement that
 takes or gives the parameter inside a type that does not convert, such as `(T,
-Int)`, nor for one with static members, an initialiser, or `Self` in a
+Int)`, nor for one with static members, an initializer, or `Self` in a
 parameter, and there the conversion is refused.
 
 A protocol's existential is all that varies: a `T: Producer<Animal>` is not met
@@ -688,7 +688,7 @@ subtyping family but deliberately more limited to keep it fast and predictable.
 
 | Inferred | Not inferred |
 |---|---|
-| Local `let`/`var` types from the initialiser | Function parameter types |
+| Local `let`/`var` types from the initializer | Function parameter types |
 | Generic arguments at call sites | Function return types (except `=>` bodies) |
 | Closure parameter and return types from context | Stored property types |
 | Literal types from context | Public API signatures |
@@ -703,7 +703,7 @@ nothing. A `T&` parameter takes the place an argument names, so `T` is what the
 place is of. An overload that fits without either is chosen over one that needs
 it.
 
-Inference goes both ways. A generic call, initialiser or static member
+Inference goes both ways. A generic call, initializer or static member
 whose type parameters its arguments do not settle takes them from the type
 the context asks for: `let v: SIMD<F32, 4> = SIMD(repeating: 1)`,
 `let z: Complex<F64> = Complex.i`, `let n: F64 = two()` for
@@ -736,7 +736,7 @@ type-checking of modules trivially possible.
    chosen, the other operand's, an array literal's other elements' — and
    defaults only when nothing does.
 3. Solve the remainder by ranked search over overload choices, with a score
-   penalising implicit conversions and `any` boxing.
+   penalizing implicit conversions and `any` boxing.
 4. Apply the best solution; if several tie, report ambiguity with the candidates.
 
 **A hard limit on solver steps** (default 10,000, configurable) exists from
@@ -812,7 +812,7 @@ So do `c === none`, a `match` or `if case` with a pattern of an
 optional's (`none`, `let v?`, `.Some(let v)`), a `switch` with `none` or another
 optional in a case, and an expression that gives one
 of several values where `c` is one of them: `if let o = b ? c : d`, nested or
-parenthesised, a `match`, `if` or `unsafe` block as a value, a `try`,
+parenthesized, a `match`, `if` or `unsafe` block as a value, a `try`,
 `await` or `move` of one. A `match` or `if` giving `c` first and `none`, or another
 optional, after it gives an optional, as it does outside.
 
@@ -931,7 +931,7 @@ members, not conformances — SYNTAX.md §11):
 - **An array of one element type** may have members of its own that a
   generic one has too, and they are chosen over the generic ones where both
   fit: `U8[:]`'s `contains`, `firstIndex(of:)`, `firstIndex(ofAny:)` and
-  `count(of:)` are the runtime's vectorised byte search. Generic code over
+  `count(of:)` are the runtime's vectorized byte search. Generic code over
   `T[:]` calls the generic member.
 - **`T[k]` and `T[..k]` hold their elements where they are** (docs/02 §2.5,
   "Inline arrays"): `T[k]` has exactly k (a number known while types are read, §3.4: S3422), made from a literal of k or

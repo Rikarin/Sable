@@ -99,11 +99,11 @@ the linked program, its code byte for byte the same, it ran 1.2× slower.
 Aligned, a loop's header is where its code puts it whatever lands before
 its function. The function's alignment is in the IR (`align=16` in the
 group of attributes every function is given, `levelAttributes`), so it
-reaches the bitcode a link optimises; AArch64's LLVM aligns functions to 4
+reaches the bitcode a link optimizes; AArch64's LLVM aligns functions to 4
 bytes otherwise, x86-64's to 16 already. The loops' is LLVM's target option,
 which bitcode does not carry: clang's `-falign-loops=32` where a unit or the
 runtime is compiled, and `-mllvm -align-loops=32` given to the linker
-(`/mllvm:` to lld-link) where the link optimises the program — clang passes
+(`/mllvm:` to lld-link) where the link optimizes the program — clang passes
 neither its `-falign-loops` nor anything like it to the link. LLVM aligns
 every loop's header so, not only the innermost; its one option for those
 alone is x86's (`-x86-experimental-pref-innermost-loop-alignment`), and
@@ -414,7 +414,7 @@ for `any A & B`. Copying an existential shares the box. A call through it
 aligned as its metadata says: `box_project`), the entry for the
 requirement loaded from the table (`witness_generic:i`), and the call
 given the address, the arguments and the metadata — the same entry, in the
-same convention, that unspecialised generic code calls. A requirement that
+same convention, that unspecialized generic code calls. A requirement that
 changes the value (a setter, a mutating method) is given its address after
 the box is made the existential's own (`box_project_unique`,
 `sable_box_unique`): when another existential shares the box, a new box of
@@ -453,11 +453,11 @@ tables, so requirements that mention `Self` or an associated type
 the type's boxer. A type parameter two parameters name, or one named in a
 `T?`, a `T[]` or another type made of it, in an `inout`, in a result or an
 error other than as itself, or in a `where` clause, is not opened. A
-specialised build compiles such callees once from the first call that needs
+specialized build compiles such callees once from the first call that needs
 them, as a call that opens a Type does.
 
 **Witness tables.** Each conformance a program needs — a type put in an
-existential, a type conforming to a protocol cast to, a type unspecialised
+existential, a type conforming to a protocol cast to, a type unspecialized
 code is given — has one witness table, `SableWitnessTable`, which T's
 metadata's conformance record for P points at: T's associated types'
 metadata and what each must conform to (by index and protocol, found in
@@ -476,7 +476,7 @@ typedef struct { SableRef protocol;
 
 The entries are every method, operator, property getter and setter and
 subscript P itself declares, in declaration order, in one calling
-convention — the one unspecialised code calls them in, and a call through
+convention — the one unspecialized code calls them in, and a call through
 an existential too: `self` (the address of its storage, for a `mutating`
 one) unless the requirement is static, its parameters (the caller's storage
 for an `inout` or an `out` one, the array of its arguments for a variadic
@@ -500,7 +500,7 @@ put in an existential of the protocol is an error at the type's declaration
 `rethrows` requirement throws what its closures may, and a caller that gives
 it none that does takes the call to throw nothing; that of an `async get` is
 awaited as an async method's is. A requirement that convention cannot pass yet
-(an initialiser, a `consuming` value of `Self` or of a type made of it,
+(an initializer, a `consuming` value of `Self` or of a type made of it,
 async with a value of `Self` or an associated type other than `self`, or
 `Self` inside another type than an optional or a tuple) has an empty entry,
 and a call of it through an existential is not lowered (S7000). Each witness
@@ -509,7 +509,7 @@ called itself on the conforming type, so it is met as code that knows the type
 meets it: the type's member — through its vtable for a class a subclass may
 override — a default, a builtin. That is the one function per requirement: the
 existential-convention slots, their thunks and the thunks bridging the two
-conventions of before #299 are gone, in specialised builds as in unspecialised
+conventions of before #299 are gone, in specialized builds as in unspecialized
 ones.
 
 A type that conforms to several instances of a generic protocol has a table
@@ -589,13 +589,13 @@ is asked for T (`metadata_is_subtype`, #949); and a T that derives from
 another may have been thrown as that one, so its object is asked where the
 comparison fails (SilGen.errorIs).
 
-**Generic code compiled once** (#297 stage 4). Every build specialises a
+**Generic code compiled once** (#297 stage 4). Every build specializes a
 generic function for each set of type arguments it is used with. Where a
 call opens a `Type` (stage 6, below) or a function recurses polymorphically
 (#650, below), a generic function whose body uses its type parameters only
 in the ways below is compiled once for every type instead, as Swift
 compiles generic code, and so is what it calls with its type parameters.
-(Until #651 a switch, `-generics=unspecialised`, compiled every such
+(Until #651 a switch, `-generics=unspecialized`, compiled every such
 function of a program once; it lost as the debug default, docs/05, and
 went.) A value of a type parameter's type is
 **opaque** (SIL's `@opaque(T)`): its size is known only from the metadata,
@@ -617,7 +617,7 @@ so it is held indirectly, and nothing is allocated on the heap for it.
   `type(of: x)` the metadata or an object's own class (`sable_opaque_type`).
   `x as? U` and `x as! U` from one type parameter or associated type to
   another, or to a type made of them (`U?`, `U[]`), gives what the function
-  specialised for the two types gives. Where the two metadata are the same (a
+  specialized for the two types gives. Where the two metadata are the same (a
   range's bound made a collection's index, `lowerBound as! C.Index`) it is
   the same value, seen as the other; where they are not, the value is boxed
   as an `any Any` is and the box asked (`existential_cast`): a subclass's
@@ -628,7 +628,7 @@ so it is held indirectly, and nothing is allocated on the heap for it.
   protocol a given one refines, through the table's bases.
 - `"\(x)"` asks the runtime for the **describer** of the type
   (`sable_opaque_describe`): a function, made for each type whose metadata
-  code that knows the type hands to unspecialised code and registered as
+  code that knows the type hands to unspecialized code and registered as
   the image starts, that writes the value out as an interpolation in code
   that knows its type does. `"\(x:?)"` asks for its **debug describer**
   (`sable_opaque_debug_describe`), made beside it, which writes the value
@@ -648,23 +648,23 @@ so it is held indirectly, and nothing is allocated on the heap for it.
   registry's answer is found once where the function starts and kept for
   the next call (`sable_witness_table_cached`), as the metadata of an array
   of a type parameter's values is (`sable_array_type`).
-- The SIL inliner leaves unspecialised code alone: its opaque values are
-  sized by its own metadata parameters. But an optimised build (`-O2`,
-  `-O3`, `-Os`) first specialises it where the types are known (#297
-  stage 5, `Specialise` in compiler/src/SIL/Specialise.sb): a call passing
+- The SIL inliner leaves unspecialized code alone: its opaque values are
+  sized by its own metadata parameters. But an optimized build (`-O2`,
+  `-O3`, `-Os`) first specializes it where the types are known (#297
+  stage 5, `Specialize` in compiler/src/SIL/Specialize.sb): a call passing
   constant metadata and tables calls a copy of the function made for those
-  types (`M.pick$specialised$Int`), with each opaque type the type it is,
+  types (`M.pick$specialized$Int`), with each opaque type the type it is,
   its views of a value the value, its metadata constants, a requirement
   called through a table the conformance's witness (copied for its `Self`
   too), a value witness the type's own copy or destroy, a describer or an
   error eraser the copy of it for the type, and a result written where the
-  caller said returned. Calls inside a copy are specialised as it is made;
+  caller said returned. Calls inside a copy are specialized as it is made;
   a closure the caller reabstracted to the generic convention is passed as
   it was made. The copies are ordinary code, which the inliner and the
   passes after it treat as any other; what cannot be copied stays generic
   and is called as before, and the generic functions nothing calls any more
   are dropped. `-Os` copies only small functions and calls in loops;
-  `SABLE_SPECIALISE=0` turns the pass off, and `SABLE_SPECIALISE_TRACE=1`
+  `SABLE_SPECIALIZE=0` turns the pass off, and `SABLE_SPECIALIZE_TRACE=1`
   says why a copy was not made.
 - A build for size (`-Os`, `-Oz`) then keeps one body of a generic
   function's copies that differ only in the classes they hold references
@@ -711,9 +711,9 @@ code other units may copy: its **inlinable** generic functions — marked
 `@inlinable` or `@inline(always)`, or of at most `SilGen.InlinableSize`
 (120) SIL instructions and not `@inline(never)` — with the closures, thunks
 and instances they refer to, and the code of the classes they name. An
-optimised build copies the ones it calls into its unit
-(`LibraryInterface.LinkInlinable`) before the specialisation pass. Until
-#651 an unspecialised build compiled every generic function of the
+optimized build copies the ones it calls into its unit
+(`LibraryInterface.LinkInlinable`) before the specialization pass. Until
+#651 an unspecialized build compiled every generic function of the
 library's files into its archive for other units to call; with the switch
 gone, a unit lowers what it uses of a library's generic code, as it does
 any other unit's.
@@ -724,7 +724,7 @@ A `some P` parameter is an anonymous type parameter, after the named ones
 (`@opaque(some1)`, `$metadata.some1`): `contains(_ pattern: some Pattern)`
 takes the pattern where its caller holds it, its type's metadata and its
 table for Pattern, as `contains<P: Pattern>(_ pattern: P)` would. (One
-with arguments, `some Sequence<Int>`, is still specialised.) An `inout`
+with arguments, `some Sequence<Int>`, is still specialized.) An `inout`
 parameter of a type parameter's type, `using generator: inout G`, is the
 address of the caller's storage, seen as `*@opaque(G)`, and a mutating
 requirement changes the value there. A protocol's subscript requirement,
@@ -742,7 +742,7 @@ element's value witnesses. Such an array can be made, indexed, walked with
 the type, which sees it as the array it is. Its type's own metadata, `T[]`,
 is made the same way (`sable_array_type`), so that an array of one can be a
 type argument: **polymorphic recursion** — `nest<T>` calling `nest([x])` —
-is one function. A specialised build makes the copies the program's calls
+is one function. A specialized build makes the copies the program's calls
 ask for, until one would ask for a copy that is one of an endless series
 (`SilGen.growsWithoutEnd`), its type built from those of three copies it is
 asked for through: that call goes to the function compiled once,
@@ -773,7 +773,7 @@ set of parts, kept for the program's life and at each call that asks
 (`sable_enum_type`, `sable_tuple_type`) — and lays the value out as
 `TypeLayout` lays out the same type where its parts are known, so that code
 that knows the type passes its own `Int?` or `(String, Bool)` where
-unspecialised code takes one, and takes one back, as it is. So an optional
+unspecialized code takes one, and takes one back, as it is. So an optional
 of an object or a string is the reference, null for none; one of a Bool or
 a Char is the scalar, none one of its spare values (which the metadata of
 those types says with the flags `SABLE_TYPE_NULLABLE`, `_BOOL` and
@@ -819,10 +819,10 @@ where the class's metadata says (`sable_field_address`). That metadata is
 made at run time from the fields' and the type arguments' metadata
 (`sable_class_type`, from the class's shape) and kept for each set of
 arguments — its object metadata sized for them, with a destroy and a visitor
-that go through each field's value witnesses — and its **initialisers** are
+that go through each field's value witnesses — and its **initializers** are
 compiled once with it: the allocating half makes the object from that
 metadata, and is called, never made where it is called. So that an object
-unspecialised code makes is of the same class as one made where its types
+unspecialized code makes is of the same class as one made where its types
 are known, a program with code compiled once registers each generic class's
 metadata it writes as it starts (`sable_register_generic_class`), and the
 runtime gives that record for those arguments: a class's metadata is its
@@ -838,7 +838,7 @@ instances for each class's arguments. An
 **subscript**'s getter and setter, of a generic struct,
 union or class, are compiled once as methods are (a dictionary's `d[key]` and
 `d[key] = v`). A static member of a generic type that names none of its type
-parameters (`Task.sleep`, `Task.isCancelled`) is generic over its own alone,
+parameters (`Task.sleep`, `Task.isCanceled`) is generic over its own alone,
 and takes none of its type's metadata.
 
 **Associated types.** An associated type read through a type parameter —
@@ -866,7 +866,7 @@ An error of a type parameter's or an associated type's type,
 `throws(S.Failure)`, is written to an address the caller passes after
 where a result goes, and the function throws that address. A caller that
 knows the type passes a slot of it and takes the error from there; one
-whose error is `Never` passes a slot never written; unspecialised code
+whose error is `Never` passes a slot never written; unspecialized code
 that throws the same passes its own caller's place, and so throws on what
 it is thrown untouched; its own `throw error` of that type writes the error
 there. One that throws `any Error` — a `rethrows`
@@ -876,9 +876,9 @@ error in a slot of its own and boxes it as `any Error` with the type's
 made where the type is known, with its table of the conformance to
 Error, and registered with the runtime as a describer is. So `map`,
 `filter`, `reduce` over any sequence are one function each. An error of
-one caught inside unspecialised code is taken from a slot of its own: a
+one caught inside unspecialized code is taken from a slot of its own: a
 `do` whose catches take it whole, and a `try?`; with another pattern, or
-mixed with other errors, it keeps the function specialised.
+mixed with other errors, it keeps the function specialized.
 
 **Closures.** A function type of a type parameter's values, `(T) -> U`,
 `(Element, Element) -> Bool`, `(inout Value) -> Void`, takes the generic
@@ -886,15 +886,15 @@ convention: each value of a type held indirectly is the address of the
 caller's storage, borrowed, and a result of one is written where the
 caller says, after the parameters (`@thick (@opaque(T), *@opaque(U)) ->
 ()`). A `rethrows` function's closures throw `any Error`, so one copy
-serves closures that throw and those that do not, as specialised. One that
+serves closures that throw and those that do not, as specialized. One that
 throws an error of a type parameter, `() throws(E) -> T`, is given where the
 error goes after where the result does, and throws that address. A
 closure made where the types are known, `{ $0 * 2 }` as an `(Int) -> Int`,
 is given to such code through a **reabstraction thunk** (`$reabstract$…`)
 that converts: it loads each argument as the type it is, calls the
 closure, kept in its context, and stores the result where it was told. A
-closure made in unspecialised code, `firstIndex(where: { $0 == element })`,
-is compiled with it: its code is an unspecialised function of its own
+closure made in unspecialized code, `firstIndex(where: { $0 == element })`,
+is compiled with it: its code is an unspecialized function of its own
 (`…$closure0$generic`), given the metadata and tables the function it is
 in was given, and called by a thunk — the closure's code — that reads them
 from its context, after what it captures. A value of a type held
@@ -938,7 +938,7 @@ converted for the call and back after; `case let n as Next<T>` converts as
 metadata of its own, made from its parts' (`sable_function_type`), so a
 type no image knows is written with its real signature. A type made at
 run time is named as Sable writes it, as one known is: `Box<Int[]>`,
-`Int[:]`. Until #651 an unspecialised build kept one in
+`Int[:]`. Until #651 an unspecialized build kept one in
 the generic convention of the type's own parameters, converting it at each read and
 write, so that the Lazy adapters and `PriorityQueue` were compiled once.
 
@@ -959,7 +959,7 @@ the task's slab with it: the start function sizes each from the metadata
 as it makes the frame, all zeros, and the field holds the buffer's address.
 A value borrowed from storage is borrowed again after an await rather than
 kept. A task dropped part-way destroys what its frames hold through their
-metadata, as a frame of known types does. The specialisation pass copies an
+metadata, as a frame of known types does. The specialization pass copies an
 async function as any other where its types are known.
 
 **Opening a Type** (#297 stage 6; SYNTAX.md "Opening a type"). A call
@@ -1077,12 +1077,12 @@ A **static member of an `any P.Type`** is one of the type the value holds,
 opened as `P`'s `Self` for the one use: a requirement through the registry's
 table, a member of an extension of `P` compiled once.
 
-A specialised build compiles generic code once too, from the first call
+A specialized build compiles generic code once too, from the first call
 that opens a Type: such a call, and the code compiled once it reaches,
 call the callee's `$generic` instance — made from the body in this unit,
-since a specialised library archive has none — while code that knows its
+since a specialized library archive has none — while code that knows its
 types still calls the copies made for them. A function that only forwards to a requirement,
-otherwise left specialised, is compiled once when a call opens a Type for
+otherwise left specialized, is compiled once when a call opens a Type for
 it; one that cannot be is S3164, with what in its body keeps it copied.
 
 A **cast of an existential to a type only its metadata knows**, `x as? T` and
@@ -1142,7 +1142,7 @@ each table is the registry's, of the conformance's template, and a type with
 none, or a tuple, is erased only to `any Any` (#883). A cast to a struct, an enum, a
 number or a string, `key as! String`, compares the metadata first and copies
 the value out where it is (`opaque_copy_as`), boxing it only where it may
-hold another's: an existential, an optional, a union. A specialised copy
+hold another's: an existential, an optional, a union. A specialized copy
 keeps the side its types take, and drops the other. Raw memory's values
 (`RawMemory.load`, `take`, `initialize`, so `RawPtr`, `OnceCell`, `Mutex` and
 the concurrent collections) and `Runtime.share` go through the value
@@ -1164,7 +1164,7 @@ optionals", above); so has a structural union of errors, known by `|`, whose
 entries ask which case a value holds and call the case's own.
 
 **What is compiled for each type, and why.** These are decisions, not
-gaps: a generic function that meets one is specialised for its type
+gaps: a generic function that meets one is specialized for its type
 arguments, and a call that opens a `Type` for it is S3164 (polymorphic
 recursion through it, S7003); and
 `SABLE_GENERICS_TRACE=1` says, for each, which way it went and which of
@@ -1212,8 +1212,8 @@ these it met (`2` also says each instance a unit makes).
   and compiled once per type at no loss but that.
 - *Stored functions, tasks and class hierarchies* (a generic class with a
   superclass, or one a subclass overrides a generic method of): their
-  types' code is copied for each instance and specialised. Until #651 an
-  unoptimised unspecialised build compiled them once too, with slot thunks
+  types' code is copied for each instance and specialized. Until #651 an
+  unoptimized unspecialized build compiled them once too, with slot thunks
   in the vtables and one task class for every result.
 
 Measured on the standard library as a debug build's archive: 1324 generic
@@ -1221,7 +1221,7 @@ functions compiled once and 119 for each type (346 and 418, with some that
 have no body, before the list above was done: 99 of either are the value
 generics), and a program of the core's collections — arrays, dictionaries,
 searches, sorts, lazy and zipped sequences — lowers none of their code
-(CompiledGenericsTests); `examples/ssg` makes no instance (six before). A specialised
+(CompiledGenericsTests); `examples/ssg` makes no instance (six before). A specialized
 build (the default) makes no describers but for a call that opens a Type
 or an existential.
 
@@ -1280,7 +1280,7 @@ field's `FieldInfo` and a member's `CallableMember` each have their
 `attributeNames` as written and the program's own `attributeValues`, and
 `attributes(of:)`, `attribute(of:)` and `hasAttribute(_:)` over them. A
 property's getter and setter both carry the property's. The values are made
-again, by each attribute's initialiser, whenever they are asked for: a
+again, by each attribute's initializer, whenever they are asked for: a
 `TypeInfo`'s once for the type and once for each field, a type's members'
 each time they are described.
 
@@ -1289,10 +1289,10 @@ each time they are described.
 `@reflectable(callable)` conforms a type to `Callable`, whose three
 requirements the compiler writes as it writes a derived member
 (compiler/src/Symbols/DerivedBodiesCallable.sb): one describes each of the
-type's public initialisers, methods and operators (`CallableMember`: name,
+type's public initializers, methods and operators (`CallableMember`: name,
 signature, parameter and result `Type`s), one calls the member of an index,
 and one the members whose call waits — the async ones, an actor's and the
-main actor's, its static methods, operators and initialisers too, which hop as
+main actor's, its static methods, operators and initializers too, which hop as
 written code does. An argument is taken out of
 its box as the parameter's type, the receiver as the type's; one that is not
 it is a `CallError` thrown, and what the member throws is thrown on. A
@@ -1352,7 +1352,7 @@ values is written whole, however many existentials deep, and so is whatever a
 (#1860).
 
 *What it costs* (#75; Windows x64, `sable build`, a struct of two public
-`var`s, an initialiser and a method): 25,600 bytes as a plain type, as
+`var`s, an initializer and a method): 25,600 bytes as a plain type, as
 `@reflectable` and as `@reflectable(callable)` that nothing calls, which
 is nothing at all; 67,584 once one member is called by reflection (61,952
 before properties were members: their four descriptors and thunks are the
@@ -1369,7 +1369,7 @@ descriptions and values alike, which so agree with one another. An object of
 a `@MainActor` class is the same, off the main actor. It is asked as the
 program runs, of the task that runs (`sable_task_on_actor`): a synchronous
 function that prints what it is given says more where the actor calls it. An
-actor's initialiser and its `deinit` run on whichever thread, not on it, and
+actor's initializer and its `deinit` run on whichever thread, not on it, and
 so does its work in `Task.blocking`.
 
 - *Opt-in, and only public members.* A type is asked for by its author, and
@@ -1380,7 +1380,7 @@ so does its work in `Task.blocking`.
 - *Described, and refused with a reason* (`refusal`): a member generic over
   its own parameters, one with an `inout` or variadic parameter, of an
   extension that holds only of some instances, an abstract class's
-  initialiser, one whose parameter or result no box holds (a move-only
+  initializer, one whose parameter or result no box holds (a move-only
   type, a view, a function), and one isolated to an actor whose parameters
   or result are not `Sendable`, which the boxes would hide. Each argument is
   given: a default value is bound at a call, where there is none.
@@ -1509,8 +1509,8 @@ library holds for a target and profile. The format is tied to the exact
 compiler that made it, through its identity in every key; nothing is
 promised across compilers, and there are no binary-only packages. A release
 carries the host's archives prebuilt (`sable cache warm --into`); another
-target's are built on first use. An optimised single-file build still
-compiles the library with the program, whole, so that the SIL optimiser sees
+target's are built on first use. An optimized single-file build still
+compiles the library with the program, whole, so that the SIL optimizer sees
 its bodies; a package's release build (ThinLTO) links the archive and lets
 LLVM inline across it.
 
@@ -1569,7 +1569,7 @@ Sable.Audio         audio (below): WavFile, FlacFile (RFC 9639, checked
 Sable.Text          UTF-8/16/32, ASCII and Latin-1 codecs, validated
                     (UTF-8 sixteen bytes a step) and transcoded a chunk at
                     a time (OperationStatus, Utf8Decoder, Utf16Decoder);
-                    normalisation
+                    normalization
                     (NFC, NFD, NFKC, NFKD); grapheme clusters, words and
                     sentences (UAX #29) and line breaks (UAX #14), each
                     passing the UCD's conformance tests, from tables
@@ -1583,7 +1583,7 @@ Sable.Text          UTF-8/16/32, ASCII and Latin-1 codecs, validated
                     RegexSet),
                     TextBuilder (a UTF-8 buffer and chunks: characters and
                     integers encoded in place, edits that cut one chunk,
-                    replace in one vectorised pass; at parity with .NET's
+                    replace in one vectorized pass; at parity with .NET's
                     StringBuilder); Base64 (standard and URL-safe, padded
                     or not, streamed by Base64Encoder/Base64Decoder),
                     Base32 (and base32hex) and Hex, RFC 4648, strict, and
@@ -1647,7 +1647,7 @@ Sable.Math.Sparse   SparseMatrix<T> (CSR; F32, F64, Complex),
                     CGLS (LeastSquaresSolver), Lsqr, Lsmr; Chebyshev,
                     Lanczos, Lobpcg; Jacobi, block Jacobi, IC(0), ILU(0),
                     ICT, ILUT, relaxation (Jacobi, Gauss–Seidel, SOR, SSOR,
-                    multicolour); smoothed-aggregation AlgebraicMultigrid;
+                    multicolor); smoothed-aggregation AlgebraicMultigrid;
                     supernodal SparseCholesky (LLᵀ, LDLᵀ) and SparseLU, with
                     AMD, COLAMD and reverse Cuthill–McKee (below)
 Sable.IO            Reader Writer Seekable (and async ones), FileHandle and
@@ -1673,7 +1673,7 @@ Sable.IO            Reader Writer Seekable (and async ones), FileHandle and
                     FileSystemGlobbing), Temp (files and directories removed as they are
                     let go), FileSystem (DiskFileSystem, InMemoryFileSystem
                     for tests and of what a program embeds, CompositeFileSystem of layers;
-                    watch(filter), a CancellationToken cancelled as what the
+                    watch(filter), a CancellationToken canceled as what the
                     filter matches changes: .NET's IFileProvider.Watch), FileWatcher (below; renames, filters),
                     PathLike (a String or a
                     FilePath), FilePath (platform bytes, POSIX and Windows rules:
@@ -1793,7 +1793,7 @@ Sable.Net.Grpc      gRPC's client over HTTP/2: GrpcChannel (an address
                     and its connections, or any HttpHandler, as a
                     FakeHttpHandler in tests), GrpcCall (unary, a server's
                     stream, a client's stream and both ways; its headers,
-                    trailers and status; cancelled, or ended at its
+                    trailers and status; canceled, or ended at its
                     deadline, which `grpc-timeout` tells the server),
                     GrpcCallOptions (metadata, `-bin` keys as base64, gzip),
                     GrpcClientInterceptor, GrpcStatus and GrpcStatusCode
@@ -2367,12 +2367,12 @@ Sable.DependencyInjection makes `Logger.Of` `Injectable`.
 A library function whose type parameter no other argument fixes takes it
 as a metatype, `_ type: T.Type`, not as an explicit type argument
 (`f<T>()`, which the language allows, SYNTAX.md §12) nor from the result
-alone. A metatype costs nothing (a constant in a specialised instance, the
-metadata the callee needs anyway in an unspecialised one) and does what a
+alone. A metatype costs nothing (a constant in a specialized instance, the
+metadata the callee needs anyway in an unspecialized one) and does what a
 type argument cannot: it opens a `Type` known only at run time
 (`Json.decode(t, from: text)` with `t: Type`), it names one parameter and
 leaves the others to be inferred (`withThrowingTaskGroup(of: Int.self) {...}`
-infers the group's result), and it is an argument like any other, labelled
+infers the group's result), and it is an argument like any other, labeled
 and placed where it reads.
 
 Its label says what the type is to the call:
@@ -2409,7 +2409,7 @@ beside the collections (#598):
   make every caller's error `any Error`. Work that goes on past failures
   gathers them and throws one AggregateError itself.
 - **Progress:** `Progress<T>`, a closure behind `report(_:)`, run on the
-  thread that reports. There is no synchronisation context for it to post
+  thread that reports. There is no synchronization context for it to post
   to, as .NET's has: the closure hands the value on where it must.
 - **Ignore-case comparers:** `Comparator<String>.ignoringCase()` orders,
   and a key type of the program's own hashing by
@@ -2454,9 +2454,9 @@ fn digest(_ b: Bencher, _ size: Int) {
 ```
 
 - `iterate(body)` and `iterateAsync(body)` give what the body returned last.
-  What it returns is kept from the optimiser by `blackBox`, as the body is;
+  What it returns is kept from the optimizer by `blackBox`, as the body is;
   a body that does the same thing to the same input many times over should
-  put a `blackBox` in its own loop too, or link-time optimisation may work a
+  put a `blackBox` in its own loop too, or link-time optimization may work a
   pure function out once.
 - `iterate(setup:_:batch:cleanup:)` makes each iteration a value of its own,
   given `inout`, `batch` of them at a time, untimed.
@@ -2540,22 +2540,22 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   is an error at the attribute.
 - A `Fixture` is what tests are run with: `setUp` and `tearDown`, which may wait
   and throw, and how long one lives — `.PerTest`, unless it says `.PerSuite`,
-  `.PerCollection` or `.PerPackage`. A `@suite`'s initialiser asks for the
+  `.PerCollection` or `.PerPackage`. A `@suite`'s initializer asks for the
   fixtures it needs as parameters, a `@test` function as its own, and a fixture
   those it is made from, which must live as long. (No container is asked: a
-  fixture is made by its one initialiser, and one that wants Sable.DependencyInjection
+  fixture is made by its one initializer, and one that wants Sable.DependencyInjection
   builds a provider in `setUp`.) A suite that is a Fixture has its own around each test.
 
   A shared fixture is an object in memory, so the tests that share it run in one
   process, one after another, for as long as it lives: nothing is kept alive
   between processes, and nothing needs to be. Each is torn down after the last
   test that shares it, the last made first; a test that failed, threw, was
-  skipped or was cancelled for its time makes no difference, and what a teardown
+  skipped or was canceled for its time makes no difference, and what a teardown
   throws fails the last of them. A trap cannot be unwound: it — a failed
   `assert` among them — has the fixtures torn down on another thread while the
   trapped one waits, five seconds at most, and the rest of the tests run in
   another process with fixtures of their own. A process that is killed, or past
-  its time and deaf to being cancelled, tears nothing down.
+  its time and deaf to being canceled, tears nothing down.
 - `TestContext.current` is the running test's: its name, tags and which try it
   is, the time it has left, a `cancellation` token for what takes one, `log` and
   `attach`; and, of its failures, how many there are so far (`failureCount`), and
@@ -2657,7 +2657,7 @@ it moves to the heap. Inline arrays' elements are where the value is (docs/02
   are hashed the same way, sixteen to a multiply, in Sable
   (`String.hash(utf8From:to:key:)`), which the interpreter runs as it is. That
   resists flooding as long as the seed stays secret — the level of .NET's
-  randomised hashing rather than SipHash's keyed-PRF guarantee, which costs
+  randomized hashing rather than SipHash's keyed-PRF guarantee, which costs
   about 40% on string-keyed maps (`map-string`, measured) and was not
   taken.
 - **Identity.** An object is a key by identity through `ObjectIdentity`
@@ -2681,9 +2681,9 @@ this way: its `ElementaryFunctions` protocol's static requirements
 (`static fn sin(_ x: Self) -> Self`, …) are libm's for F64 and F32
 (`math_sin_F64`, a call of libm's `sin` that LLVM may neither fold nor
 rewrite, so a constant operand gives the bits the interpreter's call of the
-same libm does, at every optimisation level), and its free
+same libm does, at every optimization level), and its free
 functions are generic over it, written once — `sin(x)` is `T.sin(x)`,
-monomorphised to the call to libm. Floats have no `x.sin()` method.
+monomorphized to the call to libm. Floats have no `x.sin()` method.
 
 A builtin whose name has a `Self` segment is a **family**, declared once in
 a protocol's extension as the default of one of its requirements: each use
@@ -2696,7 +2696,7 @@ what every integer or float can do — its operators, bit counts, rotations,
 arithmetic that reports or saturates on overflow, IEEE operations — is
 declared once for every type rather than once per type, each an LLVM
 intrinsic at the type's width, and the rest of their API is Sable over
-those, monomorphised for each type it is used with. A family is only the
+those, monomorphized for each type it is used with. A family is only the
 built-in types' default: a type of the program's own conforming to the
 protocol meets the requirement itself. Each type's own file
 (`Int.sb`, `U8.sb`, `F64.sb`, …) says only what differs: its limits and
@@ -2795,7 +2795,7 @@ known by the key's type where that is known: the tests of `Key.self` are
 constants, and code compiled once for every type asks them of the metadata.
 
 A **`const`** of one is a table in the program's read-only memory, with
-nothing to do as it starts: the initialisers are `const init`, the table is
+nothing to do as it starts: the initializers are `const init`, the table is
 made in the compiler's interpreter, and its arrays are written as constant
 arrays are (`array_literal`). A constant with more than 256 elements in it is
 kept in a global, stored once as the program starts, and any other is written
@@ -2869,7 +2869,7 @@ bound.
   one band edge for MPEG-2 at 24 kHz that minimp3 has not (330 for 332),
   taken as dist10's error. `Mp3File(parsing:)` passes over ID3v2 and ID3v1
   tags, finds free format's frames by the next header, and refuses Layer I
-  and II. Its tests hold it to the filter bank's behaviour for frames
+  and II. Its tests hold it to the filter bank's behavior for frames
   written by a small encoder in the tests (a line is a tone at its
   frequency, gains and scale factors exact powers of two, joint stereo
   its sums, the reservoir the same as data in place). It has not been
@@ -2940,7 +2940,7 @@ on x86-64 SSSE3's pshufb, sixteen entries a shuffle and a register of
 indices at a time, in a function compiled for it — the AVX2 and AVX-512
 builds, and one using the processor's instructions; elsewhere, where
 `Platform.hasByteLookup` is false, a lane at a time),
-add neighbouring lanes' products into lanes twice as wide
+add neighboring lanes' products into lanes twice as wide
 (`multiplyAddAdjacent`: I16 by I16 to I32, wrapping, x86's pmaddwd; U8 by
 I8 to I16, saturating, pmaddubsw, which the baseline has not and the builds
 for AVX2 and AVX-512 have) and sum each eight bytes' absolute differences
@@ -2986,7 +2986,7 @@ operation is a lane's (`VectorKernels+Numbers.sb`, `+Floats.sb`,
 time where .NET's is too (the inverse trigonometric and hyperbolic
 functions, `cbrt`, `pow`, `rootN`, `exponent`, `remainder`); either way it
 is exactly the scalar operation's value. F32 and F64 keep their own
-`@vectorised` kernels, which a concrete call reaches before the generic one:
+`@vectorized` kernels, which a concrete call reaches before the generic one:
 `abs`, `negate`, `squareRoot`, `exp`, `log`, `tanh`, `sigmoid` and the
 arithmetic above, and `sin`, `cos`, `tan`, `sinCos`, `sinPi`, `cosPi`,
 `sinCosPi`, `sinh`, `cosh`, `exp2`, `exp10`, `expm1`, `log2`, `log10`,
@@ -3005,7 +3005,7 @@ a sum of narrow floats, which lanes add in another order than one at a
 time, within 8 units of the type's precision of the scalar fold's. Those
 tests run on CI at each vector width (16, 32, and 64 bytes where the
 runner has AVX-512, the step
-"Vectorised library code at each width" of `ci.yml`), and the width is
+"Vectorized library code at each width" of `ci.yml`), and the width is
 asked of the processor once, on first use (`runtime/processor.c`).
 `benchmarks/library/tensor-operations` measures some of each group (`sin`,
 `exp2`, `log2`, `round`, `floor`, `isNaN`, `anyInfinite`, `shiftLeft`,
@@ -3224,8 +3224,8 @@ several starts, at every position:
   string's scalars, and a byte's search and count.
 
 Sable code is compiled for the processor's baseline (SSE2, NEON), and a
-function marked `@vectorised` for AVX2 and for AVX-512 (F, VL, BW and DQ) as
-well (`compiler/src/CodeGen/LlvmEmitterVectorised.sb`): its name is then a
+function marked `@vectorized` for AVX2 and for AVX-512 (F, VL, BW and DQ) as
+well (`compiler/src/CodeGen/LlvmEmitterVectorized.sb`): its name is then a
 function that calls the widest one this processor can run, which the runtime
 has asked it once (`sable_processor_known`). The build for AVX2 has BMI1,
 BMI2, POPCNT, FMA and F16C with it, which the runtime asks for too: a fused
@@ -3233,7 +3233,7 @@ multiply-add asked for (`SIMD.fusedMultiplyAdd`, matmul's) is one instruction
 there, where x86's baseline calls libm's `fmaf` a lane at a time, and a
 conversion to or from F16 is `vcvtps2ph`; nothing is fused that was not asked
 to be, so every build gives the same bits. What a closure made in a
-`@vectorised` function does (a loop in `withPointer`'s body) is compiled for
+`@vectorized` function does (a loop in `withPointer`'s body) is compiled for
 each build too. Array searches, sums and
 extremes are, a bit set's count, `TensorPrimitives`' sums, products and
 elementwise arithmetic and `softmax`, Adler-32, and XXH3's and XXH128's
@@ -3246,16 +3246,16 @@ and XXH3's. Choosing costs a call: an array search of fewer than 256 bytes
 (of elements narrower than 64 bits, which SSE2 cannot compare at once) and
 Adler-32 of fewer than 256 are done where they are called, at the baseline. SSE2 has no byte shuffle;
 the builds for AVX2 and AVX-512 have pshufb, which `SIMD.lookup` is there, and
-Base64 and Hex in blocks are `@vectorised` over it (`BinaryTextKernels.sb`:
+Base64 and Hex in blocks are `@vectorized` over it (`BinaryTextKernels.sb`:
 thirty-two bytes a step there and on arm64, by tbl, and none at x86's
 baseline, where the portable loops do it all). The runtime's C is
 dispatched too where that is what the work is: the check that UTF-8 is well-formed
 (SSSE3), asked for as the program runs. So is a byte's count, which
 has a form for AVX2 that gives the same bits; SHA-512's and Keccak's on
-x86-64 are `@vectorised` Sable (Cryptography, below); `SABLE_PORTABLE=1` says the
+x86-64 are `@vectorized` Sable (Cryptography, below); `SABLE_PORTABLE=1` says the
 processor has no more than the baseline, and `SABLE_PORTABLE=avx2` no more
 than AVX2, so that each build can be tested on a processor with more (CI runs
-the tests of the libraries with vectorised code at the baseline, at AVX2 and
+the tests of the libraries with vectorized code at the baseline, at AVX2 and
 at the widest the runner has on Linux x64, and on Linux arm64; #229). UTF-8 and UTF-16 are put in each
 other there too. What those leave, and the interpreter, WebAssembly and an
 older processor, is the Sable code's, which comes to the same.
@@ -3302,7 +3302,7 @@ function or in one that calls it, and may write either:
 - **A function that asks itself** (`if Platform.processorHas(.Aes) { … }`)
   runs on any processor, whatever it does before, beside and after the
   question (#1654). It is compiled for each answer
-  (`LlvmEmitterGuarded.sb`), as a `@vectorised` one is for each width of
+  (`LlvmEmitterGuarded.sb`), as a `@vectorized` one is for each width of
   vectors: once for the family's features and once without, `$without`,
   called by a function of its own name that is compiled for the baseline and
   asks the runtime. So the loop with the question in it is compiled for the
@@ -3312,7 +3312,7 @@ function or in one that calls it, and may write either:
   In a build whose features an instruction is beyond, as the last one's, it is
   a call of a function of that instruction alone.
 
-What is behind a question is found in the optimised function
+What is behind a question is found in the optimized function
 (`GuardedInstructions`): an instruction reached on only one side of a branch on
 the answer, on a `Bool` or an `enum` with no payloads that was kept, given or
 handed back (`let has = …`, a field, a parameter), or on whether a call threw;
@@ -3326,7 +3326,7 @@ saying which. The interpreter computes every one, both architectures' SHA
 alike (`SilInterpreterInstructions.sb`), and answers `processorHas` as the
 processor it runs on does, so `tests/compiler/codegen/processor-instruction-tests.sb`
 holds each, natively and interpreted, to FIPS 197's and FIPS 180-4's vectors.
-A key's bytes are wiped by the stores the optimiser keeps that were there
+A key's bytes are wiped by the stores the optimizer keeps that were there
 before them (`raw_secure_zero`, `bytes_secure_zero`: `zeroSecurely()` of
 `Sable.Crypto`'s `SecretMemory.sb`), and kept from becoming branches by
 `value_barrier`.
@@ -3381,7 +3381,7 @@ Sable.Crypto). Each is a struct that is a `NonCryptographicHash` — `init()`,
   Elsewhere, and under `SABLE_PORTABLE=1`, the same tables alone; the
   interpreter folds as the processor it runs on can.
   `tools/conformance/hashing/` holds every CRC, and Adler-32, to one
-  computed a bit at a time from the catalogue's parameters at each length to
+  computed a bit at a time from the catalog's parameters at each length to
   4160, and the xxHashes to xxHash's sanity vectors (`README`).
 - **Adler-32** takes 32 bytes a step: their sum by `sumsOfAbsoluteDifferences`
   against zero, and their weights by `multiplyAddAdjacent` (bytes by bytes
@@ -3579,7 +3579,7 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
   `SyntaxLayout` says, or only its elastic gaps.
 - **`@syntax`** on a union describes a language: a case with no payload is a
   kind of token (`@trivia`: of trivia), one with a payload a kind of node,
-  each labelled value a slot, `@category("...")` the categories it is in. For
+  each labeled value a slot, `@category("...")` the categories it is in. For
   a union `L` it writes `LKind`, a `<Case>Syntax` view for each kind of node
   and a `<Category>Syntax` for each category, with an accessor per slot and a
   `make` that builds the green node, and `LVisitor`, whose `walk` calls each
@@ -3628,18 +3628,18 @@ default: it is uploaded as it is. .NET's Matrix4x4 is the same bytes.
 - **Where .NET differs.** .NET's projections run depth forward; here they take
   `depth: .Forward` for that. .NET's `Quaternion *` is Hamilton's product,
   which turns by the right first; `a * b` here is its `Concatenate(a, b)`. A
-  vector too short to have a direction normalises to zero, and a quaternion to
+  vector too short to have a direction normalizes to zero, and a quaternion to
   the identity, where .NET's are NaN. `inverted()` is an optional, where .NET
   gives a matrix of NaNs and false; so is `decomposed()`, whose mirror is in
   the scale's x where .NET's is in the greatest. `slerp` and `nlerp` hold the
-  amount to 0...1. `Plane.transformed(by:)` normalises. `viewport` is .NET's
+  amount to 0...1. `Plane.transformed(by:)` normalizes. `viewport` is .NET's
   left-handed one, the one that keeps depths as they are. There is no
   left-handed camera.
   For all else the two are near each other, not the same bits: .NET fuses and
   estimates as its processor can. `DotNetTests.sb` holds them to a relative
   2e-5 on results that .NET gave (`tools/conformance/geometry/reference.cs`).
 - **The same bits everywhere.** What is made of `+`, `-`, `*`, `/` and the
-  square root is the same on every processor, at every level of optimisation
+  square root is the same on every processor, at every level of optimization
   and in the interpreter: nothing is fused, estimated or reassociated
   (`DeterminismTests.sb` has the bits). So is `slerp`, which has a sine and
   an arc cosine of its own for that. The exceptions are what takes the
@@ -3662,7 +3662,7 @@ default: it is uploaded as it is. .NET's Matrix4x4 is the same bytes.
   (`reinterpreted(as:)`, docs/02 §2.5); `simd` and `init(_: SIMD)` go to and
   from a register.
 - **Scalars, and F64.** The types are of `F32`, not generic: generics cost
-  nothing specialised, but code compiled once for every type (an opened
+  nothing specialized, but code compiled once for every type (an opened
   call's) would call an addition through a witness,
   and every signature and message would say `Vector3<F32>`. What an engine
   wants in `F64` is positions in a large world, which is `Vector3D`, and
@@ -3696,7 +3696,7 @@ C#'s (`benchmarks/support/dotnet/VixenSolving.cs` is that C#).
 **Every result is the same bits at any degree of parallelism.** A reduction —
 a dot product, a norm, a row of a product — is summed by one thread in index
 order; threads split only work whose writes are apart: the rows of a product,
-and the rows of one colour of a multicolour Gauss–Seidel sweep. Sable does not
+and the rows of one color of a multicolor Gauss–Seidel sweep. Sable does not
 contract `a * b + c` to a fused multiply-add on its own, which this relies on.
 `degree` and `grain` therefore change how long a solve takes and never its
 answer, on every target;
@@ -3709,7 +3709,7 @@ residual; asked to, it records the residual of each iteration, and otherwise
 allocates nothing an iteration. Wrong shapes and negative budgets are a
 caller's bug and trap.
 
-The direct factorisations keep the analysis of a pattern apart from the
+The direct factorizations keep the analysis of a pattern apart from the
 arithmetic, so that one pattern is factored many times. `SparseCholesky` is
 supernodal and left-looking: columns that share a pattern (or nearly, by
 CHOLMOD's rules of relaxation) are factored as a dense block, four columns of
@@ -3760,7 +3760,7 @@ A `Tensor` owns its elements and is a value, copied on write.
   Tensor has no matrix product (its Multiply is elementwise), so the port is
   TensorPrimitives' MultiplyAdd, a row at a time
   (`benchmarks/library/tensor-matmul`, Apple M1 Max); on an Intel Raptor
-  Lake (AVX2, Windows) 2.7 ms, the kernel being `@vectorised`: x86-64's
+  Lake (AVX2, Windows) 2.7 ms, the kernel being `@vectorized`: x86-64's
   baseline has no fused multiply-add, and calls libm's `fmaf` a lane at a
   time (170 to 300 ms, `SABLE_PORTABLE=1`). OpenBLAS is on neither
   this machine nor CI's image; CI's NumPy job logs NumPy's matmul of the same
@@ -3833,7 +3833,7 @@ and it takes .NET's `decimal` layout rather than IEEE 754-2008's
   value of one is a value of the other; `decimal128`'s 34 digits and its
   exponents to ±6144 are a scientific type's, and F64 and BigInt are there
   for science.
-- **Every value a number.** `decimal128` has NaNs (quiet and signalling),
+- **Every value a number.** `decimal128` has NaNs (quiet and signaling),
   infinities, a signed zero and many encodings of one value (cohorts);
   each is a case for comparison, hashing and every caller. A Decimal has
   none of them, so it is `Comparable` and `Hashable` without asterisks and
@@ -3868,7 +3868,7 @@ examples and decTest files, at a decimal's precision.
 a default. Code that waits or measures takes one, generic over it
 (`fn retry<C: Clock>(clock: C)`), and everything in the library that does
 has an overload that takes a clock beside the one that takes none, which is
-the same code with `MonotonicClock()`: a struct with no fields, specialised
+the same code with `MonotonicClock()`: a struct with no fields, specialized
 away. The clocks are the systems', which differ in whether they count while
 the machine sleeps:
 
@@ -4095,7 +4095,7 @@ place.
   reads it and wakes the tasks listening. What the signal did before is put
   back when the last of them goes. A task waiting for a signal does not keep
   a program going once main has returned, as one waiting for a socket does.
-- **Cancellation.** `wait` throws `Cancelled`, and the child runs on:
+- **Cancellation.** `wait` throws `Canceled`, and the child runs on:
   `withTimeout` limits a wait. `output` and `status` kill theirs.
 - **Other processes.** `Process.list` and `find` read what the system says
   of every process this user may see (`runtime/process.c`'s
@@ -4105,7 +4105,7 @@ place.
   (`NtQueryInformationProcess`); WASI and iOS throw `Unsupported`. What the
   system withholds is none. A `RunningProcess` is the process of its
   identifier and start, so one whose identifier is another's since is not
-  signalled (`sable_process_signal_id`) and has ended. That is asked of the
+  signaled (`sable_process_signal_id`) and has ended. That is asked of the
   one process (`sable_process_mark`), and `wait` waits for the system to say
   so (`sable_process_end`): Windows by the process's handle, Linux by
   `pidfd_open`, macOS by a kqueue's `EVFILT_PROC`. Where it cannot, it asks
@@ -4800,15 +4800,15 @@ the query layer, `sable-db`, which no driver is part of.
 - **Errors are typed.** `DataError` carries the database's `SqlState` and
   a `DataErrorKind` read from its class (08 and 28 `Connection`, 22
   `Data`, 23 `Constraint`, 40 `Conflict`, 42 `Syntax`, 57014
-  `Cancelled`), and `isTransient` for what Sable.Resilience retries; one of
-  kind `Connection` leaves the connection broken. Cancelling a task throws
+  `Canceled`), and `isTransient` for what Sable.Resilience retries; one of
+  kind `Connection` leaves the connection broken. Canceling a task throws
   `CancellationError` and a closed `DataSource` `PoolClosedError`, as the
   rest of Sable.Concurrency's do.
 - **Cancellation is the task's.** A statement checks for it before it
-  starts; cancelling the task while it runs calls the driver's `cancel()`
-  from the cancelling task (Npgsql's cancel request, SQLite's
+  starts; canceling the task while it runs calls the driver's `cancel()`
+  from the canceling task (Npgsql's cancel request, SQLite's
   `sqlite3_interrupt`), and the statement throws `CancellationError`. A
-  rollback runs in a cancelled task too. A command timeout is
+  rollback runs in a canceled task too. A command timeout is
   `withTimeout` around the work, not a property of each command.
 - **Transactions** are begun on a connection (`begin`, or `transaction {
   }`, which commits as its closure returns and rolls back as it throws),
@@ -4844,8 +4844,8 @@ the query layer, `sable-db`, which no driver is part of.
   cannot know of: it calls the driver's `reset()`, on the borrower's task,
   before the ping where one is asked for, and never for a connection that
   has run nothing since it was opened or last reset. A `reset()` that
-  throws, or whose borrower is cancelled, drops the connection; the
-  borrower, unless cancelled, opens another in its place, keeping its turn,
+  throws, or whose borrower is canceled, drops the connection; the
+  borrower, unless canceled, opens another in its place, keeping its turn,
   and nobody else waits for either. The default does nothing, so with a
   driver that has no `reset()` the next borrower gets the last one's
   session, an open transaction included. It runs as the connection is lent,
@@ -4862,7 +4862,7 @@ the query layer, `sable-db`, which no driver is part of.
   rule here (`ConnectionString.mayHoldSecret`).
 - **A test driver is in the module.** `TestDriver` is scripted, in memory:
   rows and counts for SQL, failures (at once or after so many rows, of
-  connecting, of a prepare, of a reset), statements held until released or cancelled,
+  connecting, of a prepare, of a reset), statements held until released or canceled,
   connections lost; it logs what its connections did. Code written against
   `Sable.Data` is tested with it, with no database.
 - **The tier is core.** The library itself reaches a database without
@@ -4892,7 +4892,7 @@ drivers of [SableLang/Clients](https://github.com/SableLang/Clients) follow:
 | Savepoints | `Save`, `Rollback(name)`, `Release` | `SAVEPOINT` | `SAVEPOINT` | `Save`, `Rollback(name)` (`SAVE TRANSACTION`) | `savepoint`, `rollback(toSavepoint:)`, `release(savepoint:)` |
 | Two-phase commit | `PREPARE TRANSACTION` | (none) | `XA PREPARE` | MSDTC (none here) | `prepareTransaction`, `commitPrepared`, `rollbackPrepared` |
 | Ambient enlistment | `Enlist=true` | (none) | `AutoEnlist` | `Enlist=true` | `Connection` enlists in `Transaction.current` |
-| Cancel a running command | `Cancel` (a cancel request) | `sqlite3_interrupt` | `KILL QUERY` | `Cancel` (attention) | `cancel()`, from the task cancelled |
+| Cancel a running command | `Cancel` (a cancel request) | `sqlite3_interrupt` | `KILL QUERY` | `Cancel` (attention) | `cancel()`, from the task canceled |
 | Connection alive | `NpgsqlConnection.State` | (always) | `Ping` | (a query) | `ping()` |
 | Session reset before reuse | `DISCARD ALL` | (none) | `COM_RESET_CONNECTION` | a flag on the next request | `reset()` |
 | Pooling | its pool | its pool | its pool | its pool | `DataSource` (one for all) |
@@ -4934,10 +4934,10 @@ provider.withScope { scope in
 ```
 
 - **`@injectable`** (a generator, `lib/Sable.DependencyInjection/generators/`)
-  writes a class's, a struct's or an actor's factory from its initialiser —
+  writes a class's, a struct's or an actor's factory from its initializer —
   the one marked `@inject`, of several: `Injectable.make`, called with what a
   `ServiceScope` gives for each parameter, and `dependencies`, what that is.
-  An async initialiser's is `AsyncInjectable`'s. With a lifetime, the type is
+  An async initializer's is `AsyncInjectable`'s. With a lifetime, the type is
   also registered: as itself or `as:` what it conforms to, under `key:`. A
   generic type is registered for every type it is asked for as. Nothing is
   called through reflection.
@@ -4957,7 +4957,7 @@ provider.withScope { scope in
   tested together (`sable check tests/lib`) find what each alone does
   (#1150). Written beside it
   are a provider and a scope, `AppServicesProvider` and `AppServicesScope`, in
-  which each service is a function that calls initialisers and functions by
+  which each service is a function that calls initializers and functions by
   name. Each is a `Provides<Service>` for what it gives — the provider, what
   needs no scope — and `resolve` is a `ServiceContainer`'s `where Self:
   Provides<Service>`, so asking for anything else does not compile. Keyed
@@ -5099,15 +5099,15 @@ let id = try await scope.resolve(Mediator.self).send(PlaceOrder { item: "tea" })
 - **Streams.** A `StreamRequest`'s handler gives an
   `AsyncThrowingStream<Element, any Error>`; `stream` gives it, through
   the `StreamPipelineBehavior`s registered, as a request goes through its
-  behaviours: each gives `next()`'s stream, one of its own made of it, or
+  behaviors: each gives `next()`'s stream, one of its own made of it, or
   one of its own alone.
-- **Behaviours.** A `PipelineBehavior` is called around every request's
+- **Behaviors.** A `PipelineBehavior` is called around every request's
   handler, the first registered outermost, and hands the request on by
   calling `next: async () throws -> R.Response` (MediatR's
   `RequestHandlerDelegate`), again for a retry, or answers it itself. One
   for some requests asks what the request is (`request as? PlaceOrder`).
   MediatR's pre- and post-processors and exception handlers are
-  behaviours: what is done before `next()`, after it, and around it.
+  behaviors: what is done before `next()`, after it, and around it.
 - **Found by type, not reflection.** Each `add…Handler` registers the
   handler under a key of its own registration, with its lifetime
   (transient unless said), and, under its request's type, a singleton that
@@ -5115,10 +5115,10 @@ let id = try await scope.resolve(Mediator.self).send(PlaceOrder { item: "tea" })
   that singleton by the request's type, as any service is found: what a
   handler is made from is checked as the provider is built, a handler of
   a class or a struct is made by its `Injectable.make` (or `@injectable`'s,
-  or a closure). With no behaviours, sending makes nothing but what the
+  or a closure). With no behaviors, sending makes nothing but what the
   handler's lifetime makes; with them, the list of them, and a closure
   for each but the outermost over the rest of the pipeline, made inside
-  out, and each given to its behaviour in the generic convention, through
+  out, and each given to its behavior in the generic convention, through
   a thunk (#863).
 - **Scoped.** The mediator is a scope's (`addMediator` registers it as
   scoped, or `Mediator(scope)`), and makes the handlers of the scope a
@@ -5126,7 +5126,7 @@ let id = try await scope.resolve(Mediator.self).send(PlaceOrder { item: "tea" })
   `ServiceError.Captive` as the provider is built.
 
 Over `benchmarks/library/mediator` (in a scope, 10 000 requests through a
-behaviour to a transient handler, and as many notifications to two), it
+behavior to a transient handler, and as many notifications to two), it
 allocates three quarters of the bytes of MediatR's dispatch written out over
 .NET's container, and takes five to seven times its time on a loaded
 machine: each handler is asked of the scope as `ServiceScope.resolve` asks,
@@ -5158,8 +5158,8 @@ known only as `any Request`.
   value is made wins over that value, which was made of what was there
   before: only those who had asked get it, and it is not kept. It is made in
   a task of its own, with the first one's task-locals, as a `HybridCache`'s
-  is: a caller cancelled stops waiting and leaves the others be, and once
-  all of them are, the making is cancelled. Time is a `Clock`'s, so a `TestClock` expires
+  is: a caller canceled stops waiting and leaves the others be, and once
+  all of them are, the making is canceled. Time is a `Clock`'s, so a `TestClock` expires
   entries in a test. `statistics` are .NET's `MemoryCacheStatistics`; with a
   `Meter`, `cache.requests` (hit, miss) and `cache.evictions` are counted.
   A read takes no lock, as .NET's does: an entry is a node of raw memory
@@ -5359,7 +5359,7 @@ Microsoft.Extensions.Http.Resilience's handler (issue #86).
   latency, outcome). Each decides by the outcome, a value or the error
   thrown, through a `shouldHandle` predicate; by default any error but
   CancellationError. A cancellation is never retried or hedged, and
-  cancelling the task cancels every wait.
+  canceling the task cancels every wait.
 - **Polly's defaults and names**: 3 retries 2 seconds apart; a breaker that
   opens once a tenth of at least 100 calls in 30 seconds failed, for 5
   seconds, then lets one call try; exponential backoff with jitter is
@@ -5376,7 +5376,7 @@ Microsoft.Extensions.Http.Resilience's handler (issue #86).
 - **HTTP.** `ResilienceHandler` is an `HttpHandler` in front of another,
   each attempt sending the request's body from its start (a stream's is
   sent once), responses let go closed; what the pipeline throws becomes an
-  `HttpError` (`Timeout`, `Cancelled`, or `Rejected` with the strategy's
+  `HttpError` (`Timeout`, `Canceled`, or `Rejected` with the strategy's
   error). `ResiliencePipeline<HttpResponse>.standardHttp` is
   `AddStandardResilienceHandler`'s pipeline, retrying 408, 429, 5xx and
   errors and waiting as `Retry-After` says (`RetryAfter`: seconds, or an
@@ -5400,7 +5400,7 @@ noted there by the `HttpClientHandler` that sends it, over HTTP/1.1, HTTP/2
 and HTTP/3: `HttpTimings`' name resolved, connected, TLS over, sent, and the
 answer's first byte, each counted from when the handler was given the
 request, on the handler's clock. It is told to a thing the request carries,
-not put on the response, so that a request that failed or was cancelled
+not put on the response, so that a request that failed or was canceled
 says how far it got.
 
 - **None is where there was no such step**: no name for a numeric address,
@@ -5482,9 +5482,9 @@ What #604 asked for that is not here, and why:
   WSASendMsg on Windows) through the receive and send paths that ECN and
   GSO already take, and a server bound to a wildcard address meanwhile
   binds a socket to each of its addresses instead. Not yet.
-- **A lookup that stops when cancelled.** The system's resolver cannot
+- **A lookup that stops when canceled.** The system's resolver cannot
   be told to stop: `getaddrinfo` runs on a thread of the runtime's, and a
-  task that is cancelled or out of time returns at once, the thread left
+  task that is canceled or out of time returns at once, the thread left
   to end by itself (32 at most). Stopping one needs each system's own
   asynchronous resolver (glibc's `getaddrinfo_a`, which musl has not;
   `GetAddrInfoExW` and `GetAddrInfoExCancel` on Windows;
@@ -5569,9 +5569,9 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   sleep that a clock set back does not lengthen.
 - **Starting and stopping.** A service's `start` is awaited before the next
   service's begins, and its `run` is started as it ends. Stopping goes the
-  other way: the last service's token is cancelled, its `run` waited for,
+  other way: the last service's token is canceled, its `run` waited for,
   its `stop` run, and only then the one before told. Its token is a request;
-  its task is cancelled only when the timeout runs out, so that work under
+  its task is canceled only when the timeout runs out, so that work under
   way may finish, its waits and sleeps with it (`HostContext.sleep` is one
   the token ends).
 - **The timeout.** A child task cannot be let go: its parent waits for it
@@ -5729,7 +5729,7 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   over HTTP/1.1 and HTTP/2 alike, reads past what comes until the client
   closes, and closes then: after 5 s without a byte, or 30 s or 64 MiB in
   all, at the latest.
-- **A client that goes.** `request.aborted` is cancelled as an HTTP/2 or
+- **A client that goes.** `request.aborted` is canceled as an HTTP/2 or
   HTTP/3 stream is reset or its connection ends. Over HTTP/1.1 nothing reads
   the connection while a handler works on a request it has read, so the
   heartbeat has a task do so for one that is still not answered; what comes
@@ -5739,7 +5739,7 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
 - **Shutdown.** As its host stops, the server stops listening, closes idle
   connections, lets those answering a request finish it (HTTP/1.1 with
   `Connection: close`, HTTP/2 after GOAWAY), and closes what is left once
-  `shutdownTimeout` has passed, the tasks of its handlers cancelled. A
+  `shutdownTimeout` has passed, the tasks of its handlers canceled. A
   handler has a second more to end; one that does not is waited for no
   longer. The server removes the file of a Unix socket it made.
 - **HTTP/3.** A protocol is a way of reading requests off a connection and
@@ -5814,7 +5814,7 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   itself, a `Parsable` is the route's value of its name or the query's, an
   array of such every item of the query of its name (its default, or none for
   an optional one, where there is none), any other the body (JSON, or XML where the action reads it) — and the
-  controller is made for each request, its initialiser given the request's
+  controller is made for each request, its initializer given the request's
   services. What is `Validatable`, or an array or a dictionary of such, is
   validated (Sable.Validation), and an
   action of invalid arguments is answered 400 with the fields' messages
@@ -5877,7 +5877,7 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   route and rates in it, the metadata and the services are there, but what
   it sets goes nowhere, a message it sends throws the call's status, and a
   read of the request's body throws. The call is answered once a read under
-  way has seen its cancelling, not once the method ends. The response's
+  way has seen its canceling, not once the method ends. The response's
   head is sent with the first message, or with the status alone if there is
   none (trailers-only). A request body of a stream has no minimum data rate
   (`HttpServerRequest.minBodyDataRate`). The client is Sable.Net.Grpc's,
@@ -5913,7 +5913,7 @@ on another (`HttpServerRequest.replacing`, `context.request`).
 | `ResponseCompressionMiddleware` | `UseResponseCompression` | br, zstd, gzip; not over HTTPS (BREACH) until enabled; text types only; only bodies of known length, 256 B to 8 MB; a strong `ETag` made weak |
 | `RequestDecompressionMiddleware` | `UseRequestDecompression` | held to the request's limit (else 30 MB) and to 100 times its coded length (413); unknown codings 415 |
 | `RateLimitingMiddleware` (`RateLimiterOptions`, `RateLimitPartition`) | `UseRateLimiter` | 429 with `Retry-After`; a policy named but not there refuses (503) rather than runs unlimited; a client's address is its /64 where it is IPv6; a lease held while the request is answered, to the end of a body that is a file or a stream, and of a WebSocket's handler |
-| `RequestTimeoutMiddleware` | `UseRequestTimeouts` | none by default; the handler's task and `context.cancellation` cancelled as the time runs out, and 504 once it has stopped: one that watches neither is waited for |
+| `RequestTimeoutMiddleware` | `UseRequestTimeouts` | none by default; the handler's task and `context.cancellation` canceled as the time runs out, and 504 once it has stopped: one that watches neither is waited for |
 | `OutputCacheMiddleware` | `UseOutputCache` | only what asks; GET/HEAD and 200 only; never with `Authorization`, a cookie or a principal, nor a response that sets one, is `private`/`no-store`, or has a `Vary` the policy does not vary by, whether the endpoint or a middleware inside set the field; what a middleware outside sets is not kept; a hit says its `Age`, and is a 304 to a request whose `If-None-Match` or `If-Modified-Since` it meets; tags evicted together, and forgotten with their entries; 100 MB in all (`maximumSize`), the oldest going for the new |
 | `HttpLoggingMiddleware` | `UseHttpLogging` | fields not listed logged as "[Redacted]", `Authorization`, `Cookie`, `Set-Cookie` always; no query, no bodies |
 | `HeaderPropagationMiddleware` | `UseHeaderPropagation` | only the fields named go on to the clients a request calls (`HeaderPropagationHandler`) |
@@ -6142,7 +6142,7 @@ SHA-512's and Keccak's compression functions are Sable's over them
 ARMv8.2's SHA512, and its SHA3 for Keccak on Apple's processors only, as
 Neoverse's do them one at a time and the portable code is twice as fast
 there. x86-64 has no instructions for SHA-512 or Keccak; there they are
-`@vectorised`, in the builds for AVX2 (with BMI2) and AVX-512: SHA-512's
+`@vectorized`, in the builds for AVX2 (with BMI2) and AVX-512: SHA-512's
 schedule is worked out two blocks at a time, one in each half of the
 registers, while the first one's rounds wait on each other, the second's
 words kept on the stack for after and zeroed; Keccak's lanes are in the
@@ -6150,7 +6150,7 @@ ordinary registers with BMI's instructions, or each in a register of its own
 with AVX-512's rotations and logic of three. A hash asks for whole blocks
 (`BlockHash.compressByInstructions`, `keccakByInstructions`) and runs the
 portable loop where they were not done. Each follows `Platform.processorHas`
-and the `@vectorised` build, so `SABLE_PORTABLE=1` runs the portable code and
+and the `@vectorized` build, so `SABLE_PORTABLE=1` runs the portable code and
 `SABLE_PORTABLE=avx2` the builds for AVX2, as AES's (below) do. What stays in
 `runtime/crypto.c` is Montgomery's product by MULX, ADCX and ADOX (two chains
 of carries at once, which LLVM has no intrinsic for), eight limbs at a time
@@ -6171,7 +6171,7 @@ GHASH is worked in by PCLMULQDQ, VPCLMULQDQ or PMULL as they come out, eight
 registers' products added up before they are reduced. The runtime keeps
 AES-256 in counter mode for its own random generator alone. ChaCha20 and
 Poly1305 are Sable's too, over `SIMD` alone (`ChaChaStream.sb`,
-`Poly1305.sb`), each message in one call of a `@vectorised` function, so
+`Poly1305.sb`), each message in one call of a `@vectorized` function, so
 that x86-64's builds for AVX2 and AVX-512 have registers of 32 and 64 bytes:
 ChaCha20 in vectors of words, a block a lane, 4 blocks at a time at the
 baseline (SSE2, WebAssembly, the interpreter), 8 on AArch64 and with AVX2,
@@ -6202,7 +6202,7 @@ table is indexed by a secret anywhere.
   `SymmetricKey`'s `==` pass every step through `blackBox`, so that LLVM
   cannot find the loop to be one it may leave early.
 - **`secureZero`** is a call of the runtime's whose memset is kept by an
-  assembly barrier, in the link's optimiser too.
+  assembly barrier, in the link's optimizer too.
 - **Authenticated ciphers** open in one pass: the plaintext is written as its
   tag is worked out, and zeroed, in place too, when the tag is wrong, before
   the error is thrown; a tag of another length is refused unread. Every
@@ -6323,8 +6323,8 @@ other libraries, differ:
   overlap: a close waits for the calls that are on it (none waits for
   anything), since the descriptor's number is the next socket's at once. The
   port is free when `close` returns.
-- *Cancelling* a read, a receive or an accept loses nothing and leaves the
-  socket as it was. A write that throws, cancelled or not, may have sent some
+- *Canceling* a read, a receive or an accept loses nothing and leaves the
+  socket as it was. A write that throws, canceled or not, may have sent some
   of its bytes; a connect that does leaves no socket.
 - *Out of descriptors*, accept waits and asks again, up to a tenth of a
   second apart, rather than throw or spin: no readiness says there are some.
@@ -6339,7 +6339,7 @@ other libraries, differ:
   classified as the IPv4 one it goes to, and is in the networks that one is
   in; NAT64's is global only if its IPv4 one is.
 - *Names* are looked up by getaddrinfo, on threads no task runs on, at most
-  32 at once; one whose task was cancelled or ran out of time is left to end
+  32 at once; one whose task was canceled or ran out of time is left to end
   by itself, and the program's end does not wait for it.
 - *SIGPIPE* is never raised and every descriptor is closed on exec.
 - *WASI.* `wasm32-wasip2`, a component, has wasi:sockets' TCP and UDP, through
@@ -6443,7 +6443,7 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   is done where nobody answers is an argument with no default
   (`UnknownRevocation.Refuse` or `.Accept`): both are wrong for someone, and
   neither should be so unseen. That a certificate is revoked is an error
-  under either, and a check that is cancelled takes nothing. A request has a
+  under either, and a check that is canceled takes nothing. A request has a
   limit of time and of bytes, and a check one of time and of requests. A
   certificate's URLs are somebody else's, so a request for one goes only to
   global addresses (`HttpRequest.onlyGlobalAddresses`: each address is looked
@@ -7038,8 +7038,8 @@ conditional conformance `where T: Equatable, U: Equatable`).
 case's name (a `@flags` enum as the integer it is, any set of its bits read
 back), and a union's case tagged externally (`{"Circle": {"radius":
 1}}`, a case that carries nothing as its bare name) unless the type says
-otherwise; a payload of one unlabelled value is that value, of labelled
-values an object, of several unlabelled ones an array. `@serialize` tunes
+otherwise; a payload of one unlabeled value is that value, of labeled
+values an object, of several unlabeled ones an array. `@serialize` tunes
 it, every option checked where it is written:
 
 ```sable
@@ -7250,7 +7250,7 @@ never reads what it was moved from (#3131):
   program's entry. Values crossing into or out of an actor are Sendable,
   and counted atomically from then on (docs/02 §2.7).
 - Structured concurrency: a task spawned from another is its child — it is
-  cancelled with its parent and keeps it from finishing until it has — and a
+  canceled with its parent and keeps it from finishing until it has — and a
   group's children, and an `async let`'s, are awaited before their scope
   ends, so none outlives it. `Task.detached` is the one escape. (Planned: the
   type system enforcing it too — a child task's handle cannot escape the
@@ -7263,7 +7263,7 @@ never reads what it was moved from (#3131):
   changes the state, then looks again. Parked inside an actor's method, it lets the actor go only once it
   is in the list, so no wake is missed. A park may be cancellable — the
   task's cancellation takes it out of the list and wakes it, and a task
-  cancelled already does not park — which is how a channel's blocked send
+  canceled already does not park — which is how a channel's blocked send
   or receive gives up; and it may be made against a ticket, the list's count
   of wakes, taken before the look at the state: a wake since then ends the
   park at once, so state guarded by a lock rather than an actor (an

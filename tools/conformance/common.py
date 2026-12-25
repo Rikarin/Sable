@@ -17,7 +17,7 @@ def sable():
 
 
 def build(program):
-    """The program built, optimised; the executable's path. It is gone when
+    """The program built, optimized; the executable's path. It is gone when
     the script ends."""
     directory = tempfile.TemporaryDirectory(prefix="sable-conformance-")
     build.kept.append(directory)

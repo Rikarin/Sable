@@ -13,7 +13,7 @@ int shelvesAlive() { return shelves; }
 
 Book::Book() : title_("untitled"), pages_(0) { ++books; }
 Book::Book(const std::string &title, int pages) : title_(title), pages_(pages) { ++books; }
-Book::Book(const Book &other) : title_(other.title_), pages_(other.pages_), colour_(other.colour_), chapters_(other.chapters_) { ++books; }
+Book::Book(const Book &other) : title_(other.title_), pages_(other.pages_), color_(other.color_), chapters_(other.chapters_) { ++books; }
 Book::~Book() { --books; }
 
 std::string Book::title() const { return title_; }

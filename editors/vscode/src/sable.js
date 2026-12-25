@@ -248,7 +248,7 @@ function isPackage(manifest) {
 }
 
 /**
- * The package's name as its manifest declares it, an organisation's
+ * The package's name as its manifest declares it, an organization's
  * (`org/name`) whole.
  * @param {string} root
  * @returns {string | undefined}

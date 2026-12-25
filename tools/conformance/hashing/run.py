@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sable.IO.Hashing against xxHash's sanity vectors and the CRC catalogue.
+"""Sable.IO.Hashing against xxHash's sanity vectors and the CRC catalog.
 
     python3 -I tools/conformance/hashing/run.py <data>
 
@@ -9,8 +9,8 @@ sanity buffer up to 4160 with a seed of zero and another, are asked of the
 library at once and in pieces; those with a secret of their own are skipped,
 as the library, like .NET's, takes a seed alone. The CRCs and Adler-32 are
 held, over the same buffer at each length to 4160 and some longer, to a CRC
-computed here a bit at a time from the catalogue's parameters (Greg Cook's
-CRC RevEng catalogue: CRC-32/ISO-HDLC, CRC-32/ISCSI, CRC-64/ECMA-182 as .NET
+computed here a bit at a time from the catalog's parameters (Greg Cook's
+CRC RevEng catalog: CRC-32/ISO-HDLC, CRC-32/ISCSI, CRC-64/ECMA-182 as .NET
 has it, CRC-64/NVME, CRC-64/XZ), each first checked against its check value; and to
 Python's zlib for CRC-32 and Adler-32."""
 

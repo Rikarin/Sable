@@ -31,8 +31,8 @@ in a suffix saying what kind of thing it is:
     T?              -> T?$optional            the same; an optional class is the reference, null for none
     (A) -> R        -> (A) -> R$closure       $function, $context
     any P           -> any P$existential      box (the value, in an any$box$of$T), type (its metadata), a witness table per protocol
-    M.Holder<T>     -> M.Holder<T>$generic    a struct of unspecialised code's: its fields
-    T, T?, (T, Int) -> SableValue$dynamic     in unspecialised code: $address (where it is), $metadata (its type's)
+    M.Holder<T>     -> M.Holder<T>$generic    a struct of unspecialized code's: its fields
+    T, T?, (T, Int) -> SableValue$dynamic     in unspecialized code: $address (where it is), $metadata (its type's)
     @inline_layout  -> S$inline               $block -> header, length, capacity, fields (the fixed-size ones, packed)
                                               then $varying: the variable-size ones, each where the last ends
     T[k]            -> T[k]                   a C array of k, where the value is (lldb's own)
@@ -52,7 +52,7 @@ The formatters match those names by regular expression, so they work with
 any lldb that runs Python (no recognizer functions needed), and they read
 the runtime's layouts (runtime/*.c) directly.
 
-A value whose type only its metadata knows (#297) — one unspecialised code
+A value whose type only its metadata knows (#297) — one unspecialized code
 holds, what an existential holds — is shown as the type the program has
 under the metadata's name, one of 'sable.debug.types'' members; one of a
 type made at run time, which no DWARF describes, from the metadata's own
@@ -462,7 +462,7 @@ _parameter_cache = {}
 
 
 def _type_arguments(frame):
-    """What each type parameter of an unspecialised frame is, by name: {"T": "Int"}; empty for any other frame."""
+    """What each type parameter of an unspecialized frame is, by name: {"T": "Int"}; empty for any other frame."""
     if frame is None or not frame.IsValid():
         return {}
     function = frame.GetFunction()
@@ -516,7 +516,7 @@ _frame_format = None
 
 
 def frame_name(frame, internal_dict):
-    """A frame's function and its arguments, as '${function.name-with-args}' gives them, with an unspecialised one's type arguments.
+    """A frame's function and its arguments, as '${function.name-with-args}' gives them, with an unspecialized one's type arguments.
 
     From a PDB, lldb names a function by its public symbol, 'sable.Steps.triple':
     it is shown without the 'sable.', as the PDB's own record of it has it.
@@ -536,7 +536,7 @@ def frame_name(frame, internal_dict):
         return written + text[len(symbol):] if written and text.startswith(symbol) else _unprefixed(text)
     shown = _substitute(name, arguments)
     if shown == name:
-        # A function with no type arguments in its name: an initialiser's body, a closure.
+        # A function with no type arguments in its name: an initializer's body, a closure.
         shown = "%s<%s>" % (name.replace("$generic", ""), ", ".join(arguments[n] for n in arguments))
     given = ["%s=%s" % (a.GetName(), _describe(a)[:ARGUMENT_LIMIT]) for a in frame.GetVariables(True, False, False, True)]
     return "%s(%s)" % (shown, ", ".join(given)) if given else shown
@@ -774,7 +774,7 @@ class Elements(object):
             self.marker = "<invalid list at 0x%x: count = %d, capacity = %d>" % (address, count, capacity)
             return
 
-        # Their type, as the DWARF has it; in unspecialised code, as the
+        # Their type, as the DWARF has it; in unspecialized code, as the
         # buffer's metadata does: one made at run time holds the elements',
         # and one the program has is found by its name.
         element = pointer.Dereference().GetChildMemberWithName("elements").GetType().GetPointeeType()
@@ -1413,7 +1413,7 @@ class ClosureProvider(object):
                 body = _object_body(reference)
                 for i in range(body.GetNumChildren()):
                     child = body.GetChildAtIndex(i)
-                    # The header, and what unspecialised code's has for it: the metadata, the tables.
+                    # The header, and what unspecialized code's has for it: the metadata, the tables.
                     if (child.GetName() or "").startswith("$"):
                         continue
                     # One captured by reference lives in a box: shown is what it holds.
@@ -1531,9 +1531,9 @@ class DynamicView(object):
         metadata = raw.GetChildMemberWithName("$metadata").GetValueAsUnsigned(0)
         self.info = info = _type_info(process, metadata)
         if info is None:
-            self.text = "<uninitialised>" if self.address == 0 else "<type not known here>" if metadata == 0 else "<invalid metadata at 0x%x>" % metadata
+            self.text = "<uninitialized>" if self.address == 0 else "<type not known here>" if metadata == 0 else "<invalid metadata at 0x%x>" % metadata
         elif self.address == 0:
-            self.text = "<uninitialised>"
+            self.text = "<uninitialized>"
         elif not _readable(process, self.address, info.size):
             self.text = "<invalid value at 0x%x>" % self.address
         elif (sbtype := _find_type(raw.GetTarget(), info.name)) is not None and sbtype.GetByteSize() == info.size:
@@ -1694,7 +1694,7 @@ def dynamic_summary(valobj, internal_dict):
 
 
 class GenericProvider(object):
-    """A struct of unspecialised code's: its fields, under the name its type has in the frame."""
+    """A struct of unspecialized code's: its fields, under the name its type has in the frame."""
 
     def __init__(self, valobj, internal_dict):
         self.valobj = valobj

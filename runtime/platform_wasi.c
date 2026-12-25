@@ -283,7 +283,7 @@ static bool thread_start(void (*run)(void *argument), void *argument) {
 }
 #else
 // One thread: a mutex is never held by another, and a condition never
-// signalled by one. A wait with a time is a sleep until then; one without
+// signaled by one. A wait with a time is a sleep until then; one without
 // would never end, since no other thread is there to signal it.
 static void mutex_init(PlatformMutex *mutex) {
     mutex->held = 0;
@@ -316,13 +316,13 @@ static bool mutex_looks_free(PlatformMutex *mutex) {
 }
 
 static void condition_init(PlatformCondition *condition) {
-    condition->signalled = 0;
+    condition->signaled = 0;
 }
 
 static void condition_wait(PlatformCondition *condition, PlatformMutex *mutex, int64_t until) {
     (void)mutex;
-    if (condition->signalled) {
-        condition->signalled = 0;
+    if (condition->signaled) {
+        condition->signaled = 0;
         return;
     }
 
@@ -334,11 +334,11 @@ static void condition_wait(PlatformCondition *condition, PlatformMutex *mutex, i
 }
 
 static void condition_signal(PlatformCondition *condition) {
-    condition->signalled = 1;
+    condition->signaled = 1;
 }
 
 static void condition_broadcast(PlatformCondition *condition) {
-    condition->signalled = 1;
+    condition->signaled = 1;
 }
 
 static void mutex_destroy(PlatformMutex *mutex) {

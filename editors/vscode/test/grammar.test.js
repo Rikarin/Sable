@@ -1,7 +1,7 @@
 // @ts-check
 // The grammar, run by the same TextMate engine VS Code runs: each line of
-// a sample is tokenised, and what a token's scopes should include is checked.
-// Then every .sb file in the repository is tokenised, to show that none
+// a sample is tokenized, and what a token's scopes should include is checked.
+// Then every .sb file in the repository is tokenized, to show that none
 // throws the engine off (an unclosed string swallowing the rest of a file).
 "use strict";
 
@@ -42,7 +42,7 @@ async function load() {
  * @param {import("vscode-textmate").IGrammar} grammar
  * @param {string} text
  */
-function tokenise(grammar, text) {
+function tokenize(grammar, text) {
   let stack = textmate.INITIAL;
   /** @type {{ text: string, scopes: string[], line: number }[]} */
   const tokens = [];
@@ -118,7 +118,7 @@ async function main() {
   const grammar = await load();
   let failures = 0;
   for (const [line, text, scope] of EXPECTATIONS) {
-    const { tokens } = tokenise(grammar, line);
+    const { tokens } = tokenize(grammar, line);
     const token = tokens.find((t) => t.text === text);
     if (!token || !token.scopes.includes(scope)) {
       failures++;
@@ -129,7 +129,7 @@ async function main() {
 
   // A multi-line string closes, and what follows is code again.
   {
-    const { tokens } = tokenise(grammar, 'let page = """\n    <p>\\(title)</p>\n    """\nlet after = 1');
+    const { tokens } = tokenize(grammar, 'let page = """\n    <p>\\(title)</p>\n    """\nlet after = 1');
     const after = tokens.find((t) => t.text === "after");
     if (!after?.scopes.includes("variable.other.declaration.sable")) {
       failures++;
@@ -142,7 +142,7 @@ async function main() {
   const repository = path.join(root, "..", "..");
   let files = 0;
   for (const file of walk(repository)) {
-    const { stack } = tokenise(grammar, fs.readFileSync(file, "utf8"));
+    const { stack } = tokenize(grammar, fs.readFileSync(file, "utf8"));
     files++;
     if (stack.depth > 1 && !/negative|corpus|fuzz|tests[\\/]compiler[\\/]/.test(file)) {
       failures++;
@@ -150,7 +150,7 @@ async function main() {
     }
   }
 
-  console.log(`${EXPECTATIONS.length + 1} expectations, ${files} files tokenised, ${failures} failures`);
+  console.log(`${EXPECTATIONS.length + 1} expectations, ${files} files tokenized, ${failures} failures`);
   process.exitCode = failures === 0 ? 0 : 1;
 }
 

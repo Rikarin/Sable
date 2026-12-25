@@ -267,8 +267,8 @@ Make `library/<name>/<name>.sb`, a module with a `@bench` function that takes a
 `Bencher`, makes its input, and gives `iterate` a body that takes some tens of
 milliseconds and returns a line that depends on all its work, which `check` is
 given. Sizes are `@bench(arguments:)`, not copies. A body that does the same to
-the same input many times over puts a `blackBox` in its loop, or the optimiser
-may do it once. Each folder is built as a program of its own: what the optimiser
+the same input many times over puts a `blackBox` in its loop, or the optimizer
+may do it once. Each folder is built as a program of its own: what the optimizer
 inlines depends on what else there is. So that several can be built as one all
 the same (`sable bench benchmarks/library`), a module has a name of its own.
 

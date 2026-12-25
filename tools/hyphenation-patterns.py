@@ -5,7 +5,7 @@
 
 The directory (default tools/hyphenation/) holds, for each language that
 ships, its patterns and exceptions as hyph-utf8 publishes them as text, and
-the TeX file they are made from, which says their licence, fetched by hand
+the TeX file they are made from, which says their license, fetched by hand
 once, never at build time, from
 
     https://raw.githubusercontent.com/hyphenation/tex-hyphen/master/hyph-utf8/tex/generic/hyph-utf8/patterns/txt/hyph-<tag>.pat.txt
@@ -17,18 +17,18 @@ file's SHA-256 is checked against LANGUAGES below, so the tables are what
 these files make.
 
 The languages, and why each may ship (#1104): a language's patterns are
-added only once their licence has been read and allows it, and is written
+added only once their license has been read and allows it, and is written
 here and, with the copyright notice it asks to be kept, above its tables.
 
 - en-US: hyph-en-us, Gerard D.C. Kuiken's ushyphmax.tex (2005-05-30),
   Liang's and Knuth's patterns of plain TeX's hyphen.tex with Kuiken's
   from the TUGboat hyphenation exception log, 4938 patterns and 14
-  exceptions. Licence (its header): "Copying and distribution of this
+  exceptions. License (its header): "Copying and distribution of this
   file, with or without modification, are permitted in any medium without
   royalty provided the copyright notice and this notice are preserved."
   Its hyphenmins for typesetting: 2 letters before a hyphen, 3 after.
 
-No other language ships: the rest are under licences not yet read one by
+No other language ships: the rest are under licenses not yet read one by
 one (some LPPL, some GPL or LGPL, by Anbu#118's account), and each would be
 30 to 100 kB more of Sable.Text, in the program that hyphenates only.
 
@@ -78,7 +78,7 @@ def checked(directory, stem, kind, digest):
 
 
 def header_comment(tex):
-    """The licence and copyright lines of the TeX file's header, as '//' lines."""
+    """The license and copyright lines of the TeX file's header, as '//' lines."""
     lines = []
     for line in tex.split("\n"):
         if not line.startswith("%"):
@@ -163,7 +163,7 @@ def language_tables(directory, tag, name, stem, before, after, digests):
     return "\n".join([
         f"// ---- {tag}: {stem} of hyph-utf8, {len(patterns)} patterns, {len(exceptions)} exceptions ----",
         "//",
-        "// The header of the file these are made from, its copyright and licence:",
+        "// The header of the file these are made from, its copyright and license:",
         "//",
         notice,
         "",

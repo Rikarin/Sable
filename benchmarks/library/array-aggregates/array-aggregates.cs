@@ -1,6 +1,6 @@
 using System.Linq;
 
-// Port of array-aggregates.sb: LINQ's Sum, Min and Max, which are vectorised over arrays.
+// Port of array-aggregates.sb: LINQ's Sum, Min and Max, which are vectorized over arrays.
 [Benchmark("library/array-aggregates")]
 static class LibraryArrayAggregates {
     static long Work(int[] words, long[] longs, byte[] bytes, int rounds) {

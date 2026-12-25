@@ -147,7 +147,7 @@ API int SableLlvmThinLink(const char *const *inputs, int inputCount, const char 
   return 0;
 }
 
-// lld: 'args[0]' names the flavour (lld-link, ld.lld, ld64.lld, wasm-ld). What
+// lld: 'args[0]' names the flavor (lld-link, ld.lld, ld64.lld, wasm-ld). What
 // it says is in 'output'. 'again' is whether it can be called another time:
 // not after a fatal error, which lld leaves by CrashRecoveryContext. That is
 // enabled for the link alone, as its handlers would take the program's own

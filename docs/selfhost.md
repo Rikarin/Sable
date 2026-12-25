@@ -7,7 +7,7 @@ compiler in Sable, and `src/` was deleted after it (step 4 of "Switching to
 the compiler in Sable", below).
 
 This file is now mostly the port's history: the seams it was compared at,
-how it was compared, what the C# leant on .NET for and what Sable has for
+how it was compared, what the C# leaned on .NET for and what Sable has for
 each. Its paths under `src/`, its C# test names and the comparison tools it
 names (`tools/selfhost/compare.py` and the rest) are the C#'s, at tag
 v0.9.3, where they can be read; so are the C# files the comments in
@@ -163,7 +163,7 @@ master brought that other parts of the port have still to take:
 - `--deny-warnings`, `debug --gdb`, `bindgen --import`, `toolchain
   default`, `test --cases-scale` and the Android targets are in the C#'s
   usages and not the port's (66);
-- an unoptimised `-g` build on Windows writes the library's files under
+- an unoptimized `-g` build on Windows writes the library's files under
   `$SABLE_HOME/sources/` for the PDB (34); `--emit llvm-ir` lacks
   `sable_panic_catch`'s declaration and the lifetimes of scratch slots
   (14); `--each-pass` lacks the `borrow-captures` pass (2);
@@ -293,7 +293,7 @@ hash by identity here.
 The SIL model, its printer, the verifier, SilGen whole (`SilGen*.sb`, by
 the C#'s partial files: types, globals, functions, statements,
 expressions, calls, closures, errors, generators, tasks and actors,
-witness tables, reabstraction, unspecialised generics and their shapes,
+witness tables, reabstraction, unspecialized generics and their shapes,
 templates, reflection, SIMD) and every pass `-O0` runs are ported
 (`compiler/src`, module `Compiler.SIL`). The port answers
 `sable dump sil <file> [--each-pass]` as the C# driver does: the program
@@ -364,14 +364,14 @@ libc or .NET; and a child's inherited output is a pipe the interpreter
 copies to the program's, as the C#'s pumps copy it. `net_send_file` and
 `net_adopt` say unsupported, as the C#'s do.
 
--O1 and above: the optimising passes are ported, each from its C# file
-(`Specialise.sb`, `Devirtualise.sb` with SpeculativeDevirtualise,
-`Inliner.sb`, `InlineClosures.sb`, `Simplify.sb`, `SpecialiseClosures.sb`,
+-O1 and above: the optimizing passes are ported, each from its C# file
+(`Specialize.sb`, `Devirtualize.sb` with SpeculativeDevirtualize,
+`Inliner.sb`, `InlineClosures.sb`, `Simplify.sb`, `SpecializeClosures.sb`,
 `SplitSlots.sb`, `ExpandViews.sb`, `ExplodeArguments.sb`,
 `CanonicalLoops.sb`, `VersionLoops.sb`, `ProveNoOverflow.sb`), and
 `SilPassManager.forLevel` gives the C#'s list for each opt-level; `dump
-sil` and `dump ir` take `-O<level>`, and lower for an optimised build
-above `-O0`. At `-O1` and `-O2`, in the specialised generics mode, every
+sil` and `dump ir` take `-O<level>`, and lower for an optimized build
+above `-O0`. At `-O1` and `-O2`, in the specialized generics mode, every
 program of `tests/corpus`, `tests/programs` and `examples` gives the C#'s
 SIL after each pass and its IR, `examples/08-traceroute.sb`'s error
 included (neither compiled it then). `examples/10-chat.sb` and
@@ -395,16 +395,16 @@ ends, and the port prints that. The C# is left as it is.
 `CallProfile.cs` is ported (`CallProfile.sb`: InstrumentProfile,
 UseProfile and the profile's text) and `Pipeline.compile` takes a
 profile's pass; the port's `sable build` refuses `--profile-generate` and
-`--profile-use` still, with optimised builds, so it is not run or compared
+`--profile-use` still, with optimized builds, so it is not run or compared
 yet.
 
 Both generics modes: over the 50 programs of `examples`, `tests/corpus`
 and `tests/programs` (every file a program or not), `sil --each-pass` and
-`ir` at `-O0` give the C#'s output in the specialised and the
-unspecialised mode, 100 of 100 each.
-At `-O1` and above the unspecialised mode is not yet held to the C# over
+`ir` at `-O0` give the C#'s output in the specialized and the
+unspecialized mode, 100 of 100 each.
+At `-O1` and above the unspecialized mode is not yet held to the C# over
 the whole corpus; the C# driver itself fails on `examples/09-todo-api.sb`
-unspecialised at `-O2` and `-Os` ("a value of type () live across an
+unspecialized at `-O2` and `-Os` ("a value of type () live across an
 await in Sable.Web.AppCore.respond$resume", in AsyncLowering).
 
 ### Step 4: LLVM IR
@@ -413,7 +413,7 @@ await in Sable.Web.AppCore.respond$resume", in AsyncLowering).
 (module `Compiler.CodeGen`): the module's text (`LlvmEmitter.sb`), types,
 value witnesses and metadata (`LlvmEmitterWitnesses.sb`, `…Layout.sb`,
 `…Metadata.sb`), the C calling conventions (`…CAbi.sb`), SIMD, inline
-arrays, `@vectorised` functions, hot reload and plugins' starts, and a
+arrays, `@vectorized` functions, hot reload and plugins' starts, and a
 function's code in `FunctionEmitter*.sb` (the C#'s nested FunctionEmitter,
 top level here: its instructions, builtins and numeric operations by part
 of the C# file). `LlvmLifetimes.sb` scans the function's text where the C#
@@ -471,7 +471,7 @@ carries the runtime's C, `runtime/browser/*.mjs`, `sable_lldb.py` and
 and options into the build cache (`$SABLE_HOME/cache/<key>/`, shared with
 nothing the C# writes: the keys carry the compiler's identity), and the
 program's IR compiled and linked with it by clang, as on the C#'s
-optimised path. The macOS, Linux, WASI and browser branches are ported
+optimized path. The macOS, Linux, WASI and browser branches are ported
 but have been run only on Windows so far.
 
 `sable build <file.sb>` and `sable run <file.sb> [-- <arguments>]`
@@ -582,7 +582,7 @@ a host built with `--plugin-host --shared` and its plugins built with
 `--emit plugin --shared`, at `-O0` and `-O2` (loading, calling, unloading,
 a plugin built against another interface refused), and a hot host whose
 patch is built with `--emit patch` and loaded while it runs: 3 of 3 agree,
-with `SABLE_GENERICS=unspecialised` too. `sable run --hot` was run by
+with `SABLE_GENERICS=unspecialized` too. `sable run --hot` was run by
 hand (a program printing a value, edited while it ran): both drivers
 rebuilt and loaded the patch and printed the new value; it is not in a
 script, since its outcome hangs on when the edit lands.
@@ -610,7 +610,7 @@ case serving a registry over loopback HTTP with the compiler under test;
 stdout, stderr and exit status compared after each step, then every file
 the case, the registries and `$SABLE_HOME`'s package cache and credentials
 hold, byte for byte, with only the directories, the port, times, keys,
-signatures and tokens normalised), on Windows x86_64: 7 of 8 cases (102
+signatures and tokens normalized), on Windows x86_64: 7 of 8 cases (102
 commands) agree: `sable new` and `init` (the scaffolds byte for byte,
 names made from directories, joining a `workspace.sb` written one member
 to a line or on one line, an empty one, a computed one, a `sable.toml`
@@ -674,12 +674,12 @@ the C#: 383, 14.5 s). The library's files are loaded once a process for
 each module and options and shared by its compilations. A library unit
 writes its interface (`.sbi`, `LibraryInterface.sb`), and a dependency
 its symbols, beside its archive; a build reuses a dependency's from its
-symbols after the standard library's, the unspecialised build takes the
-generics compiled once from the `.sbi`, the optimised one links their
+symbols after the standard library's, the unspecialized build takes the
+generics compiled once from the `.sbi`, the optimized one links their
 inlinable SIL (`linkInlinable`), and a clean build marks the library as
 checked (`LibraryCheck.markChecked`); the library's bodies are checked
 with the program's. For a package with a git dependency, debug and
-release, specialised and not, the `.sbi` files hold what the C#'s hold
+release, specialized and not, the `.sbi` files hold what the C#'s hold
 (their SIL is compressed by Sable.IO's Brotli, so its bytes differ; with
 Google's at the same quality they are the same bytes), the `.symbols`
 are the same bytes, and each unit's IR and the program are the C#'s.
@@ -810,7 +810,7 @@ it), `sable diag` (`DiagCommand.cs`,
 `DiagnosticsClient.cs`: `DiagCommand.sb`), `sable dump interface`
 (`LibraryInterface.cs` and `SymbolInterface.cs`'s binary form:
 `InterfaceDump.sb`, `SymbolText.sb`), `sable dump diagnostics`, and the
-global options' colours and JSON (`ConsoleOutput.cs`: `ConsoleOutput.sb`,
+global options' colors and JSON (`ConsoleOutput.cs`: `ConsoleOutput.sb`,
 put in place by `GlobalOptions.sb`) are ported too:
 
 ```
@@ -837,9 +837,9 @@ each module's interface with both. Where it stands, on Windows x86_64:
   resident memory, which moves between the two asking); `diag dump` of it
   writes the same file but for the time and the memory.
 - `dump interface`: every module of lib/ (`compare.py interface --jobs
-  12`): specialised, 51 of 51 identical. Unspecialised (not the default),
+  12`): specialized, 51 of 51 identical. Unspecialized (not the default),
   8 of 51; the other 43 differ in their SIL alone, where SilGen's
-  unspecialised mode is not held to the C# whole yet (step 3): a task's
+  unspecialized mode is not held to the C# whole yet (step 3): a task's
   deinit in a generic, and witnesses the port does not lower. Their
   headers and symbol sections are the C#'s (looked at in Sable.Caching
   and Sable.Validation).
@@ -848,7 +848,7 @@ each module's interface with both. Where it stands, on Windows x86_64:
   identical.
 - the global options: `-q`, `--quiet`, `-v`, `--color always|never`,
   `--color=always`, `--message-format json`, `--message-format=json`,
-  `-j 4`, `-j4`, `--offline` and colour with JSON, before and after the
+  `-j 4`, `-j4`, `--offline` and color with JSON, before and after the
   command, on `build` (a good file and a bad one), `fmt --check`, `lint`
   and `explain`, and seven bad options: 151 cases, two differing: `-v
   build` names a different clang command, the port building the file
@@ -994,7 +994,7 @@ package, a build that reuses a unit and one that reuses everything) and
 `sable test` of the package could not be compared then: the port's check
 of Sable.Testing failed on `WeakKeyDictionary` (S3009, `===` on `Key?`);
 nor, for that reason, `--cases-scale` and the run's header. It checks
-clean now; they have not been compared since. A file built optimised (`sable build <file>`, the default
+clean now; they have not been compared since. A file built optimized (`sable build <file>`, the default
 -O2) now says the compiler's warnings, as the C#'s does; a build that
 fails, a package compiled whole (`IncrementalBuild.whole`) included, says
 them before its errors, as the C#'s does
@@ -1060,7 +1060,7 @@ Sable.IO.Archives' tar), `--history`'s stamp and `--emit sil|asm`
 `Syntax/TokenDictionary.sb`) builds the `@fuzz` targets as a library
 (`TestHarness.writeFuzz`) with libFuzzer and the sanitizers, and `sable
 test` runs the inputs it kept (`FuzzReplays`). `sable bench
---vectorize-report` compiles the harness and says what LLVM's vectoriser
+--vectorize-report` compiles the harness and says what LLVM's vectorizer
 made of it, as `sable test`'s does. Fuzzing itself runs on Linux and macOS only, as the C#'s does,
 and was compared on Windows only as far as it goes there.
 
@@ -1082,7 +1082,7 @@ Where it stands, on Windows x86_64 (`tools/selfhost/cmdcmp.py`: each
 scenario's commands run by the C# driver and by the port in the same fresh
 directory, with `SABLE_HOME` a fresh directory too, standard output,
 standard error, exit status and the files left compared, temporary names
-normalised): 19 scenarios of 109 commands — `--help`, `help` and `-h` of
+normalized): 19 scenarios of 109 commands — `--help`, `help` and `-h` of
 each command; the REPL given entries on standard input (values,
 declarations, entries over several lines, `:type`, `:reset`, `:help`,
 imports, errors, traps, the depth limit), the end of input, bad usages,
@@ -1204,8 +1204,8 @@ when it is not, a pull request warns).
 
 A release is built the same way, each stage with `--release`
 (`bootstrap.py stages --release`, release.yml, #705): stage 2, built
-by stage 1, both optimised, is the compiler shipped, and stage 3, built
-optimised by stage 2, must be the same program, so that an optimisation
+by stage 1, both optimized, is the compiler shipped, and stage 3, built
+optimized by stage 2, must be the same program, so that an optimization
 that miscompiles the compiler fails the release instead of shipping; a
 slice of the tests runs on stage 2 before it is packaged. Once the
 release is published, release.yml's `pin` job opens a pull request moving
@@ -1349,7 +1349,7 @@ The last C# release is 0.9.3. Then:
      `ImplicitUsings` from it, so they move into that project (the
      concurrency project sets its own). `.editorconfig`'s
      C# rules stay, for the .NET ports of the benchmarks. (The rest of it,
-     `TreatWarningsAsErrors`, `InvariantGlobalization` and the analysers,
+     `TreatWarningsAsErrors`, `InvariantGlobalization` and the analyzers,
      was the compiler's, and goes.)
    - [x] `tests/Sable.{Syntax,Symbols,SIL,CodeGen,LanguageServer}.Tests`,
      once tag v0.9.3 exists and every test they hold that
@@ -1361,7 +1361,7 @@ The last C# release is 0.9.3. Then:
      `SyntaxKindNumbers.g.sb` written again; AGENTS.md and
      CONTRIBUTING.md). `tools/affected-tests.py` runs the `--check` too for
      a change to the syntax's sources.
-   - [x] `tools/Sable.Visualiser` (the tree as HTML or text): dropped;
+   - [x] `tools/Sable.Visualizer` (the tree as HTML or text): dropped;
      `sable dump tree` shows a tree.
    - [x] `tools/lowering-probe` (each type error and each construct
      lowering refuses, in tests/corpus and examples): dropped;
@@ -1434,7 +1434,7 @@ The last C# release is 0.9.3. Then:
      artifact names. Not through stage 1 before then: stage 1 by 0.9.3 is a
      dev build, and its release build of the port took about an hour on
      Linux where the C#'s takes ten minutes; nor by 0.9.3 directly at -O3,
-     as the C#'s optimiser has bugs fixed only in the port
+     as the C#'s optimizer has bugs fixed only in the port
      (CanonicalLoops, 28a7c42c). Until then the C# builds it, and
      `FormatWriter.alignArrows` in
      `compiler/src/Syntax/SyntaxFormatter.sb` (the `shifts` array, about
@@ -1454,13 +1454,13 @@ The last C# release is 0.9.3. Then:
      them), "Symbols against the library's interface" (becomes
      `tests/compiler/symbols` on the port with
      `SABLE_LIBRARY_SYMBOLS=interface`) and "Timing tests" go;
-     "Vectorised library code" and "formatted" run the port. Done: the job
+     "Vectorized library code" and "formatted" run the port. Done: the job
      waits for the selfhost job and downloads its OS's port; "Symbols
      against the library's interface" runs `tests/compiler/symbols` on
      Linux x64.
    - [x] ci.yml `library-tests` (added): the library's own tests,
      `sable test tests/lib/<Module>` for each module of `lib/package.sb`
-     in the modes (default, `SABLE_GENERICS=unspecialised`; the shared
+     in the modes (default, `SABLE_GENERICS=unspecialized`; the shared
      check is on in every `sable test`, #652), and its doc examples, on
      the port on Linux, macOS and Windows, by `tools/library-tests.py` in shards weighed by
      `tools/ci/library-test-weights.txt`. It holds the C#
@@ -1588,7 +1588,7 @@ are ported, and 4 are dropped. The C# tests are read as of tag v0.9.3
 | C# test | Now |
 | --- | --- |
 | AsyncTests.SleepingTasksSleepTogether | Dropped: a time told by the clock. That sleepers wake in the order of their deadlines, together, is `sleepersWakeInTheOrderOfTheirDeadlines` and `sleepersOfOneDeadlineWakeInTheOrderTheyBegan` of `tests/lib/Sable.Concurrency/TestClockTests.sb` |
-| AsyncTests.AConstrainedExtensionsInitialiserSettlesItsType | Held: `codegen/async-tests.sb`, `overloads-do-not-stand-in-for-defaults` |
+| AsyncTests.AConstrainedExtensionsInitializerSettlesItsType | Held: `codegen/async-tests.sb`, `overloads-do-not-stand-in-for-defaults` |
 | BenchRunnerTests.ComparedWithACommit | Ported: `cli/bench-runner-tests.sb`, `a-commits-benchmarks-are-compared-with-these` |
 | BrowserTests.AnImportNoPageGivesStopsTheProgram | Ported: `cli/browser-tests.sb`, `an-import-no-page-gives-stops-the-program` |
 | FuzzCommandTests.ATargetTakesArbitraryValuesAndAMutator | Ported: `cli/fuzz-command-tests.sb`, `a-target-of-values-is-a-target` and `a-target-of-values-is-called-with-what-the-bytes-choose`. What a mutator may be is `codegen/test-attribute-tests.sb`, `what-a-fuzz-target-may-be`; that it runs, fuzz.yml's targets of `compiler/fuzz` |
@@ -1680,7 +1680,7 @@ What was to be done after the deletion, each in its issue, and is:
    clean, `#embed` included, and `sable test compiler/src <a file of
    module Compiler.Syntax>` ran its `@test` of `ErrorCode.of` and passed,
    in 6.5 minutes on Windows (the whole compiler built for the tests,
-   unoptimised). Not tried with the port. A job (or a selfhost-tests
+   unoptimized). Not tried with the port. A job (or a selfhost-tests
    shard) of its own.
 2. **Give the runner what the multi-step and file cases lack**, then
    move them as cases: `before:` (commands run first in the case's
@@ -1693,7 +1693,7 @@ What was to be done after the deletion, each in its issue, and is:
    drive a program in the background, and `sable dump ir --after-llvm`
    shows the IR after clang's passes, which item 5 no longer drops; the
    frame sizes of SlotLifetimesTests are read from the assembly clang
-   writes of the optimised IR (a `$ clang` step), and the backtraces,
+   writes of the optimized IR (a `$ clang` step), and the backtraces,
    with their addresses, through `stderr: grep -o`. The runner's own
    steps and views are cases of `tests/compiler/cli/runner-tests.sb`.
 3. **Keep as cases, newly written** what guards the library's interface
@@ -1726,7 +1726,7 @@ What was to be done after the deletion, each in its issue, and is:
    `compiler/tests/Syntax/`.
 5. **Drop**: timing and throughput (no test may depend on the clock),
    harness internals (the port's harness is tested by its output),
-   interpreter and SABLE_STATS counters, red-node identity, the C# lint plugins and the visualiser (gone). The debugger
+   interpreter and SABLE_STATS counters, red-node identity, the C# lint plugins and the visualizer (gone). The debugger
    tests (DebuggerTests, GdbTests) are not dropped: they become
    `requires: lldb` (or `gdb`) cases where what they check is a command's
    output (the test job installs lldb; `cli/gdb-scripts-tests.sb` is one
@@ -1777,7 +1777,7 @@ tag's commit, are in the job's artifact, and are committed by hand.
 
 CI tests the port as `sable build --release` builds it in `compiler/` (-O3,
 ThinLTO; `.github/actions/build-port`'s default profile): its dev build,
-unoptimised and checked, took 3 to 8 times the C# driver's time on the
+unoptimized and checked, took 3 to 8 times the C# driver's time on the
 tests. Every job that runs the compiler (ci.yml's tests, the nightly
 `compiler-tests.yml`, coverage, fuzz, the benchmarks) takes that build. The
 dev build, which adds the checks (exclusivity, ARC, the SIL verifier after
@@ -1840,7 +1840,7 @@ its Linux (ubuntu-24.04, x86_64) and macOS (macos-15, arm64) runners: the
 release port at 93233b2, the C# release 0.9.3 on its tag (6f059df). Its
 rows are in `history.tsv`. Time and memory are the port's over the C#'s.
 The `check-*` rows are of different libraries (today's for the port,
-v0.9.3's for the C#, which is smaller), so they favour the C#; the
+v0.9.3's for the C#, which is smaller), so they favor the C#; the
 others are the same programs.
 
 | Measure | Linux: C# | Linux: port | time | memory | macOS: C# | macOS: port | time | memory |
@@ -2033,7 +2033,7 @@ summed):
 | forward-copies (twice) | 25.5 / 29.4 s | verify (after the passes) | 16.8 / 16.7 s |
 | version-loops | 26.5 / 29.1 s | inline | 10.3 / 9.9 s |
 | promote-slots | 27.6 / 27.3 s | take-payloads | 8.3 / 9.3 s |
-| specialise-closures | 27.6 / 24.9 s | borrow-lets | 8.2 / 7.7 s |
+| specialize-closures | 27.6 / 24.9 s | borrow-lets | 8.2 / 7.7 s |
 | borrow-loads (twice) | 21.3 / 21.1 s | borrow-held | 6.5 / 7.6 s |
 | | | borrow-walks, canonical-loops, borrow-fields | 5–8 s each |
 
@@ -2056,7 +2056,7 @@ them (45%), emit 29 s and clang 139 s.
 #### The three hot spots
 
 1. **The SIL passes, 34–38% of the build, on one thread.** Every unit is
-   lowered, verified, optimised and emitted in turn in one loop
+   lowered, verified, optimized and emitted in turn in one loop
    (compiler/src/Driver/Build/IncrementalBuild.sb:1218, `lower` at :1230):
    sil + verify + passes + emit are 404–413 s on one core while 23 more wait.
    Within them Simplify is the heaviest pass, and in an `-Os` library unit
@@ -2064,7 +2064,7 @@ them (45%), emit 29 s and clang 139 s.
    thirteen of its rewrites over a function again after any one of them
    changed it, and `directCalls` and `directWitnesses` build the
    function's uses and dominators again on each run (Simplify.sb:84, 95,
-   147, 157). *Ideas:* lower and optimise the units on `-j` threads, as
+   147, 157). *Ideas:* lower and optimize the units on `-j` threads, as
    their bodies are independent once bound (the library units first, whose
    interfaces the rest read); and make Simplify a worklist that runs again
    only the rewrites the last change can enable, and skips a function no
@@ -2109,10 +2109,10 @@ them (45%), emit 29 s and clang 139 s.
    unit's bitcode, `-O3` again, in one process
    (compiler/src/CodeGen/NativeObjects.sb:178, its cache at :192 helps only
    a later build). Its input is 567 MB of IR, which each of the units
-   inflates by specialising again the generics it uses that another unit
-   has specialised too (about 14% more IR than one unit, #703's lead; the
+   inflates by specializing again the generics it uses that another unit
+   has specialized too (about 14% more IR than one unit, #703's lead; the
    units were cut at 2 MB of source, and are at 1 MB since #927).
-   *Idea:* emit each specialisation in one unit, `linkonce_odr`, and
+   *Idea:* emit each specialization in one unit, `linkonce_odr`, and
    declare it in the others, so that neither clang nor the link compiles it
    twice; and check how many threads the backend takes (lld-link's
    `/opt:lldltojobs`; the tree's processor time suggests about four on
@@ -2127,15 +2127,15 @@ of a warm one that keeps their files.
 
 A sampling profile of a release build of `compiler/` at ffbb5d5e (a
 sampler suspending the main thread every 20 ms and walking its stack with
-dbghelp, on a `release(debug: true)` build, symbolised with
+dbghelp, on a `release(debug: true)` build, symbolized with
 `llvm-symbolizer`) put 18% of the compiler's own samples under
 `Uses.init`, the table of each value's users that forward-copies,
-specialise-closures, borrow-fields, take-payloads and others make again
+specialize-closures, borrow-fields, take-payloads and others make again
 and again, half of it in making a set for every instruction; 7% in
 `SilBlock.successors`, an array made each time a pass asked whether one
 block branches to another; and 6% in borrow-fields' summary, which went
 over every function of a unit until a turn changed nothing. Four fixes:
-`Uses` finds an operand used twice among the few before it; specialise-
+`Uses` finds an operand used twice among the few before it; specialize-
 closures makes a function's tracers (each one a `Uses`) once for all its
 calls, not twice for each call; `SilBlock.branchesTo(_:)` reads the
 terminator; and the summary is a worklist.
@@ -2147,7 +2147,7 @@ processor time, round 1 / round 2:
 
 | | before | after |
 |---|---:|---:|
-| pass: specialise-closures | 32.7 / 27.6 s | 4.1 / 3.6 s |
+| pass: specialize-closures | 32.7 / 27.6 s | 4.1 / 3.6 s |
 | pass: forward-copies | 34.3 / 26.2 s | 21.5 / 19.9 s |
 | pass: reuse-memory | 16.8 / 15.8 s | 8.1 / 6.8 s |
 | pass: take-payloads | 13.2 / 10.0 s | 7.8 / 6.6 s |
@@ -2225,7 +2225,7 @@ thread, as the C#'s did (its GetAllDiagnosticsByFile was serial too).
 Where the time went before, by a sampling profile of a warm check (the
 Visual Studio collector, `VSDiagnostics start /attach`, 1 kHz, no
 elevation needed, on a `release(debug: true)` build of the same source,
-symbolised with `llvm-symbolizer` against its PDB; 153,000 samples):
+symbolized with `llvm-symbolizer` against its PDB; 153,000 samples):
 
 1. **The `unused_import` lint, 20%.** `UnusedImportLint.namesFrom` walked
    every member of every type of every module, asking each for the file

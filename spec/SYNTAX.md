@@ -137,7 +137,7 @@ public abstract class Shape { }     // cannot be instantiated
 ```
 
 `open` is required for cross-module subclassing and cross-module method
-overriding — without it the compiler may devirtualise.
+overriding — without it the compiler may devirtualize.
 
 ---
 
@@ -316,7 +316,7 @@ T[..64]             // room for 64 inline, growing and shrinking within it
 T[:]                // slice view
 [K: V]              // dictionary (Dictionary<K, V>, K: Hashable), in insertion order
 (A, B, C)           // tuple
-(label: A, b: B)    // labelled tuple
+(label: A, b: B)    // labeled tuple
 (A, B) -> C         // function type
 (A) throws(E) -> C  // throwing function type
 async (A) -> C      // async function type
@@ -357,7 +357,7 @@ alias Id<T>   = U64                            // generic alias (phantom)
 public alias Result<T> = Outcome<T, AppError>  // partial application
 ```
 
-A generic alias named bare where an initialiser of it is called infers its
+A generic alias named bare where an initializer of it is called infers its
 parameters, as a generic type does: `GzipReader(file)` is a
 `DecompressingReader<GzipDecoder, FileHandle>` for `alias GzipReader<R: Reader> =
 DecompressingReader<GzipDecoder, R>` and a `file: FileHandle`.
@@ -395,7 +395,7 @@ fn greet(name: String) { print("hello, \(name)") }     // -> Void implied
 
 fn single(x: Int) -> Int => x * 2                      // expression body
 
-fn divmod(a: Int, b: Int) -> (q: Int, r: Int) {        // labelled tuple return
+fn divmod(a: Int, b: Int) -> (q: Int, r: Int) {        // labeled tuple return
     return (q: a / b, r: a % b)
 }
 ```
@@ -438,8 +438,8 @@ written, so the names it uses are the declaration's; its generic parameters
 are what that call gives them. `fn count<E>(_ q: Deque<E> = Deque<E>())`
 called as `count()` on F64s makes a `Deque<F64>`, as does a stored field's
 initial value, `var q: Deque<E> = Deque<E>()`, left off an `S<F64>`'s
-memberwise initialiser. It is worked out by the caller, before the member has
-its `self`, so a member's, an initialiser's and a subscript's name neither
+memberwise initializer. It is worked out by the caller, before the member has
+its `self`, so a member's, an initializer's and a subscript's name neither
 `self` nor an instance member, in a closure in it either (S3019); a type's
 static members and the module's names they do. One that depends on the instance
 is an optional parameter the body fills in, or an overload without it. A local
@@ -655,7 +655,7 @@ with `c()`; passed on to another `@autoclosure` parameter it is called there,
 `assert(c())`, which makes a new closure that calls it only when asked
 (writing `assert(c)` is S3516).
 
-An optimised build inlines the closure where the callee, inlined, calls it,
+An optimized build inlines the closure where the callee, inlined, calls it,
 and takes its context apart: what is left is the expression, where it is
 asked for, with nothing allocated. Where the callee never asks, nothing is
 left at all.
@@ -789,7 +789,7 @@ a `T: P` of its own does: `f(_ x: some P)` comes before `f<T>(_ x: T)`, after
 `g(_ x: Int?)` rather than `g(_ x: Int)`, and beside `g(_ x: String?)`
 ambiguous.
 
-These rules choose of functions, methods, initialisers, subscripts and
+These rules choose of functions, methods, initializers, subscripts and
 operators alike, prefix and postfix ones too: of a `-` in an `extension Box
 where T: FloatingPoint` and one in an `extension Box where T == F64`, `-b` of a
 `Box<F64>` is the second.
@@ -857,13 +857,13 @@ members on their own lines need no separator. The same holds for union and
 enum cases.
 
 - `mutating` is required on methods that modify `self`.
-- Structs get a memberwise initialiser unless they declare their own `init`.
+- Structs get a memberwise initializer unless they declare their own `init`.
   One whose fields all have initial values, or that has none, is made with
   `S()`, and so meets a protocol's `init()`.
-- An initialiser may be generic, `async`, and throw as a function does:
+- An initializer may be generic, `async`, and throw as a function does:
   `init(_ text: String) throws(ParseError)`, bare `throws`, or `rethrows`. A
   call to one is written with `try`, and a protocol's `init` requirement may
-  throw, met by a conformer's initialiser that throws that or nothing. One
+  throw, met by a conformer's initializer that throws that or nothing. One
   that throws part way through made nothing: the fields it had set are
   destroyed, those it had not are left alone, and no `deinit` runs.
 - Structs may conform to protocols, be generic, and nest other types.
@@ -873,7 +873,7 @@ enum cases.
   call `mutating` methods of them and of the struct, and lend them `inout`.
   What it leaves in them is destroyed after it.
 - A stored property's closure may be `@Sendable`, as a parameter's may
-  (§19): what is stored in it, by an initialiser, an assignment or its
+  (§19): what is stored in it, by an initializer, an assignment or its
   initial value, is checked as an argument to such a parameter is, so the
   struct may be Sendable, and what is read from it may be captured by a task
   or passed on as `@Sendable`. A class's `let` may be one too.
@@ -920,25 +920,25 @@ public open class Document: Serializable, Equatable {
 
 - Single inheritance, multiple protocol conformance.
 - `required init` is one every subclass has: a subclass that declares an
-  initialiser, and so inherits none, declares each of its superclass's
+  initializer, and so inherits none, declares each of its superclass's
   `required` ones too, `required` again (S3145). Only a `required`
-  initialiser meets a protocol's `init` requirement in a class that is not
+  initializer meets a protocol's `init` requirement in a class that is not
   `final`: a subclass conforms as well, and is made with it.
 - `convenience init` must delegate to a designated `init`, `self.init(…)`
-  (S3141); a struct's initialiser may delegate the same way. One that
+  (S3141); a struct's initializer may delegate the same way. One that
   delegates leaves the fields' initial values to the one it calls.
-- An initialiser may throw (§6). An object whose initialiser throws — its
+- An initializer may throw (§6). An object whose initializer throws — its
   own, a superclass's it calls, or the one it delegates to, before or after
   that call — is let go of unmade: the fields set so far are destroyed, its
   memory is freed when nothing else holds it, and no `deinit` of its runs,
   its class's or a superclass's.
 - A class that declares no `init`, whose own stored fields all have initial
   values, is made with `init()` — or, a subclass, inherits its superclass's
-  initialisers, each of which sets the subclass's fields and then calls the
+  initializers, each of which sets the subclass's fields and then calls the
   one it inherits.
-- A subclass's own initialiser calls `super.init(…)` on every path that
+- A subclass's own initializer calls `super.init(…)` on every path that
   returns, or delegates with `self.init(…)` (S3143), once: not again on the
-  same path, nor in a loop. Either is called in the initialiser's own body
+  same path, nor in a loop. Either is called in the initializer's own body
   alone, of any type (S3019): not in a method, an accessor, a `deinit` or a
   static member, nor in a closure or a local function, which may run later or
   twice; and neither is a value (S3020). Only a superclass made with the implicit `init()`
@@ -946,18 +946,18 @@ public open class Document: Serializable, Equatable {
   called for it, before the body begins.
 - The order is the fields, then `super.init(…)`, then the rest. Each of the
   class's own fields without an initial value is set before `super.init(…)`
-  is called, on every path to the call (S6008): the superclass's initialiser
+  is called, on every path to the call (S6008): the superclass's initializer
   may call a method the class overrides, which must find them set. `self`, a
   method of it and a field of the superclass's are used only after the call.
-- In an initialiser that calls `self.init(…)`, of any type, nothing of `self`
+- In an initializer that calls `self.init(…)`, of any type, nothing of `self`
   is used before the call, a field written or one with an initial value
-  included (S6008): the initialiser called sets every field, those with an
+  included (S6008): the initializer called sets every field, those with an
   initial value too, and would lose what was written. It is called once on
   every path that returns (S3143).
-- An enum's or a union's initialiser gives `self` its value whole, with
+- An enum's or a union's initializer gives `self` its value whole, with
   `self = …` or `self.init(…)`, on every path that returns (S3028), and uses
   `self` only after it (S6008).
-- Where the initialiser called throws and the body goes on in a `catch`, or
+- Where the initializer called throws and the body goes on in a `catch`, or
   after a `try?`, a class's object is gone: `self` cannot be used, only an
   error thrown. A struct may be made by another `self.init(…)` there.
 - A stored `let` is set once on every path, as a local one is (§3): a second
@@ -986,7 +986,7 @@ public open class Document: Serializable, Equatable {
   them) gives an object of the class it is called on, a subclass's where that
   is one: `B.make()` is a `B`, for `static fn make() -> Self` of its
   superclass `A`. One that gives `Self.Type` gives that class. In such a member `Self` is that class: `self` is one,
-  `Self(…)` makes one with a `required` initialiser (S3045), and an `A` is
+  `Self(…)` makes one with a `required` initializer (S3045), and an `A` is
   not (S3004). In a parameter, a stored property and the other members of the
   class, `Self` is the class itself; in a `final` class it always is.
 - A protocol's requirement whose result is `Self` is met, in a class that is
@@ -1107,7 +1107,7 @@ the protocol's module, never a third.
 fn makeShape() -> some Drawable { return Circle(r: 1) }   // one concrete type, static
 fn allShapes() -> any Drawable[] { return [Circle(), Rect()] }  // heterogeneous, boxed
 
-fn draw(_ d: some Drawable) { }   // generic, monomorphised — same as <D: Drawable>
+fn draw(_ d: some Drawable) { }   // generic, monomorphized — same as <D: Drawable>
 fn draw(_ d: any Drawable) { }    // existential, one copy of the code, vtable call
 ```
 
@@ -1162,7 +1162,7 @@ fn feed<S: Sink<Int> & Sink<String>>(_ s: S) {
 
 One that fits every instance alike, as `flush` does, is ambiguous (S3008):
 the value converted to one of them, `s as any Sink<Int>`, says which. A static
-member or an initialiser that does is reached through a type parameter held to
+member or an initializer that does is reached through a type parameter held to
 one of them, `T: Sink<Int>`.
 
 ### Protocol composition
@@ -1372,13 +1372,13 @@ extension Collection {
 
 Extensions may add methods, computed properties, subscripts, operators, static
 members, nested types, and conformances. They may **not** add stored properties
-or designated initialisers. A struct's, an enum's, a union's or a built-in
-type's extension may add an initialiser that gives `self` its value on every
+or designated initializers. A struct's, an enum's, a union's or a built-in
+type's extension may add an initializer that gives `self` its value on every
 path — a struct's field by field, any of them by `self.init(…)` or by
 `self = …` — as `extension String { init(twice s: String) { self = s + s } }`
 does (S3028); a class's may add a `convenience init`, which hands the work to
 one of the class's by `self.init(…)` (S3141), is not inherited, and no other
-(S3030). An extension of every growable array of a kind may add initialisers
+(S3030). An extension of every growable array of a kind may add initializers
 too (below). A protocol's may not: a static function does what one would.
 
 An access modifier before `extension` is the access level of its members that
@@ -1465,7 +1465,7 @@ A member an extension gives a type is seen in a file where the extension is in
 An import in another file of the module does not count, nor one of a module
 that imports it in turn, unless by a `public import` (§1). An `internal` member is never seen outside its
 module. This is Swift's `MemberImportVisibility` (SE-0444), and holds for
-methods, properties, subscripts, operators, initialisers, static members and
+methods, properties, subscripts, operators, initializers, static members and
 nested types alike, and for the members a protocol gives a type that only an
 extension conforms to it.
 
@@ -1548,11 +1548,11 @@ extension<Element, N: Int> Element[N] {
   an array's own member as a slice is not passed instead to a protocol's
   extension that takes any sequence: `xs.append(contentsOf: ys)` is the array's.
 - Each parameter must appear in the array type.
-- An extension of the heap's array, `T[]`, may declare initialisers, as such
+- An extension of the heap's array, `T[]`, may declare initializers, as such
   an array always has a value to begin from: `self` starts as `[]`.
   `Int[](repeating: 0, count: 3)` calls one. An
   `init()` requirement is met by `[]` unless the extension declares one.
-- Its members are generic over the parameters and monomorphised per element
+- Its members are generic over the parameters and monomorphized per element
   type, like any generic. `Sable.Core` declares the array family's own members
   (`count`, `append`, `contains`, …) this way.
 - `PlainData` (Sable.Core) is met by a value that is its bytes alone: the
@@ -1633,18 +1633,18 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
           A: Sendable { }
 ```
 
-- **Monomorphised by default.** Each distinct instantiation gets its own code.
+- **Monomorphized by default.** Each distinct instantiation gets its own code.
 - `any P` opts into a single boxed, dynamically dispatched copy.
 - `@polymorphic` on a generic function forces a single boxed copy, to control
   code size in large generic trees: each type parameter stands for `any` of
   its constraints, so a value of it is passed boxed with its type's witness
   table, and a result of a type parameter is taken back out of its box as
   the type the call gives it. Where a constraint has static members or
-  initialisers, which no box reaches, the one copy is given the type itself
+  initializers, which no box reaches, the one copy is given the type itself
   instead, its metadata and witness tables, and `T.name` in it is the type's
   own. The function's own type parameters must each be constrained to
   protocols alone, with no associated types, and no requirements mentioning
-  `Self` but static members and initialisers; each parameter and the result
+  `Self` but static members and initializers; each parameter and the result
   must be a type parameter or mention none, and none of a type parameter
   `inout` (S3512). Taken as a value rather than called, the function is still
   compiled for its types.
@@ -1726,9 +1726,9 @@ class Temperature {
 `willSet` with the new value (`newValue`, or the name it gives in
 `willSet(name)`), stores it, then calls `didSet` with the old one
 (`oldValue`); compound assignment stores through them too. In its own
-observers, and in its type's initialisers, the property names its storage,
+observers, and in its type's initializers, the property names its storage,
 so the observers do not run for the changes they make themselves, nor while
-the value is being made; a record literal or memberwise initialiser sets it
+the value is being made; a record literal or memberwise initializer sets it
 without observing either. An observed property is a `var`, declares no `get`
 or `set`, and belongs to a struct, class or actor (S3140).
 
@@ -1748,7 +1748,7 @@ assignment, and its incoming value is `newValue` (or the name it gives in
 
 A property's accessors may say `field`: storage of the property's own, which
 only they can name. The property is then stored — laid out with the type's
-other fields, starting from its initialiser, which it must have — but read and
+other fields, starting from its initializer, which it must have — but read and
 written through its accessors. `get` or `set` written alone is the plain one,
 `get => field` or `set => field = newValue`; an accessor it does not declare,
 it does not have, as for any computed property. Descriptions and reflection
@@ -1768,9 +1768,9 @@ struct Account {
 }
 ```
 
-A `lazy var` is computed from its initialiser the first time it is read, and
-kept; the initialiser may use `self`, as a method does. Assigning it replaces
-the value. It is a `var`, has an initialiser and no accessors of its own, and
+A `lazy var` is computed from its initializer the first time it is read, and
+kept; the initializer may use `self`, as a method does. Assigning it replaces
+the value. It is a `var`, has an initializer and no accessors of its own, and
 belongs to a struct, class or actor value (S3113). Since the first read of a
 struct's lazy property writes it, it is read only where the struct can change:
 from a `var`, or in a `mutating` method.
@@ -1782,7 +1782,7 @@ struct Document {
 }
 ```
 
-A brace directly after a field's initialiser opens an accessor block, not a
+A brace directly after a field's initializer opens an accessor block, not a
 trailing closure, when its first token is `get`, `set`, `willSet` or `didSet`:
 
 ```sable
@@ -2206,7 +2206,7 @@ so a `match` on them needs a `default` or a `case let`.
 
 Inside a match arm's `where` clause, a trailing `ident =>` is the arm's arrow,
 not a one-parameter closure: `case .Busy(let t) where t > limit => retry()`
-reads as expected. Parenthesise the closure if one is genuinely wanted there.
+reads as expected. Parenthesize the closure if one is genuinely wanted there.
 
 ### `match` on multiple values
 
@@ -2310,7 +2310,7 @@ resolved against the receiver's members rather than against the grammar:
 
 ### Functions named by their labels
 
-A function, method or initialiser named alone is a value where its type
+A function, method or initializer named alone is a value where its type
 says which overload is meant (`let h: (Int) -> Thing = Thing.init`), or
 where it has only one. Its argument labels, each with its `:` and nothing
 after, name the overload without a type: `Thing.init(seed:)`,
@@ -2320,7 +2320,7 @@ overload of those labels is S3007; a name that is no function's is S3020.
 In a method of its type, a method named alone is `self`'s: `moved` is
 `self.moved`, as in a call.
 
-A generic function, or an initialiser of a generic type, takes its type
+A generic function, or an initializer of a generic type, takes its type
 arguments from the function type wanted: `[1, 2].map(Box.init)` makes a
 `Box<Int>` of each. One that `rethrows` throws, as a value, what its closures
 throw in that type: `let f: ((Int) -> Int) -> Int[] = xs.map` throws nothing,
@@ -2450,7 +2450,7 @@ let n = name(type(of: animal))       // "Zoo.Dog"
 ```
 
 The callee runs compiled once for every type (docs/06 §6.2), given the
-value's metadata as `T`'s, in a specialised build as in an unspecialised
+value's metadata as `T`'s, in a specialized build as in an unspecialized
 one; the opening argument is evaluated before the others. For each protocol
 `T` must conform to, the conformance registry is asked for the type's
 witness table: a type that does not conform is a **trap**, naming the type
@@ -2603,7 +2603,7 @@ a parameter names inside another type (`T?`, `T[]`, `(T) -> Int`); one a result 
 `throws(T)`), which cannot be erased; one a `where` clause ties to another
 type. There `T` is the existential itself, which is a call the compiler accepts
 only where the existential is a type that conforms to `T`'s protocols: they
-have no static member, no initialiser, no requirement that takes `Self` and
+have no static member, no initializer, no requirement that takes `Self` and
 none of an associated type (docs/03 §3.2, "An existential as a type argument").
 `total(shapes)` for `fn total<T: Shape>(_ all: T[])` with an instance-only
 `Shape` is one; `Set(values)` of an `(any Hashable)[]` is refused (S3007), as is
@@ -2697,7 +2697,7 @@ and where more than one has it, the type has to be written (S3008).
 Where an optional is wanted, a leading dot names a member of the type it
 wraps, as where that type is wanted: `let m: Mode? = .All`. Optional's own
 cases, `.Some(x)` and `.None`, are meant only when the wrapped type has no
-member of that name. Cases are capitalised, so a union of one's own with a
+member of that name. Cases are capitalized, so a union of one's own with a
 `None` is common, and `let m: Mode? = .None` is its `None`, not an absent
 value; `none` is always the absent one, and a value is wrapped where an
 optional is wanted without `.Some`. (Swift, whose cases are lowercase, picks
@@ -2819,7 +2819,7 @@ A spec is text, not tokens, in this form, each part optional:
 
 | Part | Meaning |
 |---|---|
-| `align` | `<` left, `^` centre, `>` right (default: a number right, text left); a `fill` scalar before it pads (default a space) |
+| `align` | `<` left, `^` center, `>` right (default: a number right, text left); a `fill` scalar before it pads (default a space) |
 | `sign` | `+` every number signed, `-` only negative ones (default), a space where `+` would be |
 | `#` | an integer's radix prefix (`0x`, `0o`, `0b`); a float's trailing zeros kept by `g` |
 | `0` | a number padded with zeros after its sign, to the width |
@@ -2834,7 +2834,7 @@ ties to even. The fill cannot be a quote, a backslash or a paren, which end
 or nest the hole.
 
 The spec becomes a `FormatSpec` (Sable.Core) given to the value's
-`Formattable.format`, so a type of the program's own may honour it. The
+`Formattable.format`, so a type of the program's own may honor it. The
 compiler reads the spec (S3660) and checks it against the value's type: a
 kind the type is not written in (S3661), an option it would ignore — a
 precision on an integer, a sign on a string (S3662) — and anything but a
@@ -2896,7 +2896,7 @@ slicing subscript, which takes `some RangeExpression`: any range of its
 indices, or a `RelativeRange`. A String's gives a `Substring`, the
 string's own bytes viewed, not copied (docs/03 §3.10). On an array, neither a `FromEnd` nor a
 `RelativeRange` is made as the program runs: what is left after
-optimisation is arithmetic on the count, and the bounds check.
+optimization is arithmetic on the count, and the bounds check.
 
 A mutable collection (every array but a slice, `Deque`) is written
 through a `FromEnd` as well, and one that can replace a range of its
@@ -2966,7 +2966,7 @@ attempt {
 ```
 
 The first trailing closure, written without a label, goes to the next
-parameter the arguments in parentheses left, labelled or not, passing over
+parameter the arguments in parentheses left, labeled or not, passing over
 one with a default whose type is no function (Swift's forward scan):
 `text.replacing(pattern) { match in … }` for `replacing(_ pattern:, with
 replacement:)`, and `scaled(3) { … }` for `scaled(_ x: Int, scale: Int = 2,
@@ -3237,7 +3237,7 @@ in a class with `static fn begin()` and `fn note<T>(_ text: String, _ value: T)
 what `a.count` was. A default and nothing else, and not the first parameter's
 (S3517).
 
-`assert` checks only where `DEBUG` is defined (an unoptimised build, or a
+`assert` checks only where `DEBUG` is defined (an unoptimized build, or a
 profile with `debug-assertions`), in the library's code as in the
 program's. A file that imports Sable.Testing means that module's `assert` by
 the bare name, as an import's names come before Sable.Core's: a test's
@@ -3311,8 +3311,8 @@ async fn main() throws {
 }
 
 async fn work() {
-    while !Task.isCancelled {
-        try? await Task.sleep(nanoseconds: 1_000_000)  // throws CancellationError once cancelled
+    while !Task.isCanceled {
+        try? await Task.sleep(nanoseconds: 1_000_000)  // throws CancellationError once canceled
     }
 }
 
@@ -3329,31 +3329,31 @@ await c.increment()
 `async let` is a statement, not an expression: it starts a child task bound to
 the enclosing scope. Its value is the child's work, which may await and throw
 without saying so; reading the name awaits it, and tries when it may throw.
-A child never read, or left behind by a `return` or a throw, is cancelled and
+A child never read, or left behind by a `return` or a throw, is canceled and
 awaited as the scope ends.
 
 - Structured concurrency: child tasks cannot outlive their parent scope. A
   task spawned from another (`Task.spawn`, an `async let`, a group's
   `spawn`) is its child: it takes its priority (`Task.currentPriority`;
-  `Task.spawn(priority:)` gives another), is cancelled with it, and its
+  `Task.spawn(priority:)` gives another), is canceled with it, and its
   parent finishes only once it has. `Task.detached` has no parent.
 - `withTaskGroup(of:)` and `withThrowingTaskGroup(of:)` run a body with a
   group: `spawn` adds a child, `next()` and `for await` (`for try await`)
   give results in the order the children finish, `cancelAll()` cancels them,
-  and the children the body leaves are awaited as it returns — cancelled
+  and the children the body leaves are awaited as it returns — canceled
   first when a throwing body throws.
 - Cancellation is cooperative: `task.cancel()` marks the task and its
-  children; a task asks `Task.isCancelled` or `try Task.checkCancellation()`,
+  children; a task asks `Task.isCanceled` or `try Task.checkCancellation()`,
   a sleep it is in ends at once and throws `CancellationError`, and
   `withTaskCancellationHandler(operation:onCancel:)` runs a handler as the
-  task is cancelled.
+  task is canceled.
 - `withTaskCancellationShield { … }` runs work that must be finished in a
-  cancelled task, as Swift's does (SE-0504): in it `Task.isCancelled` is
+  canceled task, as Swift's does (SE-0504): in it `Task.isCanceled` is
   false and no wait is cut short, whether the cancellation came before or
-  comes meanwhile; after the outermost shield the task is cancelled again.
-  Children made in the shield are cancelled as it ends, those made before it
+  comes meanwhile; after the outermost shield the task is canceled again.
+  Children made in the shield are canceled as it ends, those made before it
   at once; a handler around it runs at once, one installed in it does not. A
-  task's handle (`isCancellationRequested`) says it was cancelled all the
+  task's handle (`isCancellationRequested`) says it was canceled all the
   same.
 - An actor has no superclass: its base list names protocols only (S3024). What a
   class declares is isolated to no actor, and code that has the object as the
@@ -3520,7 +3520,7 @@ opening.cancelAll()                          // their waits end, in the next run
 ## 20. Memory annotations
 
 ```sable
-@inline_layout struct Packet { }    // contiguous, pointer-free, serialisable
+@inline_layout struct Packet { }    // contiguous, pointer-free, serializable
 @noncopy struct Handle { }          // move-only
 @reflectable class Model { }        // described at run time; (callable): called, too
 @immutable class Config { }         // deeply immutable, therefore Sendable (S3097)
@@ -3590,7 +3590,7 @@ fn sizeTable<T>() -> Int => MemoryLayout<T>.size
 ```
 
 `const` declares a compile-time constant on its own (`const Pi = 3.14`) and
-modifies a function in `const fn`, an initialiser in `const init`, and a computed property that only
+modifies a function in `const fn`, an initializer in `const init`, and a computed property that only
 reads in `const var total: Int => a + b` (S3215 for a stored or writable one). Functions and types may also be declared
 inside a function body, where they are ordinary statements.
 
@@ -3602,7 +3602,7 @@ literal, wherever it is read — an array of a great many elements once, in a
 global read there, and an object in a global set as the program starts; its type may be left out when its value is a
 literal, another constant, a call, or arithmetic on those. What a constant's
 value, a `const fn` or a `comptime` block calls must be a `const fn`, a
-`const init` or a `const var`, something the compiler wrote (a memberwise initialiser), or a member of
+`const init` or a `const var`, something the compiler wrote (a memberwise initializer), or a member of
 `Sable.Core` that neither reads, writes nor waits, and whose answer is the same
 in every run (S3220): not a random number of the system's, though one from a
 `SeededRandomNumberGenerator` is, nor `hashValue` or a `Hasher()`, whose seed is
@@ -3624,8 +3624,8 @@ computed for the instances the program has, and an error in computing one is
 reported for those. In code compiled once for all types
 ([docs/06](../docs/06-runtime-and-stdlib.md) §6.2) its value is made where it is read, as the program runs.
 
-`DEBUG` is defined in an unoptimised build (and by `sable check`), `RELEASE` in
-an optimised one; never both. A package's profile may choose with
+`DEBUG` is defined in an unoptimized build (and by `sable check`), `RELEASE` in
+an optimized one; never both. A package's profile may choose with
 `debug-assertions` (docs/05 §5.2.11), whatever its `opt-level`.
 
 ### 21.1 Embedded files
@@ -3696,14 +3696,14 @@ written into the program as a constant is. A parameter may be an
 
 - **The body is one expression** (S3216): no statements, `try`, `await`,
   `match`, assignment or cast.
-- **A value the closure captures** reaches the initialiser as a `Captured`
+- **A value the closure captures** reaches the initializer as a `Captured`
   node. It may be kept, converted with `as` and passed on; reading it is S3214,
   since only the program has it. Each is evaluated once for each time it is
   written, from left to right, where the closure is: also to the right of a
   `&&`, `||`, `??` or `? :`, which the program does not run. The largest part
   that names no parameter is one value: `limit * 2` is captured whole. One
   that the compiler can work out itself is a `Literal`.
-- **An error the initialiser throws** is an error of the program's (S3213), at
+- **An error the initializer throws** is an error of the program's (S3213), at
   the node it names.
 - **A chain is computed whole** where each step is a `const fn` or `const var`
   that does not read a captured value, and it starts from something the
@@ -3725,13 +3725,13 @@ written into the program as a constant is. A parameter may be an
 | Attribute | Applies to | Effect |
 |---|---|---|
 | `@inline(always)` / `@inline(never)` | fn | Inlined at every call, or at none: SIL's inliner and LLVM's (`alwaysinline`, `noinline`); always does not inline a function into itself, nor one that throws |
-| `@inlinable` | fn | A library's generic function compiled once whose body its interface carries, so that an optimised program built against the library specialises it for the types it knows, whatever its size; without it, only small ones and `@inline(always)` ones are (docs/06 §6.2) |
-| `@vectorised` | fn | Compiled for the wider vectors a processor may have as well as the target's own — for AVX2 on x86-64 — and whichever the program is running on can run called: the same results, sooner. For a loop over `SIMD` vectors, or one that LLVM makes one of. Not inlined where it is called, and compiled once, as any function is, if it gives a vector to a function that is not inlined in it |
-| `@reassociate` | fn | Its floating-point additions, subtractions, multiplications and divisions may be regrouped (LLVM's `reassoc`), so that a float sum or dot product vectorises with lanes of partial sums: results may differ in their last bits from the order written. Its own arithmetic only, not its closures' or its callees'; kept where it is inlined. Without it the order is the order written |
+| `@inlinable` | fn | A library's generic function compiled once whose body its interface carries, so that an optimized program built against the library specializes it for the types it knows, whatever its size; without it, only small ones and `@inline(always)` ones are (docs/06 §6.2) |
+| `@vectorized` | fn | Compiled for the wider vectors a processor may have as well as the target's own — for AVX2 on x86-64 — and whichever the program is running on can run called: the same results, sooner. For a loop over `SIMD` vectors, or one that LLVM makes one of. Not inlined where it is called, and compiled once, as any function is, if it gives a vector to a function that is not inlined in it |
+| `@reassociate` | fn | Its floating-point additions, subtractions, multiplications and divisions may be regrouped (LLVM's `reassoc`), so that a float sum or dot product vectorizes with lanes of partial sums: results may differ in their last bits from the order written. Its own arithmetic only, not its closures' or its callees'; kept where it is inlined. Without it the order is the order written |
 | `@inline_layout` | struct, union | Contiguous pointer-free layout |
 | `@noncopy` | struct, union | Move-only |
 | `@reflectable` | type | Conforms it to `Reflectable`: `TypeInfo.of` describes it |
-| `@reflectable(callable)` | type | Conforms it to `Callable` too: its public initialisers, methods and operators are called with boxed arguments, and it is listed among the types that conform to a protocol (docs/06 §6.3). Not for a move-only type (S3080) |
+| `@reflectable(callable)` | type | Conforms it to `Callable` too: its public initializers, methods and operators are called with boxed arguments, and it is listed among the types that conform to a protocol (docs/06 §6.3). Not for a move-only type (S3080) |
 | `@immutable` | class | Deeply immutable: `let`s of Sendable types (S3097); implies `Sendable` |
 | `@immortal` | static let | Skip refcounting |
 | `@sideways` | stored property of a class | A single strong reference of the class's own kind that points across, not back up (a YAML alias's node): S3460 does not take it for a way back up beside the class's children |
@@ -3784,7 +3784,7 @@ for route in TypeInfo.of(Users.self).attributes(of: Route.self) { }
 ```
 
 The attribute's arguments are checked as a call to one of the struct's
-initialisers would be, and are constants — literals, cases, and arrays and
+initializers would be, and are constants — literals, cases, and arrays and
 tuples of them (S3511). One may be written on any declaration, and more than
 once; on a `@reflectable` type, `attributes(of:)` gives the values of those
 of one type in the order written. A name that is neither in this table nor
@@ -3871,7 +3871,7 @@ random-access collection; `NativeMemory`, bytes at any alignment;
 `replace` and `take`, which are safe. Making a pointer, stepping it and
 comparing it are safe; allocating, reading, writing and freeing through one
 are `unsafe fn`s. Nothing counts what a pointer points at: a value put in raw
-memory is kept until it is moved out or deinitialised. There is no
+memory is kept until it is moved out or deinitialized. There is no
 `Uninitialized<T>` (Rust's `MaybeUninit`): memory from `allocate` holds no
 value until one is put there, which serves the same end.
 

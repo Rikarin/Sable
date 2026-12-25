@@ -1,9 +1,9 @@
 // An image of 1024 by 768 written as baseline JPEG of quality 85, 4:2:0,
-// with T.81's Huffman tables and with optimised ones. .NET's own library
+// with T.81's Huffman tables and with optimized ones. .NET's own library
 // has no JPEG encoder off Windows (System.Drawing is Windows-only), so this
 // is Sable.Drawing's encoder written in C#: an MCU row at a time, libjpeg's
-// colour conversion, h2v2 downsampling, islow FDCT, libjpeg-turbo's
-// quantisation by reciprocals, and its Huffman coding, a first pass counting the symbols where the tables
+// color conversion, h2v2 downsampling, islow FDCT, libjpeg-turbo's
+// quantization by reciprocals, and its Huffman coding, a first pass counting the symbols where the tables
 // are made for the image. The image is made as jpeg-encode.sb makes it.
 [Benchmark("library/jpeg-encode", "standard")]
 [Benchmark("library/jpeg-encode", "optimized")]
@@ -46,7 +46,7 @@ static class LibraryJpegEncode {
         58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
     ];
 
-    static readonly byte[] BaseQuantisation = [
+    static readonly byte[] BaseQuantization = [
         16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55,
         14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
         18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
@@ -144,7 +144,7 @@ static class LibraryJpegEncode {
             var q = quality < 1 ? 1 : (quality > 100 ? 100 : quality);
             var scale = q < 50 ? 5000 / q : 200 - 2 * q;
             for (var i = 0; i < 128; i++) {
-                steps[i] = Math.Min(Math.Max((BaseQuantisation[i] * scale + 50) / 100, 1), 255);
+                steps[i] = Math.Min(Math.Max((BaseQuantization[i] * scale + 50) / 100, 1), 255);
                 var divisor = steps[i] << 3;
                 var r = 16 + System.Numerics.BitOperations.Log2((uint)divisor);
                 var multiplier = (1 << r) / divisor;
@@ -273,7 +273,7 @@ static class LibraryJpegEncode {
                     for (var bx = 0; bx < Factor; bx++) {
                         if (mx * Factor + bx < blocksX && my * Factor + by < blocksY) {
                             ForwardDct(luma, by * 8 * rowLength + (mx * Factor + bx) * 8, rowLength, work);
-                            Quantise(work, 0, o);
+                            Quantize(work, 0, o);
                         } else {
                             Array.Clear(coefficients, o, 64);
                             coefficients[o] = coefficients[o - 64];
@@ -282,14 +282,14 @@ static class LibraryJpegEncode {
                     }
                 }
                 ForwardDct(cbHalf, mx * 8, mcusX * 8, work);
-                Quantise(work, 64, o);
+                Quantize(work, 64, o);
                 ForwardDct(crHalf, mx * 8, mcusX * 8, work);
-                Quantise(work, 64, o + 64);
+                Quantize(work, 64, o + 64);
                 o += 128;
             }
         }
 
-        void Quantise(int[] d, int table, int at) {
+        void Quantize(int[] d, int table, int at) {
             for (var i = 0; i < 64; i++) {
                 var v = d[i];
                 var magnitude = (int)(((long)(v < 0 ? -v : v) + divisors[128 + table + i]) * divisors[table + i] >> divisors[256 + table + i]);

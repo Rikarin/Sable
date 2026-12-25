@@ -90,7 +90,7 @@ async function start(context) {
 
 /**
  * The settings the server takes: inlay hints and lints, on or off; and what
- * each package is analysed for, kept in the workspace's state, so that a
+ * each package is analyzed for, kept in the workspace's state, so that a
  * choice outlives the server.
  * @param {vscode.ExtensionContext} context
  */

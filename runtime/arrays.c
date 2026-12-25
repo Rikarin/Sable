@@ -23,7 +23,7 @@ typedef struct SableSlice {
 
 // ---- Arrays of a type known only at run time (#297) -------------------------
 
-// An array of a type parameter's values, made by unspecialised generic code:
+// An array of a type parameter's values, made by unspecialized generic code:
 // its object metadata is made at run time from the element's type metadata,
 // and its elements are copied, destroyed and visited by the element's value
 // witnesses. The copy, destroy and visit entries name the functions below,
@@ -336,7 +336,7 @@ static void foreign_take_over(SableArray *array) {
 
 // An array of 'count' plain values of 'size' bytes each (copied and
 // destroyed as their bits) at 'elements', which C owns, written to '*cell'
-// (an uninitialised slot of the array's type, which the library then takes
+// (an uninitialized slot of the array's type, which the library then takes
 // the array from): 'release(context)' is called when its last reference
 // goes, if given. Its metadata is its own, in the object. For FOREIGN_LENT
 // the array is kept in the word after the cell too, for sable_array_foreign_end.
@@ -1757,7 +1757,7 @@ int64_t sable_utf8_validate(const SableArray *buffer, int64_t start, int64_t cou
 // ---- Searching bytes (U8[:]'s own contains, firstIndex and count)
 
 // Where the byte first is in the slice, or -1: memchr, which the C library
-// vectorises.
+// vectorizes.
 int64_t sable_bytes_find(const SableArray *buffer, int64_t start, int64_t count, uint8_t byte) {
     if (count == 0) {
         return -1;

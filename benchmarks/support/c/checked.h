@@ -80,7 +80,7 @@ static inline int64_t ints_remove(Ints *a, int64_t index) {
     return value;
 }
 
-// Keeps the optimiser from carrying one round's answer over to the next.
+// Keeps the optimizer from carrying one round's answer over to the next.
 static inline const void *opaque(const void *p) {
     __asm__ volatile("" : "+r"(p) : : "memory");
     return p;

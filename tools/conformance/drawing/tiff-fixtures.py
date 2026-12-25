@@ -24,7 +24,7 @@ def rgb(x, y):
     return ((x * 13 + y * 7) & 255, (x * y * 3) & 255, ((x ^ y) * 9) & 255)
 
 
-def write(path, bits, photometric, samples, extra=None, colour_map=None):
+def write(path, bits, photometric, samples, extra=None, color_map=None):
     """An uncompressed, little-endian TIFF of one strip: `samples` gives
     each pixel's samples."""
     data = bytearray()
@@ -51,8 +51,8 @@ def write(path, bits, photometric, samples, extra=None, colour_map=None):
     count = len(samples(0, 0))
     tags = [(256, 3, [WIDTH]), (257, 3, [HEIGHT]), (258, 3, [bits] * count), (259, 3, [1]), (262, 3, [photometric]),
             (273, 4, [0]), (277, 3, [count]), (278, 3, [HEIGHT]), (279, 4, [len(data)]), (284, 3, [1])]
-    if colour_map is not None:
-        tags.append((320, 3, colour_map))
+    if color_map is not None:
+        tags.append((320, 3, color_map))
     if extra is not None:
         tags.append((338, 3, [extra]))
     out = bytearray(b"II*\0" + struct.pack("<I", 8 + len(data)) + data)
@@ -81,10 +81,10 @@ def main():
             "rgb8": (8, 2, lambda x, y: list(rgb(x, y))),
             "rgba8": (8, 2, lambda x, y: list(rgb(x, y)) + [(x * 20) & 255], 2),
             "rgb16": (16, 2, lambda x, y: [c * 256 + x for c in rgb(x, y)]),
-            "grey8": (8, 1, lambda x, y: [rgb(x, y)[0]]),
-            "grey16": (16, 1, lambda x, y: [rgb(x, y)[0] * 251]),
+            "gray8": (8, 1, lambda x, y: [rgb(x, y)[0]]),
+            "gray16": (16, 1, lambda x, y: [rgb(x, y)[0] * 251]),
             "white1": (1, 0, lambda x, y: [(x + y) % 3 == 0]),
-            "grey2": (2, 1, lambda x, y: [(x + y) % 4]),
+            "gray2": (2, 1, lambda x, y: [(x + y) % 4]),
             "palette4": (4, 3, lambda x, y: [(x + 2 * y) % 16]),
             "cmyk8": (8, 5, lambda x, y: list(rgb(x, y)) + [(y * 19) & 255]),
         }
@@ -99,18 +99,18 @@ def main():
             ("rgb8", "tiff-rgb8-deflate.tif", ["-c", "zip", "-r", "4"]),
             ("rgba8", "tiff-rgba8-lzw.tif", ["-c", "lzw"]),
             ("rgb16", "tiff-rgb16-deflate-predictor-be.tif", ["-c", "zip:2", "-B"]),
-            ("grey8", "tiff-grey8-lzw-tiles.tif", ["-c", "lzw", "-t", "-w", "16", "-l", "16"]),
-            ("grey16", "tiff-grey16.tif", []),
+            ("gray8", "tiff-gray8-lzw-tiles.tif", ["-c", "lzw", "-t", "-w", "16", "-l", "16"]),
+            ("gray16", "tiff-gray16.tif", []),
             ("white1", "tiff-white1-packbits.tif", ["-c", "packbits"]),
-            ("grey2", "tiff-grey2.tif", []),
+            ("gray2", "tiff-gray2.tif", []),
             ("palette4", "tiff-palette4-lzw.tif", ["-c", "lzw"]),
             ("cmyk8", "tiff-cmyk8-deflate.tif", ["-c", "zip"]),
         ]
         for base, name, options in copies:
             subprocess.run(["tiffcp", *options, str(scratch / f"{base}.tif"), str(IMAGES / name)], check=True)
             print(name, (IMAGES / name).stat().st_size)
-        # Two pages, of the grey and the colour picture.
-        subprocess.run(["tiffcp", "-c", "zip", str(scratch / "grey8.tif"), str(scratch / "rgb8.tif"), str(IMAGES / "tiff-pages.tif")], check=True)
+        # Two pages, of the gray and the color picture.
+        subprocess.run(["tiffcp", "-c", "zip", str(scratch / "gray8.tif"), str(scratch / "rgb8.tif"), str(IMAGES / "tiff-pages.tif")], check=True)
 
 
 if __name__ == "__main__":

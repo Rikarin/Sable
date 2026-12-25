@@ -50,7 +50,7 @@ export class Exit extends Error {
 }
 
 /**
- * A module loaded and initialised: its `exports`, its `memory`, and views of
+ * A module loaded and initialized: its `exports`, its `memory`, and views of
  * what the program gives the page by address and length. A view is made
  * afresh for each call, since the memory's buffer is replaced when it grows.
  */
@@ -249,7 +249,7 @@ function unsigned(address) {
 }
 
 /**
- * Loads a module built for the browser and initialises it.
+ * Loads a module built for the browser and initializes it.
  *
  * `source` is where it is: a URL (fetched, and compiled as it streams), a
  * Response, its bytes, or a WebAssembly.Module. `options`:

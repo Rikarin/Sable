@@ -94,7 +94,7 @@ The compiler rejects an attribute it does not know (S3092), so a generator
 also names the attributes it reads on members and parameters:
 `@generator("json", members: ["rename", "skip"])`. A package that can see the
 generator may then write `@json` where a generator is given declarations
-(§8.2), and `@rename(...)` or `@skip` on fields, cases, initialisers, methods
+(§8.2), and `@rename(...)` or `@skip` on fields, cases, initializers, methods
 and parameters.
 Written anywhere else, they are S3093.
 
@@ -166,7 +166,7 @@ not the compiler's symbols:
 | `attributes` | Every attribute on the declaration, each an `AttributeUse` |
 | `type`, `supertypes` | A type as a `TypeRef`, with its generic parameters as its arguments, and what it derives from and conforms to, with theirs |
 | `constraints` | What a type's generic parameters must be: each `parameter`, and the `type` |
-| `initializers`, `methods` | A type's own, each a `Member`: name, modifiers, effects, parameters, what it returns, its attributes, whether it is `mutating` (`isMutating`), what it says it throws (`thrown`) and its own generic parameters (`typeParameters`). With no initialiser declared, the memberwise one. A protocol's `methods` are its requirements and those of the protocols it refines, each with the protocol it is from (`declaredIn`); an initialiser, operator or subscript it requires is among them, by its `keyword` |
+| `initializers`, `methods` | A type's own, each a `Member`: name, modifiers, effects, parameters, what it returns, its attributes, whether it is `mutating` (`isMutating`), what it says it throws (`thrown`) and its own generic parameters (`typeParameters`). With no initializer declared, the memberwise one. A protocol's `methods` are its requirements and those of the protocols it refines, each with the protocol it is from (`declaredIn`); an initializer, operator or subscript it requires is among them, by its `keyword` |
 | `properties` | Every property a type declares, not its extensions': stored and computed, static and not, each a `Member` with its `keyword` (`"var"`, `"let"` or `"const"`), `isStatic`, `isComputed`, `isSettable` (where it can be read: `private(set)` is not), its type as `returned`, and its attributes. A protocol's required properties (`"var"`, with their type as `returned` and `isSettable`) and associated types (`"associatedtype"`), those of the protocols it refines among them |
 | `isFinal` | Whether nothing derives from it |
 | `packageName` | A dependency's declaration's package (§8.1, `with:`), or `""` |
@@ -441,7 +441,7 @@ generator, and typing in a declaration runs only the runs it is in.
 
 Generators run in the SIL interpreter. They are slower than compiled code
 would be, but this affects only the build. What the generator writes is
-compiled and optimised like any other source, so the program is as fast as if
+compiled and optimized like any other source, so the program is as fast as if
 the code had been written by hand. Interpreting is also what makes §8.5
 possible: the interpreter gives a generator only what the rules allow, so a
 dependency's generator cannot touch the machine it runs on.
@@ -534,12 +534,12 @@ that translates closures, a query into SQL, needs. That is no macro either: a
 type that conforms to `FromExpression` is made from an ordinary closure by its
 own `const init`, which the compiler runs with what the closure says
 (SYNTAX.md §21.2). The closure is bound first, by the rules every closure is,
-and keeps its meaning and its type; the initialiser gets that as a value, and
+and keeps its meaning and its type; the initializer gets that as a value, and
 gives back a value of its type. It adds no syntax, changes no code, and names
 nothing at the call site. Its errors are at the part of the closure they are
 about. A generator writes declarations from declarations; a `FromExpression`
 type makes one value from one closure, and the two work together: a generator
-writes `Order`'s table and columns, which the initialiser then asks for.
+writes `Order`'s table and columns, which the initializer then asks for.
 
 ## 8.11 Next
 
@@ -555,7 +555,7 @@ writes `Order`'s table and columns, which the initialiser then asks for.
   declarations, not the
   `Regex("…")` calls in bodies. Nor through `const fn`: `compileError` takes
   only a literal message, so it could not say what is wrong where, and every
-  function the parser calls, its class's initialiser and methods among them,
+  function the parser calls, its class's initializer and methods among them,
   would have to be a `const fn`. What would: a check in the compiler that runs `Regex.init` in the SIL
   interpreter, as generators are run, for each call whose pattern and options
   are constants, and reports the `RegexError` it throws at the literal's place.

@@ -264,7 +264,7 @@ static int64_t pipe_read(PlatformPipe from, void *bytes, int64_t size) {
 // Bytes are said to be written once the child's end has them, so that
 // closing the pipe after loses none: until then it would block, and is
 // tried again with the same bytes. Other bytes are those of a write given
-// up (its task cancelled): the one begun is let finish, and these follow.
+// up (its task canceled): the one begun is let finish, and these follow.
 static int64_t pipe_write(PlatformPipe to, const void *bytes, int64_t size) {
     WinPipe *pipe = (WinPipe *)to;
     int64_t result = IO_FAILED;
@@ -326,7 +326,7 @@ static void pipe_close(PlatformPipe which) {
     }
 }
 
-static VOID CALLBACK pipe_signalled(PVOID context, BOOLEAN timed_out) {
+static VOID CALLBACK pipe_signaled(PVOID context, BOOLEAN timed_out) {
     (void)timed_out;
     WinPipe *pipe = context;
     reactor_ready(pipe->key, pipe->reads ? REACTOR_READABLE : REACTOR_WRITABLE);
@@ -337,10 +337,10 @@ static bool pipe_watch(PlatformPipe which, void *key) {
     pipe->key = key;
     if (pipe->ends) {
         // Told once: a process that has ended stays so.
-        return RegisterWaitForSingleObject(&pipe->wait, pipe->handle, pipe_signalled, pipe, INFINITE, WT_EXECUTEONLYONCE) != FALSE;
+        return RegisterWaitForSingleObject(&pipe->wait, pipe->handle, pipe_signaled, pipe, INFINITE, WT_EXECUTEONLYONCE) != FALSE;
     }
 
-    return RegisterWaitForSingleObject(&pipe->wait, pipe->event, pipe_signalled, pipe, INFINITE, WT_EXECUTEDEFAULT) != FALSE;
+    return RegisterWaitForSingleObject(&pipe->wait, pipe->event, pipe_signaled, pipe, INFINITE, WT_EXECUTEDEFAULT) != FALSE;
 }
 
 // Returns once no callback runs or will: the key is not used after.
@@ -1336,7 +1336,7 @@ static int64_t process_mark(int64_t id) {
     return mark;
 }
 
-// Its handle, which is signalled as it ends, watched as a pipe is.
+// Its handle, which is signaled as it ends, watched as a pipe is.
 static PlatformPipe process_end(int64_t id) {
     HANDLE process = id <= 0 || id > UINT32_MAX || id % 4 != 0 ? NULL : OpenProcess(SYNCHRONIZE, FALSE, (DWORD)id);
     if (process == NULL) {

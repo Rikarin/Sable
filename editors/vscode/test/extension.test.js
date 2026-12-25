@@ -280,8 +280,8 @@ test("an answer for text typed on since is not inserted", async () => {
   assert.equal(active.inserted.length, 0);
 });
 
-test("the target a package is analysed for is chosen, kept in the workspace's state, and given to the next server", async () => {
-  const analysed = {
+test("the target a package is analyzed for is chosen, kept in the workspace's state, and given to the next server", async () => {
+  const analyzed = {
     package: "file:///w/app",
     name: "app",
     os: "macos",
@@ -295,7 +295,7 @@ test("the target a package is analysed for is chosen, kept in the workspace's st
   const { modules, recorded } = load({
     folders: [tree({})],
     editor: editor(path.join(os.tmpdir(), "main.sb"), MAIN),
-    answers: { "sable/target": () => analysed },
+    answers: { "sable/target": () => analyzed },
     pick: (items, options) => {
       picks.push(options.title);
       if (options.canPickMany) {
@@ -451,10 +451,10 @@ test("Collect Logs traces the server while asked, then writes one file and opens
   const revealed = recorded.executed.find((e) => e.id === "revealFileInOS");
   assert.equal(revealed.args[0].fsPath, file);
 
-  // Cancelled: nothing written.
-  const cancelled = load({ folders: [tree({})] });
-  await cancelled.modules.extension.activate(context(fs.mkdtempSync(path.join(os.tmpdir(), "sable-logs-"))));
-  assert.equal(await cancelled.recorded.commands.get("sable.collectLogs")(), undefined);
+  // Canceled: nothing written.
+  const canceled = load({ folders: [tree({})] });
+  await canceled.modules.extension.activate(context(fs.mkdtempSync(path.join(os.tmpdir(), "sable-logs-"))));
+  assert.equal(await canceled.recorded.commands.get("sable.collectLogs")(), undefined);
 });
 
 /**

@@ -41,8 +41,8 @@ static int processor_features(void) {
 
 #endif
 
-// What has been found, or 0: read by a program's '@vectorised' functions too
-// (compiler/src/CodeGen/LlvmEmitterVectorised.sb), which ask sable_vector_available where it is 0.
+// What has been found, or 0: read by a program's '@vectorized' functions too
+// (compiler/src/CodeGen/LlvmEmitterVectorized.sb), which ask sable_vector_available where it is 0.
 int32_t sable_processor_known;
 
 // Two threads that look at once find the same. SABLE_PORTABLE=1 says the
@@ -73,14 +73,14 @@ static inline bool processor_has_avx2(void) {
     return (processor_known() & PROCESSOR_AVX2) != 0;
 }
 
-// What a '@vectorised' function's dispatch asks where the word is still 0:
+// What a '@vectorized' function's dispatch asks where the word is still 0:
 // whether the processor has AVX2, the word set by the asking.
 bool sable_vector_available(void) {
     return processor_has_avx2();
 }
 
-// The size of the vector registers of the build of a '@vectorised' function
-// this processor runs (compiler/src/CodeGen/LlvmEmitterVectorised.sb chooses by the same word):
+// The size of the vector registers of the build of a '@vectorized' function
+// this processor runs (compiler/src/CodeGen/LlvmEmitterVectorized.sb chooses by the same word):
 // 64 with AVX-512, 32 with AVX2, and the baseline's 16 otherwise and on every
 // other processor, as SABLE_PORTABLE leaves them (Platform.processorVectorBytes).
 static int64_t processor_vector_bytes(void) {

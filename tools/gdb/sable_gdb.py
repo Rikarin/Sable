@@ -25,7 +25,7 @@ it is:
     T?              -> T?$optional            the same; an optional class is the reference, null for none
     (A) -> R        -> (A) -> R$closure       $function, $context
     any P           -> any P$existential      box (the value, in an any$box$of$T), type (its metadata), a witness table per protocol
-    T, T?, (T, Int) -> SableValue$dynamic     in unspecialised code: $address (where it is), $metadata (its type's)
+    T, T?, (T, Int) -> SableValue$dynamic     in unspecialized code: $address (where it is), $metadata (its type's)
     @inline_layout  -> S$inline               $block -> header, length, capacity, fields, then $varying
     T[..k]          -> T[..k]$bounded         count, elements (a C array of k, the first count of them elements)
 
@@ -37,7 +37,7 @@ no generic's; 'sable-break Demo.describe' sets a breakpoint in every
 instance of a generic one, as the lldb plugin's 'b' does, and '$_sable_thrown()'
 is what is thrown at a breakpoint on sable_will_throw. What gdb does not
 have of the lldb plugin: 'p' in Sable's syntax (gdb's 'print' reads C), and
-frames named for an unspecialised function's type arguments. A cycle of
+frames named for an unspecialized function's type arguments. A cycle of
 objects is shown to gdb's 'print max-depth' (20).
 
 Nothing read from the program is trusted: every record is checked before it
@@ -586,7 +586,7 @@ class Elements(object):
             self.marker = "<invalid list at 0x%x: count = %d, capacity = %d>" % (address, count, capacity)
             return
 
-        # Their type, as the DWARF has it; in unspecialised code, as the
+        # Their type, as the DWARF has it; in unspecialized code, as the
         # buffer's metadata does: one made at run time holds the elements',
         # and one the program has is found by its name.
         element = None
@@ -1000,7 +1000,7 @@ class ClosurePrinter(_Printer):
             return
         body = reference["$object"].dereference()
         for field in _fields(body.type):
-            # The header, and what unspecialised code's has for it: the metadata, the tables.
+            # The header, and what unspecialized code's has for it: the metadata, the tables.
             if field.name is None or field.name.startswith("$") or field.artificial:
                 continue
             child = body[field]
@@ -1063,9 +1063,9 @@ class DynamicView(object):
         metadata = _unsigned(value["$metadata"])
         self.info = info = _type_info(metadata)
         if info is None:
-            self.text = "<uninitialised>" if self.address == 0 else "<type not known here>" if metadata == 0 else "<invalid metadata at 0x%x>" % metadata
+            self.text = "<uninitialized>" if self.address == 0 else "<type not known here>" if metadata == 0 else "<invalid metadata at 0x%x>" % metadata
         elif self.address == 0:
-            self.text = "<uninitialised>"
+            self.text = "<uninitialized>"
         elif not _readable(self.address, info.size):
             self.text = "<invalid value at 0x%x>" % self.address
         else:
@@ -1178,7 +1178,7 @@ class DynamicView(object):
 
 
 class DynamicPrinter(_Printer):
-    """A value of unspecialised code's: as its own type's printer, or as its metadata says."""
+    """A value of unspecialized code's: as its own type's printer, or as its metadata says."""
 
     def _view(self):
         return DynamicView(self.value)

@@ -209,7 +209,7 @@ def machine():
 
 
 def build_harness(sable, scratch, folder):
-    """The folder's harness, and the benchmarks it describes: a program of its own, as what the optimiser makes of one depends on what else it has in it."""
+    """The folder's harness, and the benchmarks it describes: a program of its own, as what the optimizer makes of one depends on what else it has in it."""
     harness = scratch / f"{folder.parent.name}-{folder.name}-harness"
     run_command([sable, "bench", folder, "--harness-out", harness], cwd=ROOT)
     benchmarks = []
@@ -260,7 +260,7 @@ class Runner:
                     shutil.copyfile(file, copy)
             command = [self.tools["go"], "build", "-o", path, *files]
         else:
-            # Maths and threads are the C library's own on Windows, which has no m.lib to link.
+            # Math and threads are the C library's own on Windows, which has no m.lib to link.
             posix = sys.platform != "win32"
             command = [self.tools["c"], "-O2", *(["-pthread"] if posix else []), *(["-DBENCH_COUNT"] if counting else []), benchmark.ports["c"], "-o", path, *(["-lm"] if posix else [])]
         if path not in self.built:
@@ -805,7 +805,7 @@ def main():
             if not any(name in (f.name, f"{f.parent.name}/{f.name}") for f in folders):
                 parser.error(f"no benchmark '{name}'")
         folders = chosen
-    # Every Nth, not a run of N: neighbours are often of one kind and cost.
+    # Every Nth, not a run of N: neighbors are often of one kind and cost.
     folders = folders[shard - 1 :: shards]
     if arguments.base:
         return against_base(arguments, folders, shard, shards)

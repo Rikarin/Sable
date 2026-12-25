@@ -20,7 +20,7 @@ Sable gives a program three ways to hold data:
 
 ## Costs
 
-Retains and releases are not free. The optimiser removes the pairs it can
+Retains and releases are not free. The optimizer removes the pairs it can
 prove redundant; what is left costs *about* a load and a store each.
 
 ---

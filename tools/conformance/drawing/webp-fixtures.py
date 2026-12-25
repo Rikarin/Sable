@@ -22,7 +22,7 @@ profile and an EXIF of orientation 6 set by webpmux.
 The lossy ones (VP8) are of qualities high and low, of sharp_yuv, of the
 simple loop filter and a sharpness, opaque (a simple file, no ALPH) and with
 alpha, compressed as VP8L (filtered as cwebp finds best), raw, and
-quantised to levels (-alpha_q).
+quantized to levels (-alpha_q).
 
     python3 -I tools/conformance/drawing/webp-fixtures.py --bench
 

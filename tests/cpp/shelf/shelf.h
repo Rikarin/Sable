@@ -9,7 +9,7 @@
 
 namespace shelf {
 
-enum class Colour : unsigned char { Red, Green = 5, Blue };
+enum class Color : unsigned char { Red, Green = 5, Blue };
 
 enum Size { Small = 1, Large = 3 };
 
@@ -42,8 +42,8 @@ public:
     std::string describe(int width = 10) const;
     std::string describe(const std::string &prefix) const;
 
-    Colour colour() const { return colour_; }
-    void paint(Colour colour) { colour_ = colour; }
+    Color color() const { return color_; }
+    void paint(Color color) { color_ = color; }
 
     /// Throws std::out_of_range when 'page' is not one of them.
     int wordsOn(int page) const;
@@ -56,7 +56,7 @@ public:
 private:
     std::string title_;
     int pages_;
-    Colour colour_ = Colour::Red;
+    Color color_ = Color::Red;
     std::vector<int> chapters_;
 };
 

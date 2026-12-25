@@ -16,7 +16,7 @@ sable run [-- args...]             build and execute
 sable test [filter] [--filter expr] [--doc] [-j n] [--timeout s] [--coverage]  run @test functions and doc examples
 sable test --affected <base> [--list [--json]]  run only the tests a change since <base> reaches (§5.2.17)
 sable bench [filter] [--filter expr] [--compare ref] [--job how] [--json f]  run @bench functions; compare with a baseline, a commit or another build
-sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimise, --status, --clean, --harness-out
+sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimize, --status, --clean, --harness-out
 sable check [--deny-warnings] [--json]  type-check and lint, no codegen (fast)
 sable fix [--check]                apply the fixes the lints suggest
 sable fmt [--check]                format; no options, ever
@@ -65,7 +65,7 @@ Every command also takes, before or after its name: `-q` (no status lines),
 `-v` (also what a build is doing, step by step, the commands run, and why a
 build fell back to the whole program: "What a build is doing" below; `-vv`,
 each file and each body too),
-`--color auto|always|never` (`auto` honours `NO_COLOR`), `--message-format
+`--color auto|always|never` (`auto` honors `NO_COLOR`), `--message-format
 human|json` (json: every line on standard output one JSON object — each
 diagnostic, status line and line of the command's own output — for editors
 and CI; "JSON messages" below), `-j <n>` and `--offline`; and `sable -V` prints the version.
@@ -88,7 +88,7 @@ held back where it is not set.
 
 **An interactive session** (#1185). `sable repl` compiles each entry — a
 declaration, a statement or an expression — as a build compiles a file,
-unoptimised, and loads it into a process that runs, where what it made stays
+unoptimized, and loads it into a process that runs, where what it made stays
 for the entries after it: nothing is run or compiled again. In a package the
 process has the package's library and its dependencies, built once, by the
 build's own steps and into its cache (§5.2.17), as the session starts;
@@ -114,7 +114,7 @@ imported later is built then, and given to the same process.
   would, or, where that has ended, is said and ends the task alone.
 - *Ctrl-C* stops the entry that runs, where its own code next calls one of
   its functions or goes round a loop, or where it waits for async code; its
-  tasks are cancelled. What cannot be stopped so is a call into code that was
+  tasks are canceled. What cannot be stopped so is a call into code that was
   not entered: a loop in the standard library or the package, a system call,
   C. After two seconds the process is ended instead.
 - *Where the process ends* — that, `Runtime.exit`, an error C makes — the
@@ -218,7 +218,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `step` | as `progress` | `step`, `id` (the same in each object of the one step), `state` (`start`, `running`, `end`, `stopped`; `on` with `-vv`), `package`, `unit` (or null), what it counts: `counts`, `done`, `total` (or null); for `codegen`, `threads` of `jobs`; `on`, `milliseconds`, `bytes` |
 | `cache` | as `progress` | `package`, `unit` (or null), `hit`, `key`, and for a miss `against` (the key of the entry it is compared with, or null), `changed` (`[{field, name, was, now}]`, each null where there is none) and `reason` (or null) |
 | `timings` | `build --timings`, `check --timings` | `phases` (`[{name, milliseconds, processorMilliseconds, peakBytes}]`), `counts` (`[{name, count}]`), `units` (`[{package, unit, milliseconds, steps}]`, `steps` an object of each step's milliseconds), `peakBytes` |
-| `artifact` | `build`, `run` | `kind` (`executable`, `library`; of a file, `object`, `plugin` and `patch` too), `package` (null for a file's), `name`, `path` (whole), `profile` (a file's: `release` where it is optimised, else `dev`): what a build made, for an editor to run or debug |
+| `artifact` | `build`, `run` | `kind` (`executable`, `library`; of a file, `object`, `plugin` and `patch` too), `package` (null for a file's), `name`, `path` (whole), `profile` (a file's: `release` where it is optimized, else `dev`): what a build made, for an editor to run or debug |
 | `run` | `run` | `executable`, `arguments`: the program starts; what follows is its |
 | `toolchain` | `toolchain list` | `version`, `directory` (null where not installed), `installed`, `running`, `default`, `pinned` |
 | `release` | `toolchain list --available` | `version`, `date` (ISO 8601, or null), `build` (whether there is one for `platform`), `platform`, `notes` (an address, or null), `installed` |
@@ -237,7 +237,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `fuzzTarget` | `fuzz --status` | above, "For a program to read" |
 | `dependency` | `outdated` | §5.2.7 |
 | `counters` | `diag counters` | `pid`, `counters` (an object of each counter's value by name); a line each `--refresh` |
-| `task` | `diag tasks` | `number` (-1 is `main`), `parent` and `waitsFor` (or null), `state`, `cancelled`, `calls` (`[{function, await}]`) |
+| `task` | `diag tasks` | `number` (-1 is `main`), `parent` and `waitsFor` (or null), `state`, `canceled`, `calls` (`[{function, await}]`) |
 | `heap`, `retainer` | `diag heap` | a type's `typeName`, `objects`, `bytes`; with `--retained`, an object that keeps the most alive: `retained`, `own`, `path` (`[{typeName, field}]`) |
 
 **A session for an editor** (#1179). `sable repl --json` (or
@@ -381,7 +381,7 @@ progress line, `-v`, `--timings` and JSON messages are what it is shown as.
 A step is one of `resolve` (packages and their versions), `generate`
 (source generators), `parse`, `bind` (declarations and signatures), `check`
 (bodies), `lint`, `sil` (lowering), `passes`, `emit` (LLVM IR), `codegen`
-(LLVM IR to objects, by the LLVM in the compiler, or for an optimised
+(LLVM IR to objects, by the LLVM in the compiler, or for an optimized
 program compiled whole, its link too), `archive`, `runtime` and `link`, of
 a package or of one unit of it. With `-v` each says as it begins and as it
 ends, on standard error, with what it counts, for `codegen` on how many
@@ -509,7 +509,7 @@ fn parses(_ text: String, _ value: Int) throws { expect(try Int.parse(text) == v
 - `tags:` are what `--filter` may ask for it by, and what the reports carry.
 - `timeout:` ends it when it runs longer, and fails it, whatever `--timeout`
   says of the rest: `.milliseconds`, `.seconds` or `.minutes` of a literal. Its
-  report shows where every thread and task was. The test's task is cancelled
+  report shows where every thread and task was. The test's task is canceled
   first, so that one that heeds that has its fixtures torn down as usual; its
   process is ended a little later if it does not. The limit is the test
   process's own (`Runtime.watchdog`), so it holds when the harness is run by
@@ -531,7 +531,7 @@ fn parses(_ text: String, _ value: Int) throws { expect(try Int.parse(text) == v
 
 `@suite`, with the same but for `arguments`, `traps` and `leaks`, marks a struct or a
 class whose instance methods are tests: it is made anew for each, by the
-initialiser whose parameters are all fixtures. What it says is its tests', and
+initializer whose parameters are all fixtures. What it says is its tests', and
 its tags are added to theirs; what a test says itself wins. (The options are
 arguments of the two attributes rather than attributes of their own: `@test`
 took `tags:` and `timeout:` already, and one spelling is enough.)
@@ -594,7 +594,7 @@ run, and each decision some of whose outcomes never happened
 (`12:5 'if' never: true`), and writes `target/coverage/lcov.info` — `DA`
 records for lines, `BRDA`/`BRF`/`BRH` for branches, numbered by decision
 within a line — which genhtml and editors read. The counters go into the
-code before the optimiser, so `--release` counts the same, and the SIL
+code before the optimizer, so `--release` counts the same, and the SIL
 interpreter counts as native code does. Code that was never lowered — a
 generic function no test instantiates — has no code to count in, so its
 statements are reported as lines not run (their branches are not counted).
@@ -654,7 +654,7 @@ of interruptions, so they are not normal, and one far sample moves a mean and
 hardly a rank. A benchmark *regressed* when p < 0.001 — exactly for up to 20
 samples each without ties, else by the normal approximation — and its median
 is slower by more than `--threshold` (5 %): where the linker puts code moves a
-time by a few per cent, and samples of one process share that, so a small
+time by a few percent, and samples of one process share that, so a small
 difference may be certain and mean nothing. Only `--fail-on-regression` makes
 the command exit 1 for one. What a benchmark computed (`Bencher.check`) must be
 the same in every process and job; if not, the run fails.
@@ -678,11 +678,11 @@ changes), the benchmark, its median in nanoseconds an operation with every
 digit `--json` gives, and its allocations, retains and releases. `--emit sil` and `--emit asm` print what the
 benchmarks were compiled to, each and its closures as functions of their own
 (what is inlined into them with them), in place of a run. The assembly is the
-program's as its link made it, where the link is lld's and optimises the
+program's as its link made it, where the link is lld's and optimizes the
 whole program (Linux, Windows): the module split into parts as the build
 splits it, and the link's inlining, with it. Elsewhere it is the IR compiled
 whole. `--function <name>` prints a library's function too, by its SIL name
-(`Anbu.Element.invalidate`, with its closures and specialisations; `Anbu.Layout.*`
+(`Anbu.Element.invalidate`, with its closures and specializations; `Anbu.Layout.*`
 for each whose name starts so), so that a program can see what a library's
 code became and compare it between compilers (#783); a name of no function
 is an error, and in the assembly may be one inlined into each of its callers.
@@ -708,13 +708,13 @@ body — and leave the call as it was for anything else; the test is of the
 function itself, so a wrong guess costs one comparison, and one guess covers
 every class that inherits the function, however many overrides there are.
 A call the profile guessed at is not guessed at again from the class shape
-(docs/04's speculative devirtualisation), which is left the calls the
+(docs/04's speculative devirtualization), which is left the calls the
 profile does not know or knows no function dominant at. A site is known by its function, its place among the
 function's indirect calls and a fingerprint of the function's SIL as it is
 counted: a function changed since the profile was made, or built with other
 options (another level, `-g`, `--exclusivity`), has no sites the profile
 names, and is built as without one, so a stale profile is ignored, never
-wrong. Both need an optimised build of a file; a package's build takes
+wrong. Both need an optimized build of a file; a package's build takes
 neither yet. `sable bench --profile-use` builds the benchmarks with a
 profile's guesses, made by a run of the program's `main`. (`compiler/src/SIL/CallProfile.sb`, and the runtime's
 `profile.c`.)
@@ -730,7 +730,7 @@ libFuzzer's entry point. The build is of the targets named, and only what they
 reach of the program and of the standard library is lowered and compiled
 (#1129): the program is checked whole, but what lowering alone finds wrong
 with a function no target reaches is `sable check`'s to say. Its SIL is
-optimised as a release build's, for the inputs run in the time (#934), but
+optimized as a release build's, for the inputs run in the time (#934), but
 for `--harness-out -g`. The compiler instruments the harness itself, as clang's `-fsanitize=fuzzer,address` would
 (§5.8, stage 9), and clang compiles the runtime and the shim with
 `-fsanitize=address,undefined`: SanitizerCoverage counts every edge of
@@ -746,7 +746,7 @@ processes), so a failure does not end the run: until `--duration` is up or
 Ctrl-C, it keeps the inputs that reach new code in
 `target/fuzz/<Module.function>/corpus/` (seeded from the package's
 `fuzz/<Module.function>/`, if there is one, and each `--seeds` directory) and
-those that fail in `crashes/`. Then each failure is replayed, minimised
+those that fail in `crashes/`. Then each failure is replayed, minimized
 (`.min`), its report kept (`.txt`), and the failures grouped by what they say —
 a trap's message and place, a sanitizer's summary, a hang — into
 `summary.txt`; the command exits 1 while a saved input still fails. A
@@ -758,10 +758,10 @@ and where, and neither `--replay` of the saved inputs nor `sable test`
 runs them. Several targets are fuzzed one after another, each for the
 whole duration; `--runs n` tries so many inputs in one process that stops at the first failure.
 `--replay [input...]` runs the saved inputs (or those given) once each, and
-`--minimise <input>` shrinks one; `--list` lists the targets; what follows
+`--minimize <input>` shrinks one; `--list` lists the targets; what follows
 `--` goes to libFuzzer, and what of it holds for running one input
 (`-rss_limit_mb`, `-malloc_limit_mb`, `-timeout`, `-max_len`, `-detect_leaks`,
-`-handle_*`) to each replay and minimising too. A shell starts the fuzzer each
+`-handle_*`) to each replay and minimizing too. A shell starts the fuzzer each
 time, not `sable`: libFuzzer holds `-rss_limit_mb` to the peak `getrusage`
 gives, which on Linux a program inherits from the process that started it,
 here `sable` after compiling the harness (#853). Unless `ASAN_OPTIONS` is
@@ -806,7 +806,7 @@ taken from libFuzzer's own progress, and how it ended (`whole`, `stopped`,
 now` once a run has found that it fails no more, and it is not counted as
 failing. A target that has something kept and no function any more is said to
 have none. For one target each failure follows: what it says, its smallest
-input (the minimised copy, if that is smaller) and the command that replays it.
+input (the minimized copy, if that is smaller) and the command that replays it.
 
 *A run under way.* Every two seconds a run writes how far it is to
 `running.json`, whole or not at all: when it began, how long it is for, its
@@ -817,11 +817,11 @@ before anything is replayed, the run becomes a line of `runs.tsv` and the file
 goes. Where the process is gone and the file is not (it was killed, or the
 machine went down), the run was `cut short`: `--status` says so with the
 numbers it had last, and the next run of the target makes it a line of
-`runs.tsv` and replays, minimises and groups its failures with its own. A
+`runs.tsv` and replays, minimizes and groups its failures with its own. A
 process that is another's now, by the time it started, is not the run's.
 Ctrl-C, SIGTERM and SIGHUP all end a run well: libFuzzer is ended, the run is
 recorded, its failures are replayed, what each says is written down, and then
-one of each is minimised; no other target is started. A second signal ends
+one of each is minimized; no other target is started. A second signal ends
 the command there. A `sable fuzz` that is killed takes its fuzzer with it.
 
 *For a program to read.* `--status --json` is all of it, an object a line for
@@ -841,7 +841,7 @@ standard error still): `run` (`count` targets); then for each, `started` (the
 members of `running` and `directory`), `progress` every two seconds,
 `failure` as each new failing input is found (`input`, `kind`: `crash`,
 `timeout`, `oom`, `leak`; `bytes`), `ran` as the fuzzer ends (a run's
-members) and `finished` once the failures are replayed and minimised
+members) and `finished` once the failures are replayed and minimized
 (`failures`, `passing`, `slow`); and `ended` (`failed`, how many targets have a
 failure, and `stopped`, whether a signal ended it). `--message-format json`
 asks for the same of each.
@@ -849,7 +849,7 @@ asks for the same of each.
 *Under a debugger.* `sable fuzz <target> --harness-out <path>` builds a program
 of that one target and runs nothing (#1222): `<path> <input>...` runs those
 inputs once each, in this process, saying `Running: <input>` before each, and
-ends where one fails. With `-g` it is not optimised and has debug information,
+ends where one fails. With `-g` it is not optimized and has debug information,
 so that `lldb <path> -- crash-1.min`, then `run`, stops in the target where the
 input fails; on Windows, where a trap ends the process, the runtime stops the
 debugger there first. It has AddressSanitizer and UBSan as a replay does, with the same
@@ -868,7 +868,7 @@ Failing inputs stay, as one may be the only copy of a bug: `--clean --crashes`
 deletes them too. The seeds in the package's `fuzz/` are never touched.
 `--clean --fixed` runs each failing input again, by itself and within the
 run's `-timeout`, and deletes those that pass now with their `.min` and
-`.txt`; an input whose minimised copy still fails stays. The corpus keeps
+`.txt`; an input whose minimized copy still fails stays. The corpus keeps
 every input it has and gains the smallest of each failure fixed, so that it
 goes on being tried. It needs only what `--replay` does.
 
@@ -909,7 +909,7 @@ They are tagged `fuzz`, and `--coverage` counts what they run.
 *One instrumentation or two.* `sable test --coverage` counts in SIL, before
 any pass: lines and the outcomes of decisions, by the names the source has for
 them, in the interpreter as in native code, on every platform, for generics
-once however often they are specialised. libFuzzer's edges are counted in LLVM
+once however often they are specialized. libFuzzer's edges are counted in LLVM
 IR, after passes have merged and split blocks, by a pass and a runtime only
 clang has; no edge says which outcome of which `if` it is. Each is the wrong
 counter for the other's job, so they stay two, and what is shared is the
@@ -945,7 +945,7 @@ one module, their types shared (`jni.h` with the NDK's
 `android/native_window_jni.h`); `--objc` reads Objective-C (Metal, AppKit,
 UIKit): each class and protocol is a struct of an object's pointer with a
 method of each message it takes, its superclasses', protocols' and
-categories' too, labelled by the selector (`add:to:` is `add(_:to:)`) and sent
+categories' too, labeled by the selector (`add:to:` is `add(_:to:)`) and sent
 through `objc_msgSend` of the message's C type (`objc_msgSend_stret`
 on x86-64 for a struct returned in memory), as Sable.Interop's `ObjCRuntime`
 finds it in libobjc opened as the program runs: nothing is linked with it, so
@@ -1146,7 +1146,7 @@ never runs anything that could fail differently tomorrow.
 
 The flexibility of a `.csproj` is MSBuild's, a full build language written in
 XML, and that is its hard part: properties and targets evaluated in phases,
-conditions as strings, imports changing behaviour at a distance. `.sln` was
+conditions as strings, imports changing behavior at a distance. `.sln` was
 replaced by `.slnx` for being unreadable. A build-script manifest (Gradle,
 Zig) gives the reach but must be *run* to be read: configuration time is the
 cost Gradle is known for, and every tool that wants a dependency list needs
@@ -1679,8 +1679,8 @@ error.
 | Setting | Default (dev / release) | What the build does |
 |---|---|---|
 | `opt-level` | `0` / `3` | clang's `-O0`…`-O3`, `-Os`, `-Oz`, and the SIL passes below |
-| `debug` | `true` / `false` | DWARF (`-g`) at any level; optimised, the SIL passes still run |
-| `lto` | `"thin"` | `-flto=thin` or `-flto` in an optimised build: `"thin"` compiles each package apart, cached, and inlines across them as they link; `"fat"` compiles the program whole; the runtime compiled to bitcode with it so that its small functions inline; on Linux and Windows through lld, and without, where clang cannot link with lld (a warning when the profile wrote `lto`) |
+| `debug` | `true` / `false` | DWARF (`-g`) at any level; optimized, the SIL passes still run |
+| `lto` | `"thin"` | `-flto=thin` or `-flto` in an optimized build: `"thin"` compiles each package apart, cached, and inlines across them as they link; `"fat"` compiles the program whole; the runtime compiled to bitcode with it so that its small functions inline; on Linux and Windows through lld, and without, where clang cannot link with lld (a warning when the profile wrote `lto`) |
 | `codegen-units` | — | `1` compiles the program whole even in a dev build; the units are otherwise the packages (a workspace package's cut into units of about 1 MB of source, §5.4), so another count is warned about |
 | `incremental` | `true` | `false` compiles the program whole each time, keeping no unit's object; an unchanged build is still skipped |
 | `panic` | `"abort"` | a trap always aborts; `"unwind"` is warned about |
@@ -1689,7 +1689,7 @@ error.
 | `exclusivity` | `"checked"` / `"unchecked"` | keeps or drops the dynamic exclusivity checks (docs/02 §2.3) |
 | `overflow-checks` | `true` | `false`: integer `+ - *`, negation, `abs` and `as` wrap rather than trap, in the standard library's code too, but for the `Int` arithmetic its memory safety rests on (below) |
 | `arc-checks` | `true` / `false` | compiled code's retain and release trap on an object whose count is already zero — whose deinit has run — rather than count freed memory |
-| `debug-assertions` | unoptimised | `DEBUG` rather than `RELEASE` for `#if` (SYNTAX.md §21) in every package's files |
+| `debug-assertions` | unoptimized | `DEBUG` rather than `RELEASE` for `#if` (SYNTAX.md §21) in every package's files |
 | `leak-check` | `false` | `sable run` reports what the program leaves alive |
 
 With `overflow-checks = false` safe code is memory safe all the same. A size
@@ -1705,10 +1705,10 @@ The SIL passes each opt-level runs (`SilPassManager.ForLevel`):
 | Level | SIL passes |
 |---|---|
 | `0` | the ARC passes (slot promotion, copy forwarding, borrowing, stack promotion); none at all with debug information, so every local stays in its slot |
-| `1` | devirtualisation and block merging, then the ARC passes: nothing inlined or duplicated, every call a frame |
-| `2`, `3` | all of them: devirtualisation, speculative devirtualisation (a vtable call that can reach one or two small overrides, or a call of a generic requirement through an existential that one or two types conform for, tests for each and inlines it), inlining, the ARC passes, iterator loops brought to a counted shape (an array a loop appends to every turn given its count first), loop versioning; `3` differs in LLVM's passes only |
-| `s` | devirtualisation, inlining, the ARC passes and overflow proofs; generic code is specialised only where it is small or called in a loop, and copies that differ only in the classes they hold share one body. Unlike `2`, nothing that copies code (loop versioning, loops brought to a counted shape for it, speculative devirtualisation, guesses at an existential's type, a function for a closure) or takes a value apart (splitting of slots, arguments taken apart), and no parameters borrowed or dropped, which gains nothing here |
-| `z` | devirtualisation, block merging, small views made where they are called, shared bodies and the ARC passes. Unlike `s`, no specialisation, inlining (of closures too), early borrowing of loads, overflow proofs or lending of choices |
+| `1` | devirtualization and block merging, then the ARC passes: nothing inlined or duplicated, every call a frame |
+| `2`, `3` | all of them: devirtualization, speculative devirtualization (a vtable call that can reach one or two small overrides, or a call of a generic requirement through an existential that one or two types conform for, tests for each and inlines it), inlining, the ARC passes, iterator loops brought to a counted shape (an array a loop appends to every turn given its count first), loop versioning; `3` differs in LLVM's passes only |
+| `s` | devirtualization, inlining, the ARC passes and overflow proofs; generic code is specialized only where it is small or called in a loop, and copies that differ only in the classes they hold share one body. Unlike `2`, nothing that copies code (loop versioning, loops brought to a counted shape for it, speculative devirtualization, guesses at an existential's type, a function for a closure) or takes a value apart (splitting of slots, arguments taken apart), and no parameters borrowed or dropped, which gains nothing here |
+| `z` | devirtualization, block merging, small views made where they are called, shared bodies and the ARC passes. Unlike `s`, no specialization, inlining (of closures too), early borrowing of loads, overflow proofs or lending of choices |
 
 **Very large functions** (#1408), such as those a generator writes, are kept
 from taking a time that grows with the square of their size, or worse:
@@ -1725,7 +1725,7 @@ from taking a time that grows with the square of their size, or worse:
   level: LLVM's time grows with that sum. A thousand lines that each make a
   node and a closure and add one to the other took LLVM more than 80
   seconds; they take 5. The build says which function it is (`note: 'M.f'
-  is too large to optimise, …`; not with `-q`). No function of the compiler
+  is too large to optimize, …`; not with `-q`). No function of the compiler
   or the standard library is one.
 - A struct, a tuple or an enum of more than 128 words (`SilType.mostWords`),
   as a C library's table of a thousand optional functions is, is held in
@@ -1736,28 +1736,28 @@ from taking a time that grows with the square of their size, or worse:
   `let` of an object that is one is lent to a method where it stands, at `-O0`
   too, so `library.api.call(x)` copies nothing.
 
-An optimised program compiled package by package (`lto = "thin"`, the
+An optimized program compiled package by package (`lto = "thin"`, the
 default, or off) runs the opt-level's passes on each unit: the inliner
 copies in what the unit has the body of — its own functions, and the
 instances of generic ones it uses — and ThinLTO inlines across units as
-they link; devirtualisation needs the whole program, and leaves a unit
+they link; devirtualization needs the whole program, and leaves a unit
 alone. A dev build with debug information, compiled so, runs
 none. A single file's `sable build` takes the same levels as `-O0` to
 `-O3`, `-Os` and `-Oz` (`-O2` by default), and `-g` alone builds at `-O0`.
 
-A single file's optimised build compiles its module whole, to one object.
+A single file's optimized build compiles its module whole, to one object.
 The split of #742, which dealt such a module's functions into parts
 compiled side by side and merged by the link, was in the IR text the
 compiler once handed to clang, and did not come back with LLVM in process;
-a unit's parts (§5.4, "Parts") are the dev build's, and an optimised one is
+a unit's parts (§5.4, "Parts") are the dev build's, and an optimized one is
 not split (#1227).
 
 The opt-level is the program's own units'. The libraries it links — the
 standard library's unit and each registry or git dependency's — are
-compiled optimised whatever it says: an unoptimised build compiles them at
+compiled optimized whatever it says: an unoptimized build compiles them at
 `s` (the SIL passes and clang's `-Os`), with the build's debug information
 and every check its profile asks for (§5.4, "Libraries compiled
-optimised").
+optimized").
 
 ### 5.2.12 Platforms and the minimum OS
 
@@ -1821,7 +1821,7 @@ another minimum compiles anew.
 Four targets are phones' (#316): `aarch64-apple-ios` (a device),
 `arm64-apple-ios-simulator` (the simulator on an Apple-silicon Mac),
 `aarch64-linux-android` (a device) and `x86_64-linux-android` (the
-emulator on an x86-64 host, whose hardware virtualisation runs an x86_64
+emulator on an x86-64 host, whose hardware virtualization runs an x86_64
 system image at its own speed; iOS's simulator is arm64 alone).
 `#if os(ios)` and `#if os(android)` are their
 own, as Swift has them: Android is not `os(linux)` nor iOS `os(macos)`,
@@ -1912,8 +1912,8 @@ into Sable, the same library with more exports.
 which GitHub's macOS images have: ci.yml's `ios` job boots one, runs
 `tests/compiler/codegen/mobile-tests.sb` and `sable test
 tests/lib/Sable.Core --target arm64-apple-ios-simulator`. An arm64 Android emulator needs an arm64 host
-with hardware virtualisation, which no hosted runner gives (the arm64 macOS
-runners have no nested virtualisation); GitHub's x86-64 Linux runners have
+with hardware virtualization, which no hosted runner gives (the arm64 macOS
+runners have no nested virtualization); GitHub's x86-64 Linux runners have
 KVM, which runs an x86_64 system image. So ci.yml's `android` job installs
 the emulator and an x86_64 image with the SDK's `sdkmanager`, makes a
 device with `avdmanager create avd`, boots it (`emulator -avd <name>
@@ -1989,7 +1989,7 @@ provided target follows:
   older pin — is not replaced until it is removed.
 
 A target with no pin keeps `--sysroot`, or a sysroot put at its place by
-hand. Windows's is one of these: Microsoft's licence lets nobody
+hand. Windows's is one of these: Microsoft's license lets nobody
 redistribute its C runtime and SDK, so the user makes it with xwin (§5.2.15).
 Another target provided next is a pin of its own in `Sysroots.Pinned`, with a
 reader for its packages' format beside the `.deb`'s and the directories its
@@ -2030,14 +2030,14 @@ xwin --accept-license --arch x86_64 splat --use-winsysroot-style \
 
 It is found where every target's is (§5.2.14, #396):
 `--sysroot <dir>`, else `$SABLE_HOME/sysroots/<triple>`. Sable does not
-fetch it as it fetches a Linux sysroot: Microsoft's licence lets each user
+fetch it as it fetches a Linux sysroot: Microsoft's license lets each user
 download the packages, having accepted it, and nobody redistribute them,
 so there is no pinned archive to check — the user runs xwin, whose
 `--accept-license` is theirs to give. On Windows, clang finds Visual
 Studio's by itself, and `--sysroot` is needed only to use another.
 
 *The link* is `-fuse-ld=lld`, which for an MSVC triple is `lld-link`; with
-link-time optimisation too, as lld reads bitcode. LLVM calls compiler-rt's
+link-time optimization too, as lld reads bitcode. LLVM calls compiler-rt's
 builtins for what the machine has no instruction for (F16, 128-bit
 division), which neither Microsoft's CRT nor its linker has: the link takes
 the target's, the sysroot's
@@ -2115,7 +2115,7 @@ written), lowered to LLVM's `wasm-import-module` and `wasm-import-name`,
 for which wasm-ld needs no definition. `@export("js", "frame") public fn
 frame(_ milliseconds: F64)` is a function the page calls: on WebAssembly
 every `@export` is an export of the module by its name (`wasm-export-name`,
-and `llvm.compiler.used`, without which link-time optimisation drops it
+and `llvm.compiler.used`, without which link-time optimization drops it
 before wasm-ld sees it is exported). What crosses is what crosses to C —
 integers, floats, `Bool`, a `RawPtr` (an address in the module's memory,
 which the page reads there) — and an `Int` or an `I64` is a BigInt in
@@ -2249,8 +2249,8 @@ with no declaration for it (`always: true`). A file the manifest gives the
 generators (`generatorInputs`, §8.3) reaches the package's units that use a
 generator, and a file of a snapshot case reaches that case alone. The units a change touches, and every unit that depends on one of
 them, directly or through others, are affected, by the whole of what they
-depend on and not by its interface: a change to a body changes behaviour,
-and inlining and specialisation carry bodies from one unit into another.
+depend on and not by its interface: a change to a body changes behavior,
+and inlining and specialization carry bodies from one unit into another.
 
 *What runs.* The test modules, programs and generator snapshot cases
 affected, and the library modules affected that declare `@test`s; with
@@ -2335,7 +2335,7 @@ own. A file depends on another, of a module it sees (its own and those it
 imports), that declares at the top level a name it writes; on a file
 extending a type the closure declares (or one of another package) when a
 file of the closure writes one of the extension's members, or at once when
-the extension adds what is used unnamed (a conformance, an initialiser, a
+the extension adds what is used unnamed (a conformance, an initializer, a
 subscript, an operator); and on a file that puts on a type an attribute a
 generator of the standard library answers to (`@syntax`), whose
 declarations no file has, when it sees its module. That reaches more than
@@ -2398,7 +2398,7 @@ sysroots, the debuggers' scripts, the bootstrap, CI), a source file with an
 test the selection says is for some systems alone; any other change runs
 Linux's jobs alone, and the build, the bootstrap, the tests, iOS and the
 cross-build run on Windows are not started on the others. A push
-to master, the nightly workflows, a dispatch, and a pull request labelled
+to master, the nightly workflows, a dispatch, and a pull request labeled
 `ci:full` run everything on every platform, and so does a change to CI's own workings
 (`.github/`, the test scripts, the bootstrap), a missing merge base, or a
 selection that fails; the job's summary says what was selected, why, and
@@ -2542,11 +2542,11 @@ A demand-driven query engine (Salsa / `rustc` query model):
   object_for(module)           → ObjectFile
 ```
 
-Each query memoises on a fingerprint of its inputs. A change to a function body
+Each query memoizes on a fingerprint of its inputs. A change to a function body
 invalidates `sil_for` and `object_for` for that function only; a change to a
 signature invalidates its dependents. **Red-green marking** avoids re-running a
 query whose inputs changed but whose result did not — the single most important
-optimisation in the engine.
+optimization in the engine.
 
 The on-disk cache lives in `target/<profile>/cache`, keyed by
 `(toolchain, profile, target, fingerprint)`.
@@ -2556,7 +2556,7 @@ The on-disk cache lives in `target/<profile>/cache`, keyed by
 Each module emits an interface file containing:
 
 - Public and `package` declarations with full signatures
-- Generic bodies eligible for cross-module specialisation
+- Generic bodies eligible for cross-module specialization
 - `@inline(always)` bodies
 - **Escape summaries** (the key one — see `02-memory-model.md §2.2`): as
   they come of lowering the unit, not of its source, they are written beside
@@ -2609,19 +2609,19 @@ gives: the body is bound for the units compiled against it (#2931). A unit found
 source; so is the whole program, when a build falls back to compiling it
 whole, which a note says, and `-v` why. A global of the standard library,
 or of a package other than the one holding the entry point, is set up by
-the initialiser its own unit lowers, which a read runs the first time it
+the initializer its own unit lowers, which a read runs the first time it
 reaches it (#755, #769): a dependency's unit taken from the cache shows no
 body to order it by. The standard library's wait for that, and so does one
 of a package whose initial value only makes a value (`ValueMaking`): however
-it is made, by literals, an `#embed`, functions and initialisers of the
+it is made, by literals, an `#embed`, functions and initializers of the
 program's, which are followed into their bodies, and loops in them, with
 nothing among it that the rest of the program or whoever runs it could tell:
 no input or output, no `unsafe`, no call of C or of a protocol's requirement,
 no wait, no global that may change, and no deinit that does any of these. When
 it is made cannot be told, but for a trap in it, which waits with it; and one
-the program never reaches is not in it, nor what its initialiser alone reads,
+the program never reaches is not in it, nor what its initializer alone reads,
 such as the text of an embedded file (#1429, #1764): the linker drops an
-initialiser nothing calls. A global of the program's own with an `#embed` in
+initializer nothing calls. A global of the program's own with an `#embed` in
 its initial value is set up so too; its others are written by the program's
 start, and read with no check, so they are there whatever reads them. The
 unit holding the entry point is compiled again when a file it read such a
@@ -2637,7 +2637,7 @@ the program's own, in the order each package declares them, as the whole
 program sets them up (#1143). A library C links has no entry point: the
 unit of its own package does the same in the constructor that starts the
 library as it is loaded, before C first calls in (#1149), as C++'s static
-initialisers run; a static library's runs as the program that links it
+initializers run; a static library's runs as the program that links it
 starts, a shared one's as it is loaded. The unit holding the entry
 point, which sets up the program's own globals as it starts, orders them
 by what their initial values read through the functions they call
@@ -2707,9 +2707,9 @@ their key (14 ms, one file parsed) left; the build from 42 s to 32 s, then
 to 26–28 s.
 
 **What a rebuild lowers** (#921). The unit of reuse is the unit's object:
-a unit whose key is unchanged is neither checked, lowered, optimised nor
+a unit whose key is unchanged is neither checked, lowered, optimized nor
 emitted, and its object is linked as it was (ThinLTO's own cache, at the
-link, keeps what it can of the cross-unit optimisation). That is sound
+link, keeps what it can of the cross-unit optimization). That is sound
 because nothing of another unit's lowering is in it: what several units
 need — a generic's instance (made where it is used, as C++ makes a
 template's), a witness thunk, a reflection function, a global's storage,
@@ -2719,7 +2719,7 @@ files and what it can see of others; a local type's tables, describer and
 boxer for the protocols another unit can name are made in the unit that
 declares it (#914), from its own files; the unit holding the entry point
 sets up every global, and depends on every unit. So the keys need not hold
-what other units ask of a unit: a new specialisation of A's generic asked
+what other units ask of a unit: a new specialization of A's generic asked
 for by B is B's change, made in B. A value one unit boxes may be written out
 by another, which finds its type's describer by the metadata the box holds
 (#928): the boxing unit has the describer of everything it boxes, of each
@@ -2732,7 +2732,7 @@ a describer, the link takes a small object more that calls each unit's
 (`IncrementalBuild.describersObject`), and where none does the linker leaves
 all of them out. A program that loads plugins or is reloaded always has
 them. So neither the keys nor the objects depend on who writes what out.
-Caching a unit's optimised SIL or IR
+Caching a unit's optimized SIL or IR
 instead would save less (the object is what clang makes of them) and buy
 nothing in soundness.
 
@@ -2750,8 +2750,8 @@ by name: a top-level declaration's as before, and each member of a type
 or an extension whose code another unit lowers on its own
 (`FileInterface.placed`, `placedExtensions`), under the names a unit
 lowering it writes — a method's own; a property's and its type's; its
-type's for an initialiser, a deinit, a subscript or a case's raw value; an
-operator's, or anything not recognised, every unit's. A name is looked
+type's for an initializer, a deinit, a subscript or a case's raw value; an
+operator's, or anything not recognized, every unit's. A name is looked
 for where it was written: one the unit writes, in the modules the unit
 declares, imports or spells out (`visibleModules`, as `UnitGraph` finds
 dependencies); one a print the unit reaches mentions, in those the
@@ -2763,7 +2763,7 @@ unit reading it writes. A type's own print is without its members'
 places, and does not mention its methods with a body of their own unit
 and its stored fields (a unit reaching the type lowers one only where it
 names it); it still mentions its generic or attributed methods, which a
-witness made where the type is used as a protocol may specialise without
+witness made where the type is used as a protocol may specialize without
 naming them, and a protocol mentions its requirements. A unit sharing a
 module is keyed by the other's shape, and, as a unit of another module
 already was, by the prints of what it reaches: of its dependencies, and of
@@ -2804,7 +2804,7 @@ finds it whatever changed. It holds:
 
 - a salt: the build's settings and the standard library's source, another
   of which reaches every body;
-- each body — a function's, an initialiser's, a deinit's, an operator's, an
+- each body — a function's, an initializer's, a deinit's, an operator's, an
   accessor's or a subscript's with a body of its own, an entry file's
   top-level code; a local function or a closure is its body's — under its
   file and the names of the declarations around it, with its print (its
@@ -2872,7 +2872,7 @@ references it is given (`gives:`, `keeps:`, `fills:`, `borrows:`, `identifies:`,
 therefore made after the unit is lowered, and a name's fingerprint in it
 includes the summaries, under the name a body calls each function by (a
 method's own, a property's for its accessors, a type's for its
-initialisers), of the unit's own functions and of the other units' it
+initializers), of the unit's own functions and of the other units' it
 relied on (its `.roots` and `.relied`). A summary that says nothing is left
 out, as it is the same as none. So a body that changed its function's
 summary reaches the bodies that call it: in another unit that unit is
@@ -2919,7 +2919,7 @@ a type of the program declared otherwise now, whose layout it has though the
 generic's body names no such type, with its part and what asks for it, and
 the shared part where its functions, or what it registers, name one
 (`KeptParts.mentionsOf`, #1424), and so the part of a function no body has (a
-memberwise initialiser); where what it sees changed, the shared part and
+memberwise initializer); where what it sees changed, the shared part and
 the parts of the functions of other units' files it has (their generic
 functions' instances, the functions always inlined it copies); every
 body of a file whose imports changed (what a name finds there may be
@@ -2956,7 +2956,7 @@ part kept that does not have it (an instance asked for anew); a function
 of the shared part kept is not the one kept; the shared part does not
 register with the runtime what the unit's code has it register (a witness
 table, a boxer, a describer: lowering a body makes them, and its SIL kept
-does not say so, `LlvmEmitter.registered`); a vectorised function is
+does not say so, `LlvmEmitter.registered`); a vectorized function is
 lowered; an instance a kept part has is no longer asked for; the program
 has its first global, or has lost its last (the entry point calls what sets
 them up); a body kept
@@ -3005,7 +3005,7 @@ compiled again for another unit's summary keeping its parts, under
 parts are those of a clean build, byte for byte. `sable test`'s harness
 is not kept so: its SIL passes run over the whole harness (inlining
 across its files, and removing what is not reached), so a part's code
-depends on other files' bodies; nor is an optimised build's, whose parts
+depends on other files' bodies; nor is an optimized build's, whose parts
 are LLVM's.
 
 Measured on compiler/ (macOS, M1 Max, load average 6–8 from other work,
@@ -3042,7 +3042,7 @@ another cut once this change's files are in the package, 16 units), and
 making and comparing its record takes 38 ms; a build of every unit
 records 13,982 bodies in 0.67 s of 246 s.
 
-**Parts** (#1227). A dev build of a package — unoptimised, not a
+**Parts** (#1227). A dev build of a package — unoptimized, not a
 library's archive, a plugin, a hot-reloaded program or `--emit llvm-ir`;
 `sable test`'s harness too, below — emits and compiles a unit
 compiled again in parts (`UnitParts.sb`,
@@ -3050,8 +3050,8 @@ compiled again in parts (`UnitParts.sb`,
 whose source file it is (an instance of a generic function is in the part
 of the file declaring it, wherever it is used), and a shared one with what
 no file has: the entry point's shim, what runs as the image is loaded,
-every global's storage and initialiser, the functions C calls by name, the
-`@vectorised` functions (whose builds name one another), and the functions
+every global's storage and initializer, the functions C calls by name, the
+`@vectorized` functions (whose builds name one another), and the functions
 of no file. Each part is a module of its own, written by the same emitter:
 what a part uses that every unit already writes its own copy of — a type's
 metadata, a witness table, a helper — it writes as every unit does
@@ -3113,13 +3113,13 @@ than 30 s, LLVM 270 s of processor time rather than 242 s, the link 1.65 s
 rather than 0.8 s for 1,186 objects rather than 16). The first change to a
 unit after that compiles all its parts, side by side.
 
-**Optimised units in parts** (#1227). An optimised build linked with
+**Optimized units in parts** (#1227). An optimized build linked with
 ThinLTO (`lto = "thin"`, the release profile's default; not a library's
 archive, a plugin, a hot program or printed IR, nor one with debug
 information, which is compiled whole) splits a unit compiled again after
 its SIL passes (`UnitParts.groups`): runs of its files' parts, the shared
 one in the first, each of about 60,000 SIL instructions, at most 8, so
-that LLVM optimises and generates them side by side, as `-j` lets it.
+that LLVM optimizes and generates them side by side, as `-j` lets it.
 Whether the SIL passes inline across a unit's files: they do — the inliner
 copies in what the unit has the body of, its own functions from any file
 and the instances of generic ones it uses — and LLVM inlines what is left
@@ -3135,12 +3135,12 @@ linked as they were; lld's ThinLTO cache (`cache/thinlto`, below) keeps the
 backends that did not change. As in a dev build, a unit is compiled whole the first time, and
 in parts from its next compile on, so a release build from nothing is as
 it was (the parts cost more in all: compiler/ from nothing in parts was
-307 s rather than 256 s). `SABLE_OPTIMISED_PART_SIZE` sets the size, a
+307 s rather than 256 s). `SABLE_OPTIMIZED_PART_SIZE` sets the size, a
 test's, to split a small program
-(`an-optimised-unit-compiled-again-is-optimised-in-parts` of
+(`an-optimized-unit-compiled-again-is-optimized-in-parts` of
 `unit-parts-tests.sb`).
 
-An optimised unit compiled again keeps the bodies no change reached too
+An optimized unit compiled again keeps the bodies no change reached too
 (**Parts kept**, above, #1406; `KeptParts.join`). The passes need every
 body, so what is kept is not objects but SIL as lowering made it, before
 any pass: each file's functions as `cache/objects/parts/<hash>.raw`, named
@@ -3160,7 +3160,7 @@ registered with the runtime, or asked another unit for its tables, is not
 known: what one that is gone did lasts, unused, until the unit is next
 lowered whole, in a dev build too, and is all that the check lets differ.
 
-**A test harness in parts.** `sable test`, unoptimised, with no
+**A test harness in parts.** `sable test`, unoptimized, with no
 debug information, no coverage, no `--emit llvm-ir`, and for this machine
 (a harness for another is built once, to run there), still checks and
 lowers the program with its harness whole (`TestHarness.compile`), and runs
@@ -3185,7 +3185,7 @@ the whole, #1421). The tests run as before: the program is the same,
 in other objects. `unit-parts-tests.sb`'s
 `a-test-run-again-compiles-only-the-parts-a-change-reached` counts the
 parts. A part's key has whole the body of a function that calls inlined for a
-processor of its own (`@vectorised`) copy into it, and of nothing else the
+processor of its own (`@vectorized`) copy into it, and of nothing else the
 part names: the shared part, which names every test, was compiled again for
 each before (#1257). On `tests/lib/Sable.Text` (1,362 tests, 386 parts;
 Windows, a loaded machine, the least of three runs; before is 0.24.0 with the
@@ -3280,7 +3280,7 @@ time `lib/` had 100k lines was the largest part of a small build (below,
 Loading symbols without their source was blocked by what reads the source
 behind a symbol, not by the binder's tables alone. What lowering and binding
 read of another unit's declaration is now a fact on its symbol (#182, stage
-2): `Symbol.IsSynthesized` (an implicit initialiser, a flags type's
+2): `Symbol.IsSynthesized` (an implicit initializer, a flags type's
 `contains`) rather than an empty `DeclaringSyntax`; `Symbol.Attributes`,
 each attribute's name and argument list as written, with those of the
 extension a member is declared in — `@inline(always|never)`, `@main`,
@@ -3297,8 +3297,8 @@ declarations in the same order.
 
 What still reads another unit's source is the bodies another unit lowers: a
 generic function's instances, `@inline` bodies, default arguments, `const
-fn`s, constants' values, field initialisers and, for the entry unit, every
-global's initialiser, and a type's reflected attribute values. They are bound
+fn`s, constants' values, field initializers and, for the entry unit, every
+global's initializer, and a type's reflected attribute values. They are bound
 from their file in its file scope, so a unit's symbols can stand in for its
 trees only where each such file can still be had when one of them is asked
 for — which the standard library's always can, since it comes with the
@@ -3355,7 +3355,7 @@ whole does: `InterfaceCompileTests` compares the errors, the warnings, the
 SIL and the interpreter's output. The interface keeps each function's own
 order of its blocks (`blocks(...)` in the SIL text, which the printer
 otherwise orders by dominance), so that the passes see the library's code as
-lowering made it. An optimised build does the same, but its SIL may differ
+lowering made it. An optimized build does the same, but its SIL may differ
 where lowering the whole program used what only the whole program shows —
 an existential's call made directly when nothing the program declares
 answers it otherwise — which the library, lowered as a unit, leaves to
@@ -3393,7 +3393,7 @@ rather than declaring them: its entry keeps, beside `std.sbi`, `std.symbols`
 and for each, what taking them in place of the files needs: the place of its
 declaration (file, offset, length, kind), whether a constant's value is a
 literal, each property's and subscript's accessors, and the array extensions,
-`@derive`d members, inherited initialisers and `@autoclosure` callees the
+`@derive`d members, inherited initializers and `@autoclosure` callees the
 compilation otherwise finds by declaring. It is written with the entry, from
 the library declared alone — the same for every program — and refused
 unless its SHA-256, version and files are right; the entry's key holds the
@@ -3415,8 +3415,8 @@ functions, accessors, globals and `@builtin`s from the symbols
 files. `--timings` says how many of the library's files a build parsed
 (`library files parsed`): for the program below, none. A build of one file
 takes `--timings` as a package's does (`sable build --timings main.sb`): an
-unoptimised one goes through the same incremental build and times the same
-phases; an optimised one, compiled whole, times its parse, compile, emit
+unoptimized one goes through the same incremental build and times the same
+phases; an optimized one, compiled whole, times its parse, compile, emit
 and clang. Nor does an
 extension the program writes of its own type cost one: the incremental
 build looks for an extended name in the library's text only when no unit
@@ -3431,7 +3431,7 @@ first, and the type's conformances are checked again with it.
 The library is declared from its source, as before, whenever that could differ
 or is not worth it: a program that brings a file of the library or declares
 in one of its modules; a first build, which compiles the library; a compile of a
-single file (an optimised build, `sable dump sil`, a fallback to compiling
+single file (an optimized build, `sable dump sil`, a fallback to compiling
 whole) until a compile of it has checked the library whole (below); `sable check`,
 `sable test`'s harness, the documentation, and the language server, whose
 hovers and navigation read the library's files all the time. A library with
@@ -3479,7 +3479,7 @@ or path dependency's entry has its symbols too, `<package>.symbols` beside its
 from the compilation it was compiled in, naming the declarations of the
 libraries it was compiled against — the standard library's, its own
 dependencies' — by module and path, and the facts that name one of theirs (a
-protocol a member is derived for, an initialiser a class inherits) the same
+protocol a member is derived for, an initializer a class inherits) the same
 way. A program given them reads the standard library's first, then each
 dependency's after those it depends on, against those read before it
 (`Compilation.Create(trees, libraries: [...])`), each over the dependency's
@@ -3520,7 +3520,7 @@ reading its text (which the cache's key hashes) and its symbols. Parsing it
 was most: every module of `lib/`, 100k lines, one file after another, for a
 program that imports none. A program that instantiates the library's generics
 parses the files whose bodies it lowers: sorting, mapping and joining an array
-parses 4 built specialised and 3 built unspecialised; `examples/ssg` as a
+parses 4 built specialized and 3 built unspecialized; `examples/ssg` as a
 package (which imports three modules) 50.
 
 That package's warm build, its `target/` removed, the same machine at a load
@@ -3597,13 +3597,13 @@ module's tables, a summary made before its threads start — and the
 module's caches it fills give the same answer whoever asks first, so the
 IR is the same, to the byte, for any `-j`
 (`tests/compiler/cli/parallel-passes-tests.sb`). The passes that look
-across functions — specialisation, devirtualisation, the inliner,
+across functions — specialization, devirtualization, the inliner,
 `promote-to-stack`, which reads its callees' bodies, and
 `borrow-captures` — run between them, on one thread.
-An unoptimised debug build is compiled this way, and so is an optimised one
+An unoptimized debug build is compiled this way, and so is an optimized one
 whose profile has `lto = "thin"` — the default — or `"off"`: each unit's SIL
 passes run on the unit — assuming the worst of what another unit defines —
-its object is LLVM bitcode, and the link optimises across units with
+its object is LLVM bitcode, and the link optimizes across units with
 ThinLTO, keeping ThinLTO's own cache beside the objects (`cache/thinlto`;
 lld prunes it to as many entries as the build keeps objects, Apple's
 linker by its own policy). A unit changed links again with ThinLTO's
@@ -3613,7 +3613,7 @@ each package's after those of what it depends on and the entry's last, so
 that no library imports from the program that uses it: ThinLTO takes a
 constant several units have a copy of, as a type's metadata, from the
 first (#927). `lto = "fat"`, and
-an optimised build with debug information, compile the program whole. A
+an optimized build with debug information, compile the program whole. A
 package's native library (`[lib] kind`) is built the same way, its own
 unit leading in place of an entry file (§5.2.2).
 The standard library's unit is compiled to an archive (`libsable_std.a`) and
@@ -3642,9 +3642,9 @@ had its libraries, and however many threads `-j` gave
 `build-cache-tests.sb`). A library's records are written once its unit is
 lowered, so the next pass does not wait for its object, which is compiled
 meanwhile.
-An unoptimised build of a single file (`sable build -O0`, `-g`, and `sable
+An unoptimized build of a single file (`sable build -O0`, `-g`, and `sable
 run` of either) is compiled the same way, the file its one unit, so that it
-compiles only itself against a warm cache; an optimised one is compiled
+compiles only itself against a warm cache; an optimized one is compiled
 whole, the library with it, so that the SIL passes see all of it.
 
 **What a unit binds of the files it does not own** (#182). Lowering a unit
@@ -3670,18 +3670,18 @@ and finding generators from 38 ms to 3 ms. Of the rest: binding 0.41 s
 (declaring the program from source 0.12 s, its signatures 0.08 s, the
 unit's bodies 0.22 s), clang 0.30 s, link 0.05 s.
 
-*A library's generic code, compiled once* (#297 stage 7). Built specialised
+*A library's generic code, compiled once* (#297 stage 7). Built specialized
 (the default), what a unit lowers of the library is the instances of its
 generics, which no `.sbi` can carry: of the 70 `examples/ssg` uses, the
-library's own unit had made none. Built unspecialised (`-generics=unspecialised`),
+library's own unit had made none. Built unspecialized (`-generics=unspecialized`),
 the library's unit compiles every generic function of its files that can be
 compiled once into its archive and records them in its `.sbi`
 (`LibraryInterface.Generics`, docs/06 §6.2); the build lowers the library
 units first, and every unit after calls that code in the archive, neither
 binding nor lowering its bodies. Only the generic functions the library
-left specialised are still instantiated from its source. The `.sbi`'s SIL
-is the inlinable part of that code, which an optimised unit copies in for
-the specialisation pass (`LibraryInterface.LinkInlinable`). The library's
+left specialized are still instantiated from its source. The `.sbi`'s SIL
+is the inlinable part of that code, which an optimized unit copies in for
+the specialization pass (`LibraryInterface.LinkInlinable`). The library's
 archive is one object, which a linker otherwise takes whole: on macOS a
 program is linked with `-dead_strip`; on Linux and Windows every unit and
 the runtime are compiled with a section per function and datum
@@ -3700,9 +3700,9 @@ trap's backtrace names their frames from `.symtab`. Reckoned from the
 `examples/ssg` dev build's objects for x86_64 Linux and Windows (cross-
 compiled, reachability over their relocations as the linkers walk it), the
 code and data the link takes fall from 1.92 MB to 1.07 MB on Linux and
-1.97 MB to 0.85 MB on Windows unspecialised, and from 1.13 MB to 0.79 MB
-and 1.14 MB to 0.65 MB specialised; the standard library's share from
-1.57 MB to 0.71 MB (Linux, unspecialised).
+1.97 MB to 0.85 MB on Windows unspecialized, and from 1.13 MB to 0.79 MB
+and 1.14 MB to 0.65 MB specialized; the standard library's share from
+1.57 MB to 0.71 MB (Linux, unspecialized).
 
 Measured with `sable` built Release, a package's dev build (debug
 information, units) on an M1 Max under a load average of 10–30; "before"
@@ -3710,7 +3710,7 @@ is master just before this, cold is an empty `$SABLE_HOME` and `target/`,
 warm a warm cache and an empty `target/`, edit one body changed after a
 warm build; sizes are the executable's:
 
-| Build | Before, specialised | Before, unspecialised | After, specialised | After, unspecialised |
+| Build | Before, specialized | Before, unspecialized | After, specialized | After, unspecialized |
 |---|---:|---:|---:|---:|
 | three-line, cold | 2.7–3.0 s | 2.8–2.9 s | 2.7–2.8 s | 3.55 s |
 | three-line, warm / edit | 0.85–0.88 s | 0.85–0.87 s | 0.86–0.89 s | 0.86–0.90 s |
@@ -3720,37 +3720,37 @@ warm build; sizes are the executable's:
 | `examples/ssg`, lowering (warm) | 0.38–0.39 s | 0.54 s | 0.38–0.39 s | 0.25 s |
 | `examples/ssg`, size | 1.45 MB | 1.62 MB | 0.82 MB | 1.21 MB |
 
-An unspecialised one-body edit of `examples/ssg` is now 9% quicker than a
-specialised one and 20% quicker than before; its first build, which
+An unspecialized one-body edit of `examples/ssg` is now 9% quicker than a
+specialized one and 20% quicker than before; its first build, which
 compiles the library's every generic function into the cache, is 17%
 slower, once per target and profile. The binary is half again a
-specialised one's. The benchmarks, each built as a package in the release
+specialized one's. The benchmarks, each built as a package in the release
 profile (ThinLTO, units), run as before in both modes (within the 2–3 ms
 the runs vary by), and
 `words`, whose dictionary code is copied from the interface, as fast as
-specialised; an unspecialised one is up to 3.1× the size (`words`, 279 KB
+specialized; an unspecialized one is up to 3.1× the size (`words`, 279 KB
 against 90 KB).
 
 What is still not met of #182: a warm three-line build binds for 0.2 s,
 much of it declaring Sable.Core from its source (`Compilation.Create`).
 Declaring it from the `.sbi`'s symbols would need every body a unit may
-lower of the library — the generic functions still specialised, `@inline`
+lower of the library — the generic functions still specialized, `@inline`
 bodies, default arguments, `const fn`s, constants, initial values — in a
 form other than source.
 
-*Libraries compiled optimised* (#298). A library's unit — the standard
-library's, and each registry or git dependency's — is compiled optimised
+*Libraries compiled optimized* (#298). A library's unit — the standard
+library's, and each registry or git dependency's — is compiled optimized
 in every profile, as Swift ships its standard library: a dev build calls
-optimised library code, and only the program's own units are unoptimised
-and fully debuggable. An optimised build compiles its libraries with its
-own settings, as before. An unoptimised one compiles them with
+optimized library code, and only the program's own units are unoptimized
+and fully debuggable. An optimized build compiles its libraries with its
+own settings, as before. An unoptimized one compiles them with
 `BuildSettings.ForLibrary`: the SIL passes of opt-level `s` (the
-specialisation pass for size, devirtualisation, borrowing, the inliner,
+specialization pass for size, devirtualization, borrowing, the inliner,
 closures, simplification and the ARC passes) and clang's `-Os`, to a plain
-object (no bitcode: an unoptimised link does no link-time optimisation),
+object (no bitcode: an unoptimized link does no link-time optimization),
 with the build's debug information. Its cache entry is keyed by those
-settings (`option optimise=True`, `option sil=s`, `option clang=-g -Os …`),
-not by the program's, nor by the profile's name; two unoptimised profiles
+settings (`option optimize=True`, `option sil=s`, `option clang=-g -Os …`),
+not by the program's, nor by the profile's name; two unoptimized profiles
 with the same checks and debug information share one entry. (The release
 profile's library — `-O3`, ThinLTO bitcode, no debug information, no
 `DEBUG` — is compiled differently, so has its own.)
@@ -3758,7 +3758,7 @@ profile's library — `-O3`, ThinLTO bitcode, no debug information, no
 *In parts* (#1192). LLVM has all of such a library to generate, where a
 release build leaves its code generation to the link, which does it for what
 the program uses alone, and on every thread. So a large one is split after
-its SIL passes (`UnitParts.emitLibrary`), as an optimised unit compiled again
+its SIL passes (`UnitParts.emitLibrary`), as an optimized unit compiled again
 is (`UnitParts.groups`, above): at most 8 parts of 60,000 SIL instructions or
 more, each a run of its files, compiled side by side to objects of the one
 archive (`std.o`, `std.1.o`, …). How it is split hangs on its code alone,
@@ -3781,48 +3781,48 @@ checks, overflow traps and ARC checks are as the profile says.
 `precondition` holds in every build. This differs from Swift, whose
 library is built once, in release mode, and so keeps only its
 preconditions: Sable compiles the library for the build's settings anyway,
-so a dev program loses no trap by its library being optimised
-(`IncrementalTests.ADevBuildLinksTheStandardLibraryOptimisedWithTheProfilesChecks`).
+so a dev program loses no trap by its library being optimized
+(`IncrementalTests.ADevBuildLinksTheStandardLibraryOptimizedWithTheProfilesChecks`).
 
 *Debugging.* The archive keeps its line tables and debug information, its
-compile unit marked optimised: lldb shows its frames with `[opt]` and says
+compile unit marked optimized: lldb shows its frames with `[opt]` and says
 once that the program "was compiled with optimization". A breakpoint in
 the library's code stops there, the backtrace names its frames and the
 program's, and the formatters show the program's values; in a library
 frame some variables may be unavailable, and stepping inside it is coarse
-(`DebuggerFormatterTests.ADevBuildStopsInTheOptimisedLibraryAndShowsTheProgramsValues`).
+(`DebuggerFormatterTests.ADevBuildStopsInTheOptimizedLibraryAndShowsTheProgramsValues`).
 
-*Why `-Os`, and why all three optimisers.* Measured with the library at
+*Why `-Os`, and why all three optimizers.* Measured with the library at
 each level (the three-line program's cold build, its library's `__text`,
 and `words`, the benchmark that runs the most library code, at `-O0`,
-unspecialised):
+unspecialized):
 
 | Library built with | Cold build | Library `__text` | `words` |
 |---|---:|---:|---:|
 | `-O0`, no SIL passes (before) | 3.55 s | 1074 KB | 333 ms |
 | clang `-O2`, no SIL passes | 6.30 s | 649 KB | 278 ms |
-| SIL `2` without the specialisation pass, clang `-O2` | 7.07 s | 520 KB | — |
+| SIL `2` without the specialization pass, clang `-O2` | 7.07 s | 520 KB | — |
 | SIL `2`, clang `-O2` | 6.92 s | 527 KB | 176 ms |
 | SIL `s`, clang `-Os` | 6.61 s | 477 KB | 174 ms |
 
 The SIL passes are what make the library's generic code fast (LLVM alone
-cannot see through value witnesses and metadata); the specialisation pass
+cannot see through value witnesses and metadata); the specialization pass
 costs nothing measurable and makes the instances the library's own code
 needs; `-Os` ran as fast as `-O2` on every benchmark and is 9% smaller.
 
 *The cost: a library's first build.* The library's passes and clang's
 `-Os` take longer than its `-O0`: an empty cache's three-line build goes
-from 3.55 s to 6.6 s unspecialised and from 2.6 s to 4.0 s specialised. It
+from 3.55 s to 6.6 s unspecialized and from 2.6 s to 4.0 s specialized. It
 is paid once per compiler, target and settings — a release of the compiler
 carries the dev and release entries prebuilt (`sable cache warm --into`),
 so a user's first build does not pay it — and every later build links the
 entry. To keep it down, a release build of the compiler verifies SIL once
 after the passes rather than after each (docs/04 §2.1): verifying after
 every pass was 2.4 s of the 3.6 s the standard library's passes took. (An
-optimised program's is not verified at all since #923: "When the SIL is
+optimized program's is not verified at all since #923: "When the SIL is
 verified", below.)
 
-*Why a cold unspecialised `-O0` build was 1 s slower than specialised.*
+*Why a cold unspecialized `-O0` build was 1 s slower than specialized.*
 Not stage 6 (run-time class metadata): stage 7 (#297, a library's generic
 code compiled once into its archive) is where the gap grew, from 0.3 s to
 1.1 s on `examples/ssg` (the stage-7 table above: 4.0 s to 4.68 s). Before
@@ -3835,13 +3835,13 @@ stage 7 moves into the cache, not a regression in any one step, and later
 builds do not repeat it. Now that nearly all of the library's generic code
 is compiled once (1324 functions, docs/06 §6.2), and its array searches by
 vectors are made for every SIMD scalar, the gap is larger, and of the same
-kind: `examples/ssg` with an empty cache takes 24 s specialised and 31 s
-unspecialised on a loaded M1 Max (clang 10 s and 19 s of it, the passes 4 s
+kind: `examples/ssg` with an empty cache takes 24 s specialized and 31 s
+unspecialized on a loaded M1 Max (clang 10 s and 19 s of it, the passes 4 s
 and 6 s; 4 s is the prepared searches), and each build after it 2.6 s and
 2.0 s.
 
-*Why an unspecialised `-O0` binary is larger* (2.6 MB of `examples/ssg`,
-0.67 MB specialised): what each unit registers as it starts — witness
+*Why an unspecialized `-O0` binary is larger* (2.6 MB of `examples/ssg`,
+0.67 MB specialized): what each unit registers as it starts — witness
 tables, templates, boxers, describers — is named by its constructor, so the
 linker keeps every table of the library's units, and with them the entries
 (1,300 witnesses, 610 template functions), the code those call and its
@@ -3849,7 +3849,7 @@ metadata, whether or not a lookup can ask for one: 1.0 MB of code for 0.44,
 0.4 MB of constants, and their symbols (1 MB). Keeping only what a program
 can look up needs the linker to drop a record whose type or protocol is
 dropped (Mach-O's `live_support`, ELF's link order), which the constructors
-do not let it. An optimised build has none of this.
+do not let it. An optimized build has none of this.
 
 *Before and after*, measured with `sable` built Release on an M1 Max
 (load average 5–8), each a package's dev build: cold is an empty
@@ -3857,7 +3857,7 @@ do not let it. An optimised build has none of this.
 one is) and an empty `target/`, edit one body changed after a build; sizes
 are the executable's:
 
-| Build | Before, specialised | Before, unspecialised | After, specialised | After, unspecialised |
+| Build | Before, specialized | Before, unspecialized | After, specialized | After, unspecialized |
 |---|---:|---:|---:|---:|
 | three-line, cold | 2.61–2.65 s | 3.54–3.56 s | 4.04 s | 6.57–6.60 s |
 | three-line, warm / edit | 0.83–0.85 s | 0.83–0.85 s | 0.83–0.84 s | 0.83–0.87 s |
@@ -3868,10 +3868,10 @@ are the executable's:
 | `examples/ssg`, size | 818 KB | 1214 KB | 677 KB | 943 KB |
 
 The benchmarks, each a single file's `sable build -O0 -g` (the program's
-unit unoptimised, the library's archive from the cache), fastest of three
+unit unoptimized, the library's archive from the cache), fastest of three
 runs in ms, and the executable's size:
 
-| Benchmark | Before, specialised | Before, unspecialised | After, specialised | After, unspecialised |
+| Benchmark | Before, specialized | Before, unspecialized | After, specialized | After, unspecialized |
 |---|---:|---:|---:|---:|
 | binary-trees | 767 | 765 | 770 | 766 |
 | nbody | 246 | 246 | 245 | 245 |
@@ -3883,30 +3883,30 @@ runs in ms, and the executable's size:
 
 Most benchmarks spend their time in their own `-O0` code, which is as it
 was; `words`, which runs dictionary and string code of the library's, is
-17% faster specialised and 48% faster unspecialised. At `-O2` (compiled
+17% faster specialized and 48% faster unspecialized. At `-O2` (compiled
 whole) nothing changed: every benchmark within a millisecond or two of
 before, in both modes, at the same sizes.
 
-*Unspecialised as the debug default (#297), revisited.* With the library
-optimised, unspecialised generics in a dev build give an edit of
-`examples/ssg` 8% quicker than specialised (1.50 s against 1.63 s) and a
+*Unspecialized as the debug default (#297), revisited.* With the library
+optimized, unspecialized generics in a dev build give an edit of
+`examples/ssg` 8% quicker than specialized (1.50 s against 1.63 s) and a
 warm first build about as quick, but an executable 39% larger (943 KB
 against 677 KB; it was 48%), and the program's own generic code at `-O0`
 is still 1.5× slower (`sort`, `words`); a cold build without a prebuilt
 cache is 2.9 s slower, once. (The program's own generic frames showed
 opaque values in a debugger then; since stage 9 they show their values and
-types, docs/04 "Debugging, as implemented".) So debug builds stay specialised for now: the
+types, docs/04 "Debugging, as implemented".) So debug builds stay specialized for now: the
 edit gain is small next to the size and `-O0` run time, and the choice is to
 be made again once the binary-size follow-ups (#299, #300) land.
 
 *The switch removed (#651).* It was not made again: the switch
-(`-generics=unspecialised`, `SABLE_GENERICS`) went, with the whole-program
+(`-generics=unspecialized`, `SABLE_GENERICS`) went, with the whole-program
 compile-once paths only it reached — generic class hierarchies' slot
 thunks, one task class for every result, stored functions in the generic
 convention, and a library's generics compiled into its archive for other
-units to call. Every build specialises, and compiles a generic function
+units to call. Every build specializes, and compiles a generic function
 once only where a call opens a `Type` or recurses polymorphically (#650,
-docs/06 §6.2). The measurements of unspecialised builds in this section are
+docs/06 §6.2). The measurements of unspecialized builds in this section are
 history.
 
 *One witness-table convention (#299).* Existentials became Swift's
@@ -3917,7 +3917,7 @@ thunk between the two conventions deleted (docs/06 §6.2). Measured with
 `sable` built Release on an M1 Max (loaded), each a single file's `sable
 build`, fastest of five runs in ms, before (b801d3c) and after:
 
-| Build | Before, specialised | After, specialised | Before, unspecialised | After, unspecialised |
+| Build | Before, specialized | After, specialized | Before, unspecialized | After, unspecialized |
 |---|---:|---:|---:|---:|
 | `examples/ssg` `-O0`, size | 529,400 B | 529,400 B | 920,584 B | 727,928 B |
 | `examples/ssg` `-O0`, `__LINKEDIT` | 70,648 B | 70,648 B | 314,376 B | 236,408 B |
@@ -3927,10 +3927,10 @@ build`, fastest of five runs in ms, before (b801d3c) and after:
 
 The other benchmarks (binary-trees, nbody, orders, sort, words, json) are
 within noise at both levels in both modes, with the same allocation counts;
-unspecialised `-O0` executables shrink where they box or call generic code
-(`words` 510 KB to 336 KB, json 821 KB to 668 KB). An unspecialised ssg is
+unspecialized `-O0` executables shrink where they box or call generic code
+(`words` 510 KB to 336 KB, json 821 KB to 668 KB). An unspecialized ssg is
 21% smaller and its `__LINKEDIT` 25%: one entry per requirement, and no
-thunks or bridges to relocate. A specialised ssg makes almost no tables and
+thunks or bridges to relocate. A specialized ssg makes almost no tables and
 is unchanged. A call through an existential is now two dependent loads (the
 table, then the entry) where it was one, but an existential of one
 protocol is three words, not one plus two per requirement, so copying one
@@ -4010,7 +4010,7 @@ library's archive from the cache (`sable` built Debug, an M1 Max, macOS
 arm64), before (6cef6ce) and after; fixups are the rebases and binds
 `dyld_info -fixups` lists, the symbol table's string table is `strsize`:
 
-| | Before, specialised | After, specialised | Before, unspecialised | After, unspecialised |
+| | Before, specialized | After, specialized | Before, unspecialized | After, unspecialized |
 |---|---:|---:|---:|---:|
 | executable | 681,944 B | 622,936 B | 3,088,680 B | 2,378,968 B |
 | `__LINKEDIT` | 124,888 B | 82,264 B | 1,302,824 B | 593,112 B |
@@ -4021,18 +4021,18 @@ arm64), before (6cef6ce) and after; fixups are the rebases and binds
 | string table | 53,688 B | 43,808 B | 559,496 B | 391,136 B |
 | `__DATA_CONST` | 65,536 B | 49,152 B | 475,136 B | 425,984 B |
 
-Each step on its own, unspecialised: hidden symbols took `__LINKEDIT` from
+Each step on its own, unspecialized: hidden symbols took `__LINKEDIT` from
 1,302,824 to 762,152 bytes (the binds become rebases, 8,217 to 133, and the
 export trie and the chained fixups' import table all but go); the
 substitutions took the string table from 559,496 to 390,528 bytes (30%;
-19% specialised, whose names are mostly the program's); relative pointers
-took the rebases from 9,808 to 5,429 (44%; specialised 862 to 571).
+19% specialized, whose names are mostly the program's); relative pointers
+took the rebases from 9,808 to 5,429 (44%; specialized 862 to 571).
 
 Shapes and the structural list relative too (the records the compiler
 gives only the runtime to build from), measured later on the same file,
 whose program had grown meanwhile:
 
-| | Before, specialised | After, specialised | Before, unspecialised | After, unspecialised |
+| | Before, specialized | After, specialized | Before, unspecialized | After, unspecialized |
 |---|---:|---:|---:|---:|
 | fixups | 776 | 691 | 6,057 | 4,851 |
 | of which binds | 116 | 116 | 135 | 135 |
@@ -4040,7 +4040,7 @@ whose program had grown meanwhile:
 | chained fixups (`LC_DYLD_CHAINED_FIXUPS`) | 1,816 B | 1,816 B | 2,144 B | 2,136 B |
 | `__DATA_CONST` | 114,688 B | 114,688 B | 442,368 B | 409,600 B |
 
-The fixups go (20% unspecialised, 11% specialised), and with them a
+The fixups go (20% unspecialized, 11% specialized), and with them a
 shape's records from `__DATA_CONST` to read-only text; `__LINKEDIT` all
 but stays, since a chained fixup is kept in the pointer it fixes, not
 there. What is left is pointers
@@ -4048,8 +4048,8 @@ to code — witnesses, vtables, value witnesses, accessors.
 
 `strip = "local"`, measured on `examples/ssg` as a package's dev build,
 whose debug map — the entries by which the debugger finds the objects'
-DWARF — stays: the symbol table from 4,887 entries to 3,489 specialised and
-from 37,325 to 27,206 unspecialised, `__LINKEDIT` from 131,312 to 101,584
+DWARF — stays: the symbol table from 4,887 entries to 3,489 specialized and
+from 37,325 to 27,206 unspecialized, `__LINKEDIT` from 131,312 to 101,584
 bytes and from 1,019,744 to 846,784, the executable from 852,208 to 822,480
 and from 2,985,824 to 2,812,864 bytes.
 
@@ -4097,9 +4097,9 @@ The key is a SHA-256 over:
   none of the entries an earlier build of it wrote;
 - the target triple;
 - the settings the library is compiled with (`BuildSettings.ForLibrary`),
-  which are not the program's in an unoptimised build: the opt-level and
-  the SIL passes it picks (`s` for every unoptimised profile), debug
-  information, link-time optimisation (bitcode or not), exclusivity,
+  which are not the program's in an unoptimized build: the opt-level and
+  the SIL passes it picks (`s` for every unoptimized profile), debug
+  information, link-time optimization (bitcode or not), exclusivity,
   overflow and ARC checks, `debug-assertions`, reflection,
   position-independence, and the C compiler's identity. The profile's name
   is recorded, not keyed, so two profiles that compile the library the same
@@ -4218,7 +4218,7 @@ of 10–35, so the times are rough:
 
 "Before" had the runtime cached and nothing else; a warm cache leaves a new
 project's first build its own unit to bind and lower against the library's
-source, which is #182's later stages. The benchmarks are optimised single
+source, which is #182's later stages. The benchmarks are optimized single
 files, compiled whole as before; their times are unchanged.
 
 **Measured** (#182) on `tools/incremental/genworkspace.py`'s workspace (100
@@ -4300,7 +4300,7 @@ the unit's `.sbi`, format 4), `InterfaceFingerprint.Interface` writes:
   a block, is left out with it, #1087), and the names that part mentions. A declaration
   that may matter to a unit that never writes its name — an operator, a
   global or constant (whose initial value the entry unit runs), `fn
-  Type.method`, anything not recognised — is named `*`;
+  Type.method`, anything not recognized — is named `*`;
 - the file's *uses*: every name it writes, bodies included — an
   identifier, or a keyword, which names a declaration too (`struct get`,
   or a free function `region`, declared in backticks and called as
@@ -4407,7 +4407,7 @@ call on; one running finishes in its old body.
   gives up for it inlining and those savings between the program's own
   functions, deinits included, so it allocates more and runs slower than a
   release; the standard library, generic instances, and what a body declares
-  within it are optimised as ever, as no patch replaces them. A patch's own
+  within it are optimized as ever, as no patch replaces them. A patch's own
   functions are compiled for one another, as they come together.
 - *What a caller was checked against is held to.* That a function keeps no
   closure it is given, and what its result or what it stores may refer into,
@@ -4428,10 +4428,10 @@ call on; one running finishes in its old body.
   the save to the program printing what the new body returns): 514–576 ms
   with `sable run --hot -g`, of which the patch's build is about 500 ms,
   and 575–649 ms with lldb attached to the program;
-  946–970 ms without `-g`, where clang optimises the unit. `sable run --hot`
+  946–970 ms without `-g`, where clang optimizes the unit. `sable run --hot`
   keeps the compiler in its process, so a patch costs the unit's lowering,
   compile and link alone: the libraries are the program's, compiled once,
-  and a patch lowers no global's initialiser (`SilGen`'s `patch`), which
+  and a patch lowers no global's initializer (`SilGen`'s `patch`), which
   halved it. A cold `sable build --emit patch` costs more: the process's
   start and its first lowering.
 - *With a debugger.* A `-g` program run under lldb, with a breakpoint on a
@@ -4477,7 +4477,7 @@ revision at which it was last verified, and the list of queries it read in
 the order it read them, each with the fingerprint it had then.
 
 **Red-green marking.** At a new revision an input whose hash changed is red,
-the rest of the inputs green. To use a memoised query, `try_mark_green(q)`
+the rest of the inputs green. To use a memoized query, `try_mark_green(q)`
 walks q's recorded reads in order: a green read is passed over; a read not
 yet verified at this revision is verified first by `try_mark_green` itself,
 and if that fails it is executed again, and the new value's fingerprint is
@@ -4649,12 +4649,12 @@ had held when the phase ended.
 ### When the SIL is verified
 
 The SIL verifier (docs/04 §2.1) looks for the compiler's own mistakes, not
-the program's. Since #923 an optimised build does not run it unless asked:
+the program's. Since #923 an optimized build does not run it unless asked:
 
 | What is built | Verified |
 |---|---|
-| an unoptimised build (`sable build`, `-O0`, `-g`, hot reload and its patches), and the units of the libraries it links, which are compiled optimised | as lowered and after the last pass |
-| an optimised one (`--release`, a file at `-O1` and above, which is its default, `sable bench`), its libraries' units included | not at all |
+| an unoptimized build (`sable build`, `-O0`, `-g`, hot reload and its patches), and the units of the libraries it links, which are compiled optimized | as lowered and after the last pass |
+| an optimized one (`--release`, a file at `-O1` and above, which is its default, `sable bench`), its libraries' units included | not at all |
 | `sable test` and `sable fuzz`, at any level | as lowered and after the last pass |
 | SIL that is to be read (`--emit sil`, `sable dump sil`), at any level | as lowered and after the last pass |
 | what the compiler interprets itself: a manifest, a build script, source generators | as lowered, whatever the build's profile |
@@ -4672,10 +4672,10 @@ in the timings): that no vtable or witness table has two methods in one slot,
 which would call one for the other (#1586).
 
 **For a bug report.** A verifier's failure is an internal error that stops
-the build. An optimised build that skips the verifier goes on with the same
+the build. An optimized build that skips the verifier goes on with the same
 bad SIL, and what would have been that message may be clang rejecting the
 IR, or a program that leaks, crashes or answers wrongly. So when an
-optimised program misbehaves and its dev build does not, or the compiler or
+optimized program misbehaves and its dev build does not, or the compiler or
 clang fails on it, build it again with the variable set and report what it
 says:
 
@@ -4685,18 +4685,18 @@ SABLE_VERIFY_PASSES=1 sable build --release
 
 Nothing has to be cleaned first. The verifier only reads the SIL, so the
 code is the same with it and without; but an object in a cache says nothing
-of how it was made, so an optimised build asked to verify has `verified` in
+of how it was made, so an optimized build asked to verify has `verified` in
 the keys of its units, its libraries' and its executable, finds only what
 was verified, and compiles the rest again.
 
-CI asks for `once` where a plain optimised build would go unchecked:
+CI asks for `once` where a plain optimized build would go unchecked:
 `tools/compiler-tests.py` sets it for every command of `tests/compiler`
 (unless the variable is set already; a case that wants a user's build
 writes `env: SABLE_VERIFY_PASSES=`, and those of `tests/compiler/sil` ask
 for every pass), as do the builds of the compiler itself
 (`.github/actions/build-port`, `bootstrap.py stages`). The library's tests
 are `sable test`'s, and the fuzz targets of the compiler are built
-unoptimised, as debug builds of it. What `sable cache warm` puts in a
+unoptimized, as debug builds of it. What `sable cache warm` puts in a
 release's package is a user's: the release profile's units unverified.
 
 ## 5.5 The registry
@@ -4973,7 +4973,7 @@ the declarations but cannot read, write or run anything.
 ## 5.8 LLVM in the compiler (a design, its stages 2 to 9 built)
 
 *Issue #926. Since stage 8 the compiler builds every module through LLVM's
-C API, in memory, and optimises, writes and links it in its own process
+C API, in memory, and optimizes, writes and links it in its own process
 through sable-llvm (below, "Stage 8"); since stage 9 a release ships the
 runtime as bitcode, and clang compiles only a package's own C, a runtime
 for a target nothing was shipped for, and the C of a fuzz build (below,
@@ -4985,7 +4985,7 @@ Windows machine (i7-13700K, 24 threads, LLVM 23.1.6) that other builds were
 using; what is an estimate says so.*
 
 The end: a release carries a pinned LLVM and lld, the compiler builds
-modules in memory through LLVM's API, optimises and links them in its own
+modules in memory through LLVM's API, optimizes and links them in its own
 process, and no code writes IR as text. Decided by the owner: clang is not
 shipped, the runtime ships compiled, a C compiler is needed only for a
 package's own C sources, and there is no stage that parses text in process.
@@ -5008,7 +5008,7 @@ from Sable, three rounds interleaved:
 | to an object, `-O3` | 56.7–62.4 s, 940 MB | 52.9–56.4 s, 760 MB |
 
 The API's two last rows also read the unit's bitcode and build the module
-twice. Optimising and generating code cost the same either way: the API
+twice. Optimizing and generating code cost the same either way: the API
 saves the parse (about 2.5 s a unit of this size, 30 s of processor time
 over `compiler/`) and the making of the text.
 
@@ -5016,11 +5016,11 @@ With `sable-llvm.dll` in place of LLVM's own library, three rounds more (the
 machine 76–85% busy): to bitcode 20.7–23.0 s by clang and 20.3–21.4 s here,
 to an object 43.9–50.2 s and 43.7–48.9 s. The same within the noise.
 
-A small program, whole, in one process: module built, optimised, written as
+A small program, whole, in one process: module built, optimized, written as
 ThinLTO bitcode, linked with the runtime's bitcode by lld and its ThinLTO,
 then run. Nine rounds interleaved with clang doing the same, medians: 0.56 s
 (0.52–0.71) against 0.66 s (0.63–0.71). Nearly all of either is ThinLTO
-optimising the runtime; what is saved is some 45 ms of starting clang and
+optimizing the runtime; what is saved is some 45 ms of starting clang and
 reading text and some 55 ms around the link.
 
 The same program in one process on Linux (Ubuntu 24.04 in a container of two
@@ -5090,7 +5090,7 @@ compiled. What LLVM's archives are:
   Windows stand-ins that fail; the packaging builds both from pinned source.
   libxml2 only merges Windows manifests, which Sable does not ask for: a
   stand-in.
-- lld's linkers name every backend's initialiser and LTO every built-in
+- lld's linkers name every backend's initializer and LTO every built-in
   plugin. Empty ones, made from LLVM's `Targets.def` and `Extension.def`,
   keep the other backends and Polly out.
 - On Linux only our 1,065 names are exported and libstdc++ is inside, so a
@@ -5158,7 +5158,7 @@ archive turns out not to link is moved to the macOS recipe, a line there.
 A fork proper, LLVM with patches, is for who has patches: Rust and Swift
 keep one and say what following LLVM costs them; Julia builds its own and
 loads it as a shared library, as here (75–116 MB packed, more backends).
-LLVM's licence (Apache 2.0 with the LLVM exception) asks for its notice in
+LLVM's license (Apache 2.0 with the LLVM exception) asks for its notice in
 the release.
 
 **Following it.** A point release, every two weeks or so, is a new version
@@ -5192,7 +5192,7 @@ Found by running it (LLVM 23), not only by reading its headers:
 | a file's source text in its `DIFile`, which the line table carries where asked (`DebugInfo`'s `sources`) | `LLVMDIBuilderCreateFile` takes no source; `LLVMDIBuilderCreateFileWithChecksum` does, with a checksum | calls (the checksum is the text's MD5) |
 | a function's `targetFuncName` (a trampoline's: what it hands on to) | `LLVMDIBuilderCreateFunction` takes none | shim (`SableLlvmDIBuilderCreateTrampoline`) |
 | `dso_local`, of an exported global of a program not in units | no setter | not set: `.External`, so an object for Linux reads it through the global offset table, a load the linker takes out of a program |
-| remarks of the vectoriser | yes, a diagnostic handler | calls |
+| remarks of the vectorizer | yes, a diagnostic handler | calls |
 | passes and their order | `LLVMRunPasses` with a pipeline's text: `default<O3>`, `thinlto-pre-link<O3>`, `asan`, `tsan`, `sancov-module`, `pgo-instr-gen` | calls |
 | a profile's path for `pgo-instr-use` | no parameter | shim (not needed: Sable's profiles are its own) |
 | bitcode with ThinLTO's summary | no: it writes it without | shim |
@@ -5211,8 +5211,8 @@ next.
 
 **One link at a time.** lld keeps its state in globals: two links at once
 crash the process. The shim holds a lock, with which four threads' 400 links,
-and 400 links and optimisations mixed, came out each time, three times on
-Windows and once on Linux. Optimising in several threads needs no lock, each
+and 400 links and optimizations mixed, came out each time, three times on
+Windows and once on Linux. Optimizing in several threads needs no lock, each
 module in a context of its own. So a process that links several programs at
 once, as a test run may, waits here where it does not today; ThinLTO inside a
 link still uses every thread it is given.
@@ -5392,7 +5392,7 @@ with `FunctionEmitterBuiltinsMore` and before (medians of 40), and 25.6 million
 objects against 25.9.
 `LlvmEmitterCAbi` made 49,000 fewer of `compiler/`'s 517 million, and 1% fewer
 of a program of C functions, whose emitting took as long.
-`Vectorised`, `Plugins` and `Hot` made 15,000 fewer of 450.9 million. Their
+`Vectorized`, `Plugins` and `Hot` made 15,000 fewer of 450.9 million. Their
 time is not settled: two rounds on a machine full of other work gave 68.7 and
 69.4 s before, 77.9 and 58.2 s after, and the SIL passes, which did not
 change, moved the same way (151.7 and 153.3 s, 159.9 and 135.8 s).
@@ -5612,7 +5612,7 @@ bytes are `textLength` and `textBytes`.
 is calls of the runtime, and one arm has all that are the builtin's name and
 what it is given: `runtimeArguments(builtin, making:)` gives those as C takes
 them, a slice as its three parts (`partsOf(_:)`, for `InlineArrays` too) and the
-metadata of an array to make. A float spelt in decimal is `float(_:decimal:)`:
+metadata of an array to make. A float spelled in decimal is `float(_:decimal:)`:
 the text of a bound was, and `float(_:_:)` writes it by its bits; LLVM has one
 constant for both.
 
@@ -5650,7 +5650,7 @@ bridge has it with the operands' text too, for `builtinMore`, which is to drop
 them. What is called as the image is loaded is one function of calls,
 `constructor(_:_:)`.
 
-`LlvmEmitterVectorised`, `Plugins` and `Hot` have moved (#1082). A call that
+`LlvmEmitterVectorized`, `Plugins` and `Hot` have moved (#1082). A call that
 may leave its caller's frame to what it calls is `call(..., tail: true)`, and
 a variable has `align:` and `inComdat:`, for what every unit of a plugin makes
 and the linker keeps one of. `LlvmEmitter.begin(module, name, result,
@@ -5678,7 +5678,7 @@ value as SIL's type has it (`retyped`).
    least and the rest call them most: 140 calls of the second round would be
    converted twice if `Numeric` came after it.
 2. After `Numeric` and `Instructions`: `Simd` with `InlineArrays` (done). After
-   `Witnesses`: `Vectorised` with `Plugins` and `Hot` (done).
+   `Witnesses`: `Vectorized` with `Plugins` and `Hot` (done).
 3. Stage 5: `LlvmEmitter`, `Debug` and `LlvmLifetimes`, by one.
 
 Two would add the same methods in these places, so each has an owner, and the
@@ -5707,7 +5707,7 @@ since a plugin's thunk promises what the runtime's function does.
 | `NativeSplit`, a file's parts for parallel clangs | ThinLTO's partitions in process; kept as a split of the module if those measure slower |
 | `NativeTarget.probe`, `clang -emit-llvm` for a data layout | the target machine's |
 | `NativeBuild.compileAbsent`, `NativeBuildPlugins`' small modules | the builder |
-| `NativeAssembly` (`--emit asm`, optimised IR) | the target machine; LLVM's printer |
+| `NativeAssembly` (`--emit asm`, optimized IR) | the target machine; LLVM's printer |
 | `VectorizationReport` (`-Rpass`) | the diagnostic handler |
 | `FuzzBuild`'s harness | the builder; see below |
 | the build cache's key over the describers' text | the hash of its input |
@@ -5785,8 +5785,8 @@ xz in brackets):
 | Variant | win-x64 | linux-x64 |
 |---|---:|---:|
 | `-O0 -g` | 2,261 (448) | 1,773 (387) |
-| optimised, full profile | 837 (231) | 944 (213) |
-| optimised, minimal profile | 388 (117) | 420 (104) |
+| optimized, full profile | 837 (231) | 944 (213) |
+| optimized, minimal profile | 388 (117) | 420 (104) |
 | `-Oz` | 714 (187) | 764 (168) |
 | ThinLTO bitcode | 760 (402) | 836 (448) |
 | LTO bitcode | 752 (401) | 831 (447) |
@@ -5888,7 +5888,7 @@ the library nothing of this runs, and the text is the same to the byte
 program does:
 
 - What LLVM's builder folds as it builds (an operation of constants) is a
-  constant; the text leaves it to the optimiser.
+  constant; the text leaves it to the optimizer.
 - A path of more than one step, above.
 - Nothing is `dso_local`: the C API has no setter.
 - A pointer type says `dwarfAddressSpace: 0` and a subrange `lowerBound: 0`,
@@ -5907,7 +5907,7 @@ program does:
   The two are the same address. Both are the SIL's, not the builder's: an
   element read of an array known to be nil, after a check of its count that
   always traps, so never run; in `-g` builds alone, where the SIL is not
-  optimised enough to drop it (four functions below).
+  optimized enough to drop it (four functions below).
 
 **The comparison.** `tools/llvm/compare-ir.py --api <library> <sable>
 <sable>` builds each part both ways with the same compiler, the new side with
@@ -5918,7 +5918,7 @@ define and declare, function by function, each attribute group and node
 written out in the place of its number. A function still unlike is compared
 again after `instcombine`, and counted apart if that makes it alike. The
 address space, the lower bound, a file's source and a trampoline's target
-are normalised away.
+are normalized away.
 
 **Emit time** (`--timings`, the release build of the compiler, Windows
 x64, an otherwise idle machine, wall time):
@@ -5976,7 +5976,7 @@ run with each `sable` that writes IR to its output run again with the
 switch, the two compared as `--api` compares): of 303 modules, 200 alike,
 and the 103 others each `dump ir --function`, a fragment LLVM cannot read
 alone. Dumped whole instead (121 modules), 98 are alike and 23 differ, each
-`dump ir --after-llvm`: the module optimised by LLVM, whose passes, handed a
+`dump ir --after-llvm`: the module optimized by LLVM, whose passes, handed a
 module that differs as above (a constant folded, a step named), name what
 they make and order the blocks they move otherwise. Each of the 23's
 functions has the same instructions; only the names of values and blocks,
@@ -5994,7 +5994,7 @@ them; what the text puts after an instruction went after the next one's
 `#dbg_declare`.
 
 
-### Stage 7: optimising, objects and the link in process
+### Stage 7: optimizing, objects and the link in process
 
 With `SABLE_LLVM`, a unit's module is no longer printed (#1199,
 `CodeGen/LlvmCompile.sb`). The emitter hands it over as it is
@@ -6003,7 +6003,7 @@ clang compiles it in the compiler's process: a separately compiled unit
 (`IncrementalBuild`), a whole program (`NativeBuild.build`, the module
 compiled whole), an object (`--emit obj`), a test, benchmark or
 package-test harness. Where the text is asked for (`--emit llvm-ir`, a
-vectorisation report, `sable bench --emit asm`, a library, the debugger's
+vectorization report, `sable bench --emit asm`, a library, the debugger's
 and the fuzzers' builds) it is printed as in stage 6, and clang compiles
 it. So does a build whose IR a comparison keeps
 (`SABLE_IR_OUT`, `compare-ir.py`'s stand-in for clang), which compares what
@@ -6017,7 +6017,7 @@ Apple's frame pointers as clang 23's driver asks (`"frame-pointer"`
 `"non-leaf-no-reserve"` on arm64, `"all"` on x86_64), `optsize` and `minsize` at `-Os` and
 `-Oz`, a function's alignment where the build aligns code, the `PIC Level`
 module flag where the build is `-fPIC`, `source_filename` the unit's name,
-and an unoptimised Windows program's functions external, which a backtrace
+and an unoptimized Windows program's functions external, which a backtrace
 names. The module is verified (`LLVMVerifyModule`) as clang verifies what it
 reads: what breaks LLVM's rules, debug information among it, is the
 compiler's error rather than an object with no debug information.
@@ -6028,8 +6028,8 @@ compiler's error rather than an object with no debug information.
 | | clang | in process |
 |---|---|---|
 | Pipeline | `default<On>`; `thinlto-pre-link<On>` with `-flto=thin`, `lto-pre-link<On>` with `-flto`; O2's at `-Os` and `-Oz`, which LLVM 23 has no pipeline of its own for | `LLVMRunPasses` with that text |
-| Loop vectorisation | at -O2, -O3, -Os | `LLVMPassBuilderOptionsSetLoopVectorization` |
-| SLP vectorisation | at -O2, -O3, -Os, -Oz | `…SetSLPVectorization` |
+| Loop vectorization | at -O2, -O3, -Os | `LLVMPassBuilderOptionsSetLoopVectorization` |
+| SLP vectorization | at -O2, -O3, -Os, -Oz | `…SetSLPVectorization` |
 | Unrolling, interleaving | above -O1 | `…SetLoopUnrolling`, `…SetLoopInterleaving` |
 | Merging functions | `-Xclang -fmerge-functions` at -Os, -Oz | `…SetMergeFunctions` |
 | Code generator's level | None at -O0, Less at -O1, Default at -O2, -Os, -Oz, Aggressive at -O3 | the target machine's |
@@ -6074,7 +6074,7 @@ sysroot: as clang 23's Gnu toolchain makes them (`clang -###` against a
 sysroot laid out as Ubuntu's): the emulation, `-pie` and the dynamic linker
 for a program, `-shared` or `-r`, glibc's `Scrt1.o`, `crti.o` and `crtn.o`
 and GCC's `crtbeginS.o` and `crtendS.o`, the directories given then the
-system's, `-plugin-opt=` for the link's optimiser where `-flto` is given
+system's, `-plugin-opt=` for the link's optimizer where `-flto` is given
 (its processor, level, ThinLTO and sections), the rest in order with
 `-Wl,` taken off, then `libgcc`, `libgcc_s`, `-lpthread` for `-pthread`
 and `libc`. What it needs is found as clang finds it
@@ -6090,7 +6090,7 @@ Tried in a container (`ubuntu:24.04`, its clang 18 and lld 18, the
 Linux `sable-llvm` of the release, the compiler built from this checkout
 in it): with every linker of the system moved away (GNU ld, gold, lld),
 `02-shapes`, `06-shop` and `12-mediator` built and linked in process,
-unoptimised and `-O2`, and print what their text builds print, byte for
+unoptimized and `-O2`, and print what their text builds print, byte for
 byte; a new package's dev and release builds (units, the standard
 library's archive, the link) build and run. With lld back, `-O2` programs link through
 ThinLTO in process; the system's `ld.lld` ran only for the probe that asks
@@ -6187,7 +6187,7 @@ spread: `sort` 69.2 and 70.9 ms without, 69.1 and 72.1 ms with;
 ### Stage 8: LLVM's API is the only way
 
 Built (#926). The compiler has one way to make code: the builder over
-LLVM's C API, `LlvmCompile` optimising and writing each module in the
+LLVM's C API, `LlvmCompile` optimizing and writing each module in the
 process, lld linking in it (Windows and Linux; macOS's link is written
 and never run). There is no switch.
 
@@ -6214,13 +6214,13 @@ rebuilt to point at its copy (`pluginImports`); the patch's exports and
 its bind. The glue and the describers' unit are built through the API.
 A static library's object, `sable debug`'s build, `--emit asm` and `sable
 bench --emit asm` (`LlvmOutput.Assembly`), `dump ir --after-llvm`
-(`LlvmOutput.Text`) and the vectorisation report are made in process: the
+(`LlvmOutput.Text`) and the vectorization report are made in process: the
 report's remarks come through a diagnostic handler
 (`LLVMContextSetDiagnosticHandler`, a C callback), `-pass-remarks*` set
-for the process, and only the loop vectoriser's are kept (the C API
+for the process, and only the loop vectorizer's are kept (the C API
 gives neither a remark's pass nor its kind; both are read from its
 words). The report is the same as clang's was, line for line, on the
-vectorisation tests' program.
+vectorization tests' program.
 
 **Where the library is.** `LlvmLibrary` looks for `sable-llvm.dll`,
 `sable-llvm.so` or `sable-llvm.dylib` (SableLang/LLVM's archives' names):
@@ -6230,7 +6230,7 @@ where `SABLE_LLVM_LIBRARY` says, if set; else beside the running `sable`
 (`LlvmLibrary.pinned`, a test holds the two equal). Without it the
 compiler says where it looked and how to get it, and stops when it first
 emits code. A release carries the library beside `sable`
-(`tools/release/package.sh --llvm`, its licences in `licenses/llvm/`); CI
+(`tools/release/package.sh --llvm`, its licenses in `licenses/llvm/`); CI
 fetches it into `~/.sable/llvm/` (`bootstrap.py fetch-llvm`, checked
 against the pin's SHA256s) and copies it beside each compiler it builds;
 the bootstrap builds `compiler/` with a pinned release that has no library
@@ -6297,7 +6297,7 @@ machine that packages the release, into bitcode before any of LLVM's
 passes (`clang -c -emit-llvm -O2 -Xclang -disable-llvm-passes
 -fvisibility=hidden`, `-fPIC` for ELF, the target's flags), one module a
 profile (minimal, standard, full), so that the front end emits what an
-optimised build needs (lifetimes, type-based alias information, no
+optimized build needs (lifetimes, type-based alias information, no
 `optnone`) and every variant is made from it. They are entries of the
 release's prebuilt build cache (`cache/` beside `sable`), warmed by `sable
 cache warm --into` as `tools/release/package.sh` packages it, with the
@@ -6348,7 +6348,7 @@ shipped compiled for <triple> with this compiler …, and compiling it
 needs a C compiler".
 
 **What no longer asks clang.** The target's description
-(`NativeTarget.describe`): its triple normalised by LLVM
+(`NativeTarget.describe`): its triple normalized by LLVM
 (`LLVMNormalizeTargetTriple`) and, for Apple's systems, written as
 clang's driver writes it (`arm64`, the version in three parts,
 `NativeTarget.asClangWritesIt`), its data layout from a target machine
@@ -6358,7 +6358,7 @@ against `clang -###` for each. The host's triple is the compiler's own.
 `clang --version` keys no cache but those of what clang compiles (a
 package's C, the runtime made locally, a fuzz build), nor decides a
 thunk's prologue (LLVM 23 is the compiler's). `requires: clang:<major>`
-is gone from the compiler tests' runner: the LLVM that optimises is the
+is gone from the compiler tests' runner: the LLVM that optimizes is the
 compiler's. Linux's link finds glibc's start files itself (`LinuxLinkFiles`).
 
 **Bitcode only for the compiler's lld.** ThinLTO's or LTO's bitcode, and
@@ -6371,20 +6371,20 @@ Any other link is another LLVM's, which cannot read LLVM 23's bitcode
 NDK's clang (LLVM 21 in r30), a `wasm32-wasip2` component's through
 wasi-sdk's `wasm-component-ld`, iOS's through Xcode's, a Linux link without
 its start files through the system's clang. Those are handed objects, the
-runtime compiled to one, and an optimised build has no link-time
-optimisation there (a manifest that asks for it is warned). Moving Android's
+runtime compiled to one, and an optimized build has no link-time
+optimization there (a manifest that asks for it is warned). Moving Android's
 into the process would need its driver logic written as `ldLldArguments` is,
 the NDK's builtins and libunwind among it, and is left for later.
 
 **WebAssembly's link.** A module of WASI's preview 1, with threads or
-without, and the browser's are linked by lld's wasm flavour in the process
+without, and the browser's are linked by lld's wasm flavor in the process
 (`LlvmCompile.wasmLdArguments`, #844), given what clang 23's driver gives
 `wasm-ld`: wasi-libc's start file, a command's or for the browser a
 reactor's, its libraries, the threads' where the target has them, and
 compiler-rt's builtins (`WasiLinkFiles`). It is handed objects still:
 `wasm-ld` sees no name an `@export("js", …)` function is exported by in
-bitcode before it is optimised. Where clang's driver runs Binaryen's
-`wasm-opt` after an optimised link if one is on the path, this link does
+bitcode before it is optimized. Where clang's driver runs Binaryen's
+`wasm-opt` after an optimized link if one is on the path, this link does
 not, so that a module does not depend on it.
 
 **`sable fuzz` (#1234).** The harness is compiled in the process at `-O1`
@@ -6433,7 +6433,7 @@ one stopped with an abort. `ld64LldArguments` now gives no `-r`, which
 Apple's linker does through clang for objects, and a release library's
 bitcode is joined in process (`LlvmCompile.joinBitcode`:
 `LLVMLinkModules2`, the `lto<On>` pipeline, one object), as a relocatable
-link that optimises them would. No target machine made through the C API is told clang's
+link that optimizes them would. No target machine made through the C API is told clang's
 `-falign-loops` (`TargetOptions::LoopAlignment`; LLVM's `-align-loops`
 reaches only lld's LTO, which reads LLVM's code generation flags), so a
 module compiled in process gives each loop's latch `llvm.loop.align` 32
@@ -6445,7 +6445,7 @@ compiled whole (macOS). ld64.lld writes the debug map only for the symbols
 it keeps, so with `-x` dsymutil found none of a program's own functions:
 a macOS program with debug information and `strip = "local"` is stripped
 by `strip -x` after its `.dSYM` is made. The arm64 loop of 64-bit products
-that Xcode's clang vectorised is not vectorised by LLVM 23, in process or
+that Xcode's clang vectorized is not vectorized by LLVM 23, in process or
 by clang 23. A case that fails now shows what its steps said and did not
 compare (`| -`, `stderr: none`).
 
@@ -6490,10 +6490,10 @@ only C a package brings.
 | 1 | The packaging repository, shim and four libraries (all four made and checked by github.com/SableLang/LLVM's CI; no release made yet) | none left | none yet | each host's library loads and compiles a module in CI |
 | 2 (done) | The builder with the text implementation; `LlvmEmitterMath`, `Layout`, `Instructions` on it | the builder's shape, cheap to change here | none | text unchanged by a byte; emit no slower |
 | 3 (done) | `FunctionEmitter`, `Numeric`, `Instructions`, `Builtins`, `BuiltinsMore`, an issue a file | size | none | as 2 |
-| 4 (done) | `LlvmEmitterWitnesses`, `Metadata`, `CAbi`, `Vectorised`, `Plugins`, `Hot`, `Simd`, `InlineArrays` | size | none | as 2 |
+| 4 (done) | `LlvmEmitterWitnesses`, `Metadata`, `CAbi`, `Vectorized`, `Plugins`, `Hot`, `Simd`, `InlineArrays` | size | none | as 2 |
 | 5 (built but for the passes over the text, each of which says above why it waits for 6) | `LlvmEmitterDebug` and `LlvmEmitter` (2,900), and the passes over the text of the table above | debug information is the C API's weakest part | part of the 45 s: measure | no code but the builder writes IR |
 | 6 (built; hot programs, plugins and patches stay text) | The builder over LLVM's API, behind `SABLE_LLVM` | a rule of the API broken crashes | emit to 20–40 s (estimate) | every function of `compiler/`, `lib/` and the tests the same as the text's, or the difference explained |
-| 7 (built but for WebAssembly's link; Linux's link tried only in Docker, macOS's written and never run) | Optimising, objects, ThinLTO and lld in process, behind the same switch | options clang set silently; memory | 30 s of parsing; the link not measured | the tests pass on every platform with the switch; no benchmark worse |
+| 7 (built but for WebAssembly's link; Linux's link tried only in Docker, macOS's written and never run) | Optimizing, objects, ThinLTO and lld in process, behind the same switch | options clang set silently; memory | 30 s of parsing; the link not measured | the tests pass on every platform with the switch; no benchmark worse |
 | 8 (built; macOS untried) | The default; the text implementation, the switch, `NativeSplit` and the prototype deleted; the tests' IR written again | none left to hide | the same LLVM everywhere | nothing in `compiler/` writes IR as text |
 | 9 (built; macOS untried) | The runtime compiled in the release; a C compiler only for C sources, said plainly; `requires: clang:<major>` gone | variants missed | no clang to install | programs build on a clean Windows, Linux and macOS |
 

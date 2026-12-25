@@ -5,7 +5,7 @@ using System.Text;
 
 // Port of csv-read.sb. .NET has no CSV reader of its own (Sep and CsvHelper
 // are packages), so this is one as Sep reads: the delimiters, quotes and
-// line breaks found with SearchValues, vectorised, and the fields sliced
+// line breaks found with SearchValues, vectorized, and the fields sliced
 // where they lie; a quoted field is unescaped, numbers parsed from bytes.
 [Benchmark("library/csv-read")]
 static class LibraryCsvRead {

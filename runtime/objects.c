@@ -394,7 +394,7 @@ typedef struct SableAssociatedConformance {
 // the conformer's tables of the protocols this one refines directly, in the
 // order it names them, and then, inline, the requirements the protocol
 // itself declares, in declaration order, each in the one calling convention
-// both unspecialised code and a call through an existential use: given self
+// both unspecialized code and a call through an existential use: given self
 // and the arguments where the caller holds them, where a result of Self
 // goes, and Self's metadata. An existential holds a pointer to one per
 // protocol, so a call through it is two loads: the table, then the entry.
@@ -969,12 +969,12 @@ enum {
     // handed over with a release and an acquire.
     SABLE_SHARED = 1u << 9,
 
-    // Its initialiser threw: it was never made, so no deinit of its runs
+    // Its initializer threw: it was never made, so no deinit of its runs
     // when it goes, though the fields set so far are destroyed as ever.
     // Compiled code's class destroy functions test this bit (1024).
     SABLE_UNMADE = 1u << 10,
 
-    // The same bit on a string, which has no initialiser: a position in it is
+    // The same bit on a string, which has no initializer: a position in it is
     // remembered (strings.c's cursors), or was, to be forgotten as it goes.
     SABLE_WALKED = SABLE_UNMADE,
 

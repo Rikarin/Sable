@@ -22,7 +22,7 @@ is what to hold to while changing things.
   `lib/package.sb` (docs/06 §6.4). A core module never imports an extension,
   even through another (S3239, `tests/compiler/cli/library-tiers.sb`,
   `compiler/tests/Driver/LibraryTierTests.sb`); a new module gets a tier.
-- **Every build specialises generics;** a generic function is compiled
+- **Every build specializes generics;** a generic function is compiled
   once only where a call opens a `Type` or recurses polymorphically
   (docs/06 §6.2). There is no switch to compile all of them once (#651).
 - **US spelling,** in code and in text: names, messages, comments, documents,

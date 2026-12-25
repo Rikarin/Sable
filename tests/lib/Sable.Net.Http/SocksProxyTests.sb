@@ -25,7 +25,7 @@ struct Asked: Sendable {
 }
 
 /// What the test's SOCKS server does with a client.
-struct SocksBehaviour: Sendable {
+struct SocksBehavior: Sendable {
     /// The user and password it demands; none takes a client without.
     var credentials: (String, String)? = none
 
@@ -107,9 +107,9 @@ fn readZeroEnded(_ tcp: TcpStream) async -> String? {
     }
 }
 
-/// The SOCKS handshake of a client answered as the behaviour says: what it
+/// The SOCKS handshake of a client answered as the behavior says: what it
 /// asked, and whether the tunnel was granted.
-fn handshake(_ tcp: TcpStream, _ behaviour: SocksBehaviour) async -> (Asked, Bool) {
+fn handshake(_ tcp: TcpStream, _ behavior: SocksBehavior) async -> (Asked, Bool) {
     var asked = Asked()
     guard let version = await readExactly(tcp, 1) else {
         return (asked, false)
@@ -133,7 +133,7 @@ fn handshake(_ tcp: TcpStream, _ behaviour: SocksBehaviour) async -> (Asked, Boo
             asked.destination = "\(IpAddress(head[3], head[4], head[5], head[6])):\(port)"
         }
 
-        let granted = behaviour.reply == 0
+        let granted = behavior.reply == 0
         try? await tcp.write([0, granted ? 0x5A : 0x5B, 0, 0, 0, 0, 0, 0])
         return (asked, granted)
     }
@@ -142,7 +142,7 @@ fn handshake(_ tcp: TcpStream, _ behaviour: SocksBehaviour) async -> (Asked, Boo
         return (asked, false)
     }
 
-    if let (user, password) = behaviour.credentials {
+    if let (user, password) = behavior.credentials {
         if !methods.contains(2) {
             try? await tcp.write([5, 0xFF])
             return (asked, false)
@@ -173,27 +173,27 @@ fn handshake(_ tcp: TcpStream, _ behaviour: SocksBehaviour) async -> (Asked, Boo
     }
 
     asked.destination = destination
-    try? await tcp.write([5, U8(behaviour.reply), 0, 1, 127, 0, 0, 1, 0, 0])
-    return (asked, behaviour.reply == 0)
+    try? await tcp.write([5, U8(behavior.reply), 0, 1, 127, 0, 0, 1, 0, 0])
+    return (asked, behavior.reply == 0)
 }
 
 /// A SOCKS server that takes so many clients, and serves HTTP at the end of
 /// each tunnel it grants, answering by the closure; what each client asked.
-fn socksServer(_ listener: TcpListener, _ behaviour: SocksBehaviour, clients: Int = 1, _ answer: @escaping @Sendable (Received) -> Reply) async -> Asked[] {
+fn socksServer(_ listener: TcpListener, _ behavior: SocksBehavior, clients: Int = 1, _ answer: @escaping @Sendable (Received) -> Reply) async -> Asked[] {
     var all: Asked[] = []
     for number in 0..<clients {
         guard let tcp = try? await listener.accept() else {
             break
         }
 
-        let (asked, granted) = await handshake(tcp, behaviour)
+        let (asked, granted) = await handshake(tcp, behavior)
         all.append(asked)
         if !granted {
             tcp.close()
             continue
         }
 
-        if let options = behaviour.tls {
+        if let options = behavior.tls {
             guard let secured = try? await TlsStream.accept(tcp, options: options) else {
                 tcp.close()
                 continue
@@ -223,7 +223,7 @@ fn through(_ proxy: String, tls: TlsClientOptions? = none) -> HttpClientHandler 
 fn anHttpRequestGoesThroughATunnelOfTheProxy(_ scheme: String) async throws {
     let proxy = listen()
     let server = Task.spawn {
-        await socksServer(proxy, SocksBehaviour()) { request in Reply(.ok, text: "\(request.head.target) \(request.head.headers["Host"] ?? "")") }
+        await socksServer(proxy, SocksBehavior()) { request in Reply(.ok, text: "\(request.head.target) \(request.head.headers["Host"] ?? "")") }
     }
 
     // A name the proxy resolves where the scheme says so; an address the
@@ -244,9 +244,9 @@ fn anHttpRequestGoesThroughATunnelOfTheProxy(_ scheme: String) async throws {
 fn anHttpsRequestHasTlsOverTheTunnel() async throws {
     let pki = TestPki(host: "secure.test")
     let proxy = listen()
-    let behaviour = SocksBehaviour(tls: pki.serverOptions(["http/1.1"]))
+    let behavior = SocksBehavior(tls: pki.serverOptions(["http/1.1"]))
     let server = Task.spawn {
-        await socksServer(proxy, behaviour) { request in Reply(.ok, text: "secret") }
+        await socksServer(proxy, behavior) { request in Reply(.ok, text: "secret") }
     }
 
     let connections = through("socks5h://127.0.0.1:\(proxy.port)", tls: pki.clientOptions())
@@ -261,9 +261,9 @@ fn anHttpsRequestHasTlsOverTheTunnel() async throws {
 @test
 fn theProxysUserAndPasswordAreSent() async throws {
     let proxy = listen()
-    let behaviour = SocksBehaviour(credentials: ("ada", "pa ss"))
+    let behavior = SocksBehavior(credentials: ("ada", "pa ss"))
     let server = Task.spawn {
-        await socksServer(proxy, behaviour, clients: 2) { request in Reply(.ok, text: "in") }
+        await socksServer(proxy, behavior, clients: 2) { request in Reply(.ok, text: "in") }
     }
 
     let connections = through("socks5h://ada:pa%20ss@127.0.0.1:\(proxy.port)")
@@ -279,9 +279,9 @@ fn theProxysUserAndPasswordAreSent() async throws {
 @test
 fn aProxyThatWantsCredentialsNoneWereGivenForRefuses() async throws {
     let proxy = listen()
-    let behaviour = SocksBehaviour(credentials: ("ada", "secret"))
+    let behavior = SocksBehavior(credentials: ("ada", "secret"))
     let server = Task.spawn {
-        await socksServer(proxy, behaviour) { request in Reply(.ok, text: "in") }
+        await socksServer(proxy, behavior) { request in Reply(.ok, text: "in") }
     }
 
     let connections = through("socks5h://127.0.0.1:\(proxy.port)")
@@ -293,9 +293,9 @@ fn aProxyThatWantsCredentialsNoneWereGivenForRefuses() async throws {
 @test(arguments: [("socks5h", 5, "the proxy failed: it could not connect: host unreachable (4)"), ("socks4a", 1, "the proxy failed: it refused the connection (91)")])
 fn aConnectTheProxyRefusesFails(_ scheme: String, _ reply: Int, _ message: String) async throws {
     let proxy = listen()
-    let behaviour = SocksBehaviour(reply: scheme == "socks5h" ? 4 : 1)
+    let behavior = SocksBehavior(reply: scheme == "socks5h" ? 4 : 1)
     let server = Task.spawn {
-        await socksServer(proxy, behaviour) { request in Reply(.ok, text: "in") }
+        await socksServer(proxy, behavior) { request in Reply(.ok, text: "in") }
     }
 
     let connections = through("\(scheme)://127.0.0.1:\(proxy.port)")
@@ -315,7 +315,7 @@ fn socksProxiesAreKnownByTheirScheme() throws {
 fn anIpv6AddressIsSentAsOne() async throws {
     let proxy = listen()
     let server = Task.spawn {
-        await socksServer(proxy, SocksBehaviour()) { request in Reply(.ok, text: "six") }
+        await socksServer(proxy, SocksBehavior()) { request in Reply(.ok, text: "six") }
     }
 
     let connections = through("socks5h://127.0.0.1:\(proxy.port)")
@@ -361,7 +361,7 @@ fn aProxyThatIsNotSocks5Fails() async throws {
 fn eachReplyCodeSaysWhy(_ code: Int, _ why: String) async throws {
     let proxy = listen()
     let server = Task.spawn {
-        await socksServer(proxy, SocksBehaviour(reply: code)) { request in Reply(.ok, text: "in") }
+        await socksServer(proxy, SocksBehavior(reply: code)) { request in Reply(.ok, text: "in") }
     }
 
     let connections = through("socks5://127.0.0.1:\(proxy.port)")

@@ -19,7 +19,7 @@ function register(context) {
 
 /**
  * @param {vscode.ExtensionContext} context
- * @returns {Promise<string | undefined>} the file written, none when cancelled
+ * @returns {Promise<string | undefined>} the file written, none when canceled
  */
 async function collect(context) {
   const client = require("./client").running();

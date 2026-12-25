@@ -1,0 +1,70 @@
+module CanceledOutputTests
+
+// Command.output() canceled once its program has ended, while something the
+// program started still has its output (#3362): run with
+//     tools/stdlib-coverage.sh Sable.Process
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Testing
+
+#if os(windows)
+
+/// What cmd.exe left running, once cmd.exe itself has ended: found by the
+/// number among its arguments, a bounded number of times.
+fn leftRunning(_ mark: Int) async throws -> RunningProcess? {
+    for _ in 0..<2000 {
+        for process in try Process.find(named: "ping") {
+            if process.arguments?.contains("\(mark)") ?? false {
+                let starter = try Process.find(id: process.parentId ?? -1)
+                if starter?.name.lowercased() != "cmd" {
+                    return process
+                }
+            }
+        }
+
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+
+    return none
+}
+
+@test(skip(if: Runtime.executablePath().isEmpty, "the interpreter cannot call the runtime's list"))
+fn outputCanceledAfterItsProgramEndedThrows() async throws {
+    // How long ping waits for an answer, which it has at once.
+    let mark = 1_000_000 + Process.id()
+    let command = Command("cmd.exe").arguments(["/D", "/S", "/C"]).rawArgument("\"echo hello & start /b ping -n 60 -w \(mark) 127.0.0.1\"")
+    let running = Task.spawn {
+        await expectThrows(saying: ProcessError.Canceled.description()) { _ = try await command.output() }
+    }
+    let left = try await leftRunning(mark)
+    running.cancel()
+    _ = await running.value
+    expect(try require(left).kill())
+}
+
+#elseif !os(wasi)
+
+@test
+fn outputCanceledAfterItsProgramEndedThrows() async throws {
+    // cat has the shell's output until its input ends, and not its errors,
+    // which end with the shell.
+    let (input, toChild) = try OsPipe.toChild()
+    let (fromChild, errors) = try OsPipe.fromChild()
+    let command = Command("sh").arguments(["-c", "echo started >&2; echo hello; exec 3<&0; cat <&3 2>/dev/null &"]).stdin(.Pipe(end: input)).stderr(.Pipe(end: errors))
+    let running = Task.spawn {
+        await expectThrows(saying: ProcessError.Canceled.description()) { _ = try await command.output() }
+    }
+    // Once it writes it has its copies of the ends: this program's go, and
+    // its errors end as it does.
+    _ = try await fromChild.read(upTo: 1)
+    input.close()
+    errors.close()
+    _ = try await fromChild.readAll()
+    running.cancel()
+    _ = await running.value
+    toChild.close()
+}
+
+#endif

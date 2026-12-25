@@ -1,7 +1,7 @@
 // What Sable.Crypto and the runtime's own ciphers (ciphers.c) ask of the
 // processor here: which of its instructions the kernels in C may use,
 // Montgomery multiplication by MULX, ADCX and ADOX, and zeroing that is not
-// optimised away. (Random bytes are random.c's.)
+// optimized away. (Random bytes are random.c's.)
 //
 // The hashes' compression functions are Sable.Crypto's, by the processor's
 // instructions where it has them (ShaInstructions.sb). Montgomery's product
@@ -497,7 +497,7 @@ bool sable_crypto_montgomery(int64_t r, int64_t a, int64_t b, int64_t m, int64_t
 // ---- Zeroing --------------------------------------------------------------------
 
 // The bytes set to zero whether or not anything reads them after: the
-// assembly may, for all the compiler (link-time optimisation included)
+// assembly may, for all the compiler (link-time optimization included)
 // knows, so the store to memory about to be freed is kept.
 void sable_secure_zero(void *bytes, int64_t count) {
     if (count > 0) {

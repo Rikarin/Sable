@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-// Kept where the optimiser cannot see that nothing reads it.
+// Kept where the optimizer cannot see that nothing reads it.
 var benchSink string
 
 // This process's processor time, of every thread, and that of the processes it waited for.

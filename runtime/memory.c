@@ -644,7 +644,7 @@ __attribute__((noinline, cold)) static void *buffer_alloc_observed(int64_t size,
     return buffer;
 }
 
-// An array's elements: 'size' bytes, uninitialised.
+// An array's elements: 'size' bytes, uninitialized.
 static void *buffer_alloc(int64_t size) {
     unsigned class = buffer_class(size);
     if (__builtin_expect(observing, 0)) {
@@ -879,7 +879,7 @@ void *sable_stack_object(void *memory, const SableMetadata *type, int64_t size) 
 }
 
 // Compiled code does what these two do inline (LlvmEmitter's sable.retain
-// and sable.release), so that a build without link-time optimisation keeps
+// and sable.release), so that a build without link-time optimization keeps
 // its retains and releases out of calls; the runtime's own code calls them.
 void sable_retain(void *pointer) {
     SableObject *object = pointer;
@@ -988,7 +988,7 @@ void sable_destroy_uncounted(void *pointer) {
     object_gone(object);
 }
 
-// An object whose initialiser threw, before its allocator lets go of it:
+// An object whose initializer threw, before its allocator lets go of it:
 // never made, so when it goes its class's destroy function runs no deinit
 // and only destroys the fields — those set before the throw; the rest are
 // still empty.
@@ -1204,7 +1204,7 @@ void sable_release_last(void *pointer) {
 // Whether 'sable_release_reuse' of the object, for an allocation of 'size'
 // bytes, will keep its memory: the release is its last, of an object only
 // this thread reaches that nothing holds weakly or unowned. Compiled code
-// asks before a release that takes fields (Perceus's drop specialisation):
+// asks before a release that takes fields (Perceus's drop specialization):
 // where it will, the fields copied out are emptied rather than retained,
 // and released with nothing. Reads only; what it answers holds as long as
 // nothing but this thread's code runs, and the release is right either way.

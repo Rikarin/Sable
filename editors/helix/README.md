@@ -11,4 +11,4 @@ and `sable check`'s lints off. Inlay hints show with `lsp.display-inlay-hints =
 true` in Helix's `config.toml`.
 
 Helix highlights and indents through tree-sitter, and Sable has no tree-sitter
-grammar yet, so files are served by the language server but not coloured.
+grammar yet, so files are served by the language server but not colored.

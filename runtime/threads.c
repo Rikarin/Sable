@@ -323,30 +323,30 @@ static inline SableThread *current_thread(void) {
 
 // ---- Globals set up on first use ------------------------------------------------
 
-// A library's global with an initialiser is set up the first time code
+// A library's global with an initializer is set up the first time code
 // reaches it, not as the program starts (SilGen.setUpOnFirstUse): compiled
 // code reads the global's token, and calls here unless it is 1, set up. The
-// token is 0 until a thread starts the initialiser, then that thread's state
+// token is 0 until a thread starts the initializer, then that thread's state
 // until it is done: another thread that reaches the global meanwhile waits,
-// and the thread itself, reaching it again from its own initialiser, is a
-// cycle, which traps rather than waits for ever. An initialiser that panics,
+// and the thread itself, reaching it again from its own initializer, is a
+// cycle, which traps rather than waits for ever. An initializer that panics,
 // where that is caught (traps.c's catch_trap), leaves the token 0 again: the
 // next to reach the global, one that waits already too, starts it anew.
 typedef struct GlobalMaking {
-    struct GlobalMaking *outer; // the one whose initialiser this one's is reached from
+    struct GlobalMaking *outer; // the one whose initializer this one's is reached from
     int64_t *token;
 } GlobalMaking;
 
 static _Thread_local GlobalMaking *globals_making;
 
-__attribute__((noinline)) void sable_global_once(int64_t *token, void (*initialiser)(void)) {
+__attribute__((noinline)) void sable_global_once(int64_t *token, void (*initializer)(void)) {
     int64_t self = (int64_t)(intptr_t)current_thread();
     for (int spins = 0;;) {
         int64_t seen = 0;
         if (__atomic_compare_exchange_n(token, &seen, self, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {
             GlobalMaking making = { globals_making, token };
             globals_making = &making;
-            initialiser();
+            initializer();
             globals_making = making.outer;
             __atomic_store_n(token, 1, __ATOMIC_RELEASE);
             return;
@@ -369,7 +369,7 @@ __attribute__((noinline)) void sable_global_once(int64_t *token, void (*initiali
     }
 }
 
-// The initialisers the thread was in, down to 'outer', left by a panic that
+// The initializers the thread was in, down to 'outer', left by a panic that
 // was caught: their globals are not made, and may be tried again.
 static void globals_unmake(GlobalMaking *outer) {
     while (globals_making != outer) {

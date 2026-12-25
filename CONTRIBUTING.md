@@ -61,7 +61,7 @@ as the SIL verifier on SIL written as text. Each is a `@test` function in a
 file of the module it tests (`module Compiler.SIL`), which sees that
 module's internals: `sable test compiler/fuzz compiler/src compiler/tests`,
 run from the repository's root, builds the compiler and the tests as one
-program, unoptimised (a few minutes), and runs the compiler's `@fuzz`
+program, unoptimized (a few minutes), and runs the compiler's `@fuzz`
 targets on their seeds as well (compiler/fuzz comes first: its directory
 has them). Not in package mode, whose tests see a library's public API
 alone, and compiler/ is an executable.
@@ -241,13 +241,13 @@ and with `agree: interpret` in the interpreter too. What keeps it quicker:
 - **Native builds where they matter.** A case that holds native code and the
   interpreter to the same answer runs the program natively (`run: run`) and
   in the interpreter (`agree: interpret`); the rest run in one of them.
-- **Generic code compiled once.** Every build specialises generic
+- **Generic code compiled once.** Every build specializes generic
   functions for their type arguments; one is compiled once only where a
   call opens a `Type` or recurses polymorphically (docs/06 §6.2). A test of
   compiled-once code reaches it one of those two ways.
   `SABLE_GENERICS_TRACE=1` prints, for each generic function such a call
   reaches, whether it was compiled once and, if not, the expression that
-  kept it specialised.
+  kept it specialized.
 - **Shards in CI.** CI runs `tests/compiler` in shards on each OS
   (`tools/compiler-tests.py --shard <i>/<n>`), each test file in one of
   them, balanced by the seconds each file took
@@ -273,7 +273,7 @@ of the directory). Its layout ([docs/06 §6.4](docs/06-runtime-and-stdlib.md)):
   have its own file, `<Type>+<Feature>.sb` (`String+Sequence.sb`). Never
   several unrelated public types in one file. `lib/Sable.Core/` is flat.
 - **Tests** are Sable, with `@test`: `tests/lib/<Module>/<Type>Tests.sb`, one
-  file per type, one behaviour per test, named as a sentence. Each module's
+  file per type, one behavior per test, named as a sentence. Each module's
   tests are built as one program; `tools/library-tests.py` runs every module's.
 - **`@discardable`** on a function called for what it does, whose result
   is extra information: a collection's `insert` (whether it was new),
@@ -364,7 +364,7 @@ That gives the full-fidelity round-trip invariant: concatenating every token's
 full text reproduces the source byte for byte. It is enforced over the
 repository's Sable files, hand-written cases, malformed input and random token
 soup. Inputs the fuzzers have found losing or duplicating text are kept,
-minimised, as regression tests.
+minimized, as regression tests.
 
 An edit is applied to a tree (`compiler/src/Syntax/Incremental.sb`) reusing
 everything the edit didn't touch. A one-character edit in a 10,000-line file reparses in about 1 ms. The

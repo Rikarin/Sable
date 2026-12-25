@@ -684,7 +684,7 @@ int64_t sable_file_write(int64_t file, const SableArray *buffer, int64_t start, 
 //
 // The request is the caller's to end once it is done (file_request_end),
 // and the bytes are the caller's till then: the task keeps them while it
-// waits, and waits for the request to be done even once cancelled. With no
+// waits, and waits for the request to be done even once canceled. With no
 // event to wait for (WASI, whose reactor there is none of) or no thread to
 // do it on, it is done at once, here.
 typedef struct FileRequest {
@@ -955,7 +955,7 @@ SableArray *sable_file_map(int64_t file, int64_t length, int64_t mode) {
 }
 
 // The file's 'length' bytes from 'offset' on mapped (Sable.IO's MappedFile),
-// the array written to '*cell' (an uninitialised slot of a [U8], which the
+// the array written to '*cell' (an uninitialized slot of a [U8], which the
 // library takes it from): false when the system will not map them,
 // sable_file_error saying why, the cell then empty.
 // (The addresses are integers, as the library passes them.)
@@ -1101,7 +1101,7 @@ bool sable_os_version_at_least(int64_t major, int64_t minor, int64_t patch) {
 
 // A number about the system: 0 its processors, 1 its page size, 2 its
 // physical memory in bytes, 3 the size of the vector registers its
-// '@vectorised' functions' builds run with (processor.c).
+// '@vectorized' functions' builds run with (processor.c).
 int64_t sable_system_number(int64_t which) {
     if (which == 4 || which == 5) {
         return check_asked(which == 4 ? "SABLE_CHECK_SHARED" : "SABLE_CHECK_LEAKS");

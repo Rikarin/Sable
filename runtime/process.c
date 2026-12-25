@@ -152,7 +152,7 @@ SableString *sable_process_run(const SableString *program, const SableArray *arg
 
 // A program started and left running (Sable.Process's Child). A thread of
 // its own waits for it and reaps it, whether or not the program asks how
-// it ended, so that no child stays a zombie. It is signalled and reaped
+// it ended, so that no child stays a zombie. It is signaled and reaped
 // under the lock: a signal never goes to an identifier that has been let
 // go, which might by then be another process's.
 typedef struct ChildProcess {
@@ -404,7 +404,7 @@ void sable_process_release(int64_t handle) {
 
 // The process group the child was started in (Command.processGroup, or
 // detached) sent the signal: process_signal_group, and what it gives; 3 too
-// for a child started in this program's group, which is not signalled. The
+// for a child started in this program's group, which is not signaled. The
 // group outlives its first process while any other is in it, so it is sent
 // whether or not the child has ended.
 int64_t sable_process_signal_group(int64_t handle, int64_t signal) {

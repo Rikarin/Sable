@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """The golden images of Sable.Drawing's image processing: resizing, blurs,
-sharpening and colour adjustments.
+sharpening and color adjustments.
 
     python3 -I tools/conformance/drawing/process.py [--check]
 
 It makes a small RGBA test image (gradients, hard edges, an alpha ramp and
-transparent pixels whose colour must not show), writes it as
+transparent pixels whose color must not show), writes it as
 tests/lib/Sable.Drawing/golden/process-input.png, and writes beside it what
 each operation of OPERATIONS makes of it, process-<name>.png, as the
 reference below computes it. ProcessingTests.sb applies Sable's operation to
@@ -123,7 +123,7 @@ def resample_weights(n, m, name):
         center = (i + 0.5) * scale
         pairs = []
         for j in range(n):
-            # The pixels whose centres the support reaches, as Pillow counts.
+            # The pixels whose centers the support reaches, as Pillow counts.
             if math.floor(center - support + 0.5) <= j < math.floor(center + support + 0.5):
                 pairs.append((j, kernel(name, (j - center + 0.5) / fs)))
         total = sum(w for _, w in pairs)

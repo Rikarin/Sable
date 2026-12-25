@@ -10,7 +10,7 @@
 # it from the released compiler tools/bootstrap/release.txt pins) into
 # <output-directory>: it carries the library and the runtime in itself, so
 # the package is sable (sable.exe), the library it emits code through
-# (sable-llvm.so, .dylib or .dll, #926) beside it with its licences in
+# (sable-llvm.so, .dylib or .dll, #926) beside it with its licenses in
 # licenses/llvm/, and its cache. Then prebuilds the host's
 # build-cache entries into <output-directory>/cache with `sable cache warm
 # --into`: the runtime's bitcode in each profile (minimal, standard, full),

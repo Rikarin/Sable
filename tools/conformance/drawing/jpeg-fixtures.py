@@ -31,19 +31,19 @@ VARIANTS = {
     "440": ["-sample", "1x2"],
     "420": ["-sample", "2x2"],
     "411": ["-sample", "4x1"],
-    "grey": ["-grayscale"],
+    "gray": ["-grayscale"],
     "rgb": ["-rgb"],
     "restart": ["-sample", "2x2", "-restart", "1"],
     "scans": ["-sample", "2x2", "-scans", "SCANS"],
     "progressive": ["-progressive"],
     "progressive-bits": ["-sample", "2x2", "-scans", "BITS"],
     "progressive-restart": ["-progressive", "-restart", "2B"],
-    "progressive-grey": ["-grayscale", "-scans", "BITS-GREY", "-restart", "1"],
+    "progressive-gray": ["-grayscale", "-scans", "BITS-GRAY", "-restart", "1"],
     "arithmetic": ["-arithmetic"],
     "q1": ["-baseline", "-quality", "1", "-sample", "1x1"],
     "q100": ["-quality", "100", "-sample", "2x2"],
     "optimized": ["-optimize", "-quality", "90", "-sample", "2x2", "-restart", "2B"],
-    "optimized-grey": ["-grayscale", "-optimize", "-quality", "50"],
+    "optimized-gray": ["-grayscale", "-optimize", "-quality", "50"],
 }
 
 
@@ -63,7 +63,7 @@ BITS = """0 1 2: 0 0 0 2;
 0: 1 63 1 0;
 2: 1 63 1 0;
 """
-BITS_GREY = """0: 0 0 0 1;
+BITS_GRAY = """0: 0 0 0 1;
 0: 1 2 0 4;
 0: 3 63 0 2;
 0: 1 2 4 3;
@@ -119,8 +119,8 @@ def main():
         source.write_bytes(picture())
         (scratch / "scans.txt").write_text("0;\n1;\n2;\n")
         (scratch / "bits.txt").write_text(BITS)
-        (scratch / "bits-grey.txt").write_text(BITS_GREY)
-        scripts = {"SCANS": scratch / "scans.txt", "BITS": scratch / "bits.txt", "BITS-GREY": scratch / "bits-grey.txt"}
+        (scratch / "bits-gray.txt").write_text(BITS_GRAY)
+        scripts = {"SCANS": scratch / "scans.txt", "BITS": scratch / "bits.txt", "BITS-GRAY": scratch / "bits-gray.txt"}
         made = {}
         for name, options in VARIANTS.items():
             options = [str(scripts.get(o, o)) for o in options]

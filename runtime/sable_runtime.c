@@ -8,10 +8,10 @@
 // atomically (objects.c's SABLE_SHARED).
 //
 // This file is the runtime: it includes its parts, in this order, as one
-// translation unit, compiled to one object (or, for link-time optimisation,
+// translation unit, compiled to one object (or, for link-time optimization,
 // one module of bitcode). The parts keep their helpers 'static', and every
 // one of them stays inlinable into the next in every build, not only an
-// optimised one. What the operating system gives is the platform layer's
+// optimized one. What the operating system gives is the platform layer's
 // (platform.h); the parts after it are the same on every system.
 //
 // Which parts are included is the runtime profile's (docs/06 §6.1),

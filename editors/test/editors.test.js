@@ -86,7 +86,7 @@ fn add(_ a: Int, _ b: Int) -> Int {
 }
 `;
 
-test("Vim recognises, highlights and indents a Sable file", { skip: !has("vim") && "vim is not installed" }, () => {
+test("Vim recognizes, highlights and indents a Sable file", { skip: !has("vim") && "vim is not installed" }, () => {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "sable-vim-"));
   const file = path.join(work, "demo.sb");
   const script = path.join(work, "check.vim");
@@ -305,7 +305,7 @@ test("the tree-sitter grammar has the syntax added since it was written", () => 
   assert.ok(words("cast_expression").has("unchecked"), "'x unchecked as T'");
   assert.ok(words("try_expression").has("catch"), "'try f() catch fallback'");
   assert.ok(words("modifier").has("unsafe"), "'unsafe fn'");
-  assert.ok(words("trailing_closure").size === 1 && words("trailing_closure").has(":"), "labelled trailing closures");
+  assert.ok(words("trailing_closure").size === 1 && words("trailing_closure").has(":"), "labeled trailing closures");
   assert.ok(strings.has("=>"));
 });
 

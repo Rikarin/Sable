@@ -168,7 +168,14 @@ struct ProtoFieldSyntax {
     var valueType: String = ""
 
     var oneof: String = ""
+
+    /// Its name in lowerCamelCase, and the one JSON gives it: its
+    /// `json_name`, or protoc's.
+    var camel: String = ""
     var json: String = ""
+
+    /// Whether it says `json_name`.
+    var hasJsonName: Bool = false
 
     /// "explicit", "implicit" or "required": whether a field not repeated
     /// has presence, as its syntax, its label and its features say.
@@ -196,11 +203,50 @@ struct ProtoFieldSyntax {
     var isMap: Bool => !keyType.isEmpty
 }
 
+/// The numbers and the names a message's or an enum's `reserved` keep from
+/// its fields or values.
+struct ProtoReserved {
+    /// (first, last), the last among them.
+    var ranges: (Int, Int)[] = []
+    var names: String[] = []
+
+    fn has(_ number: Int) -> Bool {
+        return protoInRanges(number, ranges)
+    }
+}
+
+/// Whether the number is in one of the ranges, each (first, last).
+fn protoInRanges(_ number: Int, _ ranges: (Int, Int)[]) -> Bool {
+    for (first, last) in ranges {
+        if number >= first && number <= last {
+            return true
+        }
+    }
+
+    return false
+}
+
+struct ProtoEnumValueSyntax {
+    var name: String
+    var number: Int
+    var line: Int
+}
+
 struct ProtoEnumSyntax {
     var name: String
     var fullName: String
     var sablePath: String
-    var values: (String, Int)[] = []
+    var values: ProtoEnumValueSyntax[] = []
+    var line: Int = 0
+    var reserved: ProtoReserved = ProtoReserved()
+
+    /// Whether it says `option allow_alias = true`: two values may have one
+    /// number.
+    var allowsAlias: Bool = false
+
+    /// Whether it is open, as proto3's are: a number it does not name is a
+    /// value of it, 0 the one of a field that is not set.
+    var isOpen: Bool = false
 }
 
 struct ProtoMessageSyntax {
@@ -214,6 +260,11 @@ struct ProtoMessageSyntax {
 
     /// The numbers its extensions may have: (first, last).
     var extensionRanges: (Int, Int)[] = []
+    var line: Int = 0
+    var reserved: ProtoReserved = ProtoReserved()
+
+    /// Whether two of its fields may have one JSON name, as proto2's may.
+    var sharesJsonNames: Bool = false
 }
 
 /// A field `extend` adds to a message, and where it is declared.
@@ -234,16 +285,19 @@ struct ProtoExtensionSyntax {
 }
 
 /// What editions' features say of the fields in a scope: protobuf's
-/// `field_presence`, `repeated_field_encoding` and `message_encoding`.
+/// `field_presence`, `repeated_field_encoding` and `message_encoding`; and
+/// of its enums and JSON names, `enum_type` and `json_format`.
 struct ProtoFeatures {
     var presence: String
     var repeated: String
     var messageEncoding: String = "LENGTH_PREFIXED"
+    var enumType: String = "OPEN"
+    var jsonFormat: String = "ALLOW"
 
     /// The values of a syntax or an edition, before any option.
     static fn of(_ syntax: String) -> ProtoFeatures {
         return match syntax {
-            case "proto2" => ProtoFeatures(presence: "EXPLICIT", repeated: "EXPANDED")
+            case "proto2" => ProtoFeatures(presence: "EXPLICIT", repeated: "EXPANDED", enumType: "CLOSED", jsonFormat: "LEGACY_BEST_EFFORT")
             case "proto3" => ProtoFeatures(presence: "IMPLICIT", repeated: "PACKED")
             case _        => ProtoFeatures(presence: "EXPLICIT", repeated: "PACKED")
         }
@@ -278,6 +332,10 @@ struct ProtoFeatures {
             repeated = value
         } else if name == "message_encoding" {
             messageEncoding = value
+        } else if name == "enum_type" {
+            enumType = value
+        } else if name == "json_format" {
+            jsonFormat = value
         }
 
         return none
@@ -301,6 +359,7 @@ struct ProtoServiceSyntax {
     var name: String
     var fullName: String
     var methods: ProtoMethodSyntax[] = []
+    var line: Int = 0
 }
 
 struct ProtoFileSyntax {
@@ -336,6 +395,9 @@ struct ProtoParser {
 
     /// The features of the file: its syntax's, and its options'.
     var features: ProtoFeatures = .of("proto2")
+
+    /// The messages open around what is read.
+    var nesting: Int = 0
 
     init(_ tokens: ProtoToken[], path: String) {
         self.tokens = tokens
@@ -426,40 +488,101 @@ struct ProtoParser {
     }
 
     mutating fn integer() -> Int {
-        var negative = false
-        if take("-") {
-            negative = true
-        }
-
+        let negative = take("-")
         if current.kind != "int" {
             fail("expected a number but found '\(current.text)'")
             return 0
         }
 
         let text = current.text
-        at += 1
-        var value = 0
+        var digits = text.utf8Bytes()[0...]
+        var base = 10
         if text.hasPrefix("0x") || text.hasPrefix("0X") {
-            for b in text.utf8Bytes()[2...] {
-                let digit = isDigit(b) ? Int(b - 0x30) : (b >= 0x61 ? Int(b - 0x61) + 10 : Int(b - 0x41) + 10)
-                value = value * 16 + digit
-            }
+            base = 16
+            digits = digits[2...]
         } else if text.hasPrefix("0") && text.utf8Count > 1 {
-            for b in text.utf8Bytes()[1...] {
-                value = value * 8 + Int(b - 0x30)
-            }
-        } else {
-            for b in text.utf8Bytes() {
-                if !isDigit(b) {
-                    fail("'\(text)' is not a number")
-                    return 0
-                }
+            base = 8
+            digits = digits[1...]
+        }
 
-                value = value * 10 + Int(b - 0x30)
+        var value = 0
+        for b in digits {
+            var digit = 16
+            if isDigit(b) {
+                digit = Int(b - 0x30)
+            } else if isLetter(b) {
+                // In lower case; a letter past 'f' is no digit.
+                digit = Int((b | 0x20) - 0x61) + 10
+            }
+
+            if digit >= base {
+                fail("'\(text)' is not a number")
+                return 0
+            }
+
+            // Far past any number a declaration may have, and far from an
+            // Int's end.
+            if value > 0xFFFFFFFFFFFF {
+                fail("the number \(text) is too large")
+                return 0
+            }
+
+            value = value * base + digit
+        }
+
+        if digits.isEmpty {
+            fail("'\(text)' is not a number")
+            return 0
+        }
+
+        at += 1
+        return negative ? -value : value
+    }
+
+    /// Numbers of a `reserved` or an `extensions`: `100 to 199, 500, 1000
+    /// to max`, each (first, last), `max` the most there is.
+    mutating fn ranges(_ max: Int) -> (Int, Int)[] {
+        var found: (Int, Int)[] = []
+        while problem == none {
+            let first = integer()
+            var last = first
+            if take("to") {
+                last = take("max") ? max : integer()
+            }
+
+            if problem == none && first > last {
+                fail("the numbers \(first) to \(last) are none")
+            }
+
+            found.append((first, last))
+            if !take(",") {
+                break
             }
         }
 
-        return negative ? -value : value
+        return found
+    }
+
+    /// What follows `reserved`: numbers, or names, which editions write
+    /// without quotes.
+    mutating fn parseReserved(_ reserved: inout ProtoReserved, _ max: Int) {
+        if current.kind == "string" || current.kind == "ident" {
+            while problem == none {
+                if file.syntax != "editions" {
+                    reserved.names.append(string())
+                } else {
+                    reserved.names.append(ident())
+                }
+
+                if !take(",") {
+                    break
+                }
+            }
+        } else {
+            reserved.ranges.append(contentsOf: ranges(max))
+        }
+
+        expect(";")
     }
 
     /// A constant of an option, passed over: a name, a number, a string,
@@ -612,12 +735,15 @@ struct ProtoParser {
         return features
     }
 
-    /// `option name = value;`.
-    mutating fn option(_ features: inout ProtoFeatures) {
+    /// `option name = value;`; whether it is of the name, and true.
+    @discardable
+    mutating fn option(_ features: inout ProtoFeatures, isTrue wanted: String = "") -> Bool {
         let name = optionName()
         expect("=")
+        let isWanted = name == wanted && isAt("true")
         optionValue(name, &features)
         expect(";")
+        return isWanted
     }
 
     /// The options in brackets of an enum's value or an extension range,
@@ -641,31 +767,34 @@ struct ProtoParser {
     }
 
     mutating fn parse() {
+        // What the file is written in is its first declaration, or not said.
+        if take("syntax") {
+            expect("=")
+            file.syntax = string()
+            expect(";")
+            if file.syntax != "proto2" && file.syntax != "proto3" {
+                fail("the syntax '\(file.syntax)' is not proto2 or proto3")
+            }
+
+            features = scopeFeatures(.of(file.syntax))
+        } else if take("edition") {
+            expect("=")
+            file.edition = string()
+            expect(";")
+            file.syntax = "editions"
+            if file.edition != "2023" && file.edition != "2024" {
+                fail("the edition '\(file.edition)' is not 2023 or 2024")
+            }
+
+            features = scopeFeatures(.of("editions"))
+        }
+
         while current.kind != "end" && problem == none {
             if take(";") {
                 continue
             }
 
-            if take("syntax") {
-                expect("=")
-                file.syntax = string()
-                expect(";")
-                if file.syntax != "proto2" && file.syntax != "proto3" {
-                    fail("the syntax '\(file.syntax)' is not proto2 or proto3")
-                }
-
-                features = scopeFeatures(.of(file.syntax))
-            } else if take("edition") {
-                expect("=")
-                file.edition = string()
-                expect(";")
-                file.syntax = "editions"
-                if file.edition != "2023" && file.edition != "2024" {
-                    fail("the edition '\(file.edition)' is not 2023 or 2024")
-                }
-
-                features = scopeFeatures(.of("editions"))
-            } else if take("package") {
+            if take("package") {
                 file.protoPackage = dottedName()
                 expect(";")
             } else if take("import") {
@@ -680,7 +809,7 @@ struct ProtoParser {
                 let message = parseMessage(file.protoPackage, "", features)
                 file.messages.append(message)
             } else if take("enum") {
-                let enumeration = parseEnum(file.protoPackage, "")
+                let enumeration = parseEnum(file.protoPackage, "", features)
                 file.enums.append(enumeration)
             } else if take("service") {
                 parseService()
@@ -705,8 +834,20 @@ struct ProtoParser {
 
     mutating fn parseMessageBody(_ name: String, _ scope: String, _ sableScope: String, _ outer: ProtoFeatures) -> ProtoMessageSyntax {
         var message = ProtoMessageSyntax(name: name, fullName: qualified(scope, name), sablePath: qualified(sableScope, name))
+        message.line = current.line
+        nesting += 1
+        defer {
+            nesting -= 1
+        }
+
+        // protoc's own limit.
+        if nesting > 32 {
+            fail("messages are declared in one another more than 32 deep")
+        }
+
         expect("{")
         let features = scopeFeatures(outer)
+        message.sharesJsonNames = features.jsonFormat == "LEGACY_BEST_EFFORT"
         while !take("}") && problem == none {
             if current.kind == "end" {
                 fail("the message '\(name)' is not ended")
@@ -719,12 +860,14 @@ struct ProtoParser {
 
             if take("option") {
                 var ignored = ProtoFeatures.of(file.syntax)
-                option(&ignored)
+                if option(&ignored, isTrue: "deprecated_legacy_json_field_conflicts") {
+                    message.sharesJsonNames = true
+                }
             } else if take("message") {
                 let inner = parseMessage(message.fullName, message.sablePath, features)
                 message.messages.append(inner)
             } else if take("enum") {
-                let inner = parseEnum(message.fullName, message.sablePath)
+                let inner = parseEnum(message.fullName, message.sablePath, features)
                 message.enums.append(inner)
             } else if take("oneof") {
                 let oneof = ident()
@@ -747,9 +890,7 @@ struct ProtoParser {
                     message.fields.append(field)
                 }
             } else if take("reserved") {
-                while !take(";") && current.kind != "end" {
-                    at += 1
-                }
+                parseReserved(&message.reserved, 536870911)
             } else if take("extensions") {
                 parseExtensionRanges(&message)
             } else if take("extend") {
@@ -798,6 +939,10 @@ struct ProtoParser {
             fail("a field of proto3 is not 'required'")
         }
 
+        if file.syntax == "proto2" && label.isEmpty {
+            fail("a field of proto2 is 'optional', 'repeated' or 'required', and '\(current.text)' is none of them")
+        }
+
         return label
     }
 
@@ -831,19 +976,7 @@ struct ProtoParser {
 
     /// `extensions 100 to 199, 500, 1000 to max;`.
     mutating fn parseExtensionRanges(_ message: inout ProtoMessageSyntax) {
-        while problem == none {
-            let first = integer()
-            var last = first
-            if take("to") {
-                last = take("max") ? 536870911 : integer()
-            }
-
-            message.extensionRanges.append((first, last))
-            if !take(",") {
-                break
-            }
-        }
-
+        message.extensionRanges.append(contentsOf: ranges(536870911))
         skipOptions()
         expect(";")
     }
@@ -929,6 +1062,7 @@ struct ProtoParser {
                     packed = ident()
                 } else if option == "json_name" {
                     field.json = string()
+                    field.hasJsonName = true
                 } else {
                     optionValue(option, &features)
                 }
@@ -941,6 +1075,11 @@ struct ProtoParser {
             expect("]")
         }
 
+        field.camel = lowerCamel(field.name)
+        if !field.hasJsonName {
+            field.json = jsonName(field.name, field.camel)
+        }
+
         field.presence = match features.presence {
             case "IMPLICIT"        => "implicit"
             case "LEGACY_REQUIRED" => "required"
@@ -951,10 +1090,13 @@ struct ProtoParser {
         field.delimited = features.messageEncoding == "DELIMITED"
     }
 
-    mutating fn parseEnum(_ scope: String, _ sableScope: String) -> ProtoEnumSyntax {
+    mutating fn parseEnum(_ scope: String, _ sableScope: String, _ outer: ProtoFeatures) -> ProtoEnumSyntax {
+        let line = current.line
         let name = ident()
         var enumeration = ProtoEnumSyntax(name: name, fullName: qualified(scope, name), sablePath: qualified(sableScope, name))
+        enumeration.line = line
         expect("{")
+        enumeration.isOpen = scopeFeatures(outer).enumType == "OPEN"
         while !take("}") && problem == none {
             if current.kind == "end" {
                 fail("the enum '\(name)' is not ended")
@@ -967,18 +1109,19 @@ struct ProtoParser {
 
             if take("option") {
                 var ignored = ProtoFeatures.of(file.syntax)
-                option(&ignored)
-            } else if take("reserved") {
-                while !take(";") && current.kind != "end" {
-                    at += 1
+                if option(&ignored, isTrue: "allow_alias") {
+                    enumeration.allowsAlias = true
                 }
+            } else if take("reserved") {
+                parseReserved(&enumeration.reserved, 2147483647)
             } else {
+                let line = current.line
                 let value = ident()
                 expect("=")
                 let number = integer()
                 skipOptions()
                 expect(";")
-                enumeration.values.append((value, number))
+                enumeration.values.append(ProtoEnumValueSyntax(name: value, number: number, line: line))
             }
         }
 
@@ -990,8 +1133,10 @@ struct ProtoParser {
     }
 
     mutating fn parseService() {
+        let line = current.line
         let name = ident()
         var service = ProtoServiceSyntax(name: name, fullName: qualified(file.protoPackage, name))
+        service.line = line
         expect("{")
         while !take("}") && problem == none {
             if current.kind == "end" {

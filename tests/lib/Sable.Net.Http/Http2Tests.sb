@@ -1943,3 +1943,84 @@ fn aContentLengthIsTheBodysOverHttp2(_ hasBody: Bool, _ want: String?) async thr
     _ = await server.value
     expect(log.requests[0].head.headers["content-length"] == want)
 }
+
+/// A server that answers with so many DATA frames, each of the bytes of data
+/// and 255 of padding, and keeps to the windows of the stream and of the
+/// connection: whether it sent them all.
+fn padded(_ listener: TcpListener, _ frames: Int, _ data: Int) async -> Bool {
+    guard let tcp = try? await listener.accept() else {
+        return false
+    }
+
+    defer {
+        tcp.close()
+    }
+
+    let reader = Http2FrameReader(tcp)
+    var one: U8[] = [255]
+    one.append(repeating: 7, count: data)
+    one.append(repeating: 0, count: 255)
+    var left = frames
+    var connection = 65535
+    var stream = 65535
+    var asked = false
+    do {
+        _ = try await reader.readPreface()
+        try await tcp.write(Http2Settings().frame().encoded())
+        while let frame = try await reader.next() {
+            if frame.type == .settings && !frame.has(Http2Frame.ack) {
+                var settings = Http2Settings()
+                try settings.apply(frame.payload)
+                stream += settings.initialWindowSize - 65535
+            } else if frame.type == .windowUpdate {
+                if frame.streamId == 0 {
+                    connection += number(frame.payload, 0)
+                } else {
+                    stream += number(frame.payload, 0)
+                }
+            } else if frame.type == .headers {
+                asked = true
+                try await tcp.write(Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: block([":status", "200"])).encoded())
+            }
+
+            var bytes: U8[] = []
+            while asked && left > 0 && connection >= one.count && stream >= one.count {
+                left -= 1
+                connection -= one.count
+                stream -= one.count
+                bytes.append(contentsOf: Http2Frame(.data, flags: Http2Frame.padded | (left == 0 ? Http2Frame.endStream : 0), streamId: 1, payload: one).encoded())
+            }
+
+            if !bytes.isEmpty {
+                try await tcp.write(bytes)
+            }
+        }
+    } catch { }
+
+    return left == 0
+}
+
+// Padding takes from the stream's window as data does (RFC 9113 §6.9.1), and
+// is given back to it: here it alone is more than the window's 4 MiB, beside
+// data and with none.
+@test(arguments: [(20000, 100), (17000, 0), (40000, 16)], timeout: .seconds(60))
+fn thePaddingOfABodyDoesNotShutItsStreamsWindow(_ frames: Int, _ data: Int) async throws {
+    let listener = listen()
+    let server = Task.spawn { await padded(listener, frames, data) }
+    let connections = directHandler()
+    let body = try await HttpClient(connections).send(priorKnowledge(.get, base(listener) + "/")).body
+    var count = 0
+    while true {
+        let bytes = try await body.read(upTo: 65536)
+        if bytes.isEmpty {
+            break
+        }
+
+        count += bytes.count
+    }
+
+    expect(count == frames * data)
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value)
+}

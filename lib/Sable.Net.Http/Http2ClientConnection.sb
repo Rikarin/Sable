@@ -41,6 +41,10 @@ struct StreamState {
     /// end opens its window again.
     var receiveWindow: Int = Http2ClientConnection.streamWindow
 
+    /// Bytes of padding that came and are not yet credited to its window:
+    /// the reader of its body, who credits the data, does not see them.
+    var padding: Int = 0
+
     /// Whether its final header fields have come: fields after are trailers.
     var hasHeaders: Bool = false
 }
@@ -948,19 +952,29 @@ final class Http2ClientConnection {
         let end = frame.has(Http2Frame.endStream)
         // What the server sends past a window this end gave is not kept: it
         // ends the connection, or the stream (RFC 9113 §6.9).
-        let (stream, overrun) = try state.withLock { (all: inout Http2State) throws(HttpError) -> (StreamState?, Bool) in
+        let padding = frame.payload.count - bytes.count
+        let (stream, overrun, opening) = try state.withLock { (all: inout Http2State) throws(HttpError) -> (StreamState?, Bool, Int) in
             all.receiveWindow -= frame.payload.count
             if all.receiveWindow < 0 {
                 throw .Protocol(.flowControlError, "DATA past the connection's window")
             }
 
             guard var found = all.streams[frame.streamId] else {
-                return (none, false)
+                return (none, false, 0)
             }
 
             found.receiveWindow -= frame.payload.count
             if found.receiveWindow < 0 {
-                return (found, true)
+                return (found, true, 0)
+            }
+
+            // A quarter of the window at a time: with the half the reader
+            // may hold back, a quarter is always open.
+            var opening = 0
+            found.padding += padding
+            if !end && found.padding >= Http2ClientConnection.streamWindow / 4 {
+                opening = found.padding
+                found.padding = 0
             }
 
             if end {
@@ -970,7 +984,7 @@ final class Http2ClientConnection {
                 all.streams[frame.streamId] = found
             }
 
-            return (found, false)
+            return (found, false, opening)
         }
 
         if overrun {
@@ -995,8 +1009,8 @@ final class Http2ClientConnection {
             }
 
             // Padding is credited at once; the data, as it is read.
-            if frame.payload.count > bytes.count {
-                credit(none, streamUsed: 0, frame.payload.count - bytes.count)
+            if padding > 0 {
+                credit(opening > 0 ? frame.streamId : none, streamUsed: opening, padding)
             }
         } else {
             credit(none, streamUsed: 0, frame.payload.count)

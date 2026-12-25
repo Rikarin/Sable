@@ -1265,3 +1265,56 @@ fn everyWatcherEndsWithTheStatusThereIs() async throws {
 
     gone.cancel()
 }
+
+// ---- Sending from another task ---------------------------------------------------
+
+/// A method of streams both ways sends from a second task while its own waits
+/// for a request: the client sends none until it has what was sent.
+@test(timeout: .seconds(60))
+fn aMethodSendsFromAnotherTaskWhileItWaits() async throws {
+    let app = WebApplication()
+    app.mapGrpcService(Given(method: .duplex("/demo.Given/Run", { (requests: GrpcRequests<Demo.Number>, responses: GrpcResponseWriter<Demo.Number>, context: GrpcContext) throws in
+        let senders = [1, 2].map { from in
+            Task.spawn {
+                for i in 0..<50 {
+                    try? await responses.send(number(from * 100 + i))
+                }
+            }
+        }
+
+        var asked = 0
+        for try await request in requests {
+            asked += request.value
+        }
+
+        for sender in senders {
+            await sender.value
+        }
+
+        try await responses.send(number(asked))
+    })))
+
+    var serverOptions = HttpServerOptions()
+    serverOptions.endpoints = [.loopback(port: 0)]
+    let server = HttpServer(options: serverOptions, app: ClosureHandler({ request in await app.handle(request) }), clock: MonotonicClock())
+    try await server.start(cancellation: .never)
+    let source = CancellationTokenSource()
+    let token = source.token
+    let served = Served(server, source, Task.spawn { try! await server.run(cancellation: token) })
+    let channel = channel(served)
+    let call = try await GrpcCall<Demo.Number, Demo.Number>.start(channel, "/demo.Given/Run", options: GrpcCallOptions())
+    var came: Int[][] = [[], []]
+    for _ in 0..<100 {
+        let value = try await call.receive()!.value
+        came[value / 100 - 1].append(value % 100)
+    }
+
+    // Each task's in the order it sent them, none mixed into another's.
+    expect(came[0] == (0..<50).toArray() && came[1] == (0..<50).toArray())
+    try await call.send(number(7))
+    await call.complete()
+    expect(try await call.receive()!.value == 7)
+    expect(try await call.receive() == none)
+    channel.close()
+    await served.stop()
+}

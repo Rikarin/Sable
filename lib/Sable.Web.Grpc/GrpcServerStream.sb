@@ -7,24 +7,20 @@ import Sable.Net.Http
 import Sable.Serialize.Protobuf
 import Sable.Text
 
-/// A call's two streams on the server: the request's messages read, the
-/// response's written, the first of which sends the response's head. A
-/// call of one response (unary, a client's stream) has no writer: its
-/// frame is held, and sent with the status once the method ends.
-final class GrpcServerStream {
-    var frames: GrpcFrameReader
+/// A call's responses as they are sent, from any task: the first sends the
+/// response's head. A call of one response (unary, a client's stream) has no
+/// writer: its frame is held, and sent with the status once the method ends.
+@immutable
+final class GrpcServerSender {
     let writer: PipeWriter?
-    let body: HttpBody?
     let context: GrpcContext
     let acceptsGzip: Bool
     let web: GrpcWebMode?
     let ready: Oneshot<Bool> = Oneshot()
     let writing: AsyncMutex = AsyncMutex()
 
-    init(_ frames: GrpcFrameReader, _ writer: PipeWriter?, _ body: HttpBody?, _ context: GrpcContext, acceptsGzip: Bool, web: GrpcWebMode? = none) {
-        self.frames = frames
+    init(_ writer: PipeWriter?, _ context: GrpcContext, acceptsGzip: Bool, web: GrpcWebMode?) {
         self.writer = writer
-        self.body = body
         self.context = context
         self.acceptsGzip = acceptsGzip
         self.web = web
@@ -33,25 +29,6 @@ final class GrpcServerStream {
     /// A frame as the call's mode sends it: gRPC-Web's text in base64.
     fn encoded(_ frame: U8[]) -> U8[] {
         return web == .Text ? Base64.encode(frame).utf8Bytes() : frame
-    }
-
-    fn receive() async throws(GrpcStatus) -> U8[]? {
-        let call = context
-        if let status = call.beginRead() {
-            throw status
-        }
-
-        defer {
-            call.endRead()
-        }
-
-        let message = try await frames.next()
-        if message != none {
-            let compressed = frames.lastMessageCompressed
-            call.state.withLock { $0.receivedCompressed = compressed }
-        }
-
-        return message
     }
 
     /// The message serialized into its frame and sent.
@@ -115,11 +92,46 @@ final class GrpcServerStream {
 
         writing.unlock()
     }
+}
+
+/// A call's two streams on the server: the request's messages, which the
+/// method's task alone reads, and what sends the response's.
+final class GrpcServerStream {
+    var frames: GrpcFrameReader
+    let body: HttpBody?
+    let context: GrpcContext
+    let sender: GrpcServerSender
+
+    init(_ frames: GrpcFrameReader, _ body: HttpBody?, _ sender: GrpcServerSender) {
+        self.frames = frames
+        self.body = body
+        self.sender = sender
+        context = sender.context
+    }
+
+    fn receive() async throws(GrpcStatus) -> U8[]? {
+        let call = context
+        if let status = call.beginRead() {
+            throw status
+        }
+
+        defer {
+            call.endRead()
+        }
+
+        let message = try await frames.next()
+        if message != none {
+            let compressed = frames.lastMessageCompressed
+            call.state.withLock { $0.receivedCompressed = compressed }
+        }
+
+        return message
+    }
 
     /// The call ended with the status: in the trailers, after the
     /// responses, or (if none was sent) in the response's head.
     fn finish(_ status: GrpcStatus) async {
-        guard let writer = self.writer, let body = self.body else {
+        guard let writer = sender.writer, let body = self.body else {
             return
         }
 
@@ -130,7 +142,7 @@ final class GrpcServerStream {
 
         await context.takeBack()
         if !started {
-            ready.send(false)
+            sender.ready.send(false)
             return
         }
 
@@ -139,10 +151,10 @@ final class GrpcServerStream {
         }
 
         // The status is sent whether or not the task is canceled.
-        await withTaskCancellationShield { try! await writing.lock() }
-        if web != none {
+        await withTaskCancellationShield { try! await sender.writing.lock() }
+        if sender.web != none {
             do {
-                try await writer.write(encoded(GrpcServerStream.webTrailers(fields)))
+                try await writer.write(sender.encoded(GrpcServerStream.webTrailers(fields)))
             } catch {
                 // The client has gone.
             }
@@ -151,7 +163,7 @@ final class GrpcServerStream {
         }
 
         await writer.complete()
-        writing.unlock()
+        sender.writing.unlock()
     }
 
     /// gRPC-Web's frame of the trailer fields; of an internal error in

@@ -20,6 +20,9 @@ final class Replay: AsyncReader, AsyncWriter {
     var at = 0
     var written: U8[] = []
 
+    /// The most bytes of one write.
+    var longest = 0
+
     init(_ chunks: U8[][]) {
         self.chunks = chunks
     }
@@ -43,6 +46,7 @@ final class Replay: AsyncReader, AsyncWriter {
 
     fn write(_ bytes: U8[:]) async throws(IoError) {
         written.append(contentsOf: bytes)
+        longest = bytes.count > longest ? bytes.count : longest
     }
 }
 
@@ -244,4 +248,78 @@ fn aWriteCancelledAsItWaitsForAnotherSealsNothing() async throws {
     expect(await first.value)
     try await stream.close()
     assertEqual(server.written, joined(joined(joined(Rfc8448.clientHelloRecord, Rfc8448.clientFinishedRecord), Rfc8448.clientApplicationRecord), Rfc8448.clientAlertRecord))
+}
+
+/// The bytes of records split into them: each whole, its header first.
+fn records(_ bytes: U8[]) -> U8[][] {
+    var all: U8[][] = []
+    var at = 0
+    while at < bytes.count {
+        let end = at + 5 + (Int(bytes[at + 3]) << 8 | Int(bytes[at + 4]))
+        all.append(bytes[at..<end].toArray())
+        at = end
+    }
+
+    return all
+}
+
+@test(arguments: [0, 1, 65_536, 65_537, 1_000_000])
+fn aLongWriteIsSealedAndSentAPieceAtATime(_ count: Int) async throws {
+    let server = Replay([Rfc8448.serverHelloRecord, Rfc8448.serverFlightRecord])
+    let stream = try await TlsStream.connect(server, connection: traceClient())
+    server.written = []
+    server.longest = 0
+    var bytes: U8[] = []
+    bytes.reserveCapacity(count)
+    for i in 0..<count {
+        bytes.append(U8(i % 251))
+    }
+
+    try await stream.write(bytes)
+    try await stream.write([1, 2])
+    // Four records of 16 KiB, each with its header, type and tag.
+    expect(server.longest <= 65_536 + 4 * 22, "\(server.longest)")
+    var reader = TlsRecordCipher(.Aes128GcmSha256, trafficSecret: SymmetricKey(Rfc8448.clientApplicationSecret))
+    var read: U8[] = []
+    for record in records(server.written) {
+        let (_, content) = try reader.open(record)
+        read.append(contentsOf: content)
+    }
+
+    bytes.append(contentsOf: [1, 2])
+    expect(read == bytes)
+    expect(reader.sequenceNumber == (count + 16_383) / 16_384 + 1)
+}
+
+/// A long write has the sending until its last piece is sent: another begun
+/// meanwhile comes after all of it, not between two pieces.
+@test
+fn aWriteDoesNotComeBetweenThePiecesOfALongOne() async throws {
+    let server = Replay([Rfc8448.serverHelloRecord, Rfc8448.serverFlightRecord])
+    let shut = Shut(server)
+    let stream = try await TlsStream.connect(shut, connection: traceClient())
+    server.written = []
+    expect(shut.gate.tryLock())
+    let long = unsafe {
+        Task.spawn { (try? await stream.write(U8[](repeating: 1, count: 200_000))) != none }
+    }
+
+    await Task.settle()
+    let short = unsafe {
+        Task.spawn { (try? await stream.write([2])) != none }
+    }
+
+    await Task.settle()
+    shut.gate.unlock()
+    expect(await long.value)
+    expect(await short.value)
+    var reader = TlsRecordCipher(.Aes128GcmSha256, trafficSecret: SymmetricKey(Rfc8448.clientApplicationSecret))
+    var read: U8[] = []
+    for record in records(server.written) {
+        let (_, content) = try reader.open(record)
+        read.append(contentsOf: content)
+    }
+
+    expect(read.count == 200_001 && read.last == 2)
+    expect(read.firstIndex(of: 2) == 200_000)
 }

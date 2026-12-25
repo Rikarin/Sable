@@ -300,22 +300,33 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
         }
     }
 
-    /// The bytes sealed and sent, once no other write is under way. Where
-    /// the task is cancelled as it waits for that, nothing of them is sealed,
-    /// `Cancelled` is thrown, and the stream goes on.
+    /// The bytes sealed and sent, once no other write is under way, 64 KiB
+    /// at a time, so that a long write takes little room, and a read of the
+    /// connection does not wait for all of it to be sealed. Where the task is
+    /// cancelled as it waits for another write, nothing of them is sealed,
+    /// `Cancelled` is thrown, and the stream goes on. One that fails or is
+    /// cancelled later may have sent a part: only closing the stream is any
+    /// use then.
     public fn write(_ bytes: U8[:]) async throws(IoError) {
+        var at = 0
         do {
+            // Had until the last piece is sent, so no other write comes
+            // between two of them.
             try await lockSending()
-            do {
-                try seal(bytes)
-            } catch {
-                // What a read queued meanwhile, it left to this.
-                let failure = error
-                try? await sendQueued()
-                throw failure
-            }
+            repeat {
+                let end = bytes.count - at > TlsRecords.sealedAtOnce ? at + TlsRecords.sealedAtOnce : bytes.count
+                do {
+                    try seal(bytes[at..<end])
+                } catch {
+                    // What a read queued meanwhile, it left to this.
+                    let failure = error
+                    try? await sendQueued()
+                    throw failure
+                }
 
-            try await sendQueued()
+                at = end
+                try await sendQueued(keeping: at < bytes.count)
+            } while at < bytes.count
         } catch {
             throw TlsStream<S>.ioError(error)
         }
@@ -430,11 +441,16 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
         try await sendQueued()
     }
 
-    /// The records sealed sent by who has the sending, which is let go of.
-    fn sendQueued() async throws(TlsError) {
+    /// The records sealed sent by who has the sending, which is let go of,
+    /// unless 'keeping' it for more; where it fails, always.
+    fn sendQueued(keeping: Bool = false) async throws(TlsError) {
         while true {
             var bytes = takeOutgoing()
             if bytes.isEmpty {
+                if keeping {
+                    return
+                }
+
                 sending.unlock()
                 // Records queued by a flush that found the lock held, before
                 // it was let go.
@@ -473,7 +489,9 @@ extension TlsStream {
     /// caller: `nextSealed` gives the records until there are none, and lets
     /// others send then. For a caller whose write, cancelled as it waits, is
     /// finished by another task, as the records after it count on it: so
-    /// this wait, for what a read sends, is not cut short.
+    /// this wait, for what a read sends, is not cut short. All of the bytes
+    /// are sealed at once: its caller gives a frame of HTTP/2 at a time, of
+    /// 64 KiB of a body at most.
     package fn beginSending(_ bytes: U8[:]) async throws(IoError) {
         do {
             try seal(bytes)

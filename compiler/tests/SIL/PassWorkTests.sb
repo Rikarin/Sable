@@ -231,3 +231,60 @@ fn anObjectStillInItsSlotAsTheLoopComesRoundIsNotGone() {
     let found = gone(objects(4, kept: true))
     expect(found.gone == [true, true, true, false], "\(found.gone)")
 }
+
+/// 'n' functions, each handing its object on to the next, and one that
+/// writes its field: the callers first, or the callees.
+fn handing(_ n: Int, callersFirst: Bool) -> SilModule {
+    var functions: String[] = []
+    for i in 0..<n {
+        functions.append("""
+            sil @f\(i) : $(Cell) -> () {
+            bb0(%0 : $Cell):
+              %1 = function_ref @f\(i + 1) : $(Cell) -> ()
+              apply %1(%0) : $()
+              return
+            }
+
+            """)
+    }
+
+    functions.append("""
+        sil @f\(n) : $(Cell) -> () {
+        bb0(%0 : $Cell):
+          %1 = integer_literal $Int, 1
+          %2 = ref_element_addr %0, #value
+          store %1 to [assign] %2
+          return
+        }
+
+        """)
+    if !callersFirst {
+        functions.reverse()
+    }
+
+    // One that writes nothing, which nothing asks again.
+    functions.append("sil @quiet : $() -> () {\nbb0:\n  return\n}\n")
+    return passInput("sil_class Cell { value: $Int }\n\n" + functions.joined(separator: "\n"))
+}
+
+// Every function was looked at again for each step a write went up: 6,000
+// callers before their callees took 28 s (#2049).
+@test(arguments: [true, false])
+fn whatFunctionsWriteIsFoundLookingAtEachTwiceAtMost(_ callersFirst: Bool) {
+    let n = 200
+    let silModule = handing(n, callersFirst: callersFirst)
+    let writes = BorrowFields.summarise(silModule)
+    let returning = BorrowFields.summariseReturning(silModule, writes)
+    let fields = ObjectWrites.summarise(silModule, writes)
+    for looked in [writes.looked, returning.looked, fields.looked] {
+        expect(looked > n && looked <= 2 * silModule.functions.count, "\(looked)")
+    }
+
+    for i in 0...n {
+        expect(writes.valueOrDefault("f\(i)", false) && returning.valueOrDefault("f\(i)", false))
+        expect(fields.fields["f\(i)"]?.count == 1)
+    }
+
+    expect(!writes.valueOrDefault("quiet", true) && !returning.valueOrDefault("quiet", true))
+    expect(fields.fields["quiet"]?.count == 0)
+}

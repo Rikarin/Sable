@@ -90,7 +90,8 @@ public struct Url {
         }
     }
 
-    /// The path's segments; none for an opaque path.
+    /// The path's segments as the URL writes them, percent-encoded still
+    /// (`decodedPathSegments` has them decoded); none for an opaque path.
     public var pathSegments: String[]? {
         get {
             if opaquePath != none {
@@ -104,6 +105,17 @@ public struct Url {
             return textOf(hierarchicalPath, 1, hierarchicalPath.utf8Count).split('/')
         }
     }
+
+    /// The path's segments decoded, each by itself: a '/' in one was
+    /// written %2F, and is no separator, so decide by the segments and do
+    /// not join them to a path again. None for an opaque path.
+    ///
+    /// ```sable
+    /// let url = try! Url.parse("https://example.com/files/a%2Fb%20c/")
+    /// assert(url.decodedPathSegments! == ["files", "a/b c", ""])
+    /// assert(url.pathSegments! == ["files", "a%2Fb%20c", ""])
+    /// ```
+    public var decodedPathSegments: String[]? => pathSegments?.map { PercentEncoding.decodeText($0) }
 
     /// The whole URL, written as the standard serializes it.
     public var href: String => serialize(excludingFragment: false)
@@ -178,6 +190,18 @@ public struct Url {
     /// reads them.
     public var queryItems: QueryItem[] => QueryItem.parse(query ?? "")
 
+    /// The value of the first of the query's items of the name, "" for one
+    /// written without a '='; none when it has no such item.
+    ///
+    /// ```sable
+    /// let url = try! Url.parse("https://example.com/?q=a+b&page=2&page=3&all")
+    /// assert(url.queryValue("q") == "a b" && url.queryValue("page") == "2")
+    /// assert(url.queryValue("all") == "" && url.queryValue("Q") == none)
+    /// ```
+    public fn queryValue(_ name: String) -> String? {
+        return QueryItem.value(of: name, in: query ?? "")
+    }
+
     fn serialize(excludingFragment: Bool) -> String {
         var written = scheme + ":"
         if let host = host {
@@ -213,6 +237,64 @@ public struct Url {
         }
 
         return written
+    }
+
+    // ---- One made of it -------------------------------------------------------
+
+    /// The URL with the segments after its path's, its query and fragment
+    /// kept. Each is one segment whatever is in it, '/', '?' and '%'
+    /// encoded, so that a name from a stranger stays below the path. After a
+    /// path that ends in '/' the first takes the place of the empty segment
+    /// there; an empty one last makes the path end so.
+    ///
+    /// Throws UrlError for "." and "..", which no encoding keeps from
+    /// meaning a directory, and for an opaque path.
+    ///
+    /// ```sable
+    /// let api = try! Url.parse("https://example.com/v1/?key=1")
+    /// assert((try! api.appending(segments: "users", "a/b ?")).href == "https://example.com/v1/users/a%2Fb%20%3F?key=1")
+    /// assert((try? api.appending(segments: "..")) == none)
+    /// ```
+    public fn appending(segments: String...) throws(UrlError) -> Url {
+        if opaquePath != none {
+            throw .Invalid(input: href, reason: "its path is opaque, and has no segments")
+        }
+
+        var path = hierarchicalPath
+        if !segments.isEmpty && path.hasSuffix("/") {
+            path = textOf(path, 0, path.utf8Count - 1)
+        }
+
+        for segment in segments {
+            if segment == "." || segment == ".." {
+                throw .Invalid(input: segment, reason: "a segment of a path cannot be '.' or '..'")
+            }
+
+            path += "/" + PercentEncoding.encode(segment, .Component)
+        }
+
+        var url = self
+        url.hierarchicalPath = path
+        return url
+    }
+
+    /// The URL with the item after its query's, which are kept as they are
+    /// written; `setQueryItems` writes them all.
+    ///
+    /// ```sable
+    /// let url = try! Url.parse("https://example.com/search?a=%20#top")
+    /// assert(url.appending(queryItem: "q", "x & y").href == "https://example.com/search?a=%20&q=x+%26+y#top")
+    /// ```
+    public fn appending(queryItem name: String, _ value: String) -> Url {
+        let item = QueryItem.serialize([QueryItem(name, value)])
+        var url = self
+        if let query = query, !query.isEmpty {
+            url.query = query + "&" + item
+        } else {
+            url.query = item
+        }
+
+        return url
     }
 
     // ---- Changing it (the standard's setters) -----------------------------------

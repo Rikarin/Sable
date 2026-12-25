@@ -1919,6 +1919,12 @@ extension Binder {
                 return used(basis, BoundBinaryOperator(syntax, core.bool, kind, passedLeft, passedRight, method: basis.method))
             }
 
+            // One the type declares but this code does not see is not passed
+            // over for what the compiler compares, a case with a case.
+            if hidesOperator([symbol, derivedFrom ?? symbol], [left.type, right.type]) && reportUnseenInfix(syntax, kind, symbol, left, right) {
+                return BoundError(syntax, [left, right])
+            }
+
             if reportUnmetDerivedOperator(derivedFrom ?? symbol, left.type, syntax) {
                 return BoundError(syntax, [left, right])
             }
@@ -1989,12 +1995,43 @@ extension Binder {
             return known
         }
 
-        if reportUnseen(left.type, symbol, syntax, { self.genericOperator(syntax, symbol, [left, right], .Infix)?.function ?? self.findUserOperator(symbol, left.type, right.type)?.method }) {
+        if reportUnseenInfix(syntax, kind, symbol, left, right) {
             return BoundError(syntax, [left, right])
         }
 
         error(.ERR_OperatorNotDefined, syntax.span, "'\(symbol)' is not defined for '\(left.type.toDisplayString())' and '\(right.type.toDisplayString())'\(Binder.namedFunctionHint([left, right]))\(genericOperatorHint(symbol, [left, right], .Infix))\(existentialOperatorHint(symbol, left.type, right.type))")
         return BoundError(syntax, [left, right])
+    }
+
+    /// Whether one of the types declares an operator of one of the names that
+    /// this code does not see.
+    fn hidesOperator(_ symbols: String[], _ types: TypeSymbol[]) -> Bool {
+        return types.contains(where: { type in
+            Binder.operatorOwners(type).contains(where: { owner in
+                symbols.contains(where: { symbol in
+                    owner.originalDefinition.members(named: symbol).contains(where: { !self.seesOperator($0) })
+                })
+            })
+        })
+    }
+
+    /// Reports an infix operator for the operands that this code does not
+    /// see, or the one it would follow from: 'a != b' with an '==' that is
+    /// private.
+    fn reportUnseenInfix(_ syntax: SyntaxNode, _ kind: BinaryOperatorKind, _ symbol: String, _ left: BoundExpression, _ right: BoundExpression) -> Bool {
+        return reportUnseen(left.type, symbol, syntax, {
+            if let own = self.genericOperator(syntax, symbol, [left, right], .Infix)?.function ?? self.findUserOperator(symbol, left.type, right.type)?.method {
+                return own
+            }
+
+            guard kind == .NotEqual || Binder.isDerivedFromLess(kind) else {
+                return none
+            }
+
+            let basis = kind == .NotEqual ? "==" : "<"
+            let swapped = kind == .GreaterThan || kind == .LessThanOrEqual
+            return self.genericOperator(syntax, basis, swapped ? [right, left] : [left, right], .Infix)?.function ?? self.findUserOperator(basis, left.type, right.type, swapped: swapped)?.method
+        })
     }
 
     /// '!=' of an '==', or '>', '<=' or '>=' of a '<', that gives something
@@ -2330,7 +2367,7 @@ extension Binder {
         alikeOperators = none
         let isCandidate: (Symbol) -> FunctionSymbol? = { member in
             guard let function = member as? FunctionSymbol, function.functionKind == .Operator, function.parameters.count == 1, function.fixity == fixity, function.name == symbol,
-                !function.isGenericOperator, self.reaches(function) else {
+                !function.isGenericOperator, self.seesOperator(function) else {
                 return none
             }
 
@@ -2384,7 +2421,7 @@ extension Binder {
         }
 
         // One an array extension declares: '-xs'.
-        if let array = operand as? ArrayTypeSymbol, let found = compilation.lookupArrayMember(array, symbol, conversions.equivalence, seen: { self.reaches($0) }), found.owner != none {
+        if let array = operand as? ArrayTypeSymbol, let found = compilation.lookupArrayMember(array, symbol, conversions.equivalence, seen: { self.seesOperator($0) }), found.owner != none {
             var choice = OperatorChoice()
             for member in found.members {
                 guard let function = isCandidate(member) else {
@@ -2665,7 +2702,7 @@ extension Binder {
         if Binder.takesRequiredOperators(left) && left.equals(right) {
             for proto in constraintProtocols(left) {
                 for member in proto.members {
-                    if let requirement = member as? FunctionSymbol, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.isGenericOperator, reaches(requirement),
+                    if let requirement = member as? FunctionSymbol, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.isGenericOperator, seesOperator(requirement),
                         requirement.parameters.allSatisfy({ Binder.isSelf($0.type, of: proto) }) {
                         return UserOperator(requirement, none, none, Binder.conforming(left, to: proto))
                     }
@@ -2715,7 +2752,7 @@ extension Binder {
                     continue
                 }
 
-                if function.fixity != .Infix || function.name != symbol || function.parameters.count != 2 || function.isGenericOperator || !reaches(function) {
+                if function.fixity != .Infix || function.name != symbol || function.parameters.count != 2 || function.isGenericOperator || !seesOperator(function) {
                     continue
                 }
 
@@ -2757,7 +2794,7 @@ extension Binder {
         // arrays is compared where it is written, element by element.)
         if symbol != "==" {
             for owner in [left, right] {
-                guard let array = owner as? ArrayTypeSymbol, let found = compilation.lookupArrayMember(array, symbol, conversions.equivalence, seen: { self.reaches($0) }), found.owner != none else {
+                guard let array = owner as? ArrayTypeSymbol, let found = compilation.lookupArrayMember(array, symbol, conversions.equivalence, seen: { self.seesOperator($0) }), found.owner != none else {
                     continue
                 }
 
@@ -2788,7 +2825,7 @@ extension Binder {
             var choice = OperatorChoice()
             for proto in protocolsConformedToBy(conformer) {
                 for member in proto.members {
-                    guard let given = member as? FunctionSymbol, Binder.isInfixOperator(given), !given.isAbstract, given.name == symbol, !given.isGenericOperator, reaches(given) else {
+                    guard let given = member as? FunctionSymbol, Binder.isInfixOperator(given), !given.isAbstract, given.name == symbol, !given.isGenericOperator, seesOperator(given) else {
                         continue
                     }
 
@@ -2834,7 +2871,7 @@ extension Binder {
             let own = isLeft == swapped ? 1 : 0
             for proto in constraintProtocols(conformer) {
                 for member in proto.members {
-                    guard let requirement = member as? FunctionSymbol, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.isGenericOperator, reaches(requirement),
+                    guard let requirement = member as? FunctionSymbol, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.isGenericOperator, seesOperator(requirement),
                         Binder.isSelf(requirement.parameters[own].type, of: proto) else {
                         continue
                     }
@@ -2878,7 +2915,7 @@ extension Binder {
         for proto in Binder.refinedClosure(start) {
             for member in proto.members {
                 if let requirement = member as? FunctionSymbol, requirement.isAbstract, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.declaresGeneric,
-                    reaches(requirement) {
+                    seesOperator(requirement) {
                     found.append((requirement: requirement, owners: .forType(proto)))
                 }
             }

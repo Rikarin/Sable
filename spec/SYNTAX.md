@@ -1955,7 +1955,9 @@ neither may be `mutating` or `async`, nor may a subscript's `get` be `async`.
 `nonisolated` is an error (S1016) on what no actor would isolate without it,
 such as a struct's member, and on a type, an `init` or a `deinit`.
 A subscript is seen where a method of its access level is: indexing through
-one the code does not see is S3040, and one hidden there hides no other.
+one the code does not see is S3040, and one hidden there hides no other. So
+is an operator, and with it what follows from it: `a != b` where the type's
+`==` is `private`, `a += b` where its `+` is.
 
 An operator takes type parameters of its own, and a `where` clause, as a
 function does, so an operand can be of any type that conforms to a protocol

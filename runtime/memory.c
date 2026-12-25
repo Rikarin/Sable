@@ -723,12 +723,11 @@ static void *buffer_resize(void *buffer, int64_t old, int64_t size) {
     return grown;
 }
 
-static inline void forget_string(const SableObject *object);
-extern const SableMetadata sable_string_metadata;
+static void forget_string(const SableObject *object);
 
 // An object's memory, given back: to its class, or to malloc.
 static inline void object_free(SableThread *thread, SableObject *object) {
-    if (object->type == &sable_string_metadata) {
+    if (__builtin_expect((object->flags & SABLE_WALKED) != 0, 0)) {
         forget_string(object);
     }
 
@@ -1043,14 +1042,10 @@ __attribute__((always_inline)) static inline void release_freed(SableObject *obj
     uint32_t flags = __atomic_load_n(&object->flags, __ATOMIC_ACQUIRE);
     unsigned class = (flags & SABLE_CLASS_MASK) >> SABLE_CLASS_SHIFT;
     SableThread *thread = this_thread_get();
-    bool plain = flags < SABLE_UNOWNED_ONE && (flags & (SABLE_HAS_SIDE | SABLE_STACK)) == 0 && class != 0;
+    bool plain = flags < SABLE_UNOWNED_ONE && (flags & (SABLE_HAS_SIDE | SABLE_STACK | SABLE_WALKED)) == 0 && class != 0;
     if (__builtin_expect(!plain || thread == NULL || tracking, 0)) {
         release_rest(object);
         return;
-    }
-
-    if (object->type == &sable_string_metadata) {
-        forget_string(object);
     }
 
     thread_count(&thread->gone_objects, 1);

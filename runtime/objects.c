@@ -974,6 +974,10 @@ enum {
     // Compiled code's class destroy functions test this bit (1024).
     SABLE_UNMADE = 1u << 10,
 
+    // The same bit on a string, which has no initialiser: a position in it is
+    // remembered (strings.c's cursors), or was, to be forgotten as it goes.
+    SABLE_WALKED = SABLE_UNMADE,
+
     // The unowned count, above the flags: 20 bits of it, and in the last bit
     // that there is more of it in a table (references.c), so that all of them
     // are zero where the object has no unowned reference. An array's buffer

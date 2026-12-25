@@ -531,3 +531,45 @@ fn connectionsOfTls12OneAfterAnotherEachEndAtTheClose() async throws {
     listener.close()
     expect(heard == "111 X25519 X25519 X25519 ", heard)
 }
+
+/// A ClientHello of TLS 1.2 of the suites, with supported_groups of P-256,
+/// signature_algorithms, extended_master_secret, and the extensions given.
+fn smallHello(_ suites: U8[], _ more: U8[]) -> U8[] {
+    var body: U8[] = [3, 3]
+    body.append(repeating: 9, count: 32)
+    body.append(contentsOf: [0, 0, U8(suites.count)])
+    body.append(contentsOf: suites)
+    body.append(contentsOf: [1, 0])
+    let extensions = [[0, 10, 0, 4, 0, 2, 0, 0x17, 0, 13, 0, 4, 0, 2, 4, 3, 0, 23, 0, 0], more].flatMap { $0 }
+    body.append(contentsOf: [0, U8(extensions.count)])
+    body.append(contentsOf: extensions)
+    var record = [22, 3, 1, 0, U8(body.count + 4), 1, 0, 0, U8(body.count)]
+    record.append(contentsOf: body)
+    return record
+}
+
+@test
+fn aServerOfTls12SendsOnlyTheExtensionsTheClientSent() throws {
+    let pki = TestPki(key: key("p256"))
+    let suite: U8[] = [0xC0, 0x2B]
+    let cases = [
+        (smallHello(suite, []), [23]),
+        // TLS_EMPTY_RENEGOTIATION_INFO_SCSV asks for one as well.
+        (smallHello([0xC0, 0x2B, 0, 0xFF], []), [23, 0xFF01]),
+        (smallHello(suite, [0xFF, 1, 0, 1, 0]), [23, 0xFF01]),
+        (smallHello(suite, [0, 11, 0, 2, 1, 0]), [11, 23]),
+        (smallHello(suite, [0, 11, 0, 2, 1, 0, 0xFF, 1, 0, 1, 0]), [11, 23, 0xFF01]),
+    ]
+    for (hello, wanted) in cases {
+        var server = TlsServerConnection(options: pki.serverOptions())
+        try server.receive(hello)
+        expect(server.version == .Tls12)
+        var sent: Int[] = []
+        for (type, _) in helloExtensions(server.takeOutgoing()) {
+            sent.append(type)
+        }
+
+        sent.sort()
+        expect(sent == wanted, "\(sent), not \(wanted)")
+    }
+}

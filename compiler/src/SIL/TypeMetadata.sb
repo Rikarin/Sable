@@ -145,6 +145,14 @@ public struct MetadataFlags {
     /// Where spareTag's first spare value is in the flags.
     public static let spareShift: Int = 32
 
+    /// A value of it is Sendable (Sendability); in the shape of a generic
+    /// type laid out at run time, one is where each type argument is.
+    public static let sendable: Int = 2048
+
+    /// A value of it is its bytes and nothing else (PlainData): never said
+    /// of a generic type laid out at run time.
+    public static let plainData: Int = 4096
+
     /// The flags that say an enum's spare tag values, for its layout.
     public static fn spare(_ tag: (bytes: Int, first: Int)?) -> Int {
         guard let given = tag else {
@@ -323,7 +331,7 @@ public final class TypeMetadata {
                 }
             }
 
-            return TypeMetadata(type, raw.kind, flagsEnum.name, raw.size, raw.alignment, raw.stride, raw.flags, raw.witnesses, fields,
+            return TypeMetadata(type, raw.kind, flagsEnum.name, raw.size, raw.alignment, raw.stride, raw.flags & ~MetadataFlags.plainData, raw.witnesses, fields,
                 flagsEnum.parts.isEmpty ? raw.arguments : flagsEnum.parts)
         }
 
@@ -370,8 +378,52 @@ public final class TypeMetadata {
             flags |= MetadataFlags.spare(TypeLayout.spareTag(enumType))
         }
 
+        if TypeMetadata.isSendable(type) {
+            flags |= MetadataFlags.sendable
+        }
+
+        if TypeMetadata.isPlainData(type) {
+            flags |= MetadataFlags.plainData
+        }
+
         return TypeMetadata(type, kind, TypeMetadata.displayName(type), TypeLayout.size(type), TypeLayout.align(type), TypeLayout.stride(type), flags,
             TypeMetadata.witnessesOf(type), TypeMetadata.fieldsOf(type), TypeMetadata.argumentsOf(type))
+    }
+
+    /// Whether a value of the type is Sendable: what no conformance record
+    /// says, as a type meets it by what it is made of.
+    static fn isSendable(_ type: SilType) -> Bool {
+        if let element = ArrayType.elementOf(type) {
+            return TypeMetadata.isSendable(element)
+        }
+
+        if let array = type as? FixedArrayType {
+            return TypeMetadata.isSendable(array.element)
+        }
+
+        if let tuple = type as? TupleType {
+            return tuple.elements.allSatisfy({ TypeMetadata.isSendable($0) })
+        }
+
+        if let optional = type as? EnumType, TypeMetadata.isOptional(optional) {
+            return optional.cases[0].payload.map({ TypeMetadata.isSendable($0) }) ?? true
+        }
+
+        if let nominal = type as? NominalType {
+            return nominal.isSendable
+        }
+
+        let kind = TypeMetadata.kindOf(type)
+        return kind == .Scalar || kind == .String || kind == .Metatype
+    }
+
+    /// Whether a value of the type is its bytes and nothing else.
+    static fn isPlainData(_ type: SilType) -> Bool {
+        if let array = type as? FixedArrayType {
+            return TypeMetadata.isPlainData(array.element)
+        }
+
+        return (type as? StructType)?.isPlainData ?? SilType.numbers.contains(type)
     }
 
     static fn deinits(_ type: ClassType) -> Bool {

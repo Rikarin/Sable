@@ -191,6 +191,7 @@ static SableArrayInstance *array_instance(const SableTypeMetadata *element) {
     made->argument = element;
     sable_set_ref(&made->argument_ref, element);
     made->type.kind = SABLE_KIND_ARRAY;
+    made->type.flags = made->slice.flags = element->flags & SABLE_TYPE_SENDABLE;
     sable_set_ref(&made->type.name, name);
     made->type.size = (int64_t)sizeof(void *);
     made->type.alignment = (int64_t)_Alignof(void *);

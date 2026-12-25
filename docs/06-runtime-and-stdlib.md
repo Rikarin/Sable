@@ -1095,7 +1095,11 @@ A value of a type known there cast to one only its metadata knows,
 a `GenericType` — its name, how many type arguments it takes, and a function
 that makes its metadata from theirs (compiler/src/SIL/SilGenGenericTypes.sb) as
 `Stack<T>.self` does in code compiled once, after asking whether each meets
-its constraints. The type arguments of a type are its metadata's, those of
+its constraints: the protocols by their records, `Sendable` and `PlainData` by
+a flag of the metadata, which has what a type is made of say so, and `A == B`
+by the types themselves. One of an associated type, `S.Element == Int`, no
+record says, so such a generic type makes none. The type arguments of a type
+are its metadata's, those of
 an existential of a generic protocol's instance too. An instance made so has
 its conformances from the generic type's templates, tables of witnesses
 compiled once. Where a witness cannot be (`SABLE_GENERICS_TRACE=1` says which

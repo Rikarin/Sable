@@ -2508,7 +2508,12 @@ does not make.
 A type the program writes nowhere, `Pair<Zoo, Row>` of two types found as it
 runs, is laid out then. A generic class with a superclass, or with a stored
 closure whose type names a type parameter, is not laid out so: `instantiate`
-never gives one, be the type used elsewhere or not. A type made so conforms
+never gives one, be the type used elsewhere or not. Nor does it one whose
+constraints cannot be asked of types found as the program runs: a `where`
+clause that asks something of an associated type (`where S.Element == Int`),
+or a constraint to a generic protocol. Whether a type is Sendable or
+PlainData its metadata says, as it does to `isSubtype(of:)`; a generic struct
+made only as the program runs is not taken for PlainData. A type made so conforms
 to the protocols its generic type does, where the members that conformance
 is made of can be compiled once for every type argument, as a function
 opened on a `Type` is (above); where one cannot, `isSubtype(of:)` is false

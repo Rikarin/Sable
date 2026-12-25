@@ -296,6 +296,8 @@ enum {
     SABLE_TYPE_SPARE_TAG = 512,  // an enum whose tag, at its start, has values to spare: an enum of it and
                                  // empty cases takes them, from the first, which the flags hold from bit 32
     SABLE_TYPE_WIDE_TAG = 1024,  // with SABLE_TYPE_SPARE_TAG: the tag is four bytes, not one
+    SABLE_TYPE_SENDABLE = 2048,  // its values may cross an isolation boundary
+    SABLE_TYPE_PLAIN = 4096,     // a value is its bytes and nothing else: PlainData; never said of a generic type laid out here
 };
 
 // The first value a tag with SABLE_TYPE_SPARE_TAG never takes.

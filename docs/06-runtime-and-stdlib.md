@@ -5899,7 +5899,8 @@ the usage and a pointer to `--help` to the standard error with 2.
   case, and `init(parsed:)`, which reads them back, so `Serve.parse(args)`
   is a `Serve`. A field's type says what it is: a `Bool` a flag, an
   optional one that may be missing, an array one that repeats, one with a
-  value where it is declared keeps it, any other is required; `@option`,
+  value where it is declared keeps it (a `Bool` with one is turned off by
+  `--no-name`, `flag`'s `isInvertible:`), any other is required; `@option`,
   `@flag` (on an `Int`, counted) and `@argument` take `ArgumentParser`'s
   own arguments and `name:`. `subcommands: [Check.self]` adds each one's
   parser; what was parsed is read into the subcommand's type with its own

@@ -1952,6 +1952,8 @@ An operator takes an access level, `static`, which it is without it too, and
 `nonisolated`. A subscript takes those, `private(set)`, `open`, `final`,
 `override` and `abstract`. Any other modifier on one is an error (S1016):
 neither may be `mutating` or `async`, nor may a subscript's `get` be `async`.
+`nonisolated` is an error (S1016) on what no actor would isolate without it,
+such as a struct's member, and on a type, an `init` or a `deinit`.
 
 An operator takes type parameters of its own, and a `where` clause, as a
 function does, so an operand can be of any type that conforms to a protocol

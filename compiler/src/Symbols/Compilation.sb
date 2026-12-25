@@ -896,6 +896,7 @@ public final class Compilation {
     }
 
     fn declareMember(_ member: SyntaxNode, _ container: Symbol) {
+        checkNonisolated(member, container)
         if let declaration = StructDeclarationSyntax.cast(member) {
             declareType(
                 member,
@@ -3029,6 +3030,83 @@ public final class Compilation {
 
         reportDeclaration(.ERR_CannotExtend, declaration.type.node.span, "only a named type, an array type or an optional can be extended")
         return none
+    }
+
+    /// Reports a 'nonisolated' that changes nothing, on what no actor
+    /// isolates or on what cannot be anything else (S1016, #2740).
+    fn checkNonisolated(_ member: SyntaxNode, _ container: Symbol) {
+        guard let modifiers = Compilation.modifiersOf(member), let modifier = modifiers.toArray().first(where: { $0.kind == SableKind.NonisolatedKeyword.raw }) else {
+            return
+        }
+
+        let isMember = FunctionDeclarationSyntax.cast(member) != none || FieldDeclarationSyntax.cast(member) != none
+            || SubscriptDeclarationSyntax.cast(member) != none || OperatorDeclarationSyntax.cast(member) != none
+        if isMember {
+            // A class is the main actor's by its superclass too, which is
+            // known once every type is declared.
+            let tree = currentScope?.tree
+            typeBinder.deferLate(about: container, [unowned self] {
+                if let symbol = self.getDeclaredSymbol(member), let why = Compilation.nothingIsolates(symbol, container) {
+                    self.reportNonisolated(modifier, why, tree)
+                }
+            })
+        } else if InitDeclarationSyntax.cast(member) != none {
+            reportNonisolated(modifier, "an initializer: one of a '@MainActor' class runs on the main actor, and any other where its caller does", currentScope?.tree)
+        } else if DeinitDeclarationSyntax.cast(member) != none {
+            reportNonisolated(modifier, "a 'deinit': it runs wherever the last to hold the object lets go of it", currentScope?.tree)
+        } else {
+            reportNonisolated(modifier, "this declaration: it marks a function, a property, a subscript or an operator, each on its own", currentScope?.tree)
+        }
+    }
+
+    fn reportNonisolated(_ modifier: SyntaxToken, _ why: String, _ tree: SourceFile?) {
+        var diagnostic = SableDiagnostic.error(.ERR_ModifierDoesNotApply, modifier.span, "'nonisolated' does not apply to \(why)")
+        diagnostic.fixes = [DiagnosticFix("Remove 'nonisolated'", [TextChange(TextSpan(start: modifier.span.start, length: modifier.fullSpan.end - modifier.span.start), "")])]
+        reportDeclaration(diagnostic, tree)
+    }
+
+    /// Why a member is no actor's without 'nonisolated' either, or none
+    /// where one would isolate it.
+    static fn nothingIsolates(_ member: Symbol, _ container: Symbol) -> String? {
+        if member.saysMainActor || ((member as? FunctionSymbol)?.isStart ?? false) || container.isOnMainActor {
+            return none
+        }
+
+        guard let type = (container as? ExtensionSymbol)?.extendedType.originalDefinition ?? (container as? NamedTypeSymbol) else {
+            return "'\(member.name)': it is a member of no type, so no actor isolates it"
+        }
+
+        // What an extension of a protocol gives, an actor may have.
+        if type.typeKind == .Protocol {
+            return container is ExtensionSymbol ? none : "a requirement: the member that meets it says whether its type's actor isolates it"
+        }
+
+        if type.typeKind != .Actor {
+            return "'\(member.name)': no actor isolates the members of '\(type.name)'"
+        }
+
+        return Binder.isStaticMember(member) ? "'\(member.name)': it is static, so no one actor isolates it" : none
+    }
+
+    /// The modifiers a declaration is written with; none for one that takes
+    /// none.
+    static fn modifiersOf(_ member: SyntaxNode) -> SyntaxTokenList? {
+        return FunctionDeclarationSyntax.cast(member)?.modifiers
+            ?? FieldDeclarationSyntax.cast(member)?.modifiers
+            ?? InitDeclarationSyntax.cast(member)?.modifiers
+            ?? SubscriptDeclarationSyntax.cast(member)?.modifiers
+            ?? OperatorDeclarationSyntax.cast(member)?.modifiers
+            ?? DeinitDeclarationSyntax.cast(member)?.modifiers
+            ?? StructDeclarationSyntax.cast(member)?.modifiers
+            ?? ClassDeclarationSyntax.cast(member)?.modifiers
+            ?? ActorDeclarationSyntax.cast(member)?.modifiers
+            ?? ProtocolDeclarationSyntax.cast(member)?.modifiers
+            ?? UnionDeclarationSyntax.cast(member)?.modifiers
+            ?? EnumDeclarationSyntax.cast(member)?.modifiers
+            ?? ExtensionDeclarationSyntax.cast(member)?.modifiers
+            ?? ConstDeclarationSyntax.cast(member)?.modifiers
+            ?? AliasDeclarationSyntax.cast(member)?.modifiers
+            ?? AssociatedTypeDeclarationSyntax.cast(member)?.modifiers
     }
 
     /// Reports a member that says it is found through the class's vtable

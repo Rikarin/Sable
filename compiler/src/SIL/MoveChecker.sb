@@ -97,6 +97,7 @@ public struct MoveChecker {
         }
 
         // Every consuming read of a move-only variable is a move.
+        var takes: Dictionary<SilValue, SilValue> = [:]
         for block in function.blocks {
             for i in 0..<block.instructions.count {
                 // Not one that holds what it lends — a loop's element of an array of them — which nothing may move out (#345).
@@ -106,26 +107,33 @@ public struct MoveChecker {
                     take.block = block
                     take.location = load.location
                     block.instructions[i] = take as SilInstruction
-                    Uses.replace(function, load, take)
+                    takes[load] = take
+                }
+            }
+        }
+
+        if !takes.isEmpty {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    for i in 0..<instruction.operandList.count {
+                        if let take = takes[instruction.operandList[i]] {
+                            instruction.setOperand(i, take)
+                        }
+                    }
                 }
             }
         }
 
         // A variable is followed whole, or by the part of it a 'move' takes
         // out ('move s.field', #832): the rest of it is still there.
-        var variables: (slot: AllocStackInst, path: Int[])[] = []
-        for block in function.blocks {
-            for instruction in block.instructions {
-                if let slot = instruction as? AllocStackInst, slot.variableName != none, !slot.elementType.isTrivial {
-                    for path in MoveChecker.takenParts(function, slot) {
-                        variables.append((slot: slot, path: path))
-                    }
+        let flow = MoveFlow(function)
+        for followed in flow.followed {
+            let variable = followed.slot
+            for path in followed.parts {
+                guard let found = flow.useAfterMove(followed, path) else {
+                    continue
                 }
-            }
-        }
 
-        for (variable, path) in variables {
-            if let found = MoveChecker.useAfterMove(function, variable, path) {
                 let name = MoveChecker.partName(variable, path)
                 var message = "'\(name)' is used after its value was moved out of it, at \(whereOf(found.moved))"
                 if MoveChecker.isMoveOnly(variable.elementType) {
@@ -279,26 +287,6 @@ public struct MoveChecker {
 
     static fn isMoveOnly(_ type: SilType) -> Bool => SilGen.isMoveOnly(type)
 
-    /// The parts of the variable to follow: the whole of a move-only one,
-    /// and each that an explicit 'move' takes out — a 'load [take]' of it,
-    /// or of a field of it ('move s.field'), as a path from the slot.
-    static fn takenParts(_ function: SilFunction, _ slot: AllocStackInst) -> Int[][] {
-        var parts: Int[][] = []
-        if MoveChecker.isMoveOnly(slot.elementType) {
-            parts.append([])
-        }
-
-        for block in function.blocks {
-            for instruction in block.instructions {
-                if let take = instruction as? LoadInst, take.kind == .Take, let path = MoveChecker.pathOf(take.address, slot), !parts.contains(path) {
-                    parts.append(path)
-                }
-            }
-        }
-
-        return parts
-    }
-
     /// The variable's name, and the fields and elements that lead to the
     /// part: 'p.a', 't.0'.
     static fn partName(_ slot: AllocStackInst, _ path: Int[]) -> String {
@@ -387,85 +375,6 @@ public struct MoveChecker {
         return none
     }
 
-    /// The first read or move of the variable where it may already have been moved, with that move.
-    static fn useAfterMove(_ function: SilFunction, _ variable: AllocStackInst, _ path: Int[]) -> (use: SilInstruction, moved: SilInstruction)? {
-        let blocks = SilVerifier.reversePostorder(function)
-        var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
-        for block in blocks {
-            predecessors[block] = []
-        }
-
-        for block in blocks {
-            for successor in block.successors {
-                if predecessors.contains(successor) {
-                    predecessors[successor, default: []].append(block)
-                }
-            }
-        }
-
-        var exit: Dictionary<SilBlock, (state: MoveState, moved: SilInstruction?)> = [:]
-        var found: (use: SilInstruction, moved: SilInstruction)? = none
-        var hasFound = false
-
-        // To a fixed point: a loop's back edge can carry a move round.
-        var round = 0
-        while round < 2 * blocks.count + 2 {
-            var changed = false
-            for block in blocks {
-                var incoming: (state: MoveState, moved: SilInstruction?)[] = []
-                for predecessor in predecessors[block] ?? [] {
-                    if let left = exit[predecessor] {
-                        incoming.append(left)
-                    }
-                }
-
-                let merged = MoveChecker.merge(incoming)
-                var state = merged.state
-                var moved = merged.moved
-                for instruction in block.instructions {
-                    let access = MoveChecker.effectOf(instruction, variable, path)
-                    if access == .Write {
-                        state = .Initialized
-                        moved = none
-                    } else if (access == .Read || access == .Take) && (state == .Moved || state == .MaybeMoved) {
-                        if !hasFound {
-                            found = (use: instruction, moved: moved!)
-                            hasFound = true
-                        }
-                    } else if access == .Take {
-                        state = .Moved
-                        moved = instruction
-                    } else if access == .Destroy {
-                        state = .Unknown
-                        moved = none
-                    }
-                }
-
-                var same = false
-                if let old = exit[block], old.state == state {
-                    if let oldMove = old.moved, let newMove = moved {
-                        same = oldMove === newMove
-                    } else {
-                        same = old.moved == none && moved == none
-                    }
-                }
-
-                if !same {
-                    exit[block] = (state: state, moved: moved)
-                    changed = true
-                }
-            }
-
-            if !changed {
-                break
-            }
-
-            round += 1
-        }
-
-        return found
-    }
-
     static fn merge(_ incoming: (state: MoveState, moved: SilInstruction?)[]) -> (state: MoveState, moved: SilInstruction?) {
         var state = MoveState.Unknown
         var moved: SilInstruction? = none
@@ -486,6 +395,26 @@ public struct MoveChecker {
         }
 
         return (state: state, moved: moved)
+    }
+
+    /// The slot an address is of, or of a part of, as 'pathOf' finds its way there; none for an address elsewhere.
+    static fn slotOf(_ address: SilValue) -> AllocStackInst? {
+        var at = address
+        while true {
+            if let slot = at as? AllocStackInst {
+                return slot
+            }
+
+            if let element = at as? StructElementAddrInst {
+                at = element.address
+            } else if let element = at as? TupleElementAddrInst {
+                at = element.address
+            } else if let element = at as? EnumPayloadAddrInst {
+                at = element.address
+            } else {
+                return none
+            }
+        }
     }
 
     /// The path from the slot to the part of it an address is, through
@@ -557,5 +486,192 @@ public struct MoveChecker {
         }
 
         return .Nothing
+    }
+}
+
+/// The variables of a function that something is moved out of, and where on
+/// a path one is used after that: found in one walk of the function for all
+/// of them, and each followed from there by the instructions on it alone.
+/// The slot of a slice lent to change is one, so that a function has as many
+/// as it has such calls (#2080).
+final class MoveFlow {
+    /// A variable to follow.
+    final class Followed {
+        let slot: AllocStackInst
+
+        /// The parts of it to follow: the whole of a move-only one, and each
+        /// that an explicit 'move' takes out: a 'load [take]' of it, or of a
+        /// field of it ('move s.field'), as a path from the slot.
+        var parts: Int[][] = []
+
+        /// The instructions on it, in the order of the function, each with its block's place in 'order'.
+        var uses: (block: Int, instruction: SilInstruction)[] = []
+
+        init(_ slot: AllocStackInst) {
+            self.slot = slot
+            if MoveChecker.isMoveOnly(slot.elementType) {
+                parts.append([])
+            }
+        }
+    }
+
+    /// Those there are, in the order their slots are made.
+    var followed: Followed[] = []
+
+    /// The blocks the entry reaches, in reverse postorder, and by their places there those that lead to each.
+    var order: SilBlock[] = []
+    var predecessors: Int[][] = []
+
+    /// How many instructions and blocks following the variables looked at: what a test bounds.
+    var work: Int = 0
+
+    init(_ function: SilFunction) {
+        var slots: Followed[] = []
+        var bySlot: Dictionary<SilValue, Followed> = [:]
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let slot = instruction as? AllocStackInst, slot.variableName != none, !slot.elementType.isTrivial {
+                    let made = Followed(slot)
+                    slots.append(made)
+                    bySlot[slot] = made
+                }
+            }
+        }
+
+        if slots.isEmpty {
+            return
+        }
+
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let take = instruction as? LoadInst, take.kind == .Take, let slot = MoveChecker.slotOf(take.address), let known = bySlot[slot],
+                    let path = MoveChecker.pathOf(take.address, slot), !known.parts.contains(path) {
+                    known.parts.append(path)
+                }
+            }
+        }
+
+        followed = slots.filter({ !$0.parts.isEmpty })
+        if followed.isEmpty {
+            return
+        }
+
+        order = SilVerifier.reversePostorder(function)
+        var index: Dictionary<SilBlock, Int> = [:]
+        index.reserveCapacity(order.count)
+        for i in 0..<order.count {
+            index[order[i]] = i
+            predecessors.append([])
+        }
+
+        for i in 0..<order.count {
+            for successor in order[i].successors {
+                predecessors[index[successor]!].append(i)
+            }
+
+            for instruction in order[i].instructions {
+                for operand in instruction.operandList {
+                    // Once for an instruction that names it twice.
+                    if operand.type is AddressType, let slot = MoveChecker.slotOf(operand), let known = bySlot[slot], !known.parts.isEmpty, known.uses.last?.instruction !== instruction {
+                        known.uses.append((block: i, instruction: instruction))
+                    }
+                }
+            }
+        }
+    }
+
+    /// The first read or move of the part of the variable where it may already have been moved, with that move.
+    fn useAfterMove(_ variable: Followed, _ path: Int[]) -> (use: SilInstruction, moved: SilInstruction)? {
+        // What each block does to it, in the order of the blocks.
+        var blocks: (block: Int, does: (access: MoveAccess, instruction: SilInstruction)[])[] = []
+        for use in variable.uses {
+            work += 1
+            let access = MoveChecker.effectOf(use.instruction, variable.slot, path)
+            if access == .Nothing {
+                continue
+            }
+
+            if blocks.last?.block != use.block {
+                blocks.append((block: use.block, does: []))
+            }
+
+            blocks[blocks.count - 1].does.append((access: access, instruction: use.instruction))
+        }
+
+        // How it is as a block begins matters only to one that first reads
+        // it, or moves it out, and to those that do nothing to it on the way there.
+        var place: Dictionary<Int, Int> = [:]
+        var pending: Int[] = []
+        for i in 0..<blocks.count {
+            place[blocks[i].block] = i
+            if blocks[i].does[0].access == .Read || blocks[i].does[0].access == .Take {
+                pending.append(blocks[i].block)
+            }
+        }
+
+        var asks = Set(pending)
+        while let block = pending.popLast() {
+            for before in predecessors[block] {
+                work += 1
+                if place[before] == none {
+                    place[before] = blocks.count
+                    blocks.append((block: before, does: []))
+                    asks.insert(before)
+                    pending.append(before)
+                }
+            }
+        }
+
+        blocks.sort(by: { $0.block < $1.block })
+
+        // To a fixed point: a loop's back edge can carry a move round.
+        var exit: Dictionary<Int, (state: MoveState, moved: SilInstruction?)> = [:]
+        var round = 0
+        while round < 2 * order.count + 2 {
+            var changed = false
+            for (block, does) in blocks {
+                var incoming: (state: MoveState, moved: SilInstruction?)[] = []
+                if asks.contains(block) {
+                    for before in predecessors[block] {
+                        work += 1
+                        if let left = exit[before] {
+                            incoming.append(left)
+                        }
+                    }
+                }
+
+                var (state, moved) = MoveChecker.merge(incoming)
+                for (access, instruction) in does {
+                    work += 1
+                    if access == .Write {
+                        state = .Initialized
+                        moved = none
+                    } else if (access == .Read || access == .Take) && (state == .Moved || state == .MaybeMoved) {
+                        return (use: instruction, moved: moved!)
+                    } else if access == .Take {
+                        state = .Moved
+                        moved = instruction
+                    } else if access == .Destroy {
+                        state = .Unknown
+                        moved = none
+                    }
+                }
+
+                if let old = exit[block], old.state == state, old.moved === moved {
+                    continue
+                }
+
+                exit[block] = (state: state, moved: moved)
+                changed = true
+            }
+
+            if !changed {
+                break
+            }
+
+            round += 1
+        }
+
+        return none
     }
 }

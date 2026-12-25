@@ -6,7 +6,11 @@ import Sable.Time
 /// A `Cache-Control` field's directives (RFC 9111 §5.2, with RFC 8246's
 /// `immutable` and RFC 5861's `stale-while-revalidate` and
 /// `stale-if-error`): those of a request and those of a response, each a
-/// property, and any other kept as it came. .NET's `CacheControlHeaderValue`.
+/// property, and any other kept as it came. Of a directive given more than
+/// once, in one field or in several, the stricter reading is taken (RFC 9111
+/// §4.2.1): the shortest time, of `min-fresh` the longest, the whole response
+/// rather than some of its fields, and else the fields of all of them. .NET's
+/// `CacheControlHeaderValue`.
 ///
 /// ```sable
 /// let control = try! CacheControl.parse("public, max-age=3600, no-cache=\"Set-Cookie\"")
@@ -166,32 +170,64 @@ public struct CacheControl: Formattable, Parsable, Sendable {
     mutating fn set(_ name: String, _ value: String?, _ lexer: HeaderLexer) throws(ParseError) {
         match name {
             case "no-cache" => {
+                noCacheFields = CacheControl.both(noCache, noCacheFields, CacheControl.fields(value))
                 noCache = true
-                noCacheFields = CacheControl.fields(value)
             }
             case "no-store"     => noStore = true
             case "no-transform" => noTransform = true
-            case "max-age"      => maxAge = try CacheControl.seconds(name, value, lexer)
-            case "s-maxage"     => sharedMaxAge = try CacheControl.seconds(name, value, lexer)
+            case "max-age"      => maxAge = CacheControl.least(maxAge, try CacheControl.seconds(name, value, lexer))
+            case "s-maxage"     => sharedMaxAge = CacheControl.least(sharedMaxAge, try CacheControl.seconds(name, value, lexer))
             case "max-stale" => {
+                if value != none {
+                    maxStaleLimit = CacheControl.least(maxStaleLimit, try CacheControl.seconds(name, value, lexer))
+                }
+
                 maxStale = true
-                maxStaleLimit = value == none ? none : try CacheControl.seconds(name, value, lexer)
             }
-            case "min-fresh"        => minFresh = try CacheControl.seconds(name, value, lexer)
+            case "min-fresh" => {
+                let fresh = try CacheControl.seconds(name, value, lexer)
+                minFresh = minFresh == none || minFresh! < fresh ? fresh : minFresh
+            }
             case "only-if-cached"   => onlyIfCached = true
             case "must-revalidate"  => mustRevalidate = true
             case "proxy-revalidate" => proxyRevalidate = true
             case "must-understand"  => mustUnderstand = true
             case "public"           => isPublic = true
             case "private" => {
+                privateFields = CacheControl.both(isPrivate, privateFields, CacheControl.fields(value))
                 isPrivate = true
-                privateFields = CacheControl.fields(value)
             }
             case "immutable"              => immutable = true
-            case "stale-while-revalidate" => staleWhileRevalidate = try CacheControl.seconds(name, value, lexer)
-            case "stale-if-error"         => staleIfError = try CacheControl.seconds(name, value, lexer)
+            case "stale-while-revalidate" => staleWhileRevalidate = CacheControl.least(staleWhileRevalidate, try CacheControl.seconds(name, value, lexer))
+            case "stale-if-error"         => staleIfError = CacheControl.least(staleIfError, try CacheControl.seconds(name, value, lexer))
             default                       => extensions.append(HeaderParameter(name, value ?? ""))
         }
+    }
+
+    /// The shorter of the time a directive gave before, if it did, and the
+    /// one it gives now.
+    static fn least(_ before: Duration?, _ now: Duration) -> Duration {
+        guard let earlier = before else {
+            return now
+        }
+
+        return earlier < now ? earlier : now
+    }
+
+    /// The fields a directive is about that was given before, if it was, and
+    /// is again: none, which is the whole response, where either is.
+    static fn both(_ wasGiven: Bool, _ before: String[], _ now: String[]) -> String[] {
+        if !wasGiven {
+            return now
+        }
+
+        if before.isEmpty || now.isEmpty {
+            return []
+        }
+
+        var all = before
+        all.append(contentsOf: now)
+        return all
     }
 
     /// A delta-seconds (§1.2.2).

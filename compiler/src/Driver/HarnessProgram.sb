@@ -13,6 +13,87 @@ import Sable.Concurrency
 import Sable.IO
 import Sable.Process
 
+/// Where a package's harness is kept: the program, whose name holds the key
+/// of what it was built from, so that no record vouches for another's
+/// (#2896), beside 'record', which says that key and its build's warnings.
+struct KeptHarness {
+    /// 'target/harness/<package>/test', which the names begin with.
+    let base: String
+    let key: String
+
+    var record: String => base + ".json"
+
+    /// The names of the programs kept there begin so.
+    var prefix: String => Path.fileName(base) + "-"
+
+    var program: String => Path.join(Path.directory(base), prefix + key.prefix(32).toString())
+
+    /// Copies the harness to 'executable' when it was built from what it
+    /// would be now; its build's warnings, or none when it was not, or is
+    /// not whole. On Windows, the PDB the linker wrote beside the program
+    /// goes with it: the program names it by its file name alone
+    /// (/PDBALTPATH, #686), so a backtrace, a hang's report among them,
+    /// finds it only beside the program. Without it, the frames are bare
+    /// addresses.
+    fn take(_ executable: String) -> String[]? {
+        guard let hit = ResultCache.read(record, key), File.exists(program) else {
+            return none
+        }
+
+        do {
+            try File.copy(from: program, to: executable, overwrite: true)
+            #if os(windows)
+            if File.exists(program + ".pdb") {
+                _ = try? File.copy(from: program + ".pdb", to: Path.withoutExtension(executable) + ".pdb", overwrite: true)
+            }
+            #endif
+            return hit.warnings
+        } catch {
+            return none
+        }
+    }
+
+    /// Keeps the harness just built, and its build's warnings, in place of
+    /// the one before: each file whole, put there by a rename, and the
+    /// record last. A cache that cannot be written is only slower next time.
+    fn keep(_ executable: String, _ warnings: String[]) {
+        do {
+            try Directory.create(Path.directory(base), recursive: true)
+            #if os(windows)
+            let pdb = Path.withoutExtension(executable) + ".pdb"
+            if File.exists(pdb) {
+                try KeptHarness.put(pdb, program + ".pdb")
+            }
+            #endif
+            try KeptHarness.put(executable, program)
+        } catch {
+            return
+        }
+
+        ResultCache.write(record, key, [], warnings)
+        // The ones before, but for one that another command copies now.
+        let directory = Path.directory(base)
+        let current = Path.fileName(program)
+        for name in (try? Directory.list(directory)) ?? [] where name.hasPrefix(prefix) && !name.hasPrefix(current) {
+            _ = try? File.remove(Path.join(directory, name))
+        }
+    }
+
+    /// Copies a file to one of another name beside its place, then renames
+    /// that to it.
+    static fn put(_ from: String, _ to: String) throws(IoError) {
+        let unique = "\(UUID.random())".replacing("-", with: "")
+        let temporary = to + ".\(unique).tmp"
+        do {
+            try File.copy(from: from, to: temporary, overwrite: true)
+            try File.rename(from: temporary, to: to)
+        } catch {
+            _ = try? File.remove(temporary)
+            throw error
+        }
+    }
+}
+
 /// What a harness is built from: the program's files, its directory, where
 /// a package's harness is kept ('target/harness/<package>/'), what its
 /// C libraries and build scripts add to the link, and a hash of what that
@@ -120,20 +201,6 @@ struct HarnessPrograms {
 
         let cache = Path.join(Path.join(workspace.targetDirectory, "harness"), ResultCache.fileName(member.name))
         return HarnessProgram(trees: trees, directory: workspace.root, cache: cache, link: graph.linkArguments(member.name, dev: true), linkInputs: graph.linkInputs(member.name, dev: true), targetDirectory: workspace.targetDirectory, own: own, target: graph.builds)
-    }
-
-    /// On Windows, the PDB the linker wrote beside a program goes with it
-    /// where it is copied: the program names it by its file name alone
-    /// (/PDBALTPATH, #686), so a backtrace, a hang's report among them,
-    /// finds it only beside the program. Without it, the frames are bare
-    /// addresses.
-    static fn copyDebugInfo(_ from: String, _ to: String) {
-        #if os(windows)
-        let pdb = Path.withoutExtension(from) + ".pdb"
-        if File.exists(pdb) {
-            _ = try? File.copy(from: pdb, to: Path.withoutExtension(to) + ".pdb", overwrite: true)
-        }
-        #endif
     }
 
     /// The temporary path a harness or a 'sable run' program is built to

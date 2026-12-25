@@ -7021,6 +7021,8 @@ struct Account {
     var session: String = ""
     @serialize(defaulted)           // its initial value when the key is missing
     var retries: Int = 3
+    @serialize(skipNone)            // no key where it is none, rather than a null
+    var nickname: String?
     @serialize(flatten)             // its members among this struct's own
     var contact: Contact
     @serialize(flatten)             // a map: whatever keys are left over
@@ -7049,6 +7051,12 @@ the compiler's (`field`, `willSet`, `didSet`). A `lazy` property is left out:
 its value is made when it is first asked for, which a value being written
 cannot do, so it is neither written nor read, and one read back makes it anew;
 `@serialize` on one says nothing but `skip` (S3071).
+
+A field that is none is written as a null. One that is `skipNone` is left out
+instead, as is every optional of a struct that is `@serialize(skipNone)`
+itself, but one that is `defaulted`: read back, that would be its initial
+value, so asking for both on one field is an error (S3071), as `skipNone` on a
+field that is no optional is.
 
 A missing optional reads as none; unknown keys are ignored, unless decoding is
 asked to refuse them: `rejectUnknownMembers` — JSON's `ParseOptions`, YAML's

@@ -200,14 +200,34 @@ extension DerivedBodies {
             }
         }
 
-        var statements = [beginStruct(type.name, flattens ? none : fields.count)]
+        // Those that are none and left out are not counted.
+        let always = fields.count(where: { !$0.1.skipNone })
+        var written = literal(always)
+        for (stored, member) in fields where member.skipNone {
+            written = BoundBinaryOperator(at, core.int, .Add, written, ifSome(fieldAccess(BoundSelfAccess(at, selfType), stored), core.int, literal(1), literal(0)))
+        }
+
+        let counted = always == fields.count || flattens ? count(flattens ? none : always) : BoundConversion(at, OptionalTypeSymbol(core.int), written, .OptionalWrap)
+        var statements = [write("beginStruct", [literal(type.name), counted])]
         for (stored, member) in fields {
-            statements.append(member.flatten ? write("flattenNext") : write("encodeField", [literal(member.key)]))
-            statements.append(encodeValue(fieldAccess(BoundSelfAccess(at, selfType), stored)))
+            let value = fieldAccess(BoundSelfAccess(at, selfType), stored)
+            let parts = [member.flatten ? write("flattenNext") : write("encodeField", [literal(member.key)]), encodeValue(value)]
+            if member.skipNone {
+                statements.append(statement(ifSome(value, core.void, BoundBlock(at, [], parts), BoundBlock(at, [], []))))
+            } else {
+                statements.append(contentsOf: parts)
+            }
         }
 
         statements.append(write("endStruct"))
         return statements
+    }
+
+    /// 'match value { case .Some(_) => then; default => otherwise }'.
+    fn ifSome(_ value: BoundExpression, _ type: TypeSymbol, _ then: BoundNode, _ otherwise: BoundNode) -> BoundExpression {
+        let optional = value.type as! OptionalTypeSymbol
+        let pattern = BoundSomePattern(at, optional, BoundWildcardPattern(at, optional.underlyingType))
+        return BoundMatch(at, type, value, [BoundMatchArm(at, [pattern], none, then), BoundMatchArm(at, [], none, otherwise)])
     }
 
     fn encodeLabelled(_ unionCase: UnionCaseSymbol, _ locals: LocalSymbol[]) -> BoundStatement[] {

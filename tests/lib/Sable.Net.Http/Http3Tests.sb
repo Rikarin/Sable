@@ -8,6 +8,7 @@ module Http3Tests
 import HttpSupport
 import Sable.Concurrency
 import Sable.IO
+import Sable.IO.Compression
 import Sable.Net
 import Sable.Net.Http
 import Sable.Net.Quic
@@ -2888,4 +2889,43 @@ fn aBodySaidToBeEmptyThatIsNotFails(_ version: HttpVersion) async {
     await expectThrows(saying: "the request cannot be sent: the request's body has more than the 0 bytes it was said to have") {
         _ = try await HttpClient(directHandler()).send(request)
     }
+}
+
+@test(arguments: [HttpVersion.Http11, HttpVersion.Http2, HttpVersion.Http3])
+fn aCompressedResponseHasItsTrailers(_ version: HttpVersion) async throws {
+    let pki = TestPki()
+    let packed = Gzip.compress("hello".utf8Bytes())
+    var reply = Reply(.ok, bytes: packed, headers: HttpHeaders([HttpField("Content-Encoding", "gzip")]))
+    reply.trailers.add("x-sum", "42")
+    if version == .Http11 {
+        var raw = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n".utf8Bytes()
+        raw.append(contentsOf: Http1.chunk(packed))
+        raw.append(contentsOf: "0\r\nX-Sum: 42\r\n\r\n".utf8Bytes())
+        reply.raw = raw
+    }
+
+    let answer = reply
+    let quic = listenHttp3(pki)
+    let tcp = listen()
+    let server = Task.spawn {
+        if version == .Http3 {
+            _ = await serveHttp3(quic) { _ in answer }
+        } else {
+            _ = await serve(tcp, http2: version == .Http2) { _ in answer }
+        }
+    }
+
+    let connections = http3Handler(pki)
+    let url = version == .Http3 ? "https://localhost:\(quic.localAddress.port)/" : "http://127.0.0.1:\(tcp.port)/"
+    var request = HttpRequest(.get, try Url.parse(url))
+    request.version = version
+    request.versionPolicy = .Exact
+    let response = try await HttpClient(connections).send(request)
+    expect(response.version == version && response.headers["Content-Encoding"] == none)
+    expect(try await response.body.text() == "hello")
+    expect(response.body.trailers["x-sum"] == "42")
+    connections.closeConnections()
+    await server.value
+    quic.close()
+    tcp.close()
 }

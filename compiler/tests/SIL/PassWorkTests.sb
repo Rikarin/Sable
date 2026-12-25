@@ -764,3 +764,121 @@ fn objectsMadeAndGivenAwayInARowArePairedInWorkThatGrowsWithThem() {
 
     expect(work[0] > 400 && work[1] < 5 * work[0], "\(work)")
 }
+
+/// A function, 'f', of a loop around 'n' loops over an array, each making a
+/// running total by 'operation'.
+fn sums(_ n: Int, _ operation: String) -> SilModule {
+    var text = """
+        sil @f : $([Int], Int) -> Int {
+        bb0(%0 : $[Int], %1 : $Int):
+          %2 = integer_literal $Int, 0
+          %3 = integer_literal $Int, 1
+          br bb1(%2, %2)
+        bb1(%4 : $Int, %5 : $Int):
+          %6 = builtin "cmp_lt_Int"(%4, %1) : $Bool
+          cond_br %6, bb3, bb2
+        bb2:
+          return %5
+
+        """
+    var total = 5
+    var next = 7
+    for i in 0..<n {
+        let b = 3 * i + 3
+        text += """
+            bb\(b):
+              br bb\(b + 1)(%2, %\(total))
+            bb\(b + 1)(%\(next) : $Int, %\(next + 1) : $Int):
+              %\(next + 2) = builtin "array_count"(%0) : $Int
+              %\(next + 3) = builtin "cmp_lt_Int"(%\(next), %\(next + 2)) : $Bool
+              cond_br %\(next + 3), bb\(b + 2), bb\(b + 3)
+            bb\(b + 2):
+              %\(next + 4) = builtin "array_get"(%0, %\(next)) : $Int
+              %\(next + 5) = builtin "\(operation)"(%\(next + 1), %\(next + 4)) : $Int
+              %\(next + 6) = builtin "add_Int"(%\(next), %3) : $Int
+              br bb\(b + 1)(%\(next + 6), %\(next + 5))
+
+            """
+        total = next + 1
+        next += 7
+    }
+
+    return passInput(text + "bb\(3 * n + 3):\n  %\(next) = builtin \"add_Int\"(%4, %3) : $Int\n  br bb1(%\(next), %\(total))\n}\n")
+}
+
+// All the loops were found again after each that got its copy: 400 took 6 s (#4453).
+@test(arguments: ["xor_Int", "add_Int"])
+fn theLoopsInOneLoopAreVersionedInWorkThatGrowsWithThem(_ operation: String) {
+    var work: Int[] = []
+    for n in [50, 200] {
+        let silModule = sums(n, operation)
+        let function = require(silModule.find("f"))
+        let pass = VersionLoops()
+        pass.prepare(silModule)
+        work.append(pass.versionLoops(function))
+        expect(count(function, { ($0 as? BuiltinInst)?.name == "array_get" && ($0 as! BuiltinInst).inBounds }) == n)
+        expect(count(function, { ($0 as? BuiltinInst)?.name == "array_get" }) == 2 * n)
+        expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+    }
+
+    expect(work[1] < 5 * work[0], "\(work)")
+}
+
+// A loop with one in it: once the inner one has its copy, what is kept of the
+// function is what finding it all again finds.
+@test
+fn whatIsKeptOfTheLoopsIsAsTheyAreOnceOneInThemHasItsCopy() {
+    let silModule = passInput("""
+        sil @f : $([Int], [Int]) -> Int {
+        bb0(%0 : $[Int], %1 : $[Int]):
+          %2 = integer_literal $Int, 0
+          %3 = integer_literal $Int, 1
+          br bb1(%2, %2)
+        bb1(%4 : $Int, %5 : $Int):
+          %6 = builtin "array_count"(%0) : $Int
+          %7 = builtin "cmp_lt_Int"(%4, %6) : $Bool
+          cond_br %7, bb3, bb2
+        bb2:
+          return %5
+        bb3:
+          %8 = builtin "array_get"(%0, %4) : $Int
+          br bb4(%2, %5)
+        bb4(%9 : $Int, %10 : $Int):
+          %11 = builtin "array_count"(%1) : $Int
+          %12 = builtin "cmp_lt_Int"(%9, %11) : $Bool
+          cond_br %12, bb5, bb6
+        bb5:
+          %13 = builtin "array_get"(%1, %9) : $Int
+          %14 = builtin "xor_Int"(%10, %13) : $Int
+          %15 = builtin "add_Int"(%9, %3) : $Int
+          br bb4(%15, %14)
+        bb6:
+          %16 = builtin "xor_Int"(%10, %8) : $Int
+          %17 = builtin "add_Int"(%4, %3) : $Int
+          br bb1(%17, %16)
+        }
+        """)
+    let function = require(silModule.find("f"))
+    let nest = LoopNest(function)
+    let inner = require(VersionLoops.find(nest, { _ in false }, strict: false))
+    expect(inner.body.count == 2)
+    _ = VersionLoops.version(nest, inner)
+    expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+
+    let fresh = LoopNest(function)
+    expect(fresh.loops.count == 3 && nest.loops.count == 3)
+    for block in function.blocks {
+        expect(nest.leading(block).elementsEqual(fresh.leading(block)) && nest.reaches(block) && fresh.reaches(block))
+        expect(nest.isHeader(block) == fresh.isHeader(block))
+        for value in block.instructions where value.hasResult {
+            let kept = Set(nest.uses.get().of(value).map({ $0.block! }))
+            let found = Set(fresh.uses.get().of(value).map({ $0.block! }))
+            expect(kept == found)
+        }
+    }
+
+    let outer = function.blocks[1]
+    let kept = require(nest.loops[outer])
+    let found = require(fresh.loops[outer])
+    expect(found.body.count == 8 && kept.body.set == found.body.set && kept.latches.elementsEqual(found.latches))
+}

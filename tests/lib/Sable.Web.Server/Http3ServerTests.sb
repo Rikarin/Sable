@@ -1853,3 +1853,110 @@ fn aReadOfABodyEndsWithItsStreamOverHttp3(_ how: String) async throws {
     await quic.close(errorCode: 0)
     await running.stop()
 }
+
+// A body refused for the length it declared is not waited for by the reads
+// after the first (#5071): the client sends none of it.
+@test(arguments: [HttpVersion.Http11, .Http2, .Http3], timeout: .seconds(60))
+fn aBodyDeclaredTooLongIsRefusedAtEachRead(_ version: HttpVersion) async throws {
+    let pki = TestPki()
+    var options = version == .Http3 ? http3Options(pki, .http3Only) : HttpServerOptions()
+    options.limits.maxRequestBodySize = 4
+    let running = await start(options) { request in
+        var room = U8[](repeating: 0, count: 8)
+        let first = (try? await request.body.read(upTo: 8)) == none
+        let second = (try? await request.body.read(upTo: 8)) == none
+        let third = (try? await request.body.read(into: &room[0...])) == none
+        return text("\(first) \(second) \(third) \(request.isBodyTooLarge)")
+    }
+
+    if version == .Http11 {
+        let raw = await RawClient.connect(running.port)
+        await raw.send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n")
+        expect((await raw.response())?.1 == "true true true true")
+        raw.close()
+    } else if version == .Http2 {
+        let raw = await RawHttp2.connect(running.port)
+        await raw.send(raw.headers(1, [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a", "content-length", "10"], end: false))
+        expect((await raw.response(1))?.1 == "true true true true")
+        raw.close()
+    } else {
+        let quic = try await rawHttp3(running.port, pki)
+        let control = try await openControl(quic, Http3Settings().frame().encoded())
+        let stream = try await quic.openStream(bidirectional: true)
+        try await stream.write(http3Head("POST", "/", ["content-length", "10"]))
+        let reader = Http3FrameReader(stream)
+        var body = ""
+        while let frame = try? await reader.next() {
+            if frame.type == Http3Frame.data {
+                body += .fromUtf8Lossy(frame.payload)
+            }
+        }
+
+        expect(body == "true true true true")
+        _ = control.id
+        await quic.close(errorCode: 0)
+    }
+
+    await running.stop()
+}
+
+// Once a connection is ending, the keep-alive's time, which the last request
+// answered begins, does not take the place of that of the client's close
+// (#5071): one that never closes its side is waited for so long and no more.
+@test(arguments: [HttpVersion.Http2, .Http3], timeout: .seconds(60))
+fn aKeepAliveDoesNotHoldAConnectionThatIsEnding(_ version: HttpVersion) async throws {
+    let pki = TestPki()
+    let clock = TestClock()
+    let gate = Gate()
+    var options = version == .Http3 ? http3Options(pki, .http3Only) : HttpServerOptions()
+    options.limits.keepAliveTimeout = .days(365)
+    options.limits.shutdownTimeout = .days(365)
+    let running = await start(options, clock: clock) { _ in
+        await gate.pass()
+        return text("ok")
+    }
+
+    let isStopped = Atomic(false)
+    let stop = { () -> Task<()> in
+        Task.spawn {
+            await running.stop()
+            isStopped.store(true)
+        }
+    }
+
+    if version == .Http2 {
+        let raw = await RawHttp2.connect(running.port)
+        await raw.send(raw.get(1))
+        await gate.waitedAt()
+        let stopping = stop()
+        expect(await raw.goaway() == .noError)
+        gate.open()
+        expect((await raw.response(1))?.1 == "ok")
+        while !isStopped.load() {
+            await clock.advance(by: .seconds(1))
+            await Task.yield()
+        }
+
+        await stopping.value
+        raw.close()
+    } else {
+        let quic = try await rawHttp3(running.port, pki)
+        let control = try await openControl(quic, Http3Settings().frame().encoded())
+        let stream = try await quic.openStream(bidirectional: true)
+        try await stream.write(http3Head("GET", "/"))
+        stream.finishWriting()
+        await gate.waitedAt()
+        let stopping = stop()
+        gate.open()
+        while !isStopped.load() {
+            await clock.advance(by: .seconds(1))
+            await Task.yield()
+        }
+
+        await stopping.value
+        _ = control.id
+        await quic.close(errorCode: 0)
+    }
+
+    expect(clock.now() - Instant.origin < .days(300))
+}

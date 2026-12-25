@@ -280,6 +280,12 @@ fn aMalformedConfigurationSaysWhy(_ json: String, _ reason: String) {
 
 // ---- The JWK Set kept --------------------------------------------------------
 
+/// Waits for the fetch under way, if there is one: who asks for a key the set
+/// has not does, and right after a fetch starts no other.
+fn settle(_ keys: JsonWebKeySetCache) async {
+    _ = try? await keys.keys(forKeyId: "nobody's")
+}
+
 @test
 fn theSetIsKeptForItsMaxAge() async throws {
     let issuer = TestIssuer()
@@ -295,9 +301,11 @@ fn theSetIsKeptForItsMaxAge() async throws {
     expect(issuer.keyFetches == 1)
     await time.advance(by: .seconds(1))
     _ = try await keys.keys(forKeyId: "a")
+    await settle(keys)
     await issuer.stop()
     expect(issuer.keyFetches == 2)
     expect(keys.current?.key(id: "a") != none)
+    expect(keys.expiration == UtcDateTime.fromUnix(1_800_001_200))
 }
 
 @test(arguments: [
@@ -489,13 +497,16 @@ fn theLastGoodSetServesWhileAFetchFails() async throws {
     await time.advance(by: .minutes(2))
     // Stale, and the fetch fails: the set kept is used all the same.
     _ = try await validator.validate(token(key, issuer: "x"), keys: keys, clock: time)
+    await settle(keys)
     _ = try await validator.validate(token(key, issuer: "x"), keys: keys, clock: time)
     expect(issuer.keyFetches == 2)
     await time.advance(by: .minutes(1))
     _ = try await validator.validate(token(key, issuer: "x"), keys: keys, clock: time)
+    await settle(keys)
     expect(issuer.keyFetches == 3)
     await time.advance(by: .minutes(1))
     _ = try await validator.validate(token(key, issuer: "x"), keys: keys, clock: time)
+    await settle(keys)
     await issuer.stop()
     // The one after the failures came, and is kept for its minute.
     expect(issuer.keyFetches == 4 && keys.expiration == UtcDateTime.fromUnix(1_800_000_000 + 300))
@@ -621,4 +632,104 @@ fn anHttpEndpointIsRefusedUnlessAllowed(_ name: String) async throws {
     let told = try await OpenIdConfiguration.fetch(issuer: "https://id.example.com", client: HttpClient(fake), requiresHttps: false)
     expect(told[name].map { "\($0)" }?.contains("http://id.example.com/x") == true)
     _ = try await OpenIdConfiguration.fetch(issuer: "https://id.example.com", client: HttpClient(fake))
+}
+
+/// A cache whose handler answers a request once let through, and the set of
+/// the keys given for a minute.
+fn gatedCache(_ sets: JsonWebKey[][], _ time: TestClock<UtcDateTime>, maximumStaleAge: Duration = .hours(1)) -> (JsonWebKeySetCache, GatedHandler) {
+    let fake = FakeHttpHandler()
+    var headers = HttpHeaders()
+    headers.set("Cache-Control", "max-age=60")
+    for set in sets {
+        fake.respond(.ok, headers: headers, text: JsonWebKeySet(set).json)
+    }
+
+    // What comes after them is no answer.
+    fake.fail(with: .Timeout(.seconds(100)), always: true)
+    let gated = GatedHandler(fake)
+    return (JsonWebKeySetCache(uri: "https://id.example.com/keys", client: HttpClient(gated), clock: time, maximumStaleAge: maximumStaleAge), gated)
+}
+
+@test
+fn aStaleSetIsTheAnswerWhileTheIssuerIsSilent() async throws {
+    let old = signingKey("old")
+    let new = signingKey("new")
+    let time = clock()
+    let (keys, gated) = gatedCache([[old.publicJwk!], [new.publicJwk!]], time)
+    await gated.gate.send(true)
+    _ = try await keys.keys()
+    _ = await gated.came.receive()
+    await time.advance(by: .minutes(6))
+    // The issuer does not answer until let through: these would never return
+    // if they waited. One fetch is begun, not one for each.
+    for _ in 0..<3 {
+        expect(try await keys.keys(forKeyId: "old").key(id: "old") != none)
+        expect(try await keys.keys().key(id: "old") != none)
+    }
+
+    _ = await gated.came.receive()
+    // Only a key the set has not is waited for.
+    let waiting = Task.spawn { (try? await keys.keys(forKeyId: "new"))?.key(id: "new") != none }
+    await gated.gate.send(true)
+    expect(await waiting.value)
+    // The new set has come, and is what is used: the key the issuer took
+    // away is gone with the old one.
+    let validator = JwtValidator(algorithms: [.EdDsa])
+    _ = try await validator.validate(token(new, issuer: "x"), keys: keys, clock: time)
+    expect(await failure { _ = try await validator.validate(token(old, issuer: "x"), keys: keys, clock: time) } == .UnsuitableKey(reason: "no key of id 'old'"))
+    expect(gated.inner.requests.count == 2)
+}
+
+// A key that the issuer has withdrawn is not taken for ever because its set
+// cannot be fetched.
+@test
+fn aStaleSetIsUsedForItsTimeAtMost() async throws {
+    let key = signingKey("a")
+    let time = clock()
+    let (keys, gated) = gatedCache([[key.publicJwk!]], time)
+    await gated.gate.send(true)
+    _ = try await keys.keys()
+    // Fresh for a minute, and used for an hour more.
+    await time.advance(by: .seconds(60 + 3599))
+    await gated.gate.send(true)
+    expect(try await keys.keys(forKeyId: "a").key(id: "a") != none)
+    await settle(keys)
+    await time.advance(by: .seconds(1))
+    let late = JoseError.Unavailable(reason: "the JWK Set at 'https://id.example.com/keys' could not be fetched: \(HttpError.Timeout(.seconds(100)).description())")
+    // Within the interval of the fetch that failed, and after it.
+    expect(await failure { _ = try await keys.keys(forKeyId: "a") } == late)
+    expect(gated.inner.requests.count == 2)
+    await time.advance(by: .seconds(10))
+    await gated.gate.send(true)
+    expect(await failure { _ = try await keys.keys(forKeyId: "a") } != none)
+    expect(keys.current != none)
+}
+
+// The first who asks after a long while does not take the old set's word.
+@test
+fn aSetThatIsTooOldIsWaitedFor() async throws {
+    let old = signingKey("old")
+    let new = signingKey("new")
+    let time = clock()
+    for age in [Duration.hours(1), .zero] {
+        let (keys, gated) = gatedCache([[old.publicJwk!], [new.publicJwk!]], time, maximumStaleAge: age)
+        await gated.gate.send(true)
+        _ = try await keys.keys()
+        await time.advance(by: age + Duration.minutes(6))
+        await gated.gate.send(true)
+        expect(try await keys.keys(forKeyId: "old").key(id: "old") == none)
+        expect(gated.inner.requests.count == 2)
+    }
+
+    // With no stale age at all, a set that came is still the answer until
+    // the next fetch may be.
+    let (keys, gated) = gatedCache([[old.publicJwk!]], time, maximumStaleAge: .zero)
+    await gated.gate.send(true)
+    _ = try await keys.keys()
+    await time.advance(by: .seconds(299))
+    expect(try await keys.keys(forKeyId: "old").key(id: "old") != none)
+    expect(gated.inner.requests.count == 1)
+    await time.advance(by: .seconds(1))
+    await gated.gate.send(true)
+    expect(await failure { _ = try await keys.keys(forKeyId: "old") } != none)
 }

@@ -11,20 +11,30 @@ import Sable.Time
 ///
 /// The set is kept for as long as the response's `Cache-Control: max-age`
 /// says (none for `no-store` or `no-cache`), `defaultMaxAge` if it says
-/// nothing, `maximumMaxAge` at most; after that it is fetched again when
-/// next asked for. A key id the set has not — a key the issuer has just
-/// rotated in — has it fetched again at once. Whatever asks, it is fetched
-/// at most once each `refetchInterval`, so that a flood of tokens naming
-/// keys that are not there cannot make it hammer the issuer: until the
-/// interval is over, the set it has is the answer. A fetch that fails
-/// leaves the last set that came in use; only when none ever came is the
-/// failure thrown. It is tried again sooner than a set that came is asked
-/// for again: after `retryInterval`.
+/// nothing, `maximumMaxAge` at most; after that it is stale, and fetched
+/// again when next asked for. Who asks for a key a stale set has does not
+/// wait for that: the set is the answer until the new one has come, so an
+/// issuer that is slow, or down, stalls nobody. A key id the set has not — a
+/// key the issuer has just rotated in — has it fetched again at once, and
+/// waits. Whatever asks, it is fetched at most once each `refetchInterval`,
+/// so that a flood of tokens naming keys that are not there cannot make it
+/// hammer the issuer: until the interval is over, the set it has is the
+/// answer. A fetch that fails leaves the last set in use, and is tried
+/// again sooner: after `retryInterval`.
 ///
-/// Fetches are one at a time: those asking meanwhile wait for the one under
-/// way and take what it gave. It is no one caller's: one that is cancelled
-/// stops waiting for it, and it goes on for the others and for who asks
-/// next, for as long as the client's timeout lets it.
+/// **A key that is withdrawn.** A stale set is used for `maximumStaleAge` at
+/// most, whether fetches fail or nobody has asked for a new one; after that
+/// who asks waits, and the failure is thrown. A key that the issuer has
+/// taken away, as one that was stolen, is so taken here for the set's age and
+/// that time at most, and for no longer than the first fetch that succeeds.
+/// `.zero` uses no stale set but within `refetchInterval` of its fetch: every
+/// key is then asked after once the set is stale, and an issuer that does
+/// not answer stops everything that needs its keys.
+///
+/// Fetches are one at a time: those that wait take what the one under way
+/// gave. It is no one caller's: one that is cancelled stops waiting for it,
+/// and it goes on for the others and for who asks next, for as long as the
+/// client's timeout lets it.
 ///
 /// Who can change the set on its way can sign any token, so its URI must
 /// be an https URL: of any other nothing is fetched, and `keys` throws
@@ -67,6 +77,9 @@ public final class JsonWebKeySetCache {
     /// How long after a fetch that failed the next may be.
     public let retryInterval: Duration
 
+    /// How long after a set is stale it may still be used.
+    public let maximumStaleAge: Duration
+
     /// Whether the URI must be an https URL.
     public let requiresHttps: Bool
 
@@ -79,15 +92,15 @@ public final class JsonWebKeySetCache {
     /// The set at the URI, fetched by the client, by the system's time.
     public convenience init(
         uri: String, client: HttpClient = HttpClient(), defaultMaxAge: Duration = .hours(1), maximumMaxAge: Duration = .days(1),
-        refetchInterval: Duration = .minutes(5), retryInterval: Duration = .seconds(10), requiresHttps: Bool = true
+        refetchInterval: Duration = .minutes(5), retryInterval: Duration = .seconds(10), maximumStaleAge: Duration = .hours(1), requiresHttps: Bool = true
     ) {
-        self.init(uri: uri, client: client, clock: SystemClock(), defaultMaxAge: defaultMaxAge, maximumMaxAge: maximumMaxAge, refetchInterval: refetchInterval, retryInterval: retryInterval, requiresHttps: requiresHttps)
+        self.init(uri: uri, client: client, clock: SystemClock(), defaultMaxAge: defaultMaxAge, maximumMaxAge: maximumMaxAge, refetchInterval: refetchInterval, retryInterval: retryInterval, maximumStaleAge: maximumStaleAge, requiresHttps: requiresHttps)
     }
 
     /// The set at the URI, fetched by the client, by the clock's time.
     public init<C: Clock>(
         uri: String, client: HttpClient = HttpClient(), clock: C, defaultMaxAge: Duration = .hours(1), maximumMaxAge: Duration = .days(1),
-        refetchInterval: Duration = .minutes(5), retryInterval: Duration = .seconds(10), requiresHttps: Bool = true
+        refetchInterval: Duration = .minutes(5), retryInterval: Duration = .seconds(10), maximumStaleAge: Duration = .hours(1), requiresHttps: Bool = true
     ) where C.Instant == UtcDateTime {
         self.uri = uri
         self.client = client
@@ -95,6 +108,7 @@ public final class JsonWebKeySetCache {
         self.maximumMaxAge = maximumMaxAge
         self.refetchInterval = refetchInterval
         self.retryInterval = retryInterval
+        self.maximumStaleAge = maximumStaleAge
         self.requiresHttps = requiresHttps
         var refusal: JoseError? = none
         if requiresHttps {
@@ -123,18 +137,19 @@ public final class JsonWebKeySetCache {
         self.init(uri: configuration.jwksUri, client: client, clock: clock, requiresHttps: requiresHttps)
     }
 
-    /// The last set that came, if one has.
+    /// The last set that came, if one has, however old it is.
     public var current: JsonWebKeySet? => state.withLock { $0.keys }
 
     /// When the current set is to be fetched again.
     public var expiration: UtcDateTime? => state.withLock { $0.keys != none ? $0.expiration : none }
 
-    /// The keys to verify with: the set kept, fetched first if it is
-    /// stale, if none has come, or if the key id is given and the set has
-    /// no key of it — each as the intervals allow. Throws
-    /// `Unavailable` only when no set has ever come: the fetch failed, or
-    /// the task was cancelled while it waited, which ends its wait alone;
-    /// and, with nothing fetched, `Unsupported` if the URI is not an https
+    /// The keys to verify with: the set kept, fetched first if none has
+    /// come, if it has been stale for longer than `maximumStaleAge`, or if
+    /// the key id is given and the set has no key of it — each as the
+    /// intervals allow. One that is stale for less is given at once, and
+    /// fetched anew meanwhile. Throws `Unavailable` only where there is no
+    /// set that may be used: the fetch failed, or the task was cancelled
+    /// while it waited, which ends its wait alone; and, with nothing fetched, `Unsupported` if the URI is not an https
     /// one and must be, `Malformed` if it is none.
     ///
     /// ```sable
@@ -155,23 +170,23 @@ public final class JsonWebKeySetCache {
         let now = clock.now()
         let reply = Oneshot<Outcome<JsonWebKeySet, JoseError>>()
         let (known, starts) = state.withLock { (state: inout JwksState) -> (Outcome<JsonWebKeySet, JoseError>?, Bool) in
-            if let known = state.known(id, at: now) {
+            let known = state.known(id, at: now)
+            if known != none && !state.isDue(at: now) {
                 return (known, false)
             }
 
             // Who is cancelled already starts nothing.
             if Task.isCancelled {
-                return (none, false)
+                return (known, false)
             }
 
             let starts = !state.isFetching
             state.isFetching = true
-            state.waiting.append(reply)
-            return (none, starts)
-        }
+            if known == none {
+                state.waiting.append(reply)
+            }
 
-        if let known {
-            return try known.get()
+            return (known, starts)
         }
 
         // A task of its own, that no caller's cancelling reaches.
@@ -181,11 +196,16 @@ public final class JsonWebKeySetCache {
             }
         }
 
+        if let known {
+            return try known.get()
+        }
+
         if let outcome = await reply.receive() {
             return try outcome.get()
         }
 
-        if let keys = current {
+        let then = clock.now()
+        if let keys = state.withLock({ $0.usable(at: then) }) {
             return keys
         }
 
@@ -224,6 +244,9 @@ public final class JsonWebKeySetCache {
                 state.keys = keys
                 state.expiration = now.saturatingAdding(age)
                 state.next = start.saturatingAdding(refetchInterval)
+                // Until the next fetch may be, there is nothing newer to use.
+                let lastUse = state.expiration.saturatingAdding(maximumStaleAge)
+                state.lastUse = lastUse < state.next! ? state.next! : lastUse
             } else {
                 state.next = now.saturatingAdding(retryInterval)
             }
@@ -232,7 +255,7 @@ public final class JsonWebKeySetCache {
             let waiting = state.waiting
             state.waiting = []
             state.isFetching = false
-            return (state.last!, waiting)
+            return (fetched != none ? .Ok(state.keys!) : state.last(at: now), waiting)
         }
 
         for one in waiting {
@@ -265,58 +288,54 @@ final class JwksClock {
     }
 }
 
-/// What a cache has: the set, until when, why the last fetch failed if it
-/// did, when the next may be, and who waits for the one under way.
+/// What a cache has: the set, until when it is fresh and until when it may
+/// be used, why the last fetch failed if it did, when the next may be, and
+/// who waits for the one under way.
 struct JwksState {
     var keys: JsonWebKeySet? = none
     var expiration: UtcDateTime = .unixEpoch
+    var lastUse: UtcDateTime = .unixEpoch
     var failure: JoseError? = none
     var next: UtcDateTime? = none
     var isFetching: Bool = false
     var waiting: Oneshot<Outcome<JsonWebKeySet, JoseError>>[] = []
 
-    /// What the last fetch left: the last set that came, or why none has;
-    /// none before the first.
-    var last: Outcome<JsonWebKeySet, JoseError>? {
-        get {
-            if let keys {
-                return .Ok(keys)
-            }
-
-            return failure.map({ .Err($0) })
-        }
+    /// The set, unless it is too old to be used.
+    fn usable(at now: UtcDateTime) -> JsonWebKeySet? {
+        return now < lastUse ? keys : none
     }
 
-    /// What is answered without a fetch: the set, or, while the next fetch
-    /// may not be, what the last left. None while one is under way.
-    fn known(_ id: String?, at now: UtcDateTime) -> Outcome<JsonWebKeySet, JoseError>? {
-        if let set = answer(id, at: now) {
+    /// What the last fetch, which has been, left: the last set that came, or
+    /// why there is none to use.
+    fn last(at now: UtcDateTime) -> Outcome<JsonWebKeySet, JoseError> {
+        if let set = usable(at: now) {
             return .Ok(set)
         }
 
-        if let next, !isFetching, now < next {
-            return last
-        }
-
-        return none
+        // A set that came is used until the next fetch may be, so the last
+        // one failed.
+        return .Err(failure ?? .Unavailable(reason: "the JWK Set is too old to be used"))
     }
 
-    /// The set, if it is fresh and has the key id that is asked for.
-    fn answer(_ id: String?, at now: UtcDateTime) -> JsonWebKeySet? {
-        guard let set = keys else {
-            return none
-        }
+    /// Whether the set is to be fetched, and may be: nobody waits for it.
+    fn isDue(at now: UtcDateTime) -> Bool {
+        return !isFetching && now >= expiration && now >= (next ?? now)
+    }
 
-        if now >= expiration {
-            return none
-        }
-
-        if let wanted = id {
-            if set.key(id: wanted) == none {
-                return none
+    /// What is answered without waiting for a fetch: the set, stale or not,
+    /// if it has the key id that is asked for, or, while the next fetch may
+    /// not be, what the last left. None where only a fetch can say.
+    fn known(_ id: String?, at now: UtcDateTime) -> Outcome<JsonWebKeySet, JoseError>? {
+        if let set = usable(at: now) {
+            if id == none || set.key(id: id!) != none {
+                return .Ok(set)
             }
         }
 
-        return set
+        if let next, !isFetching, now < next {
+            return last(at: now)
+        }
+
+        return none
     }
 }

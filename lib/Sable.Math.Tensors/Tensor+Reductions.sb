@@ -112,31 +112,109 @@ fn vectorSums<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ view: TensorView<T>
         return Tensor(storage: made, shape: shape, layout: .RowMajor)
     }
 
-    var made = T[](repeating: T.zero, count: count)
     let contiguous = contiguousStrides(along.rest, .RowMajor)
-    var k = 0
-    while k < along.length {
+    let made = slicedSums(count, along.length, zero) { (made: inout T[], k: Int) in
         var runs = Runs(along.rest, contiguous, 0, along.restStrides, view.offset + k * along.step, layout: .RowMajor)
         while runs.next() {
             arithmeticRunInPlace(.Add, &made, runs.a, x, runs.b, runs.bStep, runs.length, zero)
         }
-
-        k += 1
     }
 
     return Tensor(storage: made, shape: shape, layout: .RowMajor)
 }
 
+/// 'count' sums, each slice of 'length' added to them by the closure: a
+/// block of slices at a time, each block's sums then added to the whole's
+/// with what that rounds away kept apart (`sumBlock`).
+@inline(always)
+fn slicedSums<A: SIMDScalar & BinaryFloatingPoint, N: Int>(_ count: Int, _ length: Int, _ zero: SIMD<A, N>, _ add: (inout A[], Int) -> Void) -> A[] {
+    var partial = A[](repeating: A.zero, count: count)
+    var k = 0
+    if length <= sumBlock {
+        while k < length {
+            add(&partial, k)
+            k += 1
+        }
+
+        return partial
+    }
+
+    var totals = A[](repeating: A.zero, count: count)
+    var lost = A[](repeating: A.zero, count: count)
+    while k < length {
+        let end = length - k < sumBlock ? length : k + sumBlock
+        while k < end {
+            add(&partial, k)
+            k += 1
+        }
+
+        foldSums(&partial, into: &totals, &lost, zero)
+    }
+
+    var i = 0
+    while i < count {
+        if totals[i].isFinite {
+            totals[i] = totals[i] + lost[i]
+        }
+
+        i += 1
+    }
+
+    return totals
+}
+
+/// The sum in F32 of every element of a half's tensor: rounded to the
+/// half's own type at each step it would stop at 2048 ones (an F16's).
+@inline(always)
+fn halfTotal<T>(_ view: TensorView<T>, _ widen: (T) -> F32) -> F32 {
+    var sum = RunningSum<F32>()
+    var runs = Runs(view.shape, view.strides, view.offset)
+    while runs.next() {
+        sum.add(strideSum(view.storage, runs.a, runs.aStep, runs.length, widen))
+    }
+
+    return sum.value
+}
+
+/// The sums in F32 along an axis of a half's tensor, each made what the
+/// closure makes of it.
+@inline(always)
+fn halfSums<T>(_ view: TensorView<T>, axis: Int, keepingDimension: Bool, _ widen: (T) -> F32, _ narrow: (F32) -> T) -> Tensor<T> {
+    let at = normalisedAxis(axis, rank: view.rank)
+    let along = AxisRuns(view.shape, view.strides, axis: at)
+    if along.step == 1 || along.length <= 1 {
+        return view.reduced(axis: at, keepingDimension: keepingDimension) { narrow(strideSum($0, $1, $2, $3, widen)) }
+    }
+
+    let x = view.storage
+    let totals = slicedSums(elementCount(along.rest), along.length, SIMD<F32, f32Step>()) { (made: inout F32[], k: Int) in
+        var runs = Runs(along.rest, along.restStrides, view.offset + k * along.step)
+        var o = 0
+        while runs.next() {
+            var p = runs.a
+            var i = 0
+            while i < runs.length {
+                made[o] = made[o] + widen(x[p])
+                p += runs.aStep
+                o += 1
+                i += 1
+            }
+        }
+    }
+
+    return Tensor(storage: totals.map { narrow($0) }, shape: along.shape(keeping: keepingDimension, at: at), layout: .RowMajor)
+}
+
 /// The sum of every element of F32s or F64s, a run at a time.
 @inline(always)
 fn vectorTotal<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ view: TensorView<T>, _ zero: SIMD<T, N>) -> T {
-    var total = T.zero
+    var sum = RunningSum<T>()
     var runs = Runs(view.shape, view.strides, view.offset)
     while runs.next() {
-        total = total + sumRun(view.storage, runs.a, runs.aStep, runs.length, zero)
+        sum.add(sumRun(view.storage, runs.a, runs.aStep, runs.length, zero))
     }
 
-    return total
+    return sum.value
 }
 
 /// The sum of a run, from zero.
@@ -311,14 +389,16 @@ extension TensorView where T: ElementaryFunctions {
             var r = 0
             while r < runs.length {
                 let greatest = made[start + step * runExtreme(made, start, step, count, greatest: true)]
-                var total = T.zero
+                var sum = RunningSum<T>()
                 var k = 0
                 while k < count {
                     let e = T.exp(made[start + k * step] - greatest)
                     made[start + k * step] = e
-                    total = total + e
+                    sum.add(e)
                     k += 1
                 }
+
+                let total = sum.value
 
                 k = 0
                 while k < count {
@@ -391,12 +471,17 @@ extension Tensor where T: ElementaryFunctions {
 }
 
 extension TensorView where T == F32 {
-    /// The sum of every element, by vectors: added in lanes, as
-    /// `TensorPrimitives.sum` adds, so not always the left-to-right sum.
+    /// The sum of every element, by vectors: added in lanes, a block at a
+    /// time, so not always the left-to-right sum, and with an error that does
+    /// not grow with the number of elements.
     public fn sum() -> F32 => vectorTotal(self, SIMD<F32, f32Step>())
 
     /// The sums along the axis, by vectors.
     public fn sum(axis: Int, keepingDimension: Bool = false) -> Tensor<F32> => vectorSums(self, axis: axis, keepingDimension: keepingDimension, SIMD<F32, f32Step>())
+
+    /// The mean of every element, its `sum()` over their number: NaN for
+    /// none.
+    public fn mean() -> F32 => vectorTotal(self, SIMD<F32, f32Step>()) / F32(count)
 
     /// The means along the axis, by vectors.
     public fn mean(axis: Int, keepingDimension: Bool = false) -> Tensor<F32> {
@@ -411,6 +496,10 @@ extension TensorView where T == F64 {
 
     /// The sums along the axis, by vectors.
     public fn sum(axis: Int, keepingDimension: Bool = false) -> Tensor<F64> => vectorSums(self, axis: axis, keepingDimension: keepingDimension, SIMD<F64, f64Step>())
+
+    /// The mean of every element, its `sum()` over their number: NaN for
+    /// none.
+    public fn mean() -> F64 => vectorTotal(self, SIMD<F64, f64Step>()) / F64(count)
 
     /// The means along the axis, by vectors.
     public fn mean(axis: Int, keepingDimension: Bool = false) -> Tensor<F64> {
@@ -431,6 +520,10 @@ extension Tensor where T == F32 {
     /// The sums along the axis, by vectors.
     public fn sum(axis: Int, keepingDimension: Bool = false) -> Tensor<F32> => vectorSums(self.view, axis: axis, keepingDimension: keepingDimension, SIMD<F32, f32Step>())
 
+    /// The mean of every element, its `sum()` over their number: NaN for
+    /// none.
+    public fn mean() -> F32 => vectorTotal(self.view, SIMD<F32, f32Step>()) / F32(count)
+
     /// The means along the axis, by vectors.
     public fn mean(axis: Int, keepingDimension: Bool = false) -> Tensor<F32> => self.view.mean(axis: axis, keepingDimension: keepingDimension)
 }
@@ -442,6 +535,107 @@ extension Tensor where T == F64 {
     /// The sums along the axis, by vectors.
     public fn sum(axis: Int, keepingDimension: Bool = false) -> Tensor<F64> => vectorSums(self.view, axis: axis, keepingDimension: keepingDimension, SIMD<F64, f64Step>())
 
+    /// The mean of every element, its `sum()` over their number: NaN for
+    /// none.
+    public fn mean() -> F64 => vectorTotal(self.view, SIMD<F64, f64Step>()) / F64(count)
+
     /// The means along the axis, by vectors.
     public fn mean(axis: Int, keepingDimension: Bool = false) -> Tensor<F64> => self.view.mean(axis: axis, keepingDimension: keepingDimension)
+}
+
+extension TensorView where T == F16 {
+    /// The sum of every element, added in F32 and rounded once.
+    public fn sum() -> F16 => F16(halfTotal(self) { F32($0) })
+
+    /// The sums along the axis, each added in F32 and rounded once.
+    public fn sum(axis: Int, keepingDimension: Bool = false) -> Tensor<F16> {
+        return halfSums(self, axis: axis, keepingDimension: keepingDimension, { F32($0) }, { F16($0) })
+    }
+
+    /// The mean of every element, added in F32 and rounded once: NaN for
+    /// none.
+    public fn mean() -> F16 => F16(halfTotal(self) { F32($0) } / F32(count))
+
+    /// The means along the axis, each added in F32 and rounded once.
+    public fn mean(axis: Int, keepingDimension: Bool = false) -> Tensor<F16> {
+        let length = F32(shape[normalisedAxis(axis, rank: rank)])
+        return halfSums(self, axis: axis, keepingDimension: keepingDimension, { F32($0) }, { F16($0 / length) })
+    }
+
+    /// The softmax along the axis, calculated in F32 and rounded once.
+    public fn softmax(axis: Int) -> Tensor<F16> => mapped(self, layout: .RowMajor) { F32($0) }.softmax(axis: axis).map { F16($0) }
+}
+
+extension Tensor where T == F16 {
+    /// The sum of every element, added in F32 and rounded once.
+    ///
+    /// ```sable
+    /// let ones = Tensor<F16>(shape: [2, 4096], repeating: 1)
+    /// assert(ones.sum() == 8192 && ones.mean() == 1 && ones.mean(axis: 1).toArray() == [1, 1])
+    /// ```
+    public fn sum() -> F16 => F16(halfTotal(self.view) { F32($0) })
+
+    /// The sums along the axis, each added in F32 and rounded once.
+    public fn sum(axis: Int, keepingDimension: Bool = false) -> Tensor<F16> {
+        return halfSums(self.view, axis: axis, keepingDimension: keepingDimension, { F32($0) }, { F16($0) })
+    }
+
+    /// The mean of every element, added in F32 and rounded once: NaN for
+    /// none.
+    public fn mean() -> F16 => F16(halfTotal(self.view) { F32($0) } / F32(count))
+
+    /// The means along the axis, each added in F32 and rounded once.
+    public fn mean(axis: Int, keepingDimension: Bool = false) -> Tensor<F16> {
+        let length = F32(shape[normalisedAxis(axis, rank: rank)])
+        return halfSums(self.view, axis: axis, keepingDimension: keepingDimension, { F32($0) }, { F16($0 / length) })
+    }
+
+    /// The softmax along the axis, calculated in F32 and rounded once.
+    public fn softmax(axis: Int) -> Tensor<F16> => mapped(self.view, layout: .RowMajor) { F32($0) }.softmax(axis: axis).map { F16($0) }
+}
+
+extension TensorView where T == BF16 {
+    /// The sum of every element, added in F32 and rounded once.
+    public fn sum() -> BF16 => BF16(halfTotal(self) { F32($0) })
+
+    /// The sums along the axis, each added in F32 and rounded once.
+    public fn sum(axis: Int, keepingDimension: Bool = false) -> Tensor<BF16> {
+        return halfSums(self, axis: axis, keepingDimension: keepingDimension, { F32($0) }, { BF16($0) })
+    }
+
+    /// The mean of every element, added in F32 and rounded once: NaN for
+    /// none.
+    public fn mean() -> BF16 => BF16(halfTotal(self) { F32($0) } / F32(count))
+
+    /// The means along the axis, each added in F32 and rounded once.
+    public fn mean(axis: Int, keepingDimension: Bool = false) -> Tensor<BF16> {
+        let length = F32(shape[normalisedAxis(axis, rank: rank)])
+        return halfSums(self, axis: axis, keepingDimension: keepingDimension, { F32($0) }, { BF16($0 / length) })
+    }
+
+    /// The softmax along the axis, calculated in F32 and rounded once.
+    public fn softmax(axis: Int) -> Tensor<BF16> => mapped(self, layout: .RowMajor) { F32($0) }.softmax(axis: axis).map { BF16($0) }
+}
+
+extension Tensor where T == BF16 {
+    /// The sum of every element, added in F32 and rounded once.
+    public fn sum() -> BF16 => BF16(halfTotal(self.view) { F32($0) })
+
+    /// The sums along the axis, each added in F32 and rounded once.
+    public fn sum(axis: Int, keepingDimension: Bool = false) -> Tensor<BF16> {
+        return halfSums(self.view, axis: axis, keepingDimension: keepingDimension, { F32($0) }, { BF16($0) })
+    }
+
+    /// The mean of every element, added in F32 and rounded once: NaN for
+    /// none.
+    public fn mean() -> BF16 => BF16(halfTotal(self.view) { F32($0) } / F32(count))
+
+    /// The means along the axis, each added in F32 and rounded once.
+    public fn mean(axis: Int, keepingDimension: Bool = false) -> Tensor<BF16> {
+        let length = F32(shape[normalisedAxis(axis, rank: rank)])
+        return halfSums(self.view, axis: axis, keepingDimension: keepingDimension, { F32($0) }, { BF16($0 / length) })
+    }
+
+    /// The softmax along the axis, calculated in F32 and rounded once.
+    public fn softmax(axis: Int) -> Tensor<BF16> => mapped(self.view, layout: .RowMajor) { F32($0) }.softmax(axis: axis).map { BF16($0) }
 }

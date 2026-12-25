@@ -222,3 +222,158 @@ fn main() {
     let outers = [Outer(first: 1, entry: Entry(kind: 2, next: 3, length: 4), last: 5), Outer(first: 6, entry: Entry(kind: 7, next: none, length: 8), last: 9)]
     for o in outers { print("\(o.first) \(o.entry.kind) \(o.entry.next ?? -1) \(o.entry.length) \(o.last)") }
 }
+//=== a-field-of-a-packed-struct-is-lent-to-an-async-function-1
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// The function writes it after it has waited, and waits again: the aligned
+// slot is in the caller's frame, and goes back when the function is done,
+// whichever way it leaves (#2360).
+module Test
+
+import Sable.Concurrency
+
+@packed
+struct Q {
+    var a: U8
+    var n: Int
+    var text: String
+    var many: Int[]
+}
+
+struct Counter {
+    var count: Int
+
+    @inline(never)
+    mutating async fn bump() {
+        await Task.yield()
+        count += 1
+        await Task.yield()
+    }
+}
+
+@packed
+struct Held {
+    var a: U8
+    var counter: Counter
+}
+
+final class Box {
+    var q: Q = Q(a: 1, n: 5, text: "box", many: [])
+}
+
+struct Refused: Error { }
+
+@inline(never)
+async fn bump(_ x: inout Int) {
+    await Task.yield()
+    print("sees \(x)")
+    x += 1
+    await Task.yield()
+}
+
+@inline(never)
+async fn extend(_ x: inout String, _ xs: inout Int[]) {
+    await Task.yield()
+    x = x + " and more of the text, \(xs.count)"
+    xs.append(xs.count)
+    await Task.yield()
+}
+
+@inline(never)
+async fn change(_ x: inout Int, _ text: inout String, fail: Bool) throws(Refused) -> Int {
+    await Task.yield()
+    x += 10
+    text = text + "!"
+    await Task.yield()
+    if fail { throw Refused() }
+    return x
+}
+
+/// Uses the stack a slot of the wrong frame would be in.
+@inline(never)
+fn deep(_ n: Int) -> Int => n == 0 ? 0 : deep(n - 1) + n
+
+@inline(never)
+async fn outer() -> Int {
+    var q = Q(a: 1, n: 1000, text: "the text", many: [])
+    await Task.yield()
+    await bump(&q.n)
+    await bump(&q.n)
+    for _ in 0..<3 {
+        await extend(&q.text, &q.many)
+        print(deep(50))
+    }
+    print("\(q.text) \(q.many)")
+    for fail in [false, true] {
+        do {
+            print(try await change(&q.n, &q.text, fail: fail))
+        } catch {
+            print("refused")
+        }
+    }
+    print("\(q.a) \(q.text)")
+    var held = Held(a: 1, counter: Counter(count: 1))
+    await held.counter.bump()
+    await held.counter.bump()
+    print("\(held.a) \(held.counter.count)")
+    let box = Box()
+    await bump(&box.q.n)
+    await extend(&box.q.text, &box.q.many)
+    print("\(box.q.n) \(box.q.text) \(box.q.many)")
+    return q.n
+}
+
+@main
+async fn main() {
+    let r = await outer()
+    print("has \(r)")
+}
+//=== a-field-of-a-packed-struct-is-lent-to-an-async-function-2
+//@ source: a-field-of-a-packed-struct-is-lent-to-an-async-function-1
+//@ run: run
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-field-of-a-packed-struct-is-lent-to-an-async-function-3
+//@ source: a-field-of-a-packed-struct-is-lent-to-an-async-function-1
+//@ run: run -O3
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-field-lent-to-a-task-that-never-goes-on-is-put-back
+//@ agree: run -O0
+//@ env: SABLE_CHECK_LEAKS=1
+// Dropped as the program ends, while the call it lent the fields to waits:
+// what was in them is in them again as the object is destroyed (#2360).
+module Test
+
+import Sable.Concurrency
+
+@packed
+struct Q {
+    var a: U8
+    var text: String
+    var many: String[]
+}
+
+final class Box {
+    var q: Q = Q(a: 1, text: "the first " + "text", many: ["one" + "two"])
+    deinit { print("gone \(q.text) \(q.many)") }
+}
+
+@inline(never)
+async fn hang(_ x: inout String, _ y: inout String[]) {
+    x = x + " changed"
+    y.append("three" + "four")
+    let never = Channel<Int>()
+    await Task.yield()
+    _ = await never.receive()
+    x = "not reached"
+}
+
+@main
+async fn main() {
+    Task.detached {
+        let b = Box()
+        await hang(&b.q.text, &b.q.many)
+    }
+    for _ in 0..<5 { await Task.yield() }
+    print("end")
+}

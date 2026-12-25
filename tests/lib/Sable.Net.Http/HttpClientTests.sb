@@ -1315,3 +1315,42 @@ fn aBodyIsNotSentToAnotherOriginWhereTheRequestSaysSo(_ code: Int, _ own: Bool) 
         expect(text == "there" && String.fromUtf8Lossy(log.requests[0].body) == "client_secret=s3cret")
     }
 }
+
+// A field the request or its client names as secret is left behind where a
+// redirect leaves the origin, as Authorization is, and not before (#4319).
+@test(arguments: [302, 307])
+fn aSecretFieldIsNotSentToAnotherOrigin(_ code: Int) async throws {
+    let target = listen()
+    let log = Log()
+    let targetServer = Task.spawn {
+        await serve(target, log: log) { _ in Reply(.ok, text: "there") }
+    }
+
+    let origin = listen()
+    let seen = Log()
+    let port = target.port
+    let originServer = Task.spawn {
+        await serve(origin, log: seen) { request in
+            var headers = HttpHeaders()
+            headers.add("Location", request.head.target == "/moved" ? "http://127.0.0.1:\(port)/there" : "/moved")
+            return Reply(HttpStatus(code: code), headers: headers)
+        }
+    }
+
+    let connections = directHandler()
+    let defaults = HttpHeaders([HttpField("X-Client-Key", "of-the-client"), HttpField("X-Plain", "default")])
+    let client = HttpClient(connections, defaultHeaders: defaults, secretHeaders: ["x-client-key"])
+    var request = HttpRequest(.get, try Url.parse(base(origin) + "/"), headers: HttpHeaders([HttpField("X-Api-Key", "s3cret"), HttpField("X-Other", "own")]))
+    request.secretHeaders = ["x-api-key"]
+    expect(try await client.send(request).body.text() == "there")
+    connections.closeConnections()
+    origin.close()
+    target.close()
+    _ = await originServer.value
+    _ = await targetServer.value
+    expect(seen.requests.map { $0.head.headers["X-Api-Key"] ?? "" } == ["s3cret", "s3cret"])
+    expect(seen.requests.map { $0.head.headers["X-Client-Key"] ?? "" } == ["of-the-client", "of-the-client"])
+    let there = log.requests[0].head.headers
+    expect(!there.contains("X-Api-Key") && !there.contains("X-Client-Key"))
+    expect(there["X-Plain"] == "default" && there["X-Other"] == "own")
+}

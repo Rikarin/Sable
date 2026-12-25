@@ -731,3 +731,52 @@ fn aFormatterThatEndsNoLineHasAnEventALine() {
 
     assertEqual(shown.withLock { $0 }, "one 1\ntwo\\nlines\nthree\n".repeated(2))
 }
+
+// A server on loopback that answers each request as the closure says, and
+// what stops it.
+fn answering(_ answer: @escaping @Sendable (HttpServerRequest) -> HttpResponse) async -> (HttpServer, CancellationTokenSource, Task<()>) {
+    var options = HttpServerOptions()
+    options.endpoints = [.loopback(port: 0)]
+    let server = HttpServer(options: options, app: ClosureHandler({ request in answer(request) }), clock: MonotonicClock())
+    try! await server.start(cancellation: .never)
+    let source = CancellationTokenSource()
+    let token = source.token
+    return (server, source, Task.spawn { try! await server.run(cancellation: token) })
+}
+
+// A server that sends Seq's batch on to another host does not give that
+// host the API key, nor the fields given to a sink for its server (#4319).
+@test(arguments: ["X-Seq-ApiKey", "X-Scope-OrgID"])
+fn aSinksKeyIsNotSentToAnotherOrigin(_ name: String) async {
+    let elsewhere = Mutex<HttpHeaders[]>([])
+    let (other, stopOther, otherTask) = await answering { request in
+        elsewhere.withLock { $0.append(request.headers) }
+        return HttpResponse(.ok)
+    }
+
+    let given = Mutex<String?[]>([])
+    let port = other.ports[0]
+    let (server, stop, task) = await answering { request in
+        given.withLock { $0.append(request.headers[name]) }
+        return HttpResponse(.temporaryRedirect, headers: HttpHeaders([HttpField("Location", "http://127.0.0.1:\(port)/elsewhere")]))
+    }
+
+    let url = "http://127.0.0.1:\(server.ports[0])"
+    let connections = HttpClientHandler()
+    let client = HttpClient(connections)
+    let batch = [event("A", at: day1)]
+    if name == "X-Seq-ApiKey" {
+        written(SeqSink(url, apiKey: "k3y", client: client), batch)
+    } else {
+        written(LokiSink(url, headers: HttpHeaders([HttpField(name, "k3y")]), client: client), batch)
+    }
+
+    connections.closeConnections()
+    stop.cancel()
+    stopOther.cancel()
+    await task.value
+    await otherTask.value
+    expect(given.withLock { $0 } == ["k3y"])
+    let there = elsewhere.withLock { $0 }
+    expect(there.count == 1 && !there[0].contains(name))
+}

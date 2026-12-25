@@ -1733,7 +1733,8 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     https origins, asked for or offered by Alt-Svc; QPACK
                     with the static table alone), follows redirects (a request
                     with a secret in its body within its origin alone,
-                    HttpRequest.onlySameOriginRedirects), decompresses
+                    HttpRequest.onlySameOriginRedirects; to another origin
+                    without the fields secretHeaders names), decompresses
                     gzip, deflate, Brotli and zstd, keeps cookies
                     (CookieJar) and goes through proxies (HttpProxy, the
                     environment's https_proxy and no_proxy, CONNECT
@@ -5485,8 +5486,8 @@ primary handler and `handlerLifetime`), and made cheaply where needed
   registers the container's factory and a keyed `HttpClient`, the body
   applied first and then the configuration's `HttpClients:<name>`
   (`BaseAddress`, `Timeout`, `HandlerLifetime` — "100s", "none" —,
-  `MaxResponseContentBufferSize`, `DefaultHeaders:<field>`; a value that
-  is not one stops the factory being made); `addTypedClient(T.self,
+  `MaxResponseContentBufferSize`, `DefaultHeaders:<field>`,
+  `SecretHeaders:<n>`; a value that is not one stops the factory being made); `addTypedClient(T.self,
   named:) { client, scope in … }` a typed client; `addHttpClientFactory(clock:)`
   its clock.
 - **Tests.** `FakeHttpHandler` as the primary handler, matching requests

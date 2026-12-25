@@ -813,6 +813,10 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
     // Sent, by kill or raise, and no fault of an instruction's.
 #if defined(__linux__)
     bool sent = info->si_code <= 0;
+#elif defined(__APPLE__)
+    // macOS does not surely say: the code of one that was sent may be a
+    // fault's. Its address is then none of the stack's.
+    bool sent = false;
 #else
     bool sent = info->si_code == SI_USER || info->si_code == SI_QUEUE || info->si_code == 0;
 #endif
@@ -834,7 +838,12 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
     // faulting instruction runs again.
     terminal_restore();
     signal(signal_number, SIG_DFL);
-    // One that was sent comes again as this returns, by itself.
+    // One that was sent comes again as this returns, by itself. So does a
+    // fault on macOS, which it may be: before its instruction runs again, and
+    // so at the same place.
+#if defined(__APPLE__)
+    sent = true;
+#endif
     if (sent) {
         raise(signal_number);
     }

@@ -666,3 +666,55 @@ final class SetClock: Clock {
     fn now() -> UtcDateTime => time.withLock { $0 }
     fn sleep(until deadline: UtcDateTime) async throws(CancellationError) { }
 }
+
+// Each call stored another key, revoked as it was made (#3564).
+@test
+fn aRevocationAheadOfTheClockHasOneKeyMade() async throws {
+    let clock = testClock()
+    let shared = Shared()
+    let ring = KeyRing(repository: shared, clock: clock)
+    let protector = DataProtector(purpose: "test", keyRing: ring)
+    let old = try protector.protect([1])
+    // Another machine's, whose clock is five seconds ahead.
+    try KeyRing(repository: shared, clock: TestClock(at: start().adding(.seconds(5)))).revokeAll(createdBefore: start().adding(.seconds(5)))
+    await clock.advance(by: .hours(24))
+    expectThrows(DataProtectionError.KeyRevoked(keyId(old))) { _ = try protector.unprotect(old) }
+
+    // And one ahead of this ring's own.
+    let kept = try protector.protect([1])
+    try ring.revokeAll(createdBefore: clock.now().adding(.seconds(5)))
+    let writes = shared.writes.load()
+    for _ in 0..<100 {
+        expect(try protector.unprotect(try protector.protect([2])) == [2])
+    }
+
+    assertEqual(shared.writes.load() - writes, 1)
+    expectThrows(DataProtectionError.KeyRevoked(keyId(kept))) { _ = try protector.unprotect(kept) }
+    let new = try protector.protect([3])
+    let made = try ring.createKey()
+    expect(!made.isRevoked)
+    assertEqual(made.creation, clock.now())
+
+    // Another ring says the same of them, and a later revocation revokes
+    // them, though it is of before the first's instant.
+    let other = DataProtector(purpose: "test", keyRing: KeyRing(repository: shared, clock: clock))
+    expect(try other.unprotect(new) == [3])
+    await clock.advance(by: .seconds(1))
+    try ring.revokeAll(createdBefore: clock.now())
+    expectThrows(DataProtectionError.KeyRevoked(keyId(new))) { _ = try protector.unprotect(new) }
+}
+
+@test
+fn aLifetimeOfNothingStoresNoKey() async throws {
+    let clock = testClock()
+    let shared = Shared()
+    var options = KeyRingOptions()
+    options.keyLifetime = .zero
+    let ring = KeyRing(repository: shared, options: options, clock: clock)
+    for _ in 0..<5 {
+        expectThrows(DataProtectionError.KeyStorage(reason: "a key expires after it is activated: \(clock.now()) is not before \(clock.now())")) { _ = try ring.defaultKey() }
+        await clock.advance(by: .seconds(5))
+    }
+
+    assertEqual(shared.writes.load(), 0)
+}

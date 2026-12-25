@@ -6438,7 +6438,9 @@ purposes over the same `KeyRing`.
   days) of its expiration, active from that expiration, so that every
   process has read it before it protects anything. A key lives 90 days; it
   unprotects for as long as it is in the ring and not revoked. Revocations
-  (`revoke`, `revokeAll(createdBefore:)`) are documents too. The ring reads
+  (`revoke`, `revokeAll(createdBefore:)`) are documents too; a key names
+  those of all it was made after whose instant is ahead of its maker's clock,
+  which do not revoke it. The ring reads
   its repository again after `refreshInterval` (a day) and when a
   payload names a key it does not have. Its time is a `Clock`'s, a
   `TestClock` in tests.

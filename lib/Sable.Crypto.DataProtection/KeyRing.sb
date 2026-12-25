@@ -136,7 +136,15 @@ public final class KeyRing: Sendable {
 
         let current = KeyRing.defaultOf(state.keys, at: now)
         let activation = current?.expiration ?? now
-        _ = try create(&state, activation: activation, expiration: activation.adding(options.keyLifetime), at: now)
+        let expiration = activation.adding(options.keyLifetime)
+        try KeyRing.checkDates(activation, expiration)
+        _ = try create(&state, activation: activation, expiration: expiration, at: now)
+    }
+
+    static fn checkDates(_ activation: UtcDateTime, _ expiration: UtcDateTime) throws(DataProtectionError) {
+        if expiration <= activation {
+            throw .KeyStorage(reason: "a key expires after it is activated: \(activation) is not before \(expiration)")
+        }
     }
 
     /// A new key, active from the activation (now unless given) to the
@@ -154,9 +162,7 @@ public final class KeyRing: Sendable {
         let now = clock.now()
         let from = activation ?? now
         let until = expiration ?? from.adding(options.keyLifetime)
-        if until <= from {
-            throw .KeyStorage(reason: "a key expires after it is activated: \(from) is not before \(until)")
-        }
+        try KeyRing.checkDates(from, until)
 
         return try withState { (state: inout KeyRingState) throws(DataProtectionError) in
             try self.refresh(&state, at: now)
@@ -173,7 +179,10 @@ public final class KeyRing: Sendable {
         try revoke(document, name: "revocation-\(id)", reason: reason)
     }
 
-    /// Revokes every key made before the instant, as `revoke` does one.
+    /// Revokes every key made before the instant, as `revoke` does one. An
+    /// instant ahead of the clock, or of that of another process, revokes the
+    /// keys there are, and not those that a ring that has read the revocation
+    /// makes until then.
     ///
     /// ```sable
     /// let clock = TestClock(at: UtcDateTime.unixEpoch)
@@ -313,6 +322,13 @@ public final class KeyRing: Sendable {
         document["creation"] = now.toString()
         document["activation"] = activation.toString()
         document["expiration"] = expiration.toString()
+        // A revocation of all made before an instant that this clock has not
+        // reached would revoke this key too, which is made after it.
+        let knows = state.revocations.filter { $0.createdBefore != none && $0.createdBefore! > now }.map { $0.name }
+        if !knows.isEmpty {
+            document["madeAfter"] = knows.joined(separator: " ")
+        }
+
         if let encryptor = options.keyEncryptor {
             do {
                 document["encryptedSecret"] = Base64.encode(try encryptor.encrypt(secret, associatedData: id.toString().utf8Bytes()))
@@ -330,9 +346,10 @@ public final class KeyRing: Sendable {
         let name = "key-\(id)"
         let digest = try store(document, name: name)
         var key = DataProtectionKey(id: id, creation: now, activation: activation, expiration: expiration, secret: secret)
-        key.isRevoked = state.isRevoked(key)
+        let source = KeySource(name: name, digest: digest, madeAfter: knows)
+        key.isRevoked = state.isRevoked(key, source)
         state.keys.append(key)
-        state.sources.append(KeySource(name: name, digest: digest))
+        state.sources.append(source)
         return key
     }
 
@@ -414,7 +431,7 @@ public final class KeyRing: Sendable {
                 revocations.append(revocation)
             } else if document["kind"] == "key", let (key, sealed) = readKey(document) {
                 keys.append(key)
-                sources.append(KeySource(name: stored.name, digest: digest, sealed: sealed))
+                sources.append(KeySource(name: stored.name, digest: digest, sealed: sealed, madeAfter: (document["madeAfter"] ?? "").split(" ").map { $0.toString() }))
             } else if stored.name.hasPrefix("revocation-") {
                 // The name of one key's is the key's: that is revoked still.
                 // Of another's it is no key's.
@@ -557,6 +574,10 @@ struct KeySource {
     let name: String
     let digest: Digest
 
+    /// The names of the revocations it was made after, though before the
+    /// instant they give: they do not revoke it.
+    let madeAfter: String[]
+
     /// Its secret where that is encrypted, and, while it is not decrypted,
     /// when to try again, and whether the encryptor failed rather than said
     /// that it is not its own.
@@ -564,10 +585,11 @@ struct KeySource {
     var waiting: KeyRingWait? = none
     var isUndecided: Bool = false
 
-    init(name: String, digest: Digest, sealed: SealedSecret? = none) {
+    init(name: String, digest: Digest, sealed: SealedSecret? = none, madeAfter: String[] = []) {
         self.name = name
         self.digest = digest
         self.sealed = sealed
+        self.madeAfter = madeAfter
     }
 }
 
@@ -585,9 +607,9 @@ struct KeyRevocation {
         return key == none && createdBefore == none ? none : KeyRevocation(name: name, key: key, createdBefore: createdBefore)
     }
 
-    fn revokes(_ key: DataProtectionKey) -> Bool {
+    fn revokes(_ key: DataProtectionKey, _ source: KeySource) -> Bool {
         if let instant = createdBefore {
-            if key.creation < instant {
+            if key.creation < instant && !source.madeAfter.contains(name) {
                 return true
             }
         }
@@ -634,13 +656,13 @@ struct KeyRingState {
     mutating fn apply(_ revocations: KeyRevocation[]) {
         self.revocations.append(contentsOf: revocations)
         for i in 0..<keys.count {
-            keys[i].isRevoked = isRevoked(keys[i])
+            keys[i].isRevoked = isRevoked(keys[i], sources[i])
         }
     }
 
     /// Whether a revocation taken in revokes the key.
-    fn isRevoked(_ key: DataProtectionKey) -> Bool {
-        for revocation in revocations where revocation.revokes(key) {
+    fn isRevoked(_ key: DataProtectionKey, _ source: KeySource) -> Bool {
+        for revocation in revocations where revocation.revokes(key, source) {
             return true
         }
 

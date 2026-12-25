@@ -1472,3 +1472,39 @@ fn aServerThatStopsReadsPastWhatAnHttp2ClientStillSends() async throws {
     await stopping.value
     expect(running.server.connectionCount == 0)
 }
+
+// What reads a request's body on, once its stream is over, waits for nothing
+// more: the response has gone, or the client has.
+@test(arguments: ["answered", "gone"], timeout: .seconds(60))
+fn aReadOfABodyEndsWithItsStream(_ how: String) async {
+    let gate = Gate()
+    let ended = Oneshot<Bool>()
+    let running = await start { request in
+        let body = request.body
+        unsafe {
+            _ = Task.detached {
+                gate.arrive()
+                ended.send((try? await body.read(upTo: 100)) == none)
+            }
+        }
+
+        if how == "gone" {
+            _ = await request.aborted.cancellationRequested()
+        }
+
+        return text("ok")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.get(1, end: false))
+    if how == "answered" {
+        expect((await raw.response(1))?.1 == "ok")
+    } else {
+        await gate.waitedAt()
+        raw.close()
+    }
+
+    expect(await ended.receive() == true)
+    raw.close()
+    await running.stop()
+}

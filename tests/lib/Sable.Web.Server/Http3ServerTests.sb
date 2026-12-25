@@ -1812,3 +1812,44 @@ fn anEventIsSentAsItComes(_ version: HttpVersion) async throws {
     connections.closeConnections()
     await running.stop()
 }
+
+// As over HTTP/2: what reads a request's body on waits for nothing more once
+// its stream is over.
+@test(arguments: ["answered", "gone"], timeout: .seconds(60))
+fn aReadOfABodyEndsWithItsStreamOverHttp3(_ how: String) async throws {
+    let pki = TestPki()
+    let gate = Gate()
+    let ended = Oneshot<Bool>()
+    let running = await start(http3Options(pki, .http3Only)) { request in
+        let body = request.body
+        unsafe {
+            _ = Task.detached {
+                gate.arrive()
+                ended.send((try? await body.read(upTo: 100)) == none)
+            }
+        }
+
+        if how == "gone" {
+            _ = await request.aborted.cancellationRequested()
+        }
+
+        return text("ok")
+    }
+
+    let quic = try await rawHttp3(running.port, pki)
+    let control = try await openControl(quic, Http3Settings().frame().encoded())
+    let stream = try await quic.openStream(bidirectional: true)
+    try await stream.write(http3Head("POST", "/"))
+    try await stream.flush()
+    if how == "answered" {
+        expect(try await Http3FrameReader(stream).next() != none)
+    } else {
+        await gate.waitedAt()
+        await quic.close(errorCode: 0)
+    }
+
+    expect(await ended.receive() == true)
+    _ = control.id
+    await quic.close(errorCode: 0)
+    await running.stop()
+}

@@ -782,3 +782,34 @@ fn aKeptPagesHeadSaysItsLength(_ version: HttpVersion) async throws {
     expect(seen == ["10  none", "10 0123456789 none", "10  HIT", "10 0123456789 HIT"])
     await served.stop()
 }
+
+/// The client goes as the WebSocket's handler returns: the close waits for
+/// the other side's no longer than there is one. Its clock stands still, so
+/// that its time is never up; a few times, as over HTTP/2 the server found
+/// out by what it wrote or by what it read.
+@test(timeout: .seconds(60), arguments: [HttpVersion.Http11, .Http2])
+fn aWebSocketsCloseDoesNotWaitForAClientThatIsGone(_ version: HttpVersion) async throws {
+    for _ in 0..<8 {
+        let over = Oneshot<Bool>()
+        let app = try scoped(Mutex([]), over)
+        app.map([.get, .connect], "/hi") { (context: RequestContext) in
+            _ = try context.service(Db.self)
+            return context.acceptWebSocket(WebSocketOptions(), clock: TestClock()) { socket in try await socket.send(text: "hi") }
+        }
+
+        let served = await serve(app)
+        if version == .Http11 {
+            let (head, stream) = try await handshake(served.port, "/hi")
+            expect(head.hasPrefix("HTTP/1.1 101"))
+            stream.close()
+        } else {
+            let raw = try await RawH2.connect(served.port)
+            try await raw.connectWebSocket(1, "/hi")
+            expect((try await raw.next(1))?.1[":status"] == "200")
+            raw.stream.close()
+        }
+
+        expect(await over.receive() == true)
+        await served.stop()
+    }
+}

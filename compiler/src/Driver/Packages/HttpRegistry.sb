@@ -36,7 +36,55 @@ struct RegistryResponse: Sendable {
     var text: String => .fromUtf8Lossy(body)
 }
 
+/// The body of an answer read to its end, held to a size and to coming: a
+/// server is not trusted to end what it sends (#3088). The client's own
+/// timeout ends with the headers.
+struct AnswerBody {
+    /// How long a body may give nothing. The time is a pause's, not the
+    /// whole answer's: a slow line fetches a large archive still.
+    static let pause: Duration = .seconds(60)
+
+    /// Every byte of 'body', which has at most 'limit' of them, the time
+    /// measured on 'clock'; or what is wrong with it. 'came' is told how
+    /// many there are after each read.
+    static async fn read<C: Clock>(_ body: HttpBody, limit: Int, clock: C, came: (Int) -> Void = { _ in }) -> Outcome<U8[], String> {
+        // Read by one task at a time, which this one waits for.
+        let source = unsafe { body }
+        var bytes: U8[] = []
+        while true {
+            // A length that says so already is not read at all.
+            if (body.length ?? 0) > limit || bytes.count > limit {
+                body.close()
+                return .Err("the answer is larger than \(RegistryServer.grouped(limit)) bytes, the most that is taken")
+            }
+
+            var chunk: U8[] = []
+            do {
+                chunk = unsafe {
+                    try await withTimeout(AnswerBody.pause, clock: clock) { try await source.read(upTo: 1 << 16) }
+                }
+            } catch is TimeoutError {
+                body.close()
+                return .Err("the answer stopped coming after \(RegistryServer.grouped(bytes.count)) bytes: nothing for \(AnswerBody.pause.totalSeconds) seconds")
+            } catch {
+                return .Err("\(error)")
+            }
+
+            if chunk.isEmpty {
+                return .Ok(bytes)
+            }
+
+            bytes.append(contentsOf: chunk)
+            came(bytes.count)
+        }
+    }
+}
+
 final class HttpRegistry: PackageRegistry {
+    /// The most an answer in JSON is: a package's index, a search's hits. An
+    /// archive is held to what a registry's server takes in a publish.
+    static var mostJson: Int => 16 * 1024 * 1024
+
     let location: String
     let token: String?
     let offline: Bool
@@ -148,7 +196,7 @@ final class HttpRegistry: PackageRegistry {
         }
 
         try index.verify(entry)
-        let response = try send("GET", "blobs/\(entry.checksum.replacing("sha256:", with: "")).tar", none, authorise: false)
+        let response = try send("GET", "blobs/\(entry.checksum.replacing("sha256:", with: "")).tar", none, authorise: false, limit: RegistryServer.maximumArchive)
         if response.status == 404 {
             throw PackageError("the registry has no archive for \(entry.name) \(entry.version)")
         }
@@ -191,7 +239,7 @@ final class HttpRegistry: PackageRegistry {
         return user
     }
 
-    fn send(_ method: String, _ path: String, _ body: ClangNode?, authorise: Bool) throws(PackageError) -> RegistryResponse {
+    fn send(_ method: String, _ path: String, _ body: ClangNode?, authorise: Bool, limit: Int = HttpRegistry.mostJson) throws(PackageError) -> RegistryResponse {
         if offline {
             throw PackageError("--offline keeps the registry at '\(location)' from being read")
         }
@@ -210,7 +258,7 @@ final class HttpRegistry: PackageRegistry {
             content = RegistryJson.compact(json)
         }
 
-        let response = HttpRegistry.exchange(method, location + path, bearer, content)
+        let response = HttpRegistry.exchange(method, location + path, bearer, content, limit: limit)
         if let failure = response.failure {
             throw PackageError("cannot reach the registry at \(location): \(failure)")
         }
@@ -218,8 +266,8 @@ final class HttpRegistry: PackageRegistry {
         return response
     }
 
-    /// One request, sent and its whole response read.
-    static fn exchange(_ method: String, _ url: String, _ bearer: String?, _ content: String?) -> RegistryResponse {
+    /// One request, sent and its whole response read, of at most 'limit' bytes.
+    static fn exchange(_ method: String, _ url: String, _ bearer: String?, _ content: String?, limit: Int) -> RegistryResponse {
         let agent = "sable/\(CompilerIdentity.version)"
         do {
             return try Thread.blockOn {
@@ -236,8 +284,11 @@ final class HttpRegistry: PackageRegistry {
                 }
 
                 let response = try await client.send(request)
-                let bytes = try await response.body.bytes()
-                return RegistryResponse(status: response.status.code, reason: response.status.reasonPhrase, body: bytes, failure: none)
+                return match await AnswerBody.read(response.body, limit: limit, clock: MonotonicClock()) {
+                    case .Ok(let bytes)    => RegistryResponse(status: response.status.code, reason: response.status.reasonPhrase, body: bytes, failure: none)
+                    case .Err(let problem) => RegistryResponse(status: 0, reason: "", body: [], failure: problem)
+                    default                => RegistryResponse(status: 0, reason: "", body: [], failure: "it gave no answer")
+                }
             }
         } catch {
             return RegistryResponse(status: 0, reason: "", body: [], failure: error.description())

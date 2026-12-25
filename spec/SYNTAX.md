@@ -1481,7 +1481,8 @@ print(Dot().title())
 ```
 
 A member that is not seen is as good as not declared: it hides no other of its
-name, and no overload is chosen with it. So two files may mean two members by
+name, a type's own `internal` one neither what its protocol's extension gives
+nor its base class's, and no overload is chosen with it. So two files may mean two members by
 one name, each the one it sees.
 
 Two modules may each give a type a member of one name, parameters and labels,

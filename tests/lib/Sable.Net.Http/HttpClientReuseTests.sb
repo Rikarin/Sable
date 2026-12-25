@@ -355,3 +355,61 @@ fn aResponseOverHttp3OutlivesItsHandler(_ parting: Parting, _ whole: Bool) async
     await server.value
     listener.close()
 }
+
+// ---- Connections given back when nobody keeps them (#3463) -------------------------
+
+/// A server of one HTTP/1.1 connection that answers its one request in two
+/// parts, the second once told to; it is over when the client has closed
+/// the connection.
+fn inPartsOverHttp1(_ listener: TcpListener, _ more: Oneshot<Bool>) async {
+    guard let tcp = try? await listener.accept() else {
+        return
+    }
+
+    do {
+        _ = try await Http1Reader(tcp).readRequestHead()
+        try await tcp.write("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\none".utf8Bytes())
+        if await more.receive() ?? false {
+            try await tcp.write("two".utf8Bytes())
+        }
+
+        while !(try await tcp.read(upTo: 100)).isEmpty { }
+    } catch { }
+
+    tcp.close()
+}
+
+@test(arguments: [(Parting.Closed, true), (Parting.Closed, false), (Parting.Dropped, true), (Parting.Dropped, false), (Parting.Expired, true), (Parting.Expired, false)], timeout: .seconds(60))
+fn aConnectionWhoseHandlerIsLetGoOfClosesAsItsResponseEnds(_ parting: Parting, _ whole: Bool) async throws {
+    let listener = listen()
+    let more = Oneshot<Bool>()
+    let server = Task.spawn { await inPartsOverHttp1(listener, more) }
+    try await read(try await answered(HttpRequest(.get, try Url.parse(base(listener) + "/")), parting) { directHandler() }, more, whole: whole)
+    // It sees the connection's end then.
+    await server.value
+    listener.close()
+}
+
+// The connection in use then is closed, and one made after is kept.
+@test(timeout: .seconds(60))
+fn aHandlerWhoseConnectionsWereClosedKeepsNewOnes() async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, connections: 2, log: log) { request in Reply(.ok, text: request.head.target) }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.get(base(listener) + "/1")
+    connections.closeConnections()
+    expect(try await response.body.text() == "/1")
+    expect(connections.idleConnectionCount == 0)
+    expect(try await client.getText(base(listener) + "/2") == "/2")
+    expect(connections.idleConnectionCount == 1)
+    expect(try await client.getText(base(listener) + "/3") == "/3")
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 3)
+    expect(log.requests.map { $0.connection } == [0, 1, 1])
+}

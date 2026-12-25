@@ -26,6 +26,39 @@ union QuicInbound: Sendable {
     Wake
 }
 
+/// The errors of a socket that is read, in a row: a receive may fail for a
+/// moment, as for an ICMP message or for want of memory, and the socket be as
+/// good as before.
+struct QuicReceiveErrors {
+    var count: Int = 0
+
+    /// So many in a row, with some 7 seconds of waits between them, are of a
+    /// socket that will not be read again.
+    static var most: Int => 64
+
+    init() { }
+
+    /// Whether the reading goes on after the error: not where the socket was
+    /// closed. Where errors keep coming it waits, longer each time, to an
+    /// eighth of a second.
+    mutating fn passOver(_ error: IoError) async -> Bool {
+        if case .Disconnected = error {
+            return false
+        }
+
+        count += 1
+        if count > QuicReceiveErrors.most {
+            return false
+        }
+
+        if count > 1 {
+            try? await Task.sleep(for: .milliseconds(1 << (count < 9 ? count - 2 : 7)))
+        }
+
+        return true
+    }
+}
+
 /// What a stream's abort is told to, by the connection's task.
 struct StreamAborted {
     let told: @Sendable (Int) -> ()
@@ -248,12 +281,27 @@ public final class QuicConnection {
     /// it, it returns at once: streams opened and written before the
     /// handshake is over go in 0-RTT packets, and a handshake that fails
     /// is their error. `waitForHandshake` is for what may not go so.
-    public static async fn connect(to address: SocketAddress, host: String, options: QuicClientOptions = QuicClientOptions()) throws(QuicError) -> QuicConnection {
-        var socket: UdpSocket? = none
-        do {
-            socket = try .bind(SocketAddress(address.ip.isV4 ? .v4Any : .v6Any, port: 0))
-        } catch {
-            throw .Io(error)
+    ///
+    /// A socket given, bound as the caller needs it, is the connection's
+    /// from then on, and closed with it; with none, one is bound to a port
+    /// the system chooses. One that fails ends the connection with
+    /// QuicError.Io.
+    ///
+    /// ```sable
+    /// // From an address of this machine's, of the several it may have.
+    /// fn dial(_ server: SocketAddress, from own: IpAddress) async throws -> QuicConnection {
+    ///     let socket = try UdpSocket.bind(SocketAddress(own, port: 0))
+    ///     return try await QuicConnection.connect(to: server, host: "example.com", over: socket)
+    /// }
+    /// ```
+    public static async fn connect(to address: SocketAddress, host: String, options: QuicClientOptions = QuicClientOptions(), over given: UdpSocket? = none) throws(QuicError) -> QuicConnection {
+        var socket = given
+        if socket == none {
+            do {
+                socket = try .bind(SocketAddress(address.ip.isV4 ? .v4Any : .v6Any, port: 0))
+            } catch {
+                throw .Io(error)
+            }
         }
 
         let engine = QuicEngine(host: host, address: address, options: options, now: options.connection.now)
@@ -520,8 +568,8 @@ public final class QuicConnection {
 
     /// The connection given up without a word to the peer: its task ends,
     /// at once unless its socket goes on without it (`drainsSocket`).
-    fn abandon() {
-        shared.withLock { $0.engine.drain(.Closed, now) }
+    fn abandon(_ error: QuicError = .Closed) {
+        shared.withLock { $0.engine.drain(error, now) }
         kick()
     }
 
@@ -633,13 +681,15 @@ public final class QuicConnection {
     // ---- The connection's tasks ----------------------------------------------------
 
     /// A socket of the client's read into one buffer, each datagram handed
-    /// to the engine, until it closes or the connection ends.
+    /// to the engine, until it closes or the connection ends. If the socket
+    /// fails, and is the one in use still, the connection ends with it.
     fn receive(from socket: UdpSocket) async {
         var buffer = QuicConnection.receiveBuffer()
         defer {
             QuicConnection.receiveBuffers.trySend(buffer)
         }
 
+        var errors = QuicReceiveErrors()
         while true {
             // Read and handed over in one, so that who looks in the socket
             // and then in the inbox misses none.
@@ -648,13 +698,21 @@ public final class QuicConnection {
                 reading.unlock()
                 do {
                     try await socket.waitToReceive()
+                    errors.count = 0
                 } catch {
-                    return
+                    if !(await errors.passOver(error)) {
+                        if self.socket === socket {
+                            abandon(.Io(error))
+                        }
+
+                        return
+                    }
                 }
 
                 continue
             }
 
+            errors.count = 0
             let isTaken = handOver(buffer[0..<got.count], got)
             reading.unlock()
             if !isTaken {

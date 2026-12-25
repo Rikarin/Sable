@@ -105,22 +105,43 @@ public final class QuicListener {
     /// addresses (`UdpSocket.bind`).
     public static fn bind(_ address: SocketAddress, dualStack: Bool = false, options: QuicListenerOptions) throws(QuicError) -> QuicListener {
         var socket: UdpSocket? = none
-        var preferred: UdpSocket? = none
         do {
             socket = try .bind(address, dualStack: dualStack)
-            if let other = options.preferredAddress {
-                preferred = try .bind(other)
-            }
         } catch {
-            socket?.close()
             throw .Io(error)
         }
 
-        _ = try? socket!.setDontFragment(true)
+        return try .over(socket!, options: options)
+    }
+
+    /// A listener on a socket bound as the caller needs it, which is the
+    /// listener's from then on, and closed with it, or if the listener
+    /// cannot be made.
+    ///
+    /// ```sable
+    /// // With room for more datagrams than the system gives a socket.
+    /// fn listen(_ port: Int, _ options: QuicListenerOptions) throws -> QuicListener {
+    ///     let socket = try UdpSocket.bind(SocketAddress(.v4Any, port: port))
+    ///     try socket.setReceiveBufferSize(4 << 20)
+    ///     return try QuicListener.over(socket, options: options)
+    /// }
+    /// ```
+    public static fn over(_ socket: UdpSocket, options: QuicListenerOptions) throws(QuicError) -> QuicListener {
+        var preferred: UdpSocket? = none
+        if let other = options.preferredAddress {
+            do {
+                preferred = try .bind(other)
+            } catch {
+                socket.close()
+                throw .Io(error)
+            }
+        }
+
+        _ = try? socket.setDontFragment(true)
         _ = try? preferred?.setDontFragment(true)
-        let listener = QuicListener(socket!, preferred, options)
+        let listener = QuicListener(socket, preferred, options)
         unsafe {
-            _ = Task.detached { await listener.receive(from: socket!, preferred: false) }
+            _ = Task.detached { await listener.receive(from: socket, preferred: false) }
             if let other = preferred {
                 _ = Task.detached { await listener.receive(from: other, preferred: true) }
             }
@@ -130,7 +151,8 @@ public final class QuicListener {
     }
 
     /// The next connection a client made, once its handshake is done.
-    /// QuicError.Closed once the listener is closed.
+    /// QuicError.Closed once the listener is closed, and Io once a socket of
+    /// its failed, which closes it.
     public fn accept() async throws(QuicError) -> QuicConnection {
         guard let connection = try await accepted.receive() else {
             throw .Closed
@@ -146,6 +168,12 @@ public final class QuicListener {
     /// No more connections are accepted, and the socket closes: those
     /// accepted, which share it, end too.
     public fn close() {
+        end(none)
+    }
+
+    /// The listener closed, its connections ended, and `accept` told, with
+    /// the error if a socket failed.
+    fn end(_ failure: QuicError?) {
         let all = routes.withLock { state in
             state.isClosed = true
             let all = state.connections
@@ -153,18 +181,24 @@ public final class QuicListener {
             return all
         }
 
-        accepted.close()
+        if let error = failure {
+            accepted.close(error: error)
+        } else {
+            accepted.close()
+        }
+
         socket.close()
         preferredSocket?.close()
         for (_, connection) in all {
-            connection.abandon()
+            connection.abandon(failure ?? .Closed)
         }
     }
 
     // ---- Routing --------------------------------------------------------------------
 
     /// A socket read, each datagram handed to its connection or answered,
-    /// until it closes: the listener's, or that of its preferred address.
+    /// until it closes: the listener's, or that of its preferred address. If
+    /// it fails, and the listener was not closed, that closes the listener.
     fn receive(from socket: UdpSocket, preferred: Bool) async {
         // A datagram of a connection's, short headers all of its id, is
         // handed over as it came, in a buffer kept for that.
@@ -174,6 +208,7 @@ public final class QuicListener {
         }
 
         var id = U8[](repeating: 0, count: QuicEngine.idLength)
+        var errors = QuicReceiveErrors()
         while true {
             // Read and handed over in one, so that a connection that looks
             // in the socket and then in its inbox misses none of its own.
@@ -182,13 +217,21 @@ public final class QuicListener {
                 reading.unlock()
                 do {
                     try await socket.waitToReceive()
+                    errors.count = 0
                 } catch {
-                    return
+                    if !(await errors.passOver(error)) {
+                        if !isClosed {
+                            end(.Io(error))
+                        }
+
+                        return
+                    }
                 }
 
                 continue
             }
 
+            errors.count = 0
             let isHanded = handOver(buffer[0..<got.count], got, &id, preferred: preferred)
             reading.unlock()
             if !isHanded {

@@ -608,3 +608,66 @@ fn anEndReadsWhatWaitsBeforeItGivesUpAsIdle(_ isClient: Bool) async throws {
         await writing.value
     }
 }
+
+// ---- Sockets that fail -------------------------------------------------------
+
+@test
+fn aListenerWhoseSocketFailsSaysSo() async throws {
+    // Its task ended without a word, `accept` waited for ever, and its
+    // connections heard nothing more until they were idle for too long.
+    let identity = QuicTestIdentity()
+    let socket = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let listener = try QuicListener.over(socket, options: identity.serverOptions())
+    expect(listener.localAddress == socket.localAddress)
+    let client = try await dial(identity, listener)
+    let server = try await listener.accept()
+    let accepting = Task.spawn { await expectThrows(QuicError.self) { _ = try await listener.accept() } }
+    let reading = Task.spawn { await expectThrows(QuicError.self) { _ = try await server.acceptStream() } }
+    socket.close()
+    expect(same(await accepting.value, .Io(.Disconnected)))
+    expect(same(await reading.value, .Io(.Disconnected)))
+    // So does each `accept` after.
+    expect(same(await expectThrows(QuicError.self) { _ = try await listener.accept() }, .Io(.Disconnected)))
+    await client.close(errorCode: 0)
+}
+
+@test
+fn aClientWhoseSocketFailsSaysSo() async throws {
+    let identity = QuicTestIdentity()
+    let listener = listen(identity)
+    let socket = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let client = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: identity.clientOptions(), over: socket)
+    expect(client.localAddress == socket.localAddress)
+    let reading = Task.spawn { await expectThrows(QuicError.self) { _ = try await client.acceptStream() } }
+    socket.close()
+    expect(same(await reading.value, .Io(.Disconnected)))
+    listener.close()
+}
+
+@test
+fn aListenerGoesOnAfterAnErrorThatPasses() async throws {
+    #if os(macOS)
+    try skip(if: true, "a socket connected to an address sends to none there, not even to that one")
+    #elseif os(Windows)
+    try skip(if: true, "the runtime has a receive fail for no datagram that nobody took")
+    #endif
+
+    // A socket connected to a port no one has throws ConnectionRefused from
+    // the receive after a send there. The port's next owner is served.
+    let identity = QuicTestIdentity()
+    let gone = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let address = gone.localAddress
+    gone.close()
+    let socket = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    try socket.connect(to: address)
+    let listener = try QuicListener.over(socket, options: identity.serverOptions())
+    for _ in 0..<3 {
+        _ = try? await socket.send([0])
+    }
+
+    let own = try UdpSocket.bind(address)
+    let client = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: identity.clientOptions(), over: own)
+    expect(try await listener.accept().remoteAddress == address)
+    await client.close(errorCode: 0)
+    listener.close()
+}

@@ -1659,7 +1659,7 @@ Sable.Math.Sparse   SparseMatrix<T> (CSR; F32, F64, Complex),
                     multicolor); smoothed-aggregation AlgebraicMultigrid;
                     supernodal SparseCholesky (LLᵀ, LDLᵀ) and SparseLU, with
                     AMD, COLAMD and reverse Cuthill–McKee (below)
-Sable.IO            Reader Writer Seekable (and async ones), FileHandle and
+Sable.IO            Reader Writer Seekable (and async ones, both of which with a close are an AsyncDuplex), FileHandle and
                     OpenOptions (positional reads and writes, metadata,
                     setLength, sync, shared and exclusive locks on the
                     file or a range: FileLockKind, below), AsyncFileHandle
@@ -1758,8 +1758,10 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     closed replaced), speaks HTTP/1.1, HTTP/2 (ALPN over
                     TLS, prior knowledge over cleartext; streams side by
                     side, flow control, a server that falls silent found
-                    by a PING: HttpConnectionOptions.http2PingDelay) and HTTP/3 over Sable.Net.Quic (to
-                    https origins, asked for or offered by Alt-Svc; QPACK
+                    by a PING: HttpConnectionOptions.http2PingDelay), both
+                    over TCP or a connection the program makes (a Unix
+                    socket, a pipe: HttpConnector), and HTTP/3 over
+                    Sable.Net.Quic (to https origins, asked for or offered by Alt-Svc; QPACK
                     with the static table alone), follows redirects (a request
                     with a secret in its body within its origin alone,
                     HttpRequest.onlySameOriginRedirects; to another origin

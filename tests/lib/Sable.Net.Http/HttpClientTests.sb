@@ -1655,3 +1655,312 @@ fn aProxyGivenIsAskedForTheAddressGiven() async throws {
     expect(heads[0].method == .connect && heads[0].target == "192.0.2.7:8443" && heads[0].headers["Proxy-Authorization"] != none)
     expect(heads[1].target == "/x" && heads[1].headers["Host"] == "service.test" && heads[1].headers["Proxy-Authorization"] == none)
 }
+
+// ---- A connection the program makes (#3475) ----------------------------------
+
+/// One end of a connection within the program: a pipe each way, of the
+/// bytes of each write.
+@immutable
+final class InMemory: AsyncDuplex {
+    let input: Channel<U8[]>
+    let output: Channel<U8[]>
+    let left: Mutex<U8[]> = Mutex([])
+    let isClosed: Atomic<Bool> = Atomic(false)
+
+    init(_ input: Channel<U8[]>, _ output: Channel<U8[]>) {
+        self.input = input
+        self.output = output
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        if left.withLock({ $0.isEmpty }) {
+            if let bytes = await input.receive() {
+                left.withLock { $0 = bytes }
+            } else if Task.isCanceled {
+                throw .Canceled
+            }
+        }
+
+        if isClosed.load() {
+            throw .Disconnected
+        }
+
+        return left.withLock { all in
+            let taken = all.count < count ? all.count : count
+            let bytes = all[0..<taken].toArray()
+            all = all[taken...].toArray()
+            return bytes
+        }
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        if !bytes.isEmpty && output.trySend(bytes.toArray()) != .Sent {
+            throw .Disconnected
+        }
+    }
+
+    fn close() {
+        isClosed.store(true)
+        input.close()
+        output.close()
+    }
+}
+
+/// What the client connects to: the other end is given to the server.
+fn inMemory(_ accepted: Channel<InMemory>) -> HttpConnector {
+    return HttpConnector { (_, _) in
+        let (up, down) = (Channel<U8[]>(), Channel<U8[]>())
+        accepted.trySend(InMemory(up, down))
+        return InMemory(down, up)
+    }
+}
+
+fn request(_ url: String, _ version: HttpVersion) -> HttpRequest {
+    var request = HttpRequest(.get, try! Url.parse(url))
+    request.version = version
+    request.versionPolicy = .Exact
+    return request
+}
+
+/// Over a Unix socket, or a pair of pipes, in the clear and under TLS, by
+/// HTTP/1.1 and HTTP/2: the requests of a client share the connection.
+@test(arguments: ["Unix", "pipes"], ["http", "https"], [false, true], timeout: .seconds(60))
+fn aRequestGoesOverTheProgramsConnection(_ over: String, _ scheme: String, _ http2: Bool) async throws {
+    let pki = TestPki(host: "service.test")
+    let path = "\(Environment.temporaryDirectory.appending("sable-http-\(Int.random(in: 0..<1 << 32))"))"
+    let accepted = Channel<InMemory>()
+    let unix = over == "Unix" ? try UnixListener.bind(path) : none
+    let log = Log()
+    let secure = scheme == "https"
+    let server = Task.spawn {
+        var number = 0
+        while true {
+            var next: (any AsyncDuplex)? = none
+            if let listener = unix {
+                next = try? await listener.accept()
+            } else {
+                next = await accepted.receive()
+            }
+
+            guard let raw = next else {
+                return number
+            }
+
+            unsafe {
+                if secure {
+                    let tls = try! await TlsStream.accept(Wrapped(raw), options: pki.serverOptions([http2 ? "h2" : "http/1.1"]))
+                    if http2 {
+                        _ = await serveHttp2(tls, tls, number, log, 1, { request in Reply(.ok, text: request.head.target) }, { raw.close() })
+                    } else {
+                        _ = await serveConnection(tls, tls, number, log, { request in Reply(.ok, text: request.head.target) }, { raw.close() })
+                    }
+                } else if http2 {
+                    _ = await serveHttp2(raw, raw, number, log, 1, { request in Reply(.ok, text: request.head.target) }, { raw.close() })
+                } else {
+                    _ = await serveConnection(raw, raw, number, log, { request in Reply(.ok, text: request.head.target) }, { raw.close() })
+                }
+            }
+
+            number += 1
+        }
+    }
+
+    let connections = directHandler { options in
+        options.tls = pki.clientOptions()
+        options.connect = over == "Unix" ? HttpConnector { (_, _) in try await UnixStream.connect(path) } : inMemory(accepted)
+    }
+
+    let client = HttpClient(connections)
+    for i in 0..<3 {
+        let response = try await client.send(request("\(scheme)://service.test/\(i)", http2 ? .Http2 : .Http11))
+        expect(response.version == (http2 ? .Http2 : .Http11))
+        expect(try await response.body.text() == "/\(i)")
+    }
+
+    connections.closeConnections()
+    unix?.close()
+    accepted.close()
+    expect(await server.value == 1)
+    expect(log.requests.allSatisfy { $0.connection == 0 } && log.requests.count == 3)
+}
+
+/// A kept connection of a kind that cannot be asked whether it is closed is
+/// read as it waits: once the server has closed it, or said what nobody
+/// asked for, a request that may not be sent twice goes on another. What
+/// tells the test that the read is over does so just before the client has
+/// it, so a request that came between is no failure, unless each does.
+@test(arguments: ["closed", "unasked for"], timeout: .seconds(60))
+fn aConnectionOfTheProgramsThatIsOverTakesNoMoreRequests(_ how: String) async throws {
+    for _ in 0..<20 {
+        if await goesOnAnother(how) {
+            return
+        }
+    }
+
+    fail("it goes on the connection that is over")
+}
+
+fn goesOnAnother(_ how: String) async -> Bool {
+    let accepted = Channel<InMemory>()
+    let read = Channel<Bool>()
+    let connections = directHandler {
+        $0.connect = HttpConnector { (_, _) in
+            let (up, down) = (Channel<U8[]>(), Channel<U8[]>())
+            accepted.trySend(InMemory(up, down))
+            return Noting(InMemory(down, up), read)
+        }
+    }
+
+    let client = HttpClient(connections)
+    var ends: InMemory[] = []
+    for i in 0..<2 {
+        let server = Task.spawn { () -> InMemory? in
+            guard let end = await accepted.receive() else {
+                return none
+            }
+
+            _ = try? await Http1Reader(end).readRequestHead()
+            try? await end.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".utf8Bytes())
+            return end
+        }
+
+        let answer = try? await client.post("http://service.test/", body: HttpBody(text: "")).body.text()
+        if i == 1 {
+            accepted.close()
+            _ = await server.value
+            connections.closeConnections()
+            return answer == "ok"
+        }
+
+        let end = await server.value!
+        ends.append(end)
+        // The response's read, and then that of the idle connection.
+        _ = await read.receive()
+        if how == "closed" {
+            end.close()
+        } else {
+            try? await end.write([0x48])
+        }
+
+        _ = await read.receive()
+    }
+
+    return false
+}
+
+/// A stream that tells of each read that is over.
+@immutable
+final class Noting: AsyncDuplex {
+    let inner: InMemory
+    let read: Channel<Bool>
+
+    init(_ inner: InMemory, _ read: Channel<Bool>) {
+        self.inner = inner
+        self.read = read
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        let bytes = try await inner.read(upTo: count)
+        read.trySend(true)
+        return bytes
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        try await inner.write(bytes)
+    }
+
+    fn close() {
+        inner.close()
+    }
+}
+
+/// It is given where the connection would have gone, and what it throws is
+/// the request's.
+@test
+fn theProgramIsToldWhereToConnect() async throws {
+    let told = Mutex<String[]>([])
+    let connect = HttpConnector { (host, port) in
+        told.withLock { $0.append("\(host) \(port)") }
+        throw .ConnectionRefused(address: "nowhere")
+    }
+
+    for url in ["http://service.test/", "https://service.test/", "http://[::1]:81/"] {
+        let connections = directHandler { $0.connect = connect }
+        await expectThrows(saying: "'nowhere' refused the connection") { _ = try await HttpClient(connections).get(url) }
+    }
+
+    let elsewhere = directHandler {
+        $0.connect = connect
+        $0.connectTo = SocketAddress(.v4Loopback, port: 9)
+    }
+
+    await expectThrows(saying: "'nowhere' refused the connection") { _ = try await HttpClient(elsewhere).get("http://service.test/") }
+    expect(told.withLock { $0 } == ["service.test 80", "service.test 443", "::1 81", "127.0.0.1 9"])
+}
+
+/// One that does not end is given up at the time a connection may take.
+@test(timeout: .seconds(60))
+fn aConnectionOfTheProgramsHasItsTime() async {
+    let canceled = Promise<Bool, Never>()
+    let connections = directHandler {
+        $0.connectTimeout = .milliseconds(20)
+        $0.connect = HttpConnector { (_, _) in
+            _ = await Oneshot<Bool>().receive()
+            canceled.succeed(Task.isCanceled)
+            throw .Canceled
+        }
+    }
+
+    let failure = await expectThrows(HttpError.self) { _ = try await HttpClient(connections).get("http://service.test/") }
+    expect(failure?.description() == HttpError.Io(.TimedOut).description())
+    expect(await canceled.value())
+}
+
+/// Nothing tells what address it connects to, so a request to global ones
+/// alone is refused; a proxy given is connected to without it, and one the
+/// environment names is not used.
+@test
+fn aProxyDoesNotGoOverTheProgramsConnection() async throws {
+    let asked = Atomic(0)
+    let connect = HttpConnector { (_, _) in
+        asked.add(1)
+        throw .ConnectionRefused(address: "the program's")
+    }
+
+    let bare = directHandler { $0.connect = connect }
+    var global = HttpRequest(.get, try! Url.parse("http://service.test/"))
+    global.onlyGlobalAddresses = true
+    let refused = await expectThrows(HttpError.self) { _ = try await HttpClient(bare).send(global) }
+    if let error = refused, case .AddressRefused(_) = error { } else {
+        fail("\(refused?.description() ?? "none")")
+    }
+
+    let proxy = listen()
+    let server = Task.spawn { await serve(proxy) { request in Reply(.ok, text: request.head.target) } }
+    let through = directHandler {
+        $0.connect = connect
+        $0.proxy = HttpProxy(try! Url.parse("http://127.0.0.1:\(proxy.port)"))
+    }
+
+    expect(try await HttpClient(through).getText("http://service.test/x") == "http://service.test/x")
+    expect(asked.load() == 0)
+    through.closeConnections()
+    unsafe {
+        Environment.set("http_proxy", "http://127.0.0.1:\(proxy.port)")
+    }
+
+    defer {
+        unsafe {
+            Environment.remove("http_proxy")
+        }
+    }
+
+    let named = directHandler {
+        $0.useEnvironmentProxy = true
+        $0.connect = connect
+    }
+
+    await expectThrows(saying: "'the program's' refused the connection") { _ = try await HttpClient(named).get("http://service.test/") }
+    proxy.close()
+    _ = await server.value
+}

@@ -1,0 +1,263 @@
+module Sable.Net.Http
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+
+/// What a connection to a server goes over, under any TLS: TCP, a Unix
+/// domain socket, or what the program connected
+/// (`HttpConnectionOptions.connect`).
+union RawStream: AsyncReader, AsyncWriter {
+    Tcp(TcpStream)
+    Unix(UnixStream)
+    Given(GivenStream)
+
+    /// What the program connected: a socket of the system's as those made
+    /// here are.
+    static fn of(_ stream: any AsyncDuplex) -> RawStream {
+        if let tcp = stream as? TcpStream {
+            return .Tcp(tcp)
+        }
+
+        if let unix = stream as? UnixStream {
+            return .Unix(unix)
+        }
+
+        return .Given(GivenStream(stream))
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        match self {
+            case .Tcp(let stream)   => return try await stream.read(upTo: count)
+            case .Unix(let stream)  => return try await stream.read(upTo: count)
+            case .Given(let stream) => return try await stream.read(upTo: count)
+        }
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        match self {
+            case .Tcp(let stream)   => return try await stream.read(into: &bytes)
+            case .Unix(let stream)  => return try await stream.read(into: &bytes)
+            case .Given(let stream) => return try await stream.read(into: &bytes)
+        }
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        match self {
+            case .Tcp(let stream)   => try await stream.write(bytes)
+            case .Unix(let stream)  => try await stream.write(bytes)
+            case .Given(let stream) => try await stream.stream.write(bytes)
+        }
+    }
+
+    /// As `write`, but one canceled as it waits leaves what has not gone in
+    /// 'unsent', for `writeLeft`.
+    fn write(_ bytes: U8[:], unsent: inout U8[]) async throws(IoError) {
+        match self {
+            case .Tcp(let stream)   => try await stream.write(bytes, unsent: &unsent)
+            case .Unix(let stream)  => try await stream.write(bytes, unsent: &unsent)
+            case .Given(let stream) => try await stream.write(bytes, unsent: &unsent)
+        }
+    }
+
+    /// What a canceled `write` left sent, before anything else is.
+    fn writeLeft(_ unsent: U8[]) async throws(IoError) {
+        if case .Given(let stream) = self {
+            try await stream.finishWrite()
+        } else {
+            try await write(unsent)
+        }
+    }
+
+    /// What the system takes of the bytes without waiting: nothing, of a
+    /// stream that is not the system's.
+    fn writeAtOnce(_ bytes: U8[:]) {
+        match self {
+            case .Tcp(let stream)  => stream.writeAtOnce(bytes)
+            case .Unix(let stream) => stream.writeAtOnce(bytes)
+            case .Given(_)         => { }
+        }
+    }
+
+    /// Nothing is to come until the next request: a stream that cannot tell
+    /// without waiting is read from now on, for `isQuiet`.
+    fn becomeIdle() {
+        if case .Given(let stream) = self {
+            stream.readAhead()
+        }
+    }
+
+    /// Whether it is open with nothing waiting to be read, told without
+    /// waiting.
+    var isQuiet: Bool {
+        get {
+            return match self {
+                case .Tcp(let stream)   => stream.isQuiet()
+                case .Unix(let stream)  => stream.isQuiet()
+                case .Given(let stream) => stream.isQuiet
+            }
+        }
+    }
+
+    fn close() {
+        match self {
+            case .Tcp(let stream)   => stream.close()
+            case .Unix(let stream)  => stream.close()
+            case .Given(let stream) => stream.stream.close()
+        }
+    }
+}
+
+/// What a read ahead of a stream came to.
+struct ReadAhead {
+    /// Told once the read is over; none where there is none.
+    var ended: Oneshot<Bool>? = none
+
+    /// What it read, or why it did not, until a read takes it.
+    var bytes: U8[]? = none
+    var error: IoError? = none
+
+    /// A canceled write that goes on: told why it failed, if it did.
+    var writing: Oneshot<IoError?>? = none
+}
+
+/// A stream of the program's own, of which only what `AsyncDuplex` says is
+/// known. So a connection kept for the next request is read ahead of it, to
+/// find out whether the server has closed it, as .NET does; and a write that
+/// other requests' follow goes on where the one who asked for it is canceled.
+@immutable
+final class GivenStream {
+    let stream: any AsyncDuplex
+    let ahead: Mutex<ReadAhead> = Mutex(ReadAhead())
+
+    init(_ stream: any AsyncDuplex) {
+        self.stream = stream
+    }
+
+    var isQuiet: Bool => ahead.withLock { $0.bytes == none && $0.error == none }
+
+    /// A read begun, unless there is one, whose bytes the next has.
+    fn readAhead() {
+        let ended = Oneshot<Bool>()
+        let isNew = ahead.withLock { all in
+            if all.ended != none || all.bytes != none || all.error != none {
+                return false
+            }
+
+            all.ended = ended
+            return true
+        }
+
+        if !isNew {
+            return
+        }
+
+        let given = self
+        _ = Task.detached {
+            do {
+                let bytes = try await given.stream.read(upTo: 4096)
+                given.ahead.withLock { $0.bytes = bytes }
+            } catch {
+                given.ahead.withLock { $0.error = error }
+            }
+
+            ended.send(true)
+        }
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        if let bytes = try await takeAhead(count) {
+            return bytes
+        }
+
+        return try await stream.read(upTo: count)
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if bytes.isEmpty {
+            return 0
+        }
+
+        if let read = try await takeAhead(bytes.count) {
+            bytes[0..<read.count] = read
+            return read.count
+        }
+
+        return try await stream.read(into: &bytes)
+    }
+
+    /// Up to so many of the bytes read ahead, once there are any; none where
+    /// nothing was read ahead.
+    fn takeAhead(_ count: Int) async throws(IoError) -> U8[]? {
+        if let ended = ahead.withLock({ $0.ended }) {
+            if await ended.receive() == none {
+                throw .Canceled
+            }
+
+            ahead.withLock { $0.ended = none }
+        }
+
+        return try ahead.withLock { all throws(IoError) in
+            if let error = all.error {
+                throw error
+            }
+
+            guard let bytes = all.bytes else {
+                return none
+            }
+
+            if bytes.count <= count {
+                all.bytes = none
+                return bytes
+            }
+
+            all.bytes = bytes[count...].toArray()
+            return bytes[0..<count].toArray()
+        }
+    }
+
+    /// Written by a task that is not canceled with this one: canceled, this
+    /// one waits no longer, and 'unsent' has bytes for `finishWrite` to wait
+    /// for.
+    fn write(_ bytes: U8[:], unsent: inout U8[]) async throws(IoError) {
+        if bytes.isEmpty {
+            return
+        }
+
+        let all = bytes.toArray()
+        let written = Oneshot<IoError?>()
+        ahead.withLock { $0.writing = written }
+        let given = self
+        _ = Task.detached {
+            do {
+                try await given.stream.write(all)
+                written.send(none)
+            } catch {
+                written.send(error)
+            }
+        }
+
+        guard let result = await written.receive() else {
+            unsent = all
+            throw .Canceled
+        }
+
+        ahead.withLock { $0.writing = none }
+        if let error = result {
+            throw error
+        }
+    }
+
+    /// Waits for a canceled write to be over.
+    fn finishWrite() async throws(IoError) {
+        guard let written = ahead.withLock({ $0.writing }) else {
+            return
+        }
+
+        let result = await written.receive()
+        ahead.withLock { $0.writing = none }
+        if let ended = result, let error = ended {
+            throw error
+        }
+    }
+}

@@ -18,21 +18,22 @@ final class TunneledTls {
     }
 }
 
-/// A connection to a server: TCP, and TLS over it for https; or to a proxy
+/// A connection to a server: TCP, or what the program gives in its place,
+/// and TLS over it for https; or to a proxy
 /// of an https URL, with the server's TLS inside the proxy's for https.
 final class Transport: AsyncReader, AsyncWriter {
-    let tcp: TcpStream
-    let tls: TlsStream<TcpStream>?
+    let raw: RawStream
+    let tls: TlsStream<RawStream>?
     let tunneled: TunneledTls?
 
-    init(_ tcp: TcpStream, _ tls: TlsStream<TcpStream>?) {
-        self.tcp = tcp
+    init(_ raw: RawStream, _ tls: TlsStream<RawStream>?) {
+        self.raw = raw
         self.tls = tls
         tunneled = none
     }
 
     init(_ inside: TunneledTls) {
-        tcp = inside.proxy.tcp
+        raw = inside.proxy.raw
         tls = none
         tunneled = inside
     }
@@ -57,7 +58,7 @@ final class Transport: AsyncReader, AsyncWriter {
             return try await inside.tls.read(upTo: count)
         }
 
-        return try await tcp.read(upTo: count)
+        return try await raw.read(upTo: count)
     }
 
     fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
@@ -69,7 +70,7 @@ final class Transport: AsyncReader, AsyncWriter {
             return try await inside.tls.read(into: &bytes)
         }
 
-        return try await tcp.read(into: &bytes)
+        return try await raw.read(into: &bytes)
     }
 
     fn write(_ bytes: U8[:]) async throws(IoError) {
@@ -78,7 +79,7 @@ final class Transport: AsyncReader, AsyncWriter {
         } else if let inside = tunneled {
             try await inside.tls.write(bytes)
         } else {
-            try await tcp.write(bytes)
+            try await raw.write(bytes)
         }
     }
 
@@ -106,8 +107,13 @@ final class Transport: AsyncReader, AsyncWriter {
                 return inside.tls.isQuiet && inside.proxy.isQuiet
             }
 
-            return tcp.isQuiet()
+            return raw.isQuiet
         }
+    }
+
+    /// Nothing is to come until the next request: what `isQuiet` tells of.
+    fn becomeIdle() {
+        raw.becomeIdle()
     }
 
     /// As `send`, but one canceled as it waits leaves what has not gone in
@@ -128,11 +134,11 @@ final class Transport: AsyncReader, AsyncWriter {
             try await inside.tls.beginSending(bytes)
             try await sendSealed(inside.tls, to: inside.proxy, unsent: &unsent)
         } else {
-            try await tcp.write(bytes, unsent: &unsent)
+            try await raw.write(bytes, unsent: &unsent)
         }
     }
 
-    /// TLS's records sent, to the proxy's connection or by TCP, until there
+    /// TLS's records sent, to the proxy's connection or by the socket, until there
     /// are none, or until a write throws: one that is canceled keeps others
     /// from sending, as `finish` will.
     fn sendSealed<S: AsyncReader & AsyncWriter>(_ secure: TlsStream<S>, to proxy: Transport?, unsent: inout U8[]) async throws(IoError) {
@@ -146,7 +152,7 @@ final class Transport: AsyncReader, AsyncWriter {
                 if let under = proxy {
                     try await under.write(sealed, unsent: &unsent)
                 } else {
-                    try await tcp.write(sealed, unsent: &unsent)
+                    try await raw.write(sealed, unsent: &unsent)
                 }
             } catch {
                 if unsent.isEmpty {
@@ -175,7 +181,7 @@ final class Transport: AsyncReader, AsyncWriter {
         var left: U8[] = []
         if let secure = tls {
             do {
-                try await tcp.write(unsent)
+                try await raw.writeLeft(unsent)
             } catch {
                 secure.endSending(after: error)
                 throw error
@@ -192,19 +198,19 @@ final class Transport: AsyncReader, AsyncWriter {
 
             try await sendSealed(inside.tls, to: inside.proxy, unsent: &left)
         } else {
-            try await tcp.write(unsent)
+            try await raw.writeLeft(unsent)
         }
     }
 
     /// Closed, TLS's close_notify sent first where that needs no waiting.
     fn close() {
         if let secure = tls {
-            tcp.writeAtOnce(secure.closeNotify())
+            raw.writeAtOnce(secure.closeNotify())
         } else if let inside = tunneled, let secure = inside.proxy.tls {
-            tcp.writeAtOnce(secure.closeNotify(after: inside.tls.closeNotify()))
+            raw.writeAtOnce(secure.closeNotify(after: inside.tls.closeNotify()))
         }
 
-        tcp.close()
+        raw.close()
     }
 }
 
@@ -734,6 +740,7 @@ final class ConnectionPool {
         }
 
         connection.idleSince = at
+        connection.transport.becomeIdle()
         let kept = state.withLock { all in
             if connection.closings != all.closings {
                 return false

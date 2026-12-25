@@ -12,26 +12,26 @@ import Sable.Text
 struct Socks {
     /// A tunnel to the host's port opened through the proxy, on the
     /// connection made to it.
-    static fn connect(_ tcp: TcpStream, _ proxy: HttpProxy, host: String, port: Int) async throws(HttpError) {
+    static fn connect(_ stream: RawStream, _ proxy: HttpProxy, host: String, port: Int) async throws(HttpError) {
         let scheme = proxy.url.scheme.asciiLowercased()
         do {
             if scheme == "socks4" || scheme == "socks4a" {
-                try await Socks.connect4(tcp, proxy, host: host, port: port, remote: scheme == "socks4a")
+                try await Socks.connect4(stream, proxy, host: host, port: port, remote: scheme == "socks4a")
             } else {
-                try await Socks.connect5(tcp, proxy, host: host, port: port, remote: scheme != "socks5")
+                try await Socks.connect5(stream, proxy, host: host, port: port, remote: scheme != "socks5")
             }
         } catch {
-            tcp.close()
+            stream.close()
             throw error
         }
     }
 
-    static fn connect5(_ tcp: TcpStream, _ proxy: HttpProxy, host: String, port: Int, remote: Bool) async throws(HttpError) {
+    static fn connect5(_ stream: RawStream, _ proxy: HttpProxy, host: String, port: Int, remote: Bool) async throws(HttpError) {
         let user = PercentEncoding.decodeText(proxy.url.username)
         let password = PercentEncoding.decodeText(proxy.url.password)
         let authenticates = !user.isEmpty
-        try await Socks.send(tcp, authenticates ? [5, 2, 0, 2] : [5, 1, 0])
-        let chosen = try await Socks.read(tcp, 2)
+        try await Socks.send(stream, authenticates ? [5, 2, 0, 2] : [5, 1, 0])
+        let chosen = try await Socks.read(stream, 2)
         if chosen[0] != 5 {
             throw .Proxy("it does not speak SOCKS5")
         }
@@ -47,8 +47,8 @@ struct Socks {
             bytes.append(contentsOf: name)
             bytes.append(U8(secret.count))
             bytes.append(contentsOf: secret)
-            try await Socks.send(tcp, bytes)
-            let status = try await Socks.read(tcp, 2)
+            try await Socks.send(stream, bytes)
+            let status = try await Socks.read(stream, 2)
             if status[1] != 0 {
                 throw .Proxy("it refused the user and password")
             }
@@ -74,8 +74,8 @@ struct Socks {
 
         request.append(U8(port >> 8))
         request.append(U8(port & 0xFF))
-        try await Socks.send(tcp, request)
-        let reply = try await Socks.read(tcp, 4)
+        try await Socks.send(stream, request)
+        let reply = try await Socks.read(stream, 4)
         if reply[0] != 5 {
             throw .Proxy("it does not speak SOCKS5")
         }
@@ -88,7 +88,7 @@ struct Socks {
         let rest = match reply[3] {
             case 1  => 4 + 2
             case 4  => 16 + 2
-            case 3  => Int((try await Socks.read(tcp, 1))[0]) + 2
+            case 3  => Int((try await Socks.read(stream, 1))[0]) + 2
             default => -1
         }
 
@@ -96,10 +96,10 @@ struct Socks {
             throw .Proxy("its reply has an address of type \(reply[3])")
         }
 
-        _ = try await Socks.read(tcp, rest)
+        _ = try await Socks.read(stream, rest)
     }
 
-    static fn connect4(_ tcp: TcpStream, _ proxy: HttpProxy, host: String, port: Int, remote: Bool) async throws(HttpError) {
+    static fn connect4(_ stream: RawStream, _ proxy: HttpProxy, host: String, port: Int, remote: Bool) async throws(HttpError) {
         var request = [4, 1, U8(port >> 8), U8(port & 0xFF)]
         var name: U8[]? = none
         if let literal = try? IpAddress.parse(host) {
@@ -123,8 +123,8 @@ struct Socks {
             request.append(0)
         }
 
-        try await Socks.send(tcp, request)
-        let reply = try await Socks.read(tcp, 8)
+        try await Socks.send(stream, request)
+        let reply = try await Socks.read(stream, 8)
         if reply[1] != 0x5A {
             throw .Proxy("it refused the connection (\(reply[1]))")
         }
@@ -154,21 +154,21 @@ struct Socks {
         }
     }
 
-    static fn send(_ tcp: TcpStream, _ bytes: U8[:]) async throws(HttpError) {
+    static fn send(_ stream: RawStream, _ bytes: U8[:]) async throws(HttpError) {
         do {
-            try await tcp.write(bytes)
+            try await stream.write(bytes)
         } catch {
             throw .of(error)
         }
     }
 
     /// Exactly so many bytes of the proxy's.
-    static fn read(_ tcp: TcpStream, _ count: Int) async throws(HttpError) -> U8[] {
+    static fn read(_ stream: RawStream, _ count: Int) async throws(HttpError) -> U8[] {
         var bytes: U8[] = []
         while bytes.count < count {
             var got: U8[] = []
             do {
-                got = try await tcp.read(upTo: count - bytes.count)
+                got = try await stream.read(upTo: count - bytes.count)
             } catch {
                 throw .of(error)
             }

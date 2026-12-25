@@ -401,10 +401,11 @@ public final class HttpClientHandler: HttpHandler {
     }
 
     /// The proxy a request to the URL goes through, if any: none of the
-    /// environment's to the address of `connectTo`, which the program names.
+    /// environment's to the address of `connectTo`, or by `connect`, which
+    /// the program names.
     fn proxyFor(_ url: Url) -> HttpProxy? {
         var proxy = options.proxy
-        if proxy == none && options.useEnvironmentProxy && options.connectTo == none {
+        if proxy == none && options.useEnvironmentProxy && options.connectTo == none && options.connect == none {
             proxy = HttpProxy.fromEnvironment(scheme: url.scheme)
         }
 
@@ -436,9 +437,10 @@ public final class HttpClientHandler: HttpHandler {
         // HTTP/3 where the request asks for it: over QUIC, which no proxy
         // carries, and under TLS, so for https alone.
         // HTTP/3 also where the origin's Alt-Svc offered it and the request
-        // may go higher than it asks.
+        // may go higher than it asks. Not where the program connects itself,
+        // unless HTTP/3 alone will do.
         let needsHttp3 = request.version >= .Http3 && request.versionPolicy != .OrLower
-        let mayBeHttp3 = options.allowHttp3 && request.isSecure && proxy == none && !request.onlyGlobalAddresses
+        let mayBeHttp3 = options.allowHttp3 && request.isSecure && proxy == none && !request.onlyGlobalAddresses && (needsHttp3 || options.connect == none)
         if needsHttp3 && !mayBeHttp3 {
             throw .VersionUnavailable(.Http3)
         }
@@ -781,7 +783,11 @@ public final class HttpClientHandler: HttpHandler {
         let host = HttpClientHandler.bare(url.hostname)
 
         let port = url.effectivePort ?? (secure ? 443 : 80)
-        var tcp: TcpStream? = none
+        var made: RawStream? = none
+        if onlyGlobal && proxy == none && options.connect != none {
+            throw .AddressRefused("\(url.hostname) is connected to by the program, which alone knows its address")
+        }
+
         if onlyGlobal && proxy != none {
             throw .AddressRefused("\(url.hostname) is reached through a proxy, which asks for its address itself")
         }
@@ -792,21 +798,26 @@ public final class HttpClientHandler: HttpHandler {
 
         do {
             if onlyGlobal {
-                tcp = try await connectGlobally(host, port, timing)
+                if let tcp = try await connectGlobally(host, port, timing) {
+                    made = .Tcp(tcp)
+                }
             } else if let through = proxy {
                 let proxyHost = HttpClientHandler.bare(through.url.hostname)
 
-                tcp = try await dial(proxyHost, through.url.effectivePort ?? (through.isSocks ? 1080 : 80), timing)
+                made = .Tcp(try await dial(proxyHost, through.url.effectivePort ?? (through.isSocks ? 1080 : 80), timing))
+            } else if let connect = options.connect {
+                let address = options.connectTo
+                made = .of(try await connect.make(address != none ? "\(address!.ip)" : host, address?.port ?? port))
             } else if let address = options.connectTo {
-                tcp = try await .connect(address)
+                made = .Tcp(try await TcpStream.connect(address))
             } else {
-                tcp = try await dial(host, port, timing)
+                made = .Tcp(try await dial(host, port, timing))
             }
         } catch {
             throw .of(error)
         }
 
-        guard let stream = tcp else {
+        guard let stream = made else {
             throw .AddressRefused("\(url.hostname) has no address that is global")
         }
 
@@ -856,7 +867,7 @@ public final class HttpClientHandler: HttpHandler {
 
     /// The connection to a proxy of an https URL under TLS, checked against
     /// the proxy's own name.
-    fn secureProxy(_ tcp: TcpStream, _ host: String) async throws(HttpError) -> Transport {
+    fn secureProxy(_ stream: RawStream, _ host: String) async throws(HttpError) -> Transport {
         var tls = options.tls
         if let own = options.proxyTls {
             tls = own
@@ -868,9 +879,9 @@ public final class HttpClientHandler: HttpHandler {
 
         tls.applicationProtocols = ["http/1.1"]
         do {
-            return Transport(tcp, try await TlsStream.connect(tcp, host: host, options: tls))
+            return Transport(stream, try await TlsStream.connect(stream, host: host, options: tls))
         } catch {
-            tcp.close()
+            stream.close()
             throw .Proxy("TLS to it failed: \(error.description())")
         }
     }

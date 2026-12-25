@@ -1315,3 +1315,53 @@ fn aLeaseIsHeldWhileAWebSocketsHandlerRuns() async throws {
 
     expect(status == .ok)
 }
+
+@test
+fn aKeptPageIsAnswered304ToWhoHasIt() async throws {
+    let clock = TestClock()
+    let app = WebApplication()
+    app.use(OutputCacheMiddleware(clock: clock))
+    app.get("/page") { () in
+        var response = TypedResults.text("0123456789")
+        for (name, value) in [
+            ("ETag", "\"v1\""), ("Last-Modified", "Wed, 01 Jan 2020 00:00:00 GMT"), ("Cache-Control", "public, max-age=60"), ("Content-Language", "en"), ("X-Own", "a"),
+        ] {
+            response.headers.add(name, value)
+        }
+
+        return response
+    }.cacheOutput()
+
+    // Neither validator, and an age of its own.
+    app.get("/plain") { () in
+        var response = TypedResults.text("plain")
+        response.headers.add("Age", "100")
+        return response
+    }.cacheOutput()
+
+    for target in ["/page", "/plain"] {
+        expect((await call(app, .get, target)).headers["X-Cache"] == none)
+    }
+
+    await clock.advance(by: .milliseconds(7900))
+    for (name, value, status) in [
+        ("If-None-Match", "\"v1\"", 304), ("If-None-Match", "\"v0\", W/\"v1\"", 304), ("If-None-Match", "*", 304), ("If-None-Match", "\"v2\"", 200),
+        ("If-Modified-Since", "Wed, 01 Jan 2020 00:00:00 GMT", 304), ("If-Modified-Since", "Tue, 31 Dec 2019 23:59:59 GMT", 200), ("If-Modified-Since", "x", 200),
+        ("X-Other", "\"v1\"", 200),
+    ] {
+        for method in [HttpMethod.get, .head] {
+            let hit = await call(app, method, "/page", [HttpField(name, value)])
+            expect(hit.status.code == status && hit.headers["X-Cache"] == "HIT", "\(name): \(value)")
+            expect(hit.headers.values(for: "Age") == ["7"] && hit.headers["ETag"] == "\"v1\"" && hit.headers["Cache-Control"] == "public, max-age=60")
+            expect(hit.headers["X-Own"] == "a" && (hit.headers["Content-Type"] == none) == (status == 304))
+            expect(hit.headers["Content-Language"] == (status == 304 ? none : "en"))
+            expect(try await hit.body.text() == (status == 304 ? "" : "0123456789"))
+        }
+    }
+
+    // The tag is asked for before the date.
+    let both = [HttpField("If-None-Match", "\"v2\""), HttpField("If-Modified-Since", "Wed, 01 Jan 2020 00:00:00 GMT")]
+    expect((await call(app, .get, "/page", both)).status == .ok)
+    let plain = await call(app, .get, "/plain", [HttpField("If-None-Match", "\"v1\""), HttpField("If-Modified-Since", "Wed, 01 Jan 2020 00:00:00 GMT")])
+    expect(plain.status == .ok && plain.headers.values(for: "Age") == ["107"])
+}

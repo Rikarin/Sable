@@ -42,9 +42,35 @@ struct CachedResponse: Sendable {
     var body: U8[]
     var contentType: String?
 
+    /// When it was kept, by the middleware's clock.
+    var at: Duration
+
     /// What the index knows it by, and its tags.
     var id: Int = 0
     var tags: String[] = []
+
+    /// The response to a request it is kept for: 304 where the request says
+    /// that the client has it (RFC 9110 §13.1), with the fields of its 200
+    /// but those of a body.
+    fn response(to request: HttpServerRequest, now: Duration) -> HttpResponse {
+        var all = headers
+        // How old it was as it was kept, if that was said, is part of it
+        // (RFC 9111 §5.1).
+        let before = headers["Age"].flatMap { try? Int.parse($0) } ?? 0
+        all.set("Age", "\((now - at).totalSeconds + before)")
+        all.add("X-Cache", "HIT")
+        if FileResponder.isUnchanged(request, etag: headers["ETag"], lastModified: FileResponder.date(headers["Last-Modified"])) {
+            for name in ["Content-Type", "Content-Length", "Content-Encoding", "Content-Language", "Content-Range"] {
+                all.remove(name)
+            }
+
+            return HttpResponse(.notModified, headers: all)
+        }
+
+        // To a HEAD too: the server sends it no body, and says how long the
+        // one of the GET is.
+        return HttpResponse(status, headers: all, body: HttpBody(bytes: body, contentType: contentType))
+    }
 
     /// The bytes it takes under the key: its body's, its header fields' and
     /// the key's.
@@ -166,7 +192,10 @@ final class KeptIndex {
 /// `context.responseHeaders`, nor one whose `Vary` names a field the policy
 /// does not vary by (`varyByHeader`), and nothing kept unless the endpoint
 /// (or `basePolicy`) asks. What a middleware outside this one put in
-/// `context.responseHeaders` is its own request's, and is not kept. Kept
+/// `context.responseHeaders` is its own request's, and is not kept. A kept
+/// response says its `Age`, and is answered 304 where the request's
+/// `If-None-Match` or `If-Modified-Since` is met by its `ETag` or
+/// `Last-Modified`. Kept
 /// responses hold their bodies whole, up to `maximumBodyLength`, and take
 /// no more than `maximumSize` together: anyone can ask for a page by as many
 /// queries as they like.
@@ -202,6 +231,7 @@ public final class OutputCacheMiddleware: Middleware {
     public let maximumSize: Int
     let entries: MemoryCache<String, CachedResponse>
     let index: KeptIndex
+    let clock: WebClock
 
     /// The middleware of the policies, which keeps no more responses than
     /// the capacity, and as many bytes as it is told, by the clock's time.
@@ -213,6 +243,7 @@ public final class OutputCacheMiddleware: Middleware {
         self.basePolicy = basePolicy
         self.maximumBodyLength = maximumBodyLength
         self.maximumSize = maximumSize
+        self.clock = WebClock(clock)
         let index = KeptIndex(maximumSize: maximumSize)
         self.index = index
         entries = MemoryCache(capacity: capacity, clock: clock, name: "output-cache", onEvicted: { _, kept, _ in
@@ -353,11 +384,7 @@ public final class OutputCacheMiddleware: Middleware {
         let request = context.request
         let key = OutputCacheMiddleware.key(request, policy)
         if let kept = entries.get(key) {
-            var headers = kept.headers
-            headers.add("X-Cache", "HIT")
-            // To a HEAD too: the server sends it no body, and says how long
-            // the one of the GET is.
-            return HttpResponse(kept.status, headers: headers, body: HttpBody(bytes: kept.body, contentType: kept.contentType))
+            return kept.response(to: request, now: clock.now())
         }
 
         // What a middleware outside this one gave the response, which it
@@ -391,7 +418,7 @@ public final class OutputCacheMiddleware: Middleware {
         }
 
         let bytes = try await response.body.bytes(limit: maximumBodyLength)
-        var kept = CachedResponse(status: response.status, headers: headers, body: bytes, contentType: response.body.contentType)
+        var kept = CachedResponse(status: response.status, headers: headers, body: bytes, contentType: response.body.contentType, at: clock.now())
         let size = kept.size(under: key)
         if size <= maximumSize {
             // Known before it is kept, so that it cannot leave the cache

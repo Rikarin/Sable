@@ -216,6 +216,9 @@ final class XsdAutomaton {
     var accept: Int = 0
     var all: XsdParticle? = none
 
+    // Whether the `all` may be left out, all of it.
+    var isOptional: Bool = false
+
     fn state() throws(XmlSchemaError) -> Int {
         if targets.count >= 100000 {
             throw XmlSchemaError("a content model of more states than 100000")
@@ -235,20 +238,18 @@ final class XsdAutomaton {
     static fn of(_ particle: XsdParticle?) throws(XmlSchemaError) -> XsdAutomaton {
         let made = XsdAutomaton()
         if let particle = particle {
-            if particle.group == 3 {
-                made.all = particle
-                return made
-            }
-
-            // A group that holds nothing but one in it is that one, once:
-            // an `all` may be so.
+            // A group that holds nothing but one in it is that one: an `all`
+            // may be so.
             var only = particle
-            while only.group == 1 && only.particles.count == 1 && only.min == 1 && only.max == 1 {
+            var isOptional = only.min == 0
+            while only.group == 1 && only.particles.count == 1 && only.max == 1 {
                 only = only.particles[0]
+                isOptional = isOptional || only.min == 0
             }
 
-            if only.group == 3 {
+            if only.group == 3 && only.max == 1 {
                 made.all = only
+                made.isOptional = isOptional
                 return made
             }
 
@@ -1077,8 +1078,24 @@ final class XsdLoader {
             made.particles = [try group(key)]
         } else if kind == "sequence" || kind == "choice" || kind == "all" {
             made.group = kind == "sequence" ? 1 : kind == "choice" ? 2 : 3
+            if kind == "all" && (made.min > 1 || made.max > 1 || made.max < 0) {
+                throw fail("an <xs:all> may be there once at most")
+            }
+
             for child in xsChildren(definition) {
-                made.particles.append(try particle(child, document))
+                if kind == "all" && child.localName != "element" {
+                    throw fail("<xs:\(child.localName)> in an <xs:all>, which holds only elements")
+                }
+
+                let each = try particle(child, document)
+                if kind == "all" && (each.max > 1 || each.max < 0) {
+                    throw fail("the element \(each.element!.name) of an <xs:all> may be there once at most")
+                }
+
+                // An element that is there no times is none of an `all`'s.
+                if kind != "all" || each.max > 0 {
+                    made.particles.append(each)
+                }
             }
         } else {
             throw fail("<xs:\(kind)> where a particle is")

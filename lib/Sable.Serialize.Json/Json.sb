@@ -2,6 +2,7 @@ module Sable.Serialize.Json
 
 import Sable.IO
 import Sable.Serialize
+import Sable.Text
 
 // Not here, by decision (#606), of what .NET's JsonSerializer has:
 // - Numbers written as strings (JsonNumberHandling). The JSON a type is
@@ -21,24 +22,89 @@ import Sable.Serialize
 /// ```sable
 /// let numbers: Int[] = [1, 2, 3]
 /// assert(try! Json.encode(numbers) == "[1,2,3]")
-/// assert(try! Json.encode(numbers, indent: 2) == "[\n  1,\n  2,\n  3\n]")
+/// assert(try! Json.encode(numbers, options: pretty(2)) == "[\n  1,\n  2,\n  3\n]")
 /// assert(try! Json.decode(Int[].self, from: " [4, 5] ").count == 2)
 /// ```
 public struct Json {
-    /// The value as JSON: compact, or indented by that many spaces.
-    public static fn encode<T: Serializable>(_ value: T, indent: Int = 0) throws(SerializeError) -> String {
-        let encoder = JsonEncoder(indent: indent, reusing: takeJsonScratch())
+    /// The value as JSON: compact, or as the options say.
+    ///
+    /// ```sable
+    /// let counts = ["b": 1]
+    /// assert(try! Json.encode(counts, options: PrintOptions(spaced: true)) == "{\"b\": 1}")
+    /// assert(try! Json.encode("</script>", options: PrintOptions(encoder: TextEncoder(.JavaScript))) == "\"\\u003C/script\\u003E\"")
+    /// ```
+    public static fn encode<T: Serializable>(_ value: T, options: PrintOptions = compact()) throws(SerializeError) -> String {
+        let encoder = JsonEncoder(options: options, reusing: takeJsonScratch())
         try value.encode(to: encoder)
         let text = encoder.text()
         keepJsonScratch(encoder.writer.takeBytes())
         return text
     }
 
-    /// The value as JSON, UTF-8.
-    public static fn encodeBytes<T: Serializable>(_ value: T) throws(SerializeError) -> U8[] {
-        let encoder = JsonEncoder()
+    /// The value as JSON, UTF-8: compact, or as the options say.
+    public static fn encodeBytes<T: Serializable>(_ value: T, options: PrintOptions = compact()) throws(SerializeError) -> U8[] {
+        let encoder = JsonEncoder(options: options)
         try value.encode(to: encoder)
         return encoder.writer.takeBytes()
+    }
+
+    /// The value written to the sink as JSON, which is not itself flushed.
+    ///
+    /// ```sable
+    /// var sink = MemoryStream([])
+    /// try! Json.write([1, 2], to: &sink)
+    /// assert(sink.bytes == [0x5B, 0x31, 0x2C, 0x32, 0x5D])
+    /// ```
+    public static fn write<T: Serializable, W: Writer>(_ value: T, to sink: inout W, options: PrintOptions = compact()) throws(JsonStreamError) {
+        let bytes = try bytesToWrite(value, options)
+        do {
+            try sink.write(bytes)
+        } catch {
+            throw .Write(error: error)
+        }
+    }
+
+    /// The value written to the sink as JSON, the task suspended while it
+    /// waits: a response's body, say.
+    ///
+    /// ```sable
+    /// fn send<W: AsyncWriter>(_ sink: W) async throws(JsonStreamError) {
+    ///     try await Json.write(["ok": true], to: sink, options: pretty(2))
+    /// }
+    /// ```
+    public static fn write<T: Serializable, W: AsyncWriter>(_ value: T, to sink: W, options: PrintOptions = compact()) async throws(JsonStreamError) {
+        let bytes = try bytesToWrite(value, options)
+        do {
+            try await sink.write(bytes)
+        } catch {
+            throw .Write(error: error)
+        }
+    }
+
+    static fn bytesToWrite<T: Serializable>(_ value: T, _ options: PrintOptions) throws(JsonStreamError) -> U8[] {
+        do {
+            return try encodeBytes(value, options: options)
+        } catch {
+            throw .Value(at: "the value", error: error)
+        }
+    }
+
+    /// The value as the tree of its JSON: what `parse` makes of what `encode`
+    /// writes.
+    ///
+    /// ```sable
+    /// let tree = try! Json.tree(of: ["a": [1, 2]])
+    /// assert(countOf(field(tree, "a")!) == 2)
+    /// assert(try! Json.decode([String: Int[]].self, from: tree)["a"] == [1, 2])
+    /// ```
+    public static fn tree<T: Serializable>(of value: T) throws(SerializeError) -> JsonValue {
+        let bytes = try encodeBytes(value)
+        do {
+            return try parseWith(bytes: bytes, ParseOptions(maxDepth: .max))
+        } catch {
+            // Only a conformance that writes a number's text of its own does.
+            throw .Syntax(reason: "not JSON: \(error.description())")
+        }
     }
 
     /// The value of the type the JSON text holds, RFC 8259's or what else
@@ -61,6 +127,56 @@ public struct Json {
         let value = try T.decode(from: decoder)
         try decoder.requireEveryMemberRead()
         return value
+    }
+
+    /// The value of the type the tree is.
+    public static fn decode<T: Serializable>(_ type: T.Type, from tree: JsonValue, options: ParseOptions = strict()) throws(SerializeError) -> T {
+        return try decode(T.self, fromBytes: renderedBytes(tree), options: options)
+    }
+
+    /// The value of the type the JSON is that the source reads, up to its
+    /// end. All of it is held at once: `elements` goes through an array, and
+    /// a JsonReader through any document, a part at a time. Set
+    /// `ParseOptions.maxTokenBytes` for a source that is not trusted.
+    ///
+    /// ```sable
+    /// var source = MemoryStream([0x5B, 0x31, 0x5D])
+    /// assert(try! Json.read(Int[].self, from: &source) == [1])
+    /// ```
+    public static fn read<T: Serializable, R: Reader>(_ type: T.Type, from source: inout R, options: ParseOptions = strict()) throws(JsonStreamError) -> T {
+        var reader = JsonReader.streaming(options)
+        let value = try reader.decode(T.self, from: &source)
+        while let token = try reader.next(from: &source) {
+            try Json.requireComment(token, reader)
+        }
+
+        return value
+    }
+
+    /// The value of the type the JSON is that the source reads, up to its
+    /// end, the task suspended while it waits: a request's body, say.
+    ///
+    /// ```sable
+    /// fn names<R: AsyncReader>(_ body: R) async throws(JsonStreamError) -> String[] {
+    ///     return try await Json.read(String[].self, from: body)
+    /// }
+    /// ```
+    public static fn read<T: Serializable, R: AsyncReader>(_ type: T.Type, from source: R, options: ParseOptions = strict()) async throws(JsonStreamError) -> T {
+        var reader = JsonReader.streaming(options)
+        let value = try await reader.decode(T.self, from: source)
+        while let token = try await reader.next(from: source) {
+            try Json.requireComment(token, reader)
+        }
+
+        return value
+    }
+
+    // After a document: a second value, where the options let there be one,
+    // is not this one's.
+    static fn requireComment(_ token: JsonToken, _ reader: JsonReader) throws(JsonStreamError) {
+        if token != .Comment {
+            throw .Syntax(error: .TrailingText(at: reader.position))
+        }
     }
 
     // The same, read with the input a stream of documents keeps, which is

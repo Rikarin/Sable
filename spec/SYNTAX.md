@@ -2821,7 +2821,9 @@ out, they are `F64` if any is a float, in whatever order: `[1, 2.5]` is an
 `[F64: String]`. It is so, too, of numbers inside an element that is itself a
 literal, a tuple or a conditional: `[[1], [2.5]]` is an `F64[][]` and
 `[c ? 1 : 2, 2.5]` an `F64[]`. A `Set` is made from an array literal, whose
-elements are the set's: `Set<F64>([1, 2.5])`.
+elements are the set's: `Set<F64>([1, 2.5])`. A generic function's argument
+written so, `pick(1 + 1, x)` or `pick(c ? 1 : 2, x)`, says what `T` is only
+where nothing else in the call does.
 
 A record literal sets the fields the code around it sees, and is an error
 where a field it must set is not one of them: outside `Ticket`, one with a

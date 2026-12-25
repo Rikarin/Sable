@@ -963,6 +963,14 @@ extension Binder {
                 continue
             }
 
+            // One for a 'T' that is the whole array: '[1, 2]' beside an
+            // 'F32[]' is an array of F32s (#2497).
+            if Binder.expand(wanted) is TypeParameterSymbol, let array = arguments[i] as? BoundArray, isNumberArray(array) {
+                literalWanted.append(wanted)
+                literalArguments.append(array)
+                continue
+            }
+
             // An array literal some of whose elements wait for the type it
             // is of, '[Length.of(1), .of(2)]': the others say what that is,
             // as they would alone (#1128).
@@ -1055,14 +1063,13 @@ extension Binder {
             literalWanted = []
         }
 
+        let told = map
         for j in 0..<literalWanted.count {
             let wanted = literalWanted[j]
             let argument = literalArguments[j]
             // A float literal where an integer one decided: both are floats.
-            if let parameter = wanted as? TypeParameterSymbol, let earlier = map[parameter],
-                earlier.equals(core.int), argument.type.equals(core.f64),
-                Binder.hasOtherLiteral(literalWanted, literalArguments, wanted, argument) {
-                map[parameter] = core.f64
+            if let parameter = Binder.expand(wanted) as? TypeParameterSymbol, told[parameter] == none, let earlier = map[parameter], let both = floated(earlier, argument.type) {
+                map[parameter] = both
                 continue
             }
 
@@ -1234,23 +1241,38 @@ extension Binder {
         return false
     }
 
-    /// Whether another literal than 'argument' is passed for 'wanted'.
-    static fn hasOtherLiteral(_ wanted: TypeSymbol[], _ arguments: BoundExpression[], _ parameter: TypeSymbol, _ argument: BoundExpression) -> Bool {
-        for k in 0..<wanted.count {
-            if wanted[k] === parameter && arguments[k] !== argument {
-                return true
-            }
-        }
-
-        return false
-    }
-
+    /// Whether an argument is a number that says only by default which type
+    /// it is of: a literal, an expression of literals alone, '1 + 1', or a
+    /// conditional of those (docs/03 §3.5, #2497).
     fn isNumericLiteral(_ expression: BoundExpression) -> Bool {
-        guard expression is BoundLiteral else {
+        guard expression.type.equals(core.int) || expression.type.equals(core.f64) else {
             return false
         }
 
-        return expression.type.equals(core.int) || expression.type.equals(core.f64)
+        return expression is BoundLiteral || Binder.isNumberWritten(expression.syntax)
+    }
+
+    static fn isNumberWritten(_ syntax: SyntaxNode) -> Bool {
+        if let parenthesized = ParenthesizedExpressionSyntax.cast(syntax) {
+            return Binder.isNumberWritten(parenthesized.expression.node)
+        }
+
+        if let conditional = ConditionalExpressionSyntax.cast(syntax) {
+            return Binder.isNumberWritten(conditional.whenTrue.node) && Binder.isNumberWritten(conditional.whenFalse.node)
+        }
+
+        return Binder.isLiteralOnly(syntax)
+    }
+
+    /// Where a later literal's type is a float and an earlier one's an
+    /// integer, alone or in an array of them: the type both are of, as both
+    /// are floats. None for any other two.
+    fn floated(_ earlier: TypeSymbol, _ later: TypeSymbol) -> TypeSymbol? {
+        if let one = earlier as? ArrayTypeSymbol, let other = later as? ArrayTypeSymbol {
+            return floated(one.elementType, other.elementType).map { ArrayTypeSymbol($0, one.arrayKind) }
+        }
+
+        return earlier.equals(core.int) && later.equals(core.f64) ? core.f64 : none
     }
 
     /// How many elements an argument written as an array literal has; none

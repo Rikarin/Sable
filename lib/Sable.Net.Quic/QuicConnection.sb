@@ -70,6 +70,9 @@ struct QuicShared {
     var engine: QuicEngine
     var waiters: Oneshot<Bool>[] = []
 
+    /// Those of `close`, which wait till the datagram that says so is sent.
+    var closers: Oneshot<Bool>[] = []
+
     /// What is told each stream the peer resets or asks to stop.
     var onStreamAborted: StreamAborted? = none
 
@@ -82,6 +85,18 @@ struct QuicShared {
 
     init(_ engine: QuicEngine) {
         self.engine = engine
+    }
+
+    /// The calls of `close` that wait for no more than what the engine has
+    /// given to send, or for a close that will not go.
+    mutating fn closersDone() -> Oneshot<Bool>[] {
+        if closers.isEmpty || !engine.isClosed && !engine.isDraining && (engine.closePending || engine.closesSent == 0) {
+            return []
+        }
+
+        let done = closers
+        closers = []
+        return done
     }
 
     /// Wakes every waiting call.
@@ -544,7 +559,8 @@ public final class QuicConnection {
 
     /// The connection closed with the application's code and a reason for
     /// the peer's logs: its streams end, and the peer is told, a reason too
-    /// long for one datagram cut short. Returns once the close is sent.
+    /// long for one datagram cut short. Returns once the close is sent, so
+    /// that a listener closed after it cuts nothing off.
     public fn close(errorCode: Int, reason: String = "") async {
         // The waiter is counted under the lock that closes the engine: once
         // the lock is let go, the connection's task may send the close, wait
@@ -556,7 +572,7 @@ public final class QuicConnection {
 
             state.engine.close(errorCode: errorCode, reason: reason, now: now)
             let waiter = Oneshot<Bool>()
-            state.waiters.append(waiter)
+            state.closers.append(waiter)
             return waiter
         }
 
@@ -785,6 +801,8 @@ public final class QuicConnection {
         var sizes: Int[] = []
         // The buffers whose datagrams were taken, to be handed back.
         var spent: U8[][] = []
+        // The calls of `close` to wake once what was polled is sent.
+        var told: Oneshot<Bool>[] = []
         while true {
             let now = self.now
             var deadline: Instant? = none
@@ -803,6 +821,9 @@ public final class QuicConnection {
                     }
 
                     state.wake()
+                    if !state.closers.isEmpty {
+                        told = state.closersDone()
+                    }
 
                     return (state.engine.remoteAddress, state.engine.nextTimeout, state.engine.isClosed, state.engine.isDraining, state.engine.mayHavePathDatagram, state.engine.ecnCodepoint, state.engine.usesPreferredAddress)
                 }
@@ -834,6 +855,10 @@ public final class QuicConnection {
 
                     await send(outgoing[0..<outgoing.count], sizes[0..<sizes.count], to: address, via: socket)
                 }
+            }
+
+            while !told.isEmpty {
+                told.removeLast().send(true)
             }
 
             if let listener = listener {

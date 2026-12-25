@@ -703,16 +703,13 @@ The interpreter runs the same SIL: an opaque value is held as a value of the
 type it is, and copied and destroyed as the metadata the running function
 was given says.
 
-**A library's generic code in its interface** (#297 stage 7). A library's
-unit records in its interface (`.sbi`) the generic functions of its files
-it compiled once — for its own opened calls — each with whether it writes
-out a value of a type it is given. The interface's SIL is the library's
-code other units may copy: its **inlinable** generic functions — marked
-`@inlinable` or `@inline(always)`, or of at most `SilGen.InlinableSize`
-(120) SIL instructions and not `@inline(never)` — with the closures, thunks
-and instances they refer to, and the code of the classes they name. An
-optimized build copies the ones it calls into its unit
-(`LibraryInterface.LinkInlinable`) before the specialization pass. Until
+**A library's generic code compiled once** (#297 stage 7). A library's
+unit records the generic functions of its files it compiled once — for its
+own opened calls — each with whether it writes out a value of a type it is
+given, and which of them are **inlinable**: marked `@inlinable` or
+`@inline(always)`, or of at most `SilGen.inlinableSize` (120) SIL
+instructions and not `@inline(never)`. `sable dump interface` prints the
+record; no build copies such code into another unit any more (#3072). Until
 #651 an unspecialized build compiled every generic function of the
 library's files into its archive for other units to call; with the switch
 gone, a unit lowers what it uses of a library's generic code, as it does

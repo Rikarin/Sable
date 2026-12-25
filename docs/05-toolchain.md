@@ -3316,91 +3316,33 @@ trees only where each such file can still be had when one of them is asked
 for — which the standard library's always can, since it comes with the
 compiler.
 
-**Library interfaces (`.sbi`), as built** (#182, stage 4). A library unit's
-interface — `LibraryInterface` in Sable.SIL, written for Sable.Core by
-`Pipeline.CoreInterface` — holds its bound symbols and its SIL. The symbols
-(`SymbolInterface`) are a table of declarations in preorder, each with its
-kind, name, container, accessibility, flags, attributes and the facts above,
-followed by the types each refers to, written as trees: a declaration of the
-table by its index, one of another unit by module and dotted path, which
-reading resolves against the units read before it. They read back as symbols
-with no syntax that write back to the same bytes, and describe every
+**What a library's unit gives, as built** (#182, stage 4; #3072). A library
+unit's entry in the build cache keeps, beside its archive, the unit's declarations
+(`<unit>.symbols`, `LibrarySymbols`): its symbols, a table of declarations in
+preorder, each with its kind, name, container, accessibility, flags, attributes
+and the facts above, followed by the types each refers to, written as trees: a
+declaration of the table by its index, one of another unit by module and dotted
+path, which reading resolves against the units read before it. They read back as
+symbols with no syntax that write back to the same bytes, and describe every
 declaration of Sable.Core as the bound ones do (`LibraryInterfaceTests`).
 Default arguments, initial values and accessors are not in the symbols:
-they are expressions and functions, in the SIL or the source. The symbols say which
+they are expressions and functions, in the source. The symbols say which
 declarations' bodies may lead to a union of a type parameter (`UnionArguments.asking`,
 #1000): those alone are parsed and bound where a program gives one an existential
-(S3150), and the standard library has none. The SIL is
-`SilPrinter`'s text, Brotli-compressed: `Pipeline.CoreInterface`'s holds
-every function of the unit's files lowered as a unit of a program compiled
-separately, what `CompileAgainst` links in; a build's (`std.sbi`, a
-dependency's) only the code other units may copy (#297 stage 7, below).
-After it comes the table of the unit's generic functions compiled once
-into its archive, each with whether it writes out a value of a type it is
-given and whether it is inlinable. The file is binary: `SBIL`, the
-format's version (2), then the compiler's identity, the settings (target os
-and arch, profile, `--deny-reflection`), the unit's
-name, each of its files' name and SHA-256, its modules, what other units'
-extensions add to its types in the compilation it was lowered in, the
-sections, and the payload's SHA-256. One of another version, another compiler, cut short or corrupt is
-not read (`LibraryInterface.Read` gives null); the `interface` fuzz target
-holds the symbol reader to refusing what it cannot read and to writing what
-it reads back the same. The compiler's identity
-(`LibraryInterface.IdentityOf`) is the SHA-256 of its assemblies' module
-version ids, which a deterministic build derives from their content — the
-embedded library and runtime among it — so another build of the compiler
-never reads an interface this one wrote, whatever their version numbers.
+(S3150), and the standard library has none. With them goes the SIL of the functions
+other units copy rather than call (`LibraryInterface.copiesSil`, #1108). The
+`interface` fuzz target holds the symbol reader to refusing what it cannot read
+and to writing what it reads back the same.
 
-`Pipeline.CompileAgainst(program, interfaces)` compiles a program against
-them: every file no interface covers is checked and lowered as the unit
-holding the entry point (which sets up every global), and each interface's
-SIL is linked into the module, the program's copy kept of what both make (an
-instance, a thunk), and what the program does not reach dropped. The libraries' bodies are not bound or checked
-(`Compilation.GetAllDiagnosticsByFile(checkBodies)`) and their code is not
-lowered; their declarations are still declared from their source, which
-ships with the compiler and holds the generic bodies the program
-instantiates. An interface built from other files than the program's, for
-other settings, or before another unit's extension conformed its types (which
-their metadata lists) is refused, and a build answers by
-building it again. What the program says and builds is what compiling it
-whole does: `InterfaceCompileTests` compares the errors, the warnings, the
-SIL and the interpreter's output. The interface keeps each function's own
-order of its blocks (`blocks(...)` in the SIL text, which the printer
-otherwise orders by dominance), so that the passes see the library's code as
-lowering made it. An optimized build does the same, but its SIL may differ
-where lowering the whole program used what only the whole program shows —
-an existential's call made directly when nothing the program declares
-answers it otherwise — which the library, lowered as a unit, leaves to
-dispatch.
-
-Measured on the three-line program of #182 (`print("hi \(1 + 2)")`), in one
-process, on an M1 Max under a load average of about 15 from other builds —
-rough times; the shape is what counts. Before #182's stage 1, compiled
-whole, each compilation bound and checked every body of Sable.Core: 3.4 s
-the first time in the process, 1.6–1.7 s after, of which binding was
-1.28 s. Since stage 1 (`Library.CheckFor`), a process checks the core once
-and then neither checks nor lowers more of it than the program reaches: the
-first compilation still takes 2.0 s, the next ones 0.14–0.18 s. Against the
-core's interface, read once, the first compilation takes 0.18 s and the
-next ones 0.13–0.17 s (binding 0.05 s, lowering 0.08 s — the program's own
-code, the core's instances it uses, and parsing the interface's SIL, 60 ms
-of it — the interface's code the program does not reach dropped before it
-is verified). So the interface saves what a fresh process — a
-`sable build` of one file, a test harness's first program, the language
-server's first file — pays to check the core: 1.8 s of the first
-compilation's 2.0 s; a long-lived process that has checked the core already
-gains nothing more from it. Building the core's interface takes 5 s once per
-target and profile; reading the file back takes 5 ms, its symbols 10 ms,
-and it is 330 KB (the symbols 183 KB, the SIL 820 KB of text compressed to
-150 KB). A package build writes the standard library unit's interface
-(`std.sbi`) into its build cache entry, beside the archive (stage 5's
-`LibraryUnit.Write` hook). `CompileAgainst` still declares the core from its
-source (`Compilation.Create`, about 60 ms warm); a build against the cache
-takes the declarations too (below).
+A library unit had a file of its own for this once, `<unit>.sbi`, with its symbols,
+its files' hashes and the SIL of its inlinable generic code, for a program to
+be compiled against; since the libraries are made in passes before the program's
+(#1707) no build read it, and it is no longer written: 1.6 MB of an entry for a
+program that imports ten of the library's modules.
 
 **Declarations from the interface** (#182). A build whose standard library
 unit is in the build cache takes the library's declarations from there
-rather than declaring them: its entry keeps, beside `std.sbi`, `std.symbols`
+rather than declaring them: its entry keeps `std.symbols`
 (`LibrarySymbols` in Sable.Symbols) — the symbols in `SymbolInterface`'s form,
 and for each, what taking them in place of the files needs: the place of its
 declaration (file, offset, length, kind), whether a constant's value is a
@@ -3687,13 +3629,13 @@ unit's bodies 0.22 s), clang 0.30 s, link 0.05 s.
 generics, which no `.sbi` can carry: of the 70 `examples/ssg` uses, the
 library's own unit had made none. Built unspecialized (`-generics=unspecialized`),
 the library's unit compiles every generic function of its files that can be
-compiled once into its archive and records them in its `.sbi`
-(`LibraryInterface.Generics`, docs/06 §6.2); the build lowers the library
+compiled once into its archive and records them
+(docs/06 §6.2); the build lowers the library
 units first, and every unit after calls that code in the archive, neither
 binding nor lowering its bodies. Only the generic functions the library
-left specialized are still instantiated from its source. The `.sbi`'s SIL
-is the inlinable part of that code, which an optimized unit copies in for
-the specialization pass (`LibraryInterface.LinkInlinable`). The library's
+left specialized are still instantiated from its source. (That build is
+gone since #651, and with it the inlinable part of that code an optimized
+unit copied in.) The library's
 archive is one object, which a linker otherwise takes whole: on macOS a
 program is linked with `-dead_strip`; on Linux and Windows every unit and
 the runtime are compiled with a section per function and datum
@@ -4075,15 +4017,13 @@ lazily the first time a target and profile need it. `target/` keeps only the
 project's own units. An entry is a directory: the archive, the object it
 archives (a static library C links takes that whole), the library's `.abi`
 record of the types it laid out, its `.asks` of a program's types (above),
-the library's interface `<unit>.sbi`
-(its symbols and SIL, `LibraryInterface`), for the standard library the
-declarations a program takes from it, `std.symbols`, and `entry.txt`, the key it was
+the declarations a program takes from it, `<unit>.symbols`, and `entry.txt`, the key it was
 made for, the profile of the build that made it, and the name and size of
 each of those files.
 
 A **dependency** from a registry or git — one whose own dependencies are too
 — is a library unit like the standard library (`UnitPlan.Package`): its
-archive and interface go in an entry of the shared cache, so a dependency
+archive and symbols go in an entry of the shared cache, so a dependency
 that two projects use, at the same version, for the same target and
 profile, is compiled once (`BuildCacheTests`). Beside it is a second,
 smaller entry (`interface` in `sable cache list`) holding the unit's
@@ -4174,7 +4114,7 @@ on a fresh machine with the same clang compiles only the program. Another target
 made in the user's cache on first use.
 
 **The library, known to check cleanly.** A standard library unit in the
-cache with its `.sbi`, made for a program that extends nothing, is proof
+cache with its symbols, made for a program that extends nothing, is proof
 that the library's files — Sable.Core and the modules imported, for that
 target and profile — bind and lower without a word: the build that finds or
 writes it (and `sable cache warm`) records them in

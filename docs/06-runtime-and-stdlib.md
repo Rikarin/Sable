@@ -6024,8 +6024,13 @@ table is indexed by a secret anywhere.
   (`SecretMemory`), zeroed by its owner's deinit, where no copy of it is
   made unasked; a hasher is a value that copies it before changing one that
   is shared (the builtin `ref_is_unique`). `finalize()` works on a copy and
-  leaves the hasher as it was. Registers and stack slots are not wiped, and
-  a secret given out as an array, or come from a String, is the caller's.
+  leaves the hasher as it was. Where the library puts a secret in an array of
+  its own — a key's DER, its PEM's Base64, a JWK's numbers, a seed to be
+  hashed — the array has its whole room from the start, as one that grows
+  frees what it outgrew with the secret in it, and is zeroed after, by an
+  error's way out too (`secretArray`, `zeroing`; `AsnWriter`'s `capacity`).
+  Registers and stack slots are not wiped, and a secret given out as an
+  array or a String, or come from a String, is the caller's.
 - **Constant time.** No algorithm branches on, or indexes by, a secret,
   but Argon2id in its second part and scrypt, whose memory accesses depend
   on the password by design. `constantTimeEquals`, `Digest`'s and

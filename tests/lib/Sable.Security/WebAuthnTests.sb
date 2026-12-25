@@ -1480,3 +1480,37 @@ fn aFrameNotNamedIsTakenOnlyWhereAnyIs() {
     party.allowCrossOrigin = true
     assertEqual(rejection { _ = try party.verifyRegistration(given, challenge: [7], at: start) }, "accepted")
 }
+
+// ---- What a passkey's sign-in says of an account -------------------------------------------------
+
+@test
+async fn theStateOfAnAccountIsSaidToWhoeverHasItsPasskeyAlone() throws {
+    let store = MemoryUserStore()
+    let options = IdentityOptions(requireConfirmedEmail: true, relyingParty: site())
+    let users = UserManager(store: store, hasher: .pbkdf2Sha256(iterations: 100), options: options, clock: TestClock(at: start))
+    var ada = try await users.create(userName: "ada", email: "ada@example.com")
+    var authenticator = Authenticator()
+    ada = try await users.addPasskey(ada, authenticator.register(users.passkeyCreationOptions(for: ada)))
+    // Someone who knows the credential's id, and not its key.
+    var stranger = Authenticator(id: authenticator.id)
+    let locked = SignInResult.LockedOut(until: start.adding(.hours(1)))
+    for state in [.NotAllowed(reason: "the address is not confirmed"), locked] {
+        if state == locked {
+            ada = try await users.setLockoutEnd(ada, start.adding(.hours(1)))
+        }
+
+        assertEqual(try await users.signIn(passkey: stranger.assert(users.passkeyRequestOptions())), .Failed)
+        let elsewhere = authenticator.assert(users.passkeyRequestOptions(), handle: "someone else".utf8Bytes())
+        assertEqual(try await users.signIn(passkey: elsewhere), .Failed)
+        assertEqual(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())), state)
+    }
+
+    // The same answer as of an account that may sign in, whose passkey a
+    // refusal left as it was.
+    ada = try await users.setLockoutEnd(ada, none)
+    ada.emailConfirmed = true
+    ada = try await users.update(ada)
+    assertEqual(ada.passkeys[0].signCount, 0)
+    assertEqual(try await users.signIn(passkey: stranger.assert(users.passkeyRequestOptions())), .Failed)
+    expect(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())).succeeded)
+}

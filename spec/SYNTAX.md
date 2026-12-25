@@ -1909,6 +1909,11 @@ Overloadable: `+ - * / % & | ^ << >> == != < <= > >= [] ()` and prefix
 `- ! ~`. Not overloadable: `&& || ?? ?. = . as is` and compound assignment
 (derived from the binary operator automatically).
 
+An operator takes an access level, `static`, which it is without it too, and
+`nonisolated`. A subscript takes those, `private(set)`, `open`, `final`,
+`override` and `abstract`. Any other modifier on one is an error (S1016):
+neither may be `mutating` or `async`, nor may a subscript's `get` be `async`.
+
 An operator takes type parameters of its own, and a `where` clause, as a
 function does, so an operand can be of any type that conforms to a protocol
 without being boxed:

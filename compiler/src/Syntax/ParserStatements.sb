@@ -339,14 +339,7 @@ extension Parser {
 
             let written = peekKind(1) == .OpenParenToken && peekKind(3) == .CloseParenToken ? 4 : 1
             if let why = Parser.localModifierRefusal(kind, variable) {
-                let span = currentSpan
-                for _ in 0..<written {
-                    skipCurrentToken()
-                }
-
-                var diagnostic = SableDiagnostic.error(.ERR_ModifierOnLocalDeclaration, span, why)
-                diagnostic.fixes = [DiagnosticFix("Remove '\(kind.text ?? "\(kind)")'", [TextChange(TextSpan(start: span.start, length: tokenPosition - span.start), "")])]
-                diagnostics.add(diagnostic)
+                skipModifier(written, why)
                 continue
             }
 
@@ -373,6 +366,47 @@ extension Parser {
             case .LazyKeyword, .WeakKeyword, .UnownedKeyword                                                                         => "'\(word)' does not apply to a local declaration: it marks a stored property of a type"
             default                                                                                                                  => variable ? "'\(word)' does not apply to a local variable" : none
         }
+    }
+
+    /// Why a modifier does not apply to an operator or a subscript, where
+    /// that is what the modifiers lead to, or none where it does: it would do
+    /// nothing (#2517).
+    static fn operatorModifierRefusal(_ kind: SableKind, _ declared: SableKind, takesArgument: Bool) -> String? {
+        let word = kind.text ?? "\(kind)"
+        let isSubscript = declared == .SubscriptKeyword
+        guard isSubscript || declared == .OperatorKeyword || declared == .PrefixKeyword || declared == .PostfixKeyword else {
+            return none
+        }
+
+        let what = isSubscript ? "a subscript" : "an operator"
+        let isAccess = kind == .PublicKeyword || kind == .PackageKeyword || kind == .InternalKeyword || kind == .PrivateKeyword
+        if isAccess && takesArgument && !isSubscript {
+            return "'\(word)(set)' does not apply to an operator: it has no 'set'"
+        }
+
+        return match kind {
+            case .AsyncKeyword                                                   => "'async' does not apply to \(what): its uses do not wait for it; write an 'async fn'"
+            case .MutatingKeyword, .NonmutatingKeyword                           => "'\(word)' does not apply to \(what): \(isSubscript ? "its 'get' only reads the value and its 'set' may change it" : "it is static, so it has no 'self' to change")"
+            case .RequiredKeyword, .ConvenienceKeyword                           => "'\(word)' does not apply to \(what): it marks an initialiser"
+            case .LazyKeyword, .WeakKeyword, .UnownedKeyword                     => "'\(word)' does not apply to \(what): it marks a stored property"
+            case .OpenKeyword, .FinalKeyword, .OverrideKeyword, .AbstractKeyword => isSubscript ? none : "'\(word)' does not apply to an operator: it is static, so no subclass overrides it"
+            default                                                              => none
+        }
+    }
+
+    /// Reports a modifier that does not apply, 'length' tokens of it, with a
+    /// fix that removes it, and skips it: what it is written on is read
+    /// without it.
+    fn skipModifier(_ length: Int, _ why: String) {
+        let word = currentKind.text ?? "\(currentKind)"
+        let span = currentSpan
+        for _ in 0..<length {
+            skipCurrentToken()
+        }
+
+        var diagnostic = SableDiagnostic.error(.ERR_ModifierDoesNotApply, span, why)
+        diagnostic.fixes = [DiagnosticFix("Remove '\(word)'", [TextChange(TextSpan(start: span.start, length: tokenPosition - span.start), "")])]
+        diagnostics.add(diagnostic)
     }
 
     /// Whether an expression statement can begin here.
@@ -943,8 +977,21 @@ extension Parser {
             return .list([])
         }
 
+        // An operator or a subscript these lead to takes few of them.
+        var declaredAt = 0
+        while modifierLength(declaredAt) > 0 {
+            declaredAt += modifierLength(declaredAt)
+        }
+
+        let declared = peekKind(declaredAt)
         var items: GreenNode[] = []
         while atModifier() {
+            let length = modifierLength(0)
+            if let why = Parser.operatorModifierRefusal(currentKind, declared, takesArgument: length == 4) {
+                skipModifier(length, why)
+                continue
+            }
+
             items.append(isSealedClass(0) ? eatSealed() : eatToken())
             // 'private(set)' and 'unowned(safe)' carry a parenthesised argument.
             if at(.OpenParenToken) && peekKind(2) == .CloseParenToken {
@@ -1726,7 +1773,7 @@ extension Parser {
         var arrow: GreenNode? = none
         var expressionBody: GreenNode? = none
         if at(.OpenBraceToken) {
-            accessors = parseAccessorList()
+            accessors = parseAccessorList(ofSubscript: true)
         } else if at(.FatArrowToken) {
             arrow = eatToken()
             expressionBody = parseExpression()
@@ -1827,7 +1874,7 @@ extension Parser {
         return AccessorListSyntax.make(openBraceToken: Tokens.missing(.OpenBraceToken), accessors: .list([getter]), closeBraceToken: Tokens.missing(.CloseBraceToken))
     }
 
-    fn parseAccessorList() -> GreenNode {
+    fn parseAccessorList(ofSubscript: Bool = false) -> GreenNode {
         return withBracesAllowed({
             let openToken = self.eatToken(.OpenBraceToken)
             var items: GreenNode[] = []
@@ -1837,7 +1884,7 @@ extension Parser {
 
             while !self.at(.CloseBraceToken) && !self.at(.EndOfFile) {
                 let before = self.index
-                items.append(self.parseAccessor())
+                items.append(self.parseAccessor(ofSubscript: ofSubscript))
                 if self.index == before {
                     self.skipCurrentToken()
                 }
@@ -1872,8 +1919,12 @@ extension Parser {
         return AccessorSyntax.make(attributes: .list([]), modifiers: .list([]), keyword: Tokens.missing(.GetKeyword), openParenToken: none, parameterName: none, closeParenToken: none, body: body, arrowToken: none, expressionBody: none)
     }
 
-    fn parseAccessor() -> GreenNode {
+    fn parseAccessor(ofSubscript: Bool) -> GreenNode {
         let attributes = parseAttributes()
+        if ofSubscript && at(.AsyncKeyword), let why = Parser.operatorModifierRefusal(currentKind, .SubscriptKeyword, takesArgument: false) {
+            skipModifier(1, why)
+        }
+
         let modifiers = parseModifiers()
         // 'modify' is a word only here, where it names an accessor.
         let keyword = Parser.isAccessorKeyword(currentKind) || Parser.isModifyAccessor(current) ? eatToken() : eatToken(.GetKeyword)

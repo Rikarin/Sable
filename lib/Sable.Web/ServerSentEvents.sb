@@ -38,8 +38,22 @@ public struct ServerSentEvents<S: AsyncSequence>: WebResult where S.Element == S
     /// first event if it is set.
     public var retry: Duration? = none
 
-    public init(_ events: S) {
+    /// How long the events may be silent before a comment is written, which
+    /// a client passes over, and again after each time as long: it keeps the
+    /// connection open through proxies that close a quiet one. None writes
+    /// none.
+    public var keepAliveInterval: Duration? = none
+    let clock: WebClock
+
+    /// The events, whose silence is measured by the clock.
+    public init<C: Clock>(_ events: S, clock: C) {
         self.events = events
+        self.clock = WebClock(clock)
+    }
+
+    /// The events, whose silence is measured by the monotonic clock.
+    public init(_ events: S) {
+        self.init(events, clock: MonotonicClock())
     }
 
     public fn response(in context: RequestContext) throws -> HttpResponse {
@@ -53,28 +67,151 @@ public struct ServerSentEvents<S: AsyncSequence>: WebResult where S.Element == S
             first = "retry: \(wait.totalMilliseconds)\n\n".utf8Bytes()
         }
 
-        let reader = EventStreamReader<S>(events.makeAsyncIterator(), first, ResponseFailure(context), context.request.aborted)
+        let quiet = keepAliveInterval.map { QuietEvents(every: $0, clock) }
+        let reader = EventStreamReader<S>(events.makeAsyncIterator(), first, ResponseFailure(context), context.request.aborted, quiet)
         let body = HttpBody(stream: reader, contentType: "text/event-stream")
         body.logsItsFailure = true
         return HttpResponse(.ok, headers: headers, body: body)
     }
 }
 
+/// How often a comment is written while no event comes.
+struct QuietEvents {
+    let every: Duration
+    let clock: WebClock
+
+    init(every: Duration, _ clock: WebClock) {
+        self.every = every
+        self.clock = clock
+    }
+}
+
+/// What a wait for the next event is told by: true once the event has come,
+/// or the sequence has ended, and false as the time of a comment has.
+struct NextEventState {
+    var outcome: Outcome<ServerSentEvent?, any Error>? = none
+    var waiter: Oneshot<Bool>? = none
+}
+
+/// The next event waited for by a task of its own, which goes on while
+/// comments are written: none of them cancels it, or loses what it got.
+@immutable
+final class NextEvent {
+    let state: Mutex<NextEventState> = Mutex(NextEventState())
+
+    /// The event, the end or the error that has come.
+    fn finish(_ outcome: Outcome<ServerSentEvent?, any Error>) {
+        let waiter = state.withLock { (all: inout NextEventState) in
+            all.outcome = outcome
+            return all.waiter
+        }
+
+        waiter?.send(true)
+    }
+
+    /// What has come, if anything has; if not, the oneshot is told of it.
+    fn take(orTell waiter: Oneshot<Bool>) -> Outcome<ServerSentEvent?, any Error>? {
+        return state.withLock { all in
+            all.waiter = waiter
+            return all.outcome
+        }
+    }
+}
+
+/// The sequence's iterator, which the reader has, or the task that waits for
+/// its next event.
+final class EventSource<S: AsyncSequence> where S.Element == ServerSentEvent {
+    var iterator: S.Iter
+
+    init(_ iterator: S.Iter) {
+        self.iterator = iterator
+    }
+
+    fn next() async throws -> ServerSentEvent? {
+        return try await iterator.next()
+    }
+}
+
 /// The events of a sequence as the bytes of a text/event-stream, each read
 /// off the sequence as the one before has been taken.
 final class EventStreamReader<S: AsyncSequence>: AsyncReader where S.Element == ServerSentEvent {
-    var iterator: S.Iter
+    let source: EventSource<S>
+    let quiet: QuietEvents?
+
+    /// The event being waited for beside the comments, and its task.
+    var coming: NextEvent? = none
+    var waiting: Task<()>? = none
     var pending: U8[]
     var at: Int = 0
     var done: Bool = false
     let failure: ResponseFailure
     let aborted: CancellationToken
 
-    init(_ iterator: S.Iter, _ first: U8[], _ failure: ResponseFailure, _ aborted: CancellationToken) {
-        self.iterator = iterator
+    init(_ iterator: S.Iter, _ first: U8[], _ failure: ResponseFailure, _ aborted: CancellationToken, _ quiet: QuietEvents?) {
+        source = EventSource(iterator)
+        self.quiet = quiet
         self.failure = failure
         self.aborted = aborted
         pending = first
+    }
+
+    deinit {
+        waiting?.cancel()
+    }
+
+    /// The next event, a comment written for each time none comes for so
+    /// long: none at the sequence's end, false where a comment is to be
+    /// written and the event still waited for.
+    fn next(_ quiet: QuietEvents) async throws -> (ServerSentEvent?, Bool) {
+        var next = coming
+        if next == none {
+            let made = NextEvent()
+            next = made
+            coming = made
+            let source = self.source
+            // The iterator is the task's until it has ended: the reader looks
+            // at nothing but what it leaves.
+            waiting = unsafe {
+                Task.spawn {
+                    do {
+                        made.finish(.Ok(try await source.next()))
+                    } catch {
+                        made.finish(.Err(error))
+                    }
+                }
+            }
+        }
+
+        let told = Oneshot<Bool>()
+        var outcome = next!.take(orTell: told)
+        if outcome == none {
+            let clock = quiet.clock
+            let every = quiet.every
+            let timer = Task.detached {
+                if await clock.sleep(for: every) {
+                    told.send(false)
+                }
+            }
+
+            let came = await told.receive()
+            timer.cancel()
+            if came == false {
+                return (none, false)
+            }
+
+            // Canceled as it waited: so is the event's task, which ends as
+            // the sequence does for that.
+            if came == none {
+                waiting?.cancel()
+                await withTaskCancellationShield { await waiting?.value }
+            }
+
+            outcome = next!.take(orTell: told)
+        }
+
+        coming = none
+        waiting = none
+        return (try outcome!.get(), true)
     }
 
     /// Bytes at hand: false once the sequence has ended.
@@ -86,7 +223,18 @@ final class EventStreamReader<S: AsyncSequence>: AsyncReader where S.Element == 
 
             var event: ServerSentEvent? = none
             do {
-                event = try await iterator.next()
+                if let quiet {
+                    let (next, isWhole) = try await next(quiet)
+                    if !isWhole {
+                        pending = ServerSentEvent.comment("keep-alive").utf8Bytes()
+                        at = 0
+                        continue
+                    }
+
+                    event = next
+                } else {
+                    event = try await source.next()
+                }
             } catch {
                 done = true
                 failure.log("the events of a response failed", error, isGone: aborted.isCancellationRequested || Task.isCanceled)
@@ -131,10 +279,11 @@ final class EventStreamReader<S: AsyncSequence>: AsyncReader where S.Element == 
 
 extension TypedResults {
     /// 200 with the events as a text/event-stream, each written as it
-    /// comes.
-    public static fn serverSentEvents<S: AsyncSequence>(_ events: S, retry: Duration? = none) -> ServerSentEvents<S> where S.Element == ServerSentEvent {
+    /// comes, and a comment each time none has for the keep-alive's interval.
+    public static fn serverSentEvents<S: AsyncSequence>(_ events: S, retry: Duration? = none, keepAliveInterval: Duration? = none) -> ServerSentEvents<S> where S.Element == ServerSentEvent {
         var result = ServerSentEvents(events)
         result.retry = retry
+        result.keepAliveInterval = keepAliveInterval
         return result
     }
 }

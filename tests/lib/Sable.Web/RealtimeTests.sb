@@ -881,3 +881,77 @@ fn aWebSocketAnsweredOtherwiseGivesItsLeaseBack(_ version: HttpVersion) async th
 
     await served.stop()
 }
+
+/// A quiet stream of events has a comment each time the interval passes; the
+/// event that was waited for meanwhile comes whole after them, and a later
+/// one begins the time again.
+@test(timeout: .seconds(60))
+fn aQuietStreamOfEventsIsKeptAlive() async throws {
+    let clock = TestClock()
+    let (events, feed) = AsyncStream<ServerSentEvent>.make()
+    let app = WebApplication()
+    app.get("/events") { () in
+        var result = ServerSentEvents(events, clock: clock)
+        result.keepAliveInterval = .seconds(15)
+        return result
+    }
+
+    let served = await serve(app)
+    var connection = HttpConnectionOptions()
+    connection.useEnvironmentProxy = false
+    let connections = HttpClientHandler(options: connection)
+    let response = try await HttpClient(connections).get(served.url("http", "/events"))
+    let body = response.body
+    fn text(_ count: Int) async throws -> String {
+        var all: U8[] = []
+        while all.count < count {
+            all.append(contentsOf: try await body.read(upTo: count - all.count))
+        }
+
+        return String.fromUtf8Lossy(all)
+    }
+
+    let comment = ServerSentEvent.comment("keep-alive")
+    for _ in 0..<3 {
+        try await clock.waitForSleepers(1)
+        await clock.advance(by: .seconds(15))
+        expect(try await text(comment.utf8Count) == comment)
+    }
+
+    try await clock.waitForSleepers(1)
+    await clock.advance(by: .seconds(14))
+    feed.yield(ServerSentEvent("one", id: "1"))
+    expect(try await text(17) == "id: 1\ndata: one\n\n")
+    feed.yield(ServerSentEvent("two"))
+    feed.finish()
+    expect(try await body.text() == "data: two\n\n")
+    connections.closeConnections()
+    await served.stop()
+}
+
+/// The client goes while a kept-alive stream is quiet: the sequence is let
+/// go of, its wait canceled.
+@test(timeout: .seconds(60))
+fn aQuietStreamEndsWithItsClient() async throws {
+    let over = Oneshot<Bool>()
+    let app = WebApplication()
+    app.get("/events") { () in
+        let (events, feed) = AsyncStream<ServerSentEvent>.make()
+        feed.yield(ServerSentEvent("one"))
+        feed.onTermination { _ in over.send(true) }
+        var result = ServerSentEvents(events, clock: TestClock())
+        result.keepAliveInterval = .seconds(15)
+        return result
+    }
+
+    let served = await serve(app)
+    var connection = HttpConnectionOptions()
+    connection.useEnvironmentProxy = false
+    let connections = HttpClientHandler(options: connection)
+    let response = try await HttpClient(connections).get(served.url("http", "/events"))
+    _ = try await response.body.read(upTo: 1)
+    response.body.close()
+    connections.closeConnections()
+    expect(await over.receive() == true)
+    await served.stop()
+}

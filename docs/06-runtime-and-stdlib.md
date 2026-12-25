@@ -5895,7 +5895,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
 - **Server-sent events.** `TypedResults.serverSentEvents(events)` answers
   with a text/event-stream of an AsyncSequence of `ServerSentEvent`s, each
   written as it comes (`Cache-Control: no-cache`), a retry first if one is
-  given; a client that reconnects sends `Last-Event-ID`
+  given, and a comment each time no event came for `keepAliveInterval`,
+  which keeps a quiet stream open through proxies; a client that
+  reconnects sends `Last-Event-ID`
   (`context.lastEventId`) for the handler to go on after.
   `HttpBody.serverSentEvents()` is a client's reading of them.
 - **gRPC.** `app.mapGrpcService(Greeter())` serves a type of the protocol

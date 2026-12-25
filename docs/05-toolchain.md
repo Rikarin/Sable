@@ -4740,6 +4740,11 @@ that writes is refused before its body is read where there is no such endpoint
 or its token is not the registry's (#3096), and one to yank or change owners has
 at most 16 KB of it.
 
+What a registry says is printed on one line, a line break as a space and any
+other control character as an escape (`\u{1B}`): the descriptions `sable search`
+shows and the reason of a refusal. A name in an answer that is no package's name
+is an error (#2857).
+
 `publish` refuses a dirty tree (`--allow-dirty`), a commit without a tag for
 the version — `v1.2.0`, `1.2.0`, or a member's `name-v1.2.0` —
 (`--allow-untagged`), and failing tests (`--no-verify`). `search`,

@@ -332,3 +332,52 @@ fn fieldDescriptorsAreCarriedOnlyWhenAProgramReadsThem() {
     require(fields.count == 1)
     expect(fields[0].offset == 16)
 }
+
+/// A program whose 'all' is a literal of 'n' objects.
+fn objectsLiteral(_ n: Int) -> SilModule {
+    let made = (0..<n).map({ "B(\($0))" }).joined(separator: ", ")
+    return lowered("""
+        open class B {
+            let n: Int
+            init(_ n: Int) { self.n = n }
+        }
+        fn all() -> B[] { return [\(made)] }
+        fn main() { print(all().count) }
+        """)
+}
+
+/// The most objects made by a call that are held at once, each till what is
+/// given it.
+fn mostHeld(_ function: SilFunction) -> Int {
+    var held: Set<SilInstruction> = Set()
+    var most = 0
+    for instruction in instructions(function) {
+        for operand in instruction.operands {
+            if let made = operand as? SilInstruction {
+                held.remove(made)
+            }
+        }
+
+        if instruction is ApplyInst && instruction.type is ClassType {
+            held.insert(instruction)
+            most = most.max(other: held.count)
+        }
+    }
+
+    return most
+}
+
+/// A long literal's objects are each put in the array as they are made: a
+/// thousand held to the end took LLVM 22 s, and four times that for twice as
+/// many (#5126). A short one is made of them at once, in the frame where it can be.
+@test
+fn aLongLiteralsObjectsAreNotAllHeldAtOnce() {
+    let longModule = objectsLiteral(200)
+    let long = require(longModule.find("M.all"))
+    expect(mostHeld(long) == 1, "\(mostHeld(long))")
+    expect(instructions(long).filter({ ($0 as? BuiltinInst)?.name == "array_append" }).count == 200)
+    let shortModule = objectsLiteral(20)
+    let short = require(shortModule.find("M.all"))
+    expect(mostHeld(short) == 20, "\(mostHeld(short))")
+    expect(instructions(short).filter({ ($0 as? BuiltinInst)?.name == "array_literal" }).count == 1)
+}

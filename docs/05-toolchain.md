@@ -1727,6 +1727,9 @@ from taking a time that grows with the square of their size, or worse:
   seconds; they take 5. The build says which function it is (`note: 'M.f'
   is too large to optimize, …`; not with `-q`). No function of the compiler
   or the standard library is one.
+- An array literal of 64 elements or more that make no constant, objects say,
+  puts each in the array as it is made, in room made for them all, and does
+  not hold them until the last is (#5126).
 - A struct, a tuple or an enum of more than 128 words (`SilType.mostWords`),
   as a C library's table of a thousand optional functions is, is held in
   memory natively, as an inline array is: passed, returned and borrowed by

@@ -38,6 +38,14 @@ final class JsonInput {
     // looked for: `noteKeys` found two alike, or one with an escape.
     var repeats: Bool = false
 
+    // Where each long array and object deep in the document starts and ends,
+    // in the order they start: `valueEnd` steps over one at once, where
+    // scanning it for each value around it would take the document's length
+    // times its depth. While the document is checked, the innermost open one
+    // (-1 for none), whose end is the one open around it.
+    var spans: JsonSpan[] = []
+    var openSpan: Int = -1
+
     // The way from the root to the value whose path was found last.
     var way: JsonStep[] = []
 
@@ -60,6 +68,8 @@ final class JsonInput {
         repeats = false
         marksStart = 0
         way.removeAll(keepingCapacity: true)
+        spans.removeAll(keepingCapacity: true)
+        openSpan = -1
     }
 
     // ---- Keys an object has twice ----------------------------------------------
@@ -119,6 +129,44 @@ final class JsonInput {
             hints.removeLast(hints.count - marksStart + 1)
             marksStart = outer
         }
+    }
+
+    // The token of a document being checked, deeper than `jsonShallowDepth`
+    // or the end of what is: an array or object noted, and forgotten where
+    // it turns out short.
+    fn noteSpan(_ token: JsonToken, _ reader: JsonReader) {
+        if token == .BeginArray || token == .BeginObject {
+            if reader.depth > jsonShallowDepth {
+                spans.append(JsonSpan { start: reader.valueStart, end: openSpan })
+                openSpan = spans.count - 1
+            }
+        } else if token == .EndArray || token == .EndObject {
+            // What is in it is shorter yet, and forgotten: it is the last.
+            let closed = openSpan
+            openSpan = spans[closed].end
+            if reader.valueEnd - spans[closed].start < jsonLongValue {
+                spans.removeLast()
+            } else {
+                spans[closed].end = reader.valueEnd
+            }
+        }
+    }
+
+    // Where the long array or object that starts at 'i' ends, or none where
+    // it is not noted.
+    fn spanEnd(_ i: Int) -> Int? {
+        var low = 0
+        var high = spans.count
+        while low < high {
+            let middle = (low + high) / 2
+            if spans[middle].start < i {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low < spans.count && spans[low].start == i ? spans[low].end : none
     }
 
     // The document is checked: what the marks took is the hints' now.
@@ -184,9 +232,19 @@ final class JsonInput {
             return at
         }
 
+        // One longer than this may be noted.
+        var limit = spans.isEmpty ? bytes.count : i + jsonLongValue - 1
         var depth = 0
         var at = i
         while true {
+            if at >= limit {
+                if let end = spanEnd(i) {
+                    return end
+                }
+
+                limit = .max
+            }
+
             let byte = bytes[at]
             if byte == 0x22 {
                 at = stringEnd(at)
@@ -399,6 +457,17 @@ final class JsonInput {
 
         return false
     }
+}
+
+// How deep an array or object is not noted (a flat document's never are),
+// and how many bytes long one is that is.
+const jsonShallowDepth = 4
+const jsonLongValue = 256
+
+// Where an array or object starts and ends.
+struct JsonSpan {
+    let start: Int
+    var end: Int
 }
 
 // A step from a value to one in it: where the element or the member's key

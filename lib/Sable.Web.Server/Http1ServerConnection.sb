@@ -12,11 +12,12 @@ import Sable.Text
 // request's body comes as the handler reads it; what it leaves unread is
 // read past before the next request, or the connection closed.
 //
-// Nothing reads the connection while a request that was read whole is
-// answered. For one that takes long, the server's heartbeat has a task do so
-// (watchClient), to find that the client has gone: what comes instead is kept
-// in the reader for the next request. That task has the reader for itself
-// until `unwatch` has ended it. A request answered between two beats costs
+// Nothing reads the connection while a request is answered whose body is
+// read whole, or is not being read. For one that takes long, the server's
+// heartbeat has a task do so (watchClient), to find that the client has gone:
+// what comes instead is kept in the reader, for the body or the next request.
+// That task has the reader for itself until `unwatch` has ended it, as each
+// read of the body does first. A request answered between two beats costs
 // nothing for this.
 
 struct Http1Flags {
@@ -28,23 +29,42 @@ struct Http1Flags {
     /// closed now, the connection has not said all it had to.
     var answering: Bool = false
 
-    /// Whether the request being answered has been read to its end, so that
-    /// nothing reads the connection; and the task that does so after all, to
-    /// see the client go.
-    var isRead: Bool = false
+    /// Whether nothing reads the connection as a request is answered: no
+    /// read of its body is under way, or it has been read to its end; and the
+    /// task that does so after all, to see the client go.
+    var isUnread: Bool = false
     var watching: Task<()>? = none
 }
 
 /// What is known of a request's body as it is read.
 final class BodyEnd {
+    /// The connection it is read from; none for no body.
+    let connection: Http1ServerConnection?
     var finished: Bool
     var continueSent: Bool = false
 
     /// Whether the response has begun: no `100 Continue` comes in it.
     var answered: Bool = false
 
-    init(finished: Bool = false) {
+    init(_ connection: Http1ServerConnection? = none, finished: Bool = false) {
+        self.connection = connection
         self.finished = finished
+    }
+
+    /// The reader taken for a read of the body, from the task that watches
+    /// the client, if one does.
+    fn beginRead() async {
+        if !finished, let from = connection, from.isWatchedStill() {
+            await from.unwatch()
+        }
+    }
+
+    /// The read over: the client may be watched until the next. One of a
+    /// request that was answered before has no reader to give back.
+    fn endRead() {
+        if !finished {
+            connection?.flags.withLock { $0.isUnread = $0.answering }
+        }
     }
 }
 
@@ -95,12 +115,12 @@ final class Http1ServerConnection: ServerConnection {
         close()
     }
 
-    var isUnwatched: Bool => flags.withLock { $0.isRead && $0.watching == none }
+    var isUnwatched: Bool => flags.withLock { $0.isUnread && $0.watching == none }
 
     fn watchClient() {
         let connection = self
         flags.withLock { all in
-            if all.isRead && all.watching == none {
+            if all.isUnread && all.watching == none {
                 unsafe {
                     all.watching = Task.detached { await connection.readAhead() }
                 }
@@ -108,8 +128,8 @@ final class Http1ServerConnection: ServerConnection {
         }
     }
 
-    /// The most bytes kept for the requests that follow: past them the client
-    /// is watched no more.
+    /// The most bytes kept for the body and the requests that follow: past
+    /// them the client is watched no more, until the body is read again.
     static var readAheadByteCount: Int => 65536
 
     /// What the client sends read and kept, until it ends its side or is
@@ -134,7 +154,7 @@ final class Http1ServerConnection: ServerConnection {
     /// the reader is read again; none begins from here on.
     fn isWatchedStill() -> Bool {
         return flags.withLock { all in
-            all.isRead = false
+            all.isUnread = false
             return all.watching != none
         }
     }
@@ -355,20 +375,20 @@ final class Http1ServerConnection: ServerConnection {
 
         if framing == .None {
             // No body: nothing to read it through.
-            flags.withLock { $0.isRead = true }
+            flags.withLock { $0.isUnread = true }
             return await answer(head, body: .empty, state, bodiless, expects: false, closing: closing)
         }
 
-        let end = BodyEnd()
-        let connection = self
+        let end = BodyEnd(self)
         let inner = reader.body(framing, contentType: head.headers["Content-Type"], onEnd: { finished in
             end.finished = finished
             if finished {
-                connection.flags.withLock { $0.isRead = true }
+                end.connection?.flags.withLock { $0.isUnread = true }
             }
         })
 
-        let body = RequestBodyReader(inner, state, timer)
+        flags.withLock { $0.isUnread = true }
+        let body = RequestBodyReader(inner, state, timer, end: end)
         let expects = head.version == .Http11 && head.headers.contains("Expect")
         if expects {
             let transport = self.transport

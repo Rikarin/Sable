@@ -1206,3 +1206,82 @@ fn advanceOnce(_ clock: TestClock<Instant>) async {
     await clock.advance(by: .seconds(1))
     await Task.settle()
 }
+
+// The client goes while the handler leaves its request's body unread, whole
+// or in part, or waits for more of it than has come.
+@test(arguments: [("abc", 0), ("abcd", 2), ("4\r\nabcd\r\n3\r\nef", 4)])
+fn aRequestIsAbortedWhileItsBodyIsUnread(_ sent: String, _ read: Int) async throws {
+    let clock = TestClock()
+    let gate = Gate()
+    let seen = Atomic(false)
+    let running = await start(clock: clock) { request in
+        if read > 0 {
+            expect(try await request.body.read(upTo: read).count == read)
+        }
+
+        gate.arrive()
+        _ = await request.aborted.cancellationRequested()
+        seen.store(true)
+        return text("nobody reads it")
+    }
+
+    let raw = await RawClient.connect(running.port)
+    let framing = sent.contains("\r\n") ? "Transfer-Encoding: chunked" : "Content-Length: 10"
+    await raw.send("POST / HTTP/1.1\r\nHost: a\r\n\(framing)\r\n\r\n\(sent)")
+    await gate.waitedAt()
+    raw.close()
+    await advance(clock, until: { seen.load() })
+    await running.stop()
+}
+
+// What is read ahead of the body is the body's still, in whatever steps it
+// comes and is read; and what is kept of it has a bound.
+@test
+fn aBodyReadAheadIsReadWholeAfterwards() async throws {
+    let clock = TestClock()
+    let gates = [Gate(), Gate(), Gate()]
+    let running = await start(clock: clock) { request in
+        if request.path == "/next" {
+            return text("next")
+        }
+
+        await gates[0].pass()
+        var all = try await request.body.read(upTo: 4)
+        await gates[1].pass()
+        all.append(contentsOf: try await request.body.read(upTo: 5000))
+        await gates[2].pass()
+        all.append(contentsOf: try await readInTurns(request.body))
+        return text(all == counting(300000) ? "whole" : "not what was sent: \(all.count)")
+    }
+
+    let raw = await RawClient.connect(running.port)
+    let bytes = counting(300000)
+    await raw.send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 300000\r\n\r\n")
+    await gates[0].waitedAt()
+    await advanceOnce(clock)
+    await raw.send(bytes: bytes[0..<3])
+    await advanceOnce(clock)
+    await raw.send(bytes: bytes[3..<20000])
+    gates[0].open()
+    await gates[1].waitedAt()
+    await advanceOnce(clock)
+    let stream = raw.stream
+    unsafe {
+        let sending = Task.detached {
+            try? await stream.write(bytes[20000...])
+            try? await stream.write("GET /next HTTP/1.1\r\nHost: a\r\n\r\n".utf8Bytes())
+        }
+
+        gates[1].open()
+        await gates[2].waitedAt()
+        await advanceOnce(clock)
+        await advanceOnce(clock)
+        gates[2].open()
+        expect(await raw.response()!.1 == "whole")
+        await sending.value
+    }
+
+    expect(await raw.response()!.1 == "next")
+    raw.close()
+    await running.stop()
+}

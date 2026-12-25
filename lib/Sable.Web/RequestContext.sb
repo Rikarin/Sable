@@ -252,17 +252,24 @@ public final class RequestContext {
         return ((try? service(LoggerFactory.self)) ?? LoggerFactory()).logger(category)
     }
 
-    /// The service of the type from the request's scope: `Missing` if the
-    /// application has no services or not this one.
+    /// The service of the type from the request's scope: `NoService` if the
+    /// application has no services or not this one, `ServiceFailed` if it
+    /// could not be made. Either is the application's fault, and answered
+    /// 500.
     public fn service<T>(_ type: T.Type, key: (any Hashable & Sendable)? = none) throws(BindingError) -> T {
         guard let scope = services else {
-            throw .Missing("services")
+            throw .NoService("the application has no services")
         }
 
         do {
             return try scope.resolve(type, key: key)
         } catch {
-            throw .Missing("service: \(error.description())")
+            // One that needs another there is none of is there itself.
+            if case .NotRegistered(_, let path) = error, path.isEmpty {
+                throw .NoService(error.description())
+            }
+
+            throw .ServiceFailed(error.description())
         }
     }
 
@@ -350,10 +357,11 @@ public final class RequestContext {
 }
 
 /// Why a request could not be bound to its handler's parameters: answered
-/// 400 (415 for a body of another type) with a problem's details.
+/// 400 (415 for a body of another type) with a problem's details, or, where
+/// it is the application that has not what the handler needs, 500 with none.
 @derive(Equatable, Debug)
 public union BindingError: Error {
-    /// What the handler needs is not there.
+    /// What the handler needs of the request is not there.
     Missing(String)
 
     /// What is there is not of the type: what, and the text.
@@ -365,30 +373,31 @@ public union BindingError: Error {
     /// The body could not be read.
     Body(String)
 
+    /// Nothing provides the service the handler needs: why.
+    NoService(String)
+
+    /// The service the handler needs could not be made, or not be given any
+    /// more: why.
+    ServiceFailed(String)
+
     public fn description() -> String {
         return match self {
             case .Missing(let what)              => "the request has no \(what)"
             case .Invalid(let what, let text)    => "the \(what) is not valid: \(text)"
             case .UnsupportedMediaType(let type) => "a body of '\(type)' is not read here"
             case .Body(let why)                  => "the body could not be read: \(why)"
+            case .NoService(let why)             => why
+            case .ServiceFailed(let why)         => why
         }
     }
 
-    /// Whether what is missing is a service, as `RequestContext.service`
-    /// says it: the application's fault, not the request's.
-    var isOfService: Bool {
-        get {
-            guard case .Missing(let what) = self else {
-                return false
-            }
-
-            return what == "services" || what.hasPrefix("service: ")
-        }
-    }
+    /// Whether it is the application's fault, not the request's.
+    var isOfService: Bool => status == .internalServerError
 
     /// The status a request that fails so is answered with.
     public var status: HttpStatus => match self {
-        case .UnsupportedMediaType(_) => .unsupportedMediaType
-        default                       => .badRequest
+        case .UnsupportedMediaType(_)         => .unsupportedMediaType
+        case .NoService(_), .ServiceFailed(_) => .internalServerError
+        default                               => .badRequest
     }
 }

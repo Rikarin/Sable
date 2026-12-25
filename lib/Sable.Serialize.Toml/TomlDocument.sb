@@ -463,8 +463,8 @@ public struct TomlDocument {
     // ---- Taking out ----------------------------------------------------------
 
     /// Takes the value there out, with the comments right above it and on
-    /// its line; a table with every section of it. False when nothing is
-    /// there.
+    /// its line, an array's element with its own; a table with every section
+    /// of it. False when nothing is there.
     @discardable
     public mutating fn remove(_ path: String[]) throws(SerializeError) -> Bool {
         if path.isEmpty {
@@ -523,7 +523,9 @@ public struct TomlDocument {
         }
     }
 
-    // What to cut to take the items out, each with one comma.
+    // What to cut to take the items out, each with one comma and with its
+    // comments: those above it, where it has a line of its own, and the one
+    // after it.
     fn cutItems(_ holder: TomlNode, _ starts: Int[], _ cuts: inout (Int, Int)[]) {
         let count = holder.itemStarts.count
         var lastKept = -1
@@ -533,20 +535,125 @@ public struct TomlDocument {
             }
         }
 
+        if lastKept < 0 {
+            cuts.append((holder.start + 1, holder.end - 1))
+            return
+        }
+
+        // Those after the last kept, all on lines with something else and
+        // with no comment, go from the end of the one before each: a comma
+        // after the last of all goes on being after it.
+        var plain = true
+        for i in lastKept..<count {
+            plain = plain && !gap(holder, i).1 && (i == lastKept || !hasOwnLine(holder, i))
+        }
+
         for i in 0..<count {
             if !starts.contains(holder.itemStarts[i]) {
                 continue
             }
 
-            if i < lastKept {
-                cuts.append((holder.itemStarts[i], holder.itemStarts[i + 1]))
-            } else if lastKept >= 0 {
-                // A comma after the last of all goes on being after it.
+            if i > lastKept && plain {
                 cuts.append((holder.itemEnds[i - 1], holder.itemEnds[i]))
             } else {
-                cuts.append((holder.start + 1, holder.end - 1))
+                cuts.append(ownText(holder, i))
             }
         }
+
+        if lastKept + 1 < count && !plain && gap(holder, count - 1).0 < 0 {
+            let comma = gap(holder, lastKept).0
+            cuts.append((comma, comma + 1))
+        }
+    }
+
+    // Between the item and the next, or the holder's end: where the comma is,
+    // or -1, and whether there is a comment.
+    fn gap(_ holder: TomlNode, _ i: Int) -> (Int, Bool) {
+        let end = i + 1 < holder.itemStarts.count ? holder.itemStarts[i + 1] : holder.end - 1
+        var comma = -1
+        var hasComment = false
+        var at = holder.itemEnds[i]
+        while at < end {
+            if bytes[at] == 0x23 {
+                hasComment = true
+                while at < end && bytes[at] != 0x0A {
+                    at += 1
+                }
+
+                continue
+            }
+
+            if bytes[at] == 0x2C {
+                comma = at
+            }
+
+            at += 1
+        }
+
+        return (comma, hasComment)
+    }
+
+    // Where what is after the item and its comma, on their line, ends: the
+    // comment, if there is one, or the spaces.
+    fn itemTail(_ holder: TomlNode, _ i: Int) -> Int {
+        let comma = gap(holder, i).0
+        var at = comma < 0 ? holder.itemEnds[i] : comma + 1
+        while bytes[at] == 0x20 || bytes[at] == 0x09 {
+            at += 1
+        }
+
+        if bytes[at] == 0x23 {
+            while bytes[at] != 0x0A {
+                at += 1
+            }
+
+            if bytes[at - 1] == 0x0D {
+                at -= 1
+            }
+        }
+
+        return at
+    }
+
+    // Whether the item is the first on its line, only spaces before it.
+    fn startsItsLine(_ holder: TomlNode, _ i: Int) -> Bool {
+        let floor = i > 0 ? holder.itemEnds[i - 1] : holder.start + 1
+        var at = holder.itemStarts[i]
+        while at > floor && (bytes[at - 1] == 0x20 || bytes[at - 1] == 0x09) {
+            at -= 1
+        }
+
+        return at > floor && bytes[at - 1] == 0x0A
+    }
+
+    // Whether nothing but the item, with its comma and comment, is on its lines.
+    fn hasOwnLine(_ holder: TomlNode, _ i: Int) -> Bool {
+        let tail = itemTail(holder, i)
+        return startsItsLine(holder, i) && (bytes[tail] == 0x0A || bytes[tail] == 0x0D)
+    }
+
+    // The item with its comma and its comments: whole lines, where nothing
+    // else is on them.
+    fn ownText(_ holder: TomlNode, _ i: Int) -> (Int, Int) {
+        let start = holder.itemStarts[i]
+        let tail = itemTail(holder, i)
+        let floor = i > 0 ? holder.itemEnds[i - 1] : holder.start + 1
+        let endsLine = bytes[tail] == 0x0A || bytes[tail] == 0x0D
+        if startsItsLine(holder, i) {
+            if endsLine {
+                return (commentStart(start, floor), tail + (bytes[tail] == 0x0D ? 2 : 1))
+            }
+
+            // With what is after it on its line, the comments above stay.
+            return (tail == holder.end - 1 ? commentStart(start, floor) : start, tail)
+        }
+
+        var from = start
+        while endsLine && from > floor && (bytes[from - 1] == 0x20 || bytes[from - 1] == 0x09) {
+            from -= 1
+        }
+
+        return (from, tail)
     }
 
     // The lines the value is written as: its statement, or its section and

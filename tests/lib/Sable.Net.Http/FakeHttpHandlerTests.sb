@@ -169,3 +169,52 @@ fn propagatedFieldsOfOneNameAreAllSent() async throws {
     _ = try await HeaderPropagation.withHeaders(incoming) { try await client.get("https://example.com/") }
     expect(fake.requests[0].headers.values(for: "Baggage") == ["a=1", "b=2"])
 }
+
+// #3442: the tests and the answers read the body, which is whole for each,
+// and may ask the fake itself.
+@test
+fn anAnswerDependsOnTheRequestsBody() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(when: { (try? await $0.body?.text()) == "x" && fake.pendingCount == 1 }) { request in
+        HttpResponse(.created, body: HttpBody(text: "made " + (try await request.body!.text())))
+    }
+
+    fake.respond(to: .post, always: true) { request in HttpResponse(.ok, body: HttpBody(bytes: try await request.body!.bytes(limit: 3))) }
+    let client = HttpClient(fake)
+    let post = { (text: String) async throws(HttpError) in try await client.post("https://example.com/", body: HttpBody(text: text)) }
+    expect(try await post("abc").body.text() == "abc")
+    let made = try await post("x")
+    expect(made.status == .created && try await made.body.text() == "made x")
+    // It was used once.
+    expect(try await post("x").status == .ok && fake.pendingCount == 0)
+    // What the closure throws, the request does.
+    let error = await expectThrows(HttpError.self) { _ = try await post("long") }
+    expect(error?.description() == HttpError.ContentTooLarge(3).description())
+    expect(try await fake.requests[1].body!.text() == "x", "kept, whoever read it")
+}
+
+// An answer may wait, on a gate, while another request is answered; and one
+// used once is given to one of two requests whose tests both held.
+@test
+fn anAnswerMayWaitForAGate() async throws {
+    let fake = FakeHttpHandler()
+    let gate = Channel<Int>()
+    let tested = Channel<Int>()
+    fake.respond(to: .get, url: "/slow") { _ in HttpResponse(.ok, body: HttpBody(text: "\(await gate.receive() ?? 0)")) }
+    fake.respond(when: { _ in await tested.receive() != none }) { _ in HttpResponse(.accepted) }
+    fake.respond(.noContent, always: true)
+    let client = HttpClient(fake)
+    let slow = Task.detached { (try? await client.getText("https://example.com/slow")) ?? "failed" }
+    await Task.settle()
+    let both = (0..<2).map { _ in
+        Task.detached { (try? await client.get("https://example.com/"))?.status.code ?? 0 }
+    }.toArray()
+
+    await Task.settle()
+    await tested.send(1)
+    await tested.send(2)
+    let codes = [await both[0].value, await both[1].value]
+    expect(codes.contains(202) && codes.contains(204))
+    await gate.send(7)
+    expect(await slow.value == "7" && fake.pendingCount == 0)
+}

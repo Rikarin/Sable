@@ -2134,6 +2134,10 @@ case crc32Kind                 // a value in scope, compared with '=='
 case (crc32Kind, let rest)     // ... anywhere a pattern goes
 ```
 
+A label in a union case's pattern is the one its payload has at that place, or
+is left out: `case .Rect(height: let h, width: let w)` is an error (S2002), as
+the values are taken in their order.
+
 A generic type's record pattern may leave out its type arguments where the
 value it is matched against says them: `case Box { value: let v }` of a
 `Box<String>`, or of a `Box<String>?`.

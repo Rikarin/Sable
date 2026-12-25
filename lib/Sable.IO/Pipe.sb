@@ -18,6 +18,11 @@ import Sable.Concurrency
 /// thresholds must be above the largest message: a writer held back by a
 /// reader that is waiting for it waits for ever, as .NET's does.
 ///
+/// A task cancelled as it waits in a read or a flush goes on: `read()` and
+/// `flush()` give a result that is `isCanceled`, as `cancelPendingRead` and
+/// `cancelPendingFlush` have them do, and what throws throws `.Cancelled`.
+/// What was written stays written, and the pipe may be used after.
+///
 /// `reader` and `writer` are its two ends.
 ///
 /// ```sable
@@ -135,7 +140,11 @@ public final class Pipe {
                 return result
             }
 
-            await writers.park(since: ticket)
+            if Task.isCancelled {
+                return FlushResult { isCompleted: false, isCanceled: true }
+            }
+
+            await writers.parkCancellably(since: ticket)
         }
     }
 
@@ -168,7 +177,11 @@ public final class Pipe {
                 return result
             }
 
-            await readers.park(since: ticket)
+            if Task.isCancelled {
+                return state.withLock { $0.canceledRead() }
+            }
+
+            await readers.parkCancellably(since: ticket)
         }
     }
 
@@ -396,6 +409,16 @@ struct PipeState {
 
         let canceled = readCanceled
         readCanceled = false
+        return result(canceled)
+    }
+
+    // The result of a read whose task was cancelled as it had to wait: what
+    // is buffered, all of it examined before.
+    mutating fn canceledRead() -> ReadResult {
+        return result(true)
+    }
+
+    mutating fn result(_ canceled: Bool) -> ReadResult {
         held = segments.count
         return ReadResult { buffer: current(), isCompleted: writerCompleted, isCanceled: canceled }
     }

@@ -133,6 +133,9 @@ conformance is of. The checker and the code generator ask one rule
   the caller still has the value, and destroys it. (An initialiser owns what it
   is given either way.) An override's parameters are
   `inout`, `out` and `consuming` exactly where the base's are (S3065);
+- a closure parameter of it is `@escaping` or `@Sendable` only where the
+  requirement's is, and so for an override (S3210). A property that can be set
+  through the protocol is not met by a `@Sendable` one;
 - it does nothing the requirement does not say: it is not `mutating`, `async`
   or `throws` for one that is none of these. The other way round is fine: a
   member that does not change the value meets a `mutating` requirement;

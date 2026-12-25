@@ -732,7 +732,7 @@ public struct ConformanceChecker {
                 continue
             }
 
-            ConformanceChecker.reportEscapingAdded(
+            ConformanceChecker.reportAttributeAdded(
                 function,
                 overridden,
                 "'\(type.name).\(name)' overrides '\(ConformanceChecker.ownerName(overridden)).\(ConformanceChecker.memberName(overridden))'",
@@ -943,11 +943,12 @@ public struct ConformanceChecker {
             : "its parameter '\(given.name)' is '\(itsOwn)', and \(original) is '\(asked)'"
     }
 
-    /// A closure parameter '@escaping' where the member it stands for (the
-    /// base method it overrides, the requirement it meets) is not (S3210): a
-    /// caller through that one lends its closure for the call only, and may
-    /// have captured what dies after it.
-    static fn reportEscapingAdded(
+    /// A closure parameter '@escaping' or '@Sendable' where the member it
+    /// stands for (the base method it overrides, the requirement it meets) is
+    /// not (S3210): a caller through that one lends its closure for the call
+    /// only, and may have captured what dies after it, or what no two tasks
+    /// may have.
+    static fn reportAttributeAdded(
         _ function: FunctionSymbol,
         _ original: FunctionSymbol,
         _ what: String,
@@ -960,16 +961,23 @@ public struct ConformanceChecker {
             let parameter = function.parameters[i]
             let given = original.parameters[i]
             i += 1
+            var added = "@escaping"
+            var why = "lends the closure only for the call, so it may not be kept"
             if !parameter.isEscaping || !(parameter.type is FunctionTypeSymbol) || given.isEscaping {
-                continue
+                if !parameter.isSendable || given.isSendable {
+                    continue
+                }
+
+                added = "@Sendable"
+                why = "gives a closure nothing checked to be Sendable, so no other task may run it"
             }
 
             ConformanceChecker.report(
                 diagnostics,
                 .ERR_EscapingAdded,
                 function,
-                "\(what), whose '\(given.name)' is not '@escaping', but its '\(parameter.name)' is: \(caller) lends the closure only "
-                + "for the call, so it may not be kept; take '@escaping' off '\(parameter.name)', or put it on the original too",
+                "\(what), whose '\(given.name)' is not '\(added)', but its '\(parameter.name)' is: \(caller) \(why); "
+                + "take '\(added)' off '\(parameter.name)', or put it on the original too",
                 original.declaredHere(place)
             )
             return
@@ -1915,7 +1923,7 @@ public struct ConformanceChecker {
                 return
             }
 
-            ConformanceChecker.reportEscapingAdded(
+            ConformanceChecker.reportAttributeAdded(
                 candidate,
                 requirement,
                 "'\(site.name).\(candidate.name)' meets '\(proto.name).\(requirement.name)'",
@@ -2102,6 +2110,12 @@ public struct ConformanceChecker {
         let hasSetter = candidate.isComputed ? candidate.hasSetter : candidate.isMutable
         if requiresSetter && !hasSetter {
             return "cannot be written, but '\(proto.name)' requires '\(requirement.name)' to have a setter"
+        }
+
+        // Nothing checks a closure set through the protocol, whose
+        // properties cannot be '@Sendable', and a task may run this one's.
+        if requiresSetter && candidate.isSendable {
+            return "is '@Sendable', but '\(proto.name)' lets any closure be set as its '\(requirement.name)'"
         }
 
         // Nothing vouches for what is reached through the protocol, whose

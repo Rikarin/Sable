@@ -153,10 +153,37 @@ struct ActiveHandler {
     var made: Duration
 }
 
+@derive(Equatable)
+struct RunningClosures: Sendable {
+    let what: String
+    let name: String
+    let thread: Int
+}
+
 struct FactoryState {
     var configured: Dictionary<String, HttpClientOptions> = Dictionary()
     var active: Dictionary<String, ActiveHandler> = Dictionary()
     var expired: ActiveHandler[] = []
+
+    /// How often each name was configured.
+    var versions: Dictionary<String, Int> = Dictionary()
+
+    /// The program's closures that run now.
+    var running: RunningClosures[] = []
+
+    /// The name's handlers, if they are made and have not outlived their
+    /// lifetime.
+    fn current(_ name: String, _ now: Duration) -> (any HttpHandler)? {
+        guard let made = active[name] else {
+            return none
+        }
+
+        if let lifetime = (configured[name] ?? HttpClientOptions()).handlerLifetime, now - made.made >= lifetime {
+            return none
+        }
+
+        return made.pipeline
+    }
 }
 
 /// Clients by name, configured once, their handlers kept and shared between
@@ -167,6 +194,13 @@ struct FactoryState {
 /// once no request is under way through it (`removeExpired`, which each
 /// `client` does too). It needs no container; Sable.Hosting's
 /// `addHttpClient` registers one in a `ServiceCollection`.
+///
+/// The closures it is given run with nothing of it locked, on the thread
+/// that asks: they may use the factory, as a step that gets its tokens
+/// through another client does. What makes a client's handlers may not ask
+/// for that client itself, nor `configure`'s body configure the same name:
+/// either traps. Two threads that ask for a client at once may both make
+/// its handlers, of which the first made are used by both.
 ///
 /// ```sable
 /// let fake = FakeHttpHandler()
@@ -200,15 +234,58 @@ public final class HttpClientFactory: Sendable {
 
     /// The named client's options changed by the body, after what was said
     /// of it before. A client already made keeps the handlers it has; the
-    /// next is made of the new options.
+    /// next is made of the new options. The body is run again, on the
+    /// options as they then are, where another thread configured the name
+    /// while it ran.
     public fn configure(_ name: String, _ body: (inout HttpClientOptions) -> Void) {
-        state.withLock { all in
-            var options = all.configured[name] ?? HttpClientOptions()
+        let running = begin("configure", name)
+        defer {
+            end(running)
+        }
+
+        while true {
+            let (given, version) = state.withLock { all in (all.configured[name] ?? HttpClientOptions(), all.versions[name] ?? 0) }
+            var options = given
             body(&options)
-            all.configured[name] = options
-            if let gone = all.active[name] {
-                all.active[name] = none
-                all.expired.append(gone)
+            let done = state.withLock { all in
+                if (all.versions[name] ?? 0) != version {
+                    return false
+                }
+
+                all.versions[name] = version + 1
+                all.configured[name] = options
+                if let gone = all.active[name] {
+                    all.active[name] = none
+                    all.expired.append(gone)
+                }
+
+                return true
+            }
+
+            if done {
+                return
+            }
+        }
+    }
+
+    /// The program's closures of the name about to run on this thread: a
+    /// trap if they are running on it already, which would never end.
+    fn begin(_ what: String, _ name: String) -> RunningClosures {
+        let running = RunningClosures(what: what, name: name, thread: Thread.current.id)
+        let isNested = state.withLock { all in
+            let found = all.running.contains(running)
+            all.running.append(running)
+            return found
+        }
+
+        precondition(!isNested, "HttpClientFactory: the closures that \(what) '\(name)' ask the factory to \(what) it")
+        return running
+    }
+
+    fn end(_ running: RunningClosures) {
+        state.withLock { all in
+            if let at = all.running.firstIndex(of: running) {
+                all.running.remove(at: at)
             }
         }
     }
@@ -245,35 +322,47 @@ public final class HttpClientFactory: Sendable {
     /// through.
     public fn handlers(_ name: String = "") -> any HttpHandler {
         let now = clock.elapsed()
-        let made = state.withLock { all in
-            let options = all.configured[name] ?? HttpClientOptions()
-            if let current = all.active[name] {
-                guard let lifetime = options.handlerLifetime else {
-                    return current.pipeline
-                }
-
-                if now - current.made < lifetime {
-                    return current.pipeline
-                }
-
-                all.expired.append(current)
-            }
-
-            let primary = options.primary.make()
-            let counting = CountingHandler(primary)
-            var pipeline: any HttpHandler = counting
-            var i = options.handlers.count - 1
-            while i >= 0 {
-                pipeline = options.handlers[i].wrap(pipeline)
-                i -= 1
-            }
-
-            all.active[name] = ActiveHandler(primary: primary, counting: counting, pipeline: pipeline, made: now)
+        let (current, options, version) = state.withLock { all in (all.current(name, now), all.configured[name] ?? HttpClientOptions(), all.versions[name] ?? 0) }
+        if let pipeline = current {
+            removeExpired()
             return pipeline
         }
 
+        let running = begin("make", name)
+        let primary = options.primary.make()
+        let counting = CountingHandler(primary)
+        var pipeline: any HttpHandler = counting
+        var i = options.handlers.count - 1
+        while i >= 0 {
+            pipeline = options.handlers[i].wrap(pipeline)
+            i -= 1
+        }
+
+        end(running)
+        let own = ActiveHandler(primary: primary, counting: counting, pipeline: pipeline, made: now)
+        let used = state.withLock { all in
+            // Made of options that are the client's no longer: this one's
+            // caller asked before they changed, and the next makes its own.
+            if (all.versions[name] ?? 0) != version {
+                all.expired.append(own)
+                return own.pipeline
+            }
+
+            // Another thread was first; nothing went through this one's.
+            if let other = all.current(name, now) {
+                return other
+            }
+
+            if let old = all.active[name] {
+                all.expired.append(old)
+            }
+
+            all.active[name] = own
+            return own.pipeline
+        }
+
         removeExpired()
-        return made
+        return used
     }
 
     /// How many primary handlers are given out now.

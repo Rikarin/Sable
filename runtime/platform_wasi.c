@@ -2026,7 +2026,7 @@ static intptr_t diagnostics_listen(int64_t pid, char *path, size_t size) {
 
 static intptr_t diagnostics_accept(intptr_t listener) {
     (void)listener;
-    return -1;
+    return DIAGNOSTICS_BROKEN;
 }
 
 static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size) {

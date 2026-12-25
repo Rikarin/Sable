@@ -531,13 +531,26 @@ static void diagnostics_answer(intptr_t connection) {
     diagnostics_hang_up(connection);
 }
 
+// One connection after another. Where none can be taken, as while the program
+// is out of descriptors, it is tried again after a while, longer each time.
 static void diagnostics_serve(void *argument) {
     (void)argument;
+    const int64_t least = 1000000, most = 1000000000;
+    int64_t pause = least;
     for (;;) {
         intptr_t connection = diagnostics_accept(diagnostics_listener);
-        if (connection >= 0) {
-            diagnostics_answer(connection);
+        if (connection == DIAGNOSTICS_BROKEN) {
+            return;
         }
+
+        if (connection < 0) {
+            sable_time_sleep(pause);
+            pause = pause * 2 < most ? pause * 2 : most;
+            continue;
+        }
+
+        pause = least;
+        diagnostics_answer(connection);
     }
 }
 

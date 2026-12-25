@@ -195,3 +195,51 @@ fn main() async throws {
     print((try await ask("counters")).hasPrefix("memory.allocations "))
     _ = try await ask("trace-stop")
 }
+
+//=== a-client-that-comes-and-goes-as-the-program-starts-leaves-the-endpoint
+//@ run: run
+//@ env: SABLE_DIAG_TOOL={sable}
+//@ timeout: 600
+// #1884: one that had closed the pipe before the program first waited for a
+// client left it broken on Windows, with the endpoint's thread at it without
+// a pause. Several programs, as which of them it comes to in time is the
+// scheduler's.
+module P
+import Sable.Concurrency
+import Sable.IO
+import Sable.IO.Ipc
+import Sable.Net
+import Sable.Process
+import Sable.Text
+
+fn opens(_ pid: Int) async -> Bool {
+    #if os(windows)
+    return (try? await LocalStream.connect(name: "sable-diagnostics-\(pid)", access: .AnyUser, timeout: .milliseconds(1))) != none
+    #else
+    return (try? await UnixStream.connect(Path.join(Environment.variable("TMPDIR") ?? "/tmp", "sable-diagnostics-\(pid).sock"))) != none
+    #endif
+}
+
+@main
+fn main() async throws {
+    if Environment.arguments() == ["looked-at"] {
+        while try! Console.readLine() != none {}
+        return
+    }
+
+    let tool = Environment.variable("SABLE_DIAG_TOOL")!
+    var answered = 0
+    for _ in 0..<5 {
+        let program = try Command("\(Environment.executablePath!)").argument("looked-at").environment("SABLE_DIAGNOSTICS", "1").stdin(.Piped).spawn()
+        while !(await opens(program.id)) {
+            await Task.yield()
+        }
+
+        let counters = try await Command(tool).arguments(["diag", "counters", "\(program.id)"]).output()
+        answered += counters.succeeded && counters.output.contains("memory.allocations") ? 1 : 0
+        program.stdin!.close()
+        _ = try await program.wait()
+    }
+
+    print(answered)
+}

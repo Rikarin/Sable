@@ -1426,15 +1426,16 @@ static intptr_t diagnostics_accept(intptr_t listener) {
     int connection;
     do {
         connection = accept((int)listener, NULL, NULL);
-    } while (connection < 0 && errno == EINTR);
-    if (connection >= 0) {
-        fcntl(connection, F_SETFD, FD_CLOEXEC);
-#ifdef SO_NOSIGPIPE
-        int on = 1;
-        setsockopt(connection, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
-#endif
+    } while (connection < 0 && (errno == EINTR || errno == ECONNABORTED));
+    if (connection < 0) {
+        return errno == EBADF || errno == EINVAL || errno == ENOTSOCK || errno == EOPNOTSUPP ? DIAGNOSTICS_BROKEN : -1;
     }
 
+    fcntl(connection, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+    int on = 1;
+    setsockopt(connection, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
     return connection;
 }
 

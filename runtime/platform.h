@@ -185,6 +185,9 @@ static int64_t resident_memory(void);
 // (WASI). Accepted one connection at a time, read and written blocking, and
 // hung up; unlistened as the program ends.
 static intptr_t diagnostics_listen(int64_t pid, char *path, size_t size);
+// The next client's connection; -1 where none can be had now, as while there are
+// no descriptors left, and DIAGNOSTICS_BROKEN where none ever will be.
+enum { DIAGNOSTICS_BROKEN = -2 };
 static intptr_t diagnostics_accept(intptr_t listener);
 static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size);
 static bool diagnostics_write(intptr_t connection, const char *bytes, size_t size);

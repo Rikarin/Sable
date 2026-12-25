@@ -172,3 +172,62 @@ fn viewsMadeForOneStoreGoInWorkThatGrowsWithThem() {
 
     expect(work[1] < 5 * work[0], "\(work)")
 }
+
+/// A function, 'f', whose loop makes 'n' objects, each held in a slot until
+/// the block after; 'kept' leaves the last one in its slot.
+fn objects(_ n: Int, kept: Bool = false) -> SilModule {
+    var text = "sil_class T { v: $Int }\n\nsil @f : $(Bool) -> () {\nbb0(%0 : $Bool):\n"
+    for i in 1...n {
+        text += "  %\(i) = alloc_stack $T\n"
+    }
+
+    text += "  br bb1\n"
+    for i in 1...n {
+        text += "bb\(2 * i - 1):\n  %\(n + i) = alloc_ref $T\n  store %\(n + i) to [init] %\(i)\n  br bb\(2 * i)\nbb\(2 * i):\n"
+        if !kept || i < n {
+            text += "  destroy_addr %\(i)\n"
+        }
+
+        text += i < n ? "  br bb\(2 * i + 1)\n" : "  cond_br %0, bb1, bb\(2 * n + 1)\n"
+    }
+
+    text += "bb\(2 * n + 1):\n"
+    for i in 1...n {
+        text += "  dealloc_stack %\(n + 1 - i)\n"
+    }
+
+    return passInput(text + "  return\n}\n")
+}
+
+/// Whether each object the loop of 'objects' makes is gone as it comes round, and the work that took.
+fn gone(_ silModule: SilModule) -> (gone: Bool[], work: Int) {
+    let function = require(silModule.find("f"))
+    let uses = Uses(function)
+    let dominators = DominatorTree(function)
+    let loops = LoopBlocks(function)
+    var gone: Bool[] = []
+    for made in instructions(function) where made is AllocRefInst {
+        var holders: Set<SilValue> = Set([made])
+        holders.insert((uses.of(made)[0] as! StoreInst).address)
+        gone.append(PromoteToStack.goneBeforeItComesRound(made, holders, uses, dominators, loops))
+    }
+
+    return (gone: gone, work: loops.work)
+}
+
+// Each was followed through every block of the loop, and at each of those
+// every block before was asked whether it leads there: 400 took 11 s (#2062).
+@test
+fn theObjectsOfALoopAreFollowedNoFurtherThanTheyAreHeld() {
+    let few = gone(objects(50))
+    let many = gone(objects(200))
+    expect(few.gone == Bool[](repeating: true, count: 50))
+    expect(many.gone == Bool[](repeating: true, count: 200))
+    expect(few.work > 0 && many.work < 5 * few.work, "\(few.work), then \(many.work)")
+}
+
+@test
+fn anObjectStillInItsSlotAsTheLoopComesRoundIsNotGone() {
+    let found = gone(objects(4, kept: true))
+    expect(found.gone == [true, true, true, false], "\(found.gone)")
+}

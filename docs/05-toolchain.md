@@ -1339,7 +1339,11 @@ let manifest = Package {
   description is); `include:` and `exclude:`, globs of the files published
   (`*` within a name, `**` across directories, a pattern with no `/` a
   name at any depth, a directory standing for what is under it; with no
-  `include`, every file; the manifest and the readme whatever they say);
+  `include`, every file but those git ignores, in a repository: an ignored
+  file, a key or what a build wrote, is in no commit, and is published only
+  where `include:` names it (#3090); the manifest and the readme whatever they
+  say; never what has a name with a `.` first, `target/`, `vendor/` and
+  `sable.lock`);
   and `publish: false`, which `sable publish` refuses.
 
 ### 5.2.3 Workspaces: `workspace.sb`

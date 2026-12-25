@@ -4,7 +4,7 @@ tools/library-tests.py leaves out, and how it stops what hangs; and what
 tools/conformance/drawing/run.py makes of a TIFF too large for its reader;
 what tools/affected-tests.py plans and runs; what
 tools/selfhost/baseline.py --hold compares; which answers of a language server
-tools/lsp-bench.py takes no times of; and how tools/spelling/ respells files and
+tools/lsp-bench.py takes no times of; how tools/compiler-tests.py sends a console event; and how tools/spelling/ respells files and
 a branch's commits.
 
     python -I tools/tools_tests.py
@@ -41,6 +41,7 @@ library_tests = load("library-tests.py")
 affected_tests = load("affected-tests.py")
 baseline = load("selfhost/baseline.py")
 lsp_bench = load("lsp-bench.py")
+compiler_tests = load("compiler-tests.py")
 
 
 class WhatTheLibrarysTestsLeaveOut(unittest.TestCase):
@@ -225,6 +226,28 @@ class WhatAChangeRuns(unittest.TestCase):
         said, commands = self.selected([])
         self.assertNotIn("unit tests", said)
         self.assertNotIn(self.UNIT_TESTS, [command[-4:] for command, _ in commands])
+
+
+class AConsoleEventsSender(unittest.TestCase):
+    def sent(self, program):
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            return compiler_tests.send_console_event(1, 0, program), said.getvalue().count("crashed")
+
+    @unittest.skipUnless(os.name == "nt", "an exit status that is an NTSTATUS is Windows' own")
+    def test_one_that_crashes_is_started_again_a_few_times(self):
+        crash = "import os; os._exit(0xC0000005 - (1 << 32))"
+        self.assertEqual(self.sent(crash), (f"the sender crashed {compiler_tests.SENDERS} times", compiler_tests.SENDERS))
+        with tempfile.TemporaryDirectory() as directory:
+            once = os.path.join(directory, "once")
+            self.assertEqual(self.sent(f"import os\nif not os.path.exists({once!r}):\n    open({once!r}, 'w').close()\n    {crash[11:]}"), (None, 1))
+
+    @unittest.skipUnless(os.name == "nt", "an exit status that is an NTSTATUS is Windows' own")
+    def test_one_that_crashes_once_it_has_sent_has_done_its_work(self):
+        self.assertEqual(self.sent("import os; print('sent', flush=True); os._exit(0xC0000005 - (1 << 32))"), (None, 0))
+
+    def test_one_that_cannot_send_is_not_started_again(self):
+        self.assertEqual(self.sent("import sys; sys.exit('no console')"), ("no console", 0))
 
 
 class TheCompilerHeldToTheCSharp(unittest.TestCase):

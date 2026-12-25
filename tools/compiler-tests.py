@@ -848,9 +848,11 @@ def unsendable(lines):
 
 # Sends a console's Ctrl+C or Ctrl+Break to the programs of the console of
 # the process given: attached to that console alone, it raises the event
-# for every program on it but itself.
+# for every program on it but itself. It says "sent" once it has, and leaves
+# at once: the event comes to it too, on a thread of its own, which runs
+# Python while the interpreter would be taken down.
 WINDOWS_SENDER = """
-import ctypes, sys
+import ctypes, os, sys
 kernel = ctypes.WinDLL("kernel32", use_last_error=True)
 kernel.FreeConsole()
 if not kernel.AttachConsole(int(sys.argv[1])):
@@ -860,7 +862,29 @@ deaf = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)(lambda event: 1)
 kernel.SetConsoleCtrlHandler(deaf, True)
 if not kernel.GenerateConsoleCtrlEvent(int(sys.argv[2]), 0):
     sys.exit(f"cannot raise the event: error {ctypes.get_last_error()}")
+print("sent", flush=True)
+os._exit(0)
 """
+# How often a sender that crashed before it sent anything is started, all told.
+SENDERS = 3
+
+
+def send_console_event(pid, event, sender=WINDOWS_SENDER):
+    """Raises a console event for the process's console; why it could not,
+    or None. A sender that crashes (seen under load, #5950: an exit status
+    that is an NTSTATUS) has done its work if it said so, and is otherwise
+    started again, which is said."""
+    for attempt in range(1, SENDERS + 1):
+        sent = subprocess.run([sys.executable, "-I", "-c", sender, str(pid), str(event)],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        said = sent.stdout.decode("utf-8", errors="replace").strip()
+        if sent.returncode == 0 or said == "sent":
+            return None
+        if sent.returncode & 0xC0000000 != 0xC0000000:
+            return said or f"the sender exited {sent.returncode}"
+        print(f"the sender of a console event crashed ({sent.returncode & 0xFFFFFFFF:#010x}), {attempt} of {SENDERS}", file=sys.stderr, flush=True)
+    return f"the sender crashed {SENDERS} times"
 
 
 class Background:
@@ -921,11 +945,7 @@ class Background:
             except OSError as e:
                 return str(e)
             return None
-        sent = subprocess.run([sys.executable, "-I", "-c", WINDOWS_SENDER, str(self.process.pid), str(WINDOWS_EVENTS[name])],
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
-        if sent.returncode != 0:
-            return sent.stdout.decode("utf-8", errors="replace").strip() or f"the sender exited {sent.returncode}"
-        return None
+        return send_console_event(self.process.pid, WINDOWS_EVENTS[name])
 
     def wait(self, pattern, until):
         """The first line of its output not taken yet that the pattern

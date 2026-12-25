@@ -332,7 +332,9 @@ struct FuzzCommand {
         }
 
         for argument in parsed.values("inputs") {
-            let inside = Directory.exists(argument) ? TestCommand.filesUnder(argument) : []
+            // After its target, '--replay' takes inputs: a directory's files.
+            let isInput = options.replay && options.target != none && Directory.exists(argument)
+            let inside = Directory.exists(argument) && !isInput ? TestCommand.filesUnder(argument) : []
             if argument.hasSuffix(".sb") {
                 options.files.append(argument)
                 options.programArguments.append(argument)
@@ -504,12 +506,48 @@ struct FuzzCommand {
         return options
     }
 
+    /// The inputs '--replay' was given, a directory's files for it, and none
+    /// where it was given none; or none, having said why, where one of them,
+    /// or '--minimize''s, is not there: libFuzzer takes a directory for a
+    /// corpus to fuzz, and what is not there as a failure of the target.
+    static fn askedInputs(_ options: FuzzOptions) -> String[]? {
+        var given = options.inputs
+        if let input = options.minimize {
+            given.append(input)
+        }
+
+        for input in given {
+            if !File.exists(input) && !Directory.exists(input) {
+                Lines.error("sable fuzz: there is no input '\(input)'")
+                return none
+            }
+        }
+
+        if let input = options.minimize, Directory.exists(input) {
+            Lines.error("sable fuzz: --minimize takes one input, and '\(input)' is a directory")
+            return none
+        }
+
+        let asked = options.inputs.flatMap({ Directory.exists($0) ? FuzzLayout.files($0) : [$0] })
+        if asked.isEmpty && !options.inputs.isEmpty {
+            Lines.error("sable fuzz: there is no input in '\(options.inputs.joined(separator: "', '"))'")
+            return none
+        }
+
+        return asked
+    }
+
     /// FuzzCommand.Run.
     static fn run(_ parsed: ParsedArguments) -> Int {
         let (read, error) = FuzzCommand.parseArguments(parsed)
-        guard let options = read else {
+        guard var options = read else {
             Lines.error("sable fuzz: \(error ?? "")")
             return FuzzCommand.badUsage()
+        }
+
+        // Before anything is compiled, or started.
+        if FuzzCommand.askedInputs(options) == none {
+            return 1
         }
 
         // What reads and deletes files alone needs no C compiler.
@@ -552,7 +590,7 @@ struct FuzzCommand {
             return 1
         }
 
-        guard var program = FuzzCommand.compiled(options, engine) else {
+        guard var program = FuzzCommand.compiled(&options, engine), let asked = FuzzCommand.askedInputs(options) else {
             return 1
         }
 
@@ -610,7 +648,7 @@ struct FuzzCommand {
             var failed = false
             for (target, index) in chosen {
                 let (crashes, corpus) = FuzzCommand.savedInputs(program.directory, program.targetDirectory, target.name)
-                var inputs = options.inputs
+                var inputs = asked
                 if inputs.isEmpty {
                     inputs = crashes
                     inputs.append(contentsOf: corpus)
@@ -682,7 +720,7 @@ struct FuzzCommand {
     /// the compiler's own targets they are gigabytes, which would be held
     /// while LLVM compiles the harness and for as long as it is fuzzed
     /// (#1129).
-    static fn compiled(_ options: FuzzOptions, _ engine: FuzzEngine) -> FuzzProgram? {
+    static fn compiled(_ options: inout FuzzOptions, _ engine: FuzzEngine) -> FuzzProgram? {
         guard let program = HarnessPrograms.of(options.files, [], optimize: false) else {
             return none
         }
@@ -694,7 +732,15 @@ struct FuzzCommand {
             FuzzPlace.add(tree, &names)
         }
 
-        let choice = FuzzChoice(options.target, among: names)
+        var choice = FuzzChoice(options.target, among: names)
+        // A directory that is no target's name ('target' itself may be one)
+        // is '--replay''s first input.
+        if options.replay, let word = options.target, Directory.exists(word) && !names.toArray().contains(where: { choice.takes($0) }) {
+            options.inputs.insert(word, at: 0)
+            options.target = none
+            choice = FuzzChoice(none, among: names)
+        }
+
         if !options.list && !names.isEmpty && !names.toArray().contains(where: { choice.takes($0) }) {
             var sorted = names.toArray()
             sorted.sort()

@@ -1,5 +1,6 @@
 module Sable.Net.Grpc
 
+import Sable.Collections
 import Sable.Serialize.Json
 import Sable.Serialize.Protobuf
 import Sable.Time
@@ -60,9 +61,10 @@ public struct GrpcServiceConfig: Sendable {
         return ofService ?? ofAll
     }
 
-    /// The config the JSON gives; what it holds that is not about retries
-    /// or timeouts is passed over. InvalidArgument for one that is not a
-    /// service config, or whose retry policy breaks gRPC's rules.
+    /// The config the JSON gives; fields that this does not know are passed
+    /// over. InvalidArgument for one that is not a service config: a field
+    /// of the wrong type (null too), a name given twice, or a retry policy
+    /// that breaks gRPC's rules.
     public static fn parse(_ json: String) throws(GrpcStatus) -> GrpcServiceConfig {
         var value = JsonValue.Null
         do {
@@ -76,39 +78,86 @@ public struct GrpcServiceConfig: Sendable {
         }
 
         var config = GrpcServiceConfig()
-        for entry in itemsOf(field(value, "methodConfig") ?? JsonValue.Array(items: [])) {
-            config.methodConfigs.append(try GrpcMethodConfig.read(entry))
+        var named: Set<GrpcMethodName> = Set()
+        for entry in try items(value, "methodConfig") {
+            let read = try GrpcMethodConfig.read(entry)
+            for name in read.names {
+                if !named.insert(name) {
+                    let method = name.method != none ? "/\(name.method!)" : ""
+                    throw GrpcStatus(.invalidArgument, "the service config names \(name.service != none ? "'\(name.service!)\(method)'" : "every service") twice")
+                }
+            }
+
+            config.methodConfigs.append(read)
         }
 
         if let throttling = field(value, "retryThrottling") {
             let tokens = asNumber(field(throttling, "maxTokens") ?? JsonValue.Null) ?? 0.0
             let ratio = asNumber(field(throttling, "tokenRatio") ?? JsonValue.Null) ?? 0.0
-            if tokens < 1.0 || tokens > 1000.0 || ratio <= 0.0 {
-                throw GrpcStatus(.invalidArgument, "retryThrottling's maxTokens is from 1 to 1000 and its tokenRatio above 0")
+            if tokens < 1.0 || tokens > 1000.0 || !tokens.isInteger || ratio <= 0.0 {
+                throw GrpcStatus(.invalidArgument, "retryThrottling's maxTokens is a whole number from 1 to 1000 and its tokenRatio above 0")
             }
 
             config.retryThrottling = GrpcRetryThrottling(maxTokens: Int(tokens), tokenRatio: ratio)
         }
 
-        for policy in itemsOf(field(value, "loadBalancingConfig") ?? JsonValue.Array(items: [])) {
-            for name in keysOf(policy) {
+        for policy in try items(value, "loadBalancingConfig") {
+            for name in keysOf(try object(policy, "an entry of loadBalancingConfig")) {
                 if config.loadBalancing == none {
                     config.loadBalancing = GrpcLoadBalancing.named(name)
                 }
             }
         }
 
-        if config.loadBalancing == none, let name = asText(field(value, "loadBalancingPolicy") ?? JsonValue.Null) {
+        let policy = try text(value, "loadBalancingPolicy")
+        if config.loadBalancing == none, let name = policy {
             config.loadBalancing = GrpcLoadBalancing.named(name.lowercased())
         }
 
         return config
     }
+
+    /// The items of the object's field, which is an array: none of them if
+    /// it has no such field.
+    static fn items(_ value: JsonValue, _ name: String) throws(GrpcStatus) -> JsonValue[] {
+        guard let given = field(value, name) else {
+            return []
+        }
+
+        guard case .Array(let items) = given else {
+            throw GrpcStatus(.invalidArgument, "the service config's \(name) is an array")
+        }
+
+        return items
+    }
+
+    /// The text of the object's field, which is a string; none if it has no
+    /// such field.
+    static fn text(_ value: JsonValue, _ name: String) throws(GrpcStatus) -> String? {
+        guard let given = field(value, name) else {
+            return none
+        }
+
+        guard let text = asText(given) else {
+            throw GrpcStatus(.invalidArgument, "the service config's \(name) is a string")
+        }
+
+        return text
+    }
+
+    /// The value, which is an object.
+    static fn object(_ value: JsonValue, _ what: String) throws(GrpcStatus) -> JsonValue {
+        guard case .Object(_) = value else {
+            throw GrpcStatus(.invalidArgument, "\(what) is an object")
+        }
+
+        return value
+    }
 }
 
 /// A service, or one of its methods: a method config's name. Neither is
 /// every method of every service.
-@derive(Equatable)
+@derive(Equatable, Hashable)
 public struct GrpcMethodName: Sendable {
     /// The service's full name: "demo.Echo".
     public var service: String?
@@ -140,9 +189,13 @@ public struct GrpcMethodConfig: Sendable {
 
     static fn read(_ entry: JsonValue) throws(GrpcStatus) -> GrpcMethodConfig {
         var config = GrpcMethodConfig()
-        for name in itemsOf(field(entry, "name") ?? JsonValue.Array(items: [])) {
-            let service = asText(field(name, "service") ?? JsonValue.Null)
-            let method = asText(field(name, "method") ?? JsonValue.Null)
+        let object = try GrpcServiceConfig.object(entry, "an entry of methodConfig")
+        for item in try GrpcServiceConfig.items(object, "name") {
+            // One of another shape must not pass for one that names nothing,
+            // which is every method of every service.
+            let name = try GrpcServiceConfig.object(item, "an entry of a method config's name")
+            let service = try GrpcServiceConfig.text(name, "service")
+            let method = try GrpcServiceConfig.text(name, "method")
             if method != none && (service ?? "") == "" {
                 throw GrpcStatus(.invalidArgument, "a method config's name gives a method without its service")
             }
@@ -236,8 +289,8 @@ public struct GrpcRetryPolicy: Sendable {
 
     static fn read(_ value: JsonValue) throws(GrpcStatus) -> GrpcRetryPolicy {
         let attempts = asNumber(field(value, "maxAttempts") ?? JsonValue.Null) ?? 0.0
-        if attempts < 2.0 {
-            throw GrpcStatus(.invalidArgument, "a retry policy's maxAttempts is 2 or more")
+        if attempts < 2.0 || !attempts.isInteger {
+            throw GrpcStatus(.invalidArgument, "a retry policy's maxAttempts is a whole number, 2 or more")
         }
 
         let initial = try GrpcServiceConfig.duration(field(value, "initialBackoff") ?? JsonValue.Null, "initialBackoff")
@@ -256,6 +309,10 @@ public struct GrpcRetryPolicy: Sendable {
             } else {
                 throw GrpcStatus(.invalidArgument, "a retry policy's retryableStatusCodes are codes: \"UNAVAILABLE\"")
             }
+        }
+
+        if codes.contains(.ok) {
+            throw GrpcStatus(.invalidArgument, "a retry policy's retryableStatusCodes have OK, which is no failure")
         }
 
         if codes.isEmpty {

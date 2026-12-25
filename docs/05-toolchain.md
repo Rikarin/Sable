@@ -649,7 +649,9 @@ them. `--compare <git ref>` builds the benchmarks as they were at a commit
 (`git archive`, so nothing of the working tree is touched) with this compiler,
 and `--job <name>=<words>` builds or runs them another way: a level,
 `--exclusivity=...`, `--profile-use=<file>` (the guesses a profile makes,
-below), `SABLE_WORKERS=1`, `ref=...`, or `sable=<path>` for another compiler;
+below), `SABLE_WORKERS=1`, `ref=...`, or `sable=<path>` for another compiler.
+`-p` is each build's; `--emit` and `--vectorize-report` show one build, so
+they are refused with either (#2891);
 `--profile-use <file>` alone builds them all so. Jobs are run in turn, launch by launch
 (three of each), so that what the machine does is done to all of them, and
 each is compared with the first. The test is **Mann-Whitney's**, on all the

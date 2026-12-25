@@ -6345,7 +6345,9 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   of its own because Sable.Net.Http imports this one): the responders a
   certificate names, then its lists, through the `HttpClient` that is given,
   once the path is known to be trusted; `verify` also fetches issuers that
-  are missing (AIA), which are trusted no more than what a peer sends. What
+  are missing (AIA), which are trusted no more than what a peer sends: of a
+  bundle, all that issued the certificate and those that issued these, up to
+  sixteen, as an authority that is cross-signed has several. What
   is done where nobody answers is an argument with no default
   (`UnknownRevocation.Refuse` or `.Accept`): both are wrong for someone, and
   neither should be so unseen. That a certificate is revoked is an error

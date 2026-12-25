@@ -211,8 +211,8 @@ public final class RevocationChecker {
         return reason ?? "\(uri): \(error.description())"
     }
 
-    /// Whether an issuer that was missing was fetched, and is now among those
-    /// known: that of the certificate, or of one that leads on from it.
+    /// Whether issuers that were missing were fetched, and are now among
+    /// those known: the certificate's, or those of one that leads on from it.
     fn findIssuer(_ certificate: Certificate, _ known: inout Certificate[], _ budget: FetchBudget) async throws(CertificateError) -> Bool {
         var reached = [certificate]
         var i = 0
@@ -236,11 +236,10 @@ public final class RevocationChecker {
 
                 do {
                     let bytes = try await self.fetch(uri, budget, options.maximumResponseSize)
-                    for each in try RevocationChecker.certificates(bytes) {
-                        if each.subject == last.issuer && !known.contains(each) && last.isSigned(by: try each.publicKey()) {
-                            known.append(each)
-                            return true
-                        }
+                    let issuers = RevocationChecker.issuers(of: last, among: try RevocationChecker.certificates(bytes), beside: known)
+                    if !issuers.isEmpty {
+                        known.append(contentsOf: issuers)
+                        return true
                     }
                 } catch {
                     if Task.isCancelled {
@@ -251,6 +250,46 @@ public final class RevocationChecker {
         }
 
         return false
+    }
+
+    /// How many certificates of one bundle are taken, and how many
+    /// signatures are checked to find them.
+    static let maximumIssuers: Int = 16
+    static let maximumSignatures: Int = 64
+
+    /// Those of a bundle that issued the certificate, all of them, as an
+    /// authority that is cross-signed has several, and those that issued one
+    /// of these: which of them leads to a certificate that is trusted is for
+    /// the search to say.
+    static fn issuers(of certificate: Certificate, among bundle: Certificate[], beside known: Certificate[]) -> Certificate[] {
+        var taken: Certificate[] = []
+        var signaturesLeft = maximumSignatures
+        var last = certificate
+        var i = 0
+        while true {
+            for each in bundle {
+                if each.subject != last.issuer || known.contains(each) || taken.contains(each) {
+                    continue
+                }
+
+                if taken.count == maximumIssuers || signaturesLeft == 0 {
+                    return taken
+                }
+
+                signaturesLeft -= 1
+                // One whose key the library has not leaves the others.
+                if let key = try? each.publicKey(), last.isSigned(by: key) {
+                    taken.append(each)
+                }
+            }
+
+            if i == taken.count {
+                return taken
+            }
+
+            last = taken[i]
+            i += 1
+        }
     }
 
     /// The certificates of what an authority gives as its own: one in DER,

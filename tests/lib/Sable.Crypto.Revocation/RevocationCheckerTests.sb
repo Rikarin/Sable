@@ -403,3 +403,89 @@ fn theSystemsTimeIsTheUsual() async throws {
     let checker = RevocationChecker(client: HttpClient(Network()), whenUnknown: .Accept)
     expect(try await checker.verify(leaf, by: CertificateVerifier(roots: TrustStore([root])), purpose: none) == [leaf, root])
 }
+
+/// Another certificate of the authority's name and key, by another.
+fn crossSigned(_ authority: Authority, by other: Authority, _ change: (inout CertificateBuilder) -> () = { _ in }) throws -> Certificate {
+    var builder = CertificateBuilder(subject: authority.certificate.subject, isAuthority: true)
+    builder.notBefore = now.adding(.days(-1))
+    builder.notAfter = now.adding(.days(90))
+    change(&builder)
+    return try builder.issued(to: authority.key.publicKey, by: other.certificate, signingKey: other.key)
+}
+
+// Which certificate of a cross-signed authority leads to a root that is
+// trusted is not known until it is tried.
+@test
+fn everyCertificateOfABundleThatFitsIsTaken() async throws {
+    let (root, other) = (Authority(), Authority("Other"))
+    let middle = Authority("Middle", of: root)
+    let byOther = try crossSigned(middle, by: other)
+    let place = "http://ca.example/middle.p7c"
+    let leaf = middle.issued(issuers: [place])
+    let verifier = CertificateVerifier(roots: TrustStore([root.certificate]))
+    for list in [[middle.certificate, byOther], [byOther, middle.certificate]] {
+        let network = Network()
+        let bundle = try certificatesOnly(list)
+        network.at(place) { _ in bundle }
+        expect(try await checker(network, .Accept).verify(leaf, by: verifier, purpose: none) == [leaf, middle.certificate, root.certificate])
+        expect(network.uris == [place])
+    }
+
+    // Those further up come with it, in any order.
+    let upper = Authority("Upper", of: root)
+    let lower = Authority("Lower", of: upper)
+    let below = lower.issued(issuers: [place])
+    let network = Network()
+    let bundle = try certificatesOnly([upper.certificate, try crossSigned(lower, by: other), lower.certificate])
+    network.at(place) { _ in bundle }
+    expect(try await checker(network, .Accept).verify(below, by: verifier, purpose: none) == [below, lower.certificate, upper.certificate, root.certificate])
+    expect(network.uris == [place])
+}
+
+// A bundle is no more to be believed for having more in it.
+@test
+fn aBundleOfOthersLeadsNowhere() async throws {
+    let (root, other) = (Authority(), Authority("Other"))
+    let middle = Authority("Middle", of: other)
+    let place = "http://ca.example/middle.p7c"
+    let leaf = middle.issued(issuers: [place])
+    let verifier = CertificateVerifier(roots: TrustStore([root.certificate]))
+    // One of the name that the root did issue, of another key; the root's
+    // own name on another key; and the stranger's root.
+    let namesake = Authority("Middle", of: root)
+    let bundle = try certificatesOnly([namesake.certificate, Authority("Root").certificate, middle.certificate, other.certificate])
+    let network = Network()
+    network.at(place) { _ in bundle }
+    expect(await verifying(checker(network, .Accept), leaf, verifier) == .UnknownIssuer(issuer: "CN=Middle"))
+    expect(network.uris == [place])
+
+    // The authority that is no longer good is not taken for the one that is
+    // not trusted.
+    let expired = try crossSigned(middle, by: root) { $0.notAfter = now.adding(.hours(-1)) }
+    let old = try certificatesOnly([middle.certificate, expired])
+    network.at(place) { _ in old }
+    expect(await verifying(checker(network, .Accept), leaf, verifier) == .Expired(subject: "CN=Middle"))
+}
+
+@test
+fn aBundleAddsNoMoreThanItsLimit() async throws {
+    let (root, other) = (Authority(), Authority("Other"))
+    let middle = Authority("Middle", of: root)
+    let place = "http://ca.example/middle.p7c"
+    let leaf = middle.issued(issuers: [place])
+    let verifier = CertificateVerifier(roots: TrustStore([root.certificate]))
+    var many: Certificate[] = []
+    for _ in 0..<16 {
+        many.append(try crossSigned(middle, by: other))
+    }
+
+    many.append(middle.certificate)
+
+    let network = Network()
+    let within = try certificatesOnly(many[1..<17])
+    network.at(place) { _ in within }
+    expect(await verifying(checker(network, .Accept), leaf, verifier) == none)
+    let beyond = try certificatesOnly(many)
+    network.at(place) { _ in beyond }
+    expect(await verifying(checker(network, .Accept), leaf, verifier) == .UnknownIssuer(issuer: "CN=Middle"))
+}

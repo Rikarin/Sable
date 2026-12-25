@@ -533,10 +533,12 @@ struct Stamp: GrpcClientInterceptor {
 }
 
 struct Gate: GrpcServerInterceptor {
-    fn intercept(_ context: GrpcContext) async throws(GrpcStatus) {
+    fn intercept(_ context: GrpcContext, _ next: async () throws -> ()) async throws {
         if context.metadata["x-name"] == none {
             throw GrpcStatus(.unauthenticated, "who is calling?")
         }
+
+        try await next()
     }
 }
 
@@ -1363,4 +1365,110 @@ fn aServiceAndAMethodMayHaveAPolicy() async throws {
     expect(await call("/v1/demo.Calculator/Echo", none))
     expect(!(await call("/v1/demo.Calculator/Fail", none)))
     expect(await call("/v1/demo.Calculator/Fail", "k"))
+}
+
+// ---- Interceptors around calls -----------------------------------------------------
+
+/// Notes each call as it begins and as it ends, with its status and how long
+/// it took by a clock that stands still, and names an `IoError` not found.
+struct Noting: GrpcServerInterceptor {
+    let name: String
+    let notes: Mutex<String[]>
+    let clock: TestClock<Instant> = TestClock()
+
+    fn intercept(_ context: GrpcContext, _ next: async () throws -> ()) async throws {
+        notes.withLock { $0.append("\(name) begins \(context.method)") }
+        let began = clock.now()
+        var status = GrpcStatusCode.ok
+        defer {
+            notes.withLock { $0.append("\(name) ends \(status.name) \((clock.now() - began).totalSeconds)") }
+        }
+
+        do {
+            try await next()
+        } catch {
+            if let given = error as? GrpcStatus {
+                status = given.code
+                throw given
+            }
+
+            status = .notFound
+            throw GrpcStatus(.notFound, "\(name) found nothing")
+        }
+    }
+}
+
+/// A method's work, noted, which may fail.
+fn work(_ notes: Mutex<String[]>, _ fails: Bool) throws(IoError) {
+    notes.withLock { $0.append("runs") }
+    if fails {
+        throw IoError.UnexpectedEof
+    }
+}
+
+/// The interceptors of the application are around those of the service, and
+/// both around the method, of each of the four kinds; the inner names an error
+/// and the outer sees its status, and what the client has.
+@test(timeout: .seconds(60), arguments: ["unary", "server's stream", "client's stream", "both ways"], [false, true])
+fn interceptorsRunAroundACall(_ kind: String, _ fails: Bool) async throws {
+    let notes = Mutex<String[]>([])
+    let path = "/demo.Given/Run"
+    let method: GrpcMethod = match kind {
+        case "unary" => .unary(path, { (request: Demo.Number, context: GrpcContext) throws in
+            try work(notes, fails)
+            return request
+        })
+        case "server's stream" => .serverStreaming(path, { (request: Demo.Number, responses: GrpcResponseWriter<Demo.Number>, context: GrpcContext) throws in
+            try await responses.send(request)
+            try work(notes, fails)
+        })
+        case "client's stream" => .clientStreaming(path, { (requests: GrpcRequests<Demo.Number>, context: GrpcContext) throws in
+            try work(notes, fails)
+            return number(1)
+        })
+        default => .duplex(path, { (requests: GrpcRequests<Demo.Number>, responses: GrpcResponseWriter<Demo.Number>, context: GrpcContext) throws in
+            try await responses.send(number(1))
+            try work(notes, fails)
+        })
+    }
+
+    let app = WebApplication()
+    app.use(Noting(name: "first", notes: notes))
+    app.use(Noting(name: "second", notes: notes))
+    var options = GrpcServiceOptions()
+    options.interceptors = [Noting(name: "third", notes: notes)]
+    app.mapGrpcService(Given(method: method), options: options)
+    // Another service, which said nothing of any.
+    app.mapGrpcService(GrpcHealthService())
+    let response = await app.handle(asked())
+    _ = try await response.body.bytes()
+    let ended = response.headers["grpc-status"] ?? response.body.trailers["grpc-status"]
+    let said = response.headers["grpc-message"] ?? response.body.trailers["grpc-message"]
+    expect(ended == (fails ? "5" : "0"))
+    expect(said == (fails ? "third found nothing" : none))
+    let code = fails ? GrpcStatusCode.notFound.name : GrpcStatusCode.ok.name
+    expect(notes.withLock { $0 } == [
+        "first begins \(path)", "second begins \(path)", "third begins \(path)", "runs", "third ends \(code) 0", "second ends \(code) 0", "first ends \(code) 0",
+    ])
+    notes.withLock { $0 = [] }
+    let headers = HttpHeaders([HttpField("content-type", "application/grpc")])
+    let body = HttpBody(bytes: GrpcFrame.encode(message: GrpcHealthCheckRequest(service: "")), contentType: "application/grpc")
+    _ = await app.handle(HttpServerRequest(.post, "/grpc.health.v1.Health/Check", headers: headers, body: body))
+    expect(notes.withLock { $0.count } == 4)
+}
+
+struct Silent: GrpcServerInterceptor {
+    fn intercept(_ context: GrpcContext, _ next: async () throws -> ()) async throws { }
+}
+
+/// One that neither runs the call nor says why leaves it no response.
+@test
+fn aCallAnInterceptorKeepsToItselfHasAnInternalError() async throws {
+    let app = WebApplication()
+    app.use(Silent())
+    app.mapGrpcService(Calculator())
+    let response = await app.handle(HttpServerRequest(
+        .post, "/demo.Calculator/Echo", headers: HttpHeaders([HttpField("content-type", "application/grpc")]),
+        body: HttpBody(bytes: GrpcFrame.encode(message: number(1)), contentType: "application/grpc")))
+    expect(response.headers["grpc-status"] == "13")
 }

@@ -124,6 +124,13 @@ public final class GrpcMethod {
             timeout = GrpcCallOptions.parseTimeout(text)
         }
 
+        var interceptors = options.interceptors
+        if var ofAll = context.item(GrpcApplicationInterceptors.itemKey, as: GrpcApplicationInterceptors.self)?.all {
+            ofAll.append(contentsOf: interceptors)
+            interceptors = ofAll
+        }
+
+        let around = interceptors
         let grpc = GrpcContext(context, path, timeout, compressResponses: options.compressResponses)
         let acceptsGzip = request.headers.hasToken("gzip", in: "grpc-accept-encoding")
         var source: any AsyncReader = request.body
@@ -148,9 +155,9 @@ public final class GrpcMethod {
         let work = unsafe {
             Task.detached {
                 if let record = record {
-                    outcome.send(await record.within { await method.answer(stream, grpc, options, record) })
+                    outcome.send(await record.within { await method.answer(stream, grpc, options, around, record) })
                 } else {
-                    outcome.send(await method.answer(stream, grpc, options, none))
+                    outcome.send(await method.answer(stream, grpc, options, around, none))
                 }
             }
         }
@@ -214,19 +221,33 @@ public final class GrpcMethod {
         return GrpcMethod.trailersOnly(status, headers, grpc)
     }
 
-    /// The status the method ends the call with, the interceptors asked
-    /// first.
-    fn answer(_ stream: GrpcServerStream, _ context: GrpcContext, _ options: GrpcServiceOptions, _ record: GrpcServerRecord?) async -> GrpcStatus {
+    /// The method run within the interceptors from the one at the index on.
+    fn call(_ stream: GrpcServerStream, _ context: GrpcContext, _ interceptors: (any GrpcServerInterceptor)[], _ at: Int) async throws {
+        if at == interceptors.count {
+            try await run(stream, context)
+            return
+        }
+
+        try await interceptors[at].intercept(context) { try await self.call(stream, context, interceptors, at + 1) }
+    }
+
+    /// The status the method, and the interceptors around it, end the call
+    /// with.
+    fn answer(
+        _ stream: GrpcServerStream, _ context: GrpcContext, _ options: GrpcServiceOptions, _ interceptors: (any GrpcServerInterceptor)[], _ record: GrpcServerRecord?
+    ) async -> GrpcStatus {
         defer {
             context.methodEnded()
         }
 
         do {
-            for interceptor in options.interceptors {
-                try await interceptor.intercept(context)
+            try await call(stream, context, interceptors, 0)
+            // An interceptor may have kept what went wrong to itself, or not
+            // run the method.
+            if oneResponse && !interceptors.isEmpty && !context.state.withLock({ $0.started }) {
+                return GrpcStatus(.internalError, "the call has no response")
             }
 
-            try await run(stream, context)
             return GrpcStatus(.ok)
         } catch {
             if let given = error as? GrpcStatus {

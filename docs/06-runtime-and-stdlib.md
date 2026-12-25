@@ -5909,8 +5909,11 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   its message the client's to read; any other error is `unknown`, of which
   the client is told no more unless `GrpcServiceOptions.detailedErrors`, and
   is logged under "Sable.Web.Grpc" with the call's trace, and noted by its
-  span; the deadline the client sends, or the client
-  going away, cancels the method's task. A method that runs on after that
+  span. A `GrpcServerInterceptor` runs around a call of any kind, seeing how
+  it ended and what it threw, for which it may throw a status: of every
+  service by `app.use(interceptor)`, of one by its
+  `GrpcServiceOptions.interceptors`, within those.
+  The deadline the client sends, or the client going away, cancels the method's task. A method that runs on after that
   can still use its `GrpcContext`, which is its own: its `request`, the
   route and rates in it, the metadata and the services are there, but what
   it sets goes nowhere, a message it sends throws the call's status, and a

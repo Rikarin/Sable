@@ -1,23 +1,70 @@
 module Sable.Web.Grpc
 
+import Sable.IO
 import Sable.Net.Grpc
+import Sable.Web
 
-/// What runs before each call a service answers: it may read the call's
-/// metadata, add to the response's, or refuse the call by throwing its
-/// status.
+/// What runs around each call answered, of any of gRPC's four kinds: it may
+/// read the call's metadata, add to the response's, and refuse the call by
+/// throwing its status; `next` runs the interceptors after it and then the
+/// method, and what that throws, a `GrpcStatus` or any other error, is seen
+/// here, where it may be logged or another thrown in its place. What it throws
+/// itself is the call's end, as of a method. A stream's responses are sent as
+/// the method sends them, and the call's status once this returns.
+///
+/// Those of an application (`WebApplication.use`) run first, then those of
+/// the service's options, each list in its order, the first outermost.
 ///
 /// ```sable
 /// struct RequireToken: GrpcServerInterceptor {
-///     fn intercept(_ context: GrpcContext) async throws(GrpcStatus) {
+///     fn intercept(_ context: GrpcContext, _ next: async () throws -> ()) async throws {
 ///         if context.metadata["authorization"] != "Bearer t0k3n" {
 ///             throw GrpcStatus(.unauthenticated, "no token")
+///         }
+///
+///         try await next()
+///     }
+/// }
+///
+/// struct MissingIsNotFound: GrpcServerInterceptor {
+///     fn intercept(_ context: GrpcContext, _ next: async () throws -> ()) async throws {
+///         do {
+///             try await next()
+///         } catch let error as IoError {
+///             throw GrpcStatus(.notFound, error.description())
 ///         }
 ///     }
 /// }
 ///
+/// let app = WebApplication()
+/// app.use(MissingIsNotFound())
 /// var options = GrpcServiceOptions()
 /// options.interceptors.append(RequireToken())
+/// app.mapGrpcService(GrpcHealthService(), options: options)
 /// ```
 public protocol GrpcServerInterceptor: Sendable {
-    fn intercept(_ context: GrpcContext) async throws(GrpcStatus)
+    fn intercept(_ context: GrpcContext, _ next: async () throws -> ()) async throws
+}
+
+/// The application's interceptors, as a call's request has them.
+struct GrpcApplicationInterceptors: Sendable {
+    var all: (any GrpcServerInterceptor)[] = []
+
+    static var itemKey: String => "Sable.Web.Grpc.Interceptors"
+}
+
+extension WebApplication {
+    /// The interceptor added for the calls of every gRPC service, after those
+    /// added before and outside those of a service's options.
+    public fn use(_ interceptor: any GrpcServerInterceptor) {
+        use { context, next in
+            if (context.request.headers["content-type"] ?? "").hasPrefix("application/grpc") {
+                var before = context.item(GrpcApplicationInterceptors.itemKey, as: GrpcApplicationInterceptors.self) ?? GrpcApplicationInterceptors()
+                before.all.append(interceptor)
+                context.setItem(GrpcApplicationInterceptors.itemKey, before)
+            }
+
+            return try await next.run(context)
+        }
+    }
 }

@@ -1731,7 +1731,9 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     TLS, prior knowledge over cleartext; streams side by
                     side, flow control) and HTTP/3 over Sable.Net.Quic (to
                     https origins, asked for or offered by Alt-Svc; QPACK
-                    with the static table alone), follows redirects, decompresses
+                    with the static table alone), follows redirects (a request
+                    with a secret in its body within its origin alone,
+                    HttpRequest.onlySameOriginRedirects), decompresses
                     gzip, deflate, Brotli and zstd, keeps cookies
                     (CookieJar) and goes through proxies (HttpProxy, the
                     environment's https_proxy and no_proxy, CONNECT
@@ -5866,7 +5868,7 @@ The security review the issue asks for, each point a test of
 | Audience | A token that names whom it is for (`aud`) is refused by a validator without `audiences`, unless `JwtValidator.acceptsAnyAudience` says that any will do; `JwtBearerScheme.discover` asks for the audience it is given, `OpenIdConnectScheme` for its client. |
 | Clock skew | A token's `exp`, `nbf` and `iat` are held to the scheme's clock, a minute of skew allowed (`JwtValidator.clockSkew`); a cookie's and a correlation's lifetimes are protected with them and read by the scheme's clock, with no skew. |
 | Keys | The JWK Set is fetched over https unless told, kept as its `Cache-Control` says (a day at most), fetched again for a key id it has not at most once each five minutes, so a flood of made-up key ids cannot hammer the issuer. A fetch that failed is tried again after ten seconds, the last set that came in use meanwhile. A fetch is no one request's: one given up while it waits ends its own wait, not the fetch. |
-| The provider's URLs | Its JWK Set's and its endpoints' must be https ones unless told, of a configuration parsed as of one fetched: the code and the client's secret are sent to one of them. |
+| The provider's URLs | Its JWK Set's and its endpoints' must be https ones unless told, of a configuration parsed as of one fetched: the code and the client's secret are sent to one of them, which has no redirect to another origin followed. |
 | Tokens elsewhere | A bearer token is read from `Authorization` alone, never from the query; a client certificate from the connection alone, never from a field a proxy could set. |
 | Tampered cookies | A sign-in cookie is AES-256-GCM under a key of the scheme's purposes (`DataProtector`): a changed byte, or a cookie of another scheme or application, is refused. |
 | Cookie flags | `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS, of the browser's session unless persistent; a sign-in cookie over 4096 bytes is refused at sign-in rather than dropped by the browser; the correlation cookie of OpenID Connect is `HttpOnly`, `SameSite=Lax`, of the callback path and of 15 minutes. |

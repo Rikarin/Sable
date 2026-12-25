@@ -1275,3 +1275,43 @@ fn aResponseCodedTwiceInTwoLinesIsLeftAsItIs() async throws {
     listener.close()
     _ = await server.value
 }
+
+// A 307 or 308 has the body sent again, to whatever host it names: not of a
+// request that says its redirects are its own origin's alone (#4112).
+@test(arguments: [(307, false), (308, false), (307, true), (308, true), (303, true)])
+fn aBodyIsNotSentToAnotherOriginWhereTheRequestSaysSo(_ code: Int, _ own: Bool) async throws {
+    let target = listen()
+    let log = Log()
+    let targetServer = Task.spawn {
+        await serve(target, log: log) { _ in Reply(.ok, text: "there") }
+    }
+
+    let origin = listen()
+    let seen = Log()
+    let port = target.port
+    let originServer = Task.spawn {
+        await serve(origin, log: seen) { request in
+            var headers = HttpHeaders()
+            headers.add("Location", request.head.target == "/moved" ? "http://127.0.0.1:\(port)/token" : "/moved")
+            return Reply(HttpStatus(code: code), headers: headers)
+        }
+    }
+
+    let connections = directHandler()
+    var request = HttpRequest(.post, try Url.parse(base(origin) + "/token"), body: .form([QueryItem("client_secret", "s3cret")]))
+    request.onlySameOriginRedirects = own
+    let response = try await HttpClient(connections).send(request)
+    let text = try await response.body.text()
+    connections.closeConnections()
+    origin.close()
+    target.close()
+    _ = await originServer.value
+    _ = await targetServer.value
+    // The redirect of the origin's own is followed either way.
+    expect(seen.requests.count == 2)
+    if own {
+        expect(response.status.code == code && log.requests.isEmpty)
+    } else {
+        expect(text == "there" && String.fromUtf8Lossy(log.requests[0].body) == "client_secret=s3cret")
+    }
+}

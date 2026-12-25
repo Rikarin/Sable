@@ -1149,3 +1149,55 @@ fn aParsedConfigurationOfAnHttpEndpointIsRefusedUnlessTold(_ name: String) throw
     expect(try OpenIdConnectScheme(try configuration("http://id.test/x"), options: oidcOptions(), requiresHttps: false, clock: clock).name == "OpenIdConnect")
     expect(try OpenIdConnectScheme(try configuration("https://id.test/x"), options: oidcOptions(), clock: clock).name == "OpenIdConnect")
 }
+
+// A server on a port of loopback, which the body is run with.
+fn serving(_ answer: @escaping @Sendable async (HttpServerRequest) -> HttpResponse, _ body: async (Int) throws -> Void) async throws {
+    var options = HttpServerOptions()
+    options.endpoints = [.loopback(port: 0)]
+    let server = HttpServer(options: options, app: ClosureHandler(answer), clock: MonotonicClock())
+    try await server.start(cancellation: .never)
+    let source = CancellationTokenSource()
+    let token = source.token
+    let running = Task.spawn { try! await server.run(cancellation: token) }
+    defer {
+        source.cancel()
+    }
+
+    try await body(server.ports[0])
+    source.cancel()
+    await running.value
+}
+
+// The token endpoint's form holds the client's secret and the code (#4112).
+@test(arguments: [HttpStatus.temporaryRedirect, HttpStatus.permanentRedirect])
+fn aTokenEndpointsRedirectTakesTheSecretToNoOtherOrigin(_ status: HttpStatus) async throws {
+    let asked = Mutex(0)
+    let elsewhere = Mutex<String[]>([])
+    try await serving({ request in
+        let text = (try? await request.body.text()) ?? ""
+        elsewhere.withLock { $0.append(text) }
+        return HttpResponse(.ok)
+    }) { other in
+        try await serving({ _ in
+            asked.withLock { $0 += 1 }
+            return HttpResponse(status, headers: HttpHeaders([HttpField("Location", "http://127.0.0.1:\(other)/token"), HttpField("Content-Length", "0")]))
+        }) { port in
+            let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+            let configuration = try OpenIdConfiguration.parse("{\"issuer\":\"http://127.0.0.1:\(port)\",\"jwks_uri\":\"http://127.0.0.1:\(port)/keys\","
+                + "\"authorization_endpoint\":\"http://127.0.0.1:\(port)/authorize\",\"token_endpoint\":\"http://127.0.0.1:\(port)/token\",\"id_token_signing_alg_values_supported\":[\"ES256\"]}")
+            var connecting = HttpConnectionOptions()
+            connecting.useEnvironmentProxy = false
+            let connections = HttpClientHandler(options: connecting)
+            let oidc = try OpenIdConnectScheme(configuration, options: oidcOptions(), client: HttpClient(connections), requiresHttps: false, clock: clock)
+            let app = oidcApp(oidc, clock)
+            let challenge = await app.handle(HttpServerRequest(.get, "/account"))
+            let state = queryValue(challenge.headers["Location"]!, "state")!
+            let callback = await app.handle(HttpServerRequest(.get, "/signin-oidc?code=c0de&state=" + state, headers: HttpHeaders([HttpField("Cookie", cookieOf(challenge))])))
+            connections.closeConnections()
+            expect(callback.status == .badRequest)
+        }
+    }
+
+    expect(asked.withLock { $0 } == 1)
+    expect(elsewhere.withLock { $0 } == [])
+}

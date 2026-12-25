@@ -311,6 +311,11 @@ bool sable_debugger_attached(void) {
     return IsDebuggerPresent() != FALSE;
 }
 
+static bool copy_if_mapped(void *to, const void *from, size_t size) {
+    SIZE_T copied = 0;
+    return ReadProcessMemory(GetCurrentProcess(), from, to, size, &copied) && copied == size;
+}
+
 // ---- Every thread's frames ---------------------------------------------------
 
 // The thread is stopped for as long as its stack is walked, by the unwind

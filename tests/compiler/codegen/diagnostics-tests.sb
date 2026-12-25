@@ -380,3 +380,73 @@ fn main() {
 
     print("\(seen) \(whole)")
 }
+//=== the-watchdog-looks-at-tasks-that-run-and-come-back-from-deep-calls
+//@ run: run -O0
+//@ timeout: 600
+// #2023: past each limit the watchdog writes where the tasks are, and once
+// read the frames of those that ran, which were being given back. The
+// program that has the limits is this one again, for what it writes is
+// never the same.
+module Test
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Text
+
+fn deep(_ n: Int, _ a: Int) async -> Int {
+    if n == 0 {
+        return a
+    }
+
+    let x = await deep(n - 1, a + n)
+    return x &+ a
+}
+
+fn limits() async {
+    let stop = Atomic<Bool>(false)
+    var tasks: Task<Int>[] = []
+    for i in 0..<12 {
+        tasks.append(Task.spawn {
+            var sum = 0
+            while !stop.load() {
+                sum = sum &+ await deep(3000 &+ i * 500, i)
+                await Task.yield()
+            }
+
+            return sum
+        })
+    }
+
+    for round in 0..<60 {
+        // The limit passed cancels the task whose it is, once all is written.
+        Runtime.watchdog(1, grace: 3_600_000_000_000, "limit \(round)\n")
+        while !Task.isCancelled {
+            await Task.yield()
+        }
+
+        Runtime.watchdog(0, grace: 0, "")
+    }
+
+    stop.store(true)
+    for task in tasks {
+        _ = await task.value
+    }
+}
+
+@main
+fn main() async throws {
+    if Environment.arguments() == ["limits"] {
+        await limits()
+        print("done")
+        return
+    }
+
+    let ran = try await Command("\(Environment.executablePath!)").argument("limits").output()
+    let written = ran.errors
+    print(ran.succeeded)
+    print(ran.output.trimmed())
+    print(written.contains("limit 0\n") && written.contains("limit 59\n"))
+    // What it says of a task is one of the two.
+    print(written.lines().filter { $0.hasPrefix("task ") }.allSatisfy { $0.hasSuffix(":") || $0.hasSuffix(": running") })
+}

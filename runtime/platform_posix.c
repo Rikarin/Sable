@@ -659,6 +659,44 @@ bool sable_debugger_attached(void) {
 
 // ---- Every thread's frames ---------------------------------------------------
 
+// Through a pipe: the system reads what is written to one, and says EFAULT of
+// memory that is not there, where this thread would be stopped. No more at a
+// time than any pipe holds.
+static bool copy_if_mapped(void *to, const void *from, size_t size) {
+    int ends[2];
+    if (pipe(ends) != 0) {
+        return false;
+    }
+
+    fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+    fcntl(ends[1], F_SETFD, FD_CLOEXEC);
+    size_t copied = 0;
+    while (copied < size) {
+        size_t part = size - copied < 512 ? size - copied : 512;
+        ssize_t written;
+        do {
+            written = write(ends[1], (const char *)from + copied, part);
+        } while (written < 0 && errno == EINTR);
+        if (written <= 0) {
+            break;
+        }
+
+        ssize_t got;
+        do {
+            got = read(ends[0], (char *)to + copied, (size_t)written);
+        } while (got < 0 && errno == EINTR);
+        if (got != written) {
+            break;
+        }
+
+        copied += (size_t)got;
+    }
+
+    close(ends[0]);
+    close(ends[1]);
+    return copied == size;
+}
+
 // Each thread is sent SIGURG, which says what it is in and goes on: a signal
 // that does nothing by default, and which a program does not use (Go asks
 // its threads to stop by it). One at a time, each given a while to answer.

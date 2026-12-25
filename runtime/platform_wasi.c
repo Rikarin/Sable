@@ -62,6 +62,12 @@ bool sable_debugger_attached(void) {
     return false;
 }
 
+// One thread, which gives nothing back meanwhile.
+static bool copy_if_mapped(void *to, const void *from, size_t size) {
+    memcpy(to, from, size);
+    return true;
+}
+
 static void each_thread_frames(void (*told)(void **frames, int count)) {
     (void)told;
 }

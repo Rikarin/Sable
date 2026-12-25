@@ -121,3 +121,43 @@ fn main() async throws {
     let rest = written[written.firstIndex(of: "\"cat\":\"Tests\"")!...]
     print(rest[..<rest.firstIndex(of: "}}")!])
 }
+
+//=== a-finished-task-is-under-no-parent-in-the-tree-of-tasks
+//@ run: run
+//@ env: SABLE_DIAG_TOOL={sable} SABLE_DIAGNOSTICS=1
+//@ timeout: 600
+// #2003: a finished task its handle keeps may outlive its parent, whose
+// memory went to one of the tasks spawned after: it was shown as that one's.
+module P
+import Sable.IO
+import Sable.Process
+import Sable.Text
+
+fn family() async -> Task<Int> {
+    return await Task.detached { Task.spawn { 1 } }.value
+}
+
+@main
+fn main() async throws {
+    let children = [await family(), await family()]
+    await Task.settle()
+    var later: Task<()>[] = []
+    for _ in 0..<40 {
+        later.append(Task.detached { _ = try? await Task.sleep(nanoseconds: 3_600_000_000_000) })
+    }
+
+    await Task.settle()
+    let tool = Environment.variable("SABLE_DIAG_TOOL")!
+    let shown = try await Command(tool).arguments(["--message-format", "json", "diag", "tasks", "\(Process.id())"]).output()
+    print(shown.succeeded)
+    let finished = shown.output.lines().filter { $0.contains("\"state\":\"done\"") }
+    print(finished.count >= 2 && finished.allSatisfy { $0.contains("\"parent\":null") })
+
+    for task in later {
+        task.cancel()
+    }
+
+    for child in children {
+        print(await child.value)
+    }
+}

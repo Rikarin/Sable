@@ -145,6 +145,11 @@ static inline void platform_jump_ready(PlatformJump place) {
 // what Debugger.break() asks before it stops for one.
 bool sable_debugger_attached(void);
 
+// 'size' bytes at 'from' copied, where that may be memory another thread has
+// given back meanwhile: false, and nothing of use copied, where no memory of
+// the program's is there now.
+static bool copy_if_mapped(void *to, const void *from, size_t size);
+
 // Has 'told' given the return addresses of the calls each thread of the
 // program but the calling one is in, the innermost first, a thread at a time,
 // while the others run on; nothing where a system does not let a thread look

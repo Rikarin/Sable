@@ -35,6 +35,20 @@ protocol ServerConnection {
     /// for (ConnectionTimer): they are reset, or, where there are none or it
     /// is the connection's, it is closed.
     fn endSlow(_ streams: Int[])
+
+    /// The tasks its handlers run in cancelled, where they are not the
+    /// connection's own: the server waits for them no more.
+    fn cancelRequests()
+
+    /// Waits until the client has been told that the connection, which was
+    /// closed, is: at once where closing it does not wait for that.
+    fn closeSent() async
+}
+
+extension ServerConnection {
+    fn cancelRequests() { }
+
+    fn closeSent() async { }
 }
 
 /// A connection still in its TLS handshake, or not yet told its protocol.
@@ -86,6 +100,9 @@ final class PendingQuic: ServerConnection {
 struct ConnectionEntry {
     var connection: any ServerConnection
     let timer: ConnectionTimer
+
+    /// The task that serves it, once there is one.
+    var task: Task<()>? = none
 }
 
 struct ServerState {
@@ -94,8 +111,9 @@ struct ServerState {
     var nextId: Int = 1
     var stopping: Bool = false
 
-    /// Told once the last connection has ended, while stopping.
-    var drained: Oneshot<Bool>? = none
+    /// Told once the last connection has ended, while stopping: one for each
+    /// shutdown under way.
+    var drained: Oneshot<Bool>[] = []
 
     /// The `Date` field, as it was at the last heartbeat.
     var date: String = ""
@@ -257,12 +275,14 @@ public final class HttpServer: HostedService {
 
     /// Closes whatever a shutdown left: nothing, when `run` ended.
     public async fn stop(cancellation: CancellationToken) throws {
-        abort()
+        await abort()
     }
 
     /// Stops listening and waits for the connections to end, each once its
-    /// requests are answered, as long as the shutdown timeout lets them;
-    /// those left then are closed.
+    /// requests are answered, as long as the shutdown timeout lets them.
+    /// Those left then are closed, and the tasks of their handlers cancelled:
+    /// a handler has a second more to end, and one that goes on after that is
+    /// waited for no longer. Each of several calls waits so.
     public fn shutdown() async {
         let listeners = state.withLock { all in
             all.stopping = true
@@ -282,7 +302,7 @@ public final class HttpServer: HostedService {
             }
 
             if !each.isEmpty {
-                all.drained = waiter
+                all.drained.append(waiter)
             }
 
             // To be told to end, which any task may do.
@@ -301,16 +321,21 @@ public final class HttpServer: HostedService {
                 timer = Task.detached {
                     do {
                         try await server.sleep(timeout)
+                        await server.abort()
+                        try await server.sleep(HttpServer.cancelledTime)
                     } catch {
                         return
                     }
 
-                    server.abort()
+                    waiter.send(false)
                 }
             }
 
-            _ = await waiter.receive()
+            let isDone = await waiter.receive()
             timer!.cancel()
+            if isDone == false {
+                options.logger?.warning("a request's handler goes on after the server has stopped", [field("connections", "\(connectionCount)")])
+            }
         }
 
         for listener in listeners {
@@ -329,20 +354,31 @@ public final class HttpServer: HostedService {
         }
     }
 
-    /// Every connection closed at once.
-    fn abort() {
+    /// How long a handler whose task was cancelled has to end, once the
+    /// shutdown's time is up.
+    static var cancelledTime: Duration => .seconds(1)
+
+    /// Every connection closed at once, and its handlers' tasks cancelled.
+    fn abort() async {
         let live = state.withLock { all in
-            var each: (any ServerConnection)[] = []
+            var each: ConnectionEntry[] = []
             for (_, entry) in all.connections {
-                each.append(entry.connection)
+                each.append(entry)
             }
 
             // To be told to end, which any task may do.
             return unsafe { each }
         }
 
-        for connection in live {
-            connection.close()
+        for entry in live {
+            entry.connection.close()
+            entry.connection.cancelRequests()
+            entry.task?.cancel()
+        }
+
+        // The listener whose socket they share may be closed next.
+        for entry in live {
+            await entry.connection.closeSent()
         }
     }
 
@@ -394,10 +430,10 @@ public final class HttpServer: HostedService {
             let endpoint = listener.endpoint
             let altSvc = listener.altSvc
             unsafe {
-                _ = Task.detached {
+                keep(id, Task.detached {
                     await server.serve(raw, id, endpoint, altSvc, timer, ConnectionInfo(id: id, remoteAddress: remote, localAddress: local))
                     server.ended(id)
-                }
+                })
             }
         }
     }
@@ -435,7 +471,7 @@ public final class HttpServer: HostedService {
             info.applicationProtocol = quic.applicationProtocol
             info.clientCertificates = quic.peerCertificates
             unsafe {
-                _ = Task.detached {
+                keep(id, Task.detached {
                     let served = Http3ServerConnection(server, quic, timer, info)
                     if server.register(id, served) {
                         await served.run()
@@ -444,8 +480,15 @@ public final class HttpServer: HostedService {
                     }
 
                     server.ended(id)
-                }
+                })
             }
+        }
+    }
+
+    /// The task that serves the connection kept with it, unless it has ended.
+    fn keep(_ id: Int, _ task: Task<()>) {
+        state.withLock { all in
+            _ = all.connections.modify(id) { $0.task = task }
         }
     }
 
@@ -472,22 +515,22 @@ public final class HttpServer: HostedService {
         }
     }
 
-    /// The connection forgotten; the last one while stopping tells the
-    /// shutdown.
+    /// The connection forgotten; the last one while stopping tells every
+    /// shutdown under way.
     fn ended(_ id: Int) {
-        let waiter = state.withLock { (all: inout ServerState) in
+        let waiters = state.withLock { (all: inout ServerState) -> Oneshot<Bool>[] in
             all.connections[id] = none
-            if all.connections.isEmpty {
-                let told = all.drained
-                all.drained = none
-                return told
+            if !all.connections.isEmpty {
+                return []
             }
 
-            return none
+            let told = all.drained
+            all.drained = []
+            return told
         }
 
-        if let told = waiter {
-            told.send(true)
+        for waiter in waiters {
+            waiter.send(true)
         }
     }
 

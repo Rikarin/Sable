@@ -104,8 +104,9 @@ struct Http2ServerState {
     var waiters: Oneshot<Bool>[] = []
     var uncredited: Int = 0
 
-    /// The requests being answered.
+    /// The requests being answered, and the task of each, by its stream.
     var active: Int = 0
+    var tasks: (Int, Task<()>)[] = []
     var readerDone: Bool = false
 
     /// Told once the reading has stopped and no request is being answered.
@@ -225,6 +226,12 @@ final class Http2ServerConnection: ServerConnection {
             for id in streams {
                 _ = Task.detached { try? await connection.reset(id, .enhanceYourCalm, isClients: true) }
             }
+        }
+    }
+
+    fn cancelRequests() {
+        for (_, task) in state.withLock({ $0.tasks }) {
+            task.cancel()
         }
     }
 
@@ -357,8 +364,10 @@ final class Http2ServerConnection: ServerConnection {
             return true
         }
 
+        // The tasks of the requests are cancelled where this one is, and end
+        // before it does.
         if waiting {
-            _ = await waiter.receive()
+            _ = await withTaskCancellationShield { await waiter.receive() }
         }
     }
 
@@ -851,9 +860,12 @@ final class Http2ServerConnection: ServerConnection {
             timer.clear()
         }
 
+        // Begun under the lock, which it takes to say that it is over.
         let connection = self
-        unsafe {
-            _ = Task.detached { await connection.answer(id, request, events, abort, declared, end) }
+        state.withLock { all in
+            unsafe {
+                all.tasks.append((id, Task.detached { await connection.answer(id, request, events, abort, declared, end) }))
+            }
         }
     }
 
@@ -1101,6 +1113,10 @@ final class Http2ServerConnection: ServerConnection {
             }
 
             all.active -= 1
+            if let index = all.tasks.firstIndex(where: { $0.0 == id }) {
+                all.tasks.remove(at: index)
+            }
+
             all.wake()
             if all.readerDone && all.active == 0 {
                 let told = all.finished

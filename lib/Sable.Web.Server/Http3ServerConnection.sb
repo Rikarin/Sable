@@ -43,6 +43,10 @@ struct Http3ServerState {
     /// The streams of the requests and pushes being answered.
     var answering: QuicStream[] = []
 
+    /// The tasks that answer them, by the request's stream, or by the push's
+    /// ID as `pushTask` has it.
+    var tasks: (Int, Task<()>)[] = []
+
     /// What cancels each request handled (`HttpServerRequest.aborted`), by
     /// its stream's number.
     var aborts: (Int, CancellationTokenSource)[] = []
@@ -76,6 +80,9 @@ final class Http3ServerConnection: ServerConnection {
     let control: Mutex<QuicStream?> = Mutex(none)
     let writeLock: AsyncMutex = AsyncMutex()
 
+    /// Told once `end` has sent the close.
+    let sent: Promise<Bool, Never> = Promise()
+
     init(_ server: HttpServer, _ quic: QuicConnection, _ timer: ConnectionTimer, _ info: ConnectionInfo) {
         self.server = server
         self.quic = quic
@@ -103,6 +110,24 @@ final class Http3ServerConnection: ServerConnection {
         }
     }
 
+    fn cancelRequests() {
+        for (_, task) in state.withLock({ $0.tasks }) {
+            task.cancel()
+        }
+    }
+
+    /// The number of a push's task: none of a stream's.
+    static fn pushTask(_ id: Int) -> Int => -1 - id
+
+    /// The task of the number is over.
+    fn taskEnded(_ number: Int) {
+        state.withLock { all in
+            if let index = all.tasks.firstIndex(where: { $0.0 == number }) {
+                all.tasks.remove(at: index)
+            }
+        }
+    }
+
     fn drain() {
         let connection = self
         unsafe {
@@ -124,7 +149,12 @@ final class Http3ServerConnection: ServerConnection {
 
         if first {
             await quic.close(errorCode: code.code, reason: why)
+            sent.succeed(true)
         }
+    }
+
+    fn closeSent() async {
+        _ = await withTaskCancellationShield { await sent.value() }
     }
 
     /// GOAWAY sent, once: requests past the last taken are refused, and
@@ -236,8 +266,14 @@ final class Http3ServerConnection: ServerConnection {
             // Kept past QUIC's idle timeout until it is answered.
             quic.beginUse()
             timer.headBegins(stream.id, within: limits.requestHeadersTimeout)
-            unsafe {
-                _ = Task.detached { await connection.answer(stream) }
+            // Begun under the lock, which it takes to say that it is over.
+            state.withLock { all in
+                unsafe {
+                    all.tasks.append((stream.id, Task.detached {
+                        await connection.answer(stream)
+                        connection.taskEnded(stream.id)
+                    }))
+                }
             }
         }
 
@@ -257,8 +293,16 @@ final class Http3ServerConnection: ServerConnection {
             source.cancel()
         }
 
+        // The tasks of the requests are cancelled where this one is, and end
+        // before it does.
         if waiting {
-            _ = await waiter.receive()
+            _ = await withTaskCancellationShield { await waiter.receive() }
+        }
+
+        // Once this returns, the listener whose socket it shares may be
+        // closed.
+        if state.withLock({ $0.closed }) {
+            await closeSent()
         }
     }
 
@@ -715,8 +759,13 @@ final class Http3ServerConnection: ServerConnection {
             .get, target: target, headers: kept, body: .empty, bodyState: BodyState(limit: none), version: .Http3, scheme: scheme, authority: authority,
             connection: info, aborted: .never)
         let connection = self
-        unsafe {
-            _ = Task.detached { await connection.fulfil(id, promised) }
+        state.withLock { all in
+            unsafe {
+                all.tasks.append((Http3ServerConnection.pushTask(id), Task.detached {
+                    await connection.fulfil(id, promised)
+                    connection.taskEnded(Http3ServerConnection.pushTask(id))
+                }))
+            }
         }
 
         return true

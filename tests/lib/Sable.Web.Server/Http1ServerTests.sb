@@ -984,3 +984,90 @@ fn whatIsSetOfAReplacedRequestIsSetOfTheRequest() {
     expect(request.route == "/{x}" && request.upgradeHandler != none)
     expect(request.replacing(authority: "b").upgradeHandler != none)
 }
+
+// A handler that ends as its task is cancelled, and one that never looks:
+// 'gate' opens it once the test has seen the server stop.
+@test(arguments: [(HttpVersion.Http11, false), (.Http11, true), (.Http2, false), (.Http2, true), (.Http3, false), (.Http3, true)])
+fn aShutdownReturnsPastItsTimeoutWhateverAHandlerDoes(_ version: HttpVersion, _ isStubborn: Bool) async throws {
+    let clock = TestClock()
+    let gate = Gate()
+    let cancelled = Atomic(false)
+    var options = HttpServerOptions()
+    options.limits.shutdownTimeout = .milliseconds(500)
+    let pki = TestPki()
+    if version == .Http3 {
+        var endpoint = ServerEndpoint.loopback(port: 0).tls(ServerCertificates(pki.serverOptions()))
+        endpoint.protocols = .all
+        options.endpoints = [endpoint]
+    }
+
+    let running = await start(options, clock: clock) { request in
+        if isStubborn {
+            await withTaskCancellationShield { await gate.pass() }
+        } else {
+            gate.arrive()
+            _ = await CancellationTokenSource().token.cancellationRequested()
+            cancelled.store(Task.isCancelled)
+        }
+
+        return text("late")
+    }
+
+    let url = try Url.parse(version == .Http3 ? "https://localhost:\(running.port)/" : running.base)
+    let handler = version == .Http3 ? pki.trustingHandler() : directHandler()
+    let asking = Task.spawn {
+        // A POST, which the client sends once.
+        var request = HttpRequest(.post, url)
+        request.version = version
+        request.versionPolicy = .Exact
+        return (try? await handler.send(request)) == none
+    }
+
+    await gate.waitedAt()
+    let stopping = Task.spawn { await running.stop() }
+    // Not 'advance', which waits for sleepers: once stopped, there are none.
+    while !stopping.isFinished {
+        await clock.advance(by: .seconds(1))
+        await Task.yield()
+    }
+
+    await stopping.value
+    expect(await asking.value)
+    if isStubborn {
+        expect(running.server.connectionCount == 1)
+    } else {
+        expect(cancelled.load() && running.server.connectionCount == 0)
+    }
+
+    gate.open()
+}
+
+@test
+fn everyShutdownUnderWayReturnsOnceTheLastConnectionHasEnded() async {
+    let gate = Gate()
+    let running = await start { request in
+        await gate.pass()
+        return text("done")
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    await gate.waitedAt()
+    let server = running.server
+    var stops: Task<()>[] = []
+    for _ in 0..<3 {
+        stops.append(Task.spawn { await server.shutdown() })
+        // Each at its wait before the next one comes.
+        await Task.settle()
+    }
+
+    gate.open()
+    expect(await raw.response()!.1 == "done")
+    raw.close()
+    for stop in stops {
+        await stop.value
+    }
+
+    expect(server.connectionCount == 0)
+    await running.stop()
+}

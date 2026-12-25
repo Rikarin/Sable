@@ -1962,3 +1962,58 @@ fn aClientsSecretIsSentAsTheProviderTakesIt() async throws {
     // A client of no secret shows none.
     expect(try OpenIdConnectScheme(try OpenIdConfiguration.parse(jwt), options: OpenIdConnectOptions(clientId: "public"), clock: clock).name == "OpenIdConnect")
 }
+
+// What a challenge says of the sign-in to come by name comes back with it
+// (#4325).
+@test
+fn aChallengesItemsAreTheSignIns() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let client = providerClient(Mutex(ProviderState([newKey("k1")])), clock)
+    var options = oidcOptions()
+    options.savesTokens = true
+    let oidc = try await OpenIdConnectScheme.discover(authority: issuer, options: options, client: client, clock: clock)
+    let app = oidcApp(oidc, clock)
+    app.get("/tenant") { (context: RequestContext) in
+        var properties = AuthenticationProperties(redirectUri: "/account")
+        properties.items = ["tenant": "acme", "access_token": "mine"]
+        return try await context.challenge(properties: properties)
+    }
+
+    app.get("/items") { (context: RequestContext) in
+        guard case .Success(_, let properties) = try await context.authenticate() else {
+            return "none"
+        }
+
+        return "\(properties.items["tenant"] ?? "") \(properties.items["access_token"] ?? "")"
+    }
+
+    let browser = TestServer(app, baseAddress: "https://app.test/").client()
+    let callback = try await throughProvider(try await browser.get("/tenant"), client)
+    expect((try await browser.get(callback)).status == .found)
+    // The provider's own stand over the challenge's.
+    expect(try await browser.getText("/items") == "acme opaque-access")
+}
+
+@test
+fn aChallengeOfMoreThanACookieHoldsSaysSo() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let oidc = try OpenIdConnectScheme(try OpenIdConfiguration.parse(fakeConfiguration), options: oidcOptions(), clock: clock)
+    var properties = AuthenticationProperties()
+    // As much as goes in, and some more.
+    for (count, fits) in [(2000, true), (3000, false)] {
+        properties.items["state"] = "x".repeated(count)
+        let context = RequestContext(HttpServerRequest(.get, "/"))
+        if fits {
+            _ = try await oidc.challenge(context, properties)
+            expect(context.responseHeaders["Set-Cookie"]!.utf8Count <= 4096)
+        } else {
+            let error = await expectThrows(AuthenticationError.self) { _ = try await oidc.challenge(context, properties) }
+            expect(error?.description().contains("4096") == true && context.responseHeaders["Set-Cookie"] == none)
+        }
+    }
+
+    // A path anyone may send is no error of the application's.
+    let long = RequestContext(HttpServerRequest(.get, "/search?q=" + "x".repeated(5000)))
+    expect((try await oidc.challenge(long, AuthenticationProperties())).status == .found)
+    expect(long.responseHeaders["Set-Cookie"]!.utf8Count < 1000)
+}

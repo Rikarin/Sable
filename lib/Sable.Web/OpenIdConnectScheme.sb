@@ -130,6 +130,9 @@ struct OidcCorrelation {
     // (Unix milliseconds), and whether it is renewed; none where it did not.
     var signInExpires: Int?
     var signInRenewed: Bool?
+
+    // The items of its properties; none where there are none.
+    var items: Dictionary<String, String>?
 }
 
 /// The scheme of a sign-in at an OpenID Provider by the authorization code
@@ -321,19 +324,38 @@ public final class OpenIdConnectScheme: AuthenticationScheme {
     /// state, nonce and PKCE challenge, kept in a cookie for the callback;
     /// the user comes back to the properties' redirect URI, or to the
     /// request's path. The sign-in after it is persistent, ends and is
-    /// renewed as the properties say.
+    /// renewed as the properties say, and has their items. All of it goes in
+    /// the cookie: `SignInFailed` where that would be more than the 4096 bytes
+    /// a browser keeps, as its callback would find none. A request's own path
+    /// that is too long for it is left out, and the user comes back to "/".
     public async fn challenge(_ context: RequestContext, _ properties: AuthenticationProperties) throws -> HttpResponse {
         let state = OpenIdConnectScheme.random()
-        let correlation = OidcCorrelation(
+        var correlation = OidcCorrelation(
             state: state, nonce: OpenIdConnectScheme.random(), verifier: OpenIdConnectScheme.random(), returnUrl: properties.redirectUri ?? context.pathAndQuery,
             expires: clock.now().adding(options.correlationLifetime).unixMilliseconds, persistent: properties.isPersistent,
-            signInExpires: properties.expiresAt?.unixMilliseconds, signInRenewed: properties.allowsRenewal ? none : false)
-        context.setCookie(correlationCookie(state), try protector.protect(try Json.encode(correlation)))
+            signInExpires: properties.expiresAt?.unixMilliseconds, signInRenewed: properties.allowsRenewal ? none : false,
+            items: properties.items.isEmpty ? none : properties.items)
+        var kept = try cookie(of: correlation, context)
+        if kept.utf8Count > 4096 && properties.redirectUri == none {
+            correlation.returnUrl = "/"
+            kept = try cookie(of: correlation, context)
+        }
+
+        if kept.utf8Count > 4096 {
+            throw AuthenticationError.SignInFailed(reason: "the correlation cookie would be \(kept.utf8Count) bytes, more than the 4096 a browser keeps: the challenge's properties have too much")
+        }
+
+        context.responseHeaders.add("Set-Cookie", kept)
         return TypedResults.redirect(OpenIdConnectScheme.url(configuration.authorizationEndpoint!, [
             QueryItem("response_type", "code"), QueryItem("client_id", options.clientId), QueryItem("redirect_uri", redirectUri(context)),
             QueryItem("scope", options.scopes.joined(separator: " ")), QueryItem("state", state), QueryItem("nonce", correlation.nonce),
             QueryItem("code_challenge", OpenIdConnectScheme.codeChallenge(correlation.verifier)), QueryItem("code_challenge_method", "S256"),
         ]))
+    }
+
+    /// The `Set-Cookie` that keeps the correlation until its callback.
+    fn cookie(of correlation: OidcCorrelation, _ context: RequestContext) throws -> String {
+        return correlationCookie(correlation.state).setCookie(try protector.protect(try Json.encode(correlation)), secure: context.request.scheme == "https")
     }
 
     // What protects where a user goes once signed out: of a purpose of its
@@ -475,6 +497,7 @@ public final class OpenIdConnectScheme: AuthenticationScheme {
         // A JWT's claims are an object.
         let identity = options.mapping.identity(from: object(members), scheme: name)!
         var properties = AuthenticationProperties(redirectUri: correlation.returnUrl)
+        properties.items = correlation.items ?? [:]
         properties.isPersistent = correlation.persistent
         properties.expiresAt = correlation.signInExpires.map { UtcDateTime.fromUnixMilliseconds($0) }
         properties.allowsRenewal = correlation.signInRenewed ?? true

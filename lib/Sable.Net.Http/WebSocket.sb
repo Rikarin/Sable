@@ -252,17 +252,46 @@ public final class WebSocket {
     }
 
     /// The status the other end closed with, once it has; abnormalClosure
-    /// if the connection ended without its close frame.
+    /// if the connection ended or failed without its close frame.
     public var closeStatus: WebSocketCloseStatus? => state.withLock { $0.closeStatus }
 
     /// The reason the other end gave with its close.
     public var closeReason: String => state.withLock { $0.closeReason }
 
+    /// The WebSocket over, for the first reason there was.
     fn closed(_ status: WebSocketCloseStatus) {
         state.withLock { all in
             all.closeReceived = true
-            all.closeStatus = status
+            all.closeStatus = all.closeStatus ?? status
         }
+    }
+
+    /// Whether the connection has been let go of.
+    var isEnded: Bool => state.withLock { $0.ended }
+
+    /// The connection let go of, once.
+    fn end() {
+        let first = state.withLock { all in
+            let first = !all.ended
+            all.ended = true
+            return first
+        }
+
+        if first {
+            ending()
+        }
+    }
+
+    /// What a read or a write that failed throws: the connection is gone,
+    /// and let go of, unless it was its task that was cancelled.
+    fn lost(_ error: IoError) -> HttpError {
+        if case .Cancelled = error {
+            return .Cancelled
+        }
+
+        closed(.abnormalClosure)
+        end()
+        return .of(error)
     }
 
     init(_ reader: any AsyncReader, _ writer: any AsyncWriter, _ ending: @escaping @Sendable () -> (), masks: Bool, subprotocol: String?, compressed: Bool, resetInflater: Bool, deflateWindow: Int = Int.max, maxMessageSize: Int) {
@@ -702,7 +731,7 @@ public final class WebSocket {
     /// A message of the opcode sent, compressed if that was agreed and the
     /// other end's window holds it, in fragments if they were asked for.
     fn send(opcode: Int, _ payload: U8[:]) async throws(HttpError) {
-        if closeSent {
+        if closeSent || isEnded {
             throw .WebSocket(.normalClosure, "the WebSocket is closed")
         }
 
@@ -732,7 +761,7 @@ public final class WebSocket {
                 try await writeHeld(first ? opcode : 0, payload[at..<end], compressed: first && compressed, fin: end == payload.count)
             } catch {
                 writeLock.unlock()
-                throw .of(error)
+                throw lost(error)
             }
 
             at = end
@@ -769,10 +798,15 @@ public final class WebSocket {
 
     /// The WebSocket closed: the close sent with the status and reason, the
     /// other end's waited for — messages that come meanwhile are dropped —
-    /// and the connection ended. A reason is sent up to 123 bytes of UTF-8,
+    /// and the connection ended, whether or not the close could be sent. A
+    /// reason is sent up to 123 bytes of UTF-8,
     /// which is what a close frame has room for: a longer one is cut after
     /// the last character that fits.
     public fn close(_ status: WebSocketCloseStatus = .normalClosure, reason: String = "") async throws(HttpError) {
+        defer {
+            end()
+        }
+
         if !closeSent {
             try await sendClose(status, reason)
         }
@@ -786,8 +820,6 @@ public final class WebSocket {
                 break
             }
         }
-
-        ending()
     }
 
     fn sendClose(_ status: WebSocketCloseStatus, _ reason: String) async throws(HttpError) {
@@ -821,7 +853,7 @@ public final class WebSocket {
             try await writeHeld(opcode, payload, compressed: compressed, fin: true)
         } catch {
             writeLock.unlock()
-            throw .of(error)
+            throw lost(error)
         }
 
         writeLock.unlock()
@@ -890,12 +922,12 @@ public final class WebSocket {
             do {
                 got = try await reader.read(into: &bytes[at..<bytes.count])
             } catch {
-                throw .of(error)
+                throw lost(error)
             }
 
             if got == 0 {
                 closed(.abnormalClosure)
-                ending()
+                end()
                 throw .WebSocket(.abnormalClosure, "the connection ended without a close")
             }
 
@@ -906,12 +938,12 @@ public final class WebSocket {
     /// The connection failed by the other end's fault: the close of the
     /// status sent, and the error thrown.
     fn failing(_ status: WebSocketCloseStatus, _ why: String) async -> HttpError {
+        closed(status)
         if !closeSent {
             try? await sendClose(status, why)
         }
 
-        closed(status)
-        ending()
+        end()
         return .WebSocket(status, why)
     }
 
@@ -1188,7 +1220,7 @@ public final class WebSocket {
                     if writeLock.isLocked {
                         closeSent = true
                         closed(.goingAway)
-                        ending()
+                        end()
                         return
                     }
 
@@ -1231,7 +1263,7 @@ public final class WebSocket {
                 try? await sendClose(.protocolError, "a close frame of one byte")
             }
 
-            ending()
+            end()
             throw .WebSocket(.protocolError, "a close frame of one byte")
         }
 
@@ -1256,7 +1288,7 @@ public final class WebSocket {
             try? await sendClose(echoed, "")
         }
 
-        ending()
+        end()
     }
 }
 
@@ -1264,6 +1296,7 @@ public final class WebSocket {
 struct WebSocketState {
     var closeSent: Bool = false
     var closeReceived: Bool = false
+    var ended: Bool = false
     var closeStatus: WebSocketCloseStatus? = none
     var closeReason: String = ""
     var fragmentSize: Int? = none

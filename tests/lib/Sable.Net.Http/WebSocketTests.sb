@@ -874,3 +874,84 @@ fn theKeepAliveEndsAConnectionThatTakesNothing(_ sending: Bool) async throws {
     expect(socket.isClosed && socket.closeStatus == .goingAway)
     await input.writer.complete()
 }
+
+/// A reader and a writer that throw: what those of a connection that was
+/// reset do, unless told otherwise.
+@immutable
+final class Broken: AsyncReader, AsyncWriter {
+    let isCancelled: Bool
+
+    init(isCancelled: Bool = false) {
+        self.isCancelled = isCancelled
+    }
+
+    var error: IoError => isCancelled ? .Cancelled : .Disconnected
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        throw error
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        throw error
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        throw error
+    }
+}
+
+@test(arguments: ["receive", "send", "fragments", "ping", "close", "keepAlive"], timeout: .seconds(60))
+fn aWebSocketWhoseConnectionFailsIsClosedAndLetsItGo(_ how: String) async throws {
+    let endings = Atomic(0)
+    let quiet = Pipe()
+    let reader: any AsyncReader = how == "receive" ? Broken() : quiet.reader
+    let socket = WebSocket.over(reader, writer: Broken(), WebSocket.agree(HttpHeaders()), ending: { endings.add(1) })
+    match how {
+        case "receive" => {
+            await expectThrows { _ = try await socket.receive() }
+        }
+        case "send" => {
+            await expectThrows { try await socket.send(text: "hello") }
+        }
+        case "fragments" => {
+            socket.fragmentSize = 2
+            await expectThrows { try await socket.send(text: "hello") }
+        }
+        case "ping" => {
+            await expectThrows { try await socket.ping() }
+        }
+        case "close" => {
+            await expectThrows { try await socket.close() }
+        }
+        default => {
+            let clock = TestClock()
+            let keeping = Task.spawn { await socket.keepAlive(every: .seconds(10), clock: clock) }
+            // The ping fails, and the next turn finds it did.
+            for _ in 0..<2 {
+                if !keeping.isFinished {
+                    try await clock.waitForSleepers()
+                    await clock.advance(by: .seconds(10))
+                    await Task.settle()
+                }
+            }
+
+            await keeping.value
+        }
+    }
+
+    expect(socket.isClosed && socket.closeStatus == .abnormalClosure && endings.load() == 1)
+    // Closed again, it is let go of once.
+    try? await socket.close()
+    expect(endings.load() == 1)
+    await expectThrows(saying: "the WebSocket failed (1000 normal closure): the WebSocket is closed") { try await socket.send(text: "more") }
+}
+
+@test
+fn aReadOrAWriteThatIsCancelledLeavesTheWebSocketOpen() async {
+    let ended = Atomic(false)
+    let ends = Broken(isCancelled: true)
+    let socket = WebSocket.over(ends, writer: ends, WebSocket.agree(HttpHeaders()), ending: { ended.store(true) })
+    await expectThrows { _ = try await socket.receive() }
+    await expectThrows { try await socket.send(text: "hello") }
+    expect(!socket.isClosed && socket.closeStatus == none && !ended.load())
+}

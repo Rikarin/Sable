@@ -249,19 +249,38 @@ struct ProtoFeatures {
         }
     }
 
-    /// The feature set if it is one of these, or whether it is not.
-    mutating fn set(_ name: String, _ value: String) -> Bool {
-        if name == "features.field_presence" {
-            presence = value
-        } else if name == "features.repeated_field_encoding" {
-            repeated = value
-        } else if name == "features.message_encoding" {
-            messageEncoding = value
-        } else {
-            return name.hasPrefix("features.")
+    /// The feature set to the value; what is wrong with it if an edition
+    /// has no such feature, or the feature no such value.
+    mutating fn set(_ name: String, _ value: String) -> String? {
+        let known = match name {
+            case "field_presence"            => ["EXPLICIT", "IMPLICIT", "LEGACY_REQUIRED"]
+            case "enum_type"                 => ["OPEN", "CLOSED"]
+            case "repeated_field_encoding"   => ["PACKED", "EXPANDED"]
+            case "utf8_validation"           => ["VERIFY", "NONE"]
+            case "message_encoding"          => ["LENGTH_PREFIXED", "DELIMITED"]
+            case "json_format"               => ["ALLOW", "LEGACY_BEST_EFFORT"]
+            case "enforce_naming_style"      => ["STYLE2024", "STYLE_LEGACY"]
+            case "default_symbol_visibility" => ["EXPORT_ALL", "EXPORT_TOP_LEVEL", "LOCAL_ALL", "STRICT"]
+            case _                           => []
         }
 
-        return true
+        if known.isEmpty {
+            return "there is no feature '\(name)'"
+        }
+
+        if !known.contains(value) {
+            return "the feature '\(name)' has no value '\(value)'"
+        }
+
+        if name == "field_presence" {
+            presence = value
+        } else if name == "repeated_field_encoding" {
+            repeated = value
+        } else if name == "message_encoding" {
+            messageEncoding = value
+        }
+
+        return none
     }
 }
 
@@ -444,14 +463,15 @@ struct ProtoParser {
     }
 
     /// A constant of an option, passed over: a name, a number, a string,
-    /// or an aggregate in braces.
+    /// or an aggregate in braces; or a value in one, which may be a list.
     mutating fn skipConstant() {
-        if take("{") {
+        if isAt("{") || isAt("[") || isAt("<") {
+            at += 1
             var depth = 1
             while depth > 0 && current.kind != "end" {
-                if isAt("{") {
+                if isAt("{") || isAt("[") || isAt("<") {
                     depth += 1
-                } else if isAt("}") {
+                } else if isAt("}") || isAt("]") || isAt(">") {
                     depth -= 1
                 }
 
@@ -491,23 +511,105 @@ struct ProtoParser {
     }
 
     /// An option's value after its `=`: a feature's kept in the features,
+    /// whether it is given alone (`features.field_presence = IMPLICIT`) or
+    /// with others as one value (`features = { field_presence: IMPLICIT }`);
     /// any other passed over, a language's own feature (`features.(pb.go).x`)
     /// too.
     mutating fn optionValue(_ name: String, _ features: inout ProtoFeatures) {
-        if name.hasPrefix("features.") {
-            if file.syntax != "editions" {
-                fail("features are given in a file of editions, not of \(file.syntax)")
-                return
-            }
-
-            if !name.hasPrefix("features.(") {
-                let value = ident()
-                _ = features.set(name, value)
-                return
-            }
+        if name != "features" && !name.hasPrefix("features.") {
+            skipConstant()
+            return
         }
 
-        skipConstant()
+        if file.syntax != "editions" {
+            fail("features are given in a file of editions, not of \(file.syntax)")
+            return
+        }
+
+        if name == "features" {
+            expect("{")
+            featureSet(&features)
+        } else if name.hasPrefix("features.(") {
+            skipConstant()
+        } else {
+            feature(.fromUtf8Lossy(name.utf8Bytes()["features.".utf8Count...]), &features)
+        }
+    }
+
+    /// A feature's value, a name, kept in the features.
+    mutating fn feature(_ name: String, _ features: inout ProtoFeatures) {
+        let value = ident()
+        if problem != none {
+            return
+        }
+
+        if let wrong = features.set(name, value) {
+            fail(wrong)
+        }
+    }
+
+    /// The fields of a FeatureSet in protobuf's text format, to their `}`.
+    mutating fn featureSet(_ features: inout ProtoFeatures) {
+        while !take("}") && problem == none {
+            if take("[") {
+                // A language's own: `[pb.go]: { api_level: API_OPAQUE }`.
+                while !take("]") && current.kind != "end" {
+                    at += 1
+                }
+
+                _ = take(":")
+                skipConstant()
+            } else {
+                let name = ident()
+                expect(":")
+                feature(name, &features)
+            }
+
+            _ = take(",") || take(";")
+        }
+    }
+
+    /// The features of a scope, of the file or of a message: those around
+    /// it, and those its own options give, wherever among its declarations
+    /// they are. What is read here is read again, declaration by
+    /// declaration.
+    mutating fn scopeFeatures(_ outer: ProtoFeatures) -> ProtoFeatures {
+        let start = at
+        var features = outer
+        var depth = 0
+        // Whether a declaration of the scope begins here.
+        var begins = true
+        while current.kind != "end" {
+            if begins && take("option") {
+                option(&features)
+                if problem != none {
+                    return features
+                }
+
+                continue
+            }
+
+            begins = false
+            if current.kind == "symbol" {
+                if current.text == "{" {
+                    depth += 1
+                } else if current.text == "}" {
+                    if depth == 0 {
+                        break
+                    }
+
+                    depth -= 1
+                    begins = depth == 0
+                } else if current.text == ";" {
+                    begins = depth == 0
+                }
+            }
+
+            at += 1
+        }
+
+        at = start
+        return features
     }
 
     /// `option name = value;`.
@@ -603,30 +705,8 @@ struct ProtoParser {
 
     mutating fn parseMessageBody(_ name: String, _ scope: String, _ sableScope: String, _ outer: ProtoFeatures) -> ProtoMessageSyntax {
         var message = ProtoMessageSyntax(name: name, fullName: qualified(scope, name), sablePath: qualified(sableScope, name))
-        var features = outer
         expect("{")
-
-        // Options come first in a message, but may come anywhere: its
-        // features are read before its fields'.
-        var look = at
-        var depth = 0
-        while look < tokens.count - 1 {
-            let token = tokens[look]
-            if token.kind == "symbol" && token.text == "{" {
-                depth += 1
-            } else if token.kind == "symbol" && token.text == "}" {
-                if depth == 0 {
-                    break
-                }
-
-                depth -= 1
-            } else if depth == 0 && token.kind == "ident" && token.text == "option" && look + 5 < tokens.count && tokens[look + 1].text == "features" && tokens[look + 4].text == "=" {
-                _ = features.set("features." + tokens[look + 3].text, tokens[look + 5].text)
-            }
-
-            look += 1
-        }
-
+        let features = scopeFeatures(outer)
         while !take("}") && problem == none {
             if current.kind == "end" {
                 fail("the message '\(name)' is not ended")

@@ -5756,7 +5756,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   `WebApplication`: a handler that threw, a response cut off as its body's
   stream threw (in the request's trace), a connection not accepted
   (`Warning`), a TLS handshake that failed (`Debug`).
-  Each request has a scope of the application's services.
+  Each request has a scope of the application's services, which lives until
+  its response is over: a body that is a file or a stream read to its end or
+  given up, a WebSocket's handler returned.
 - **Tests.** A `TestServer` is an `HttpHandler`: `HttpClient` sends through
   it, and each request goes to the application's pipeline as the server's
   would, with no socket, its fields (Host, the body's length and type) as

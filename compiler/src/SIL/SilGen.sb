@@ -1877,9 +1877,10 @@ public final class SilGen {
 
         // The entry file's top-level statements are where a program starts
         // (docs/01 §1.7); failing those, '@main' marks it, and failing
-        // that, a function called main does. A library starts nowhere: a
-        // 'main' in it is an ordinary function, and it holds no top-level
-        // statements.
+        // that, a function called main does: in the executable's own file
+        // first, then in its package, and never in a dependency's (#2100). A
+        // library starts nowhere: a 'main' in it is an ordinary function, and
+        // it holds no top-level statements.
         var entry: FunctionSymbol? = none
         if library, let file = compilation.topLevelEntryFile, let first = CompilationUnitSyntax.cast(file.root).flatMap({ Compilation.firstTopLevelStatement($0) }) {
             let before = diagnosticBag.items.count
@@ -1894,29 +1895,39 @@ public final class SilGen {
             }
 
             if entry == none {
-                var called: FunctionSymbol? = none
+                let first = compilation.syntaxTrees.first(where: { !self.compilation.isFromInterface($0) })
+                // The first of each kind, the best first: marked and called
+                // main in the executable's file, then so in any other.
+                var starts: FunctionSymbol?[] = [none, none, none, none]
                 var seen: SemanticModel? = none
                 var marks = true
+                var may = true
+                var later = 2
                 for source in functions {
                     let symbol = source.symbol
                     // Its text says whether a file has an '@main', without
                     // reading each function's attributes.
                     if seen !== source.model {
                         seen = source.model
-                        marks = compilation.isFromInterface(source.model.tree) || source.model.tree.text.contains("@main") || source.model.tree.text.contains("@ ")
+                        let tree = source.model.tree
+                        may = first.map({ Compilation.mayStart(in: tree, first: $0) }) ?? true
+                        marks = may && (compilation.isFromInterface(tree) || tree.text.contains("@main") || tree.text.contains("@ "))
+                        // Files of no package have no executable's among them.
+                        later = tree === first && tree.packageName != none ? 0 : 2
+                    }
+
+                    if !may {
+                        continue
                     }
 
                     if marks && symbol.functionKind == .Ordinary, let main = symbol.attribute("main"), !main.fromExtension {
-                        entry = symbol
-                        break
-                    }
-
-                    if called == none && symbol.name == "main" && symbol.containingSymbol is ModuleSymbol {
-                        called = symbol
+                        starts[later] = starts[later] ?? symbol
+                    } else if symbol.name == "main" && symbol.containingSymbol is ModuleSymbol {
+                        starts[later + 1] = starts[later + 1] ?? symbol
                     }
                 }
 
-                entry = entry ?? called
+                entry = starts[0] ?? starts[1] ?? starts[2] ?? starts[3]
             }
         }
 

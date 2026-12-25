@@ -3722,7 +3722,7 @@ written into the program as a constant is. A parameter may be an
 | `@packed` / `@align(16)` | struct | Layout control |
 | `@test` / `@bench` | fn | Collected by `sable test` / `sable bench`; `@test` may say `arguments: [...]`, `tags: [...]`, `timeout: .seconds(5)` and `traps` (docs/05 §5.1) |
 | `@fuzz` | fn taking `U8[:]`, or one to four `Arbitrary` values | A fuzz target, run by `sable fuzz` under libFuzzer: it fails by trapping or throwing. `@fuzz(mutator: f)`: `f`, a function of the module taking an input and a `U64` seed, makes other inputs of one |
-| `@main` | fn | Program entry point: a module-level fn taking nothing and returning nothing or an `Int` exit status, one per module (S3514) |
+| `@main` | fn | Program entry point: a module-level fn taking nothing and returning nothing or an `Int` exit status, one per module (S3514). A program starts at one of its own package, before a `main` there; one in a dependency is an ordinary function to it |
 | `@generator("name", members: [...], always: true)` | fn in `generators/` | A source generator, run for declarations marked `@name`; `members` are the attributes it reads on fields, cases and parameters; `always` runs a package generator for every package (docs/08) |
 | `@discardable` | fn | Result may be ignored without `_ =` |
 | `@logMessage(.Info, "Order {id} shipped")` | fn without a body | Its body logs the template through Sable.Diagnostics' `LogMessage`: the first parameter is the logger (`Logger` or `Logger.Of<T>`), and each placeholder names one of the others, or a property of one (`{order.email}`); a placeholder that names none, a parameter in none, more than four, or a template that is not one is S3670 |

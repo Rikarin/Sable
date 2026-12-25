@@ -224,6 +224,12 @@ print("hello")
   any other, or in a library, they are refused, naming the entry file
   (S2008). The entry file's module declares no other start, neither
   `fn main` nor an `@main` function (S2009).
+- **Whose entry.** A program starts in its own package: at the executable's
+  file's top-level statements, `@main` function or `main`, else at another
+  file's of the package. What a dependency declares, an `@main` too, is an
+  ordinary function of it. An executable whose package has no start is an
+  error that names the target and its file, from `sable check` as from a
+  build.
 - **No `module` line needed.** A file that holds top-level statements and
   says no `module` is in the module `Main`. Every other file that declares
   anything still needs its `module` line (S2007).

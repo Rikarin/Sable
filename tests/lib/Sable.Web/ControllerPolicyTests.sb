@@ -1,11 +1,13 @@
 module ControllerPolicyTests
 
-// The policies `@authorize` and `@controller(authorize:)` name, each asked.
-// A module of its own: a module's `mapControllers()` maps all its
-// controllers, whose policies must be there. Tested with '@test': run with
+// The policies `@authorize` and `@controller(authorize:)` name, each asked:
+// those of `AuthorizationOptions`, as an endpoint's are. Tested with '@test':
+// run with
 //     tools/stdlib-coverage.sh Sable.Web
 
 import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.Diagnostics
 import Sable.Net.Http
 import Sable.Security
 import Sable.Testing
@@ -40,19 +42,37 @@ final class NamedPoliciesController {
     }
 }
 
+/// Allows a request whose X-Refuse does not name the requirement.
+struct Unless: ResourceHandler {
+    let requirement: String
+    let asked: @Sendable (String) -> Void
+
+    async fn decide(_ principal: Principal, _ request: RequestResource) throws -> AuthorizationDecision {
+        asked(requirement)
+        return request.headers["X-Refuse"] == requirement ? .Deny(reason: "refused") : .Allow
+    }
+}
+
 @test
 fn everyPolicyNamedIsHeldTo() async throws {
     let asked = Mutex<String[]>([])
-    var options = ControllerOptions()
+    var policies = AuthorizationOptions()
+    let authorizer = Authorizer()
     for name in ["signed-in", "the \"first\"", "x\\y", "a", "b", "c", "d"] {
-        options.policies.add(name) { context in
-            asked.withLock { $0.append(name) }
-            return context.header("X-Refuse") != name
-        }
+        policies.addPolicy(name, .requirement(name))
+        authorizer.add(Unless(requirement: name, asked: { given in
+            asked.withLock { $0.append(given) }
+        }))
     }
 
     let app = WebApplication()
-    try app.mapActions(NamedPoliciesController.actions(), options)
+    app.use { context, next in
+        context.principal = .authenticated("ada")
+        return try await next.run(context)
+    }
+
+    app.use(AuthorizationMiddleware(policies, authorizer: authorizer))
+    try app.mapActions(NamedPoliciesController.actions())
     expect((await app.handle(HttpServerRequest(.get, "/named/several"))).status == .ok)
     expect(asked.withLock { $0 } == ["signed-in", "the \"first\"", "a", "b", "c", "d"])
     let wanted = [("one", ["signed-in", "the \"first\"", "x\\y"]), ("several", ["a", "b", "c", "d"]), ("none", ["signed-in"])]
@@ -146,4 +166,134 @@ fn actionsOfOneEndpointGiveItOneName() throws {
     }
 
     expect(same.url(name: "each", ["id": "1"]) == "/versioned/1")
+}
+
+/// An application of a cookie scheme with a sign-in page, whose callers are
+/// who their X-User says, in the roles their X-Roles does.
+fn application(_ options: AuthorizationOptions, services: ServiceProvider? = none) -> WebApplication {
+    var signIn = CookieSchemeOptions()
+    signIn.loginPath = "/login"
+    let app = WebApplication(services: services)
+    app.use(AuthenticationMiddleware(Authentication([CookieScheme(options: signIn)])))
+    app.use { context, next in
+        if let user = context.header("X-User") {
+            let roles = (context.header("X-Roles") ?? "").split(',').map { $0.toString() }
+            context.principal = .authenticated(user, roles: roles)
+        }
+
+        return try await next.run(context)
+    }
+
+    app.use(AuthorizationMiddleware(options))
+    return app
+}
+
+fn asked(_ app: WebApplication, _ path: String, roles: String? = none) async -> HttpResponse {
+    var headers = HttpHeaders()
+    if let given = roles {
+        headers.add("X-User", "ada")
+        headers.add("X-Roles", given)
+    }
+
+    return await app.handle(HttpServerRequest(.get, path, headers: headers))
+}
+
+@controller("guarded", authorize: "staff")
+final class GuardedController {
+    init() { }
+
+    @get("report")
+    @authorize("admins")
+    fn report() -> String {
+        return "report"
+    }
+
+    @get("help")
+    @allowAnonymous
+    fn help() -> String {
+        return "help"
+    }
+}
+
+// A name means one thing, whichever kind of endpoint names it (#3778).
+@test
+fn anActionIsAuthorizedAsAnEndpointIs() async throws {
+    var options = AuthorizationOptions()
+    options.addPolicy("staff", .role("staff"))
+    options.addPolicy("admins", .role("admin"))
+    options.fallbackPolicy = .authenticated
+    let app = application(options)
+    try app.mapActions(GuardedController.actions())
+    app.get("/minimal/report") { () in "report" }.requireAuthorization("staff", "admins")
+    for path in ["/guarded/report", "/minimal/report"] {
+        // Sent to sign in, as one who has not; refused, as one who has.
+        let nobody = await asked(app, path)
+        expect(nobody.status == .found && nobody.headers["Location"]!.hasPrefix("/login?ReturnUrl="), path)
+        expect((await asked(app, path, roles: "staff")).status == .forbidden, path)
+        expect((await asked(app, path, roles: "admin")).status == .forbidden, path)
+        expect((await asked(app, path, roles: "staff,admin")).status == .ok, path)
+    }
+
+    // Whatever the fallback policy says.
+    expect((await asked(app, "/guarded/help")).status == .ok)
+}
+
+@test
+fn eachVersionIsHeldToItsOwnPolicies() async throws {
+    var options = AuthorizationOptions()
+    options.addPolicy("readers", .role("reader"))
+    options.addPolicy("writers", .role("writer"))
+    let app = application(options)
+    var actions = VersionedController.actions()
+    actions[0].policies = ["readers"]
+    actions[1].policies = ["writers"]
+    try app.mapActions(actions)
+    // What comes after the authorization cannot have another version run.
+    let late = application(options)
+    late.use { context, next in
+        context.request = HttpServerRequest(.get, "/versioned/1?api-version=2.0&q=2")
+        return try await next.run(context)
+    }
+
+    try late.mapActions(actions)
+    let one = "/versioned/1?api-version=1.0&q=a"
+    let two = "/versioned/1?api-version=2.0&q=2"
+    expect((await asked(app, one)).status == .found && (await asked(app, two)).status == .found)
+    expect((await asked(app, one, roles: "reader")).status == .ok && (await asked(app, two, roles: "reader")).status == .forbidden)
+    expect((await asked(app, one, roles: "writer")).status == .forbidden && (await asked(app, two, roles: "writer")).status == .ok)
+    // A version there is none of is no one's.
+    expect((await asked(app, "/versioned/1?api-version=3.0")).status == .badRequest)
+    expect((await asked(app, "/versioned/1?api-version=x")).status == .badRequest)
+    expect((await asked(app, "/versioned/1")).status == .badRequest)
+    expect(try await (await asked(late, one, roles: "reader")).body.text() != "two 3")
+
+    // One open to anyone, one not, in a group that asks for a sign-in.
+    actions[0].policies = []
+    actions[0].allowsAnonymous = true
+    actions[1].policies = []
+    let grouped = application(options)
+    try grouped.group("/api").requireAuthorization().mapActions(actions)
+    expect((await asked(grouped, "/api" + one)).status == .ok && (await asked(grouped, "/api" + two)).status == .found)
+    expect((await asked(grouped, "/api" + two, roles: "")).status == .ok)
+    // Neither names a policy: no middleware is needed.
+    let alone = WebApplication()
+    try alone.mapActions(actions)
+    expect((await asked(alone, two)).status == .ok)
+    actions[1].policies = ["writers"]
+    let unchecked = WebApplication()
+    try unchecked.mapActions(actions)
+    expect((await asked(unchecked, two, roles: "writer")).status == .internalServerError)
+}
+
+@test
+fn aPolicyThereIsNoneOfLetsNobodyThrough() async throws {
+    let sink = InMemoryLogSink()
+    var services = ServiceCollection()
+    services.addSingleton(LoggerFactory.self, value: LoggerFactory(sinks: [sink]))
+    let app = application(AuthorizationOptions(), services: try services.build())
+    try app.mapActions(GuardedController.actions())
+    let answer = await asked(app, "/guarded/report", roles: "staff,admin")
+    expect(answer.status == .internalServerError && !(try await answer.body.text()).contains("staff"))
+    let last = sink.records[sink.records.count - 1]
+    expect(last.name == "Sable.Web.Authorization" && last.level == .Error && last.field("policy") == "staff")
 }

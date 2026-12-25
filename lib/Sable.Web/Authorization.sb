@@ -1,5 +1,6 @@
 module Sable.Web
 
+import Sable.Diagnostics
 import Sable.Net.Http
 import Sable.Security
 import Sable.Validation
@@ -11,12 +12,14 @@ import Sable.Web.Server
 // Sable.Security's `Authorizer`, and answers one who has not authenticated
 // with the scheme's challenge (401), one who has and may not with its
 // refusal (403). A policy is a value, or the name of one in the options;
-// there is no attribute for it: an attribute of the library's own would
+// a handler has no attribute for it: an attribute of the library's own would
 // make every program read the library from its source (docs/05 §5.4), and
-// a convention on the endpoint says the same where the route is made.
+// a convention on the endpoint says the same where the route is made. A
+// controller's action has '@authorize("name")', which `mapActions` makes the
+// same convention of.
 
 /// What an endpoint or a group requires.
-union AuthorizeData {
+union AuthorizeData: Sendable {
     /// The options' default policy.
     Default
 
@@ -25,6 +28,64 @@ union AuthorizeData {
 
     /// The policy itself.
     Required(policy: Policy)
+
+    /// What the action of the version a request asks for does.
+    Versioned(actions: VersionedActions)
+
+    /// Whether any request may be held to it.
+    var requires: Bool => match self {
+        case .Versioned(let actions) => actions.requiresAny
+        default                      => true
+    }
+}
+
+/// A request as the handlers of a policy's named requirements may read it:
+/// what `AuthorizationMiddleware`, and `context.authorize` of no resource,
+/// give a `ResourceHandler` of this type, for a policy that goes by more than
+/// who is calling (a route's tenant, the client's address). ASP.NET Core
+/// gives its handlers the `HttpContext`. A handler of no resource (`()`) is
+/// asked too.
+///
+/// ```sable
+/// struct SameTenant: ResourceHandler {
+///     var requirement: String => "same tenant"
+///     async fn decide(_ principal: Principal, _ request: RequestResource) throws -> AuthorizationDecision {
+///         let tenant = request.routeValues["tenant"] ?? ""
+///         return principal.hasClaim("tenant", tenant) ? .Allow : .Deny(reason: "of another tenant")
+///     }
+/// }
+/// let authorizer = Authorizer()
+/// authorizer.add(SameTenant())
+/// let app = WebApplication()
+/// app.use { context, next in
+///     context.principal = Principal.authenticated("ada", claims: [Claim("tenant", "acme")])
+///     return try await next.run(context)
+/// }
+/// app.use(AuthorizationMiddleware(authorizer: authorizer))
+/// app.get("/{tenant}/orders") { () in "orders" }.requireAuthorization(.requirement("same tenant"))
+/// assert((await app.handle(HttpServerRequest(.get, "/acme/orders"))).status == .ok)
+/// assert((await app.handle(HttpServerRequest(.get, "/other/orders"))).status == .forbidden)
+/// ```
+public struct RequestResource: Sendable {
+    public let method: HttpMethod
+    public let path: String
+    public let query: String
+    public let headers: HttpHeaders
+
+    /// The values of the route's parameters, by name.
+    public let routeValues: Dictionary<String, String>
+
+    /// The connection it came on: the client's address and certificates.
+    public let connection: ConnectionInfo
+
+    public init(_ context: RequestContext) {
+        method = context.request.method
+        path = context.request.path
+        query = context.request.query
+        headers = context.request.headers
+        routeValues = context.routeValues
+        connection = context.request.connection
+    }
 }
 
 /// The policies endpoints name, the one `requireAuthorization()` with no
@@ -171,12 +232,14 @@ extension RouteGroup {
 /// (`requireAuthorization`, its groups' too, every one), or to the
 /// fallback policy where it requires nothing; an endpoint that allows
 /// anonymous callers (`allowAnonymous`) is not held to anything. A policy
-/// that names schemes (`Policy.scheme`) is evaluated of the principal
-/// those schemes authenticate, not the default's. A principal not
+/// of a named requirement is decided by the `Authorizer`'s handlers, which
+/// may read the request (`RequestResource`). A policy that names schemes
+/// (`Policy.scheme`) is evaluated of the principal those schemes
+/// authenticate, not the default's. A principal not
 /// authenticated is answered with the scheme's challenge, one authenticated
 /// with its refusal; the reasons are not sent. A policy named and not in
-/// the options is a mistake of the program's, answered 500, never let
-/// through. It comes after `AuthenticationMiddleware`. ASP.NET Core's
+/// the options is a mistake of the program's, answered 500 and logged under
+/// "Sable.Web.Authorization", never let through. It comes after `AuthenticationMiddleware`. ASP.NET Core's
 /// `UseAuthorization`.
 ///
 /// ```sable
@@ -220,20 +283,37 @@ public final class AuthorizationMiddleware: Middleware {
         }
 
         var parts: Policy[] = []
+        var isAnonymous = false
         if let endpoint = context.endpoint {
             for data in endpoint.authorizationData {
                 match data {
                     case .Default => parts.append(options.defaultPolicy)
                     case .Named(let name) => {
-                        guard let policy = options.policies[name] else {
+                        guard let policy = named(name, context) else {
                             return try ProblemDetails.of(.internalServerError).response(in: context)
                         }
 
                         parts.append(policy)
                     }
                     case .Required(let policy) => parts.append(policy)
+                    case .Versioned(let actions) => {
+                        if let action = actions.action(for: context) {
+                            isAnonymous = action.allowsAnonymous
+                            for name in action.policies {
+                                guard let policy = named(name, context) else {
+                                    return try ProblemDetails.of(.internalServerError).response(in: context)
+                                }
+
+                                parts.append(policy)
+                            }
+                        }
+                    }
                 }
             }
+        }
+
+        if isAnonymous {
+            return try await next.run(context)
         }
 
         if parts.isEmpty {
@@ -262,7 +342,7 @@ public final class AuthorizationMiddleware: Middleware {
             }
         }
 
-        let result = try await authorizer.check(principal, policy)
+        let result = try await AuthorizationMiddleware.check(authorizer, principal, policy, context)
         if result.allowed {
             return try await principal.with { try await next.run(context) }
         }
@@ -274,6 +354,37 @@ public final class AuthorizationMiddleware: Middleware {
         }
 
         return try await context.forbid(scheme: scheme)
+    }
+
+    /// The options' policy of the name; none, which is logged, if there is
+    /// none.
+    fn named(_ name: String, _ context: RequestContext) -> Policy? {
+        if let policy = options.policies[name] {
+            return policy
+        }
+
+        context.logger("Sable.Web.Authorization").error("a policy is not among the options'", [field("policy", name), field("path", context.request.path)])
+        return none
+    }
+
+    /// Whether the principal meets the policy, its named requirements decided
+    /// by the handlers of the request and those of nothing.
+    static fn check(_ authorizer: Authorizer, _ principal: Principal, _ policy: Policy, _ context: RequestContext) async throws -> AuthorizationResult {
+        if !AuthorizationMiddleware.hasRequirement(policy) {
+            return authorizer.evaluate(principal, policy)
+        }
+
+        return try await authorizer.check(principal, policy, resource: RequestResource(context), orNone: true)
+    }
+
+    static fn hasRequirement(_ policy: Policy) -> Bool {
+        return match policy {
+            case .Requirement(_)      => true
+            case .All(let policies)   => policies.contains(where: { AuthorizationMiddleware.hasRequirement($0) })
+            case .AnyOf(let policies) => policies.contains(where: { AuthorizationMiddleware.hasRequirement($0) })
+            case .Not(let inner)      => AuthorizationMiddleware.hasRequirement(inner)
+            default                   => false
+        }
     }
 
     /// The schemes the policy names, each once, in order.
@@ -341,9 +452,10 @@ extension RequestContext {
     }
 
     /// Whether the request's principal meets the policy, its named
-    /// requirements decided by their handlers of no resource.
+    /// requirements decided by their handlers of the request
+    /// (`RequestResource`) and of no resource.
     public fn authorize(_ policy: Policy) async throws -> AuthorizationResult {
         let authorizer = item(AuthorizationMiddleware.itemKey, as: Authorizer.self) ?? Authorizer.shared
-        return try await authorizer.check(principal, policy)
+        return try await AuthorizationMiddleware.check(authorizer, principal, policy, self)
     }
 }

@@ -2163,8 +2163,8 @@ Sable.Web           WebApplication and its builder (a host and a server),
                     limits); the standard middleware (below, "Middleware");
                     controllers (@controller, found at compile
                     time): ControllerAction, ActionContext, ActionFilter,
-                    ActionResult, AuthorizationPolicies, ResponseFormat
-                    (JSON, XML), ApiVersion and ApiVersioning, conventions;
+                    ActionResult, ResponseFormat (JSON, XML), ApiVersion
+                    and ApiVersioning, conventions;
                     TestServer and TestApplication (an application tested
                     in memory through HttpClient, its services and
                     configuration changed, cookies, WebSockets, or on a
@@ -5751,8 +5751,10 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   unless it takes the `ValidationResult`. `ActionFilter`s — the
   application's (`ControllerOptions.filters`), the controller's, the
   action's (`@filter`) — have the stages of MVC's authorization, action,
-  result and exception filters; `@authorize("policy")` names
-  `AuthorizationPolicies` (403), `@allowAnonymous` skips them. The versions
+  result and exception filters; `@authorize("policy")` is
+  `requireAuthorization("policy")` of the action, the same policies of
+  `AuthorizationOptions` held to by `AuthorizationMiddleware`, and
+  `@allowAnonymous` is `allowAnonymous()`. The versions
   of one route and method are one endpoint, which middleware sees before the
   version is chosen: they say the same of it (`ControllerAction.metadata`,
   its name), or `mapActions` refuses them (`ControllerError`), while policies
@@ -5901,8 +5903,11 @@ and `JsonWebKeySetCache`, and Sable.Crypto.DataProtection's `DataProtector`.
   evaluates them by an `Authorizer`, a policy naming schemes
   (`Policy.scheme`) of the principal those schemes authenticate; a handler
   authorizes a resource it has read by `context.authorize(policy,
-  resource:)`, through the authorizer's `ResourceHandler`s. There is no
-  `@authorize` attribute: an attribute of the library's own would make
+  resource:)`, through the authorizer's `ResourceHandler`s. A policy that
+  goes by the request (a route's tenant, a client's address) is a named
+  requirement whose handler takes a `RequestResource`. A controller's
+  action says `@authorize("name")`, each version of a route its own, which
+  comes to the same; a handler has no such attribute: an attribute of the library's own would make
   every program read the library from its source (docs/05 §5.4), and the
   convention says the same where the route is made.
 
@@ -5925,7 +5930,7 @@ The security review the issue asks for, each point a test of
 | Replay and injection | The ID token's nonce must be the one sent; the code is exchanged with the PKCE verifier (S256); an ID token of several audiences must name the client as `azp`. |
 | Open redirects | A challenge's return URL is the request's own path; after a sign-in, only a path of this site is followed (`TypedResults.isLocalUrl`: a single leading `/`, no `\`, no control character), else `/`; so after a sign-out at the provider, whose state is protected. |
 | The provider's tokens | Kept only where asked (`savesTokens`), among the sign-in's items and encrypted with it; `AuthenticationProperties` printed says the items' names alone. Past a cookie's 4096 bytes the sign-in fails, and says to give the `CookieScheme` a store. |
-| What is said | A challenge says `invalid_token` and why the token was refused, nothing of the keys. While the issuer's keys cannot be fetched and none came before, a token is not called bad: a challenge, and an OpenID Connect callback, is 503 with nothing of why, which is logged under "Sable.Web.Authentication"; so is a request of a cookie while the key ring or the sign-ins' store cannot be read, whose user is not sent to sign in again. A 403 says nothing of the policy. A policy named and not in the options is answered 500, never let through. The `error` a token endpoint gives is logged by its name and status, and the user told only that the code was not exchanged. |
+| What is said | A challenge says `invalid_token` and why the token was refused, nothing of the keys. While the issuer's keys cannot be fetched and none came before, a token is not called bad: a challenge, and an OpenID Connect callback, is 503 with nothing of why, which is logged under "Sable.Web.Authentication"; so is a request of a cookie while the key ring or the sign-ins' store cannot be read, whose user is not sent to sign in again. A 403 says nothing of the policy. A policy named and not in the options is answered 500 and logged under "Sable.Web.Authorization", never let through. The `error` a token endpoint gives is logged by its name and status, and the user told only that the code was not exchanged. |
 
 Not here: token acquisition as a client beyond the code flow's one token
 request (#280; refresh tokens, `private_key_jwt`), a sign-out the provider

@@ -1934,7 +1934,8 @@ missing one is said with where it is looked for and how to get one
 `sable target add <triple>` provides one (#396), as `rustup target add`
 does: `sable target list` names every target there is to build for, whether
 this machine can, what it needs where it cannot, and the sysroot found, and
-`sable target remove <triple>` takes one away. Linux's are
+`sable target remove <triple>` takes one away, and never what is not right
+under `$SABLE_HOME/sysroots`. Linux's are
 `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, made from
 Ubuntu 22.04's (`jammy`) packages — `libc6`, `libc6-dev`, `linux-libc-dev`,
 `libgcc-11-dev` and `libgcc-s1`: glibc 2.35, so a program built with them

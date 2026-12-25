@@ -4901,7 +4901,8 @@ the package's library, and what it prints as `sable:link-lib=NAME`,
 `sable:warning=TEXT` goes to the link (and the test harness's), the cache and
 the user. A C library whose name and folder are known needs no script: the
 package names it (§5.2.18). It runs again only when its text, the manifest, the profile, the
-features, the target, the toolchain, a variable `allowEnv` names, a tool it runs (its locked version and
+features (its package's, or those of a build-dependency, which are the whole
+graph's), the target, the toolchain, a variable `allowEnv` names, a tool it runs (its locked version and
 source; for a path tool, the executable built), or a file it read or
 directory it listed changed, or what `$OUT_DIR` holds is not what it left —
 the sandbox records those, so they need not be declared; what a program it ran

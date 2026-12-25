@@ -68,11 +68,9 @@ MODES = {
 # skips itself where a runner lacks what it needs (skip(if:)), and so does a
 # doc example, by its info string ('```sable !os(windows)', '```sable
 # skip(if: ...)', docs/05 §5.2): neither is named here.
-SKIPS = [
-    # The C# TestRunnerTests.TheLibrarysOwnTestsPass took only the
-    # directories of tests/lib with Sable files in them; this one has none.
-    ("Sable.Generators:default", None, "no tests in tests/lib/Sable.Generators yet (its coverage thresholds say the same)", None),
-]
+# That a module has no tests is not said here: it is looked up (skips), so
+# that its first test is run.
+SKIPS = []
 
 # tools/compiler-tests.py's shard plan and weighing, the same split.
 _spec = importlib.util.spec_from_file_location("compiler_tests", os.path.join(ROOT, "tools", "compiler-tests.py"))
@@ -94,9 +92,15 @@ def this_os():
     return {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
 
 
+def has_tests(module):
+    return any(name.endswith(".sb") for _, _, names in os.walk(os.path.join(ROOT, "tests", "lib", module)) for name in names)
+
+
 def skips(unit):
     """What of the unit is not run on this runner: (reason, tests or None)."""
-    module, _ = unit.split(":")
+    module, mode = unit.split(":")
+    if mode == "default" and not has_tests(module):
+        return [(f"no tests in tests/lib/{module} yet", None)]
     return [(reason, tests) for key, os_name, reason, tests in SKIPS
             if key in (unit, f"{module}:*") and os_name in (None, this_os())]
 

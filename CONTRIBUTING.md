@@ -49,6 +49,7 @@ python -I tools/compiler-tests.py --filter generics     # some of them
 python -I tools/compiler-tests.py --bless <path>        # write a case's expected output again
 python -I tools/library-tests.py Sable.Text             # a module's tests and its doc examples
 $SABLE test compiler/fuzz compiler/src compiler/tests   # the compiler's unit tests
+python -I tools/tools_tests.py                          # the tests of these scripts themselves, with no sable
 $SABLE run examples/01-hello.sb
 ```
 

@@ -401,3 +401,74 @@ fn aDatagramFrameIsTakenUpToTheLimitAsItIsOnTheWire(most: Int, hasLength: Bool, 
         expect(rogue.server.receiveDatagram() == (isTaken ? pattern(count) : none), "\(count)")
     }
 }
+
+/// So many pieces of a byte each, the type and numbers of their frames
+/// before their offsets, each two on from the one before, or two back from
+/// the last; in packets of 100.
+fn sendPieces(_ rogue: inout RogueClient, _ head: U8[], _ count: Int, falling: Bool) {
+    var frames: U8[] = []
+    for i in 0..<count {
+        frames.append(contentsOf: varints(head, [1 + 2 * (falling ? count - 1 - i : i), 1]))
+        frames.append(U8(i & 0xFF))
+        if i % 100 == 99 || i == count - 1 {
+            rogue.send(frames)
+            frames = []
+        }
+    }
+}
+
+@test(arguments: [true, false])
+fn aStreamInManyPiecesClosesTheConnection(falling: Bool) throws {
+    // Each piece that comes before the others moved them all: a packet of 150
+    // cost 30 ms once 480,000 had come.
+    let connected = RogueClient(QuicTestIdentity())
+    // The default window of 1 MiB lets 1,000 come, and 128.
+    var rogue = connected
+    sendPieces(&rogue, [0x0E, 0], 1128, falling: falling)
+    require(rogue.server.error == none, "\(rogue.server.error:?)")
+    // Those that fill the gaps join them all.
+    rogue.send(joined(varints([0x0E, 0], [0, 2256]), pattern(2256)))
+    expect(try rogue.server.read(0, upTo: 10_000).count == 2256 && rogue.server.error == none, "\(rogue.server.error:?)")
+
+    rogue = connected
+    sendPieces(&rogue, [0x0E, 0], 1129, falling: falling)
+    expect(rogue.server.error?.code == QuicTransportError.protocolViolation.code, "\(rogue.server.error:?)")
+}
+
+@test
+fn cryptoDataInManyPiecesClosesTheConnection() {
+    let connected = RogueClient(QuicTestIdentity())
+    for (count, isTaken) in [(1000, true), (1001, false)] {
+        var rogue = connected
+        sendPieces(&rogue, [0x06], count, falling: true)
+        expect((rogue.server.error == none) == isTaken, "\(count): \(rogue.server.error:?)")
+        expect(isTaken || rogue.server.error!.code == QuicTransportError.cryptoBufferExceeded.code)
+    }
+}
+
+@test
+fn aStreamCutAnyHowIsRead() throws {
+    // Ranges joined, cut and let go: pieces of the stream in an order of
+    // their own, over each other, some read before the rest has come.
+    let connected = RogueClient(QuicTestIdentity())
+    let bytes = pattern(400)
+    forAll(Gen.arbitrary(U64.self), cases: 60) { seed in
+        var rogue = connected
+        var state = seed | 1
+        var read: U8[] = []
+        for turn in 0..<200 {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            let from = Int(state >> 33) % 400
+            let count = 1 + Int(state >> 45) % (turn % 7 == 0 ? 60 : 5)
+            let end = from + count < 400 ? from + count : 400
+            rogue.send(joined(varints([0x0E, 0], [from, end - from]), bytes[from..<end].toArray()))
+            if turn % 11 == 0 {
+                read.append(contentsOf: try rogue.server.read(0, upTo: 1 + turn))
+            }
+        }
+
+        rogue.send(joined(varints([0x0F, 0], [0, 400]), bytes))
+        read.append(contentsOf: try rogue.server.read(0, upTo: 1000))
+        expect(read == bytes && rogue.server.isFinished(0) && rogue.server.error == none, "\(rogue.server.error:?)")
+    }
+}

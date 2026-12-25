@@ -10,6 +10,7 @@ module AsyncCombineLatest2SequenceTests
 import ConcurrencySupport
 import Sable.Concurrency
 import Sable.Testing
+import Sable.Time
 
 @immutable
 final class Pairs {
@@ -190,4 +191,113 @@ fn switchToLatestPassesTheLatestsErrorOn() async {
     var iterator = outer.switchToLatest().makeAsyncIterator()
     expect(try! await iterator.next() == 1)
     await expectThrows(Broken.Down) { _ = try await iterator.next() }
+}
+
+// ---- After an error there is nothing more (#4648) ----------------------------------
+
+/// The iterator throws once, and then gives none.
+fn expectOver<I: AsyncIterator>(_ iterator: inout I, _ name: String) async {
+    var thrown = 0
+    for _ in 0..<4 {
+        do {
+            while try await iterator.next() != none { }
+        } catch {
+            thrown += 1
+        }
+    }
+
+    expect(thrown == 1, "\(name) threw \(thrown) times")
+}
+
+fn broken() -> ThrowingChannel<Int, Broken> {
+    let channel = ThrowingChannel<Int, Broken>()
+    channel.trySend(1)
+    channel.close(error: .Down)
+    return channel
+}
+
+@test(timeout: .seconds(60))
+fn everyOperatorEndsWithTheErrorItThrew() async {
+    let clock = TestClock()
+    let second: Duration = .seconds(1)
+    var merged = merge(broken(), broken()).makeAsyncIterator()
+    await expectOver(&merged, "merge")
+    var three = merge(broken(), broken(), broken()).makeAsyncIterator()
+    await expectOver(&three, "merge of three")
+    var latest = combineLatest(broken(), broken()).makeAsyncIterator()
+    await expectOver(&latest, "combineLatest")
+    let outer = ThrowingChannel<ThrowingChannel<Int, Broken>, Broken>()
+    outer.close(error: .Down)
+    var switched = outer.switchToLatest().makeAsyncIterator()
+    await expectOver(&switched, "switchToLatest, its sequence")
+    let inner = ThrowingChannel<ThrowingChannel<Int, Broken>, Broken>()
+    await inner.send(broken())
+    var latestInner = inner.switchToLatest().makeAsyncIterator()
+    await expectOver(&latestInner, "switchToLatest, the latest")
+    var mapped = broken().mapConcurrent(maxParallel: 2) { $0 }.makeAsyncIterator()
+    await expectOver(&mapped, "mapConcurrent")
+    var flat = broken().flatMapConcurrent(maxParallel: 2) { _ in broken() }.makeAsyncIterator()
+    await expectOver(&flat, "flatMapConcurrent")
+    var debounced = broken().debounce(for: second, clock: clock).makeAsyncIterator()
+    await expectOver(&debounced, "debounce")
+    var throttled = broken().throttle(for: second, clock: clock).makeAsyncIterator()
+    await expectOver(&throttled, "throttle")
+    var sampled = broken().sample(every: second, clock: clock).makeAsyncIterator()
+    await expectOver(&sampled, "sample")
+    var timed = broken().timeout(after: second, clock: clock).makeAsyncIterator()
+    await expectOver(&timed, "timeout")
+    var chunks = broken().chunked(maxCount: 2, orEvery: second, clock: clock).makeAsyncIterator()
+    await expectOver(&chunks, "chunked")
+}
+
+/// Its tasks are cancelled with the error, and with its own task, though
+/// the iterator is kept: they take no more.
+@test(timeout: .seconds(60))
+fn anIteratorThatIsOverTakesNoMore() async {
+    let numbers = ThrowingChannel<Int, Broken>()
+    let texts = ThrowingChannel<Int, Broken>()
+    var pairs = combineLatest(numbers, texts).makeAsyncIterator()
+    texts.close(error: .Down)
+    await expectOver(&pairs, "combineLatest")
+    await Task.settle()
+    await numbers.send(1)
+    await Task.settle()
+    assertEqual(numbers.count, 1)
+
+    let outer = ThrowingChannel<ThrowingChannel<Int, Broken>, Broken>()
+    await outer.send(broken())
+    var latest = outer.switchToLatest().makeAsyncIterator()
+    await expectOver(&latest, "switchToLatest")
+    await Task.settle()
+    await outer.send(broken())
+    await Task.settle()
+    assertEqual(outer.count, 1)
+
+    let left = Channel<Int>()
+    let right = Channel<Int>()
+    let nested = Channel<Channel<Int>>()
+    let over = Atomic(0)
+    let kept = Channel<Bool>()
+    let consumer = Task.spawn {
+        var ended = combineLatest(left, right).makeAsyncIterator()
+        expect(await ended.next() == none)
+        var switched = nested.switchToLatest().makeAsyncIterator()
+        expect(await switched.next() == none)
+        over.store(1)
+        await withTaskCancellationShield { _ = await kept.receive() }
+        expect(await ended.next() == none)
+        expect(await switched.next() == none)
+    }
+
+    await Task.settle()
+    consumer.cancel()
+    await Task.settle()
+    assertEqual(over.load(), 1)
+    await left.send(1)
+    await nested.send(right)
+    await Task.settle()
+    assertEqual(left.count, 1)
+    assertEqual(nested.count, 1)
+    kept.close()
+    await consumer.value
 }

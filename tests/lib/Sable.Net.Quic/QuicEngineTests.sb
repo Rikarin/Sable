@@ -867,3 +867,72 @@ fn aPacketOutOfOrderIsAcknowledgedAtOnce(_ how: String) {
 
     expect((rogue.drain() > 0) == (how != "in order"))
 }
+
+// A packet is filled from the streams that owe something alone (#3509):
+// each of many that has something to say is still heard, again and again
+// after it was quiet, with datagrams lost, and none is left once all are
+// over.
+@test
+fn manyStreamsAreEachHeardWhateverTheyOwe() throws {
+    var pair = QuicPair(QuicTestIdentity())
+    pair.lose = { _, i in i % 7 == 6 }
+    pair.advance(.seconds(5))
+    var ids: Int[] = []
+    for _ in 0..<90 {
+        let id = try require(pair.client.openStream(bidirectional: true))
+        ids.append(id)
+    }
+
+    for round in 0..<3 {
+        for (i, id) in ids.enumerated() where i % 3 == round || i % 10 == 0 {
+            try pair.client.write(id, pattern(3000))
+        }
+
+        let wanted = ids.map { id in id / 4 % 3 == round || id / 4 % 10 == 0 ? 3000 : 0 }
+        var counts = ids.map { _ in 0 }
+        for _ in 0..<50 where counts != wanted {
+            pair.advance(.seconds(5))
+            for (i, id) in ids.enumerated() {
+                counts[i] += try pair.server.read(id, upTo: 10_000).count
+            }
+        }
+
+        expect(counts == wanted, "round \(round)")
+    }
+
+    // A third end, a third are reset and a third are not wanted.
+    for (i, id) in ids.enumerated() {
+        match i % 3 {
+            case 0 => {
+                try pair.client.finish(id)
+                try pair.server.finish(id)
+            }
+            case 1 => {
+                pair.client.abortWrite(id, errorCode: 5)
+                pair.server.abortWrite(id, errorCode: 6)
+            }
+            default => {
+                pair.server.abortRead(id, errorCode: 7)
+                pair.client.abortRead(id, errorCode: 8)
+            }
+        }
+    }
+
+    for _ in 0..<5 {
+        pair.advance(.seconds(5))
+    }
+
+    for (i, id) in ids.enumerated() {
+        if i % 3 == 0 {
+            expect(try pair.client.read(id, upTo: 1).isEmpty && pair.client.isFinished(id))
+            expect(try pair.server.read(id, upTo: 1).isEmpty && pair.server.isFinished(id))
+        } else if i % 3 == 1 {
+            expectThrows(QuicError.self) { _ = try pair.client.read(id, upTo: 1) }
+            expectThrows(QuicError.self) { _ = try pair.server.read(id, upTo: 1) }
+        }
+    }
+
+    pair.advance(.seconds(10))
+    pair.advance(.seconds(10))
+    expect(pair.client.openStreamCount == 0 && pair.server.openStreamCount == 0, "\(pair.client.openStreamCount), \(pair.server.openStreamCount)")
+}

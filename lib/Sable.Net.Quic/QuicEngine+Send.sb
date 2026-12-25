@@ -416,12 +416,12 @@ extension QuicEngine {
         }
 
         let holds = holdsStreams
-        for (id, stream) in streams {
-            if holds && isHeld(id) {
+        for id in owing {
+            guard let stream = streams[id], !(holds && isHeld(id)) else {
                 continue
             }
 
-            if stream.resetPending || stream.stopSendingPending || stream.receiveLimitPending {
+            if stream.owesControl {
                 return true
             }
 
@@ -570,18 +570,16 @@ extension QuicEngine {
     /// RESET_STREAM, STOP_SENDING and MAX_STREAM_DATA of the streams that
     /// owe them.
     mutating fn fillStreamControl(_ payload: inout U8[], _ frames: inout SentFrames, _ limit: Int) -> Bool {
-        var owing: Int[] = []
         let holds = holdsStreams
-        for (id, stream) in streams {
-            if (stream.resetPending || stream.stopSendingPending || stream.receiveLimitPending) && !(holds && isHeld(id)) {
-                owing.append(id)
-            }
-        }
-
         var eliciting = false
-        for id in owing {
+        for i in 0..<owing.count {
+            let id = owing[i]
             if limit - payload.count < 1 + 8 * 3 {
                 break
+            }
+
+            if !(streams[id]?.owesControl ?? false) || holds && isHeld(id) {
+                continue
             }
 
             var stream = streams.remove(id)!
@@ -613,7 +611,8 @@ extension QuicEngine {
     }
 
     /// STREAM frames of the streams with data to send, those of the highest
-    /// priority first, and of the lowest number among them.
+    /// priority first, and of the lowest number among them. Those that owe
+    /// nothing any more leave `owing`.
     mutating fn fillStreams(_ payload: inout U8[], _ frames: inout SentFrames, _ limit: Int) -> Bool {
         var ready = readyStreams
         readyStreams = []
@@ -623,13 +622,27 @@ extension QuicEngine {
         }
 
         let holds = holdsStreams
-        for (id, stream) in streams {
-            if stream.resetCode == none, let buffer = stream.send {
-                if buffer.hasPending && !(holds && isHeld(id)) {
-                    ready.append((stream.priority, id))
-                }
+        var kept = 0
+        for i in 0..<owing.count {
+            let id = owing[i]
+            guard let stream = streams[id] else {
+                continue
+            }
+
+            let hasData = stream.hasData
+            if !hasData && !stream.owesControl {
+                streams.modify(id) { $0.isListed = false }
+                continue
+            }
+
+            owing[kept] = id
+            kept += 1
+            if hasData && !(holds && isHeld(id)) {
+                ready.append((stream.priority, id))
             }
         }
+
+        owing.removeLast(owing.count - kept)
 
         if ready.isEmpty {
             return false

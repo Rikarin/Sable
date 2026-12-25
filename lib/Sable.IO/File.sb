@@ -181,9 +181,16 @@ public struct File {
     /// The file at 'target' replaced by the one at 'source', which is renamed
     /// there, and what was there kept at 'backup' (what is at the backup's
     /// path replaced), or, with none, gone: .NET's `File.Replace`. Each step
-    /// is a rename, so all three are on one file system; the target must be
-    /// there (`.NotFound`). Where the source cannot be renamed, the backup
-    /// is renamed back.
+    /// is a rename, so all three are on one file system. The target and the
+    /// source must be there (`.NotFound`), and the backup and the two be
+    /// three files (`.InvalidInput`), by whatever names.
+    ///
+    /// Where a step fails, each file is put back as it was, an older backup
+    /// too. With a backup, nothing is at the target for a moment on Windows,
+    /// for what is not an ordinary file, and on a file system without hard
+    /// links; elsewhere a file always is. A program that ends midway leaves
+    /// what was there beside the backup, under a name that starts with
+    /// ".sable-replace-".
     ///
     /// ```sable
     /// let temp = try! Temp.directory()
@@ -206,11 +213,51 @@ public struct File {
             return
         }
 
-        try File.rename(from: to, to: kept)
+        let old = try FileMetadata.of(to, followLinks: false)
+        let new = try FileMetadata.of(from, followLinks: false)
+        if new.isSameFile(as: old) {
+            throw .InvalidInput(path: Path.text(from))
+        }
+
+        // As a rename over the target refuses it: here it is renamed away.
+        if new.isDirectory != old.isDirectory {
+            throw old.isDirectory ? .IsDirectory(path: Path.text(from)) : .NotADirectory(path: Path.text(from))
+        }
+
+        if let older = try? FileMetadata.of(kept, followLinks: false) {
+            if older.isSameFile(as: old) || older.isSameFile(as: new) {
+                throw .InvalidInput(path: Path.text(kept))
+            }
+        }
+
+        // What was there is kept beside the backup until the source is in its
+        // place: the backup is replaced last, once nothing else can fail. By
+        // a second name, so that the target is always there; but not on
+        // Windows, where a file another program has open may be given a
+        // second name that cannot then be taken away.
+        let aside = try Temp.path(".sable-replace-", "", try kept.absolute().parent)
+        let linked = Platform.operatingSystem != .Windows && old.isFile && Runtime.linkPath(try to.given(), aside.systemString, 0)
+        if !linked {
+            try File.rename(from: to, to: aside)
+        }
+
         do {
             try File.rename(from: from, to: to)
         } catch {
-            _ = try? File.rename(from: kept, to: to)
+            if linked {
+                _ = Runtime.removePath(aside.systemString, false)
+            } else {
+                _ = try? File.rename(from: aside, to: to)
+            }
+
+            throw error
+        }
+
+        do {
+            try File.rename(from: aside, to: kept)
+        } catch {
+            _ = try? File.rename(from: to, to: from)
+            _ = try? File.rename(from: aside, to: to)
             throw error
         }
     }

@@ -221,3 +221,60 @@ fn anOwnedServiceLetGoIsDisposedWhateverItHolds(_ what: String) {
     // Once.
     assertEqual(record.all, "closed \(what)")
 }
+
+@immutable
+final class Uploading: AsyncDisposable {
+    let record: Record
+    let ended: Oneshot<Bool>
+
+    init(_ record: Record, _ ended: Oneshot<Bool>) {
+        self.record = record
+        self.ended = ended
+    }
+
+    async fn disposeAsync() {
+        await Task.yield()
+        record.add("uploaded")
+        ended.send(true)
+    }
+}
+
+/// An Owned of what is only AsyncDisposable is ended by waiting, once (#3874).
+@test
+fn anOwnedServiceMayBeWaitedFor() async {
+    let record = Record()
+    let ended = Oneshot<Bool>()
+    var services = ServiceCollection()
+    services.addTransient(Uploading.self) { _scope in Uploading(record, ended) }
+    services.addScoped(Session.self) { scope in
+        _ = try scope.resolve(Uploading.self)
+        return Session(record, "s")
+    }
+
+    let provider = try! services.build()
+    await provider.withAsyncScope { scope in
+        let owned = try! scope.owned(Session.self)
+        await owned.disposeAsync()
+        assertEqual(record.all, "closed s uploaded")
+        await owned.disposeAsync()
+        owned.dispose()
+    }
+
+    assertEqual(record.all, "closed s uploaded")
+}
+
+/// One that is only let go cannot be waited for: a task of its own does it.
+@test
+fn anOwnedServiceThatMustBeWaitedForMayBeLetGo() async {
+    let record = Record()
+    let ended = Oneshot<Bool>()
+    var services = ServiceCollection()
+    services.addTransient(Uploading.self) { _scope in Uploading(record, ended) }
+    let provider = try! services.build()
+    provider.withScope { scope in
+        _ = try! scope.owned(Uploading.self).value
+    }
+
+    _ = await ended.receive()
+    assertEqual(record.all, "uploaded")
+}

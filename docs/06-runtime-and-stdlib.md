@@ -5080,7 +5080,9 @@ provider.withScope { scope in
   ends, the last made first, and then lets go of what it held. A scope ends as
   its closure does, a provider as it is disposed or let go, an `Owned`
   likewise, whatever its service holds. A container's `withScope` waits
-  where it must be awaited; a `ServiceProvider`'s is `withAsyncScope`. A
+  where it must be awaited; a `ServiceProvider`'s is `withAsyncScope`, and
+  an `Owned` has a `disposeAsync`; one that is only let go ends in a task of
+  its own where something made for it must be waited for. A
   singleton's `Lazy` and factories do not keep their provider.
 
 What Autofac has beyond Microsoft.Extensions.DependencyInjection (#82) is
@@ -5093,7 +5095,7 @@ the collection's, as it runs. From Autofac's idioms:
 | `OnActivated(e => …)`, property injection | `services.onActivated(T.self) { value, scope in value.log = try scope.resolve(Log.self) }` |
 | `OnRelease(x => …)` | `services.onRelease(T.self) { value in … }`, called after it is disposed |
 | `EnableInterfaceInterceptors()`, `InterceptedBy(…)` | `@interceptable` on the protocol writes `Intercepted<Name>`; `services.intercept((any Repo).self, by: InterceptedRepo.self, with: [Timing()])`. An `Interceptor` is given an `Invocation` (`method`, `arguments`, `proceed()`), the first outermost; a call that waits goes through `interceptAsync`. Nothing is made as the program runs |
-| `Owned<T>` | `scope.owned(T.self)`: an `Owned<T>`, made in a scope of its own that `dispose()` ends |
+| `Owned<T>` | `scope.owned(T.self)`: an `Owned<T>`, made in a scope of its own that `dispose()`, `disposeAsync()` or letting go of it ends |
 | `Func<X, T>` | `services.addFactory(T.self, taking: X.self) { scope, x in … }`; `scope.factory(T.self, taking: X.self)`, or a parameter of type `Factory<X, T>`, gives it, and `make(x)` calls it |
 | `IIndex<K, T>` | `scope.keyed(T.self, by: K.self)`: `keys`, `resolve(key)`, `find(key)` |
 | `Meta<Lazy<T>, M>`, `WithMetadata` | `ServiceDescriptor.of(…).with(metadata: m)`; `scope.withMetadata(T.self, M.self)` has each registration's `metadata`, and its `value`, made when it is read |

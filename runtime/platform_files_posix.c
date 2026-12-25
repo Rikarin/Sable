@@ -502,9 +502,10 @@ static char *host_name(void) {
 
 #if !defined(__wasi__)
 // The name of the user of the identifier, or their home, as the user
-// database has it, in memory the caller frees; NULL where it has none. By
-// getpwuid_r, as what getpwuid gives is overwritten by another thread's.
-static char *user_record(uid_t user, bool home) {
+// database has it, in memory the caller frees; NULL where it has none. Their
+// group is put in 'group', where that is asked. By getpwuid_r, as what
+// getpwuid gives is overwritten by another thread's.
+static char *user_record(uid_t user, bool home, gid_t *group) {
     for (size_t size = 1024;; size *= 2) {
         char *text = malloc(size);
         if (text == NULL) {
@@ -518,6 +519,10 @@ static char *user_record(uid_t user, bool home) {
         } while (failed == EINTR);
         const char *wanted = failed != 0 || found == NULL ? NULL : home ? found->pw_dir : found->pw_name;
         char *result = wanted == NULL ? NULL : strdup(wanted);
+        if (result != NULL && group != NULL) {
+            *group = found->pw_gid;
+        }
+
         free(text);
         if (failed != ERANGE || size >= (size_t)1 << 20) {
             return result;
@@ -528,7 +533,7 @@ static char *user_record(uid_t user, bool home) {
 
 static char *user_name(void) {
 #if !defined(__wasi__)
-    char *name = user_record(geteuid(), false);
+    char *name = user_record(geteuid(), false, NULL);
     if (name != NULL) {
         return name;
     }
@@ -550,7 +555,7 @@ static char *home_directory(void) {
 #if !defined(__wasi__)
     if (home == NULL || home[0] == '\0') {
         free(home);
-        home = user_record(geteuid(), true);
+        home = user_record(geteuid(), true, NULL);
     }
 #endif
     return home;

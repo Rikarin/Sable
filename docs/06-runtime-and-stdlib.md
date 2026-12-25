@@ -4067,7 +4067,9 @@ place.
   `Null`; `processGroup` in a group (`setpgid`, `CREATE_NEW_PROCESS_GROUP`),
   which `Child.signalGroup` signals (`kill(-group)`; on Windows its job
   ended, `sable_process_signal_group`); `noWindow` with
-  `CREATE_NO_WINDOW`; `userId`, `groupId` (POSIX), `user(_:password:)`
+  `CREATE_NO_WINDOW`; `userId`, `groupId` (POSIX; a user root gives a
+  program without a group brings the one the user database has for it, and
+  one that is not there is refused, `ProcessError.NoUser`), `user(_:password:)`
   (Windows' `CreateProcessWithLogonW`, its UTF-8 and UTF-16 copies of the
   password zeroed once the system has it; POSIX throws `Unsupported`,
   starting a program as another user by privilege, not a password, and

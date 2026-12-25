@@ -979,6 +979,7 @@ enum {
     PROCESS_ERROR_NO_APPLICATION = 8, // nothing opens the file, or not by the verb (process_open)
     PROCESS_ERROR_LOGON = 9,          // the user could not be logged on by the password given (Windows)
     PROCESS_ERROR_TERMINAL = 10,      // the terminal it was to be started in is none, or not one it can have
+    PROCESS_ERROR_NO_USER = 11,       // the user database does not know the user, whose group it would have
 };
 
 typedef struct ProcessError {
@@ -999,7 +1000,9 @@ typedef struct ProcessSpec {
     bool no_window;        // Windows: a console program given no window (CREATE_NO_WINDOW)
     int64_t group;         // its process group: 0 this program's, PROCESS_GROUP_OWN one it leads, else that one
     bool has_user, has_user_group;
-    int64_t user, user_group; // POSIX: the user and group it runs as
+    // POSIX: the user and group it runs as. Given a user alone, by root, it
+    // runs in the group the user database has for that user.
+    int64_t user, user_group;
     bool has_priority;
     int priority;             // Sable.Concurrency's ThreadPriority's level, -2 to 2
     const char *processors;   // the processors it may run on, their ids with ',' between; NULL: this program's

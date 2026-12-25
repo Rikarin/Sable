@@ -434,37 +434,40 @@ public final class HttpClientHandler: HttpHandler {
         }
 
         // An idle HTTP/1.1 connection, or room for a new one: where the
-        // origin has as many as it may, a wait for one to come back.
+        // origin has as many as it may, a wait for the turn to have either.
         var reserved = false
         if !(request.version >= .Http2 && request.versionPolicy != .OrLower) {
-            while !reserved {
-                while let idle = pool.takeIdle(key) {
-                    // The server may close it just as the request goes,
-                    // which it may then have acted on, or not.
-                    let repeats = request.isRepeatable && HttpClientHandler.isReplayable(request)
-                    if let response = try await sendHttp1(idle, request, key, proxy, repeats: repeats) {
-                        return response
-                    }
-
-                    idle.close()
-                    return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt)
-                }
-
-                if let waiter = pool.reserve(key) {
-                    try await pool.wait(key, for: waiter)
-                } else {
-                    reserved = true
+            let at = pool.now()
+            var kept = pool.takeIdle(key, at)
+            if kept == none {
+                match pool.claim(key, at) {
+                    case .Kept(let idle)             => { kept = idle }
+                    case .Room                       => { }
+                    case .Wait(let number, let turn) => { kept = try await pool.wait(key, number, for: turn) }
                 }
             }
+
+            if let idle = kept {
+                // The server may close it just as the request goes,
+                // which it may then have acted on, or not.
+                let repeats = request.isRepeatable && HttpClientHandler.isReplayable(request)
+                if let response = try await sendHttp1(idle, request, key, proxy, repeats: repeats) {
+                    return response
+                }
+
+                idle.close()
+                return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt)
+            }
+
+            reserved = true
         }
 
         // A connection that may be HTTP/2 is made one at a time, and shared.
         let mayBeHttp2 = options.allowHttp2 && (request.isSecure && !pool.knowsNoHttp2(key) || request.version >= .Http2 && request.versionPolicy != .OrLower)
-        var gate: OpeningGate? = none
+        var isOpening = false
         if mayBeHttp2 {
-            let opening = pool.openingGate(key)
             do {
-                try await opening.enter()
+                try await pool.enterOpening(key)
             } catch {
                 if reserved {
                     pool.release(key)
@@ -473,9 +476,9 @@ public final class HttpClientHandler: HttpHandler {
                 throw error
             }
 
-            gate = opening
+            isOpening = true
             if let shared = pool.http2(key) {
-                opening.leave()
+                pool.leaveOpening(key)
                 if reserved {
                     pool.release(key)
                 }
@@ -492,7 +495,10 @@ public final class HttpClientHandler: HttpHandler {
         do {
             opened = try await open(request, key, proxy)
         } catch {
-            gate?.leave()
+            if isOpening {
+                pool.leaveOpening(key)
+            }
+
             if reserved {
                 pool.release(key)
             }
@@ -502,7 +508,10 @@ public final class HttpClientHandler: HttpHandler {
 
         if let http2 = opened.http2 {
             let shared = pool.adoptHttp2(key, http2)
-            gate?.leave()
+            if isOpening {
+                pool.leaveOpening(key)
+            }
+
             if reserved {
                 pool.release(key)
             }
@@ -514,7 +523,10 @@ public final class HttpClientHandler: HttpHandler {
             return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt + 1)
         }
 
-        gate?.leave()
+        if isOpening {
+            pool.leaveOpening(key)
+        }
+
         if reserved {
             pool.count(key, opened.http1!)
         }
@@ -554,20 +566,20 @@ public final class HttpClientHandler: HttpHandler {
             return shared
         }
 
-        let opening = pool.openingGate(key + " h3")
-        try await opening.enter()
+        let opening = key + " h3"
+        try await pool.enterOpening(opening)
         if let shared = pool.http3(key) {
-            opening.leave()
+            pool.leaveOpening(opening)
             return shared
         }
 
         do {
             let connection = try await Http3ClientConnection.connect(host: HttpClientHandler.bare(url.hostname), port: port, options: options, timing: timing)
             pool.adoptHttp3(key, connection)
-            opening.leave()
+            pool.leaveOpening(opening)
             return connection
         } catch {
-            opening.leave()
+            pool.leaveOpening(opening)
             if mustUse {
                 throw error
             }

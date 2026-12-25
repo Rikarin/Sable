@@ -413,3 +413,103 @@ fn aHandlerWhoseConnectionsWereClosedKeepsNewOnes() async throws {
     expect(await server.value == 3)
     expect(log.requests.map { $0.connection } == [0, 1, 1])
 }
+
+// ---- Requests that wait for one of `maxConnectionsPerServer` (#3469) ---------------
+
+/// The clock of a handler that looks at it each time it looks for a
+/// connection: how often it did.
+struct LookedAtClock: Clock {
+    let looks: Atomic<Int> = Atomic(0)
+
+    fn now() -> Instant {
+        looks.add(1)
+        return .origin
+    }
+
+    // Nothing is waited for on it.
+    fn sleep(until deadline: Instant) async throws(CancellationError) {
+        _ = await Oneshot<Bool>().receive()
+        try Task.checkCancellation()
+    }
+}
+
+/// A server of a connection at a time, whose first response has its last
+/// byte once the gate opens; the requests after are answered at once.
+fn holdingTheFirst(_ listener: TcpListener, _ gate: Oneshot<Bool>, _ log: Channel<String>) async {
+    var isFirst = true
+    while let tcp = try? await listener.accept() {
+        let reader = Http1Reader(tcp)
+        do {
+            while let head = try await reader.readRequestHead() {
+                log.trySend(head.target)
+                try await tcp.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no".utf8Bytes())
+                if isFirst {
+                    isFirst = false
+                    _ = await gate.receive()
+                }
+
+                try await tcp.write("k".utf8Bytes())
+            }
+        } catch { }
+
+        tcp.close()
+    }
+
+    log.close()
+}
+
+// Each connection given back is one request's alone, the first that waits:
+// the others do not look. Every third is cancelled as it waits, and so is
+// one just as it may have been given the connection.
+@test(timeout: .seconds(120))
+fn requestsThatWaitForAConnectionHaveItInTheOrderTheyCame() async throws {
+    let listener = listen()
+    let gate = Oneshot<Bool>()
+    let log = Channel<String>()
+    let server = Task.spawn { await holdingTheFirst(listener, gate, log) }
+    let clock = LookedAtClock()
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    options.maxConnectionsPerServer = 1
+    let connections = HttpClientHandler(options: options, clock: clock)
+    let client = HttpClient(connections, timeout: none)
+    let url = base(listener)
+    let held = try await client.get(url + "/held")
+    var waiting: Task<String>[] = []
+    for i in 0..<300 {
+        waiting.append(Task.spawn { (try? await client.getText(url + "/\(i)")) ?? "none" })
+        // It waits by now: nothing of the network is between.
+        await Task.settle()
+    }
+
+    for i in 0..<300 {
+        if i % 3 == 1 {
+            waiting[i].cancel()
+            expect(await waiting[i].value == "none")
+        }
+    }
+
+    let before = clock.looks.load()
+    gate.send(true)
+    expect(try await held.body.text() == "ok")
+    waiting[0].cancel()
+    _ = await waiting[0].value
+    for i in 1..<300 {
+        expect(await waiting[i].value == (i % 3 == 1 ? "none" : "ok"))
+    }
+
+    // Two or three a request; it was 16,000 with all of them looking.
+    let looks = clock.looks.load() - before
+    expect(looks <= 200 * 6, "\(looks)")
+    connections.closeConnections()
+    listener.close()
+    await server.value
+    var order: Int[] = []
+    while let target = await log.receive() {
+        if let number = try? Int.parse(target.dropFirst(1)), number != 0 {
+            order.append(number)
+        }
+    }
+
+    expect(order == (1..<300).toArray().filter { $0 % 3 != 1 }, "\(order)")
+}

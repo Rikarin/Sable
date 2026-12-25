@@ -6,6 +6,7 @@ module HeapTests
 // Each test that makes a cycle breaks it before it ends: the tests run with
 // SABLE_CHECK_LEAKS, and a cycle left would be the program's leak.
 
+import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.Testing
 
@@ -452,4 +453,37 @@ fn aSnapshotIsTakenUnderTheLeakCheck(_ test: String) {
     }
 
     expect(Runtime.lastExitStatus() == 0, "\(output)\n\(Runtime.lastErrorOutput())")
+}
+
+final class Late { }
+
+// Two watches that do not nest: the first to open is the first to end.
+@test
+fn eachOfTwoTasksWatchesReportsItsOwn() async {
+    let late = Mutex<Late[]>([])
+    let opened = Channel<Int>(capacity: 1)
+    let made = Channel<Int>(capacity: 1)
+    let ended = Channel<Int>(capacity: 1)
+    let first = Task.spawn {
+        await Heap.watch {
+            late.withLock { $0.append(Late()) }
+            await opened.send(1)
+            _ = await made.receive()
+        }
+    }
+
+    let second = Task.spawn {
+        _ = await opened.receive()
+        return await Heap.watch {
+            await made.send(1)
+            _ = await ended.receive()
+        }
+    }
+
+    let saw = await first.value
+    await ended.send(1)
+    let sawLater = await second.value
+    expect(saw.types.first { $0.name == "HeapTests.Late" }?.count == 1)
+    expect(!sawLater.types.contains { $0.name == "HeapTests.Late" })
+    expect(late.withLock { $0.count } == 1)
 }

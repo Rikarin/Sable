@@ -4519,7 +4519,7 @@ a reference-counted runtime (#244):
   from the object made first with the field of each step, and the reference
   back to that first object — most often a child's to its parent — suggested
   to be `weak` or `unowned`. The runtime numbers every object as it is made
-  while a watch is open (watches nest), as it already keeps the set of live
+  while a watch is open (they may overlap, and end in any order), as it already keeps the set of live
   objects for `SABLE_CHECK_LEAKS`, whose report at exit is the same analysis
   and suggests the same reference. `Heap.watch(backtraces: true)` and
   `SABLE_CHECK_LEAKS=backtraces` also say where each object of a cycle was

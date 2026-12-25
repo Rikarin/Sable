@@ -36,12 +36,17 @@ static ObjectSet leak_set, watch_set, birth_set;
 static uint64_t births;
 #define TRACKED_GONE ((SableObject *)1)
 
-// The watches open, innermost last: the number of the last object made
-// before each opened; and how many of them want to know where each object
-// was made.
-enum { WATCHES_MOST = 16 };
-static uint64_t watch_starts[WATCHES_MOST];
-static bool watch_wants_births[WATCHES_MOST];
+// The watches open: what each is asked for by, the number of the last object
+// made before it opened, and whether it wants to know where each object was
+// made; and how many of them do.
+typedef struct HeapWatch {
+    int64_t number;
+    uint64_t start;
+    bool wants_births;
+} HeapWatch;
+
+enum { WATCHES_MOST = 16, WATCH_KINDS = 4 };
+static HeapWatch watches[WATCHES_MOST];
 static int64_t watch_depth, watch_births;
 
 // Where each object was made, when asked (SABLE_CHECK_LEAKS=backtraces, or
@@ -235,23 +240,30 @@ static void walks_passed(void) {
     spin_unlock(&tracked_lock);
 }
 
-// A watch opened, or the innermost closed: when the last closes, its set
-// goes, and objects are tracked only as SABLE_CHECK_LEAKS asks.
-// 'how': 0 closes the innermost, 1 opens one, 2 opens one that wants to
-// know where each object was made.
-void sable_heap_watch(int64_t how) {
+// A watch opened, or closed: 'asked' is the number whoever opens it gives it,
+// which no other open has, times WATCH_KINDS, and 0 to close it, 1 to open it,
+// 2 to open one that wants to know where each object was made. They close in
+// any order, as tasks end in any. When the last closes, the set of what they
+// saw goes, and objects are tracked only as SABLE_CHECK_LEAKS asks.
+void sable_heap_watch(int64_t asked) {
+    int64_t how = asked % WATCH_KINDS, number = asked / WATCH_KINDS;
     spin_lock(&tracked_lock);
+    int64_t at = 0;
+    while (at < watch_depth && watches[at].number != number) {
+        at++;
+    }
+
     if (how != 0) {
         if (watch_depth == WATCHES_MOST) {
             spin_unlock(&tracked_lock);
             sable_trap("more than 16 heap watches open at once");
         }
 
-        watch_wants_births[watch_depth] = how == 2;
+        watches[watch_depth++] = (HeapWatch){ .number = number, .start = births, .wants_births = how == 2 };
         watch_births += how == 2;
-        watch_starts[watch_depth++] = births;
-    } else if (watch_depth > 0) {
-        watch_births -= watch_wants_births[--watch_depth];
+    } else if (at < watch_depth) {
+        watch_births -= watches[at].wants_births;
+        watches[at] = watches[--watch_depth];
         if (watch_depth == 0) {
             set_clear(&watch_set);
             // Objects are no longer followed to their end: where they were
@@ -1426,8 +1438,8 @@ static void heap_snapshot(Buffer *out, bool retained) {
 
 // The heap as Sable.Diagnostics' Heap reads it, a line each, tab-separated:
 // "type", a count and a type's name; "cycle", as write_cycle has it.
-// 0 is what the innermost watch saw made and still alive, with its cycles
-// and, last, "total" and the bytes those objects take (object_bytes);
+// WATCH_KINDS times a watch's number is what it saw made and still alive, with
+// its cycles and, last, "total" and the bytes those objects take (object_bytes);
 // 1 every object alive, by type, with their bytes, and 2 with the objects
 // that keep the most alive too (heap_snapshot). Taken while other threads
 // change what is looked at, a report may be wrong, but it is safe
@@ -1436,10 +1448,15 @@ SableString *sable_heap_report(int64_t which) {
     Buffer out = { 0 };
     if (which == 1 || which == 2) {
         heap_snapshot(&out, which == 2);
-    } else if (which == 0 && __atomic_load_n(&watch_depth, __ATOMIC_ACQUIRE) > 0) {
+    } else if (which >= WATCH_KINDS) {
         spin_lock(&walk_lock);
         spin_lock(&tracked_lock);
-        if (heap_gather(&watch_set, watch_starts[watch_depth - 1], INT64_MAX)) {
+        int64_t at = 0;
+        while (at < watch_depth && watches[at].number != which / WATCH_KINDS) {
+            at++;
+        }
+
+        if (at < watch_depth && heap_gather(&watch_set, watches[at].start, INT64_MAX)) {
             heap_write(&out, false, true);
             int64_t total = 0;
             for (int64_t i = 0; i < leaked_count; i++) {

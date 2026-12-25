@@ -121,11 +121,7 @@ public struct CmsEnvelopedData: Sendable {
             throw .Invalid(reason: "a CMS EnvelopedData of no recipient")
         }
 
-        var key = SecureRandom.bytes(keyByteCount)
-        defer {
-            secureZero(&key)
-        }
-
+        let key = SymmetricKey.random(byteCount: keyByteCount)
         var infos: U8[][] = []
         var hasAgreement = false
         for certificate in certificates {
@@ -135,7 +131,7 @@ public struct CmsEnvelopedData: Sendable {
         }
 
         let iv = SecureRandom.bytes(16)
-        let ciphertext = try! Hazmat.AesCbc(key: SymmetricKey(key)).encrypt(content, iv: iv)
+        let ciphertext = try! Hazmat.AesCbc(key: key).encrypt(content, iv: iv)
         let der = try! CmsEnvelopedData.write(infos, hasAgreement, keyByteCount, iv, ciphertext)
         return try! .read(der)
     }
@@ -233,15 +229,11 @@ public struct CmsEnvelopedData: Sendable {
                 continue
             }
 
-            guard var contentKey = recipient.contentKey(key, keyCount, rejectingImplicitly: rejectsImplicitly) else {
+            guard let contentKey = recipient.contentKey(key, keyCount, rejectingImplicitly: rejectsImplicitly) else {
                 continue
             }
 
-            defer {
-                secureZero(&contentKey)
-            }
-
-            if let plain = try? Hazmat.AesCbc(key: SymmetricKey(contentKey)).decrypt(ciphertext, iv: iv) {
+            if let plain = try? Hazmat.AesCbc(key: contentKey).decrypt(ciphertext, iv: iv) {
                 return plain
             }
         }
@@ -405,7 +397,7 @@ struct CmsRecipient: Sendable {
     /// the same each time, so that the error is the content's and says
     /// nothing of the padding (RFC 3218 §2.3.2; CmsEnvelopedData.decrypt
     /// says when).
-    fn contentKey(_ key: PrivateKey, _ count: Int, rejectingImplicitly: Bool) -> U8[]? {
+    fn contentKey(_ key: PrivateKey, _ count: Int, rejectingImplicitly: Bool) -> SymmetricKey? {
         if let padding {
             let found: RsaPrivateKey? = match key {
                 case .Rsa(let own) => own
@@ -416,78 +408,52 @@ struct CmsRecipient: Sendable {
                 return none
             }
 
-            var made = rejectingImplicitly ? CmsRecipient.rejectionKey(key, encryptedKey, count) : []
-            if let opened = try? rsa.decrypt(encryptedKey, padding: padding) {
-                if opened.count == count {
-                    secureZero(&made)
-                    return opened
-                }
+            let made = rejectingImplicitly ? CmsRecipient.rejectionKey(key, encryptedKey, count) : none
+            guard let opened = try? rsa.decrypt(encryptedKey, padding: padding) else {
+                return made
             }
 
-            return rejectingImplicitly ? made : none
+            return zeroing(opened) { (opened) in opened.count == count ? SymmetricKey(opened) : made }
         }
 
         guard let shared = CmsRecipient.agree(key, point) else {
             return none
         }
 
-        let wrapping = CmsRecipient.derive(shared, kdfHash, wrapAlgorithm, wrapCount, ukm)
-        guard let wrap = try? AesKeyWrap(key: SymmetricKey(wrapping)), let unwrapped = try? wrap.unwrap(encryptedKey) else {
-            return none
-        }
-
-        return unwrapped.bytes()
+        return try? AesKeyWrap(key: CmsRecipient.derive(shared, kdfHash, wrapAlgorithm, wrapCount, ukm)).unwrap(encryptedKey)
     }
 
     /// A key of so many bytes for an encrypted key whose padding is wrong:
     /// HMAC-SHA-256 of it, keyed with a hash of the private key, which no
     /// one without that key can tell from a random one, and which is the
     /// same for the same message.
-    static fn rejectionKey(_ key: PrivateKey, _ encryptedKey: U8[:], _ count: Int) -> U8[] {
-        var own = key.pkcs8()
-        var secret = Sha256.hash(own).bytes
-        secureZero(&own)
-        let code = Hmac<Sha256>.authenticationCode(for: encryptedKey, using: SymmetricKey(secret))
-        secureZero(&secret)
-        return code.bytes[..<count].toArray()
+    static fn rejectionKey(_ key: PrivateKey, _ encryptedKey: U8[:], _ count: Int) -> SymmetricKey {
+        let secret = zeroing(zeroing(key.pkcs8()) { (own) in Sha256.hash(own).bytes }) { (secret) in SymmetricKey(secret) }
+        return zeroing(Hmac<Sha256>.authenticationCode(for: encryptedKey, using: secret).bytes) { (code) in SymmetricKey(code[..<count]) }
     }
 
     /// ECDH's shared secret of the private key and a point of its curve.
-    static fn agree(_ key: PrivateKey, _ point: U8[:]) -> U8[]? {
+    static fn agree(_ key: PrivateKey, _ point: U8[:]) -> SymmetricKey? {
         return match key {
-            case .P256(let own)            => try? CmsRecipient.shared(Sable.Crypto.P256.self, own.bytes(), point)
-            case .P384(let own)            => try? CmsRecipient.shared(Sable.Crypto.P384.self, own.bytes(), point)
-            case .P521(let own)            => try? CmsRecipient.shared(Sable.Crypto.P521.self, own.bytes(), point)
-            case .Secp256k1(let own)       => try? CmsRecipient.shared(Sable.Crypto.Secp256k1.self, own.bytes(), point)
-            case .BrainpoolP256r1(let own) => try? CmsRecipient.shared(Sable.Crypto.BrainpoolP256r1.self, own.bytes(), point)
-            case .BrainpoolP384r1(let own) => try? CmsRecipient.shared(Sable.Crypto.BrainpoolP384r1.self, own.bytes(), point)
-            case .BrainpoolP512r1(let own) => try? CmsRecipient.shared(Sable.Crypto.BrainpoolP512r1.self, own.bytes(), point)
-            default                        => none
+            case .P256(_)            => try? CmsRecipient.shared(Sable.Crypto.P256.self, key, point)
+            case .P384(_)            => try? CmsRecipient.shared(Sable.Crypto.P384.self, key, point)
+            case .P521(_)            => try? CmsRecipient.shared(Sable.Crypto.P521.self, key, point)
+            case .Secp256k1(_)       => try? CmsRecipient.shared(Sable.Crypto.Secp256k1.self, key, point)
+            case .BrainpoolP256r1(_) => try? CmsRecipient.shared(Sable.Crypto.BrainpoolP256r1.self, key, point)
+            case .BrainpoolP384r1(_) => try? CmsRecipient.shared(Sable.Crypto.BrainpoolP384r1.self, key, point)
+            case .BrainpoolP512r1(_) => try? CmsRecipient.shared(Sable.Crypto.BrainpoolP512r1.self, key, point)
+            default                  => none
         }
     }
 
-    static fn shared<C: EllipticCurve>(_ curve: C.Type, _ scalar: U8[:], _ point: U8[:]) throws(CryptoError) -> U8[] {
-        let own = try EcdhPrivateKey<C>(scalar)
-        return own.sharedSecret(with: try EcdhPublicKey<C>(point)).bytes()
+    static fn shared<C: EllipticCurve>(_ curve: C.Type, _ key: PrivateKey, _ point: U8[:]) throws(CryptoError) -> SymmetricKey {
+        return try EcdhPrivateKey<C>(key).sharedSecret(with: try EcdhPublicKey<C>(point))
     }
 
     /// X9.63's derivation of the wrapping key (RFC 5753 §7.2), of
     /// ECC-CMS-SharedInfo.
-    static fn derive(_ shared: U8[:], _ hash: HashAlgorithm, _ wrapAlgorithm: U8[:], _ count: Int, _ ukm: U8[]?) -> U8[] {
-        let info = try! CmsRecipient.sharedInfo(wrapAlgorithm, count, ukm)
-        var made: U8[] = []
-        var counter: U32 = 1
-        while made.count < count {
-            var input = shared.toArray()
-            input.append(repeating: 0, count: 4)
-            input.writeU32(counter, at: shared.count, endian: .Big)
-            input.append(contentsOf: info)
-            made.append(contentsOf: hash.digest(of: input).bytes)
-            secureZero(&input)
-            counter += 1
-        }
-
-        return made[..<count].toArray()
+    static fn derive(_ shared: SymmetricKey, _ hash: HashAlgorithm, _ wrapAlgorithm: U8[:], _ count: Int, _ ukm: U8[]?) -> SymmetricKey {
+        return hashedKey(of: shared, by: hash, counterFirst: false, info: try! CmsRecipient.sharedInfo(wrapAlgorithm, count, ukm), byteCount: count)
     }
 
     static fn sharedInfo(_ wrapAlgorithm: U8[:], _ count: Int, _ ukm: U8[]?) throws(AsnError) -> U8[] {
@@ -510,7 +476,7 @@ struct CmsRecipient: Sendable {
     }
 
     /// The RecipientInfo of a certificate, and whether it is an agreement.
-    static fn write(_ certificate: Certificate, _ contentKey: U8[:], _ padding: RsaEncryptionPadding) throws(CertificateError) -> (U8[], Bool) {
+    static fn write(_ certificate: Certificate, _ contentKey: SymmetricKey, _ padding: RsaEncryptionPadding) throws(CertificateError) -> (U8[], Bool) {
         let key = try certificate.publicKey()
         match key {
             case .Rsa(let rsa) => {
@@ -528,9 +494,9 @@ struct CmsRecipient: Sendable {
         }
     }
 
-    static fn rsa(_ key: RsaPublicKey, _ contentKey: U8[:], _ padding: RsaEncryptionPadding) throws(CertificateError) -> U8[] {
+    static fn rsa(_ key: RsaPublicKey, _ contentKey: SymmetricKey, _ padding: RsaEncryptionPadding) throws(CertificateError) -> U8[] {
         do {
-            return try key.encrypt(contentKey, padding: padding)
+            return try zeroing(contentKey.bytes()) { (bytes) throws(CryptoError) in try key.encrypt(bytes, padding: padding) }
         } catch {
             throw .Unsupported(reason: error.description())
         }
@@ -538,10 +504,10 @@ struct CmsRecipient: Sendable {
 
     /// A key made for the message, its point, and the secret it agrees
     /// with the recipient's point.
-    static fn ephemeral<C: EllipticCurve>(_ curve: C.Type, _ point: U8[:]) throws(CertificateError) -> (U8[], U8[]) {
+    static fn ephemeral<C: EllipticCurve>(_ curve: C.Type, _ point: U8[:]) throws(CertificateError) -> (U8[], SymmetricKey) {
         let own = EcdhPrivateKey<C>.generate()
         do {
-            return (own.publicKey.bytes, own.sharedSecret(with: try EcdhPublicKey<C>(point)).bytes())
+            return (own.publicKey.bytes, own.sharedSecret(with: try EcdhPublicKey<C>(point)))
         } catch {
             throw .Unsupported(reason: error.description())
         }
@@ -587,15 +553,15 @@ struct CmsRecipient: Sendable {
 
     /// A KeyAgreeRecipientInfo of dhSinglePass-stdDH-sha256kdf-scheme and
     /// AES's key wrap of the content key's length.
-    static fn writeAgreement(_ certificate: Certificate, _ ephemeral: (U8[], U8[]), _ contentKey: U8[:]) throws(AsnError) -> U8[] {
-        let count = contentKey.count
+    static fn writeAgreement(_ certificate: Certificate, _ ephemeral: (U8[], SymmetricKey), _ contentKey: SymmetricKey) throws(AsnError) -> U8[] {
+        let count = contentKey.byteCount
         let wrapWriter = AsnWriter(rules: .Der)
         try wrapWriter.beginSequence()
         try wrapWriter.writeObjectIdentifier(aesWrap[count / 8 - 2])
         try wrapWriter.endSequence()
         let wrapAlgorithm = try wrapWriter.bytes()
         let wrapping = CmsRecipient.derive(ephemeral.1, .Sha256, wrapAlgorithm, count, none)
-        let wrapped = try! AesKeyWrap(key: SymmetricKey(wrapping)).wrap(SymmetricKey(contentKey))
+        let wrapped = try! AesKeyWrap(key: wrapping).wrap(contentKey)
         let writer = AsnWriter(rules: .Der)
         try writer.beginSequence(tag: .context(1))
         try writer.writeInt(3)

@@ -809,3 +809,41 @@ for endpoint in ["yank", "owners"]:
             print("taken")
         except urllib.error.HTTPError as e:
             print(endpoint, e.code, json.loads(e.read())["error"].replace(name, "<name>").split(":")[0])
+//=== a-body-is-read-only-of-who-may-send-it
+// #3096: the server read a whole upload into memory before it looked at the
+// token. Here only the head is sent, and the body not before the answer has
+// come: were the server to wait for it, neither would end. With a token, a
+// yank's body has a limit of its own, told by its length.
+start token sable registry token --root server --user alice | -
+wait token ^(?P<alice>sbl_\S+)$
+end token
+start server sable registry serve --root server --listen http://127.0.0.1:0/
+wait server Serving the registry in .* at (?P<url>http://\S+)
+$ {python} -I {case}/heads.py {url} {alice}
+kill server
+//--- heads.py
+import json, socket, sys, urllib.parse
+
+url, alice = urllib.parse.urlsplit(sys.argv[1]), sys.argv[2]
+
+
+def ask(line, token, length):
+    with socket.create_connection((url.hostname, url.port), timeout=120) as s:
+        head = f"{line} HTTP/1.1\r\nHost: {url.netloc}\r\nContent-Length: {length}\r\n"
+        head += f"Authorization: Bearer {token}\r\n" if token else ""
+        s.sendall((head + "\r\n").encode())
+        with s.makefile("rb") as answer:
+            status = int(answer.readline().split()[1])
+            size = 0
+            while (field := answer.readline().strip()):
+                name, value = field.split(b":", 1)
+                size = int(value) if name.lower() == b"content-length" else size
+            print(line, status, json.loads(answer.read(size))["error"])
+
+
+ask("PUT /api/v1/packages", None, 28000001)
+ask("PUT /api/v1/packages", "sbl_wrong", 28000001)
+ask("PUT /api/v1/other", alice, 28000001)
+ask("POST /api/v1/yank", None, 100)
+ask("POST /api/v1/yank", alice, 28000001)
+ask("POST /api/v1/owners", alice, 28000001)

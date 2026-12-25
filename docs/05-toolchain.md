@@ -4735,7 +4735,10 @@ the address of its `--listen` URL and no other, `http://127.0.0.1:8742/` where
 there is none: `http://[::1]:<port>/`, `localhost` for loopback, another
 address of the machine's, or every one it has for `[::]` alone, and every IPv4
 one for `0.0.0.0`.
-A path in the URL is one it serves under; a host's name is refused.
+A path in the URL is one it serves under; a host's name is refused. A request
+that writes is refused before its body is read where there is no such endpoint
+or its token is not the registry's (#3096), and one to yank or change owners has
+at most 16 KB of it.
 
 `publish` refuses a dirty tree (`--allow-dirty`), a commit without a tag for
 the version — `v1.2.0`, `1.2.0`, or a member's `name-v1.2.0` —

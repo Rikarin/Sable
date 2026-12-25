@@ -782,3 +782,35 @@ fn aPortThatDoesNotAnswerQuicIsLeftAfterTheConnectTimeout() async throws {
     expect(await asked.value == IoError.TimedOut.description())
     silent.close()
 }
+
+// ---- `connectTo` over HTTP/3 (#3467) -----------------------------------------------
+
+// The URL's port is another's, which gets nothing; TLS and the request have
+// the URL's name still.
+@test(timeout: .seconds(60))
+fn anHttp3ConnectionGoesToTheAddressTheOptionsSay() async throws {
+    let pki = TestPki()
+    var options = QuicListenerOptions(tls: pki.serverOptions(["h3"]))
+    options.connection.maxInboundUnidirectionalStreams = 3
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
+    let named = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let more = Oneshot<Bool>()
+    let server = Task.spawn { await inPartsOverHttp3(listener, more) }
+    let wanted = listener.localAddress
+    let connections = directHandler { options in
+        options.tls = pki.clientOptions()
+        options.connectTo = wanted
+    }
+
+    var request = HttpRequest(.get, try Url.parse("https://localhost:\(named.localAddress.port)/"))
+    request.version = .Http3
+    request.versionPolicy = .Exact
+    let timer = HttpRequestTimer()
+    request.timer = timer
+    try await read(try await HttpClient(connections, timeout: none).send(request), more, whole: true)
+    expect(timer.timings.nameResolved == none && timer.timings.connected != none)
+    connections.closeConnections()
+    await server.value
+    listener.close()
+    named.close()
+}

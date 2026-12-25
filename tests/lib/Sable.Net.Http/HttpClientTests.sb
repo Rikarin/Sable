@@ -1448,3 +1448,113 @@ fn anUploadOfAFileIsRepeatedAfterA401() async throws {
         expect(fake.requests.count == 2)
     }
 }
+
+/// A form of a field and the file, set apart by "b", and what it is sent as.
+fn formOf(_ path: String, _ bytes: U8[]) throws -> (HttpBody, U8[]) {
+    var form = MultipartBody(boundary: "b")
+    form.add(name: "title", text: "notes")
+    form.add(name: "upload", body: try HttpBody.file(path), fileName: "upload.bin")
+    var written = "--b\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nnotes\r\n--b\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"upload.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n".utf8Bytes()
+    written.append(contentsOf: bytes)
+    written.append(contentsOf: "\r\n--b--\r\n".utf8Bytes())
+    return (.multipart(form), written)
+}
+
+// #4487: a form with a file is sent again as the file alone is.
+@test
+fn aFormWithAFileFollowsARedirect() async throws {
+    let (temp, path, bytes) = try fileOf(100_000)
+    defer {
+        _ = temp
+    }
+
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, log: log) { request in
+            if request.head.target == "/b" {
+                return Reply(.ok, text: request.head.headers["Content-Type"] ?? "")
+            }
+
+            return Reply(.temporaryRedirect, headers: HttpHeaders([HttpField("Location", "/b")]))
+        }
+    }
+
+    let connections = directHandler()
+    let (body, written) = try formOf(path, bytes)
+    let response = try await HttpClient(connections).post(base(listener) + "/a", body: body)
+    expect(try await response.body.text() == "multipart/form-data; boundary=b" && response.status == .ok)
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    expect(log.requests.map { $0.body == written } == [true, true])
+}
+
+@test
+fn aFormWithAFileIsSentAgainWholeAfterAPartOfIt() async throws {
+    let (temp, path, bytes) = try fileOf(4_000_000)
+    defer {
+        _ = temp
+    }
+
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        if let first = try? await listener.accept() {
+            _ = try? await first.read(upTo: 65536)
+            first.close()
+        }
+
+        await serve(listener, log: log) { request in Reply(.ok, text: "got") }
+    }
+
+    let connections = directHandler()
+    let retrying = RetryHandler(connections, clock: TestClock(), policy: { _, attempt, _ in attempt == 1 ? .RetryAfter(.zero) : .Stop })
+    let (body, written) = try formOf(path, bytes)
+    expect(try await HttpClient(retrying).post(base(listener) + "/", body: body).body.text() == "got")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    expect(log.requests.count == 1 && log.requests[0].body == written)
+}
+
+@test(arguments: [false, true])
+fn aFormWithAFileIsRepeatedAfterA401(_ digest: Bool) async throws {
+    let (temp, path, bytes) = try fileOf(1000)
+    defer {
+        _ = temp
+    }
+
+    let count = Atomic(0)
+    let tokens = RefreshingTokenSource(clock: TestClock()) { AccessToken("t\(count.add(1) + 1)") }
+    let fake = FakeHttpHandler()
+    fake.respond(.unauthorized, headers: HttpHeaders([HttpField("WWW-Authenticate", "Digest realm=\"api\", qop=\"auth\", nonce=\"n\"")]))
+    fake.respond(.created)
+    let signing: any HttpHandler = digest ? DigestAuthHandler(fake, user: "u", password: "p") : BearerTokenHandler(fake, tokens: tokens)
+    let (body, written) = try formOf(path, bytes)
+    expect(try await HttpClient(signing).post("https://example.com/up", body: body).status == .created)
+    expect(fake.requests.count == 2)
+    for request in fake.requests {
+        expect(try await request.body!.bytes() == written)
+    }
+}
+
+// Kept to be sent again, a form closed is no whole one to who sends it.
+@test
+fn aFormClosedBeforeItIsSentFailsTheRequest() async throws {
+    let listener = listen()
+    let server = Task.spawn { await serve(listener) { _ in Reply(.ok) } }
+    let connections = directHandler()
+    var form = MultipartBody(boundary: "b")
+    form.add(name: "a", text: "1")
+    let body = HttpBody.multipart(form)
+    body.close()
+    let url = base(listener)
+    await expectThrows(saying: "the request cannot be sent: the request's body was closed before its end") {
+        _ = try await HttpClient(connections).post(url + "/", body: body)
+    }
+
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}

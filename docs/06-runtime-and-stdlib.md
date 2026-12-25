@@ -1761,7 +1761,8 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     its connection made, TLS over, it sent and its
                     answer begun; below); MultipartBody
                     (multipart/form-data and other subtypes, each part's
-                    body read as it is sent; Sable.Web's MultipartReader
+                    body read as it is sent, and again on a redirect or a
+                    retry where no part is a stream; Sable.Web's MultipartReader
                     reads it); the codecs, for a
                     server too: Http1 and Http1Reader (heads, chunked
                     bodies with trailers), Http2Frame Http2FrameReader

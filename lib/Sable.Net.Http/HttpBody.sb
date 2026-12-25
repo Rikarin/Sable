@@ -33,8 +33,8 @@ final class TrailerBox {
 /// come as they are read — a response's from its connection. It is read
 /// once, as a reader, or whole by `bytes()`, `text()` or `json(_:)`.
 ///
-/// A body made of bytes or of a file knows its length and can be sent
-/// again, on a redirect or a retry; one of a stream knows its length only if
+/// A body made of bytes or of a file, or of parts that all are, knows its
+/// length and can be sent again, on a redirect or a retry; one of a stream knows its length only if
 /// it was told it, and is sent once. A file is read anew each time it is
 /// sent: one changed in between is sent as it is then, up to the length it
 /// had when the body was made, and one that has become shorter than that
@@ -242,21 +242,38 @@ public final class HttpBody: AsyncReader {
     }
 
     /// Whether it can be sent again from its start: a body of bytes or of a
-    /// file can, read or closed as it may be.
+    /// file can, read or closed as it may be, and a multipart one whose
+    /// parts all can.
     public var isReplayable: Bool => match source {
-        case .Bytes(_)   => true
-        case .File(_, _) => true
-        default          => false
+        case .Bytes(_)           => true
+        case .File(_, _)         => true
+        case .Stream(let reader) => (reader as? MultipartStream)?.isReplayable ?? false
+        case .Gone               => false
     }
 
     /// A body of the same bytes from their start, to send again, or of the
-    /// same part of the file, as it is when that is read; none for a body of
-    /// a stream.
+    /// same part of the file, as it is when that is read, or of the parts so;
+    /// none for a body of a stream.
+    ///
+    /// ```sable
+    /// var form = MultipartBody(boundary: "b")
+    /// form.add(name: "q", text: "sable")
+    /// let body = HttpBody.multipart(form)
+    /// let sent = try! await body.text()
+    /// assert(try! await body.replayed()!.text() == sent)
+    /// ```
     public fn replayed() -> HttpBody? {
-        return match source {
-            case .Bytes(let bytes)           => HttpBody(source: .Bytes(bytes), length: length, contentType: contentType)
-            case .File(let file, let offset) => HttpBody(source: .File(file, offset), length: length, contentType: contentType)
-            default                          => none
+        match source {
+            case .Bytes(let bytes)           => return HttpBody(source: .Bytes(bytes), length: length, contentType: contentType)
+            case .File(let file, let offset) => return HttpBody(source: .File(file, offset), length: length, contentType: contentType)
+            case .Stream(let reader) => {
+                guard let parts = (reader as? MultipartStream)?.replayed() else {
+                    return none
+                }
+
+                return HttpBody(source: .Stream(parts), length: length, contentType: contentType)
+            }
+            case .Gone => return none
         }
     }
 
@@ -407,6 +424,12 @@ public final class HttpBody: AsyncReader {
                     }
                 } else if let parts = reader as? MultipartStream {
                     parts.close()
+                    if parts.isReplayable {
+                        // Kept as bytes and files are, giving nothing more.
+                        cut = cut || !isFinished && (length == none || position < length!)
+                        ended()
+                        return
+                    }
                 } else if let inner = reader as? HttpBody {
                     inner.close()
                 }

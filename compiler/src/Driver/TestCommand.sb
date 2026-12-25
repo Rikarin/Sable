@@ -79,6 +79,15 @@ struct TestOptions {
     /// what 'sable test --affected' selected.
     var generatorCases: Set<String>? = none
     var harness: Bool = true
+
+    /// The package's generator snapshot cases, run with its harness's tests.
+    var cases: SnapshotCases? = none
+
+    /// Whether the harness was built, so that what fails is its tests.
+    var isBuilt: Mutex<Bool> = Mutex(false)
+
+    /// Whether a program or its code is written in place of a run.
+    var writes: Bool => output != none || emitsIr || emits.isAsked
 }
 
 struct TestCommand {
@@ -255,7 +264,7 @@ struct TestCommand {
         for argument in parsed.values("inputs") {
             if argument.hasSuffix(".sb") {
                 options.files.append(argument)
-            } else if Directory.exists(argument) {
+            } else if Directory.exists(argument) && !SnapshotCases.isName(argument) {
                 // A directory stands for every source file under it, as one program.
                 let under = TestCommand.filesUnder(argument)
                 if under.isEmpty {
@@ -377,7 +386,9 @@ struct TestCommand {
             }
         }
 
-        return TestCommand.runHarness(options, trees, NativeBuild.fullPath("."), Path.join(directory, "target"), own, [], testFiles: testFiles)
+        Lines.keep()
+        let code = TestCommand.runHarness(options, trees, NativeBuild.fullPath("."), Path.join(directory, "target"), own, [], testFiles: testFiles)
+        return TestCommand.built(options, code, Lines.kept(), Path.fileName(options.files[0]), "\(BuildCommand.shown(options.files[0])):1")
     }
 
     /// Whether a path is of a file under 'tests/' or 'benches/', which
@@ -645,6 +656,10 @@ struct TestCommand {
             return 1
         }
 
+        options.isBuilt.withLock { (built: inout Bool) in
+            built = true
+        }
+
         WarningCounter.pause()
         defer {
             WarningCounter.resume()
@@ -659,11 +674,13 @@ struct TestCommand {
         // not to have run.
         if !TestCommand.runsHere(target) {
             Lines.writeError("sable: the tests were built for \(target.given), which this machine (\(NativeTarget.host.os) on \(NativeTarget.host.arch)) does not run, so none ran: --harness-out <path> keeps the harness to run there\(Platform.newline)")
-            return 0
+            return TestCommand.runCases(options)
         }
 
         if target.runsOnDevice {
-            return TestCommand.executeOnDevice(target, executable, options.harnessArguments, imports: options.imports)
+            let apart = TestCommand.runCases(options)
+            let code = TestCommand.executeOnDevice(target, executable, options.harnessArguments, imports: options.imports)
+            return code > apart ? code : apart
         }
 
         // Where a snapshot's file is: beside the test's. Every test runs with
@@ -749,16 +766,20 @@ struct TestCommand {
         if TestRunner.handles(options.harnessArguments) {
             var settings = TestSettings(jobs: options.jobs, timeout: options.timeout, timeoutText: options.timeoutText, environment: environment)
             TestCommand.reporting(&settings, options)
-            return TestRunner.run(executable, options.harnessArguments, settings)
+            return TestRunner.run(executable, options.harnessArguments, settings, cases: options.cases)
         }
 
-        if options.events && options.harnessArguments.contains("--list") {
-            return TestRunner.list(executable, options.harnessArguments)
+        if options.harnessArguments.contains("--list") && (options.events || options.cases != none) {
+            return TestRunner.list(executable, options.harnessArguments, events: options.events, cases: options.cases)
         }
 
+        // In the harness's own process ('--in-process'), which the cases
+        // are not.
+        let apart = TestCommand.runCases(options)
+        let arguments = options.harnessArguments
         do {
             let status = try Thread.blockOn {
-                var command = Interrupts.endingWithThis(Command(executable), tree: true).arguments(options.harnessArguments)
+                var command = Interrupts.endingWithThis(Command(executable), tree: true).arguments(arguments)
                 for (name, value) in environment {
                     command = command.environment(name, value)
                 }
@@ -766,7 +787,7 @@ struct TestCommand {
                 return try await command.status()
             }
 
-            return status.shellStatus
+            return status.shellStatus > apart ? status.shellStatus : apart
         } catch {
             BuildCommand.fail("sable: cannot run '\(executable)': \(error)")
             return 1

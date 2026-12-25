@@ -67,6 +67,28 @@ struct TestOutcome {
     var attempts: Int = 1
     var attachments: String[] = []
 
+    /// Whether it had a process, whose exit status it has: a generator
+    /// snapshot case, or a harness that was not built, had none.
+    var hasProcess: Bool = true
+
+    /// A generator snapshot case whose 'expected/' was written.
+    var isBlessed: Bool = false
+
+    /// The build of a harness, failed: none of its tests could run, and a
+    /// report says so in their place (#2913).
+    var isNotBuilt: Bool = false
+
+    /// That a harness was not built: 'errors' is what its build said.
+    static fn notBuilt(_ name: String, _ location: String, _ errors: String) -> TestOutcome {
+        let test = TestEntry(index: 0, name: "\(name).(build)", function: "\(name).(build)", location: location, traps: none, limit: none, tags: [], suite: name, skip: none, group: none, serial: none, retries: 0)
+        var outcome = TestOutcome(test: test, started: true, status: 1, output: "", errors: errors, took: 0, limit: none, stuck: false)
+        outcome.saidFailed = true
+        outcome.saidEnd = true
+        outcome.hasProcess = false
+        outcome.isNotBuilt = true
+        return outcome
+    }
+
     var timedOut: Bool => limit != none
 }
 
@@ -74,6 +96,9 @@ struct TestOutcome {
 struct TestCounts {
     var passed: Int = 0
     var failed: Int = 0
+
+    /// Of those that failed, the harnesses that were not built.
+    var notBuilt: Int = 0
     var skipped: Int = 0
     var unfinished: Int = 0
 
@@ -85,6 +110,9 @@ struct TestCounts {
                 unfinished += 1
             } else if TestRunner.verdict(outcome) != none {
                 failed += 1
+                if outcome.isNotBuilt {
+                    notBuilt += 1
+                }
             } else {
                 passed += 1
             }
@@ -207,10 +235,12 @@ struct TestRunner {
 
     /// Runs the tests the arguments select; returns the exit code, as the
     /// harness's runner would. A signal to end stops the tests, and once it
-    /// is said how far the run came, ends the command. TestRunner.Run.
-    static fn run(_ executable: String, _ harnessArguments: String[], _ settings: TestSettings) -> Int {
+    /// is said how far the run came, ends the command. 'cases' are run
+    /// first; with no executable, alone; 'notBuilt' is why there is none.
+    /// TestRunner.Run.
+    static fn run(_ executable: String?, _ harnessArguments: String[], _ settings: TestSettings, cases: SnapshotCases? = none, notBuilt: TestOutcome? = none) -> Int {
         Interrupts.hold()
-        let code = TestRunner.runHeld(executable, harnessArguments, settings)
+        let code = TestRunner.runHeld(executable, harnessArguments, settings, cases, notBuilt)
         Interrupts.release()
         if let signal = Interrupts.asked {
             _ = try? Console.flush()
@@ -220,25 +250,39 @@ struct TestRunner {
         return code
     }
 
-    static fn runHeld(_ executable: String, _ harnessArguments: String[], _ settings: TestSettings) -> Int {
+    static fn runHeld(_ executable: String?, _ harnessArguments: String[], _ settings: TestSettings, _ cases: SnapshotCases?, _ notBuilt: TestOutcome?) -> Int {
         var output = StandardOutput()
         var errorOutput = StandardError()
         let showOutput = harnessArguments.contains("--show-output")
 
-        // The tests the filters select, as the harness selects them.
-        var describing = ["--describe"]
-        describing.append(contentsOf: harnessArguments)
-        let described = TestRunner.capture(executable, describing, settings.environment, none)
-        if !described.started || described.status != 0 {
-            errorOutput.write(described.errors)
-            return described.started && described.status > 0 ? described.status : 1
+        let snapshots = cases?.selected(harnessArguments) ?? (tests: [], filteredOut: 0, problem: none)
+        if let problem = snapshots.problem {
+            errorOutput.write("\(problem)\(Platform.newline)")
+            return 2
         }
 
-        let (chosen, filteredOut) = TestRunner.parse(described.output)
-        if let problem = TestRunner.unlisted(described.output, chosen.count) {
-            errorOutput.write("sable: \(problem)\(Platform.newline)")
-            errorOutput.write(described.errors)
-            return 1
+        // The tests the filters select, as the harness selects them.
+        var chosen = snapshots.tests
+        var filteredOut = snapshots.filteredOut
+        var described = Captured(started: true, status: 0, output: "", errors: "")
+        if let harness = executable {
+            var describing = ["--describe"]
+            describing.append(contentsOf: harnessArguments)
+            described = TestRunner.capture(harness, describing, settings.environment, none)
+            if !described.started || described.status != 0 {
+                errorOutput.write(described.errors)
+                return described.started && described.status > 0 ? described.status : 1
+            }
+
+            let (tests, left) = TestRunner.parse(described.output, after: chosen.count)
+            if let problem = TestRunner.unlisted(described.output, tests.count) {
+                errorOutput.write("sable: \(problem)\(Platform.newline)")
+                errorOutput.write(described.errors)
+                return 1
+            }
+
+            chosen.append(contentsOf: tests)
+            filteredOut += left
         }
 
         // The seed the run's property tests make their cases from, and what
@@ -257,9 +301,12 @@ struct TestRunner {
 
         let newline = Platform.newline
         let begun = ZonedDateTime.now()
+        // Where the harness was not built and nothing else is run, the
+        // build has said it all.
+        let isQuiet = notBuilt != none && chosen.isEmpty && !settings.events
         if settings.events {
-            TestEvents.print(TestEvents.begin(chosen.count))
-        } else {
+            TestEvents.print(TestEvents.begin(chosen.count + (notBuilt == none ? 0 : 1)))
+        } else if !isQuiet {
             output.write("running \(chosen.count) test\(TestRunner.plural(chosen.count))\(header)\(newline)")
         }
 
@@ -268,7 +315,7 @@ struct TestRunner {
         var initial = RunState()
         initial.events = settings.events
         initial.stable = stable
-        initial.progress = settings.events ? none : TestProgress.start(chosen.count)
+        initial.progress = settings.events || isQuiet ? none : TestProgress.start(chosen.count)
         let progress = initial.progress
         for _ in chosen {
             initial.outcomes.append(none)
@@ -283,8 +330,14 @@ struct TestRunner {
             }
         }
 
+        cases?.run(snapshots.tests, begun: { name in
+            if settings.events {
+                TestEvents.print(TestEvents.started(name))
+            }
+        }, ended: { TestRunner.note(state, $0, showOutput) })
+
         var runnable: TestEntry[] = []
-        for test in chosen {
+        for test in chosen.dropFirst(snapshots.tests.count) {
             if test.skip == none {
                 runnable.append(test)
             }
@@ -307,16 +360,18 @@ struct TestRunner {
         // A worker each, so many at once.
         let workers = TestRunner.clamp(settings.jobs, 1, !batches.isEmpty ? batches.count : 1)
         let seeded = properties
-        Thread.blockOn {
-            var tasks: Task<Void>[] = []
-            for _ in 0..<workers {
-                tasks.append(Task.spawn {
-                    await TestRunner.work(state, executable, seeded, settings, showOutput)
-                })
-            }
+        if let harness = executable {
+            Thread.blockOn {
+                var tasks: Task<Void>[] = []
+                for _ in 0..<workers {
+                    tasks.append(Task.spawn {
+                        await TestRunner.work(state, harness, seeded, settings, showOutput)
+                    })
+                }
 
-            for task in tasks {
-                await task.value
+                for task in tasks {
+                    await task.value
+                }
             }
         }
 
@@ -363,6 +418,14 @@ struct TestRunner {
             }
         }
 
+        // Its build has said why, on standard error.
+        if let outcome = notBuilt {
+            ended.append(outcome)
+            if settings.events {
+                TestEvents.print(TestEvents.finished(outcome))
+            }
+        }
+
         let took = TestRunner.now() - started
         let counts = TestCounts(ended)
 
@@ -379,9 +442,13 @@ struct TestRunner {
             }
         }
 
-        let code = failures.isEmpty && unfinished.isEmpty && notRun == 0 ? 0 : 1
+        let code = failures.isEmpty && unfinished.isEmpty && notRun == 0 && notBuilt == none ? 0 : 1
         if settings.events {
             TestEvents.print(TestEvents.end(counts, filteredOut, took, notRun: notRun, stopped: stopped))
+            return code
+        }
+
+        if isQuiet {
             return code
         }
 
@@ -389,11 +456,11 @@ struct TestRunner {
             output.write("\(newline)the run was stopped (\(TestRunner.nameOf(signal)))\(newline)")
         }
 
-        let left = (counts.unfinished == 0 ? "" : "\(counts.unfinished) not finished; ") + (notRun == 0 ? "" : "\(notRun) not run; ")
+        let left = (counts.unfinished == 0 ? "" : "\(counts.unfinished) not finished; ") + (notRun == 0 ? "" : "\(notRun) not run; ") + (counts.notBuilt == 0 ? "" : "the other tests not built; ")
         let skippedText = (counts.skipped == 0 ? "" : "\(counts.skipped) skipped; ") + left
         let result = stopped != none ? "STOPPED" : code == 0 ? "ok" : "FAILED"
         let finished = stable ? "" : "; finished in \(TestRunner.formatDuration(took))"
-        output.write("\(newline)test result: \(result). \(counts.passed) passed; \(counts.failed) failed; \(skippedText)\(filteredOut) filtered out\(finished)\(newline)")
+        output.write("\(newline)test result: \(result). \(counts.passed) passed; \(counts.failed - counts.notBuilt) failed; \(skippedText)\(filteredOut) filtered out\(finished)\(newline)")
         if progress != none {
             output.write(TestProgress.slowest(ended))
         }
@@ -453,7 +520,7 @@ struct TestRunner {
         let failed = TestRunner.verdict(outcome) != none
         let retried = outcome.attempts > 1 && !failed ? ", on try \(outcome.attempts)" : ""
         let took = stable ? "" : " (\(TestRunner.formatDuration(outcome.took)))"
-        let how = outcome.unfinished != none ? "not finished" : failed ? "FAILED" : "ok"
+        let how = outcome.unfinished != none ? "not finished" : failed ? "FAILED" : outcome.isBlessed ? "blessed" : "ok"
         output.write("test \(outcome.test.name) ... \(how)\(took)\(retried)\(newline)")
         if !failed && showOutput && !outcome.output.isEmpty {
             output.write("\(TestRunner.indented(outcome.output))\(newline)")
@@ -625,8 +692,9 @@ struct TestRunner {
     }
 
     /// The tests '--describe' printed, a JSON object a line, and how many
-    /// the filters left out. TestRunner.Parse.
-    static fn parse(_ described: String) -> (TestEntry[], Int) {
+    /// the filters left out; their places are those after 'after' others.
+    /// TestRunner.Parse.
+    static fn parse(_ described: String, after: Int = 0) -> (TestEntry[], Int) {
         var tests: TestEntry[] = []
         var filteredOut = 0
         for piece in described.split("\n", maxSplits: .max, omittingEmpty: false) {
@@ -675,7 +743,7 @@ struct TestRunner {
                 lineNumber = .clamping(number)
             }
 
-            tests.append(TestEntry(index: tests.count, name: text("name") ?? "", function: text("function") ?? text("name") ?? "", location: "\(text("file") ?? ""):\(lineNumber)", traps: text("traps"), limit: limit, tags: tags, suite: text("suite") ?? "", skip: text("skip"), group: text("group"), serial: text("serial"), retries: retries))
+            tests.append(TestEntry(index: after + tests.count, name: text("name") ?? "", function: text("function") ?? text("name") ?? "", location: "\(text("file") ?? ""):\(lineNumber)", traps: text("traps"), limit: limit, tags: tags, suite: text("suite") ?? "", skip: text("skip"), group: text("group"), serial: text("serial"), retries: retries))
         }
 
         return (tests, filteredOut)
@@ -1024,22 +1092,60 @@ struct TestRunner {
         return (true, sections)
     }
 
-    /// The tests there are as the harness lists them ('--describe'), for
-    /// 'sable test --list --json -'. TestRunner.List.
-    static fn list(_ executable: String, _ harnessArguments: String[]) -> Int {
-        var arguments = ["--describe"]
-        for argument in harnessArguments {
-            if argument != "--list" {
-                arguments.append(argument)
-            }
+    /// The tests the arguments select, the generator snapshot cases first,
+    /// as the harness lists them: a line each and how many, or, as 'events',
+    /// a JSON object each. TestRunner.List.
+    static fn list(_ executable: String?, _ harnessArguments: String[], events: Bool, cases: SnapshotCases? = none) -> Int {
+        let snapshots = cases?.selected(harnessArguments) ?? (tests: [], filteredOut: 0, problem: none)
+        if let problem = snapshots.problem {
+            Lines.error(problem)
+            return 2
         }
 
-        let described = TestRunner.capture(executable, arguments, [], none)
+        var arguments = ["--describe"]
+        arguments.append(contentsOf: harnessArguments.filter { $0 != "--list" })
+        var described = Captured(started: true, status: 0, output: "", errors: "")
+        if let harness = executable {
+            described = TestRunner.capture(harness, arguments, [], none)
+        }
+
         var errors = StandardError()
-        var output = StandardOutput()
         errors.write(described.errors)
-        output.write(described.output)
-        return described.started ? described.status : 1
+        if !described.started || described.status != 0 {
+            return described.started ? described.status : 1
+        }
+
+        var output = StandardOutput()
+        if events && cases == none {
+            output.write(described.output)
+            return 0
+        }
+
+        let (tests, filteredOut) = TestRunner.parse(described.output)
+        let newline = Platform.newline
+        let count = snapshots.tests.count + tests.count
+        if !events {
+            for test in [snapshots.tests, tests].joined() {
+                output.write("\(test.name): test (\(test.location))\(newline)")
+            }
+
+            output.write("\(count) test\(TestRunner.plural(count))\(newline)")
+            return 0
+        }
+
+        for test in snapshots.tests {
+            let (file, line) = TestReport.place(test.location)
+            output.write("{\"name\":\(JsonText.relaxedQuoted(test.name)),\"file\":\(JsonText.relaxedQuoted(file)),\"line\":\(line),\"suite\":\(JsonText.relaxedQuoted(test.suite)),\"tags\":[]}\(newline)")
+        }
+
+        for line in described.output.split("\n") where line.hasPrefix("{") && !line.hasPrefix("{\"filteredOut\":") {
+            output.write(line.trimmed() + newline)
+        }
+
+        let (seed, scale) = TestRunner.propertySettings(described.output)
+        let settings = seed == none ? "" : ",\"seed\":\(seed!),\"casesScale\":\"\(scale ?? "1")\""
+        output.write("{\"filteredOut\":\(snapshots.filteredOut + filteredOut)\(settings),\"tests\":\(count)}\(newline)")
+        return 0
     }
 
     /// Runs the harness to its end, keeping what it wrote; not started,
@@ -1245,7 +1351,7 @@ struct TestRunner {
             report += "\n    " + why
         }
 
-        if !assertion && !outcome.timedOut && outcome.unfinished == none {
+        if !assertion && !outcome.timedOut && outcome.unfinished == none && outcome.hasProcess {
             report += "\n    (exit status \(outcome.status))"
         }
 

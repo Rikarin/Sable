@@ -13,51 +13,72 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.IO
 import Sable.Syntax
+import Sable.Testing.{ TestFilter }
 import Sable.Text
 
-/// What running a package's generator snapshot cases gave.
-struct SnapshotOutcome {
-    let failed: Int
-}
+/// A package's generator snapshot cases, which 'sable test' runs before the
+/// tests of its harness, as tests of the same run.
+struct SnapshotCases {
+    /// What a case's name begins with, its directory's after it.
+    static let prefix: String = "generators/tests/"
 
-struct GeneratorSnapshots {
-    static let expected: String = "expected"
-    static let inputsDirectory: String = "inputs"
-    static let diagnosticsFile: String = "diagnostics.txt"
+    let packageName: String
+    let packageDirectory: String
 
-    /// Runs every case of the package in 'packageDirectory', reporting each
-    /// to standard output; with 'bless', writes each case's 'expected/'
-    /// from what the generators produce; with 'only', the cases whose
-    /// directories it names alone. 'library' gives the package's library,
-    /// with its dependencies', which a case's files are compiled with: it is
-    /// asked once, by the first case that compiles. None when the package
-    /// has no cases, or none of those.
-    static fn run(_ packageName: String, _ packageDirectory: String, _ bless: Bool, only: Set<String>? = none, library: @escaping () -> SourceFile[] = { [] }) -> SnapshotOutcome? {
-        let tests = GeneratorSet.testsDirectory(packageDirectory)
-        if !Directory.exists(tests) {
-            return none
-        }
+    /// Each case's directory, and the place it is told by, from the
+    /// workspace's root: its first file.
+    let cases: (directory: String, location: String)[]
+    let bless: Bool
 
-        var cases: String[] = []
-        if let names = try? Directory.list(tests) {
-            for name in names {
-                let path = NativeBuild.fullPath(Path.join(tests, name))
-                if Directory.exists(path) && (only == none || only.contains(Path.fileName(path))) {
-                    cases.append(path)
+    /// Whether '--affected' chose them, whatever the names and filters say.
+    let isChosen: Bool
+
+    /// The package's library, with its dependencies', which a case's files
+    /// are compiled with: asked once, by the first case that compiles.
+    let library: () -> SourceFile[]
+
+    /// Those the harness's arguments select, as its tests are selected, how
+    /// many they do not, and what is wrong with a filter.
+    fn selected(_ harnessArguments: String[]) -> (tests: TestEntry[], filteredOut: Int, problem: String?) {
+        var names: String[] = []
+        var expression: TestFilter? = none
+        var i = 0
+        while i < harnessArguments.count {
+            let argument = harnessArguments[i]
+            i += 1
+            if !argument.hasPrefix("--") {
+                names.append(argument)
+            } else if TestCommand.harnessValues.contains(String(argument.dropFirst(2))) && i < harnessArguments.count {
+                let value = harnessArguments[i]
+                i += 1
+                if argument == "--filter" {
+                    do {
+                        let given = try TestFilter(value)
+                        expression = expression?.either(given) ?? given
+                    } catch {
+                        return (tests: [], filteredOut: 0, problem: "'--filter \(value)': \(error.message)")
+                    }
                 }
             }
         }
 
-        if cases.isEmpty {
-            return none
+        let exact = harnessArguments.contains("--exact")
+        var tests: TestEntry[] = []
+        for (directory, location) in cases {
+            let name = SnapshotCases.name(directory)
+            let isNamed = names.isEmpty || names.contains(where: { exact ? name == $0 : name.contains($0) })
+            if isChosen || (isNamed && expression?.matches(name: name, location: location, tags: []) != false) {
+                tests.append(TestEntry(index: tests.count, name: name, function: name, location: location, traps: none, limit: none, tags: [], suite: packageName, skip: none, group: none, serial: none, retries: 0))
+            }
         }
 
-        cases.sort()
+        return (tests: tests, filteredOut: cases.count - tests.count, problem: none)
+    }
+
+    /// Runs those selected, one after another, giving each to 'ended' as it
+    /// ends, 'begun' its name before; none once the run is stopped.
+    fn run(_ selected: TestEntry[], begun: (String) -> Void, ended: (TestOutcome) -> Void) {
         let generatorSet = GeneratorSet.load(packageName, packageDirectory, { GeneratorSnapshots.relative(packageDirectory, $0) })
-        Lines.write("running \(cases.count) generator snapshot case(s)\n")
-        var passed = 0
-        var failed = 0
-        var blessed = 0
         var known: SourceFile[]? = none
         let libraryOnce = {
             if known == none {
@@ -67,40 +88,75 @@ struct GeneratorSnapshots {
             return known!
         }
 
-        for directory in cases {
-            let name = "generators/tests/\(Path.fileName(directory))"
+        for test in selected {
+            if Interrupts.isAsked {
+                return
+            }
+
+            guard let directory = cases.first(where: { SnapshotCases.name($0.directory) == test.name })?.directory else {
+                continue
+            }
+
+            begun(test.name)
+            let started = TestRunner.now()
             let actual = GeneratorSnapshots.produce(packageName, generatorSet, directory, library: libraryOnce)
+            var differences: String[] = []
             if bless {
                 GeneratorSnapshots.write(directory, actual)
-                Lines.write("test \(name) ... blessed\n")
-                blessed += 1
-                continue
+            } else {
+                differences = GeneratorSnapshots.compare(GeneratorSnapshots.read(directory), actual)
+                if !differences.isEmpty {
+                    differences.append("'sable test --bless' writes expected/ from what the generators produce now")
+                }
             }
 
-            let differences = GeneratorSnapshots.compare(GeneratorSnapshots.read(directory), actual)
-            if differences.isEmpty {
-                Lines.write("test \(name) ... ok\n")
-                passed += 1
-                continue
-            }
+            var outcome = TestOutcome(test: test, started: true, status: differences.isEmpty ? 0 : 1, output: "", errors: differences.map({ $0 + "\n" }).joined(), took: TestRunner.now() - started, limit: none, stuck: false)
+            outcome.saidFailed = !differences.isEmpty
+            outcome.saidEnd = true
+            outcome.hasProcess = false
+            outcome.isBlessed = bless
+            ended(outcome)
+        }
+    }
 
-            Lines.write("test \(name) ... FAILED\n")
-            for difference in differences {
-                Lines.write(difference + "\n")
-            }
+    static fn name(_ directory: String) -> String => SnapshotCases.prefix + Path.fileName(directory)
 
-            failed += 1
+    /// Whether the text is a case's name, which is its directory's path from
+    /// its package too: a test to select, not files to build.
+    static fn isName(_ text: String) -> Bool {
+        return text.hasPrefix(prefix) && text.count > prefix.count && !text.dropFirst(prefix.count).contains('/')
+    }
+}
+
+struct GeneratorSnapshots {
+    static let expected: String = "expected"
+    static let inputsDirectory: String = "inputs"
+    static let diagnosticsFile: String = "diagnostics.txt"
+
+    /// The cases of the package in 'packageDirectory', by their names; with
+    /// 'only', those whose directories it names alone. None when the package
+    /// has no cases, or none of those.
+    static fn cases(_ packageName: String, _ packageDirectory: String, root: String, _ bless: Bool, only: Set<String>?, library: @escaping () -> SourceFile[]) -> SnapshotCases? {
+        let tests = GeneratorSet.testsDirectory(packageDirectory)
+        if !Directory.exists(tests) {
+            return none
         }
 
-        Lines.write("\n")
-        if failed == 0 {
-            Lines.write("generator snapshots: ok. \(passed) passed\(blessed > 0 ? ", \(blessed) blessed" : "")\n")
-        } else {
-            Lines.write("generator snapshots: FAILED. \(passed) passed; \(failed) failed. 'sable test --bless' writes expected/ from what the generators produce now\n")
+        var directories: String[] = []
+        for name in (try? Directory.list(tests)) ?? [] {
+            let path = NativeBuild.fullPath(Path.join(tests, name))
+            if Directory.exists(path) && (only == none || only!.contains(Path.fileName(path))) {
+                directories.append(path)
+            }
         }
 
-        Lines.write("\n")
-        return SnapshotOutcome(failed: failed)
+        if directories.isEmpty {
+            return none
+        }
+
+        directories.sort()
+        let cases = directories.map { (directory: $0, location: GeneratorSnapshots.relative(root, GeneratorSnapshots.sourceFiles($0).first ?? $0) + ":1") }
+        return SnapshotCases(packageName: packageName, packageDirectory: packageDirectory, cases: cases, bless: bless, isChosen: only != none, library: library)
     }
 
     /// What a case's 'expected/' should hold: each generated file by its
@@ -355,11 +411,11 @@ struct GeneratorSnapshots {
             }
 
             if let written = got, had == none {
-                differences.append("    \(path): written, but not expected:\n\(GeneratorSnapshots.indented(written))")
+                differences.append("\(path): written, but not expected:\n\(GeneratorSnapshots.indented(written))")
             } else if let wanted = had, got == none {
-                differences.append("    \(path): expected, but not written:\n\(GeneratorSnapshots.indented(wanted))")
+                differences.append("\(path): expected, but not written:\n\(GeneratorSnapshots.indented(wanted))")
             } else if let wanted = had, let written = got {
-                differences.append("    \(path) differs at line \(GeneratorSnapshots.firstDifference(wanted, written)):\n    expected:\n\(GeneratorSnapshots.indented(wanted))\n    written:\n\(GeneratorSnapshots.indented(written))")
+                differences.append("\(path) differs at line \(GeneratorSnapshots.firstDifference(wanted, written)):\nexpected:\n\(GeneratorSnapshots.indented(wanted))\nwritten:\n\(GeneratorSnapshots.indented(written))")
             }
         }
 
@@ -377,7 +433,7 @@ struct GeneratorSnapshots {
         return line + 1
     }
 
-    /// The text's lines, its last breaks taken off, each indented eight spaces.
+    /// The text's lines, its last breaks taken off, each indented four spaces.
     static fn indented(_ text: String) -> String {
         var body = text
         while body.hasSuffix("\n") {
@@ -386,7 +442,7 @@ struct GeneratorSnapshots {
 
         var lines: String[] = []
         for line in body.split("\n", omittingEmpty: false) {
-            lines.append("        " + line)
+            lines.append("    " + line)
         }
 
         return lines.joined(separator: "\n")

@@ -559,6 +559,10 @@ reader passes over what it does not know. What a test attaches
 (`TestContext.attach`) is kept in `target/test-attachments`, or in
 `--attachments <dir>`, and named in every report.
 
+A harness that was not built has run no test, and each report and the events
+say so in place of its tests: one named `<package>.(build)` (or for files,
+`<file>.(build)`) that failed, an `error` in JUnit's, with what the build said.
+
 A run that is stopped, by Ctrl+C or a signal to end, says so and how far it
 came: `test result: STOPPED. 12 passed; 0 failed; 2 not finished; 40 not run`,
 with the tests that were running named as not finished rather than failed. It
@@ -2261,8 +2265,8 @@ and inlining and specialization carry bodies from one unit into another.
 *What runs.* The test modules, programs and generator snapshot cases
 affected, and the library modules affected that declare `@test`s; with
 `--doc`, the doc examples of the library modules affected too. A package's
-snapshot cases run first, as `sable test` runs them, those selected alone,
-and without its harness when nothing else of it is selected. A package's are run in its harness, under a
+snapshot cases run first, as `sable test` runs them, those selected alone
+whatever the filters, and without its harness when nothing else of it is selected. A package's are run in its harness, under a
 `--filter` of their files' names (put together with those given); a program,
 or a module of a package of many, by its directory. Nothing else is built.
 A harness all of whose tests are selected runs with no filter of files;

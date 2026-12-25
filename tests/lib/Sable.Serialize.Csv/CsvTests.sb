@@ -1663,3 +1663,64 @@ fn theDelimiterIsNotTrimmed(_ delimiter: String, _ space: String) throws {
 
     expect(try Csv.parse(Csv.write(records, dialect: dialect), dialect: dialect) == records)
 }
+
+// ---- After an error ----------------------------------------------------------------
+
+/// Every record and every error of the bytes, given that many at a time, or
+/// all at once for 0.
+fn recordsAndErrors(_ bytes: U8[], _ dialect: CsvDialect, _ size: Int) -> String[] {
+    var reader = size == 0 ? CsvReader(bytes: bytes, dialect: dialect) : .streaming(dialect: dialect)
+    var found: String[] = []
+    var at = 0
+    // Bounded, for a reader that does not get past an error.
+    for _ in 0..<(bytes.count * 3 + 10) {
+        do {
+            if try reader.next() {
+                found.append("\(reader.record) \(reader.position)")
+            } else if reader.isAtEnd {
+                return found
+            } else if at < bytes.count {
+                let end = (at + size).min(bytes.count)
+                reader.append(bytes[at..<end])
+                at = end
+            } else {
+                reader.finish()
+            }
+        } catch {
+            found.append(error.description())
+        }
+    }
+
+    found.append("no end")
+    return found
+}
+
+@test(arguments: [
+    // Something after a closing quote, in a record of two lines too.
+    ("a,b\nc,\"d\"x\ne,f\n", ["a b", "line 2, column 6", "e f"]),
+    ("a\r\n\"b\r\nc\"x,\"d\r\n\r\ne\r\n", ["a", "line 3, column 3", "e"]),
+    ("a\n\"b\"x\r\"c\"y\r\nd", ["a", "line 2, column 4", "line 3, column 4", "d"]),
+    ("a\n\"b\"x", ["a", "line 2, column 4"]),
+    // A quote that is not closed: the lines after its own are records.
+    ("a\nb,\"c\nd,e\n", ["a", "line 2, column 3", "d e"]),
+    ("a\n\"b", ["a", "line 2, column 1"]),
+    ("a\n\"b\\", ["a", "line 2, column 3"]),
+    // No UTF-8, for each 0xFF that '~' is here.
+    ("a\n~,b\nc\n", ["a", "line 2, column 1", "c"]),
+    ("a\n\"b\n~\",x\r\nc\n~", ["a", "line 3, column 1", "c", "line 5, column 1"]),
+] as (String, String[])[])
+fn theRecordsAroundABrokenOneAreRead(_ text: String, _ expected: String[]) {
+    let bytes = text.utf8Bytes().map({ $0 == 0x7E ? 0xFF as U8 : $0 })
+    let dialect = CsvDialect(escape: 0x5C, hasHeader: false, flexible: true)
+    let whole = recordsAndErrors(bytes, dialect, 0)
+    require(whole.count == expected.count, "\(whole)")
+    for i in 0..<whole.count {
+        let isError = expected[i].hasPrefix("line ")
+        let start = isError ? expected[i] + ": " : "\(expected[i].split(" ").map({ String($0) }))"
+        expect(whole[i].hasPrefix(start), "\(whole)")
+    }
+
+    for size in 1...bytes.count {
+        expect(recordsAndErrors(bytes, dialect, size) == whole, "\(size) bytes at a time")
+    }
+}

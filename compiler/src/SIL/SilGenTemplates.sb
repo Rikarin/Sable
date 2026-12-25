@@ -261,6 +261,12 @@ extension SilGen {
                         continue
                     }
 
+                    // One a template serves as well, where its own members
+                    // would name a larger one, without end (#3935).
+                    if endsNever(each.symbol, protocolType, templated: true) {
+                        continue
+                    }
+
                     let owner = (each.symbol as? NamedTypeSymbol)?.originalDefinition ?? protocolType
                     let declared: Symbol = owner.isDeclared ? owner : protocolType
                     if declared.isDeclared, templated.insert(SilGen.templateKey(each.type.description, SilGen.qualifiedName(protocolType))) {
@@ -295,6 +301,51 @@ extension SilGen {
                 lowerReached()
             }
         }
+    }
+
+    /// Whether an instance is one of an endless series that a table of each
+    /// makes: 'Chain<Int[][]>', whose member 'Chain<Int[]>''s names, and which
+    /// names a 'Chain<Int[][][]>' (#3935). Where a template serves them,
+    /// 'templated', the first few have their own table, and from there on they
+    /// have the template's, compiled once, as one made at run time has. Where
+    /// none does, a series no program writes out is said to have no end (S7003).
+    fn endsNever(_ type: TypeSymbol, _ protocolType: NamedTypeSymbol, templated: Bool = false) -> Bool {
+        guard let instance = type as? NamedTypeSymbol, instance.isConstructed, instance.typeArguments.contains(where: { !$0.componentTypes.isEmpty }) else {
+            return false
+        }
+
+        let definition = instance.originalDefinition
+        let before = grownTables[definition] ?? []
+        var depth = 0
+        if let known = before.first(where: { $0.type.equals(instance) }) {
+            depth = known.depth
+        } else {
+            for each in before where each.depth >= depth {
+                var i = 0
+                while i < instance.typeArguments.count && !SilGen.grows(each.type.typeArguments[i], instance.typeArguments[i]) {
+                    i += 1
+                }
+
+                if i < instance.typeArguments.count {
+                    depth = each.depth + 1
+                }
+            }
+
+            grownTables[definition, default: []].append((type: instance, depth: depth))
+        }
+
+        let isServed = templated && !untemplated.contains(SilGen.templateKey(SilGen.qualifiedName(definition), SilGen.qualifiedName(protocolType)))
+        if depth < (isServed ? SilGen.maxInstanceGrowth : SilGen.maxTableGrowth) {
+            return false
+        }
+
+        if !isServed && endlessTypes.insert(definition), let at = definition.declarations.first {
+            addAnchored(.error(.ERR_EndlessInstantiation, definition.location ?? at.span,
+                "'\(definition.name)' conforms to '\(protocolType.name)' by members that name a larger type of it, '\(instance.toDisplayString())' and on, without end, "
+                + "and they cannot be compiled once for every type here"), at)
+        }
+
+        return true
     }
 
     /// The types whose metadata the code lowered takes, and their type
@@ -870,7 +921,7 @@ extension SilGen {
 
             for protocolType in protocols {
                 if protocolType.typeKind == .Protocol && protocolType.originalDefinition.typeParameters.isEmpty && SilGen.isTabledProtocol(protocolType) && !SilGen.isMarker(protocolType)
-                    && templated.insert(SilGen.templateKey("instance \(nominal.description)", SilGen.qualifiedName(protocolType))) && Conversions.satisfies(instance, protocolType) {
+                    && templated.insert(SilGen.templateKey("instance \(nominal.description)", SilGen.qualifiedName(protocolType))) && Conversions.satisfies(instance, protocolType) && !endsNever(instance, protocolType) {
                     made = true
                     _ = witnessTable(instance, nominal, protocolType, definition.declarations[0])
                 }

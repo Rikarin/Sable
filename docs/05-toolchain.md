@@ -1343,7 +1343,8 @@ let manifest = Package {
   file, a key or what a build wrote, is in no commit, and is published only
   where `include:` names it (#3090); the manifest and the readme whatever they
   say; never what has a name with a `.` first, `target/`, `vendor/` and
-  `sable.lock`);
+  `sable.lock`; a pattern that matches no file is warned about, but for an
+  `exclude:` of what is never published, #2448);
   and `publish: false`, which `sable publish` refuses.
 
 ### 5.2.3 Workspaces: `workspace.sb`

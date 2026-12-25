@@ -239,3 +239,52 @@ fn anOpenGenericOfAScopesProviderIsClosedApart() {
         expectThrows(ServiceError.self) { _ = try scope.resolve((any Repository<Order>).self) }
     }
 }
+
+struct Told {
+    let text: String
+}
+
+fn telling(_ key: String, _ dependency: ServiceDependency, _ ask: @escaping @Sendable (ServiceScope) throws -> String) -> ServiceDescriptor {
+    return .of(Told.self, .Transient, key, from: [ServiceDependency(Int.self), dependency]) { scope in Told { text: try ask(scope) } }
+}
+
+/// What the provider registered, made in a scope, sees the scope's own
+/// registrations however it asks for them; its singletons do not (#3931).
+@test(arguments: ["closure", "declared", "in turn", "optional", "deferred", "lazy", "all", "keyed", "scoped"])
+fn whatIsMadeInAScopeSeesItsRegistrations(_ way: String) {
+    var services = ServiceCollection()
+    services.addSingleton(Int.self, value: 1)
+    services.addSingleton(String.self, value: "app")
+    services.addSingleton(String.self, key: "k", value: "app")
+    services.addTransient(Told.self, key: "closure") { scope in Told { text: try scope.resolve(String.self) } }
+    services.add(telling("declared", ServiceDependency(String.self)) { scope in try scope.resolve(String.self) })
+    services.add(telling("in turn", ServiceDependency(String.self)) { scope in
+        _ = try scope.resolve(Int.self)
+        return try scope.resolve(String.self)
+    })
+
+    services.add(telling("optional", ServiceDependency(String.self, kind: .Optional)) { scope in
+        _ = try scope.resolve(Int.self)
+        return try scope.find(String.self) ?? "none"
+    })
+
+    services.add(telling("deferred", ServiceDependency(String.self, kind: .Deferred)) { scope in scope.factory(String.self)() })
+    services.add(telling("lazy", ServiceDependency(String.self, kind: .Deferred)) { scope in scope.lazily(String.self).value })
+    services.add(telling("all", ServiceDependency(String.self, kind: .All)) { scope in (try scope.resolveAll(String.self)).last ?? "none" })
+    services.add(telling("keyed", ServiceDependency(String.self, key: "k")) { scope in try scope.resolve(String.self, key: "k") })
+    services.add(.of(Told.self, .Scoped, "scoped", from: [ServiceDependency(String.self)]) { scope in Told { text: try scope.resolve(String.self) } })
+    services.add(.of(Int[].self, .Singleton, from: [ServiceDependency(String.self)]) { scope in [(try scope.resolve(String.self)).count] })
+    let provider = try! services.build()
+    try! provider.withScope(adding: { added in
+        // Scoped, which no singleton may hold: the provider's does not.
+        added.addScoped(String.self) { _scope in "scope" }
+        added.addSingleton(String.self, key: "k", value: "scope")
+        added.add(.of(F64.self, .Transient, from: [ServiceDependency(Int[].self)]) { scope in F64((try scope.resolve(Int[].self))[0]) })
+    }) { scope in
+        assertEqual((try! scope.resolve(Told.self, key: way)).text, "scope")
+        assertEqual(try! scope.resolve(F64.self), 3.0)
+        scope.withScope { inner in assertEqual((try! inner.resolve(Told.self, key: way)).text, "scope") }
+    }
+
+    provider.withScope { scope in assertEqual((try! scope.resolve(Told.self, key: way)).text, "app") }
+}

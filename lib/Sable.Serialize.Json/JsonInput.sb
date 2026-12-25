@@ -38,6 +38,9 @@ final class JsonInput {
     // looked for: `noteKeys` found two alike, or one with an escape.
     var repeats: Bool = false
 
+    // The way from the root to the value whose path was found last.
+    var way: JsonStep[] = []
+
     // Where a string with escapes is unescaped before it is made.
     var scratch: U8[] = []
 
@@ -56,6 +59,7 @@ final class JsonInput {
         journal.removeAll(keepingCapacity: true)
         repeats = false
         marksStart = 0
+        way.removeAll(keepingCapacity: true)
     }
 
     // ---- Keys an object has twice ----------------------------------------------
@@ -337,35 +341,74 @@ final class JsonInput {
     // ---- Where a value is --------------------------------------------------------
 
     // The path of the value that starts at 'target', found from the root's
-    // down: what an error says.
+    // down: what an error says. The way to the value asked for last is kept,
+    // and the way to one after it goes on from there, so that an error for
+    // each element of an array, as a trial of an untagged union's first case
+    // makes, does not step over the elements before it again.
     fn path(of target: Int) -> String {
-        var path = "$"
         var at = root
-        while at != target {
-            let bracket = bytes[at]
-            var item = firstItem(at)
-            var index = 0
-            var found = false
-            while !found && !isClose(item) {
-                let value = bracket == 0x7B ? memberValue(item) : item
-                let end = valueEnd(value)
-                if target >= value && target < end {
-                    path += bracket == 0x7B ? jsonPathKey(string(item)) : "[\(index)]"
-                    at = value
-                    found = true
-                } else {
-                    item = itemAfter(end)
-                    index += 1
-                }
-            }
+        var level = 0
+        while at != target && goDown(from: at, level, to: target) {
+            at = way[level].value
+            level += 1
+        }
 
-            if !found {
-                return path
-            }
+        var path = "$"
+        for i in 0..<level {
+            let step = way[i]
+            path += step.index < 0 ? jsonPathKey(string(step.item)) : "[\(step.index)]"
         }
 
         return path
     }
+
+    // Whether the value that starts at 'target' is in the one at 'at', that
+    // many levels under the root: the step to it is then 'way[level]'.
+    fn goDown(from at: Int, _ level: Int, to target: Int) -> Bool {
+        let isObject = bytes[at] == 0x7B
+        var item = 0
+        var index = 0
+        if level < way.count && target >= way[level].value {
+            let last = way[level]
+            if target < last.end {
+                return true
+            }
+
+            item = itemAfter(last.end)
+            index = last.index + 1
+        } else {
+            item = firstItem(at)
+        }
+
+        way.removeLast(way.count - level)
+        while !isClose(item) {
+            let value = isObject ? memberValue(item) : item
+            let end = valueEnd(value)
+            if target < end {
+                if target < value {
+                    return false
+                }
+
+                way.append(JsonStep { item: item, index: isObject ? -1 : index, value: value, end: end })
+                return true
+            }
+
+            item = itemAfter(end)
+            index += 1
+        }
+
+        return false
+    }
+}
+
+// A step from a value to one in it: where the element or the member's key
+// starts, the element's index (-1 for a member), and where the value starts
+// and ends.
+struct JsonStep {
+    let item: Int
+    let index: Int
+    let value: Int
+    let end: Int
 }
 
 // Whether the byte can be in a number or a literal (true, false, null).

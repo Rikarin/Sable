@@ -36,10 +36,92 @@ extension Bindgen {
         return Bindgen.mapSpelling(spelled, context, unbindable, depth)
     }
 
-    /// '^(.+?)\s*((?:\[\d+\])+)$': an array's element and its dimensions.
+    /// Where the declarator in parentheses of a type's spelling starts, the
+    /// '(*' of 'int (*[4])(void)' and of 'int (*)[4]': none where it has
+    /// none, as 'struct (unnamed at a.h:1:1) *' and 'typeof(int (*)(void))'.
+    static fn declaratorStart(_ bytes: U8[]) -> Int? {
+        var depth = 0
+        for i in 0..<bytes.count {
+            if bytes[i] == 0x28 {
+                if depth == 0 && i + 1 < bytes.count && (bytes[i + 1] == 0x2A || bytes[i + 1] == 0x5E) {
+                    return i
+                }
+
+                depth += 1
+            } else if bytes[i] == 0x29 {
+                depth -= 1
+            }
+        }
+
+        return none
+    }
+
+    /// The place in the declarator that a name would be put at: after the
+    /// innermost '*', where what the type is of is written first.
+    static fn declaratorName(_ bytes: U8[]) -> Int? {
+        guard var at = Bindgen.declaratorStart(bytes) else {
+            return none
+        }
+
+        while at < bytes.count && (bytes[at] == 0x28 || bytes[at] == 0x2A || bytes[at] == 0x5E || Bindgen.isSpace(bytes[at])) {
+            if bytes[at] == 0x28 && !(at + 1 < bytes.count && (bytes[at + 1] == 0x2A || bytes[at + 1] == 0x5E)) {
+                break // a function's parameters
+            }
+
+            at += 1
+        }
+
+        return at
+    }
+
+    /// The type a field's declaration names before its declarators, 'struct
+    /// (unnamed at a.h:1:1)' of 'struct (unnamed at a.h:1:1) (*)[2]', and how
+    /// many pointers and arrays lead to it; none where a function does.
+    static fn declaredType(_ spelled: String) -> (String, Int?) {
+        let bytes = spelled.utf8Bytes()
+        var end = Bindgen.declaratorStart(bytes) ?? bytes.count
+        while end > 0 {
+            if bytes[end - 1] == 0x5D {
+                while end > 0 && bytes[end - 1] != 0x5B {
+                    end -= 1
+                }
+            } else if bytes[end - 1] != 0x2A && bytes[end - 1] != 0x5E && !Bindgen.isSpace(bytes[end - 1]) {
+                break
+            }
+
+            end -= 1
+        }
+
+        end = end.max(other: 0)
+        let rest = Lexer.slice(spelled, end, bytes.count)
+        let steps = rest.utf8Bytes().filter({ $0 == 0x2A || $0 == 0x5B }).count
+        return (Lexer.slice(spelled, 0, end), rest.contains(")(") ? none : steps)
+    }
+
+    /// '^(.+?)\s*((?:\[\d+\])+)$': an array's element and its dimensions. One
+    /// of function pointers has them inside, 'void (*[4])(int)', and
+    /// 'int (*)[4]' is a pointer, no array.
     static fn arrayType(_ spelled: String) -> (String, String)? {
         let bytes = spelled.utf8Bytes()
         let n = bytes.count
+        if let name = Bindgen.declaratorName(bytes) {
+            var after = name
+            while after < n && bytes[after] == 0x5B {
+                var close = after + 1
+                while close < n && bytes[close] >= 0x30 && bytes[close] <= 0x39 {
+                    close += 1
+                }
+
+                if close == after + 1 || close >= n || bytes[close] != 0x5D {
+                    return none
+                }
+
+                after = close + 1
+            }
+
+            return after == name ? none : (Lexer.slice(spelled, 0, name).trimmedEnd() + Lexer.slice(spelled, after, n), Lexer.slice(spelled, name, after))
+        }
+
         if n == 0 || bytes[n - 1] != 0x5D {
             return none
         }
@@ -217,6 +299,11 @@ extension Bindgen {
 
         if let (result, parameters) = Bindgen.functionSpelling(spelled, pointer: true) {
             return Bindgen.function(result, parameters, context, unbindable, depth)
+        }
+
+        // An array of function pointers, by a typedef or of no length: 'void (*[])(int)'.
+        if let name = Bindgen.declaratorName(spelled.utf8Bytes()), name < spelled.utf8Count && spelled.utf8[name] == 0x5B {
+            return .no("an array (\(spelled))")
         }
 
         // A pointer to a function that gives a function: an address, and no more.
@@ -444,6 +531,11 @@ extension Bindgen {
 
     /// A pointer to a C type: to what Sable has for it, or to an empty enum of its name.
     static fn pointee(_ pointee: String, _ context: BindgenContext, _ unbindable: [String: String], _ depth: Int) -> Mapped {
+        // A struct declared in the field that points at it, named or not.
+        if let nested = context.recordBySpelling[pointee], unbindable[ClangJson.id(nested)] == none, let name = context.structs[ClangJson.id(nested)] {
+            return Mapped.of("RawPtr<\(name)>").withPointer()
+        }
+
         if pointee == "void" || pointee.isEmpty || pointee.contains(character: '[') || pointee.contains(character: '(') {
             return Mapped.of("RawPtr<Opaque>").withPointer()
         }
@@ -553,10 +645,6 @@ extension Bindgen {
             return CLayout(size: 0, align: 1, scalars: "int")
         }
 
-        if spelled.hasSuffix("*") || spelled.contains("(*") {
-            return CLayout(size: 8, align: 8, scalars: "int")
-        }
-
         if let (elementSpelling, dimensions) = Bindgen.arrayType(spelled) {
             var count = 1
             for part in dimensions.split(omittingEmpty: true, where: { $0 == '[' || $0 == ']' }) {
@@ -566,6 +654,10 @@ extension Bindgen {
             var element = Bindgen.layout(Bindgen.strip(elementSpelling), context, depth + 1)
             element.size = element.size &* count
             return element
+        }
+
+        if spelled.hasSuffix("*") || spelled.contains("(*") {
+            return CLayout(size: 8, align: 8, scalars: "int")
         }
 
         let size = match spelled {

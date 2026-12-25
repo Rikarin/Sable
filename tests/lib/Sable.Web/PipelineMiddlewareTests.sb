@@ -1059,3 +1059,57 @@ fn aFilterStillSeesWhatBindingThrew() async throws {
     let response = await call(app, .get, "/x")
     expect(response.status == .notFound && try await response.body.text() == "true")
 }
+
+@test(arguments: ["none", "handler", "page", "timeout"])
+fn anErrorIsNotKeptAsTheContentWouldHaveBeen(_ middleware: String) async throws {
+    let clock = TestClock()
+    let app = try answering(middleware, Logger("quiet", sinks: []))
+    if middleware == "timeout" {
+        var options = RequestTimeoutOptions()
+        options.defaultTimeout = .seconds(1)
+        app.use(RequestTimeoutMiddleware(options, clock: clock))
+    }
+
+    app.get("/kept") { (context: RequestContext) throws -> String in
+        for (name, value) in [
+            ("cache-control", "public, max-age=3600"), ("ETag", "\"v1\""), ("Expires", "Thu, 01 Jan 2099 00:00:00 GMT"), ("Last-Modified", "Thu, 01 Jan 2020 00:00:00 GMT"),
+            ("Content-Encoding", "gzip"), ("X-Request-Id", "7"),
+        ] {
+            context.responseHeaders.add(name, value)
+        }
+
+        context.setCookie(CookieOptions(name: "a"), "b")
+        try await clock.sleep(for: .seconds(middleware == "timeout" ? 5 : 0))
+        throw ParseError.Empty
+    }
+
+    let answer = Task.spawn { (await app.handle(HttpServerRequest(.get, "/kept"))).headers }
+    if middleware == "timeout" {
+        try await clock.waitForSleepers(2)
+        await clock.advance(by: .seconds(1))
+    }
+
+    let headers = await answer.value
+    expect(headers.values(for: "Cache-Control") == ["no-store"])
+    for name in ["ETag", "Expires", "Last-Modified", "Content-Encoding"] {
+        expect(!headers.contains(name), name)
+    }
+
+    expect(headers["X-Request-Id"] == "7" && headers["Set-Cookie"]!.hasPrefix("a=b"))
+}
+
+@test
+fn anErrorsAnswerMaySayHowItIsKept() async throws {
+    let app = WebApplication()
+    app.use(ExceptionHandlerMiddleware(Logger("quiet", sinks: [])) { context, _ in
+        context.responseHeaders.add("Cache-Control", "max-age=5")
+        return HttpResponse(.serviceUnavailable)
+    })
+
+    app.get("/") { (context: RequestContext) throws -> String in
+        context.responseHeaders.add("Cache-Control", "max-age=3600")
+        throw ParseError.Empty
+    }
+
+    expect((await call(app, .get, "/")).headers.values(for: "Cache-Control") == ["max-age=5"])
+}

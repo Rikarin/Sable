@@ -3,6 +3,7 @@ module Sable.Web.Server
 import Sable.Concurrency
 import Sable.IO
 import Sable.Net.Http
+import Sable.Time
 
 // HTTP/2's side of the server (RFC 9113), with the client's codecs: frames
 // (Http2FrameReader, Http2Frame) and HPACK. A task of the connection reads
@@ -96,6 +97,10 @@ struct Http2ServerState {
     /// Streams the client reset before their responses, or had reset by a
     /// fault of its own, less those answered.
     var resets: Int = 0
+
+    /// The frames that carry nothing the client may well answer the DATA
+    /// sent with, not weighed yet against those it sent (`isFlood`).
+    var answers: Int = 0
 
     init(receiveWindow: Int) {
         self.receiveWindow = receiveWindow
@@ -349,6 +354,35 @@ final class Http2ServerConnection: ServerConnection {
         }
     }
 
+    /// How many frames that carry nothing a client may answer a DATA frame
+    /// of so many bytes with: a WINDOW_UPDATE of the stream and one of the
+    /// connection for each 4 KiB begun. None where the window cut it short
+    /// to less than 1 KiB: a client that opens its window a few bytes at a
+    /// time has the server make a frame for each (CVE-2019-9511).
+    static fn answers(to count: Int, of wanted: Int) -> Int {
+        return count < wanted && count < 1024 ? 0 : (count + 4095) / 4096 * 2
+    }
+
+    /// Whether as many frames in a row that carry nothing, more than the
+    /// limit, are a flood: less those that answer the DATA sent since this
+    /// was last asked, and a hundredth of the limit for each second since,
+    /// they are more than it still. What is left of them is kept.
+    fn isFlood(_ flood: inout Int, since: inout Duration) -> Bool {
+        let most = limits.maxControlFrameFlood
+        let at = server.now()
+        let each = 100_000_000_000 / most.max(other: 1)
+        flood -= (at - since).totalNanoseconds / each.max(other: 1)
+        since = at
+        flood -= state.withLock { (all: inout Http2ServerState) in
+            let answers = all.answers
+            all.answers = 0
+            return answers
+        }
+
+        flood = flood.max(other: 0)
+        return flood > most
+    }
+
     /// Frames read until the client closes, or a fault of the connection.
     fn readFrames() async throws(HttpError) {
         var blockStream = 0
@@ -356,6 +390,7 @@ final class Http2ServerConnection: ServerConnection {
         var blockEnds = false
         var first = true
         var flood = 0
+        var weighed = server.now()
         // A head that has begun has its own time, whatever else the
         // connection does.
         let (timer, headTime) = (self.timer, limits.requestHeadersTimeout)
@@ -381,7 +416,7 @@ final class Http2ServerConnection: ServerConnection {
             }
 
             flood = Http2ServerConnection.isEmpty(frame) ? flood + 1 : 0
-            if flood > limits.maxControlFrameFlood {
+            if flood > limits.maxControlFrameFlood && isFlood(&flood, since: &weighed) {
                 throw .Protocol(.enhanceYourCalm, "too many frames that carry nothing")
             }
 
@@ -1257,6 +1292,7 @@ final class Http2ServerConnection: ServerConnection {
                 }
 
                 timer.sent(most)
+                all.answers += Http2ServerConnection.answers(to: most, of: wanted)
                 all.sendWindow -= most
                 stream.sendWindow -= most
                 all.streams[id] = stream

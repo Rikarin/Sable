@@ -1154,3 +1154,82 @@ fn whatComesOfARequestRefusedEndsNoOther(_ why: String) async {
         await running.stop()
     }
 }
+
+// WINDOW_UPDATEs that answer DATA are no flood (#3821), and nor are PINGs
+// that come slowly. A flood is one all the same while a response is sent,
+// and so are updates that open the window a byte at a time.
+@test(timeout: .seconds(60))
+fn aDownloadsWindowUpdatesAreNoFlood() async {
+    var options = HttpServerOptions()
+    options.limits.maxControlFrameFlood = 20
+    let running = await start(options, clock: TestClock()) { _ in HttpResponse(.ok, body: HttpBody(bytes: counting(2_000_000))) }
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.get(1))
+    var count = 0
+    var frames = 0
+    while let frame = await raw.next(.data) {
+        count += frame.payload.count
+        frames += 1
+        if frame.has(Http2Frame.endStream) {
+            break
+        }
+
+        await raw.send(.windowUpdate(0, frame.payload.count))
+        await raw.send(.windowUpdate(1, frame.payload.count))
+    }
+
+    expect(count == 2_000_000 && frames > 40, "\(count) in \(frames)")
+    raw.close()
+    await running.stop()
+}
+
+@test(timeout: .seconds(60))
+fn pingsThatComeSlowlyAreNoFlood() async {
+    let clock = TestClock()
+    var options = HttpServerOptions()
+    options.limits.maxControlFrameFlood = 100
+    options.limits.keepAliveTimeout = .days(365)
+    let running = await start(options, clock: clock) { _ in text("ok") }
+    let raw = await RawHttp2.connect(running.port)
+    var answered = 0
+    for _ in 0..<5 {
+        for _ in 0..<60 {
+            await raw.send(Http2Frame(.ping, payload: U8[](repeating: 0, count: 8)))
+            answered += await raw.next(.ping) == none ? 0 : 1
+        }
+
+        await clock.advance(by: .seconds(60))
+    }
+
+    expect(answered == 300)
+    raw.close()
+    await running.stop()
+}
+
+@test(arguments: ["pings beside a response", "a window opened by bytes"], timeout: .seconds(60))
+fn aFloodWhileAResponseIsSentEndsTheConnection(_ what: String) async {
+    var options = HttpServerOptions()
+    options.limits.maxControlFrameFlood = 20
+    let running = await start(options, clock: TestClock()) { _ in HttpResponse(.ok, body: HttpBody(stream: Endless())) }
+    let raw = await RawHttp2.connect(running.port)
+    let isDribble = what == "a window opened by bytes"
+    if isDribble {
+        var settings = Http2Settings()
+        settings.initialWindowSize = 0
+        await raw.send(settings.frame())
+    }
+
+    await raw.send(raw.get(1))
+    expect(await raw.next(.headers) != none)
+    // The window of 65,535 lets four frames go: 32 more may come of it, and
+    // twice the limit at the very most.
+    var bytes: U8[] = []
+    for _ in 0..<100 {
+        bytes.append(contentsOf: (isDribble ? .windowUpdate(1, 1) : Http2Frame(.ping, payload: U8[](repeating: 0, count: 8))).encoded())
+    }
+
+    await raw.send(bytes: bytes)
+    expect(await raw.goaway() == .enhanceYourCalm)
+    raw.close()
+    await running.stop()
+}

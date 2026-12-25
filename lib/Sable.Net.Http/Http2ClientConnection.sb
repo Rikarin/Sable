@@ -3,6 +3,7 @@ module Sable.Net.Http
 import Sable.Concurrency
 import Sable.IO
 import Sable.Net
+import Sable.Time
 
 // An HTTP/2 connection of a client (RFC 9113): requests go out side by side
 // as streams, and a task of the connection's own reads every frame that
@@ -63,6 +64,10 @@ struct Http2State {
     /// stream, and closes once its last has ended.
     var retired: Bool = false
 
+    /// Since when it has had no stream, on the handler's clock, where it has
+    /// none.
+    var idleSince: Duration = .zero
+
     /// Whether no stream is left of a connection that is ending.
     var isSpent: Bool => (goawayLastStream != none || retired) && streams.isEmpty
 
@@ -98,6 +103,10 @@ struct Http2State {
             throw .Protocol(.refusedStream, "the server is ending the connection")
         }
 
+        if retired {
+            throw .Protocol(.refusedStream, "the connection is let go of")
+        }
+
         guard let most = peer.maxConcurrentStreams else {
             return true
         }
@@ -113,6 +122,16 @@ struct Http2State {
 
         waiters = []
     }
+
+    /// The stream over, and room for another.
+    mutating fn forget(_ streamId: Int, _ now: @Sendable () -> Duration) {
+        streams[streamId] = none
+        if streams.isEmpty {
+            idleSince = now()
+        }
+
+        wake()
+    }
 }
 
 /// An HTTP/2 connection of a client, shared by the requests to its origin.
@@ -127,23 +146,29 @@ final class Http2ClientConnection {
     /// The most bytes a header block may have, and its fields.
     let maxHeaderSize: Int
 
+    /// The handler's clock.
+    let now: @Sendable () -> Duration
+
     /// The window each stream is given, and the connection's beyond its
     /// first 65535: what this end can take before it reads.
     static var streamWindow: Int => 4 << 20
     static var connectionWindow: Int => 16 << 20
 
-    init(_ transport: Transport, _ maxHeaderSize: Int) {
+    init(_ transport: Transport, _ maxHeaderSize: Int, _ now: @escaping @Sendable () -> Duration) {
         self.transport = transport
         self.maxHeaderSize = maxHeaderSize
+        self.now = now
         frames = Http2FrameReader(transport)
         decoder = HpackDecoder(maxHeaderListSize: maxHeaderSize)
     }
 
     /// A connection over the transport, its preface and settings sent and
     /// its reading task started: a response's header block, and its fields,
-    /// may have as many bytes as 'maxHeaderSize'.
-    static fn start(_ transport: Transport, maxHeaderSize: Int) async throws(HttpError) -> Http2ClientConnection {
-        let connection = Http2ClientConnection(transport, maxHeaderSize)
+    /// may have as many bytes as 'maxHeaderSize'. How long it is idle goes by
+    /// the clock given.
+    static fn start(_ transport: Transport, maxHeaderSize: Int, now: @escaping @Sendable () -> Duration) async throws(HttpError) -> Http2ClientConnection {
+        let connection = Http2ClientConnection(transport, maxHeaderSize, now)
+        connection.state.withLock { $0.idleSince = now() }
         var settings = Http2Settings()
         settings.enablePush = false
         settings.maxHeaderListSize = maxHeaderSize < 0x7FFFFFFF ? maxHeaderSize : 0x7FFFFFFF
@@ -177,6 +202,31 @@ final class Http2ClientConnection {
         }) {
             close()
         }
+    }
+
+    /// The connection closed if it has had no stream for as long as the
+    /// timeout, and none started on it then; else how long until it may have
+    /// been.
+    fn closeIfIdle(for timeout: Duration) -> Duration? {
+        let at = now()
+        let left = state.withLock { (all: inout Http2State) -> Duration? in
+            if !all.streams.isEmpty {
+                return timeout
+            }
+
+            if at - all.idleSince < timeout {
+                return timeout - (at - all.idleSince)
+            }
+
+            all.retired = true
+            return none
+        }
+
+        if left == none {
+            close()
+        }
+
+        return left
     }
 
     /// The connection ended: every stream fails, and the transport closes.
@@ -306,8 +356,7 @@ final class Http2ClientConnection {
         let live = state.withLock { all in
             let found = all.streams[streamId]
             if found != none {
-                all.streams[streamId] = none
-                all.wake()
+                all.forget(streamId, now)
             }
 
             return found
@@ -897,8 +946,7 @@ final class Http2ClientConnection {
                         let code = frame.errorCode
                         let stream = state.withLock { all in
                             let found = all.streams[frame.streamId]
-                            all.streams[frame.streamId] = none
-                            all.wake()
+                            all.forget(frame.streamId, now)
                             return found
                         }
 
@@ -978,8 +1026,7 @@ final class Http2ClientConnection {
             }
 
             if end {
-                all.streams[frame.streamId] = none
-                all.wake()
+                all.forget(frame.streamId, now)
             } else {
                 all.streams[frame.streamId] = found
             }
@@ -1057,8 +1104,7 @@ final class Http2ClientConnection {
 
             found.hasHeaders = true
             if end {
-                all.streams[streamId] = none
-                all.wake()
+                all.forget(streamId, now)
             } else {
                 all.streams[streamId] = found
                 // A body that waits for a window leaves it to a task aside.

@@ -337,6 +337,9 @@ struct OriginConnections {
             http1Count -= 1
         }
     }
+
+    /// Whether it has no connection, and nobody waits for one.
+    var isVacant: Bool => http1Count == 0 && http2 == none && http3 == none && waiting.waiting.isEmpty
 }
 
 /// What the tasks that use a pool share.
@@ -345,6 +348,12 @@ struct PoolState {
 
     /// How often every connection kept was closed.
     var closings: Int = 0
+
+    /// What closes the connections idle for too long, while there are any.
+    var sweeper: Task<()>? = none
+
+    /// Whether the pool's handler is gone, and nothing is kept any more.
+    var isOver: Bool = false
 }
 
 /// The connections a handler keeps, by origin: HTTP/1.1 ones idle between
@@ -360,12 +369,16 @@ final class ConnectionPool {
     let lifetime: Duration?
     let maxPerOrigin: Int
     let now: @Sendable () -> Duration
+    let sleep: @Sendable async (Duration) throws -> ()
 
-    init(idleTimeout: Duration, lifetime: Duration? = none, maxPerOrigin: Int = Int.max, now: @escaping @Sendable () -> Duration) {
+    init(
+        idleTimeout: Duration, lifetime: Duration?, maxPerOrigin: Int, now: @escaping @Sendable () -> Duration, sleep: @escaping @Sendable async (Duration) throws -> ()
+    ) {
         self.idleTimeout = idleTimeout
         self.lifetime = lifetime
         self.maxPerOrigin = maxPerOrigin
         self.now = now
+        self.sleep = sleep
     }
 
     /// Whether a connection made then has lived its lifetime by now.
@@ -375,6 +388,128 @@ final class ConnectionPool {
         }
 
         return false
+    }
+
+    /// How long a connection may be kept that has been idle since then and was
+    /// made then: nothing or less once it is to be closed.
+    fn timeLeft(idleSince: Duration, openedAt: Duration, _ at: Duration) -> Duration {
+        let idle = idleTimeout - (at - idleSince)
+        guard let most = lifetime else {
+            return idle
+        }
+
+        let life = most - (at - openedAt)
+        return life < idle ? life : idle
+    }
+
+    /// Has the connections idle for too long closed from now on, by a task
+    /// that goes on while any is kept. Called as one is.
+    fn startSweeping(_ all: inout PoolState) {
+        if all.isOver || all.sweeper != none {
+            return
+        }
+
+        let pool = self
+        all.sweeper = Task.detached {
+            var wait = pool.timeLeft(idleSince: .zero, openedAt: .zero, .zero)
+            while (try? await pool.sleep(wait)) != none {
+                guard let next = pool.sweep() else {
+                    return
+                }
+
+                wait = next
+            }
+        }
+    }
+
+    /// The connections closed that have been idle for too long or outlived
+    /// their lifetime, and the origins forgotten that have none left: how
+    /// long until this is to be done again, none where nothing is left.
+    /// Those due soon after others wait for the next time, so that many
+    /// origins are not gone over for each connection.
+    fn sweep() -> Duration? {
+        let at = now()
+        return state.withLock { all in
+            // Another's to do, if anyone's: every connection was closed.
+            if Task.isCancelled {
+                return none
+            }
+
+            var next = idleTimeout
+            var keys: String[] = []
+            for (key, _) in all.origins {
+                keys.append(key)
+            }
+
+            for key in keys {
+                var isVacant = false
+                all.origins.modify(key) { entry in
+                    let least = sweep(&entry, at)
+                    next = least < next ? least : next
+                    isVacant = entry.isVacant
+                }
+
+                if isVacant {
+                    all.origins.remove(key)
+                }
+            }
+
+            if all.origins.isEmpty {
+                all.sweeper = none
+                return none
+            }
+
+            let least = idleTimeout / 8 < .milliseconds(100) ? .milliseconds(100) : idleTimeout / 8
+            return next < least ? least : next
+        }
+    }
+
+    /// The origin's connections closed that are due: how long until the next
+    /// is, or may be.
+    fn sweep(_ entry: inout OriginConnections, _ at: Duration) -> Duration {
+        var next = idleTimeout
+        var kept: Http1ClientConnection[] = []
+        for connection in entry.idle {
+            let left = timeLeft(idleSince: connection.idleSince, openedAt: connection.openedAt, at)
+            if left <= .zero {
+                // Its place given up here: closing it takes no lock. None
+                // waits for it, as one is idle.
+                connection.pool = none
+                connection.close()
+                entry.http1Count -= 1
+            } else {
+                kept.append(connection)
+                next = left < next ? left : next
+            }
+        }
+
+        if kept.count < entry.idle.count {
+            entry.idle = kept
+        }
+
+        if let shared = entry.http2 {
+            if !shared.isUsable || hasOutlived(entry.http2OpenedAt, at) {
+                shared.retire()
+                entry.http2 = none
+            } else if let left = shared.closeIfIdle(for: idleTimeout) {
+                next = left < next ? left : next
+            } else {
+                entry.http2 = none
+            }
+        }
+
+        if let shared = entry.http3 {
+            if !shared.isUsable || hasOutlived(entry.http3OpenedAt, at) {
+                shared.retire()
+                entry.http3 = none
+            } else if let left = shared.closeIfIdle(for: idleTimeout) {
+                next = left < next ? left : next
+            } else {
+                entry.http3 = none
+            }
+        }
+
+        return next
     }
 
     /// Whether a connection that was idle may take a request: not for too
@@ -498,8 +633,21 @@ final class ConnectionPool {
     /// Room reserved, or a connection's, given up, to the request that has
     /// waited longest for one.
     fn release(_ key: String) {
-        _ = state.withLock { all in
-            all.origins.modify(key) { $0.giveUpRoom() }
+        state.withLock { all in
+            var isVacant = false
+            var isKnown = false
+            all.origins.modify(key) { entry in
+                entry.giveUpRoom()
+                isVacant = entry.isVacant
+                isKnown = entry.noHttp2 || entry.http3Port != none
+            }
+
+            if isVacant && !isKnown {
+                all.origins.remove(key)
+            } else if isVacant {
+                // What it said is forgotten with the next sweep.
+                startSweeping(&all)
+            }
         }
     }
 
@@ -573,6 +721,7 @@ final class ConnectionPool {
                 }
             }
 
+            startSweeping(&all)
             return true
         }
 
@@ -637,6 +786,7 @@ final class ConnectionPool {
             entry.http2 = unsafe { connection }
             entry.http2OpenedAt = now()
             all.origins[key] = entry
+            startSweeping(&all)
             return connection
         }
 
@@ -687,6 +837,7 @@ final class ConnectionPool {
                 entry.http3OpenedAt = now()
             }
 
+            startSweeping(&all)
             return old
         }
 
@@ -705,7 +856,10 @@ final class ConnectionPool {
     }
 
     fn markNoHttp2(_ key: String) {
-        state.withLock { all in all.origins[key, default: OriginConnections()].noHttp2 = true }
+        state.withLock { all in
+            all.origins[key, default: OriginConnections()].noHttp2 = true
+            startSweeping(&all)
+        }
     }
 
     fn knowsNoHttp2(_ key: String) -> Bool {
@@ -715,10 +869,14 @@ final class ConnectionPool {
     /// Every connection kept closed; those in use close as they end, and
     /// count against their origins until then. HTTP/2's and HTTP/3's, which
     /// requests share, close once those they have end, or at once, their
-    /// requests failing, where they are to be ended.
-    fn closeAll(ending: Bool = false) {
+    /// requests failing, where they are to be ended. Nothing is kept after,
+    /// where it is the pool's end.
+    fn closeAll(ending: Bool = false, isOver: Bool = false) {
         state.withLock { all in
             all.closings += 1
+            all.isOver = isOver
+            all.sweeper?.cancel()
+            all.sweeper = none
             var kept = Dictionary<String, OriginConnections>()
             for (key, entry) in all.origins {
                 for connection in entry.idle {

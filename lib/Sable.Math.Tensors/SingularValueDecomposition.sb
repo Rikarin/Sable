@@ -70,11 +70,21 @@ public struct SingularValueDecomposition<T: BinaryFloatingPoint> {
 /// angles to the float's precision: U (m x n, row-major), the singular
 /// values, and V (n x n, row-major), the columns in the order of the values.
 fn jacobiDecomposition<T: BinaryFloatingPoint>(_ elements: T[:], _ m: Int, _ n: Int, transposed: Bool) -> (T[], T[], T[]) {
-    // The columns, each contiguous: column j from j * m.
+    // The columns, each contiguous: column j from j * m. Of a matrix whose
+    // greatest element is far from 1 they are taken by a power of two, as
+    // sums of their products overflow or are lost otherwise; exact, but for
+    // elements too small to count beside the greatest.
+    var greatest = T.zero
+    for x in elements {
+        greatest = greatest.maximum(x.abs())
+    }
+
+    let power = greatest > T.zero && greatest.isFinite && greatest.exponent.abs() > T.exponentBias / 8 ? greatest.exponent : 0
     var columns = T[](repeating: T.zero, count: m * n)
     for i in 0..<m {
         for j in 0..<n {
-            columns[j * m + i] = transposed ? elements[j * m + i] : elements[i * n + j]
+            let x = transposed ? elements[j * m + i] : elements[i * n + j]
+            columns[j * m + i] = power == 0 ? x : x.scaled(byPowerOfTwo: -power)
         }
     }
 
@@ -152,16 +162,18 @@ fn jacobiDecomposition<T: BinaryFloatingPoint>(_ elements: T[:], _ m: Int, _ n: 
     var u = T[](repeating: T.zero, count: m * n)
     var values = T[](repeating: T.zero, count: n)
     var vectors = T[](repeating: T.zero, count: n * n)
-    var missing: Int[] = []
+    // The columns at or below this are, or may be, rounding errors: nothing
+    // says that they are at right angles.
+    let least = n == 0 ? T.zero : norms[order[0]] * T.rounding(wideValue: F64(m)) * T.epsilon
     for k in 0..<n {
         let j = order[k]
-        values[k] = norms[j]
+        values[k] = power == 0 ? norms[j] : norms[j].scaled(byPowerOfTwo: power)
         for i in 0..<n {
             vectors[i * n + k] = v[i * n + j]
         }
 
-        if norms[j] == T.zero {
-            missing.append(k)
+        if norms[j] <= least {
+            placeLeftVector(columns[(j * m)..<((j + 1) * m)], norms[j], &u, m, n, k)
             continue
         }
 
@@ -170,47 +182,73 @@ fn jacobiDecomposition<T: BinaryFloatingPoint>(_ elements: T[:], _ m: Int, _ n: 
         }
     }
 
-    // A zero singular value's left vector is any unit vector at right angles
-    // to the others: a unit vector of the standard basis made so.
-    var candidate = 0
-    for k in missing {
-        while candidate < m {
-            var w = T[](repeating: T.zero, count: m)
-            w[candidate] = T.one
-            candidate += 1
-            for _ in 0..<2 {
-                for other in 0..<n {
-                    if other == k || (missing.contains(other) && other > k) {
-                        continue
-                    }
+    return (u, values, vectors)
+}
 
-                    var dot = T.zero
-                    for i in 0..<m {
-                        dot = dot + u[i * n + other] * w[i]
-                    }
-
-                    for i in 0..<m {
-                        w[i] = w[i] - dot * u[i * n + other]
-                    }
-                }
+/// The left vector of a singular value too small to have one that is sure,
+/// into U's column k: at right angles to those before it, which are all it
+/// has to fit with, as the values come from the greatest down. Its own
+/// column's direction where that is one beside them; else that of the
+/// standard basis' vector that has most left without them, which is never
+/// nothing: of m vectors' squares, k are theirs.
+fn placeLeftVector<T: BinaryFloatingPoint>(_ column: T[:], _ norm: T, _ u: inout T[], _ m: Int, _ n: Int, _ k: Int) {
+    var w = column.toArray()
+    if norm == T.zero || !(leaveOut(&w, u, m, n, k) > constant(0.5) * norm) {
+        // How much of each has gone is the sum of the squares of its row.
+        var place = 0
+        var fewest = T.infinity
+        for i in 0..<m {
+            var gone = T.zero
+            for other in 0..<k {
+                gone = gone + u[i * n + other] * u[i * n + other]
             }
 
-            var length = T.zero
-            for i in 0..<m {
-                length = hypotenuse(length, w[i])
+            if gone < fewest {
+                fewest = gone
+                place = i
             }
+        }
 
-            if length > constant(0.5) {
-                for i in 0..<m {
-                    u[i * n + k] = w[i] / length
-                }
+        w = T[](repeating: T.zero, count: m)
+        w[place] = T.one
+        _ = leaveOut(&w, u, m, n, k)
+    }
 
-                break
-            }
+    // Again, of length 1: what was left had the rounding errors of the
+    // whole, which count more the less it was.
+    _ = leaveOut(&w, u, m, n, k)
+    _ = leaveOut(&w, u, m, n, k)
+    for i in 0..<m {
+        u[i * n + k] = w[i]
+    }
+}
+
+/// Takes from w what lies along U's first k columns, and makes what is left
+/// of length 1: the length it had.
+fn leaveOut<T: BinaryFloatingPoint>(_ w: inout T[], _ u: T[:], _ m: Int, _ n: Int, _ k: Int) -> T {
+    for other in 0..<k {
+        var dot = T.zero
+        for i in 0..<m {
+            dot = dot + u[i * n + other] * w[i]
+        }
+
+        for i in 0..<m {
+            w[i] = w[i] - dot * u[i * n + other]
         }
     }
 
-    return (u, values, vectors)
+    var length = T.zero
+    for i in 0..<m {
+        length = hypotenuse(length, w[i])
+    }
+
+    if length > T.zero {
+        for i in 0..<m {
+            w[i] = w[i] / length
+        }
+    }
+
+    return length
 }
 
 /// The transpose of a rows x columns row-major matrix.

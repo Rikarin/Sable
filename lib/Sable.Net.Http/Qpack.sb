@@ -68,8 +68,9 @@ fn qpackInteger(_ bytes: U8[:], _ at: inout Int, _ bits: Int) throws(HttpError) 
 /// A string whose length has a prefix of so many bits, the Huffman bit
 /// just above them: none, the index where it was, if the bytes end first.
 /// One of more bytes than 'most' is refused by its length, before they come:
-/// a byte Huffman-coded takes 30 bits at the most.
-fn qpackString(_ bytes: U8[:], _ at: inout Int, _ bits: Int, _ tree: Int[:], most: Int = Int.max) throws(HttpError) -> String? {
+/// a byte Huffman-coded takes 30 bits at the most. How many bytes the string
+/// is goes to 'size', as its text may have more (`HeaderEntry`).
+fn qpackString(_ bytes: U8[:], _ at: inout Int, _ bits: Int, _ tree: Int[:], _ size: inout Int, most: Int = Int.max) throws(HttpError) -> String? {
     var end = at
     if end >= bytes.count {
         return none
@@ -92,12 +93,15 @@ fn qpackString(_ bytes: U8[:], _ at: inout Int, _ bits: Int, _ tree: Int[:], mos
     at = end + length
     if huffman {
         do {
-            return .fromUtf8Lossy(try Hpack.huffmanDecode(raw, tree))
+            let decoded = try Hpack.huffmanDecode(raw, tree)
+            size = decoded.count
+            return .fromUtf8Lossy(decoded)
         } catch {
             throw qpackError("a Huffman-coded string is not one")
         }
     }
 
+    size = length
     return .fromUtf8Lossy(raw)
 }
 
@@ -138,8 +142,7 @@ fn qpackStaticIndex(_ name: String, _ value: String) -> (Int, Int) {
 /// inserted, each named by its absolute index, the oldest evicted to make
 /// room, each counted as its name's and value's bytes and 32.
 struct QpackTable: Sendable {
-    var names: String[] = []
-    var values: String[] = []
+    var entries: HeaderEntry[] = []
 
     /// The absolute index of the oldest entry kept.
     var dropped: Int = 0
@@ -149,11 +152,7 @@ struct QpackTable: Sendable {
     init() { }
 
     /// How many entries were ever inserted.
-    var inserted: Int => dropped + names.count
-
-    static fn entrySize(_ name: String, _ value: String) -> Int {
-        return name.utf8Count + value.utf8Count + 32
-    }
+    var inserted: Int => dropped + entries.count
 
     /// Whether the entry of the absolute index is kept.
     fn has(_ absolute: Int) -> Bool {
@@ -164,13 +163,11 @@ struct QpackTable: Sendable {
     /// most, none of the absolute index 'keep' or after: whether it does.
     mutating fn evict(to limit: Int, keeping keep: Int = Int.max) -> Bool {
         while size > limit {
-            if names.isEmpty || dropped >= keep {
+            if entries.isEmpty || dropped >= keep {
                 return false
             }
 
-            size -= QpackTable.entrySize(names[0], values[0])
-            names.remove(at: 0)
-            values.remove(at: 0)
+            size -= entries.remove(at: 0).size
             dropped += 1
         }
 
@@ -178,10 +175,14 @@ struct QpackTable: Sendable {
     }
 
     /// The entry added, as the newest, where there is room for it.
-    mutating fn insert(_ name: String, _ value: String) {
-        names.append(name)
-        values.append(value)
-        size += QpackTable.entrySize(name, value)
+    mutating fn insert(_ entry: HeaderEntry) {
+        size += entry.size
+        entries.append(entry)
+    }
+
+    /// The entry of the absolute index, which is kept.
+    fn entry(_ absolute: Int) -> HeaderEntry {
+        return entries[absolute - dropped]
     }
 
     /// The newest entry of the field, whole, below the absolute index, and
@@ -190,8 +191,8 @@ struct QpackTable: Sendable {
         var nameIndex = -1
         var i = (end < inserted ? end : inserted) - 1
         while i >= dropped {
-            if names[i - dropped] == name {
-                if values[i - dropped] == value {
+            if entries[i - dropped].field.name == name {
+                if entries[i - dropped].field.value == value {
                     return (i, nameIndex < 0 ? i : nameIndex)
                 }
 
@@ -354,7 +355,7 @@ public struct QpackEncoder: Sendable {
         var lines: U8[] = []
         var least = Int.max
         var largest = -1
-        var inserts: HttpField[] = []
+        var inserts: HeaderEntry[] = []
         for field in fields {
             let (whole, name) = qpackStaticIndex(field.name, field.value)
             if whole >= 0 {
@@ -374,8 +375,11 @@ public struct QpackEncoder: Sendable {
                 continue
             }
 
-            if !sensitive && dynamic && QpackTable.entrySize(field.name, field.value) * 4 <= table.capacity && table.find(field.name, field.value, below: .max).0 < 0 {
-                inserts.append(field)
+            if !sensitive && dynamic {
+                let entry = HeaderEntry(field)
+                if entry.size * 4 <= table.capacity && table.find(field.name, field.value, below: .max).0 < 0 {
+                    inserts.append(entry)
+                }
             }
 
             // What a proxy must not compress is marked so (the N bit).
@@ -410,8 +414,8 @@ public struct QpackEncoder: Sendable {
         }
 
         section.append(contentsOf: lines)
-        for field in inserts {
-            insert(field.name, field.value)
+        for entry in inserts {
+            insert(entry)
         }
 
         return section
@@ -420,27 +424,27 @@ public struct QpackEncoder: Sendable {
     /// The field inserted in the dynamic table, if room can be made for it
     /// with no entry evicted that the decoder may not have or a section
     /// outstanding refers to: an instruction of the encoder stream.
-    mutating fn insert(_ name: String, _ value: String) {
+    mutating fn insert(_ entry: HeaderEntry) {
         var keep = knownReceived
         for (_, _, least) in outstanding {
             keep = least < keep ? least : keep
         }
 
-        if !table.evict(to: table.capacity - QpackTable.entrySize(name, value), keeping: keep) {
+        if !table.evict(to: table.capacity - entry.size, keeping: keep) {
             return
         }
 
-        let (_, staticName) = qpackStaticIndex(name, value)
+        let (_, staticName) = qpackStaticIndex(entry.field.name, entry.field.value)
         if staticName >= 0 {
             // Insert with a name reference, of the static table.
             hpackAppendInteger(&instructions, staticName, bits: 6, first: 0xC0)
         } else {
             // Insert with a literal name.
-            qpackAppendString(&instructions, name, bits: 5, first: 0x40)
+            qpackAppendString(&instructions, entry.field.name, bits: 5, first: 0x40)
         }
 
-        qpackAppendString(&instructions, value, bits: 7, first: 0x00)
-        table.insert(name, value)
+        qpackAppendString(&instructions, entry.field.value, bits: 7, first: 0x00)
+        table.insert(entry)
     }
 }
 
@@ -507,9 +511,11 @@ public struct QpackDecoder: Sendable {
                 let room = table.capacity - 32
                 var name = ""
                 var value = ""
+                var nameBytes = 0
+                var valueBytes = 0
                 if (b & 0x80) != 0 {
                     // Insert with a name reference.
-                    guard let index = try qpackInteger(partial, &next, 6), let got = try qpackString(partial, &next, 7, tree, most: room) else {
+                    guard let index = try qpackInteger(partial, &next, 6), let got = try qpackString(partial, &next, 7, tree, &valueBytes, most: room) else {
                         break
                     }
 
@@ -519,20 +525,23 @@ public struct QpackDecoder: Sendable {
                         }
 
                         name = qpackStaticNames[index]
+                        nameBytes = name.utf8Count
                     } else {
                         let absolute = table.inserted - 1 - index
                         if !table.has(absolute) {
                             throw qpackError("an insert refers to entry \(absolute), which the table has not")
                         }
 
-                        name = table.names[absolute - table.dropped]
+                        let named = table.entry(absolute)
+                        name = named.field.name
+                        nameBytes = named.nameBytes
                     }
 
                     value = got
                 } else if (b & 0x40) != 0 {
                     // Insert with a literal name.
-                    guard let named = try qpackString(partial, &next, 5, tree, most: room),
-                        let got = try qpackString(partial, &next, 7, tree, most: room - named.utf8Count) else {
+                    guard let named = try qpackString(partial, &next, 5, tree, &nameBytes, most: room),
+                        let got = try qpackString(partial, &next, 7, tree, &valueBytes, most: room - nameBytes) else {
                         break
                     }
 
@@ -562,17 +571,21 @@ public struct QpackDecoder: Sendable {
                         throw qpackError("a duplicate of entry \(absolute), which the table has not")
                     }
 
-                    name = table.names[absolute - table.dropped]
-                    value = table.values[absolute - table.dropped]
+                    let copied = table.entry(absolute)
+                    name = copied.field.name
+                    value = copied.field.value
+                    nameBytes = copied.nameBytes
+                    valueBytes = copied.valueBytes
                 }
 
-                let size = QpackTable.entrySize(name, value)
+                let entry = HeaderEntry(HttpField(name, value), nameBytes: nameBytes, valueBytes: valueBytes)
+                let size = entry.size
                 if size > table.capacity {
                     throw qpackError("an entry of \(size) bytes in a table of \(table.capacity)")
                 }
 
                 _ = table.evict(to: table.capacity - size)
-                table.insert(name, value)
+                table.insert(entry)
                 at = next
             }
         } catch {
@@ -674,6 +687,8 @@ public struct QpackDecoder: Sendable {
             let b = section[at]
             var name = ""
             var value: String? = none
+            var nameBytes = 0
+            var valueBytes = 0
             var dynamic = true
             var whole = false
             var absolute = 0
@@ -685,6 +700,8 @@ public struct QpackDecoder: Sendable {
                     let entry = try staticEntry(index)
                     name = entry.0
                     value = entry.1
+                    nameBytes = entry.0.utf8Count
+                    valueBytes = entry.1.utf8Count
                     dynamic = false
                 } else {
                     absolute = base - 1 - index
@@ -694,13 +711,14 @@ public struct QpackDecoder: Sendable {
                 let index = try line(section, &at, 4)
                 if (b & 0x10) != 0 {
                     name = try staticEntry(index).0
+                    nameBytes = name.utf8Count
                     dynamic = false
                 } else {
                     absolute = base - 1 - index
                 }
             } else if (b & 0x20) != 0 {
                 // Literal field line with a literal name.
-                name = try text(section, &at, 3)
+                name = try text(section, &at, 3, &nameBytes)
                 dynamic = false
             } else if (b & 0x10) != 0 {
                 // Indexed field line with a post-base index.
@@ -717,18 +735,21 @@ public struct QpackDecoder: Sendable {
                 }
 
                 largest = absolute > largest ? absolute : largest
-                name = table.names[absolute - table.dropped]
+                let entry = table.entry(absolute)
+                name = entry.field.name
+                nameBytes = entry.nameBytes
                 if whole {
-                    value = table.values[absolute - table.dropped]
+                    value = entry.field.value
+                    valueBytes = entry.valueBytes
                 }
             }
 
             if value == none {
-                value = try text(section, &at, 7)
+                value = try text(section, &at, 7, &valueBytes)
             }
 
             fields.add(name, value!)
-            size += name.utf8Count + value!.utf8Count + 32
+            size += nameBytes + valueBytes + 32
             if size > maxFieldSectionSize {
                 throw .Http3(.excessiveLoad, "the header fields are longer than \(maxFieldSectionSize) bytes")
             }
@@ -763,8 +784,8 @@ public struct QpackDecoder: Sendable {
         return value
     }
 
-    fn text(_ section: U8[:], _ at: inout Int, _ bits: Int) throws(HttpError) -> String {
-        guard let value = try qpackString(section, &at, bits, tree) else {
+    fn text(_ section: U8[:], _ at: inout Int, _ bits: Int, _ size: inout Int) throws(HttpError) -> String {
+        guard let value = try qpackString(section, &at, bits, tree, &size) else {
             throw qpackError("a string is cut short")
         }
 

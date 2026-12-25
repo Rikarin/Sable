@@ -2024,3 +2024,50 @@ fn thePaddingOfABodyDoesNotShutItsStreamsWindow(_ frames: Int, _ data: Int) asyn
     listener.close()
     expect(await server.value)
 }
+
+// An entry of the decoder's table is as large as the bytes that were sent
+// (RFC 7541 §4.1), and not as the text they became, where each that is not
+// UTF-8 is U+FFFD: of 1 + 100 + 32 each, 30 fit in 4096, and the oldest is
+// there still. So does the name of one named by its index count.
+@test(arguments: [false, true])
+fn bytesThatAreNotUtf8AreCountedAsTheyWereSent(_ named: Bool) throws {
+    var decoder = HpackDecoder()
+    var value = U8[](repeating: 0x61, count: 100)
+    for i in 0..<10 {
+        value[i] = 0xE9
+    }
+
+    let odd: U8 = named ? 0xE9 : 0x62
+    for i in 0..<30 {
+        value[99] = U8(i)
+        var field: U8[] = i > 0 && named ? [0x40 | 62, 100] : [0x40, 1, odd, 100]
+        field.append(contentsOf: value)
+        _ = try decoder.decode(field)
+        expect(decoder.tableSize == (i + 1) * 133)
+    }
+
+    let oldest = try decoder.decode([0x80 | 91])
+    expect(oldest.count == 1 && oldest.fields[0].value.hasSuffix("a\0"))
+    // One more takes the oldest's place, on both ends.
+    var next: U8[] = [0x40, 1, 0x62, 100]
+    next.append(contentsOf: value)
+    _ = try decoder.decode(next)
+    expect(decoder.tableSize == 30 * 133)
+    // Huffman-coded, too.
+    var huffman = HpackDecoder()
+    let coded = Hpack.huffmanEncode(value)
+    var field = [0x40, 1, 0x62, U8(0x80 | coded.count)]
+    field.append(contentsOf: coded)
+    _ = try huffman.decode(field)
+    expect(huffman.tableSize == 133)
+}
+
+// The length of a list of fields is counted so too, and one within what this
+// end takes is taken.
+@test
+fn aListOfBytesThatAreNotUtf8IsAsLongAsItWasSent() throws {
+    var decoder = HpackDecoder(maxHeaderListSize: 133)
+    var field: U8[] = [0x00, 1, 0x62, 100]
+    field.append(repeating: 0xE9, count: 100)
+    expect(try decoder.decode(field).count == 1)
+}

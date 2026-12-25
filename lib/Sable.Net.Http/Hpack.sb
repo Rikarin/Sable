@@ -30,10 +30,34 @@ fn hpackAppendInteger(_ sink: inout U8[], _ value: Int, bits: Int, first: U8) {
     sink.append(U8(rest))
 }
 
+/// A field of a dynamic table, HPACK's or QPACK's, and how many bytes its
+/// name and its value were sent as: what both ends count it as (RFC 7541
+/// §4.1, RFC 9204 §3.2.1). Of bytes that are not UTF-8 its text here has more,
+/// as each such has become U+FFFD.
+struct HeaderEntry: Sendable {
+    let field: HttpField
+    let nameBytes: Int
+    let valueBytes: Int
+
+    init(_ field: HttpField, nameBytes: Int, valueBytes: Int) {
+        self.field = field
+        self.nameBytes = nameBytes
+        self.valueBytes = valueBytes
+    }
+
+    /// Of a field that is sent as its text is.
+    init(_ field: HttpField) {
+        self.init(field, nameBytes: field.name.utf8Count, valueBytes: field.value.utf8Count)
+    }
+
+    /// What the entry takes of the table.
+    var size: Int => nameBytes + valueBytes + 32
+}
+
 /// HPACK's dynamic table: the fields most recently added first, their
 /// sizes counted as §4.1 does.
 struct HpackTable {
-    var entries: HttpField[] = []
+    var entries: HeaderEntry[] = []
 
     /// Where the newest entry is, the table being a ring.
     var size: Int = 0
@@ -43,15 +67,11 @@ struct HpackTable {
         self.maxSize = maxSize
     }
 
-    static fn entrySize(_ field: HttpField) -> Int {
-        return field.name.utf8Count + field.value.utf8Count + 32
-    }
-
-    /// The field at the index, 1 the static table's first, 62 the newest
+    /// The entry at the index, 1 the static table's first, 62 the newest
     /// dynamic one.
-    fn field(_ index: Int) -> HttpField? {
+    fn entry(_ index: Int) -> HeaderEntry? {
         if index >= 1 && index <= 61 {
-            return HttpField(hpackStaticNames[index - 1], hpackStaticValues[index - 1])
+            return HeaderEntry(HttpField(hpackStaticNames[index - 1], hpackStaticValues[index - 1]))
         }
 
         let at = index - 62
@@ -62,9 +82,9 @@ struct HpackTable {
         return none
     }
 
-    mutating fn add(_ field: HttpField) {
-        size += HpackTable.entrySize(field)
-        entries.append(field)
+    mutating fn add(_ entry: HeaderEntry) {
+        size += entry.size
+        entries.append(entry)
         evict()
     }
 
@@ -76,7 +96,7 @@ struct HpackTable {
     mutating fn evict() {
         var drop = 0
         while size > maxSize && drop < entries.count {
-            size -= HpackTable.entrySize(entries[drop])
+            size -= entries[drop].size
             drop += 1
         }
 
@@ -283,9 +303,10 @@ public struct HpackEncoder {
         }
 
         for i in 0..<table.entries.count {
-            let entry = table.entries[table.entries.count - 1 - i]
-            if entry.name == field.name {
-                if entry.value == field.value {
+            // Looked at in place: a copy of each entry would retain its text.
+            let at = table.entries.count - 1 - i
+            if table.entries[at].field.name == field.name {
+                if table.entries[at].field.value == field.value {
                     hpackAppendInteger(&sink, 62 + i, bits: 7, first: 0x80)
                     return
                 }
@@ -297,7 +318,8 @@ public struct HpackEncoder {
         }
 
         let sensitive = field.name == "authorization" || field.name == "cookie" || field.name == "set-cookie" || field.name == "proxy-authorization"
-        let indexed = !sensitive && HpackTable.entrySize(field) <= table.maxSize / 2
+        let entry = HeaderEntry(field)
+        let indexed = !sensitive && entry.size <= table.maxSize / 2
         if sensitive {
             hpackAppendInteger(&sink, nameIndex, bits: 4, first: 0x10)
         } else if indexed {
@@ -312,7 +334,7 @@ public struct HpackEncoder {
 
         appendString(&sink, field.value.utf8Bytes())
         if indexed {
-            table.add(field)
+            table.add(entry)
         }
     }
 
@@ -374,12 +396,12 @@ public struct HpackDecoder {
             let b = block[at]
             if (b & 0x80) != 0 {
                 let index = try integer(block, &at, 7)
-                guard let field = table.field(index) else {
+                guard let entry = table.entry(index) else {
                     throw hpackError("index \(index) is not in the table")
                 }
 
-                fields.add(field.name, field.value)
-                listSize += HpackTable.entrySize(field)
+                fields.add(entry.field.name, entry.field.value)
+                listSize += entry.size
                 sawField = true
             } else if (b & 0xE0) == 0x20 {
                 if sawField {
@@ -396,24 +418,27 @@ public struct HpackDecoder {
                 let indexing = (b & 0xC0) == 0x40
                 let index = try integer(block, &at, indexing ? 6 : 4)
                 var name = ""
+                var nameBytes = 0
                 if index == 0 {
-                    name = try string(block, &at)
+                    name = try string(block, &at, &nameBytes)
                 } else {
-                    guard let field = table.field(index) else {
+                    guard let named = table.entry(index) else {
                         throw hpackError("index \(index) is not in the table")
                     }
 
-                    name = field.name
+                    name = named.field.name
+                    nameBytes = named.nameBytes
                 }
 
-                let value = try string(block, &at)
-                let field = HttpField(name, value)
+                var valueBytes = 0
+                let value = try string(block, &at, &valueBytes)
+                let entry = HeaderEntry(HttpField(name, value), nameBytes: nameBytes, valueBytes: valueBytes)
                 if indexing {
-                    table.add(field)
+                    table.add(entry)
                 }
 
                 fields.add(name, value)
-                listSize += HpackTable.entrySize(field)
+                listSize += entry.size
                 sawField = true
             }
 
@@ -455,7 +480,9 @@ public struct HpackDecoder {
         }
     }
 
-    fn string(_ block: U8[:], _ at: inout Int) throws(HttpError) -> String {
+    /// The string as text, and how many bytes it is, which the text may have
+    /// more of (`HeaderEntry`).
+    fn string(_ block: U8[:], _ at: inout Int, _ bytes: inout Int) throws(HttpError) -> String {
         if at >= block.count {
             throw hpackError("a string is cut short")
         }
@@ -469,9 +496,12 @@ public struct HpackDecoder {
         let raw = block[at..<at + length]
         at += length
         if huffman {
-            return .fromUtf8Lossy(try Hpack.huffmanDecode(raw, tree))
+            let decoded = try Hpack.huffmanDecode(raw, tree)
+            bytes = decoded.count
+            return .fromUtf8Lossy(decoded)
         }
 
+        bytes = length
         return .fromUtf8Lossy(raw)
     }
 }

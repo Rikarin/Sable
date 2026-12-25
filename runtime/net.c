@@ -627,11 +627,13 @@ int64_t sable_net_send_file(int64_t handle, int64_t file, int64_t offset, int64_
     return net_result(sent) < 0 ? 0 : sent;
 }
 
-// A listening socket the process was given open, as systemd's socket
-// activation gives one, watched from now on: its handle; or 0, with
-// net_error saying why (NET_ERROR_INVALID: not a listening stream socket).
-int64_t sable_net_adopt(int64_t descriptor) {
-    return net_open(socket_adopt(descriptor), REACTOR_READABLE | REACTOR_WRITABLE);
+// A socket the process was given open, as systemd's socket activation gives
+// one, watched from now on: its handle; or 0, with net_error saying why
+// (NET_ERROR_INVALID: not one of the kind, and left as it was). 'given' is
+// the descriptor, and in the bits above its 32 the kind (NET_ADOPT_): 0, a
+// TCP listener, is the descriptor alone.
+int64_t sable_net_adopt(int64_t given) {
+    return net_open(socket_adopt((int)(given & 0x7FFFFFFF), (int)(given >> 32)), REACTOR_READABLE | REACTOR_WRITABLE);
 }
 
 // No more written: the other end reads to its end. Or no more read.

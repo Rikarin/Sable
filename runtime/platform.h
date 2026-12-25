@@ -812,11 +812,13 @@ static bool file_close(PlatformFile file, FileError *error);
 // IO_WOULD_BLOCK, IO_FAILED — NET_ERROR_UNSUPPORTED where the system has
 // no such call, or takes no such file or socket, and the caller copies.
 static int64_t socket_send_file(PlatformSocket socket, PlatformFile file, int64_t offset, int64_t count);
-// A listening stream socket the process was given open (systemd's socket
-// activation, from descriptor 3), nonblocking and closed on exec from now
-// on; IO_FAILED with NET_ERROR_INVALID if it is not one,
-// NET_ERROR_UNSUPPORTED where sockets are not handed down so.
-static PlatformSocket socket_adopt(int64_t descriptor);
+// A socket the process was given open (systemd's socket activation, from
+// descriptor 3), nonblocking and closed on exec from now on: a listener of
+// IP or of a Unix domain socket, or a datagram socket of either. IO_FAILED
+// with NET_ERROR_INVALID if it is not one of the kind, and it is left as it
+// was; NET_ERROR_UNSUPPORTED where sockets are not handed down so.
+enum { NET_ADOPT_TCP = 0, NET_ADOPT_UDP = 1, NET_ADOPT_UNIX = 2, NET_ADOPT_UNIX_DATAGRAM = 3 };
+static PlatformSocket socket_adopt(int descriptor, int kind);
 // A descriptor of the C library's closed, or made another of; -1 for failure.
 static bool descriptor_close(int descriptor, FileError *error);
 static int descriptor_duplicate(int descriptor, FileError *error);

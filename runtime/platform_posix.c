@@ -2401,10 +2401,10 @@ static int64_t socket_send_file(PlatformSocket socket, PlatformFile file, int64_
 #endif
 }
 
-// Whether a stream socket listens. macOS does not answer SO_ACCEPTCONN
-// (ENOPROTOOPT): there, one with a port of its own and no peer is taken as
-// listening, which a socket handed down to listen on is.
-static bool socket_listens(int fd) {
+// Whether a stream socket, whose own name is given, listens. macOS does not
+// answer SO_ACCEPTCONN (ENOPROTOOPT): there, one with a name of its own and
+// no peer is taken as listening, which a socket handed down to listen on is.
+static bool socket_listens(int fd, const PlatformAddress *local) {
     int listening = 0;
     socklen_t size = sizeof listening;
     if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &size) == 0) {
@@ -2415,29 +2415,36 @@ static bool socket_listens(int fd) {
         return false;
     }
 
-    struct sockaddr_storage local;
     struct sockaddr_storage peer;
-    socklen_t localSize = sizeof local;
     socklen_t peerSize = sizeof peer;
-    if (getsockname(fd, (struct sockaddr *)&local, &localSize) != 0
-        || getpeername(fd, (struct sockaddr *)&peer, &peerSize) == 0 || errno != ENOTCONN) {
+    if (getpeername(fd, (struct sockaddr *)&peer, &peerSize) == 0 || errno != ENOTCONN) {
         return false;
     }
 
-    if (local.ss_family == AF_INET) {
-        return ((struct sockaddr_in *)&local)->sin_port != 0;
-    }
-
-    return local.ss_family == AF_INET6 && ((struct sockaddr_in6 *)&local)->sin6_port != 0;
+    return local->family == NET_UNIX ? local->path_length > 0 : local->port != 0;
 }
 
-static PlatformSocket socket_adopt(int64_t descriptor) {
-    int fd = (int)descriptor;
+static PlatformSocket socket_adopt(int fd, int kind) {
+    bool datagrams = kind == NET_ADOPT_UDP || kind == NET_ADOPT_UNIX_DATAGRAM;
+    bool local = kind == NET_ADOPT_UNIX || kind == NET_ADOPT_UNIX_DATAGRAM;
     int type = 0;
     socklen_t typeSize = sizeof type;
-    if (fd < 0 || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &typeSize) != 0 || type != SOCK_STREAM || !socket_listens(fd)) {
+    PlatformAddress address;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &typeSize) != 0 || type != (datagrams ? SOCK_DGRAM : SOCK_STREAM)
+        || !socket_name(fd, false, &address) || address.family == NET_NONE || (address.family == NET_UNIX) != local
+        || (!datagrams && !socket_listens(fd, &address))) {
         return socket_fail_as(NET_ERROR_INVALID);
     }
+
+#if defined(SO_PROTOCOL)
+    // A ping's socket is of datagrams too, and not UDP's.
+    int protocol = 0;
+    socklen_t protocolSize = sizeof protocol;
+    if (kind == NET_ADOPT_UDP && getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &protocol, &protocolSize) == 0
+        && (protocol == IPPROTO_ICMP || protocol == IPPROTO_ICMPV6)) {
+        return socket_fail_as(NET_ERROR_INVALID);
+    }
+#endif
 
     if (!socket_prepare(fd)) {
         return socket_fail();

@@ -1334,8 +1334,9 @@ static int64_t socket_send_file(PlatformSocket socket, PlatformFile file, int64_
     return socket_unsupported();
 }
 
-static PlatformSocket socket_adopt(int64_t descriptor) {
+static PlatformSocket socket_adopt(int descriptor, int kind) {
     (void)descriptor;
+    (void)kind;
     return socket_unsupported();
 }
 

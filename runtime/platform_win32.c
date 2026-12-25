@@ -1434,9 +1434,10 @@ static int64_t socket_send_file(PlatformSocket socket, PlatformFile file, int64_
     return socket_fail_as(NET_ERROR_UNSUPPORTED);
 }
 
-// Windows hands no listening socket down by descriptor.
-static PlatformSocket socket_adopt(int64_t descriptor) {
+// Windows hands no socket down by descriptor.
+static PlatformSocket socket_adopt(int descriptor, int kind) {
     (void)descriptor;
+    (void)kind;
     return socket_fail_as(NET_ERROR_UNSUPPORTED);
 }
 

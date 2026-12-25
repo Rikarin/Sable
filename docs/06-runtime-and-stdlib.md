@@ -5671,8 +5671,11 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   sendfile on Linux and macOS, the bytes read and written where the system
   has none (Windows, WASI) and over TLS, HTTP/2 and HTTP/3. An endpoint of a
   descriptor (`ServerEndpoint(descriptor:)`, `systemdSockets()` from
-  `LISTEN_FDS`) adopts a listening socket systemd opened
-  (`TcpListener.adopting`); Windows and WASI hand none down so.
+  `LISTEN_FDS`, or those of a name from `LISTEN_FDNAMES`) adopts a listening
+  socket systemd opened, TCP's or a Unix one (`TcpListener.adopting`,
+  `UnixListener.adopting`; `UdpSocket` and `UnixDatagramSocket` have the same
+  for a service's own). Each leaves a socket of another kind open; Windows
+  and WASI hand none down so.
 - **Conformance.** h2spec and HTTP/1.1 suites are programs of their own that
   are not run here; the tests send their cases frame by frame and byte by
   byte. `benchmarks/library/web-server` is TechEmpower's plaintext and JSON

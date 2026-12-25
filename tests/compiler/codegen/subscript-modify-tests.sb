@@ -951,3 +951,122 @@ fn main() {
     for i in 0..<200_000 { o?.d["k"]?.append(i) }
     print(o!.d["k"]!.count)
 }
+//=== every-kind-of-call-changes-a-subscripts-value-where-it-is
+//@ agree: interpret
+// Whatever is called: a closure, a function value and a method of another
+// value read it out and set it back (#3206). So does one that may reach
+// what holds it: a closure that captured it, a method of an object.
+module Test
+
+struct Box {
+    var held: Int[] = []
+
+    subscript(i: Int) -> Int[] {
+        get {
+            print("  get")
+            return held
+        }
+        set {
+            print("  set")
+            held = newValue
+        }
+        modify {
+            print("  modify")
+            return &held
+        }
+    }
+}
+
+fn push(_ t: inout Int[]) { t.append(1) }
+
+struct Pusher {
+    let by: Int
+    fn push(_ t: inout Int[]) { t.append(by) }
+}
+
+protocol Pushes { fn push(_ t: inout Int[]) }
+extension Pusher: Pushes { }
+
+// With no 'modify', which an object's cannot lend (S3067).
+struct Plain {
+    var held: Int[] = []
+
+    subscript(i: Int) -> Int[] {
+        get { return held }
+        set { held = newValue }
+    }
+}
+
+final class Keeper {
+    var box = Plain()
+    fn add(_ t: inout Int[]) { t.append(4) }
+    fn addOwn() { add(&box[0]) }
+}
+
+fn through(_ b: inout Box, _ body: (inout Int[]) -> Void) {
+    body(&b[0])
+}
+
+fn generic<T>(_ d: inout [Int: T[]], _ x: T, _ body: (inout T[], T) -> Void) {
+    body(&d[0, default: []], x)
+}
+
+@main
+fn main() {
+    var b = Box()
+    print("function")
+    push(&b[0])
+    print("method")
+    Pusher(by: 2).push(&b[0])
+    print("closure")
+    let f: (inout Int[]) -> Void = { t in t.append(3) }
+    f(&b[0])
+    print("function value")
+    let g = push
+    g(&b[0])
+    print("local function")
+    fn local(_ t: inout Int[]) { t.append(5) }
+    local(&b[0])
+    print("closure parameter")
+    through(&b) { t in t.append(6) }
+    print("witness")
+    let any: any Pushes = Pusher(by: 7)
+    any.push(&b[0])
+    print("field of an object")
+    let keeper = Keeper()
+    keeper.addOwn()
+    print("\(b.held) \(keeper.box.held)")
+
+    var c = Box()
+    print("captured")
+    let reads: (inout Int[]) -> Void = { t in t.append(c.held.count) }
+    reads(&c[0])
+    print("\(c.held)")
+
+    var d: [Int: Int[]] = [:]
+    generic(&d, 8) { t, x in t.append(x) }
+    generic(&d, 9) { t, x in t.append(x) }
+    print("\(d[0]!)")
+}
+//=== a-closure-appends-to-a-dictionarys-arrays-where-they-are
+//@ run: run -O2
+// An array copied for each append made filling a dictionary quadratic (#3206).
+module Test
+
+fn fill(_ n: Int, _ body: (inout Int[], Int) -> Void) -> Int {
+    var d: [Int: Int[]] = [:]
+    let before = Runtime.allocationCount()
+    for i in 0..<n {
+        body(&d[i % 4, default: []], i)
+    }
+
+    let made = Runtime.allocationCount() - before
+    print("\(d[3]!.count)")
+    return made
+}
+
+@main
+fn main() {
+    let made = fill(4000) { t, x in t.append(x) }
+    print(made < 100 ? "in place" : "\(made) allocations")
+}

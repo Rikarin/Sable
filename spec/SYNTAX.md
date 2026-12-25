@@ -1885,7 +1885,12 @@ object and the indices are those found first. Only an argument passed by
 reference, or a closure, which runs inside the call, is not evaluated
 ahead: where one could reach the receiver — it names it, or it is `self`,
 an object's or a global's and the argument does more than read a local —
-the value is read out by `get` and stored back by `set` instead. `modify`
+the value is read out by `get` and stored back by `set` instead. A method's
+receiver counts as an argument. What is called may reach the place too,
+without naming it: a closure or a local function that captures, or a method
+of an object, a protocol's value or a type parameter's, is lent the place
+through `modify` only where that is part of a local or an `inout` parameter
+no closure captured; of any other it is `get` and `set`. `modify`
 is a word only in a subscript's accessors; a property, a protocol's
 subscript and a static one have none (S3669).
 

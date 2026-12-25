@@ -1822,7 +1822,7 @@ Sable.Net.Grpc      gRPC's client over HTTP/2: GrpcChannel (an address
                     GrpcLoadBalancing (PickFirst, RoundRobin); the
                     reflection service's messages (GrpcReflection) and the
                     descriptors of gRPC's own files. Not yet: hedging,
-                    xDS, a client of reflection
+                    xDS, calls to a service known by reflection alone
 Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     QuicConnection with QuicStream (an AsyncReader and an
                     AsyncWriter; streams both ways or one, side by side,
@@ -1943,7 +1943,13 @@ Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
                     its ProtoMessageDescriptor and a ProtoRegistry, read as
                     protobuf's runtimes read (last value wins, messages
                     merged, packed or not, unknown fields kept) and written
-                    canonically; ProtoJson, the JSON mapping with the
+                    canonically; ProtoRegistry.add(descriptorSet:) and
+                    add(_:) of ProtoFileDescriptors, the types of a
+                    compiled schema (`protoc --descriptor_set_out`, a gRPC
+                    server's reflection) made as the program runs, with
+                    their defaults, presence and packing, ProtoError.Schema
+                    where a file is not one protoc would write; ProtoJson,
+                    the JSON mapping with the
                     well-known types (Any, Timestamp, Duration, FieldMask,
                     Struct, Value, ListValue, the wrappers, Empty; an Any's
                     type from the registry given, or the outermost

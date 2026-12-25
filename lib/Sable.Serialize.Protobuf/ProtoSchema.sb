@@ -1,0 +1,757 @@
+module Sable.Serialize.Protobuf
+
+import Sable.Collections
+import Sable.Text
+
+// The types of a `.proto` file as protoc describes it (descriptor.proto's
+// FileDescriptorProto): what a program that has only the bytes makes
+// messages of. The bytes may be anyone's: whatever is wrong with them is an
+// error, and a type made here is one that a message can be read by.
+
+extension ProtoRegistry {
+    /// Adds the types of the file, its messages with their maps' entries and
+    /// its enums, nested ones too: `add(_:)` of the one file.
+    public mutating fn add(_ file: ProtoFileDescriptor) throws(ProtoError) {
+        try add([file])
+    }
+
+    /// Adds the types of the files, as a gRPC server's reflection answers
+    /// with them, in any order. Each file that one of them imports is among
+    /// them, is there already, or is one of protobuf's own; one that is there
+    /// already is not read again. Presence, packing and closed enums are as
+    /// each file's syntax or edition and its features say. The well-known
+    /// types stay the library's, and an extension's value an unknown field.
+    ///
+    /// `ProtoError.Schema` names the file that is not one protoc would write,
+    /// or that has a type which is there already; nothing is added then.
+    ///
+    /// ```sable
+    /// // syntax = "proto3"; package demo; message M { int32 a = 1; }
+    /// let file = ProtoFileDescriptor([
+    ///     0x0A, 0x07, 0x61, 0x2E, 0x70, 0x72, 0x6F, 0x74, 0x6F, 0x12, 0x04, 0x64, 0x65, 0x6D, 0x6F, 0x22, 0x0E,
+    ///     0x0A, 0x01, 0x4D, 0x12, 0x09, 0x0A, 0x01, 0x61, 0x18, 0x01, 0x20, 0x01, 0x28, 0x05,
+    ///     0x62, 0x06, 0x70, 0x72, 0x6F, 0x74, 0x6F, 0x33,
+    /// ])
+    /// var registry = ProtoRegistry()
+    /// try! registry.add([file])
+    /// assert(registry.messageNames == ["demo.M"])
+    /// let message = try! ProtoMessage.parse([0x08, 0x2A], as: registry.message("demo.M")!, registry: registry)
+    /// assert(try! ProtoJson.write(message) == "{\"a\":42}")
+    /// ```
+    public mutating fn add(_ files: ProtoFileDescriptor[]) throws(ProtoError) {
+        // Those not there yet, by their names, each after those it imports.
+        var added: ProtoFileDescriptor[] = []
+        var places: [String: Int] = [:]
+        for file in files {
+            if let known = types.files[file.name] ?? places[file.name].map({ added[$0].bytes }) {
+                if known != file.bytes {
+                    throw .Schema(file: file.name, reason: "another file of the name is there already")
+                }
+
+                continue
+            }
+
+            places[file.name] = added.count
+            added.append(file)
+        }
+
+        var waiting = Int[](repeating: 0, count: added.count)
+        var importers = Int[][](repeating: [], count: added.count)
+        for i in 0..<added.count {
+            for name in added[i].dependencies {
+                if let place = places[name] {
+                    waiting[i] += 1
+                    importers[place].append(i)
+                } else if types.files[name] == none && !protoOwnFiles.contains(name) && !(added[i].weakDependencies.contains(name)) {
+                    throw .Schema(file: added[i].name, reason: "it imports '\(name)', which is not there")
+                }
+            }
+        }
+
+        var ready = (0..<added.count).filter { waiting[$0] == 0 }
+        var reader = ProtoSchemaReader(types)
+        var next = 0
+        while next < ready.count {
+            let place = ready[next]
+            next += 1
+            try reader.read(added[place])
+            for importer in importers[place] {
+                waiting[importer] -= 1
+                if waiting[importer] == 0 {
+                    ready.append(importer)
+                }
+            }
+        }
+
+        if let place = waiting.firstIndex(where: { $0 > 0 }) {
+            throw .Schema(file: added[place].name, reason: "it imports itself, through others or not")
+        }
+
+        types = ProtoRegistryTypes(reader.knownMessages, reader.knownEnums, reader.files)
+    }
+
+    /// Adds the files of a FileDescriptorSet, which `protoc
+    /// --include_imports --descriptor_set_out` writes, as `add(_:)` does.
+    ///
+    /// ```sable
+    /// var registry = ProtoRegistry()
+    /// // One file, "e": syntax = "proto3"; package demo; enum E { A = 0; }
+    /// try! registry.add(descriptorSet: [
+    ///     0x0A, 0x1D, 0x0A, 0x01, 0x65, 0x12, 0x04, 0x64, 0x65, 0x6D, 0x6F, 0x2A, 0x0A, 0x0A, 0x01, 0x45,
+    ///     0x12, 0x05, 0x0A, 0x01, 0x41, 0x10, 0x00, 0x62, 0x06, 0x70, 0x72, 0x6F, 0x74, 0x6F, 0x33,
+    /// ])
+    /// assert(registry.enumNames == ["demo.E"])
+    /// ```
+    public mutating fn add(descriptorSet bytes: U8[]) throws(ProtoError) {
+        var files: ProtoFileDescriptor[] = []
+        var reader = ProtoReader(bytes)
+        while let tag = try reader.next() {
+            if tag.field == 1 && tag.wire == .LengthDelimited {
+                files.append(ProtoFileDescriptor(try reader.readBytes()))
+            } else {
+                try reader.skip()
+            }
+        }
+
+        try add(files)
+    }
+
+    /// The full names of the messages added, the entries of their maps among
+    /// them, in the order they were; not the library's well-known types.
+    public var messageNames: String[] => types.messages.map { $0.0 }.toArray()
+
+    /// The full names of the enums added, in the order they were.
+    public var enumNames: String[] => types.enums.map { $0.0 }.toArray()
+}
+
+// The files whose types the library has, and that of the options.
+let protoOwnFiles: Set<String> = Set([
+    "google/protobuf/any.proto", "google/protobuf/descriptor.proto", "google/protobuf/duration.proto", "google/protobuf/empty.proto",
+    "google/protobuf/field_mask.proto", "google/protobuf/struct.proto", "google/protobuf/timestamp.proto", "google/protobuf/wrappers.proto",
+])
+
+// The features that say how a field is written, as FeatureSet numbers their
+// values; 0 is what is not given.
+struct ProtoFeatureValues {
+    // 1 EXPLICIT, 2 IMPLICIT, 3 LEGACY_REQUIRED.
+    var presence: Int = 0
+
+    // 1 OPEN, 2 CLOSED.
+    var enumType: Int = 0
+
+    // 1 PACKED, 2 EXPANDED.
+    var repeated: Int = 0
+
+    // 1 LENGTH_PREFIXED, 2 DELIMITED.
+    var encoding: Int = 0
+
+    /// Those a FeatureSet gives, in the place of these.
+    mutating fn merge(_ reader: inout ProtoReader) throws(ProtoError) {
+        while let tag = try reader.next() {
+            if tag.wire != .Varint || tag.field > 5 || tag.field == 4 {
+                try reader.skip()
+                continue
+            }
+
+            let value = Int(try reader.readEnum())
+            match tag.field {
+                case 1 => presence = value
+                case 2 => enumType = value
+                case 3 => repeated = value
+                case _ => encoding = value
+            }
+        }
+    }
+}
+
+// What the options of a declaration say.
+struct ProtoOptionValues {
+    var features: ProtoFeatureValues
+    var isPacked: Bool? = none
+    var isMapEntry: Bool = false
+
+    /// Reads them: the features are the field of that number, `flag` that of
+    /// `packed` or `map_entry`, 0 where there is neither.
+    mutating fn read(_ reader: inout ProtoReader, features number: Int, flag: Int = 0) throws(ProtoError) {
+        while let tag = try reader.next() {
+            if tag.field == number && tag.wire == .LengthDelimited {
+                var inner = try reader.readMessage()
+                try features.merge(&inner)
+            } else if tag.field == flag && tag.wire == .Varint {
+                let value = try reader.readBool()
+                isPacked = value
+                isMapEntry = value
+            } else {
+                try reader.skip()
+            }
+        }
+    }
+}
+
+// A field as its FieldDescriptorProto has it.
+struct ProtoFieldValues {
+    var name: String = ""
+    var number: Int = 0
+    var label: Int = 1
+    var type: Int = 0
+    var typeName: String = ""
+    var fallback: U8[]? = none
+    var oneof: Int? = none
+    var json: String = ""
+    var isOptional: Bool = false
+    var options: ProtoOptionValues
+}
+
+// A message as its DescriptorProto has it, its fields still to be given
+// their types.
+struct ProtoMessageValues {
+    var fullName: String
+    var fields: ProtoFieldValues[] = []
+    var oneofs: String[] = []
+    var isMapEntry: Bool = false
+}
+
+// Reads the types of one file after another, each by those of the files
+// before it.
+struct ProtoSchemaReader {
+    var knownMessages: [String: ProtoMessageDescriptor]
+    var knownEnums: [String: ProtoEnumDescriptor]
+    var files: [String: U8[]]
+
+    // The file's: its name; 2, 3, or 0 for an edition; and its messages, by
+    // their names whether each is a map's entries.
+    var name: String = ""
+    var syntax: Int = 2
+    var messages: ProtoMessageValues[] = []
+    var isEntry: [String: Bool] = [:]
+
+    init(_ types: ProtoRegistryTypes) {
+        knownMessages = types.messages
+        knownEnums = types.enums
+        files = types.files
+    }
+
+    fn fault(_ reason: String) -> ProtoError {
+        return .Schema(file: name, reason: reason)
+    }
+
+    mutating fn read(_ file: ProtoFileDescriptor) throws(ProtoError) {
+        name = file.name
+        syntax = 2
+        messages = []
+        isEntry = [:]
+        try readFile(file.bytes)
+        if name.isEmpty {
+            throw fault("the file has no name")
+        }
+
+        let given = messages
+        for message in given {
+            // The library's own stay: what reads and writes their JSON
+            // knows their fields.
+            let type = try makeMessage(message)
+            if protoWellKnownMessages[message.fullName] == none {
+                knownMessages[message.fullName] = type
+            }
+        }
+
+        files[name] = file.bytes
+    }
+
+    // ---- Declarations --------------------------------------------------------
+
+    mutating fn readFile(_ bytes: U8[]) throws(ProtoError) {
+        var package = ""
+        var features = ProtoFeatureValues()
+        var syntaxName = ""
+        var edition = 0
+        var declared: (isEnum: Bool, body: ProtoReader)[] = []
+        var options: ProtoReader[] = []
+        var reader = ProtoReader(bytes)
+        while let tag = try reader.next() {
+            if tag.field == 14 && tag.wire == .Varint {
+                edition = Int(try reader.readEnum())
+            } else if tag.wire != .LengthDelimited {
+                try reader.skip()
+            } else if tag.field == 2 {
+                package = try reader.readString()
+            } else if tag.field == 12 {
+                syntaxName = try reader.readString()
+            } else if tag.field == 4 || tag.field == 5 {
+                declared.append((isEnum: tag.field == 5, body: try reader.readMessage()))
+            } else if tag.field == 8 {
+                options.append(try reader.readMessage())
+            } else {
+                try reader.skip()
+            }
+        }
+
+        if !package.isEmpty {
+            for part in package.split(".") {
+                try checkName(part, "the package '\(package)'")
+            }
+        }
+
+        match syntaxName {
+            case ""       => features = ProtoFeatureValues(presence: 1, enumType: 2, repeated: 2, encoding: 1)
+            case "proto2" => features = ProtoFeatureValues(presence: 1, enumType: 2, repeated: 2, encoding: 1)
+            case "proto3" => {
+                syntax = 3
+                features = ProtoFeatureValues(presence: 2, enumType: 1, repeated: 1, encoding: 1)
+            }
+            case "editions" => {
+                if edition != 1000 && edition != 1001 {
+                    throw fault("its edition, number \(edition), is not 2023 or 2024")
+                }
+
+                syntax = 0
+                features = ProtoFeatureValues(presence: 1, enumType: 1, repeated: 1, encoding: 1)
+            }
+            case _ => throw fault("its syntax is '\(syntaxName)'")
+        }
+
+        var given = ProtoOptionValues(features: features)
+        for i in 0..<options.count {
+            var inner = options[i]
+            try given.read(&inner, features: 50)
+        }
+
+        if syntax == 0 {
+            features = given.features
+        }
+
+        for (isEnum, body) in declared {
+            var inner = body
+            if isEnum {
+                try readEnum(&inner, package, features)
+            } else {
+                try readMessage(&inner, package, features)
+            }
+        }
+    }
+
+    // A name as protobuf has them: letters, digits and underscores.
+    fn checkName(_ name: String, _ of: String) throws(ProtoError) {
+        var isFirst = true
+        for b in name.utf8 {
+            let isLetter = (b | 0x20) >= 0x61 && (b | 0x20) <= 0x7A || b == 0x5F
+            if !isLetter && (isFirst || b < 0x30 || b > 0x39) {
+                throw fault("\(of) is not a name")
+            }
+
+            isFirst = false
+        }
+
+        if isFirst {
+            throw fault("\(of) has no name")
+        }
+    }
+
+    // A type's full name, declared once.
+    mutating fn declare(_ name: String, in scope: String) throws(ProtoError) -> String {
+        try checkName(name, "a type '\(name)' of '\(scope)'")
+        let full = scope.isEmpty ? name : scope + "." + name
+        if isEntry[full] != none || knownMessages[full] != none || knownEnums[full] != none {
+            throw fault("the type '\(full)' is there already")
+        }
+
+        return full
+    }
+
+    mutating fn readEnum(_ reader: inout ProtoReader, _ scope: String, _ around: ProtoFeatureValues) throws(ProtoError) {
+        var name = ""
+        var values: ProtoEnumValue[] = []
+        var options = ProtoOptionValues(features: around)
+        while let tag = try reader.next() {
+            if tag.field == 1 && tag.wire == .LengthDelimited {
+                name = try reader.readString()
+            } else if tag.field == 2 && tag.wire == .LengthDelimited {
+                var inner = try reader.readMessage()
+                var value = ProtoEnumValue(name: "", number: 0)
+                while let part = try inner.next() {
+                    if part.field == 1 && part.wire == .LengthDelimited {
+                        value.name = try inner.readString()
+                    } else if part.field == 2 && part.wire == .Varint {
+                        value.number = Int(try inner.readInt32())
+                    } else {
+                        try inner.skip()
+                    }
+                }
+
+                try checkName(value.name, "a value of the enum '\(name)'")
+                values.append(value)
+            } else if tag.field == 3 && tag.wire == .LengthDelimited {
+                var inner = try reader.readMessage()
+                try options.read(&inner, features: 7)
+            } else {
+                try reader.skip()
+            }
+        }
+
+        let full = try declare(name, in: scope)
+        if values.isEmpty {
+            throw fault("the enum '\(full)' has no values")
+        }
+
+        let isClosed = (syntax == 0 ? options.features : around).enumType == 2
+        if full != "google.protobuf.NullValue" {
+            knownEnums[full] = ProtoEnumDescriptor(full, values: values, isClosed: isClosed)
+        }
+    }
+
+    mutating fn readMessage(_ reader: inout ProtoReader, _ scope: String, _ around: ProtoFeatureValues) throws(ProtoError) {
+        var name = ""
+        var fields: ProtoReader[] = []
+        var oneofs: ProtoReader[] = []
+        var inner: (isEnum: Bool, body: ProtoReader)[] = []
+        var options = ProtoOptionValues(features: around)
+        while let tag = try reader.next() {
+            if tag.wire != .LengthDelimited {
+                try reader.skip()
+                continue
+            }
+
+            match tag.field {
+                case 1 => name = try reader.readString()
+                case 2 => fields.append(try reader.readMessage())
+                case 3 => inner.append((isEnum: false, body: try reader.readMessage()))
+                case 4 => inner.append((isEnum: true, body: try reader.readMessage()))
+                case 7 => {
+                    var body = try reader.readMessage()
+                    try options.read(&body, features: 12, flag: 7)
+                }
+                case 8 => oneofs.append(try reader.readMessage())
+                case _ => try reader.skip()
+            }
+        }
+
+        let full = try declare(name, in: scope)
+        let features = syntax == 0 ? options.features : around
+        var message = ProtoMessageValues(fullName: full, isMapEntry: options.isMapEntry)
+        var oneofFeatures: ProtoFeatureValues[] = []
+        for i in 0..<oneofs.count {
+            var body = oneofs[i]
+            var oneof = ""
+            var given = ProtoOptionValues(features: features)
+            while let tag = try body.next() {
+                if tag.field == 1 && tag.wire == .LengthDelimited {
+                    oneof = try body.readString()
+                } else if tag.field == 2 && tag.wire == .LengthDelimited {
+                    var held = try body.readMessage()
+                    try given.read(&held, features: 1)
+                } else {
+                    try body.skip()
+                }
+            }
+
+            try checkName(oneof, "a oneof of '\(full)'")
+            message.oneofs.append(oneof)
+            oneofFeatures.append(syntax == 0 ? given.features : features)
+        }
+
+        for i in 0..<fields.count {
+            // The oneof a field is in is known once it is read, and its
+            // features are around the field's.
+            var body = fields[i]
+            var field = try readField(&body, full, features)
+            if let oneof = field.oneof {
+                if oneof < 0 || oneof >= oneofs.count {
+                    throw fault("the field '\(full).\(field.name)' is in a oneof there is not")
+                }
+
+                if syntax == 0 {
+                    body = fields[i]
+                    field = try readField(&body, full, oneofFeatures[oneof])
+                }
+            }
+
+            message.fields.append(field)
+        }
+
+        isEntry[full] = message.isMapEntry
+        messages.append(message)
+        for (isEnum, held) in inner {
+            var body = held
+            if isEnum {
+                try readEnum(&body, full, features)
+            } else {
+                try readMessage(&body, full, features)
+            }
+        }
+    }
+
+    fn readField(_ reader: inout ProtoReader, _ message: String, _ around: ProtoFeatureValues) throws(ProtoError) -> ProtoFieldValues {
+        var field = ProtoFieldValues(options: ProtoOptionValues(features: around))
+        while let tag = try reader.next() {
+            if tag.wire == .Varint {
+                match tag.field {
+                    case 3  => field.number = Int(try reader.readInt32())
+                    case 4  => field.label = Int(try reader.readEnum())
+                    case 5  => field.type = Int(try reader.readEnum())
+                    case 9  => field.oneof = Int(try reader.readInt32())
+                    case 17 => field.isOptional = try reader.readBool()
+                    case _  => try reader.skip()
+                }
+            } else if tag.wire == .LengthDelimited {
+                match tag.field {
+                    case 1 => field.name = try reader.readString()
+                    case 6 => field.typeName = try reader.readString()
+                    case 7 => field.fallback = try reader.readBytes()
+                    case 8 => {
+                        var inner = try reader.readMessage()
+                        try field.options.read(&inner, features: 21, flag: 2)
+                    }
+                    case 10 => field.json = try reader.readString()
+                    case _  => try reader.skip()
+                }
+            } else {
+                try reader.skip()
+            }
+        }
+
+        try checkName(field.name, "a field of '\(message)'")
+        if syntax != 0 {
+            field.options.features = around
+        }
+
+        return field
+    }
+
+    // ---- Types ---------------------------------------------------------------
+
+    fn makeMessage(_ message: ProtoMessageValues) throws(ProtoError) -> ProtoMessageDescriptor {
+        var fields: ProtoField[] = []
+        fields.reserveCapacity(message.fields.count)
+        var numbers = Set<Int>()
+        var names = Set<String>()
+        for given in message.fields {
+            let field = try makeField(given, message)
+            if !numbers.insert(field.number) || !names.insert(field.name) {
+                throw fault("'\(message.fullName)' has two fields of the name '\(field.name)' or the number \(field.number)")
+            }
+
+            fields.append(field)
+        }
+
+        if message.isMapEntry {
+            // What a map field is read by: the key, then the value.
+            if fields.count == 2 && fields[0].number == 2 {
+                fields.reverse()
+            }
+
+            let isMap = fields.count == 2 && fields[0].number == 1 && fields[1].number == 2 && !fields[0].isRepeated && !fields[1].isRepeated
+                && fields[0].type != .Double && fields[0].type != .Float && fields[0].type != .Bytes && fields[0].type != .Enum
+                && fields[0].type != .Message && fields[0].type != .Group && fields[1].type != .Group
+            if !isMap {
+                throw fault("'\(message.fullName)' is not a map's entries")
+            }
+        }
+
+        return ProtoMessageDescriptor(message.fullName, fields: fields, isMapEntry: message.isMapEntry)
+    }
+
+    fn makeField(_ given: ProtoFieldValues, _ message: ProtoMessageValues) throws(ProtoError) -> ProtoField {
+        let what = "the field '\(message.fullName).\(given.name)'"
+        if given.number < 1 || given.number > 536870911 {
+            throw fault("\(what) has the number \(given.number)")
+        }
+
+        if given.label < 1 || given.label > 3 {
+            throw fault("\(what) has no label")
+        }
+
+        var typeName = ""
+        var found: (isEnum: Bool, isEntry: Bool)? = none
+        if !given.typeName.isEmpty {
+            (typeName, found) = find(given.typeName, message.fullName)
+        }
+
+        // A type alone names an enum or a message, which one the name says.
+        let number = given.type == 0 && found != none ? (found!.isEnum ? 14 : 11) : given.type
+        guard var type = protoDescribedType(number) else {
+            throw fault("\(what) has no type")
+        }
+
+        let holdsMessage = type == .Message || type == .Group
+        let features = given.options.features
+        if holdsMessage || type == .Enum {
+            guard let found = found, found.isEnum == (type == .Enum) else {
+                throw fault("\(what) is of the type '\(given.typeName)', which is not \(type == .Enum ? "an enum" : "a message") there is")
+            }
+
+            if found.isEntry && (given.label != 3 || type != .Message) {
+                throw fault("\(what) is of a map's entries, and not a map")
+            }
+
+            if type == .Message && features.encoding == 2 && !found.isEntry && !message.isMapEntry {
+                type = .Group
+            }
+        }
+
+        var field = ProtoField(number: given.number, name: given.name, type: type, typeName: holdsMessage || type == .Enum ? typeName : "", json: given.json)
+        field.isRepeated = given.label == 3
+        field.isPacked = field.isRepeated && type.isPackable && (given.options.isPacked ?? (features.repeated == 1))
+        if let oneof = given.oneof, !given.isOptional {
+            if field.isRepeated {
+                throw fault("\(what) is repeated, and in a oneof")
+            }
+
+            field.oneof = message.oneofs[oneof]
+        } else if !field.isRepeated && !holdsMessage && !message.isMapEntry {
+            field.isOptional = given.isOptional || features.presence != 2
+        }
+
+        if let text = given.fallback {
+            guard !field.isRepeated, let value = fallback(text, field) else {
+                throw fault("\(what) has a default that is not of its type")
+            }
+
+            field.defaultValue = value
+        }
+
+        return field
+    }
+
+    // The type of the name, its full one, and what it is; one that does not
+    // begin with a dot is looked for in the scope and in those around it.
+    fn find(_ name: String, _ scope: String) -> (String, (isEnum: Bool, isEntry: Bool)?) {
+        if name.hasPrefix(".") {
+            let full = protoBareName(name)
+            return (full, kind(full))
+        }
+
+        var around = scope
+        while true {
+            let full = around.isEmpty ? name : around + "." + name
+            if let found = kind(full) {
+                return (full, found)
+            }
+
+            if around.isEmpty {
+                return (name, none)
+            }
+
+            around = around.lastIndex(of: '.').map({ around[..<$0].toString() }) ?? ""
+        }
+    }
+
+    fn kind(_ full: String) -> (isEnum: Bool, isEntry: Bool)? {
+        if full == "google.protobuf.NullValue" {
+            return (isEnum: true, isEntry: false)
+        }
+
+        if let type = protoWellKnownMessages[full] ?? knownMessages[full] {
+            return (isEnum: false, isEntry: type.isMapEntry)
+        }
+
+        if let isEntry = isEntry[full] {
+            return (isEnum: false, isEntry: isEntry)
+        }
+
+        return knownEnums[full] == none ? none : (isEnum: true, isEntry: false)
+    }
+
+    // The default that descriptor.proto's `default_value` says: a number in
+    // decimal, `inf` or `nan`, an enum's value by its name, bytes with C's
+    // escapes; none if it is not one of the field's type.
+    fn fallback(_ bytes: U8[], _ field: ProtoField) -> ProtoValue? {
+        let text = String.fromUtf8Lossy(bytes)
+        var value: ProtoValue? = none
+        match field.type {
+            case .Message => return none
+            case .Group   => return none
+            case .String  => return .Text(value: text)
+            case .Bytes   => value = protoUnescaped(bytes).map({ .Bytes(value: $0) })
+            case .Bool    => value = text == "true" || text == "false" ? .Bool(value: text == "true") : none
+            case .Enum    => value = enumeration(field.typeName)?.number(of: text).map({ .Signed(value: $0) })
+            case .Double  => value = (try? F64.parse(text)).map({ .Float(value: $0) })
+            case .Float   => value = (try? F64.parse(text)).map({ .Float(value: F64(F32($0))) })
+            case _        => value = field.type.isUnsigned ? (try? U64.parse(text)).map({ .Unsigned(value: $0) }) : (try? Int.parse(text)).map({ .Signed(value: $0) })
+        }
+
+        return value.filter { protoRefusal(of: $0, for: field) == none }
+    }
+
+    fn enumeration(_ full: String) -> ProtoEnumDescriptor? {
+        if full == "google.protobuf.NullValue" {
+            return ProtoNullValue.protoDescriptor
+        }
+
+        return knownEnums[full]
+    }
+}
+
+// The type of FieldDescriptorProto.Type's number.
+fn protoDescribedType(_ number: Int) -> ProtoFieldType? {
+    return match number {
+        case 1  => .Double
+        case 2  => .Float
+        case 3  => .Int64
+        case 4  => .UInt64
+        case 5  => .Int32
+        case 6  => .Fixed64
+        case 7  => .Fixed32
+        case 8  => .Bool
+        case 9  => .String
+        case 10 => .Group
+        case 11 => .Message
+        case 12 => .Bytes
+        case 13 => .UInt32
+        case 14 => .Enum
+        case 15 => .SFixed32
+        case 16 => .SFixed64
+        case 17 => .SInt32
+        case 18 => .SInt64
+        case _  => none
+    }
+}
+
+// The bytes a C string's escapes stand for, as protoc writes those of a
+// default; none if one of them is not an escape.
+fn protoUnescaped(_ text: U8[]) -> U8[]? {
+    var made: U8[] = []
+    var i = 0
+    while i < text.count {
+        let b = text[i]
+        i += 1
+        if b != 0x5C {
+            made.append(b)
+            continue
+        }
+
+        if i >= text.count {
+            return none
+        }
+
+        let escape = text[i]
+        if escape >= 0x30 && escape <= 0x37 {
+            var code = 0
+            var digits = 0
+            while digits < 3 && i < text.count && text[i] >= 0x30 && text[i] <= 0x37 {
+                code = code * 8 + Int(text[i] - 0x30)
+                digits += 1
+                i += 1
+            }
+
+            if code > 255 {
+                return none
+            }
+
+            made.append(U8(code))
+            continue
+        }
+
+        i += 1
+        match escape {
+            case 0x6E => made.append(0x0A)
+            case 0x72 => made.append(0x0D)
+            case 0x74 => made.append(0x09)
+            case 0x22 => made.append(escape)
+            case 0x27 => made.append(escape)
+            case 0x5C => made.append(escape)
+            case _    => return none
+        }
+    }
+
+    return made
+}

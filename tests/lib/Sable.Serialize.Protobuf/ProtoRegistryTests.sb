@@ -1,0 +1,331 @@
+module ProtoRegistryTests
+
+import Sable.Serialize.Protobuf
+import Sable.Testing
+import Sable.Text
+
+// A registry made of what protoc says a `.proto` file declares: its types
+// read and write what protoc's own do, and bytes that are not such a file's
+// are an error.
+
+// What protoc 35.1 makes with `--include_imports --descriptor_set_out` of
+// the three files below, and of google/protobuf/timestamp.proto.
+//
+//     edition = "2023";
+//     package shared;
+//     option features.field_presence = IMPLICIT;
+//     enum Shade { option features.enum_type = CLOSED; SHADE_DARK = 3; SHADE_PALE = 5; }
+//     message Money { string currency = 1; int64 units = 2; int32 set = 3 [features.field_presence = EXPLICIT]; }
+//     message Tree { repeated Tree leaves = 1 [features.message_encoding = DELIMITED]; repeated int32 spread = 2 [features.repeated_field_encoding = EXPANDED]; }
+//
+//     syntax = "proto2";
+//     package test.old;
+//     import "other.proto";
+//     import "google/protobuf/timestamp.proto";
+//     message Old {
+//       required int32 count = 1 [default = 50];
+//       optional string text = 2 [default = "h\303\251i"];
+//       optional bytes data = 3 [default = "\000A\n\"\377"];
+//       optional Tone tone = 4 [default = HIGH];
+//       optional double ratio = 5 [default = -inf];
+//       optional float tenth = 6 [default = 0.1];
+//       optional uint64 most = 7 [default = 18446744073709551615];
+//       optional bool yes = 8 [default = true];
+//       optional shared.Shade shade = 9;
+//       optional sint64 low = 10 [default = -9223372036854775808];
+//       repeated int32 spread = 11;
+//       repeated int32 packed = 12 [packed = true];
+//       optional group Part = 13 { optional int32 x = 1; }
+//       optional google.protobuf.Timestamp at = 14;
+//       enum Tone { LOW = 1; HIGH = 7; }
+//     }
+//
+//     syntax = "proto3";
+//     package test.fresh;
+//     import "old.proto";
+//     import "other.proto";
+//     message All {
+//       double a = 1; float b = 2; int64 c = 3; uint64 d = 4; int32 e = 5; fixed64 f = 6; fixed32 g = 7; bool h = 8;
+//       string i = 9; Inner j = 10; bytes k = 11; uint32 l = 12; Kind m = 13; sfixed32 n = 14; sfixed64 o = 15; sint32 p = 16; sint64 q = 17;
+//       repeated int32 many = 18; repeated string names = 19; repeated Inner inners = 20;
+//       map<string, shared.Money> prices = 21; map<int32, Kind> kinds = 22;
+//       oneof pick { string text = 23; Inner inner = 24; int32 number = 25; }
+//       optional int32 maybe = 26;
+//       test.old.Old old = 27; shared.Tree tree = 28;
+//       int32 renamed_one = 29 [json_name = "other"];
+//       message Inner { int32 x = 1; Deep deep = 2; message Deep { string y = 1; } enum Side { LEFT = 0; } Side side = 3; }
+//       enum Kind { NONE = 0; SOME = 1; BELOW = -1; }
+//     }
+let schemaSet: String = """
+    CoACCgtvdGhlci5wcm90bxIGc2hhcmVkIlIKBU1vbmV5EhoKCGN1cnJlbmN5GAEgASgJUghjdXJyZW5jeRIUCgV1bml0cxgCIAEoA1IFdW5p\
+    dHMSFwoDc2V0GAMgASgFQgWqAQIIAVIDc2V0IlIKBFRyZWUSKwoGbGVhdmVzGAEgAygLMgwuc2hhcmVkLlRyZWVCBaoBAigCUgZsZWF2ZXMS\
+    HQoGc3ByZWFkGAIgAygFQgWqAQIYAlIGc3ByZWFkKi0KBVNoYWRlEg4KClNIQURFX0RBUksQAxIOCgpTSEFERV9QQUxFEAUaBDoCEAJCBZID\
+    AggCYghlZGl0aW9uc3DoBwr/AQofZ29vZ2xlL3Byb3RvYnVmL3RpbWVzdGFtcC5wcm90bxIPZ29vZ2xlLnByb3RvYnVmIjsKCVRpbWVzdGFt\
+    cBIYCgdzZWNvbmRzGAEgASgDUgdzZWNvbmRzEhQKBW5hbm9zGAIgASgFUgVuYW5vc0KFAQoTY29tLmdvb2dsZS5wcm90b2J1ZkIOVGltZXN0\
+    YW1wUHJvdG9QAVoyZ29vZ2xlLmdvbGFuZy5vcmcvcHJvdG9idWYvdHlwZXMva25vd24vdGltZXN0YW1wcGL4AQGiAgNHUEKqAh5Hb29nbGUu\
+    UHJvdG9idWYuV2VsbEtub3duVHlwZXNiBnByb3RvMwrPBAoJb2xkLnByb3RvEgh0ZXN0Lm9sZBoLb3RoZXIucHJvdG8aH2dvb2dsZS9wcm90\
+    b2J1Zi90aW1lc3RhbXAucHJvdG8iiQQKA09sZBIYCgVjb3VudBgBIAIoBToCNTBSBWNvdW50EhgKBHRleHQYAiABKAk6BGjDqWlSBHRleHQS\
+    IQoEZGF0YRgDIAEoDDoNXDAwMEFcblwiXDM3N1IEZGF0YRIsCgR0b25lGAQgASgOMhIudGVzdC5vbGQuT2xkLlRvbmU6BEhJR0hSBHRvbmUS\
+    GgoFcmF0aW8YBSABKAE6BC1pbmZSBXJhdGlvEhkKBXRlbnRoGAYgASgCOgMwLjFSBXRlbnRoEigKBG1vc3QYByABKAQ6FDE4NDQ2NzQ0MDcz\
+    NzA5NTUxNjE1UgRtb3N0EhYKA3llcxgIIAEoCDoEdHJ1ZVIDeWVzEiMKBXNoYWRlGAkgASgOMg0uc2hhcmVkLlNoYWRlUgVzaGFkZRImCgNs\
+    b3cYCiABKBI6FC05MjIzMzcyMDM2ODU0Nzc1ODA4UgNsb3cSFgoGc3ByZWFkGAsgAygFUgZzcHJlYWQSGgoGcGFja2VkGAwgAygFQgIQAVIG\
+    cGFja2VkEiYKBHBhcnQYDSABKAoyEi50ZXN0Lm9sZC5PbGQuUGFydFIEcGFydBIqCgJhdBgOIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1l\
+    c3RhbXBSAmF0GhQKBFBhcnQSDAoBeBgBIAEoBVIBeCIZCgRUb25lEgcKA0xPVxABEggKBEhJR0gQBwrvCAoJbmV3LnByb3RvEgp0ZXN0LmZy\
+    ZXNoGglvbGQucHJvdG8aC290aGVyLnByb3RvIrUICgNBbGwSDAoBYRgBIAEoAVIBYRIMCgFiGAIgASgCUgFiEgwKAWMYAyABKANSAWMSDAoB\
+    ZBgEIAEoBFIBZBIMCgFlGAUgASgFUgFlEgwKAWYYBiABKAZSAWYSDAoBZxgHIAEoB1IBZxIMCgFoGAggASgIUgFoEgwKAWkYCSABKAlSAWkS\
+    IwoBahgKIAEoCzIVLnRlc3QuZnJlc2guQWxsLklubmVyUgFqEgwKAWsYCyABKAxSAWsSDAoBbBgMIAEoDVIBbBIiCgFtGA0gASgOMhQudGVz\
+    dC5mcmVzaC5BbGwuS2luZFIBbRIMCgFuGA4gASgPUgFuEgwKAW8YDyABKBBSAW8SDAoBcBgQIAEoEVIBcBIMCgFxGBEgASgSUgFxEhIKBG1h\
+    bnkYEiADKAVSBG1hbnkSFAoFbmFtZXMYEyADKAlSBW5hbWVzEi0KBmlubmVycxgUIAMoCzIVLnRlc3QuZnJlc2guQWxsLklubmVyUgZpbm5l\
+    cnMSMwoGcHJpY2VzGBUgAygLMhsudGVzdC5mcmVzaC5BbGwuUHJpY2VzRW50cnlSBnByaWNlcxIwCgVraW5kcxgWIAMoCzIaLnRlc3QuZnJl\
+    c2guQWxsLktpbmRzRW50cnlSBWtpbmRzEhQKBHRleHQYFyABKAlIAFIEdGV4dBItCgVpbm5lchgYIAEoCzIVLnRlc3QuZnJlc2guQWxsLklu\
+    bmVySABSBWlubmVyEhgKBm51bWJlchgZIAEoBUgAUgZudW1iZXISGQoFbWF5YmUYGiABKAVIAVIFbWF5YmWIAQESHwoDb2xkGBsgASgLMg0u\
+    dGVzdC5vbGQuT2xkUgNvbGQSIAoEdHJlZRgcIAEoCzIMLnNoYXJlZC5UcmVlUgR0cmVlEhoKC3JlbmFtZWRfb25lGB0gASgFUgVvdGhlchpI\
+    CgtQcmljZXNFbnRyeRIQCgNrZXkYASABKAlSA2tleRIjCgV2YWx1ZRgCIAEoCzINLnNoYXJlZC5Nb25leVIFdmFsdWU6AjgBGk4KCktpbmRz\
+    RW50cnkSEAoDa2V5GAEgASgFUgNrZXkSKgoFdmFsdWUYAiABKA4yFC50ZXN0LmZyZXNoLkFsbC5LaW5kUgV2YWx1ZToCOAEanQEKBUlubmVy\
+    EgwKAXgYASABKAVSAXgSLgoEZGVlcBgCIAEoCzIaLnRlc3QuZnJlc2guQWxsLklubmVyLkRlZXBSBGRlZXASLgoEc2lkZRgDIAEoDjIaLnRl\
+    c3QuZnJlc2guQWxsLklubmVyLlNpZGVSBHNpZGUaFAoERGVlcBIMCgF5GAEgASgJUgF5IhAKBFNpZGUSCAoETEVGVBAAIi4KBEtpbmQSCAoE\
+    Tk9ORRAAEggKBFNPTUUQARISCgVCRUxPVxD///////////8BQgYKBHBpY2tCCAoGX21heWJlYgZwcm90bzM=
+    """
+
+// A test.fresh.All with each of its fields, as Python's protobuf writes it,
+// and its JSON.
+let schemaMessage: String = """
+    CQAAAAAAAPg/FQAAgD4Y/f//////////ASD///////////8BKPv//////////wExBgAAAAAAAAA9BwAAAEABSgLDqVIHCAQSAwoBZFoCAP9g\
+    /////w9o////////////AXXy////efH/////////gAEfiAEhkgENAf///////////wGsApoBAWGaAQCiAQIIAaIBAKoBCgoCZXUSBBAFGACy\
+    AQ0I/v//////////ARAByAEA0AEA2gEWCAAgAUgFWAFYAmICAQJrCAlscgIIAeIBBgsQARACDOgBHQ==
+    """
+let schemaJson: String = #"""
+    {"a":1.5,"b":0.25,"c":"-3","d":"18446744073709551615","e":-5,"f":"6","g":7,"h":true,"i":"é","j":{"x":4,
+    "deep":{"y":"d"}},"k":"AP8=","l":4294967295,"m":"BELOW","n":-14,"o":"-15","p":-16,"q":"-17","many":[1,-1,
+    300],"names":["a",""],"inners":[{"x":1},{}],"prices":{"eu":{"units":"5","set":0}},"kinds":{"-2":"SOME"},
+    "number":0,"maybe":0,"old":{"count":0,"tone":"LOW","shade":"SHADE_PALE","spread":[1,2],"packed":[1,2],
+    "part":{"x":9},"at":"1970-01-01T00:00:01Z"},"tree":{"leaves":[{"spread":[1,2]}]},"other":29}
+    """#
+
+fn schemaRegistry() throws -> ProtoRegistry {
+    var registry = ProtoRegistry()
+    try registry.add(descriptorSet: try Base64.decode(schemaSet))
+    return registry
+}
+
+@test
+fn aDescriptorSetsTypesReadAndWriteWhatProtocsDo() throws {
+    let registry = try schemaRegistry()
+    let bytes = try Base64.decode(schemaMessage)
+    let type = require(registry.message("test.fresh.All"))
+    let message = try ProtoMessage.parse(bytes, as: type, registry: registry)
+    expect(message.serialize() == bytes)
+    let json = try ProtoJson.read(schemaJson, as: type, registry: registry)
+    expect(json.serialize() == bytes)
+    expect(try ProtoJson.read(try ProtoJson.write(message), as: type, registry: registry).serialize() == bytes)
+    expect(message.value("prices").entries[0].value.message!.value("units").int == 5)
+    expect(message.whichOneof("pick") == "number")
+    expect(message.value("j").message!.value("deep").message!.value("y").text == "d")
+    expect(try ProtoJson.write(message).contains("\"other\":29"))
+}
+
+@test
+fn aDescriptorSetsNamesAreListed() throws {
+    let registry = try schemaRegistry()
+    expect(registry.messageNames.sorted() == [
+        "shared.Money", "shared.Tree", "test.fresh.All", "test.fresh.All.Inner", "test.fresh.All.Inner.Deep",
+        "test.fresh.All.KindsEntry", "test.fresh.All.PricesEntry", "test.old.Old", "test.old.Old.Part",
+    ])
+    expect(registry.enumNames.sorted() == ["shared.Shade", "test.fresh.All.Inner.Side", "test.fresh.All.Kind", "test.old.Old.Tone"])
+    expect(registry.enumeration("shared.Shade")!.isClosed && registry.enumeration("test.old.Old.Tone")!.isClosed)
+    expect(!registry.enumeration("test.fresh.All.Kind")!.isClosed)
+    expect(ProtoRegistry().messageNames.isEmpty && ProtoRegistry().enumNames.isEmpty)
+}
+
+@test
+fn aFieldNotSetIsTheDefaultItsFileGives() throws {
+    let registry = try schemaRegistry()
+    let old = ProtoMessage(registry.message("test.old.Old")!, registry: registry)
+    expect(old.value("count").int == 50 && old.value("text").text == "h\u{E9}i")
+    expect(old.value("data").bytes == [0, 0x41, 10, 0x22, 0xFF])
+    expect(old.value("tone").int == 7 && old.value("ratio").float == -F64.infinity)
+    expect(old.value("tenth").float == F64(0.1 as F32) && old.value("most").uint == U64.max)
+    expect(old.value("yes").bool && old.value("low").int == Int.min)
+    // One without: its enum's first value.
+    expect(old.value("shade").int == 3)
+    expect(!old.has("count") && !old.has("yes") && old.serialize().isEmpty)
+    old.set("count", .Signed(value: 0))
+    expect(old.has("count") && old.serialize() == [8, 0])
+}
+
+@test
+fn presenceAndPackingAreThoseOfTheFilesSyntaxAndFeatures() throws {
+    let registry = try schemaRegistry()
+    let money = registry.message("shared.Money")!
+    expect(!money.field(named: "units")!.hasPresence && money.field(named: "set")!.hasPresence)
+    let tree = registry.message("shared.Tree")!
+    expect(tree.field(named: "leaves")!.type == .Group && !tree.field(named: "spread")!.isPacked)
+    let old = registry.message("test.old.Old")!
+    expect(!old.field(named: "spread")!.isPacked && old.field(named: "packed")!.isPacked && old.field(named: "text")!.hasPresence)
+    let all = registry.message("test.fresh.All")!
+    expect(all.field(named: "many")!.isPacked && !all.field(named: "e")!.hasPresence && all.field(named: "maybe")!.isOptional)
+    expect(all.field(named: "maybe")!.oneof == none && all.field(named: "number")!.oneof == "pick")
+}
+
+// ---- What is refused --------------------------------------------------------
+
+fn part(_ field: Int, _ write: (inout ProtoWriter) -> Void) -> U8[] {
+    var inner = ProtoWriter()
+    write(&inner)
+    var writer = ProtoWriter()
+    writer.writeBytes(field, inner.bytes)
+    return writer.bytes
+}
+
+fn joined(_ parts: U8[][]) -> U8[] {
+    return parts.flatMap { $0 }.toArray()
+}
+
+fn schemaField(_ name: String, _ number: I32, type: I32 = 5, label: I32 = 1, typeName: String = "", fallback: String? = none, oneof: I32? = none) -> U8[] {
+    return part(2) { writer in
+        writer.writeString(1, name)
+        writer.writeInt32(3, number)
+        writer.writeInt32(4, label)
+        writer.writeInt32(5, type)
+        if !typeName.isEmpty {
+            writer.writeString(6, typeName)
+        }
+
+        if let fallback = fallback {
+            writer.writeString(7, fallback)
+        }
+
+        if let oneof = oneof {
+            writer.writeInt32(9, oneof)
+        }
+    }
+}
+
+fn schemaType(_ name: String, _ inner: U8[]) -> U8[] {
+    return part(4) { writer in
+        writer.writeString(1, name)
+        writer.writeRaw(inner)
+    }
+}
+
+let oneValue: U8[] = [0x12, 0x05, 0x0A, 0x01, 0x41, 0x10, 0x01]
+
+fn schemaEnum(_ name: String, _ values: U8[] = oneValue) -> U8[] {
+    return part(5) { writer in
+        writer.writeString(1, name)
+        writer.writeRaw(values)
+    }
+}
+
+fn schemaFile(_ name: String, _ inner: U8[], imports: String[] = []) -> ProtoFileDescriptor {
+    var writer = ProtoWriter()
+    writer.writeString(1, name)
+    writer.writeString(2, "p")
+    for file in imports {
+        writer.writeString(3, file)
+    }
+
+    writer.writeRaw(inner)
+    return ProtoFileDescriptor(writer.bytes)
+}
+
+fn refusal(_ files: ProtoFileDescriptor[]) -> String {
+    var registry = ProtoRegistry()
+    do {
+        try registry.add(files)
+        return "none"
+    } catch {
+        // Nothing of it is there.
+        return registry.messageNames.isEmpty && registry.enumNames.isEmpty ? error.description() : "in part"
+    }
+}
+
+fn refusal(_ inner: U8[]) -> String {
+    return refusal([schemaFile("f", inner)])
+}
+
+@test
+fn whatAFileDoesNotDeclareIsRefused() {
+    expect(refusal([schemaFile("f", [], imports: ["g"])]) == "f: it imports 'g', which is not there")
+    expect(refusal([schemaFile("f", [], imports: ["f"])]) == "f: it imports itself, through others or not")
+    expect(refusal([schemaFile("f", [], imports: ["g"]), schemaFile("g", [], imports: ["f"])]) == "f: it imports itself, through others or not")
+    expect(refusal([schemaFile("f", []), schemaFile("f", schemaEnum("E"))]) == "f: another file of the name is there already")
+    expect(refusal([schemaFile("f", schemaEnum("E")), schemaFile("g", schemaEnum("E"))]) == "g: the type 'p.E' is there already")
+    expect(refusal(schemaType("M", schemaField("a", 1, type: 11, typeName: ".p.N"))) == "f: the field 'p.M.a' is of the type '.p.N', which is not a message there is")
+    expect(refusal(schemaType("M", schemaField("a", 1, type: 14, typeName: ".p.M"))) == "f: the field 'p.M.a' is of the type '.p.M', which is not an enum there is")
+    expect(refusal(schemaType("M", schemaField("a", 1, type: 0, typeName: "N"))) == "f: the field 'p.M.a' has no type")
+    // An import that is weak may be missing, and google's own are there.
+    expect(refusal([schemaFile("f", [0x58, 0x00], imports: ["g"])]) == "none")
+    expect(refusal([schemaFile("f", [], imports: ["google/protobuf/any.proto"])]) == "none")
+}
+
+@test
+fn aFileProtocWouldNotWriteIsRefused() {
+    expect(refusal([ProtoFileDescriptor([])]) == ": the file has no name")
+    expect(refusal([0x62, 0x01, 0x78]) == "f: its syntax is 'x'")
+    expect(refusal([0x62, 0x08, 0x65, 0x64, 0x69, 0x74, 0x69, 0x6F, 0x6E, 0x73, 0x70, 0x09]) == "f: its edition, number 9, is not 2023 or 2024")
+    expect(refusal(schemaEnum("E", [])) == "f: the enum 'p.E' has no values")
+    expect(refusal(schemaType("", [])) == "f: a type '' of 'p' has no name")
+    expect(refusal(schemaType("a.b", [])) == "f: a type 'a.b' of 'p' is not a name")
+    expect(refusal(schemaType("M", schemaField("a", 0))) == "f: the field 'p.M.a' has the number 0")
+    expect(refusal(schemaType("M", schemaField("a", 536870912))) == "f: the field 'p.M.a' has the number 536870912")
+    expect(refusal(schemaType("M", schemaField("a", 1, label: 4))) == "f: the field 'p.M.a' has no label")
+    expect(refusal(schemaType("M", schemaField("a", 1, type: 19))) == "f: the field 'p.M.a' has no type")
+    expect(refusal(schemaType("M", schemaField("a", 1, oneof: 0))) == "f: the field 'p.M.a' is in a oneof there is not")
+    expect(refusal(schemaType("M", joined([schemaField("a", 1), schemaField("b", 1)]))) == "f: 'p.M' has two fields of the name 'b' or the number 1")
+    expect(refusal(schemaType("M", joined([schemaField("a", 1), schemaField("a", 2)]))) == "f: 'p.M' has two fields of the name 'a' or the number 2")
+    expect(refusal(schemaType("M", joined([schemaField("a", 1), [0x3A, 0x02, 0x38, 0x01]]))) == "f: 'p.M' is not a map's entries")
+    let entry = schemaType("E", joined([schemaField("key", 1), schemaField("value", 2), [0x3A, 0x02, 0x38, 0x01]]))
+    expect(refusal(joined([entry, schemaType("M", schemaField("a", 1, type: 11, typeName: "E"))])) == "f: the field 'p.M.a' is of a map's entries, and not a map")
+}
+
+@test(arguments: [(5, "2147483648"), (5, "x"), (13, "-1"), (8, "1"), (12, "\\x"), (12, "\\"), (12, "\\400"), (14, "B"), (1, "")])
+fn aDefaultThatIsNotOfItsTypeIsRefused(type: I32, text: String) {
+    let field = schemaField("a", 1, type: type, typeName: type == 14 ? ".p.E" : "", fallback: text)
+    expect(refusal(joined([schemaEnum("E"), schemaType("M", field)])) == "f: the field 'p.M.a' has a default that is not of its type")
+}
+
+@test
+fn aSetThatIsCutShortOrChangedNeverEndsTheProgram() throws {
+    let bytes = try Base64.decode(schemaSet)
+    let message = try Base64.decode(schemaMessage)
+    var refused = 0
+    for i in 0..<bytes.count {
+        for change in [0x01, 0x08, 0x80, 0xFF] as U8[] {
+            var changed = bytes
+            changed[i] ^= change
+            var registry = ProtoRegistry()
+            do {
+                try registry.add(descriptorSet: changed)
+            } catch {
+                refused += 1
+                continue
+            }
+
+            if let type = registry.message("test.fresh.All"), let read = try? ProtoMessage.parse(message, as: type, registry: registry) {
+                _ = read.serialize()
+                _ = try? ProtoJson.write(read)
+            }
+        }
+
+        // The files come one after another, so that a cut between two of
+        // them is a set; one inside a file is not.
+        var registry = ProtoRegistry()
+        if (try? registry.add(descriptorSet: bytes[..<i].toArray())) == none {
+            refused += 1
+        }
+    }
+
+    expect(refused > bytes.count)
+}
+
+@test
+fn aFileThatIsThereIsNotAddedAgain() throws {
+    var registry = try schemaRegistry()
+    let before = registry
+    try registry.add(descriptorSet: try Base64.decode(schemaSet))
+    expect(registry.messageNames == before.messageNames)
+    // One more file, by those that are there.
+    try registry.add(schemaFile("more.proto", schemaType("M", schemaField("a", 1, type: 11, typeName: ".shared.Money")), imports: ["other.proto"]))
+    expect(registry.message("p.M") != none && before.message("p.M") == none)
+}

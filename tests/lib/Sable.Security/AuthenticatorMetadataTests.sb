@@ -50,8 +50,12 @@ fn vendor(_ name: String, country: String? = "AA", organization: String? = "Exam
 
 // A certificate in its time at `start`, of the key, by the issuer or by
 // itself; an authenticators' batch's, or of a common name alone.
-fn issued(_ name: String, _ key: EcdsaPrivateKey<P256>, by issuer: Issuer? = none, isAuthority: Bool = false, isBatch: Bool = false, from: Int = -1, to: Int = 10) -> Certificate {
+fn issued(_ name: String, _ key: EcdsaPrivateKey<P256>, by issuer: Issuer? = none, isAuthority: Bool = false, isBatch: Bool = false, host: String? = none, from: Int = -1, to: Int = 10) -> Certificate {
     var builder = CertificateBuilder(subject: isBatch ? vendor(name) : DistinguishedName(commonName: name), isAuthority: isAuthority)
+    if let host {
+        builder.alternativeNames = [.Dns(host)]
+    }
+
     builder.notBefore = start.adding(.days(from))
     builder.notAfter = start.adding(.days(to))
     if let issuer {
@@ -181,7 +185,7 @@ fn aBlobIsBelievedOnlyIfSignedByACertificateOfTheRootUnrevoked() {
     let good = blob(payload, signerKey, [x5c(signer)])
     var metadata = AuthenticatorMetadata()
     let check = { (text: String, roots: TrustStore, lists: CertificateRevocationList[]) in
-        return metadataRejection { try metadata.add(blob: text, roots: roots, revocationLists: lists, at: start) }
+        return metadataRejection { try metadata.add(blob: text, roots: roots, signer: none, revocationLists: lists, at: start) }
     }
 
     let trusted = TrustStore([root.certificate])
@@ -216,7 +220,7 @@ struct MetadataService {
     // The BLOB of the number, of one entry of the status, taken at the time.
     fn add(_ number: Int, status: String = "FIDO_CERTIFIED", nextUpdate: String = "2026-12-20", to metadata: inout AuthenticatorMetadata, at time: UtcDateTime = start) throws(IdentityError) -> MetadataBlob {
         let payload = "{\"no\":\(number),\"nextUpdate\":\"\(nextUpdate)\",\"entries\":[\(blobEntry.replacing("FIDO_CERTIFIED", with: status))]}"
-        let text = blob(payload, key, [x5c(issued("MDS Signer", key, by: root))])
+        let text = blob(payload, key, [x5c(issued("MDS Signer", key, by: root, host: "mds.fidoalliance.org"))])
         return try metadata.add(blob: text, roots: TrustStore([root.certificate]), revocationLists: [revocationList(root)], at: time)
     }
 }
@@ -427,7 +431,7 @@ fn aRevocationListThatIsNotOfTheSignerIsNoProof() {
 
     let check = { (lists: CertificateRevocationList[]) in
         var metadata = AuthenticatorMetadata()
-        return metadataRejection { try metadata.add(blob: good, roots: TrustStore([root.certificate]), revocationLists: lists, at: start) }
+        return metadataRejection { try metadata.add(blob: good, roots: TrustStore([root.certificate]), signer: none, revocationLists: lists, at: start) }
     }
 
     let authorities = IssuingDistributionPoint(names: [], scope: .AuthorityCertificates)
@@ -442,4 +446,29 @@ fn aRevocationListThatIsNotOfTheSignerIsNoProof() {
     expect(check([list(impostor, none)]).hasPrefix("the BLOB's certificate does not chain to a root trusted"))
     // Beside one that is.
     assertEqual(check([list(root, authorities), list(root, IssuingDistributionPoint(names: [], scope: .UserCertificates))]), "accepted")
+}
+
+// ---- Who signs a BLOB ----------------------------------------------------------------------------
+
+@test
+fn aBlobIsSignedByTheServicesNameAlone() throws {
+    let root = authority("Public Root")
+    let key = EcdsaPrivateKey<P256>.generate()
+    let service = issued("mds.fidoalliance.org", key, by: root, host: "mds.fidoalliance.org")
+    let site = issued("www.attacker.example", key, by: root, host: "www.attacker.example")
+    // Of the name in its subject alone, which is no host's (RFC 9525).
+    let named = issued("mds.fidoalliance.org", key, by: root)
+    let text = { (number: Int, signer: Certificate) in blob("{\"no\":\(number),\"nextUpdate\":\"2026-12-20\",\"entries\":[]}", key, [x5c(signer)]) }
+    var metadata = AuthenticatorMetadata()
+    let roots = TrustStore([root.certificate])
+    let lists = [revocationList(root)]
+    for (other, reason) in [(site, "the BLOB's certificate, 'CN=www.attacker.example', is not of mds.fidoalliance.org"), (named, "the BLOB's certificate, 'CN=mds.fidoalliance.org', is not of mds.fidoalliance.org")] {
+        assertEqual(metadataRejection { try metadata.add(blob: text(9, other), roots: roots, revocationLists: lists, at: start) }, reason)
+    }
+
+    expect(metadata.blob == none)
+    assertEqual(try metadata.add(blob: text(1, service), roots: roots, revocationLists: lists, at: start).signer, service)
+    // Another service's name, or any.
+    assertEqual(try metadata.add(blob: text(2, site), roots: roots, signer: "www.attacker.example", revocationLists: lists, at: start).number, 2)
+    assertEqual(try metadata.add(blob: text(3, named), roots: roots, signer: none, revocationLists: lists, at: start).signer, named)
 }

@@ -157,8 +157,8 @@ public struct MetadataStatement: Sendable {
 }
 
 /// A Metadata Service BLOB that was believed
-/// (`AuthenticatorMetadata.add(blob:roots:revocationLists:at:)`): its
-/// serial number, when the next is due, and its statements.
+/// (`AuthenticatorMetadata.add(blob:roots:signer:revocationLists:at:)`): its
+/// serial number, when the next is due, its statements, and who signed it.
 ///
 /// ```sable
 /// let blob = MetadataBlob(number: 7, nextUpdate: Date.of(year: 2026, month: 12, day: 20)!, statements: [])
@@ -176,10 +176,15 @@ public struct MetadataBlob: Sendable {
     /// What it says of each model of authenticator.
     public let statements: MetadataStatement[]
 
-    public init(number: Int, nextUpdate: Date, statements: MetadataStatement[]) {
+    /// The certificate whose key signed it; none for one that was put
+    /// together by hand.
+    public let signer: Certificate?
+
+    public init(number: Int, nextUpdate: Date, statements: MetadataStatement[], signer: Certificate? = none) {
         self.number = number
         self.nextUpdate = nextUpdate
         self.statements = statements
+        self.signer = signer
     }
 
     /// Whether the next is out at the time, the day of `nextUpdate` being
@@ -194,9 +199,9 @@ public struct MetadataBlob: Sendable {
 /// Metadata Statements: what `RelyingParty.metadata` holds an attestation
 /// to. Statements are added one at a time (as the FIDO conformance tool
 /// hands them out) or by a Metadata Service BLOB, which is believed only
-/// if it is signed by a certificate that chains to one of the roots given,
-/// none of whose certificates the revocation lists given revoke, and which
-/// is newer than the one held.
+/// if it is signed by a certificate of the service's name that chains to
+/// one of the roots given, none of whose certificates the revocation lists
+/// given revoke, and which is newer than the one held.
 ///
 /// It is of one Metadata Service, whose BLOBs each stand for all it has to
 /// say: a newer one takes the older's place. The number of the last is held
@@ -297,10 +302,19 @@ public struct AuthenticatorMetadata: Sendable {
     /// up to one of the roots, none revoked by its issuer's list of those
     /// given; each certificate of the path but the root must have one that
     /// is of it (`CertificateRevocationList.covers`), not of authorities or
-    /// another distribution point alone, and of every reason. Gives the BLOB. Throws `InvalidMetadata` if it is not to be
-    /// believed, and `MetadataNotNewer` for one whose serial number is not
-    /// greater than the held one's: that one again, or an older one; what
-    /// is held is then as it was.
+    /// another distribution point alone, and of every reason. Gives the
+    /// BLOB. Throws `InvalidMetadata` if it is not to be believed, and
+    /// `MetadataNotNewer` for one whose serial number is not greater than
+    /// the held one's: that one again, or an older one; what is held is then
+    /// as it was.
+    ///
+    /// The certificate that signed it must be of the signer's name. The
+    /// FIDO Alliance's service (https://mds3.fidoalliance.org) signs as
+    /// `mds.fidoalliance.org`, the default, under the root "GlobalSign Root
+    /// R46", a public authority's: any web site's certificate may chain to
+    /// it, and only the name tells the service's from theirs. None, for a
+    /// service under a root that is its own, a test's say, asks for no name:
+    /// `MetadataBlob.signer` says who it was.
     ///
     /// One past its `nextUpdate` is taken, as the last there is to be had,
     /// and said to be stale (`MetadataBlob.isStale(at:)`): the caller
@@ -315,7 +329,7 @@ public struct AuthenticatorMetadata: Sendable {
     /// }
     /// ```
     @discardable
-    public mutating fn add(blob: String, roots: TrustStore, revocationLists: CertificateRevocationList[], at time: UtcDateTime) throws(IdentityError) -> MetadataBlob {
+    public mutating fn add(blob: String, roots: TrustStore, signer: String? = "mds.fidoalliance.org", revocationLists: CertificateRevocationList[], at time: UtcDateTime) throws(IdentityError) -> MetadataBlob {
         var jws = JsonWebSignature(payload: [])
         do {
             jws = try .parse(compact: blob.trimmed().toString())
@@ -337,15 +351,15 @@ public struct AuthenticatorMetadata: Sendable {
             throw .InvalidMetadata(reason: "the BLOB's header has no x5c")
         }
 
-        var signer: PublicKey? = none
+        var key: PublicKey? = none
         do {
-            signer = try chain[0].publicKey()
+            key = try chain[0].publicKey()
         } catch {
             throw .InvalidMetadata(reason: "the key of the BLOB's certificate is not one known")
         }
 
         do {
-            try jws.verify(with: JsonWebKey(signer!), algorithms: [.Es256, .Es384, .Es512, .Rs256, .Rs384, .Rs512, .Ps256, .Ps384, .Ps512, .EdDsa, .Ed25519])
+            try jws.verify(with: JsonWebKey(key!), algorithms: [.Es256, .Es384, .Es512, .Rs256, .Rs384, .Rs512, .Ps256, .Ps384, .Ps512, .EdDsa, .Ed25519])
         } catch {
             throw .InvalidMetadata(reason: "the BLOB's signature is not its certificate's: \(error.description())")
         }
@@ -357,6 +371,12 @@ public struct AuthenticatorMetadata: Sendable {
             path = try verifier.verify(chain[0], intermediates: chain[1...], purpose: none, at: time)
         } catch {
             throw .InvalidMetadata(reason: "the BLOB's certificate does not chain to a root trusted: \(error.description())")
+        }
+
+        if let signer {
+            if !chain[0].isFor(host: signer) {
+                throw .InvalidMetadata(reason: "the BLOB's certificate, '\(chain[0].subject)', is not of \(signer)")
+            }
         }
 
         // Each certificate's issuer must have said it still holds, by a list
@@ -402,7 +422,7 @@ public struct AuthenticatorMetadata: Sendable {
             read.append(try MetadataStatement.read(entry))
         }
 
-        let taken = MetadataBlob(number: number, nextUpdate: nextUpdate, statements: read)
+        let taken = MetadataBlob(number: number, nextUpdate: nextUpdate, statements: read, signer: chain[0])
         self.blob = taken
         return taken
     }

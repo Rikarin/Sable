@@ -1318,6 +1318,12 @@ let manifest = Package {
   levels.
 - `linkedLibraries:` are the C libraries the package's `@extern("c")`
   functions are in, with their folders (§5.2.18).
+- The files a package is built of are its own (#4565): the `path:` of its
+  library and of each executable, and its build script's, are relative to the
+  package and stay in it. One that is absolute or leaves it by `..` is an error
+  of the manifest, at the path. In a package from git a source file that is a
+  link out of the package is an error too, and so is a path dependency that
+  leads out of the repository.
 - What a dependency's files embed with `#embed` is in its own directory
   (#4562): a path that leads out of it is an error at the path, whether it
   does so by `..`, is absolute or, in a package from a registry or git, is

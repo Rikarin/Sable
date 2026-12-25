@@ -8,8 +8,10 @@ module Main
 //     sable test compiler/src compiler/tests
 
 import Compiler.CodeGen
+import Compiler.Syntax
 import Sable.Collections
 import Sable.IO
+import Sable.Process
 import Sable.Testing
 
 fn parsedManifest(_ text: String) -> Manifest {
@@ -509,4 +511,52 @@ fn aGeneratorInputIsInsideThePackage() {
     }
 
     expect(errors.count == 5, errorList(errors))
+}
+
+/// What a package is built of is its own (#4565).
+@test
+fn aTargetsFileIsInsideThePackage() {
+    for outside in ["../x.sb", "a/../../x.sb", "/x.sb", "a\\..\\..\\x.sb", ".. /x.sb", ""] {
+        let written = outside.replacing("\\", with: "\\\\")
+        let errors = manifestErrors(packageHeader + "\n[lib]\npath = \"\(written)\"\n\n[[bin]]\nname = \"a\"\npath = \"\(written)\"\n\n[build]\nscript = \"\(written)\"\n")
+        for (key, line) in [("lib.path", 6), ("bin.path", 10), ("build.script", 13)] {
+            expect(hasError(errors, key, line: line, saying: "'\(outside)' is not a path inside the package"), errorList(errors))
+        }
+
+        expect(errors.count == 3, errorList(errors))
+    }
+}
+
+/// Whether a path stays in the directories it is held to, by its '..' and
+/// by a link, a junction on Windows, which anyone may make there (#4562).
+@test
+fn aPathIsHeldToItsDirectories() async throws {
+    let temp = try Temp.directory()
+    let root = "\(temp.path)"
+    try writeUnder(root, "own/a.txt", "a")
+    try writeUnder(root, "owner/b.txt", "b")
+    let own = Path.join(root, "own")
+    let link = Path.join(own, "link")
+    #if os(windows)
+    _ = try await Command("cmd").arguments(["/c", "mklink", "/J", link, Path.join(root, "owner")]).output()
+    #else
+    try File.createSymlink(at: link, to: Path.join(root, "owner"))
+    #endif
+    expect(File.exists(Path.join(link, "b.txt")))
+    let written = PathBounds([own], followsLinks: false)
+    let followed = PathBounds([own], followsLinks: true)
+    for bounds in [written, followed] {
+        expect(bounds.holds(own))
+        expect(bounds.holds(Path.join(own, "a.txt")))
+        expect(bounds.holds(Path.join(own, "x/../a.txt")))
+        expect(bounds.holds(Path.join(own, "not-there")))
+        for outside in [root, Path.join(root, "owner"), Path.join(own, "../owner/b.txt"), Path.join(own, ".. /owner/b.txt"), Path.join(own, "..")] {
+            expect(!bounds.holds(outside), outside)
+        }
+    }
+
+    expect(written.holds(Path.join(link, "b.txt")))
+    expect(!followed.holds(Path.join(link, "b.txt")))
+    expect(!followed.holds(link))
+    expect(PathBounds([own, Path.join(root, "owner")], followsLinks: true).holds(Path.join(link, "b.txt")))
 }

@@ -1,0 +1,77 @@
+module ChildLinesTests
+
+// ChildOutput.lines() over many reads (#3363), its child one that writes a
+// file: run with
+//     tools/stdlib-coverage.sh Sable.Process
+
+import Sable.IO
+import Sable.Process
+import Sable.Testing
+
+#if !os(wasi)
+
+/// A file of the test's own, removed after it.
+final class Written: Fixture {
+    let path: String
+
+    init() {
+        path = "\(Environment.temporaryDirectory)/sable-child-lines-\(Process.id())"
+    }
+
+    /// A child that writes the text and ends.
+    fn child(writing text: String) throws -> Child {
+        try File.write(path, text)
+        #if os(windows)
+        let command = Command("cmd.exe").arguments(["/d", "/c", "type", path.replacing("/", with: "\\")])
+        #else
+        let command = Command("cat").argument(path)
+        #endif
+        return try command.stdout(.Piped).spawn()
+    }
+
+    async fn tearDown() throws {
+        try? File.remove(path)
+    }
+}
+
+// The array of all that is held is not made anew for each read.
+@test
+fn aLineOfManyReadsTakesMemoryAsItsLength(file: Written) async throws {
+    let length = 4_000_000
+    let child = try file.child(writing: "x".repeated(length) + "\nlast\n")
+    var lines = child.stdout!.lines().makeAsyncIterator()
+    Runtime.countMemory(true)
+    let before = MemoryStatistics.current().bytesAllocated
+    let line = try await lines.next()
+    let allocated = MemoryStatistics.current().bytesAllocated - before
+    Runtime.countMemory(false)
+    assertEqual(line?.utf8Count, length)
+    expect(allocated < length * 8, "\(allocated) bytes for a line of \(length)")
+    assertEqual(try await lines.next(), "last")
+    assertEqual(try await lines.next(), none)
+    expect((try await child.wait()).success)
+}
+
+// Lines shorter and longer than a read, one after the other.
+@test
+fn linesOfEveryLengthAreWholeAndInOrder(file: Written) async throws {
+    var wanted: String[] = []
+    var text = ""
+    for i in 0..<400 {
+        let line = "\(1000 + i) " + "y".repeated(i % 50 == 7 ? 90_000 : i * 37 % 1500)
+        wanted.append(line)
+        text += line + "\n"
+    }
+
+    let child = try file.child(writing: text)
+    var at = 0
+    for try await line in child.stdout!.lines() {
+        assert(at < wanted.count && line == wanted[at], "line \(at)")
+        at += 1
+    }
+
+    assertEqual(at, wanted.count)
+    expect((try await child.wait()).success)
+}
+
+#endif

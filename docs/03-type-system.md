@@ -650,9 +650,11 @@ another way, as a struct and the existential that boxes it, the value gets
 witnesses that convert each argument and the result and call its own; one held
 as an existential is boxed as it is, and a cast, a test or `type(of:)` asks
 about the value behind it: an `any Producer<any Pet>` made of an `any
-Producer<Cat>` that holds a `Cats` is a `Cats`. That is not possible for a protocol with a
-requirement that takes or gives the parameter inside a type that does not
-convert, such as `(T, Int)`, nor for one with static members, an
+Producer<Cat>` that holds a `Cats` is a `Cats`. A function a requirement takes
+or gives, `(T) -> Int` or `() -> T`, is wrapped in a closure that converts
+likewise. That is not possible for a protocol with a requirement that takes or
+gives the parameter inside a type that does not convert, such as `(T, Int)` or
+an optional function, `(() -> T)?`, nor for one with static members, an
 initialiser, or `Self` in a parameter, and there the conversion is refused.
 
 A protocol's existential is all that varies: a `T: Producer<Animal>` is not met

@@ -249,14 +249,59 @@ extension SilGen {
     }
 
     /// A value as the type another instance of the protocol has it as: a
-    /// 'Dog?' as an '(any Pet)?'.
-    fn variantValue(_ value: BoundExpression, _ wanted: TypeSymbol) -> BoundExpression {
+    /// 'Dog?' as an '(any Pet)?'. 'within': the function whose code it is in.
+    fn variantValue(_ value: BoundExpression, _ wanted: TypeSymbol, _ within: FunctionSymbol) -> BoundExpression {
         if value.type.equals(wanted) {
             return value
         }
 
+        if let from = value.type as? FunctionTypeSymbol, let to = wanted as? FunctionTypeSymbol, !Binder.convertsFreely(from, to) {
+            return variantFunction(value, from, to, within)
+        }
+
         let kind = Conversions(core).classify(value.type, wanted, false) ?? .Identity
         return BoundConversion(value.syntax, wanted, value, kind)
+    }
+
+    /// A function as one that takes or gives what the other instance has it
+    /// take or give: a closure that holds it and converts each argument on the
+    /// way in and the result on the way out, as the binder makes one where the
+    /// program converts a function ('Binder.convertFunction').
+    fn variantFunction(_ value: BoundExpression, _ from: FunctionTypeSymbol, _ to: FunctionTypeSymbol, _ within: FunctionSymbol) -> BoundExpression {
+        let syntax = value.syntax
+        let code = FunctionSymbol("", within, syntax, .Private, .Ordinary)
+        code.isAsync = to.isAsync
+        let thrown = to.thrownType
+        code.thrownTypeResolver = { thrown }
+        let returned = to.returnType
+        code.returnTypeResolver = { returned }
+
+        let held = LocalSymbol("$converted", within, none, false)
+        held.typeResolver = { from }
+
+        var parameters: ParameterSymbol[] = []
+        var arguments: BoundExpression[] = []
+        for i in 0..<to.parameterTypes.count {
+            let parameter = ParameterSymbol("$\(i)", none, code, none, i)
+            parameter.modifier = to.isInOut(i) ? .InOut : .None
+            parameter.isEscaping = to.isEscaping(i)
+            parameter.isSendable = to.isSendable(i)
+            let parameterType = to.parameterTypes[i]
+            parameter.typeResolver = { parameterType }
+            parameters.append(parameter)
+            arguments.append(variantValue(BoundParameterAccess(syntax, parameter), from.parameterTypes[i], code))
+        }
+
+        code.parameters = parameters
+        let call = BoundIndirectCall(syntax, from.returnType, BoundLocalAccess(syntax, held), arguments)
+        var statements: BoundStatement[] = []
+        if to.returnType.equals(core.void) {
+            statements.append(BoundExpressionStatement(syntax, call))
+        } else {
+            statements.append(BoundReturn(syntax, variantValue(call, to.returnType, code)))
+        }
+
+        return BoundClosure(syntax, to, code, [BoundCapture(syntax, held, .ByValue, value)], BoundBlock(syntax, [], statements), wrapped: value)
     }
 
     /// Does this once the table being made has its entries.

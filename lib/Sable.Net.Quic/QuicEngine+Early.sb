@@ -34,9 +34,11 @@ extension QuicEngine {
 
     /// The server's answer to the early data offered, with its transport
     /// parameters: if it took it, they may not lower the limits
-    /// remembered (RFC 9000 §7.4.1); if not, what 0-RTT packets carried is
-    /// lost, to be sent again, and the streams opened are held to the new
-    /// limits.
+    /// remembered (RFC 9000 §7.4.1); if not, the server has seen nothing of
+    /// what 0-RTT packets carried: it is lost, to be sent again, the bytes
+    /// sent are counted from none, and the streams opened are held to the
+    /// new limits, those past the new limit of streams till there is room
+    /// for them (`holdsStreams`).
     mutating fn earlyDataAnswered(_ remembered: QuicTransportParameters, _ now: Instant) throws(QuicError) {
         let parameters = peerParameters!
         if tls.isEarlyDataAccepted {
@@ -83,13 +85,31 @@ extension QuicEngine {
         }
 
         // The streams opened: held to the server's limits now.
+        sentTotal = 0
+        dataBlockedAt = -1
+        dataBlockedPending = false
         for (id, var stream) in streams {
             if isLocal(id) && stream.send != none {
+                stream.sentHighest = 0
                 stream.sendLimit = isBidirectional(id) ? parameters.initialMaxStreamDataBidiRemote : parameters.initialMaxStreamDataUni
                 streams[id] = stream
             }
         }
 
+        // Datagrams that wait and are more than it takes now, if it takes
+        // any.
+        let most = maxDatagramPayload ?? -1
+        datagramsOut.removeAll { $0.count > most }
         setLossTimer(now)
+    }
+
+    /// Whether this end opened more streams than the peer allows, as a
+    /// client may have in early data that was refused.
+    var holdsStreams: Bool => openedBidi > peerMaxBidi || openedUni > peerMaxUni
+
+    /// Whether the stream is this end's and past the peer's limit of them:
+    /// nothing of it is sent yet.
+    fn isHeld(_ id: Int) -> Bool {
+        return isLocal(id) && id >> 2 >= (isBidirectional(id) ? peerMaxBidi : peerMaxUni)
     }
 }

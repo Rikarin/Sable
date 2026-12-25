@@ -1405,3 +1405,39 @@ fn aWebSocketOpensBehindWhatReplacesTheRequest(_ version: HttpVersion) async thr
     try await socket.close()
     await running.stop()
 }
+
+/// A GET's HEADERS frame, of the fields that name its host.
+fn http3Get(_ named: String[]) -> U8[] {
+    var pairs = [":method", "GET", ":scheme", "https", ":path", "/"]
+    pairs.append(contentsOf: named)
+    return http3Fields(pairs)
+}
+
+// RFC 9114 §4.3.1 (#3826): one of `:authority` and `host`, not empty, or
+// both of one value.
+@test
+fn theHostOfARequestOverHttp3IsOneAndIsAHost() async throws {
+    let pki = TestPki()
+    let running = await start(http3Options(pki, .http3Only)) { request in text(request.authority) }
+    let quic = try await rawHttp3(running.port, pki)
+    let control = try await openControl(quic, Http3Settings().frame().encoded())
+    let refused: String[][] = [
+        [":authority", "a", "host", "b"], [], [":authority", ""], [":authority", "u:p@a b/c"], ["host", "a", "host", "a"],
+    ]
+    for named in refused {
+        expect(await isReset(quic, http3Get(named), .messageError), "\(named)")
+    }
+
+    for named in [[":authority", "a.example"], ["host", "a.example"], [":authority", "a.example", "host", "a.example:443"]] {
+        let stream = try await quic.openStream(bidirectional: true)
+        try await stream.write(http3Get(named))
+        stream.finishWriting()
+        let frames = Http3FrameReader(stream)
+        _ = try await frames.next()
+        expect(String.fromUtf8Lossy((try await frames.next())!.payload) == "a.example", "\(named)")
+    }
+
+    _ = control.id
+    await quic.close(errorCode: 0)
+    await running.stop()
+}

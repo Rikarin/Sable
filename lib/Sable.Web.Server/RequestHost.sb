@@ -1,0 +1,200 @@
+module Sable.Web.Server
+
+import Sable.Net
+import Sable.Net.Http
+
+/// The host a request names, read alike whatever its version: a text of a
+/// host and a port or of a host alone (RFC 3986 §3.2.2), of no user and no
+/// zone, and of nothing a URL made of it would take for another part.
+/// Nothing is copied to check a name or an IPv4 address.
+package struct RequestHost {
+    /// How many bytes of the text are its host, the rest being nothing or
+    /// ':' and a port; none for a text that is no host with a port or
+    /// without. An empty one has a host of none.
+    package static fn hostLength(_ text: String) -> Int? {
+        let bytes = text.utf8
+        let count = bytes.count
+        var end = 0
+        if count > 0 && bytes[0] == 0x5B {
+            while end < count && bytes[end] != 0x5D {
+                end += 1
+            }
+
+            if end == count {
+                return none
+            }
+
+            // An IPv6 address, of no zone: that is this machine's alone.
+            guard let address = try? IpAddress.parse(text.slice(from: 1, to: end)), address.isV6 && address.scope == 0 else {
+                return none
+            }
+
+            end += 1
+        } else {
+            while end < count && bytes[end] != 0x3A {
+                let byte = bytes[end]
+                if byte == 0x25 {
+                    if end + 2 >= count || !isHexDigit(bytes[end + 1]) || !isHexDigit(bytes[end + 2]) {
+                        return none
+                    }
+
+                    end += 2
+                } else if !isNameByte(byte) {
+                    return none
+                }
+
+                end += 1
+            }
+        }
+
+        if end == count {
+            return end
+        }
+
+        if bytes[end] != 0x3A {
+            return none
+        }
+
+        return port(text, after: end) == none ? none : end
+    }
+
+    /// The port after the host's bytes, 0 where it has no digit; none for
+    /// what is not a port.
+    static fn port(_ text: String, after host: Int) -> Int? {
+        let bytes = text.utf8
+        var port = 0
+        var i = host + 1
+        while i < bytes.count {
+            let byte = bytes[i]
+            if byte < 0x30 || byte > 0x39 {
+                return none
+            }
+
+            port = port * 10 + Int(byte - 0x30)
+            if port > 65535 {
+                return none
+            }
+
+            i += 1
+        }
+
+        return port
+    }
+
+    /// Whether the byte may be one of a name's (RFC 3986's reg-name): a
+    /// letter, a digit, or one of "-._~!$&'()*+,;=".
+    static fn isNameByte(_ byte: U8) -> Bool {
+        return match byte {
+            case 0x61...0x7A, 0x30...0x39, 0x2D, 0x2E, 0x41...0x5A, 0x5F, 0x7E, 0x21, 0x24, 0x26...0x2C, 0x3B, 0x3D => true
+            default                                                                                                 => false
+        }
+    }
+
+    static fn isHexDigit(_ byte: U8) -> Bool {
+        return byte >= 0x30 && byte <= 0x39 || (byte | 0x20) >= 0x61 && (byte | 0x20) <= 0x66
+    }
+
+    /// Whether the text may be the authority of an http or https URL, whose
+    /// host is not empty (RFC 9110 §4.2.1).
+    static fn isAuthority(_ text: String) -> Bool {
+        return (hostLength(text) ?? 0) > 0
+    }
+
+    /// Whether the text may be CONNECT's target: a host, and a port, which
+    /// has no default (RFC 9110 §9.3.6).
+    static fn isTunnel(_ text: String) -> Bool {
+        let host = hostLength(text) ?? 0
+        return host > 0 && text.utf8Count > host + 1
+    }
+
+    /// Whether the two authorities are of one host and port under the
+    /// scheme: letters match whatever their case, and no port is the
+    /// scheme's own.
+    static fn isSame(_ a: String, _ b: String, scheme: String?) -> Bool {
+        if HttpHeaders.sameName(a, b) {
+            return true
+        }
+
+        guard let first = hostLength(a), let second = hostLength(b) else {
+            return false
+        }
+
+        let own = match scheme {
+            case "https" => 443
+            case "http"  => 80
+            default      => 0
+        }
+
+        let (one, other) = (port(a, after: first) ?? 0, port(b, after: second) ?? 0)
+        return HttpHeaders.sameName(a.slice(from: 0, to: first), b.slice(from: 0, to: second)) && (one == 0 ? own : one) == (other == 0 ? own : other)
+    }
+
+    /// Whether an HTTP/1.1 request names the one host it is for (RFC 9112
+    /// §3.2): not with no `Host`, unless of HTTP/1.0, with several, or with
+    /// one that is no host, nor with a target that should name one and does
+    /// not. An empty `Host` is one of none.
+    static fn isNamed(by head: Http1RequestHead) -> Bool {
+        var hosts = 0
+        for field in head.headers {
+            if HttpHeaders.sameName(field.name, "Host") {
+                hosts += 1
+                if hosts > 1 || !field.value.isEmpty && !isAuthority(field.value) {
+                    return false
+                }
+            }
+        }
+
+        if hosts == 0 && head.version == .Http11 {
+            return false
+        }
+
+        if head.method == .connect {
+            return isTunnel(head.target)
+        }
+
+        return head.target.hasPrefix("/") || head.target == "*" || isAuthority(authority(of: head))
+    }
+
+    /// The authority the request is for (RFC 9112 §3.3): an absolute
+    /// target's own, CONNECT's target, else `Host`, "" where there is none.
+    static fn authority(of head: Http1RequestHead) -> String {
+        if head.method == .connect {
+            return head.target
+        }
+
+        if head.target.hasPrefix("/") || head.target == "*" {
+            return head.headers["Host"] ?? ""
+        }
+
+        // absolute-form: scheme "://" authority path.
+        let bytes = head.target.utf8
+        var start = 0
+        while start < bytes.count && bytes[start] != 0x3A {
+            start += 1
+        }
+
+        start += 3
+        if start >= bytes.count {
+            return ""
+        }
+
+        var end = start
+        while end < bytes.count && bytes[end] != 0x2F && bytes[end] != 0x3F {
+            end += 1
+        }
+
+        return head.target.slice(from: start, to: end)
+    }
+
+    /// The request's fields, its target's own host in the place of what
+    /// `Host` said, which is not read (RFC 9112 §3.2.2).
+    static fn headers(of head: Http1RequestHead) -> HttpHeaders {
+        if head.target.hasPrefix("/") || head.target == "*" {
+            return head.headers
+        }
+
+        var headers = head.headers
+        headers.set("Host", authority(of: head))
+        return headers
+    }
+}

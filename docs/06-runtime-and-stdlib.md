@@ -5597,7 +5597,7 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   for one; what the handler leaves unread is read past before the next
   request. A response of no known length is chunked (with its body's
   trailers), or ends the connection for HTTP/1.0. Heads past their limits
-  are 431; `Host` missing or doubled, a `Transfer-Encoding` beside a
+  are 431; `Host` missing, doubled or no host, a `Transfer-Encoding` beside a
   `Content-Length`, a target of no form RFC 9112 has, a folded field or a
   byte of no field are 400; a coding other than chunked 501; another
   `Expect` 417. An upgrade (`request.upgrade`) hands the connection to
@@ -5624,6 +5624,15 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   are no body of a size, so neither the body's limit nor its rate applies.
   A body of no known length is sent a DATA frame as each read comes, and
   END_STREAM after it; one of a length, its last chunk with END_STREAM.
+- **Hosts.** A request's `authority` is one host, with a port or without
+  (RFC 3986 §3.2.2: no user, no zone, nothing of a path), over any
+  version: `Host`, `:authority`, or an absolute target's own, before what
+  `Host` says (RFC 9112 §3.2.2; `headers["Host"]` is then it too). A
+  request of none, of two, of `:authority` and `host` that differ or of
+  what is no host is 400 over HTTP/1.1, and its stream reset over HTTP/2
+  and HTTP/3. It is empty only where an HTTP/1.1 `Host` is, or HTTP/1.0
+  has none. A CONNECT names a port. Which hosts are the application's is
+  `HostFilteringMiddleware`'s to say.
 - **Paths.** A request's `path` has no dot segments, over any version:
   "." and ".." are removed as RFC 3986 §5.2.4 says, written plainly or as
   "%2E", before the request is routed, as ASP.NET Core's servers do; a

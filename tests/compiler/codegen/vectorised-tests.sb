@@ -1273,3 +1273,166 @@ fn main() {
 //=== a-match-of-masks-is-built-without-the-optimiser-for-each-build-4
 //@ source: a-match-of-masks-is-built-without-the-optimiser-for-each-build-1
 //@ run: build -O0 --emit obj --target aarch64-apple-darwin
+//=== a-wide-vector-in-an-array-may-be-16-bytes-off-1
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// Elements read, set, appended, removed, stored through a pointer, written
+// in a literal of the frame's and in an inline array, and whole values that
+// hold a vector given 'inout': in blocks aligned to 16 (#2355, #2362).
+module Arrays
+
+struct Particle {
+    var v: SIMD<F32, 8>
+    var n: Int
+}
+
+struct Four {
+    var xs: SIMD<F32, 8>[4]
+}
+
+@vectorised
+fn fill(_ xs: inout SIMD<F32, 8>[], _ v: F32) {
+    for i in 0..<xs.count { xs[i] = SIMD<F32, 8>(repeating: v) }
+}
+
+@vectorised
+fn fillSlice(_ xs: inout SIMD<F32, 8>[:], _ v: F32) {
+    for i in 0..<xs.count { xs[i] = xs[i] + SIMD<F32, 8>(repeating: v) }
+}
+
+@vectorised
+fn total(_ xs: SIMD<F32, 8>[], _ scale: F32) -> F32 {
+    var sum = SIMD<F32, 8>()
+    for i in 0..<xs.count { sum = sum + xs[i] * SIMD<F32, 8>(repeating: scale) }
+    return sum.reduceAdd()
+}
+
+@vectorised
+fn grow(_ xs: inout SIMD<F32, 8>[], _ ps: inout Particle[], _ v: F32) -> F32 {
+    let lanes = SIMD<F32, 8>(repeating: v)
+    xs.append(lanes)
+    xs.append(lanes + lanes)
+    ps.append(Particle(v: lanes, n: 1))
+    let last = xs.removeLast()
+    let first = xs.remove(at: 0)
+    return last.reduceAdd() + first.reduceAdd() + ps[ps.count - 1].v.reduceAdd()
+}
+
+@vectorised
+fn stored(_ xs: inout SIMD<F32, 8>[], _ v: F32) {
+    let count = xs.count
+    xs.withMutablePointer { p in
+        for i in 0..<count { unsafe { p.store(p.load(at: i) + SIMD<F32, 8>(repeating: v), at: i) } }
+    }
+}
+
+@vectorised
+fn literal(_ a: F32, _ b: F32, _ at: Int) -> F32 {
+    let made = [SIMD<F32, 8>(repeating: a), SIMD<F32, 8>(repeating: b), SIMD<F32, 8>(repeating: a + b)]
+    return (made[at] + made[0]).reduceAdd()
+}
+
+@vectorised
+fn inlined(_ fours: inout Four[], _ v: F32) {
+    for k in 0..<fours.count {
+        for i in 0..<4 { fours[k].xs[i] = fours[k].xs[i] + SIMD<F32, 8>(repeating: v) }
+    }
+}
+
+@vectorised
+fn push(_ p: inout Particle, _ s: SIMD<F32, 8>) {
+    p = Particle(v: p.v + s, n: p.n + 1)
+}
+
+@vectorised
+fn pushBoth(_ p: inout (SIMD<F32, 8>, Int), _ q: inout SIMD<F32, 8>?, _ s: SIMD<F32, 8>) {
+    p = (p.0 + s, p.1 + 1)
+    if let v = q { q = v + s }
+}
+
+@main
+fn main() {
+    // Blocks of many sizes, kept: about half of them are 16 bytes off.
+    var kept: SIMD<F32, 8>[][] = []
+    var particles: Particle[][] = []
+    var pairs: (SIMD<F32, 8>, Int)[][] = []
+    var optionals: SIMD<F32, 8>?[][] = []
+    var fours: Four[][] = []
+    let one = SIMD<F32, 8>(repeating: 1)
+    for n in 1..<40 {
+        kept.append(SIMD<F32, 8>[](repeating: one, count: n))
+        particles.append(Particle[](repeating: Particle(v: one, n: 0), count: n))
+        pairs.append((SIMD<F32, 8>, Int)[](repeating: (one, 0), count: n))
+        var filled: SIMD<F32, 8>?[] = []
+        for _ in 0..<n { filled.append(one) }
+        optionals.append(filled)
+        fours.append(Four[](repeating: Four(xs: [one, one, one, one]), count: n))
+    }
+    var sum: F32 = 0
+    for i in 0..<kept.count {
+        fill(&kept[i], 2)
+        fillSlice(&kept[i], 1)
+        stored(&kept[i], 1)
+        sum += total(kept[i], 0.5)
+        sum += grow(&kept[i], &particles[i], 1)
+        sum += literal(1, 2, i % 3)
+        inlined(&fours[i], 1)
+        push(&particles[i][0], one)
+        pushBoth(&pairs[i][0], &optionals[i][0], one)
+        sum += fours[i][i].xs[3].reduceAdd() + particles[i][0].v.reduceAdd() + pairs[i][0].0.reduceAdd() + (optionals[i][0] ?? one).reduceAdd()
+    }
+    print(sum)
+    print("\(kept[20].count) \(particles[20].count) \(particles[20][0].n) \(pairs[20][0].1)")
+}
+//=== a-wide-vector-in-an-array-may-be-16-bytes-off-2
+//@ source: a-wide-vector-in-an-array-may-be-16-bytes-off-1
+//@ run: run
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-wide-vector-in-an-array-may-be-16-bytes-off-3
+//@ source: a-wide-vector-in-an-array-may-be-16-bytes-off-1
+//@ run: run -O3
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-wide-vector-in-a-union-held-in-memory-is-16-bytes-in-1
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// The payload's area is aligned to 16 (#2361).
+module Unions
+
+union Shape {
+    Path(Int[5])
+    Wide(SIMD<F32, 8>)
+}
+
+@inline(never)
+fn pick(_ n: Int) -> Shape => n % 2 == 0 ? .Path([n, 1, 2, 3, 4]) : .Wide(SIMD<F32, 8>(repeating: n as F32))
+
+@vectorised
+@inline(never)
+fn total(_ n: Int) -> F32 {
+    var t = SIMD<F32, 8>(repeating: 0)
+    for i in 0..<n {
+        match pick(i) {
+            case .Wide(let v) => t = t + v
+            case .Path(let p) => t = t + SIMD<F32, 8>(repeating: p[0] as F32)
+        }
+        // One made here, too.
+        let made: Shape = i == 3 ? .Wide(t + t) : .Path([i, i, i, i, i])
+        if case .Wide(let v) = made { t = t + v }
+    }
+    return t[0]
+}
+
+@main
+fn main() {
+    print(total(5))
+}
+//=== a-wide-vector-in-a-union-held-in-memory-is-16-bytes-in-2
+//@ source: a-wide-vector-in-a-union-held-in-memory-is-16-bytes-in-1
+//@ run: run
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-wide-vector-in-a-union-held-in-memory-is-16-bytes-in-3
+//@ source: a-wide-vector-in-a-union-held-in-memory-is-16-bytes-in-1
+//@ run: run -O3
+//@ env: SABLE_CHECK_LEAKS=1

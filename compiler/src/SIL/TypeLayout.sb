@@ -441,6 +441,51 @@ public struct TypeLayout {
         return Aggregate(offsets, TypeLayout.roundUp(end, align), align, explicitly)
     }
 
+    /// The largest power of two an offset is a multiple of, up to a limit;
+    /// the limit for 0.
+    static fn alignmentAt(_ offset: Int, _ limit: Int) -> Int => offset == 0 ? limit : limit.min(other: offset & -offset)
+
+    /// How aligned the storage an address points to is known to be: its
+    /// type's alignment, unless it is a part of a packed struct, which may
+    /// be at any offset.
+    public static fn addressAlign(_ address: SilValue) -> Int {
+        if let element = address as? StructElementAddrInst, let pointer = element.address.type as? AddressType, let structType = pointer.pointee as? StructType, !structType.isInline {
+            return TypeLayout.alignmentAt(TypeLayout.of(structType).offsets[TypeLayout.partIndex(structType, element.fieldIndex)], TypeLayout.addressAlign(element.address))
+        }
+
+        if let element = address as? RefElementAddrInst, let classType = element.reference.type as? ClassType {
+            // The object's own alignment, not the heap's: one that needs no
+            // more is in a block aligned to 8 (runtime/memory.c, #1669).
+            let layout = TypeLayout.object(classType)
+            return TypeLayout.alignmentAt(layout.offsets[element.fieldIndex + 3], layout.align.min(other: TypeLayout.heapAlign))
+        }
+
+        if let element = address as? TupleElementAddrInst, let pointer = element.address.type as? AddressType, let tuple = pointer.pointee as? TupleType {
+            return TypeLayout.alignmentAt(TypeLayout.of(tuple).offsets[element.element], TypeLayout.addressAlign(element.address))
+        }
+
+        if let payload = address as? EnumPayloadAddrInst, let pointer = payload.address.type as? AddressType, let enumType = pointer.pointee as? EnumType, !SilType.isIndirect(enumType) {
+            return TypeLayout.alignmentAt(TypeLayout.payloadOffset(enumType), TypeLayout.addressAlign(payload.address))
+        }
+
+        if let pointer = address.type as? AddressType {
+            return TypeLayout.align(pointer.pointee)
+        }
+
+        return 1
+    }
+
+    /// Whether a function given the address may find it less aligned than
+    /// it takes the type to be: a field of a '@packed' struct. No function
+    /// takes an address to be more aligned than the heap's blocks are.
+    public static fn isMisaligned(_ address: SilValue) -> Bool {
+        guard let pointer = address.type as? AddressType, !SilType.isIndirect(pointer.pointee) else {
+            return false
+        }
+
+        return TypeLayout.addressAlign(address) < TypeLayout.align(pointer.pointee).min(other: TypeLayout.heapAlign)
+    }
+
     public static fn roundUp(_ offset: Int, _ align: Int) -> Int => (offset + align - 1) / align * align
 
     public static fn isNullable(_ type: EnumType) -> Bool {

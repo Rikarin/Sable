@@ -24,8 +24,12 @@ import Sable.Text
 // is `openApiDocument`, as it was given. The package lists its file for
 // its generators ('[generators] inputs = ["openapi.json"]').
 //
-// What the document says that has no type here (a schema of several, a
-// parameter that is an object) is a `JsonValue`, or text.
+// A list among the parameters is sent as its 'style' and 'explode' say, and
+// an object of the query is a dictionary of its members' texts, sent each as
+// an item, of its own name or as 'deepObject' names it.
+//
+// What the document says that has no type here (a schema of several, any
+// other parameter that is an object) is a `JsonValue`, or text.
 @generator("openApiClient")
 fn openApiClient(_ pkg: Package, into output: inout Output) {
     for declaration in pkg.declarations {
@@ -639,7 +643,20 @@ struct ApiParameter {
     var location: String
     var type: String
     var isRequired: Bool
-    var isList: Bool
+
+    /// What is between a list's values in one item; empty where each is an
+    /// item of its own.
+    var separator: String = ""
+
+    /// Whether an object's members are named after it too, `name[key]`,
+    /// rather than each an item of its own name.
+    var isDeep: Bool = false
+
+    var isList: Bool => type.hasSuffix("[]")
+    var isMap: Bool => type.hasPrefix("[")
+
+    /// A list as its values' texts.
+    var texts: String => type == "String[]" ? argument : "\(argument).map((item) => \"\\(item)\")"
 }
 
 struct ApiWriter {
@@ -986,17 +1003,7 @@ struct ApiWriter {
                 continue
             }
 
-            var type = self.type(of: apiField(parameter, "schema"))
-            if type.hasSuffix("?") {
-                type = type.trimmingSuffix("?")
-            }
-
-            let isList = type.hasSuffix("[]")
-            let element = isList ? type.trimmingSuffix("[]") : type
-            if element != "Int" && element != "F64" && element != "Bool" && element != "String" {
-                type = isList ? "String[]" : "String"
-            }
-
+            let what = "the parameter '\(given)' of \(at)"
             var argument = apiEscaped(camel(given, upper: false))
             for p in parameters {
                 if p.argument == argument {
@@ -1004,7 +1011,8 @@ struct ApiWriter {
                 }
             }
 
-            let next = ApiParameter(name: given, argument: argument, location: location, type: type, isRequired: location == "path" || apiTrue(apiField(parameter, "required")), isList: isList)
+            var next = ApiParameter(name: given, argument: argument, location: location, type: textType(of: apiField(parameter, "schema")), isRequired: location == "path" || apiTrue(apiField(parameter, "required")))
+            style(&next, parameter, what)
             var replaced = false
             for i in 0..<parameters.count {
                 if parameters[i].name == given && parameters[i].location == location {
@@ -1036,8 +1044,8 @@ struct ApiWriter {
         for p in ordered {
             if p.isRequired {
                 arguments.append("\(p.argument): \(p.type)")
-            } else if p.isList {
-                arguments.append("\(p.argument): \(p.type) = []")
+            } else if p.isList || p.isMap {
+                arguments.append("\(p.argument): \(p.type) = \(p.isMap ? "[:]" : "[]")")
             } else {
                 arguments.append("\(p.argument): \(p.type)? = none")
             }
@@ -1094,9 +1102,15 @@ struct ApiWriter {
         text.appendLine("        \(access)async fn \(apiEscaped(name))(\(arguments.joined(separator: ", "))) throws(HttpError)\(result) {")
         text.appendLine("            var request = OpenApiRequest(HttpMethod(\(apiLiteral(verb.asciiUppercased()))), \(apiLiteral(path)))")
         for p in ordered {
-            let value = p.type == "String" ? p.argument : "\"\\(\(p.argument))\""
+            let value = p.isList ? p.texts : p.type == "String" ? p.argument : "\"\\(\(p.argument))\""
             if p.location == "path" {
                 text.appendLine("            request.path(\(apiLiteral(p.name)), \(value))")
+            } else if p.isMap {
+                text.appendLine("            for (key, item) in \(p.argument) {")
+                text.appendLine("                request.query(\(p.isDeep ? "\(apiLiteral(p.name + "[")) + key + \"]\"" : "key"), item)")
+                text.appendLine("            }")
+            } else if !p.separator.isEmpty {
+                text.appendLine("            request.query(\(apiLiteral(p.name)), \(value), separator: \(apiLiteral(p.separator)))")
             } else if p.isList {
                 let item = p.type == "String[]" ? "item" : "\"\\(item)\""
                 text.appendLine("            for item in \(p.argument) {")
@@ -1129,6 +1143,62 @@ struct ApiWriter {
         }
 
         text.appendLine("        }")
+    }
+
+    // The type of an argument that is sent as text: a list of numbers, flags
+    // or strings, or one of them; an object, its members' texts by their
+    // names, where 'style' says so. Anything else is a string.
+    fn textType(of schema: ApiJson?) -> String {
+        guard let found = target(schema) else {
+            return "String"
+        }
+
+        let element = kind(found) == "array" ? target(apiField(found, "items")) : found
+        let made = element.map((e) => valueType(of: e)) ?? "String"
+        let type = ["Int", "F64", "Bool"].contains(made) ? made : "String"
+        return kind(found) == "array" ? type + "[]" : type
+    }
+
+    // The schema, or the one its reference leads to.
+    fn target(_ schema: ApiJson?) -> ApiJson? {
+        var found = schema
+        for _ in 0..<32 {
+            guard let given = found, let name = component(given) else {
+                break
+            }
+
+            found = schemas[name]
+        }
+
+        return found
+    }
+
+    // How the parameter's 'style' and 'explode', or what they are where it
+    // does not say, have it sent; a problem where that is not known. An
+    // object of the query is its members, where each is an item of its own;
+    // elsewhere it is text as its caller writes it.
+    mutating fn style(_ parameter: inout ApiParameter, _ given: ApiJson, _ what: String) {
+        let isForm = parameter.location == "query" || parameter.location == "cookie"
+        let style = apiString(apiField(given, "style")) ?? (isForm ? "form" : "simple")
+        let explodes = apiField(given, "explode").map({ apiTrue($0) }) ?? (style == "form")
+        let isObject = parameter.location == "query" && (target(apiField(given, "schema")).map({ kind($0) == "object" }) ?? false)
+        if style == "deepObject" && isObject {
+            parameter.type = "[String: String]"
+            parameter.isDeep = true
+            return
+        }
+
+        let separators = ["form": ",", "spaceDelimited": " ", "pipeDelimited": "|"]
+        guard style == "simple" && !isForm || style == "form" && isForm || parameter.location == "query" && separators[style] != none else {
+            problems.append("\(what) has the style '\(style)', which is not one that is written for \(isObject ? "an object" : "a value") in the \(parameter.location)")
+            return
+        }
+
+        if isObject && style == "form" && explodes {
+            parameter.type = "[String: String]"
+        } else if isForm && parameter.isList && !explodes {
+            parameter.separator = separators[style] ?? ","
+        }
     }
 
     // The response of an operation's success: the lowest of those with a

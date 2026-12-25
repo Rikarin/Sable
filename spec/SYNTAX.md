@@ -944,6 +944,9 @@ public open class Document: Serializable, Equatable {
   twice; and neither is a value (S3020). Only a superclass made with the implicit `init()`
   may be left to it: one that never calls `super.init` has that `init()`
   called for it, before the body begins.
+- A `let` field gets its value in the initializer once on every path, by `=` or
+  as an `out` argument, `fill(out size)`, and is no `inout` argument there or
+  anywhere (S3010), as that reads and changes one it has.
 - The order is the fields, then `super.init(…)`, then the rest. Each of the
   class's own fields without an initial value is set before `super.init(…)`
   is called, on every path to the call (S6008): the superclass's initializer

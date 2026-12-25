@@ -3127,6 +3127,11 @@ leave as `throw` does: `case .Some(let r) => return r` is `=> { return r }`.
   `any Error` reaches them (`error.description()`, `error.source`) and is an
   `any Debug`. Any type may still be thrown; one that is not an Error is
   described by what it is.
+- An `any Error` is Sendable, so what becomes one has to be: a `throw` of a
+  type that is not, or a `try` of what `throws(Counter)`, is S3207 in a
+  function that `throws`, in a closure or a `do` that throws an `any Error`
+  as well, and a function that `throws(Counter)` is no value of a type that
+  `throws`. A `throws(Counter)` keeps the type, so it may throw any.
 - `rethrows` means "throws iff a closure parameter throws". `rethrows(E)`
   throws E as well: a Sequence algorithm is `rethrows(Failure)`, throwing what
   its closures throw and what going through the sequence throws, so over an

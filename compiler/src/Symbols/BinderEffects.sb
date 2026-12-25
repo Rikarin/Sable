@@ -52,6 +52,13 @@ extension SemanticModel {
     }
 }
 
+/// Something thrown that is not Sendable.
+struct UnsentError {
+    let type: TypeSymbol
+    let span: TextSpan
+    let reason: String
+}
+
 extension Binder {
     // -----------------------------------------------------------------------
     // Effects: 'throws' and 'async'
@@ -107,6 +114,7 @@ extension Binder {
         // One 'do' body may call several throwing functions. When they do not
         // agree, what reaches the catches is the union of them.
         thrownInBody = TypeBinder.errorUnion(thrownInBody, thrown)
+        noteThrown(thrown, span)
         threwOwnError = threwOwnError || !fromParameter
 
         if tryDepth > 0 {
@@ -323,7 +331,16 @@ extension Binder {
     /// Inside a 'do' the error goes to the catches instead, and bare
     /// 'throws' erases every error to 'any Error', so neither is checked.
     fn checkErrorFits(_ thrown: TypeSymbol, _ span: TextSpan, _ what: String) {
-        guard catchDepth == 0, let declared = declaredThrows, !declared.isError, !declared.equals(core.anyError) else {
+        guard catchDepth == 0, let declared = declaredThrows, !declared.isError else {
+            return
+        }
+
+        if TypeBinder.isAnyError(declared) {
+            if let reason = whyUnsent(thrown) {
+                unsentErrors.removeAll(where: { $0.span.start >= span.start && $0.span.end <= span.end })
+                reportErased(UnsentError(type: thrown, span: span, reason: reason))
+            }
+
             return
         }
 
@@ -342,6 +359,50 @@ extension Binder {
             error(.ERR_ErrorTypeDoesNotFit, span, "\(what) throws '\(source)', and this function throws '\(target)'; add 'extension \(target): From<\(source)>', or catch it")
             return
         }
+    }
+
+    /// Why an error that is thrown is not Sendable, or none where it is, or
+    /// where an 'unsafe' block vouches for it.
+    fn whyUnsent(_ thrown: TypeSymbol) -> String? {
+        if thrown.isError || inUnsafeCode || TypeBinder.isAnyError(thrown) || throwsNothing(thrown) {
+            return none
+        }
+
+        var walked = HeldTypes(in: conversions.equivalence)
+        return Sendability.why(thrown, &walked)
+    }
+
+    /// Notes what a body throws, for where a union with it is an 'any Error'.
+    fn noteThrown(_ thrown: TypeSymbol, _ span: TextSpan) {
+        if let reason = whyUnsent(thrown) {
+            unsentErrors.append(UnsentError(type: thrown, span: span, reason: reason))
+        }
+    }
+
+    /// What is thrown together with an 'any Error' is one where it is caught,
+    /// or where a closure's type says it: each of it that is not Sendable is
+    /// said.
+    fn checkErased(_ joined: TypeSymbol?) {
+        guard let thrown = joined, TypeBinder.isAnyError(thrown) else {
+            return
+        }
+
+        for error in unsentErrors {
+            reportErased(error)
+        }
+
+        unsentErrors = []
+    }
+
+    /// An 'any Error' is Sendable, so any task may be given it: what is not
+    /// cannot be made one (#2744).
+    fn reportErased(_ thrown: UnsentError) {
+        let shown = thrown.type.toDisplayString()
+        error(
+            .ERR_NotSendable,
+            thrown.span,
+            "what is thrown here becomes an 'any Error', which every task may be given, so it must be Sendable, and '\(shown)' is not: \(thrown.reason); throw what says what went wrong, or declare 'throws(\(shown))', which throws it as it is"
+        )
     }
 
     /// True when 'target' declares 'From<source>'.
@@ -383,8 +444,10 @@ extension Binder {
 
         let outerThrew = threwInTry
         let outerThrown = thrownInBody
+        let outerUnsent = unsentErrors
         threwInTry = false
         thrownInBody = none
+        unsentErrors = []
         tryDepth += 1
 
         let value = bindExpression(syntax.expression, expectedType: inner)
@@ -398,6 +461,17 @@ extension Binder {
         // 'try!' and 'try e catch { }' all settle the error here, so only a
         // plain 'try' adds to it.
         thrownInBody = kind == .Propagate ? TypeBinder.errorUnion(outerThrown, operandThrown) : outerThrown
+
+        // A 'catch' is given the error; 'try?' and 'try!' give it to nobody.
+        if kind == .Fallback {
+            checkErased(operandThrown)
+        }
+
+        let operandUnsent = unsentErrors
+        unsentErrors = outerUnsent
+        if kind == .Propagate {
+            unsentErrors.append(contentsOf: operandUnsent)
+        }
 
         if !threw && !value.hasError {
             diagnosticBag.add(.warning(.WRN_NothingThrowsHere, syntax.tryKeyword.span, "nothing in this expression can throw"))
@@ -530,12 +604,14 @@ extension Binder {
     fn bindDo(_ statement: DoStatementSyntax) -> BoundStatement {
         let saved = saveEffects()
         let savedThrown = thrownInBody
+        let savedUnsent = unsentErrors
         let savedOwn = threwOwnError
         if !statement.catches.isEmpty {
             catchDepth += 1
         }
 
         thrownInBody = none
+        unsentErrors = []
         threwOwnError = false
 
         let body = bindBlock(statement.body)
@@ -553,6 +629,14 @@ extension Binder {
 
         restoreEffects(saved)
         thrownInBody = savedThrown
+
+        // What the catches are given, or leaves them, is what this body threw.
+        if !statement.catches.isEmpty {
+            checkErased(thrownByBody)
+        }
+
+        let unsentByBody = unsentErrors
+        unsentErrors = savedUnsent
         threwOwnError = savedOwn
         var catches: BoundCatch[] = []
 
@@ -600,6 +684,10 @@ extension Binder {
             threwOwnError = threwOwnError || threwOwn
         } else if let thrown = thrownByBody {
             catchesEverything = checkUncaught(statement, catches, thrown, threwOwn)
+        }
+
+        if !catchesEverything {
+            unsentErrors.append(contentsOf: unsentByBody)
         }
 
         let result = BoundDo(statement.node, body, catches)
@@ -708,6 +796,7 @@ extension Binder {
     fn bindThrowCore(_ statement: SyntaxNode, _ throwKeyword: SyntaxToken, _ expression: ExpressionSyntax) -> BoundThrow {
         let value = bindExpression(expression, expectedType: declaredThrows)
         thrownInBody = TypeBinder.errorUnion(thrownInBody, value.type)
+        noteThrown(value.type, expression.node.span)
         threwOwnError = true
 
         let rethrownAlso = rethrowing && !value.hasError && fitsRethrownAlso(value.type)

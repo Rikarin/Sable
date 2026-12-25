@@ -737,3 +737,91 @@ fn whatHasACountHasNothingFlattenedIntoIt() {
         try encoder.flattenNext()
     }
 }
+
+// ---- A key twice (#3683) ---------------------------------------------------------
+
+@derive(Serializable, Equatable, Debug)
+struct Role {
+    @serialize(defaulted)
+    var before: Int = 0
+
+    var role: String
+
+    @serialize(defaulted)
+    var after: Int = 0
+}
+
+fn cbor(_ all: (String, String)[]) throws(SerializeError) -> U8[] {
+    return try CborValue.Map(entries: all.map({ CborEntry(key: .Text(value: $0.0), value: .Text(value: $0.1)) })).bytes()
+}
+
+fn messagePack(_ all: (String, String)[]) throws(SerializeError) -> U8[] {
+    return try MessagePackValue.Map(entries: all.map({ MessagePackEntry(key: .Text(value: $0.0), value: .Text(value: $0.1)) })).bytes()
+}
+
+@test
+fn ofAKeyTwiceTheLastValueIsReadByEveryType() throws {
+    let all = [("role", "admin"), ("role", "user")]
+    let packed = try messagePack(all)
+    let bytes = try cbor(all)
+    let text = "{\"role\": \"admin\", \"role\": \"user\"}"
+    let expected = Role { role: "user" }
+    assertEqual(try Cbor.decode(Role.self, from: bytes), expected)
+    assertEqual(try MessagePack.decode(Role.self, from: packed), expected)
+    assertEqual(try Json.decode(Role.self, from: text), expected)
+    assertEqual((try Cbor.decode([String: String].self, from: bytes))["role"], "user")
+    assertEqual((try MessagePack.decode([String: String].self, from: packed))["role"], "user")
+    assertEqual((try Json.decode([String: String].self, from: text))["role"], "user")
+    expect((try CborValue.parse(bytes))["role"] == .Text(value: "user"))
+    expect((try MessagePackValue.parse(packed))["role"] == .Text(value: "user"))
+
+    // And both are there for who goes over the entries.
+    assertEqual((try CborDecoder.parse(bytes).decodeMap()).map({ try! $0.value.decodeString() }), ["admin", "user"])
+    assertEqual((try MessagePackDecoder.parse(packed).decodeMap()).map({ try! $0.value.decodeString() }), ["admin", "user"])
+
+    // A key in chunks is the same key.
+    let chunked: U8[] = [0xA2, 0x64, 0x72, 0x6F, 0x6C, 0x65, 0x61, 0x61, 0x7F, 0x62, 0x72, 0x6F, 0x62, 0x6C, 0x65, 0xFF, 0x61, 0x62]
+    assertEqual((try Cbor.decode(Role.self, from: chunked)).role, "b")
+}
+
+// Maps of few keys and of many, with one there twice or none, are read the
+// same by field, in any order, and by entry.
+@test(arguments: [1, 2, 5, 16, 17, 40, 1030])
+fn everyFieldIsTheLastEntryOfItsKey(_ count: Int) throws {
+    for twice in [-1, 0, count / 2, count - 1] {
+        var all: (String, String)[] = []
+        for i in 0..<count {
+            // Keys that differ in the middle alone, among them.
+            all.append((i % 3 == 0 ? "field\(1000 + i)of the record" : "k\(i)", "\(i)"))
+        }
+
+        if twice >= 0 {
+            all.append((all[twice].0, "again"))
+        }
+
+        let last = Dictionary(all, uniquingKeysWith: { $1 })
+        let read = try CborDecoder.parse(try cbor(all))
+        let packed = try MessagePackDecoder.parse(try messagePack(all))
+        for step in [1, count - 1, 7] {
+            for i in 0..<count.min(60) {
+                let key = all[i * step % count].0
+                expect((try read.field(key).decodeString()) == last[key]!, "\(key) of \(count) in CBOR")
+                expect((try packed.field(key).decodeString()) == last[key]!, "\(key) of \(count) in MessagePack")
+            }
+
+            expect(!read.hasField("none") && !packed.hasField("none"))
+        }
+    }
+}
+
+// Which map was read last does not change what another's field is.
+@test
+fn aFieldIsFoundAfterOneOfAMapInIt() throws {
+    let inner = CborValue.Map(entries: [CborEntry(key: .Text(value: "a"), value: .integer(1)), CborEntry(key: .Text(value: "a"), value: .integer(2))])
+    let outer = CborValue.Map(entries: [CborEntry(key: .Text(value: "x"), value: inner), CborEntry(key: .Text(value: "a"), value: .integer(3))])
+    let root = try CborDecoder.parse(try outer.bytes())
+    for _ in 0..<2 {
+        assertEqual(try root.field("x").field("a").decodeInt(), 2)
+        assertEqual(try root.field("a").decodeInt(), 3)
+    }
+}

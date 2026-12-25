@@ -1,5 +1,6 @@
 module Sable.Serialize.Cbor
 
+import Sable.Serialize
 import Sable.Text
 
 // What kind of item a CBOR node is.
@@ -26,6 +27,12 @@ final class CborDocument {
     let bytes: U8[]
     let starts: Int[]
     let afters: Int[]
+
+    // The map a field was last looked for in, where the entry after the one
+    // found starts, and whether the map may have a key twice (`find`).
+    var searched: Int = -1
+    var next: Int = 0
+    var repeats: Bool = false
 
     init(bytes: U8[], starts: Int[], afters: Int[]) {
         self.bytes = bytes
@@ -123,6 +130,72 @@ final class CborDocument {
         }
 
         return true
+    }
+
+    // The value of the map's last entry of that key, or -1. The search starts
+    // after the entry found last and goes round, as a type reads its fields
+    // in the order they are written; only in a map that may have a key twice
+    // is every entry looked at.
+    fn find(_ key: String, in map: Int) -> Int {
+        let end = afters[map]
+        if searched != map {
+            searched = map
+            next = map + 1
+            repeats = mayRepeatKeys(map)
+        }
+
+        var child = repeats ? map + 1 : next
+        let from = child
+        var found = -1
+        var wrapped = from == map + 1
+        while true {
+            if child >= end {
+                if wrapped {
+                    return found
+                }
+
+                child = map + 1
+                wrapped = true
+            }
+
+            if wrapped && child == from && from != map + 1 {
+                return found
+            }
+
+            let value = afters[child]
+            let after = afters[value]
+            if isString(child, key) {
+                if !repeats {
+                    next = after
+                    return value
+                }
+
+                found = value
+            }
+
+            child = after
+        }
+    }
+
+    // Whether two of the map's keys that are text may be the same.
+    fn mayRepeatKeys(_ map: Int) -> Bool {
+        var marks = KeyMarks()
+        var child = map + 1
+        while child < afters[map] {
+            if kind(child) == .Text {
+                let head = self.head(child)
+                if head.isIndefinite {
+                    return true
+                }
+
+                marks.add(bytes, starts[child] + head.size, Int(head.argument))
+            }
+
+            child = afters[afters[child]]
+        }
+
+        marks.finish()
+        return marks.repeats
     }
 
     // A key as a member's name: text, or an integer's digits; none for a key

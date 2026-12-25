@@ -3019,6 +3019,11 @@ elements may be none, is passed over by the same two rules: `total(1, 2)
 a closure after it ends the search. In the parentheses an argument still needs
 its parameter's label.
 
+A call of a function value, a closure's or a function-typed field's, has no
+labels: the type `(Int, Int) -> Int` does not say what its parameters are
+called, so `subtract(b: 1, a: 5)` is S3007, and so is a labeled trailing
+closure.
+
 An argument whose type its parameter decides, a closure or an implicit member,
 fits only a parameter of its shape when overloads are chosen: `pick(.Fast)`
 is `pick(_: Mode)` and `pick { .Fast }` is `pick(_: () -> Mode)`, since a

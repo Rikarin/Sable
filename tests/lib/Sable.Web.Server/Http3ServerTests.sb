@@ -1467,3 +1467,96 @@ fn theSchemeOfARequestOverHttp3IsItsConnections(_ allowed: Bool) async throws {
     await quic.close(errorCode: 0)
     await running.stop()
 }
+
+// A request's body cut off is not whole however often it is read: a handler
+// that catches the error of a read and reads on is told so again, over every
+// version (#4277).
+@test(arguments: [(HttpVersion.Http11, "closed"), (.Http2, "reset"), (.Http2, "closed"), (.Http3, "reset"), (.Http3, "closed")], timeout: .seconds(60))
+fn aBodyCutOffFailsEachTimeItIsRead(_ version: HttpVersion, _ how: String) async throws {
+    let pki = TestPki()
+    let gate = Gate()
+    let told = Promise<String[], Never>()
+    let running = await start(version == .Http3 ? http3Options(pki, .http3Only) : HttpServerOptions()) { request in
+        var seen = ["\(try await request.body.read(upTo: 100).count)"]
+        gate.arrive()
+        for _ in 0..<3 {
+            do {
+                let got = try await request.body.read(upTo: 100)
+                seen.append("read \(got.count)")
+            } catch {
+                seen.append("\(error)")
+            }
+        }
+
+        told.succeed(seen)
+        return text("ok")
+    }
+
+    var quic: QuicConnection? = none
+    if version == .Http11 {
+        let raw = await RawClient.connect(running.port)
+        await raw.send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc")
+        await gate.waitedAt()
+        raw.close()
+    } else if version == .Http2 {
+        let raw = await RawHttp2.connect(running.port)
+        await raw.send(raw.headers(1, [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a"], end: false))
+        await raw.send(Http2Frame(.data, streamId: 1, payload: [1, 2, 3]))
+        await gate.waitedAt()
+        if how == "reset" {
+            await raw.send(.rstStream(1, .cancel))
+            _ = await told.value()
+        }
+
+        raw.close()
+    } else {
+        let connection = try await rawHttp3(running.port, pki)
+        quic = connection
+        let control = try await openControl(connection, Http3Settings().frame().encoded())
+        let stream = try await connection.openStream(bidirectional: true)
+        var bytes = http3Head("POST", "/")
+        bytes.append(contentsOf: Http3Frame(Http3Frame.data, payload: [1, 2, 3]).encoded())
+        try await stream.write(bytes)
+        await gate.waitedAt()
+        if how == "reset" {
+            stream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
+            _ = await told.value()
+        }
+
+        _ = control.id
+        await connection.close(errorCode: 0)
+    }
+
+    let seen = await told.value()
+    expect(seen.count == 4 && seen[0] == "3" && !seen[1].hasPrefix("read") && seen[2] == seen[1] && seen[3] == seen[1], "\(seen)")
+    _ = quic
+    await running.stop()
+}
+
+// A read that was only cancelled is no failure of the body's: the next one
+// has what came since.
+@test(timeout: .seconds(60))
+fn aReadCancelledDoesNotBreakTheBody() async {
+    let gate = Gate()
+    let told = Promise<String, Never>()
+    let running = await start { request in
+        let body = request.body
+        let reading = unsafe {
+            Task.spawn { (try? await body.read(upTo: 100)) != none }
+        }
+
+        reading.cancel()
+        let wasRead = await reading.value
+        gate.arrive()
+        told.succeed("\(wasRead) \(try await body.text())")
+        return text("ok")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.headers(1, [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a"], end: false))
+    await gate.waitedAt()
+    await raw.send(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1, payload: "abc".utf8Bytes()))
+    expect(await told.value() == "false abc")
+    raw.close()
+    await running.stop()
+}

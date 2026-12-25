@@ -1469,16 +1469,16 @@ final class Http2RequestStream: AsyncReader {
     let connection: Http2ServerConnection
     let id: Int
     let events: Http2BodyEvents
-    var pending: U8[] = []
-    var at: Int = 0
-    var ended: Bool
+
+    /// The DATA come and not read, and why a read failed, if one did.
+    var buffer: Http2DataBuffer
     weak var trailersTo: HttpBody? = none
 
     init(_ connection: Http2ServerConnection, _ id: Int, _ events: Http2BodyEvents, ended: Bool) {
         self.connection = connection
         self.id = id
         self.events = events
-        self.ended = ended
+        buffer = Http2DataBuffer(ended: ended)
     }
 
     /// Up to so many bytes: a DATA frame's whole, as it came, where that is
@@ -1488,16 +1488,7 @@ final class Http2RequestStream: AsyncReader {
             return []
         }
 
-        if at == 0 && count >= pending.count {
-            let all = pending
-            pending = []
-            return all
-        }
-
-        let end = count < pending.count - at ? at + count : pending.count
-        let taken = pending[at..<end].toArray()
-        at = end
-        return taken
+        return buffer.take(upTo: count)
     }
 
     /// Up to as many bytes as the slice has, copied from the DATA come.
@@ -1506,26 +1497,18 @@ final class Http2RequestStream: AsyncReader {
             return 0
         }
 
-        let count = pending.count - at < bytes.count ? pending.count - at : bytes.count
-        bytes[0..<count] = pending[at..<at + count]
-        at += count
-        return count
+        return buffer.take(into: &bytes)
     }
 
     /// Whether there are bytes to read, waiting for the next DATA if none
     /// are left: false at the body's end.
     fn more() async throws(IoError) -> Bool {
-        while at == pending.count {
-            if ended {
-                return false
-            }
-
+        while try buffer.needsMore() {
             var event: Http2BodyEvent? = none
             do {
                 event = try await events.channel.receive()
             } catch {
-                ended = true
-                throw error.asIoError
+                throw buffer.fail(error.asIoError)
             }
 
             guard let got = event else {
@@ -1534,11 +1517,11 @@ final class Http2RequestStream: AsyncReader {
                     throw .Cancelled
                 }
 
-                ended = true
                 if events.gone.load() {
-                    throw .Disconnected
+                    throw buffer.fail(.Disconnected)
                 }
 
+                buffer.ended = true
                 return false
             }
 
@@ -1552,9 +1535,7 @@ final class Http2RequestStream: AsyncReader {
 
             match got {
                 case .Data(let bytes, let end) => {
-                    pending = bytes
-                    at = 0
-                    ended = end
+                    buffer.hold(bytes, end: end)
                     await connection.credit(id, connectionCount: bytes.count, streamCount: bytes.count)
                 }
                 case .Trailers(let fields) => {
@@ -1562,11 +1543,11 @@ final class Http2RequestStream: AsyncReader {
                         body.trailers = fields
                     }
 
-                    ended = true
+                    buffer.ended = true
                 }
             }
         }
 
-        return true
+        return buffer.hasBytes
     }
 }

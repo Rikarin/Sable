@@ -1339,15 +1339,21 @@ final class Http2BodyStream: AsyncReader {
     let streamId: Int
     let events: StreamEvents
     let trailers: TrailerBox = TrailerBox()
-    var pending: U8[] = []
-    var at: Int = 0
-    var ended: Bool
 
-    /// Why a read failed: one after it fails too, rather than find the end
-    /// of a body that was cut off.
-    var broken: IoError? = none
+    /// The DATA come and not read, and why a read failed, if one did.
+    var buffer: Http2DataBuffer
 
-    /// The same as HTTP's error, where it was one: `HttpBody.failure`.
+    /// Whether the body has ended, or its reader has closed it.
+    var ended: Bool {
+        get {
+            return buffer.ended
+        }
+        set {
+            buffer.ended = newValue
+        }
+    }
+
+    /// Why a read failed, as HTTP's error, where it was one: `HttpBody.failure`.
     var failure: HttpError? = none
 
     /// Bytes read and not yet credited to the stream's window.
@@ -1364,7 +1370,7 @@ final class Http2BodyStream: AsyncReader {
         self.connection = connection
         self.streamId = streamId
         self.events = events
-        self.ended = ended
+        buffer = Http2DataBuffer(ended: ended)
     }
 
     // Let go of unread: a stream nobody reads would be kept, and the
@@ -1391,16 +1397,7 @@ final class Http2BodyStream: AsyncReader {
             return []
         }
 
-        if at == 0 && count >= pending.count {
-            let all = pending
-            pending = []
-            return all
-        }
-
-        let end = count < pending.count - at ? at + count : pending.count
-        let taken = pending[at..<end].toArray()
-        at = end
-        return taken
+        return buffer.take(upTo: count)
     }
 
     /// Up to as many bytes as the slice has, copied from the DATA come.
@@ -1409,32 +1406,19 @@ final class Http2BodyStream: AsyncReader {
             return 0
         }
 
-        let count = pending.count - at < bytes.count ? pending.count - at : bytes.count
-        bytes[0..<count] = pending[at..<at + count]
-        at += count
-        return count
+        return buffer.take(into: &bytes)
     }
 
     /// Whether there are bytes to read, waiting for the next DATA if none
     /// are left: false at the body's end.
     fn more() async throws(IoError) -> Bool {
-        while at == pending.count {
-            if let error = broken {
-                throw error
-            }
-
-            if ended {
-                return false
-            }
-
+        while try buffer.needsMore() {
             var event: StreamEvent? = none
             do {
                 event = try await connection.next(events)
             } catch {
-                ended = true
                 failure = error
-                broken = error.asIoError
-                throw broken!
+                throw buffer.fail(error.asIoError)
             }
 
             guard let got = event else {
@@ -1450,18 +1434,14 @@ final class Http2BodyStream: AsyncReader {
                 }
 
                 // A stream ends with END_STREAM; this end gave it up.
-                ended = true
-                broken = .Disconnected
-                throw .Disconnected
+                throw buffer.fail(.Disconnected)
             }
 
             match got {
                 case .Data(let bytes, let end) => {
                     received += bytes.count
                     try checkLength(end)
-                    pending = bytes
-                    at = 0
-                    ended = end
+                    buffer.hold(bytes, end: end)
                     used += bytes.count
                     let opening = !end && used >= Http2ClientConnection.streamWindow / 2
                     connection.credit(opening ? streamId : none, streamUsed: opening ? used : 0, bytes.count)
@@ -1482,7 +1462,7 @@ final class Http2BodyStream: AsyncReader {
             }
         }
 
-        return true
+        return buffer.hasBytes
     }
 
     /// Throws where the body, at its end or not, is not as long as the
@@ -1493,10 +1473,8 @@ final class Http2BodyStream: AsyncReader {
         }
 
         if received > length || end && received != length {
-            ended = true
             connection.giveUp(streamId, events)
-            broken = .InvalidData(what: "a response's body is not as long as its Content-Length")
-            throw broken!
+            throw buffer.fail(.InvalidData(what: "a response's body is not as long as its Content-Length"))
         }
     }
 }

@@ -1959,7 +1959,10 @@ Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
                     name that is taken in its scope, or is the generated
                     code's own, has a `_` after it (`name_` of an enum's
                     SORT_BY_NAME, `tag_` of an extension beside a field
-                    `tag`), types before fields and oneofs before what is
+                    `tag`; of two packages' `User`, that of the file read
+                    first, each file before those it imports, is `User`,
+                    the next one's `User_`, and so are enums and services'
+                    clients), types before fields and oneofs before what is
                     made up; the union of a oneof `kind` is KindOneof where
                     a type is Kind; one that begins with a digit has a `_`
                     before it; a message may be String or have the enum's

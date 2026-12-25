@@ -288,3 +288,67 @@ fn whatIsMadeInAScopeSeesItsRegistrations(_ way: String) {
 
     provider.withScope { scope in assertEqual((try! scope.resolve(Told.self, key: way)).text, "app") }
 }
+
+// How many bytes the body takes for its objects, given back or not.
+fn bytes(_ body: () -> Void) -> Int {
+    Runtime.countMemory(true)
+    let before = MemoryStatistics.current().bytesAllocated
+    body()
+    let taken = MemoryStatistics.current().bytesAllocated - before
+    Runtime.countMemory(false)
+    return taken
+}
+
+/// What a scope takes does not grow with the scopes there have been, or with
+/// the keys asked for (#3928).
+@test
+fn aScopeIsNoDearerForThoseBeforeIt() {
+    var services = ServiceCollection()
+    services.addScoped(Int[].self) { _scope in [1] }
+    services.addScoped(Told.self, key: AnyKey()) { scope in Told { text: "\(scope.serviceKey!)" } }
+    let provider = try! services.build()
+    let own = {
+        try! provider.withScope(adding: { $0.addScoped(Told.self) { _scope in Told { text: "own" } } }) { scope in
+            assertEqual((try! scope.resolve(Told.self)).text, "own")
+            assertEqual(try! scope.resolve(Int[].self), [1])
+        }
+    }
+
+    let keyed = { (key: Int) in
+        provider.withScope { scope in assertEqual((try! scope.resolve(Told.self, key: key)).text, "\(key)") }
+    }
+
+    own()
+    keyed(100)
+    let (first, firstKeyed) = (bytes(own), bytes { keyed(100) })
+    for i in 0..<900 {
+        own()
+        keyed(i)
+    }
+
+    assertEqual(bytes(own), first)
+    assertEqual(bytes { keyed(899) }, firstKeyed)
+}
+
+/// Two scopes with registrations of their own, one after the other, whose
+/// tagged services are both kept by the scope they were begun in.
+@test
+fn taggedServicesOfTwoScopesAreApart() {
+    let record = Record()
+    let provider = try! ServiceCollection().build()
+    provider.withScope(tag: "outer") { outer in
+        for name in ["a", "b"] {
+            try! outer.withScope(adding: { added in
+                added.addScoped(Unit.self, tag: "outer") { _scope in Unit(record, name) }
+                added.addScoped(Told.self) { scope in Told { text: (try scope.resolve(Unit.self)).name } }
+            }) { scope in
+                assertEqual((try! scope.resolve(Told.self)).text, name)
+                expect((try! scope.resolve(Unit.self)) === (try! scope.resolve(Unit.self)))
+            }
+        }
+
+        assertEqual(record.all, "")
+    }
+
+    assertEqual(record.all, "disposed b disposed a")
+}

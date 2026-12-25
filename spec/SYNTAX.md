@@ -3461,6 +3461,10 @@ awaited as the scope ends.
   that lets go last: it may use the object's own stored state, whose other
   owners are gone, where that is Sendable (S3207), and nothing else of the
   main actor's.
+- The function the program starts at, one named `main` or marked `@main` in a
+  module, runs on the main actor as a `@MainActor` one does, unless it is
+  `nonisolated`. Called from elsewhere, whether the program starts at it or
+  at another, it is awaited and hops there.
 - **Where a task runs.** One of `Task.spawn`, `Task.detached`, a group's
   `spawn` or `async let` runs on whichever worker thread is free, and after an
   `await` it may be on another. An actor's code runs on its actor, `@MainActor`

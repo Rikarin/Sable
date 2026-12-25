@@ -5466,8 +5466,8 @@ primary handler and `handlerLifetime`), and made cheaply where needed
   `BearerTokenHandler` (an `AccessTokenSource`; asked again with the token
   a 401 refused, and the request sent once more where its body can be;
   `RefreshingTokenSource` keeps a token until a little before it expires,
-  and `clientCredentials` fetches one by OAuth's client credentials
-  grant), `BasicAuthHandler`, `HttpLoggingHandler` (`addLogging`: the
+  with one fetch at a time for all who wait, and `clientCredentials`
+  fetches one by OAuth's client credentials grant), `BasicAuthHandler`, `HttpLoggingHandler` (`addLogging`: the
   server's `HttpLoggingOptions`, so fields not listed and credentials are
   "[Redacted]", no query), `TracingHandler` (`traceparent` of
   `Tracing.currentContext`), `HeaderPropagationHandler` (the fields

@@ -172,6 +172,7 @@ fn everyAlgorithmSignsAndVerifies() throws {
         (.Es512, JsonWebKey(EcdsaPrivateKey<P521>.generate().anyKey)),
         (.Es256K, JsonWebKey(EcdsaPrivateKey<Secp256k1>.generate().anyKey)),
         (.EdDsa, JsonWebKey(Ed25519PrivateKey.generate().anyKey)),
+        (.Ed25519, JsonWebKey(Ed25519PrivateKey.generate().anyKey)),
     ]
     for (algorithm, key) in cases {
         expect(JwsAlgorithm.named(algorithm.name) == algorithm)
@@ -318,4 +319,40 @@ fn theSignatureVerifiedIsTheOneReturned() throws {
     try jws.sign(with: second, algorithm: .Hs512, protectedHeader: JoseHeader(keyId: "2"))
     expect(try jws.verify(with: second, algorithms: [.Hs256, .Hs512]).protectedHeader.keyId == "2")
     expect(try jws.verify(with: JsonWebKeySet([second, first]), algorithms: [.Hs256, .Hs512]).protectedHeader.keyId == "1")
+}
+
+// RFC 9864: "Ed25519" is "EdDSA" by a name that says the curve.
+@test
+fn aKeyForEitherNameOfEd25519ServesBoth() throws {
+    let own = Ed25519PrivateKey.generate().anyKey
+    let names = [("EdDSA", JwsAlgorithm.EdDsa), ("Ed25519", .Ed25519)]
+    for (said, _) in names {
+        var written = JsonWebKey(own)
+        written.algorithm = said
+        let key = try JsonWebKey.parse(written.json)
+        assertEqual(key.algorithm, said)
+        for (name, algorithm) in names {
+            var jws = JsonWebSignature(payload: [1])
+            try jws.sign(with: key, algorithm: algorithm)
+            let read = try JsonWebSignature.parse(compact: try jws.compact())
+            assertEqual(try read.verify(with: key.publicJwk!, algorithms: [algorithm]).header.algorithm, name)
+            // Which name a message may have is still the caller's to say.
+            let other: JwsAlgorithm = algorithm == .EdDsa ? .Ed25519 : .EdDsa
+            expectThrows(JoseError.self) { try read.verify(with: key.publicJwk!, algorithms: [other]) }
+        }
+
+        var jws = JsonWebSignature(payload: [1])
+        expectThrows(JoseError.UnsuitableKey(reason: "a key for '\(said)', not 'ES256'")) { try jws.sign(with: key, algorithm: .Es256) }
+    }
+
+    // No other key is one of its, whatever it says of itself.
+    var jws = JsonWebSignature(payload: [1])
+    var curve = JsonWebKey(EcdsaPrivateKey<P256>.generate().anyKey)
+    expectThrows(JoseError.self) { try jws.sign(with: curve, algorithm: .Ed25519) }
+    curve.algorithm = "Ed25519"
+    expectThrows(JoseError.self) { try jws.sign(with: curve, algorithm: .Es256) }
+    curve.algorithm = "ES384"
+    expectThrows(JoseError.UnsuitableKey(reason: "a key for 'ES384', not 'ES256'")) { try jws.sign(with: curve, algorithm: .Es256) }
+    curve.algorithm = "unheard of"
+    expectThrows(JoseError.UnsuitableKey(reason: "a key for 'unheard of', not 'ES256'")) { try jws.sign(with: curve, algorithm: .Es256) }
 }

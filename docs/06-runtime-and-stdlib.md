@@ -2212,7 +2212,8 @@ Sable.Crypto.Jose   JsonWebKey and JsonWebKeySet (RFC 7517, RFC 7638
                     Sable.Net.Http, core as this is); CoseKey,
                     CoseSign1, CoseSign, CoseMac0, CoseMac, CoseEncrypt0
                     and CoseEncrypt (RFC 9052, RFC 9053, RFC 8230: ECDSA,
-                    EdDSA, RSA, HMAC, AES-MAC, AES-GCM, AES-CCM,
+                    EdDSA, both by RFC 9864's names too, as in JWS, a key
+                    for the old name serving the new; RSA, HMAC, AES-MAC, AES-GCM, AES-CCM,
                     ChaCha20-Poly1305; recipients direct, by AES key wrap
                     or RSA-OAEP; Partial IVs)
 Sable.Crypto.X509   Certificate, CertificateVerifier (RFC 5280 paths, name

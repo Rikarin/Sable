@@ -754,19 +754,69 @@ public struct Conversions {
         for conformance in conformances {
             for part in CompositionTypeSymbol.partsOf(conformance) {
                 if let named = part as? NamedTypeSymbol {
+                    let given = substitution.apply(named) as? NamedTypeSymbol ?? named
                     if named.originalDefinition === definition {
-                        return true
+                        if !Conversions.isAnother(given, proto, context) {
+                            return true
+                        }
+
+                        continue
                     }
 
-                    parts.append(substitution.apply(named) as? NamedTypeSymbol ?? named)
+                    parts.append(given)
                 }
             }
         }
 
         var heldBack: String? = none
         return parts.contains(where: { part in
-            Conversions.reaches(part, context, of: conformer, &heldBack, { ($0 as? NamedTypeSymbol).map({ $0.originalDefinition === definition }) ?? false })
+            Conversions.reaches(part, context, of: conformer, &heldBack, { supertype in
+                (supertype as? NamedTypeSymbol).map({ $0.originalDefinition === definition && !Conversions.isAnother($0, proto, context) }) ?? false
+            })
         })
+    }
+
+    /// Whether an array or an optional that conforms to one instance of a
+    /// generic protocol is asked for another: a 'Repo<Int>', for a
+    /// 'Repo<String>'. Not where a type parameter in either may be what the
+    /// other says.
+    static fn isAnother(_ given: NamedTypeSymbol, _ wanted: NamedTypeSymbol, _ context: TypeEquivalence?) -> Bool {
+        if !given.isConstructed || !wanted.isConstructed || (context ?? TypeEquivalence.empty).areSame(given, wanted) {
+            return false
+        }
+
+        return !PassedOn.mentionsParameter(given) && !PassedOn.mentionsParameter(wanted) && !TypeSubstitution.containsError(given) && !TypeSubstitution.containsError(wanted)
+    }
+
+    /// What an array or an optional conforms to by the extensions that lead
+    /// to a protocol: its instances of a generic one among them. Of another
+    /// type, what it inherits from and conforms to.
+    public static fn supertypes(_ source: TypeSymbol, leadingTo proto: NamedTypeSymbol) -> TypeSymbol[] {
+        var written: TypeSymbol[] = []
+        if let array = source as? ArrayTypeSymbol {
+            for carrier in proto.originalDefinition.arrayConformers {
+                if let substitution = Compilation.matchArray(carrier, array), Compilation.unmet(carrier, substitution, none) == none {
+                    written.append(contentsOf: carrier.baseTypes.map({ substitution.apply($0) }))
+                }
+            }
+        } else if let optional = source as? OptionalTypeSymbol {
+            for ext in proto.originalDefinition.optionalConformances {
+                let substitution = TypeSubstitution.forType(ext.extendedType.construct([optional.underlyingType]))
+                if ext.unmet(substitution, none) == none {
+                    written.append(contentsOf: ext.conformances.map({ substitution.apply($0) }))
+                }
+            }
+        } else {
+            return Conversions.supertypes(source)
+        }
+
+        var found: TypeSymbol[] = []
+        for conformance in written {
+            found.append(conformance)
+            found.append(contentsOf: Conversions.supertypes(conformance))
+        }
+
+        return found
     }
 
     /// For a message that a type does not meet a constraint: the condition

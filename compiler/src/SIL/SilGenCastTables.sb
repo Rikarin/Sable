@@ -1,0 +1,157 @@
+module Compiler.SIL
+
+// What 'x as? any Repo<Int>' finds the instances of generic types by, and
+// the arrays and optionals, that conform (#2238).
+//
+// The cast tries each type a declaration says conforms ('conformingTypes',
+// 'conformingInstances'). A 'Pair<Int, String>' that is a 'Repo<Int>' by its
+// first argument is one no declaration names: only the code that makes one
+// does. So each instance the program names has, for each instance of a
+// generic protocol a box is cast to, its witness table a second time, under
+// the name of that very instance ('castKey'), and the cast asks the registry
+// for it once it has tried the others.
+//
+// A unit makes those of the instances it lowers, for the casts it lowers;
+// the unit the program starts in, told what every unit casts to ('tried')
+// and names ('named'), the rest.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension SilGen {
+    /// The name the registry has a type's table for a protocol under, where
+    /// the protocol is an instance of a generic one: the one cast to, which
+    /// the type may conform to by variance.
+    fn castKey(_ protocolType: NamedTypeSymbol) -> String {
+        let name = SilGen.qualifiedName(protocolType)
+        return protocolType.isConstructed ? "\(name)$cast$\(loweredArguments(protocolType))" : name
+    }
+
+    /// Tables for the casts to this existential: each instance of a generic
+    /// protocol among its protocols, and by the protocol's name the others.
+    fn noteCast(_ protocols: NamedTypeSymbol[], _ at: SyntaxNode) {
+        for protocolType in protocols {
+            if !protocolType.isConstructed {
+                castTarget(protocolType, at)
+            } else if castKeys.insert(castKey(protocolType)) {
+                castInstances.append((protocolType: protocolType, key: castKey(protocolType), at: at))
+            }
+        }
+    }
+
+    /// The end of a cast function that tried each type a declaration names:
+    /// the registry asked for what the box holds, for an instance no
+    /// declaration does. The block left for where it has no table.
+    fn registeredCast(_ cast: SilFunction, _ start: SilBlock, _ box: SilValue, _ joined: SilBlock, _ optional: EnumType, _ layout: StructType, _ at: SyntaxNode, testing: Bool) -> SilBlock {
+        let protocols = layoutProtocolsOf(layout)
+        noteCast(protocols, at)
+        let other = cast.addBlock()
+        let metadata = start.append(BuiltinInst("box_metadata", .metadata, [box]))
+        var block = start
+        var tables: SilValue[] = []
+        for protocolType in protocols {
+            let table = block.append(BuiltinInst("witness_table:\(castKey(protocolType))", .witnessTable, [metadata]))
+            let found = cast.addBlock()
+            _ = block.append(CondBranchInst(block.append(BuiltinInst("witness_table_exists", .bool, [table])), found, [], other, []))
+            tables.append(table)
+            block = found
+        }
+
+        if testing {
+            _ = block.append(BranchInst(joined, [block.append(IntegerLiteralInst(.bool, 1))]))
+            return other
+        }
+
+        var fields: SilValue[] = [block.append(CopyValueInst(box)), metadata]
+        fields.append(contentsOf: tables)
+        let existential = block.append(StructInst(layout, fields))
+        _ = block.append(BranchInst(joined, [block.append(EnumInst(optional, optional.caseIndex("Some"), existential))]))
+        return other
+    }
+
+    /// Makes the tables the casts ask for of the instances lowered since.
+    /// True when it made one.
+    fn castTables() -> Bool {
+        if let owner = unit, owner.sees == none, !castsRead {
+            castsRead = true
+            for asks in owner.asked {
+                for line in asks.lines where line.hasPrefix("tried\t") {
+                    if let bytes = line.split(separator: '\t').last, let protocolType = SymbolReader.type(SilGen.bytes(hex: String(bytes)), compilation.modules) as? NamedTypeSymbol,
+                        let at = protocolType.originalDefinition.declarations.first {
+                        noteCast([protocolType], at)
+                    }
+                }
+            }
+        }
+
+        if castInstances.isEmpty {
+            return false
+        }
+
+        // What the others name, once there is a cast to serve.
+        if let owner = unit, owner.sees == none, !castNamesRead {
+            castNamesRead = true
+            for other in owner.named {
+                for line in other.lines {
+                    if let bytes = line.split(separator: '\t').last, let type = SymbolReader.type(SilGen.bytes(hex: String(bytes)), compilation.modules) {
+                        _ = lower(type)
+                    }
+                }
+            }
+        }
+
+        let asked = [lowered.count, castInstances.count]
+        if castsTabled == asked {
+            return false
+        }
+
+        castsTabled = asked
+        var made = false
+        for entry in loweredTypesInOrder() {
+            guard let value = entry.silType, !SilType.mentionsOpaque(value), SilGen.isInstance(entry.type) else {
+                continue
+            }
+
+            for each in castInstances {
+                if Conversions.satisfies(entry.type, each.protocolType) && castTable(entry.type, value, each.protocolType, each.key, each.at) {
+                    made = true
+                }
+            }
+        }
+
+        return made
+    }
+
+    /// A type made of others, which no declaration is the only one of.
+    static fn isInstance(_ type: TypeSymbol) -> Bool {
+        if let named = type as? NamedTypeSymbol {
+            return named.isConstructed && named.typeKind != .Protocol
+        }
+
+        return type is ArrayTypeSymbol || type is OptionalTypeSymbol
+    }
+
+    /// The type's table for the instance of a generic protocol, under the
+    /// name a cast asks for it by. False where it has it, or cannot.
+    fn castTable(_ concrete: TypeSymbol, _ value: SilType, _ protocolType: NamedTypeSymbol, _ key: String, _ at: SyntaxNode) -> Bool {
+        let conformer = metadataType(concrete, value)
+        if silModule.findWitnessTable(conformer, key) != none || !castAsked.insert(SilModule.witnessKey(conformer, key)) {
+            return false
+        }
+
+        guard let own = witnessTable(concrete, value, protocolType, at), missingWitness(own, conformanceTo(concrete, protocolType) ?? protocolType) == none else {
+            return false
+        }
+
+        let table = SilWitnessTable(conformer, key)
+        table.entries = own.entries
+        table.bases = own.bases
+        table.associatedTypes = own.associatedTypes
+        table.associatedConformances = own.associatedConformances
+        _ = silModule.addWitnessTable(table)
+        silModule.noteCastTable(table)
+        return true
+    }
+}

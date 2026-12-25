@@ -1058,10 +1058,13 @@ array makes the table of. No template serves an array in place, `T[N]` or
 `T[..N]`: a unit says which it boxes or gives the type of, and the one the
 program starts in makes their tables of the protocols any unit asks about
 (#1747), so that only a program with both reads the library's source for them.
-A cast to an instance of a generic protocol, below, has no registry to
-ask, and a library's has only the types its unit sees: a program with another
-is compiled whole. A unit of the program's own has every type there, and is
-compiled again when any unit declares something else.
+A cast to an instance of a generic protocol, below, tries each type a
+declaration names, and a library's has only the types its unit sees: a program
+with another is compiled whole. A unit of the program's own has every type
+there, and is compiled again when any unit declares something else. The
+instances no declaration names have tables the registry finds, which each unit
+makes of those it names, for the casts in it, and the unit the program starts
+in, told of both, for the rest.
 
 **Arrays, slices and optionals** conform by their extensions, where the type
 they are of does. Their metadata, made alike in every unit and as the program
@@ -1094,7 +1097,14 @@ written there is, where code that knows the existential hands its `T.Type`
 to code compiled once, and registered as boxers are; or, with none, of the
 registry. A cast to an instance of a generic protocol, `any Repo<Order>`,
 tries each type of the program that conforms, and each generic type's
-instance whose arguments that says (`Sql<Order>`, for `Sql<T>: Repo<T>`).
+instance whose arguments that says (`Sql<Order>`, for `Sql<T>: Repo<T>`). It
+then asks the registry for a table under the name of that very instance
+(`M.Repo$cast$Order`), which every other instance the program names that
+conforms has: a `Pair<Order, String>`, a type nested in a generic one, an
+array, an optional (compiler/src/SIL/SilGenCastTables.sb, #2238). An instance
+that only the running program names, made in code compiled once, has none, and
+the cast gives `none`. `x is any Repo<Order>` is the same cast, asked only
+whether it succeeds.
 A value of a type known there cast to one only its metadata knows,
 `Ping(..) as! R`, is put in an `any Any` and cast the same way (#864).
 

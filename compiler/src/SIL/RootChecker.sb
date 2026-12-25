@@ -483,6 +483,90 @@ struct StoredInto {
     var isCallers: Bool = false
 }
 
+/// What goes on to each block of a function, found once, when it is first
+/// asked for: looking for it among all the blocks for each that asks took a
+/// long function's checks the square of its length (#2093).
+final class Arrivals {
+    let function: SilFunction
+    var found: Dictionary<SilBlock, SilBlock[]>? = none
+
+    init(_ function: SilFunction) {
+        self.function = function
+    }
+
+    /// The blocks that go on to one, in the function's order.
+    fn of(_ block: SilBlock) -> SilBlock[] {
+        if let known = found {
+            return known[block] ?? []
+        }
+
+        var all: Dictionary<SilBlock, SilBlock[]> = [:]
+        for from in function.blocks {
+            for successor in from.successors {
+                all[successor, default: []].append(from)
+            }
+        }
+
+        found = all
+        return all[block] ?? []
+    }
+
+    /// The switch one of whose cases a block is, given what the case holds.
+    fn switched(into block: SilBlock) -> SwitchEnumInst? {
+        for from in of(block) {
+            if let switched = from.terminator as? SwitchEnumInst, switched.cases.contains(where: { $0.target === block }) {
+                return switched
+            }
+        }
+
+        return none
+    }
+
+    /// The throwing call whose result a block is given.
+    fn call(giving argument: SilArgument) -> TryApplyInst? {
+        for from in of(argument.block) {
+            if let tryApply = from.instructions.last as? TryApplyInst, tryApply.normal === argument.block {
+                return tryApply
+            }
+        }
+
+        return none
+    }
+}
+
+/// Where each instruction of a function is in its block, for the checks of
+/// its references one after another.
+final class InstructionPlaces {
+    let arrivals: Arrivals
+    var at: Dictionary<SilInstruction, Int> = [:]
+    var arguments = Set<SilArgument>()
+
+    /// How much the checks looked at: blocks and instructions, each time one
+    /// was (compiler/tests/SIL/PassWorkTests.sb).
+    var work = 0
+
+    init(_ arrivals: Arrivals) {
+        self.arrivals = arrivals
+        for block in arrivals.function.blocks {
+            for argument in block.arguments {
+                arguments.insert(argument)
+            }
+
+            for (i, instruction) in block.instructions.enumerated() {
+                at[instruction] = i
+            }
+        }
+    }
+
+    fn contains(_ value: SilValue) -> Bool {
+        if let instruction = value as? SilInstruction {
+            return at[instruction] != none
+        }
+
+        return (value as? SilArgument).map({ arguments.contains($0) }) ?? false
+    }
+}
+
 /// Root inference (docs/04 §3.3, docs/02 §2.4): every reference has a
 /// static root — the local, parameter, 'static' or 'heap' that bounds its
 /// life — and no reference may outlive its root. Nothing is written by
@@ -1344,6 +1428,7 @@ public struct RootChecker {
     /// variables was given: the C#'s Anchors, with its 'contents'.
     static fn walkAnchors(_ function: SilFunction, _ summaries: Dictionary<String, Set<Int>>, _ localResults: Dictionary<String, String>?,
         _ heapStores: Dictionary<String, Set<Int>>?) -> (anchors: Dictionary<SilValue, Set<Anchor>>, contents: Dictionary<AllocStackInst, Set<Anchor>>) {
+        let arrivals = Arrivals(function)
         var anchors: Dictionary<SilValue, Set<Anchor>> = [:]
         var stored: Dictionary<AllocStackInst, Set<Anchor>> = [:]
 
@@ -1394,7 +1479,7 @@ public struct RootChecker {
             var all: Anchor[] = []
             for anchor in of(from) {
                 if anchor.isHeap {
-                    all.append(contentsOf: RootChecker.blockAnchors(from, function, { v in of(v) }))
+                    all.append(contentsOf: RootChecker.blockAnchors(from, arrivals, { v in of(v) }))
                 } else if !anchor.isGiven {
                     all.append(anchor)
                 }
@@ -1460,7 +1545,7 @@ public struct RootChecker {
                         all.append(.Local(slot))
                     } else {
                         // What its context holds: as long as what holds the closure here.
-                        all.append(contentsOf: RootChecker.blockAnchors(closure, function, { v in of(v) }))
+                        all.append(contentsOf: RootChecker.blockAnchors(closure, arrivals, { v in of(v) }))
                     }
                 }
             }
@@ -1973,7 +2058,7 @@ public struct RootChecker {
             // A view into inline bytes is rooted where the block is held:
             // the variable it was read from, the parameter it came in as.
             if let based = instruction as? BuiltinInst, based.name == "inline_base" {
-                return add(based, RootChecker.blockAnchors(based.operands[0], function, { v in of(v) }))
+                return add(based, RootChecker.blockAnchors(based.operands[0], arrivals, { v in of(v) }))
             }
 
             if let view = instruction as? BuiltinInst, view.type is InlinePointerType, view.name.hasPrefix("inline_") {
@@ -2106,7 +2191,8 @@ public struct RootChecker {
     /// into an inline block, what a closure's context has, what a region of
     /// the heap's allocated: its variable, or what it was read out of, or the
     /// value it is.
-    static fn blockAnchors(_ block: SilValue, _ function: SilFunction, _ of: (SilValue) -> Anchor[]) -> Anchor[] {
+    static fn blockAnchors(_ block: SilValue, _ arrivals: Arrivals, _ of: (SilValue) -> Anchor[]) -> Anchor[] {
+        let function = arrivals.function
         var from: SilValue? = none
         if let load = block as? LoadInst, load.kind != .Take {
             from = load.address
@@ -2123,21 +2209,21 @@ public struct RootChecker {
         }
 
         if let copy = block as? CopyValueInst {
-            return RootChecker.blockAnchors(copy.value, function, of)
+            return RootChecker.blockAnchors(copy.value, arrivals, of)
         }
 
         if let extract = block as? StructExtractInst {
-            return RootChecker.blockAnchors(extract.value, function, of)
+            return RootChecker.blockAnchors(extract.value, arrivals, of)
         }
 
         if let extract = block as? TupleExtractInst {
-            return RootChecker.blockAnchors(extract.value, function, of)
+            return RootChecker.blockAnchors(extract.value, arrivals, of)
         }
 
         // Read out of an array.
         if let read = block as? BuiltinInst, read.name.hasPrefix("array_get"), !read.operands.isEmpty {
             if !(read.operands[0].type is AddressType) {
-                return RootChecker.blockAnchors(read.operands[0], function, of)
+                return RootChecker.blockAnchors(read.operands[0], arrivals, of)
             }
 
             if let slot = RootChecker.rootSlot(read.operands[0]) {
@@ -2155,10 +2241,8 @@ public struct RootChecker {
 
         // What a case holds, of the value looked at.
         if let argument = block as? SilArgument {
-            for from in function.blocks {
-                if let switched = from.terminator as? SwitchEnumInst, switched.cases.contains(where: { $0.target === argument.block }) {
-                    return RootChecker.blockAnchors(switched.value, function, of)
-                }
+            if let switched = arrivals.switched(into: argument.block) {
+                return RootChecker.blockAnchors(switched.value, arrivals, of)
             }
         }
 
@@ -3489,30 +3573,44 @@ public struct RootChecker {
     /// One that only reads — '&items[0]' of a 'T&' parameter's array, and
     /// what a call gives that may be such a one — holds its root to not
     /// being changed: reading it meanwhile is nothing to the reference.
+    ///
+    /// Gives how much was looked at ('InstructionPlaces.work').
+    @discardable
     static fn checkExclusive(_ function: SilFunction, _ anchors: Dictionary<SilValue, Set<Anchor>>, _ summaries: Dictionary<String, Set<Int>>,
-        _ source: SourceLines, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        _ source: SourceLines, _ diagnostics: Compiler.Syntax.DiagnosticBag) -> Int {
+        let arrivals = Arrivals(function)
         let given = RootChecker.givenPlaces(function)
-        let ofClosures = RootChecker.givenByClosures(function)
+        let ofClosures = RootChecker.givenByClosures(arrivals)
         if function.exclusiveReferences.isEmpty && function.sharedReferences.isEmpty && given.isEmpty && ofClosures.isEmpty {
-            return
+            return 0
         }
 
-        var present = Set<SilValue>()
-        for block in function.blocks {
-            for argument in block.arguments {
-                present.insert(argument)
-            }
-
-            for instruction in block.instructions {
-                present.insert(instruction)
-            }
-        }
-
+        let places = InstructionPlaces(arrivals)
         let uses = Uses(function)
         let contexts = RootChecker.contexts(function)
         var reported = Set<SilInstruction>()
+
+        // One variable's are asked for by each reference into it.
+        var ofVariable: Dictionary<AllocStackInst, (holders: Set<SilValue>, escaped: Bool)> = [:]
+        fn capturers(_ shared: Set<AllocStackInst>) -> (holders: Set<SilValue>, escaped: Bool) {
+            guard let slot = shared.toArray().first else {
+                return (holders: Set<SilValue>(), escaped: false)
+            }
+
+            if shared.count == 1, let known = ofVariable[slot] {
+                return known
+            }
+
+            let found = RootChecker.capturers(shared, uses)
+            if shared.count == 1 {
+                ofVariable[slot] = found
+            }
+
+            return found
+        }
+
         var checked: (reference: SilValue, exclusive: Bool, into: SilValue[], by: SilInstruction?)[] = []
-        for reference in function.exclusiveReferences where !RootChecker.isOnlyHeldByReceiver(reference, function) {
+        for reference in function.exclusiveReferences where !RootChecker.isOnlyHeldByReceiver(reference, arrivals) {
             checked.append((reference: reference, exclusive: true, into: [reference], by: none))
         }
 
@@ -3525,7 +3623,7 @@ public struct RootChecker {
         }
 
         for (reference, exclusive, into, by) in checked {
-            guard present.contains(reference), let made = by ?? RootChecker.made(reference) else {
+            guard places.contains(reference), let made = by ?? RootChecker.made(reference) else {
                 continue
             }
 
@@ -3588,8 +3686,7 @@ public struct RootChecker {
 
             let referred = RootChecker.references(holder, &seen).compactMap({ $0 })
 
-            let capturers = shared.isEmpty ? (holders: Set<SilValue>(), escaped: false) : RootChecker.capturers(shared, uses)
-            for conflict in RootChecker.conflicts(function, made, by == none && reference is SilArgument, held.used, held.holders, owned, anchors, changesOnly: exclusive ? none : referred, capturers) {
+            for conflict in RootChecker.conflicts(places, made, by == none && reference is SilArgument, held.used, held.holders, owned, anchors, changesOnly: exclusive ? none : referred, capturers(shared)) {
                 if !reported.insert(conflict) {
                     continue
                 }
@@ -3644,7 +3741,7 @@ public struct RootChecker {
         }
 
         for (reference, into) in ofClosures {
-            guard present.contains(reference), let made = RootChecker.made(reference) else {
+            guard places.contains(reference), let made = RootChecker.made(reference) else {
                 continue
             }
 
@@ -3668,7 +3765,7 @@ public struct RootChecker {
                 }
             }
 
-            let fields = into.compactMap({ RootChecker.capturedField($0, function) })
+            let fields = into.compactMap({ RootChecker.capturedField($0, arrivals) })
             if owned.isEmpty && boxes.isEmpty && fields.isEmpty {
                 continue
             }
@@ -3678,8 +3775,7 @@ public struct RootChecker {
                 RootChecker.readOnlyFrom(slot, uses, summaries, contexts).map({ (slot: slot, read: $0) })
             })
 
-            let capturers = shared.isEmpty ? (holders: Set<SilValue>(), escaped: false) : RootChecker.capturers(shared, uses)
-            let conflicts = RootChecker.conflicts(function, made, reference is SilArgument, held.used, held.holders, owned, anchors, changesOnly: [], capturers, closuresIn: (fields: fields, boxes: boxes), kept)
+            let conflicts = RootChecker.conflicts(places, made, reference is SilArgument, held.used, held.holders, owned, anchors, changesOnly: [], capturers(shared), closuresIn: (fields: fields, boxes: boxes), kept)
             if let conflict = conflicts.first, reported.insert(conflict) {
                 let at = made.location.map({ "line \($0.line)" }) ?? "earlier"
                 diagnostics.error(
@@ -3690,6 +3786,8 @@ public struct RootChecker {
                 )
             }
         }
+
+        return places.work
     }
 
     /// The references calls of closures give, which may be into what a
@@ -3697,9 +3795,9 @@ public struct RootChecker {
     /// them, as they are called or lent to the call: each closure is to stay
     /// there until the reference's last use (#2562). One read out of an
     /// object or a global is kept beside it (FunctionLowering.keptForResult).
-    static fn givenByClosures(_ function: SilFunction) -> (reference: SilValue, into: SilValue[])[] {
+    static fn givenByClosures(_ arrivals: Arrivals) -> (reference: SilValue, into: SilValue[])[] {
         var found: (reference: SilValue, into: SilValue[])[] = []
-        for block in function.blocks {
+        for block in arrivals.function.blocks {
             for instruction in block.instructions {
                 var result: SilValue? = none
                 if instruction is ApplyInst {
@@ -3714,7 +3812,7 @@ public struct RootChecker {
 
                 var into: SilValue[] = []
                 for operand in instruction.operands where RootChecker.givesReferences(operand.type) {
-                    if let place = RootChecker.readFrom(operand, function) {
+                    if let place = RootChecker.readFrom(operand, arrivals) {
                         into.append(place)
                     }
                 }
@@ -3729,7 +3827,7 @@ public struct RootChecker {
     }
 
     /// The address a value is, or was read out of, itself or a part of it.
-    static fn readFrom(_ value: SilValue, _ function: SilFunction) -> SilValue? {
+    static fn readFrom(_ value: SilValue, _ arrivals: Arrivals) -> SilValue? {
         if value.type is AddressType {
             return value
         }
@@ -3743,27 +3841,25 @@ public struct RootChecker {
         }
 
         if let copy = value as? CopyValueInst {
-            return RootChecker.readFrom(copy.value, function)
+            return RootChecker.readFrom(copy.value, arrivals)
         }
 
         if let extract = value as? StructExtractInst {
-            return RootChecker.readFrom(extract.value, function)
+            return RootChecker.readFrom(extract.value, arrivals)
         }
 
         if let extract = value as? TupleExtractInst {
-            return RootChecker.readFrom(extract.value, function)
+            return RootChecker.readFrom(extract.value, arrivals)
         }
 
         if let read = value as? BuiltinInst, read.name.hasPrefix("array_get"), !read.operands.isEmpty {
-            return RootChecker.readFrom(read.operands[0], function)
+            return RootChecker.readFrom(read.operands[0], arrivals)
         }
 
         // What a case holds, of the value looked at.
         if let argument = value as? SilArgument {
-            for from in function.blocks {
-                if let switched = from.terminator as? SwitchEnumInst, switched.cases.contains(where: { $0.target === argument.block }) {
-                    return RootChecker.readFrom(switched.value, function)
-                }
+            if let switched = arrivals.switched(into: argument.block) {
+                return RootChecker.readFrom(switched.value, arrivals)
             }
         }
 
@@ -3782,8 +3878,8 @@ public struct RootChecker {
     /// In a closure's body, the field of its context that has the box of the
     /// variable an address is in: one another closure may change too. None
     /// of an address in anything else, and of a value captured by copy.
-    static fn capturedField(_ address: SilValue, _ function: SilFunction) -> Int? =>
-        RootChecker.boxOf(address).flatMap({ RootChecker.contextField($0, function) })
+    static fn capturedField(_ address: SilValue, _ arrivals: Arrivals) -> Int? =>
+        RootChecker.boxOf(address).flatMap({ RootChecker.contextField($0, arrivals) })
 
     /// The variable, and what holds a reference kept in it for having read it
     /// there: another given the variable ends the uses of those. None where
@@ -3806,19 +3902,19 @@ public struct RootChecker {
     }
 
     /// The field of a closure's context a value was read out of.
-    static fn contextField(_ value: SilValue, _ function: SilFunction) -> Int? {
-        guard let from = RootChecker.readFrom(value, function), let element = RootChecker.placeBase(from).base as? RefElementAddrInst, RootChecker.isCaptured(element, function) else {
+    static fn contextField(_ value: SilValue, _ arrivals: Arrivals) -> Int? {
+        guard let from = RootChecker.readFrom(value, arrivals), let element = RootChecker.placeBase(from).base as? RefElementAddrInst, RootChecker.isCaptured(element, arrivals.function) else {
             return none
         }
 
-        return RootChecker.isBox(element.reference.type) ? RootChecker.contextField(element.reference, function) : element.fieldIndex
+        return RootChecker.isBox(element.reference.type) ? RootChecker.contextField(element.reference, arrivals) : element.fieldIndex
     }
 
     /// Whether an instruction may give one of the variables closures share
     /// another closure, by where their boxes are, or in a closure's body by
     /// their fields of its context: a store there, a call lent it, and a call
     /// of, or given, another closure the body captured, which may share it.
-    static fn changesCaptured(_ instruction: SilInstruction, _ places: (fields: Int[], boxes: Anchor[]), _ function: SilFunction) -> Bool {
+    static fn changesCaptured(_ instruction: SilInstruction, _ places: (fields: Int[], boxes: Anchor[]), _ arrivals: Arrivals) -> Bool {
         let (fields, boxes) = places
         if fields.isEmpty && boxes.isEmpty {
             return false
@@ -3832,11 +3928,11 @@ public struct RootChecker {
                         return true
                     }
 
-                    if let field = RootChecker.contextField(box, function), fields.contains(field) {
+                    if let field = RootChecker.contextField(box, arrivals), fields.contains(field) {
                         return true
                     }
                 }
-            } else if isCall, !fields.isEmpty, operand.type is ThickFunctionType, let field = RootChecker.contextField(operand, function), !fields.contains(field) {
+            } else if isCall, !fields.isEmpty, operand.type is ThickFunctionType, let field = RootChecker.contextField(operand, arrivals), !fields.contains(field) {
                 return true
             }
         }
@@ -3846,11 +3942,11 @@ public struct RootChecker {
 
     /// Whether a reference a 'mutating' member gives is one its receiver held,
     /// as 'nodes.removeLast()' of a 'Node&[]' is, and not to a part of it.
-    static fn isOnlyHeldByReceiver(_ reference: SilValue, _ function: SilFunction) -> Bool {
+    static fn isOnlyHeldByReceiver(_ reference: SilValue, _ arrivals: Arrivals) -> Bool {
         var arguments: SilValue[] = []
         if let apply = reference as? ApplyInst {
             arguments = apply.arguments
-        } else if let argument = reference as? SilArgument, let tryApply = RootChecker.callGiving(argument, function) {
+        } else if let argument = reference as? SilArgument, let tryApply = arrivals.call(giving: argument) {
             arguments = tryApply.arguments
         } else if let builtin = reference as? BuiltinInst {
             arguments = builtin.operands
@@ -3859,17 +3955,6 @@ public struct RootChecker {
         }
 
         return !arguments.contains(where: { $0.type is AddressType && RootChecker.mayBeInto($0, reference.type) })
-    }
-
-    /// The throwing call whose result a block is given.
-    static fn callGiving(_ argument: SilArgument, _ function: SilFunction) -> TryApplyInst? {
-        for block in function.blocks {
-            if let tryApply = block.instructions.last as? TryApplyInst, tryApply.normal === argument.block {
-                return tryApply
-            }
-        }
-
-        return none
     }
 
     /// The references calls give, or put in a variable they are lent, that
@@ -4227,7 +4312,7 @@ public struct RootChecker {
     /// 'made' is the first instruction of, which is then after it and may
     /// itself be one that changes the root. 'kept': variables the reference is in, with what read
     /// it there, whose uses one given another ends.
-    static fn conflicts(_ function: SilFunction, _ made: SilInstruction, _ fromBlock: Bool, _ used: Set<SilInstruction>, _ holders: Set<SilValue>, _ roots: Set<Anchor>,
+    static fn conflicts(_ places: InstructionPlaces, _ made: SilInstruction, _ fromBlock: Bool, _ used: Set<SilInstruction>, _ holders: Set<SilValue>, _ roots: Set<Anchor>,
         _ anchors: Dictionary<SilValue, Set<Anchor>>, changesOnly referred: SilType[]?, _ capturers: (holders: Set<SilValue>, escaped: Bool),
         closuresIn shared: (fields: Int[], boxes: Anchor[])? = none, _ kept: (slot: AllocStackInst, read: Set<SilValue>)[] = []) -> SilInstruction[] {
         let changesOnly = referred != none
@@ -4273,6 +4358,23 @@ public struct RootChecker {
             return bits | usedBy(instruction)
         }
 
+        // What changes that, by block, the last first: most have none, and a
+        // reference is mostly used near where it is made (#2093).
+        var steps: Dictionary<SilBlock, Int[]> = [:]
+        var ordered: Dictionary<SilBlock, Int[]> = [:]
+        steps[made.block!, default: []].append(places.at[made]!)
+        for instruction in used where instruction !== made {
+            if let at = places.at[instruction], let block = instruction.block {
+                steps[block, default: []].append(at)
+            }
+        }
+
+        var waiting: SilBlock[] = []
+        for (block, own) in steps {
+            waiting.append(block)
+            ordered[block] = own.sorted(by: { $0 > $1 })
+        }
+
         var liveIn: Dictionary<SilBlock, U64> = [:]
         fn liveOut(_ block: SilBlock) -> U64 {
             var bits: U64 = 0
@@ -4283,48 +4385,52 @@ public struct RootChecker {
             return bits
         }
 
-        var changed = true
-        while changed {
-            changed = false
-            for block in function.blocks {
-                var live = liveOut(block)
-                var i = block.instructions.count - 1
-                while i >= 0 {
-                    live = before(block.instructions[i], live)
-                    i -= 1
-                }
+        // From the uses back to where it is made: a block is looked at again
+        // once one after it says more.
+        while let block = waiting.popLast() {
+            let own = ordered[block] ?? []
+            var live = liveOut(block)
+            for i in own {
+                live = before(block.instructions[i], live)
+            }
 
-                if (liveIn[block] ?? 0) != live {
-                    liveIn[block] = live
-                    changed = true
-                }
+            places.work += 1 + own.count
+            if (liveIn[block] ?? 0) != live {
+                liveIn[block] = live
+                waiting.append(contentsOf: places.arrivals.of(block))
             }
         }
 
-        // Forward from where it is made, to where it is made again.
+        // Forward from where it is made, to its last uses, or to where it is
+        // made again.
         var found: SilInstruction[] = []
         var seen = Set<SilBlock>()
         let home = made.block!
-        var pending = [(block: home, start: home.instructions.firstIndex(where: { $0 === made })! + (fromBlock ? 0 : 1))]
+        var pending = [(block: home, start: places.at[made]! + (fromBlock ? 0 : 1))]
         var first = fromBlock
         while !pending.isEmpty {
             let next = pending.removeLast()
             let block = next.block
-            let count = block.instructions.count
+            var live = liveOut(block)
+            let goesOn = live != 0
+            let count = goesOn ? block.instructions.count : (ordered[block]?.first ?? -1) + 1
+            if count < next.start {
+                continue
+            }
 
             // Whether a use is ahead of each instruction, within the block and after it.
             var ahead: Bool[] = []
-            ahead.append(repeating: false, count: count + 1)
-            var live = liveOut(block)
-            ahead[count] = live != 0
+            ahead.append(repeating: false, count: count - next.start + 1)
+            ahead[count - next.start] = goesOn
             var i = count - 1
-            while i >= 0 {
+            while i >= next.start {
                 live = before(block.instructions[i], live)
-                ahead[i] = live != 0
+                ahead[i - next.start] = live != 0
                 i -= 1
             }
 
-            var through = true
+            places.work += count - next.start
+            var through = goesOn
             for j in next.start..<count {
                 let instruction = block.instructions[j]
                 if instruction === made && !first {
@@ -4337,14 +4443,14 @@ public struct RootChecker {
                 // A call given the reference, 'both(first(xs), &xs)', is a use of
                 // it, and of the root by its other arguments too.
                 let given = used.contains(instruction) && (instruction is ApplyInst || instruction is TryApplyInst)
-                if !given && (!ahead[j + 1] || used.contains(instruction)) || instruction is DeallocStackInst || instruction is DestroyAddrInst
+                if !given && (!ahead[j + 1 - next.start] || used.contains(instruction)) || instruction is DeallocStackInst || instruction is DestroyAddrInst
                     || RootChecker.isBuiltin(instruction, "access_end") || RootChecker.isBuiltin(instruction, HeldStorage.putBack) || RootChecker.isBuiltin(instruction, HeldStorage.putBackWhole) {
                     continue
                 }
 
                 // A call that may run a closure that captures the root.
                 let operands = instruction.operands
-                if instruction is ApplyInst || instruction is TryApplyInst, capturers.escaped && ahead[j + 1] || operands.contains(where: { capturers.holders.contains($0) }) {
+                if instruction is ApplyInst || instruction is TryApplyInst, capturers.escaped && ahead[j + 1 - next.start] || operands.contains(where: { capturers.holders.contains($0) }) {
                     found.append(instruction)
                     continue
                 }
@@ -4352,7 +4458,7 @@ public struct RootChecker {
                 if (0..<operands.count).contains(where: { i in
                     !holders.contains(operands[i]) && (anchors[operands[i]] ?? Set()).contains(where: { roots.contains($0) })
                         && (!changesOnly || RootChecker.changes(instruction, i, referred, closures: shared != none))
-                }) || shared.map({ RootChecker.changesCaptured(instruction, $0, function) }) == true {
+                }) || shared.map({ RootChecker.changesCaptured(instruction, $0, places.arrivals) }) == true {
                     found.append(instruction)
                 }
             }

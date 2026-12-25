@@ -463,3 +463,80 @@ async fn aLockedOutUsersChallengeIsRefused() throws {
     let locked = try await users.setLockoutEnd(try await users.findById(ada.id)!, start.adding(.hours(1)))
     assertEqual(try await users.signIn(challenge: pending, code: codes[0], method: .RecoveryCode), .LockedOut(until: locked.lockoutEnd!))
 }
+
+// ---- Codes guessed at ------------------------------------------------------------------------
+
+@test
+async fn aPhoneNumberIsNotChangedByGuessing() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock)
+    var eve = try await users.create(userName: "eve", password: "correct horse")
+    for i in 0..<5 {
+        // Another number is another try as well.
+        await expectThrows(IdentityError.InvalidCode) { _ = try await users.changePhoneNumber(eve, to: "+1555555010\(i % 2)", code: "wrong \(i)") }
+    }
+
+    let code = users.changePhoneNumberCode(for: eve, to: "+15555550100")
+    await expectThrows(IdentityError.TooManyTries) { _ = try await users.changePhoneNumber(eve, to: "+15555550100", code: code) }
+    // Nor do signing in and a new stamp give more tries.
+    expect(try await users.signIn("eve", password: "correct horse").succeeded)
+    eve = try await users.updateSecurityStamp(eve)
+    let fresh = users.changePhoneNumberCode(for: eve, to: "+15555550100")
+    await expectThrows(IdentityError.TooManyTries) { _ = try await users.changePhoneNumber(eve, to: "+15555550100", code: fresh) }
+    // They are the user's own, and there are more after a while.
+    let ada = try await users.create(userName: "ada")
+    expect(try await users.changePhoneNumber(ada, to: "+15555550100", code: users.changePhoneNumberCode(for: ada, to: "+15555550100")).phoneNumberConfirmed)
+    await clock.advance(by: .minutes(15))
+    expect(try await users.changePhoneNumber(eve, to: "+15555550199", code: users.changePhoneNumberCode(for: eve, to: "+15555550199")).phoneNumberConfirmed)
+}
+
+@test
+async fn aOneTimeCodeIsNotGuessedAtAtOnce() throws {
+    var options = IdentityOptions()
+    options.maximumCodeTries = 3
+    options.codeTryWindow = .minutes(2)
+    let clock = TestClock(at: start)
+    let users = manager(clock, options: options)
+    let ada = try await users.create(userName: "ada")
+    var ended: String[] = []
+    await withTaskGroup(of: String.self) { group in
+        for i in 0..<8 {
+            group.spawn {
+                do {
+                    return try await users.verifyOneTimeCode("wrong \(i)", for: ada, purpose: "Pay:1") ? "right" : "wrong"
+                } catch {
+                    return error.description()
+                }
+            }
+        }
+
+        for await one in group {
+            ended.append(one)
+        }
+    }
+
+    let refused = IdentityError.TooManyTries.description()
+    assertEqual(ended.sorted(), [refused, refused, refused, refused, refused, "wrong", "wrong", "wrong"])
+    let code = users.oneTimeCode(for: ada, purpose: "Pay:1")
+    await expectThrows(IdentityError.TooManyTries) { _ = try await users.verifyOneTimeCode(code, for: ada, purpose: "Pay:1") }
+    // Another purpose has tries of its own, and the code is good yet when
+    // these are over.
+    expect(try await users.verifyOneTimeCode(users.oneTimeCode(for: ada, purpose: "Pay:2"), for: ada, purpose: "Pay:2"))
+    await clock.advance(by: .minutes(2))
+    expect(try await users.verifyOneTimeCode(code, for: ada, purpose: "Pay:1"))
+}
+
+@test
+async fn anAuthenticatorsCodeIsNotGuessedOutsideOfSigningInEither() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock, options: IdentityOptions(lockout: .after(3, for: .minutes(10))))
+    let (ada, totp, _) = try await enrolled(users)
+    await clock.advance(by: .seconds(30))
+    // Of one copy, however often: each is counted.
+    assertEqual(try await users.verifyAuthenticatorCode(ada, "wrong 1"), none)
+    await expectThrows(IdentityError.InvalidCode) { _ = try await users.enableTwoFactor(ada, code: "wrong 2") }
+    await expectThrows(IdentityError.TooManyTries) { _ = try await users.verifyAuthenticatorCode(ada, "wrong 3") }
+    await expectThrows(IdentityError.TooManyTries) { _ = try await users.verifyAuthenticatorCode(ada, totp.code(at: users.now)) }
+    await clock.advance(by: .minutes(10))
+    expect(try await users.verifyAuthenticatorCode(ada, totp.code(at: users.now)) != none)
+}

@@ -70,7 +70,8 @@ extension UserManager {
     /// The user with the second factor on, given a code of the authenticator
     /// set up for them, and new recovery codes; a new security stamp.
     /// Throws `InvalidCode` for a code that is not right, or a user with no
-    /// authenticator, and `CodeUsed` for a code taken before.
+    /// authenticator, `CodeUsed` for a code taken before, and
+    /// `TooManyTries` as `verifyAuthenticatorCode` does.
     public fn enableTwoFactor(_ user: User, code: String) async throws(IdentityError) -> RecoveryCodes {
         guard let checked = try await verifyAuthenticatorCode(user, code) else {
             throw .InvalidCode
@@ -153,9 +154,36 @@ extension UserManager {
     /// (`User.authenticatorTimeStep`), so every server that shares the
     /// users' store knows it. Where the store has a newer copy of the user
     /// than the one given, the code is checked of that.
+    ///
+    /// One that is not right counts to the user's lockout, as at signing
+    /// in, so that the six digits cannot be guessed: throws `TooManyTries`
+    /// for a user locked out, by this code or before it, whether or not it
+    /// is right.
     public fn verifyAuthenticatorCode(_ user: User, _ code: String) async throws(IdentityError) -> User? {
+        if let checked = try await takeAuthenticatorCode(user, code) {
+            return checked
+        }
+
+        if user.authenticatorKey == none {
+            return none
+        }
+
+        if isLockedOut(try await accessFailed(user)) {
+            throw .TooManyTries
+        }
+
+        return none
+    }
+
+    // The user, the code of their authenticator taken; none, with nothing
+    // counted, if it is not right, or they are locked out.
+    fn takeAuthenticatorCode(_ user: User, _ code: String) async throws(IdentityError) -> User? {
         let now = now
         return try await saving(user) { (current) throws(IdentityError) in
+            if isLockedOut(current) {
+                return none
+            }
+
             guard let secret = current.authenticatorKey else {
                 return none
             }
@@ -212,7 +240,26 @@ extension UserManager {
     /// and purpose, not yet expired: compared in constant time, and taken,
     /// if so. Throws `CodeUsed` for one taken before, which the options'
     /// `singleUses` remembers.
+    ///
+    /// Each call is a try, right or wrong, and the user has a few of them
+    /// for each purpose: `IdentityOptions.maximumCodeTries` within its
+    /// `codeTryWindow`. Throws `TooManyTries` past them, whether or not the
+    /// code is right. They are counted by `singleUses`, too.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let ada = try! await users.create(userName: "ada")
+    /// for _ in 0..<users.options.maximumCodeTries {
+    ///     assert(!(try! await users.verifyOneTimeCode("not it", for: ada, purpose: "Confirm")))
+    /// }
+    /// do {
+    ///     _ = try await users.verifyOneTimeCode(users.oneTimeCode(for: ada, purpose: "Confirm"), for: ada, purpose: "Confirm")
+    /// } catch {
+    ///     assert(error == .TooManyTries)
+    /// }
+    /// ```
     public fn verifyOneTimeCode(_ code: String, for user: User, purpose: String) async throws(IdentityError) -> Bool {
+        try await takeTry(of: user, purpose)
         let now = now
         let totp = oneTimeTotp(user, purpose)
         guard let step = totp.verify(compactCode(code), at: now, window: oneTimeCodeWindow) else {
@@ -318,7 +365,7 @@ extension UserManager {
         var used = false
         do {
             passed = match method {
-                case .Authenticator => try await verifyAuthenticatorCode(user, code)
+                case .Authenticator => try await takeAuthenticatorCode(user, code)
                 case .RecoveryCode  => try await redeemRecoveryCode(user, code)
                 case .Email         => user.emailConfirmed && isOneTimeCode(code, user, twoFactorPurpose(method, challenge)) ? user : none
                 case .Phone         => user.phoneNumberConfirmed && isOneTimeCode(code, user, twoFactorPurpose(method, challenge)) ? user : none
@@ -364,7 +411,10 @@ extension UserManager {
     }
 
     /// The user of the new phone number, confirmed, given a code of
-    /// `changePhoneNumberCode(for:to:)` of it; a new security stamp.
+    /// `changePhoneNumberCode(for:to:)` of it; a new security stamp. Throws
+    /// `InvalidCode` for a code that is not right, and `TooManyTries` for
+    /// any code once the user has tried too many, of one number or several,
+    /// as `verifyOneTimeCode` does.
     ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
@@ -374,6 +424,8 @@ extension UserManager {
     /// assert(changed.phoneNumber == "+15555550100" && changed.phoneNumberConfirmed)
     /// ```
     public fn changePhoneNumber(_ user: User, to phoneNumber: String, code: String) async throws(IdentityError) -> User {
+        // Not of the number: a code need not have been sent to be guessed.
+        try await takeTry(of: user, "ChangePhoneNumber")
         // Good once by the stamp it changes: no need to remember it.
         if !isOneTimeCode(code, user, "ChangePhoneNumber:" + phoneNumber) {
             throw .InvalidCode

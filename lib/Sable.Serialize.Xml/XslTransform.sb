@@ -13,7 +13,12 @@ import Sable.IO
 ///
 /// A module the stylesheet imports or includes, and a document `document()`
 /// names, is read by `resolver` from its URI, resolved against the URI of
-/// the module or document that names it; by default from the file system.
+/// the module or document that names it. So the resolver decides what a
+/// stylesheet, and an address in the document it is applied to, can read
+/// and put in the output. With none nothing is read: an import, an include
+/// and a `document()` of anything but the stylesheet are errors. A program
+/// that trusts both gives `XslTransform.files`, which reads any file the
+/// program can.
 ///
 /// ```sable
 /// let stylesheet = try! Xml.parse("""
@@ -31,17 +36,30 @@ import Sable.IO
 /// ```
 public final class XslTransform {
     let sheet: XsltStylesheet
-    let resolver: (String) -> XmlDocument?
+    let resolver: ((String) -> XmlDocument?)?
 
     /// What the stylesheet's `xsl:message`s said, in the last transformation.
     public private(set) var messages: String[] = []
 
     /// The stylesheet compiled, its URI the base its imports, includes and
-    /// `document()` calls are resolved against.
+    /// `document()` calls are resolved against, and what reads them; with no
+    /// resolver, none of them may be there.
+    ///
+    /// ```sable
+    /// let sheet = try! Xml.parse("""
+    ///     <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///       <xsl:output method="text"/>
+    ///       <xsl:template match="/"><xsl:value-of select="document('rates.xml')/rates/@eur"/></xsl:template>
+    ///     </xsl:stylesheet>
+    ///     """)
+    /// let order = try! Xml.parse("<order/>")
+    /// let transform = try! XslTransform(sheet, resolver: { (uri) in uri == "rates.xml" ? try? Xml.parse("<rates eur='1.1'/>") : none })
+    /// assert(try! transform.transform(order) == "1.1")
+    /// assert((try? XslTransform(sheet).transform(order)) == none)
+    /// ```
     public init(_ stylesheet: XmlDocument, uri: String = "", resolver: ((String) -> XmlDocument?)? = none) throws(XsltError) {
-        let reader = resolver ?? xsltReadFile
-        self.resolver = reader
-        let compiler = XsltCompiler(reader)
+        self.resolver = resolver
+        let compiler = XsltCompiler(resolver)
         try compiler.compile(stylesheet, uri)
         sheet = compiler.sheet
     }
@@ -76,22 +94,30 @@ public final class XslTransform {
         messages = context.messages
         return result
     }
+
+    /// The document at the path or `file:` URI, or none where it cannot be
+    /// read or is not XML: the resolver, `XslTransform(sheet, uri: path,
+    /// resolver: XslTransform.files)`, for a stylesheet and documents the
+    /// program trusts, as they may name any file it can read.
+    public static fn files(_ uri: String) -> XmlDocument? {
+        var path = uri
+        if path.hasPrefix("file:///") {
+            path = xmlSlice(path, 8, path.utf8Count)
+        } else if path.hasPrefix("file:") {
+            path = xmlSlice(path, 5, path.utf8Count)
+        }
+
+        guard let bytes = try? File.readBytes(path) else {
+            return none
+        }
+
+        return try? Xml.parse(bytes: bytes)
+    }
 }
 
-// The document at the path, or none where it cannot be read or is not XML.
-fn xsltReadFile(_ uri: String) -> XmlDocument? {
-    var path = uri
-    if path.hasPrefix("file:///") {
-        path = xmlSlice(path, 8, path.utf8Count)
-    } else if path.hasPrefix("file:") {
-        path = xmlSlice(path, 5, path.utf8Count)
-    }
-
-    guard let bytes = try? File.readBytes(path) else {
-        return none
-    }
-
-    return try? Xml.parse(bytes: bytes)
+// Why a document is not read where there is no resolver.
+fn xsltUnresolved(_ uri: String) -> String {
+    return "\(uri) is not read, as the XslTransform has no resolver: give one, or XslTransform.files for a stylesheet that is trusted"
 }
 
 // The names of the instructions (§2.2 and on), for element-available().
@@ -104,7 +130,7 @@ let xsltInstructions: String[] = [
 // Reads a stylesheet's modules into an XsltStylesheet.
 final class XsltCompiler {
     let sheet: XsltStylesheet = XsltStylesheet()
-    let resolver: (String) -> XmlDocument?
+    let resolver: ((String) -> XmlDocument?)?
     var precedence: Int = 0
     var templates: XsltTemplate[] = []
     var patterns: Int = 0
@@ -112,7 +138,7 @@ final class XsltCompiler {
     // The modules being read, against an include or import of itself.
     var reading: String[] = []
 
-    init(_ resolver: @escaping (String) -> XmlDocument?) {
+    init(_ resolver: ((String) -> XmlDocument?)?) {
         self.resolver = resolver
     }
 
@@ -194,9 +220,7 @@ final class XsltCompiler {
         for (element, base) in imports {
             let href = try attributeValue(element, "href")
             let target = xsltResolve(href, base)
-            guard let imported = resolver(target) else {
-                throw XsltError("xsl:import: \(target) cannot be read")
-            }
+            let imported = try read(target, "xsl:import")
 
             if let top = xsltRootElement(imported) {
                 if top.namespace != xsltNamespace {
@@ -215,6 +239,19 @@ final class XsltCompiler {
 
         reading.removeLast()
         return own
+    }
+
+    // The module at the URI, which that instruction names.
+    fn read(_ target: String, _ instruction: String) throws(XsltError) -> XmlDocument {
+        guard let resolver = resolver else {
+            throw XsltError("\(instruction): \(xsltUnresolved(target))")
+        }
+
+        guard let document = resolver(target) else {
+            throw XsltError("\(instruction): \(target) cannot be read")
+        }
+
+        return document
     }
 
     // The top-level elements of the module, those of what it includes in
@@ -238,9 +275,7 @@ final class XsltCompiler {
                     throw XsltError("xsl:include: \(target) includes itself")
                 }
 
-                guard let included = resolver(target) else {
-                    throw XsltError("xsl:include: \(target) cannot be read")
-                }
+                let included = try read(target, "xsl:include")
 
                 guard let top = xsltRootElement(included) else {
                     throw XsltError("xsl:include: \(target) has no element")

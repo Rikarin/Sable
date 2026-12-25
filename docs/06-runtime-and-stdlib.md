@@ -1866,7 +1866,11 @@ Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     which only a format's own word is (TOML's and CSV's
                     `inf`, YAML's `.inf`, XML's `INF`; JSON has none); one
                     too small is 0. Each format is a module
-                    of its own, below. A type asks
+                    of its own, below. JSON, XML, YAML, TOML, CBOR and
+                    MessagePack nest up to 512 deep unless asked otherwise
+                    (SerializeLimits.maximumDepth), so what one of them
+                    reads another reads too; Protobuf up to 100, protoc's
+                    bound, and ASN.1 up to 128. A type asks
                     `encoder as? CborEncoder` for what one format alone has.
                     Not yet: the zero-copy @inline_layout path
 Sable.Serialize.Json JSON (RFC 8259; JSONTestSuite passes whole):

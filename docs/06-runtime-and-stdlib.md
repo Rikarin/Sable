@@ -1040,13 +1040,14 @@ the same for the rest (`SilUnit.asked`): each unit of the program for its own
 types, of what the libraries ask; and the unit the program starts in, which
 depends on every other's interface, of what the program's units ask of each
 other's types, and for a library's types that the library asking does not
-see. An instance of a generic type is found by its template, and where there is
-none the unit that names the instance makes its tables, whoever asks (#1011):
-of a class with a superclass or that may have a subclass, of a type not laid
-out at run time, and of a conformance no record says (`where T.Item == Int`),
-which an instance has only where its type arguments are known as it is
-compiled; and where a witness is copied for each type, the unit that found no
-template for it says so to those that depend on it. An instance of a type
+see. An instance of a generic type — a struct, a union, a class or an actor,
+nested in another generic type or not (`SilGen.isMadeAtRunTime`) — is found by
+its template, and where there is none the unit that names the instance makes
+its tables, whoever asks (#1011): of a class with a superclass or that may
+have a subclass, of a type not laid out at run time, and of a conformance no
+record says (`where T.Item == Int`), which an instance has only where its
+type arguments are known as it is compiled; and where a witness is copied
+for each type, the unit that found no template for it says so to those that depend on it. An instance of a type
 declared in a function's body, which no other unit can name, has the tables
 of what its own unit sees that it conforms to made there. The units say which
 instances they name too, and the one the program starts in makes the tables of

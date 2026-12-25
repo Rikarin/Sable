@@ -149,6 +149,14 @@ fn apiItems(_ value: ApiJson?) -> ApiJson[] {
     return []
 }
 
+fn isNull(_ value: ApiJson) -> Bool {
+    if case .Null = value {
+        return true
+    }
+
+    return false
+}
+
 fn apiTrue(_ value: ApiJson?) -> Bool {
     guard let found = value else {
         return false
@@ -570,7 +578,7 @@ struct ApiWriter {
     var problems: String[] = []
 
     // The components' schemas, by their names in the document.
-    var schemaNames: String[] = []
+    var schemas: Dictionary<String, ApiJson> = Dictionary()
 
     init(access: String, namespace: String) {
         self.access = access
@@ -586,12 +594,12 @@ struct ApiWriter {
         text.appendLine("extension \(namespace) {")
         text.appendLine("    /// The OpenAPI document the client was written from, as it was given.")
         text.appendLine("    \(access)static var openApiDocument: String => \(apiLiteral(source))")
-        let schemas = apiMembers(apiField(apiField(document, "components"), "schemas"))
-        for m in schemas {
-            schemaNames.append(m.key)
+        let components = apiMembers(apiField(apiField(document, "components"), "schemas"))
+        for m in components {
+            schemas[m.key] = m.value
         }
 
-        for m in schemas {
+        for m in components {
             writeSchema(m.key, m.value)
         }
 
@@ -610,23 +618,61 @@ struct ApiWriter {
         return "\(namespace).\(typeName(name))"
     }
 
+    // The name of the component's schema that a schema refers to, if it does.
+    fn component(_ schema: ApiJson) -> String? {
+        let wanted = "#/components/schemas/"
+        guard let reference = apiString(apiField(schema, "$ref")), reference.hasPrefix(wanted) else {
+            return none
+        }
+
+        let name = reference.trimmingPrefix(wanted).replacing("~1", with: "/").replacing("~0", with: "~")
+        return schemas[name] == none ? none : name
+    }
+
+    // Whether the schema allows null: 'nullable' of OpenAPI 3.0, a type of
+    // 3.1's that lists it, or a reference to a schema that does.
+    fn isNullable(_ schema: ApiJson, _ depth: Int = 0) -> Bool {
+        if apiTrue(apiField(schema, "nullable")) || apiItems(apiField(schema, "type")).contains(where: { apiString($0) == "null" }) {
+            return true
+        }
+
+        for key in ["anyOf", "oneOf"] {
+            if apiItems(apiField(schema, key)).contains(where: { apiString(apiField($0, "type")) == "null" }) {
+                return true
+            }
+        }
+
+        guard depth < 32, let name = component(schema), let found = schemas[name] else {
+            return false
+        }
+
+        return isNullable(found, depth + 1)
+    }
+
+    // The type a schema says, one beside null too.
+    fn kind(_ schema: ApiJson) -> String? {
+        let given = apiField(schema, "type")
+        let others = apiItems(given).filter({ apiString($0) != "null" })
+        return others.count == 1 ? apiString(others[0]) : apiString(given)
+    }
+
     // The Sable type of a schema: its name where it is a reference, else
-    // what its type is; a `JsonValue` where it has none here.
+    // what its type is, optional where it allows null; a `JsonValue`, which
+    // may be null itself, where it has none here.
     fn type(of schema: ApiJson?) -> String {
         guard let given = schema else {
             return "JsonValue"
         }
 
-        if let reference = apiString(apiField(given, "$ref")) {
-            let wanted = "#/components/schemas/"
-            if reference.hasPrefix(wanted) {
-                let name = reference.trimmingPrefix(wanted).replacing("~1", with: "/").replacing("~0", with: "~")
-                if schemaNames.contains(name) {
-                    return qualifiedName(name)
-                }
-            }
+        let made = valueType(of: given)
+        return made != "JsonValue" && !made.hasSuffix("?") && isNullable(given) ? made + "?" : made
+    }
 
-            return "JsonValue"
+    // The type of a schema's values that are not null. A component's name is
+    // that of this one, whether or not it allows null.
+    fn valueType(of given: ApiJson) -> String {
+        if apiField(given, "$ref") != none {
+            return component(given).map((name) => qualifiedName(name)) ?? "JsonValue"
         }
 
         // One schema or null: an optional.
@@ -635,25 +681,13 @@ struct ApiWriter {
             if options.count == 2 {
                 for i in 0..<2 {
                     if apiString(apiField(options[i], "type")) == "null" {
-                        let inner = type(of: options[1 - i])
-                        return inner.hasSuffix("?") ? inner : inner + "?"
+                        return valueType(of: options[1 - i])
                     }
                 }
             }
         }
 
-        var kind = apiString(apiField(given, "type"))
-        var nullable = false
-        let kinds = apiItems(apiField(given, "type"))
-        if kinds.count == 2 {
-            for i in 0..<2 {
-                if apiString(kinds[i]) == "null" {
-                    kind = apiString(kinds[1 - i])
-                    nullable = true
-                }
-            }
-        }
-
+        let kind = self.kind(given)
         var made = "JsonValue"
         if kind == "integer" {
             made = "Int"
@@ -673,15 +707,17 @@ struct ApiWriter {
             }
         }
 
-        return nullable && made != "JsonValue" ? made + "?" : made
+        return made
     }
 
     mutating fn writeSchema(_ name: String, _ schema: ApiJson) {
         let typeName = self.typeName(name)
         let properties = apiMembers(apiField(schema, "properties"))
-        let cases = apiItems(apiField(schema, "enum"))
+        // Null among them is said by the references to it.
+        let cases = apiItems(apiField(schema, "enum")).filter({ !isNull($0) })
+        let kind = self.kind(schema)
         text.appendLine()
-        if apiString(apiField(schema, "type")) == "object" || !properties.isEmpty {
+        if kind == "object" || !properties.isEmpty {
             var needed: String[] = []
             for item in apiItems(apiField(schema, "required")) {
                 if let key = apiString(item) {
@@ -736,7 +772,7 @@ struct ApiWriter {
             }
         }
 
-        if apiString(apiField(schema, "type")) == "string" && !cases.isEmpty && names.count == cases.count {
+        if kind == "string" && !cases.isEmpty && names.count == cases.count {
             writeDescription(schema, "    ")
             text.appendLine("    @derive(Serializable, Equatable, Debug)")
             text.appendLine("    \(access)enum \(typeName) {")
@@ -749,7 +785,7 @@ struct ApiWriter {
         }
 
         writeDescription(schema, "    ")
-        text.appendLine("    \(access)alias \(typeName) = \(type(of: schema))")
+        text.appendLine("    \(access)alias \(typeName) = \(valueType(of: schema))")
     }
 
     mutating fn writeDescription(_ schema: ApiJson?, _ indent: String) {

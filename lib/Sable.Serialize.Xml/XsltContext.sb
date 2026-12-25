@@ -63,6 +63,13 @@ final class XsltContext {
         evaluator = XPathEvaluator([:], host: self)
         let source = XPathNode(stripped(document))
         _ = tree(source, uri)
+        // document() of the document's own URI is the document (§12.1). Of a
+        // stylesheet applied to itself it is the module, as document('') is.
+        let target = xsltResolve(uri, "")
+        if !uri.isEmpty && sheet.modules[uri] == none && sheet.modules[target] == none {
+            documents[target] = source
+        }
+
         current = source
         moduleUri = sheet.base
         for name in sheet.globalOrder {
@@ -967,28 +974,27 @@ final class XsltContext {
             case "document" => {
                 var found: XPathNode[] = []
                 if let nodes = values[0].nodes {
-                    var base: String? = none
+                    var base: XPathNode? = none
                     if values.count > 1 {
                         if let given = values[1].nodes {
                             if !given.isEmpty {
-                                base = uris[tree(given[0])]
+                                base = given[0]
                             }
                         }
                     }
 
                     for each in nodes {
                         let uri = each.value
-                        let from = base ?? baseOf(each)
-                        if let loaded = try document(uri, from, offset) {
+                        if let loaded = try document(uri, base ?? each, offset) {
                             found.append(loaded)
                         }
                     }
                 } else {
-                    var from = moduleUri
+                    var from: XPathNode? = none
                     if values.count > 1 {
                         if let given = values[1].nodes {
                             if !given.isEmpty {
-                                from = baseOf(given[0])
+                                from = given[0]
                             }
                         }
                     }
@@ -1125,16 +1131,12 @@ final class XsltContext {
         }
     }
 
-    // The base URI of the node: its tree's, or the stylesheet module's.
-    fn baseOf(_ node: XPathNode) -> String {
-        let index = tree(node)
-        return uris[index]
-    }
-
-    // The document at the URI, from the base, read once; none for one that
-    // cannot be read (§12.1 lets a processor recover so), and an error where
-    // there is nothing to read one with.
-    fn document(_ uri: String, _ base: String, _ offset: Int) throws(XPathError) -> XPathNode? {
+    // The document at the URI, read once; none for one that cannot be read
+    // (§12.1 lets a processor recover so), and an error where there is
+    // nothing to read one with. The base is the node's tree, or with none the
+    // stylesheet's module, as for a node of a tree the stylesheet made
+    // (§11.1); an empty reference is the base itself.
+    fn document(_ uri: String, _ from: XPathNode?, _ offset: Int) throws(XPathError) -> XPathNode? {
         var reference = uri
         var hash = -1
         var i = 0
@@ -1151,16 +1153,26 @@ final class XsltContext {
             reference = xmlSlice(uri, 0, hash)
         }
 
+        var base = moduleUri
+        if let node = from {
+            let index = tree(node)
+            if index == 0 || node.document?.isFragment != true {
+                if reference.isEmpty {
+                    return trees[index]
+                }
+
+                base = uris[index]
+            }
+        }
+
         let target = xsltResolve(reference, base)
         if let found = documents[target] {
             return found
         }
 
         var document: XmlDocument? = none
-        if reference.isEmpty {
-            document = sheet.modules[base] ?? sheet.modules[sheet.base]
-        } else if let moduleUri = sheet.modules[target] {
-            document = moduleUri
+        if let own = sheet.modules[target] {
+            document = own
         } else if let resolver = resolver {
             document = resolver(target)
         } else {

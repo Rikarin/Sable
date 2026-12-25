@@ -185,9 +185,10 @@ public final class RateLimitingMiddleware: Middleware {
 /// How long requests may take, and what one that takes longer is
 /// answered: ASP.NET Core's `RequestTimeoutOptions`.
 ///
-/// Secure default: none, as ASP.NET Core's, since a handler that does not
-/// stop when it is cancelled goes on after its answer; give one where
-/// handlers watch `context.cancellation` or `Task.isCancelled`.
+/// Secure default: none, as ASP.NET Core's, since the answer waits for the
+/// handler, and one that does not stop when it is cancelled is answered no
+/// sooner; give one where handlers watch `context.cancellation` or
+/// `Task.isCancelled`, either of which says that the time has run out.
 public struct RequestTimeoutOptions: Sendable {
     /// The limit of a request whose endpoint gives none.
     public var defaultTimeout: Duration? = none
@@ -200,7 +201,9 @@ public struct RequestTimeoutOptions: Sendable {
 
 /// The middleware that answers a request that takes longer than its limit
 /// with 504, cancelling what was answering it (its task, and
-/// `context.cancellation`): ASP.NET Core's `RequestTimeoutsMiddleware`.
+/// `context.cancellation`) as the time runs out: ASP.NET Core's
+/// `RequestTimeoutsMiddleware`. The 504 is sent once that has stopped, so a
+/// handler that watches neither goes on, and its client waits as long.
 /// An endpoint gives its own limit (`withRequestTimeout`), or none
 /// (`disableRequestTimeout`).
 ///
@@ -268,11 +271,10 @@ public final class RequestTimeoutMiddleware: Middleware {
         context.cancellation = source.token
         var answered: HttpResponse? = none
         unsafe {
-            answered = try await withinTime(limit, clock, { try await next.run(context) })
+            answered = try await withinTime(limit, clock, expired: { source.cancel() }, { try await next.run(context) })
         }
 
         guard let response = answered else {
-            source.cancel()
             context.dropContentFields()
             return context.unkept(try ProblemDetails.of(options.timeoutStatus).response(in: context))
         }

@@ -1113,3 +1113,28 @@ fn anErrorsAnswerMaySayHowItIsKept() async throws {
 
     expect((await call(app, .get, "/")).headers.values(for: "Cache-Control") == ["max-age=5"])
 }
+
+@test(timeout: .seconds(60))
+fn aHandlerThatWatchesTheTokenAloneIsStoppedAtItsLimit() async throws {
+    let clock = TestClock()
+    var options = RequestTimeoutOptions()
+    options.defaultTimeout = .seconds(1)
+    let app = WebApplication()
+    app.use(RequestTimeoutMiddleware(options, clock: clock))
+    let stopped = Mutex(false)
+    app.get("/watch") { (context: RequestContext) in
+        // A task of its own, which the handler's cancelling does not reach.
+        let token = context.cancellation
+        let watching = Task.detached { await token.cancellationRequested() }
+        _ = await watching.value
+        stopped.withLock { $0 = true }
+        return "stopped"
+    }
+
+    let answer = Task.spawn { (await app.handle(HttpServerRequest(.get, "/watch"))).status }
+    try await clock.waitForSleepers(1)
+    await clock.advance(by: .milliseconds(999))
+    expect(!stopped.withLock { $0 })
+    await clock.advance(by: .milliseconds(1))
+    expect(await answer.value == HttpStatus.gatewayTimeout && stopped.withLock { $0 })
+}

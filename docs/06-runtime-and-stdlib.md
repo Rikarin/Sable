@@ -5078,23 +5078,29 @@ provider.withScope { scope in
   the provider itself, as in .NET, and an `Owned`'s own scope for all that is
   made for it. The owner disposes it (`Disposable`, `AsyncDisposable`) as it
   ends, the last made first, and then lets go of what it held. A scope ends as
-  its closure does, a provider as it is disposed or let go, an `Owned`
-  likewise, whatever its service holds. It disposes an object once, in its
-  first place, however many registrations or decorators gave it, where .NET
-  disposes it for each; a struct has no identity, so two copies are two.
-  What would be made for an owner that has ended is not: a scope still open
-  past its provider's end gets the singletons there are, and
-  `ServiceError.Disposed` for any other, and one that was being made is disposed
-  at once. A container's `resolve` never throws, so there it is given, already
-  disposed. A value given to `addSingleton` was not made here and stays its owner's, but
-  not the decorators around it, which were. A container's `withScope` waits
-  where it must be awaited; a `ServiceProvider`'s is `withAsyncScope`, and
-  an `Owned` has a `disposeAsync`; one that is only let go ends in a task of
-  its own where something made for it must be waited for. What
-  is waited for is shielded from the task's cancellation, so a request given up
-  still flushes and rolls back what it must (.NET's `DisposeAsync` is given no
-  token either). A
-  singleton's `Lazy` and factories do not keep their provider.
+  its closure does; a provider, and an `Owned`, whatever its service holds, as
+  it is disposed or let go. A singleton's `Lazy` and factories do not keep
+  their provider. What follows from it:
+  - An object is disposed once, in its first place, however many
+    registrations or decorators gave it, where .NET disposes it for each. A
+    struct has no identity, so two copies are two.
+  - What a closure gives counts as made by it, as in .NET, so one that only
+    passes a singleton on has the scope dispose it. `addAlias(_:to:)` is for
+    that, a second name of a service that stays whose it was, and a
+    descriptor's `externallyOwned()` for what else is not the container's. A
+    `@container` has neither: a function of it that passes a service on is
+    given the lifetime of that service, and the object is disposed once.
+  - A value given to `addSingleton` was not made here and stays its owner's,
+    but not the decorators around it, which were.
+  - Nothing is made for an owner that has ended. A scope still open past its
+    provider's end gets the singletons there are, and `ServiceError.Disposed`
+    for any other; one that was being made is disposed at once. A container's
+    `resolve` never throws, so there it is given, already disposed.
+  - What must be waited for is, by a container's `withScope`, which must then
+    be awaited, and by `withAsyncScope` and the `disposeAsync` of a
+    `ServiceProvider` and an `Owned`; an `Owned` only let go ends in a task of
+    its own then. It is shielded from the task's cancellation, so a request
+    given up still flushes and rolls back what it must.
 
 What Autofac has beyond Microsoft.Extensions.DependencyInjection (#82) is
 the collection's, as it runs. From Autofac's idioms:
@@ -5112,6 +5118,7 @@ the collection's, as it runs. From Autofac's idioms:
 | `Meta<Lazy<T>, M>`, `WithMetadata` | `ServiceDescriptor.of(…).with(metadata: m)`; `scope.withMetadata(T.self, M.self)` has each registration's `metadata`, and its `value`, made when it is read |
 | `Lazy<T>`, `Func<T>`, `IEnumerable<T>` | `LazyService<T>`, `() -> T`, `T[]`, as above |
 | `Named`, `Keyed` | `key:` |
+| `Register(c => c.Resolve<T>()).As<S>()`, `ExternallyOwned()` | `services.addAlias(S.self, to: T.self)`; `ServiceDescriptor.of(…).externallyOwned()` |
 | `BeginLifetimeScope()` in a scope | `scope.withScope { inner in … }`; `inner.parent` is the scope |
 | `BeginLifetimeScope(b => b.Register…)` | `withScope(adding: { $0.addScoped(…) }) { scope in … }`: its own are checked with the provider's and given after them where all are asked for, the last otherwise; its singletons are its own, disposed as it ends. What the provider registered is made of the provider's registrations |
 | `BeginLifetimeScope("request")`, `InstancePerMatchingLifetimeScope("request")` | `withScope(tag: "request")` and `addScoped(T.self, tag: "request")` (a descriptor's `tagged`): one for the scope of the tag, shared by those begun in it; made where there is none, `ServiceError.NoTaggedScope` |

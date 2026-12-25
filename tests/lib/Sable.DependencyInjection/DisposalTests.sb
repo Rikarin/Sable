@@ -456,3 +456,63 @@ final class ClosingTold: AsyncDisposable {
     init(_ ended: Oneshot<Bool>) { self.ended = ended }
     async fn disposeAsync() { ended.send(true) }
 }
+
+/// An alias gives another registration's service, and leaves it whose it was
+/// (#3932).
+@test(arguments: [false, true])
+fn anAliasLeavesTheServiceWhoseItIs(_ isValue: Bool) {
+    let record = Record()
+    var services = ServiceCollection()
+    if isValue {
+        services.addSingleton(ClosingShared.self, value: ClosingShared("shared", record))
+    } else {
+        services.addSingleton(ClosingShared.self) { _scope in ClosingShared("shared", record) }
+    }
+
+    services.addScoped(Closing.self) { _scope in Closing("scoped", record) }
+    services.addAlias((any Disposable).self, to: ClosingShared.self)
+    services.addAlias((any Disposable).self, key: "scoped", to: Closing.self)
+    services.addAlias((any Disposable).self, key: "again", to: (any Disposable).self, targetKey: "scoped")
+    let provider = try! services.build()
+    let shared = try! provider.resolve(ClosingShared.self)
+    for _ in 0..<2 {
+        provider.withScope { scope in
+            expect((try! scope.resolve((any Disposable).self)) as? ClosingShared === shared)
+            let scoped = try! scope.resolve(Closing.self)
+            expect((try! scope.resolve((any Disposable).self, key: "scoped")) as? Closing === scoped)
+            expect((try! scope.resolve((any Disposable).self, key: "again")) as? Closing === scoped)
+        }
+    }
+
+    assertEqual(record.all, "scoped scoped")
+    provider.dispose()
+    assertEqual(record.all, isValue ? "scoped scoped" : "scoped scoped shared")
+}
+
+@test
+fn anAliasIsCheckedAsItsServiceIs() {
+    var services = ServiceCollection()
+    services.addAlias((any Disposable).self, to: Closing.self)
+    expect(problems(services).contains("nothing provides DisposalTests.Closing: any Sable.DependencyInjection.Disposable -> DisposalTests.Closing"))
+    services.addTransient(Int.self) { _scope in 1 }
+    services.addAlias(String.self, to: Int.self)
+    services.addScoped(Closing.self) { _scope in Closing("", Record()) }
+    let provider = try! services.build()
+    expectThrows(saying: "Int, registered for String, is not one") { _ = try provider.resolve(String.self) }
+}
+
+@test
+fn whatIsExternallyOwnedIsNotDisposedAndItsDecoratorIs() {
+    let record = Record()
+    let mine = ClosingShared("mine", record)
+    var services = ServiceCollection()
+    services.add(ServiceDescriptor.of(ClosingShared.self, .Scoped) { _scope in mine }.externallyOwned())
+    services.decorate(ClosingShared.self) { _inner, _scope in ClosingShared("around", record) }
+    let provider = try! services.build()
+    for _ in 0..<2 {
+        provider.withScope { scope in _ = try! scope.resolve(ClosingShared.self) }
+    }
+
+    provider.dispose()
+    assertEqual(record.all, "around around")
+}

@@ -7218,6 +7218,13 @@ to both and serves every type. In JSON a struct and a map are objects, bytes a
 base64 string, a `Duration` its whole nanoseconds and a `DateTime` an ISO 8601
 string in UTC.
 
+Bytes are a `U8[]`, wherever one is: a field, in an optional, an array or a
+dictionary. CBOR and MessagePack write its bytes, YAML `!!binary`, and JSON,
+TOML, CSV and XML base64; a schema says the same (`describeBytes`). A sequence
+of numbers is read as one too. An array of any other type is a sequence, and a
+`Set<U8>` is one: `encodeArray` and `decodeArray` of `Serializable`, which `U8`
+has of its own, are what an array asks its elements' type.
+
 `Validatable` (Sable.Validation) is made from a struct's attributes: each
 attribute of a field that is none of the language's, nor a source
 generator's, nor the program's own, is a rule, a method of `FieldRules` by

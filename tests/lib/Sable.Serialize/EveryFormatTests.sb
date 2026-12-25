@@ -1225,3 +1225,90 @@ fn anIntegerPastAnIntIsAFloat() {
     expect(MessagePackValue.Unsigned(value: .max).float == 18446744073709551615.0 && MessagePackValue.Unsigned(value: .max).int == none)
     expect([CborValue.Undefined.kindName, CborValue.Simple(value: 3).kindName, CborValue.Tagged(tag: 1, value: .Null).kindName, CborValue.Bytes(value: []).kindName] == ["undefined", "a simple value", "a tag", "bytes"])
 }
+
+// ---- Bytes ----------------------------------------------------------------------
+
+@derive(Serializable, Equatable, Debug)
+struct Blob {
+    var data: U8[]
+    var more: U8[]?
+    var parts: U8[][]
+    var named: [String: U8[]]
+}
+
+// The same, each byte a number, as a U8[] was written before.
+@derive(Serializable)
+struct Numbers {
+    var data: Int[]
+    var more: Int[]?
+    var parts: Int[][]
+    var named: [String: Int[]]
+}
+
+let blob = Blob { data: [1, 2, 250], more: [255], parts: [[], [0]], named: ["a": [9, 8]] }
+let blobInNumbers = Numbers { data: [1, 2, 250], more: [255], parts: [[], [0]], named: ["a": [9, 8]] }
+
+@test
+fn bytesAreBytesInEveryFormat() throws {
+    let json = try Json.encode(blob)
+    assertEqual(json, "{\"data\":\"AQL6\",\"more\":\"/w==\",\"parts\":[\"\",\"AA==\"],\"named\":{\"a\":\"CQg=\"}}")
+    assertEqual(try Json.decode(Blob.self, from: json), blob)
+    let toml = try Toml.encode(blob)
+    expect(toml.contains("data = \"AQL6\""), toml)
+    assertEqual(try Toml.decode(Blob.self, from: toml), blob)
+    let yaml = try Yaml.encode(blob)
+    expect(yaml.contains("data: !!binary AQL6"), yaml)
+    assertEqual(try Yaml.decode(Blob.self, from: yaml), blob)
+    let xml = try Xml.encode(blob)
+    expect(xml.contains("<data>AQL6</data>"), xml)
+    assertEqual(try Xml.decode(Blob.self, from: xml), blob)
+
+    let cbor = try Cbor.encode(blob)
+    expect(cbor.count < 40 && cbor[6..<10] == [0x43, 1, 2, 250], "\(cbor)")
+    assertEqual(try Cbor.decode(Blob.self, from: cbor), blob)
+    let pack = try MessagePack.encode(blob)
+    expect(pack.count < 45 && pack[6..<11] == [0xC4, 3, 1, 2, 250], "\(pack)")
+    assertEqual(try MessagePack.decode(Blob.self, from: pack), blob)
+}
+
+@test
+fn bytesAreReadFromNumbersToo() throws {
+    assertEqual(try Json.decode(Blob.self, from: try Json.encode(blobInNumbers)), blob)
+    assertEqual(try Toml.decode(Blob.self, from: try Toml.encode(blobInNumbers)), blob)
+    assertEqual(try Yaml.decode(Blob.self, from: try Yaml.encode(blobInNumbers)), blob)
+    assertEqual(try Xml.decode(Blob.self, from: try Xml.encode(blobInNumbers)), blob)
+    assertEqual(try Cbor.decode(Blob.self, from: try Cbor.encode(blobInNumbers)), blob)
+    assertEqual(try MessagePack.decode(Blob.self, from: try MessagePack.encode(blobInNumbers)), blob)
+    expectThrows(SerializeError.InvalidValue(path: "$[1]", reason: "out of a U8's range")) {
+        _ = try Json.decode(U8[].self, from: "[1,256]")
+    }
+}
+
+@derive(Serializable, Equatable, Debug)
+struct BlobRow {
+    var id: Int
+    var data: U8[]
+    var more: U8[]?
+}
+
+// A CSV record's field holds no sequence, but bytes it does.
+@test
+fn bytesAreAFieldOfARecord() throws {
+    let rows = [BlobRow { id: 1, data: [1, 2, 250], more: none }, BlobRow { id: 2, data: [0], more: [7] }]
+    let text = try Csv.encode(rows)
+    expect(text.contains("1,AQL6,"), text)
+    assertEqual(try Csv.decode(BlobRow[].self, from: text), rows)
+}
+
+@test
+fn whatIsNoBytesSaysSo() {
+    expectThrows(SerializeError.InvalidValue(path: "$", reason: "'x' is not base64")) { _ = try Json.decode(U8[].self, from: "\"x\"") }
+    expectThrows(SerializeError.TypeMismatch(path: "$", expected: "a base64 string", found: "a number")) { _ = try Json.decode(U8[].self, from: "1") }
+    expectThrows(SerializeError.MissingField(path: "$.data")) { _ = try Json.decode(BlobRow.self, from: "{\"id\":1}") }
+}
+
+@test
+fn theSchemaOfBytesIsOfBytes() {
+    let schema = JsonSchema.of(BlobRow.self).schema.text()
+    expect(schema.contains("\"data\":{\"type\":\"string\",\"contentEncoding\":\"base64\"}"), schema)
+}

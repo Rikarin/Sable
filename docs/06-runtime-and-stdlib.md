@@ -1705,7 +1705,8 @@ Sable.IO.Archives   ZipArchive (random access by the central directory,
                     limits (below)
 Sable.Net           Url (WHATWG URL parsing, as browsers do: WPT's
                     urltestdata.json passes whole; resolution, setters,
-                    origin, query items), Host (domain, IPv4, IPv6,
+                    origin, query items; a path's file URL and back, by
+                    either PathStyle), Host (domain, IPv4, IPv6,
                     opaque), PercentEncoding with the standard's encode
                     sets, application/x-www-form-urlencoded (QueryItem),
                     Idna (UTS #46 toASCII/toUnicode, tables from

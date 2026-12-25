@@ -1,0 +1,135 @@
+module UrlFilePathTests
+
+// Url.file and Url.filePath (Sable.Net): a path's file URL and back, by each
+// system's rules on every system.
+
+import Sable.IO
+import Sable.Net
+import Sable.Testing
+
+fn posix(_ text: String) -> FilePath {
+    return FilePath(text, style: .Posix)
+}
+
+fn windows(_ text: String) -> FilePath {
+    return FilePath(text, style: .Windows)
+}
+
+/// The path a URL's text names, as text; "none" for none.
+fn named(_ url: String, _ style: PathStyle) -> String {
+    return (try! Url.parse(url)).filePath(style: style)?.string ?? "none"
+}
+
+/// The path's URL, which must read back as itself.
+fn urlOf(_ path: FilePath) throws -> Url {
+    let url = try Url.file(path)
+    expect(try Url.parse(url.href) == url)
+    return url
+}
+
+@test(arguments: [
+    ("/", "file:///"), ("/a/b.txt", "file:///a/b.txt"), ("/a b", "file:///a%20b"), ("/a#b?c", "file:///a%23b%3Fc"), ("/50%", "file:///50%25"),
+    ("/%2e%2e/%2F", "file:///%252e%252e/%252F"), ("/ü/名", "file:///%C3%BC/%E5%90%8D"), ("/a\\b", "file:///a%5Cb"), ("/C|/x", "file:///C%7C/x"),
+    ("/C:/x", "file:///C:/x"), ("/a/", "file:///a/"), ("/[1];x=y&z+", "file:///%5B1%5D;x=y&z+"), ("/...", "file:///..."), ("/a\n\t", "file:///a%0A%09"),
+])
+fn aPosixPathIsAFileUrlAndBack(_ path: String, _ url: String) throws {
+    let made = try urlOf(posix(path))
+    assertEqual(made.href, url)
+    assertEqual(made.filePath(style: .Posix)?.string, path)
+}
+
+@test(arguments: [
+    ("C:\\", "file:///C:/"), ("C:\\a b\\c#?%.txt", "file:///C:/a%20b/c%23%3F%25.txt"), ("c:\\ü\\", "file:///c:/%C3%BC/"),
+    ("\\\\server\\share\\x", "file://server/share/x"), ("\\\\server\\my share\\", "file://server/my%20share/"),
+    ("\\\\10.0.0.1\\c$\\x", "file://10.0.0.1/c$/x"), ("C:\\a:b", "file:///C:/a:b"),
+])
+fn aWindowsPathIsAFileUrlAndBack(_ path: String, _ url: String) throws {
+    let made = try urlOf(windows(path))
+    assertEqual(made.href, url)
+    assertEqual(made.filePath(style: .Windows)?.string, path)
+}
+
+@test
+fn aPathIsWrittenAsItIsRead() throws {
+    // What is written two ways, and what a URL has one way to say.
+    assertEqual(try urlOf(posix("/a//b/./c/../d")).href, "file:///a/b/d")
+    assertEqual(try urlOf(posix("/../a")).href, "file:///a")
+    assertEqual(try urlOf(windows("C:/a/../b")).href, "file:///C:/b")
+    assertEqual(try urlOf(windows("\\\\?\\C:\\a b")).href, "file:///C:/a%20b")
+    assertEqual(try urlOf(windows("\\\\?\\UNC\\server\\share\\x")).href, "file://server/share/x")
+    assertEqual(try urlOf(windows("//Server/Share/x")).href, "file://server/Share/x")
+    assertEqual(try urlOf(windows("\\\\server\\share")).href, "file://server/share/")
+    assertEqual(try urlOf(windows("\\\\b\u{FC}cher\\share\\x")).href, "file://xn--bcher-kva/share/x")
+}
+
+@test
+fn bytesThatAreNoTextAreKept() throws {
+    let path = FilePath(bytes: [0x2F, 0xFF, 0x61], style: .Posix)
+    let url = try urlOf(path)
+    assertEqual(url.href, "file:///%FFa")
+    assertEqual(url.filePath(style: .Posix)?.bytes, path.bytes)
+}
+
+@test
+fn aPathOfTheSystemsStyleGoesAndComesBack() throws {
+    let here = try FilePath("a file.txt").absolute()
+    let url = try Url.file(here)
+    assertEqual(url.filePath(), here)
+    assertEqual(try Url.file(here.string!), url)
+}
+
+@test(arguments: ["", "a", "a/b", "../a", "./a", "/a\u{0}b"])
+fn aPosixPathWithNoFileUrlIsRefused(_ path: String) {
+    let error = expectThrows(IoError.self) { _ = try Url.file(posix(path)) }
+    if case .Some(.InvalidInput(let given)) = error {
+        assertEqual(given, path)
+    } else {
+        fail("\(path): \(error:?)")
+    }
+}
+
+@test(arguments: [
+    // Not absolute: of a drive's own directory, or of the current drive.
+    "a", "C:a", "C:", "\\a", "/a",
+    // Devices and verbatim names, and shares with no share or server.
+    "\\\\.\\pipe\\x", "\\\\?\\Volume{1}\\x", "\\\\server", "\\\\server\\", "\\\\\\share\\x",
+    // Servers a URL reads otherwise, leaves out or has no path for.
+    "\\\\localhost\\share", "\\\\LOCALHOST\\share", "\\\\1\\share", "\\\\%61\\share", "\\\\..\\share\\x", "\\\\[::1]\\share", "\\\\a:b\\share",
+    // Names that only a verbatim path has.
+    "\\\\?\\C:\\a\\..\\b", "\\\\?\\C:\\a.", "\\\\?\\C:\\a \\b", "\\\\?\\C:\\a/b", "C:\\a\\...\\b",
+])
+fn aWindowsPathWithNoFileUrlIsRefused(_ path: String) {
+    let error = expectThrows(IoError.self) { _ = try Url.file(windows(path)) }
+    if case .Some(.InvalidInput(let given)) = error {
+        assertEqual(given, path)
+    } else {
+        fail("\(path): \(error:?)")
+    }
+}
+
+@test(arguments: [
+    // A drive's letter however it is written, and this machine's name.
+    ("file:///C:/a%20b", "/C:/a b", "C:\\a b"), ("file:///c%3A/x", "/c:/x", "c:\\x"), ("file:///C|/x", "/C:/x", "C:\\x"),
+    ("file://localhost/C:/x", "/C:/x", "C:\\x"), ("file:/C:/x", "/C:/x", "C:\\x"), ("file:///C:", "/C:", "C:\\"),
+    ("file:///C:/x?q#f", "/C:/x", "C:\\x"),
+    // No drive, and no host: a path on POSIX alone.
+    ("file:///srv/x", "/srv/x", "none"), ("file://localhost/srv/x", "/srv/x", "none"), ("file:///", "/", "none"), ("file:///CC:/x", "/CC:/x", "none"),
+    ("file:////server/share/x", "//server/share/x", "none"),
+    // A host is a share on Windows alone, where it has one.
+    ("file://server/share/x%20y", "none", "\\\\server\\share\\x y"), ("file://SERVER/share", "none", "\\\\server\\share"),
+    ("file://server/", "none", "none"), ("file://server//x", "none", "none"), ("file://[::1]/share/x", "none", "none"),
+    ("file://./pipe/x", "none", "none"), ("file://%2E/pipe/x", "none", "none"), ("file://../share/x", "none", "none"),
+    // Encoded separators and zeros, wherever they are; dots, which the
+    // parser takes out however they are written; and dots and spaces.
+    ("file:///C:/a%2Fb", "none", "none"), ("file:///C:/..%2f..%2fb", "none", "none"), ("file:///C:/a%5Cb", "/C:/a\\b", "none"),
+    ("file:///C:/..%5C..%5Cb", "/C:/..\\..\\b", "none"), ("file://server/share%5C..%5Cx/y", "none", "none"), ("file:///C:/a%00b", "none", "none"),
+    ("file:///C:/a/%2E%2E/b", "/C:/b", "C:\\b"), ("file:///C:/a/.%2e/b", "/C:/b", "C:\\b"), ("file:///C:/../../b", "/C:/b", "C:\\b"),
+    ("file:///C:/a/%252E%252E/b", "/C:/a/%2E%2E/b", "C:\\a\\%2E%2E\\b"),
+    ("file:///C:/a/..%20/b", "/C:/a/.. /b", "none"), ("file:///C:/a/.../b", "/C:/a/.../b", "none"),
+    // Other schemes name no file.
+    ("http://localhost/C:/x", "none", "none"), ("mailto:a@b", "none", "none"),
+])
+fn aFileUrlNamesAPath(_ url: String, _ onPosix: String, _ onWindows: String) {
+    assertEqual(named(url, .Posix), onPosix)
+    assertEqual(named(url, .Windows), onWindows)
+}

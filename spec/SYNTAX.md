@@ -1764,8 +1764,10 @@ only they can name. The property is then stored — laid out with the type's
 other fields, starting from its initializer, which it must have — but read and
 written through its accessors. `get` or `set` written alone is the plain one,
 `get => field` or `set => field = newValue`; an accessor it does not declare,
-it does not have, as for any computed property. Descriptions and reflection
-show the storage under the property's name. An extension cannot add one,
+it does not have, as for any computed property; but one with a `set` has a
+`get` too (S3677), as every computed property and subscript does, and none has
+two of a kind (S2000). Descriptions and reflection show the storage under the
+property's name. An extension cannot add one,
 since `field` is storage.
 
 ```sable
@@ -1833,6 +1835,7 @@ let boiling = Celsius[fahrenheit: 212.0]
 
 A parameter of a subscript may have a default, as a function's may: an index
 left out takes it, for the getter, the setter and a compound assignment alike.
+A subscript stores nothing, so it has no `willSet` or `didSet` (S3140).
 
 A subscript with a `get` and a `set` may have a `modify` too: a mutating
 accessor that takes the indices and gives a `T&` into its receiver, the

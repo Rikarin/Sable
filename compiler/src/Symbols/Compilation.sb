@@ -1793,6 +1793,7 @@ public final class Compilation {
         }
 
         field.isComputed = declaration.accessors != none
+        checkAccessors(declaration.accessors, binding.identifier, "'\(name)'")
         // 'let run: @Sendable (Int) -> Int': a closure that may cross to a
         // task, checked where it is stored.
         field.isSendable = !field.isComputed && Compilation.isWrittenSendable(declaration.declarator.typeAnnotation?.type)
@@ -1958,6 +1959,42 @@ public final class Compilation {
         }
 
         Compilation.addTo(container, field)
+    }
+
+    /// What holds of the accessors of a property, whose name is given, and of
+    /// a subscript: one of each kind, a 'get' where there is a 'set', and no
+    /// observers of a subscript, which stores nothing (#2652, #2696).
+    fn checkAccessors(_ list: AccessorListSyntax?, _ at: SyntaxToken, _ property: String?) {
+        // One whose keyword is missing stands for code that was reported.
+        guard let accessors = list?.accessors, !accessors.contains(where: { $0.keyword.isMissing }) else {
+            return
+        }
+
+        let what = property ?? "this subscript"
+        var known: String[] = []
+        var observers = false
+        for accessor in accessors {
+            let kind = SemanticModel.accessorName(accessor.keyword)
+            let isObserver = Compilation.isObserver(accessor)
+            observers = observers || isObserver
+            if isObserver && property == none {
+                reportDeclaration(.ERR_PropertyObservers, accessor.keyword.span, "a subscript stores nothing, so it has no '\(kind)' to run: do that in its 'set'")
+            } else if known.contains(kind) && !SyntaxFacts.isModifyAccessor(accessor.keyword) {
+                reportDeclaration(.ERR_DuplicateDeclaration, accessor.keyword.span, "\(what) has a '\(kind)' already: put what both do in one")
+            }
+
+            known.append(kind)
+        }
+
+        if observers || known.contains("get") {
+            return
+        }
+
+        if let setter = accessors.first(where: { $0.keyword.kind == SableKind.SetKeyword.raw }) {
+            reportDeclaration(.ERR_SetterWithoutGetter, setter.keyword.span, "\(what) has a 'set' and no 'get': what can be written can be read, so give it a 'get' too, or make it a method")
+        } else if property == none && known.isEmpty {
+            reportDeclaration(.ERR_SetterWithoutGetter, at.span, "this subscript has no 'get', so indexing gives nothing: write one, or '=>' and the value")
+        }
     }
 
     /// Whether no accessor has a body: a requirement's, or an 'abstract' member's.
@@ -2607,6 +2644,7 @@ public final class Compilation {
             }
         }
 
+        checkAccessors(declaration.accessors, declaration.subscriptKeyword, none)
         checkModify(declaration, container)
 
         // A protocol's 'subscript(i: Index) -> Element { get }' is a

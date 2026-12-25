@@ -3417,7 +3417,9 @@ awaited as the scope ends.
   isolated methods no more (S3206), as in Swift: do that before, or in a
   method that the maker calls with `await`.
 - `@MainActor` pins a declaration to the main executor: the main thread,
-  which runs the program's entry. A class that derives from a `@MainActor`
+  which runs the program's entry. It is written on a type, an extension, a
+  function, a property, a subscript or an operator; a `get` or a `set` runs
+  where its property says, and has none of its own (S3093). A class that derives from a `@MainActor`
   one is it too; what overrides, or meets a synchronous requirement of, what
   is not isolated must be `nonisolated` (S3237), as a caller through the base
   class or the protocol may be on any thread. A `deinit` runs on the thread
@@ -3684,7 +3686,7 @@ written into the program as a constant is. A parameter may be an
 | `@discardable` | fn | Result may be ignored without `_ =` |
 | `@logMessage(.Info, "Order {id} shipped")` | fn without a body | Its body logs the template through Sable.Diagnostics' `LogMessage`: the first parameter is the logger (`Logger` or `Logger.Of<T>`), and each placeholder names one of the others, or a property of one (`{order.email}`); a placeholder that names none, a parameter in none, more than four, or a template that is not one is S3670 |
 | `@sensitive` | property, param of a `@logMessage` fn | Its value is redacted where a `@logMessage` function logs it, in the text and in the field, as the logger's `Redactor` makes it |
-| `@MainActor` | any | Main-executor isolation |
+| `@MainActor` | a type, an extension, a function, a property, a subscript, an operator | Main-executor isolation |
 | `@frozen` | union | Never gains a case: another module may match it without `default` |
 
 `@packed` lays a struct's fields one after another with no padding, and

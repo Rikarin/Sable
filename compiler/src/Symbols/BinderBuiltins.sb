@@ -89,44 +89,23 @@ extension Binder {
     /// directory's files as '(path: String, bytes: U8[])'.
     fn bindEmbed(_ syntax: BuiltinExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
         let node = syntax.node
-        let forms = "'#embed' takes a file, '#embed(\"file\")', or a directory and what of it, '#embed(directory: \"dir\", matching: \"*.txt\")', and 'bytes: true' for their bytes"
         guard let list = syntax.argumentList else {
             return failEmbed(node, node.span, "'#embed' names what it embeds: '#embed(\"file\")' or '#embed(directory: \"dir\", matching: \"*.txt\")'")
         }
 
-        var labels: String?[] = []
-        var values: String[] = []
-        var isBytes = false
-        for (i, argument) in list.arguments.enumerated() {
-            if argument.nameToken?.name == "bytes" && i == list.arguments.count - 1 && i > 0 {
-                guard let literal = LiteralExpressionSyntax.cast(argument.expression.node), let value = literal.token.green.value, case .Boolean(let given) = value else {
-                    return failEmbed(node, argument.node.span, "'bytes:' of '#embed' is 'true' or 'false'")
-                }
-
-                isBytes = given
-                continue
-            }
-
-            guard let value = Compilation.stringLiteral(argument.expression.node) else {
-                return failEmbed(node, argument.node.span, "what '#embed' embeds is named by a string literal")
-            }
-
-            labels.append(argument.nameToken?.name)
-            values.append(value)
+        let (arguments, at, wrong) = EmbedArguments.read(list)
+        guard let named = arguments else {
+            return failEmbed(node, at.span, wrong)
         }
 
-        let isFile = labels.count == 1 && labels[0] == none
-        let isDirectory = !labels.isEmpty && labels.count <= 2 && labels[0] == "directory" && (labels.count == 1 || labels[1] == "matching")
-        if !isFile && !isDirectory {
-            return failEmbed(node, list.node.span, forms)
-        }
-
+        let isBytes = named.isBytes
+        let isFile = !named.isDirectory
         guard let directory = (compilation.treeOf(node) ?? scope.tree).directory else {
             return failEmbed(node, node.span, "a file that is not on disk embeds nothing: there is no directory its paths are in")
         }
 
         if isFile && isBytes {
-            let (read, error) = EmbeddedFiles.bytes(directory, values[0])
+            let (read, error) = EmbeddedFiles.bytes(directory, named.path)
             guard let found = read else {
                 return failEmbed(node, list.node.span, error ?? "")
             }
@@ -142,7 +121,7 @@ extension Binder {
         }
 
         if isFile {
-            let (text, error) = EmbeddedFiles.text(directory, values[0])
+            let (text, error) = EmbeddedFiles.text(directory, named.path)
             guard let found = text else {
                 return failEmbed(node, list.node.span, error ?? "")
             }
@@ -160,7 +139,7 @@ extension Binder {
         var elements: BoundExpression[] = []
         var element: TupleTypeSymbol
         if isBytes {
-            let (files, problem) = EmbeddedFiles.directoryBytes(directory, values[0], values.count > 1 ? values[1] : none)
+            let (files, problem) = EmbeddedFiles.directoryBytes(directory, named.path, named.matching)
             guard let embedded = files else {
                 return failEmbed(node, list.node.span, problem ?? "")
             }
@@ -171,7 +150,7 @@ extension Binder {
                 elements.append(BoundTuple(node, element, [BoundLiteral(node, core.string, .Token(.Text(file.path))), embeddedBytes(node, file.bytes, .Grow)]))
             }
         } else {
-            let (files, problem) = EmbeddedFiles.directory(directory, values[0], values.count > 1 ? values[1] : none)
+            let (files, problem) = EmbeddedFiles.directory(directory, named.path, named.matching)
             guard let embedded = files else {
                 return failEmbed(node, list.node.span, problem ?? "")
             }

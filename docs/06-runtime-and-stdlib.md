@@ -5727,6 +5727,13 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   over HTTP/1.1 and HTTP/2 alike, reads past what comes until the client
   closes, and closes then: after 5 s without a byte, or 30 s or 64 MiB in
   all, at the latest.
+- **A client that goes.** `request.aborted` is cancelled as an HTTP/2 or
+  HTTP/3 stream is reset or its connection ends. Over HTTP/1.1 nothing reads
+  the connection while a handler works on a request it has read, so the
+  heartbeat has a task do so for one that is still not answered; what comes
+  is kept for the requests that follow, up to 64 KiB. TCP does not tell a
+  client that has closed from one that has ended only its own side: both
+  cancel `aborted`, and the response is written either way.
 - **Shutdown.** As its host stops, the server stops listening, closes idle
   connections, lets those answering a request finish it (HTTP/1.1 with
   `Connection: close`, HTTP/2 after GOAWAY), and closes what is left once

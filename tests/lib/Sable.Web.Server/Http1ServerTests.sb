@@ -1126,3 +1126,83 @@ fn aClientThatSendsOnIsNotWaitedForForEver() async {
     raw.close()
     await running.stop()
 }
+
+// The client goes while the handler works: a GET, and a POST once its body
+// is read, over cleartext and TLS.
+@test(arguments: [("", false), ("Content-Length: 3\r\n\r\nabc", false), ("", true)])
+fn aRequestIsAbortedWhenItsClientClosesTheConnection(_ rest: String, _ isTls: Bool) async throws {
+    let clock = TestClock()
+    let pki = TestPki()
+    let gate = Gate()
+    let seen = Atomic(false)
+    let options = HttpServerOptions(endpoints: [isTls ? ServerEndpoint.loopback(port: 0).tls(ServerCertificates(pki.serverOptions())) : .loopback(port: 0)])
+    let running = await start(options, clock: clock) { request in
+        _ = try await request.body.bytes()
+        gate.arrive()
+        _ = await request.aborted.cancellationRequested()
+        seen.store(true)
+        return text("nobody reads it")
+    }
+
+    let tcp = try await TcpStream.connect(SocketAddress(.v4Loopback, port: running.port))
+    let head = "\(rest.isEmpty ? "GET" : "POST") / HTTP/1.1\r\nHost: localhost\r\n\(rest.isEmpty ? "\r\n" : rest)".utf8Bytes()
+    if isTls {
+        let tls = try await TlsStream.connect(tcp, host: "localhost", options: pki.clientOptions(["http/1.1"]))
+        try await tls.write(head)
+        await gate.waitedAt()
+        try await tls.close()
+    } else {
+        try await tcp.write(head)
+        await gate.waitedAt()
+    }
+
+    tcp.close()
+    await advance(clock, until: { seen.load() })
+    await running.stop()
+}
+
+// What the client sends while it is watched is kept for the requests that
+// follow, and one that has ended its own side is answered still.
+@test
+fn requestsSentWhileTheHandlerWorksAreAnsweredAfterItAndToAHalfClosedClientToo() async {
+    let clock = TestClock()
+    let (first, second) = (Gate(), Gate())
+    let ended = Atomic(false)
+    let running = await start(clock: clock) { request in
+        if request.path == "/1" {
+            await first.pass()
+        } else if request.path == "/2" {
+            second.arrive()
+            _ = await request.aborted.cancellationRequested()
+            ended.store(true)
+        }
+
+        return text("\(request.path) \((try await request.body.bytes()).count)")
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET /1 HTTP/1.1\r\nHost: a\r\n\r\n")
+    await first.waitedAt()
+    // Watched now, before the rest comes, some of it after another beat.
+    await advanceOnce(clock)
+    await raw.send("GET /2 HTTP/1.1\r\nHost: a\r\n\r\nPOST /3 HTTP/1.1\r\nHo")
+    await advanceOnce(clock)
+    await raw.send("st: a\r\nContent-Length: 3\r\n\r\nabc")
+    first.open()
+    expect(await raw.response()!.1 == "/1 0")
+    await second.waitedAt()
+    raw.stream.finishWriting()
+    await advance(clock, until: { ended.load() })
+    expect(await raw.response()!.1 == "/2 0")
+    expect(await raw.response()!.1 == "/3 3")
+    expect(await raw.isClosed())
+    raw.close()
+    await running.stop()
+}
+
+/// A beat of the server's heart, and what it began let run.
+fn advanceOnce(_ clock: TestClock<Instant>) async {
+    try! await clock.waitForSleepers()
+    await clock.advance(by: .seconds(1))
+    await Task.settle()
+}

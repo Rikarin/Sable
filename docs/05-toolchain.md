@@ -161,7 +161,9 @@ it, an override.
 as `git apply` takes it. The edits are checked before they are shown, as the
 server's are (the diff names files from the workspace's directory), and one that would leave the program wrong, or meaning something
 else, is refused with the reason. Files that changed on disk meanwhile are not
-written over.
+written over. The files are changed all or none: each new text is written
+beside its file first, and where one cannot be written, or replaced, the
+others are as they were.
 
 *For a coding agent*, in place of what it would do with text:
 

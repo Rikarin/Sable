@@ -1110,7 +1110,8 @@ def missing(requirements):
     `sable fuzz --replay` needs), or `llvm:<symbol>` (the sable-llvm the
     compiler loads exports the symbol: a function of tools/llvm/shim.cpp a
     release of the library may not have yet, #1233), or `ipv6` (this
-    machine has IPv6's loopback address, ::1). Two
+    machine has IPv6's loopback address, ::1), or `unprivileged` (the user is not root,
+    who may write a read-only file). Two
     programs must also work, not only be there: `lldb` start (`lldb:python`
     run its Python too, which the plugin is written in), and `clang++` (CXX
     or clang++, as bindgen --cpp runs it) read the C++ library's <string>.
@@ -1156,6 +1157,8 @@ def missing(requirements):
             continue
         elif need == "ipv6":
             ok = has_ipv6()
+        elif need == "unprivileged":
+            ok = os.name == "nt" or os.geteuid() != 0
         elif need == "clang++":
             problem = cxx_problem()
             if problem:

@@ -1,0 +1,84 @@
+module Main
+
+// Several files changed at once, all or none (Driver/FileChanges.sb, #2872).
+// Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Sable.Collections
+import Sable.IO
+import Sable.Testing
+
+/// The names in a directory, in order.
+fn namesIn(_ directory: String) throws -> String[] {
+    var names = try Directory.list(directory)
+    names.sort()
+    return names
+}
+
+fn changesError(_ changes: FileChange[]) -> FileChangesError? {
+    do {
+        try FileChanges.make(changes)
+        return none
+    } catch {
+        return error
+    }
+}
+
+@test
+fn filesAreChangedMadeAndMovedTogether() throws {
+    let temp = try Temp.directory()
+    let root = "\(temp.path)"
+    let a = joinedPath([root, "a.sb"])
+    let b = joinedPath([root, "b.sb"])
+    let moved = joinedPath([root, "new", "deep", "b.sb"])
+    try File.write(a, "a")
+    try File.write(b, "b")
+    try FileChanges.make([FileChange(a, "a2"), FileChange(before: b, after: moved, text: "b2")])
+    expect(try File.read(a) == "a2")
+    expect(try File.read(moved) == "b2")
+    // Nothing else is left beside them.
+    expect(try namesIn(root) == ["a.sb", "new"])
+    expect(try namesIn(joinedPath([root, "new", "deep"])) == ["b.sb"])
+}
+
+@test
+fn aTextThatCannotBeWrittenLeavesEveryFile() throws {
+    let temp = try Temp.directory()
+    let root = "\(temp.path)"
+    let a = joinedPath([root, "a.sb"])
+    try File.write(a, "a")
+    // Its directory would be a file; and one made for a file before it goes.
+    let within = joinedPath([a, "b.sb"])
+    let error = require(changesError([FileChange(a, "a2"), FileChange(before: none, after: joinedPath([root, "new", "c.sb"]), text: "c"), FileChange(before: none, after: within, text: "b")]))
+    expect(error.path == within && error.changed.isEmpty, "\(error)")
+    expect(try File.read(a) == "a")
+    expect(try namesIn(root) == ["a.sb"])
+}
+
+@test
+fn aReplacementThatFailsPutsBackThoseMade() throws {
+    let temp = try Temp.directory()
+    let root = "\(temp.path)"
+    let a = joinedPath([root, "a.sb"])
+    let made = joinedPath([root, "made.sb"])
+    let gone = joinedPath([root, "gone.sb"])
+    try File.write(a, "a")
+    // 'a.sb' is replaced and 'made.sb' made before the removal fails.
+    let error = require(changesError([FileChange(a, "a2"), FileChange(before: none, after: made, text: "m"), FileChange(before: gone, after: none, text: "")]))
+    expect(error.path == gone && error.changed.isEmpty, "\(error)")
+    expect(try File.read(a) == "a")
+    expect(try namesIn(root) == ["a.sb"])
+}
+
+@test
+fn aLinkStaysAndTheFileItLeadsToIsChanged() throws {
+    let temp = try Temp.directory()
+    let file = joinedPath(["\(temp.path)", "file.sb"])
+    let link = joinedPath(["\(temp.path)", "link.sb"])
+    try File.write(file, "old")
+    try skip(if: (try? File.createSymlink(at: link, to: file)) == none, "this user may make no symbolic link")
+    try FileChanges.make([FileChange(link, "new")])
+    expect(try File.read(file) == "new")
+    expect(try File.metadata(link, followLinks: false).isSymlink)
+}

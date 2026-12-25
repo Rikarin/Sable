@@ -94,7 +94,7 @@ public final class ProveNoOverflow: SilFunctionPass {
         }
 
         let incoming = ProveNoOverflow.incoming(function, predecessors, dominators)
-        let nonNegative = ProveNoOverflow.nonNegative(function, incoming)
+        let nonNegative = ProveNoOverflow.nonNegative(function, incoming).values
         let bounded = ProveNoOverflow.bounded(function, incoming, nonNegative)
         let divided = ProveNoOverflow.divided(function)
         for each in sites {
@@ -385,7 +385,13 @@ public final class ProveNoOverflow: SilFunctionPass {
     /// The Int values of a function that are never negative: assumed of
     /// every block's argument at first, and taken back from each handed a
     /// value that may be, until none is.
-    static fn nonNegative(_ function: SilFunction, _ incoming: Dictionary<SilValue, (value: SilValue, facts: (comparison: BuiltinInst, holds: Bool)[])[]>) -> Set<SilValue> {
+    ///
+    /// A sum or a product is looked at through both its operands, so what
+    /// was found of each is kept: values made each of the one before, twice
+    /// ('n = n * n'), have as many ways through them as two to their number
+    /// (#2082). 'work' is how many sums and products were looked through,
+    /// what a test bounds.
+    static fn nonNegative(_ function: SilFunction, _ incoming: Dictionary<SilValue, (value: SilValue, facts: (comparison: BuiltinInst, holds: Bool)[])[]>) -> (values: Set<SilValue>, work: Int) {
         var assumed = Set<SilValue>()
         var order: SilArgument[] = []
         for i in 1..<function.blocks.count {
@@ -395,6 +401,14 @@ public final class ProveNoOverflow: SilFunctionPass {
                 }
             }
         }
+
+        // The deepest each sum and product was found to hold at, and the
+        // least deep it was found not to. One that holds does at any less
+        // depth, and one that does not does not at any greater; and one that
+        // does not never will, as arguments are only taken back.
+        var held: Dictionary<SilValue, Int> = [:]
+        var failed: Dictionary<SilValue, Int> = [:]
+        var work = 0
 
         fn holds(_ value: SilValue, _ depth: Int) -> Bool {
             if depth >= 32 {
@@ -412,9 +426,27 @@ public final class ProveNoOverflow: SilFunctionPass {
             if let builtin = value as? BuiltinInst {
                 match builtin.name {
                     case "array_count"        => return true
-                    case "add_Int", "mul_Int" => return holds(builtin.operands[0], depth + 1) && holds(builtin.operands[1], depth + 1)
+                    case "add_Int", "mul_Int" => { }
                     default                   => return false
                 }
+
+                if let deepest = held[value], depth <= deepest {
+                    return true
+                }
+
+                if let least = failed[value], depth >= least {
+                    return false
+                }
+
+                work += 1
+                let found = holds(builtin.operands[0], depth + 1) && holds(builtin.operands[1], depth + 1)
+                if found {
+                    held[value] = depth
+                } else {
+                    failed[value] = depth
+                }
+
+                return found
             }
 
             return false
@@ -455,6 +487,7 @@ public final class ProveNoOverflow: SilFunctionPass {
 
                 if !fine {
                     assumed.remove(argument)
+                    held = [:]
                     changed = true
                 }
             }
@@ -469,7 +502,7 @@ public final class ProveNoOverflow: SilFunctionPass {
             }
         }
 
-        return result
+        return (values: result, work: work)
     }
 
     /// The Int values of a function that are at most 2⁶² + 2³³: assumed of

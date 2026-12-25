@@ -198,15 +198,38 @@ public final class UserManager: Sendable {
 
     // ---- Passwords -----------------------------------------------------------------
 
-    /// Whether the password is the user's. A hash of other parameters than
-    /// the hasher's is made again and saved. Does not count as a failure to
-    /// sign in: `signIn` does.
+    /// Whether the password is the user's: asked of one who is signed in,
+    /// before something that matters. A hash of other parameters than the
+    /// hasher's is made again and saved.
+    ///
+    /// A wrong one does not count as a failure to sign in, as it does to
+    /// `signIn`, so that whoever has a session of the user's cannot lock them
+    /// out. Nor can they guess the password by it: of wrong ones a user has
+    /// `IdentityOptions.maximumPasswordTries` within its `passwordTryWindow`,
+    /// here, at `changePassword` and at `deletePersonalData` together. Throws
+    /// `TooManyTries` past them, whether or not the password is right. They
+    /// are counted by the options' `singleUses`.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let ada = try! await users.create(userName: "ada", password: "correct horse")
+    /// for _ in 0..<users.options.maximumPasswordTries {
+    ///     assert(!(try! await users.checkPassword(ada, "wrong")))
+    /// }
+    /// do {
+    ///     _ = try await users.checkPassword(ada, "correct horse")
+    /// } catch {
+    ///     assert(error == .TooManyTries)
+    /// }
+    /// assert(try! await users.signIn("ada", password: "correct horse").succeeded)
+    /// ```
     public fn checkPassword(_ user: User, _ password: String) async throws(IdentityError) -> Bool {
-        return try await verifyPassword(user, password) != none
+        return try await tryPassword(user, password) != none
     }
 
     /// The user with a new password, given the one they have; a new
-    /// security stamp.
+    /// security stamp. Throws `PasswordMismatch` for a wrong one, and
+    /// `TooManyTries` past as many of them as `checkPassword` takes.
     ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
@@ -215,7 +238,7 @@ public final class UserManager: Sendable {
     /// assert(try! await users.checkPassword(ada, "battery staple"))
     /// ```
     public fn changePassword(_ user: User, from current: String, to new: String) async throws(IdentityError) -> User {
-        guard let checked = try await verifyPassword(user, current) else {
+        guard let checked = try await tryPassword(user, current) else {
             throw .PasswordMismatch
         }
 
@@ -748,6 +771,20 @@ public final class UserManager: Sendable {
         }
 
         return user
+    }
+
+    // The same of someone who has a session of the user's, and has so many
+    // tries at it. Of many at once, the right one among them is answered as
+    // another wrong one is, once those before it were as many.
+    fn tryPassword(_ user: User, _ password: String) async throws(IdentityError) -> User? {
+        try await requirePasswordTry(of: user)
+        guard let checked = try await verifyPassword(user, password) else {
+            try await takePasswordTry(of: user)
+            return none
+        }
+
+        try await requirePasswordTry(of: user)
+        return checked
     }
 
     fn setPassword(_ user: User, _ password: String) async throws(IdentityError) -> User {

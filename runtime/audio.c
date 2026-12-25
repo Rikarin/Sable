@@ -429,7 +429,7 @@ static void audio_stop(AudioStream *out) {
     }
 
     // The device side may have ended by itself: the event is closed here,
-    // where it is signalled.
+    // where it is signaled.
     audio_wait_stopped(out);
     CloseHandle(out->wake);
 }

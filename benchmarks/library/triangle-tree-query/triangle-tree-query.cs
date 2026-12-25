@@ -227,7 +227,7 @@ sealed class VixenTriangleTree {
         var ids = slice.ToArray();
         if (lower >= count) {
             Array.Sort(keys, ids);
-            StabiliseTies(keys, ids);
+            StabilizeTies(keys, ids);
         } else {
             Select(keys, ids, lower);
         }
@@ -291,7 +291,7 @@ sealed class VixenTriangleTree {
         (ids[first], ids[second]) = (ids[second], ids[first]);
     }
 
-    static void StabiliseTies(float[] keys, int[] ids) {
+    static void StabilizeTies(float[] keys, int[] ids) {
         for (var start = 0; start < keys.Length;) {
             var end = start + 1;
             while (end < keys.Length && keys[end] == keys[start]) {

@@ -631,7 +631,7 @@ def subset(font, text, family=None):
 
 
 def subset_otf(font, text, keep, family):
-    """subset's CFF flavour: the CFF table of the glyphs (a seac's base and
+    """subset's CFF flavor: the CFF table of the glyphs (a seac's base and
     accent are not followed: Source's fonts have none) in place of glyf."""
     new = {old: i for i, old in enumerate(keep)}
     n = len(keep)
@@ -693,7 +693,7 @@ def ops_font():
 
 
 def names_of(font, family=None):
-    """A name table for the subset: the original's copyright, licence and
+    """A name table for the subset: the original's copyright, license and
     its URL (0, 13, 14), a family of its own (the OFL reserves the
     original's name to the original), the original's style, in Windows'
     UTF-16 and in the Mac's Roman."""
@@ -981,14 +981,14 @@ def variable_font():
 
 def texts():
     """golden/text.txt's lines: name, width, height, font, size, x, y,
-    colour, and the text (the crossings are FontTests')."""
+    color, and the text (the crossings are FontTests')."""
     found = []
     for line in (GOLDEN / "text.txt").read_text().splitlines():
         if not line.strip() or line.startswith("#"):
             continue
         w = line.split(" ", 9)
         found.append({"name": w[0], "width": int(w[1]), "height": int(w[2]), "font": w[4],
-                      "size": float(w[5]), "x": float(w[6]), "y": float(w[7]), "colour": w[8], "text": w[9]})
+                      "size": float(w[5]), "x": float(w[6]), "y": float(w[7]), "color": w[8], "text": w[9]})
     return found
 
 

@@ -106,6 +106,32 @@ Header layout (64-bit):
 16 bytes. Swift's is 16. .NET's is 16 (sync block + MT pointer). This is the
 price of identity and it is not negotiable if you want reflection and weak refs.
 
+**`Self` in a static function** of a class that is not `final` is the class
+the function is called through. There is no object to ask, so a static
+function, or a static property only read, whose result or body says `Self` is
+compiled for each class it is called on, as a generic function is for each
+type: in it, in its closures and in its local functions `Self.self` is that
+class and `Self()` makes one of it, which needs a `required` initializer
+(S3045), as a subclass need not have any other. So is `Self` in what it gives a
+closure it takes, `(Self.Type) -> String`; anywhere else in its parameters
+`Self` is the class it is declared in.
+
+```sable
+open class Shape {
+    public required init() { }
+    static fn title() -> String => "\(Self.self)"
+    static fn shout() -> String => Self.title() + "!"
+}
+
+class Round: Shape { }
+Round.title()   // Round: also through a `T.Type`, and as a protocol's requirement
+Round.shout()   // Round!
+```
+
+A static function that says `Self` nowhere is compiled once, for the class it
+is declared in, and what it calls by a bare name is that class's: `Self.title()`
+rather than `title()` hands on the class it was called through.
+
 ---
 
 ## 2.2 Automatic reference counting
@@ -170,7 +196,7 @@ What holds a reference lets go of it at a place the source shows:
   such store, which is a race.
 
 So `if let g = given { … }` does not end what `given` holds, whether `given` is
-an optional, a union or a struct. The optimiser removes counts, and moves the
+an optional, a union or a struct. The optimizer removes counts, and moves the
 end of a value only where nothing can tell: a value whose destruction may run a
 `deinit` ends where these rules say at every `-O` level, and in the interpreter.
 One that runs none — a string, an array of numbers — may be freed as soon as it
@@ -196,11 +222,11 @@ variables and `static` ones — are destroyed, the last made first, but for what
 So a `deinit` may write to a log, a counter or a registry in a global, whichever
 is declared first.
 
-An object whose initialiser throws was never made. Its allocator marks it
+An object whose initializer throws was never made. Its allocator marks it
 unmade (a flag bit, `sable_object_unmade`) before letting go of it, and its
 class's destroy function then runs no `deinit` and only destroys its fields:
 those set before the throw, as the rest are still empty (zero). A struct
-built in its initialiser's slot is the same: the fields set are destroyed
+built in its initializer's slot is the same: the fields set are destroyed
 with the slot, and the empty ones are nothing to destroy.
 
 ### Cycles
@@ -251,7 +277,7 @@ be implemented:
 | **Cross-unit summary** | Root and escape facts of each function written beside a unit's object, so they work without LTO | The unit's `.roots` |
 
 That last one is important and is a place to beat Swift: Swift loses most of
-these at module boundaries without whole-module optimisation. A program
+these at module boundaries without whole-module optimization. A program
 built unit by unit (docs/05 §5.4) lowers each unit after those whose
 functions it calls, and each unit writes, beside its object, a summary of
 each of its functions in words: `gives:N`, the parameters its result may be
@@ -278,7 +304,7 @@ reference given, every closure kept, every parameter escaping. So is a
 method called through its class's table or a protocol's witness, in a unit
 as in the whole program: the summary is of one body, and an override is
 held to nothing it says. Only a call made direct, by the program's own
-lowering or by devirtualisation that proves the body, reads it.
+lowering or by devirtualization that proves the body, reads it.
 
 ---
 
@@ -286,7 +312,7 @@ lowering or by devirtualisation that proves the body, reads it.
 
 Sable is **copy-by-default**, not move-by-default. `let b = a` copies `a` if `a`
 is a struct (a bitwise copy plus retains for any class fields) and retains if
-`a` is a class reference. This is the C#/Swift behaviour and it is the right
+`a` is a class reference. This is the C#/Swift behavior and it is the right
 default for a language that wants to feel approachable.
 
 Move semantics appear in exactly three places:
@@ -375,7 +401,7 @@ and then `break` is allowed.
 
 A function's value only borrows what it is given, whatever it is a value of, so
 a function that keeps a `@noncopy` value it is given, by a `consuming`
-parameter or as an initialiser, cannot be one: `let g: (File) -> Int = eat` is
+parameter or as an initializer, cannot be one: `let g: (File) -> Int = eat` is
 an error (S3058). Call it where the value is, or give a closure what the value
 is made of.
 
@@ -451,7 +477,7 @@ accesses are to provably distinct storage, and with dynamic access markers
 (`beginAccess`/`endAccess`) where they are not. Dynamic checks are on in debug,
 off in release, and `--exclusivity=checked` keeps them on in release for
 programs that want it. A read of a class's `let` field is never checked: the
-initialiser wrote it before anything could read it, and nothing can change it
+initializer wrote it before anything could read it, and nothing can change it
 after.
 
 A `@noncopy` value lent out of an object's field, a global or a captured
@@ -472,7 +498,9 @@ about.
 An access covers a path: a variable, then the fields, tuple elements and
 optionals inside it, an array's elements being one. `two(&t.0, &t.1)` is two
 places; `grow(&t.0, &t.0)`, `take(&t, &t.0)` and `o?.absorb(&o!.xs)` are
-refused (S3062), generic code given an `any P` as any other.
+refused (S3062), generic code given an `any P` as any other. The checks at run
+time are of the same paths: `o.p.y` is read while `o.p.x` is lent, and all of
+`o.p` is not.
 
 What a closure given to a call reads and changes counts with what the call
 itself is given, by the same paths, whether through `self` or a captured
@@ -573,7 +601,7 @@ In Rust this needs `<'a>` on both parameters and the return. In Sable, the
 return's root is inferred as `{a, b}` — the *join* of the two parameter roots —
 and the caller checks that the result does not outlive either argument. No
 annotation is written, and no annotation is inferred into the signature either:
-the **root set is part of the function's serialised interface**, computed by the
+the **root set is part of the function's serialized interface**, computed by the
 compiler and displayed by `sable doc`, but not written by hand.
 
 ### The rules
@@ -596,8 +624,8 @@ compiler and displayed by `sable doc`, but not written by hand.
    What a generic function keeps in an object (a `Deque<Node&>`'s `append`)
    is likewise said where the program calls it, not inside the function
    (#1088).
-5. A function is **specialised per root shape** when that matters for codegen
-   (Goose does this; it is monomorphisation on lifetimes rather than on types).
+5. A function is **specialized per root shape** when that matters for codegen
+   (Goose does this; it is monomorphization on lifetimes rather than on types).
 6. A closure that captured a reference the function was given, or one into a
    parameter's own storage, ends with the call: it may be called, and passed to
    what does not keep it, but not returned, nor stored in what the caller lent
@@ -693,7 +721,7 @@ root `heap` — it is always legal to store and return, and it costs a retain. A
 Tier 0/1 reference has a static root — it is restricted, and it costs nothing.
 The borrow checker's job is to let as much code as possible stay in the second
 category. **Every reference the checker proves is non-escaping is a
-retain/release pair the optimiser deletes.**
+retain/release pair the optimizer deletes.**
 
 ### References into what a value owns
 
@@ -880,10 +908,10 @@ change in place keeps every reference in the block leading where it did, and
 traps where the value one leads to is replaced; an array that grows, or a
 string assigned, does not replace the struct it is the first field of.
 
-### Zero-copy serialisation
+### Zero-copy serialization
 
 ```sable
-let bytes = Bytes.of(order)            // no serialisation pass: it is already bytes
+let bytes = Bytes.of(order)            // no serialization pass: it is already bytes
 Files.write("order.bin", bytes)
 
 // later, possibly in another process:
@@ -926,7 +954,7 @@ union Shape.. { Circle(r: F32), Rect(w: F32, h: F32), Poly(pts: Vec2[]) }
 - **Variable mode** (`Shape..`) gives each value exactly its variant's size.
   Arrays of them are sequential and compact, and a reference may point into a
   payload — but **a value cannot change variant**. Immutable-shape data: ASTs,
-  message logs, serialised protocol frames.
+  message logs, serialized protocol frames.
 
 A 100k-node AST in variable mode is typically 40–60% of its fixed-mode size,
 because the largest node is usually much larger than the median node.
@@ -987,7 +1015,7 @@ allocation while they are within their room. An inline array is a
 value as a struct is: copying one copies its elements (retaining what they
 refer to), destroying it destroys them, and there is no copy on write because
 nothing is shared. Its size is part of its type, and generic code that holds
-one of a type parameter's elements is specialised, as code over a value
+one of a type parameter's elements is specialized, as code over a value
 parameter is.
 
 A value of one is never moved around whole if it need not be. It is passed
@@ -1102,7 +1130,7 @@ struct Entity {                      // Tier 0: 48 bytes, no header, no count
 
 The `Scene` pays for ARC once, at the top. Everything below it is bytes. The
 per-frame working set is one bump pointer. And `Scene` is `@reflectable`, so a
-level editor can enumerate it, bind to it, and serialise it.
+level editor can enumerate it, bind to it, and serialize it.
 
 That layering — **ARC at the boundaries, values in the interior, regions for
 the churn** — is the idiom the language is designed to make natural.
@@ -1248,7 +1276,7 @@ unset.
    no `List<T>`; `T[]` has its members, and is a value, not a box
    (§2.5, #1168).*
 3. **Does `@inline_layout` compose with generics?** A `Box<T>` where `T` is
-   variable-size needs layout to be computed per instantiation. Monomorphisation
+   variable-size needs layout to be computed per instantiation. Monomorphization
    handles it, but `any P` cannot hold a variable-size value. *Restriction:
    variable-size types are not existential-compatible.*
 4. **Atomic vs non-atomic refcounts.** Decide whether to carry the flag bit

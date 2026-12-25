@@ -48,7 +48,10 @@ struct RegionFlow {
             RegionFlow.addAll(statement, &inside)
         }
 
-        let (flowsIn, flowsOut) = RegionFlow.flows(.build(body, optional: optional), inside)
+        var changed = Set<BoundNode>()
+        RegionFlow.addChanged(body, &changed)
+
+        let (flowsIn, flowsOut) = RegionFlow.flows(.build(body, optional: optional), inside, changed)
 
         var readIn: Symbol[] = []
         for symbol in names.read {
@@ -122,9 +125,100 @@ struct RegionFlow {
         }
     }
 
+    /// Adds each access of a binding that is changed where it is accessed,
+    /// other than by an assignment ('changedBindings').
+    static fn addChanged(_ node: BoundNode, _ into: inout Set<BoundNode>) {
+        for (access, _) in RegionFlow.changedBindings(node) {
+            into.insert(access)
+        }
+
+        for child in node.children {
+            RegionFlow.addChanged(child, &into)
+        }
+    }
+
+    /// The bindings a node changes other than by assigning to them, each
+    /// with the access of it: one a 'mutating' member is called on, or on a
+    /// part of it, and one that it or a part of it is given by reference
+    /// ('&x', an 'inout' or an 'out' argument).
+    static fn changedBindings(_ node: BoundNode) -> (access: BoundNode, symbol: Symbol)[] {
+        var places: BoundExpression[] = []
+        if let call = node as? BoundCall {
+            if call.function.isMutating, let receiver = call.receiver {
+                places.append(receiver)
+            }
+
+            for (i, argument) in call.arguments.enumerated() where i < call.function.parameters.count {
+                let modifier = call.function.parameters[i].modifier
+                if modifier == .InOut || modifier == .Out {
+                    places.append(argument)
+                }
+            }
+        } else if let call = node as? BoundIndirectCall, let type = call.callee.type as? FunctionTypeSymbol {
+            for (i, argument) in call.arguments.enumerated() where i < type.parameterTypes.count && type.isInOut(i) {
+                places.append(argument)
+            }
+        } else if let address = node as? BoundUnaryOperator, address.operatorKind == .AddressOf {
+            places.append(address.operand)
+        } else if let conversion = node as? BoundConversion, conversion.conversionKind == .Reference {
+            places.append(conversion.operand)
+        }
+
+        return places.compactMap({ RegionFlow.changedBinding($0) })
+    }
+
+    /// The binding a changed place is in, with the access of it. None where
+    /// the place is reached through an object or a reference, which is
+    /// changed and not the binding: so is it where that cannot change.
+    static fn changedBinding(_ place: BoundExpression) -> (access: BoundNode, symbol: Symbol)? {
+        if ClassBound.isObject(place.type) {
+            return none
+        }
+
+        if let access = place as? BoundLocalAccess {
+            return access.local.isMutable && !(access.local.type is ReferenceTypeSymbol) ? (access: access, symbol: access.local) : none
+        }
+
+        if let access = place as? BoundParameterAccess {
+            let modifier = access.parameter.modifier
+            return modifier == .InOut || modifier == .Out ? (access: access, symbol: access.parameter) : none
+        }
+
+        if let field = place as? BoundFieldAccess {
+            return field.receiver.flatMap({ RegionFlow.changedBinding($0) })
+        }
+
+        if let index = place as? BoundIndexAccess {
+            return RegionFlow.changedBinding(index.receiver)
+        }
+
+        if let element = place as? BoundTupleElementAccess {
+            return RegionFlow.changedBinding(element.receiver)
+        }
+
+        if let conversion = place as? BoundConversion {
+            return RegionFlow.changedBinding(conversion.operand)
+        }
+
+        if let address = place as? BoundUnaryOperator, address.operatorKind == .AddressOf {
+            return RegionFlow.changedBinding(address.operand)
+        }
+
+        if let call = place as? BoundCall, call.function.functionKind == .Subscript {
+            return call.receiver.flatMap({ RegionFlow.changedBinding($0) })
+        }
+
+        return none
+    }
+
     /// Reaching definitions over the graph, then the reads that cross the
-    /// region's boundary.
-    static fn flows(_ graph: ControlFlowGraph, _ inside: Set<BoundNode>) -> (Set<Symbol>, Set<Symbol>) {
+    /// region's boundary. 'changed': the accesses that change what they
+    /// access ('addChanged'), each a read and then a write.
+    static fn flows(_ graph: ControlFlowGraph, _ inside: Set<BoundNode>, _ changed: Set<BoundNode>) -> (Set<Symbol>, Set<Symbol>) {
+        let writes = { (op: FlowOp) in
+            op.kind == .Write || op.kind == .Read && changed.contains(op.node)
+        }
+
         // Every write is a definition. A binding the body never declares — a
         // parameter, or a capture from outside — also has one on entry, which
         // is outside any region.
@@ -153,7 +247,7 @@ struct RegionFlow {
                 declaredHere.insert(symbol)
             }
 
-            if at.op.kind == .Write {
+            if writes(at.op) {
                 definitionAt[at.block.ordinal][at.index] = definitions.count
                 definitions.append(RegionDefinition(symbol: symbol, inside: inside.contains(at.op.node)))
             }
@@ -196,9 +290,9 @@ struct RegionFlow {
         }
 
         // A "may" problem: union at joins, iterated to a fixpoint.
-        var changed = true
-        while changed {
-            changed = false
+        var unsettled = true
+        while unsettled {
+            unsettled = false
             for block in graph.blocks {
                 if !reachable[block.ordinal] {
                     continue
@@ -209,11 +303,11 @@ struct RegionFlow {
                 while i < block.ops.count {
                     let op = block.ops[i]
                     if let symbol = op.symbol {
-                        if op.kind == .Declare || op.kind == .Write {
+                        if op.kind == .Declare || writes(op) {
                             RegionFlow.kill(&state, bySymbol[symbol])
                         }
 
-                        if op.kind == .Write {
+                        if writes(op) {
                             state[definitionAt[block.ordinal][i]] = true
                         }
                     }
@@ -223,7 +317,7 @@ struct RegionFlow {
 
                 if state != outSets[block.ordinal] {
                     outSets[block.ordinal] = state
-                    changed = true
+                    unsettled = true
                 }
             }
         }
@@ -258,9 +352,11 @@ struct RegionFlow {
                             flowsOut.insert(symbol)
                         }
                     }
-                } else if op.kind == .Declare {
+                }
+
+                if op.kind == .Declare {
                     RegionFlow.kill(&state, bySymbol[symbol])
-                } else if op.kind == .Write {
+                } else if writes(op) {
                     RegionFlow.kill(&state, bySymbol[symbol])
                     state[definitionAt[block.ordinal][i - 1]] = true
                 }
@@ -443,6 +539,10 @@ struct RegionFlow {
 
         for child in node.children {
             RegionFlow.collect(child, &names, closureStart)
+        }
+
+        for (_, symbol) in RegionFlow.changedBindings(node) {
+            names.written.append(symbol)
         }
     }
 

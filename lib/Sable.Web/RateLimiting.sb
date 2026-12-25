@@ -171,7 +171,7 @@ public final class RateLimitingMiddleware: Middleware {
 
         let response = try await next.run(context)
         if !leases.isEmpty {
-            areHandedOn = RateLimitingMiddleware.handOn(leases, response, context.request)
+            areHandedOn = RateLimitingMiddleware.handOn(leases, response, context)
         }
 
         return response
@@ -179,19 +179,33 @@ public final class RateLimitingMiddleware: Middleware {
 
     /// The leases left to what the server does with the response after this:
     /// false where that is nothing that lasts.
-    static fn handOn(_ leases: RateLimitLease[], _ response: HttpResponse, _ request: HttpServerRequest) -> Bool {
+    static fn handOn(_ leases: RateLimitLease[], _ response: HttpResponse, _ context: RequestContext) -> Bool {
+        let request = context.request
         if response.status == .switchingProtocols {
             guard let takeOver = request.upgradeHandler else {
                 return false
             }
 
             // The server calls it, once, as it would have the handler's own.
+            let held = HeldLeases(leases)
             unsafe {
                 _ = request.upgrade { connection in
                     await takeOver(connection)
-                    RateLimitingMiddleware.release(leases)
+                    held.release()
                 }
             }
+
+            return true
+        }
+
+        // Over HTTP/2 and HTTP/3 the handler is run once the middleware are
+        // done, and may run on after its stream is over.
+        if request.method == .connect, let accepted = context.item(AcceptedWebSocket.itemKey, as: AcceptedWebSocket.self) {
+            let held = HeldLeases(leases)
+            context.setItem(AcceptedWebSocket.itemKey, AcceptedWebSocket({
+                await accepted.run()
+                held.release()
+            }))
 
             return true
         }
@@ -229,9 +243,9 @@ public final class RateLimitingMiddleware: Middleware {
 /// answered: ASP.NET Core's `RequestTimeoutOptions`.
 ///
 /// Secure default: none, as ASP.NET Core's, since the answer waits for the
-/// handler, and one that does not stop when it is cancelled is answered no
+/// handler, and one that does not stop when it is canceled is answered no
 /// sooner; give one where handlers watch `context.cancellation` or
-/// `Task.isCancelled`, either of which says that the time has run out.
+/// `Task.isCanceled`, either of which says that the time has run out.
 public struct RequestTimeoutOptions: Sendable {
     /// The limit of a request whose endpoint gives none.
     public var defaultTimeout: Duration? = none
@@ -243,7 +257,7 @@ public struct RequestTimeoutOptions: Sendable {
 }
 
 /// The middleware that answers a request that takes longer than its limit
-/// with 504, cancelling what was answering it (its task, and
+/// with 504, canceling what was answering it (its task, and
 /// `context.cancellation`) as the time runs out: ASP.NET Core's
 /// `RequestTimeoutsMiddleware`. The 504 is sent once that has stopped, so a
 /// handler that watches neither goes on, and its client waits as long.
@@ -323,5 +337,31 @@ public final class RequestTimeoutMiddleware: Middleware {
         }
 
         return response
+    }
+}
+
+/// The leases of a WebSocket, given back once its handler has returned, or as
+/// this is let go of with the handler never run: a middleware answered
+/// otherwise after all.
+@immutable
+final class HeldLeases {
+    let leases: Mutex<RateLimitLease[]>
+
+    init(_ leases: RateLimitLease[]) {
+        self.leases = Mutex(leases)
+    }
+
+    deinit {
+        release()
+    }
+
+    fn release() {
+        let held = leases.withLock { all in
+            let held = all
+            all = []
+            return held
+        }
+
+        RateLimitingMiddleware.release(held)
     }
 }

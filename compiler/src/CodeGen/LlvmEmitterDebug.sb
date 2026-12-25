@@ -71,6 +71,13 @@ extension LlvmEmitter {
 ///   which keeps no typedef of a variable's type, 'Box<Int>$ref'.
 /// - A union 'U': 'U$union' — '$tag', an enumeration of the case names,
 ///   then '$payload', a C union of the cases' payloads.
+///   A case that holds the union itself holds it in a box, and is
+///   'U.Case$boxed': '$box', a pointer to the box, whose 'value' is what
+///   the case holds.
+/// - A union that is no larger than what one case holds, whose other cases
+///   are values that is never ('Bool?', 'Char?', an optional of an enum):
+///   'U$niche', a C union of the one case's payload, under the case's name,
+///   and '$tag', an enumeration of the other cases.
 /// - 'T?': 'T?$optional', laid out as a union; an optional class reference
 ///   is the reference, null for none: in CodeView 'C?$ref', as the class's
 ///   own typedef is not kept there. An optional String is the String, null
@@ -80,7 +87,7 @@ extension LlvmEmitter {
 ///   ('any$box$of$T'), 'type', the value's metadata, and a witness table
 ///   for each protocol (docs/06 §6.2).
 /// - A struct of a type parameter's values behind references, in
-///   unspecialised code: 'M.Holder<T>$generic', its fields.
+///   unspecialized code: 'M.Holder<T>$generic', its fields.
 /// - A variable whose type is laid out at run time: 'SableValue$dynamic',
 ///   where it is and its type's metadata (see dynamicVariable).
 /// - An '@inline_layout' struct 'S': 'S$inline', holding '$block', a pointer
@@ -94,8 +101,8 @@ extension LlvmEmitter {
 /// 'codeView': describe the program in CodeView rather than DWARF: on
 /// Windows, where the linker gathers CodeView into the PDB its debuggers
 /// (Visual Studio, WinDbg, lldb) read, and ignores DWARF. The nodes are the
-/// same; LLVM writes them as the module's flag asks. 'optimised': whether
-/// the compile unit says it was optimised. 'sources': the files whose text
+/// same; LLVM writes them as the module's flag asks. 'optimized': whether
+/// the compile unit says it was optimized. 'sources': the files whose text
 /// the line table carries, by name. 'gdbScripts': carry gdb's printers
 /// ('tools/gdb/sable_gdb.py') in the program's '.debug_gdb_scripts'
 /// section, where gdb finds them once it trusts the program's directory: an
@@ -103,7 +110,7 @@ extension LlvmEmitter {
 final class DebugInfo {
     let directory: String
     let codeView: Bool
-    let optimised: Bool
+    let optimized: Bool
     let sources: Dictionary<String, String>?
     let gdbScripts: Bool
 
@@ -148,6 +155,13 @@ final class DebugInfo {
     /// ('blockKey'), made as an instruction or a variable is first in one.
     var blocks: Dictionary<String, LlvmMetadata> = [:]
 
+    /// The program's globals that are not C's, with their symbols: where
+    /// each is, by its whole name, is kept with the types (metadata).
+    var globals: (name: String, type: SilType, symbol: String)[] = []
+
+    /// The last parts of names that more than one global's ends in.
+    var ambiguous: Set<String> = Set()
+
     /// Each '@inline_layout' struct's 'inlineValue', reserved before it is
     /// described: an array of it may be in it.
     var inlineValues: Dictionary<String, (node: LlvmMetadata, bytes: Int)> = [:]
@@ -155,10 +169,10 @@ final class DebugInfo {
     /// What 'types' keeps of a type with no values.
     static let nothing: LlvmMetadata = LlvmMetadata(handle: -1)
 
-    init(_ directory: String, codeView: Bool = false, optimised: Bool = false, sources: Dictionary<String, String>? = none, gdbScripts: Bool = false) {
+    init(_ directory: String, codeView: Bool = false, optimized: Bool = false, sources: Dictionary<String, String>? = none, gdbScripts: Bool = false) {
         self.directory = directory
         self.codeView = codeView
-        self.optimised = optimised
+        self.optimized = optimized
         self.sources = sources
         self.gdbScripts = gdbScripts
     }
@@ -192,6 +206,11 @@ final class DebugInfo {
             entry = found.sourceFile
         }
 
+        var lastParts = Set<String>()
+        for global in silModule.globals where !lastParts.insert(DebugInfo.lastPart(global.name)) {
+            ambiguous.insert(DebugInfo.lastPart(global.name))
+        }
+
         // A part's own first, which keys it (UnitParts.plan).
         if entry == none {
             entry = silModule.functions.first(where: { $0.sourceFile != none && part?.writes($0.name) != false })?.sourceFile
@@ -205,7 +224,7 @@ final class DebugInfo {
         }
 
         // A type made at run time is made, in the end, of these.
-        if silModule.unspecialisedGenerics {
+        if silModule.unspecializedGenerics {
             let scalars: SilType[] = [.int, .bool, .f64, .f32, .char, .string, .u8, .u32]
             for scalar in scalars {
                 keep(scalar, scalar.description)
@@ -214,7 +233,7 @@ final class DebugInfo {
     }
 
     /// Keeps a type's description for a formatter to find by the name its
-    /// metadata carries: a value unspecialised code holds, or an
+    /// metadata carries: a value unspecialized code holds, or an
     /// existential, is of a type no variable need have (#297).
     fn keep(_ type: SilType, _ name: String) {
         if type != .unit && !SilType.mentionsOpaque(type) && kept[name] == none {
@@ -261,7 +280,7 @@ final class DebugInfo {
                 return made
             }
 
-            let made = builder.compileUnit(firstFile!, producer: "sable", optimised: optimised)
+            let made = builder.compileUnit(firstFile!, producer: "sable", optimized: optimized)
             unitMade = made
             return made
         }
@@ -299,7 +318,7 @@ final class DebugInfo {
     /// backtrace.
     ///
     /// 'suffix': the variant's, for a function written more than once
-    /// ('$baseline', '$avx2' and '$avx512' of a '@vectorised' one): each its
+    /// ('$baseline', '$avx2' and '$avx512' of a '@vectorized' one): each its
     /// own subprogram, as LLVM requires a subprogram to be attached to one
     /// function, and drops the whole module's debug information, with a
     /// warning, where one is not.
@@ -332,7 +351,7 @@ final class DebugInfo {
 
         // A generic instance is named as its generic is, and linked by its
         // own name: 'b Demo.describe' finds every instance of it,
-        // specialised or not, and 'b Demo.describe<Int>' the one.
+        // specialized or not, and 'b Demo.describe<Int>' the one.
         let display = function.displayName ?? function.name
         let generic = LlvmEmitter.genericName(display)
         let symbol = LlvmEmitter.symbolPrefix + SymbolNames.mangle(function.name + suffix)
@@ -409,15 +428,28 @@ final class DebugInfo {
 
     /// A global of the program's, for 'target variable' and for expressions
     /// to read: named by its last part ('limit' for 'Demo.limit'), since a
-    /// debugger reads a dot in a name as a member's. The '!dbg' for its
-    /// definition; none for one with no values.
+    /// debugger reads a dot in a name as a member's. Where another has that
+    /// name too, a static variable of another type, its whole name is its
+    /// linkage name, which gdb then knows it by ('Demo.Config.shared'), and
+    /// lldb's API says. The '!dbg' for its definition; none for one with no
+    /// values.
     fn globalVariable(_ name: String, _ type: SilType, local: Bool) -> LlvmMetadata? {
         guard let typeNode = self.type(type) else {
             return none
         }
 
         let unitNode = unit
-        return builder.globalVariable(DebugInfo.lastPart(name), unitNode, file: firstFile!, line: 0, type: typeNode, local: local)
+        let shown = DebugInfo.lastPart(name)
+        return builder.globalVariable(shown, linkageName: ambiguous.contains(shown) ? name : none, unitNode, file: firstFile!, line: 0, type: typeNode, local: local)
+    }
+
+    /// Keeps where a global is, by its symbol, for a formatter to find it by
+    /// its whole name, which a PDB has no place for ('globals'). Not in an
+    /// optimized program, which has only the globals it needs.
+    fn places(_ name: String, _ type: SilType, _ symbol: String) {
+        if !optimized {
+            globals.append((name: name, type: type, symbol: symbol))
+        }
     }
 
     /// What follows a name's last dot; the whole name when it has none.
@@ -463,7 +495,7 @@ final class DebugInfo {
         }
     }
 
-    /// A variable of a type unspecialised code lays out at run time
+    /// A variable of a type unspecialized code lays out at run time
     /// (SilType.isIndirect): what its slot holds is where the value is and
     /// the metadata of its type, a '$dynamic', which a formatter reads the
     /// value through.
@@ -516,7 +548,7 @@ final class DebugInfo {
     }
 
     /// The name Sable gives the type, for a debugger to show: in
-    /// unspecialised code, a type parameter's is its own.
+    /// unspecialized code, a type parameter's is its own.
     public static fn displayName(_ type: SilType) -> String {
         let name = TypeMetadata.displayName(type)
         return name.contains("@opaque(") ? DebugInfo.withoutOpaque(name) : name
@@ -842,31 +874,22 @@ final class DebugInfo {
             return typedef(DebugInfo.displayName(enumType), self.type(enumType.cases[LlvmEmitter.someCase(enumType)].payload!))
         }
 
-        // In a Bool's niche: an enumeration of the byte's values, the
-        // payload's and the other cases'. In a Char's, the Char.
-        if let niche = LlvmEmitter.niche(enumType) {
-            if niche.payload != .bool {
-                return typedef(DebugInfo.displayName(enumType), self.type(niche.payload)!)
-            }
-
-            var values = [
-                builder.enumerator(enumType.cases[niche.someIndex].name + "(false)", 0),
-                builder.enumerator(enumType.cases[niche.someIndex].name + "(true)", 1),
-            ]
+        // In a Bool's or a Char's niche, or in its payload's tag's spare
+        // values: the payload, over an enumeration of the values that are
+        // the other cases.
+        if let niche = LlvmEmitter.niche(enumType) ?? LlvmEmitter.tagNiche(enumType) {
+            var values: LlvmMetadata[] = []
             for i in 0..<enumType.cases.count {
                 if i != niche.someIndex {
                     values.append(builder.enumerator(enumType.cases[i].name, niche.valueOf(enumType, i)))
                 }
             }
 
-            let byte = basic("uint8_t", 8, .Unsigned)
-            return typedef(DebugInfo.displayName(enumType), builder.enumeration(DebugInfo.displayName(enumType) + "$niche", bits: 8, base: byte, values))
-        }
-
-        // In its payload's tag's spare values: the payload's type, as a
-        // Char's niche is; the formatters tell none by the metadata.
-        if let niche = LlvmEmitter.tagNiche(enumType), let payload = self.type(niche.payload) {
-            return typedef(DebugInfo.displayName(enumType), payload)
+            let carrying = enumType.cases[niche.someIndex].name
+            let held = member(carrying, payload(enumType, carrying, niche.payload), LlvmEmitter.size(niche.payload), 0)
+            let base = basic("uint\(niche.bytes * 8)_t", niche.bytes * 8, .Unsigned)
+            let tag = member("$tag", builder.enumeration(DebugInfo.displayName(enumType) + "$tag", bits: niche.bytes * 8, base: base, values), niche.bytes, 0)
+            return typedef(DebugInfo.displayName(enumType), structure(DebugInfo.displayName(enumType) + "$niche", LlvmEmitter.size(enumType), [held, tag], overlapping: true))
         }
 
         let tagBits = LlvmEmitter.tagBytes(enumType) * 8
@@ -904,8 +927,29 @@ final class DebugInfo {
 
     /// A union case's payload: the value or tuple it is — or, when its
     /// fields have names, a struct of them laid out as that is, named
-    /// 'U.Case$case' for the plugin to show as the case's fields.
+    /// 'U.Case$case' for the plugin to show as the case's fields. One that
+    /// is in a box, as the case holds the union, is 'U.Case$boxed', which
+    /// the plugin reads that through.
     fn payload(_ unionType: EnumType, _ caseName: String, _ payload: SilType) -> LlvmMetadata? {
+        guard let box = payload as? ClassType, box.name.hasPrefix(ClassType.boxPrefix), !box.isLaidOutAtRunTime else {
+            return unboxed(unionType, caseName, payload)
+        }
+
+        let name = "\(DebugInfo.displayName(unionType)).\(caseName)"
+        var members = [member("$header", objectHeader, LlvmEmitter.objectHeaderSize, 0, artificial: true)]
+        var end = LlvmEmitter.objectHeaderSize
+        for (fieldName, fieldType, offset) in LlvmEmitter.objectFields(box) {
+            end = offset + LlvmEmitter.size(fieldType)
+            if let held = unboxed(unionType, caseName, fieldType) {
+                members.append(member(fieldName, held, LlvmEmitter.size(fieldType), offset))
+            }
+        }
+
+        return structure(name + "$boxed", 8, [member("$box", pointer(structure(name + "$box", (end + 7) / 8 * 8, members)), 8, 0)])
+    }
+
+    /// A case's payload where it is, in the union or in its box.
+    fn unboxed(_ unionType: EnumType, _ caseName: String, _ payload: SilType) -> LlvmMetadata? {
         guard let labels = unionType.payloadLabels[caseName], !labels.contains(where: { SilGen.isPosition($0) }) else {
             return self.type(payload)
         }
@@ -1142,10 +1186,19 @@ final class DebugInfo {
     /// its metadata's name; there it also has a member per function whose
     /// symbol is not its name ('functionNames'), by the symbol, a pointer to
     /// an empty struct named as Sable writes the function.
-    fn metadata(_ variables: LlvmModule) {
+    ///
+    /// And a member per global of the program's, '$global.Main.Config.shared',
+    /// a pointer to it, which is one in the program too: where it is, as the
+    /// type metadata's records say where data is ('relative', the distance
+    /// from the pointer). So a formatter tells the static variables of two
+    /// types apart, and a linker keeps one whose every read was made its
+    /// value, a 'let', which '-dead_strip' and '/OPT:REF' leave out, and
+    /// 'dsymutil' its description with it.
+    fn metadata(_ variables: LlvmModule, relative: Bool) {
+        let placed = relative || codeView ? globals : []
         builder.flag(codeView ? .Warning : .Most, codeView ? "CodeView" : "Dwarf Version", codeView ? 1 : 5)
         builder.flag(.Warning, "Debug Info Version", 3)
-        let slots = kept.count + functionNames.count + asyncFrames.count + declaredLines.count + 1
+        let slots = kept.count + functionNames.count + asyncFrames.count + declaredLines.count + placed.count + 2
         let holderSize = 8 * slots
         var holderMembers = [member("$dynamic", pointer(dynamic), 8, 0)]
         var names: String[] = []
@@ -1194,6 +1247,13 @@ final class DebugInfo {
             holderMembers.append(member("$lines." + symbol, pointer(builder.enumeration("$lines." + symbol, bits: 32, base: uInt32, lines)), 8, 8 * holderMembers.count))
         }
 
+        // What a value of no bytes is shown as, which no debugger has values of.
+        holderMembers.append(member("$unit", pointer(structure("()", 1, [])), 8, 8 * holderMembers.count))
+        let firstPlace = holderMembers.count
+        for global in placed {
+            holderMembers.append(member("$global." + global.name, pointer(self.type(global.type)), 8, 8 * holderMembers.count))
+        }
+
         let holder = structure("$SableTypes", holderSize, holderMembers)
         let unitNode = unit
         let expression = builder.globalVariable("sable.debug.types", unitNode, file: firstFile!, line: 0, type: holder, local: true)
@@ -1202,7 +1262,24 @@ final class DebugInfo {
         // no such mark for a local symbol, and '/OPT:REF' drops the COMDAT
         // section '-fdata-sections' gives it, leaving it in the PDB at no
         // address. A section named is not a COMDAT, and is never dropped.
-        variables.constant("\"sable.debug.types\"", .array(slots, .i64), linkage: .Internal, section: codeView ? ".rdata" : none, debug: expression).zero()
+        let places = variables.constant("\"sable.debug.types\"", .array(slots, codeView ? .pointer : .i64), linkage: .Internal, section: codeView ? ".rdata" : none, debug: expression)
+        if placed.isEmpty {
+            places.zero()
+        } else {
+            places.open()
+            for i in 0..<slots {
+                if i < firstPlace || i >= firstPlace + placed.count {
+                    places.zero()
+                } else if codeView {
+                    places.address(placed[i - firstPlace].symbol)
+                } else {
+                    places.distance(to: placed[i - firstPlace].symbol)
+                }
+            }
+
+            places.close()
+        }
+
         var used = ["\"sable.debug.types\""]
         if gdbScripts {
             // gdb's inline script (SECTION_SCRIPT_ID_PYTHON_TEXT, 4): the

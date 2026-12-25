@@ -621,3 +621,76 @@ fn anOptionalPropertyLeftOutIsNotSentAsNull() async throws {
     expect(try await sentBody(fake) == #"{"name":"Ann","title":null,"born":null}"#)
     expect(try await sentBody(fake, 1) == #"{"name":"Ann","title":"Dr","nick":"A","e-mail":"a@b","born":1,"extra":null}"#)
 }
+
+// ---- HEAD, OpenAPI 3.2's operations, and 'allOf' of one -------------------------------
+
+@openApiClient(source: """
+    {
+      "openapi": "3.2.0",
+      "paths": {
+        "/pets": {
+          "parameters": [{ "name": "page", "in": "query", "schema": { "allOf": [{ "$ref": "#/components/schemas/Page" }] } }],
+          "head": {
+            "operationId": "headPets",
+            "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Pet" } } } } }
+          },
+          "query": {
+            "operationId": "queryPets",
+            "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Pet" } } } },
+            "responses": { "200": { "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Pet" }] } } } } }
+          },
+          "additionalOperations": {
+            "COPY": { "operationId": "copyPets", "responses": { "200": { "content": { "text/plain": {} } } } },
+            "HEAD-ALL": { "responses": { "204": { "description": "None" } } }
+          }
+        }
+      },
+      "components": {
+        "schemas": {
+          "Page": { "type": "integer" },
+          "Pet": {
+            "type": "object",
+            "required": ["name", "owner", "kept"],
+            "properties": {
+              "name": { "type": "string" },
+              "owner": { "nullable": true, "allOf": [{ "$ref": "#/components/schemas/Owner" }] },
+              "kept": { "description": "By whom.", "allOf": [{ "$ref": "#/components/schemas/Owner" }] },
+              "mate": { "allOf": [{ "$ref": "#/components/schemas/Pet" }] }
+            }
+          },
+          "Owner": { "type": "object", "required": ["id"], "properties": { "id": { "type": "integer" } } },
+          "Keeper": { "allOf": [{ "$ref": "#/components/schemas/Owner" }] },
+          "Loop": { "allOf": [{ "$ref": "#/components/schemas/Ring" }] },
+          "Ring": { "allOf": [{ "$ref": "#/components/schemas/Loop" }] }
+        }
+      }
+    }
+    """)
+enum NewerApi { }
+
+@test
+fn aHeadGivesTheFieldsOfItsResponse() async throws {
+    let (fake, http) = answered("")
+    let headers = try await NewerApi.Client(http).headPets(page: 3)
+    expect(headers["Content-Type"] == "application/json")
+    expect(fake.requests[0].method == .head && fake.requests[0].url.query == "page=3")
+}
+
+@test
+fn theOperationsOfOpenApi32AreMade() async throws {
+    let (fake, http) = answered(#"{"name":"Rex","owner":null,"kept":{"id":1},"mate":{"name":"Kim","owner":{"id":2},"kept":{"id":2}}}"#)
+    let api = NewerApi.Client(http)
+    let keeper: NewerApi.Keeper = NewerApi.Owner(id: 7)
+    let pet = try await api.queryPets(body: NewerApi.Pet(name: "Rex", owner: none, kept: keeper))
+    expect(pet.owner == none && pet.kept.id == 1 && pet.mate?.owner?.id == 2)
+    _ = try await api.copyPets()
+    try await api.headAllPets()
+    expect(fake.requests.map((r) => r.method.name) == ["QUERY", "COPY", "HEAD-ALL"])
+    expect(try await sentBody(fake) == #"{"name":"Rex","owner":null,"kept":{"id":7}}"#)
+    // Nothing but itself: no type, and no end of looking for one.
+    let loop: NewerApi.Loop = .Bool(true)
+    guard case .Bool(true) = loop else {
+        fail("the ring is no JSON value")
+        return
+    }
+}

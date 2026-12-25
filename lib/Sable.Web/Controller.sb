@@ -60,7 +60,7 @@ import Sable.Web.Server
 /// and the query's if not, and any other type is the body. A value that is
 /// `Validatable` is validated, and an action whose arguments are not valid
 /// is answered 400 unless it takes the `ValidationResult`. The controller is made for each request,
-/// its initialiser given the request's services.
+/// its initializer given the request's services.
 public protocol Controller {
     /// Its actions, as `@controller` wrote them.
     static fn actions() -> ControllerAction[]
@@ -247,15 +247,23 @@ final class MappedAction {
 
     /// The request's route values under the action's own names.
     fn bindRoute(_ context: RequestContext) {
+        if segments != none {
+            context.routeValues = routeValues(context)
+        }
+    }
+
+    /// The values the request's route has under the action's own names, the
+    /// context's being the endpoint's.
+    fn routeValues(_ context: RequestContext) -> Dictionary<String, String> {
         guard let own = segments, let endpoint = context.endpoint else {
-            return
+            return context.routeValues
         }
 
         // What the builder's prefix has comes first, and is every action's.
         let all = endpoint.template.segments
         var segments = all[0..<all.count - own.count].toArray()
         segments.append(contentsOf: own)
-        context.routeValues = Router.values(segments, Router.segments(context.request.path))
+        return Router.values(segments, Router.segments(context.request.path))
     }
 }
 
@@ -561,6 +569,14 @@ struct ControllerDispatch {
         let group = ControllerDispatch.answering(context, all)
         var asked = versioning.defaultVersion
         for reader in versioning.readers {
+            if case .Route(let name) = reader, all.contains(where: { $0.segments != none }) {
+                if let choice = ControllerDispatch.choose(context, group, among: all, byRoute: name) {
+                    return choice
+                }
+
+                continue
+            }
+
             if let text = reader.read(context) {
                 guard let parsed = try? ApiVersion.parse(text) else {
                     return .Refused(detail: "the API version '\(text)' is not valid")
@@ -576,10 +592,49 @@ struct ControllerDispatch {
         }
 
         guard let found = group.first(where: { $0.action.versions.contains(wanted) }) else {
-            return .Refused(detail: "the API version '\(wanted)' is not supported: one of \(ControllerDispatch.list(ControllerDispatch.supported(group)))")
+            return ControllerDispatch.unsupported(wanted, group)
         }
 
         return .Chosen(action: found, version: wanted)
+    }
+
+    /// The action of the group whose version the route says, each asked by
+    /// the name its own pattern has for it: one that has none of the name is
+    /// asked by the others', of whatever method. None where the route has no
+    /// such parameter, or no value for it.
+    static fn choose(_ context: RequestContext, _ group: MappedAction[], among all: MappedAction[], byRoute name: String) -> ActionChoice? {
+        var shared: String? = none
+        for mapped in all {
+            shared = shared ?? mapped.routeValues(context)[name]
+        }
+
+        guard let first = shared else {
+            return none
+        }
+
+        var asked: ApiVersion? = none
+        for mapped in group {
+            guard let version = try? ApiVersion.parse(mapped.routeValues(context)[name] ?? first) else {
+                continue
+            }
+
+            if mapped.action.versions.contains(version) {
+                return .Chosen(action: mapped, version: version)
+            }
+
+            asked = asked ?? version
+        }
+
+        guard let wanted = asked else {
+            return .Refused(detail: "the API version '\(first)' is not valid")
+        }
+
+        return ControllerDispatch.unsupported(wanted, group)
+    }
+
+    /// The refusal of a version none of the actions is of.
+    static fn unsupported(_ wanted: ApiVersion, _ group: MappedAction[]) -> ActionChoice {
+        return .Refused(detail: "the API version '\(wanted)' is not supported: one of \(ControllerDispatch.list(ControllerDispatch.supported(group)))")
     }
 
     /// The actions that answer the request's method.
@@ -651,29 +706,29 @@ struct ControllerDispatch {
         return try await chosen.action.invoke.body(&action)
     }
 
-    /// What the actions say of the endpoint's operation, tagged by their
-    /// controller and named by it and the first action unless they name
-    /// it.
+    /// What the actions that answer the operation's method say of it, tagged
+    /// by their controller and named by it and the first action unless they
+    /// name it.
     static fn describe(_ endpoint: Endpoint, _ group: MappedAction[]) {
-        let first = group[0].action
-        let id = "\(first.controller)_\(first.name)"
-        let tag = first.controller
-        var collected: (OpenApiStep[], Dictionary<String, String>)[] = []
+        var collected: (MappedAction, OpenApiStep[], Dictionary<String, String>)[] = []
         for mapped in group {
-            collected.append((mapped.action.invoke.openApi.withLock { $0 }, ControllerDispatch.names(mapped, endpoint.template.segments)))
+            collected.append((mapped, mapped.action.invoke.openApi.withLock { $0 }, ControllerDispatch.names(mapped, endpoint.template.segments)))
         }
 
         let actions = collected
         endpoint.withOpenApi { operation in
+            let method = operation.method
+            let answering = actions.filter({ $0.0.answers(method) })
+            let first = answering[0].0.action
             if operation.operationId == none {
-                operation.operationId = id
+                operation.operationId = "\(first.controller)_\(first.name)"
             }
 
             if operation.tags.isEmpty {
-                operation.tags = [tag]
+                operation.tags = [first.controller]
             }
 
-            for (steps, names) in actions {
+            for (_, steps, names) in answering {
                 if names.isEmpty {
                     for step in steps {
                         step.body(&operation)

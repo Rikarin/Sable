@@ -54,7 +54,7 @@ the developer's machine (Homebrew's, unmodified upstream: ICU 79, CLDR 49)
 and writes `LocaleTables.sb` and `CollationTables.sb`, which are committed.
 It fetches nothing and no build runs it. `LOCALES` in it is the list of
 locales, 62 now; `--all` takes every one ICU has. macOS's `libicucore` is not
-used, as Apple changes its data and its licence is not Unicode's.
+used, as Apple changes its data and its license is not Unicode's.
 
 `tools/parent-locales.py` writes `ParentLocaleTables.sb`, the CLDR's parent
 locales (`Locale.parent`: "es-MX" falls back to "es-419"), from the CLDR's own

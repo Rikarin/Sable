@@ -7,7 +7,7 @@
 
 <resvg>/crates/resvg/tests is the tests directory of resvg's source (0.50.0
 is what was checked: MIT or Apache 2.0, as resvg is; its fonts are OFL or
-Apache 2.0, each with its licence beside it): tests/<area>/<feature>/<name>.svg
+Apache 2.0, each with its license beside it): tests/<area>/<feature>/<name>.svg
 with resvg's render of it, <name>.png, 300 pixels wide, beside it.
 svganswer.sb (built here, or the `--program` given) renders each SVG as
 resvg's harness does, with the fonts of fonts/, and counts the pixels
@@ -39,7 +39,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 
 # Feature directories not in scope, and why.
 SKIPPED = {
-    "text/color-font": "colour fonts (#561)",
+    "text/color-font": "color fonts (#561)",
 }
 
 # Cases where resvg's render is not what the renderer is held to, and why.
@@ -52,8 +52,8 @@ SKIPPED_CASES = {
     "structure/svg/zero-size": "resvg's harness does not run it: an invalid size",
     "structure/svg/not-UTF-8-encoding": "resvg's harness does not run it: an invalid encoding",
     "paint-servers/radialGradient/focal-point-correction": "resvg's harness does not run it: SIMD rounding differs by machine",
-    "painting/fill/rgba-0-127-0-50percent": "resvg reads CSS 4's mixed numbers and percentages as no colour",
-    "painting/fill/rgba-0-50percent-0-0.5": "resvg reads CSS 4's mixed numbers and percentages as no colour",
+    "painting/fill/rgba-0-127-0-50percent": "resvg reads CSS 4's mixed numbers and percentages as no color",
+    "painting/fill/rgba-0-50percent-0-0.5": "resvg reads CSS 4's mixed numbers and percentages as no color",
 }
 
 # What may be off: a 400th of the pixels.

@@ -511,7 +511,7 @@ void sable_thread_block_wait(int64_t handle) {
 // A worker looks for a loop once it finds no task. The first to find nothing
 // left in one closes it, so no more come.
 //
-// A worker runs the work as a child of the task that began the loop: cancelled
+// A worker runs the work as a child of the task that began the loop: canceled
 // with it, and with its task-locals.
 typedef struct Loop {
     void (*run)(void *holder);

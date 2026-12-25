@@ -47,7 +47,10 @@ public abstract class Lint {
 }
 
 /// A body a lint can look into: the declaration, its function, and the
-/// bound body.
+/// bound body. The top-level code of a program's entry file is the body of
+/// the file, whose function is the program's 'main'; the initial value of a
+/// property or a global, and the default value of a parameter, is a body of
+/// one 'return', and has no function.
 public struct LintBody {
     public let declaration: SyntaxNode
     public let function: FunctionSymbol?
@@ -57,6 +60,35 @@ public struct LintBody {
         self.declaration = declaration
         self.function = function
         self.body = body
+    }
+
+    /// The nodes under a node that are written there: not the values of what
+    /// a call left out, which are bodies of their own where they are
+    /// declared, and in the bound tree of each call.
+    static fn written(in node: BoundNode) -> BoundNode[] {
+        if let call = node as? BoundCall, !call.leftOut.isEmpty {
+            var found: BoundNode[] = []
+            if let receiver = call.receiver {
+                found.append(receiver)
+            }
+
+            for (i, argument) in call.arguments.enumerated() where !call.leftOut.contains(i) {
+                found.append(argument)
+            }
+
+            return found
+        }
+
+        if let access = node as? BoundIndexAccess, !access.leftOut.isEmpty {
+            var found: BoundNode[] = [access.receiver]
+            for (i, index) in access.indices.enumerated() where !access.leftOut.contains(i) {
+                found.append(index)
+            }
+
+            return found
+        }
+
+        return node.children
     }
 }
 
@@ -337,9 +369,11 @@ public final class LintContext {
         model = compilation.getSemanticModel(tree)
     }
 
-    /// Every bound body in the file: functions, initialisers, operators,
-    /// subscripts and accessors, the methods of local types among them. A
-    /// local function's body is part of the body around it.
+    /// Every bound body in the file: functions, initializers, operators,
+    /// subscripts and accessors, the methods of local types among them, the
+    /// top-level code of a program's entry file, and the values properties,
+    /// globals and parameters are declared with (LintBody). A local
+    /// function's body is part of the body around it.
     public var bodies: LintBody[] {
         get {
             if let found = foundBodies {
@@ -421,6 +455,26 @@ public final class LintContext {
             found.append(LintBody(node, function, body))
         }
 
+        if let main = compilation.topLevelMain(of: tree.root), let body = model.getBoundNode(tree.root) as? BoundBlock {
+            found.append(LintBody(tree.root, main, body))
+        }
+
+        for field in model.initializerFields {
+            if let declaration = field.declarations.first, declaration.root == tree.root, let value = model.getFieldInitializer(field) {
+                found.append(LintContext.valueBody(declaration, value))
+            }
+        }
+
+        for node in tree.root.descendantNodes() {
+            if let parameter = ParameterSyntax.cast(node), let clause = parameter.defaultValue, let value = model.getBoundNode(clause.value.node) as? BoundExpression {
+                found.append(LintContext.valueBody(node, value))
+            }
+        }
+
         return found
+    }
+
+    static fn valueBody(_ declaration: SyntaxNode, _ value: BoundExpression) -> LintBody {
+        return LintBody(declaration, none, BoundBlock(value.syntax, [], [BoundReturn(value.syntax, value)]))
     }
 }

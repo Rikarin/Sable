@@ -10,7 +10,7 @@ here=$(cd "$(dirname "$0")" && pwd); X=${LLVM_ARCHIVE:?where include/ and lib/ a
 kept='AArch64|WebAssembly|X86'
 mkdir -p "$here/build"; cd "$here/build"
 
-# Empty initialisers for the other backends: lld's linkers name every one the
+# Empty initializers for the other backends: lld's linkers name every one the
 # archive was built with, which would link them all.
 others=$(sed -n 's/^LLVM_TARGET(\(.*\))$/\1/p' "$X/include/llvm/Config/Targets.def" | tr -d '\r' | grep -vxE "$kept")
 for t in $others; do

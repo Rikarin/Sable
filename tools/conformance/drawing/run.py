@@ -17,8 +17,8 @@ must decode to the pixels that the small PNG reader below makes of it (with
 Python's zlib), as 16-bit RGBA, and come back the same from the PNG, QOI and
 BMP encoders. The reader is written from the specification, apart from
 Sable's, so that the two are not wrong the same way; it does nothing with
-gamma or colour profiles, as the decoder does not. Each good one's ImageInfo
-must give its colour type, interlacing and colour chunks (gAMA, cHRM, sRGB,
+gamma or color profiles, as the decoder does not. Each good one's ImageInfo
+must give its color type, interlacing and color chunks (gAMA, cHRM, sRGB,
 iCCP's name and its profile decompressed), each the first well formed
 before PLTE and IDAT, and Png.imageData its IDAT chunks' data joined.
 
@@ -41,7 +41,7 @@ testorig.ppm, and a PGM of its luma, are encoded by Jpeg.encode in each way
 ENCODINGS says, each of which must be byte for byte what `cjpeg -dct int
 -baseline` writes with the same options. Each JPEG there, and each of
 tests/lib/Sable.Drawing/images/, must have the ImageInfo its markers give:
-its components, colour (as libjpeg guesses it), Adobe transform, process,
+its components, color (as libjpeg guesses it), Adobe transform, process,
 coding and precision. testorig.ppm is also written by WebP.encode at
 QuestPDF's qualities (100, 90, 75, 50, 25, 10), each smaller than the one
 before; where dwebp or cwebp is on PATH, or else Pillow has libwebp, each
@@ -120,16 +120,16 @@ def reference(data):
 
 def raster(chunks, width, height, idat):
     """The pixels, 16-bit RGBA, of an image of the size, the IHDR's depth and
-    colour type and the palette and key of the chunks, whose data is idat."""
-    _, _, depth, colour, _, _, interlace = struct.unpack(">IIBBBBB", chunks[b"IHDR"])
-    channels = CHANNELS[colour]
+    color type and the palette and key of the chunks, whose data is idat."""
+    _, _, depth, color, _, _, interlace = struct.unpack(">IIBBBBB", chunks[b"IHDR"])
+    channels = CHANNELS[color]
     bits = channels * depth
     stride = max(1, bits // 8)
     raw = zlib.decompress(idat)
     palette = chunks.get(b"PLTE", b"")
     trns = chunks.get(b"tRNS", b"")
-    alphas = list(trns) if colour == 3 else []
-    key = struct.unpack(">%dH" % (len(trns) // 2), trns) if colour in (0, 2) and trns else None
+    alphas = list(trns) if color == 3 else []
+    key = struct.unpack(">%dH" % (len(trns) // 2), trns) if color in (0, 2) and trns else None
     top = (1 << depth) - 1
     out = [None] * (width * height)
     pos = 0
@@ -160,25 +160,25 @@ def raster(chunks, width, height, idat):
 
             for i in range(w):
                 s = [sample(i * channels + k) for k in range(channels)]
-                if colour == 3:
+                if color == 3:
                     r, g, b = palette[3 * s[0]:3 * s[0] + 3]
                     a = alphas[s[0]] if s[0] < len(alphas) else 255
                     pixel = [v * 257 for v in (r, g, b, a)]
                 elif depth == 16:
-                    if colour == 0:
+                    if color == 0:
                         pixel = [s[0]] * 3 + [0 if key == (s[0],) else 65535]
-                    elif colour == 2:
+                    elif color == 2:
                         pixel = s + [0 if key == tuple(s) else 65535]
-                    elif colour == 4:
+                    elif color == 4:
                         pixel = [s[0]] * 3 + [s[1]]
                     else:
                         pixel = s
                 else:
-                    if colour == 0:
+                    if color == 0:
                         pixel = [s[0] * 255 // top * 257] * 3 + [0 if key == (s[0],) else 65535]
-                    elif colour == 2:
+                    elif color == 2:
                         pixel = [v * 257 for v in s] + [0 if key == tuple(s) else 65535]
-                    elif colour == 4:
+                    elif color == 4:
                         pixel = [s[0] * 257] * 3 + [s[1] * 257]
                     else:
                         pixel = [v * 257 for v in s]
@@ -243,7 +243,7 @@ def animation_reference(data):
 
 
 # The APNG test images (https://philip.html5.org/tests/apng/tests.html) that
-# keep to the rules, and what their last frame shows where it is one colour,
+# keep to the rules, and what their last frame shows where it is one color,
 # 8-bit RGBA; none for those whose pixels the reference alone says. Each
 # other one breaks a rule: its frames must be refused, and its default image
 # read, which is green, but where it has none, or none of its size.
@@ -304,7 +304,7 @@ def apng(program, data, tally, scratch):
         for f, canvas in enumerate(shown):
             for i, want in enumerate(canvas):
                 got = [v / 65535 for v in values[(f * width * height + i) * 4:(f * width * height + i) * 4 + 4]]
-                # Compared premultiplied: a colour of no alpha is no colour.
+                # Compared premultiplied: a color of no alpha is no color.
                 worst = max([worst, abs(got[3] - want[3])] + [abs(got[c] * got[3] - want[c] * want[3]) for c in range(3)])
         tally.check("APNG frames", worst <= 1.5 / 255, f"{path.name}: {worst * 255:.2f} of 255 from the reference")
         read = [float(v) for v in frames.split()[4:]]
@@ -429,12 +429,12 @@ def gif_reference(data):
     frames, delays = [], []
     for n, (left, top, w, h, interlaced, local, indices, disposal, delay, clear) in enumerate(images):
         if not local:
-            raise ValueError("no colour table")
+            raise ValueError("no color table")
         before = list(screen)
         rows = interlaced_rows(h) if interlaced else list(range(h))
         for i, index in enumerate(indices):
             if index >= len(local):
-                raise ValueError(f"colour {index} of {len(local)}")
+                raise ValueError(f"color {index} of {len(local)}")
             x, y = left + i % w, top + rows[i // w]
             if index != clear and x < width and y < height:
                 screen[y * width + x] = local[index] + (255,)
@@ -451,7 +451,7 @@ def gif_reference(data):
 
 
 def same_shown(a, b):
-    """Whether two RGBA8 frames show the same: a colour of no alpha is none."""
+    """Whether two RGBA8 frames show the same: a color of no alpha is none."""
     return len(a) == len(b) and all(p == q or (p[3] == 0 and q[3] == 0) for p, q in zip(a, b))
 
 
@@ -523,19 +523,19 @@ def gif(program, data, tally, scratch):
 # cjpeg's options for each variant of testorig.ppm the JPEG part makes.
 VARIANTS = {
     "444": ["-sample", "1x1"], "422": ["-sample", "2x1"], "440": ["-sample", "1x2"], "420": ["-sample", "2x2"],
-    "411": ["-sample", "4x1"], "410": ["-sample", "4x2"], "grey": ["-grayscale"], "rgb": ["-rgb"],
+    "411": ["-sample", "4x1"], "410": ["-sample", "4x2"], "gray": ["-grayscale"], "rgb": ["-rgb"],
     "restart": ["-restart", "1"], "restart-blocks": ["-restart", "3B", "-sample", "2x1"],
     "optimized": ["-optimize", "-quality", "95"], "q100": ["-quality", "100", "-sample", "1x1"], "q5": ["-quality", "5"],
     "scans": ["-scans", "SCANS", "-sample", "1x1"], "scans-420": ["-scans", "SCANS"],
     "progressive": ["-progressive"], "progressive-444": ["-progressive", "-sample", "1x1"],
     "progressive-422": ["-progressive", "-sample", "2x1"], "progressive-410": ["-progressive", "-sample", "4x2"],
-    "progressive-grey": ["-progressive", "-grayscale"], "progressive-rgb": ["-progressive", "-rgb"],
+    "progressive-gray": ["-progressive", "-grayscale"], "progressive-rgb": ["-progressive", "-rgb"],
     "progressive-restart": ["-progressive", "-restart", "1"],
     "progressive-restart-blocks": ["-progressive", "-restart", "5B", "-sample", "2x1"],
     "progressive-q100": ["-progressive", "-quality", "100"], "progressive-q5": ["-progressive", "-quality", "5"],
     "progressive-test-scan": ["-scans", "TESTSCAN"], "progressive-test-scan-444": ["-scans", "TESTSCAN", "-sample", "1x1"],
     "progressive-bits": ["-scans", "BITS"], "progressive-bits-restart": ["-scans", "BITS", "-restart", "2"],
-    "progressive-bits-grey": ["-scans", "BITS-GREY", "-grayscale"],
+    "progressive-bits-gray": ["-scans", "BITS-GRAY", "-grayscale"],
 }
 
 # Scan scripts of every kind of scan: DC first and refined twice, AC of
@@ -554,7 +554,7 @@ BITS = """0 1 2: 0 0 0 2;
 0: 1 63 1 0;
 2: 1 63 1 0;
 """
-BITS_GREY = """0: 0 0 0 1;
+BITS_GRAY = """0: 0 0 0 1;
 0: 1 2 0 4;
 0: 3 63 0 2;
 0: 1 2 4 3;
@@ -567,7 +567,7 @@ BITS_GREY = """0: 0 0 0 1;
 
 
 # What Jpeg.encode is asked of testorig.ppm, and of a PGM of its luma: each
-# quality, 4:4:4 and 4:2:0 (the PGM grey), T.81's Huffman tables or ones
+# quality, 4:4:4 and 4:2:0 (the PGM gray), T.81's Huffman tables or ones
 # made for the image, and no restart markers or one each 7 MCUs.
 ENCODINGS = [(q, sampling, optimized, restart) for q in (1, 5, 25, 50, 75, 90, 95, 100)
              for sampling in ("444", "420") for optimized in (0, 1) for restart in (0, 7)]
@@ -575,21 +575,21 @@ ENCODINGS = [(q, sampling, optimized, restart) for q in (1, 5, 25, 50, 75, 90, 9
 
 def luma(width, height, pixels):
     """A PGM of the RGB pixels' Y, as libjpeg's rgb_gray_convert makes it."""
-    grey = bytes((19595 * pixels[i] + 38470 * pixels[i + 1] + 7471 * pixels[i + 2] + 32768) >> 16 for i in range(0, width * height * 3, 3))
-    return b"P5\n%d %d\n255\n" % (width, height) + grey
+    gray = bytes((19595 * pixels[i] + 38470 * pixels[i + 1] + 7471 * pixels[i + 2] + 32768) >> 16 for i in range(0, width * height * 3, 3))
+    return b"P5\n%d %d\n255\n" % (width, height) + gray
 
 
 def encodings(program, data, tally, scratch):
     """Jpeg.encode of testorig.ppm and its luma against cjpeg."""
     width, height, pixels = netpbm((data / "testorig.ppm").read_bytes())
-    grey = scratch / "testorig-grey.pgm"
-    grey.write_bytes(luma(width, height, pixels))
+    gray = scratch / "testorig-gray.pgm"
+    gray.write_bytes(luma(width, height, pixels))
     cases = []
-    for source in (data / "testorig.ppm", grey):
+    for source in (data / "testorig.ppm", gray):
         for q, sampling, optimized, restart in ENCODINGS:
-            if source == grey and sampling == "444":
+            if source == gray and sampling == "444":
                 continue
-            options = ["-quality", str(q)] + (["-grayscale"] if source == grey else ["-sample", "1x1" if sampling == "444" else "2x2"])
+            options = ["-quality", str(q)] + (["-grayscale"] if source == gray else ["-sample", "1x1" if sampling == "444" else "2x2"])
             options += (["-optimize"] if optimized else []) + (["-restart", f"{restart}B"] if restart else [])
             name = f"encoded-{source.stem}-q{q}-{sampling}-{optimized}-{restart}"
             cases.append((source, name, options, f"encode\t{source}\t{scratch / (name + '.jpg')}\t{q}\t{sampling}\t{optimized}\t{restart}"))
@@ -631,8 +631,8 @@ def jpeg(program, data, tally, scratch):
     if shutil.which("cjpeg") and shutil.which("djpeg"):
         (scratch / "scans.txt").write_text("0;\n1;\n2;\n")
         (scratch / "bits.txt").write_text(BITS)
-        (scratch / "bits-grey.txt").write_text(BITS_GREY)
-        scripts = {"SCANS": scratch / "scans.txt", "TESTSCAN": data / "test.scan", "BITS": scratch / "bits.txt", "BITS-GREY": scratch / "bits-grey.txt"}
+        (scratch / "bits-gray.txt").write_text(BITS_GRAY)
+        scripts = {"SCANS": scratch / "scans.txt", "TESTSCAN": data / "test.scan", "BITS": scratch / "bits.txt", "BITS-GRAY": scratch / "bits-gray.txt"}
         for name, options in VARIANTS.items():
             path = scratch / f"variant-{name}.jpg"
             options = [str(scripts.get(o, o)) for o in options]
@@ -659,19 +659,19 @@ def jpeg(program, data, tally, scratch):
         tally.check(part, len(made) == len(pixels) and worst == 0, f"{path.name}: {worst} from djpeg")
 
 
-def png_colour(data):
-    """What ImageInfo must say of a PNG's layout and colour chunks, as the
+def png_color(data):
+    """What ImageInfo must say of a PNG's layout and color chunks, as the
     answer to pnginfo gives it, its ICC profile decompressed (empty where it
-    does not decompress), and its IDAT chunks' data joined. Of each colour
+    does not decompress), and its IDAT chunks' data joined. Of each color
     chunk, the first that is well formed and comes before PLTE and IDAT
     counts (PNG §5.6), as libpng keeps it."""
     late = False
-    colour = interlace = 0
+    color = interlace = 0
     gamma = chromaticities = intent = name = None
     profile = idat = b""
     for kind, body in chunks_of(data):
         if kind == b"IHDR":
-            colour, interlace = body[9], body[12]
+            color, interlace = body[9], body[12]
         if kind in (b"PLTE", b"IDAT"):
             late = True
         if kind == b"IDAT":
@@ -693,24 +693,24 @@ def png_colour(data):
                 except zlib.error:
                     profile = b""
     show = lambda v: "-" if v is None else str(v)
-    answer = f"{colour} {interlace} {show(gamma)} {'-' if chromaticities is None else ','.join(map(str, chromaticities))} {show(intent)} {show(name)}"
+    answer = f"{color} {interlace} {show(gamma)} {'-' if chromaticities is None else ','.join(map(str, chromaticities))} {show(intent)} {show(name)}"
     return answer, profile, idat
 
 
 def png_info(program, images, tally, scratch):
-    """Each good PngSuite image's ImageInfo against png_colour."""
+    """Each good PngSuite image's ImageInfo against png_color."""
     good = [path for path in images if not path.name.startswith("x")]
     replies = ask(program, [f"pnginfo\t{path}\t{scratch / path.stem}" for path in good])
     for path, reply in zip(good, replies):
-        answer, profile, idat = png_colour(path.read_bytes())
+        answer, profile, idat = png_color(path.read_bytes())
         same = reply == answer and (scratch / (path.stem + ".icc")).read_bytes() == profile and (scratch / (path.stem + ".idat")).read_bytes() == idat
-        tally.check("PNG colour chunks and data", same, f"{path.name}: {reply} where the chunks say {answer}")
+        tally.check("PNG color chunks and data", same, f"{path.name}: {reply} where the chunks say {answer}")
 
 
-def jpeg_colour(data):
+def jpeg_color(data):
     """What ImageInfo must say of a JPEG, as the answer to jpeginfo gives it:
     its frame header's (T.81 B.2.2) components, process and precision, and
-    its colour as libjpeg's jdapimin.c guesses it, from JFIF's APP0, Adobe's
+    its color as libjpeg's jdapimin.c guesses it, from JFIF's APP0, Adobe's
     APP14 and the components' identifiers."""
     at = 2
     jfif = False
@@ -740,26 +740,26 @@ def jpeg_colour(data):
     precision, count = segment[0], segment[5]
     ids = [segment[6 + 3 * i] for i in range(count)]
     if count == 1:
-        colour = "Grey"
+        color = "Gray"
     elif count == 4:
-        colour = "Ycck" if transform == 2 else "Cmyk"
+        color = "Ycck" if transform == 2 else "Cmyk"
     elif jfif:
-        colour = "YCbCr"
+        color = "YCbCr"
     elif transform is not None:
-        colour = "Rgb" if transform == 0 else "YCbCr"
+        color = "Rgb" if transform == 0 else "YCbCr"
     else:
-        colour = "Rgb" if ids == [0x52, 0x47, 0x42] else "YCbCr"
+        color = "Rgb" if ids == [0x52, 0x47, 0x42] else "YCbCr"
     process = "Hierarchical" if marker & 4 else ["Baseline", "Extended", "Progressive", "Lossless"][marker & 3]
     arithmetic = marker >= 0xC9
     decodable = not arithmetic and not marker & 4 and marker & 3 != 3 and precision == 8 and count in (1, 3, 4)
-    return f"{count} {colour} {'-' if transform is None else transform} {process} {int(arithmetic)} {int(decodable)} {precision}"
+    return f"{count} {color} {'-' if transform is None else transform} {process} {int(arithmetic)} {int(decodable)} {precision}"
 
 
 def jpeg_info(program, paths, tally):
-    """Each JPEG's ImageInfo against jpeg_colour."""
+    """Each JPEG's ImageInfo against jpeg_color."""
     for path, reply in zip(paths, ask(program, [f"jpeginfo\t{path}" for path in paths])):
-        answer = jpeg_colour(path.read_bytes())
-        tally.check("JPEG colour and coding", reply == answer, f"{path.name}: {reply} where its markers say {answer}")
+        answer = jpeg_color(path.read_bytes())
+        tally.check("JPEG color and coding", reply == answer, f"{path.name}: {reply} where its markers say {answer}")
 
 
 def reference_webp(path, scratch):
@@ -799,7 +799,7 @@ def reference_encode(ppm, quality, scratch):
 
 
 def psnr(a, b):
-    """Of two images of 8-bit RGBA, their colour's peak signal to noise, in dB."""
+    """Of two images of 8-bit RGBA, their color's peak signal to noise, in dB."""
     total = sum((x - y) ** 2 for i, (x, y) in enumerate(zip(a, b)) if i % 4 != 3)
     count = len(a) // 4 * 3
     return 99.0 if total == 0 else 10 * math.log10(255 * 255 * count / total)
@@ -1012,13 +1012,13 @@ def tiff_page(data, order, tags):
         raise TiffRefused(True, f"sample format {one(339)}")
     if any(b != depth for b in bits) or depth not in (1, 2, 4, 8, 16):
         raise TiffRefused(True, f"{bits} bits")
-    colour = {0: 1, 1: 1, 2: 3, 3: 1, 5: 4}.get(photometric)
-    if colour is None:
+    color = {0: 1, 1: 1, 2: 3, 3: 1, 5: 4}.get(photometric)
+    if color is None:
         raise TiffRefused(True, f"photometric {photometric}")
     if predictor not in (1, 2) or (predictor == 2 and depth < 8):
         raise TiffRefused(True, f"predictor {predictor}")
     extra = tags.get(338, [])
-    alpha = colour if samples > colour and extra and extra[0] in (1, 2) else None
+    alpha = color if samples > color and extra and extra[0] in (1, 2) else None
     associated = alpha is not None and extra[0] == 1
     tiled = 322 in tags
     cw = one(322) if tiled else width
@@ -1071,9 +1071,9 @@ def tiff_page(data, order, tags):
                     break
                 raw[plane][y * row_bytes + x_byte:y * row_bytes + x_byte + copied] = made[r * chunk_row:r * chunk_row + copied]
     maximum = (1 << depth) - 1
-    colour_map = tags.get(320, [])
+    color_map = tags.get(320, [])
     out = bytearray()
-    wanted = colour + (1 if alpha is not None else 0)
+    wanted = color + (1 if alpha is not None else 0)
 
     def widen(v):
         if depth == 16:
@@ -1102,7 +1102,7 @@ def tiff_page(data, order, tags):
             if photometric == 3:
                 n = 1 << depth
                 a = s[1] * 65535 // maximum if alpha is not None else 65535
-                px = [colour_map[s[0]], colour_map[n + s[0]], colour_map[2 * n + s[0]]]
+                px = [color_map[s[0]], color_map[n + s[0]], color_map[2 * n + s[0]]]
                 if associated:
                     px = [unpre16(c, a) for c in px]
                 out += struct.pack(">4H", *px, a)
@@ -1115,7 +1115,7 @@ def tiff_page(data, order, tags):
             else:
                 k = maximum - s[3]
                 rgb = [(maximum - c) * k // maximum for c in s[:3]]
-            a = s[colour] if alpha is not None else maximum
+            a = s[color] if alpha is not None else maximum
             if associated and depth == 16:
                 rgb = [unpre16(c, a) for c in rgb]
             elif associated:

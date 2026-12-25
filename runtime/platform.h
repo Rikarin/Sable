@@ -225,7 +225,7 @@ typedef SRWLOCK PlatformMutex;
 typedef CONDITION_VARIABLE PlatformCondition;
 #elif defined(__wasi__) && !SABLE_WASI_THREADS
 typedef struct { int held; } PlatformMutex;
-typedef struct { int signalled; } PlatformCondition;
+typedef struct { int signaled; } PlatformCondition;
 #else
 typedef pthread_mutex_t PlatformMutex;
 typedef pthread_cond_t PlatformCondition;
@@ -239,7 +239,7 @@ static bool mutex_try_lock(PlatformMutex *mutex);
 // Whether it seems held by no thread, as a hint: true where that is not known.
 static bool mutex_looks_free(PlatformMutex *mutex);
 static void condition_init(PlatformCondition *condition);
-// Waits, the mutex held, until signalled — or, given a time in
+// Waits, the mutex held, until signaled — or, given a time in
 // nanoseconds of sable_time_monotonic, until then at the latest (a
 // negative 'until' waits for a signal alone). May wake for no reason.
 static void condition_wait(PlatformCondition *condition, PlatformMutex *mutex, int64_t until);

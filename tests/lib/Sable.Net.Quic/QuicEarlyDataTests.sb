@@ -284,7 +284,7 @@ fn overLoopbackAResumedConnectionSendsEarlyData() async throws {
             try! await stream.write(bytes)
             stream.finishWriting()
             // The client may close once it has read everything, before
-            // its acknowledgement comes: a flush may then fail.
+            // its acknowledgment comes: a flush may then fail.
             _ = try? await stream.flush()
             early.append(connection.isEarlyDataAccepted)
         }
@@ -409,4 +409,85 @@ fn aClientThatDoesNotTrustTheSessionsServerSendsNoEarlyData() throws {
     var again = QuicPair(clientOptions: resuming.client(), serverOptions: resuming.server(), prepare: { client in sendEarly(&client, pattern(100)) })
     require(again.run { pair in pair.client.isEstablished && pair.server.isEstablished })
     expect(again.client.isResumed && readFirst(&again.server) == pattern(100))
+}
+
+/// Early data refused by a server that allows fewer streams, fewer bytes, or
+/// both: the server has seen none of it, so it all goes again as the new
+/// limits let it, the streams past theirs once there is room (#3515).
+@test(arguments: [(2, 1 << 20), (4, 6000), (2, 6000), (1, 1500)])
+fn earlyDataOfManyStreamsRefusedGoesAgainUnderLowerLimits(streams: Int, window: Int) throws {
+    let resuming = Resuming()
+    require(resuming.ticket())
+    var changed = resuming.server()
+    changed.connection.maxInboundUnidirectionalStreams = streams
+    changed.connection.connectionReceiveWindow = window
+    var pair = QuicPair(clientOptions: resuming.client(), serverOptions: changed, prepare: { client in
+        for i in 0..<4 {
+            let id = try! client.openStream(bidirectional: false)!
+            try! client.write(id, pattern(2000 + i))
+            try! client.finish(id)
+        }
+    })
+
+    var read: Dictionary<Int, U8[]> = Dictionary()
+    expect(pair.run { pair in
+        while let id = pair.server.acceptStream() {
+            read[id] = []
+        }
+
+        var ended = 0
+        for i in 0..<4 {
+            let id = i << 2 | 2
+            if read[id] == none {
+                continue
+            }
+
+            if let bytes = try? pair.server.read(id, upTo: 4096) {
+                read[id]!.append(contentsOf: bytes)
+            }
+
+            ended += read[id]!.count == 2000 + i ? 1 : 0
+        }
+
+        return ended == 4 || pair.client.error != none
+    })
+
+    expect(pair.client.error == none && pair.server.error == none)
+    expect(!pair.client.isEarlyDataAccepted && read.count == 4)
+    for i in 0..<4 {
+        expect(read[i << 2 | 2] == pattern(2000 + i), "stream \(i)")
+    }
+}
+
+/// Datagrams that wait to go early go nowhere where the server refuses early
+/// data and takes none any more.
+@test
+fn datagramsForAServerThatTakesNoneAnyMoreAreDropped() throws {
+    let resuming = Resuming()
+    var taking = resuming.server()
+    taking.connection.maxDatagramFrameSize = 1200
+    var options = resuming.client()
+    options.connection.maxDatagramFrameSize = 1200
+    var first = QuicPair(clientOptions: options, serverOptions: taking)
+    require(first.run { pair in pair.client.isEstablished && resuming.sessions.count(host: "localhost") >= 1 })
+
+    // More than the client's first flight holds; and limits that have the
+    // server refuse what is early.
+    var changed = resuming.server()
+    changed.connection.streamReceiveWindow = 100_000
+    var pair = QuicPair(clientOptions: options, serverOptions: changed, prepare: { client in
+        for _ in 0..<100 {
+            try! client.sendDatagram(pattern(1000))
+        }
+
+        sendEarly(&client, pattern(1000))
+    })
+
+    var read: U8[]? = none
+    expect(pair.run { pair in
+        read = read ?? readFirst(&pair.server)
+        return read != none || pair.client.error != none
+    })
+
+    expect(read == pattern(1000) && pair.client.error == none)
 }

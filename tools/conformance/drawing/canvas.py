@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The golden images of Sable.Drawing's canvas, made from
 tests/lib/Sable.Drawing/golden/scenes.txt, golden/text.txt and
-golden/colour.txt (colour glyphs, by colour.py).
+golden/color.txt (color glyphs, by color.py).
 
     python3 -I tools/conformance/drawing/canvas.py [--resvg] [--check] [<scene>...]
 
@@ -21,7 +21,7 @@ wrong the same way: it reads the path data itself, flattens curves to 1/100
 of a pixel, draws SVG's arcs on the ellipse itself rather than as cubics, and
 finds coverage by 256 scanlines a pixel row, each cut exactly at its
 crossings, the fill rule applied to the winding number between crossings.
-Its coverage is off the true area by 1/512 at most. Colours are composited as
+Its coverage is off the true area by 1/512 at most. Colors are composited as
 the canvas does: source-over, premultiplied, in their sRGB encoding, each fill
 rounded to 8 bits.
 
@@ -32,13 +32,13 @@ segment, a disc for each round join and cap, the miter or bevel polygon for
 each other join, a rectangle for each square cap), so that where pieces
 overlap they count once.
 
-A paint is found at each pixel's centre, in double precision, from its own
+A paint is found at each pixel's center, in double precision, from its own
 definition: a linear gradient's projection, the largest root of a two-point
 conical gradient's quadratic whose radius is not negative, a conic one's
 angle, an image's texel or the four nearest weighted; stops interpolated
 premultiplied, spread padded, repeated or reflected. A clip is the product
 of its paths' exact coverages; a blend mode is W3C Compositing Level 1's
-formula on the premultiplied colours, taken as much of the way from what
+formula on the premultiplied colors, taken as much of the way from what
 was there as the pixel is covered; a layer is its own image, composited
 with its opacity through the clip there is at its end.
 
@@ -63,7 +63,7 @@ say is left to the reference renderer, and the script says why of each:
     feComposite's, between a filter's own inputs;
   - a stroke wider than its circle (stroke-thick): SVG's stroke is every
     point within half its width of the path, but resvg leaves a hole at the
-    circle's centre, where the inner side of the stroke turns back on
+    circle's center, where the inner side of the stroke turns back on
     itself.
 
 resvg's coverage is not exact: it finds an edge pixel's from 4 supersampled
@@ -103,7 +103,7 @@ def scenes():
         if words[0] == "scene":
             name, size = words[1], line.split()
             found.append({"name": name, "width": int(size[2]), "height": int(size[3]),
-                          "background": colour(size[4]), "fills": []})
+                          "background": color(size[4]), "fills": []})
         elif words[0] == "fill":
             ops.append((words[1], words[2], words[3]))
         elif words[0] == "stroke":
@@ -128,7 +128,7 @@ def scenes():
     return found
 
 
-def colour(text):
+def color(text):
     v = int(text[1:], 16)
     return ((v >> 24) & 255, (v >> 16) & 255, (v >> 8) & 255, v & 255)
 
@@ -432,7 +432,7 @@ def dashed(points, closed, dash, offset):
 
 def stroke_pieces(points, closed, facing, stroke, h):
     """The pieces of the stroke of one contour: ("poly", points) for convex
-    polygons and ("disc", centre) for discs of radius h."""
+    polygons and ("disc", center) for discs of radius h."""
     pieces = []
     cap, join = stroke["cap"], stroke["join"]
     points = distinct(points)
@@ -548,8 +548,8 @@ def stroke_coverage(stroke, width, height):
     return cover
 
 
-# Paints: each a function from a point of the device to a colour,
-# premultiplied, from 0 to 1, or an 8-bit colour for a solid one.
+# Paints: each a function from a point of the device to a color,
+# premultiplied, from 0 to 1, or an 8-bit color for a solid one.
 
 IDENTITY = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
 
@@ -584,14 +584,14 @@ def spread(kind, t):
 
 
 def stops_of(text):
-    """The stops, offset:colour by commas, their offsets made each within 0
-    to 1 and no less than the one before, colours premultiplied."""
+    """The stops, offset:color by commas, their offsets made each within 0
+    to 1 and no less than the one before, colors premultiplied."""
     out, last = [], 0.0
     for item in text.split(","):
         at, c = item.split(":")
         at = max(last, min(1.0, max(0.0, float(at))))
         last = at
-        r, g, b, a = (v / 255 for v in colour(c))
+        r, g, b, a = (v / 255 for v in color(c))
         out.append((at, (r * a, g * a, b * a, a)))
     return out
 
@@ -610,17 +610,17 @@ def at_stops(stops, t):
 
 def paint(text, device):
     """The paint of the scene's text, its coordinates moved to the device by
-    `device`: a function of a device point; or a solid colour, 8-bit. A
-    paint colour.py makes is a function of `device` already."""
+    `device`: a function of a device point; or a solid color, 8-bit. A
+    paint color.py makes is a function of `device` already."""
     if callable(text):
         return text(device)
     if text.startswith("#"):
-        return colour(text)
+        return color(text)
     parts = text.split("|")
     kind = parts[0]
     if kind == "pattern":
         w, h = (int(v) for v in parts[1].split(","))
-        texels = [premultiply(colour("#" + v)) for v in parts[2].split(",")]
+        texels = [premultiply(color("#" + v)) for v in parts[2].split(",")]
         filt = parts[3]
         sx, sy = parts[4].split(",")
         local = [float(v) for v in parts[5].split(",")] if len(parts) > 5 else IDENTITY
@@ -965,10 +965,10 @@ def hex_rgb(rgb):
 def svg_stops(text):
     """The stops as SVG's, which it interpolates unpremultiplied: where
     two stops' alphas differ, the span between is cut in 64, each cut's
-    colour the canvas's premultiplied interpolation made straight, so that
+    color the canvas's premultiplied interpolation made straight, so that
     SVG's interpolation between cuts so near is the canvas's within a
-    256th; a transparent stop is given its neighbours' colours, once for
-    each side, so that its colour mixes with nothing."""
+    256th; a transparent stop is given its neighbors' colors, once for
+    each side, so that its color mixes with nothing."""
     stops = stops_of(text)
     points = []
     for (a, ca), (b, cb) in zip(stops, stops[1:]):
@@ -999,10 +999,10 @@ class Svg:
         return f"d{len(self.defs)}"
 
     def paint(self, text):
-        """The fill or stroke attribute's value of a colour or a gradient,
+        """The fill or stroke attribute's value of a color or a gradient,
         and its opacity."""
         if text.startswith("#"):
-            r, g, b, a = colour(text)
+            r, g, b, a = color(text)
             return f'"{hex_rgb((r / 255, g / 255, b / 255))}"', a / 255
         parts = text.split("|")
         kind = parts[0]
@@ -1029,7 +1029,7 @@ class Svg:
         and clipped by the path."""
         parts = text.split("|")
         w, h = (int(v) for v in parts[1].split(","))
-        texels = [colour("#" + v) for v in parts[2].split(",")]
+        texels = [color("#" + v) for v in parts[2].split(",")]
         sx, sy = parts[4].split(",")
         local = [float(v) for v in parts[5].split(",")] if len(parts) > 5 else IDENTITY
         m = multiply(local, device)
@@ -1139,7 +1139,7 @@ def svg(scene):
 # Scenes SVG can say whose resvg render is not what SVG defines.
 RESVG_DIFFERS = {
     "stroke-thick": "a stroke wider than its circle: SVG's stroke is every point within half its width of the path, the "
-                    "circle's centre among them, but resvg leaves a hole there, where the inner side of the stroke turns "
+                    "circle's center among them, but resvg leaves a hole there, where the inner side of the stroke turns "
                     "back on itself",
 }
 
@@ -1165,14 +1165,14 @@ def text_scenes():
     for t in font.texts():
         face = font.Font((font.FONTS / t["font"]).read_bytes())
         found.append({"name": "text-" + t["name"], "width": t["width"], "height": t["height"], "background": (255, 255, 255, 255),
-                      "fills": [("nonzero", t["colour"], font.laid_out(face, t["text"], t["size"], t["x"], t["y"]))]})
+                      "fills": [("nonzero", t["color"], font.laid_out(face, t["text"], t["size"], t["x"], t["y"]))]})
     return found
 
 
-def colour_scenes():
-    """golden/colour.txt's colour glyphs as scenes, by colour.py."""
+def color_scenes():
+    """golden/color.txt's color glyphs as scenes, by color.py."""
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-    import colour as colourlib
+    import color as colorlib
     import font
 
     def outlines(data):
@@ -1180,7 +1180,7 @@ def colour_scenes():
             return font.Font(data)
         except font.Bad:
             return None
-    return colourlib.scenes(colour, outlines)
+    return colorlib.scenes(color, outlines)
 
 
 def worst(a, b, width):
@@ -1198,7 +1198,7 @@ def main(args):
     names = [a for a in args if not a.startswith("--")]
     failed = 0
     with tempfile.TemporaryDirectory(prefix="sable-canvas-") as scratch:
-        for scene in scenes() + text_scenes() + ([] if use_resvg else colour_scenes()):
+        for scene in scenes() + text_scenes() + ([] if use_resvg else color_scenes()):
             if names and scene["name"] not in names:
                 continue
             target = GOLDEN / (scene["name"] + ".png")

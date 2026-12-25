@@ -1,5 +1,5 @@
 // Port of sleep-cancel.sb: a CancellationTokenSource for each task, as each
-// is cancelled on its own, and no exception thrown for what is expected.
+// is canceled on its own, and no exception thrown for what is expected.
 [Benchmark("library/sleep-cancel")]
 static class LibrarySleepCancel {
     public static string Run() => RunAsync().GetAwaiter().GetResult();

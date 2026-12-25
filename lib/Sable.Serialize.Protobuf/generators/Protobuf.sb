@@ -97,7 +97,7 @@ fn writeProtobuf(_ declaration: Declaration, _ pkg: Package, _ output: inout Out
         types.resolve(&files[i], &problems)
     }
 
-    types.checkCycles(&problems)
+    types.findRings()
     for i in 0..<files.count {
         types.markBoxed(&files[i])
         types.nameExtensions(&files[i])
@@ -153,11 +153,12 @@ fn read(_ text: String, _ path: String, _ name: String, _ pkg: Package, _ declar
     var file = parser.file
     // A language's own features (`features.(pb.go).x`) are passed over, and
     // so are the files that declare them.
-    file.imports = file.imports.filter { !protoFeatureFiles.contains($0) }
+    file.imports = file.imports.filter { !protoFeatureFiles.contains($0.name) }
     file.name = name
     file.isLibrary = protoLibraryFiles.contains(path)
     files.append(file)
-    for imported in file.imports {
+    for each in file.imports {
+        let imported = each.name
         if let text = protoWellKnownFile(imported) {
             if !read(text, imported, imported, pkg, declaration, &files, &output) {
                 return false
@@ -222,9 +223,26 @@ let sableKeywords: String[] = [
     "associatedtype", "comptime", "convenience", "didSet", "get", "set", "unchecked", "willSet", "handler",
 ]
 
+/// The keywords by their first letter, 'a' to 'z': "Self" is looked for alone.
+let keywordsByLetter: String[][] = makeKeywordsByLetter()
+
+fn makeKeywordsByLetter() -> String[][] {
+    var all = String[][](repeating: [], count: 26)
+    for word in sableKeywords {
+        let first = word.utf8Bytes()[0]
+        if first >= 0x61 {
+            all[Int(first - 0x61)].append(word)
+        }
+    }
+
+    return all
+}
+
 /// The name, a keyword's in backticks.
 fn escaped(_ name: String) -> String {
-    return sableKeywords.contains(name) ? "`\(name)`" : name
+    let first = name.isEmpty ? 0 : name.utf8Bytes()[0]
+    let isKeyword = first >= 0x61 && first <= 0x7A ? keywordsByLetter[Int(first - 0x61)].contains(name) : name == "Self"
+    return isKeyword ? "`\(name)`" : name
 }
 
 /// A field's name as a property's: lowerCamelCase, as protoc's JSON name.
@@ -274,9 +292,9 @@ fn upperCamel(_ name: String) -> String {
     return .fromUtf8Lossy(bytes)
 }
 
-/// An enum's value as a static property: its enum's prefix let go
-/// (`CORPUS_WEB` of `Corpus` is `web`), and lowerCamelCase.
-fn enumValueName(_ value: String, _ enumName: String) -> String {
+/// What the values of an enum begin with by protobuf's style: `CORPUS_` of
+/// `Corpus`.
+fn enumValuePrefix(_ enumName: String) -> U8[] {
     var head: U8[] = []
     let name = enumName.utf8Bytes()
     for i in 0..<name.count {
@@ -289,21 +307,42 @@ fn enumValueName(_ value: String, _ enumName: String) -> String {
     }
 
     head.append(0x5F)
-    var text = value
-    let upperPrefix = String.fromUtf8Lossy(head)
-    if text.hasPrefix(upperPrefix) && text.utf8Count > upperPrefix.utf8Count {
-        let rest = text.utf8Bytes()[upperPrefix.utf8Count...]
-        if rest[rest.startIndex] < 0x30 || rest[rest.startIndex] > 0x39 {
-            text = .fromUtf8Lossy(rest)
+    return head
+}
+
+/// An enum's value as a static property: its enum's prefix let go
+/// (`CORPUS_WEB` of `Corpus` is `web`), and lowerCamelCase.
+fn enumValueName(_ value: String, _ prefix: U8[]) -> String {
+    let bytes = value.utf8Bytes()
+    var start = 0
+    if bytes.count > prefix.count && !isDigit(bytes[prefix.count]) && value.hasPrefix(String.fromUtf8Lossy(prefix)) {
+        start = prefix.count
+    }
+
+    var built: U8[] = []
+    var upper = false
+    for i in start..<bytes.count {
+        let b = bytes[i]
+        if b == 0x5F {
+            upper = !built.isEmpty
+            continue
         }
+
+        if b >= 0x41 && b <= 0x5A {
+            built.append(upper ? b : b + 32)
+        } else {
+            built.append(upper && b >= 0x61 && b <= 0x7A ? b - 32 : b)
+        }
+
+        upper = false
     }
 
-    var lowered: U8[] = []
-    for b in text.utf8Bytes() {
-        lowered.append(b >= 0x41 && b <= 0x5A ? b + 32 : b)
-    }
+    return .fromUtf8Lossy(built)
+}
 
-    return lowerCamel(.fromUtf8Lossy(lowered))
+/// A string literal of a name, which has nothing to escape.
+fn quoted(_ name: String) -> String {
+    return "\"\(name)\""
 }
 
 /// A string literal of the text.
@@ -314,14 +353,50 @@ fn literal(_ text: String) -> String {
             built += "\\\""
         } else if c == '\\' {
             built += "\\\\"
-        } else if c == '\n' {
-            built += "\\n"
+        } else if c.codePoint < 32 || c.codePoint == 127 {
+            built += "\\u{\(hexBytes[Int(c.codePoint)])}"
         } else {
             built += "\(c)"
         }
     }
 
     return built + "\""
+}
+
+/// A string literal of the field's name in JSON.
+fn jsonLiteral(_ field: ProtoFieldSyntax) -> String {
+    return field.hasJsonName ? literal(field.json) : quoted(field.json)
+}
+
+/// Each byte in two hexadecimal digits.
+let hexBytes: String[] = makeHexBytes()
+
+fn makeHexBytes() -> String[] {
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    var all: String[] = []
+    for high in digits {
+        for low in digits {
+            all.append(high + low)
+        }
+    }
+
+    return all
+}
+
+/// The text of a generated file, written line by line. The generator runs in
+/// the interpreter, whose steps are counted: a line is put after the others
+/// as the bytes it is, where a TextBuilder looks at each character.
+final class ProtoText {
+    var bytes: U8[] = []
+
+    fn appendLine(_ text: String = "") {
+        bytes.append(utf8: text)
+        bytes.append(10)
+    }
+
+    fn build() -> String {
+        return .fromUtf8Lossy(bytes)
+    }
 }
 
 // ---- Types found ----------------------------------------------------------------
@@ -372,6 +447,44 @@ struct ProtoType {
 
     /// The numbers its extensions may have.
     var extensionRanges: (Int, Int)[] = []
+
+    /// Whether it is an enum that takes numbers it does not name.
+    var isOpen: Bool = false
+
+    /// Where it is in `ProtoTypes.all`.
+    var index: Int = -1
+}
+
+/// Numbers, each once: those given in order, as a `.proto` file's most often
+/// are, are not looked for among the others.
+struct ProtoNumbers {
+    var sorted: Int[] = []
+
+    /// Whether the number is new, which is then among them.
+    mutating fn insert(_ number: Int) -> Bool {
+        if sorted.isEmpty || number > sorted[sorted.count - 1] {
+            sorted.append(number)
+            return true
+        }
+
+        var low = 0
+        var high = sorted.count
+        while low < high {
+            let middle = (low + high) / 2
+            if sorted[middle] < number {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        if sorted[low] == number {
+            return false
+        }
+
+        sorted.insert(number, at: low)
+        return true
+    }
 }
 
 struct ProtoTypes {
@@ -394,17 +507,16 @@ struct ProtoTypes {
 
     var all: ProtoType[] = []
 
-    /// Each message's message fields that are neither repeated nor maps:
-    /// (message, the message it holds, the field's number, whether it is
-    /// of a oneof).
-    var holds: (String, String, Int, Bool)[] = []
+    /// Where each type is in `all`, by its full name.
+    var byName: [String: Int] = [:]
 
-    /// The fields through which a message holds itself: (message, number).
-    var cyclic: (String, Int)[] = []
+    /// The messages each message holds through fields that are neither
+    /// repeated nor maps, by their places in `all`.
+    var holds: Int[][] = []
 
-    /// The members of oneofs that hold the message they are in: (message,
-    /// number), each an indirect case of its union.
-    var cyclicOneofs: (String, Int)[] = []
+    /// The ring of messages each is in, which hold one another: a number
+    /// that those of one ring share.
+    var rings: Int[] = []
 
     /// The full names declared, and the numbers of extensions: each once.
     var declared: [String: Bool] = [:]
@@ -488,8 +600,8 @@ struct ProtoTypes {
 
     /// A generated file of the declarations: its imports, the aliases of
     /// what the types hide, their names' ending, and them.
-    fn file(_ imports: String[], _ declarations: TextBuilder, _ ending: String = "") -> String {
-        let t = TextBuilder()
+    fn file(_ imports: String[], _ declarations: ProtoText, _ ending: String = "") -> String {
+        let t = ProtoText()
         for name in imports {
             t.appendLine("import \(name)")
         }
@@ -523,7 +635,7 @@ struct ProtoTypes {
         generated[message.sable] = true
         // What the generated message has of its own, and the library's
         // functions it calls.
-        var names = FreeNames(["debugDescription", "init", "protoDescriptor", "protoRegistry", "protoRemovingField", "protoZigZag", "unknownFields"])
+        var names = FreeNames(["debugDescription", "init", "protoDescriptor", "protoMembers", "protoRegistry", "protoRemovingField", "protoZigZag", "unknownFields"])
         for i in 0..<message.messages.count {
             name(&message.messages[i], message.sablePath, &names)
         }
@@ -566,9 +678,10 @@ struct ProtoTypes {
         enumeration.sable = around.take(enumeration.name)
         enumeration.sablePath = outer.isEmpty ? escaped(enumeration.sable) : outer + "." + escaped(enumeration.sable)
         generated[enumeration.sable] = true
-        var names = FreeNames(["Self", "debugDescription", "hash", "init", "name", "protoDescriptor", "rawValue", "self"])
+        var names = FreeNames(["Self", "debugDescription", "hash", "init", "name", "protoDescriptor", "protoMembers", "rawValue", "self"])
+        let prefix = enumValuePrefix(enumeration.name)
         for i in 0..<enumeration.values.count {
-            enumeration.values[i].property = escaped(names.take(enumValueName(enumeration.values[i].name, enumeration.name)))
+            enumeration.values[i].property = escaped(names.take(enumValueName(enumeration.values[i].name, prefix)))
         }
     }
 
@@ -651,6 +764,23 @@ struct ProtoTypes {
         }
     }
 
+    mutating fn add(_ type: ProtoType) {
+        var added = type
+        added.index = all.count
+        if byName.insert(all.count, forKey: type.fullName) {
+            all.append(added)
+            holds.append([])
+        }
+    }
+
+    fn type(_ fullName: String) -> ProtoType? {
+        guard let index = byName[fullName] else {
+            return none
+        }
+
+        return all[index]
+    }
+
     mutating fn collect(_ file: ProtoFileSyntax) {
         for message in file.messages {
             collect(message, file.isLibrary)
@@ -658,20 +788,20 @@ struct ProtoTypes {
 
         for enumeration in file.enums {
             let sable = file.isLibrary ? protoLibraryType(enumeration.fullName) : root + "." + enumeration.sablePath
-            all.append(ProtoType(fullName: enumeration.fullName, sable: sable, isEnum: true))
+            add(ProtoType(fullName: enumeration.fullName, sable: sable, isEnum: true, isOpen: enumeration.isOpen))
         }
     }
 
     mutating fn collect(_ message: ProtoMessageSyntax, _ isLibrary: Bool) {
         let sable = isLibrary ? protoLibraryType(message.fullName) : root + "." + message.sablePath
-        all.append(ProtoType(fullName: message.fullName, sable: sable, isEnum: false, extensionRanges: message.extensionRanges))
+        add(ProtoType(fullName: message.fullName, sable: sable, isEnum: false, extensionRanges: message.extensionRanges))
         for inner in message.messages {
             collect(inner, isLibrary)
         }
 
         for enumeration in message.enums {
             let inner = isLibrary ? protoLibraryType(enumeration.fullName) : root + "." + enumeration.sablePath
-            all.append(ProtoType(fullName: enumeration.fullName, sable: inner, isEnum: true))
+            add(ProtoType(fullName: enumeration.fullName, sable: inner, isEnum: true, isOpen: enumeration.isOpen))
         }
     }
 
@@ -680,13 +810,13 @@ struct ProtoTypes {
     fn find(_ name: String, in scope: String) -> ProtoType? {
         if name.hasPrefix(".") {
             let bare = String.fromUtf8Lossy(name.utf8Bytes()[1...])
-            return all.first(where: { $0.fullName == bare })
+            return type(bare)
         }
 
         var outer = scope
         while true {
             let candidate = outer.isEmpty ? name : outer + "." + name
-            if let found = all.first(where: { $0.fullName == candidate }) {
+            if let found = type(candidate) {
                 return found
             }
 
@@ -727,6 +857,12 @@ struct ProtoTypes {
             }
 
             file.extensions[i].extendeeFull = extendee.fullName
+            checkFeatures(file.extensions[i].field, true, file, &problems)
+            if file.syntax == "proto3" && !(extendee.fullName.hasPrefix("google.protobuf.") && extendee.fullName.hasSuffix("Options")) {
+                problems.append("\(file.path):\(line): a file of proto3 extends the options of google/protobuf/descriptor.proto alone, not '\(extendee.fullName)'")
+                continue
+            }
+
             if extendee.sable.isEmpty {
                 // A custom option: what it says is not generated.
                 continue
@@ -774,15 +910,15 @@ struct ProtoTypes {
     }
 
     mutating fn resolve(_ message: inout ProtoMessageSyntax, _ file: ProtoFileSyntax, _ problems: inout String[]) {
-        var numbers: Int[] = []
+        var numbers = ProtoNumbers()
+        let holder = byName[message.fullName]!
         var jsonNames: [String: Int] = [:]
         for i in 0..<message.fields.count {
             let field = message.fields[i]
-            if numbers.contains(field.number) {
+            if !numbers.insert(field.number) {
                 problems.append("\(file.path):\(field.line): the number \(field.number) is given to two fields of '\(message.name)'")
             }
 
-            numbers.append(field.number)
             if field.number < 1 || field.number > 536870911 || (field.number >= 19000 && field.number <= 19999) {
                 problems.append("\(file.path):\(field.line): \(field.number) is not a field's number")
             }
@@ -813,8 +949,9 @@ struct ProtoTypes {
             }
 
             let resolved = message.fields[i]
+            checkFeatures(resolved, false, file, &problems)
             if resolved.kind == "message" && !field.isMap && field.label != "repeated" {
-                holds.append((message.fullName, resolved.fullType, field.number, !field.oneof.isEmpty))
+                holds[holder].append(resolved.typeIndex)
             }
         }
 
@@ -835,7 +972,7 @@ struct ProtoTypes {
 
     /// What protoc refuses of an enum's values.
     fn check(_ enumeration: ProtoEnumSyntax, _ file: ProtoFileSyntax, _ problems: inout String[]) {
-        var numbers: Int[] = []
+        var numbers = ProtoNumbers()
         for value in enumeration.values {
             if value.number < -2147483648 || value.number > 2147483647 {
                 problems.append("\(file.path):\(value.line): \(value.number) is not an enum value's number")
@@ -849,15 +986,59 @@ struct ProtoTypes {
                 problems.append("\(file.path):\(value.line): the name '\(value.name)' is reserved in '\(enumeration.name)'")
             }
 
-            if numbers.contains(value.number) && !enumeration.allowsAlias {
+            if !numbers.insert(value.number) && !enumeration.allowsAlias {
                 problems.append("\(file.path):\(value.line): the number \(value.number) is given to two values of '\(enumeration.name)', which has no 'option allow_alias = true;'")
             }
-
-            numbers.append(value.number)
         }
 
-        if enumeration.isOpen && numbers[0] != 0 {
-            problems.append("\(file.path):\(enumeration.values[0].line): the first value of '\(enumeration.name)' is \(numbers[0]), and that of an open enum is 0")
+        if let allows = enumeration.given.flag("allow_alias") {
+            if !allows {
+                problems.append("\(file.path):\(enumeration.line): 'allow_alias = false' of '\(enumeration.name)' says nothing")
+            } else if numbers.sorted.count == enumeration.values.count {
+                problems.append("\(file.path):\(enumeration.line): '\(enumeration.name)' says 'allow_alias', and no two of its values have one number")
+            }
+        }
+
+        if enumeration.isOpen && enumeration.values[0].number != 0 {
+            problems.append("\(file.path):\(enumeration.values[0].line): the first value of '\(enumeration.name)' is \(enumeration.values[0].number), and that of an open enum is 0")
+        }
+    }
+
+    /// What protoc refuses of the field's features and `packed`, now that
+    /// its type is known.
+    fn checkFeatures(_ field: ProtoFieldSyntax, _ isExtension: Bool, _ file: ProtoFileSyntax, _ problems: inout String[]) {
+        let isRepeated = field.label == "repeated"
+        let isPackable = isRepeated && !field.isMap && field.kind != "message" && field.type != "string" && field.type != "bytes"
+        var wrong: String? = none
+        if file.syntax == "proto3" && field.kind == "enum" && !all[field.typeIndex].isOpen {
+            wrong = "'\(field.fullType)' is a closed enum, which a field of proto3 is not of"
+        } else if field.packedGiven == true && !isPackable {
+            wrong = "'packed' is an option of repeated numbers, bools and enums"
+        } else if file.syntax == "editions" {
+            let presence = field.given.feature(1)
+            if presence != none && !field.oneof.isEmpty {
+                wrong = "a field of a oneof has presence, and gives no 'field_presence'"
+            } else if presence != none && isRepeated {
+                wrong = "a repeated field or a map has no presence, and gives no 'field_presence'"
+            } else if presence != none && isExtension {
+                wrong = presence == 3 ? "an extension is not required" : "an extension has presence, and gives no 'field_presence'"
+            } else if presence == 2 && field.kind == "message" {
+                wrong = "a field of a message has presence, which is not IMPLICIT"
+            } else if field.presence == "implicit" && field.kind == "enum" && (!isRepeated || field.isMap) && !all[field.typeIndex].isOpen {
+                wrong = "a field without presence is of an open enum, and '\(field.fullType)' is closed"
+            } else if field.given.feature(3) != none && !isRepeated {
+                wrong = "'repeated_field_encoding' is a feature of repeated fields"
+            } else if field.given.feature(3) == 1 && !isPackable {
+                wrong = "'PACKED' is an encoding of repeated numbers, bools and enums"
+            } else if field.given.feature(4) != none && field.type != "string" && field.keyType != "string" && field.valueType != "string" {
+                wrong = "'utf8_validation' is a feature of strings"
+            } else if field.given.feature(5) != none && (field.kind != "message" || field.isMap) {
+                wrong = "'message_encoding' is a feature of fields of messages"
+            }
+        }
+
+        if let wrong = wrong {
+            problems.append("\(file.path):\(field.line): '\(field.name)': \(wrong)")
         }
     }
 
@@ -889,6 +1070,7 @@ struct ProtoTypes {
 
         field.kind = found.isEnum ? "enum" : "message"
         field.fullType = found.fullName
+        field.typeIndex = found.index
         field.sableType = found.sable
         if found.isEnum || isMap {
             field.delimited = false
@@ -897,43 +1079,68 @@ struct ProtoTypes {
         return true
     }
 
-    /// Whether the message holds the other through fields that are
-    /// neither repeated nor maps.
-    fn reaches(_ from: String, _ target: String) -> Bool {
-        var seen = [from]
-        var frontier = [from]
-        while !frontier.isEmpty {
-            let at = frontier.removeLast()
-            for (holder, held, _, _) in holds {
-                if holder == at {
-                    if held == target {
-                        return true
+    /// The messages that hold themselves, through others or not, found in
+    /// one pass: the strongly connected components of who holds whom
+    /// (Tarjan's), with a stack of its own, as a chain may be long.
+    mutating fn findRings() {
+        rings = Int[](repeating: -1, count: all.count)
+        // The order each is come to in, from 1; the first of those it
+        // reaches that are still open; which of its messages is next.
+        var order = Int[](repeating: 0, count: all.count)
+        var low = order
+        var next = order
+        var open: Int[] = []
+        var path: Int[] = []
+        var count = 0
+        for start in 0..<all.count {
+            if order[start] != 0 {
+                continue
+            }
+
+            path.append(start)
+            while !path.isEmpty {
+                let at = path[path.count - 1]
+                if order[at] == 0 {
+                    count += 1
+                    order[at] = count
+                    low[at] = count
+                    open.append(at)
+                }
+
+                if next[at] < holds[at].count {
+                    let held = holds[at][next[at]]
+                    if order[held] == 0 {
+                        path.append(held)
+                        continue
                     }
 
-                    if !seen.contains(held) {
-                        seen.append(held)
-                        frontier.append(held)
+                    // Come to before, or gone through and back here.
+                    next[at] += 1
+                    if rings[held] < 0 {
+                        low[at] = low[at].min(low[held])
+                    }
+
+                    continue
+                }
+
+                path.removeLast()
+                if low[at] == order[at] {
+                    // Itself and those after it that are open are a ring.
+                    while true {
+                        let member = open.removeLast()
+                        rings[member] = at
+                        if member == at {
+                            break
+                        }
                     }
                 }
             }
         }
-
-        return false
     }
 
-    /// The fields through which a message holds itself, each kept in an
-    /// array (a oneof's in an indirect union), so that no struct holds
-    /// itself.
-    mutating fn checkCycles(_ problems: inout String[]) {
-        for (holder, held, number, inOneof) in holds {
-            if held == holder || reaches(held, holder) {
-                if !inOneof {
-                    cyclic.append((holder, number))
-                }
-            }
-        }
-    }
-
+    /// The fields through which a message holds itself, whose ends are of
+    /// one ring: each is kept in an array (a oneof's in an indirect case),
+    /// so that no struct holds itself.
     mutating fn markBoxed(_ file: inout ProtoFileSyntax) {
         for i in 0..<file.messages.count {
             markBoxed(&file.messages[i])
@@ -941,17 +1148,18 @@ struct ProtoTypes {
     }
 
     mutating fn markBoxed(_ message: inout ProtoMessageSyntax) {
+        let ring = rings[byName[message.fullName]!]
         for i in 0..<message.fields.count {
             let field = message.fields[i]
-            for (holder, number) in cyclic {
-                if holder == message.fullName && number == field.number {
-                    message.fields[i].boxed = true
-                    message.fields[i].box = scopes[message.fullName]!.take(field.camel + "Box")
-                }
+            if field.kind != "message" || field.isMap || field.label == "repeated" || rings[field.typeIndex] != ring {
+                continue
             }
 
-            if !field.oneof.isEmpty && field.kind == "message" && (field.fullType == message.fullName || reaches(field.fullType, message.fullName)) {
-                cyclicOneofs.append((message.fullName, field.number))
+            if field.oneof.isEmpty {
+                message.fields[i].boxed = true
+                message.fields[i].box = scopes[message.fullName]!.take(field.camel + "Box")
+            } else {
+                message.fields[i].isIndirect = true
             }
         }
 
@@ -964,7 +1172,7 @@ struct ProtoTypes {
 // ---- The messages' file ---------------------------------------------------------
 
 fn messagesFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String) -> String {
-    let t = TextBuilder()
+    let t = ProtoText()
     t.appendLine()
     t.appendLine("extension \(types.namespace) {")
     var first = true
@@ -1040,7 +1248,7 @@ fn messagesFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: Strin
     return types.file(["Sable.Serialize.Protobuf"], t)
 }
 
-fn writeRegistrations(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ namespace: String) {
+fn writeRegistrations(_ t: ProtoText, _ message: ProtoMessageSyntax, _ namespace: String) {
     t.appendLine("        registry.add(\(namespace).\(message.sablePath).protoDescriptor)")
     for field in message.fields {
         if field.isMap {
@@ -1072,10 +1280,10 @@ fn mapEntryDescriptor(_ message: ProtoMessageSyntax, _ field: ProtoFieldSyntax) 
     if let s = scalar(field.valueType) {
         value += ".\(s.fieldType))"
     } else {
-        value += (field.kind == "enum" ? ".Enum" : ".Message") + ", typeName: \(literal(field.fullType)))"
+        value += (field.kind == "enum" ? ".Enum" : ".Message") + ", typeName: \(quoted(field.fullType)))"
     }
 
-    return "ProtoMessageDescriptor(\(literal(mapEntryName(message, field))), fields: [ProtoField(number: 1, name: \"key\", type: .\(key.fieldType)), \(value)], isMapEntry: true)"
+    return "ProtoMessageDescriptor(\(quoted(mapEntryName(message, field))), fields: [ProtoField(number: 1, name: \"key\", type: .\(key.fieldType)), \(value)], isMapEntry: true)"
 }
 
 /// The Sable type of a single value of the field (a map's value's).
@@ -1107,7 +1315,7 @@ fn isPacked(_ field: ProtoFieldSyntax) -> Bool {
     return field.packedWanted
 }
 
-fn writeMessage(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ indent: String, _ access: String, _ types: ProtoTypes) {
+fn writeMessage(_ t: ProtoText, _ message: ProtoMessageSyntax, _ indent: String, _ access: String, _ types: ProtoTypes) {
     let i = indent
     let namespace = types.root
     let sable = types.declared(message.sable)
@@ -1144,12 +1352,7 @@ fn writeMessage(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ indent: Strin
     t.appendLine()
     t.appendLine("\(i)    \(access)init() { }")
     t.appendLine()
-    t.appendLine("\(i)    \(access)static var protoDescriptor: ProtoMessageDescriptor => ProtoMessageDescriptor(\(literal(message.fullName)), fields: [")
-    for field in message.fields {
-        t.appendLine("\(i)        \(fieldDescriptor(message, field)),")
-    }
-
-    t.appendLine("\(i)    ])")
+    writeDescriptor(t, i, access, "ProtoMessageDescriptor", quoted(message.fullName), "fields", "ProtoField", message.fields.map { fieldDescriptor(message, $0) })
     t.appendLine()
     t.appendLine("\(i)    \(access)static var protoRegistry: ProtoRegistry => \(namespace).protoRegistry()")
     t.appendLine()
@@ -1175,13 +1378,7 @@ fn writeMessage(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ indent: Strin
         t.appendLine("\(i)    \(access)union \(types.declared(oneof.sable)): Sendable {")
         for field in message.fields {
             if field.oneof == oneof.name {
-                var indirect = ""
-                for (holder, number) in types.cyclicOneofs {
-                    if holder == message.fullName && number == field.number {
-                        indirect = "@indirect "
-                    }
-                }
-
+                let indirect = field.isIndirect ? "@indirect " : ""
                 t.appendLine("\(i)        \(indirect)\(types.declared(field.caseName))(\(valueType(field)))")
             }
         }
@@ -1235,13 +1432,13 @@ fn propertyZero(_ field: ProtoFieldSyntax) -> String {
 }
 
 fn fieldDescriptor(_ message: ProtoMessageSyntax, _ field: ProtoFieldSyntax) -> String {
-    var text = "ProtoField(number: \(field.number), name: \(literal(field.name)), type: "
+    var text = "ProtoField(number: \(field.number), name: \(quoted(field.name)), type: "
     if field.isMap {
-        text += ".Message, typeName: \(literal(mapEntryName(message, field))), isRepeated: true"
+        text += ".Message, typeName: \(quoted(mapEntryName(message, field))), isRepeated: true"
     } else if let s = scalar(field.type) {
         text += ".\(s.fieldType)"
     } else {
-        text += (field.kind == "enum" ? ".Enum" : field.delimited ? ".Group" : ".Message") + ", typeName: \(literal(field.fullType))"
+        text += (field.kind == "enum" ? ".Enum" : field.delimited ? ".Group" : ".Message") + ", typeName: \(quoted(field.fullType))"
     }
 
     if field.label == "repeated" && !field.isMap {
@@ -1257,11 +1454,11 @@ fn fieldDescriptor(_ message: ProtoMessageSyntax, _ field: ProtoFieldSyntax) -> 
     }
 
     if !field.oneof.isEmpty {
-        text += ", oneof: \(literal(field.oneof))"
+        text += ", oneof: \(quoted(field.oneof))"
     }
 
     if field.hasJsonName {
-        text += ", json: \(literal(field.json))"
+        text += ", json: \(jsonLiteral(field))"
     }
 
     return text + ")"
@@ -1340,7 +1537,7 @@ fn valueSize(_ field: ProtoFieldSyntax, _ v: String) -> String {
     return "ProtoWriter.lengthDelimitedSize(\(v).serializedSize())"
 }
 
-fn writeSize(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
+fn writeSize(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
     t.appendLine("\(i)\(access)fn serializedSize() -> Int {")
     t.appendLine("\(i)    var size = unknownFields.count")
     var doneOneofs: String[] = []
@@ -1423,7 +1620,7 @@ fn isSet(_ field: ProtoFieldSyntax, _ name: String) -> String {
     return "\(name).rawValue != 0"
 }
 
-fn writeSerialize(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
+fn writeSerialize(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
     t.appendLine("\(i)\(access)fn serialize(into writer: inout ProtoWriter) {")
     var fields = message.fields
     fields.sort(by: { $0.number < $1.number })
@@ -1531,7 +1728,7 @@ fn mergeValue(_ field: ProtoFieldSyntax, _ reader: String, into value: String = 
     return field.delimited ? "try \(value).merge(group: &\(reader))" : "try \(value).merge(field: &\(reader))"
 }
 
-fn writeMerge(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
+fn writeMerge(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
     t.appendLine("\(i)\(access)mutating fn merge(from reader: inout ProtoReader) throws(ProtoError) {")
     t.appendLine("\(i)    while true {")
     t.appendLine("\(i)        let start = reader.offset")
@@ -1679,13 +1876,13 @@ fn jsonWrite(_ field: ProtoFieldSyntax, _ v: String) -> String {
     return "try json.message(\(v))"
 }
 
-fn writeJsonWriting(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
+fn writeJsonWriting(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
     t.appendLine("\(i)\(access)fn writeJson(into json: inout ProtoJsonOut) throws(ProtoError) {")
     t.appendLine("\(i)    json.beginObject()")
     var doneOneofs: String[] = []
     for field in message.fields {
         let name = "self." + field.property
-        let key = "json.key(\(literal(field.json)), \(literal(field.name)))"
+        let key = "json.key(\(jsonLiteral(field)), \(quoted(field.name)))"
         if !field.oneof.isEmpty {
             if doneOneofs.contains(field.oneof) {
                 continue
@@ -1696,7 +1893,7 @@ fn writeJsonWriting(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String
             t.appendLine("\(i)        match set {")
             for member in message.fields {
                 if member.oneof == field.oneof {
-                    let memberKey = "json.key(\(literal(member.json)), \(literal(member.name)))"
+                    let memberKey = "json.key(\(jsonLiteral(member)), \(quoted(member.name)))"
                     t.appendLine("\(i)            case .\(member.caseName)(let v) => {")
                     t.appendLine("\(i)                \(memberKey)")
                     t.appendLine("\(i)                \(jsonWrite(member, "v"))")
@@ -1786,7 +1983,7 @@ fn jsonMapKey(_ field: ProtoFieldSyntax) -> String {
 
 /// The statements that read the field's one value into `value`, declared
 /// by them.
-fn jsonReadInto(_ t: TextBuilder, _ field: ProtoFieldSyntax, _ j: String, _ start: String, _ use: String) {
+fn jsonReadInto(_ t: ProtoText, _ field: ProtoFieldSyntax, _ j: String, _ start: String, _ use: String) {
     if field.kind == "message" {
         t.appendLine("\(j)var value = \(start)")
         t.appendLine("\(j)try input.message(into: &value)")
@@ -1809,7 +2006,7 @@ fn bitsName(_ name: String, _ word: Int) -> String {
     return word == 0 ? name : "\(name)\(word)"
 }
 
-fn writeJsonReading(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
+fn writeJsonReading(_ t: ProtoText, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
     t.appendLine("\(i)\(access)mutating fn mergeJson(from input: inout ProtoJsonIn) throws(ProtoError) {")
     t.appendLine("\(i)    try input.beginObject()")
     // A bit for each field given, and for each oneof one of whose fields
@@ -1832,9 +2029,9 @@ fn writeJsonReading(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String
         let bit = index
         index += 1
         let name = "self." + field.property
-        var test = "key == \(literal(field.json))"
+        var test = "key == \(jsonLiteral(field))"
         if field.json != field.name {
-            test += " || key == \(literal(field.name))"
+            test += " || key == \(quoted(field.name))"
         }
 
         t.appendLine("\(j)\(keyword) \(test) {")
@@ -1924,10 +2121,10 @@ fn writeJsonReading(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String
     }
 
     if message.fields.isEmpty {
-        t.appendLine("\(j)try input.unknown(key, of: \(literal(message.fullName)))")
+        t.appendLine("\(j)try input.unknown(key, of: \(quoted(message.fullName)))")
     } else {
         t.appendLine("\(j)} else {")
-        t.appendLine("\(j)    try input.unknown(key, of: \(literal(message.fullName)))")
+        t.appendLine("\(j)    try input.unknown(key, of: \(quoted(message.fullName)))")
         t.appendLine("\(j)}")
     }
 
@@ -1937,7 +2134,43 @@ fn writeJsonReading(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String
     t.appendLine("\(i)}")
 }
 
-fn writeEnum(_ t: TextBuilder, _ enumeration: ProtoEnumSyntax, _ i: String, _ access: String, _ types: ProtoTypes) {
+/// The descriptor of a message or an enum, of its fields or its values: a
+/// long array is put together a hundred at a time, as the binder's budget is
+/// a statement's (S3038).
+fn writeDescriptor(
+    _ t: ProtoText, _ i: String, _ access: String, _ type: String, _ name: String, _ label: String, _ member: String, _ members: String[]
+) {
+    let head = "\(i)    \(access)static let protoDescriptor: \(type) = \(type)(\(name), \(label): "
+    if members.count <= 200 {
+        t.appendLine(head + "[")
+        for text in members {
+            t.appendLine("\(i)        \(text),")
+        }
+
+        t.appendLine("\(i)    ])")
+        return
+    }
+
+    t.appendLine(head + "protoMembers())")
+    t.appendLine()
+    t.appendLine("\(i)    private static fn protoMembers() -> \(member)[] {")
+    t.appendLine("\(i)        var all: \(member)[] = []")
+    for k in 0..<members.count {
+        if k % 100 == 0 {
+            t.appendLine("\(i)        all.append(contentsOf: [")
+        }
+
+        t.appendLine("\(i)            \(members[k]),")
+        if k % 100 == 99 || k == members.count - 1 {
+            t.appendLine("\(i)        ])")
+        }
+    }
+
+    t.appendLine("\(i)        return all")
+    t.appendLine("\(i)    }")
+}
+
+fn writeEnum(_ t: ProtoText, _ enumeration: ProtoEnumSyntax, _ i: String, _ access: String, _ types: ProtoTypes) {
     let short = types.declared(enumeration.sable)
     let sable = types.root + "." + enumeration.sablePath
     let first = enumeration.values[0].number
@@ -1964,12 +2197,8 @@ fn writeEnum(_ t: TextBuilder, _ enumeration: ProtoEnumSyntax, _ i: String, _ ac
     t.appendLine("\(i)    /// The name the `.proto` file gives the value, if it gives one.")
     t.appendLine("\(i)    \(access)var name: String? => \(sable).protoDescriptor.name(of: Int(rawValue))")
     t.appendLine()
-    t.appendLine("\(i)    \(access)static var protoDescriptor: ProtoEnumDescriptor => ProtoEnumDescriptor(\(literal(enumeration.fullName)), values: [")
-    for value in enumeration.values {
-        t.appendLine("\(i)        ProtoEnumValue(name: \(literal(value.name)), number: \(value.number)),")
-    }
-
-    t.appendLine("\(i)    ])")
+    let values = enumeration.values.map { "ProtoEnumValue(name: \(quoted($0.name)), number: \($0.number))" }
+    writeDescriptor(t, i, access, "ProtoEnumDescriptor", quoted(enumeration.fullName), "values", "ProtoEnumValue", values)
     t.appendLine("\(i)}")
 }
 
@@ -1977,7 +2206,7 @@ fn writeEnum(_ t: TextBuilder, _ enumeration: ProtoEnumSyntax, _ i: String, _ ac
 
 /// The property of an extension's field: what the extended message's
 /// unknown fields hold of its number, read and written there.
-fn writeExtension(_ t: TextBuilder, _ ext: ProtoExtensionSyntax, _ access: String, _ types: ProtoTypes) {
+fn writeExtension(_ t: ProtoText, _ ext: ProtoExtensionSyntax, _ access: String, _ types: ProtoTypes) {
     let field = ext.field
     let n = field.number
     let repeated = field.label == "repeated"
@@ -2066,7 +2295,7 @@ fn writeExtension(_ t: TextBuilder, _ ext: ProtoExtensionSyntax, _ access: Strin
 // ---- Services --------------------------------------------------------------------
 
 fn clientFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String) -> String {
-    let t = TextBuilder()
+    let t = ProtoText()
     for file in files {
         for service in file.services {
             t.appendLine()
@@ -2083,7 +2312,7 @@ fn clientFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String)
             t.appendLine("            self.options = options")
             t.appendLine("        }")
             for method in service.methods {
-                let path = literal("/\(service.fullName)/\(method.name)")
+                let path = quoted("/\(service.fullName)/\(method.name)")
                 let q = method.inputSable
                 let r = method.outputSable
                 let name = method.function
@@ -2114,7 +2343,7 @@ fn clientFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String)
 }
 
 fn serverFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String) -> String {
-    let t = TextBuilder()
+    let t = ProtoText()
     for file in files {
         for service in file.services {
             let protocolName = service.server
@@ -2140,7 +2369,7 @@ fn serverFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String)
             t.appendLine("}")
             t.appendLine()
             t.appendLine("extension \(protocolName) {")
-            t.appendLine("    \(access)static var grpcServiceName: String => \(literal(service.fullName))")
+            t.appendLine("    \(access)static var grpcServiceName: String => \(quoted(service.fullName))")
             t.appendLine()
             t.appendLine("    \(access)fn grpcFiles() -> ProtoFileDescriptor[] {")
             t.appendLine("        return \(types.namespace).protoFiles()")
@@ -2151,7 +2380,7 @@ fn serverFile(_ files: ProtoFileSyntax[], _ types: ProtoTypes, _ access: String)
             t.appendLine("        unsafe {")
             t.appendLine("            return [")
             for method in service.methods {
-                let path = literal("/\(service.fullName)/\(method.name)")
+                let path = quoted("/\(service.fullName)/\(method.name)")
                 let q = method.inputSable
                 let r = method.outputSable
                 let name = method.function
@@ -2230,7 +2459,35 @@ fn descriptorType(_ name: String) -> Int {
     }
 }
 
-/// The file as protoc describes it: a FileDescriptorProto.
+/// What an options message has: the options given that are true or false, by
+/// their numbers in it, with a field's `packed`, and the features, of the
+/// field `number`: empty where it has only those protoc keeps in the source,
+/// the style and the visibility.
+fn optionsProto(_ given: ProtoGiven, _ flags: (Int, String)[], _ number: Int, _ packed: Bool? = none) -> U8[] {
+    var o = DescriptorBytes()
+    for (field, name) in flags {
+        if let value = name == "packed" ? packed : given.flag(name) {
+            o.int(field, value ? 1 : 0)
+        }
+    }
+
+    if !given.features.isEmpty {
+        var features = DescriptorBytes()
+        for feature in 1...6 {
+            if let value = given.feature(feature) {
+                features.int(feature, value)
+            }
+        }
+
+        o.message(number, features.bytes)
+    }
+
+    return o.bytes
+}
+
+/// The file as protoc describes it, a FileDescriptorProto, without the
+/// options that are passed over. Each message's fields are written by their
+/// numbers, as protobuf writes them.
 fn fileDescriptor(_ file: ProtoFileSyntax) -> U8[] {
     var d = DescriptorBytes()
     d.string(1, file.name)
@@ -2238,8 +2495,9 @@ fn fileDescriptor(_ file: ProtoFileSyntax) -> U8[] {
         d.string(2, file.protoPackage)
     }
 
-    for imported in file.imports {
-        d.string(3, imported)
+    let imports = file.imports.filter { $0.kind != "option" }
+    for imported in imports {
+        d.string(3, imported.name)
     }
 
     for message in file.messages {
@@ -2258,6 +2516,10 @@ fn fileDescriptor(_ file: ProtoFileSyntax) -> U8[] {
             m.string(1, method.name)
             m.string(2, "." + method.inputFull)
             m.string(3, "." + method.outputFull)
+            if method.hasOptions {
+                m.message(4, optionsProto(method.given, [(33, "deprecated")], 35))
+            }
+
             if method.clientStreaming {
                 m.int(5, 1)
             }
@@ -2269,6 +2531,11 @@ fn fileDescriptor(_ file: ProtoFileSyntax) -> U8[] {
             s.message(2, m.bytes)
         }
 
+        let options = optionsProto(service.given, [(33, "deprecated")], 34)
+        if !options.isEmpty {
+            s.message(3, options)
+        }
+
         d.message(6, s.bytes)
     }
 
@@ -2278,11 +2545,30 @@ fn fileDescriptor(_ file: ProtoFileSyntax) -> U8[] {
         }
     }
 
+    let options = optionsProto(file.given, [(23, "deprecated")], 50)
+    if !options.isEmpty {
+        d.message(8, options)
+    }
+
+    for (field, kind) in [(10, "public"), (11, "weak")] {
+        for i in 0..<imports.count {
+            if imports[i].kind == kind {
+                d.int(field, i)
+            }
+        }
+    }
+
     if file.syntax == "proto3" {
         d.string(12, "proto3")
     } else if file.syntax == "editions" {
         d.string(12, "editions")
         d.int(14, file.edition == "2023" ? 1000 : 1001)
+    }
+
+    for imported in file.imports {
+        if imported.kind == "option" {
+            d.string(15, imported.name)
+        }
     }
 
     return d.bytes
@@ -2310,28 +2596,16 @@ fn messageDescriptor(_ message: ProtoMessageSyntax, _ file: ProtoFileSyntax) -> 
         d.message(2, fieldDescriptorProto(field, message, file, "", index))
     }
 
-    for inner in message.messages {
-        d.message(3, messageDescriptor(inner, file))
-    }
+    // A map's entries are a message, where the map is among the others.
+    for i in 0...message.messages.count {
+        for field in message.fields {
+            if field.isMap && field.messagesBefore == i {
+                d.message(3, entryDescriptor(field, file))
+            }
+        }
 
-    for field in message.fields {
-        if field.isMap {
-            var entry = DescriptorBytes()
-            entry.string(1, mapEntryName(field))
-            var key = ProtoFieldSyntax(name: "key", number: 1, label: "", type: field.keyType)
-            key.presence = "explicit"
-            key.json = "key"
-            var value = ProtoFieldSyntax(name: "value", number: 2, label: "", type: field.valueType)
-            value.presence = "explicit"
-            value.json = "value"
-            value.kind = field.kind
-            value.fullType = field.fullType
-            entry.message(2, fieldDescriptorProto(key, none, file, "", -1))
-            entry.message(2, fieldDescriptorProto(value, none, file, "", -1))
-            var options = DescriptorBytes()
-            options.int(7, 1)
-            entry.message(7, options.bytes)
-            d.message(3, entry.bytes)
+        if i < message.messages.count {
+            d.message(3, messageDescriptor(message.messages[i], file))
         }
     }
 
@@ -2339,10 +2613,17 @@ fn messageDescriptor(_ message: ProtoMessageSyntax, _ file: ProtoFileSyntax) -> 
         d.message(4, enumDescriptor(enumeration))
     }
 
-    for (first, last) in message.extensionRanges {
+    for i in 0..<message.extensionRanges.count {
+        let (first, last) = message.extensionRanges[i]
+        let given = message.extensionOptions[i]
         var range = DescriptorBytes()
         range.int(1, first)
         range.int(2, last + 1)
+        let options = optionsProto(given, [], 50)
+        if !options.isEmpty {
+            range.message(3, options)
+        }
+
         d.message(5, range.bytes)
     }
 
@@ -2352,9 +2633,19 @@ fn messageDescriptor(_ message: ProtoMessageSyntax, _ file: ProtoFileSyntax) -> 
         }
     }
 
+    let options = optionsProto(message.given, [(3, "deprecated"), (11, "deprecated_legacy_json_field_conflicts")], 12)
+    if !options.isEmpty {
+        d.message(7, options)
+    }
+
     for oneof in message.oneofs {
         var o = DescriptorBytes()
         o.string(1, oneof.name)
+        let own = optionsProto(oneof.given, [], 1)
+        if !own.isEmpty {
+            o.message(2, own)
+        }
+
         d.message(8, o.bytes)
     }
 
@@ -2364,7 +2655,41 @@ fn messageDescriptor(_ message: ProtoMessageSyntax, _ file: ProtoFileSyntax) -> 
         d.message(8, o.bytes)
     }
 
+    // The end is after the last, which an enum's is.
+    for (first, last) in message.reserved.ranges {
+        var range = DescriptorBytes()
+        range.int(1, first)
+        range.int(2, last + 1)
+        d.message(9, range.bytes)
+    }
+
+    for name in message.reserved.names {
+        d.string(10, name)
+    }
+
+    if message.visibility != 0 {
+        d.int(11, message.visibility)
+    }
+
     return d.bytes
+}
+
+/// The message of a map's entries.
+fn entryDescriptor(_ field: ProtoFieldSyntax, _ file: ProtoFileSyntax) -> U8[] {
+    var entry = DescriptorBytes()
+    entry.string(1, mapEntryName(field))
+    var key = ProtoFieldSyntax(name: "key", number: 1, label: "", type: field.keyType)
+    key.json = "key"
+    var value = ProtoFieldSyntax(name: "value", number: 2, label: "", type: field.valueType)
+    value.json = "value"
+    value.kind = field.kind
+    value.fullType = field.fullType
+    entry.message(2, fieldDescriptorProto(key, none, file, "", -1))
+    entry.message(2, fieldDescriptorProto(value, none, file, "", -1))
+    var options = DescriptorBytes()
+    options.int(7, 1)
+    entry.message(7, options.bytes)
+    return entry.bytes
 }
 
 /// A field as protoc describes it: a FieldDescriptorProto, of an extension
@@ -2393,40 +2718,16 @@ fn fieldDescriptorProto(_ field: ProtoFieldSyntax, _ message: ProtoMessageSyntax
         d.int(5, descriptorType(field.type))
     }
 
+    let options = optionsProto(field.given, [(2, "packed"), (3, "deprecated")], 21, field.packedGiven)
+    if !options.isEmpty {
+        d.message(8, options)
+    }
+
     if oneof >= 0 {
         d.int(9, oneof)
     }
 
     d.string(10, field.json)
-    var options = DescriptorBytes()
-    let packable = field.label == "repeated" && !isMap && field.kind != "message" && (field.kind == "enum" || descriptorType(field.type) != 9 && descriptorType(field.type) != 12)
-    if file.syntax == "editions" {
-        var features = DescriptorBytes()
-        if field.label != "repeated" && field.oneof.isEmpty && field.kind != "message" && field.presence != "explicit" {
-            features.int(1, field.presence == "implicit" ? 2 : 3)
-        }
-
-        if packable && !field.packedWanted {
-            features.int(3, 2)
-        }
-
-        if field.kind == "message" && field.delimited && !isMap {
-            features.int(5, 2)
-        }
-
-        if !features.bytes.isEmpty {
-            options.message(21, features.bytes)
-        }
-    } else if packable && file.syntax == "proto2" && field.packedWanted {
-        options.int(2, 1)
-    } else if packable && file.syntax == "proto3" && !field.packedWanted {
-        options.int(2, 0)
-    }
-
-    if !options.bytes.isEmpty {
-        d.message(8, options.bytes)
-    }
-
     if file.syntax == "proto3" && field.label == "optional" {
         d.int(17, 1)
     }
@@ -2441,7 +2742,32 @@ fn enumDescriptor(_ enumeration: ProtoEnumSyntax) -> U8[] {
         var v = DescriptorBytes()
         v.string(1, value.name)
         v.int(2, value.number)
+        let options = optionsProto(value.given, [(1, "deprecated")], 2)
+        if !options.isEmpty {
+            v.message(3, options)
+        }
+
         d.message(2, v.bytes)
+    }
+
+    let options = optionsProto(enumeration.given, [(2, "allow_alias"), (3, "deprecated"), (6, "deprecated_legacy_json_field_conflicts")], 7)
+    if !options.isEmpty {
+        d.message(3, options)
+    }
+
+    for (first, last) in enumeration.reserved.ranges {
+        var range = DescriptorBytes()
+        range.int(1, first)
+        range.int(2, last)
+        d.message(4, range.bytes)
+    }
+
+    for name in enumeration.reserved.names {
+        d.string(5, name)
+    }
+
+    if enumeration.visibility != 0 {
+        d.int(6, enumeration.visibility)
     }
 
     return d.bytes
@@ -2449,23 +2775,19 @@ fn enumDescriptor(_ enumeration: ProtoEnumSyntax) -> U8[] {
 
 /// The bytes as a `ProtoFileDescriptor`'s appended to `files`, sixteen to
 /// a line.
-fn writeBytes(_ t: TextBuilder, _ bytes: U8[], _ indent: String) {
-    let digits = "0123456789abcdef".utf8Bytes()
+fn writeBytes(_ t: ProtoText, _ bytes: U8[], _ indent: String) {
     t.appendLine("\(indent)files.append(ProtoFileDescriptor([")
+    let hex = hexBytes
     var at = 0
     while at < bytes.count {
-        var line: U8[] = []
-        let end = at + 16 < bytes.count ? at + 16 : bytes.count
-        for k in at..<end {
-            if k > at {
-                line.append(0x20)
-            }
-
-            line.append(contentsOf: [0x30, 0x78, digits[Int(bytes[k] >> 4)], digits[Int(bytes[k] & 15)], 0x2C])
+        let end = (at + 16).min(bytes.count)
+        var line = indent + "   "
+        while at < end {
+            line += " 0x\(hex[Int(bytes[at])]),"
+            at += 1
         }
 
-        t.appendLine("\(indent)    " + String.fromUtf8Lossy(line))
-        at = end
+        t.appendLine(line)
     }
 
     t.appendLine("\(indent)]))")

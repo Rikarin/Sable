@@ -28,7 +28,7 @@ COPY lib/ lib/
 COPY runtime/ runtime/
 COPY tools/conformance/quic/endpoint.sb endpoint.sb
 # The checkout's lib/ and runtime/, not the copies the release embeds.
-# A file is built optimised (-O2) by default; --release is a package's.
+# A file is built optimized (-O2) by default; --release is a package's.
 RUN SABLE_LIBRARY_SOURCE=/src sable build endpoint.sb -o /endpoint
 
 FROM martenseemann/quic-network-simulator-endpoint:latest

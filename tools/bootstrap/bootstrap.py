@@ -83,9 +83,9 @@ stages   builds compiler/ with the bootstrap compiler (stage 1; by default
          --release builds every stage with --release, as a release is
          built (.github/workflows/release.yml, #705): stage 1, built by the
          pinned release, builds stage 2, the compiler shipped, compiled by
-         its own source (and quickly, by a compiler that is optimised);
+         its own source (and quickly, by a compiler that is optimized);
          stage 2 builds stage 3 the same way, and the two must be the same
-         program, so an optimisation that miscompiles the compiler fails
+         program, so an optimization that miscompiles the compiler fails
          the release rather than ships.
 
 compare  whether two builds of a program are the same program: the same

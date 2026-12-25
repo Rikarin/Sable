@@ -136,6 +136,7 @@ extension SilGen {
             changed = instanceTables() || changed
             changed = tabledForOthers() || changed
             changed = arrayTables() || changed
+            changed = castTables() || changed
             // The protocols asked about, worked out again only once making
             // a table has asked about more: what they are made of only
             // grows. Each instance worked them out anew (#706).
@@ -282,6 +283,9 @@ extension SilGen {
                         if openedProtocols.contains(where: { o in o.boxes && o.protocolType === definition }) {
                             describesBoxedOpened(each.symbol, each.type, place)
                             boxer(each.type)
+                        } else if openedProtocols.contains(where: { o in o.describes && o.protocolType === definition }) {
+                            // As 'open' does for a type that conforms (#5354).
+                            describer(each.symbol, metadataType(each.symbol, each.type), place, debug: true)
                         }
                     }
                 }
@@ -493,7 +497,7 @@ extension SilGen {
             return hasStructuralTemplate(type, given.originalDefinition)
         }
 
-        guard let named = type as? NamedTypeSymbol, named.isConstructed, named.typeKind == .Struct || named.typeKind == .Class || named.typeKind == .Union else {
+        guard let named = type as? NamedTypeSymbol, named.isConstructed, SilGen.isMadeAtRunTime(named.typeKind) else {
             return false
         }
 
@@ -627,7 +631,7 @@ extension SilGen {
                 return false
             }
 
-            let stem = "$template$witness$union$\(SilGen.sanitise(SilGen.qualifiedName(protocolType)))$\(table.entries.count)"
+            let stem = "$template$witness$union$\(SilGen.sanitize(SilGen.qualifiedName(protocolType)))$\(table.entries.count)"
             if silModule.find(stem) == none {
                 let thunk = SilFunction(stem, type)
                 for i in 0..<(type.parameters.count - 1) {
@@ -787,7 +791,7 @@ extension SilGen {
             return false
         }
 
-        // A specialised unit compiles the witnesses once from here, as one
+        // A specialized unit compiles the witnesses once from here, as one
         // that opens a type does.
         var loweredAny = false
         fn visit(_ members: Symbol[]) {
@@ -796,12 +800,9 @@ extension SilGen {
                     continue
                 }
 
-                if type.typeParameters.isEmpty {
-                    visit(type.members)
-                    continue
-                }
-
-                if hasInstancesFor(type, asked) && sees(type) && lowerProgramInstance(type) {
+                // One nested in a generic type is generic too.
+                visit(type.members)
+                if !type.typeParameters.isEmpty && hasInstancesFor(type, asked) && sees(type) && lowerProgramInstance(type) {
                     loweredAny = true
                 }
             }
@@ -967,12 +968,17 @@ extension SilGen {
         return type.typeKind == .Class && (isInherited(type) || type.isOpen || SilGen.superclassOf(type) != none)
     }
 
+    /// The kinds of generic type an instance of may be made at run time, for
+    /// type arguments known by their metadata alone, as whatever asks for
+    /// one, a template of its conformances or its metadata asks here.
+    static fn isMadeAtRunTime(_ kind: TypeKind) -> Bool => kind == .Struct || kind == .Class || kind == .Actor || kind == .Union
+
     /// Whether a generic type conforms to one of the protocols named, with
     /// an instance made at run time that can.
     fn hasInstancesFor(_ type: NamedTypeSymbol, _ asked: Set<String>) -> Bool {
         // Optional's declaration carries members alone: 'T?' is laid
         // out as no union of its is.
-        return type.extendedOptional == none && type.extendedArray == none && (type.typeKind == .Struct || type.typeKind == .Class || type.typeKind == .Union)
+        return type.extendedOptional == none && type.extendedArray == none && SilGen.isMadeAtRunTime(type.typeKind)
             && SilGen.isPlainGeneric(type) && !type.typeParameters.contains(where: { $0.isValue || $0.allowsNoncopyable })
             && SilGen.declaredProtocols(type, conditional: true).contains(where: { asked.contains($0) })
     }
@@ -1218,7 +1224,7 @@ extension SilGen {
         }
 
         let conformerName = concrete is NamedTypeSymbol ? SilGen.qualifiedName(definition) : table.conformer.description
-        let stem = "$template$associated$\(SilGen.sanitise(conformerName))$\(SilGen.sanitise(SilGen.qualifiedName(protocolType)))$\(index)"
+        let stem = "$template$associated$\(SilGen.sanitize(conformerName))$\(SilGen.sanitize(SilGen.qualifiedName(protocolType)))$\(index)"
         var hidden: SilType[] = []
         for _ in shape.parameters {
             hidden.append(.metadata)
@@ -1378,7 +1384,7 @@ extension SilGen {
         }
 
         let conformerName = concrete is NamedTypeSymbol ? SilGen.qualifiedName(definition) : instance.description
-        let stem = "$template$witness$\(SilGen.sanitise(conformerName))$\(SilGen.sanitise(SilGen.qualifiedName(protocolType)))$\(index)$\(memberName)"
+        let stem = "$template$witness$\(SilGen.sanitize(conformerName))$\(SilGen.sanitize(SilGen.qualifiedName(protocolType)))$\(index)$\(memberName)"
         if silModule.find(stem) != none {
             return stem
         }

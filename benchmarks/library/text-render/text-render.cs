@@ -1,6 +1,6 @@
 // 30 lines of 60 characters drawn on a canvas of 512 by 512, at 8 to 24
 // pixels to the em, in the font FontSample makes (as the Sable side makes
-// it). .NET has no cross-platform font rasteriser of its own
+// it). .NET has no cross-platform font rasterizer of its own
 // (System.Drawing is Windows-only), so this is Sable.Drawing's algorithm in
 // C#: each line shaped as SimpleShaper does (cmap, advances, kern pairs),
 // its glyphs' outlines put in place as one path (support/dotnet/

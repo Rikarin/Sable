@@ -320,8 +320,12 @@ public final class HttpClientHandler: HttpHandler {
             case "x-gzip"  => { reader = AsyncGzipReader(original) }
             case "deflate" => { reader = AsyncZlibReader(original) }
             case "br"      => { reader = AsyncBrotliReader(original) }
-            case "zstd"    => { reader = AsyncZstdReader(original) }
-            default        => { }
+            case "zstd" => {
+                // The window a receiver must take is 8 MiB, and no frame of
+                // this coding may ask for more (RFC 9659).
+                reader = AsyncZstdReader(original, decoder: ZstdDecoder(limits: DecompressionLimits(), maximumWindow: 8 << 20))
+            }
+            default => { }
         }
 
         guard let decoding = reader else {
@@ -356,10 +360,11 @@ public final class HttpClientHandler: HttpHandler {
         return key
     }
 
-    /// The proxy a request to the URL goes through, if any.
+    /// The proxy a request to the URL goes through, if any: none of the
+    /// environment's to the address of `connectTo`, which the program names.
     fn proxyFor(_ url: Url) -> HttpProxy? {
         var proxy = options.proxy
-        if proxy == none && options.useEnvironmentProxy {
+        if proxy == none && options.useEnvironmentProxy && options.connectTo == none {
             proxy = HttpProxy.fromEnvironment(scheme: url.scheme)
         }
 
@@ -488,7 +493,7 @@ public final class HttpClientHandler: HttpHandler {
                 return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt + 1)
             }
 
-            // Learnt by the request this one waited for: there is nothing to
+            // Learned by the request this one waited for: there is nothing to
             // share, and the others need not wait for this one's connection.
             if reserved && pool.knowsNoHttp2(key) {
                 pool.leaveOpening(key)
@@ -616,7 +621,7 @@ public final class HttpClientHandler: HttpHandler {
         } catch {
             // One given up at once says nothing of the server; given up after
             // a while, as at the request's timeout, that it does not answer.
-            let isGivenUp = Task.isCancelled
+            let isGivenUp = Task.isCanceled
             if !mustUse && (!isGivenUp || pool.now() - began >= .seconds(1)) {
                 pool.blockHttp3(key)
             }
@@ -696,7 +701,7 @@ public final class HttpClientHandler: HttpHandler {
 
         let transport = try await connect(request.url, proxy, protocols, onlyGlobal: request.onlyGlobalAddresses, timing: request.timing)
         let secure = request.isSecure
-        if secure && transport.applicationProtocol == "h2" || !secure && exact && options.allowHttp2 && proxy == none {
+        if secure && transport.applicationProtocol == "h2" || !secure && exact && options.allowHttp2 && (proxy == none || options.connectTo != none) {
             let connection = try await Http2ClientConnection.start(transport, maxHeaderSize: options.maxResponseHeadersLength, now: pool.now)
             return OpenedConnection(http1: none, http2: connection)
         }
@@ -757,15 +762,19 @@ public final class HttpClientHandler: HttpHandler {
         // it in that.
         var reached = Transport(stream, none)
         if let through = proxy {
+            // It is asked for the address given in place of the host's, and
+            // for a tunnel to it, as an http URL sent it whole names the
+            // host.
+            let address = options.connectTo
             if through.isSocks {
-                try await Socks.connect(stream, through, host: host, port: port)
+                try await Socks.connect(stream, through, host: address != none ? "\(address!.ip)" : host, port: address?.port ?? port)
             } else {
                 if through.isSecure {
                     reached = try await secureProxy(stream, HttpClientHandler.bare(through.url.hostname))
                 }
 
-                if secure || tunnel {
-                    try await HttpClientHandler.tunnel(reached, through, url.hostname + ":" + "\(port)")
+                if secure || tunnel || address != none {
+                    try await HttpClientHandler.tunnel(reached, through, address != none ? "\(address!)" : url.hostname + ":" + "\(port)")
                 }
             }
         }
@@ -777,7 +786,7 @@ public final class HttpClientHandler: HttpHandler {
                 if reached.tls != none {
                     let secured = try await TlsStream.connect(reached, host: host, options: tls)
                     timing?.secured()
-                    return Transport(TunnelledTls(reached, secured))
+                    return Transport(TunneledTls(reached, secured))
                 }
 
                 let secured = try await TlsStream.connect(stream, host: host, options: tls)
@@ -956,10 +965,11 @@ public final class HttpClientHandler: HttpHandler {
         }
 
         // Through a proxy of HTTP, an http request goes to it whole, its URL
-        // absolute; through SOCKS's tunnel, as to the server.
+        // absolute; through SOCKS's tunnel, or one to the address given, as
+        // to the server.
         var target = request.target
         if let through = proxy {
-            if !request.isSecure && !through.isSocks {
+            if !request.isSecure && !through.isSocks && options.connectTo == none {
                 target = request.url.scheme + "://" + request.authority + request.target
                 if let credentials = through.authorization {
                     headers.add("Proxy-Authorization", credentials)

@@ -6,7 +6,7 @@
 
 // What a test's time limit is (Sable.Testing): past it, the message and where
 // every thread and task is are written to standard error, and the task that
-// asked is cancelled; the program is given 'grace' longer to end by itself,
+// asked is canceled; the program is given 'grace' longer to end by itself,
 // its teardown done, and is then ended with status 124, as timeout(1) ends
 // what it runs. A thread that computes,
 // waits for a lock or is in a call that blocks is past its limit like any
@@ -29,7 +29,7 @@ static int64_t watchdog_grace;
 static char *watchdog_message;
 static bool watchdog_told;
 static SableTask *watchdog_task; // whose limit it is
-static bool watchdog_cancelling;
+static bool watchdog_canceling;
 
 // A task by the calls it is in as it waits, or, one that has begun and does
 // not wait, that it is running: the threads above show where. Whether there
@@ -132,14 +132,14 @@ static void watchdog_main(void *argument) {
         watchdog_told = true;
         watchdog_until = now + watchdog_grace;
         SableTask *task = watchdog_task;
-        watchdog_cancelling = true;
+        watchdog_canceling = true;
         fputs(watchdog_message, stderr);
         fflush(stderr);
         mutex_unlock(&watchdog_mutex);
         print_stacks();
         sable_task_cancel(task);
         mutex_lock(&watchdog_mutex);
-        watchdog_cancelling = false;
+        watchdog_canceling = false;
         condition_broadcast(&watchdog_changed);
         if (watchdog_until != 0) {
             watchdog_until = sable_time_monotonic() + watchdog_grace;
@@ -149,7 +149,7 @@ static void watchdog_main(void *argument) {
 
 // The program is to end within so many nanoseconds, and 'grace' more once the
 // message has been written: 0 for no limit, the one before forgotten, and the
-// running task, whose it was, cancelled no more. The task lives until then.
+// running task, whose it was, canceled no more. The task lives until then.
 // Where there are no threads there is no limit.
 void sable_watchdog(int64_t nanoseconds, int64_t grace, const SableString *message) {
     static SpinLock making;
@@ -174,12 +174,12 @@ void sable_watchdog(int64_t nanoseconds, int64_t grace, const SableString *messa
     memcpy(copy, message->bytes, (size_t)message->length);
     copy[message->length] = '\0';
     mutex_lock(&watchdog_mutex);
-    while (watchdog_cancelling) {
+    while (watchdog_canceling) {
         condition_wait(&watchdog_changed, &watchdog_mutex, -1);
     }
 
     if (watchdog_told && watchdog_task == current_task) {
-        __atomic_store_n(&current_task->cancelled, false, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&current_task->canceled, false, __ATOMIC_SEQ_CST);
         __atomic_store_n(&current_task->cancel_held, false, __ATOMIC_SEQ_CST);
     }
 

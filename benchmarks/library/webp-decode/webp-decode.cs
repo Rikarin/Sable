@@ -4,7 +4,7 @@ using System.Buffers.Binary;
 // library has no WebP decoder, so this is the decoder written as Sable's is:
 // the RIFF read, the prefix codes built as libwebp builds them (a root table
 // of 8 bits and tables after it), the pixels decoded with their backward
-// references and colour cache, and the transforms undone. The file is encoded
+// references and color cache, and the transforms undone. The file is encoded
 // the same way as Sable's encoder does, byte for byte.
 [Benchmark("library/webp-decode")]
 static class LibraryWebpDecode {
@@ -425,7 +425,7 @@ static class LibraryWebpDecode {
                         InversePredict(pixels, t.Width, height, t.Bits, t.Data);
                         break;
                     case 1:
-                        InverseColour(pixels, t.Width, height, t.Bits, t.Data);
+                        InverseColor(pixels, t.Width, height, t.Bits, t.Data);
                         break;
                     case 2:
                         AddGreen(pixels);
@@ -766,9 +766,9 @@ static class LibraryWebpDecode {
         }
     }
 
-    static int ColourDelta(int t, int c) => (((t ^ 0x80) - 0x80) * ((c ^ 0x80) - 0x80)) >> 5;
+    static int ColorDelta(int t, int c) => (((t ^ 0x80) - 0x80) * ((c ^ 0x80) - 0x80)) >> 5;
 
-    static void InverseColour(uint[] pixels, int width, int height, int bits, uint[] elements) {
+    static void InverseColor(uint[] pixels, int width, int height, int bits, uint[] elements) {
         var blocks = (width + (1 << bits) - 1) >> bits;
         for (var y = 0; y < height; y++) {
             var row = y * width;
@@ -777,8 +777,8 @@ static class LibraryWebpDecode {
                 var e = elements[elementRow + (x >> bits)];
                 var p = pixels[row + x];
                 var green = (int)(p >> 8 & 0xFF);
-                var red = ((int)(p >> 16 & 0xFF) + ColourDelta((int)(e & 0xFF), green)) & 0xFF;
-                var blue = ((int)(p & 0xFF) + ColourDelta((int)(e >> 8 & 0xFF), green) + ColourDelta((int)(e >> 16 & 0xFF), red)) & 0xFF;
+                var red = ((int)(p >> 16 & 0xFF) + ColorDelta((int)(e & 0xFF), green)) & 0xFF;
+                var blue = ((int)(p & 0xFF) + ColorDelta((int)(e >> 8 & 0xFF), green) + ColorDelta((int)(e >> 16 & 0xFF), red)) & 0xFF;
                 pixels[row + x] = (p & 0xFF00FF00) | (uint)red << 16 | (uint)blue;
             }
         }

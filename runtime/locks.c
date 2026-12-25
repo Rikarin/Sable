@@ -209,7 +209,7 @@ void sable_condition_free(void *condition) {
     free(condition);
 }
 
-// Waits, the mutex held, until signalled — or, 'until' not negative, until
+// Waits, the mutex held, until signaled — or, 'until' not negative, until
 // that time of the monotonic clock at the latest. May wake for no reason:
 // the caller looks again at what it waits for.
 void sable_condition_wait(void *condition, void *mutex, int64_t until) {

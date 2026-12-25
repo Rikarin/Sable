@@ -16,13 +16,13 @@ python -I tools/compiler-tests.py --bless tests/compiler/syntax/lexer.sb   # wri
 each case, `--keep` keeps each case's directory, `--times` says how long each
 test file's runs took, the slowest first, `--list` names the cases it would
 run. Run from the repository root. The directory names the compiler's layer: `syntax/`, `symbols/`,
-`sil/`, `codegen/`, `lsp/`. Command-line behaviour is under `cli/`, packages
+`sil/`, `codegen/`, `lsp/`. Command-line behavior is under `cli/`, packages
 (cases of several files with a `package.sb`) under `packages/`.
 
-A program's test builds it natively and runs it (`sable run`, an optimised
+A program's test builds it natively and runs it (`sable run`, an optimized
 build, as a user's is), with `env: SABLE_CHECK_LEAKS=1` so that it must free
 what it allocates, and with `agree: interpret` runs it in the SIL interpreter
-too (`sable interpret`, an unoptimised debug build), which must print the
+too (`sable interpret`, an unoptimized debug build), which must print the
 same and end the same way: a trap is its report on standard error and exit
 status 134 from both.
 
@@ -150,7 +150,7 @@ matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
 The command runs with `NO_COLOR=1` and the environment the runner was
 given (`sable run` and `build` find clang on `PATH`, as they do for a user),
 and `SABLE_VERIFY_PASSES=once` unless that sets it: the SIL of what a case
-builds is verified at every level, where a user's optimised build is not
+builds is verified at every level, where a user's optimized build is not
 (docs/05 §5.4, "When the SIL is verified"). `env: SABLE_VERIFY_PASSES=` takes
 it away, and `=1` verifies after every pass.
 
@@ -354,7 +354,7 @@ is one): other steps on a scenario written once. What a `wait` named is written 
 wherever the output says it (a port the system chose, a token): it is the
 run's own.
 
-The runner's own behaviour, each of these steps and the `file` and `files`
+The runner's own behavior, each of these steps and the `file` and `files`
 views among it, is held by the cases of `tests/compiler/cli/runner-tests.sb`,
 whose programs are Python's: a change to the runner runs them.
 
@@ -419,7 +419,7 @@ megabytes.
 
 ## Writing tests
 
-- One case a behaviour, named for it; cases of one table (an `[InlineData]`
+- One case a behavior, named for it; cases of one table (an `[InlineData]`
   theory) are lines of one case where the command's output keeps them apart
   (one `let` a line under `shape EqualsValueClause/*`, one token a line under
   `dump tokens`), and separate cases where one could change another (error
@@ -427,7 +427,7 @@ megabytes.
 - A comment says what the case holds the compiler to, when the name does
   not; the output says the rest. Add `check: clean` when a case must have no
   error, so a bless cannot accept one.
-- Prefer the narrowest output that shows the behaviour: a `shape` over the
+- Prefer the narrowest output that shows the behavior: a `shape` over the
   whole tree's dump, `diagnostics` over the tree when only those matter. A
   full dump also holds the offsets and trivia; use it where they are the
   point.

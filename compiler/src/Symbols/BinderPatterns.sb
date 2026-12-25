@@ -610,6 +610,10 @@ extension Binder {
             }
 
             for (i, argument) in written.enumerated() {
+                if i < unionCase.payload.count {
+                    checkPatternLabel(argument, unionCase.payload[i], i, name)
+                }
+
                 let fieldType = i < unionCase.payload.count ? substitution.apply(unionCase.payload[i].type) : ErrorTypeSymbol.instance
                 let bound = bindPattern(argument.pattern, fieldType)
                 if i < unionCase.payload.count && unionCase.payload[i].isSendable, let binding = bound as? BoundBindingPattern, !binding.local.isMutable {
@@ -623,6 +627,21 @@ extension Binder {
         }
 
         return BoundUnionCasePattern(pattern.node, inputType, unionCase, payload)
+    }
+
+    /// A label in a union case's pattern is the one its payload has at that
+    /// place, or is left out: the values are taken by position, so another
+    /// would name a value it is not (#2550).
+    fn checkPatternLabel(_ argument: SubPatternSyntax, _ field: ParameterSymbol, _ index: Int, _ unionCase: String) {
+        guard let written = argument.nameToken, written.name != field.label else {
+            return
+        }
+
+        if let label = field.label {
+            error(.ERR_NameNotFound, written.span, "value \(index + 1) of '\(unionCase)' is labeled '\(label)', not '\(written.name)': a pattern names a case's values in their order")
+        } else {
+            error(.ERR_NameNotFound, written.span, "value \(index + 1) of '\(unionCase)' has no label, and the pattern names it '\(written.name)'")
+        }
     }
 
     /// '.Some(p)' and '.None', against an optional.
@@ -645,6 +664,10 @@ extension Binder {
                 }
 
                 return BoundErrorPattern(pattern.node)
+            }
+
+            if let label = one[0].nameToken {
+                error(.ERR_NameNotFound, label.span, "the value of 'Some' has no label, and the pattern names it '\(label.name)'")
             }
 
             return BoundSomePattern(pattern.node, optional, bindPattern(one[0].pattern, optional.underlyingType))
@@ -1229,8 +1252,24 @@ extension Binder {
             }
         }
 
+        // A budget of its own: what the arms took says nothing of this.
+        checker.steps = 0
         let missing = checker.missing(rows, subject)
-        if missing.isEmpty || checker.gaveUp || checker.hasErrors {
+        if checker.hasErrors {
+            return
+        }
+
+        // Not known to cover every value, and a 'default' would have been
+        // found to at once: what none covers would run into nothing (#2626).
+        if checker.gaveUp {
+            if !rows.contains(where: { $0 is WildPattern }) {
+                error(.ERR_MatchNotExhaustive, matched.syntax.span, "match is too complex to tell whether it is exhaustive; add 'default => ...' for what its cases may leave out")
+            }
+
+            return
+        }
+
+        if missing.isEmpty {
             return
         }
 

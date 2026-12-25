@@ -4,7 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 // Port of mediator.sb. MediatR is a package (and now a commercial one), so
 // this is its dispatch written out over Microsoft.Extensions.DependencyInjection,
 // as MediatR 12 has it: a wrapper per request type, made once and cached, that
-// asks the scope for the request's handler and its behaviours and nests them;
+// asks the scope for the request's handler and its behaviors and nests them;
 // notifications told to each handler in turn (ForeachAwaitPublisher).
 [Benchmark("library/mediator")]
 static class LibraryMediator {

@@ -37,7 +37,7 @@
 // An entry is stopped where its own code is about to begin a function or go
 // round a loop again (sable_session_poll, which the compiler puts there), by a
 // trap that ends the entry as any other of its traps does; its tasks are
-// cancelled and stopped the same way. A call into a library that does not
+// canceled and stopped the same way. A call into a library that does not
 // return, and a loop in one, cannot be: whoever asked ends the process then.
 
 #if SABLE_CAN_JUMP
@@ -219,7 +219,7 @@ static char *session_trap_text(SableArray *lines, size_t *length) {
 
 // ---- Entries -------------------------------------------------------------------
 
-// The tasks an entry spawned, and theirs, are to end: each cancelled, which
+// The tasks an entry spawned, and theirs, are to end: each canceled, which
 // wakes one that sleeps, and stopped where it next asks (its number made
 // negative, which those it spawns take from it).
 static void session_end_tasks(int32_t entry) {
@@ -234,7 +234,7 @@ static void session_end_tasks(int32_t entry) {
             }
 
             __atomic_store_n(&task->entry, -entry, __ATOMIC_RELAXED);
-            // Kept while it is cancelled, but for one being freed now.
+            // Kept while it is canceled, but for one being freed now.
             int32_t references = __atomic_load_n(&task->references, __ATOMIC_ACQUIRE);
             while (references > 0 && !__atomic_compare_exchange_n(&task->references, &references, references + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             }

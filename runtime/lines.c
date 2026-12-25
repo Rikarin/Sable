@@ -12,7 +12,7 @@
 //
 // Windows describes a debug build in CodeView, in the PDB, which the
 // platform layer reads through DbgHelp instead; WASI has no frames to name.
-// An optimised build without -g has no line table: its frames are named by
+// An optimized build without -g has no line table: its frames are named by
 // symbol and offset, as they always were.
 
 #if !defined(_WIN32) && !defined(__wasi__)

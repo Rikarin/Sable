@@ -76,20 +76,20 @@
 // reproduces.
 //
 // Tasks are structured (SYNTAX.md §19). A task spawned from another is its
-// child: it starts with its parent's priority, it is cancelled when its
+// child: it starts with its parent's priority, it is canceled when its
 // parent is, and its parent, once its own body has finished, finishes only
-// when every child has. A detached task has no parent. Cancelling is
-// cooperative: a cancelled task is marked, the cancellation handlers it has
+// when every child has. A detached task has no parent. Canceling is
+// cooperative: a canceled task is marked, the cancellation handlers it has
 // installed run there and then, a sleep it is in ends at once, and so on
 // down through its children; the task itself goes on until it asks.
 //
 // A cancellation shield (sable_task_shield_enter) keeps the running task from
-// seeing that it is cancelled: 'cancelled', which all its waits ask, is false
+// seeing that it is canceled: 'canceled', which all its waits ask, is false
 // while it is in one, and 'cancel_held' says what it is again once it is
 // out. So a wait asks no more than it did, and only a cancellation looks for
 // a shield: it wakes nothing of a shielded task, and runs only the handlers
 // installed, and reaches only the children made, outside the shield. The
-// children made in it are cancelled as the task leaves it, if any still run.
+// children made in it are canceled as the task leaves it, if any still run.
 //
 // Priorities order the run queues, by band (high, medium, low,
 // background), and a lower band has a turn now and then all the same
@@ -109,7 +109,7 @@
 // destroyed by their drop functions, so what they held is given back.
 
 struct SableHandler {
-    void (*run)(void *context);   // a cancellation handler: run as the task is cancelled
+    void (*run)(void *context);   // a cancellation handler: run as the task is canceled
     void *context;
     struct SableHandler *next;    // the one installed before it
     bool shielded;                // installed in a cancellation shield: a cancellation does not run it
@@ -163,7 +163,7 @@ typedef struct SableTask {
     struct SableTask *next_injected, *previous_injected; // in an injection queue
     struct SableTask *next_mail;     // in an actor's inbox or queue
     struct SableTask *waiters;       // tasks waiting for this one, through 'next_waiter'; WAITERS_DONE once it has finished
-    struct SableWaitList *finish_list; // tasks waiting for this one until they are cancelled; made for the first
+    struct SableWaitList *finish_list; // tasks waiting for this one until they are canceled; made for the first
     struct SableTask *next_waiter;   // there, or in a wait list, by when it parked
     union {
         struct SableTask *previous_waiter; // in a wait list
@@ -211,14 +211,14 @@ typedef struct SableTask {
     bool held_actor;                 // it has: an escalation may look at it
     uint8_t mail_band;               // the band it is in an actor's queue in: its own as it came there
     uint8_t alive_list;              // the list of those alive it is on
-    bool cancelled;                  // asked to stop, as its own code sees it: it asks Task.isCancelled, and sleeps end at once
-    bool cancel_held;                // asked to stop, and in a shield, which keeps it from its code: 'cancelled' once it is out
+    bool canceled;                  // asked to stop, as its own code sees it: it asks Task.isCanceled, and sleeps end at once
+    bool cancel_held;                // asked to stop, and in a shield, which keeps it from its code: 'canceled' once it is out
     uint16_t made_in;                // its parent's shield it was made in, or 0
     int64_t park_ticket;             // PENDING_PARK: not parked if the list was woken since (-1: no ticket)
-    bool park_cancellable;           // PENDING_PARK: not parked if cancelled, and woken by a cancellation
+    bool park_cancellable;           // PENDING_PARK: not parked if canceled, and woken by a cancellation
     bool granted;                    // its last park for a grant ended with one, and not with a cancellation
     uint16_t shield;                 // the outermost shield it is in, or was in last, numbered from 1 and round again: a child
-                                     // of one 65 535 shields ago is at worst cancelled as this one ends
+                                     // of one 65 535 shields ago is at worst canceled as this one ends
     struct SableWaitList *parked_in; // the list it is parked in so that a cancellation wakes it; changed under the list's lock
     FrameSlab frames;
     _Alignas(FRAME_ALIGN) char first_frames[FRAME_FIRST_CHUNK];
@@ -264,7 +264,7 @@ enum { PARK_GRANT = -3 };
 // grant or a cancellation; and, without a park, that a grant the last such
 // park ended with is given on, or that one is taken back. With the last, it
 // is not a list that is given, but a task: until it finishes, or this one is
-// cancelled.
+// canceled.
 #define TICKET_GRANT INT64_MIN
 #define TICKET_GRANT_CANCELLABLE (INT64_MIN + 1)
 #define TICKET_GIVE_ON (INT64_MIN + 2)
@@ -303,13 +303,13 @@ static bool unpark(SableTask *task) {
     return parked;
 }
 
-// Whether the task was cancelled, whatever a shield keeps from its own code.
+// Whether the task was canceled, whatever a shield keeps from its own code.
 // Entering one sets the first before it clears the second, and leaving it the
 // other way about, so they are read in turn until one says so or neither
-// changed: 'cancelled', what is held, and 'cancelled' again.
+// changed: 'canceled', what is held, and 'canceled' again.
 static bool asked_to_stop(SableTask *task) {
-    return __atomic_load_n(&task->cancelled, __ATOMIC_SEQ_CST) || __atomic_load_n(&task->cancel_held, __ATOMIC_SEQ_CST)
-           || __atomic_load_n(&task->cancelled, __ATOMIC_SEQ_CST);
+    return __atomic_load_n(&task->canceled, __ATOMIC_SEQ_CST) || __atomic_load_n(&task->cancel_held, __ATOMIC_SEQ_CST)
+           || __atomic_load_n(&task->canceled, __ATOMIC_SEQ_CST);
 }
 
 // TaskPriority.medium: the main task's, and a detached task's unless it says.
@@ -347,7 +347,7 @@ static struct {
     uint64_t active;
 
     // Tasks for the main thread: the main task, and those on the main
-    // actor; and whether it waits on its condition: only then is it signalled.
+    // actor; and whether it waits on its condition: only then is it signaled.
     _Alignas(128) SpinLock main_lock;
     SableTask *main_head, *main_tail;
     int32_t main_waiting;
@@ -2208,8 +2208,8 @@ bool sable_task_io_wait(int64_t handle, bool writable) {
 }
 
 // The task has suspended to wait on the source: among its waiters, unless
-// the socket became ready, or closed, or the task was cancelled, meanwhile.
-// It is among them before it is asked whether it is cancelled, and a cancel
+// the socket became ready, or closed, or the task was canceled, meanwhile.
+// It is among them before it is asked whether it is canceled, and a cancel
 // says so before it asks what the task waits on: one of the two sees the
 // other's.
 static void io_wait_after_suspend(SableTask *task, IoSource *source) {
@@ -2227,7 +2227,7 @@ static void io_wait_after_suspend(SableTask *task, IoSource *source) {
         task->next_io = source->waiter[direction];
         source->waiter[direction] = task;
         __atomic_store_n(&task->io_source, source, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&task->cancelled, __ATOMIC_SEQ_CST)) {
+        if (__atomic_load_n(&task->canceled, __ATOMIC_SEQ_CST)) {
             io_remove_waiter(source, task);
             go_on = true;
         } else {
@@ -2241,7 +2241,7 @@ static void io_wait_after_suspend(SableTask *task, IoSource *source) {
     }
 }
 
-// A task cancelled, or dropped, while it waits on a socket: woken, or
+// A task canceled, or dropped, while it waits on a socket: woken, or
 // forgotten, now.
 static void io_cancel(SableTask *task, bool resume) {
     IoSource *source = __atomic_load_n(&task->io_source, __ATOMIC_SEQ_CST);
@@ -2282,7 +2282,7 @@ static int32_t blocking_threads, blocking_idle, blocking_queued, blocking_most;
 
 // The work of a task in the blocking pool, run; the task queued again.
 static void blocking_work(SableTask *task) {
-    // The work runs as its task: Task.isCancelled asks it.
+    // The work runs as its task: Task.isCanceled asks it.
     SableTask *previous = current_task;
     switch_to(task);
     task->blocking_run(task->blocking_context);
@@ -2753,11 +2753,11 @@ static void join_parent(SableTask *task, SableTask *parent) {
         task->next_sibling = first;
     } while (!__atomic_compare_exchange_n(&parent->children, &first, task, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
 
-    // Cancelled since it was asked: a cancellation marks the parent and then
+    // Canceled since it was asked: a cancellation marks the parent and then
     // goes through its children, and this is the other way about, so one of
     // the two marks the child.
-    if (__atomic_load_n(&parent->cancelled, __ATOMIC_SEQ_CST)) {
-        __atomic_store_n(&task->cancelled, true, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&parent->canceled, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&task->canceled, true, __ATOMIC_SEQ_CST);
     }
 
     // A thread that is no task's spawns the main task's children, as it may
@@ -3006,10 +3006,10 @@ static void after_suspend(SableTask *task) {
 
         case PENDING_SLEEP: {
             spin_lock(&timers.lock);
-            bool cancelled = __atomic_load_n(&task->cancelled, __ATOMIC_ACQUIRE) || (__atomic_load_n(&task->timed, __ATOMIC_RELAXED) && __atomic_load_n(&task->timed_woken, __ATOMIC_RELAXED));
-            bool earlier = !cancelled && sleepers_add(task);
+            bool canceled = __atomic_load_n(&task->canceled, __ATOMIC_ACQUIRE) || (__atomic_load_n(&task->timed, __ATOMIC_RELAXED) && __atomic_load_n(&task->timed_woken, __ATOMIC_RELAXED));
+            bool earlier = !canceled && sleepers_add(task);
             spin_unlock(&timers.lock);
-            if (cancelled) {
+            if (canceled) {
                 schedule(task);
             } else if (earlier) {
                 sleep_sooner();
@@ -3064,10 +3064,10 @@ static void after_suspend(SableTask *task) {
 
             list->tail = task;
             // In the list before it looks: woken since its ticket, or
-            // cancelled, it goes on at once — the wake or the cancellation
+            // canceled, it goes on at once — the wake or the cancellation
             // may not have seen it there.
             bool goes_on = (ticket >= 0 && __atomic_load_n(&list->ticket, __ATOMIC_SEQ_CST) != ticket)
-                           || (cancellable && __atomic_load_n(&task->cancelled, __ATOMIC_SEQ_CST));
+                           || (cancellable && __atomic_load_n(&task->canceled, __ATOMIC_SEQ_CST));
             if (goes_on) {
                 waitlist_remove(list, task);
                 __atomic_store_n(&task->parked_in, NULL, __ATOMIC_RELAXED);
@@ -3452,12 +3452,17 @@ static void pool_start(void) {
 
 // ---- Spawning and waiting ------------------------------------------------------
 
-// The next task this thread spawns starts cancelled: a cancelled group's
-// child, cancelled before any thread can run it.
-static _Thread_local bool spawn_cancelled;
+// The next task this thread spawns starts canceled: a canceled group's
+// child, canceled before any thread can run it.
+static _Thread_local bool spawn_canceled;
 
+void sable_task_spawn_canceled(void) {
+    spawn_canceled = true;
+}
+
+// The name code of the pinned release calls it by (#5039): gone with the next.
 void sable_task_spawn_cancelled(void) {
-    spawn_cancelled = true;
+    sable_task_spawn_canceled();
 }
 
 // How many were spawned before a task, for the order those left are dropped
@@ -3526,8 +3531,8 @@ static SableTask *task_make(void *(*start)(void *), bool (*resume)(void *), void
 
     task->base_priority = priority >= 0 ? priority : parent != NULL ? parent->base_priority : PRIORITY_MEDIUM;
     task->priority = task->base_priority;
-    task->cancelled = spawn_cancelled;
-    spawn_cancelled = false;
+    task->canceled = spawn_canceled;
+    spawn_canceled = false;
     task->live = 1; // its body
     task->references = parent != NULL ? 3 : 2; // the program's, the executor's, and its parent's list's
     task->entry = current_task != NULL ? __atomic_load_n(&current_task->entry, __ATOMIC_RELAXED) : 0;
@@ -3608,7 +3613,7 @@ bool sable_task_yield(void) {
 }
 
 // 'await Task.sleep(nanoseconds:)': off the run queue for at least this
-// long, while the other tasks run. A cancelled task does not sleep. Under
+// long, while the other tasks run. A canceled task does not sleep. Under
 // 0, for as long above it, or until a child says it has finished what it is
 // waited for (sable_task_timed_end).
 bool sable_task_sleep(int64_t nanoseconds) {
@@ -3617,13 +3622,13 @@ bool sable_task_sleep(int64_t nanoseconds) {
         nanoseconds = nanoseconds == INT64_MIN ? INT64_MAX : -nanoseconds;
     }
 
-    bool cancelled = __atomic_load_n(&current_task->cancelled, __ATOMIC_ACQUIRE);
-    if (cancelled && current_task->local != NULL && local_bound(current_task)) {
+    bool canceled = __atomic_load_n(&current_task->canceled, __ATOMIC_ACQUIRE);
+    if (canceled && current_task->local != NULL && local_bound(current_task)) {
         // There a yield is until the next time: it ends now.
         return false;
     }
 
-    if (nanoseconds <= 0 || cancelled) {
+    if (nanoseconds <= 0 || canceled) {
         return sable_task_yield();
     }
 
@@ -3817,13 +3822,13 @@ static void handler_finish(SableHandler *handler) {
 }
 
 static void cancel(SableTask *task, HandlerList *handlers) {
-    if (__atomic_load_n(&task->done, __ATOMIC_ACQUIRE) || __atomic_load_n(&task->cancelled, __ATOMIC_RELAXED)
+    if (__atomic_load_n(&task->done, __ATOMIC_ACQUIRE) || __atomic_load_n(&task->canceled, __ATOMIC_RELAXED)
         || __atomic_load_n(&task->cancel_held, __ATOMIC_RELAXED)) {
         return;
     }
 
     bool shielded = __atomic_load_n(&task->shields, __ATOMIC_RELAXED) > 0;
-    __atomic_store_n(shielded ? &task->cancel_held : &task->cancelled, true, __ATOMIC_SEQ_CST);
+    __atomic_store_n(shielded ? &task->cancel_held : &task->canceled, true, __ATOMIC_SEQ_CST);
     for (SableHandler *handler = task->handlers; handler != NULL; handler = handler->next) {
         if (handler->shielded) {
             continue;
@@ -3880,7 +3885,7 @@ static void run_handlers(HandlerList *handlers) {
 }
 
 // 'withTaskCancellationShield': until sable_task_shield_leave, the running
-// task does not see that it is cancelled, nor that it is meanwhile. It
+// task does not see that it is canceled, nor that it is meanwhile. It
 // cannot be waiting, so nothing is woken here.
 void sable_task_shield_enter(void) {
     SableTask *task = current_task;
@@ -3888,9 +3893,9 @@ void sable_task_shield_enter(void) {
     if (task->shields == 0) {
         __atomic_store_n(&task->shield, (uint16_t)(task->shield == UINT16_MAX ? 1 : task->shield + 1), __ATOMIC_RELAXED);
         // Held first: whoever asks by its handle sees one of the two.
-        if (__atomic_load_n(&task->cancelled, __ATOMIC_RELAXED)) {
+        if (__atomic_load_n(&task->canceled, __ATOMIC_RELAXED)) {
             __atomic_store_n(&task->cancel_held, true, __ATOMIC_SEQ_CST);
-            __atomic_store_n(&task->cancelled, false, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&task->canceled, false, __ATOMIC_SEQ_CST);
         }
     }
 
@@ -3898,7 +3903,7 @@ void sable_task_shield_enter(void) {
     spin_unlock(&hot.tree_lock);
 }
 
-// Out of the shield, the task is cancelled again if it was, or has been
+// Out of the shield, the task is canceled again if it was, or has been
 // since, and the children made in it with it.
 void sable_task_shield_leave(void) {
     SableTask *task = current_task;
@@ -3906,7 +3911,7 @@ void sable_task_shield_leave(void) {
     spin_lock(&hot.tree_lock);
     __atomic_store_n(&task->shields, task->shields - 1, __ATOMIC_RELAXED);
     if (task->shields == 0 && __atomic_load_n(&task->cancel_held, __ATOMIC_RELAXED)) {
-        __atomic_store_n(&task->cancelled, true, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&task->canceled, true, __ATOMIC_SEQ_CST);
         __atomic_store_n(&task->cancel_held, false, __ATOMIC_SEQ_CST);
         for (SableTask *child = __atomic_load_n(&task->children, __ATOMIC_SEQ_CST); child != NULL; child = child->next_sibling) {
             cancel(child, &handlers);
@@ -3934,7 +3939,7 @@ void sable_task_cancel(void *handle) {
     run_handlers(&handlers);
 }
 
-// A Task's 'isFinished' and 'isCancelled', by its handle, which the Task
+// A Task's 'isFinished' and 'isCanceled', by its handle, which the Task
 // keeps alive (its reference, "the program's"): whether it has finished,
 // children and all, and whether it was asked to stop, which a shield it is in
 // does not hide. A handle of none has no task running for it.
@@ -3943,15 +3948,25 @@ bool sable_task_handle_finished(int64_t handle) {
     return task == NULL || __atomic_load_n(&task->done, __ATOMIC_ACQUIRE);
 }
 
-bool sable_task_handle_cancelled(int64_t handle) {
+bool sable_task_handle_canceled(int64_t handle) {
     SableTask *task = (SableTask *)(intptr_t)handle;
     return task != NULL && asked_to_stop(task);
 }
 
-// 'Task.isCancelled': whether the running task has been cancelled, as it
+// The name code of the pinned release calls it by (#5039): gone with the next.
+bool sable_task_handle_cancelled(int64_t handle) {
+    return sable_task_handle_canceled(handle);
+}
+
+// 'Task.isCanceled': whether the running task has been canceled, as it
 // sees it: not in a shield.
+bool sable_task_is_canceled(void) {
+    return __atomic_load_n(&current_task->canceled, __ATOMIC_ACQUIRE);
+}
+
+// The name code of the pinned release calls it by (#5039): gone with the next.
 bool sable_task_is_cancelled(void) {
-    return __atomic_load_n(&current_task->cancelled, __ATOMIC_ACQUIRE);
+    return sable_task_is_canceled();
 }
 
 // 'Task.currentPriority': the running task's, as it was given.
@@ -3960,7 +3975,7 @@ int64_t sable_task_priority(void) {
 }
 
 // 'withTaskCancellationHandler': a handler for the running task, run as it
-// is cancelled — at once, if it already is — until it is removed. Another
+// is canceled — at once, if it already is — until it is removed. Another
 // thread may run it: its context is shared.
 void sable_task_handler_push(void (*run)(void *), void *context) {
     SableHandler *handler = malloc(sizeof(SableHandler));
@@ -3974,9 +3989,9 @@ void sable_task_handler_push(void (*run)(void *), void *context) {
     handler->shielded = current_task->shields > 0;
     handler->next = current_task->handlers;
     current_task->handlers = handler;
-    bool cancelled = __atomic_load_n(&current_task->cancelled, __ATOMIC_RELAXED);
+    bool canceled = __atomic_load_n(&current_task->canceled, __ATOMIC_RELAXED);
     spin_unlock(&hot.tree_lock);
-    if (cancelled) {
+    if (canceled) {
         run(context);
     }
 }
@@ -4155,7 +4170,7 @@ int64_t sable_waitlist_ticket(void *pointer) {
 
 void sable_waitlist_grant(void *pointer);
 
-// The list of the tasks that wait for 'target' until they are cancelled, for
+// The list of the tasks that wait for 'target' until they are canceled, for
 // the running task to park in, and its ticket: NULL if it has finished. What
 // it waits for has its priority, as with 'await task.value'.
 static SableWaitList *finish_list_of(SableTask *target, int64_t *ticket) {
@@ -4189,8 +4204,8 @@ static SableWaitList *finish_list_of(SableTask *target, int64_t *ticket) {
     return list;
 }
 
-// The running task parks in the list until it is woken, or cancelled —
-// unless it is cancelled already, or the list has been woken since the
+// The running task parks in the list until it is woken, or canceled —
+// unless it is canceled already, or the list has been woken since the
 // ticket (-1: no ticket). Decided as it suspends, once it is in the list
 // (after_suspend): neither is missed. Under -1, the ticket is that much
 // under -2, and a cancellation is nothing to it; the least are TICKET_GRANT
@@ -4222,7 +4237,7 @@ bool sable_task_park_cancellable(void *list, int64_t ticket) {
 
     bool cancellable = ticket >= -1 || ticket == TICKET_GRANT_CANCELLABLE;
     current_task->granted = false;
-    if (cancellable && __atomic_load_n(&current_task->cancelled, __ATOMIC_ACQUIRE)) {
+    if (cancellable && __atomic_load_n(&current_task->canceled, __ATOMIC_ACQUIRE)) {
         return false;
     }
 
@@ -4903,7 +4918,7 @@ static int64_t task_number(SableTask *task, SableTask *const *kept, int64_t coun
 // before it; the main task's is -1), its parent's (-2 for none, as one that
 // has finished), what it is
 // doing — running, queued, done, or what it is suspended for — the number of the
-// task it waits for (-2 for none), and 1 if it was cancelled; then a line
+// task it waits for (-2 for none), and 1 if it was canceled; then a line
 // for each of its async calls, the innermost first: "call", its number, the
 // function, and the await it is suspended at (0 where it runs, or where
 // that is not known). Its calls are read only while it waits (task_calls).

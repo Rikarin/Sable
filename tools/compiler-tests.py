@@ -2519,7 +2519,7 @@ def main(argv):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     same_temporary_directory()
     # The SIL of everything the cases build is verified, at every level: an
-    # optimised build's is not unless asked for (docs/05 §5.4, "When the SIL
+    # optimized build's is not unless asked for (docs/05 §5.4, "When the SIL
     # is verified"). A case of a build as a user's is writes
     # 'env: SABLE_VERIFY_PASSES='.
     os.environ.setdefault("SABLE_VERIFY_PASSES", "once")

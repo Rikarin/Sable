@@ -294,7 +294,7 @@ static inline CursorSet *cursor_set(const void *string) {
 
 // A string some position is remembered of (SABLE_WALKED), before its memory
 // is another's. Seldom come to, so kept out of every object's end
-// (release_freed). An object of a class whose initialiser threw has the same
+// (release_freed). An object of a class whose initializer threw has the same
 // bit, and no position.
 __attribute__((noinline)) static void forget_string(const SableObject *object) {
     CursorSet *set = cursor_set(object);

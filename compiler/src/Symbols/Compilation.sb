@@ -1,6 +1,6 @@
 module Compiler.Symbols
 
-// src/Sable.Symbols/Compilation.cs: a set of files analysed together, and
+// src/Sable.Symbols/Compilation.cs: a set of files analyzed together, and
 // declaring what they declare. The other parts of the C# partial class are
 // the extensions in Compilation*.sb.
 
@@ -43,7 +43,7 @@ public open class ComputedConstants {
     public init() { }
 }
 
-/// A set of source files analysed together, and the symbols they declare.
+/// A set of source files analyzed together, and the symbols they declare.
 ///
 /// The unit of semantic analysis, as docs/04 §1.1 describes. Declarations
 /// are gathered eagerly, because that pass is cheap and everything else
@@ -178,7 +178,7 @@ public final class Compilation {
     /// The stack of a thread that parses, binds or lowers: what goes through a
     /// tree goes as deep as the longest chain the parser takes
     /// ('Parser.maxChain'), at a hundred kilobytes a term and more in an
-    /// unoptimised compiler (#1380). Memory is taken only as far as it is used.
+    /// unoptimized compiler (#1380). Memory is taken only as far as it is used.
     public static let stackSize: Int = 1024 * 1024 * 1024
 
     // The state of the other parts (Compilation*.sb), as the C# keeps it in
@@ -1203,9 +1203,9 @@ public final class Compilation {
             }
         }
 
-        // A class or actor with no initialiser of its own, whose fields all
+        // A class or actor with no initializer of its own, whose fields all
         // start with a value, is made with 'init()', or, a subclass, with
-        // its superclass's initialisers (Compilation.Initializers.cs).
+        // its superclass's initializers (Compilation.Initializers.cs).
         if typeKind == .Class || typeKind == .Actor {
             declareImplicitInitializers(type, declaration)
         }
@@ -1225,12 +1225,12 @@ public final class Compilation {
         }
     }
 
-    /// Gives a struct the initialiser its fields imply, per SYNTAX.md §6.
+    /// Gives a struct the initializer its fields imply, per SYNTAX.md §6.
     ///
     /// Only when the struct declares none of its own: writing an 'init' is
     /// how a type says its fields are not the interface. Parameters take
     /// the fields' names as labels, in declaration order, and a field with
-    /// an initialiser makes its parameter optional.
+    /// an initializer makes its parameter optional.
     fn synthesizeMemberwiseInitializer(_ type: NamedTypeSymbol) {
         if !type.members(named: "init").isEmpty {
             return
@@ -1303,6 +1303,11 @@ public final class Compilation {
             function.isAbstract = false
         }
 
+        // One C calls is one function, of its own class.
+        if function.isStatic && function.exportName == none, let body = declaration.body?.node ?? declaration.expressionBody?.node {
+            function.saysSelf = Compilation.mayHaveSubclass(container) && Compilation.saysSelf(body)
+        }
+
         // '@logMessage' writes the body (Binder.LogMessage.cs).
         if Compilation.hasAttribute(declaration.attributes, Compilation.logMessageAttribute) {
             function.isAbstract = false
@@ -1342,7 +1347,7 @@ public final class Compilation {
         // Whether it repeats an earlier overload is known once every
         // parameter type is: after all the signatures are bound.
         let tree = currentScope?.tree
-        typeBinder.deferLate(about: function, [unowned self] { self.checkRedeclaration(function, declaration, container, tree) })
+        typeBinder.deferLate(about: function, [unowned self] { self.checkRedeclaration(function, declaration.identifier, container, tree) })
     }
 
     /// The type parameters of the generic type a type declared in
@@ -1409,12 +1414,15 @@ public final class Compilation {
     /// whatever its result type, since a result alone cannot choose between
     /// them.
     ///
-    /// Generic functions, and functions in a constrained extension, may
-    /// differ in their constraints, which this does not compare; they are
-    /// left alone. So are a protocol's requirement and the default an
-    /// extension of it gives, which are meant to match.
-    fn checkRedeclaration(_ function: FunctionSymbol, _ declaration: FunctionDeclarationSyntax, _ container: Symbol, _ tree: SourceFile?) {
-        if !function.typeParameters.isEmpty || Compilation.isConstrained(container) {
+    /// So too an initializer, a subscript and an operator, and any 'deinit'
+    /// after the first (#2583). 'at' is what the declaration is named by.
+    ///
+    /// Generic functions may differ in their constraints too. Functions in a
+    /// constrained extension may differ in its, which this does not compare;
+    /// they are left alone. So are a protocol's requirement and the default
+    /// an extension of it gives, which are meant to match.
+    fn checkRedeclaration(_ function: FunctionSymbol, _ at: SyntaxToken, _ container: Symbol, _ tree: SourceFile?) {
+        if Compilation.isConstrained(container) {
             return
         }
 
@@ -1432,11 +1440,7 @@ public final class Compilation {
                 return
             }
 
-            guard let earlier = member as? FunctionSymbol, earlier.functionKind == .Ordinary && earlier.typeParameters.isEmpty else {
-                continue
-            }
-
-            if earlier.declaringSyntax.isEmpty || FunctionDeclarationSyntax.cast(earlier.declaringSyntax[0]) == none {
+            guard let earlier = member as? FunctionSymbol, earlier.functionKind == function.functionKind, let written = earlier.declaringSyntax.first, Compilation.declaresFunction(written) else {
                 continue
             }
 
@@ -1456,33 +1460,56 @@ public final class Compilation {
                 continue
             }
 
-            let labels = TextBuilder()
-            for parameter in function.parameters {
-                labels.append((parameter.label ?? parameter.name) + ":")
-            }
+            if function.functionKind == .Deinitializer {
+                var second = SableDiagnostic.error(.ERR_DuplicateDeclaration, at.span, "'\(container.name)' has a 'deinit' already, and a type has one: put what both do in it")
+                if let related = earlier.declaredHere("declared first here") {
+                    second.related.append(related)
+                }
 
-            if reportSeenByEarlier(earlier, function.name + "(\(labels.build()))", declaration.identifier, container, " with the same parameters") {
+                reportDeclaration(second, tree)
                 return
             }
 
+            let labels = TextBuilder()
+            if function.functionKind != .Operator {
+                labels.append("(")
+                for parameter in function.parameters {
+                    labels.append((parameter.label ?? parameter.name) + ":")
+                }
+
+                labels.append(")")
+            }
+
+            let shown = function.name + labels.build()
+            if reportSeenByEarlier(earlier, shown, at, container, " with the same parameters") {
+                return
+            }
+
+            let labeled = function.functionKind == .Operator ? "types" : "types or labels"
             var diagnostic = SableDiagnostic.error(
                 .ERR_DuplicateDeclaration,
-                declaration.identifier.span,
-                "'\(function.name)(\(labels.build()))' is already declared in this scope with the same parameters; "
-                + "overloads differ in their parameter types or labels, not in their result type alone"
+                at.span,
+                "'\(shown)' is already declared in this scope with the same parameters; "
+                + "overloads differ in their parameter \(labeled), not in their result type alone"
             )
             if let related = earlier.declaredHere("declared first here") {
                 diagnostic.related.append(related)
             }
 
             if let library = Compilation.libraryOf(earlier, tree) {
-                diagnostic = .error(.ERR_DuplicateDeclaration, declaration.identifier.span, "'\(function.name)(\(labels.build()))' is already declared by '\(library)', whose type this extends, with the same parameters")
+                diagnostic = .error(.ERR_DuplicateDeclaration, at.span, "'\(shown)' is already declared by '\(library)', whose type this extends, with the same parameters")
             }
 
             reportDeclaration(diagnostic, tree)
             return
         }
     }
+
+    /// Whether a function is written where its declaration is, and not made
+    /// for the type or the attribute there.
+    static fn declaresFunction(_ written: SyntaxNode) -> Bool =>
+        FunctionDeclarationSyntax.cast(written) != none || InitDeclarationSyntax.cast(written) != none || DeinitDeclarationSyntax.cast(written) != none
+        || SubscriptDeclarationSyntax.cast(written) != none || OperatorDeclarationSyntax.cast(written) != none
 
     static fn protocolOf(_ container: Symbol) -> NamedTypeSymbol? {
         var type: NamedTypeSymbol? = container as? NamedTypeSymbol
@@ -1513,9 +1540,24 @@ public final class Compilation {
 
     /// True when two functions take the same thing the same way: as both
     /// static or both not, the same parameters under the same labels,
-    /// passed alike, and implementing the same protocol, if either names one.
+    /// passed alike, implementing the same protocol, if either names one,
+    /// and asking the same of as many type parameters. An operator's
+    /// parameters have no labels, and its fixity tells it apart. A
+    /// subscript's index may be labeled by its name, 't[row: 1]', which
+    /// tells 'subscript(row: Int)' from 'subscript(column: Int)'.
     static fn sameSignature(_ a: FunctionSymbol, _ b: FunctionSymbol) -> Bool {
-        if a.isStatic != b.isStatic || a.parameters.count != b.parameters.count {
+        if a.isStatic != b.isStatic || a.parameters.count != b.parameters.count || a.fixity != b.fixity || a.typeParameters.count != b.typeParameters.count {
+            return false
+        }
+
+        // 'b', read with the names of 'a'.
+        var names: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for (mine, theirs) in zip(a.typeParameters, b.typeParameters) {
+            names[theirs] = mine
+        }
+
+        let renamed = TypeSubstitution(names)
+        if !Compilation.asksSame(a, b, renamed) {
             return false
         }
 
@@ -1527,12 +1569,12 @@ public final class Compilation {
         while i < a.parameters.count {
             let x = a.parameters[i]
             let y = b.parameters[i]
-            if (x.label ?? x.name) != (y.label ?? y.name)
+            if a.functionKind != .Operator && (x.label ?? x.name) != (y.label ?? y.name)
                 || x.modifier != y.modifier
                 || x.isVariadic != y.isVariadic
                 || x.type.isError
                 || y.type.isError
-                || !x.type.equals(y.type) {
+                || !x.type.equals(renamed.apply(y.type)) {
                 return false
             }
 
@@ -1540,6 +1582,49 @@ public final class Compilation {
         }
 
         return true
+    }
+
+    /// Whether two functions ask the same of their type parameters and of
+    /// the types around them: '<T: P>' and 'where T: P' do.
+    static fn asksSame(_ a: FunctionSymbol, _ b: FunctionSymbol, _ renamed: TypeSubstitution) -> Bool {
+        for (mine, theirs) in zip(a.typeParameters, b.typeParameters) {
+            if mine.allowsNoncopyable != theirs.allowsNoncopyable || TypeBinder.isValueParameter(mine) != TypeBinder.isValueParameter(theirs) {
+                return false
+            }
+        }
+
+        let asked = Compilation.asked(of: a, .empty)
+        let other = Compilation.asked(of: b, renamed)
+        fn holds(_ all: (TypeSymbol, TypeSymbol, Bool)[], _ one: (TypeSymbol, TypeSymbol, Bool)) -> Bool {
+            return all.contains(where: { $0.2 == one.2 && ($0.0.equals(one.0) && $0.1.equals(one.1) || one.2 && $0.0.equals(one.1) && $0.1.equals(one.0)) })
+        }
+
+        return asked.allSatisfy({ holds(other, $0) }) && other.allSatisfy({ holds(asked, $0) })
+    }
+
+    /// What a function asks: each type and what it conforms to, or, where
+    /// the last is true, is the same as.
+    static fn asked(of function: FunctionSymbol, _ renamed: TypeSubstitution) -> (TypeSymbol, TypeSymbol, Bool)[] {
+        var found: (TypeSymbol, TypeSymbol, Bool)[] = []
+        for parameter in function.typeParameters {
+            for constraint in parameter.constraints {
+                for part in CompositionTypeSymbol.partsOf(constraint) {
+                    found.append((renamed.apply(parameter), renamed.apply(part), false))
+                }
+            }
+        }
+
+        for requirement in function.conformanceRequirements {
+            for part in CompositionTypeSymbol.partsOf(requirement.constraint) {
+                found.append((renamed.apply(requirement.subject), renamed.apply(part), false))
+            }
+        }
+
+        for requirement in function.sameTypeRequirements {
+            found.append((renamed.apply(requirement.left), renamed.apply(requirement.right), true))
+        }
+
+        return found
     }
 
     /// Declares a type or alias written inside a function body, owned by
@@ -1625,7 +1710,7 @@ public final class Compilation {
         return function
     }
 
-    /// A parameter of a function, a method, an initialiser or a subscript,
+    /// A parameter of a function, a method, an initializer or a subscript,
     /// and of a local function, whose file is given: its body is bound with
     /// no file being declared.
     fn declareParameter(_ syntax: ParameterSyntax, _ container: Symbol, _ ordinal: Int, _ scope: FileScope? = none) -> ParameterSymbol {
@@ -1730,6 +1815,7 @@ public final class Compilation {
                 }
             }
 
+            field.saysSelf = field.isStatic && !setter && Compilation.mayHaveSubclass(container) && Compilation.saysSelf(list.node)
             field.isAsyncGetter = asyncGetter
             field.hasSetter = setter
             field.isAbstract = bodiless
@@ -1839,7 +1925,7 @@ public final class Compilation {
                     "'\(name)' keeps its value in 'field', which needs one to start with: give it '= ...'"
                 )
 
-                // Said once: no initialiser is asked to give it one as well.
+                // Said once: no initializer is asked to give it one as well.
                 backing.hasInitializer = true
             }
         }
@@ -2022,7 +2108,7 @@ public final class Compilation {
 
     /// 'lazy var report: Report = build()': storage of 'Report?', none
     /// until the property is first read, and accessors the compiler writes:
-    /// a getter that fills it from the initialiser the first time, with
+    /// a getter that fills it from the initializer the first time, with
     /// 'self' in scope, and a setter.
     fn declareLazy(_ declaration: FieldDeclarationSyntax, _ field: FieldSymbol, _ container: Symbol, _ name: SyntaxToken) {
         var wrong: String? = none
@@ -2185,6 +2271,23 @@ public final class Compilation {
         return property + "$field"
     }
 
+    /// Whether a member's body says 'Self': one static in a class that is not
+    /// 'final' is compiled for each class it is called on (dynamicSelf), as
+    /// that is what its 'Self' is (#3028). By what it is written with alone,
+    /// so that a unit that calls it knows without binding it.
+    static fn saysSelf(_ body: SyntaxNode) -> Bool {
+        return body.descendantNodesAndSelf().contains(where: { node in
+            SelfTypeSyntax.cast(node) != none || (SelfExpressionSyntax.cast(node).map({ $0.selfKeyword.kind == SableKind.CapitalSelfKeyword.raw }) ?? false)
+        })
+    }
+
+    /// Whether a member declared in the container is of a class another may
+    /// derive from.
+    static fn mayHaveSubclass(_ container: Symbol) -> Bool {
+        let owner = (container as? ExtensionSymbol)?.extendedType ?? container as? NamedTypeSymbol
+        return owner?.originalDefinition.dynamicSelf != none
+    }
+
     /// Whether an accessor's body says 'field', other than as a member's
     /// name: 'other.field' is not it.
     static fn saysField(_ accessor: AccessorSyntax) -> Bool {
@@ -2284,7 +2387,7 @@ public final class Compilation {
             var i = 0
             for field in payload.fields {
                 let named = field.nameToken
-                let parameter = ParameterSymbol(named?.text ?? "_\(i)", named?.text, unionCase, field.node, i)
+                let parameter = ParameterSymbol(named?.name ?? "_\(i)", named?.name, unionCase, field.node, i)
                 // 'Validated(@Sendable (Int) -> Bool)': a closure that may
                 // cross to a task, as a '@Sendable' parameter's may.
                 parameter.isSendable = Compilation.isWrittenSendable(field.type)
@@ -2298,6 +2401,7 @@ public final class Compilation {
         }
 
         unionType.addMember(unionCase)
+        recordDeclaration(declaration.node, unionCase)
     }
 
     fn declareEnumCase(_ declaration: EnumCaseDeclarationSyntax, _ enumType: NamedTypeSymbol) {
@@ -2329,7 +2433,7 @@ public final class Compilation {
         function.isConst = Symbol.hasModifier(modifiers, .ConstKeyword)
 
         // 'init<S: Sequence>(contentsOf s: S) where S.Element == T': an
-        // initialiser's own parameters, inferred at the call from its
+        // initializer's own parameters, inferred at the call from its
         // arguments as a generic function's are.
         if let list = declaration.typeParameters {
             function.typeParameters = Compilation.typeParametersOf(list, function)
@@ -2346,7 +2450,7 @@ public final class Compilation {
         typeBinder.bindInitializerConstraints(function, declaration)
 
         // A protocol's 'init(seed: Int)' is a requirement, met by the
-        // conformer's own initialiser, and it makes a Self: through a T it
+        // conformer's own initializer, and it makes a Self: through a T it
         // makes a T. An array extension's makes the array, which its self
         // starts as: '[]'.
         if type.typeKind == .Protocol {
@@ -2368,7 +2472,7 @@ public final class Compilation {
             }
         }
 
-        // Outside a protocol an initialiser is code: one written without a
+        // Outside a protocol an initializer is code: one written without a
         // body would be called with nothing to run.
         if declaration.body == none {
             requireBody(declaration.node, declaration.initKeyword.span, declaration.attributes, modifiers, type, "'init'")
@@ -2376,6 +2480,8 @@ public final class Compilation {
 
         recordDeclaration(declaration.node, function)
         Compilation.addTo(container, function)
+        let tree = currentScope?.tree
+        typeBinder.deferLate(about: function, [unowned self] { self.checkRedeclaration(function, declaration.initKeyword, container, tree) })
     }
 
     fn declareOperator(_ declaration: OperatorDeclarationSyntax, _ container: Symbol) {
@@ -2445,6 +2551,7 @@ public final class Compilation {
 
         recordDeclaration(declaration.node, function)
         Compilation.addTo(container, function)
+        typeBinder.deferLate(about: function, [unowned self] { self.checkRedeclaration(function, declaration.operatorToken, container, scope?.tree) })
     }
 
     /// Whether a protocol's operator is written with a type other than
@@ -2519,6 +2626,7 @@ public final class Compilation {
         function.isAbstract = isAbstract
         recordDeclaration(declaration.node, function)
         Compilation.addTo(container, function)
+        typeBinder.deferLate(about: function, [unowned self] { self.checkRedeclaration(function, declaration.subscriptKeyword, container, scope?.tree) })
     }
 
     /// Reports a 'deinit' in a type that never runs one, or, of a struct that
@@ -2551,6 +2659,8 @@ public final class Compilation {
         function.returnTypeResolver = [unowned self] { self.core.void }
         recordDeclaration(declaration.node, function)
         type.addMember(function)
+        let tree = currentScope?.tree
+        typeBinder.deferLate(about: function, [unowned self] { self.checkRedeclaration(function, declaration.deinitKeyword, type, tree) })
     }
 
     /// Declares an 'associatedtype': a type the conformer supplies.
@@ -2650,7 +2760,7 @@ public final class Compilation {
             // which has no name to write them after.
             let wrapped = wrappedByExtended(declaration)
             if wrapped == none, let typeParameters = declaration.typeParameters {
-                let bare = unparenthesised(declaration.type)
+                let bare = unparenthesized(declaration.type)
                 if SimpleNameTypeSyntax.cast(bare.node) != none || QualifiedNameSyntax.cast(bare.node) != none {
                     reportDeclaration(
                         .ERR_MalformedArrayExtension,
@@ -2713,7 +2823,7 @@ public final class Compilation {
                 extended.addConforming(ext)
             }
 
-            // A value type's extension may add an initialiser that gives self
+            // A value type's extension may add an initializer that gives self
             // its value, as one in the type's body does (SYNTAX.md §11). A
             // class's would be a designated one, but may be a convenience
             // one, which delegates to one of the class's.
@@ -2797,7 +2907,7 @@ public final class Compilation {
     /// Resolves the name an extension extends, without its arguments: the
     /// type, and what the name is, where it is an alias.
     fn resolveExtendedType(_ declaration: ExtensionDeclarationSyntax, _ container: Symbol, _ scope: FileScope?) -> (type: NamedTypeSymbol, name: AliasSymbol?)? {
-        let syntax = unparenthesised(declaration.type)
+        let syntax = unparenthesized(declaration.type)
         var found: Symbol? = none
         if let simple = SimpleNameTypeSyntax.cast(syntax.node) {
             found = typeBinder.lookup(simple.identifier.name, container, scope, simple.node.span)
@@ -2881,7 +2991,7 @@ public final class Compilation {
         }
 
         if InitDeclarationSyntax.cast(member) != none {
-            reportDeclaration(.ERR_ExtensionInitializer, member.span, "an extension cannot add a designated initialiser")
+            reportDeclaration(.ERR_ExtensionInitializer, member.span, "an extension cannot add a designated initializer")
             return true
         }
 

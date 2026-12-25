@@ -606,7 +606,7 @@ fn aPushTheClientCancelsIsNotSentOrIsReset() async throws {
     expect(promises == [0, 1])
     expect(status == "200")
 
-    // Both cancelled while their handler waits: neither is sent.
+    // Both canceled while their handler waits: neither is sent.
     var cancels: U8[] = []
     cancels.append(contentsOf: Http3Frame.pushIdFrame(Http3Frame.cancelPush, 0).encoded())
     cancels.append(contentsOf: Http3Frame.pushIdFrame(Http3Frame.cancelPush, 1).encoded())
@@ -1045,8 +1045,8 @@ fn aRequestOverHttp3IsAbortedOnceItsClientGivesItUp(_ how: String) async throws 
     try await stream.write(http3Head("POST", "/"))
     await gate.waitedAt()
     match how {
-        case "reset"   => { stream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code) }
-        case "stopped" => { stream.abortRead(errorCode: Http3ErrorCode.requestCancelled.code) }
+        case "reset"   => { stream.abortWrite(errorCode: Http3ErrorCode.requestCanceled.code) }
+        case "stopped" => { stream.abortRead(errorCode: Http3ErrorCode.requestCanceled.code) }
         default        => { await quic.close(errorCode: 0) }
     }
 
@@ -1354,7 +1354,7 @@ fn handlersOfRequestsGivenUpAreBoundedOverHttp3() async throws {
         try await stream.write(http3Head("POST", "/"))
         stream.finishWriting()
         _ = try await begun.receive()
-        stream.abortRead(errorCode: Http3ErrorCode.requestCancelled.code)
+        stream.abortRead(errorCode: Http3ErrorCode.requestCanceled.code)
     }
 
     expect(await isReset(quic, http3Head("GET", "/last"), .requestRejected))
@@ -1518,7 +1518,7 @@ fn aBodyCutOffFailsEachTimeItIsRead(_ version: HttpVersion, _ how: String) async
         try await stream.write(bytes)
         await gate.waitedAt()
         if how == "reset" {
-            stream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
+            stream.abortWrite(errorCode: Http3ErrorCode.requestCanceled.code)
             _ = await told.value()
         }
 
@@ -1532,10 +1532,10 @@ fn aBodyCutOffFailsEachTimeItIsRead(_ version: HttpVersion, _ how: String) async
     await running.stop()
 }
 
-// A read that was only cancelled is no failure of the body's: the next one
+// A read that was only canceled is no failure of the body's: the next one
 // has what came since.
 @test(timeout: .seconds(60))
-fn aReadCancelledDoesNotBreakTheBody() async {
+fn aReadCanceledDoesNotBreakTheBody() async {
     let gate = Gate()
     let told = Promise<String, Never>()
     let running = await start { request in
@@ -1810,5 +1810,46 @@ fn anEventIsSentAsItComes(_ version: HttpVersion) async throws {
     await writer.complete()
     expect(try await response.body.read(upTo: 100).isEmpty)
     connections.closeConnections()
+    await running.stop()
+}
+
+// As over HTTP/2: what reads a request's body on waits for nothing more once
+// its stream is over.
+@test(arguments: ["answered", "gone"], timeout: .seconds(60))
+fn aReadOfABodyEndsWithItsStreamOverHttp3(_ how: String) async throws {
+    let pki = TestPki()
+    let gate = Gate()
+    let ended = Oneshot<Bool>()
+    let running = await start(http3Options(pki, .http3Only)) { request in
+        let body = request.body
+        unsafe {
+            _ = Task.detached {
+                gate.arrive()
+                ended.send((try? await body.read(upTo: 100)) == none)
+            }
+        }
+
+        if how == "gone" {
+            _ = await request.aborted.cancellationRequested()
+        }
+
+        return text("ok")
+    }
+
+    let quic = try await rawHttp3(running.port, pki)
+    let control = try await openControl(quic, Http3Settings().frame().encoded())
+    let stream = try await quic.openStream(bidirectional: true)
+    try await stream.write(http3Head("POST", "/"))
+    try await stream.flush()
+    if how == "answered" {
+        expect(try await Http3FrameReader(stream).next() != none)
+    } else {
+        await gate.waitedAt()
+        await quic.close(errorCode: 0)
+    }
+
+    expect(await ended.receive() == true)
+    _ = control.id
+    await quic.close(errorCode: 0)
     await running.stop()
 }

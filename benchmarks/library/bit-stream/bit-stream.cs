@@ -1,8 +1,8 @@
 using System.Numerics;
 
-// Port of bit-stream.sb. .NET has no bit stream nor quantisation, so this is
+// Port of bit-stream.sb. .NET has no bit stream nor quantization, so this is
 // what a C# engine writes for itself: the same bits, low first, with the
-// same quantisation in double and the same smallest three.
+// same quantization in double and the same smallest three.
 [Benchmark("library/bit-stream")]
 static class LibraryBitStream {
     sealed class BitWriter {

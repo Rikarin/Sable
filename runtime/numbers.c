@@ -74,15 +74,15 @@ static inline uint64_t round_to_odd(const uint64_t power[2], uint64_t factor) {
     return (uint64_t)(high >> 64) | ((uint64_t)high > 1);
 }
 
-// The shortest decimal between the midpoints to a float's neighbours, the
+// The shortest decimal between the midpoints to a float's neighbors, the
 // nearest to the float where there are more, for a float significand * 2^exponent:
 // R. Giulietti's Schubfach ("The Schubfach way to render doubles", 2020). With k
 // the floor of log10 of what is between the midpoints, one at most of the
 // multiples of 10^(k + 1) is between them, and one at least of 10^k's. The
 // midpoints are too when the significand is even, as text at one reads back as
-// the even neighbour.
+// the even neighbor.
 //
-// A power of two is 'close_below': its neighbour below is half as far as the one
+// A power of two is 'close_below': its neighbor below is half as far as the one
 // above, so the midpoint there is a quarter of the spacing away, not half.
 static Decimal shortest_decimal(uint64_t significand, int32_t exponent, bool close_below) {
     uint64_t odd = significand & 1;
@@ -116,7 +116,7 @@ static Decimal shortest_decimal(uint64_t significand, int32_t exponent, bool clo
 }
 
 // Whether a finite float other than zero is written as a decimal of its own
-// digits: an integer below 2^53, between whose neighbours there is no shorter
+// digits: an integer below 2^53, between whose neighbors there is no shorter
 // decimal but its own without its trailing zeros, as they are at most one away.
 static inline bool small_integer(double magnitude, Decimal *decimal) {
     if (magnitude >= 9007199254740992.0 || (double)(uint64_t)magnitude != magnitude) {
@@ -270,7 +270,7 @@ static int format_f32(float value, char *text) {
     return layout_float(value < 0, shortest_decimal(fraction, exponent - 150, close_below), text);
 }
 
-// A float of fewer bits, F16 or BF16, against its own neighbours: 0.1 for the
+// A float of fewer bits, F16 or BF16, against its own neighbors: 0.1 for the
 // half 0.0999755859375. It comes as the F32 it widens to exactly; 'precision' is
 // the bits of its significand, the leading one among them, and 'least' the
 // exponent of two of its least normal number.
@@ -290,7 +290,7 @@ static int format_narrow(float value, int32_t precision, int32_t least, char *te
         exponent = 1;
     }
 
-    // The spacing of its neighbours, 2^spacing: below the least normal number
+    // The spacing of its neighbors, 2^spacing: below the least normal number
     // it stays what it is there.
     exponent -= 150;
     int32_t spacing = exponent + 24 - precision, finest = least + 1 - precision;

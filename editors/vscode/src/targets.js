@@ -1,5 +1,5 @@
 // @ts-check
-// What a package is analysed for: the system, the architecture and the
+// What a package is analyzed for: the system, the architecture and the
 // `#if` conditions the language server parses its files with. A language
 // status item (`{}` in the status bar) shows the active file's; choosing
 // another makes the server parse the package again, so the branches of
@@ -26,7 +26,7 @@ let item;
 /**
  * @typedef {{ os?: string, arch?: string, symbols?: string[], features?: string[] }} Target
  * @typedef {{ package: string, name: string | null, os: string, arch: string, symbols: string[], features: string[],
- *   conditions: { symbols: string[], features: string[] } }} Analysed
+ *   conditions: { symbols: string[], features: string[] } }} Analyzed
  */
 
 /**
@@ -54,10 +54,10 @@ function register(context) {
 }
 
 /**
- * What the server analyses the active file for, or undefined without one.
- * @returns {Promise<Analysed | undefined>}
+ * What the server analyzes the active file for, or undefined without one.
+ * @returns {Promise<Analyzed | undefined>}
  */
-async function analysed() {
+async function analyzed() {
   const document = vscode.window.activeTextEditor?.document;
   const client = require("./client").running();
   if (!client || document?.languageId !== "sable") {
@@ -71,9 +71,9 @@ async function analysed() {
   }
 }
 
-/** The status item says what the active file is analysed for. */
+/** The status item says what the active file is analyzed for. */
 async function show() {
-  const found = await analysed();
+  const found = await analyzed();
   if (!item || !found) {
     return;
   }
@@ -82,23 +82,23 @@ async function show() {
   item.detail = found.name ? `package ${found.name}` : "files in no package";
 }
 
-/** @param {Analysed} found */
+/** @param {Analyzed} found */
 function describe(found) {
   const conditions = [...found.symbols, ...found.features.map((f) => `feature(${f})`)];
   return `${found.os} ${found.arch}${conditions.length > 0 ? ` · ${conditions.join(", ")}` : ""}`;
 }
 
-/** Asks which target the active file's package is analysed for, and keeps it. */
+/** Asks which target the active file's package is analyzed for, and keeps it. */
 async function choose() {
-  const found = await analysed();
+  const found = await analyzed();
   if (!found) {
-    vscode.window.showInformationMessage("Sable: open a Sable file, with the language server running, to choose what it is analysed for.");
+    vscode.window.showInformationMessage("Sable: open a Sable file, with the language server running, to choose what it is analyzed for.");
     return;
   }
 
   const os = await vscode.window.showQuickPick(
     systems.map((label) => ({ label, picked: label === found.os, description: label === found.os ? "current" : undefined })),
-    { title: `Analyse ${found.name ?? "the files in no package"} for which system?` },
+    { title: `Analyze ${found.name ?? "the files in no package"} for which system?` },
   );
   if (!os) {
     return;

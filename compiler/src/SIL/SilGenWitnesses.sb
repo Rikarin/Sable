@@ -450,7 +450,7 @@ extension SilGen {
 
     /// Whether an extension of the protocol has a default for the
     /// requirement with its labels.
-    static fn hasLabelledDefault(_ protocolType: NamedTypeSymbol?, _ requirement: FunctionSymbol, _ sight: inout ConformanceSight) -> Bool {
+    static fn hasLabeledDefault(_ protocolType: NamedTypeSymbol?, _ requirement: FunctionSymbol, _ sight: inout ConformanceSight) -> Bool {
         guard let declared = protocolType, declared.typeKind == .Protocol else {
             return false
         }
@@ -464,7 +464,7 @@ extension SilGen {
         return false
     }
 
-    /// The initialiser of a class that a superclass's, 'required', stands
+    /// The initializer of a class that a superclass's, 'required', stands
     /// for: the one with its labels and types, declared or inherited.
     static fn requiredInitializer(_ made: NamedTypeSymbol, _ asked: FunctionSymbol) -> FunctionSymbol? {
         let wanted = SilGen.owner(asked)?.originalDefinition
@@ -552,7 +552,7 @@ extension SilGen {
             // One of other labels is another method where the protocol has a
             // default of the requirement's own: F64's 'scaled(places:)' is not
             // FloatingPoint's 'scaled(byPowerOfTwo:)'. (An operator's operands have no labels.)
-            if let chosen = found, chosen.functionKind == .Operator || SilGen.sameLabels(chosen, requirement) || !SilGen.hasLabelledDefault(requiredProtocol, requirement, &sight) {
+            if let chosen = found, chosen.functionKind == .Operator || SilGen.sameLabels(chosen, requirement) || !SilGen.hasLabeledDefault(requiredProtocol, requirement, &sight) {
                 return chosen
             }
 
@@ -726,15 +726,13 @@ extension SilGen {
                     continue
                 }
 
-                if type.typeParameters.isEmpty == generic {
-                    continue
-                }
-
                 let kind = type.typeKind
-                if (kind == .Struct || kind == .Class || kind == .Actor || kind == .Enum || kind == .Union || kind == .Builtin) && Conversions.satisfies(type, constraint) && (every || self.sees(type)) {
+                if type.typeParameters.isEmpty != generic && (kind == .Struct || kind == .Class || kind == .Actor || kind == .Enum || kind == .Union || kind == .Builtin) && Conversions.satisfies(type, constraint) && (every || self.sees(type)) {
                     found.append(type)
                 }
 
+                // Whether or not it is wanted: a generic type may be nested
+                // in one that is not, and in one that is.
                 visit(type.members)
             }
         }
@@ -775,7 +773,7 @@ extension SilGen {
     /// every file where the program is lowered whole. Another unit's body
     /// may be bound here too, but its local types are that unit's: it makes
     /// their tables (exportLocalConformances), from the bodies it binds
-    /// whole. Made here, an initialiser of one failed to lower (#914).
+    /// whole. Made here, an initializer of one failed to lower (#914).
     fn ownLocalTypes() -> Symbol[] {
         guard unit != none else {
             return compilation.localTypes
@@ -847,10 +845,8 @@ extension SilGen {
                     continue
                 }
 
-                let kind = type.typeKind
-                if type.typeParameters.isEmpty {
-                    visit(type.members)
-                } else if kind == .Struct || kind == .Class || kind == .Actor || kind == .Union, self.unit?.compilesGenerics != true || self.sees(type), let instance = instanceFor(type) {
+                visit(type.members)
+                if !type.typeParameters.isEmpty, SilGen.isMadeAtRunTime(type.typeKind), self.unit?.compilesGenerics != true || self.sees(type), let instance = instanceFor(type) {
                     found.append(instance)
                 }
             }
@@ -886,10 +882,11 @@ extension SilGen {
     /// what the box holds ('registryCast'); an instance of a generic
     /// protocol, whose slots may be variant, has each type of the program
     /// that conforms tried in turn instead, the first the box holds given
-    /// Q's witnesses for it. Of a box that holds an optional, what that holds
-    /// is asked next, 'none' none ('looksInOptionals', #1386). Made once per
-    /// type, the same in every unit of a program, since every unit sees every
-    /// declaration.
+    /// Q's witnesses for it, and the registry asked for an instance no
+    /// declaration names (SilGenCastTables.sb). Of a box that holds an
+    /// optional, what that holds is asked next, 'none' none
+    /// ('looksInOptionals', #1386). Made once per type, the same in every
+    /// unit of a program, since every unit sees every declaration.
     ///
     /// With 'testing', the function that asks only whether it is one, for
     /// 'is' and a pattern that binds nothing: a Bool, what the box holds
@@ -900,7 +897,7 @@ extension SilGen {
         }
 
         let root = existentialBoxRoot()
-        let name = "$cast$\(testing ? "is" : "to")$\(SilGen.sanitise(metadataType(target, wanted).description))"
+        let name = "$cast$\(testing ? "is" : "to")$\(SilGen.sanitize(metadataType(target, wanted).description))"
         let type = FunctionType([root], testing ? .bool : optional)
         if silModule.find(name) != none {
             return (name: name, type: type)
@@ -1172,6 +1169,12 @@ extension SilGen {
             }
 
             block = other
+        }
+
+        // An instance of a generic type, an array or an optional that no
+        // declaration names (#2238).
+        if let known = layout {
+            block = registeredCast(cast, block, box, joined, optional, known, at, testing: testing)
         }
 
         _ = block.append(BranchInst(joined, [SilGen.answer(block, optional, testing, noneIndex, none)]))

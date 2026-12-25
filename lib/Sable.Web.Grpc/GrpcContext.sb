@@ -19,12 +19,12 @@ import Sable.Web.Server
 /// method's to read until the call ends, and the server's from then on: a
 /// read under way is waited for, and one begun later throws.
 @immutable
-public final class GrpcContext: Sendable {
+public final class GrpcContext: ScopeUser {
     /// The method called: "/helloworld.Greeter/SayHello".
     public let method: String
 
     /// How long the client gave the call (`grpc-timeout`); past it, the
-    /// call ends `deadlineExceeded` and the method is cancelled.
+    /// call ends `deadlineExceeded` and the method is canceled.
     public let timeout: Duration?
 
     let state: Mutex<GrpcCallState>
@@ -111,7 +111,7 @@ public final class GrpcContext: Sendable {
     fn beginRead() -> GrpcStatus? {
         return state.withLock { (all: inout GrpcCallState) in
             if all.finished {
-                return GrpcStatus(.cancelled, "the call has ended")
+                return GrpcStatus(.canceled, "the call has ended")
             }
 
             if let original = all.original {
@@ -148,7 +148,7 @@ public final class GrpcContext: Sendable {
 
     /// The request taken back for the middlewares and the server, its call
     /// ended: a method that still runs has one of its own, and its read
-    /// under way, which its cancelling ends, is waited for.
+    /// under way, which its canceling ends, is waited for.
     fn takeBack() async {
         if state.withLock({ $0.isMethodOver && !$0.isReading }) {
             return
@@ -175,9 +175,34 @@ public final class GrpcContext: Sendable {
 
     /// The method has ended of itself, in its own task.
     fn methodEnded() {
-        state.withLock { all in
+        let waiter = state.withLock { all in
             all.takeOwnFields()
             all.isMethodOver = true
+            let waiter = all.methodOver
+            all.methodOver = none
+            return waiter
+        }
+
+        waiter?.send(true)
+    }
+
+    /// Whether the method has ended: it uses no service of the request's
+    /// from there on.
+    package var isOver: Bool => state.withLock { $0.isMethodOver }
+
+    /// Waits until the method has ended, however long after its call.
+    package fn waitUntilOver() async {
+        let waiter = Oneshot<Bool>()
+        let waits = state.withLock { all in
+            if !all.isMethodOver {
+                all.methodOver = waiter
+            }
+
+            return !all.isMethodOver
+        }
+
+        if waits {
+            _ = await waiter.receive()
         }
     }
 }
@@ -222,6 +247,9 @@ struct GrpcCallState {
 
     /// Whether the method has ended.
     var isMethodOver: Bool = false
+
+    /// Told so, once its request's services wait for nothing else.
+    var methodOver: Oneshot<Bool>? = none
 
     init(_ request: RequestContext, compressResponses: Bool) {
         self.request = request

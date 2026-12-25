@@ -1,6 +1,6 @@
 // 900 paths stroked on a canvas of 512 by 512: zigzags of four segments with
 // miter joins, circles of four cubics with round joins, and lines dashed 4 on
-// 3 off with round caps. .NET's own library has no anti-aliasing rasteriser
+// 3 off with round caps. .NET's own library has no anti-aliasing rasterizer
 // off Windows (System.Drawing is Windows-only), so this is Sable.Drawing's
 // algorithm written in C#: the path made lines to a hundredth of a pixel, cut
 // into dashes, each contour's two sides offset by half the width and joined

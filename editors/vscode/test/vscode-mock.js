@@ -275,6 +275,7 @@ function create(world = {}) {
     taskProviders: new Map(),
     executedTasks: [],
     debugProviders: [],
+    debugTrackers: new Map(),
     started: [],
     codeLensProviders: [],
     codeActionProviders: [],
@@ -514,6 +515,7 @@ function create(world = {}) {
     },
     debug: {
       registerDebugConfigurationProvider: (type, provider, trigger) => (recorded.debugProviders.push({ type, provider, trigger }), new Disposable()),
+      registerDebugAdapterTrackerFactory: (type, factory) => (recorded.debugTrackers.set(type, factory), new Disposable(() => recorded.debugTrackers.delete(type))),
       // A session ends as soon as it starts: what was started is recorded.
       startDebugging: async (folder, configuration) => {
         recorded.started.push({ folder, configuration });

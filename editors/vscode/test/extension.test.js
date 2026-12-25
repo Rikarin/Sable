@@ -280,8 +280,8 @@ test("an answer for text typed on since is not inserted", async () => {
   assert.equal(active.inserted.length, 0);
 });
 
-test("the target a package is analysed for is chosen, kept in the workspace's state, and given to the next server", async () => {
-  const analysed = {
+test("the target a package is analyzed for is chosen, kept in the workspace's state, and given to the next server", async () => {
+  const analyzed = {
     package: "file:///w/app",
     name: "app",
     os: "macos",
@@ -295,7 +295,7 @@ test("the target a package is analysed for is chosen, kept in the workspace's st
   const { modules, recorded } = load({
     folders: [tree({})],
     editor: editor(path.join(os.tmpdir(), "main.sb"), MAIN),
-    answers: { "sable/target": () => analysed },
+    answers: { "sable/target": () => analyzed },
     pick: (items, options) => {
       picks.push(options.title);
       if (options.canPickMany) {
@@ -451,10 +451,10 @@ test("Collect Logs traces the server while asked, then writes one file and opens
   const revealed = recorded.executed.find((e) => e.id === "revealFileInOS");
   assert.equal(revealed.args[0].fsPath, file);
 
-  // Cancelled: nothing written.
-  const cancelled = load({ folders: [tree({})] });
-  await cancelled.modules.extension.activate(context(fs.mkdtempSync(path.join(os.tmpdir(), "sable-logs-"))));
-  assert.equal(await cancelled.recorded.commands.get("sable.collectLogs")(), undefined);
+  // Canceled: nothing written.
+  const canceled = load({ folders: [tree({})] });
+  await canceled.modules.extension.activate(context(fs.mkdtempSync(path.join(os.tmpdir(), "sable-logs-"))));
+  assert.equal(await canceled.recorded.commands.get("sable.collectLogs")(), undefined);
 });
 
 /**
@@ -969,6 +969,25 @@ test("a built program becomes lldb-dap's configuration, with the formatters", { 
   assert.equal(result.initCommands[0], "settings set target.load-script-from-symbol-file false");
   assert.match(result.initCommands[1], /^command script import ".*sable_lldb\.py"$/);
   assert.equal(result.initCommands[2], "mine");
+});
+
+test("a breakpoint's condition in a Sable session is marked as Sable's", () => {
+  const { modules, recorded } = load({ folders: [tree({})] });
+  modules.debug.register(context(os.tmpdir()));
+  const initCommands = ["settings set target.load-script-from-symbol-file false", 'command script import "/tmp/sable_lldb.py"'];
+  const sent = (type, command, conditions) => {
+    const message = { type: "request", command, arguments: { breakpoints: conditions.map((condition) => ({ line: 1, condition })) } };
+    recorded.debugTrackers.get(type).createDebugAdapterTracker({ configuration: { type, initCommands } }).onWillReceiveMessage(message);
+    return message.arguments.breakpoints.map((b) => b.condition);
+  };
+  assert.deepEqual(sent("lldb-dap", "setBreakpoints", ["a == b", undefined, "", "1 // sable: a", "a\n  && b"]), ["1 // sable: a == b", undefined, "", "1 // sable: a", "1 // sable: a && b"]);
+  assert.deepEqual(sent("lldb-dap", "setFunctionBreakpoints", ["n > 2"]), ["1 // sable: n > 2"]);
+  assert.deepEqual(sent("lldb", "setBreakpoints", ["a == b", "/py $a"]), ["/nat 1 // sable: a == b", "/py $a"]);
+  assert.deepEqual(sent("lldb-dap", "evaluate", ["a == b"]), ["a == b"]);
+
+  // Another program's session, or one without the plugin, to which the mark would be a condition that always holds.
+  assert.equal(recorded.debugTrackers.get("lldb-dap").createDebugAdapterTracker({ configuration: { type: "lldb-dap", initCommands: [] } }), undefined);
+  assert.equal(recorded.debugTrackers.get("lldb").createDebugAdapterTracker({ configuration: { type: "lldb" } }), undefined);
 });
 
 test("a package without a manifest cannot be debugged, and says so", async () => {

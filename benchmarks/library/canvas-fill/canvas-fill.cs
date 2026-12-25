@@ -1,6 +1,6 @@
 // 1500 paths filled on a canvas of 512 by 512: triangles, circles of four
 // cubics, and five-pointed stars even-odd. .NET's own library has no
-// anti-aliasing rasteriser off Windows (System.Drawing is Windows-only), so
+// anti-aliasing rasterizer off Windows (System.Drawing is Windows-only), so
 // this is Sable.Drawing's algorithm written in C#: curves made lines to a
 // fiftieth of a pixel, the exact area of each line accumulated in a buffer of
 // the path's window, swept a row at a time, and composited source-over in

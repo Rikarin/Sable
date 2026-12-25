@@ -28,7 +28,7 @@ hatch for name collisions.
 
 Protocols are used in two modes and the distinction is visible in the syntax:
 
-- `some P` — an opaque type, monomorphised, zero cost, resolved statically.
+- `some P` — an opaque type, monomorphized, zero cost, resolved statically.
 - `any P` — an existential, boxed, dynamically dispatched through a witness table.
 
 Making the boxing visible at the use site is the single highest-leverage
@@ -69,7 +69,7 @@ with lifecycle, observers, or polymorphic identity. The compiler's escape
 analysis promotes Tier 2 to Tier 1 and Tier 1 to Tier 0 wherever it can prove
 it is safe, so idiomatic code drifts down the table without being rewritten.
 
-### Pillar 4 — Borrow checking as an *optimisation enabler*, not a wall
+### Pillar 4 — Borrow checking as an *optimization enabler*, not a wall
 
 Full Rust-style borrow checking is incompatible with "feels like C#". But the
 useful 80% is cheap:
@@ -95,7 +95,7 @@ The genuinely new idea in Goose is not "no heap" — arenas are old. It is that
 **composite values are laid out inline, recursively, with no interior
 pointers**, and that links between them are *relative* offsets rather than
 machine addresses. That buys three things at once: fewer allocations, better
-cache behaviour, and position-independence (a structure can be `memcpy`'d to
+cache behavior, and position-independence (a structure can be `memcpy`'d to
 disk and read back without a parse step).
 
 Sable adopts this as an opt-in layout attribute rather than a whole-language
@@ -112,7 +112,7 @@ struct Order {
 ```
 
 An `@inline_layout` struct is a single contiguous block containing no absolute
-pointers. It may be serialised with `Bytes.of(order)` and revived with
+pointers. It may be serialized with `Bytes.of(order)` and revived with
 `Order.fromBytes(buf)` — which validates framing, tags, lengths and every
 relative link before returning, exactly as Goose does, so hostile input yields
 `None` rather than a wild reference.
@@ -138,13 +138,13 @@ Sable's model:
 This keeps the "serialize any object", "bind a UI to a view model", "load a
 plugin" stories alive while keeping hello-world under a megabyte.
 
-## 1.3 Influences, itemised and honest
+## 1.3 Influences, itemized and honest
 
 | From | What is taken | What is rejected |
 |---|---|---|
 | **C#** | Syntax shape, `namespace`/`using`, properties, `async`/`await`, LINQ-shaped query methods, nullable reference types, Roslyn's compiler architecture | GC, IL, AppDomains, class-first design |
 | **TypeScript** | Structural unions, `type` aliases, flow-sensitive narrowing, `satisfies`, declaration-merging-free module model | Structural typing everywhere, `any` |
-| **Swift** | Protocols with associated types, `some`/`any`, ARC, value semantics, extensions, labelled arguments, `guard`, typed `throws` | Objective-C interop baggage, source-breaking evolution, whole-module optimisation as a correctness crutch |
+| **Swift** | Protocols with associated types, `some`/`any`, ARC, value semantics, extensions, labeled arguments, `guard`, typed `throws` | Objective-C interop baggage, source-breaking evolution, whole-module optimization as a correctness crutch |
 | **Rust** | Move semantics for `@noncopy` types, exhaustive matching, `Result`-shaped errors, Cargo's manifest/lock/workspace design, trait coherence rules | Lifetime annotations, affine-by-default, `unsafe` as the universal escape hatch |
 | **Goose** | Inline recursive data layout, relative references, variant-sized unions, root inference for borrow checking, in-place construction, zero-copy load | The no-heap mandate, the single-resizable-value-per-stack constraint, C as the only backend |
 | **Go** | Build speed as a design requirement, one formatter with no options, toolchain as a single binary | Interface satisfaction by accident, nil zero values |
@@ -162,7 +162,7 @@ count is dramatically lower"** rather than "this language is faster than Rust".
 The allocation figure is the one worth believing and the one worth copying: the
 README's worked example is an order record at **29 bytes / 0 allocations** in
 Goose against 160 bytes / 1 allocation in C++ and 153 bytes / 4 allocations in
-Rust. That is a structural advantage, not a benchmark artefact, and it is what
+Rust. That is a structural advantage, not a benchmark artifact, and it is what
 Pillar 5 is chasing.
 
 ### 1.5 The conflict you should know about up front
@@ -201,7 +201,7 @@ Phase 3, not deferred.
   for macros has to show something that a generator cannot do, and why that
   is worth the cost (docs/08 §8.10).
 - **No inheritance from generic base classes across modules** without an
-  explicit `open` declaration — devirtualisation matters more than flexibility.
+  explicit `open` declaration — devirtualization matters more than flexibility.
 
 ## 1.7 A program starts at its first line
 

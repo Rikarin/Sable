@@ -21,24 +21,24 @@ through `sable` too.
   Each edit is formatted when the file was.
 - **More of them** in the Refactor menu: a call or a function inlined, a parameter or a constant
   extracted, **Change the signature** with every call, a declaration **moved** to another file or
-  module, a protocol, an extension or a superclass extracted, an initialiser, a conformance or
+  module, a protocol, an extension or a superclass extracted, an initializer, a conformance or
   overrides generated, a property encapsulated, and `if`, `guard`, `match`, closures, functions and
-  computed properties written the other way. One that cannot be done is greyed, with the reason;
+  computed properties written the other way. One that cannot be done is grayed, with the reason;
   none is made that would leave the program wrong.
 - **A file moved** to another module's folder has its `module` line, its imports and what must be
   `public` changed with it.
 - **Inlay hints** for inferred types (of locals, and of closures), for the parameter an argument
   without a label is for, and for the roots the compiler infers; each kind can be turned off.
 - **Status**: the `{}` by the language's name in the status bar shows the package the file is in,
-  how the language server is doing (with **Restart**), and what the file is analysed for. A
+  how the language server is doing (with **Restart**), and what the file is analyzed for. A
   status-bar item appears only while the server is down.
 - **Doc comments**: typing `///` above a function, an initializer, a subscript or a type that has no
   doc comment yet inserts a skeleton, with the cursor on the summary: a `- parameter` line for each
   parameter, `- returns:` and `- throws:` where they apply, and an empty `sable` example (Tab moves
   on). Enter inside a `///` block continues it.
 - **`#if` branches**: the ones not taken are dimmed. The `{}` item in the status bar shows the
-  system, architecture and conditions the file's package is analysed for; click it (or run
-  **Sable: Choose What the Package Is Analysed For…**) to pick others, such as Windows from a Mac,
+  system, architecture and conditions the file's package is analyzed for; click it (or run
+  **Sable: Choose What the Package Is Analyzed For…**) to pick others, such as Windows from a Mac,
   and the dimmed and live branches swap, with the other branch's diagnostics. Each package keeps
   its own choice in the workspace's state.
 - **Formatting** (`Format Document`, or format on save): `sable fmt`'s one style. A file with a
@@ -111,7 +111,8 @@ the file alone if it is in no package. To keep a configuration, add one of type 
 
 The extension builds the program with debug information (`sable build`, whose dev profile carries
 it, or `sable build <file> -g`). It writes Sable's lldb plugin with `sable debug --write-plugin`, and
-starts the debug adapter with the plugin imported.
+starts the debug adapter with the plugin imported. A breakpoint's condition is read as Sable, by the
+plugin: `name == other` compares two Strings, and `box.items.count > 2` counts a list.
 
 ## Settings
 
@@ -138,7 +139,7 @@ extension's log folder, and opens that folder. The file holds, each under a head
 
 - the versions: `sable --version` (and which binary), VS Code's, the extension's;
 - the system and architecture;
-- the `sable.*` settings, and the target each package is analysed for;
+- the `sable.*` settings, and the target each package is analyzed for;
 - everything the **Sable** output channel showed since the extension started (its latest 4 MB),
   the server's log and the trace among it.
 

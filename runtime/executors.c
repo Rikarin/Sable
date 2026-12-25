@@ -45,13 +45,13 @@
 // told so, and one that ends drops those unfinished, as it does any task that
 // can no longer go on.
 
-// The tasks started by one owner, which are cancelled together
+// The tasks started by one owner, which are canceled together
 // (LocalTaskGroup), or by none. Under the executor's lock.
 typedef struct LocalGroup {
     struct LocalExecutor *executor;
     SableTask *head;       // those unfinished, the latest first
     int64_t count;
-    bool cancelled;        // and so is every one started from now on
+    bool canceled;        // and so is every one started from now on
 } LocalGroup;
 
 typedef struct LocalQueue {
@@ -299,8 +299,8 @@ static SableTask *local_spawn(void *(*start)(void *), bool (*resume)(void *), vo
     spawn_local = NULL;
     LocalGroup *group = executor->starting;
     executor->starting = NULL;
-    if (group->cancelled) {
-        spawn_cancelled = true;
+    if (group->canceled) {
+        spawn_canceled = true;
     }
 
     // A thread of the program's own may have no task: the main one is another's.
@@ -459,7 +459,7 @@ int64_t sable_local_group_new(int64_t handle) {
     return (intptr_t)group;
 }
 
-// Each of its tasks cancelled, the first started first: their waits end, and
+// Each of its tasks canceled, the first started first: their waits end, and
 // they go on as their executor next runs what is ready. A cancellation runs
 // handlers, which are the program's code: with no lock held, and each task
 // kept meanwhile.
@@ -489,7 +489,7 @@ static void local_cancel(LocalGroup *group) {
 
 void sable_local_group_cancel(int64_t handle) {
     LocalGroup *group = (LocalGroup *)(intptr_t)handle;
-    group->cancelled = true;
+    group->canceled = true;
     local_cancel(group);
 }
 
@@ -501,7 +501,7 @@ int64_t sable_local_group_unfinished(int64_t handle) {
     return count;
 }
 
-// The group is let go of: its tasks cancelled, and then their executor's alone.
+// The group is let go of: its tasks canceled, and then their executor's alone.
 void sable_local_group_free(int64_t handle) {
     LocalGroup *group = (LocalGroup *)(intptr_t)handle;
     LocalExecutor *executor = group->executor;
@@ -528,7 +528,7 @@ void sable_local_group_free(int64_t handle) {
     free(group);
 }
 
-// The object is let go of: its tasks are cancelled, and run once more, so that
+// The object is let go of: its tasks are canceled, and run once more, so that
 // the waits that a cancellation ends do, and what the tasks have to do at
 // their end is done, here. One that still waits is run no more: what it
 // holds is given back as the program ends. (No group is left: each keeps the object.)

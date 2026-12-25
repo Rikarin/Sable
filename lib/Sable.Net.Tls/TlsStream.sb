@@ -152,7 +152,7 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     package var isQuiet: Bool {
         get {
             return ends.withLock { all in
-                if all.hasPending || all.isPeerClosed {
+                if all.hasPending || all.isPeerClosed || all.failedWrite != none {
                     return false
                 }
 
@@ -165,8 +165,28 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
         }
     }
 
+    /// The records sealed; none once a write has failed, which nothing may
+    /// follow.
     fn takeOutgoing() -> U8[] {
-        return ends.withLock { all in all.client != none ? all.client!.takeOutgoing() : all.server!.takeOutgoing() }
+        return ends.withLock { all in
+            if all.failedWrite != none {
+                return []
+            }
+
+            return all.client != none ? all.client!.takeOutgoing() : all.server!.takeOutgoing()
+        }
+    }
+
+    /// The writing over, as records were not sent, or a part of them only:
+    /// those after them count on them.
+    fn failWrites(_ error: IoError) {
+        ends.withLock { all in all.failedWrite = all.failedWrite ?? error }
+    }
+
+    /// Throws why an earlier write did not send what it had sealed, if one
+    /// did not.
+    fn checkWrites() throws(TlsError) {
+        try ends.withLock { all throws(TlsError) in try all.checkWrites() }
     }
 
     /// The room of the bytes sent, kept for the next to be sealed into.
@@ -182,6 +202,7 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
 
     fn seal(_ bytes: U8[:]) throws(TlsError) {
         try ends.withLock { all throws(TlsError) in
+            try all.checkWrites()
             if all.client != none {
                 try all.client!.write(bytes)
             } else {
@@ -192,7 +213,8 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
 
     /// Up to 'count' bytes of application data, as soon as any have come;
     /// none once the other end has closed the connection. A fault of TLS is
-    /// `InvalidData`.
+    /// `InvalidData`, thrown once the data that came before it is read, and
+    /// by every read after.
     public fn read(upTo count: Int) async throws(IoError) -> U8[] {
         var waited = false
         while true {
@@ -275,12 +297,20 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
         var more = false
         do {
             more = try await pull()
-            try await flush(waiting: false)
         } catch {
-            endReading()
-            throw TlsStream<S>.ioError(error)
+            if case .Io(let failure) = error {
+                endReading()
+                throw failure
+            }
+
+            // Thrown by the read once what was opened before it is read.
+            let failure = TlsStream<S>.ioError(error)
+            ends.withLock { $0.failedRead = failure }
+            return
         }
 
+        // Where this fails, the next write says so: what came is read still.
+        try? await flush(waiting: false)
         if !more {
             endReading()
             throw .UnexpectedEof
@@ -294,10 +324,12 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     /// The bytes sealed and sent, once no other write is under way, 64 KiB
     /// at a time, so that a long write takes little room, and a read of the
     /// connection does not wait for all of it to be sealed. Where the task is
-    /// cancelled as it waits for another write, nothing of them is sealed,
-    /// `Cancelled` is thrown, and the stream goes on. One that fails or is
-    /// cancelled later may have sent a part: only closing the stream is any
-    /// use then.
+    /// canceled as it waits for another write, nothing of them is sealed,
+    /// `Canceled` is thrown, and the stream goes on. One that fails or is
+    /// canceled later may have sent a part of a record, which no other can
+    /// follow: every later write, `updateKeys` and `close` then throw an
+    /// error that says why, and send nothing. What the other end sent can
+    /// still be read, and the stream under this one is to be closed.
     public fn write(_ bytes: U8[:]) async throws(IoError) {
         var at = 0
         do {
@@ -329,6 +361,7 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     /// writing side: not while a write is under way.
     public fn updateKeys(requestingPeer: Bool = false) async throws(TlsError) {
         try ends.withLock { all throws(TlsError) in
+            try all.checkWrites()
             if all.client != none {
                 try all.client!.updateKeys(requestingPeer: requestingPeer)
             } else {
@@ -353,10 +386,19 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     /// to the end of what was written, where a stream cut short is
     /// `UnexpectedEof`. The stream under it is left open, for the caller to
     /// close. It waits as a write does, for one under way and for an end
-    /// that does not read: closing the stream under it ends the wait.
+    /// that does not read: closing the stream under it ends the wait. After
+    /// a write that did not send all it had sealed it sends nothing, and
+    /// throws, as `write` does.
     public fn close() async throws(IoError) {
         do {
             try await lockSending()
+            do {
+                try checkWrites()
+            } catch {
+                sending.unlock()
+                throw error
+            }
+
             queueCloseNotify()
             try await sendQueued()
         } catch {
@@ -435,7 +477,7 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
         do {
             try await sending.lock()
         } catch {
-            throw .Io(.Cancelled)
+            throw .Io(.Canceled)
         }
     }
 
@@ -446,6 +488,12 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     fn flush(waiting: Bool = true) async throws(TlsError) {
         if waiting {
             try await lockSending()
+            do {
+                try checkWrites()
+            } catch {
+                sending.unlock()
+                throw error
+            }
         } else if !sending.tryLock() {
             return
         }
@@ -454,7 +502,8 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     }
 
     /// The records sealed sent by who has the sending, which is let go of,
-    /// unless 'keeping' it for more; where it fails, always.
+    /// unless 'keeping' it for more; where it fails, always, and nothing is
+    /// sent after.
     fn sendQueued(keeping: Bool = false) async throws(TlsError) {
         while true {
             var bytes = takeOutgoing()
@@ -476,6 +525,7 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
             do {
                 try await transport.write(bytes)
             } catch {
+                failWrites(error)
                 sending.unlock()
                 throw .Io(error)
             }
@@ -485,7 +535,13 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
         }
     }
 
-    var hasOutgoing: Bool => ends.withLock { $0.client != none ? !$0.client!.records.outgoing.isEmpty : !$0.server!.records.outgoing.isEmpty }
+    var hasOutgoing: Bool => ends.withLock { all in
+        if all.failedWrite != none {
+            return false
+        }
+
+        return all.client != none ? !all.client!.records.outgoing.isEmpty : !all.server!.records.outgoing.isEmpty
+    }
 
     static fn ioError(_ error: TlsError) -> IoError {
         if case .Io(let inner) = error {
@@ -513,6 +569,12 @@ struct TlsEnds {
     var pending: U8[] = []
     var pendingAt: Int = 0
 
+    /// Why nothing more can be read, once what is pending is.
+    var failedRead: IoError? = none
+
+    /// Why nothing more can be written.
+    var failedWrite: IoError? = none
+
     init(client: TlsClientConnection) {
         self.client = client
     }
@@ -525,16 +587,37 @@ struct TlsEnds {
 
     var isPeerClosed: Bool => client != none ? client!.isPeerClosed : server!.isPeerClosed
 
+    /// Throws why nothing more can be written, if a write failed: its own
+    /// error, or where that was of its task alone, what it means for the
+    /// others.
+    fn checkWrites() throws(TlsError) {
+        guard let failure = failedWrite else {
+            return
+        }
+
+        match failure {
+            case .Canceled, .TimedOut, .Interrupted => {
+                throw .Io(.InvalidData(what: "TLS: an earlier write did not send all of its records (\(failure.description())), and nothing can be sent after them"))
+            }
+            default => { throw .Io(failure) }
+        }
+    }
+
     /// Whether there is application data for a read, which has 'waited' if it
     /// is the one under way. Where there is none, it is over if the other end
     /// has closed the connection, and else is the one under way, to wait.
-    /// Throws where another is.
+    /// Throws where another is, and where what came after the data failed.
     mutating fn beginReading(_ waited: Bool) throws(IoError) -> Bool {
         if isReading && !waited {
             throw .Unsupported(what: "a read of a TLS stream while another waits")
         }
 
         takeReceived()
+        if !hasPending, let failure = failedRead {
+            isReading = false
+            throw failure
+        }
+
         isReading = !hasPending && !isPeerClosed
         return hasPending
     }
@@ -567,7 +650,7 @@ struct TlsEnds {
 extension TlsStream {
     /// The bytes sealed, once nothing else is being sent, to be sent by the
     /// caller: `nextSealed` gives the records until there are none, and lets
-    /// others send then. For a caller whose write, cancelled as it waits, is
+    /// others send then. For a caller whose write, canceled as it waits, is
     /// finished by another task, as the records after it count on it: so
     /// this wait, for what a read sends, is not cut short. All of the bytes
     /// are sealed at once: its caller gives a frame of HTTP/2 at a time, of
@@ -581,6 +664,14 @@ extension TlsStream {
 
         if !sending.tryLock() {
             await withTaskCancellationShield { try! await sending.lock() }
+        }
+
+        do {
+            // The one waited for may have failed.
+            try checkWrites()
+        } catch {
+            sending.unlock()
+            throw TlsStream<S>.ioError(error)
         }
     }
 
@@ -609,7 +700,8 @@ extension TlsStream {
     /// This end's writing over, and the records that say so, close_notify
     /// last, for the caller to send without waiting before it closes the
     /// stream under it; none while a write is under way, whose records they
-    /// would cut into. The bytes given, if any, are written before.
+    /// would cut into, or after one that failed. The bytes given, if any,
+    /// are written before.
     package fn closeNotify(after bytes: U8[:] = []) -> U8[] {
         if !sending.tryLock() {
             return []
@@ -625,8 +717,10 @@ extension TlsStream {
         return last
     }
 
-    /// Others may send, though records are left: a write failed.
-    package fn endSending() {
+    /// The sending let go of, though records are left: a write failed, and
+    /// nothing is sent after.
+    package fn endSending(after error: IoError) {
+        failWrites(error)
         sending.unlock()
     }
 }

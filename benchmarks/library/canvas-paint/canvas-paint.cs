@@ -1,11 +1,11 @@
 // 600 paths filled with gradients on a canvas of 512 by 512: triangles and
 // circles of four cubics by turns, each painted with a linear, a radial (its
-// focus off the centre) or a conic gradient of three stops, padded, repeated
-// or reflected. .NET's own library has no anti-aliasing rasteriser with
+// focus off the center) or a conic gradient of three stops, padded, repeated
+// or reflected. .NET's own library has no anti-aliasing rasterizer with
 // gradients off Windows (System.Drawing is Windows-only), so this is
 // Sable.Drawing's algorithm written in C#: the path's coverage a row at a
-// time as canvas-fill finds it, each covered pixel's colour found at its
-// centre with the stops interpolated premultiplied, and composited
+// time as canvas-fill finds it, each covered pixel's color found at its
+// center with the stops interpolated premultiplied, and composited
 // source-over in premultiplied 8 bits.
 [Benchmark("library/canvas-paint")]
 static class LibraryCanvasPaint {
@@ -24,8 +24,8 @@ static class LibraryCanvasPaint {
         public readonly List<(float X, float Y)> Points = new();
         public Kind Kind;
         public Spread Spread;
-        // Linear: start, end. Radial: centre, radius, focus, focal radius.
-        // Conic: centre, start angle.
+        // Linear: start, end. Radial: center, radius, focus, focal radius.
+        // Conic: center, start angle.
         public float A, B, C, D, E, F;
         public readonly float[] Offsets = new float[3];
         public readonly (float R, float G, float B, float A)[] Colors = new (float, float, float, float)[3];
@@ -218,7 +218,7 @@ static class LibraryCanvasPaint {
 
         static byte ToByte(float v) => v >= 255 ? (byte)255 : (v > 0 ? (byte)(v + 0.5f) : (byte)0);
 
-        /// The pixel's colour, premultiplied 8-bit, into r, g, b, a.
+        /// The pixel's color, premultiplied 8-bit, into r, g, b, a.
         public void Shade(float x, float y, out int r, out int g, out int b, out int a) {
             var t = Parameter(x, y);
             if (float.IsNaN(t)) {

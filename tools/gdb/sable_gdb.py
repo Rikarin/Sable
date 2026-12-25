@@ -22,10 +22,13 @@ it is:
     T[:]            -> T[:]$slice             $array (a T[], the buffer viewed), start, count
     class C         -> C$ref                  $object -> header, then the fields
     union U         -> U$union                $tag (an enumeration of the cases), $payload (a C union)
+    a case of it that holds U -> U.C$boxed    $box -> header, value (what the case holds)
     T?              -> T?$optional            the same; an optional class is the reference, null for none
+    Bool?, Char?    -> Bool?$niche            the payload, under its case's name, over $tag (an enumeration of the other
+                                              cases, values the payload never has); a union or an optional of an enum may be too
     (A) -> R        -> (A) -> R$closure       $function, $context
     any P           -> any P$existential      box (the value, in an any$box$of$T), type (its metadata), a witness table per protocol
-    T, T?, (T, Int) -> SableValue$dynamic     in unspecialised code: $address (where it is), $metadata (its type's)
+    T, T?, (T, Int) -> SableValue$dynamic     in unspecialized code: $address (where it is), $metadata (its type's)
     @inline_layout  -> S$inline               $block -> header, length, capacity, fields, then $varying
     T[..k]          -> T[..k]$bounded         count, elements (a C array of k, the first count of them elements)
 
@@ -37,7 +40,7 @@ no generic's; 'sable-break Demo.describe' sets a breakpoint in every
 instance of a generic one, as the lldb plugin's 'b' does, and '$_sable_thrown()'
 is what is thrown at a breakpoint on sable_will_throw. What gdb does not
 have of the lldb plugin: 'p' in Sable's syntax (gdb's 'print' reads C), and
-frames named for an unspecialised function's type arguments. A cycle of
+frames named for an unspecialized function's type arguments. A cycle of
 objects is shown to gdb's 'print max-depth' (20).
 
 Nothing read from the program is trusted: every record is checked before it
@@ -64,10 +67,19 @@ SIZE_LIMIT = 1 << 32
 ENTRY_LIMIT = 4096
 DEPTH_LIMIT = 12
 
+# How many values one description has, at most: a tree's, with the values in
+# those, are more at each level.
+VALUE_LIMIT = 256
+
 # Sable.Core's Dictionary: a struct of its entries (in the order the keys
 # were added, a hole where one was removed) and its table: the index's 2^n
 # slots, then the entries' hashes, a hole's not negative.
 DICTIONARY = r"^Sable\.Core\.Dictionary<.*>$"
+
+# What the types of Sable.Collections are called, and which of them are
+# structs: the others are classes, whose objects say what they are.
+COLLECTIONS = "Sable.Collections."
+STRUCT_COLLECTIONS = r"^Sable\.Collections\.(Set|SmallVec|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary)<.*>$"
 
 
 # ---------------------------------------------------------------------------
@@ -145,6 +157,14 @@ def _signed(value):
 def _at(address, gdbtype):
     """A value of the type at the address."""
     return gdb.Value(address).cast(gdbtype.pointer()).dereference()
+
+
+def _or_unit(value):
+    """A value, or '()' for one of no bytes, which a debugger is told nothing of: of the type of that name the compiler keeps."""
+    if value is not None and value.type.sizeof > 0:
+        return value
+    unit = _find_type("$unit")
+    return gdb.Value(b"\0", unit) if unit is not None else value
 
 
 def _of_words(words, gdbtype):
@@ -450,14 +470,18 @@ def _quote(text):
 
 
 _depth = 0
+_described = 0
 
 
 def _describe(value):
     """A short text for any value: its printer's, its scalar, or its fields'."""
-    global _depth
+    global _depth, _described
     if value is None:
         return "?"
-    if _depth >= DEPTH_LIMIT:
+    if _depth == 0:
+        _described = 0
+    _described += 1
+    if _depth >= DEPTH_LIMIT or _described > VALUE_LIMIT:
         return "..."
     _depth += 1
     try:
@@ -586,7 +610,7 @@ class Elements(object):
             self.marker = "<invalid list at 0x%x: count = %d, capacity = %d>" % (address, count, capacity)
             return
 
-        # Their type, as the DWARF has it; in unspecialised code, as the
+        # Their type, as the DWARF has it; in unspecialized code, as the
         # buffer's metadata does: one made at run time holds the elements',
         # and one the program has is found by its name.
         element = None
@@ -704,7 +728,7 @@ def _dictionary_entries(value):
         entry = elements.child(i)
         if hash is None or entry is None or _signed(hash) >= 0:
             continue
-        entries.append((entry["key"], entry["value"]))
+        entries.append((_or_unit(_member(entry, "key")), _or_unit(_member(entry, "value"))))
     return entries
 
 
@@ -735,12 +759,27 @@ def _active_case(value):
         return view.case, view.payload
     tag = value["$tag"]
     number = _signed(tag)
+    if _canonical_name(value).endswith("$niche"):
+        # The others' values are all past the payload's own.
+        empty = {f.enumval: f.name for f in tag.type.strip_typedefs().fields()}
+        number &= (1 << 8 * tag.type.sizeof) - 1
+        if not empty or number >= min(empty):
+            return empty.get(number), None
+        held = _fields(value.type)[0]
+        return held.name, value[held]
     case = next((f.name for f in tag.type.strip_typedefs().fields() if f.enumval == number), None)
     if case is None:
         return None, None
     payload = value["$payload"]
     names = [f.name for f in payload.type.strip_typedefs().fields()]
-    return case, payload[case] if case in names else None
+    if case not in names:
+        return case, None
+    payload = payload[case]
+    if _canonical_name(payload).endswith("$boxed"):
+        if _metadata_name(_unsigned(payload["$box"])) is None:
+            return None, None
+        payload = payload["$box"].dereference()["value"]
+    return case, payload
 
 
 def _is_dynamic(value):
@@ -774,6 +813,14 @@ class OptionalPrinter(_Printer):
         if case is None:
             return "<invalid case>"
         return "none" if case != "Some" else _describe(payload)
+
+
+class NichePrinter(_Printer):
+    """A union or an optional kept in a payload's spare values."""
+
+    def to_string(self):
+        optional = _canonical_name(self.value).endswith("?$niche")
+        return (OptionalPrinter if optional else UnionPrinter)(self.value).to_string()
 
 
 # ---------------------------------------------------------------------------
@@ -838,6 +885,171 @@ class WeakPrinter(_Printer):
         if _object_address(target) == 0:
             return "none"
         return "weak " + (ObjectPrinter(target).to_string() or "")
+
+
+# ---------------------------------------------------------------------------
+# The collections of Sable.Collections
+# ---------------------------------------------------------------------------
+
+class Collection(object):
+    """What a collection holds: how many, and each with its key, None where it has none; and a marker, where it cannot be read."""
+
+    def __init__(self, count, items, marker=None, keyed=False):
+        self.count = 0 if marker else count
+        self.items = (lambda: []) if marker else items
+        self.marker = marker
+        self.keyed = keyed
+
+
+def _collection(value):
+    """What a value holds that is one of the collections; None for any other."""
+    name = _canonical_name(value)
+    if name.endswith("$ref"):
+        address = _object_address(value)
+        name = _metadata_name(address) if address else None
+        read = _COLLECTIONS.get(name[len(COLLECTIONS):].split("$of$")[0]) if name is not None and name.startswith(COLLECTIONS) else None
+        reference = _reference_of_type(address) if read is not None and _object_info(address) is not None else None
+        return read(reference["$object"].dereference()) if reference is not None else None
+    read = _COLLECTIONS.get(name[len(COLLECTIONS):].split("<")[0]) if re.match(STRUCT_COLLECTIONS, name) else None
+    return read(value) if read is not None else None
+
+
+def _of_dictionary(map, keys_only=False):
+    """A collection that is a dictionary inside."""
+    marker = _list_elements(map["entries"]).marker
+    return Collection(_signed(map["tally"]) & 0xFFFFFFFF, lambda: [(None, key) if keys_only else (key, value) for key, value in _dictionary_entries(map)], marker, not keys_only)
+
+
+def _of_list(value):
+    """A collection that is an array inside, in its order."""
+    elements = _list_elements(value)
+    return Collection(elements.count, lambda: [(None, elements.child(i)) for i in range(min(elements.count, ENTRY_LIMIT))], elements.marker)
+
+
+def _deque(fields):
+    """A ring of a power of two of slots, the elements in those numbered from head up to tail, a number's slot its low bits."""
+    slots, head, tail = _list_elements(fields["slots"]), _unsigned(fields["head"]), _unsigned(fields["tail"])
+    used, room = (tail - head) & 0xFFFFFFFFFFFFFFFF, slots.count
+    marker = slots.marker
+    if marker is None and (used > room or room & (room - 1)):
+        marker = "<invalid deque: head = %d, tail = %d, %d slots>" % (head, tail, room)
+    return Collection(used, lambda: [(None, slots.child((head + i) & (room - 1))) for i in range(min(used, ENTRY_LIMIT))], marker)
+
+
+def _small_vec(fields):
+    if _unsigned(fields["spilled"]) & 1:
+        return _of_list(fields["heap"])
+    count, elements = _signed(fields["inline"]["count"]), fields["inline"]["elements"]
+    low, high = elements.type.strip_typedefs().range()
+    marker = None if 0 <= count <= high - low + 1 else "<invalid count: %d>" % count
+    return Collection(count, lambda: [(None, elements[i]) for i in range(count)], marker)
+
+
+def _bit_set(fields):
+    words, members = _list_elements(fields["words"]), fields["members"]
+
+    def items():
+        found = []
+        data = _read(words.base, 8 * words.count) or b""
+        for i, word in enumerate(struct.unpack("<%dQ" % (len(data) // 8), data)):
+            while word != 0 and len(found) < ENTRY_LIMIT:
+                bit = word & -word
+                found.append((None, gdb.Value(64 * i + bit.bit_length() - 1).cast(members.type)))
+                word ^= bit
+        return found
+    return Collection(_signed(members), items, words.marker)
+
+
+def _frozen_dictionary(fields):
+    keys, held = _list_elements(fields["table"]["keys"]), _list_elements(fields["held"])
+    marker = keys.marker or held.marker or ("<invalid dictionary: %d keys, %d values>" % (keys.count, held.count) if keys.count != held.count else None)
+    return Collection(keys.count, lambda: [(keys.child(i), _or_unit(held.child(i))) for i in range(min(keys.count, ENTRY_LIMIT))], marker, True)
+
+
+def _weak_dictionary(fields):
+    """The entries whose keys are there still."""
+    entries = [entry for _, entry in _dictionary_entries(fields["map"])]
+    alive = [e for e in entries if WeakPrinter(e["key"]).to_string() != "none"]
+    return Collection(len(alive), lambda: [(e["key"], _or_unit(_member(e, "value"))) for e in alive], _list_elements(fields["map"]["entries"]).marker, True)
+
+
+def _sorted(tree, keyed):
+    """A B-tree's keys in order, each with its value (Sable.Collections, BTree.sb).
+
+    Its nodes are numbered, with the same room for each in the arrays of
+    keys, values and children; a leaf's first child is -1.
+    """
+    keys, values, children, counts, sizes = [_list_elements(tree[name]) for name in ("keys", "values", "children", "counts", "sizes")]
+    root, nodes = _signed(tree["root"]), counts.count
+    marker = keys.marker or children.marker or counts.marker or sizes.marker or (values.marker if keyed else None)
+    if marker is None and root >= 0 and not (root < nodes == sizes.count and keys.count % nodes == 0 and children.count % nodes == 0):
+        marker = "<invalid tree: root = %d, %d nodes>" % (root, nodes)
+
+    def numbers(elements):
+        data = _read(elements.base, 4 * elements.count) if elements.count else b""
+        return struct.unpack("<%di" % elements.count, data) if data is not None else ()
+
+    def items():
+        found, below, held, room, branches = [], numbers(children), numbers(counts), keys.count // max(nodes, 1), children.count // max(nodes, 1)
+        seen = set()
+
+        def walk(node):
+            if not 0 <= node < len(held) or node in seen or not 0 <= held[node] <= room or not below or len(found) >= ENTRY_LIMIT:
+                return
+            seen.add(node)
+            leaf = below[node * branches] < 0
+            for i in range(held[node]):
+                if not leaf:
+                    walk(below[node * branches + i])
+                at = node * room + i
+                if len(found) < ENTRY_LIMIT:
+                    found.append((keys.child(at), _or_unit(values.child(at))) if keyed else (None, keys.child(at)))
+            if not leaf:
+                walk(below[node * branches + held[node]])
+        walk(root)
+        return found
+    return Collection(_signed(sizes.child(root)) if marker is None and root >= 0 else 0, items, marker, keyed)
+
+
+# How each is read. A PriorityQueue is a heap: the first is the one that
+# comes out next, and the others are in the order it keeps them, as only the
+# program's own '<' says which is before which.
+_COLLECTIONS = {
+    "Set": lambda f: _of_dictionary(f["map"], keys_only=True),
+    "Deque": _deque,
+    "SmallVec": _small_vec,
+    "PriorityQueue": lambda f: _of_list(f["items"]),
+    "OrderedSet": lambda f: _of_list(f["elements"]),
+    "OrderedDictionary": lambda f: _of_dictionary(f["map"]),
+    "SortedSet": lambda f: _sorted(f["tree"], False),
+    "SortedDictionary": lambda f: _sorted(f["tree"], True),
+    "BitSet": _bit_set,
+    "FrozenSet": lambda f: _of_list(f["table"]["keys"]),
+    "FrozenDictionary": _frozen_dictionary,
+    "WeakKeyDictionary": _weak_dictionary,
+}
+
+
+class CollectionPrinter(_Printer):
+    """A collection: 'count = 3', and its elements, or its keys and values."""
+
+    def __init__(self, value):
+        super(CollectionPrinter, self).__init__(value)
+        self.collection = _collection(value)
+
+    def to_string(self):
+        return self.collection.marker or "count = %d" % self.collection.count
+
+    def children(self):
+        for i, (key, value) in enumerate(self.collection.items()):
+            if self.collection.keyed:
+                yield "[%d]" % (2 * i), key
+                yield "[%d]" % (2 * i + 1), value
+            else:
+                yield "[%d]" % i, value
+
+    def display_hint(self):
+        return "map" if self.collection.keyed else "array"
 
 
 # ---------------------------------------------------------------------------
@@ -1000,7 +1212,7 @@ class ClosurePrinter(_Printer):
             return
         body = reference["$object"].dereference()
         for field in _fields(body.type):
-            # The header, and what unspecialised code's has for it: the metadata, the tables.
+            # The header, and what unspecialized code's has for it: the metadata, the tables.
             if field.name is None or field.name.startswith("$") or field.artificial:
                 continue
             child = body[field]
@@ -1063,9 +1275,9 @@ class DynamicView(object):
         metadata = _unsigned(value["$metadata"])
         self.info = info = _type_info(metadata)
         if info is None:
-            self.text = "<uninitialised>" if self.address == 0 else "<type not known here>" if metadata == 0 else "<invalid metadata at 0x%x>" % metadata
+            self.text = "<uninitialized>" if self.address == 0 else "<type not known here>" if metadata == 0 else "<invalid metadata at 0x%x>" % metadata
         elif self.address == 0:
-            self.text = "<uninitialised>"
+            self.text = "<uninitialized>"
         elif not _readable(self.address, info.size):
             self.text = "<invalid value at 0x%x>" % self.address
         else:
@@ -1178,7 +1390,7 @@ class DynamicView(object):
 
 
 class DynamicPrinter(_Printer):
-    """A value of unspecialised code's: as its own type's printer, or as its metadata says."""
+    """A value of unspecialized code's: as its own type's printer, or as its metadata says."""
 
     def _view(self):
         return DynamicView(self.value)
@@ -1220,6 +1432,7 @@ PRINTERS = [(re.compile(regex), printer) for regex, printer in [
     (r"^Type$", TypePrinter),
     (r"\$list$", ListPrinter),
     (DICTIONARY, DictionaryPrinter),
+    (STRUCT_COLLECTIONS, CollectionPrinter),
     (r"\$slice$", SlicePrinter),
     (r"\$bounded$", BoundedPrinter),
     (r"\$inline_(bounded[0-9]+|grow)$", InlineArrayPrinter),
@@ -1227,6 +1440,7 @@ PRINTERS = [(re.compile(regex), printer) for regex, printer in [
     (r"\$inline$", InlinePrinter),
     (r"\$union$", UnionPrinter),
     (r"\$optional$", OptionalPrinter),
+    (r"\$niche$", NichePrinter),
     (r"\$ref$", ObjectPrinter),
     (r"\$closure$", ClosurePrinter),
     (r"\$existential$", ExistentialPrinter),
@@ -1249,6 +1463,14 @@ def lookup(value):
     for name in names:
         for regex, printer in PRINTERS:
             if name and regex.search(name):
+                if printer is ObjectPrinter and _collection(value) is not None:
+                    return CollectionPrinter(value)
+                if printer is OptionalPrinter:
+                    # One that holds what has elements shows them.
+                    case, payload = _active_case(value)
+                    held = lookup(payload) if case == "Some" and payload is not None else None
+                    if hasattr(held, "display_hint"):
+                        return held
                 return printer(value)
     return None
 

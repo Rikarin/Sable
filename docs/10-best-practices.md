@@ -493,7 +493,7 @@ fn main() {
 ## 10.9 Concurrency
 
 - **Start work with `async let` or a task group**, so that it ends with the
-  function that began it and is cancelled with it. `Task.detached` has no
+  function that began it and is canceled with it. `Task.detached` has no
   parent: it needs a reason.
 - **Put shared state in an `actor`.** What it held before an `await` may have
   changed after it, so read it again.
@@ -604,7 +604,7 @@ function's is: return a value from it.
 | `lock` | `actor` | `await` lets others in |
 | garbage-collected parent links | `weak` | a cycle is never freed |
 
-Port the behaviour and its tests first, if that is easier to check against the
+Port the behavior and its tests first, if that is easier to check against the
 original. Then take the second step, and rewrite what the port wrote around.
 
 ## 10.13 Taking it up in an existing code base

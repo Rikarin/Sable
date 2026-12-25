@@ -16,8 +16,8 @@ leaves something useful rather than a half-finished compiler.
 Roslyn's architecture is the right starting point, but Roslyn targets a managed
 runtime and therefore goes straight from its bound tree to IL. A native,
 ARC-managed, borrow-checked language needs a **mid-level IR** between the bound
-tree and LLVM, for the same reason Swift needed SIL: ARC optimisation, borrow
-checking, exclusivity, region analysis and devirtualisation are all
+tree and LLVM, for the same reason Swift needed SIL: ARC optimization, borrow
+checking, exclusivity, region analysis and devirtualization are all
 high-level-enough to need type and ownership information that LLVM IR has
 already thrown away.
 
@@ -46,9 +46,9 @@ already thrown away.
         │  SIL — SSA, typed, ownership-annotated, CFG
    ┌────▼──────────────────────────────────────────┐
    │ 5. SIL PASSES              Sable.SIL           │   ★ the interesting part
-   │    diagnostics → optimisation                  │
+   │    diagnostics → optimization                  │
    └────┬──────────────────────────────────────────┘
-        │  optimised SIL
+        │  optimized SIL
    ┌────▼──────────────────────────────────────────┐
    │ 6. IRGEN                   Sable.CodeGen       │   LLVM IR via LLVMSharp
    │    SIL → LLVM IR → object files                │
@@ -70,20 +70,20 @@ already thrown away.
 | 5 | Exhaustiveness (match) | diagnostic | 1 |
 | 6 | Reachability / definite return | diagnostic | 1 |
 | 7 | Mandatory inlining (`@inline(always)`, `const fn`) | opt | 2 |
-| 8 | Closure specialisation | opt | 3 |
-| 9 | Generic specialisation (monomorphisation) | opt | 2 |
-| 10 | Devirtualisation (witness tables, `final`) | opt | 4 |
+| 8 | Closure specialization | opt | 3 |
+| 9 | Generic specialization (monomorphization) | opt | 2 |
+| 10 | Devirtualization (witness tables, `final`) | opt | 4 |
 | 11 | **ARC: local retain/release pairing** | opt | 3 |
 | 12 | **ARC: borrow-informed elimination** | opt | 3 |
 | 13 | **ARC: release hoisting / loop motion** | opt | 4 |
 | 14 | **Escape analysis → stack promotion** | opt | 4 |
 | 15 | COW uniqueness propagation (`isUnique` folding) | opt | 4 |
 | 16 | Region promotion (heap → region → stack) | opt | 4 |
-| 17 | Inline-layout materialisation | lowering | 3 |
+| 17 | Inline-layout materialization | lowering | 3 |
 | 18 | Capture promotion / box elimination | opt | 3 |
 
 Passes 11–16 are where the performance story lives. Budget real time for them;
-they are not "optimisations we can add later" — the language's cost model is a
+they are not "optimizations we can add later" — the language's cost model is a
 lie without them.
 
 ### Why C# for the host compiler
@@ -194,11 +194,11 @@ Copy Roslyn's **red/green tree** design exactly:
 - [x] Incremental reparse of a 10,000-line file after a one-character edit
       completes in < 2 ms — about 1 ms in Release (0.9 ms at best, 1.2-1.5 ms
       median under heavy load), against 20-35 ms for a full parse
-- [x] `sable fmt` is idempotent and reproduces the corpus modulo normalisation
+- [x] `sable fmt` is idempotent and reproduces the corpus modulo normalization
       — `FormatterRepositoryTests` holds `lib/`, `examples/`, `tests/corpus/`
       and `tests/programs/` to being formatted already
-- [x] A syntax-tree visualiser exists (Roslyn's Syntax Visualiser equivalent)
-      — `tools/Sable.Visualiser`
+- [x] A syntax-tree visualizer exists (Roslyn's Syntax Visualizer equivalent)
+      — `tools/Sable.Visualizer`
 - [ ] Fuzzer runs for 24h without a crash or an assertion failure — the
       fuzzers exist and run nightly (`.github/workflows/fuzz.yml`, a new
       seed each night, `SABLE_FUZZ_SEED`/`SABLE_FUZZ_SCALE` to reproduce):
@@ -208,8 +208,8 @@ Copy Roslyn's **red/green tree** design exactly:
       another of its kind, runs deleted, duplicated, spliced, swapped)
       through parsing, binding, the semantic model, constant evaluation,
       lowering, the SIL verifier and the passes, the printed SIL read back,
-      async lowering and the optimising passes, with a time limit per
-      input and failures minimised by delta debugging; and
+      async lowering and the optimizing passes, with a time limit per
+      input and failures minimized by delta debugging; and
       `ResolverFuzzTests`, random registries (cycles, self-dependencies,
       yanked versions, pre-releases, locks naming what is gone) through
       PubGrub, every answer checked against every requirement and every
@@ -346,7 +346,7 @@ Key properties:
   compiler's build (they set `SABLE_VERIFY_PASSES=1`); the compiler's fuzz
   targets after every pass for one input in sixteen; a release build of it
   verifies once, after the passes, where verifying after each was two thirds
-  of an optimised standard library's pass time, and a plain optimised
+  of an optimized standard library's pass time, and a plain optimized
   program not at all (docs/05 §5.4, "When the SIL is verified").
 - **SIL is textually printable and parseable.** Tests are `.sil` files. This is
   the difference between a debuggable compiler and a mystery.
@@ -362,7 +362,7 @@ Order matters; each of these is a self-contained lowering:
    after the SIL passes — see "Async, as implemented" under Phase 4
 5. `throws` → a discriminated return with an error register, plus the error
    edges in the CFG
-6. Generic instantiation → monomorphised SIL functions
+6. Generic instantiation → monomorphized SIL functions
 7. Property accessors, subscripts, operators → ordinary calls
 8. Optional sugar (`?.`, `??`, `!`) → explicit `switch_union`
 
@@ -385,7 +385,7 @@ Order matters; each of these is a self-contained lowering:
   file or a package; a package's output goes to `target/<triple>/<profile>/`.
   `NativeTarget` parses the triple (aarch64/arm64, x86_64, wasm32; darwin,
   linux, windows, wasi) and asks clang, once per triple, for the target's
-  `target datalayout`, normalised triple and CPU features, which head the
+  `target datalayout`, normalized triple and CPU features, which head the
   program's IR — the layout clang compiles the runtime with. The IR reads
   the runtime's object, string and array headers through typed GEPs, so 32-bit
   pointers lay them out as C does; `#if os()`/`arch()`, `Platform.*` (the
@@ -452,7 +452,7 @@ Order matters; each of these is a self-contained lowering:
       - recursive unions, generic or not, a self-holding case boxed;
       - structural unions as values (`F64 | String`: injection, `is`,
         narrowed reads);
-      - static computed properties, and an initialiser assigning its type's
+      - static computed properties, and an initializer assigning its type's
         `let` fields.
 
       Two gaps the corpus never reached were closed later: a store to a
@@ -461,7 +461,7 @@ Order matters; each of these is a self-contained lowering:
       leaves out a field with an initial value takes it. With them came
       `var area: F64 => w * h` and properties kept in `field` (SYNTAX.md
       §13): a private stored field of the type, `<name>$field`, that only
-      the property's accessors name, started by the property's initialiser.
+      the property's accessors name, started by the property's initializer.
 
       Four corpus functions called `removeLast()` in a getter where they
       meant to index. Now that `removeLast` is `mutating`, the binder
@@ -472,10 +472,10 @@ Order matters; each of these is a self-contained lowering:
       inheritance, overrides and `super`, `abstract` methods (a trapping
       vtable slot), protocol requirements with defaults in extensions
       (dispatch falls back to the default), stored properties with initial
-      values (stored first by every initialiser of the declaring type; an
-      unannotated one's type read off a literal, a record or an initialiser
+      values (stored first by every initializer of the declaring type; an
+      unannotated one's type read off a literal, a record or an initializer
       call), `private(set)`, static stored properties and module-level
-      variables (`sil_global`, initialised in order as the entry point
+      variables (`sil_global`, initialized in order as the entry point
       starts, destroyed last first as it returns), and `as?`, `as!` and `is`
       (the superclass chain in the class metadata). Async and actors lower
       too — see "Async, as implemented" under Phase 4
@@ -514,9 +514,9 @@ Status:
       storage — a slot by anything given its address, other storage by a
       call or a release that could run a deinit (`SilModule.MayRunDeinit`).
       The verifier checks a slot is not written while it is borrowed.
-- [x] 4 — parameters are guaranteed; an initialiser's are `@owned`, so a
+- [x] 4 — parameters are guaranteed; an initializer's are `@owned`, so a
       caller's temporary is handed over rather than copied in, and the one
-      copy an initialiser stores is forwarded into the parameter.
+      copy an initializer stores is forwarded into the parameter.
 - [x] 5 — `weak var x: C?` and `unowned var x: C` on class fields:
       `@sil_weak`/`@sil_unowned` storage, `load_weak`/`store_weak`,
       `load_unowned`/`store_unowned`; weak references share a side-table
@@ -582,10 +582,10 @@ The novel pass. Algorithm sketch:
    verify that the destination's lifetime is outlived by every anchor.
 4. **Summaries.** Compute a per-function summary
    (`params: [borrowed | owned | escaping]`,
-    `result: fresh | anchors(S) | heap`) and serialise it into the `.sbi`.
+    `result: fresh | anchors(S) | heap`) and serialize it into the `.sbi`.
    Summaries make the analysis modular — the whole point.
-5. **Specialisation.** Where codegen differs by root shape (region vs heap),
-   emit specialised bodies, keyed by the anchor signature.
+5. **Specialization.** Where codegen differs by root shape (region vs heap),
+   emit specialized bodies, keyed by the anchor signature.
 
 Diagnostics must name the root, the escape site, and at least two concrete
 fixes. A borrow checker with bad errors is a borrow checker nobody uses.
@@ -618,9 +618,9 @@ keeps (stored in an object or a global — worked out to a fixed point,
 closure called with a region gives back what may be rooted there, so
 `fn withRegion<R>(_ body: (Region) -> R) -> R` instantiated with `R = Node&`
 is rejected in its body naming the instance; compiled once, its body is
-summarised as giving back a value rooted in its region, and each call with
+summarized as giving back a value rooted in its region, and each call with
 a reference among its types is rejected instead; a generic caller compiled
-once that passes its own metadata on is summarised the same, so the call
+once that passes its own metadata on is summarized the same, so the call
 is checked where the metadata becomes concrete — through a generic
 struct's field (`Box<T>`) and a call that may throw too. An array of
 references holds what is appended, set or lent to it, in a variable or a
@@ -629,7 +629,7 @@ it there, held to rule 4 as a store is, and a variable's address lent to a
 call that keeps what it is given is kept. An `inout` parameter is the
 caller's storage — a variable, an object's field or a region's memory — so
 what the heap holds, put there, is checked where the caller lends it: each
-function is summarised (to a fixed point) by the parameters it may put it in,
+function is summarized (to a fixed point) by the parameters it may put it in,
 itself or through a call it passes them on to; a region's memory lent to one
 is rejected at the call, a variable lent to one holds it after, and a callee
 not known may put it in whatever it is lent. A closure given to a callee not
@@ -655,8 +655,8 @@ capture it hold that. A closure variable given another closure on every
 path after a region ended no longer holds the first (flow-sensitively, per
 variable). Non-escape now deletes allocations rather than
 ARC traffic (§3.7), from summaries of the same shape. Deferred: references
-in arrays, summaries serialised into a `.sbi` (the `.sbi` itself is
-Phase 5's), secondary diagnostic labels, and rule 5's specialisation by
+in arrays, summaries serialized into a `.sbi` (the `.sbi` itself is
+Phase 5's), secondary diagnostic labels, and rule 5's specialization by
 root shape, which waits on code generation that would differ by shape.
 
 **Risk note:** budget 10 weeks, expect 16. This pass is where an ambitious
@@ -694,7 +694,7 @@ element passes inout through `array_element_addr` (`array_element_ref` is
 its read-only form, which leaves a shared buffer alone) — `bump(&values[0])`,
 `bump(&box.items[0])` — and the access is to the whole array, which may not
 change while the element is lent. The markers and checks are kept in debug
-and `-O0` builds and dropped from optimised ones unless
+and `-O0` builds and dropped from optimized ones unless
 `--exclusivity=checked` keeps them (docs/02 §2.3); the interpreter follows
 the module's setting.
 
@@ -833,7 +833,7 @@ whole of an array in the frame, its header retained and released for as
 long as it is kept, more than the allocation saved. `SABLE_PROMOTE_TRACE=1` writes each allocation left
 on the heap and the first reason it escapes; one stored in a field of
 another object, why that object is not followed (not made here, a deinit,
-a second link of a chain). A class's allocating initialiser is made where it is called,
+a second link of a chain). A class's allocating initializer is made where it is called,
 so the caller owns the allocation; then `alloc_ref [stack]`,
 `inline_new_stack` and `array_literal_stack` put what does not escape in
 the frame. An empty array appended to or given room where it is kept is
@@ -877,7 +877,7 @@ destroyed uncounted too. A class's object that nothing counts and nothing
 reads the header of is made with no header (`StackHeaders`): what reads
 it is a counted retain or release (a copy, a store over it), a call
 through the vtable, the runtime's destroy, a deinit that asks whether the
-initialiser finished, a debugger (a build with debug information keeps
+initializer finished, a debugger (a build with debug information keeps
 every header), and a callee that does any of these to a parameter — a
 summary per function, to a fixed point, of which parameters' headers it
 may read; a closure's code is such a callee of its context, and a closure
@@ -900,7 +900,7 @@ go of its slot before the array is destroyed), so one iterated is its
 elements alone too, though the loop's slot is emptied after it (a store
 of the empty array, which destroys the literal in place). One lent to a
 callee that only counts, reads or iterates its parameter (the summary of
-`StackHeaders.Summarise`, extended to arrays) is written in the frame with
+`StackHeaders.Summarize`, extended to arrays) is written in the frame with
 its header and elements together, the header's count, capacity and
 elements' address stored inline, with no call to the runtime and no
 destroy of the header. One appended to a counted number of times, none
@@ -1083,7 +1083,7 @@ turn, `n`'s memory kept across the calls for the node made after them
 (Perceus's reuse token). The same conditions hold as for the move: no
 deinit, no weak or unowned reference. The release names the copies of
 `n`'s fields read just before it, `destroy_addr [reuse] [taking %8, %11]`,
-and they are taken where `n` is unique (Perceus's drop specialisation):
+and they are taken where `n` is unique (Perceus's drop specialization):
 the SIL still says copies, then a release, and the interpreter runs it so,
 but the loads are emitted without their retains, and the release first asks
 the runtime whether it will be the last (`sable_reuse_unique`, the checks
@@ -1168,7 +1168,7 @@ allocations stay as they are; reuse across frames would be its own change.
       it) and dereferenceable, as a lent object is; array headers, reference
       counts, numbers and references carry distinct TBAA tags, a range of an
       array is checked by one comparison (`IndexTraps`), an object just
-      made has its fields initialised with no test of sharing (`InitFields`),
+      made has its fields initialized with no test of sharing (`InitFields`),
       a `let` field and an array viewed whole are borrowed for as long as
       what holds them lasts (`BorrowHeld`), `a[i].x = v` stores the field
       where it is, array
@@ -1181,7 +1181,7 @@ allocations stay as they are; reuse across frames would be its own change.
       moved into a view of itself and back with nothing retained, its
       writes, the member inlined, one store each, string equality decides by identity and
       length inline, inline layouts get walkers generated per layout rather
-      than a descriptor walked at run time, and optimised macOS builds link
+      than a descriptor walked at run time, and optimized macOS builds link
       the runtime with LTO. Sable is now 1.0× C on n-body, about 1.25× on
       binary trees, sort and words, 1.4× on shapes (a 5 ms run) and 2× on
       orders, down from 1.45–1.9× and 4.7×; binary trees' remainder is
@@ -1196,7 +1196,7 @@ allocations stay as they are; reuse across frames would be its own change.
       order of docs/02 §2.5 (`id: U64`, `customer: U8[..32]`,
       `lines: OrderLine[]`, `parent: Order&<u32>?`) for customer "Ann"
       with one line is 26 bytes against Goose's 29, and building it, reading
-      it and totalling it allocates nothing (`SABLE_STATS`: allocations 0);
+      it and totaling it allocates nothing (`SABLE_STATS`: allocations 0);
       `benchmarks/programs/orders` builds a million of them with 2,000
       allocations, all in the thousand that go out as bytes and back
 - [x] Round-trip `Bytes.of` / `fromBytes` survives a 10M-case fuzzer with no
@@ -1256,7 +1256,7 @@ line (no column; a PDB has none for this). Two alternatives were set
 aside: running `atos` or `addr2line` is another process, not allowed from a
 crashing one; and an address→line table the compiler embeds itself would
 work on every platform but needs the addresses, which only the linker knows.
-An optimised build without `-g` has no line table and keeps `symbol +
+An optimized build without `-g` has no line table and keeps `symbol +
 offset` — line tables alone (`-gline-tables-only`) would cost a `.dSYM` per
 build on macOS, and are left for when they are wanted. WASI has no frames.
 
@@ -1358,7 +1358,7 @@ of `@builtin` members naming no builtin, whose bodies the compiler writes, per t
   is the same), and `TypeInfo.of(T.self)` requires it — the binder's usual
   constraint error otherwise, and `@reflectable` on a protocol is S3080.
   `TypeInfo` gives the name, kind, stored fields (type, mutability,
-  visibility), methods, initialisers and operators (signature, parameter
+  visibility), methods, initializers and operators (signature, parameter
   names and types, return type, static/public/mutating), union and enum
   cases with their payloads, declared conformances and the attributes as
   written, and the program's own attributes as values
@@ -1366,13 +1366,13 @@ of `@builtin` members naming no builtin, whose bodies the compiler writes, per t
   code reaches it through `T: Reflectable`.
 - `@reflectable(callable)` (tests in
   `tests/Sable.CodeGen.Tests/CallableTests.cs`) makes the type's public
-  initialisers, methods and operators, and its public instance properties'
+  initializers, methods and operators, and its public instance properties'
   getters and public setters (`CallableKind.Getter`, `.Setter`:
   `callable("x", kind: .Setter)`), callable with boxed arguments, and
   registers the type with the runtime, for `Type.callableMembers` and
   `Type.callableSubtypes()` (docs/06 §6.3).
 - Nothing is emitted for a type until a program reflects on it: each
-  question is a SIL function synthesised per type on first use, shared by
+  question is a SIL function synthesized per type on first use, shared by
   later calls, and pruned with everything else unreachable. Hello world is
   51,736 bytes before and after. Instead of the always-present field
   descriptors of docs/06 §6.2, the answers are code generated where asked
@@ -1529,7 +1529,7 @@ its source when the copy is consumed while the source is still in use (a
 task spawned in a loop), `[]` as an argument typed by the parameter
 (overloaded or not), `?.` on any optional rather than only a
 local's, diagnostics placed in the file they are in rather than by offset
-(offsets overlap between the program and the library), generic initialisers
+(offsets overlap between the program and the library), generic initializers
 inferring their type arguments, user operators found through a type parameter's constraints,
 operators and witnesses on primitive types lowered, and reachability-based
 emission. A first slice of reflection (4.2) has followed. Next: streaming I/O (`Stream`, buffered
@@ -1609,11 +1609,11 @@ stored, for any `T`); `Task<Success>` in `Task.sb`, a class whose
 `static fn spawn<T>(_ body: async () -> T) -> Task<T>` builds the task object
 around the closure, whose `var value: Success { async get }` waits for it,
 and whose ``static async fn `yield`()`` lets the queue run (it is made by
-`spawn` alone: its `init` is private, and a private initialiser is now
+`spawn` alone: its `init` is private, and a private initializer is now
 enforced). Inline layout's are in `InlineLayout.sb`: `union Decoded<Value>
 { Ok(value: Value), Invalid(why: String) }`; `protocol InlineLayout { static
 fn fromBytes(_ bytes: U8[]) -> Decoded<Self> }`; and `Bytes.of<T:
-InlineLayout>(_ value: T) -> U8[]`. The conformance is synthesised the way
+InlineLayout>(_ value: T) -> U8[]`. The conformance is synthesized the way
 `@derive`'s are (`Compilation.InlineLayout.cs`): once every type is declared,
 an `@inline_layout` struct gets the requirement, `Self` substituted, as its
 `fromBytes`, and `InlineLayout` in its base list; SIL lowering writes the
@@ -1644,7 +1644,7 @@ extension, generic over its parameters and holding the array it extends;
 inside, `self` is that array, and looking a member up on an array matches it
 against each extension's array and substitutes what it finds, constraints
 checked (`Compilation.ArrayExtensions.cs`). So a member is an ordinary
-generic, monomorphised per element type. An extension of `T[..]` is generic
+generic, monomorphized per element type. An extension of `T[..]` is generic
 over the capacity too, a value parameter no one writes (`$capacity`), which
 matching gives from the array (`Int[..8]`'s 8, or a generic type's `N` of
 `T[..N]`): its members are compiled for each capacity, `self` the inline
@@ -1793,7 +1793,7 @@ this machine and puts them on every function the program defines
 `map-string` 57 to 46).
 `list` is mostly the operating system faulting in fresh pages, which .NET's
 warmed-up heap already has; a `HashMap<String, _>` hit no longer copies
-the entry or its key to compare it (see "The SIL optimiser" below). `Sable.Text`'s
+the entry or its key to compare it (see "The SIL optimizer" below). `Sable.Text`'s
 `joined` (and so `TextBuilder.build`) was quadratic, `result = result + part`;
 it is now one runtime call (`Runtime.joinStrings`) that sizes the result once.
 
@@ -1822,28 +1822,28 @@ letters of an alternation — which Sable does only for a literal prefix and,
 less well, for a small set of first bytes; and on `\w+`, where each of the
 150,000 matches a round costs Sable a reverse scan for its start.
 
-### The SIL optimiser, as implemented
+### The SIL optimizer, as implemented
 
 What runs at each opt-level is docs/05 §5.2.11's table. At `-O2` and `-O3`,
-in order (`SilPassManager.Optimising`): devirtualisation, speculative
-devirtualisation, borrowing loads, inlining, simplification, splitting
+in order (`SilPassManager.Optimizing`): devirtualization, speculative
+devirtualization, borrowing loads, inlining, simplification, splitting
 temporaries' slots, the ARC passes, iterator loops brought to a counted shape,
 loop versioning, simplification again (#179, #228).
 
-- **Devirtualisation.** A `class_method` every possible class answers with
-  one function is a direct call (`Devirtualise`). One that can reach one or
+- **Devirtualization.** A `class_method` every possible class answers with
+  one function is a direct call (`Devirtualize`). One that can reach one or
   two small overrides, each the method of exactly one class with no
   subclass, tests for each class and calls it directly, the vtable left for
-  the rest (`SpeculativeDevirtualise`); the test is `class_is`, which for a
+  the rest (`SpeculativeDevirtualize`); the test is `class_is`, which for a
   class nothing inherits from is one comparison of the object's metadata,
   and the call is then inlined. So is a generic requirement called through an
   existential, `behavior.handle(request, next: next)` (`GuessWitnesses`,
-  #865), before generics are specialised: through the table it is one
+  #865), before generics are specialized: through the table it is one
   function for every type, its values opaque and a closure given it wrapped;
   each guess calls the witness for the type arguments the call gives, with
   the closure as it was, and the test is `class_is` of the existential's box,
   for the one or two types the program puts in one. A protocol requirement on
-  a generic is already direct (generics are specialised). A call through an
+  a generic is already direct (generics are specialized). A call through an
   existential made in the function (#179) calls the witness directly: the
   closure the existential holds has no context, so it is found through the
   struct and the slot it was put in, and its code called with
@@ -1857,7 +1857,7 @@ loop versioning, simplification again (#179, #228).
   callee with a loop, one that never returns (cold, and kept in a trap's
   backtrace), and, into a loop, one that allocates what it does not return,
   which in its own frame is on the stack but in the caller's loop only if
-  gone before the loop comes round. An initialiser, whose object leaves its
+  gone before the loop comes round. An initializer, whose object leaves its
   frame anyway, is inlined into a loop, where the object is then
   promoted (§3.7).
 - **ARC.** Besides the passes of §3.1 and §3.7: a release is sunk past what
@@ -1878,7 +1878,7 @@ loop versioning, simplification again (#179, #228).
   past a write outside the function's slots or a release that could run a
   deinit, and a copy made from the binding to publish to another task is
   its own). Of an object's field, a call is such a write only where its
-  callee may write that field: `ObjectWrites` summarises, per function
+  callee may write that field: `ObjectWrites` summarizes, per function
   and over its calls, the fields of objects it may write, each named by
   the class that declares it — or anything, for a release that could run
   a deinit or a call of what is not known (#526). The object is one the
@@ -1970,12 +1970,12 @@ runtime's operations on it read (one lent to a callee that only reads it,
 and an inline block in the frame, are made with no call; one sliced is in
 the frame and one grown a counted number of times grows there, §3.7); and a copy of an upcast of an object made
 in the function (shapes' boxes). Where a build is given a profile, a
-speculative call is devirtualised by the profile before the class shape
+speculative call is devirtualized by the profile before the class shape
 (docs/05's profile-guided builds, #636).
 
-### Vectorisation, as implemented
+### Vectorization, as implemented
 
-Loops over arrays are left to LLVM's loop vectoriser (#228), which the SIL
+Loops over arrays are left to LLVM's loop vectorizer (#228), which the SIL
 passes give loops it can take: one way out, a count it can work out, no
 call and no trap in the body.
 
@@ -2038,11 +2038,11 @@ call and no trap in the body.
   in the copy it is `[in_bounds]` and cannot trap, and with either the loop
   as written runs, to trap where it did. A copy that divides keeps its
   overflow checks in the loop: no vector unit divides integers, so it would
-  not vectorise, and checks after the loop cost more than the traps they
+  not vectorize, and checks after the loop cost more than the traps they
   replace (Linq's loops, 1.48G instructions to 1.88G). So Linq's hand-written
   loop is no faster (1.48G both ways: LLVM had already unswitched the divisor's
   test and the loop's own bounds).
-- **Closures held in a struct** (`SpecialiseClosures`). A loop too big to
+- **Closures held in a struct** (`SpecializeClosures`). A loop too big to
   inline that is given closures as fields of the structs it is given (a lazy
   filter's and map's, in the sequence `reduce` is given), as it is one given
   a closure with no context, is called as a copy made for their code, found
@@ -2059,10 +2059,10 @@ call and no trap in the body.
   `OneLatch` in `CanonicalLoops`): the loop has the shape of the hand-written
   one beside it, and is versioned as it is. Linq's chain: 1.02G instructions
   to 0.456G, its hand-written twin's count; `filter { $0 > k }.reduce`
-  vectorises, as the hand-written loop does. A map's `$0 * 2` in the arm,
+  vectorizes, as the hand-written loop does. A map's `$0 * 2` in the arm,
   by hand or chained, leaves no early exit either (its overflow kept as a
-  running `or`); written out, it vectorises where the target compares
-  64-bit lanes, in the AVX2 and AVX-512 builds of a `@vectorised` function
+  running `or`); written out, it vectorizes where the target compares
+  64-bit lanes, in the AVX2 and AVX-512 builds of a `@vectorized` function
   (the chain's loop is `reduce`'s copy, which such a function does not
   build again). At x86-64's baseline, SSE2, which has no 64-bit comparison,
   and on NEON, LLVM's cost model keeps it scalar, as it keeps the same loop
@@ -2082,18 +2082,18 @@ call and no trap in the body.
   passes on to such a callee is then only read fields of too. Only in a
   program compiled whole, and only a function every reference to which is a
   direct call's callee (not a closure's code, a vtable's, a witness table's,
-  an export, or what the runtime names); not async, unspecialised,
-  vectorised, nor one whose result may refer into a parameter. text-shape:
+  an export, or what the runtime names); not async, unspecialized,
+  vectorized, nor one whose result may refer into a parameter. text-shape:
   2.16M instructions to 1.79M.
 - **Float sums** reassociate only when asked: `@reassociate` on a function
   (spec/SYNTAX.md §22, the compiler's attribute table) marks its F32 and F64
   additions, subtractions, multiplications and divisions `[reassoc]` in SIL,
   kept on each instruction where it is inlined, and `fadd reassoc` in LLVM,
-  so that a sum vectorises with lanes of partial sums. Without it the order
-  is the order written: on arm64 LLVM still vectorises an F64 sum or dot
+  so that a sum vectorizes with lanes of partial sums. Without it the order
+  is the order written: on arm64 LLVM still vectorizes an F64 sum or dot
   product strictly in order; on x86-64 it does not.
 
-What vectorises, checked by `VectorizationTests` on the host (arm64): copy,
+What vectorizes, checked by `VectorizationTests` on the host (arm64): copy,
 element-wise F64 arithmetic into a third array, a strided copy, a max search,
 Int sums, differences and multiply-adds, a total of the elements a test lets
 through (by hand, or a lazy filter reduced), I32 dot products and products into a third array, F64 dot products
@@ -2105,7 +2105,7 @@ are not LLVM's to take over an array whose end it cannot see. On x86-64
 (`OnX64TheGoldensVectorizeAsThatTargetCan`, run where the host is x86-64, as
 CI's Linux x64 is):
 the I32 dot product, products of I32s into a third array, `map` and the
-total of a choice vectorise; an F64 dot product in order does not. The
+total of a choice vectorize; an F64 dot product in order does not. The
 deferred check keeps whether an operation overflowed as a running `or`, in
 the operation's own width, of the bits that say so (a sum's sign, a product's
 high half xor its low half's sign): with a 64-bit running minimum of the turn,
@@ -2140,15 +2140,15 @@ no `rustc` on that machine; its ports are there for CI's table.
 | geometric mean | | | | 0.72× | 0.60× | | | |
 
 Sable is within 20 % of C in all but `map-array`, 26 % slower: C's loop
-writes a buffer `malloc` gives it, uninitialised, where Sable's array is made
+writes a buffer `malloc` gives it, uninitialized, where Sable's array is made
 with its count of holes and written by index, through the array's header. C's
 `contains` and byte count are plain loops (`memchr` finds the byte), which
-clang does not vectorise for their early exit; the library's are vector code.
+clang does not vectorize for their early exit; the library's are vector code.
 
 **The report over the library.** `sable test <module> --vectorize-report`
-(and `sable bench`) report the loops of the optimised harness, the library's
+(and `sable bench`) report the loops of the optimized harness, the library's
 among them: run over the tests of Sable.Core's, Sable.Collections', Sable.Text's, Sable.Math's, Sable.IO.Compression's and Sable.Crypto's, it saw 1,489 of lib/'s loops
-reached from them; 6 vectorise (Array+Aggregates.sb's sum,
+reached from them; 6 vectorize (Array+Aggregates.sb's sum,
 Array+VectorSearch.sb's tail and Sable.Math's vector kernels, which are
 SIMD already). The rest, by the first of LLVM's reasons in this order:
 
@@ -2175,7 +2175,7 @@ its hand-written twin) and PriorityQueue's sifts (all of its 0.82G); a sift
 goes down or up a chain of indices each read decides, which no count bounds
 usefully and no vector does in parallel, so it is left as it is.
 
-Most of it is not the loop vectoriser's to change: loops that retain or
+Most of it is not the loop vectorizer's to change: loops that retain or
 release (the atomic read is of an object's flags), walk trees and lists,
 parse, or call. The atomic reads are of three kinds: a retain's or a
 release's look at an object's flags; copy on write's look at a buffer's
@@ -2274,17 +2274,17 @@ made with `init()`.
 (`tests/Sable.CodeGen.Tests/StructuredConcurrencyTests.cs`,
 `tests/lib/Sable.Core/TaskTests.sb` and `TaskGroupTests.sb`). A task spawned
 from another is its child: it takes its parent's priority unless given one
-(`Task.spawn(priority:)`; `Task.currentPriority`), starts cancelled if its
-parent is, is cancelled with it, and its parent, once its own body has
+(`Task.spawn(priority:)`; `Task.currentPriority`), starts canceled if its
+parent is, is canceled with it, and its parent, once its own body has
 finished, finishes only when every child has. `Task.detached` is the one
-way out: no parent, medium priority. Cancelling marks the task, runs the
+way out: no parent, medium priority. Canceling marks the task, runs the
 handlers it has installed (`withTaskCancellationHandler`, which runs one
-at once in a task cancelled already) where the cancelling is done, wakes a
+at once in a task canceled already) where the canceling is done, wakes a
 sleep it is in, and goes on down through its children; the task goes on
-until it asks — `Task.isCancelled`, or `Task.checkCancellation()`, which
+until it asks — `Task.isCanceled`, or `Task.checkCancellation()`, which
 throws `CancellationError`, as `Task.sleep`, a clock's `sleep` and `sleep` do
 when the sleep was cut short. Waiting for a task or a group's next child
-does not end early: the children are cancelled with the waiter, and finish
+does not end early: the children are canceled with the waiter, and finish
 as soon as they notice. In a `withTaskCancellationShield` the mark is kept
 apart (`cancel_held` in runtime/tasks.c), so that every wait asks the one flag
 it did, and only a cancellation looks for a shield.
@@ -2293,13 +2293,13 @@ it did, and only a cancellation looks for a shield.
 declared: the binder binds the value as the body of an async closure,
 which may await and throw without saying so, and a read of `x` waits for
 it and gives its result, or throws what it threw (so needs `try` as well
-as `await`). As its scope ends, on every way out, the child is cancelled —
+as `await`). As its scope ends, on every way out, the child is canceled —
 nothing, once it has finished — and waited for. Task groups are Sable.Core's
 `TaskGroup` and `ThrowingTaskGroup`, made only by `withTaskGroup(of:)` and
 `withThrowingTaskGroup(of:)`: `spawn` adds a child, `next()` and `for
 await` give results in the order the children finish (the runtime's group
 hears of each as it finishes, and wakes the task waiting), and the scope
-waits for every child not taken — cancelling them first if a throwing
+waits for every child not taken — canceling them first if a throwing
 body threw — so none outlives it.
 
 A task that can never go on — still waiting as the program ends, on
@@ -2438,9 +2438,9 @@ spawns and awaits cannot win back.
   else the number just closed could be another socket's by the time a call
   on another thread used it. A task that has suspended looks, under the
   source's lock, whether its handle still names the source, and is among its
-  waiters before it looks whether it is cancelled: a cancel between the two
+  waiters before it looks whether it is canceled: a cancel between the two
   would be missed the other way round. Any number of tasks wait on a source
-  the same way, and a report wakes them all. Cancelling a task waiting
+  the same way, and a report wakes them all. Canceling a task waiting
   on a socket wakes it, and it throws; closing the socket wakes it too.
   `Sable.Net` has the types (docs/06), all `@immutable` and so Sendable: a
   connection accepted in one task is served in another. The interpreter has
@@ -2524,7 +2524,7 @@ object dropped by its spawner while the task ran looked like a race.
   method does meet an *async* requirement, as in Swift: its caller awaits,
   and the call hops into the actor where it reaches the method — in the
   witness of the actor's table, which is outside the actor, and in a
-  generic function specialised for the actor, as any call from outside
+  generic function specialized for the actor, as any call from outside
   does (`Crossing`).
 
 **Debugging** — the fourth stage. An async function's resume function
@@ -2704,7 +2704,7 @@ branches on the state. Nothing but slots may live across a yield, which
 lowering checks. Storage that holds nothing is all zeros, so the iterator
 starts with every slot's field empty, and copying or dropping it copies or
 drops exactly what the body holds: no allocation, and a generator over a
-range, specialised, inlines to a loop (`GeneratorLoweringTests`). A body with
+range, specialized, inlines to a loop (`GeneratorLoweringTests`). A body with
 a `defer` keeps its state in an object instead, whose deinit resumes the body
 to leave it from where it stopped — `return` there, running the pending
 defers — when the last iterator holding it goes. An async generator is the
@@ -2718,7 +2718,7 @@ of its sequence's and iterator's own, not the protocol's: a requirement
 called on the iterator (`makeIterator()`, `next()`) binds the protocol's
 Self to the iterator, and the body's Self, its associated types read through
 it, is the conformer the call names, so each call site's opaque result is
-specialised for its conformer. Async functions are split by the same transform
+specialized for its conformer. Async functions are split by the same transform
 (`CoroutineSplit`), after the passes ("Async, as implemented").
 
 ### Throwing iteration, as implemented
@@ -2731,7 +2731,7 @@ a sequence's off its iterator. The binder reads a call's thrown type through
 the requirements in force (`TypeEquivalence`), so `next()` over an array, or
 over S where `S.Failure == Never`, throws nothing and needs no `try`; for a
 loop through an iterator, `for try` marks `next()` as `try` would. Lowering
-is unchanged: specialised, a Never-failure `next()` is an ordinary function,
+is unchanged: specialized, a Never-failure `next()` is an ordinary function,
 and a throwing one a `try_apply` whose error leaves the loop. Sequence's
 algorithms are `rethrows(Failure)`: `rethrows(E)` throws what the closures
 do and E as well, read at each call, so they throw only where the sequence
@@ -2744,7 +2744,7 @@ interpreter while the program is compiled (SYNTAX.md §21;
 `compiler/src/SIL/SilGenConstants.sb`), by a generator of its own that
 lowers only what the evaluation can run, as it is needed:
 
-- A constant's initialiser is lowered into a function of no parameters
+- A constant's initializer is lowered into a function of no parameters
   that stores its value, then everything that code refers to
   (`function_ref`: the functions it calls, the closures it makes, the
   witnesses of the conformances it makes existentials of, instances of
@@ -2764,7 +2764,7 @@ lowers only what the evaluation can run, as it is needed:
   for the next, so a second constant dispatching on the same class failed
   ("no method").
 - A constant read by code being lowered is computed first, unless it is
-  being computed: read where the initialiser reads it, that is a cycle
+  being computed: read where the initializer reads it, that is a cycle
   (S3221); read from code merely lowered alongside, it is read from its
   global, or waits its turn (`deferred`).
 
@@ -2807,8 +2807,8 @@ evaluation as `sil: constants`.
       `value`, `yield`), `Decoded`, `Bytes.of` and the `InlineLayout`
       protocol `fromBytes` comes from, in `Runtime.sb`,
       `Task.sb` and `InlineLayout.sb`, their bodies the compiler's
-      (`@builtin` naming no builtin, and `fromBytes` synthesised per `@inline_layout`
-      struct as `@derive` synthesises `==`; see "Sable.Core in Sable").
+      (`@builtin` naming no builtin, and `fromBytes` synthesized per `@inline_layout`
+      struct as `@derive` synthesizes `==`; see "Sable.Core in Sable").
       And `Range` and `ClosedRange` — what the binder
       makes of `a..<b` and `a...b` — are Sable (`lib/Sable.Core/Range.sb` and `ClosedRange.sb`:
       `lowerBound`, `upperBound`, `isEmpty`, `contains`, over a `Comparable`
@@ -2835,7 +2835,7 @@ evaluation as `sil: constants`.
       the type's own members (docs/06, "Dictionaries and hashing")
 - [x] Reflection: hello-world binary grows < 50 KB with reflection off —
       it grows not at all (51,736 bytes either way): reflection is code
-      synthesised per type a program reflects on, and nothing else
+      synthesized per type a program reflects on, and nothing else
 - [x] Dictionary/List/String within 15% of their .NET equivalents on a
       standard benchmark set — Dictionary (`map-int` 1.10, `map-string`
       0.90), List (`list` 1.14) and String (`string` 0.72) are met, close
@@ -2920,9 +2920,9 @@ Full design in [05-toolchain.md](05-toolchain.md).
   twice the two runs' deviations relative to the old mean, never under 5% —
   `improved` below it, else `within noise`. `--quick` and `--samples <n>`
   shorten a run.
-- **Commands.** `sable test <file.sb>... [filter...] [--doc]` (unoptimised
-  by default, `--release` to optimise) and `sable bench <file.sb>...`
-  (optimised) share `HarnessCommand`: build the harness, run it with the
+- **Commands.** `sable test <file.sb>... [filter...] [--doc]` (unoptimized
+  by default, `--release` to optimize) and `sable bench <file.sb>...`
+  (optimized) share `HarnessCommand`: build the harness, run it with the
   rest of the arguments, exit with its code. With no file named they test
   the package in the current directory (or the nearest above): its library,
   the files under its `tests/` and `benches/` — which an ordinary build
@@ -2959,7 +2959,7 @@ Full design in [05-toolchain.md](05-toolchain.md).
   the program ends, or traps. Every test process appends to one file; the
   runner adds them up and prints the share of lines run per file with the
   lines that never ran, and writes `target/coverage/lcov.info`. A line counts
-  as often as the most-run block it is in; code the optimiser removes is
+  as often as the most-run block it is in; code the optimizer removes is
   still a line, since the counters go in first. The SIL interpreter counts
   them too (`SilInterpreter.CoverageCounts`), the same as native code.
 - Branch coverage: lowering, asked to (`SilGen.Lower(…, markDecisions)`,
@@ -2980,7 +2980,7 @@ Full design in [05-toolchain.md](05-toolchain.md).
   `async (Bencher) -> Void`, `runBenchmarks` and the entry point are async,
   and `Bencher.iterateAsync` times a body that awaits, each iteration
   awaited before the next (one with no Bencher is timed whole so).
-  `blackBox(value)` (Sable.Core, `BlackBox.sb`) keeps the optimiser from
+  `blackBox(value)` (Sable.Core, `BlackBox.sb`) keeps the optimizer from
   deleting or folding a benchmark's work: a `@builtin` SilGen lowers to
   the value stored in a slot, the builtin `black_box` given the slot's
   address, and the value taken out again; natively the builtin is an empty
@@ -3015,7 +3015,7 @@ Full design in [05-toolchain.md](05-toolchain.md).
   `TestHarness.sb` runs them one after another. How a suite and each fixture
   with parameters is made is an extension of it the harness writes, in a file
   with its own file's imports (`sableHarnessMake`, `sableHarnessLifetimes`);
-  `Compilation.Testing.cs` finds the initialiser and the fixtures it takes
+  `Compilation.Testing.cs` finds the initializer and the fixtures it takes
   (`TestMaking`), and reports what cannot be made (S3114). `FixtureScope` holds
   what is made. A time limit is the runtime's (`runtime/watchdog.c`): a thread of
   its own that, past it, prints every thread's frames (a signal to each on POSIX,
@@ -3029,7 +3029,7 @@ Full design in [05-toolchain.md](05-toolchain.md).
   `BenchSchedule` is the phases as a state machine fed times, so that tests
   feed it any; `Bencher` reads the clocks. Jobs are other harnesses, built by
   the driver in processes of their own (`BenchCommand`) and named to the first
-  with `--job`; a git ref's is built from `git archive`. A harness is optimised
+  with `--job`; a git ref's is built from `git archive`. A harness is optimized
   by the passes `sable build` runs at its level (it had been built with those
   of `-O0` and clang's `-O2`). Bytes are counted only while asked to be
   (`sable_memory_counting`, what SABLE_STATS sets for a whole run), the
@@ -3052,11 +3052,11 @@ In `src/Sable.Driver/Packages/`, with a command per file under `Commands/`.
   every validation error names the file, the line and the key. Profiles act
   on `opt-level` (clang's `-O0` to `-O3`, `-Os`, `-Oz`, and the SIL passes
   of that level: docs/05 §5.2.11), `debug` (at any
-  level: an optimised build with debug information runs the SIL passes and
+  level: an optimized build with debug information runs the SIL passes and
   keeps the entry point out of the C `main`, so the program's functions keep
   theirs), `lto` (`fat`, `thin` or off; on Linux through lld, used when clang
   can link with it), `codegen-units = 1` (compile whole even in an
-  unoptimised debug build), `incremental = false` (the same),
+  unoptimized debug build), `incremental = false` (the same),
   `strip`, `rpath`, `exclusivity`, `leak-check`
   (`sable run` sets `SABLE_CHECK_LEAKS`), `arc-checks` (compiled code's
   retains and releases trap on an object whose deinit has run),
@@ -3081,7 +3081,7 @@ In `src/Sable.Driver/Packages/`, with a command per file under `Commands/`.
   `target/release/`.
 - **Commands.** `new`, `init`, `build` and `run` (no file: the package in or
   above the current directory; a `.sb` argument keeps the single-file
-  behaviour), `check` (front end only), `clean`, `add` (registry or
+  behavior), `check` (front end only), `clean`, `add` (registry or
   `--path`, `--dev`; the manifest is edited as text so comments survive, and
   an edit that does not resolve is undone), `remove`, `update [pkg]`,
   `tree`, `publish [--dry-run] [--allow-dirty]`, `yank [--undo]`, `vendor`.
@@ -3145,7 +3145,7 @@ ignored, as is an unknown key of `[build]`, `[registry]` and `[generators]`,
 and a `debug` level short of full. A dependency's `package =` and
 `registry =` are refused: code imports a package's modules, so a rename means
 nothing, and every dependency comes from the workspace's one registry. Cargo's
-`[target.'cfg(...)'.dependencies]` is refused in favour of `when`. Every
+`[target.'cfg(...)'.dependencies]` is refused in favor of `when`. Every
 manifest warning is printed by `check`, `build`, `run`, `test` and `bench`.
 `publish` checks neither for a tag nor for passing tests; `org/name`
 packages are accepted but unprefixed names are not reserved; module names
@@ -3191,7 +3191,7 @@ member at a time.
   or the lock file changing reads the packages again. A client that allows it
   is asked to watch `*.sb` and `sable.lock`; one that shows
   progress is shown the loading. The setting `sable.diagnostics.workspace`
-  (initialisation options or `didChangeConfiguration`) turns off the files
+  (initialization options or `didChangeConfiguration`) turns off the files
   nobody opened.
 - Formatting the document, a range (its lines, and any the formatter joins to
   them) and on typing `}` (what it closes); a file with a syntax error has its
@@ -3267,7 +3267,7 @@ member at a time.
   goes to a folder whose files are of another module is given that `module`
   line; it imports what it used of its old module, what used it imports the
   new one, and what is named across the two is made `public` with what its
-  signature names (a struct's own initialiser written out), in every member of the
+  signature names (a struct's own initializer written out), in every member of the
   workspace that depends on the package and in doc examples. Files moved
   together see each other as they did. Where the folder has no module, more
   than one, or the file's own, there is no edit. The `public`s are annotated,
@@ -3277,7 +3277,7 @@ member at a time.
   name of what moves (#1706).
 - What may take seconds, a refactoring or files moved, shows progress once
   it has taken one (`window/workDoneProgress/create`), which can be
-  cancelled there or with `$/cancelRequest`: the request is answered
+  canceled there or with `$/cancelRequest`: the request is answered
   `RequestCancelled` (-32800) between two files.
 - Refactorings (`EditPlan.sb`, #1201). Of functions: inline a call, or a
   function at every call; change a signature; a parameter or a constant from
@@ -3285,7 +3285,7 @@ member at a time.
   function, `if` to `guard`, an `if` chain to `match`, a closure after the
   parentheses into them, and each back. Of types: move a type to a file of its
   own, or a declaration to another file or module; extract a protocol, an
-  extension or a superclass from members; generate an initialiser, equality,
+  extension or a superclass from members; generate an initializer, equality,
   a hash, a description and overrides; let only the type set a property, or
   put a computed one in its place. A code action is offered by what is at the
   caret, with no edit made; one that is for that place and cannot be done is
@@ -3525,7 +3525,7 @@ loaded in any test.
   `wildcard_binding` and `unused_enumerated` code that says
   nothing; and, off by default, `force_unwrap`, `force_try` and
   `force_cast`. Then, after Swift's correctness warnings (#793):
-  `infinite_recursion` (S3314: every path through a function, initialiser
+  `infinite_recursion` (S3314: every path through a function, initializer
   or accessor calls it again before anything could return),
   `optional_interpolation` (S3312: an optional in a string's hole) and
   `unused_capture` (S3313: a capture-list entry the closure never names,
@@ -3563,7 +3563,7 @@ loaded in any test.
 `sable build -g` (and `sable debug`) builds at `-O0` with the SIL passes off,
 so every local stays in its slot (`src/Sable.CodeGen/LlvmEmitter.Debug.cs`).
 With a level as well (`sable build -g -O2`, or a profile with `debug = true`
-and an `opt-level` above 0) the build is optimised with debug information:
+and an `opt-level` above 0) the build is optimized with debug information:
 the opt-level's SIL passes run, the inliner giving what it copies the call's
 place, and the debugger sees what they and LLVM leave — a frame LLVM inlined
 is still named, with its arguments. `ProfileTests` holds the DWARF at
@@ -3578,7 +3578,7 @@ function (a protocol witness) is artificial, at line 0, and `step` goes
 through it: its subprogram names its target (`DW_AT_trampoline`), it is in a
 `<compiler-generated>` file. An lldb that knows no such trampoline (Ubuntu
 24.04's lldb 18) steps on through line 0 into the method too, but straight
-back out of a function that is line 0 throughout: so an unoptimised thunk has
+back out of a function that is line 0 throughout: so an unoptimized thunk has
 code at line 1 at its end, a trap that never runs. From CodeView, which has no
 trampoline, it is the thunk's prologue that has line 1.
 The DWARF is version 5. Each nested block, and each loop, `if`, `switch` and
@@ -3591,7 +3591,7 @@ the prologue at the function's line, so a line breakpoint and `next` land on
 statements, one line at a time; a local a closure captures by reference is
 read through its box, and inside a closure each capture reads as a local of
 its own name (the context's fields are now named for what they captured).
-The runtime is compiled apart, optimised and without `-g`, so stepping goes
+The runtime is compiled apart, optimized and without `-g`, so stepping goes
 over it as over libc. `dwarfdump --verify` passes.
 
 Every type is described as laid out. Sable's name is a typedef over a type
@@ -3599,13 +3599,30 @@ whose name says its kind, which the formatters match by regex: `String` →
 `SableString *`; `[T]` → `[T]$list`, holding the buffer pointer (dictionaries
 are `[(K, V)]`); a class → `C$ref`, holding a pointer to `C$object` (header,
 then fields); a union → `U$union`, a `$tag` enumeration of the case names and
-a `$payload` C union; `T?` → `T?$optional` (an optional class is the nullable
-reference); a closure → `$closure` (`$function`, `$context`); `any P` →
+a `$payload` C union, where a case that holds the union itself is
+`U.Case$boxed`, a `$box` whose `value` is what the case holds; `T?` →
+`T?$optional` (an optional class is the nullable reference); a union or an
+optional whose other cases are values its payload never has (`Bool?`,
+`Char?`, #4238) → `U$niche`, a C union of the payload, named for its case,
+and `$tag`, an enumeration of the others' values; a closure → `$closure` (`$function`, `$context`); `any P` →
 `any P$existential`. An enum without payloads is a DWARF enumeration; a tuple
 a struct with members `0`, `1`, …; `Char` is `char32_t`. Every class's type,
 and every type the program has metadata of, is also a member of an unread
 global, `sable.debug.types` (one in each unit), which keeps it past `dsymutil`
 and lets the plugin find a dynamic type by the name in its metadata.
+
+The global has two members more. `$unit` is the type of a value of no bytes,
+which no member of a described type can be: a dictionary's `()` values show
+by it (#4240). `$global.Demo.Config.shared` is a pointer to that global, and
+its place in `sable.debug.types` holds the address (on ELF and Mach-O the
+distance from the place, which needs no relocation at run time; on
+WebAssembly there is none). So `p Config.shared` and `p Cache.shared` are
+found by their types' names, in a PDB too, which has no linkage names
+(#2420); and a constant that was folded wherever it is read is still
+referred to: a linker that drops what is unused (`-dead_strip`, `/OPT:REF`)
+dropped it, and the debugger found no `limit` (#2798). In DWARF, statics
+that share a name have their full names as linkage names too: lldb's API and
+gdb's `print 'Demo.Config.shared'` take them.
 
 `tools/lldb/sable_lldb.py` (summaries and synthetic children, Python 3.9+):
 
@@ -3622,7 +3639,11 @@ and lets the plugin find a dynamic type by the name in its metadata.
 
 A class reference shows its dynamic class's fields and `[strong]`, its
 reference count; an existential its dynamic type and `[value]`; a closure its
-function, and its captures as children. Load it with `command script import
+function, and its captures as children. The types of Sable.Collections show
+as `count = 3` and their elements: a `Set`'s, a `Deque`'s from its first, a
+sorted one's in order, a `PriorityQueue`'s as its heap keeps them (#4235);
+their stored fields are still read by name (`p queue.head`). A tree's text
+names at most 256 values. Load it with `command script import
 tools/lldb/sable_lldb.py`. On macOS `sable build -g` also copies it into the
 `.dSYM` (`Contents/Resources/Python`), which lldb loads after `settings set
 target.load-script-from-symbol-file true`. Linux has no such place: lldb
@@ -3666,7 +3687,7 @@ Steps.triple` finds one that is no generic's; `sable-break Demo.describe`
 sets a breakpoint in every instance of a generic (`rbreak` by a POSIX basic
 regular expression). A cycle of objects is shown to gdb's `print
 max-depth`. Not in gdb: `p` in Sable's syntax (gdb's `print` reads C), and
-an unspecialised frame named for its type arguments. `GdbTests` drives gdb
+an unspecialized frame named for its type arguments. `GdbTests` drives gdb
 on Linux and is skipped, with why, where there is none.
 `tests/Sable.CodeGen.Tests/DebuggerFormatterTests.cs` drives the real lldb;
 it passes vacuously where lldb cannot trace a process — as in the emulated
@@ -3713,11 +3734,14 @@ in the program and write nothing to it (#1174, #1187):
 
 A breakpoint's condition is read as Sable where lldb, which reads it as C,
 cannot (`box.items.count > 2`): a stop hook of the plugin's has the program
-run on where it does not hold. lldb says once that it could not read it. An
-editor that sends the condition as `1 // sable: box.items.count > 2` has it
-read as Sable alone and nothing said, and should send each so: one that C
-reads too may be another one there (C's `name == "ann"` compares two
-addresses, and never holds; a `U8` that would overflow does not). A condition that cannot be evaluated stops the program, saying why.
+run on where it does not hold. lldb says once that it could not read it. One
+that C reads too may be another one there: C's `a == b` of two Strings
+compares two addresses, and never holds; a `U8` that would overflow does not.
+So the plugin's `b` takes a condition that is read as Sable alone,
+`b main.sb:30 if a == b` (or `b Demo.same if a == b`), which
+`breakpoint set -c` does not say it is. An editor sends one as
+`1 // sable: a == b`, with the same meaning, as the VS Code extension does
+with each. A condition that cannot be evaluated stops the program, saying why.
 
 *The callers of an async function* (#1187). While a task runs, its calls are
 on its thread's stack, each polled by the one before; a task that waits is on
@@ -3780,7 +3804,7 @@ plugins map the one to the other as they are loaded (lldb's
 in its `initCommands` so gets the path of a file that is there in every
 library frame's `source`. One whose launch configuration has a `sourceMap`,
 which replaces lldb's setting, adds `["/sable-library",
-"<$SABLE_HOME>/sources"]` to it. An optimised build's unit says `isOptimized`.
+"<$SABLE_HOME>/sources"]` to it. An optimized build's unit says `isOptimized`.
 For Windows the same nodes are written as CodeView (the
 `"CodeView"` module flag), which lld gathers into the PDB beside the
 executable, and which Windows' debuggers read (`AWindowsTargetIsDescribedInCodeView`
@@ -3800,7 +3824,7 @@ shows its dynamic type and not its value. The tests a PDB cannot pass are
 skipped on Windows, each with its reason.
 
 *Values whose type only metadata knows* (#297 stage 9). In code compiled once
-(`-generics=unspecialised`) a variable of a type laid out at run time — `T`,
+(`-generics=unspecialized`) a variable of a type laid out at run time — `T`,
 `T?`, `(T, Int)`, `M.Pair<T, Int>`, a union over `T`, and an `inout` of one —
 is described as `SableValue$dynamic` under the name it is written with: a slot
 of two words, where the value is and its type's metadata, written where the
@@ -3835,7 +3859,7 @@ the function does not otherwise use, is `<type not known here>`.
 Nothing the plugin reads is trusted: at a function's first instruction its
 variables are whatever the stack held. Each record is checked before it is
 used, each count, name and depth is bounded, and what does not hold up is
-shown as a marker: `<uninitialised>`, `<invalid metadata at 0x10>`,
+shown as a marker: `<uninitialized>`, `<invalid metadata at 0x10>`,
 `<invalid list at 0x…: count = …, capacity = …>`, `<invalid object at 0x…>`,
 `<invalid case 17>`. A slot's initial zeros have no line, so a breakpoint on a
 function stops at its first statement, its parameters there to read. What was
@@ -3864,7 +3888,7 @@ splitting them. A generic instance's subprogram is named as its generic is
 `b 'Demo.describe<Int>'` takes; lldb matches a whole name against the linkage
 name only, so the plugin's `b` sets a breakpoint by a regular expression for
 a dotted name (`^Demo(<.*>)?\.describe(<.*>)?$`), stopping in every
-instance, specialised or not, and hands anything else to `_regexp-break`.
+instance, specialized or not, and hands anything else to `_regexp-break`.
 The unit's language stays `DW_LANG_C`: one of Sable's own, from DWARF's user
 range (as Rust used `0x9000` before `DW_LANG_Rust`), is read with the C type
 system by the newest lldb only; lldb 18 and Xcode 16's give a unit of a
@@ -3894,7 +3918,7 @@ Not yet:
   variable's type, and lldb gives a formatter no way to rename a C scalar.
   A `.natvis` file (one `<Type>` per suffix above, embedded with `/NATVIS`)
   would be Visual Studio's and WinDbg's plugin; not tried.
-- In gdb: `p` in Sable's syntax, and an unspecialised frame named for its
+- In gdb: `p` in Sable's syntax, and an unspecialized frame named for its
   type arguments (a frame decorator).
 - A Sable language code. lldb 19 shows variables for a unit of `DW_LANG_C`,
   `C11`, `C_plus_plus_14`, `Rust`, `D`, `Pascal83` and `Dylan`, and none for
@@ -3914,7 +3938,7 @@ Sable.CodeGen. `sable build` and `sable run` on a package go through it;
   library (its own first), and the standard library it imports (with the
   core). Each unit becomes one object file — compiled again, in a dev
   build one per source file of the unit and a shared one, each kept by its
-  own key, and optimised, a few parts LLVM optimises side by side (docs/05
+  own key, and optimized, a few parts LLVM optimizes side by side (docs/05
   §5.4, "Parts", #1227); the objects and a cached runtime object are
   linked. The compilation is still the whole
   program's — every declaration of every unit, so names, signatures,
@@ -3926,16 +3950,16 @@ Sable.CodeGen. `sable build` and `sable run` on a package go through it;
   thunks, reflection functions, globals' storage, and class metadata, whose
   address is a class's identity to `is` and `as?`. The unit with the entry
   point sets up and tears down every global. This is the dev profile's
-  path (an unoptimised debug build runs no SIL passes and no LTO, so
-  nothing needs the whole program), and since #181 an optimised build's:
-  the opt-level's SIL passes run on each unit and ThinLTO optimises across
+  path (an unoptimized debug build runs no SIL passes and no LTO, so
+  nothing needs the whole program), and since #181 an optimized build's:
+  the opt-level's SIL passes run on each unit and ThinLTO optimizes across
   them at the link (`lto = "thin"`, the release profile's default). An
-  optimised build is compiled whole only where its profile asks for
+  optimized build is compiled whole only where its profile asks for
   `lto = "fat"` or debug information.
 - **The cache** is `target/<profile>/cache/`. Every key is a SHA-256 over
   the toolchain — the compiler's assemblies (which embed the standard
   library), `clang --version` with `$CC`, the OS and architecture — the
-  profile's settings (optimisation, debug directory, exclusivity), and
+  profile's settings (optimization, debug directory, exclusivity), and
   content: each file's name, text and the features it is parsed with.
   Timestamps are never part of a key.
   - `builds/<binary>.txt`: the key over every input of the last build and
@@ -3948,7 +3972,7 @@ Sable.CodeGen. `sable build` and `sable run` on a package go through it;
     modules, and so on; the entry unit depends on all), plus every unit's
     extensions'. The interface is a hash per file
     (`InterfaceFingerprint`) of its tokens with the bodies left out that
-    only their own unit lowers: functions, initialisers, deinits, operators
+    only their own unit lowers: functions, initializers, deinits, operators
     and getters with no type parameters, no `some` or `&` in the
     signature, no attribute and no `const`, at module level or in a non-generic struct,
     class, union, enum or actor, or in an extension of a type the program
@@ -3979,7 +4003,7 @@ Sable.CodeGen. `sable build` and `sable run` on a package go through it;
   - `objects/parts/<key>.o`, `<key>.part`, and `objects/<key>.parts`: a
     unit's parts. A dev build's are each kept by a key worked out from the
     unit's SIL, so a unit compiled again emits and compiles only the parts
-    its change reaches; an optimised build's are the unit's, under its key
+    its change reaches; an optimized build's are the unit's, under its key
     (docs/05 §5.4, "Parts", #1227). `<hash>.unit` says a unit was compiled
     before, and is split from then on.
   - `fronts/<unit>.front`: under the unit's name, what its bodies were
@@ -4082,7 +4106,7 @@ from — docs/05 §5.4, "As built". Declarations are still bound from source
 text, the interfaces', on each build; docs/05 §5.4 measures what symbols in
 the `.sbi` would save (at most about 0.25 s of a 2.8 s body edit of
 `examples/ssg`) and lists what reads a symbol's source and must move onto
-the symbols first. Since done too (#181): an optimised
+the symbols first. Since done too (#181): an optimized
 build compiles unit by unit, its opt-level's SIL passes on each unit and
 ThinLTO across them — the release profile's default, `lto = "fat"` asking
 for the whole program; a package's native library is built so, cached, as
@@ -4213,7 +4237,7 @@ retire. A `@fuzz` function takes the fuzzer's bytes (`U8[:]`) or arbitrary
 values made of them; the program is built as a library whose exports C calls
 once an input, with LLVM's SanitizerCoverage, AddressSanitizer (over the Sable
 code as well as the runtime) and UBSan, linked with libFuzzer; the corpus and
-what fails (minimised, summed up by distinct failure) are kept under
+what fails (minimized, summed up by distinct failure) are kept under
 `target/fuzz/<target>/`, `--replay` runs them again with any clang, and `sable
 test` runs each once. The nightly workflow fuzzes the repository's `@fuzz`
 targets: the library's readers (`tools/fuzz/targets`: JSON, TOML, YAML, CBOR,
@@ -4228,16 +4252,16 @@ fuzzers use now and the Sable compiler's targets will have as
 `@fuzz(mutator:)`, with `--dict sable` and `--seeds tests/corpus`; and the
 differential checks (`DifferentialFuzzTests`, and `differential` in
 `tools/fuzz/coverage.sh`): generated programs interpreted against native,
-`-O0` against `-O3`, separate against whole-program, specialised against
-unspecialised, and the library's interface against its source. The self-hosted
+`-O0` against `-O3`, separate against whole-program, specialized against
+unspecialized, and the library's interface against its source. The self-hosted
 compiler against this one is the pair to add when there are both. The C# fuzz
 jobs (parser, compiler, differential, resolver, coverage-guided) go when the
 compiler they fuzz does.
 They went with it, and came back as the compiler's `@fuzz` targets
 (`compiler/fuzz`, #692): the mutator is `compiler/src/Syntax/SyntaxMutator.sb`,
 and the differential checks compare the interpreter as lowered, through the
-optimising passes, and native code at `-O0` and `-O3`; generics
-unspecialised went with `GenericsMode` (#651), and the port has no compile
+optimizing passes, and native code at `-O0` and `-O3`; generics
+unspecialized went with `GenericsMode` (#651), and the port has no compile
 of one file against the library's interface to compare with.
 
 ### Exit criteria
@@ -4280,7 +4304,7 @@ of one file against the library's interface to compare with.
 | 6 Self-hosting | 6 | 30.5 | Medium |
 | 7 Hardening | 5 | 35.5 | Low |
 
-Solo, multiply by roughly 2.5. The phases are not evenly parallelisable: Phase
+Solo, multiply by roughly 2.5. The phases are not evenly parallelizable: Phase
 0–2 are hard to split beyond two people; Phases 4–5 absorb as many as you have.
 
 ## 4.9 The five things most likely to kill this
@@ -4289,7 +4313,7 @@ Solo, multiply by roughly 2.5. The phases are not evenly parallelisable: Phase
    the design. *Mitigation: prototype it against a toy IR during Phase 1. If it
    does not work, fall back to "ARC everywhere plus regions", which is still a
    good language.*
-2. **Monomorphisation explodes compile times.** Rust's lesson. *Mitigation:
+2. **Monomorphization explodes compile times.** Rust's lesson. *Mitigation:
    layout-equivalence sharing and `@polymorphic` designed in at Phase 2, not
    bolted on at Phase 7.*
 3. **The type checker becomes exponential.** Swift's lesson. *Mitigation: the

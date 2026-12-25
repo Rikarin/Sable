@@ -330,18 +330,19 @@ public struct OpenApiOperation {
     public var extensions: Member[] = []
 
     /// The schemas of its types: definitions of the document's components.
-    let schemas: JsonSchemaSet
+    let schemas: OpenApiSchemas
 
     /// An operation of nothing said yet, its types' schemas made in a set
     /// of its own.
     public init(_ method: HttpMethod, path: String) {
         self.method = method
         self.path = path
-        schemas = JsonSchemaSet(referencePrefix: OpenApi.schemaPrefix)
+        schemas = OpenApiSchemas()
     }
 
     /// The schema of what the type writes as JSON, its named types
-    /// definitions of the document's components.
+    /// definitions of the document's components. Two types of one name have
+    /// two schemas, the second's name numbered (`OpenApi`).
     public fn schema<T: Serializable>(of type: T.Type) -> JsonValue {
         return schemas.schema(of: type)
     }
@@ -644,6 +645,33 @@ public struct OpenApiOptions: Sendable {
 /// they made one, but `RouteError.SameOperation` is thrown, naming both.
 /// Leave one out, and say of the other what both answer (`withOpenApi`).
 ///
+/// A type's schema is under its name, without that of what it is in. Where
+/// types of one name differ (`V1.Order` and `V2.Order`) each has a schema of
+/// its own: the one used first, by the order of the paths and then of the
+/// methods, has the name, and the others are `Order2`, `Order3`. In which
+/// order the endpoints were mapped does not matter. Types whose schemas are
+/// the same have one between them.
+///
+/// ```sable
+/// struct V1 {
+///     @derive(Serializable)
+///     struct Order { var id: Int }
+/// }
+///
+/// struct V2 {
+///     @derive(Serializable)
+///     struct Order { var name: String }
+/// }
+///
+/// let app = WebApplication()
+/// app.get("/v2") { () in JsonBody(V2.Order(name: "a")) }
+/// app.get("/v1") { () in JsonBody(V1.Order(id: 1)) }
+/// let document = try! app.openApiDocument()
+/// let schemas = field(field(document, "components")!, "schemas")!
+/// assert(render(field(field(schemas, "Order")!, "required")!) == #"["id"]"#)
+/// assert(render(field(field(schemas, "Order2")!, "required")!) == #"["name"]"#)
+/// ```
+///
 /// ```sable
 /// let app = WebApplication()
 /// app.get("/items/{id:int}") { () in "by number" }
@@ -670,8 +698,7 @@ public struct OpenApi {
     /// The document of the endpoints: `SameOperation` if two of them are
     /// one operation of it.
     public static fn document(of endpoints: Endpoint[:], _ options: OpenApiOptions = OpenApiOptions()) throws(RouteError) -> JsonValue {
-        var schemas: Member[] = []
-        var paths: Member[] = []
+        var written: OpenApiWritten[] = []
         // The endpoint of each operation: "get /items/{id}".
         var sources: Dictionary<String, Endpoint> = Dictionary()
         for endpoint in endpoints {
@@ -735,10 +762,14 @@ public struct OpenApi {
                     operation.security = options.withRequired(operation.security)
                 }
 
-                let written = operation.json()
-                OpenApi.add(member(key, written), at: path, &paths)
-                OpenApi.addSchemas(of: written, membersOf(operation.schemas.definitions), to: &schemas)
+                written.append(OpenApiWritten(path: path, key: key, operation: operation.json(), definitions: operation.schemas.definitions))
             }
+        }
+
+        let schemas = OpenApiTypes.schemas(of: &written)
+        var paths: Member[] = []
+        for each in written {
+            OpenApi.add(member(each.key, each.operation), at: each.path, &paths)
         }
 
         var members = [member("openapi", text(OpenApi.version))]
@@ -787,50 +818,6 @@ public struct OpenApi {
         }
 
         return document
-    }
-
-    /// The definitions the operation refers to, and those they refer to in
-    /// turn, added to the document's where it has none of their names: what
-    /// an operation left out, or a step that took back what a type said,
-    /// alone referred to is not in it.
-    static fn addSchemas(of operation: JsonValue, _ definitions: Member[], to schemas: inout Member[]) {
-        var reached: String[] = []
-        var pending = [operation]
-        while let value = pending.popLast() {
-            match value {
-                case .Array(let items) => pending.append(contentsOf: items)
-                case .Object(let members) => {
-                    for m in members {
-                        pending.append(m.value)
-                    }
-                }
-                case .Text(let reference) => {
-                    // A "$ref", or a discriminator's: into a definition, or
-                    // to a part of one.
-                    if !reference.hasPrefix(OpenApi.schemaPrefix) {
-                        continue
-                    }
-
-                    guard let tokens = try? pointerTokens(reference.replacing("#", with: "")), tokens.count >= 3 && !reached.contains(tokens[2]) else {
-                        continue
-                    }
-
-                    reached.append(tokens[2])
-                    for definition in definitions {
-                        if definition.key == tokens[2] {
-                            pending.append(definition.value)
-                        }
-                    }
-                }
-                default => { }
-            }
-        }
-
-        for definition in definitions {
-            if reached.contains(definition.key) && !schemas.contains(where: { $0.key == definition.key }) {
-                schemas.append(definition)
-            }
-        }
     }
 
     /// The method's key in a path item; none for one OpenAPI has no key of.

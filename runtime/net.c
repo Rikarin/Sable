@@ -656,7 +656,7 @@ void sable_net_close(int64_t handle) {
 // ---- Looking names up -----------------------------------------------------------
 
 // The system's resolver waits, and cannot be told to stop: a lookup runs on
-// a thread of its own, and one whose caller has gone — cancelled, or out of
+// a thread of its own, and one whose caller has gone — canceled, or out of
 // time — is left to finish there, what it finds dropped. No more than so
 // many run at once, and the others wait their turn.
 enum { LOOKUPS_MOST = 32 };

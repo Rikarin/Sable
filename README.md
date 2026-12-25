@@ -84,7 +84,7 @@ a side cannot be -1.0
   [the memory model](docs/02-memory-model.md).
 - **Protocols, unions and generics.** Protocols with associated types and
   default implementations; closed unions whose `match` must be exhaustive;
-  structural unions like `Int | String`; generics that are specialised for
+  structural unions like `Int | String`; generics that are specialized for
   speed by default and boxed (`any P`) when you ask.
 - **Typed errors.** `throws(MyError)` says exactly what a function can throw,
   and a `catch` that doesn't cover every case is a compile error.

@@ -45,7 +45,7 @@ protocol ServerConnection {
     /// The client watched until the request is answered.
     fn watchClient()
 
-    /// The tasks its handlers run in cancelled, where they are not the
+    /// The tasks its handlers run in canceled, where they are not the
     /// connection's own: the server waits for them no more.
     fn cancelRequests()
 
@@ -142,7 +142,7 @@ struct ServerState {
 /// It is a `HostedService`: added to a host, it starts listening as the
 /// host starts, and when the host stops it answers the requests under way
 /// before it closes. On its own, `start` listens and `run` serves until its
-/// token is cancelled. Its timeouts are measured on the clock it is given:
+/// token is canceled. Its timeouts are measured on the clock it is given:
 /// a test gives it a `TestClock`.
 ///
 /// ```sable
@@ -257,7 +257,7 @@ public final class HttpServer: HostedService {
         }
     }
 
-    /// Serves until the token is cancelled, then shuts down: listening if
+    /// Serves until the token is canceled, then shuts down: listening if
     /// it was not.
     public async fn run(cancellation: CancellationToken) throws {
         try await bind()
@@ -293,7 +293,7 @@ public final class HttpServer: HostedService {
 
     /// Stops listening and waits for the connections to end, each once its
     /// requests are answered, as long as the shutdown timeout lets them.
-    /// Those left then are closed, and the tasks of their handlers cancelled:
+    /// Those left then are closed, and the tasks of their handlers canceled:
     /// a handler has a second more to end, and one that goes on after that is
     /// waited for no longer. Each of several calls waits so.
     public fn shutdown() async {
@@ -335,7 +335,7 @@ public final class HttpServer: HostedService {
                     do {
                         try await server.sleep(timeout)
                         await server.abort()
-                        try await server.sleep(HttpServer.cancelledTime)
+                        try await server.sleep(HttpServer.canceledTime)
                     } catch {
                         return
                     }
@@ -367,11 +367,11 @@ public final class HttpServer: HostedService {
         }
     }
 
-    /// How long a handler whose task was cancelled has to end, once the
+    /// How long a handler whose task was canceled has to end, once the
     /// shutdown's time is up.
-    static var cancelledTime: Duration => .seconds(1)
+    static var canceledTime: Duration => .seconds(1)
 
-    /// Every connection closed at once, and its handlers' tasks cancelled.
+    /// Every connection closed at once, and its handlers' tasks canceled.
     fn abort() async {
         let live = state.withLock { all in
             var each: ConnectionEntry[] = []
@@ -407,7 +407,7 @@ public final class HttpServer: HostedService {
             do {
                 accepted = try await listener.accept()
             } catch {
-                if state.withLock({ $0.stopping }) || Task.isCancelled {
+                if state.withLock({ $0.stopping }) || Task.isCanceled {
                     return
                 }
 
@@ -459,7 +459,7 @@ public final class HttpServer: HostedService {
             do {
                 accepted = try await listener.accept()
             } catch {
-                if !isStopping && !Task.isCancelled {
+                if !isStopping && !Task.isCanceled {
                     options.logger?.warning("HTTP/3 connections are no longer accepted", [field("endpoint", "\(endpoint.address)"), field("error", error.description())])
                 }
 
@@ -793,6 +793,10 @@ public final class HttpServer: HostedService {
     fn answer(_ request: HttpServerRequest) async -> HttpResponse {
         do {
             let response = try await app.handle(request)
+            if response.status == .switchingProtocols && !HttpServer.upgrades(request) {
+                return refuseUpgrade(response, request)
+            }
+
             if HttpServer.isSendable(response) {
                 return response
             }
@@ -812,6 +816,22 @@ public final class HttpServer: HostedService {
             HttpServer.note(error, of: request, options.logger)
             return HttpServer.errorResponse(.internalServerError)
         }
+    }
+
+    /// Whether a 101 to the request has something to follow it. Over HTTP/2
+    /// and HTTP/3 none is sent, and the connection says so itself.
+    static fn upgrades(_ request: HttpServerRequest) -> Bool {
+        return request.upgradeHandler != none || request.version == .Http2 || request.version == .Http3
+    }
+
+    /// The 500 in place of a 101 that upgrades nothing, after which the
+    /// connection is closed: the client is not told that something follows.
+    fn refuseUpgrade(_ response: HttpResponse, _ request: HttpServerRequest) -> HttpResponse {
+        options.logger?.error("a response of 101 upgrades nothing", [field("method", request.method.name), field("path", request.path)])
+        response.body.close()
+        var refused = HttpServer.errorResponse(.internalServerError)
+        refused.headers.add("Connection", "close")
+        return refused
     }
 
     /// What the handling of a request threw, told to the operator: an `Error`

@@ -3,7 +3,7 @@
 ## 1. Source text
 
 Source files are UTF-8, no BOM. The compiler rejects a BOM rather than skipping
-it. Line terminators: `LF`, `CRLF`, or `CR` — all normalised to `LF` by the
+it. Line terminators: `LF`, `CRLF`, or `CR` — all normalized to `LF` by the
 lexer, in the value of a multi-line or raw string too, with the original
 preserved in trivia and in the token's text so the formatter round-trips.
 
@@ -33,8 +33,8 @@ IdentContinue  = Letter | Digit | "_"              (* Unicode XID_Continue    *)
 These are UAX #31's default identifiers, of the Unicode version of the
 standard library's tables: a character is read whole, so a combining mark
 (`e` + U+0301) continues a name and a letter outside the BMP (`𝑥`, U+1D465)
-is one character. Identifiers are compared after NFC normalisation, so
-`café` spelt with U+00E9 or with `e` + U+0301 is one name. A leading `_` is
+is one character. Identifiers are compared after NFC normalization, so
+`café` spelled with U+00E9 or with `e` + U+0301 is one name. A leading `_` is
 conventional for "unused" but carries no special meaning except that `_`
 alone is the wildcard and is not an identifier.
 
@@ -86,7 +86,7 @@ Three consequences are deliberate and worth stating:
 - **`>`, `>>` and `?` can end a statement**, so that `var xs: List<Int>`,
   `List<List<Int>>` and `var x: Int?` terminate at the newline. The cost is
   that a multi-line expression may not end a line on `>`, `>>` or `?`;
-  parenthesise it instead.
+  parenthesize it instead.
 
 A `;` may be written explicitly to put several statements on one line. The
 formatter puts each on a line of its own and removes redundant ones. It keeps

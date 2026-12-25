@@ -489,6 +489,9 @@ public final class QuicConnection {
     /// - the server did not answer from the new address, within three
     ///   seconds or, on a slow path, three probe timeouts.
     ///
+    /// A task canceled as it waits for the answer throws, and the connection
+    /// goes on with the old socket too.
+    ///
     /// ```sable
     /// fn moved(_ connection: QuicConnection) async throws(QuicError) -> Bool {
     ///     let before = connection.localAddress
@@ -517,8 +520,7 @@ public final class QuicConnection {
         use(moved)
         let started = shared.withLock { state in state.engine.migrate(now: now) }
         if !started {
-            use(old)
-            moved.close()
+            goBack(to: old, from: moved)
             return false
         }
 
@@ -531,18 +533,42 @@ public final class QuicConnection {
         do {
             validated = try await waitUntil { engine in engine.isPathValidated }
         } catch {
-            moved.close()
-            throw error
+            // Its answer may have come since: it has moved then.
+            let hasMoved = shared.withLock { (state: inout QuicShared) in
+                if state.engine.giveUpPath(now: now) {
+                    return true
+                }
+
+                use(old)
+                return false
+            }
+
+            if !hasMoved {
+                goBack(to: old, from: moved)
+                kick()
+                throw error
+            }
+
+            validated = true
         }
 
         if validated {
             old.close()
         } else {
-            use(old)
-            moved.close()
+            goBack(to: old, from: moved)
         }
 
         return validated
+    }
+
+    /// The old socket in use again, and the new one closed; the old one too
+    /// where the connection ended meanwhile, which closed the one in use.
+    fn goBack(to old: UdpSocket, from moved: UdpSocket) {
+        use(old)
+        moved.close()
+        if inbox.isClosed {
+            old.close()
+        }
     }
 
     /// The 1-RTT keys updated by this end (RFC 9001 §6): what it sends from
@@ -697,8 +723,8 @@ public final class QuicConnection {
                 default              => { }
             }
 
-            if Task.isCancelled {
-                throw .Io(.Cancelled)
+            if Task.isCanceled {
+                throw .Io(.Canceled)
             }
 
             if let waiter = waiting {
@@ -1040,7 +1066,7 @@ public final class QuicConnection {
 
     /// Has 'told' called with the number of each stream the peer resets or
     /// asks to stop from now on, by the connection's task: what a server
-    /// learns of a request's cancelling by, which neither reads its stream
+    /// learns of a request's canceling by, which neither reads its stream
     /// nor writes it then.
     package fn onStreamAborted(_ told: @escaping @Sendable (Int) -> ()) {
         shared.withLock { (state: inout QuicShared) in

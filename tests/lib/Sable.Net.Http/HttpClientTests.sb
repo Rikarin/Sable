@@ -1001,13 +1001,13 @@ fn aRequestThatWaitsForAConnectionKeepsToItsTimeout() async throws {
     try await clock.waitForSleepers(1)
     await clock.advance(by: .seconds(1))
     expect(await waiting.value == "no response within 1s")
-    // Cancelled from outside, it ends too.
+    // Canceled from outside, it ends too.
     let patient = Task.spawn { await thrown { _ = try await HttpClient(connections, timeout: none).get(url + "/patient") } }
     patient.cancel()
-    expect(await patient.value == "the request was cancelled")
+    expect(await patient.value == "the request was canceled")
     // The connection that comes free is there for the next.
     slow.cancel()
-    expect(await slow.value == "the request was cancelled")
+    expect(await slow.value == "the request was canceled")
     expect(try await hasty.getText(url + "/next") == "/next")
     connections.closeConnections()
     listener.close()
@@ -1557,4 +1557,101 @@ fn aFormClosedBeforeItIsSentFailsTheRequest() async throws {
     connections.closeConnections()
     listener.close()
     _ = await server.value
+}
+
+/// A zstd frame of "hello", stored, whose window is 1 << `log` bytes.
+fn zstdFrame(windowLog log: Int) -> U8[] {
+    return [0x28, 0xB5, 0x2F, 0xFD, 0, U8((log - 10) << 3), 41, 0, 0, 104, 101, 108, 108, 111]
+}
+
+// RFC 9659: a window of 8 MiB is the most a response may ask for (#4313).
+@test
+fn aZstdResponseMayAskForNoMoreThanAWindowOf8MiB() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener) { request in
+            let log = request.head.target == "/8" ? 23 : 24
+            return Reply(.ok, bytes: zstdFrame(windowLog: log), headers: HttpHeaders([HttpField("Content-Encoding", "zstd")]))
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    expect(try await client.getText(base(listener) + "/8") == "hello")
+    await expectThrows(saying: "the data needs a window of 16777216 bytes") { _ = try await client.getText(base(listener) + "/16") }
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+/// `connectTo` names where to go: a proxy of the environment is not used
+/// (#4318).
+@test
+fn anAddressGivenIsConnectedToWhateverProxyTheEnvironmentNames() async throws {
+    let proxy = listen()
+    let listener = listen()
+    let wrong = Task.spawn { await serve(proxy) { _ in Reply(.ok, text: "the proxy") } }
+    let server = Task.spawn { await serve(listener) { request in Reply(.ok, text: request.head.target) } }
+    // The others here go to the loopback, for which no proxy is used.
+    unsafe {
+        Environment.set("http_proxy", "http://127.0.0.1:\(proxy.port)")
+    }
+
+    defer {
+        unsafe {
+            Environment.remove("http_proxy")
+        }
+    }
+
+    let connections = directHandler {
+        $0.useEnvironmentProxy = true
+        $0.connectTo = SocketAddress(.v4Loopback, port: listener.port)
+    }
+
+    expect(try await HttpClient(connections).getText("http://service.test/x") == "/x")
+    connections.closeConnections()
+    // It is the environment's without.
+    let others = directHandler { $0.useEnvironmentProxy = true }
+    expect(try await HttpClient(others).getText("http://service.test/x") == "the proxy")
+    others.closeConnections()
+    proxy.close()
+    listener.close()
+    _ = await wrong.value
+    _ = await server.value
+}
+
+/// A proxy the options give is asked for a tunnel to the address given, for
+/// http too, and the request is the server's own.
+@test
+fn aProxyGivenIsAskedForTheAddressGiven() async throws {
+    let proxy = listen()
+    let log = Log()
+    let server = Task.spawn {
+        guard let tcp = try? await proxy.accept() else {
+            return
+        }
+
+        guard let connect = try? await Http1Reader(tcp).readRequestHead() else {
+            return
+        }
+
+        log.add(Received(head: connect, body: [], connection: 0))
+        try? await tcp.write("HTTP/1.1 200 OK\r\n\r\n".utf8Bytes())
+        unsafe {
+            _ = await serveConnection(tcp, tcp, 0, log, { _ in Reply(.ok, text: "in the tunnel") }, { tcp.close() })
+        }
+    }
+
+    let connections = directHandler {
+        $0.proxy = HttpProxy(try! Url.parse("http://user:pw@127.0.0.1:\(proxy.port)"))
+        $0.connectTo = SocketAddress(try! IpAddress.parse("192.0.2.7"), port: 8443)
+    }
+
+    expect(try await HttpClient(connections).getText("http://service.test/x") == "in the tunnel")
+    connections.closeConnections()
+    proxy.close()
+    await server.value
+    let heads = log.requests.map { $0.head }
+    expect(heads[0].method == .connect && heads[0].target == "192.0.2.7:8443" && heads[0].headers["Proxy-Authorization"] != none)
+    expect(heads[1].target == "/x" && heads[1].headers["Host"] == "service.test" && heads[1].headers["Proxy-Authorization"] == none)
 }

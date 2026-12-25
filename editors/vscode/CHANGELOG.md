@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A breakpoint's condition in a `sable` session is read as Sable alone. lldb read it as C where it
+  could, so that `a == b` of two Strings compared addresses and never stopped.
 - Refactorings: a call or a function inlined, a parameter or a constant extracted, a signature
   changed with every call, a declaration moved to another file or module, a protocol, an extension
   or a superclass extracted, members generated, and conversions between the forms of a function,
@@ -27,7 +29,7 @@
   `sable/onAutoInsert`), with the cursor on the summary.
 - Branches of `#if` that are not taken are dimmed (the `excludedCode` semantic token), the
   directive lines inside them too, and a
-  language status item chooses the system, architecture and conditions each package is analysed
+  language status item chooses the system, architecture and conditions each package is analyzed
   for (`sable.chooseTarget`), kept in the workspace's state.
 - The Test Explorer shows tests under their suites, with their tags (`@sable:slow` filters) and why
   one is skipped; follows a run as it goes (`sable test --json -`); and marks a failure where its

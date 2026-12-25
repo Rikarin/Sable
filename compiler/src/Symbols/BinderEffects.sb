@@ -450,7 +450,19 @@ extension Binder {
         unsentErrors = []
         tryDepth += 1
 
+        // Anything but a plain 'try' takes what is thrown in it, by a call
+        // or a 'throw' of its own, as a 'do' with catches does (#2508).
+        let outerOwn = threwOwnError
+        if kind != .Propagate {
+            catchDepth += 1
+        }
+
         let value = bindExpression(syntax.expression, expectedType: inner)
+
+        if kind != .Propagate {
+            catchDepth -= 1
+            threwOwnError = outerOwn
+        }
 
         tryDepth -= 1
         let threw = threwInTry
@@ -501,7 +513,7 @@ extension Binder {
         }
 
         if threw && !canThrowHere() {
-            error(.ERR_ThrowsNotDeclared, node.span, "this error has nowhere to go: declare 'throws', catch it, or use 'try?'")
+            reportNowhere(node.span, "this error has nowhere to go: declare 'throws', catch it, or use 'try?'")
         } else if let thrown = operandThrown {
             checkErrorFits(thrown, node.span, "this expression")
         }
@@ -721,8 +733,13 @@ extension Binder {
         }
 
         var missing = checker.missing(rows, thrown)
-        if checker.gaveUp || checker.hasErrors {
+        if checker.hasErrors {
             return false
+        }
+
+        // Not known to take every error, so they may leave.
+        if checker.gaveUp {
+            missing = ["_"]
         }
 
         if missing.isEmpty {
@@ -768,7 +785,7 @@ extension Binder {
         }
 
         if !canThrowHere() {
-            error(.ERR_ThrowsNotDeclared, span, "the catches do not cover \(witness), so that error has nowhere to go: add a catch for it, or declare 'throws'")
+            reportNowhere(span, "the catches do not cover \(witness), so that error has nowhere to go: add a catch for it, or declare 'throws'")
             return false
         }
 
@@ -798,6 +815,9 @@ extension Binder {
         thrownInBody = TypeBinder.errorUnion(thrownInBody, value.type)
         noteThrown(value.type, expression.node.span)
         threwOwnError = true
+        if tryDepth > 0 && canThrowHere() {
+            threwInTry = true
+        }
 
         let rethrownAlso = rethrowing && !value.hasError && fitsRethrownAlso(value.type)
         if !value.hasError && canThrowHere() && !(rethrowing && catchDepth == 0) {
@@ -807,7 +827,7 @@ extension Binder {
         if rethrowing && catchDepth == 0 && !rethrownAlso {
             error(.ERR_RethrowsThrowsItsOwn, throwKeyword.span, "a 'rethrows' function may only throw what one of its own closure parameters throws")
         } else if !canThrowHere() {
-            error(.ERR_ThrowsNotDeclared, throwKeyword.span, "this function does not declare 'throws', so it cannot throw")
+            reportNowhere(throwKeyword.span, "this function does not declare 'throws', so it cannot throw")
         }
 
         return BoundThrow(statement, value)
@@ -817,14 +837,50 @@ extension Binder {
     // 'defer' and 'yield'
     // -----------------------------------------------------------------------
 
+    /// The body runs as its scope is left, by a 'return', an error or a jump
+    /// that is on its way already, so none of its own may leave it (#2506):
+    /// the loops, the switches and the catches around it are not its own.
     fn bindDefer(_ statement: DeferStatementSyntax) -> BoundStatement {
+        let saved = saveEffects()
+        let savedLoops = (loopDepth, loopLabels, switchCases)
+        let savedThrown = (thrownInBody, threwOwnError, unsentErrors)
+        let savedOutside = jumpsOutsideDefer
+        jumpsOutsideDefer = loopDepth > 0 || !switchCases.isEmpty || deferDepth > 0 && jumpsOutsideDefer
+        declaredThrows = none
+        rethrowing = false
+        catchDepth = 0
+        tryDepth = 0
+        loopDepth = 0
+        loopLabels = []
+        switchCases = []
         deferDepth += 1
+
         let body = bindLater(StatementSyntax.cast(statement.body.node)!, statement.node)
+
         deferDepth -= 1
+        (loopDepth, loopLabels, switchCases) = savedLoops
+        (thrownInBody, threwOwnError, unsentErrors) = savedThrown
+        jumpsOutsideDefer = savedOutside
+        restoreEffects(saved)
 
         let result = BoundDefer(statement.node, body)
         record(statement.node, result)
         return result
+    }
+
+    /// Reports what would leave a 'defer' body.
+    fn reportLeavesDefer(_ span: TextSpan, _ what: String) {
+        error(.ERR_LeavesDefer, span, "\(what) a 'defer' body, which runs as its scope is left already, by a result, an error or a jump that it would replace")
+    }
+
+    /// Reports an error that has nowhere to go: 'message' says so of a
+    /// function, and a 'defer' body in one that throws has nowhere either.
+    fn reportNowhere(_ span: TextSpan, _ message: String) {
+        if deferDepth > 0 {
+            reportLeavesDefer(span, "an error may not leave")
+        } else {
+            error(.ERR_ThrowsNotDeclared, span, message)
+        }
     }
 
     /// A generator's 'defer' cannot wait: a loop left early drops the
@@ -874,7 +930,7 @@ extension Binder {
         let node = statement.node
         let yielded = modify.parameters[modify.parameters.count - 1]
         let valueType = (yielded.type as! FunctionTypeSymbol).parameterTypes[0]
-        let written = Binder.unparenthesised(statement.expression)
+        let written = Binder.unparenthesized(statement.expression)
         guard let passed = PrefixUnaryExpressionSyntax.cast(written.node), passed.operatorToken.kind == SableKind.AmpersandToken.raw else {
             error(.ERR_InvalidModifyAccessor, statement.expression.node.span, "a 'modify' yields where the value is, for the caller to change: 'yield &value'")
             let result = BoundYield(node, bindExpression(statement.expression))

@@ -7,7 +7,7 @@ import Sable.Net.Tls
 import Sable.Time
 
 /// TLS to the server inside the TLS to a proxy.
-final class TunnelledTls {
+final class TunneledTls {
     /// The connection to the proxy.
     let proxy: Transport
     let tls: TlsStream<Transport>
@@ -23,24 +23,24 @@ final class TunnelledTls {
 final class Transport: AsyncReader, AsyncWriter {
     let tcp: TcpStream
     let tls: TlsStream<TcpStream>?
-    let tunnelled: TunnelledTls?
+    let tunneled: TunneledTls?
 
     init(_ tcp: TcpStream, _ tls: TlsStream<TcpStream>?) {
         self.tcp = tcp
         self.tls = tls
-        tunnelled = none
+        tunneled = none
     }
 
-    init(_ inside: TunnelledTls) {
+    init(_ inside: TunneledTls) {
         tcp = inside.proxy.tcp
         tls = none
-        tunnelled = inside
+        tunneled = inside
     }
 
     /// The protocol TLS's ALPN chose; none over cleartext.
     var applicationProtocol: String? {
         get {
-            if let inside = tunnelled {
+            if let inside = tunneled {
                 return inside.tls.applicationProtocol
             }
 
@@ -53,7 +53,7 @@ final class Transport: AsyncReader, AsyncWriter {
             return try await secure.read(upTo: count)
         }
 
-        if let inside = tunnelled {
+        if let inside = tunneled {
             return try await inside.tls.read(upTo: count)
         }
 
@@ -65,7 +65,7 @@ final class Transport: AsyncReader, AsyncWriter {
             return try await secure.read(into: &bytes)
         }
 
-        if let inside = tunnelled {
+        if let inside = tunneled {
             return try await inside.tls.read(into: &bytes)
         }
 
@@ -75,7 +75,7 @@ final class Transport: AsyncReader, AsyncWriter {
     fn write(_ bytes: U8[:]) async throws(IoError) {
         if let secure = tls {
             try await secure.write(bytes)
-        } else if let inside = tunnelled {
+        } else if let inside = tunneled {
             try await inside.tls.write(bytes)
         } else {
             try await tcp.write(bytes)
@@ -102,7 +102,7 @@ final class Transport: AsyncReader, AsyncWriter {
                 }
             }
 
-            if let inside = tunnelled {
+            if let inside = tunneled {
                 return inside.tls.isQuiet && inside.proxy.isQuiet
             }
 
@@ -110,7 +110,7 @@ final class Transport: AsyncReader, AsyncWriter {
         }
     }
 
-    /// As `send`, but one cancelled as it waits leaves what has not gone in
+    /// As `send`, but one canceled as it waits leaves what has not gone in
     /// 'unsent', for `finish` to send.
     fn send(_ bytes: U8[:], unsent: inout U8[]) async throws(HttpError) {
         do {
@@ -124,7 +124,7 @@ final class Transport: AsyncReader, AsyncWriter {
         if let secure = tls {
             try await secure.beginSending(bytes)
             try await sendSealed(secure, to: none, unsent: &unsent)
-        } else if let inside = tunnelled {
+        } else if let inside = tunneled {
             try await inside.tls.beginSending(bytes)
             try await sendSealed(inside.tls, to: inside.proxy, unsent: &unsent)
         } else {
@@ -133,7 +133,7 @@ final class Transport: AsyncReader, AsyncWriter {
     }
 
     /// TLS's records sent, to the proxy's connection or by TCP, until there
-    /// are none, or until a write throws: one that is cancelled keeps others
+    /// are none, or until a write throws: one that is canceled keeps others
     /// from sending, as `finish` will.
     fn sendSealed<S: AsyncReader & AsyncWriter>(_ secure: TlsStream<S>, to proxy: Transport?, unsent: inout U8[]) async throws(IoError) {
         while true {
@@ -150,7 +150,7 @@ final class Transport: AsyncReader, AsyncWriter {
                 }
             } catch {
                 if unsent.isEmpty {
-                    secure.endSending()
+                    secure.endSending(after: error)
                 }
 
                 throw error
@@ -161,7 +161,7 @@ final class Transport: AsyncReader, AsyncWriter {
         }
     }
 
-    /// What a cancelled `send` left sent, before anything else is.
+    /// What a canceled `send` left sent, before anything else is.
     fn finish(_ unsent: U8[]) async throws(HttpError) {
         do {
             try await writeLeft(unsent)
@@ -171,22 +171,22 @@ final class Transport: AsyncReader, AsyncWriter {
     }
 
     fn writeLeft(_ unsent: U8[]) async throws(IoError) {
-        // Of a task that is not cancelled: nothing is left again.
+        // Of a task that is not canceled: nothing is left again.
         var left: U8[] = []
         if let secure = tls {
             do {
                 try await tcp.write(unsent)
             } catch {
-                secure.endSending()
+                secure.endSending(after: error)
                 throw error
             }
 
             try await sendSealed(secure, to: none, unsent: &left)
-        } else if let inside = tunnelled {
+        } else if let inside = tunneled {
             do {
                 try await inside.proxy.writeLeft(unsent)
             } catch {
-                inside.tls.endSending()
+                inside.tls.endSending(after: error)
                 throw error
             }
 
@@ -200,7 +200,7 @@ final class Transport: AsyncReader, AsyncWriter {
     fn close() {
         if let secure = tls {
             tcp.writeAtOnce(secure.closeNotify())
-        } else if let inside = tunnelled, let secure = inside.proxy.tls {
+        } else if let inside = tunneled, let secure = inside.proxy.tls {
             tcp.writeAtOnce(secure.closeNotify(after: inside.tls.closeNotify()))
         }
 
@@ -448,7 +448,7 @@ final class ConnectionPool {
         let at = now()
         return state.withLock { all in
             // Another's to do, if anyone's: every connection was closed.
-            if Task.isCancelled {
+            if Task.isCanceled {
                 return none
             }
 
@@ -597,11 +597,11 @@ final class ConnectionPool {
     }
 
     /// Waits for the turn that `claim` gave: the connection another request
-    /// gave back, or none for room for a new one, reserved. `Cancelled` if
+    /// gave back, or none for room for a new one, reserved. `Canceled` if
     /// the task is, and what it was given meanwhile goes to the next.
     fn wait(_ key: String, _ number: Int, for turn: Oneshot<Bool>) async throws(HttpError) -> Http1ClientConnection? {
         _ = await turn.receive()
-        let isCancelled = Task.isCancelled
+        let isCanceled = Task.isCanceled
         let (hadTurn, given, isOfNow) = state.withLock { all in
             var hadTurn = true
             var given: Http1ClientConnection? = none
@@ -614,14 +614,14 @@ final class ConnectionPool {
             return unsafe { (hadTurn, given, isOfNow) }
         }
 
-        if isCancelled {
+        if isCanceled {
             if let connection = given {
                 giveBack(key, connection)
             } else if hadTurn {
                 release(key)
             }
 
-            throw .Cancelled
+            throw .Canceled
         }
 
         guard let connection = given else {
@@ -670,7 +670,7 @@ final class ConnectionPool {
 
     /// Lets one request at a time make a connection to the origin that others
     /// may share: those that come meanwhile wait until it does `leaveOpening`,
-    /// and are let in one by one. `Cancelled` if the task is before that.
+    /// and are let in one by one. `Canceled` if the task is before that.
     fn enterOpening(_ key: String) async throws(HttpError) {
         let place = opening.withLock { all in
             var place: (Int, Oneshot<Bool>)? = none
@@ -686,7 +686,7 @@ final class ConnectionPool {
         }
 
         _ = await turn.receive()
-        if Task.isCancelled {
+        if Task.isCanceled {
             let waited = opening.withLock { all in
                 var waited = false
                 all.modify(key) { waited = $0.remove(number) }
@@ -698,7 +698,7 @@ final class ConnectionPool {
                 leaveOpening(key)
             }
 
-            throw .Cancelled
+            throw .Canceled
         }
     }
 

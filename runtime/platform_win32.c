@@ -143,7 +143,7 @@ __attribute__((noinline)) static int capture_frames(void **frames, int capacity)
 
 // Whether the symbol SymFromAddr gave is the function the address is in.
 // It gives the nearest symbol before the address, which for a function with
-// none of its own is another function's (#766): an optimised build's PDB
+// none of its own is another function's (#766): an optimized build's PDB
 // has a public symbol only for what is external, and none for the program's
 // internal functions. A symbol of the debug information has its size; a
 // public one has none, and is the function's only where the unwind table's

@@ -23,7 +23,8 @@ import Sable.Text
 // `HttpError.Status` for a status that is none. Its success is the response
 // of the lowest code of 200 to 299 that has one of its own, else that of
 // '2XX', else 'default': where no success is said, 'default' is what
-// answers one too, as it is of every code not said. The document
+// answers one too, as it is of every code not said. A HEAD's response has no
+// value: its method returns its header fields. The document
 // is `openApiDocument`, as it was given. The package lists its file for
 // its generators ('[generators] inputs = ["openapi.json"]').
 //
@@ -35,16 +36,22 @@ import Sable.Text
 // the property it does so through is kept in an `OpenApiBox`. A type that is
 // nothing but lists or maps of itself is a `JsonValue`.
 //
+// The operations are those of OpenAPI 3.2 too, 'query' and what
+// 'additionalOperations' has.
+//
 // The body is one argument, `body`, of what JSON it is of, where it may be
-// JSON; an argument for each property of a form, a file of
-// 'multipart/form-data' an `HttpBody`, sent with the property's name for the
-// file's, and an object as JSON; the form whole, as `QueryItem`s or a
-// `MultipartBody`, where its schema does not name all its fields; and an
-// `HttpBody` for any other type.
+// JSON, sent in the media type the document says; an argument for each
+// property of a form, a file of 'multipart/form-data' an `HttpBody`, sent with
+// the property's name for the file's, and an object as JSON; the form whole,
+// as `QueryItem`s or a `MultipartBody`, where its schema does not name all its
+// fields; and an `HttpBody` for any other type.
 //
 // Names are the document's, as Sable writes them. One that is another's in
 // the same place, or one the code written needs for itself, is numbered from
 // 2 (a schema `Client` is `Client2`), and its key stays as it was.
+//
+// 'allOf' of one schema is that one, as a reference that may be null is
+// written in OpenAPI 3.0.
 //
 // What the document says that has no type here (a schema of several, any
 // other parameter that is an object) is a `JsonValue`, or text.
@@ -614,7 +621,7 @@ fn cased(_ word: String, upper: Bool) -> String {
 }
 
 // The text as a name: its words joined, the first in the case asked, the
-// others capitalised; '_' first if it would start with a digit, and
+// others capitalized; '_' first if it would start with a digit, and
 // 'unnamed' if it has no letter or digit of ASCII's.
 fn camel(_ text: String, upper: Bool) -> String {
     var built = ""
@@ -683,7 +690,7 @@ fn memberName(_ key: String) -> String {
 // What the code written in the enum names, which a type of the document's
 // there would hide.
 let apiTypes: String[] = [
-    "Any", "Bool", "Client", "Debug", "Equatable", "F64", "HttpBody", "HttpClient", "HttpError", "HttpMethod", "Int", "JsonValue", "MultipartBody",
+    "Any", "Bool", "Client", "Debug", "Equatable", "F64", "HttpBody", "HttpClient", "HttpError", "HttpHeaders", "HttpMethod", "Int", "JsonValue", "MultipartBody",
     "OpenApiBox", "OpenApiRequest", "QueryItem", "Self", "Serializable", "String", "Type", "Void",
 ]
 
@@ -797,6 +804,9 @@ struct ApiParameter {
     /// Whether an object's members are named after it too, `name[key]`,
     /// rather than each an item of its own name.
     var isDeep: Bool = false
+
+    /// The media type of a form's part that is JSON.
+    var media: String = "application/json"
 
     var isList: Bool => type.hasSuffix("[]")
     var isMap: Bool => location == "query" && type.hasPrefix("[")
@@ -925,7 +935,7 @@ struct ApiWriter {
             }
         }
 
-        guard depth < 32, let name = component(schema), let found = schemas[name] else {
+        guard depth < 32, let found = component(schema).flatMap({ schemas[$0] }) ?? only(schema) else {
             return false
         }
 
@@ -957,7 +967,24 @@ struct ApiWriter {
             return component(schema)
         }
 
-        return besideNull(schema).flatMap({ held(by: $0) })
+        return (besideNull(schema) ?? only(schema)).flatMap({ held(by: $0) })
+    }
+
+    // The one schema 'allOf' has, of a schema that says nothing else of its
+    // values: what a reference is written in to say more beside it.
+    fn only(_ schema: ApiJson) -> ApiJson? {
+        let all = apiItems(apiField(schema, "allOf"))
+        if all.count != 1 {
+            return none
+        }
+
+        for key in ["$ref", "properties", "additionalProperties", "items", "enum", "anyOf", "oneOf"] {
+            if apiField(schema, key) != none {
+                return none
+            }
+        }
+
+        return all[0]
     }
 
     // The other of a schema of two of which one is null.
@@ -1054,7 +1081,7 @@ struct ApiWriter {
         }
 
         // One schema or null: an optional.
-        if let other = besideNull(given) {
+        if let other = besideNull(given) ?? only(given) {
             return valueType(of: other)
         }
 
@@ -1150,7 +1177,7 @@ struct ApiWriter {
             }
 
             if !access.isEmpty || !boxes.isEmpty {
-                // A public struct's memberwise initialiser is not public, and
+                // A public struct's memberwise initializer is not public, and
                 // that of one with a box takes the box.
                 text.appendLine()
                 text.appendLine("        \(access)init(\(fields.joined(separator: ", "))) {")
@@ -1229,15 +1256,26 @@ struct ApiWriter {
         text.appendLine("            self.http = http")
         text.appendLine("        }")
         var names = ApiNames(["http"])
+        let verbs = ["get", "put", "post", "delete", "options", "head", "patch", "trace", "query"]
         for item in apiMembers(apiField(document, "paths")) {
             guard let path = resolved(item.value, "the path '\(item.key)'") else {
                 continue
             }
 
             let shared = apiItems(apiField(path, "parameters"))
-            for verb in ["get", "put", "post", "delete", "options", "head", "patch", "trace"] {
+            for verb in verbs {
                 if let operation = apiField(path, verb) {
-                    writeOperation(item.key, verb, operation, shared, &names)
+                    writeOperation(item.key, verb.asciiUppercased(), operation, shared, &names)
+                }
+            }
+
+            for other in apiMembers(apiField(path, "additionalOperations")) {
+                if !isMethod(other.key) {
+                    problems.append("the path '\(item.key)' has an additional operation of '\(other.key)', which is no method")
+                } else if verbs.contains(other.key.asciiLowercased()) && apiField(path, other.key.asciiLowercased()) != none {
+                    problems.append("the path '\(item.key)' has the operation \(other.key) twice")
+                } else {
+                    writeOperation(item.key, other.key, other.value, shared, &names)
                 }
             }
         }
@@ -1278,9 +1316,14 @@ struct ApiWriter {
         return none
     }
 
-    mutating fn writeOperation(_ path: String, _ verb: String, _ operation: ApiJson, _ shared: ApiJson[], _ names: inout ApiNames) {
-        let at = "\(verb.asciiUppercased()) \(path)"
-        let name = names.give(camel(apiString(apiField(operation, "operationId")) ?? "\(verb) \(path)", upper: false))
+    // Whether the text may be a request's method (RFC 9110 §9.1): a token.
+    fn isMethod(_ text: String) -> Bool {
+        return !text.isEmpty && text.utf8Bytes().allSatisfy { isLetter($0) || isDigit($0) || "!#$%&'*+-.^`|~".utf8Bytes().contains($0) }
+    }
+
+    mutating fn writeOperation(_ path: String, _ method: String, _ operation: ApiJson, _ shared: ApiJson[], _ names: inout ApiNames) {
+        let at = "\(method) \(path)"
+        let name = names.give(camel(apiString(apiField(operation, "operationId")) ?? "\(method.asciiLowercased()) \(path)", upper: false))
         var parameters: ApiParameter[] = []
         var all = shared
         all.append(contentsOf: apiItems(apiField(operation, "parameters")))
@@ -1360,7 +1403,11 @@ struct ApiWriter {
         // What its success answers.
         var returned = "Void"
         var reads = ""
-        if let response = success(operation), let answer = resolved(response.value, "the response \(response.key) of \(at)") {
+        if method == "HEAD" {
+            // What its content says is that of a GET: it has none.
+            returned = "HttpHeaders"
+            reads = "head"
+        } else if let response = success(operation), let answer = resolved(response.value, "the response \(response.key) of \(at)") {
             for content in apiMembers(apiField(answer, "content")) {
                 if reads.isEmpty && isJson(content.key) {
                     returned = type(of: apiField(content.value, "schema"))
@@ -1389,9 +1436,13 @@ struct ApiWriter {
             text.appendLine("        /// Deprecated.")
         }
 
+        if reads == "head" {
+            text.appendLine("        @discardable")
+        }
+
         let result = returned == "Void" ? "" : " -> \(returned)"
         text.appendLine("        \(access)async fn \(name)(\(arguments.joined(separator: ", "))) throws(HttpError)\(result) {")
-        text.appendLine("            var \(request) = OpenApiRequest(HttpMethod(\(apiLiteral(verb.asciiUppercased()))), \(apiLiteral(path)))")
+        text.appendLine("            var \(request) = OpenApiRequest(HttpMethod(\(apiLiteral(method))), \(apiLiteral(path)))")
         for p in ordered {
             let value = p.isList ? p.texts : p.type == "String" ? p.argument : "\"\\(\(p.argument))\""
             if p.location == "path" {
@@ -1423,6 +1474,11 @@ struct ApiWriter {
             text.appendLine("            return try await \(request).send(with: self.http).body.json(\(grouped(returned)).self)")
         } else if reads == "text" {
             text.appendLine("            return try await \(request).send(with: self.http).body.text()")
+        } else if reads == "head" {
+            let response = named.give("response")
+            text.appendLine("            let \(response) = try await \(request).send(with: self.http)")
+            text.appendLine("            try await \(response).body.discard()")
+            text.appendLine("            return \(response).headers")
         } else if reads == "body" {
             text.appendLine("            return try await \(request).send(with: self.http).body")
         } else {
@@ -1437,7 +1493,7 @@ struct ApiWriter {
     fn body(_ given: ApiJson) -> ApiBody {
         let isRequired = apiTrue(apiField(given, "required"))
         let contents = apiMembers(apiField(given, "content"))
-        if let json = contents.first(where: { isJson($0.key) }) {
+        if let json = contents.first(where: { mediaBase($0.key) == "application/json" }) ?? contents.first(where: { isJson($0.key) }) {
             return ApiBody(kind: "json", media: json.key, type: type(of: apiField(json.value, "schema")), isRequired: isRequired)
         }
 
@@ -1483,6 +1539,7 @@ struct ApiWriter {
                 field.type = isList ? "HttpBody[]" : "HttpBody"
             } else if isJson(media) || !["string", "integer", "number", "boolean"].contains(element.flatMap({ kind($0) }) ?? "") {
                 field.location = "json"
+                field.media = isJson(media) && !media.contains("*") ? media : field.media
                 field.type = named.map((e) => valueType(of: e)) ?? "JsonValue"
                 field.type += isList ? "[]" : ""
             } else {
@@ -1507,7 +1564,9 @@ struct ApiWriter {
     mutating fn writeBody(_ body: ApiBody, _ request: String, _ form: String) {
         if !body.type.isEmpty {
             let given = body.isRequired ? "body" : "given"
-            var line = "try \(request).json(\(given))"
+            // A range of types is no body's.
+            let isPlain = body.media == "application/json" || body.media.contains("*")
+            var line = isPlain ? "try \(request).json(\(given))" : "try \(request).json(\(given), type: \(apiLiteral(body.media)))"
             if body.kind == "form" || body.kind == "multipart" {
                 line = "\(request).body = .\(body.kind)(\(given))"
             } else if body.kind == "other" {
@@ -1543,7 +1602,7 @@ struct ApiWriter {
             if p.location == "file" {
                 line = "\(form).add(name: \(name), body: \(value), fileName: \(name))"
             } else if p.location == "json" {
-                line = isMultipart ? "\(form).add(name: \(name), body: try HttpBody.json(\(value)))" : "\(form).append(QueryItem(\(name), try await HttpBody.json(\(value)).text()))"
+                line = isMultipart ? "\(form).add(name: \(name), body: try HttpBody.json(\(value)\(p.media == "application/json" ? "" : ", contentType: \(apiLiteral(p.media))")))" : "\(form).append(QueryItem(\(name), try await HttpBody.json(\(value)).text()))"
             } else {
                 let written = p.type == "String" || p.type == "String[]" ? value : "\"\\(\(value))\""
                 line = isMultipart ? "\(form).add(name: \(name), text: \(written))" : "\(form).append(QueryItem(\(name), \(written)))"
@@ -1581,15 +1640,16 @@ struct ApiWriter {
         return kind(found) == "array" ? type + "[]" : type
     }
 
-    // The schema, or the one its reference leads to.
+    // The schema, or the one its reference leads to, written alone or as the
+    // one of an 'allOf'.
     fn target(_ schema: ApiJson?) -> ApiJson? {
         var found = schema
         for _ in 0..<32 {
-            guard let given = found, let name = component(given) else {
+            guard let given = found, let next = component(given).flatMap({ schemas[$0] }) ?? only(given) else {
                 break
             }
 
-            found = schemas[name]
+            found = next
         }
 
         return found

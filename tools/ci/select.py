@@ -110,7 +110,7 @@ LINUX = ("ubuntu-24.04", "ubuntu-24.04-arm")
 # Each job ci.yml can skip, and what it is.
 JOBS = {
     "test": "the runtime compiled, the formatting check and the steps below (Test)",
-    "vectorised": "the library's vectorised code at each width (a step of Test)",
+    "vectorized": "the library's vectorized code at each width (a step of Test)",
     "symbols-interface": "tests/compiler/symbols against the library's interface (a step of Test)",
     "unit-tests": "the compiler's unit tests (compiler/tests)",
     "browser": "the browser case on the compiler in Sable",
@@ -296,13 +296,13 @@ def choose(changed: list[str], lib: dict, compiler: dict, modules: list[str]) ->
         or changed_under("tools/android/", CROSS_EXAMPLES[0]))
     job("cross", changed_under(*CROSS_EXAMPLES))
     job("tsan", module_in(TSAN_MODULES) or changed_under("tools/tsan/"))
-    job("vectorised", module_in(VECTOR_MODULES))
+    job("vectorized", module_in(VECTOR_MODULES))
     job("symbols-interface", compiler_test("tests/compiler/symbols/core-library.sb") or changed_under("lib/"))
     job("numpy", changed_under("lib/Sable.Math.Tensors/", "tests/lib/Sable.Math.Tensors/", "tools/conformance/tensors/"))
     # The grammar's test reads every source file of the repository.
     job("vscode", changed_under("editors/") or next((f for f in changed if f.endswith(".sb")), None))
     job("test", next((f"{f} (formatting)" for f in changed if f.endswith(".sb")), None)
-        or plan.jobs["vectorised"] or plan.jobs["symbols-interface"])
+        or plan.jobs["vectorized"] or plan.jobs["symbols-interface"])
     return plan
 
 

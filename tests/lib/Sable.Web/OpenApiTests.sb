@@ -7,6 +7,8 @@ module OpenApiTests
 //     tools/stdlib-coverage.sh Sable.Web
 
 import Sable.Concurrency
+import Sable.IO
+import Sable.Net
 import Sable.Net.Http
 import Sable.Serialize
 import Sable.Serialize.Json
@@ -574,20 +576,20 @@ fn onlyTheTypesOfWhatADocumentHasAreInIt() throws {
     app.post("/own") { (body: JsonBody<Secret>) in "x" }.excludeFromDescription()
     app.get("/same") { () in JsonBody(Internal.Shown(salt: "s")) }.excludeFromDescription()
     app.group("/group").excludeFromDescription().get("") { () -> JsonBody<Secret> in
-        throw HttpError.Cancelled
+        throw HttpError.Canceled
     }
 
     app.get("/transformed") { () -> JsonBody<Secret[]> in
-        throw HttpError.Cancelled
+        throw HttpError.Canceled
     }
 
     // Said by its type, and taken back.
     app.get("/changed") { () -> JsonBody<Secret> in
-        throw HttpError.Cancelled
+        throw HttpError.Canceled
     }.withOpenApi { operation in operation.responses.removeAll() }
 
     app.get("/shown") { () -> JsonBody<Shown?> in
-        throw HttpError.Cancelled
+        throw HttpError.Canceled
     }
 
     app.get("/pet") { () in JsonBody(Pet(id: 1, name: "Rex", tag: none)) }
@@ -616,7 +618,7 @@ fn onlyTheTypesOfWhatADocumentHasAreInIt() throws {
 fn aDocumentOfNoTypeLeftHasNoSchemas() throws {
     let app = WebApplication()
     app.get("/hidden") { () -> JsonBody<Secret> in
-        throw HttpError.Cancelled
+        throw HttpError.Canceled
     }.excludeFromDescription()
 
     expect(keysOf(try app.openApiDocument()) == ["openapi", "info", "paths"])
@@ -981,4 +983,240 @@ fn aControllersArraysMayBeLeftOutAndVersionsNameThePathsParametersAlike() throws
     expect(at(document, "/described/arrays", "get", "parameters") == #"[{"name":"tags","in":"query","schema":{"type":"array","items":{"type":"string"}}},{"name":"n","in":"query","schema":{"type":"array","items":{"type":"integer"}}}]"#)
     // Two actions of one operation: what the last says of a parameter stays.
     expect(at(document, "/described/{id}", "get", "parameters") == #"[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"page","in":"query","schema":{"type":"integer"}}]"#)
+}
+
+@controller("versions")
+struct VersionsController {
+    @get("{id}")
+    @apiVersion("1.0")
+    fn find(id: Int, area: String) -> Int {
+        return id
+    }
+
+    @post("{key}")
+    @apiVersion("1.0")
+    fn save(key: String, pet: NewPet) -> Pet {
+        return Pet(id: 1, name: pet.name, tag: none)
+    }
+
+    // Of a POST too, as the test maps it.
+    @get("{name}")
+    @apiVersion("2.0")
+    fn search(name: String, page: Int?) -> Int {
+        return page ?? 0
+    }
+}
+
+// Versions of one route that answer other methods: each operation says what
+// the actions that answer it do, and no more.
+@test
+fn anOperationSaysOfItsMethodsActionsAlone() throws {
+    let app = WebApplication()
+    var actions = VersionsController.actions()
+    actions[2].methods = [.get, .post]
+    expect(try app.mapActions(actions).count == 1)
+    let document = try app.openApiDocument()
+    expect(render(operation(document, "/versions/{id}", "get")!) == #"{"tags":["versions"],"operationId":"versions_find","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"area","in":"query","required":true,"schema":{"type":"string"}},{"name":"page","in":"query","schema":{"type":"integer"}}],"responses":{"200":{"description":"OK","content":{"application/json":{"schema":{"type":"integer"}}}}}}"#)
+    expect(render(operation(document, "/versions/{id}", "post")!) == ##"{"tags":["versions"],"operationId":"versions_save","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"page","in":"query","schema":{"type":"integer"}}],"requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/NewPet"}}},"required":true},"responses":{"200":{"description":"OK","content":{"application/json":{"schema":{"type":"integer"}}}}}}"##)
+}
+
+// ---- Types of one name ---------------------------------------------------------------
+
+struct First {
+    @derive(Serializable)
+    struct Line {
+        var sku: Int
+    }
+
+    @derive(Serializable)
+    struct Order {
+        var lines: Line[]
+        var parent: Order[]
+    }
+}
+
+struct Second {
+    @derive(Serializable)
+    struct Line {
+        var name: String
+    }
+
+    // As the first's but for what its lines are.
+    @derive(Serializable)
+    struct Order {
+        var lines: Line[]
+        var parent: Order[]
+    }
+}
+
+struct Third {
+    @derive(Serializable)
+    struct Line {
+        var sku: Int
+    }
+
+    @derive(Serializable)
+    struct Order {
+        var lines: Line[]
+        var parent: Order[]
+    }
+}
+
+@derive(Serializable)
+struct Order2 {
+    var n: Int
+}
+
+/// The schemas' names and what each is, in the order of their names.
+fn schemasOf(_ document: JsonValue) -> String[] {
+    var all = membersOf(field(field(document, "components")!, "schemas")!).map((m) => "\(m.key) \(render(field(m.value, "properties")!))")
+    all.sort()
+    return all
+}
+
+// Which has the name does not depend on what was mapped first, and what says
+// the same is there once.
+@test(arguments: [false, true])
+fn typesOfOneNameInTwoOperationsHaveASchemaEach(_ isReversed: Bool) throws {
+    let app = WebApplication()
+    let maps = [
+        { app.get("/a") { () in JsonBody(First.Order(lines: [], parent: [])) } }, { app.get("/b") { () in JsonBody(Second.Order(lines: [], parent: [])) } },
+        { app.post("/b") { () in JsonBody(Third.Order(lines: [], parent: [])) } }, { app.get("/c") { () in JsonBody(Order2(n: 1)) } },
+    ]
+    for i in 0..<maps.count {
+        maps[isReversed ? maps.count - 1 - i : i]()
+    }
+
+    let document = try app.openApiDocument()
+    expect(at(document, "/a", "get", "responses").contains(##""#/components/schemas/Order""##))
+    expect(at(document, "/b", "get", "responses").contains(##""#/components/schemas/Order3""##))
+    expect(at(document, "/b", "post", "responses").contains(##""#/components/schemas/Order""##))
+    expect(at(document, "/c", "get", "responses").contains(##""#/components/schemas/Order2""##))
+    assertEqual(schemasOf(document), [
+        #"Line {"sku":{"type":"integer"}}"#, #"Line2 {"name":{"type":"string"}}"#,
+        ##"Order {"lines":{"type":"array","items":{"$ref":"#/components/schemas/Line"}},"parent":{"type":"array","items":{"$ref":"#/components/schemas/Order"}}}"##,
+        #"Order2 {"n":{"type":"integer"}}"#,
+        ##"Order3 {"lines":{"type":"array","items":{"$ref":"#/components/schemas/Line2"}},"parent":{"type":"array","items":{"$ref":"#/components/schemas/Order3"}}}"##,
+    ])
+}
+
+@test
+fn typesOfOneNameInOneOperationHaveASchemaEach() throws {
+    let app = WebApplication()
+    app.post("/orders") { (order: JsonBody<First.Order>) in JsonBody(Second.Order(lines: [], parent: [])) }.produces(First.Line.self, status: 201).produces(Third.Line.self, status: 202)
+    let document = try app.openApiDocument()
+    expect(at(document, "/orders", "post", "requestBody").contains(##""#/components/schemas/Order""##))
+    let responses = operation(document, "/orders", "post").flatMap((o) => field(o, "responses"))!
+    expect(render(field(responses, "200")!).contains(##""#/components/schemas/Order2""##))
+    expect(render(field(responses, "201")!).contains(##""#/components/schemas/Line""##) && render(field(responses, "202")!).contains(##""#/components/schemas/Line""##))
+    assertEqual(schemasOf(document), [
+        #"Line {"sku":{"type":"integer"}}"#, #"Line2 {"name":{"type":"string"}}"#,
+        ##"Order {"lines":{"type":"array","items":{"$ref":"#/components/schemas/Line"}},"parent":{"type":"array","items":{"$ref":"#/components/schemas/Order"}}}"##,
+        ##"Order2 {"lines":{"type":"array","items":{"$ref":"#/components/schemas/Line2"}},"parent":{"type":"array","items":{"$ref":"#/components/schemas/Order2"}}}"##,
+    ])
+}
+
+// ---- Errors and connections ----------------------------------------------------------
+
+/// More calls that fail than there may be connections: each gives its own
+/// back, or lets go of it where its body has no end.
+@test(arguments: ["/missing", "/endless"], timeout: .seconds(60))
+fn aCallThatFailsLetsGoOfItsConnection(_ path: String) async throws {
+    let served = try await TestApplication.build(routes: { app in
+        app.get("/fine") { () in "fine" }
+        app.get("/endless") { () in HttpResponse(.badGateway, body: HttpBody(stream: Zeros())) }
+    })
+
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    options.maxConnectionsPerServer = 2
+    let connections = HttpClientHandler(options: options)
+    let client = HttpClient(connections, baseAddress: try Url.parse(try await served.listen()))
+    for _ in 0..<5 {
+        await expectThrows(HttpError.self) { _ = try await OpenApiRequest(.get, path).send(with: client) }
+    }
+
+    let response = try await OpenApiRequest(.get, "/fine").send(with: client)
+    expect(try await response.body.text() == "fine")
+    connections.closeConnections()
+    served.stop()
+}
+
+/// Bytes with no end.
+struct Zeros: AsyncReader {
+    async fn read(upTo count: Int) throws(IoError) -> U8[] {
+        return U8[](repeating: 0, count: count)
+    }
+}
+
+// ---- A body's media type -------------------------------------------------------------
+
+@openApiClient(source: """
+    {
+      "openapi": "3.0.3",
+      "paths": {
+        "/person": {
+          "patch": {
+            "operationId": "mergePerson",
+            "requestBody": { "required": true, "content": { "application/merge-patch+json": { "schema": { "$ref": "#/components/schemas/Person" } } } },
+            "responses": { "204": { "description": "Saved" } }
+          },
+          "put": {
+            "operationId": "savePerson",
+            "requestBody": { "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Person" } }, "application/json": { "schema": { "$ref": "#/components/schemas/Person" } } } },
+            "responses": { "204": { "description": "Saved" } }
+          },
+          "post": {
+            "operationId": "anyPerson",
+            "requestBody": { "content": { "application/*+json": { "schema": { "$ref": "#/components/schemas/Person" } } } },
+            "responses": { "204": { "description": "Saved" } }
+          }
+        },
+        "/form": {
+          "post": {
+            "operationId": "sendForm",
+            "requestBody": { "required": true, "content": { "multipart/form-data": {
+              "schema": { "type": "object", "required": ["person"], "properties": { "person": { "$ref": "#/components/schemas/Person" } } },
+              "encoding": { "person": { "contentType": "application/ld+json" } }
+            } } },
+            "responses": { "204": { "description": "Saved" } }
+          }
+        }
+      },
+      "components": { "schemas": { "Person": { "type": "object", "properties": { "name": { "type": "string" } } } } }
+    }
+    """)
+enum MediaApi { }
+
+/// The media type of a body is the document's on the wire, as a server that
+/// tells them apart reads it.
+@test(timeout: .seconds(60))
+fn aJsonBodyIsSentInTheDocumentsMediaType() async throws {
+    let seen = Mutex<String[]>([])
+    let served = try await TestApplication.build(routes: { app in
+        app.map([.patch, .put, .post], "/person") { (context: RequestContext) in
+            let body = try await context.request.body.text()
+            seen.withLock { $0.append("\(context.request.headers["Content-Type"] ?? "none") \(body)") }
+            return HttpResponse(.noContent)
+        }
+
+        app.post("/form") { (context: RequestContext) in
+            let body = try await context.request.body.text()
+            seen.withLock { $0.append(body.contains("Content-Type: application/ld+json\r\n") ? "a part of ld+json" : body) }
+            return HttpResponse(.noContent)
+        }
+    })
+
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    let connections = HttpClientHandler(options: options)
+    let api = MediaApi.Client(HttpClient(connections, baseAddress: try Url.parse(try await served.listen())))
+    let person = MediaApi.Person(name: "Ann")
+    try await api.mergePerson(body: person)
+    try await api.savePerson(body: person)
+    try await api.anyPerson(body: person)
+    try await api.sendForm(person: person)
+    connections.closeConnections()
+    served.stop()
+    assertEqual(seen.withLock { $0 }, [#"application/merge-patch+json {"name":"Ann"}"#, #"application/json {"name":"Ann"}"#, #"application/json {"name":"Ann"}"#, "a part of ld+json"])
 }

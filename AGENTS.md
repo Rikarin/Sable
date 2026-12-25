@@ -22,9 +22,15 @@ is what to hold to while changing things.
   `lib/package.sb` (docs/06 §6.4). A core module never imports an extension,
   even through another (S3239, `tests/compiler/cli/library-tiers.sb`,
   `compiler/tests/Driver/LibraryTierTests.sb`); a new module gets a tier.
-- **Every build specialises generics;** a generic function is compiled
+- **Every build specializes generics;** a generic function is compiled
   once only where a call opens a `Type` or recurses polymorphically
   (docs/06 §6.2). There is no switch to compile all of them once (#651).
+- **US spelling,** in code and in text: names, messages, comments, documents,
+  tests and file names (`initializer`, `color`, `canceled`, `optimize`,
+  `behavior`, `center`). `python -I -X utf8 tools/spelling/us.py --check`
+  lists what is not, and `--write` respells it. What stays (names and data
+  from outside) is in its `EXCEPTIONS`, each with the reason; a new one is
+  added there and nowhere else.
 - Data from official sources (test vectors, RFCs, specs) may be downloaded
   into a scratch directory, treated as untrusted and never executed. Bulk
   data is not committed: a repeatable script goes under

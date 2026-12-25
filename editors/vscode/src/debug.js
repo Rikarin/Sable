@@ -16,6 +16,9 @@ const ADAPTERS = [
   { extension: "vadimcn.vscode-lldb", type: "lldb" },
 ];
 
+/** What the plugin knows a condition in Sable by (tools/lldb/sable_lldb.py, SABLE_CONDITION). */
+const CONDITION = "1 // sable: ";
+
 /** @param {vscode.ExtensionContext} context */
 function register(context) {
   context.subscriptions.push(
@@ -23,7 +26,41 @@ function register(context) {
     vscode.debug.registerDebugConfigurationProvider("sable", {
       provideDebugConfigurations: (folder) => initialConfigurations(folder),
     }, vscode.DebugConfigurationProviderTriggerKind.Initial),
+    ...ADAPTERS.map(({ type }) => vscode.debug.registerDebugAdapterTrackerFactory(type, {
+      createDebugAdapterTracker: (session) => (loadsPlugin(session.configuration) ? { onWillReceiveMessage: (message) => markConditions(message, type) } : undefined),
+    })),
   );
+}
+
+/**
+ * Whether a session has Sable's plugin, which alone reads a condition that is marked.
+ * @param {vscode.DebugConfiguration} configuration
+ */
+function loadsPlugin(configuration) {
+  const commands = configuration.initCommands;
+  return Array.isArray(commands) && commands.some((c) => typeof c === "string" && /^command script import .*sable_lldb\.py"$/.test(c));
+}
+
+/**
+ * Has each breakpoint's condition read as Sable alone: lldb reads one as C first, whose `a == b`
+ * of two Strings compares where they are and never holds. The plugin reads what follows the mark,
+ * and C a 1. The message is changed in place, on its way to the adapter: what the editor shows is
+ * what was typed.
+ * @param {any} message
+ * @param {string} type
+ */
+function markConditions(message, type) {
+  if (message?.type !== "request" || !/^set(Function|Data|Instruction)?Breakpoints$/.test(message.command)) {
+    return;
+  }
+
+  for (const breakpoint of message.arguments?.breakpoints ?? []) {
+    const condition = typeof breakpoint.condition === "string" ? breakpoint.condition.trim() : "";
+    // CodeLLDB reads '/py ...', '/se ...' and '/nat ...' in its own languages, the last lldb's.
+    if (condition && !condition.startsWith(CONDITION) && !(type === "lldb" && /^\/(py|se|nat)\s/.test(condition))) {
+      breakpoint.condition = (type === "lldb" ? "/nat " : "") + CONDITION + condition.replace(/\s*\n\s*/g, " ");
+    }
+  }
 }
 
 /** @param {vscode.WorkspaceFolder | undefined} folder */

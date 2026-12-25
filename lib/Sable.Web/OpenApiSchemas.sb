@@ -1,0 +1,284 @@
+module Sable.Web
+
+import Sable.Collections
+import Sable.Serialize
+import Sable.Serialize.Json
+
+// The schemas an OpenAPI document has under 'components/schemas'. An
+// operation's types are each described by themselves, their named types
+// definitions of the operation's; the document has those of all operations.
+// A type gives its name alone, "Order" for `V1.Order` and `V2.Order`, so two
+// definitions of one name are one type where they say the same, what they
+// refer to too, and else two, the second under a name of its own.
+
+/// A named type's schema among an operation's.
+struct OpenApiDefinition {
+    /// What the operation's references call it, and what its type is called.
+    var name: String
+    let type: String
+    var schema: JsonValue
+}
+
+/// The definitions of an operation's types, in the order they were made.
+final class OpenApiSchemas {
+    var definitions: OpenApiDefinition[] = []
+
+    /// The type's schema, its definitions added to those there are.
+    fn schema<T: Serializable>(of type: T.Type) -> JsonValue {
+        let set = JsonSchemaSet(referencePrefix: OpenApi.schemaPrefix)
+        let made = set.schema(of: type)
+        let its = membersOf(set.definitions).map((m) => OpenApiDefinition { name: m.key, type: m.key, schema: m.value })
+        var names = Dictionary<String, String>()
+        var added: OpenApiDefinition[] = []
+        for definition in its {
+            if let known = definitions.first(where: { $0.type == definition.type && OpenApiSchemas.isSame(definition, its, $0, definitions) }) {
+                names[definition.name] = known.name
+                continue
+            }
+
+            var name = definition.name
+            var n = 2
+            while definitions.contains(where: { $0.name == name }) || name != definition.name && its.contains(where: { $0.name == name }) {
+                name = "\(definition.name)\(n)"
+                n += 1
+            }
+
+            names[definition.name] = name
+            added.append(OpenApiDefinition { name: name, type: definition.type, schema: definition.schema })
+        }
+
+        for definition in added {
+            definitions.append(OpenApiDefinition { name: definition.name, type: definition.type, schema: OpenApiSchemas.renamed(definition.schema, names) })
+        }
+
+        return OpenApiSchemas.renamed(made, names)
+    }
+
+    /// The definition a text refers to, or a part of which it does, if it is
+    /// a reference: a "$ref", or a discriminator's.
+    static fn target(_ text: String) -> String? {
+        if !text.hasPrefix(OpenApi.schemaPrefix) {
+            return none
+        }
+
+        guard let tokens = try? pointerTokens(text.replacing("#", with: "")), tokens.count >= 3 else {
+            return none
+        }
+
+        return tokens[2]
+    }
+
+    /// What the reference has after the definition's name.
+    static fn rest(of reference: String, _ name: String) -> String {
+        return reference.trimmingPrefix(OpenApi.schemaPrefix + escapePointerToken(name)).toString()
+    }
+
+    /// The value with each of its references to a definition the names have
+    /// one to that one's name.
+    static fn renamed(_ value: JsonValue, _ names: Dictionary<String, String>) -> JsonValue {
+        match value {
+            case .Array(let items)    => return array(items.map((item) => renamed(item, names)))
+            case .Object(let members) => return object(members.map((m) => member(m.key, renamed(m.value, names))))
+            case .Text(let reference) => {
+                if let old = target(reference), let new = names[old], new != old {
+                    return text(OpenApi.schemaPrefix + escapePointerToken(new) + rest(of: reference, old))
+                }
+
+                return value
+            }
+            default => return value
+        }
+    }
+
+    /// Whether the two definitions, each among those it refers to, say the
+    /// same.
+    static fn isSame(_ one: OpenApiDefinition, _ its: OpenApiDefinition[], _ other: OpenApiDefinition, _ others: OpenApiDefinition[]) -> Bool {
+        // The pairs found so far, and to be looked at: one met again, as in a
+        // type that holds itself, is as same as the rest.
+        var pairs = [(one, other)]
+        var i = 0
+        while i < pairs.count {
+            let (a, b) = pairs[i]
+            if a.type != b.type || !isSame(a.schema, its, b.schema, others, &pairs) {
+                return false
+            }
+
+            i += 1
+        }
+
+        return true
+    }
+
+    /// Whether the two schemas are the same but for their references, which
+    /// are to be too: the pairs they make are added.
+    static fn isSame(_ a: JsonValue, _ its: OpenApiDefinition[], _ b: JsonValue, _ others: OpenApiDefinition[], _ pairs: inout (OpenApiDefinition, OpenApiDefinition)[]) -> Bool {
+        match (a, b) {
+            case (.Array(let items), .Array(let more)) => {
+                if items.count != more.count {
+                    return false
+                }
+
+                for i in 0..<items.count {
+                    if !isSame(items[i], its, more[i], others, &pairs) {
+                        return false
+                    }
+                }
+
+                return true
+            }
+            case (.Object(let members), .Object(let more)) => {
+                if members.count != more.count {
+                    return false
+                }
+
+                for i in 0..<members.count {
+                    if members[i].key != more[i].key || !isSame(members[i].value, its, more[i].value, others, &pairs) {
+                        return false
+                    }
+                }
+
+                return true
+            }
+            case (.Text(let reference), .Text(let another)) => {
+                guard let name = target(reference), let other = target(another), let mine = its.first(where: { $0.name == name }), let theirs = others.first(where: { $0.name == other }) else {
+                    return reference == another
+                }
+
+                if !pairs.contains(where: { $0.0.name == name && $0.1.name == other }) {
+                    pairs.append((mine, theirs))
+                }
+
+                return rest(of: reference, name) == rest(of: another, other)
+            }
+            default => return render(a) == render(b)
+        }
+    }
+}
+
+/// An operation as a document has it, before its schemas have their names.
+struct OpenApiWritten {
+    let path: String
+    let key: String
+    var operation: JsonValue
+    let definitions: OpenApiDefinition[]
+
+    /// The definitions it refers to, and those they refer to in turn: what an
+    /// operation left out, or a step that took back what a type said, alone
+    /// referred to is not in the document.
+    fn reached() -> OpenApiDefinition[] {
+        var names: Set<String> = Set()
+        var pending = [operation]
+        while let value = pending.popLast() {
+            match value {
+                case .Array(let items) => pending.append(contentsOf: items)
+                case .Object(let members) => {
+                    for m in members {
+                        pending.append(m.value)
+                    }
+                }
+                case .Text(let reference) => {
+                    if let name = OpenApiSchemas.target(reference), names.insert(name) {
+                        if let definition = definitions.first(where: { $0.name == name }) {
+                            pending.append(definition.schema)
+                        }
+                    }
+                }
+                default => { }
+            }
+        }
+
+        return definitions.filter({ names.contains($0.name) })
+    }
+}
+
+/// A named type of a document.
+struct OpenApiType {
+    let definition: OpenApiDefinition
+
+    /// The operation it was first found in, whose definitions its own refers
+    /// to.
+    let source: Int
+
+    /// Where it is first of all that use it, whichever was mapped first: by
+    /// the path, then the method, then the place in the operation.
+    var first: (String, String, Int)
+    var name: String
+
+    /// Whether it is used before the other.
+    fn isBefore(_ other: OpenApiType) -> Bool {
+        if first.0 != other.first.0 {
+            return first.0 < other.first.0
+        }
+
+        return first.1 != other.first.1 ? first.1 < other.first.1 : first.2 < other.first.2
+    }
+}
+
+/// The types of a document's operations, each once.
+struct OpenApiTypes {
+    var all: OpenApiType[] = []
+
+    /// The document's schemas, and the operations made to refer to them.
+    static fn schemas(of operations: inout OpenApiWritten[]) -> Member[] {
+        var types = OpenApiTypes()
+        // Where each operation's definitions are, by the names it has for them.
+        var places: Dictionary<String, Int>[] = []
+        for i in 0..<operations.count {
+            places.append(types.add(operations[i], at: i, operations))
+        }
+
+        types.giveNames()
+        let names = places.map((place) => place.mapValues((at) => types.all[at].name))
+        for i in 0..<operations.count {
+            operations[i].operation = OpenApiSchemas.renamed(operations[i].operation, names[i])
+        }
+
+        return types.all.map((type) => member(type.name, OpenApiSchemas.renamed(type.definition.schema, names[type.source])))
+    }
+
+    /// The types the operation refers to, each the one there is where it is
+    /// the same: where they are, by the operation's names.
+    mutating fn add(_ written: OpenApiWritten, at index: Int, _ operations: OpenApiWritten[]) -> Dictionary<String, Int> {
+        var places = Dictionary<String, Int>()
+        for (i, definition) in written.reached().enumerated() {
+            let one = OpenApiType(definition: definition, source: index, first: (written.path, written.key, i), name: definition.type)
+            let known = all.firstIndex(where: { OpenApiSchemas.isSame(definition, written.definitions, $0.definition, operations[$0.source].definitions) })
+            guard let at = known else {
+                places[definition.name] = all.count
+                all.append(one)
+                continue
+            }
+
+            places[definition.name] = at
+            if one.isBefore(all[at]) {
+                all[at].first = one.first
+            }
+        }
+
+        return places
+    }
+
+    /// Each type's name in the document: its own, unless types of one name
+    /// differ. Then the first of them by path and method has it, and the
+    /// others are numbered from 2.
+    mutating fn giveNames() {
+        var taken = Set(all.map((type) => type.name))
+        var order = (0..<all.count).toArray()
+        let types = all
+        order.sort { types[$0].isBefore(types[$1]) }
+        var given: Set<String> = Set()
+        for i in order {
+            let own = types[i].name
+            if given.insert(own) {
+                continue
+            }
+
+            var n = 2
+            while !taken.insert("\(own)\(n)") {
+                n += 1
+            }
+
+            all[i].name = "\(own)\(n)"
+        }
+    }
+}

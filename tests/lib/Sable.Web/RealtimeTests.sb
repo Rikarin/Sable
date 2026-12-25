@@ -11,6 +11,7 @@ import Sable.Diagnostics
 import Sable.IO
 import Sable.Net
 import Sable.Net.Http
+import Sable.RateLimiting
 import Sable.Testing
 import Sable.Text
 import Sable.Time
@@ -780,5 +781,103 @@ fn aKeptPagesHeadSaysItsLength(_ version: HttpVersion) async throws {
     }
 
     expect(seen == ["10  none", "10 0123456789 none", "10  HIT", "10 0123456789 HIT"])
+    await served.stop()
+}
+
+/// The client goes as the WebSocket's handler returns: the close waits for
+/// the other side's no longer than there is one. Its clock stands still, so
+/// that its time is never up; a few times, as over HTTP/2 the server found
+/// out by what it wrote or by what it read.
+@test(timeout: .seconds(60), arguments: [HttpVersion.Http11, .Http2])
+fn aWebSocketsCloseDoesNotWaitForAClientThatIsGone(_ version: HttpVersion) async throws {
+    for _ in 0..<8 {
+        let over = Oneshot<Bool>()
+        let app = try scoped(Mutex([]), over)
+        app.map([.get, .connect], "/hi") { (context: RequestContext) in
+            _ = try context.service(Db.self)
+            return context.acceptWebSocket(WebSocketOptions(), clock: TestClock()) { socket in try await socket.send(text: "hi") }
+        }
+
+        let served = await serve(app)
+        if version == .Http11 {
+            let (head, stream) = try await handshake(served.port, "/hi")
+            expect(head.hasPrefix("HTTP/1.1 101"))
+            stream.close()
+        } else {
+            let raw = try await RawH2.connect(served.port)
+            try await raw.connectWebSocket(1, "/hi")
+            expect((try await raw.next(1))?.1[":status"] == "200")
+            raw.stream.close()
+        }
+
+        expect(await over.receive() == true)
+        await served.stop()
+    }
+}
+
+/// A WebSocket's lease is its handler's, whatever became of its stream.
+@test(timeout: .seconds(60))
+fn aWebSocketsLeaseIsHeldUntilItsHandlerReturns() async throws {
+    let over = Oneshot<Bool>()
+    let (reached, go) = (Oneshot<Bool>(), Oneshot<Bool>())
+    let app = try scoped(Mutex([]), over)
+    var options = RateLimiterOptions()
+    options.global = RateLimitPartition.shared(clock: TestClock()) { ConcurrencyLimiter(permitLimit: 1) }
+    app.use { context, next in
+        let response = try await next.run(context)
+        // The stream's end, as where its client goes.
+        response.body.close()
+        return response
+    }
+
+    app.use(RateLimitingMiddleware(options))
+    app.webSocket("/slow") { _, context in
+        _ = try context.service(Db.self)
+        reached.send(true)
+        _ = await go.receive()
+    }
+
+    let served = await serve(app)
+    let raw = try await RawH2.connect(served.port)
+    try await raw.connectWebSocket(1, "/slow")
+    expect(await reached.receive() == true)
+    try await raw.connectWebSocket(3, "/slow")
+    expect((try await raw.next(3))?.1[":status"] == "429")
+    go.send(true)
+    expect(await over.receive() == true)
+    try await raw.connectWebSocket(5, "/slow")
+    expect((try await raw.next(5))?.1[":status"] == "200")
+    raw.stream.close()
+    await served.stop()
+}
+
+/// A WebSocket accepted and then answered otherwise has no handler to hold
+/// its lease.
+@test(timeout: .seconds(60), arguments: [HttpVersion.Http11, .Http2])
+fn aWebSocketAnsweredOtherwiseGivesItsLeaseBack(_ version: HttpVersion) async throws {
+    let app = WebApplication()
+    var options = RateLimiterOptions()
+    options.global = RateLimitPartition.shared(clock: TestClock()) { ConcurrencyLimiter(permitLimit: 1) }
+    app.use { context, next in
+        let response = try await next.run(context)
+        return response.status == .tooManyRequests ? response : HttpResponse(.notFound)
+    }
+
+    app.use(RateLimitingMiddleware(options))
+    app.webSocket("/ws") { _, _ in }
+    let served = await serve(app)
+    for _ in 0..<2 {
+        if version == .Http11 {
+            let (head, stream) = try await handshake(served.port, "/ws")
+            expect(head.hasPrefix("HTTP/1.1 404"), head)
+            stream.close()
+        } else {
+            let raw = try await RawH2.connect(served.port)
+            try await raw.connectWebSocket(1, "/ws")
+            expect((try await raw.next(1))?.1[":status"] == "404")
+            raw.stream.close()
+        }
+    }
+
     await served.stop()
 }

@@ -40,7 +40,7 @@ Per benchmark:
 - `words.c` — the dictionary is Sable's: an array of (key, value) entries
   searched linearly, owning its keys.
 - `orders.c` — the `@inline_layout` records in Sable's exact byte layout,
-  built in 96-byte frame buffers by the same splices, serialised to a `[U8]`
+  built in 96-byte frame buffers by the same splices, serialized to a `[U8]`
   and validated on the way back. Unlike Sable's runtime, its layout code is
   written for these two record types rather than driven by layout
   descriptors, and assigning a string does not allocate a temporary.

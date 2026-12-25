@@ -692,7 +692,7 @@ static bool process_start(const ProcessSpec *asked, PlatformProcess *process, Pl
 
     // With SIGCHLD ignored, the system reaps children itself: how they
     // ended is never known, and their identifiers may be another's by the
-    // time they are signalled.
+    // time they are signaled.
     struct sigaction child_ended;
     if (sigaction(SIGCHLD, NULL, &child_ended) == 0 && (child_ended.sa_handler == SIG_IGN || (child_ended.sa_flags & SA_NOCLDWAIT))) {
         memset(&child_ended, 0, sizeof child_ended);

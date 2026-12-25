@@ -404,9 +404,9 @@ bool sable_metadata_is_subtype(const SableTypeMetadata *type, const SableTypeMet
     return false;
 }
 
-// ---- Unspecialised code ------------------------------------------------------
+// ---- Unspecialized code ------------------------------------------------------
 
-// What unspecialised generic code holds a value of a type parameter's type in
+// What unspecialized generic code holds a value of a type parameter's type in
 // (docs/06 §6.2, #297) is a buffer of the metadata's size: the value is its
 // address, and it is copied, moved and destroyed by the value witnesses.
 
@@ -462,7 +462,7 @@ void *sable_opaque_held(void *value, const SableTypeMetadata *type) {
     return box == NULL ? value : sable_box_held(box);
 }
 
-// What writes out a value of each type unspecialised code was given, as an
+// What writes out a value of each type unspecialized code was given, as an
 // interpolation would: registered by each image as it starts, with the
 // type's metadata, and found by it (or, across images, by the type's name).
 typedef SableString *(*SableDescriber)(void *value, const SableTypeMetadata *type);
@@ -680,7 +680,7 @@ void sable_enum_inject(void *value, int64_t tag, const SableTypeMetadata *type);
 void *sable_opaque_erase_error(void *value, const SableTypeMetadata *type);
 static bool is_error_object(const SableTypeMetadata *type);
 
-// What boxes an error of each type unspecialised code may throw on as
+// What boxes an error of each type unspecialized code may throw on as
 // 'any Error' (#297): registered by each image as it starts, as describers
 // are. The eraser copies the value into a box of its type; the value, which
 // the call takes, is then destroyed.
@@ -772,7 +772,7 @@ void *sable_box_error(void *box) {
 
 // 'A | B' where A and B are type parameters or associated types (#297): the
 // union the compiler makes of the types they are, as a symbol's is
-// normalised — Never adds no case, two alike are one, a union's cases are
+// normalized — Never adds no case, two alike are one, a union's cases are
 // its own, and with 'any Error' among them it is that — its cases in the
 // order of their types' names, as the compiler lays one out it knows.
 typedef struct SableStructuralUnion {
@@ -1140,7 +1140,7 @@ void *sable_opaque_box(void *buffer, const SableTypeMetadata *type) {
 }
 
 // 'value as? P' of a type parameter's value that is an optional, at any
-// depth: what it holds, boxed as sable_opaque_box boxes it, as a specialised
+// depth: what it holds, boxed as sable_opaque_box boxes it, as a specialized
 // build casts what an optional holds; null where it holds none. The buffer is
 // taken, as sable_opaque_box takes it. An optional '()' is boxed as it is.
 void *sable_opaque_box_unwrapped(void *buffer, const SableTypeMetadata *type) {
@@ -1448,11 +1448,11 @@ const SableWitnessTable *sable_witness_table_cached(SableWitnessCacheEntry **cac
 // ---- Optionals, enums, structs and tuples of a type known only at run time --
 
 // An optional, an enum or union, a struct or a tuple with a type parameter's
-// value among its parts (#297), as unspecialised code holds one: its metadata
+// value among its parts (#297), as unspecialized code holds one: its metadata
 // is made at run time from its parts' — once per set of parts, kept for the
 // program's life and at each call that asks — and lays the value out as the
 // compiler lays out the same type where it knows its parts (TypeLayout), so
-// that code that knows the type passes its own value where unspecialised code
+// that code that knows the type passes its own value where unspecialized code
 // takes one:
 //
 // - an enum of two cases, one holding an object or a string and the other
@@ -1748,7 +1748,7 @@ static bool is_position(const char *label) {
 // What a case's payload is, its labels written: '(width: Int, height: M.Label)'
 // for 'width, height' and what they label: a tuple of them, or the one. None
 // where a field has no label.
-static char *labelled_name(const char *labels, const SableTypeMetadata *payload) {
+static char *labeled_name(const char *labels, const SableTypeMetadata *payload) {
     int64_t count = 1;
     if (is_position(labels)) {
         return NULL;
@@ -2099,9 +2099,9 @@ static SableAggregateInstance *aggregate_make(const SableAggregateShape *shape, 
             fields[i].offset = made->payload_offset;
             const char *labels = shape == NULL ? NULL : shape_part_labels(shape, i);
             if (labels != NULL && parts[i] != NULL) {
-                const char *labelled = labelled_name(labels, parts[i]);
-                if (labelled != NULL) {
-                    sable_set_ref(&fields[i].type_name, labelled);
+                const char *labeled = labeled_name(labels, parts[i]);
+                if (labeled != NULL) {
+                    sable_set_ref(&fields[i].type_name, labeled);
                 }
             }
         }
@@ -2160,7 +2160,7 @@ const SableTypeMetadata *sable_aggregate_type(void **cache, const SableAggregate
     return aggregate_instance(cache, shape, shape->part_count + shape->argument_count, parts);
 }
 
-// An optional of a type, made here as unspecialised code makes one, so laid
+// An optional of a type, made here as unspecialized code makes one, so laid
 // out as the compiler lays out the same optional; and which case is Some.
 static const SableTypeMetadata *optional_made(const SableTypeMetadata *wrapped, int64_t *some) {
     static SableAggregateShape *shape;
@@ -2805,7 +2805,7 @@ static const SableClassInstance *class_instance_of(const void *object) {
     return (const SableClassInstance *)(const void *)(*(const SableMetadata *const *)object)->type;
 }
 
-// Runs an object's deinit, unless its initialiser threw, and destroys its
+// Runs an object's deinit, unless its initializer threw, and destroys its
 // fields, last first, as a class's compiled destroy does.
 static void class_destroy(void *object) {
     const SableClassInstance *instance = class_instance_of(object);

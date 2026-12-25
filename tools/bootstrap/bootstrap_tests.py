@@ -150,10 +150,10 @@ class FetchLlvm(unittest.TestCase):
     def test_an_archive_unpacks_into_its_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             archive = os.path.join(directory, "a.tar.xz")
-            tarball(archive, [("a", None), ("a/lib", b"library"), ("a/licenses/LLVM.txt", b"licence")])
+            tarball(archive, [("a", None), ("a/lib", b"library"), ("a/licenses/LLVM.txt", b"license")])
             bootstrap.unpack(archive, os.path.join(directory, "out"))
             with open(os.path.join(directory, "out", "a", "licenses", "LLVM.txt"), "rb") as file:
-                self.assertEqual(file.read(), b"licence")
+                self.assertEqual(file.read(), b"license")
 
     def test_an_archive_reaching_out_of_its_directory_is_not_unpacked(self):
         for entries in ([("../escaped", b"x")], [("a/../../escaped", b"x")], [("/escaped", b"x")],
@@ -173,7 +173,7 @@ class FetchLlvm(unittest.TestCase):
             unpacked, into = os.path.join(directory, "unpacked"), os.path.join(directory, "into")
             os.makedirs(os.path.join(unpacked, "licenses"))
             os.makedirs(os.path.join(into, "licenses"))
-            for path, content in ((os.path.join(unpacked, library), "new"), (os.path.join(unpacked, "licenses", "LLVM.txt"), "licence"),
+            for path, content in ((os.path.join(unpacked, library), "new"), (os.path.join(unpacked, "licenses", "LLVM.txt"), "license"),
                                   (os.path.join(into, library), "old"), (os.path.join(into, "licenses", "old.txt"), "old"),
                                   (os.path.join(into, "sable"), "compiler"), (os.path.join(into, ".checked"), "old sum")):
                 with open(path, "w", encoding="utf-8") as file:

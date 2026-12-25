@@ -238,7 +238,7 @@ https://github.com/tukaani-project/xz/releases/download/v5.8.1/xz-5.8.1.tar.gz
 (SHA-256 `507825b5…795543`): its good, bad and unsupported xz, .lzma and lzip
 files; 0BSD. `data/compression/bzip2/`, `sample1.bz2` to `sample3.ref` of
 https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz (SHA-256
-`ab5a0317…4a2269`); bzip2's licence. `data/compression/snappy/`,
+`ab5a0317…4a2269`); bzip2's license. `data/compression/snappy/`,
 `Isaac.Newton-Opticks.txt` and its `.rawsnappy` from
 https://github.com/golang/snappy/tree/master/testdata: BSD. Python's zlib is
 another. Corpus files (Silesia's, say) are compressed at every level and read by
@@ -281,11 +281,11 @@ library is from the reference, on the machine it runs on.
 
 `data/pngsuite/`, http://www.schaik.com/pngsuite/PngSuite-2017jul19.tgz
 unpacked (SHA-256 `0294b244…37bfdc8`): Willem van Schaik's images of every
-colour type, bit depth, interlacing, filter, chunk order and size, and 14
+color type, bit depth, interlacing, filter, chunk order and size, and 14
 corrupt ones; free to use. Each good image is decoded and compared with what a
 small PNG reader in `run.py`, on Python's zlib, makes of it, and encoded again
 as PNG, QOI and BMP; each corrupt one must be refused. Each good one's
-`ImageInfo` must give its colour type, interlacing and colour chunks (gAMA,
+`ImageInfo` must give its color type, interlacing and color chunks (gAMA,
 cHRM, sRGB and iCCP, each the first well formed before PLTE and IDAT, as
 libpng keeps them, the profile decompressed), and `Png.imageData` its IDAT
 chunks' data joined (162 of them).
@@ -293,7 +293,7 @@ chunks' data joined (162 of them).
 `data/apng/` (the script's second argument), `000.png` to `060.png` of
 Philip Taylor's APNG tests, https://philip.html5.org/tests/apng/tests.html,
 each fetched beside the page (the 61 files, concatenated in order, SHA-256
-`d0d19839…207c341`); no licence is stated, so they are not copied here. The
+`d0d19839…207c341`); no license is stated, so they are not copied here. The
 frames of each valid image are compared with what the reader in `run.py`
 makes of them, put together by the frame controls, with their delays, and
 encoded again as APNG; the last frame must show what the page says it does.
@@ -318,17 +318,17 @@ macOS) wrote less `testorig.ppm`'s pixels, compressed by Python's lzma.
 Sable's decode must be within 1 of it in every channel (it is the same). The
 arithmetic-coded and the 12-bit image must be refused as unsupported. Where
 `cjpeg` and `djpeg` are on PATH, `testorig.ppm` is also encoded by cjpeg with
-each sampling (4:4:4, 4:2:2, 4:4:0, 4:2:0, 4:1:1, 4:1:0), as grey and as RGB,
-with restart intervals, optimised tables, qualities of 5 and 100 and a scan a
+each sampling (4:4:4, 4:2:2, 4:4:0, 4:2:0, 4:1:1, 4:1:0), as gray and as RGB,
+with restart intervals, optimized tables, qualities of 5 and 100 and a scan a
 component, and each decode compared with djpeg's; and `testorig.ppm` and a
 PGM of its luma are encoded by `Jpeg.encode` at qualities of 1 to 100, 4:4:4
-and 4:2:0, with T.81's Huffman tables and with optimised ones, with and
+and 4:2:0, with T.81's Huffman tables and with optimized ones, with and
 without restart markers, each of which must be byte for byte what
 `cjpeg -dct int -baseline` writes with the same options (96 of them). The
 small JPEGs of `tests/lib/Sable.Drawing/images/` are made the same way, by
 `drawing/jpeg-fixtures.py`, and the encoder's tests compare with them.
 Each JPEG of `data/libjpeg-turbo/` and of those small ones must have the
-`ImageInfo` its markers give (`JpegInfo`: components, colour as libjpeg's
+`ImageInfo` its markers give (`JpegInfo`: components, color as libjpeg's
 `jdapimin.c` guesses it, Adobe transform, process, arithmetic coding,
 whether it is decoded, and the precision), 25 of them. `testorig.ppm` is
 also written by `WebP.encode` (lossy) at QuestPDF's qualities, 100, 90, 75,
@@ -362,7 +362,7 @@ archive would not download, and googlesource makes its archives as they are
 asked for, so `main`'s on that day is what counts. Its scripts are not
 run. It needs libwebp's `dwebp` on PATH (1.6.0, Homebrew, macOS, when it
 was run), and is skipped without it: each of its 43 lossless WebPs
-(`lossless_vec_*`, `grid`, `peak`, the colour cache's, the transforms' and
+(`lossless_vec_*`, `grid`, `peak`, the color cache's, the transforms' and
 the small ones) and its 88 lossy ones (VP8, with ALPH or without) must
 decode to exactly what `dwebp -pam` makes of it, and come back the same
 from `WebP.encode`; any dwebp refuses must be refused. The small WebPs of
@@ -376,7 +376,7 @@ https://gitlab.com/libtiff/libtiff/-/archive/v4.7.0/libtiff-v4.7.0.tar.gz?path=t
 unpacked with `tar -xzf <file> --strip-components=1` (SHA-256
 `4a6c2f0d48338599fe761de70eef7cb2ed0d354d216a964f851bcb6e42f68cec` when it
 was fetched; GitLab makes its archives as they are asked for, so the tag is
-what counts): libtiff's licence; not copied here, and nothing in it run.
+what counts): libtiff's license; not copied here, and nothing in it run.
 Each of its 30 TIFFs is decoded, page by page, and compared with what a
 small TIFF reader in `run.py`, written from TIFF 6.0 on Python's zlib, makes
 of it, and encoded again by `Tiff.encodeAnimation`, uncompressed and Deflate;
@@ -416,7 +416,7 @@ as the path data of its glyphs, so that resvg's fonts play no part. 51 of the
 gradient, Porter-Duff operators other than source-over, and a stroke resvg
 draws otherwise than SVG defines), and the script's docstring says why of
 each. The canvas must be within 3 of resvg's in each channel, or within 64 on
-an edge (a pixel that differs from a neighbour by more than 3, in either
+an edge (a pixel that differs from a neighbor by more than 3, in either
 render): resvg's edge coverage comes from 4 supersampled scanlines a row at
 quarter pixels, and is up to 54 from the exact reference's, while its other
 pixels are within 3 of it. The tests read only the committed PNGs, so CI
@@ -434,20 +434,20 @@ edges, and its renders are made again with `canvas.py --resvg`.
 `data/resvg-0.50.0/`, the source of resvg's tag v0.50.0
 (https://github.com/linebender/resvg/archive/refs/tags/v0.50.0.tar.gz,
 SHA-256 `ea6629ec…195beb1`, MIT or Apache 2.0; its test fonts are OFL or
-Apache 2.0, each with its licence beside it), unpacked. Its
+Apache 2.0, each with its license beside it), unpacked. Its
 `crates/resvg/tests/tests/<area>/<feature>/<name>.svg` cases each have
 resvg's render beside them, 300 pixels wide. `svg.py` builds `svganswer.sb`,
 which renders each case with `SvgDocument` as resvg's harness does (300
 pixels wide, a root font size of 12, the suite's fonts by family) and
 compares it with resvg's, premultiplied, with DrawingSupport's tolerance (3
 in a channel, 64 on an edge). A case passes where no more than a 400th of
-its pixels are further off. Skipped are colour fonts (`text/color-font`,
+its pixels are further off. Skipped are color fonts (`text/color-font`,
 #561, which the issue leaves to that one); Malayalam
 (`text/font-family/noto-sans-malayalam-1`, which needs the Indic shaper,
 #559); the six cases resvg's own harness does not run (an invalid size or
 encoding, and a radial gradient whose rounding differs by machine); the two
-where resvg reads a CSS 4 colour of mixed numbers and percentages as no
-colour; and the cases whose title marks them undefined, "(UB)". The script
+where resvg reads a CSS 4 color of mixed numbers and percentages as no
+color; and the cases whose title marks them undefined, "(UB)". The script
 lists each with its reason.
 
 With resvg 0.50.0's suite, all 1707 of the cases in scope pass (73 are
@@ -470,7 +470,7 @@ SvgTests draws: 201, up to two of each feature directory (three of each
 filter's, and of markers, context paints, blend modes, masks and style
 sheets) with neither text nor an image file (text needs the suite's Noto
 fonts, which are not committed), the smallest that pass, with resvg's
-licence beside them.
+license beside them.
 
 ## drawing: fonts
 
@@ -503,26 +503,26 @@ and `font.py ops` makes `SableTestOps.otf`, a font of every charstring
 operator and of a dozen malformed charstrings, which `CffTests` reads with
 their `.expected`.
 
-## drawing: colour fonts
+## drawing: color fonts
 
-`colour.py` reads COLR (versions 0 and 1), CPAL, CBDT/CBLC and sbix, written
+`color.py` reads COLR (versions 0 and 1), CPAL, CBDT/CBLC and sbix, written
 apart from Sable's reader from OpenType 1.9's chapters on them, with a PNG
-decoder of its own, and makes `golden/colour.txt`'s lines scenes of
+decoder of its own, and makes `golden/color.txt`'s lines scenes of
 `canvas.py`'s reference renderer: `canvas.py` writes them as
-`golden/colour-<name>.png` (`--check` compares, as for the other scenes;
+`golden/color-<name>.png` (`--check` compares, as for the other scenes;
 `--resvg` leaves them out, as SVG cannot say a sweep or a paint graph's
 composites). `ColorFontTests` draws the same glyphs with
 `Canvas.drawGlyphs`. The fonts, in `tests/lib/Sable.Drawing/fonts/` with
-their licences beside them: ChromaCheck's four (MIT, one glyph in each
+their licenses beside them: ChromaCheck's four (MIT, one glyph in each
 format), two subsets of Noto Color Emoji from HarfBuzz's test fonts (OFL
 1.1), and four of https://github.com/googlefonts/color-fonts (Apache 2.0):
 `test_glyphs-glyf_colr_1.ttf`, of every paint of COLR version 1, and Noto
 Emoji's writing hand in COLR version 1, sbix and gzipped SVG. Every pixel of
 the 24 scenes agrees within 8 of the reference, but for a seam: that font's
 circles are four quarters wound in turn one way and the other, whose areas
-the canvas sums in a pixel, as FreeType does, and `colour.txt` counts those
-pixels. Where a sweep's two angles are one, both draw the colour line of no
-length as Firefox does: padded, the first colour before the angle and the
+the canvas sums in a pixel, as FreeType does, and `color.txt` counts those
+pixels. Where a sweep's two angles are one, both draw the color line of no
+length as Firefox does: padded, the first color before the angle and the
 last from it; repeated or reflected, nothing.
 
 ## drawing: HarfBuzz's shaping tests
@@ -541,7 +541,7 @@ clusters as code point indices, offsets and advances at the font size) to
 compare. What the shaper does not do is skipped with its reason: scripts of
 no tier (Hangul's jamo, Ethiopic...), variations, AAT,
 cluster levels 1 to 3, context before or after the text, ranges of
-features, CFF glyph names, and the tests HarfBuzz's `DISABLED` files list. A CFF font's case is shaped from a TrueType-flavoured copy, its
+features, CFF glyph names, and the tests HarfBuzz's `DISABLED` files list. A CFF font's case is shaped from a TrueType-flavored copy, its
 outlines left out (shaping reads none), but down the page (`--direction`
 `ttb` or `btt`, `OpenTypeShaper.vertical`), where a glyph hangs from glyf's
 outline or a CFF font's `VORG`, from the font itself. Where hb-shape is given
@@ -571,7 +571,7 @@ of fonts over 90 KB), with their fonts
 (`LICENSE-aots`, `LICENSE-text-rendering-tests`, `LICENSE-harfbuzz`), which
 `ShapingTests` reads.
 
-## hashing: xxHash's sanity vectors, and the CRC catalogue
+## hashing: xxHash's sanity vectors, and the CRC catalog
 
 `data/xxhash/sanity_test_vectors.h`, `tests/sanity_test_vectors.h` of
 https://github.com/Cyan4973/xxHash at `2ec67caeb18ec15ae60c0853174331089acddfc0`
@@ -581,8 +581,8 @@ another, are asked at once and in pieces of three patterns of sizes; those
 with a secret of their own are skipped, as the library, as .NET's, takes a
 seed alone. CRC-32 (ISO-HDLC), CRC-32C (ISCSI), CRC-64 (ECMA-182, as .NET's
 `Crc64`) and CRC-64 (NVME) are held at each length to 4160 and some longer
-to one the script computes a bit at a time from Greg Cook's catalogue of
-parametrised CRC algorithms, each first held to its check value; CRC-32 and
+to one the script computes a bit at a time from Greg Cook's catalog of
+parametrized CRC algorithms, each first held to its check value; CRC-32 and
 Adler-32 also to Python's zlib. Run it again with `SABLE_PORTABLE=1` for the
 CRCs' portable code.
 
@@ -855,7 +855,7 @@ asks `answer.sb` about `Version.parse` (valid-versions, invalid-versions),
 `matches` (range-include, range-exclude), its reading of each range of
 range-parse.js against node-semver's canonical form of it (both must match
 alike each of the versions about those they name, 22 on average, each, its
-neighbours and their first pre-releases; a canonical `null` must be refused), and `intersection(_:).isEmpty` (range-intersection,
+neighbors and their first pre-releases; a canonical `null` must be refused), and `intersection(_:).isEmpty` (range-intersection,
 comparator-intersection). Sable has no `loose` nor `includePrerelease`: a
 case with either is skipped, but a loose one whose versions are all strict,
 where loose changes nothing, is asked. The 6 ranges `run.py` lists under

@@ -1,10 +1,10 @@
 using System.Buffers.Binary;
 
-// A GIF of 1024 by 768 in 256 colours decoded four times to RGBA. .NET's own
+// A GIF of 1024 by 768 in 256 colors decoded four times to RGBA. .NET's own
 // library has no GIF decoder (System.Drawing is Windows-only), so this is
 // the decoder written as Sable's is: the blocks read, each LZW code's string
 // copied from where the output has it already, and the indices drawn on the
-// screen through the colour table. The file is encoded the same way as Sable's
+// screen through the color table. The file is encoded the same way as Sable's
 // encoder does, byte for byte.
 [Benchmark("library/gif-decode")]
 static class LibraryGifDecode {
@@ -105,7 +105,7 @@ static class LibraryGifDecode {
                 for (int x = left, i = start; x < right && i < end; x++, i++) {
                     int index = indices[i];
                     if (index >= count) {
-                        throw new InvalidDataException("colour");
+                        throw new InvalidDataException("color");
                     }
 
                     var to = (y * width + x) * 4;
@@ -228,7 +228,7 @@ static class LibraryGifDecode {
     }
 
     static byte[] Encode(uint[] pixels) {
-        // The colours in the order first seen, as Sable's quantizer keeps them.
+        // The colors in the order first seen, as Sable's quantizer keeps them.
         var palette = new List<uint>();
         var index = new Dictionary<uint, byte>();
         var indices = new byte[pixels.Length];

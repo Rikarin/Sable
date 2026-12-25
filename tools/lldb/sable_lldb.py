@@ -28,11 +28,14 @@ in a suffix saying what kind of thing it is:
     T[:]            -> T[:]$slice             $array (a T[], the buffer viewed), start, count
     class C         -> C$ref                  $object -> header, then the fields
     union U         -> U$union                $tag (an enumeration of the cases), $payload (a C union)
+    a case of it that holds U -> U.C$boxed    $box -> header, value (what the case holds)
     T?              -> T?$optional            the same; an optional class is the reference, null for none
+    Bool?, Char?    -> Bool?$niche            the payload, under its case's name, over $tag (an enumeration of the other
+                                              cases, values the payload never has); a union or an optional of an enum may be too
     (A) -> R        -> (A) -> R$closure       $function, $context
     any P           -> any P$existential      box (the value, in an any$box$of$T), type (its metadata), a witness table per protocol
-    M.Holder<T>     -> M.Holder<T>$generic    a struct of unspecialised code's: its fields
-    T, T?, (T, Int) -> SableValue$dynamic     in unspecialised code: $address (where it is), $metadata (its type's)
+    M.Holder<T>     -> M.Holder<T>$generic    a struct of unspecialized code's: its fields
+    T, T?, (T, Int) -> SableValue$dynamic     in unspecialized code: $address (where it is), $metadata (its type's)
     @inline_layout  -> S$inline               $block -> header, length, capacity, fields (the fixed-size ones, packed)
                                               then $varying: the variable-size ones, each where the last ends
     T[k]            -> T[k]                   a C array of k, where the value is (lldb's own)
@@ -52,7 +55,7 @@ The formatters match those names by regular expression, so they work with
 any lldb that runs Python (no recognizer functions needed), and they read
 the runtime's layouts (runtime/*.c) directly.
 
-A value whose type only its metadata knows (#297) — one unspecialised code
+A value whose type only its metadata knows (#297) — one unspecialized code
 holds, what an existential holds — is shown as the type the program has
 under the metadata's name, one of 'sable.debug.types'' members; one of a
 type made at run time, which no DWARF describes, from the metadata's own
@@ -90,11 +93,23 @@ ENTRY_LIMIT = 4096
 ARGUMENT_LIMIT = 256
 DEPTH_LIMIT = 12
 
+# How many values one summary describes, at most: a tree's, with the values
+# in those, are more at each level.
+VALUE_LIMIT = 256
+
 # What a dictionary's type is called: '[Key: Value]' is Sable.Core's
 # Dictionary, a struct of its entries (in the order the keys
 # were added, a hole where one was removed) and its table: the index's 2^n
 # slots, then the entries' hashes, a hole's not negative.
 DICTIONARY = "^Sable\\.Core\\.Dictionary<.*>$"
+
+# What the types of Sable.Collections are called, and which of them are
+# structs: the others are classes, whose objects say what they are.
+COLLECTIONS = "Sable.Collections."
+STRUCT_COLLECTIONS = "^Sable\\.Collections\\.(Set|SmallVec|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary)<.*>$"
+# What an optional of what has elements is called, under its count shown with
+# them as that is: 'Int[]?', '[String: Int]?', 'Set<Int>?'.
+OPTIONAL_COLLECTION = "(\\[\\]|\\[:\\]|\\[\\.\\.[0-9]+\\]|^Sable\\.(Core\\.Dictionary|Collections\\.(Set|SmallVec|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary))<.*>)\\?\\$optional$"
 
 
 
@@ -110,6 +125,12 @@ def _raw(valobj):
     """The value as DWARF describes it, past any synthetic children."""
     raw = valobj.GetNonSyntheticValue()
     return raw if raw.IsValid() else valobj
+
+
+def _provided(valobj):
+    """A member of a value that _raw gave, with its own children and type's name: lldb reads each member of a raw value raw too."""
+    valobj.SetPreferSyntheticValue(True)
+    return valobj
 
 
 def _read(process, address, size):
@@ -200,23 +221,60 @@ def _types(target):
     if known is not None and known[0] == count:
         return known[1]
     types = {}
+    for holder in _holders(target):
+        sbtype = holder.GetType()
+        for j in range(sbtype.GetNumberOfFields()):
+            field = sbtype.GetFieldAtIndex(j)
+            if field.GetName() not in types:
+                types[field.GetName()] = field.GetType().GetPointeeType()
+    _type_cache[key] = (count, types)
+    return types
+
+
+def _holders(target):
+    """The program's globals sable.debug.types."""
     # Looked for in the program and the Sable libraries it has loaded alone:
     # asked of the whole target, lldb also searches the system's Swift
     # libraries, and tries to load Swift for them.
     executable = target.FindModule(target.GetExecutable())
-    modules = [executable] + [m for m in (target.GetModuleAtIndex(i) for i in range(count)) if m != executable and _is_sable(m)]
+    modules = [executable] + [m for m in (target.GetModuleAtIndex(i) for i in range(target.GetNumModules())) if m != executable and _is_sable(m)]
     for module in modules:
         if not module.IsValid():
             continue
         holders = module.FindGlobalVariables(target, "sable.debug.types", 1 << 20)
         for i in range(holders.GetSize()):
-            sbtype = holders.GetValueAtIndex(i).GetType()
-            for j in range(sbtype.GetNumberOfFields()):
-                field = sbtype.GetFieldAtIndex(j)
-                if field.GetName() not in types:
-                    types[field.GetName()] = field.GetType().GetPointeeType()
-    _type_cache[key] = (count, types)
-    return types
+            yield holders.GetValueAtIndex(i)
+
+
+_global_cache = {}
+
+
+def _globals(target):
+    """The program's globals, by their whole names, 'Main.Config.shared': where the pointer to each is, and its type.
+
+    The compiler keeps them with the types, in a program that is not
+    optimized, each a pointer to the global that is one in the program too.
+    """
+    count = target.GetNumModules()
+    key = (target.GetProcess().GetUniqueID(), target.GetExecutable().fullpath)
+    known = _global_cache.get(key)
+    if known is not None and known[0] == count:
+        return known[1]
+    named = {}
+    for holder in _holders(target):
+        start, sbtype = holder.GetLoadAddress(), holder.GetType()
+        if start == lldb.LLDB_INVALID_ADDRESS:
+            return {}
+        for i in range(sbtype.GetNumberOfFields()):
+            field = sbtype.GetFieldAtIndex(i)
+            if (field.GetName() or "").startswith(GLOBAL_PREFIX):
+                named.setdefault(field.GetName()[len(GLOBAL_PREFIX):], (start + field.GetOffsetInBytes(), field.GetType().GetPointeeType()))
+    _global_cache[key] = (count, named)
+    return named
+
+
+# What a global's member of sable.debug.types is named, before its name.
+GLOBAL_PREFIX = "$global."
 
 
 def _is_sable(module):
@@ -462,7 +520,7 @@ _parameter_cache = {}
 
 
 def _type_arguments(frame):
-    """What each type parameter of an unspecialised frame is, by name: {"T": "Int"}; empty for any other frame."""
+    """What each type parameter of an unspecialized frame is, by name: {"T": "Int"}; empty for any other frame."""
     if frame is None or not frame.IsValid():
         return {}
     function = frame.GetFunction()
@@ -493,7 +551,7 @@ def _substitute(text, arguments):
 
 # What a type's name ends in that says what kind of thing it is: a PDB names
 # a value's type by it, where DWARF has the typedef over it, the Sable name.
-KIND_SUFFIX = re.compile(r"\$(list|slice|bounded|ref|union|optional|some|closure|existential|inline|generic)$")
+KIND_SUFFIX = re.compile(r"\$(list|slice|bounded|ref|union|optional|niche|some|closure|existential|inline|generic)$")
 
 
 def _sable_name(name):
@@ -516,7 +574,7 @@ _frame_format = None
 
 
 def frame_name(frame, internal_dict):
-    """A frame's function and its arguments, as '${function.name-with-args}' gives them, with an unspecialised one's type arguments.
+    """A frame's function and its arguments, as '${function.name-with-args}' gives them, with an unspecialized one's type arguments.
 
     From a PDB, lldb names a function by its public symbol, 'sable.Steps.triple':
     it is shown without the 'sable.', as the PDB's own record of it has it.
@@ -536,7 +594,7 @@ def frame_name(frame, internal_dict):
         return written + text[len(symbol):] if written and text.startswith(symbol) else _unprefixed(text)
     shown = _substitute(name, arguments)
     if shown == name:
-        # A function with no type arguments in its name: an initialiser's body, a closure.
+        # A function with no type arguments in its name: an initializer's body, a closure.
         shown = "%s<%s>" % (name.replace("$generic", ""), ", ".join(arguments[n] for n in arguments))
     given = ["%s=%s" % (a.GetName(), _describe(a)[:ARGUMENT_LIMIT]) for a in frame.GetVariables(True, False, False, True)]
     return "%s(%s)" % (shown, ", ".join(given)) if given else shown
@@ -555,6 +613,18 @@ def return_value(thread, internal_dict):
 def _unprefixed(name):
     """A function's name without the 'sable.' its symbol has, which lldb names it by from a PDB."""
     return name[len("sable."):] if name.startswith("sable.") else name
+
+
+def _or_unit(valobj, held):
+    """A value, or '()' for one of no bytes, which lldb has no values of: of the type of that name the compiler keeps, with the byte it says it takes."""
+    if held is not None and held.IsValid() and held.GetByteSize() > 0:
+        return held
+    sbtype = _find_type(valobj.GetTarget(), "$unit")
+    if sbtype is None:
+        return held if held is not None else lldb.SBValue()
+    data = lldb.SBData()
+    data.SetData(lldb.SBError(), b"\0", valobj.GetTarget().GetByteOrder(), valobj.GetTarget().GetAddressByteSize())
+    return valobj.CreateValueFromData("value", data, sbtype)
 
 
 def _pointer_value(valobj, name, address, sbtype):
@@ -582,14 +652,18 @@ def _reference_of_type(valobj, name, address):
 
 
 _depth = 0
+_described = 0
 
 
 def _describe(value):
     """A short text for any value: its summary, its scalar, or its children's."""
-    global _depth
+    global _depth, _described
     if not value or not value.IsValid():
         return "?"
-    if _depth >= DEPTH_LIMIT:
+    if _depth == 0:
+        _described = 0
+    _described += 1
+    if _depth >= DEPTH_LIMIT or _described > VALUE_LIMIT:
         return "..."
     _depth += 1
     try:
@@ -774,7 +848,7 @@ class Elements(object):
             self.marker = "<invalid list at 0x%x: count = %d, capacity = %d>" % (address, count, capacity)
             return
 
-        # Their type, as the DWARF has it; in unspecialised code, as the
+        # Their type, as the DWARF has it; in unspecialized code, as the
         # buffer's metadata does: one made at run time holds the elements',
         # and one the program has is found by its name.
         element = pointer.Dereference().GetChildMemberWithName("elements").GetType().GetPointeeType()
@@ -934,11 +1008,25 @@ def _active_case(valobj):
         return view.case, view.payload
     raw = _raw(valobj)
     tag = raw.GetChildMemberWithName("$tag")
+    if _canonical_name(valobj).endswith("$niche"):
+        # The others' values are all past the payload's own.
+        number, empty = tag.GetValueAsUnsigned(0), {m.GetValueAsUnsigned(): m.GetName() for m in tag.GetType().GetEnumMembers()}
+        if not empty or number >= min(empty):
+            return empty.get(number), None
+        payload = raw.GetChildAtIndex(0)
+        return payload.GetName(), _provided(payload)
     case = tag.GetValue()
     if case is None or not any(m.GetName() == case for m in tag.GetType().GetEnumMembers()):
         return None, None
     payload = raw.GetChildMemberWithName("$payload").GetChildMemberWithName(case)
-    return case, payload if payload.IsValid() else None
+    if not payload.IsValid():
+        return case, None
+    if _canonical_name(payload).endswith("$boxed"):
+        box = _raw(payload).GetChildMemberWithName("$box")
+        if _metadata_name(valobj.GetProcess(), box.GetValueAsUnsigned(0)) is None:
+            return None, None
+        payload = box.Dereference().GetChildMemberWithName("value")
+    return case, _provided(payload)
 
 
 def _is_dynamic(value):
@@ -1036,6 +1124,17 @@ class OptionalProvider(object):
         return self.payload.GetChildAtIndex(index) if self.payload is not None else None
 
 
+class NicheProvider(object):
+    """A union or an optional kept in a payload's spare values: what the one or the other shows."""
+
+    def __new__(cls, valobj, internal_dict):
+        return (OptionalProvider if _is_optional(valobj) else UnionProvider)(valobj, internal_dict)
+
+
+def niche_summary(valobj, internal_dict):
+    return (optional_summary if _is_optional(valobj) else union_summary)(valobj, internal_dict)
+
+
 def optional_summary(valobj, internal_dict):
     case, payload = _active_case(valobj)
     if case is None:
@@ -1069,7 +1168,7 @@ def _value_depth(valobj):
 
 
 class ObjectProvider(object):
-    """An object's fields, as its dynamic class has them, then [strong], its reference count."""
+    """An object's fields, as its dynamic class has them, then [strong], its reference count; a collection's elements."""
 
     def get_type_name(self):
         return _type_name(self.valobj)
@@ -1087,6 +1186,10 @@ class ObjectProvider(object):
         dynamic = _metadata_name(process, address)
         info = _object_info(process, address)
         if dynamic is None or info is None:
+            return False
+        collection = _collection(self.valobj)
+        if collection is not None:
+            self.children = collection.children()
             return False
         reference = self.valobj
         made = False
@@ -1355,6 +1458,183 @@ def dictionary_summary(valobj, internal_dict):
     return marker or "count = %d" % (raw.GetChildMemberWithName("tally").GetValueAsSigned(0) & 0xFFFFFFFF)
 
 
+# ---------------------------------------------------------------------------
+# The collections of Sable.Collections
+# ---------------------------------------------------------------------------
+
+class Collection(object):
+    """What a collection holds: how many, and each with its key, None where it has none; what it is subscripted by, "index", "key" or None; its fields; and a marker, where it cannot be read."""
+
+    def __init__(self, fields, count, items, by=None, marker=None):
+        self.fields = fields
+        self.count = 0 if marker else count
+        self.items = (lambda: []) if marker else items
+        self.by = by
+        self.marker = marker
+
+    def summary(self):
+        return self.marker or "count = %d" % self.count
+
+    def children(self):
+        """The values, each named by its key, or by its number."""
+        return [value.Clone("[%s]" % (i if key is None else _describe(key))) for i, (key, value) in enumerate(self.items()) if value is not None and value.IsValid()]
+
+
+def _collection(valobj):
+    """What a value holds that is one of the collections; None for any other."""
+    name = _canonical_name(valobj)
+    if name.endswith("$ref"):
+        address = _object_address(valobj)
+        name = _metadata_name(valobj.GetProcess(), address) if address else None
+        read = _COLLECTIONS.get(name[len(COLLECTIONS):].split("$of$")[0]) if name is not None and name.startswith(COLLECTIONS) else None
+        reference = _reference_of_type(valobj, "collection", address) if read is not None else None
+        return read(_object_body(reference)) if reference is not None else None
+    read = _COLLECTIONS.get(name[len(COLLECTIONS):].split("<")[0]) if re.match(STRUCT_COLLECTIONS, name) else None
+    return read(_raw(valobj)) if read is not None else None
+
+
+def _run(elements, start, count):
+    """Some of a buffer's elements, with no keys."""
+    return [(None, elements.child("value", start + i)) for i in range(min(count, ENTRY_LIMIT))]
+
+
+def _of_dictionary(fields, map, by=None, keys_only=False):
+    """A collection that is a dictionary inside."""
+    map = _raw(map)
+    marker = _list_elements(map.GetChildMemberWithName("entries")).marker
+    count = map.GetChildMemberWithName("tally").GetValueAsSigned(0) & 0xFFFFFFFF
+    return Collection(fields, count, lambda: [(None, key) if keys_only else (key, value) for key, value in _dictionary_pairs(map)[0]], by, marker)
+
+
+def _of_list(fields, name, by=None):
+    """A collection that is an array inside, in its order."""
+    elements = _list_elements(fields.GetChildMemberWithName(name))
+    return Collection(fields, elements.count, lambda: _run(elements, 0, elements.count), by, elements.marker)
+
+
+def _deque(fields):
+    """A ring of a power of two of slots, the elements in those numbered from head up to tail, a number's slot its low bits."""
+    slots = _list_elements(fields.GetChildMemberWithName("slots"))
+    head, tail = [fields.GetChildMemberWithName(name).GetValueAsUnsigned(0) for name in ("head", "tail")]
+    used, room = (tail - head) & 0xFFFFFFFFFFFFFFFF, slots.count
+    marker = slots.marker
+    if marker is None and (used > room or room & (room - 1)):
+        marker = "<invalid deque: head = %d, tail = %d, %d slots>" % (head, tail, room)
+    return Collection(fields, used, lambda: [(None, slots.child("value", (head + i) & (room - 1))) for i in range(min(used, ENTRY_LIMIT))], "index", marker)
+
+
+def _small_vec(fields):
+    if fields.GetChildMemberWithName("spilled").GetValueAsUnsigned(0) & 1:
+        return _of_list(fields, "heap", "index")
+    inline = fields.GetChildMemberWithName("inline")
+    count, elements = inline.GetChildMemberWithName("count").GetValueAsSigned(0), inline.GetChildMemberWithName("elements")
+    marker = None if 0 <= count <= elements.GetNumChildren() else "<invalid count: %d>" % count
+    return Collection(fields, count, lambda: [(None, _provided(elements.GetChildAtIndex(i))) for i in range(count)], "index", marker)
+
+
+def _bit_set(fields):
+    words, members = _list_elements(fields.GetChildMemberWithName("words")), fields.GetChildMemberWithName("members")
+    target = fields.GetTarget()
+
+    def items():
+        found = []
+        data = _read(fields.GetProcess(), words.base, 8 * words.count) or b""
+        for i, word in enumerate(struct.unpack("<%dQ" % (len(data) // 8), data)):
+            while word != 0 and len(found) < ENTRY_LIMIT:
+                bit = word & -word
+                number = lldb.SBData.CreateDataFromUInt64Array(target.GetByteOrder(), target.GetAddressByteSize(), [64 * i + bit.bit_length() - 1])
+                found.append((None, fields.CreateValueFromData("value", number, members.GetType())))
+                word ^= bit
+        return found
+    return Collection(fields, members.GetValueAsSigned(0), items, None, words.marker)
+
+
+def _frozen_dictionary(fields):
+    keys, held = _list_elements(fields.GetChildMemberWithName("table").GetChildMemberWithName("keys")), _list_elements(fields.GetChildMemberWithName("held"))
+    marker = keys.marker or held.marker or ("<invalid dictionary: %d keys, %d values>" % (keys.count, held.count) if keys.count != held.count else None)
+    return Collection(fields, keys.count, lambda: [(keys.child("key", i), _or_unit(fields, held.child("value", i))) for i in range(min(keys.count, ENTRY_LIMIT))], "key", marker)
+
+
+def _weak_dictionary(fields):
+    """The entries whose keys are there still."""
+    map = _raw(fields.GetChildMemberWithName("map"))
+    entries = [entry for _, entry in _dictionary_pairs(map)[0]]
+    alive = [e for e in entries if weak_summary(e.GetChildMemberWithName("key"), None) != "none"]
+    marker = _list_elements(map.GetChildMemberWithName("entries")).marker
+    return Collection(fields, len(alive), lambda: [(_provided(_raw(e).GetChildMemberWithName("key")), _or_unit(fields, _provided(_raw(e).GetChildMemberWithName("value")))) for e in alive], None, marker)
+
+
+def _sorted(fields, keyed):
+    """A B-tree's keys in order, each with its value (Sable.Collections, BTree.sb).
+
+    Its nodes are numbered, with the same room for each in the arrays of
+    keys, values and children; a leaf's first child is -1.
+    """
+    tree = fields.GetChildMemberWithName("tree")
+    keys, values, children, counts, sizes = [_list_elements(tree.GetChildMemberWithName(name)) for name in ("keys", "values", "children", "counts", "sizes")]
+    root, nodes, process = tree.GetChildMemberWithName("root").GetValueAsSigned(-1), counts.count, fields.GetProcess()
+    marker = keys.marker or children.marker or counts.marker or sizes.marker or (values.marker if keyed else None)
+    if marker is None and root >= 0 and not (root < nodes == sizes.count and keys.count % nodes == 0 and children.count % nodes == 0):
+        marker = "<invalid tree: root = %d, %d nodes>" % (root, nodes)
+
+    def numbers(elements):
+        data = _read(process, elements.base, 4 * elements.count) if elements.count else b""
+        return struct.unpack("<%di" % elements.count, data) if data is not None else ()
+
+    def items():
+        found, below, held, room, branches = [], numbers(children), numbers(counts), keys.count // max(nodes, 1), children.count // max(nodes, 1)
+        seen = set()
+
+        def walk(node):
+            if not 0 <= node < len(held) or node in seen or not 0 <= held[node] <= room or not below or len(found) >= ENTRY_LIMIT:
+                return
+            seen.add(node)
+            leaf = below[node * branches] < 0
+            for i in range(held[node]):
+                if not leaf:
+                    walk(below[node * branches + i])
+                at = node * room + i
+                if len(found) < ENTRY_LIMIT:
+                    key = keys.child("value", at)
+                    found.append((key, _or_unit(fields, values.child("value", at))) if keyed else (None, key))
+            if not leaf:
+                walk(below[node * branches + held[node]])
+        walk(root)
+        return found
+    count = sizes.child("size", root).GetValueAsSigned(0) if marker is None and root >= 0 else 0
+    return Collection(fields, count, items, "key" if keyed else None, marker)
+
+
+# How each is read. A PriorityQueue is a heap: the first is the one that
+# comes out next, and the others are in the order it keeps them, as only the
+# program's own '<' says which is before which.
+_COLLECTIONS = {
+    "Set": lambda f: _of_dictionary(f, f.GetChildMemberWithName("map"), keys_only=True),
+    "Deque": _deque,
+    "SmallVec": _small_vec,
+    "PriorityQueue": lambda f: _of_list(f, "items"),
+    "OrderedSet": lambda f: _of_list(f, "elements", "index"),
+    "OrderedDictionary": lambda f: _of_dictionary(f, f.GetChildMemberWithName("map")),
+    "SortedSet": lambda f: _sorted(f, False),
+    "SortedDictionary": lambda f: _sorted(f, True),
+    "BitSet": _bit_set,
+    "FrozenSet": lambda f: _of_list(f.GetChildMemberWithName("table"), "keys"),
+    "FrozenDictionary": _frozen_dictionary,
+    "WeakKeyDictionary": _weak_dictionary,
+}
+
+
+class CollectionProvider(DictionaryProvider):
+    """A collection's values as children: a Set's, a SortedDictionary's."""
+
+    def update(self):
+        self.children = _collection(self.valobj).children()
+        return False
+
+
+def collection_summary(valobj, internal_dict):
+    return _collection(valobj).summary()
+
 
 def object_summary(valobj, internal_dict):
     raw = _raw(valobj)
@@ -1366,6 +1646,9 @@ def object_summary(valobj, internal_dict):
     name = _metadata_name(process, address)
     if name is None or _object_info(process, address) is None:
         return "<invalid object at 0x%x>" % address
+    collection = _collection(raw)
+    if collection is not None:
+        return collection.summary()
     # The metadata names a generic class's instance as its symbols do,
     # Box$of$String; its type is named as Sable writes it.
     sbtype = _find_type(valobj.GetTarget(), name)
@@ -1413,7 +1696,7 @@ class ClosureProvider(object):
                 body = _object_body(reference)
                 for i in range(body.GetNumChildren()):
                     child = body.GetChildAtIndex(i)
-                    # The header, and what unspecialised code's has for it: the metadata, the tables.
+                    # The header, and what unspecialized code's has for it: the metadata, the tables.
                     if (child.GetName() or "").startswith("$"):
                         continue
                     # One captured by reference lives in a box: shown is what it holds.
@@ -1531,9 +1814,9 @@ class DynamicView(object):
         metadata = raw.GetChildMemberWithName("$metadata").GetValueAsUnsigned(0)
         self.info = info = _type_info(process, metadata)
         if info is None:
-            self.text = "<uninitialised>" if self.address == 0 else "<type not known here>" if metadata == 0 else "<invalid metadata at 0x%x>" % metadata
+            self.text = "<uninitialized>" if self.address == 0 else "<type not known here>" if metadata == 0 else "<invalid metadata at 0x%x>" % metadata
         elif self.address == 0:
-            self.text = "<uninitialised>"
+            self.text = "<uninitialized>"
         elif not _readable(process, self.address, info.size):
             self.text = "<invalid value at 0x%x>" % self.address
         elif (sbtype := _find_type(raw.GetTarget(), info.name)) is not None and sbtype.GetByteSize() == info.size:
@@ -1694,7 +1977,7 @@ def dynamic_summary(valobj, internal_dict):
 
 
 class GenericProvider(object):
-    """A struct of unspecialised code's: its fields, under the name its type has in the frame."""
+    """A struct of unspecialized code's: its fields, under the name its type has in the frame."""
 
     def __init__(self, valobj, internal_dict):
         self.valobj = valobj
@@ -1812,11 +2095,14 @@ def _register(debugger, module):
         ("^Type$", "type_summary", "-v"),
         ("\\$list$", "list_summary", "-e"),
         (DICTIONARY, "dictionary_summary", "-e"),
+        (STRUCT_COLLECTIONS, "collection_summary", "-e"),
         ("\\$slice$", "slice_summary", "-e"),
         ("\\$bounded$", "bounded_summary", "-e"),
         ("\\$inline_(bounded[0-9]+|grow)$", "inline_array_summary", "-e"),
         ("\\$union$", "union_summary", ""),
         ("\\$optional$", "optional_summary", ""),
+        ("\\$niche$", "niche_summary", ""),
+        (OPTIONAL_COLLECTION, "optional_summary", "-e"),
         ("\\$some$", "some_summary", ""),
         ("\\$ref$", "object_summary", "-e"),
         ("\\$closure$", "closure_summary", ""),
@@ -1828,10 +2114,12 @@ def _register(debugger, module):
     synthetics = [
         ("\\$list$", "ListProvider"),
         (DICTIONARY, "DictionaryProvider"),
+        (STRUCT_COLLECTIONS, "CollectionProvider"),
         ("\\$slice$", "SliceProvider"),
         ("\\$bounded$", "BoundedProvider"),
         ("\\$union$", "UnionProvider"),
         ("\\$optional$", "OptionalProvider"),
+        ("\\$niche$", "NicheProvider"),
         ("\\$some$", "SomeProvider"),
         ("\\$ref$", "ObjectProvider"),
         ("\\$closure$", "ClosureProvider"),
@@ -1939,7 +2227,26 @@ def break_pattern(name, symbols=False):
 
 
 def break_command(debugger, command, result, internal_dict):
-    """'b', as lldb's own, but for a function's Sable name: every instance of it, 'Demo.describe<Int>' and 'Demo.describe<T>' alike."""
+    """'b', as lldb's own, but for a function's Sable name: every instance of it, 'Demo.describe<Int>' and 'Demo.describe<T>' alike. With a condition after it, 'b main.sb:30 if name == other', which is read as Sable alone."""
+    match = re.match(r"(?s)^\s*(\S.*?)\s+if\s+(\S.*?)\s*$", command)
+    if match is None:
+        _break(debugger, command, result)
+        return
+    try:
+        _parsed(match.group(2))
+    except SableExpressionError as error:
+        result.SetError("error: no breakpoint is set, as its condition cannot be read, '%s': %s" % (match.group(2), error))
+        return
+    target = debugger.GetSelectedTarget()
+    target = target if target.IsValid() else debugger.GetDummyTarget()
+    before = {target.GetBreakpointAtIndex(i).GetID() for i in range(target.GetNumBreakpoints())}
+    _break(debugger, match.group(1), result)
+    for i in range(target.GetNumBreakpoints()):
+        if target.GetBreakpointAtIndex(i).GetID() not in before:
+            target.GetBreakpointAtIndex(i).SetCondition(_sable_condition(match.group(2)))
+
+
+def _break(debugger, command, result):
     text = command.strip()
     bare = text[1:-1] if len(text) > 1 and text[0] == text[-1] and text[0] in "'\"" else text
     target = debugger.GetSelectedTarget()
@@ -1967,7 +2274,8 @@ def break_command(debugger, command, result, internal_dict):
 # Expressions
 # ---------------------------------------------------------------------------
 #
-# 'p' reads an expression in Sable's syntax: variables and globals, fields
+# 'p' reads an expression in Sable's syntax: variables, globals ('limit',
+# 'Config.shared' for a type's static variable, 'Main.Config.shared'), fields
 # ('line.from.x', 'pair.0', a class's, a union case's), subscripts of a list,
 # a slice, an inline array or a dictionary ('numbers[1]', 'ages["ann"]'),
 # '.count' and '.isEmpty' of those and of a string, optionals ('a?.b', 'a!',
@@ -2180,6 +2488,16 @@ def _is_optional(value):
     return name.endswith("?") and (not canonical.endswith("$closure") or re.match(r"^\(.* -> .*\)\?$", name) is not None)
 
 
+def _named_unwrapped(value):
+    """An optional reference that is one, by the type without the '?': its bits are the same."""
+    name = value.GetTypeName() or ""
+    sbtype = value.GetTarget().FindFirstType(name[:-1]) if name.endswith("?") else None
+    if sbtype is None or not sbtype.IsValid() or sbtype.GetCanonicalType() != value.GetType().GetCanonicalType():
+        return value
+    unwrapped = value.Cast(sbtype)
+    return unwrapped if unwrapped.IsValid() and unwrapped.GetError().Success() else value
+
+
 def _held(value, shown):
     """What an optional holds, itself or None for none; any other value, itself."""
     if isinstance(value, _Optional):
@@ -2193,13 +2511,13 @@ def _held(value, shown):
     canonical = _canonical_name(value)
     if canonical.endswith("$some"):
         held = raw.GetChildMemberWithName("$some")
-        return held if held.GetValueAsUnsigned(0) != 0 else None
+        return _provided(held) if held.GetValueAsUnsigned(0) != 0 else None
     if raw.GetType().GetCanonicalType().IsPointerType():
-        return value if raw.GetValueAsUnsigned(0) != 0 else None
+        return _named_unwrapped(value) if raw.GetValueAsUnsigned(0) != 0 else None
     if canonical.endswith("$ref"):
-        return value if _object_address(value) != 0 else None
+        return _named_unwrapped(value) if _object_address(value) != 0 else None
     if canonical.endswith("$closure"):
-        return value if raw.GetChildMemberWithName("$function").GetValueAsUnsigned(0) != 0 else None
+        return _named_unwrapped(value) if raw.GetChildMemberWithName("$function").GetValueAsUnsigned(0) != 0 else None
     case, payload = _active_case(value)
     if case not in ("none", "None", "Some"):
         raise SableExpressionError("%s holds no value of its type" % shown)
@@ -2270,7 +2588,7 @@ def _scalar(value, shown="the value"):
 
 
 def _sequence(value, shown):
-    """How many elements a list, a slice, an inline array or a dictionary has; None for any other value."""
+    """How many elements a list, a slice, an inline array, a dictionary or another collection has; None for any other value."""
     raw = _raw(value)
     canonical = _canonical_name(value)
     if _is_dynamic(value):
@@ -2295,7 +2613,10 @@ def _sequence(value, shown):
     elif raw.GetType().GetCanonicalType().GetTypeClass() == lldb.eTypeClassArray:
         count, marker = raw.GetNumChildren(), None
     else:
-        return None
+        collection = _collection(value)
+        if collection is None:
+            return None
+        count, marker = collection.count, collection.marker
     if marker:
         raise SableExpressionError("%s cannot be read: %s" % (shown, marker))
     return count
@@ -2336,6 +2657,9 @@ def _child(value, name, shown):
             child = value.GetChildAtIndex(i)
             if child.GetName() == name:
                 return child
+    collection = _collection(value)
+    if collection is not None and collection.fields.GetChildMemberWithName(name).IsValid():
+        return _provided(collection.fields.GetChildMemberWithName(name))
     raise SableExpressionError("%s has no field '%s' (only what is stored can be read, not computed)" % (shown, name))
 
 
@@ -2350,8 +2674,25 @@ def _dictionary_pairs(value):
         hash = table.child("[%d]" % (base + i), base + i)
         entry = elements.child("[%d]" % i, i)
         if hash is not None and entry is not None and hash.GetValueAsSigned(0) < 0:
-            pairs.append((entry.GetChildMemberWithName("key"), entry.GetChildMemberWithName("value")))
+            pairs.append(tuple(_or_unit(raw, entry.GetChildMemberWithName(name)) for name in ("key", "value")))
     return pairs, elements.count <= ENTRY_LIMIT
+
+
+def _keyed_pairs(value):
+    """The entries of what is subscripted by a key, and whether they are all of them; None for any other value."""
+    if re.match(DICTIONARY, _canonical_name(value)):
+        return _dictionary_pairs(value)
+    collection = _collection(value)
+    if collection is None or collection.by != "key":
+        return None
+    pairs = collection.items()
+    return pairs, len(pairs) == collection.count
+
+
+def _is_indexed(value):
+    """Whether what has elements is subscripted by their numbers."""
+    collection = _collection(value)
+    return collection is None or collection.by == "index"
 
 
 def _subscript(value, index, shown):
@@ -2364,15 +2705,18 @@ def _subscript(value, index, shown):
     count = _sequence(value, shown)
     if count is None:
         raise SableExpressionError("%s cannot be subscripted here" % shown)
-    if re.match(DICTIONARY, _canonical_name(value)):
-        held = re.match(r"^Sable\.Core\.Dictionary<(.*)>$", _type_name(value))
-        pairs, all_of_them = _dictionary_pairs(value)
+    keyed = _keyed_pairs(value)
+    if keyed is not None:
+        held = re.match(r"^[\w.]+<(.*)>$", _type_name(value))
+        pairs, all_of_them = keyed
         for key, found in pairs:
             if _operate("==", _scalar(key, "a key"), index, "a key of %s == the subscript" % shown):
                 return _Optional(_type_of(found) + "?", found)
         if not all_of_them:
             raise SableExpressionError("the key is not among the first %d of %s, the ones that are looked at" % (ENTRY_LIMIT, shown))
         return _Optional(_last_argument(held.group(1)) + "?" if held else "none", None)
+    if not _is_indexed(value):
+        raise SableExpressionError("%s cannot be subscripted here" % shown)
     if not isinstance(index, _Number) or not isinstance(index.value, int) or index.type not in (None, "Int"):
         raise SableExpressionError("%s is subscripted by an Int" % shown)
     if index.value < 0 or index.value >= count:
@@ -2554,16 +2898,51 @@ class _FrameScope(object):
         value = _field_of_self(self.frame.FindVariable("self"), name)
         if value is not None:
             return value
-        value = self.frame.FindValue(name, lldb.eValueTypeVariableGlobal)
-        if value.IsValid():
-            return value
+        value = self._global(name)
+        if value is None:
+            value = self._described_global(name)
+        if value is None:
+            raise SableExpressionError("no variable named '%s' here" % name)
+        return value
+
+    def qualified(self, path):
+        """The global a dotted name says, 'Config.shared', by the end of its whole name; None for none, and where the name's start is a variable."""
+        first = path.split(".")[0]
+        if self.frame.FindVariable(first).IsValid() or _field_of_self(self.frame.FindVariable("self"), first) is not None:
+            return None
+        return self._global(path)
+
+    def _global(self, name):
+        """The global whose whole name ends in the name, one of the module the frame's function is in before another's; None for none."""
         target = self.frame.GetThread().GetProcess().GetTarget()
-        found = target.FindGlobalVariables(name, 2)
+        named = _globals(target)
+        found = [full for full in named if full == name or full.endswith("." + name)]
+        symbol = self.frame.GetFunctionName() or ""
+        module = (_function_names(target).get(symbol) or _unprefixed(symbol)).split(".")[0]
+        found = [full for full in found if full.split(".")[0] == module] or found
+        if len(found) > 1:
+            raise _more_than_one(name, found)
+        if not found:
+            return None
+        slot, sbtype = named[found[0]]
+        address = _word(target.GetProcess(), slot)
+        # The distance from the pointer, or, on Windows, the address (_ref).
+        if address and "windows" not in (target.GetTriple() or ""):
+            address = (slot + address) & 0xFFFFFFFFFFFFFFFF
+        value = target.CreateValueFromAddress(name, lldb.SBAddress(address, target), sbtype) if address else None
+        return value if value is not None and value.IsValid() else None
+
+    def _described_global(self, name):
+        """A global as the debug information alone has it, by its last part: an optimized program's."""
+        found = self.frame.GetThread().GetProcess().GetTarget().FindGlobalVariables(name, 64)
         if found.GetSize() > 1:
-            raise SableExpressionError("more than one global is named '%s'" % name)
-        if found.GetSize() == 1:
-            return found.GetValueAtIndex(0)
-        raise SableExpressionError("no variable named '%s' here" % name)
+            value = self.frame.FindValue(name, lldb.eValueTypeVariableGlobal)
+            # Two of one module, by their linkage names.
+            names = {found.GetValueAtIndex(i).GetName() or "" for i in range(found.GetSize())}
+            if not value.IsValid() or len(names) > 1:
+                raise _more_than_one(name, names)
+            return value
+        return found.GetValueAtIndex(0) if found.GetSize() == 1 else None
 
     def _check_declared(self, value, name):
         """An error for a local the frame is not past the declaration of: what is there is no value of its."""
@@ -2603,13 +2982,26 @@ class _FrameScope(object):
         return min([line for line in lines if line >= start], default=0)
 
 
+def _more_than_one(name, found):
+    whole = sorted(full for full in found if "." in full)
+    return SableExpressionError("more than one global is named '%s'%s" % (name, ": " + ", ".join(whole) if whole else ""))
+
+
+def _dotted(tree):
+    """A tree that is names alone as they are written, 'Config.shared'; None for any other."""
+    if tree[0] == "name":
+        return tree[1]
+    first = _dotted(tree[1]) if tree[0] == "member" else None
+    return "%s.%s" % (first, tree[2]) if first is not None else None
+
+
 def _field_of_self(value, name):
     """A field of the 'self' a method runs on, which its code names alone; None for none."""
     if not value.IsValid() or name.startswith("$"):
         return None
     if value.GetType().GetCanonicalType().IsPointerType() and not _is_string(value):
         value = value.Dereference()
-    if _is_string(value) or _sequence_or_none(value) is not None:
+    if _is_string(value) or _collection(value) is None and _sequence_or_none(value) is not None:
         return None
     try:
         return _child(value, name, "self")
@@ -2632,6 +3024,10 @@ def evaluate(scope, tree):
     if kind == "name":
         return scope.lookup(tree[1])
     if kind == "member":
+        path = _dotted(tree)
+        value = scope.qualified(path) if path is not None else None
+        if value is not None:
+            return value
         return _child(evaluate(scope, tree[1]), tree[2], _operand(tree[1]))
     if kind == "chain":
         base = evaluate(scope, tree[1])
@@ -2796,8 +3192,9 @@ def _json_children(value, tree, start, count):
     if value is None or not isinstance(value, lldb.SBValue):
         return children
     keys = None
-    if re.match(DICTIONARY, _canonical_name(value)):
-        keys = [key for key, _ in _dictionary_pairs(value)[0]]
+    keyed = _keyed_pairs(value)
+    if keyed is not None:
+        keys = [key for key, _ in keyed[0]]
     first = {}
     for i in range(start, min(_count_of(value), start + count)):
         child = value.GetChildAtIndex(i)
@@ -2809,7 +3206,7 @@ def _json_children(value, tree, start, count):
             if isinstance(key, (_Number, _Char, str)):
                 path = ("force", ("index", tree, ("literal", key)))
         elif re.match(r"^\[\d+\]$", name):
-            path = ("index", tree, ("literal", _Number(int(name[1:-1])))) if _sequence(value, "") is not None else numbered
+            path = ("index", tree, ("literal", _Number(int(name[1:-1])))) if _sequence(value, "") is not None and _is_indexed(value) else numbered
         elif re.match(r"^(?:[^\W\d]\w*|\d+)$", name) and first.setdefault(name, i) == i:
             path = ("member", tree, name)
         children.append(dict({"name": name}, **_json_value(child, _text(path))))
@@ -2865,9 +3262,16 @@ def eval_command(debugger, command, exe_ctx, result, internal_dict):
 # also writes the condition again, as one that C reads as true and that says
 # the Sable one after it, for lldb not to say so at every hit; an editor
 # that gives the condition that way itself, '1 // sable: name == "ann"', has
-# it read as Sable alone, where C would read it too, and otherwise.
+# it read as Sable alone, where C would read it too, and otherwise: C reads
+# 'a == b' of two Strings, and holds it false, as it compares where they are;
+# then there is no stop to ask at. 'b main.sb:30 if a == b' sets one so.
 
 SABLE_CONDITION = "1 // sable: "
+
+
+def _sable_condition(text):
+    """A condition that lldb has read as Sable alone."""
+    return SABLE_CONDITION + " ".join(text.split("\n"))
 
 
 def _condition_holds(place, frame, stream):
@@ -2888,7 +3292,7 @@ def _condition_holds(place, frame, stream):
         stream.Print("stopped at a condition that cannot be evaluated, '%s': %s\n" % (text, error))
         return True
     if text == condition:
-        place.SetCondition(SABLE_CONDITION + " ".join(text.split("\n")))
+        place.SetCondition(_sable_condition(text))
     return value
 
 
@@ -3155,6 +3559,9 @@ class _CallScope(object):
         if found is None:
             raise SableExpressionError("no variable named '%s' in %s where it is suspended" % (name, self.call.name))
         return found
+
+    def qualified(self, path):
+        return None
 
 
 def _function_name_at(target, address):

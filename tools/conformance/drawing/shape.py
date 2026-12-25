@@ -26,7 +26,7 @@ cluster level other than 0, context before or after the text, a font
 collection, or a glyph name of CFF's standard strings; or when its file is
 in its suite's DISABLED list, which HarfBuzz does not run either. A CFF font's case
 that needs no glyph names is shaped from a copy of the font made TrueType
-in flavour (its outlines left out and an empty glyf and loca added, in
+in flavor (its outlines left out and an empty glyf and loca added, in
 `--fonts` if given), since Font
 reads only TrueType outlines; shaping reads none. A case down the page
 (--direction ttb or btt) is shaped from the font itself, CFF or not: its
@@ -235,7 +235,7 @@ class Sfnt:
         return f"gid{glyph}"
 
     def truetype(self):
-        """The font as a TrueType-flavoured sfnt: its tables, an empty
+        """The font as a TrueType-flavored sfnt: its tables, an empty
         glyf, a short loca of zeros, and head saying so."""
         tables = {tag: self.table(tag) for tag in self.tables if tag not in ("glyf", "loca", "CFF ", "CFF2", "VORG")}
         head = bytearray(tables["head"])

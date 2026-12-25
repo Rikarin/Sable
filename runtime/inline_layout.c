@@ -429,7 +429,7 @@ static SableBlock *splice_block(SableBlock **slot, const SableInlineLayout *layo
 }
 
 // The element added to the array, whose end the compiler's own walker,
-// specialised to the layout, has found.
+// specialized to the layout, has found.
 void sable_inline_append_at(SableBlock **slot, const SableInlineLayout *root, const SableInlineSlot *s,
     uint8_t *array, const uint8_t *array_end, const uint8_t *element, int64_t size) {
     int64_t at = array - (*slot)->bytes;

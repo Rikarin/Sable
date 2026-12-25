@@ -394,7 +394,7 @@ typedef struct SableAssociatedConformance {
 // the conformer's tables of the protocols this one refines directly, in the
 // order it names them, and then, inline, the requirements the protocol
 // itself declares, in declaration order, each in the one calling convention
-// both unspecialised code and a call through an existential use: given self
+// both unspecialized code and a call through an existential use: given self
 // and the arguments where the caller holds them, where a result of Self
 // goes, and Self's metadata. An existential holds a pointer to one per
 // protocol, so a call through it is two loads: the table, then the entry.
@@ -827,6 +827,11 @@ const SableConformance *sable_conformance(const SableMetadata *type, const Sable
     return type == NULL ? NULL : sable_type_conformance(type->type, protocol);
 }
 
+// Whether a protocol is the instance of a generic one a cast is to.
+static bool is_cast_name(const SableProtocol *protocol) {
+    return protocol_name(protocol) != NULL && strstr(protocol_name(protocol), "$cast$") != NULL;
+}
+
 // The witness table of the type's conformance to the protocol — its own,
 // or for a class a superclass's — or null: what 'e as? any Q' builds the
 // existential from.
@@ -846,9 +851,11 @@ const SableWitnessTable *sable_witness_table(const SableTypeMetadata *type, cons
         registry_enter();
         conforms = conforms || structural_conformance(type, protocol) != NULL;
         const SableWitnessTable *table = registered_table(type, protocol);
-        if (table == NULL && conforms && type->argument_count > 0 && type_name_of(type) != NULL) {
-            table = template_table(type, protocol);
-            if (table == NULL) {
+        if (table == NULL && type->argument_count > 0 && type_name_of(type) != NULL) {
+            table = conforms ? template_table(type, protocol) : NULL;
+            // A cast to an instance of a generic protocol asks by a name no
+            // record has (SilGenCastTables.sb).
+            if (table == NULL && (conforms || is_cast_name(protocol))) {
                 table = registered_for_equal(type, protocol);
             }
         }
@@ -969,12 +976,12 @@ enum {
     // handed over with a release and an acquire.
     SABLE_SHARED = 1u << 9,
 
-    // Its initialiser threw: it was never made, so no deinit of its runs
+    // Its initializer threw: it was never made, so no deinit of its runs
     // when it goes, though the fields set so far are destroyed as ever.
     // Compiled code's class destroy functions test this bit (1024).
     SABLE_UNMADE = 1u << 10,
 
-    // The same bit on a string, which has no initialiser: a position in it is
+    // The same bit on a string, which has no initializer: a position in it is
     // remembered (strings.c's cursors), or was, to be forgotten as it goes.
     SABLE_WALKED = SABLE_UNMADE,
 

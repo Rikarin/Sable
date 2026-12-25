@@ -5,7 +5,7 @@ tracked per-commit".
     tools/bench/run.py [--record] [--runs N] [name ...]
 
 Builds the compiler, then each benchmark (benchmarks/programs, and the JSON exit
-program), optimised; runs each N times and keeps the fastest; and runs it once
+program), optimized; runs each N times and keeps the fastest; and runs it once
 more with SABLE_STATS for what ARC did. Prints a table. With --record, appends
 a row per benchmark to benchmarks/history.tsv, keyed by commit, so that a
 change's cost or saving is on the record beside it.

@@ -1,7 +1,7 @@
 // Manually-managed port of sort.sb (see ../README.md).
 //
 // The generic merge sort is instantiated twice, for Int and for String, as
-// Sable monomorphises it; the ordering is a function pointer. Arrays are a
+// Sable monomorphizes it; the ordering is a function pointer. Arrays are a
 // header and an element buffer (two mallocs; the empty array is NULL),
 // slices are copies, appends grow the buffer 4, 8, 16, ... — all as in
 // Sable — and every array is freed where its Sable counterpart dies.

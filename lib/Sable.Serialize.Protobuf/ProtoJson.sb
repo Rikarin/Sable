@@ -218,9 +218,14 @@ struct ProtoJsonPrinter {
                 continue
             }
 
-            let key = options.preserveNames ? field.name : field.jsonName
-            writer.writeKey(key)
-            try value(field, held, message.registry, path + protoJsonPathKey(key))
+            // The descriptor's name where it is, not a copy of it.
+            if options.preserveNames {
+                writer.writeKey(field.name)
+                try value(field, held, message.registry, path + protoJsonPathKey(field.name))
+            } else {
+                writer.writeKey(descriptor.jsonNames[index])
+                try value(field, held, message.registry, path + protoJsonPathKey(descriptor.jsonNames[index]))
+            }
         }
     }
 
@@ -538,7 +543,8 @@ final class ProtoJsonParser {
     fn fields(_ message: ProtoMessage, _ members: ProtoJsonMember[], _ path: String, _ skipped: String[]) throws(ProtoError) {
         let descriptor = message.descriptor
         var seen = Bool[](repeating: false, count: descriptor.fields.count)
-        var oneofs: String[] = []
+        // Of which oneofs one field is given.
+        var oneofs = Bool[](repeating: false, count: descriptor.oneofFields.count)
         for member in members {
             if skipped.contains(member.key) {
                 continue
@@ -566,11 +572,12 @@ final class ProtoJsonParser {
             }
 
             if let oneof = field.oneof {
-                if oneofs.contains(oneof) {
+                let given = descriptor.oneofOf[index]
+                if oneofs[given] {
                     throw fault(at, "another field of the oneof '\(oneof)' is given")
                 }
 
-                oneofs.append(oneof)
+                oneofs[given] = true
             }
 
             if field.isRepeated {
@@ -648,7 +655,7 @@ final class ProtoJsonParser {
                 throw fault(at, "a map's value cannot be null")
             }
 
-            let key = try mapKey(entryType.fields[0].type, member.key, at)
+            let key = try protoJsonMapKey(entryType.fields[0].type, member.key, at)
             guard let value = try element(entryType.fields[1], member.value, at) else {
                 continue
             }
@@ -657,22 +664,6 @@ final class ProtoJsonParser {
         }
 
         return .Map(entries: entries)
-    }
-
-    fn mapKey(_ type: ProtoFieldType, _ key: String, _ path: String) throws(ProtoError) -> ProtoValue {
-        if type == .String {
-            return .Text(value: key)
-        }
-
-        if type == .Bool {
-            if key == "true" || key == "false" {
-                return .Bool(value: key == "true")
-            }
-
-            throw fault(path, "a map's key must be true or false")
-        }
-
-        return try integer(type, key, path)
     }
 
     // A scalar, or a message, of the field's type.
@@ -697,24 +688,15 @@ final class ProtoJsonParser {
             }
             case .String => return .Text(value: try text(node, path))
             case .Bytes => {
-                let encoded = try text(node, path)
-                if let bytes = try? Base64.decode(encoded) {
-                    return .Bytes(value: bytes)
-                }
-
-                if let bytes = try? Base64.decode(encoded, alphabet: .UrlSafe) {
-                    return .Bytes(value: bytes)
-                }
-
-                throw fault(path, "the bytes are not base64")
+                return .Bytes(value: try protoJsonBytes(try text(node, path), path))
             }
-            case .Double => return .Float(value: try floating(node, false, path))
-            case .Float  => return .Float(value: try floating(node, true, path))
+            case .Double => return .Float(value: try protoJsonFloating(node, false, path))
+            case .Float  => return .Float(value: try protoJsonFloating(node, true, path))
             case .Enum   => return try enumeration(field, node, path)
             case _ => {
                 return match node {
-                    case .Number(let text) => try integer(field.type, text, path)
-                    case .Text(let text)   => try integer(field.type, text, path)
+                    case .Number(let text) => try protoJsonInteger(field.type, text, path)
+                    case .Text(let text)   => try protoJsonInteger(field.type, text, path)
                     case _                 => throw fault(path, "expected an integer")
                 }
             }
@@ -737,124 +719,6 @@ final class ProtoJsonParser {
         return value
     }
 
-    // An integer of the type from a number's text or a string: written
-    // with an exponent or a fraction, it must still be whole.
-    fn integer(_ type: ProtoFieldType, _ text: String, _ path: String) throws(ProtoError) -> ProtoValue {
-        if text.isEmpty || text.hasPrefix(" ") || text.hasSuffix(" ") {
-            throw fault(path, "expected an integer")
-        }
-
-        var low = -9223372036854775808
-        var high = 9223372036854775807
-        if type == .Int32 || type == .SInt32 || type == .SFixed32 {
-            low = -2147483648
-            high = 2147483647
-        }
-
-        if type.isUnsigned {
-            var largest: U64 = 18446744073709551615
-            if type == .UInt32 || type == .Fixed32 {
-                largest = 4294967295
-            }
-
-            if let value = try? U64.parse(text) {
-                if value > largest {
-                    throw fault(path, "\(text) is out of range")
-                }
-
-                return .Unsigned(value: value)
-            }
-
-            guard let value = try wholeNumber(text, U64.self, path), value <= largest else {
-                throw fault(path, "\(text) is out of range")
-            }
-
-            return .Unsigned(value: value)
-        }
-
-        if let value = try? Int.parse(text) {
-            if value < low || value > high {
-                throw fault(path, "\(text) is out of range")
-            }
-
-            return .Signed(value: value)
-        }
-
-        guard let value = try wholeNumber(text, Int.self, path), value >= low && value <= high else {
-            throw fault(path, "\(text) is out of range")
-        }
-
-        return .Signed(value: value)
-    }
-
-    // The integer a number written with a fraction or an exponent is, by its
-    // digits: none for one the type does not hold.
-    fn wholeNumber<T: FixedWidthInteger>(_ text: String, _ type: T.Type, _ path: String) throws(ProtoError) -> T? {
-        guard let written = jsonNumberText(text) else {
-            throw fault(path, "expected an integer, not \(text)")
-        }
-
-        let bytes = written.utf8Bytes()
-        let number = JsonDecimal(bytes, 0, bytes.count)
-        if !number.isWhole {
-            throw fault(path, "\(text) is not an integer")
-        }
-
-        return number.integer(as: type)
-    }
-
-    fn floating(_ node: ProtoJsonNode, _ single: Bool, _ path: String) throws(ProtoError) -> F64 {
-        var number: F64 = 0
-        match node {
-            case .Number(let text) => {
-                guard let parsed = try? F64.parse(text) else {
-                    throw fault(path, "expected a number")
-                }
-
-                number = parsed
-            }
-            case .Text(let text) => {
-                if text == "NaN" {
-                    return .nan
-                }
-
-                if text == "Infinity" {
-                    return .infinity
-                }
-
-                if text == "-Infinity" {
-                    return -F64.infinity
-                }
-
-                if text.isEmpty || text.hasPrefix(" ") || text.hasSuffix(" ") {
-                    throw fault(path, "expected a number")
-                }
-
-                guard let parsed = try? F64.parse(text), parsed.isFinite else {
-                    throw fault(path, "expected a number")
-                }
-
-                number = parsed
-            }
-            case _ => throw fault(path, "expected a number")
-        }
-
-        if !number.isFinite {
-            throw fault(path, "the number is out of range")
-        }
-
-        if single {
-            let narrowed = F32(number)
-            if !narrowed.isFinite {
-                throw fault(path, "the number is out of a float's range")
-            }
-
-            return F64(narrowed)
-        }
-
-        return number
-    }
-
     fn enumeration(_ field: ProtoField, _ node: ProtoJsonNode, _ path: String) throws(ProtoError) -> ProtoValue {
         if protoBareName(field.typeName) == "google.protobuf.NullValue" {
             if case .Null = node {
@@ -870,7 +734,7 @@ final class ProtoJsonParser {
 
                 return .Signed(value: number)
             }
-            case .Number(let text) => return try integer(.Int32, text, path)
+            case .Number(let text) => return try protoJsonInteger(.Int32, text, path)
             case _                 => throw fault(path, "expected an enum's name or number")
         }
     }
@@ -905,7 +769,7 @@ final class ProtoJsonParser {
             case .Null             => message.set(message.slot("null_value"), .Signed(value: 0))
             case .Bool(let value)  => message.set(message.slot("bool_value"), .Bool(value: value))
             case .Text(let value)  => message.set(message.slot("string_value"), .Text(value: value))
-            case .Number(let text) => message.set(message.slot("number_value"), .Float(value: try floating(node, false, path)))
+            case .Number(let text) => message.set(message.slot("number_value"), .Float(value: try protoJsonFloating(node, false, path)))
             case .Array(_) => {
                 let list = ProtoMessage(registry.message("google.protobuf.ListValue")!, registry: registry)
                 try merge(list, node, path)
@@ -979,4 +843,154 @@ final class ProtoJsonParser {
         message.set(0, .Text(value: typeUrl))
         message.set(1, .Bytes(value: inner.serialize()))
     }
+}
+
+// ---- Scalars, of no registry -------------------------------------------------------
+
+// Bytes from base64, of either alphabet.
+fn protoJsonBytes(_ encoded: String, _ path: String) throws(ProtoError) -> U8[] {
+    if let bytes = try? Base64.decode(encoded) {
+        return bytes
+    }
+
+    if let bytes = try? Base64.decode(encoded, alphabet: .UrlSafe) {
+        return bytes
+    }
+
+    throw .Json(path: path, reason: "the bytes are not base64")
+}
+
+// A map's key, of the type its text is.
+fn protoJsonMapKey(_ type: ProtoFieldType, _ key: String, _ path: String) throws(ProtoError) -> ProtoValue {
+    if type == .String {
+        return .Text(value: key)
+    }
+
+    if type == .Bool {
+        if key == "true" || key == "false" {
+            return .Bool(value: key == "true")
+        }
+
+        throw .Json(path: path, reason: "a map's key must be true or false")
+    }
+
+    return try protoJsonInteger(type, key, path)
+}
+
+// An integer of the type from a number's text or a string: written
+// with an exponent or a fraction, it must still be whole.
+fn protoJsonInteger(_ type: ProtoFieldType, _ text: String, _ path: String) throws(ProtoError) -> ProtoValue {
+    if text.isEmpty || text.hasPrefix(" ") || text.hasSuffix(" ") {
+        throw .Json(path: path, reason: "expected an integer")
+    }
+
+    var low = -9223372036854775808
+    var high = 9223372036854775807
+    if type == .Int32 || type == .SInt32 || type == .SFixed32 {
+        low = -2147483648
+        high = 2147483647
+    }
+
+    if type.isUnsigned {
+        var largest: U64 = 18446744073709551615
+        if type == .UInt32 || type == .Fixed32 {
+            largest = 4294967295
+        }
+
+        if let value = try? U64.parse(text) {
+            if value > largest {
+                throw .Json(path: path, reason: "\(text) is out of range")
+            }
+
+            return .Unsigned(value: value)
+        }
+
+        guard let value = try protoJsonWhole(text, U64.self, path), value <= largest else {
+            throw .Json(path: path, reason: "\(text) is out of range")
+        }
+
+        return .Unsigned(value: value)
+    }
+
+    if let value = try? Int.parse(text) {
+        if value < low || value > high {
+            throw .Json(path: path, reason: "\(text) is out of range")
+        }
+
+        return .Signed(value: value)
+    }
+
+    guard let value = try protoJsonWhole(text, Int.self, path), value >= low && value <= high else {
+        throw .Json(path: path, reason: "\(text) is out of range")
+    }
+
+    return .Signed(value: value)
+}
+
+// The integer a number written with a fraction or an exponent is, by its
+// digits: none for one the type does not hold.
+fn protoJsonWhole<T: FixedWidthInteger>(_ text: String, _ type: T.Type, _ path: String) throws(ProtoError) -> T? {
+    guard let written = jsonNumberText(text) else {
+        throw .Json(path: path, reason: "expected an integer, not \(text)")
+    }
+
+    let bytes = written.utf8Bytes()
+    let number = JsonDecimal(bytes, 0, bytes.count)
+    if !number.isWhole {
+        throw .Json(path: path, reason: "\(text) is not an integer")
+    }
+
+    return number.integer(as: type)
+}
+
+fn protoJsonFloating(_ node: ProtoJsonNode, _ single: Bool, _ path: String) throws(ProtoError) -> F64 {
+    var number: F64 = 0
+    match node {
+        case .Number(let text) => {
+            guard let parsed = try? F64.parse(text) else {
+                throw .Json(path: path, reason: "expected a number")
+            }
+
+            number = parsed
+        }
+        case .Text(let text) => {
+            if text == "NaN" {
+                return .nan
+            }
+
+            if text == "Infinity" {
+                return .infinity
+            }
+
+            if text == "-Infinity" {
+                return -F64.infinity
+            }
+
+            if text.isEmpty || text.hasPrefix(" ") || text.hasSuffix(" ") {
+                throw .Json(path: path, reason: "expected a number")
+            }
+
+            guard let parsed = try? F64.parse(text), parsed.isFinite else {
+                throw .Json(path: path, reason: "expected a number")
+            }
+
+            number = parsed
+        }
+        case _ => throw .Json(path: path, reason: "expected a number")
+    }
+
+    if !number.isFinite {
+        throw .Json(path: path, reason: "the number is out of range")
+    }
+
+    if single {
+        let narrowed = F32(number)
+        if !narrowed.isFinite {
+            throw .Json(path: path, reason: "the number is out of a float's range")
+        }
+
+        return F64(narrowed)
+    }
+
+    return number
 }

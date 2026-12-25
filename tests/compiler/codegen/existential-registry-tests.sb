@@ -276,3 +276,256 @@ fn main() {
     let values: (any Any)[] = [Tag(name: "tag \(1)", parts: ["a \(2)"]), Dog("dog \(3)"), "text \(4)"]
     print(counted(values, 1000))
 }
+//=== a-cast-to-an-instance-of-a-generic-protocol-finds-each-that-conforms
+//@ run: run -O0
+// By a type argument the protocol says nothing of, nested in a generic type,
+// an array and an optional (#2238).
+module Test
+
+protocol Repo<T> { fn one() -> T }
+struct Plain: Repo<Int> { fn one() -> Int => 1 }
+struct Sql<T>: Repo<T> { let v: T; fn one() -> T => v }
+struct Pair<K, V>: Repo<K> { let k: K; let v: V; fn one() -> K => k }
+struct Fixed<X>: Repo<Int> { let x: X; fn one() -> Int => 9 }
+final class Node<K, V>: Repo<K> { let k: K; init(_ k: K) { self.k = k } fn one() -> K => k }
+protocol One: Repo<Int> { }
+struct Space<Y> { struct In: One { fn one() -> Int => 11 } }
+extension Int[]: Repo<Int> { fn one() -> Int => 12 }
+extension String?: Repo<Int> { fn one() -> Int => 13 }
+fn ask(_ name: String, _ x: any Any) {
+    let r = x as? any Repo<Int>
+    print("\(name): \(r.map({ $0.one() }) ?? -1) \(x is any Repo<Int>)")
+}
+ask("Plain", Plain())
+ask("Sql", Sql(v: 2))
+ask("Pair", Pair(k: 3, v: "x"))
+ask("Fixed", Fixed(x: "s"))
+ask("Node", Node<Int, String>(5))
+ask("In", Space<Int>.In())
+ask("array", [1])
+ask("optional", "s" as String?)
+ask("not", Pair(k: "s", v: 3))
+//=== a-cast-to-an-instance-of-a-generic-protocol-finds-each-optimized
+//@ source: a-cast-to-an-instance-of-a-generic-protocol-finds-each-that-conforms
+//@ run: run -O2
+//=== a-cast-to-an-instance-of-a-generic-protocol-in-a-composition-and-of-a-hierarchy
+module Test
+
+protocol Gives<T> {
+    fn give() -> T
+}
+
+protocol Named {
+    fn name() -> String
+}
+
+open class Pet {
+    let called: String
+
+    init(_ called: String) {
+        self.called = called
+    }
+}
+
+final class Dog: Pet {
+}
+
+struct Kennel<T, U>: Gives<T>, Named {
+    let held: T
+    let other: U
+    fn give() -> T => held
+    fn name() -> String => "kennel of \(U.self)"
+}
+
+open class Shelf<T, U>: Gives<T> {
+    let held: T
+
+    init(_ held: T) {
+        self.held = held
+    }
+
+    open fn give() -> T => held
+}
+
+final class Low<T>: Shelf<T, T> {
+    override fn give() -> T => held
+}
+
+fn ask(_ x: any Any) -> String {
+    let both = (x as? any Gives<Dog> & Named).map({ "\($0.give().called) \($0.name())" }) ?? "-"
+    let number = (x as? any Gives<Int>)?.give() ?? -1
+    let matched = match x {
+        case let g as any Gives<Int> => "an Int \(g.give())"
+        case is any Gives<Dog> => "a Dog"
+        case _ => "neither"
+    }
+
+    return "\(both) | \(number) | \(matched)"
+}
+
+@main
+fn main() {
+    print(ask(Kennel(held: Dog("rex"), other: 1)))
+    print(ask(Kennel(held: 3, other: "s")))
+    print(ask(Kennel(held: 3, other: "s") as Kennel<Int, String>?))
+    print(ask(Shelf<Int, Int>(4)))
+    print(ask(Low<Int>(5)))
+    let held: Shelf<Int, Int> = Low<Int>(6)
+    print(ask(held))
+    print(ask(7))
+}
+//=== a-cast-to-an-instance-of-a-generic-protocol-across-units
+//@ run: -q run
+//@ agree: -q run --release
+//@ no-file
+// The cast in a library, in the program's own units, and what conforms named
+// in another of them (#2238).
+module Unused
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "1.0.0", dependencies: [.path("repos", "repos")] }
+//--- repos/package.sb
+import Sable.Build
+
+let manifest = Package { name: "repos", version: "1.0.0" }
+//--- repos/src/lib.sb
+module Repos
+
+public protocol Repo<T> {
+    fn one() -> T
+}
+
+public struct Pair<K, V>: Repo<K> {
+    let k: K
+    let v: V
+
+    public init(_ k: K, _ v: V) {
+        self.k = k
+        self.v = v
+    }
+
+    public fn one() -> K => k
+}
+
+extension String?: Repo<Int> {
+    public fn one() -> Int => 13
+}
+
+extension Bool[]: Repo<Int> {
+    public fn one() -> Int => 14
+}
+
+public fn asked(_ x: any Any) -> Int => (x as? any Repo<Int>)?.one() ?? -1
+//--- src/kinds.sb
+module App.Kinds
+
+import Repos
+
+public struct Outer<Y> {
+    public struct In: Repo<Int> {
+        public init() {
+        }
+
+        public fn one() -> Int => 11
+    }
+}
+
+public fn all() -> (any Any)[] => [Pair(3, "x"), Pair("x", 3), Outer<Bool>.In(), "s" as String?, [true]]
+//--- src/main.sb
+module App
+
+import Repos
+import App.Kinds
+
+fn main() {
+    for each in all() {
+        print("\((each as? any Repo<Int>)?.one() ?? -1) \(each is any Repo<Int>) \((each as? any Repo<String>)?.one() ?? "-") \(asked(each))")
+    }
+}
+//=== is-of-a-class-asks-the-arguments-of-a-generic-protocol
+// An object of a class known here, as 'as?' does (#2358).
+module Test
+
+protocol Src<T> { fn next() -> T }
+protocol Named { fn name() -> String }
+class Base { }
+class Words: Base, Src<String>, Named {
+    override init() { super.init() }
+    fn next() -> String => "words"
+    fn name() -> String => "n"
+}
+class Numbers<T>: Base, Src<Int> {
+    override init() { super.init() }
+    fn next() -> Int => 4
+}
+fn ask(_ b: Base) {
+    print("is \(b is any Src<Int>), as? \((b as? any Src<Int>) != none)")
+    print("is \(b is any Src<String>), as? \((b as? any Src<String>) != none)")
+    print("is \(b is any Src<Int> & Named), as? \((b as? any Src<Int> & Named) != none)")
+    print("is \(b is any Src<String> & Named), as? \((b as? any Src<String> & Named) != none)")
+    if b is any Src<Int> {
+        print(b.next() + 1)
+    }
+}
+ask(Words())
+ask(Numbers<String>())
+ask(Base())
+//=== an-array-or-an-optional-is-of-the-instance-its-extension-says
+//@ run: check
+// One of 'Repo<Int>' is no 'Repo<String>' (#2238).
+module Test
+
+protocol Repo<T> {
+    fn one() -> T
+}
+
+extension Bool[]: Repo<Int> {
+    fn one() -> Int => 14
+}
+
+extension Bool?: Repo<Int> {
+    fn one() -> Int => 15
+}
+
+fn whole(_ given: any Repo<Int>) -> Int => given.one()
+fn text<R: Repo<String>>(_ given: R) -> String => given.one()
+
+fn main() {
+    print(whole([true]))
+    print(whole(true as Bool?))
+    let a: any Repo<String> = [true]
+    let b: any Repo<String> = true as Bool?
+    print("\(a.one()) \(b.one()) \(text([true]))")
+}
+//=== an-array-is-an-existential-of-another-instance-by-variance
+//@ agree: interpret
+module Test
+
+protocol Gives<out T> {
+    fn give() -> T
+}
+
+open class Pet {
+    init() {
+    }
+}
+
+final class Dog: Pet {
+}
+
+extension<E> E[]: Gives<E> {
+    fn give() -> E => self[0]
+}
+
+extension Dog?: Gives<Dog> {
+    fn give() -> Dog => self ?? Dog()
+}
+
+@main
+fn main() {
+    let pets: any Gives<Pet> = [Dog()]
+    let maybe: any Gives<Pet> = Dog() as Dog?
+    let whole: any Gives<any Any> = [1]
+    print("\(type(of: pets.give())) \(type(of: maybe.give())) \(whole.give())")
+}

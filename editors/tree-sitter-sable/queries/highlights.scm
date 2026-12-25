@@ -73,7 +73,7 @@
 (self) @variable.builtin
 (super) @variable.builtin
 
-; A capitalised name is a type, or a type's case or static.
+; A capitalized name is a type, or a type's case or static.
 ((identifier) @type
   (#match? @type "^[A-Z]"))
 

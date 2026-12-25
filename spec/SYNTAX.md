@@ -665,6 +665,12 @@ fn outer() {
 }
 ```
 
+A type or an alias declared in a body is seen in the block that declares it,
+above its line too, and in the blocks inside that one. Two blocks may each
+declare one of a name, and an inner block's hides an outer one's, a type
+parameter and a type of the module. A type parameter hides what the module, its
+imports and Sable.Core declare, in an expression (`T.make()`) as in a type.
+
 A type declared in a body may use the type parameters of the functions around
 it and of the type or the extension they are members of, as a type nested in a
 generic one does: `struct Pair { var a: T, var b: T }` in a `fn f<T>` is a

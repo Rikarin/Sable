@@ -779,7 +779,9 @@ extension FunctionLowering {
     /// True for a TextWriter's 'write(_:)' given an interpolation, on a
     /// writer named by a variable, a parameter or self — read again for each
     /// piece with nothing else done on the way. A TextWriter's contract is
-    /// that writing text in pieces writes it as writing it whole would.
+    /// that writing text in pieces writes it as writing it whole would. Its
+    /// holes are evaluated before the first piece is written (writeInPieces),
+    /// so each has to be a value that can be held till then.
     fn writesInPieces(_ call: BoundCall, _ interpolated: BoundInterpolatedString) -> Bool {
         guard InterpolatedStringExpressionSyntax.cast(interpolated.syntax) != none, call.function.name == "write", call.function.parameters.count == 1 else {
             return false
@@ -798,10 +800,54 @@ extension FunctionLowering {
             return false
         }
 
-        return Conversions.satisfies(sub(receiver.type), writer)
+        return Conversions.satisfies(sub(receiver.type), writer) && interpolated.parts.allSatisfy({ part in
+            guard let type = lowerType(sub(part.type)) else {
+                return false
+            }
+
+            return !SilType.isIndirect(type) && !(type is AddressType) && !SilGen.isMoveOnly(type) || self.staysAsWritten(part, call)
+        })
     }
 
+    /// Whether a hole gives the same evaluated after a piece is written by
+    /// 'call' as before it, and can neither fail nor do anything: a literal,
+    /// or a stored value the writer has no way to change.
+    fn staysAsWritten(_ part: BoundExpression, _ call: BoundCall) -> Bool {
+        if FunctionLowering.isConstant(part) {
+            return true
+        }
+
+        let written = BoundCall(call.syntax, call.receiver, call.function, [], type: call.type)
+        return FunctionLowering.cannotTell(part) && readsWhatStays(part, written)
+    }
+
+    ///
+    /// Arguments are evaluated before a call, so the holes are before
+    /// anything is written: one that reads the writer sees it as it was, and
+    /// one that throws leaves nothing written (#2161).
     fn writeInPieces(_ call: BoundCall, _ interpolated: BoundInterpolatedString) {
+        var ahead: BoundExpression[] = []
+        for (i, part) in interpolated.parts.enumerated() {
+            let after = interpolated.parts[(i + 1)...].toArray()
+            if !staysAsWritten(part, call) || !isSettled(part, before: after) {
+                ahead.append(part)
+            }
+        }
+
+        var heldNodes: BoundExpression[] = []
+        for part in ahead {
+            if !evaluateOnce(part, &heldNodes) {
+                _ = endEvaluated(heldNodes, none)
+                return
+            }
+        }
+
+        writeEachPiece(call, interpolated)
+        _ = endEvaluated(heldNodes, current == none ? none : UnitValue.instance)
+    }
+
+    /// The pieces of writeInPieces, its holes evaluated.
+    fn writeEachPiece(_ call: BoundCall, _ interpolated: BoundInterpolatedString) {
         let syntax = InterpolatedStringExpressionSyntax.cast(interpolated.syntax)!
         var hole = 0
         for content in syntax.contents {
@@ -1474,7 +1520,12 @@ extension FunctionLowering {
     }
 
     fn userBinaryCall(_ binary: BoundBinaryOperator, _ method: FunctionSymbol) -> SilValue? {
-        guard let callee = operatorWitness(method, binary.left.type, asking: binary.owners, given: [sub(binary.left.type), sub(binary.right.type)]) else {
+        // '>' and '<=' that follow from '<' pass their operands to it the other way round.
+        let reversed = binary.operatorKind == .GreaterThan || binary.operatorKind == .LessThanOrEqual
+        let passed = reversed ? [binary.right, binary.left] : [binary.left, binary.right]
+        // '3 * t' of an 'operator * (a: Int, b: Self)': the second's type has it (#2166).
+        let conformer = passed[SilGen.selfOperand(method)]
+        guard let callee = operatorWitness(method, conformer.type, asking: binary.owners, given: passed.map({ sub($0.type) })) else {
             // An enum that says it is Equatable and writes no '==' of its
             // own is compared by case, as one that says nothing is.
             let kind = binary.operatorKind
@@ -1495,13 +1546,13 @@ extension FunctionLowering {
                 return compared
             }
 
-            return missing(binary, "'\(method.name)' for '\(sub(binary.left.type).toDisplayString())'")
+            return missing(binary, "'\(method.name)' for '\(sub(conformer.type).toDisplayString())'")
         }
 
         // 'x + 2' on an 'any P': through the existential's table, where an
         // operator is a static entry whose first operand is the value the
         // existential holds, as a method's receiver is (#1123).
-        if let declaring = SilGen.ownerOf(method), declaring.typeKind == .Protocol, sub(binary.left.type) is ExistentialTypeSymbol {
+        if let declaring = SilGen.ownerOf(method), declaring.typeKind == .Protocol, conformer === binary.left, sub(binary.left.type) is ExistentialTypeSymbol {
             // One that gives a Self: on the value opened, its result erased
             // again, as a method's is.
             if FunctionLowering.opensForResult(method, method.returnType, method.thrownType) {
@@ -1522,27 +1573,9 @@ extension FunctionLowering {
             return negates ? emit(BuiltinInst("not_Bool", .bool, [result])) : result
         }
 
-        var first = binary.left
-        var second = binary.right
-        var negate = false
-        match binary.operatorKind {
-            case .NotEqual => {
-                negate = true
-            }
-            case .GreaterThan => {
-                first = binary.right
-                second = binary.left
-            }
-            case .LessThanOrEqual => {
-                first = binary.right
-                second = binary.left
-                negate = true
-            }
-            case .GreaterThanOrEqual => {
-                negate = true
-            }
-            default => { }
-        }
+        var first = passed[0]
+        var second = passed[1]
+        let negate = binary.operatorKind == .NotEqual || binary.operatorKind == .LessThanOrEqual || binary.operatorKind == .GreaterThanOrEqual
 
         // A comparison may be made of another; what any other gives is its own
         // (a witness applies a type's '+' as '.Add', #2262).
@@ -1555,7 +1588,7 @@ extension FunctionLowering {
         // An operator of a generic type takes its type arguments from the
         // operands' — from what an operand refers to, when it is passed by
         // reference.
-        var owner = sub(first.type)
+        var owner = sub(conformer.type)
         if let reference = owner as? ReferenceTypeSymbol {
             owner = reference.referencedType
         }
@@ -1989,7 +2022,7 @@ extension FunctionLowering {
     fn isDowncast(_ conversion: BoundConversion) -> Bool {
         let target = SilGen.asked(conversion, sub(conversion.type))
         let operand = sub(conversion.operand.type)
-        return (operand.typeKind == .Class || ClassBound.isAnyObjectProtocol(operand)) && target.typeKind == .Class
+        return FunctionLowering.isOfClassOrActor(operand) && (target.typeKind == .Class || target.typeKind == .Actor)
     }
 
     /// 'x as? AnyObject', 'x as! AnyObject', and 'object as? Point' of an
@@ -2002,8 +2035,11 @@ extension FunctionLowering {
         }
 
         let target = castTo(conversion)
-        return ClassBound.isAnyObjectProtocol(sub(conversion.operand.type)) && target.typeKind != .Class && !isOpaqueHere(target)
+        return ClassBound.isAnyObjectProtocol(sub(conversion.operand.type)) && target.typeKind != .Class && target.typeKind != .Actor && !isOpaqueHere(target)
     }
+
+    /// Whether a value of the type is an object: a class's, an actor's or an 'AnyObject'.
+    static fn isOfClassOrActor(_ type: TypeSymbol) -> Bool => type.typeKind == .Class || type.typeKind == .Actor || ClassBound.isAnyObjectProtocol(type)
 
     fn objectCast(_ conversion: BoundConversion) -> SilValue? {
         let target = castTo(conversion)

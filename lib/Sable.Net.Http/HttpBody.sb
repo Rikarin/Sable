@@ -56,6 +56,10 @@ public final class HttpBody: AsyncReader {
     /// server answers 413 for.
     package var isPastLimit: Bool = false
 
+    /// Whether what it is read from logs itself why a read of it failed: a
+    /// server that sends it does not say so again.
+    package var logsItsFailure: Bool = false
+
     /// Whether it was closed before its end: a read gives nothing more, as
     /// one at the end does, and what sends it must not say that it is
     /// whole. Asked once a read has given nothing.
@@ -69,6 +73,9 @@ public final class HttpBody: AsyncReader {
 
     /// Whether a read has found its end.
     var isFinished: Bool = false
+
+    /// Whether what `onEnd` calls is called when a read fails too.
+    var endsOnFailure: Bool = false
 
     /// What a task that sends it beside the request's response says of it,
     /// where one does.
@@ -296,7 +303,13 @@ public final class HttpBody: AsyncReader {
                 position = end
             }
             case .Stream(let reader) => {
-                got = try await reader.read(upTo: count)
+                do {
+                    got = try await reader.read(upTo: count)
+                } catch {
+                    failed()
+                    throw error
+                }
+
                 position += got.count
             }
             case .File(let file, let start) => {
@@ -330,7 +343,13 @@ public final class HttpBody: AsyncReader {
                 position += got
             }
             case .Stream(let reader) => {
-                got = try await reader.read(into: &bytes)
+                do {
+                    got = try await reader.read(into: &bytes)
+                } catch {
+                    failed()
+                    throw error
+                }
+
                 position += got
             }
             case .File(let file, let start) => {
@@ -459,6 +478,50 @@ public final class HttpBody: AsyncReader {
         source = .Gone
         position = 0
         ended()
+    }
+
+    /// Whether its bytes are at hand, so that nothing is waited for to send
+    /// it.
+    package var isInMemory: Bool {
+        get {
+            if case .Bytes(_) = source {
+                return true
+            }
+
+            return false
+        }
+    }
+
+    /// The closure called once: as the body is read to its end, a read of it
+    /// fails, or it is closed; now, where it has ended. A body that is let
+    /// go of unread lets go of the closure, and does not call it.
+    package fn whenOver(_ action: @escaping @Sendable () -> ()) {
+        if case .Gone = source {
+            action()
+            return
+        }
+
+        if isFinished || cut {
+            action()
+            return
+        }
+
+        endsOnFailure = true
+        guard let before = onEnd else {
+            onEnd = action
+            return
+        }
+
+        onEnd = {
+            before()
+            action()
+        }
+    }
+
+    fn failed() {
+        if endsOnFailure {
+            ended()
+        }
     }
 
     fn ended() {

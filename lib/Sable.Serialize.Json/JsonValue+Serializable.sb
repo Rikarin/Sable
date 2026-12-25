@@ -4,12 +4,19 @@ import Sable.Serialize
 import Sable.Text
 
 extension JsonValue: Serializable {
-    /// The value as the JSON it is: an object a map, an array a sequence.
+    /// The value as the JSON it is: an object a map, an array a sequence, and
+    /// a number that is whole an integer, as `render` prints one, since the
+    /// tree does not say which of the two was written.
+    ///
+    /// ```sable
+    /// let value = try! parse("[1, 2.5, 1e3]")
+    /// assert(try! Json.encode(value) == "[1,2.5,1000]")
+    /// ```
     public fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
         match self {
             case .Null                => try encoder.encodeNull()
             case .Bool(let value)     => try encoder.encodeBool(value)
-            case .Number(let value)   => try encoder.encodeFloat(value)
+            case .Number(let value)   => try encodeNumber(value, to: encoder)
             case .BigNumber(let text) => try encoder.encodeNumber(text: text)
             case .Text(let value)     => try encoder.encodeString(value)
             case .Array(let items) => {
@@ -32,8 +39,23 @@ extension JsonValue: Serializable {
         }
     }
 
+    // An integer where it is whole and below 10^21, as `formatNumber` has it.
+    fn encodeNumber<E: Encoder>(_ value: F64, to encoder: E) throws(SerializeError) {
+        if let whole = wholeInt(value) {
+            try encoder.encodeInt(whole)
+        } else if value.abs() >= 1e16 && value.abs() < 1e21 {
+            try encoder.encodeNumber(text: formatNumber(value))
+        } else if value == 0.0 && encoder is JsonEncoder {
+            // -0, which is no integer, and in JSON is written as `render` does.
+            try encoder.encodeNumber(text: "-0")
+        } else {
+            try encoder.encodeFloat(value)
+        }
+    }
+
     /// Whatever value is there, as a JsonValue: the typed world's way back
-    /// to the document, from JSON or any other format.
+    /// to the document, from JSON or any other format. A NaN or an infinity,
+    /// which JSON has not, is an error.
     public static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> JsonValue {
         let kind = decoder.kind
         if kind == .Missing {
@@ -49,8 +71,14 @@ extension JsonValue: Serializable {
         }
 
         if kind == .Number {
-            let text = try decoder.decodeNumberText().utf8Bytes()
-            return exactNumber(text, 0, text.count)
+            let bytes = try decoder.decodeNumberText().utf8Bytes()
+            let number = exactNumber(bytes, 0, bytes.count)
+            // 'inf' and 'nan' are the text of no F64 either.
+            if case .BigNumber(let text) = number, !writesDigits(text) {
+                throw decoder.invalid("JSON has no \(text)")
+            }
+
+            return number
         }
 
         if kind == .String {

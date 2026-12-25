@@ -203,7 +203,7 @@ struct PackageGenerators {
         })
     }
 
-    static fn generatedTree(_ path: String, _ file: GeneratedFile, inputs directory: String? = none) -> SourceFile {
+    static fn generatedTree(_ path: String, _ file: GeneratedFile, embedsWithin: PathBounds?, inputs directory: String? = none) -> SourceFile {
         // An input's path is the package's: the tree's is the full one.
         var mappings: SourceMapping[] = []
         if let package = directory {
@@ -215,7 +215,7 @@ struct PackageGenerators {
         }
 
         let full = BuildScripts.systemSeparators(NativeBuild.fullPath(path))
-        let tree = SourceFile(deferred: full, file.text, file.origin.options, directory: Path.directory(path), mappings: mappings)
+        let tree = SourceFile(deferred: full, file.text, file.origin.options, directory: Path.directory(path), embedsWithin: embedsWithin, mappings: mappings)
         PackageGenerators.mapped.withLock({ all in
             if mappings.isEmpty {
                 all.remove(full)
@@ -233,11 +233,12 @@ struct PackageGenerators {
     static fn deferred(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ path: String, _ optimise: Bool) -> SourceFile {
         let name = PackageGenerators.fileName(graph, pkg, path)
         let options = PackageGenerators.optionsFor(graph, pkg, optimise)
+        let within = graph.embedsWithin(pkg, path)
         if let read = graph.reads {
-            return read.file(name, options, pkg, path)
+            return read.file(name, options, pkg, path, embedsWithin: within)
         }
 
-        return SourceFile(deferred: name, Library.source(path), options, packageName: pkg.name, directory: Path.directory(path))
+        return SourceFile(deferred: name, Library.source(path), options, packageName: pkg.name, directory: Path.directory(path), embedsWithin: within)
     }
 
     /// How a package's files are parsed: for this machine, 'DEBUG' or
@@ -338,7 +339,7 @@ struct PackageGenerators {
     /// user's own.
     static fn inputs(_ member: LocalPackage, held: Bool, _ problems: inout String[]) -> GeneratorInputFile[] {
         var inputs: GeneratorInputFile[] = []
-        let within = held ? BuildSandbox.realPath(member.directory) : ""
+        let own = PathBounds([member.directory], followsLinks: held)
         for entry in member.manifest.generatorInputs {
             let path = NativeBuild.fullPath(Path.join(member.directory, entry))
             var files: String[] = []
@@ -363,7 +364,7 @@ struct PackageGenerators {
 
             for file in files {
                 let relative = (Path.relative(file, to: member.directory) ?? file).replacing("\\", with: "/")
-                if held && !BuildScripts.isUnder(BuildSandbox.realPath(file), within) {
+                if !own.holds(file) {
                     problems.append("error: \(member.name): the generator input '\(relative)' is a link that leads out of the package (docs/08 §8.3)")
                     continue
                 }
@@ -746,7 +747,7 @@ final class GeneratorEngine {
             let path = Path.join(Path.join(directory, file.generator), file.fileName)
             PackageGenerators.write(path, file.text)
             written.append((file: file, path: path))
-            let tree = PackageGenerators.generatedTree(path, file, inputs: pkg.pkg.directory)
+            let tree = PackageGenerators.generatedTree(path, file, embedsWithin: graph.embedsWithin(pkg, path), inputs: pkg.pkg.directory)
             generatedTrees.append(tree)
             if files.contains(where: { $0.isLibrary && $0.tree === file.origin }) {
                 libraryTrees.append(tree)
@@ -872,7 +873,7 @@ extension PackageGenerators {
         for file in result.files {
             let path = Path.join(Path.join(Path.join(Path.join(PackageGenerators.generatedDirectory(workspace, packageName), "tests"), caseName), file.generator), file.fileName)
             PackageGenerators.write(path, file.text)
-            trees.append(PackageGenerators.generatedTree(path, file))
+            trees.append(PackageGenerators.generatedTree(path, file, embedsWithin: none))
         }
 
         return GeneratedTrees(trees, result.diagnostics)

@@ -25,8 +25,9 @@ import Sable.Time
 /// attestation signed by any algorithm a credential's key may be of but
 /// EdDSA. An Android key's origin and purpose are taken from its software
 /// and secure hardware lists alike. Credential keys of ES256, ES384, ES512,
-/// EdDSA (Ed25519), RS256, RS384, RS512, PS256, PS384, PS512 and RS1 (RSA
-/// and SHA-1, as older TPMs sign), as `algorithms` allows.
+/// EdDSA (Ed25519), the same by RFC 9864's names (ESP256, ESP384, ESP512,
+/// Ed25519), RS256, RS384, RS512, PS256, PS384, PS512 and RS1 (RSA and
+/// SHA-1, as older TPMs sign), as `algorithms` allows.
 ///
 /// Where `metadata` is given, an attestation is held to the Metadata
 /// Statement of its authenticator, as the FIDO Alliance's server
@@ -54,7 +55,21 @@ public struct RelyingParty: Sendable {
     /// (`UserManager.signIn(passkey:)`).
     public var userVerification: UserVerification = .Preferred
 
-    /// Whether a ceremony in a frame of another origin is taken.
+    /// The origins of the pages that may frame a ceremony's: a partner's
+    /// whose page has the sign-in in it. A browser names the top page's
+    /// (`topOrigin`), and a ceremony under any other is refused.
+    ///
+    /// ```sable
+    /// var site = RelyingParty(id: "example.org", name: "Example")
+    /// site.topOrigins = ["https://partner.example"]
+    /// ```
+    public var topOrigins: String[] = []
+
+    /// Whether a ceremony in a frame of another origin is taken where the
+    /// browser does not say whose: one of before WebAuthn Level 3. Any site
+    /// may then frame it there, unless the page's own Content Security
+    /// Policy (`frame-ancestors`) says which may. One it does name is held
+    /// to `topOrigins` all the same.
     public var allowCrossOrigin: Bool = false
 
     /// The roots an attestation's certificates must chain to; none, to take
@@ -83,7 +98,10 @@ public struct RelyingParty: Sendable {
     /// Where neither is given, none is asked for and any is taken.
     public var requiresAttestation: Bool = true
 
-    /// The COSE algorithms a credential's key may be of, preferred first.
+    /// The COSE algorithms a credential's key may be of, preferred first: by
+    /// their numbers, each of which is itself alone. ES256 (-7) and RFC
+    /// 9864's ESP256 (-9) make one signature, and a key of either is taken
+    /// where that one is listed.
     public var algorithms: Int[] = [-8, -7, -257]
 
     /// How long a ceremony may take.
@@ -205,7 +223,7 @@ public struct RelyingParty: Sendable {
     }
 
     // The client's data: of the type and the challenge, from one of the
-    // origins, and of no other origin's frame unless that is taken.
+    // origins, and in no other origin's frame but one of those that may.
     fn checkClientData(_ json: U8[:], _ type: String, _ challenge: U8[:]) throws(IdentityError) {
         var value = JsonValue.Null
         do {
@@ -230,7 +248,17 @@ public struct RelyingParty: Sendable {
             throw rejected("the origin \(origin) is not the relying party's")
         }
 
-        if field(value, "crossOrigin").flatMap({ asBool($0) }) == true && !allowCrossOrigin {
+        // Said or not to be cross-origin: a top page's origin is only there
+        // where the ceremony is framed.
+        if let top = field(value, "topOrigin") {
+            guard let framing = asText(top) else {
+                throw rejected("the client's data's top origin is not text")
+            }
+
+            if !topOrigins.contains(framing) {
+                throw rejected("the ceremony was in a frame of \(framing), which is not one that may")
+            }
+        } else if field(value, "crossOrigin").flatMap({ asBool($0) }) == true && !allowCrossOrigin {
             throw rejected("the ceremony was in a frame of another origin")
         }
 
@@ -311,7 +339,7 @@ public struct RelyingParty: Sendable {
 
                 // What it says it is may be made up, but is not taken where
                 // even that is not to be trusted.
-                if let status = known.statement(aaguid: credential.aaguid)?.untrustedStatus {
+                if let status = known.statement(aaguid: credential.aaguid)?.untrustedStatus ?? known.skipped(aaguid: credential.aaguid)?.untrustedStatus {
                     throw rejected("the authenticator's metadata reports \(status)")
                 }
 
@@ -330,8 +358,14 @@ public struct RelyingParty: Sendable {
                 }
             }
 
-            let found = format == "fido-u2f" ? known.statement(keyIdentifier: AuthenticatorMetadata.keyIdentifier(of: attested.certificates[0])) : known.statement(aaguid: credential.aaguid)
-            guard let statement = found else {
+            let identifier = format == "fido-u2f" ? AuthenticatorMetadata.keyIdentifier(of: attested.certificates[0]) : none
+            guard let statement = identifier.map({ known.statement(keyIdentifier: $0) }) ?? known.statement(aaguid: credential.aaguid) else {
+                // One that could not be read may have been reported.
+                let skipped = identifier.map({ known.skipped(keyIdentifier: $0) }) ?? known.skipped(aaguid: credential.aaguid)
+                if let status = skipped?.untrustedStatus {
+                    throw rejected("the authenticator's metadata reports \(status)")
+                }
+
                 throw rejected("no metadata statement names the authenticator")
             }
 
@@ -417,7 +451,7 @@ public struct RelyingParty: Sendable {
             throw rejected("a packed attestation of the COSE algorithm \(algorithm)")
         }
 
-        if !scheme.isValid(signature, for: signed, key: try certificateKey(leaf)) {
+        if !isSignature(signature, of: signed, by: try certificateKey(leaf), algorithm, scheme) {
             throw rejected("the packed attestation's signature is not its certificate's")
         }
 
@@ -511,7 +545,7 @@ public struct RelyingParty: Sendable {
         }
 
         let leaf = certificates[0]
-        if !scheme.isValid(signature, for: certified, key: try certificateKey(leaf)) {
+        if !isSignature(signature, of: certified, by: try certificateKey(leaf), algorithm, scheme) {
             throw rejected("the tpm attestation's signature is not its certificate's")
         }
 
@@ -652,7 +686,7 @@ public struct RelyingParty: Sendable {
             throw rejected("an android-key attestation of the COSE algorithm \(algorithm)")
         }
 
-        if !scheme.isValid(signature, for: signed, key: leafKey) {
+        if !isSignature(signature, of: signed, by: leafKey, algorithm, scheme) {
             throw rejected("the android-key attestation's signature is not its certificate's")
         }
 
@@ -919,23 +953,54 @@ fn cborItemCount(_ bytes: U8[]) throws(IdentityError) -> Int {
     return reader.position
 }
 
-// The signature algorithm of a COSE algorithm (RFC 9053, RFC 8812).
+// The signature algorithm of a COSE algorithm (RFC 9053, RFC 8812, RFC
+// 9864).
 fn signatureAlgorithm(_ cose: Int) -> SignatureAlgorithm? {
     return match cose {
-        case -7   => .Ecdsa(.Sha256)
-        case -35  => .Ecdsa(.Sha384)
-        case -36  => .Ecdsa(.Sha512)
-        case -8   => .Ed25519
-        case -257 => .RsaPkcs1(.Sha256)
-        case -258 => .RsaPkcs1(.Sha384)
-        case -259 => .RsaPkcs1(.Sha512)
-        case -37  => .RsaPss(.Sha256, maskHash: .Sha256, saltByteCount: 32)
-        case -38  => .RsaPss(.Sha384, maskHash: .Sha384, saltByteCount: 48)
-        case -39  => .RsaPss(.Sha512, maskHash: .Sha512, saltByteCount: 64)
+        case -7, -9   => .Ecdsa(.Sha256)
+        case -35, -51 => .Ecdsa(.Sha384)
+        case -36, -52 => .Ecdsa(.Sha512)
+        case -8, -19  => .Ed25519
+        case -257     => .RsaPkcs1(.Sha256)
+        case -258     => .RsaPkcs1(.Sha384)
+        case -259     => .RsaPkcs1(.Sha512)
+        case -37      => .RsaPss(.Sha256, maskHash: .Sha256, saltByteCount: 32)
+        case -38      => .RsaPss(.Sha384, maskHash: .Sha384, saltByteCount: 48)
+        case -39      => .RsaPss(.Sha512, maskHash: .Sha512, saltByteCount: 64)
         // RS1, which TPMs of before SHA-256 sign with.
         case -65535 => .RsaPkcs1(.Sha1)
         case _      => none
     }
+}
+
+// The COSE curve of a credential's key of the ECDSA algorithm: WebAuthn
+// (§5.8.5) holds ES256, ES384 and ES512 to one each too.
+fn coseCurve(_ cose: Int) -> Int {
+    return match cose {
+        case -7, -9   => 1
+        case -35, -51 => 2
+        case -36, -52 => 3
+        case _        => -1
+    }
+}
+
+// Whether the signature is the certificate's key's by the COSE algorithm,
+// whose scheme is given. RFC 9864's are of one curve; ES256 is of any.
+fn isSignature(_ signature: U8[:], of message: U8[:], by key: PublicKey, _ cose: Int, _ scheme: SignatureAlgorithm) -> Bool {
+    if cose == -9 || cose == -51 || cose == -52 {
+        let curve = match key {
+            case .P256(_) => 1
+            case .P384(_) => 2
+            case .P521(_) => 3
+            case _        => 0
+        }
+
+        if curve != coseCurve(cose) {
+            return false
+        }
+    }
+
+    return scheme.isValid(signature, for: message, key: key)
 }
 
 // The COSE algorithms of an RSA key: RS256, RS384, RS512, PS256, PS384,
@@ -983,7 +1048,6 @@ struct CoseKey {
         if type == 2 {
             // EC2: a curve, x and y.
             let curve = entry(value, -1)?.int ?? 0
-            let expected = algorithm == -7 ? 1 : algorithm == -35 ? 2 : algorithm == -36 ? 3 : -1
             guard let x = cborBytes(entry(value, -2)) else {
                 throw rejected("an EC2 key has no x")
             }
@@ -992,7 +1056,7 @@ struct CoseKey {
                 throw rejected("an EC2 key has no y (a compressed point is not taken)")
             }
 
-            if curve != expected {
+            if curve != coseCurve(algorithm) {
                 throw rejected("an EC2 key of the curve \(curve) for the algorithm \(algorithm)")
             }
 
@@ -1006,7 +1070,7 @@ struct CoseKey {
                 throw rejected("an OKP key has no x")
             }
 
-            if entry(value, -1)?.int != 6 || algorithm != -8 {
+            if entry(value, -1)?.int != 6 || (algorithm != -8 && algorithm != -19) {
                 throw rejected("an OKP key that is not Ed25519 for EdDSA")
             }
 

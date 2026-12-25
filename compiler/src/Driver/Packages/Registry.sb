@@ -5,7 +5,10 @@ module Main
 // (HttpRegistry.sb) — its index of each package's signed versions, and the
 // archives of their files. Either way the index is signed by the packages'
 // owners and checked by whoever reads it, so a registry is trusted to keep
-// what it is given, not to vouch for it.
+// what it is given, not to vouch for it: but for who the owners are, which
+// it is asked for a package's first version alone. 'sable.lock' keeps their
+// keys from then on, and a key is taken for an owner's only where an owner
+// let it in (PackageIndex.ownersKept, #3098).
 //
 // The C#'s .NET ECDSA is Sable.Crypto's P-256 here (a signature is r and s
 // one after the other, as .NET's SignData writes it; a public key a
@@ -128,6 +131,10 @@ struct IndexEntry {
                 return (none, "a dependency of \(name) \(versionText) lacks a field")
             }
 
+            if let problem = Manifest.packageNameProblem(dependencyName) {
+                return (none, "a dependency of \(name) \(versionText): \(problem)")
+            }
+
             dependencies.append(IndexDependency(name: dependencyName, requirement: requirement, kind: kind, optional: optional, defaultFeatures: defaultFeatures, features: features))
         }
 
@@ -195,6 +202,40 @@ struct SearchHit {
     let description: String?
 }
 
+/// A change to a package's owners as the index keeps it, signed by an owner
+/// of then (RegistryRequests.ownerChange), so that whoever trusts that owner
+/// can follow it.
+struct OwnerChange {
+    let adds: Bool
+    let owner: String
+
+    /// The owners it was made to.
+    let owners: String[]
+    let signer: String
+    let signature: String
+
+    static fn text(_ adds: Bool) -> String => adds ? "add" : "remove"
+
+    fn isSigned(_ name: String) -> Bool => Registry.verifySignature(signer, RegistryRequests.ownerChange(name, OwnerChange.text(adds), owner, owners), signature)
+
+    static fn read(_ c: ClangNode) -> OwnerChange? {
+        guard let action = ClangJson.string(c, "action"), action == "add" || action == "remove", let owner = ClangJson.string(c, "owner"),
+            let owners = RegistryJson.stringsOf(ClangJson.get(c, "owners")), let signer = ClangJson.string(c, "key"), let signature = ClangJson.string(c, "signature") else {
+            return none
+        }
+
+        return OwnerChange(adds: action == "add", owner: owner, owners: owners, signer: signer, signature: signature)
+    }
+
+    fn write() -> ClangNode => RegistryJson.object([
+        ("action", RegistryJson.string(OwnerChange.text(adds))),
+        ("owner", RegistryJson.string(owner)),
+        ("owners", RegistryJson.strings(owners)),
+        ("key", RegistryJson.string(signer)),
+        ("signature", RegistryJson.string(signature)),
+    ])
+}
+
 /// A package's index: who may publish it, the keys that ever could, and its
 /// versions — the same JSON in a directory registry's 'index/<name>.json'
 /// and at a network registry's '/index/<name>.json'.
@@ -211,10 +252,13 @@ struct PackageIndex {
 
     var versions: IndexEntry[]
 
+    /// Each change of the owners, in the order made.
+    var changes: OwnerChange[] = []
+
     static fn parse(_ name: String, _ json: String) throws(PackageError) -> PackageIndex {
         let (parsed, why) = RegistryJson.parse(json)
         guard let root = parsed, ClangJson.isObject(root) else {
-            throw PackageError("the registry's index for '\(name)' is damaged: \(parsed == none ? why : "it is not an object")")
+            throw PackageError("the registry's index for '\(name)' is damaged: \(parsed == none ? Registry.shown(why) : "it is not an object")")
         }
 
         var owners: String[] = []
@@ -233,25 +277,69 @@ struct PackageIndex {
         for v in ClangJson.items(versionList) {
             let (entry, error) = IndexEntry.read(name, v)
             guard let read = entry else {
-                throw PackageError("the registry's index for '\(name)' is damaged: \(error)")
+                throw PackageError("the registry's index for '\(name)' is damaged: \(Registry.shown(error))")
             }
 
             versions.append(read)
         }
 
-        return PackageIndex(name: name, owners: owners, keys: keys, versions: versions)
+        var changes: OwnerChange[] = []
+        for c in ClangJson.items(ClangJson.get(root, "changes")) {
+            guard let change = OwnerChange.read(c) else {
+                throw PackageError("the registry's index for '\(name)' is damaged: a change of its owners lacks a field")
+            }
+
+            changes.append(change)
+        }
+
+        return PackageIndex(name: name, owners: owners, keys: keys, versions: versions, changes: changes)
     }
 
     fn write() -> String {
-        let root = RegistryJson.object([
+        var members = [
             ("name", RegistryJson.string(name)),
             // The first owner, as the index had it before there could be several.
             ("owner", owners.isEmpty ? RegistryJson.nothing : RegistryJson.string(owners[0])),
             ("owners", RegistryJson.strings(owners)),
             ("keys", RegistryJson.strings(keys)),
             ("versions", RegistryJson.list(versions.map { $0.write() })),
-        ])
-        return RegistryJson.indented(root) + "\n"
+        ]
+        if !changes.isEmpty {
+            members.append(("changes", RegistryJson.list(changes.map { $0.write() })))
+        }
+
+        return RegistryJson.indented(RegistryJson.object(members)) + "\n"
+    }
+
+    /// The owners' keys a lock file keeps with the version 'entry' chosen,
+    /// where it 'held' these: the same, while one of them signed it; with
+    /// those that one of them let in, or one let in so, where one of these
+    /// did. Any other key is another's, whom the registry alone vouches for
+    /// (#3098). Where none are held, the package's first use, they are every
+    /// key the index has: there is nothing yet to tell a wrong one by.
+    ///
+    /// An owner removed is still trusted: the registry takes no version of
+    /// theirs, and the index does not say which came before.
+    fn ownersKept(_ entry: IndexEntry, held: String[]) throws(PackageError) -> String[] {
+        if held.contains(entry.publicKey) {
+            return held
+        }
+
+        var trusted = held.isEmpty ? keys : held
+        if !held.isEmpty {
+            for change in changes {
+                if change.adds && trusted.contains(change.signer) && !trusted.contains(change.owner) && change.isSigned(name) {
+                    trusted.append(change.owner)
+                }
+            }
+
+            if !trusted.contains(entry.publicKey) {
+                throw PackageError("\(name) \(entry.version) is signed by a key that is not among the owners \(Workspace.lockName) has for it, nor added by one of them: its owner has changed, or the registry has been tampered with. Ask the owner you know; if the new key is right, take the [[package]] of \(name) out of \(Workspace.lockName) and run 'sable update', which trusts the keys the registry has now")
+            }
+        }
+
+        trusted.sort()
+        return trusted
     }
 
     /// Checks a version's signature, and that the key that made it is, or
@@ -350,7 +438,13 @@ final class Registry: PackageRegistry {
 
     var location: String => directory
 
-    fn indexPath(_ name: String) -> String {
+    /// Where a package's index is. What is no package's name has none, and
+    /// makes no path: it may come from whoever asks a server (#3095).
+    fn indexPath(_ name: String) throws(PackageError) -> String {
+        if let problem = Manifest.packageNameProblem(name) {
+            throw PackageError(problem)
+        }
+
         var path = Path.join(directory, "index")
         let parts = name.split(separator: '/')
         for i in 0..<parts.count {
@@ -366,7 +460,7 @@ final class Registry: PackageRegistry {
     var isAvailable: Bool => !offline && Directory.exists(Path.join(directory, "index"))
 
     fn index(_ name: String) throws(PackageError) -> PackageIndex? {
-        guard let text = indexText(name) else {
+        guard let text = try indexText(name) else {
             return none
         }
 
@@ -374,8 +468,8 @@ final class Registry: PackageRegistry {
     }
 
     /// The raw JSON of an index, as a network registry serves it.
-    fn indexText(_ name: String) -> String? {
-        let path = indexPath(name)
+    fn indexText(_ name: String) throws(PackageError) -> String? {
+        let path = try indexPath(name)
         if !File.exists(path) {
             return none
         }
@@ -395,7 +489,7 @@ final class Registry: PackageRegistry {
     }
 
     fn writeIndex(_ index: PackageIndex) throws(PackageError) {
-        let path = indexPath(index.name)
+        let path = try indexPath(index.name)
         // Written whole to a temporary file and moved, so a reader never sees half of it.
         let temporary = path + ".\("\(UUID.random())".replacing("-", with: "")).tmp"
         do {
@@ -518,6 +612,7 @@ final class Registry: PackageRegistry {
         }
 
         var updated = index
+        updated.changes.append(OwnerChange(adds: add, owner: owner, owners: index.owners, signer: signer, signature: signature))
         if add {
             if index.owners.contains(owner) {
                 return
@@ -589,6 +684,10 @@ final class Registry: PackageRegistry {
         for file in files {
             let relative = Workspace.relativePath(file, fullRoot)
             let name = String(relative.prefix(relative.count - 5))
+            if !Manifest.isValidPackageName(name) {
+                continue
+            }
+
             var versions: IndexEntry[] = []
             for entry in try entries(name) {
                 if !entry.yanked {
@@ -650,6 +749,26 @@ final class Registry: PackageRegistry {
 
         let text = "\(lowered) \(keywords.joined(separator: " ")) \(description?.lowercased() ?? "")"
         return words.allSatisfy({ text.contains($0) }) ? 2 : none
+    }
+
+    /// A registry's text as a terminal is given it: on one line, line breaks
+    /// and tabs as spaces, and every other character that a terminal acts on
+    /// or that turns the text around it written as an escape. Whoever
+    /// publishes a package, or answers for its registry, chose it (#2857).
+    static fn shown(_ text: String) -> String {
+        let made = TextBuilder()
+        for c in text {
+            let code = c.codePoint
+            if c == '\n' || c == '\r' || c == '\t' || code == 0x2028 || code == 0x2029 {
+                made.append(" ")
+            } else if code < 0x20 || (code >= 0x7F && code < 0xA0) || code == 0x061C || code == 0x200E || code == 0x200F || (code >= 0x202A && code <= 0x202E) || (code >= 0x2066 && code <= 0x2069) {
+                made.append("\\u{\(code:X)}")
+            } else {
+                made.append("\(c)")
+            }
+        }
+
+        return made.build()
     }
 
     static fn checksum(_ bytes: U8[:]) -> String => "sha256:\(HashAlgorithm.Sha256.digest(of: bytes))"

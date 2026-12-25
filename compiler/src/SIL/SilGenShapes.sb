@@ -136,12 +136,33 @@ extension SilGen {
     /// out at run time as TypeLayout lays out one it knows: its fields or
     /// cases one after another — no deinit's live byte, no packing or
     /// alignment of its own, nothing move-only, no case in a box of its
-    /// own.
+    /// own. Nor one that holds itself through an array or a closure, alone or
+    /// by way of another, 'Folder<T>' of 'Link<T>[]' and 'Link<T>' of
+    /// 'Folder<T>[]': its metadata would be made of its own (#2209).
     static fn isPlainGeneric(_ definition: NamedTypeSymbol) -> Bool {
         if definition.isNoncopyable || definition.typeParameters.isEmpty {
             return false
         }
 
+        if definition.typeKind == .Class || definition.typeKind == .Actor {
+            return SilGen.isPlainGenericClass(definition)
+        }
+
+        let asked = SilGen.plainValuesAsked.held
+        if asked.contains(where: { $0 === definition }) {
+            return false
+        }
+
+        var asking = asked
+        asking.append(definition)
+        SilGen.plainValuesAsked.held = asking
+        let plain = SilGen.isPlainValue(definition)
+        SilGen.plainValuesAsked.held = asked
+        return plain
+    }
+
+    /// 'isPlainGeneric' of a struct or a union.
+    static fn isPlainValue(_ definition: NamedTypeSymbol) -> Bool {
         switch definition.typeKind {
             case .Struct:
                 if definition.isInlineLayout || definition.isPacked || definition.alignment != 0 || SilGen.deinitOf(definition) != none {
@@ -171,8 +192,6 @@ extension SilGen {
                 }
 
                 return true
-            case .Class, .Actor:
-                return SilGen.isPlainGenericClass(definition)
             default:
                 return false
         }
@@ -186,14 +205,18 @@ extension SilGen {
     /// the type does, and holds the reference as it is.
     static fn isPlainGenericClass(_ definition: NamedTypeSymbol) -> Bool {
         // A class asked about already, from one its fields refer to:
-        // 'Log<Repo<T>>', in Repo<T>.
+        // 'Log<Repo<T>>', in Repo<T>. Not by way of a struct or a union that
+        // refers to it, whose metadata would be made of the class's.
         var asked = SilGen.plainClassesAsked.held ?? Set()
         if !asked.insert(definition) {
-            return true
+            return SilGen.plainValuesAsked.held.isEmpty
         }
 
         SilGen.plainClassesAsked.held = asked
+        let values = SilGen.plainValuesAsked.held
+        SilGen.plainValuesAsked.held = []
         let plain = SilGen.hasPlainFields(definition)
+        SilGen.plainValuesAsked.held = values
         var after = SilGen.plainClassesAsked.held ?? Set()
         after.remove(definition)
         SilGen.plainClassesAsked.held = after
@@ -222,7 +245,7 @@ extension SilGen {
                 return false
             }
 
-            if SilGen.mentionsDefinition(field.type, definition) {
+            if SilGen.mentionsDefinition(field.type, definition, inFunctions: false) {
                 guard let other = field.type as? NamedTypeSymbol, other.isConstructed, other.typeKind == .Class || other.typeKind == .Actor, other.originalDefinition !== definition else {
                     return false
                 }
@@ -539,22 +562,27 @@ extension SilGen {
         return bindings
     }
 
-    /// True when a type is, or is made of, an instance of the definition.
-    static fn mentionsDefinition(_ type: TypeSymbol, _ definition: NamedTypeSymbol) -> Bool {
+    /// True when a type is, or is made of, an instance of the definition: a
+    /// function that takes or gives one too, unless not 'inFunctions'.
+    static fn mentionsDefinition(_ type: TypeSymbol, _ definition: NamedTypeSymbol, inFunctions: Bool = true) -> Bool {
         if let named = type as? NamedTypeSymbol {
-            return named.originalDefinition === definition || named.typeArguments.contains(where: { SilGen.mentionsDefinition($0, definition) })
+            return named.originalDefinition === definition || named.typeArguments.contains(where: { SilGen.mentionsDefinition($0, definition, inFunctions: inFunctions) })
         }
 
         if let array = type as? ArrayTypeSymbol {
-            return SilGen.mentionsDefinition(array.elementType, definition)
+            return SilGen.mentionsDefinition(array.elementType, definition, inFunctions: inFunctions)
         }
 
         if let optional = type as? OptionalTypeSymbol {
-            return SilGen.mentionsDefinition(optional.underlyingType, definition)
+            return SilGen.mentionsDefinition(optional.underlyingType, definition, inFunctions: inFunctions)
         }
 
         if let tuple = type as? TupleTypeSymbol {
-            return tuple.elementTypes.contains(where: { SilGen.mentionsDefinition($0, definition) })
+            return tuple.elementTypes.contains(where: { SilGen.mentionsDefinition($0, definition, inFunctions: inFunctions) })
+        }
+
+        if inFunctions, let function = type as? FunctionTypeSymbol {
+            return function.componentTypes.contains(where: { SilGen.mentionsDefinition($0, definition) })
         }
 
         return false

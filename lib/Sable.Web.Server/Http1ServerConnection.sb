@@ -26,6 +26,9 @@ final class BodyEnd {
     var finished: Bool
     var continueSent: Bool = false
 
+    /// Whether the response has begun: no `100 Continue` comes in it.
+    var answered: Bool = false
+
     init(finished: Bool = false) {
         self.finished = finished
     }
@@ -47,6 +50,10 @@ final class Http1ServerConnection: ServerConnection {
 
     /// The Alt-Svc its responses offer HTTP/3 by, if its endpoint has it.
     var altSvc: String? = none
+
+    /// Why the response being written was cut off, where it is its body's
+    /// fault and not the connection's.
+    var bodyFault: IoError? = none
 
     init(_ server: HttpServer, _ transport: ServerTransport, _ timer: ConnectionTimer, _ info: ConnectionInfo) {
         self.server = server
@@ -173,13 +180,17 @@ final class Http1ServerConnection: ServerConnection {
             }
         }
 
-        if let expect = head.headers["Expect"] {
-            if !HttpHeaders.sameName(expect, "100-continue") {
-                return .expectationFailed
-            }
+        return isExpectationKnown(head.headers) ? none : .expectationFailed
+    }
+
+    /// Whether the request expects nothing, or what is known: 100-continue
+    /// (RFC 9110 §10.1.1).
+    static fn isExpectationKnown(_ headers: HttpHeaders) -> Bool {
+        guard let expect = headers["Expect"] else {
+            return true
         }
 
-        return none
+        return HttpHeaders.sameName(expect, "100-continue")
     }
 
     /// Whether the target is of a form RFC 9112 §3.2 has: origin ("/…"),
@@ -274,6 +285,10 @@ final class Http1ServerConnection: ServerConnection {
         if expects {
             let transport = self.transport
             body.beforeFirst = {
+                if end.answered {
+                    return
+                }
+
                 end.continueSent = true
                 try await transport.write("HTTP/1.1 100 Continue\r\n\r\n".utf8Bytes())
             }
@@ -314,9 +329,18 @@ final class Http1ServerConnection: ServerConnection {
             keep = false
         }
 
+        if expects {
+            end.answered = true
+        }
+
         do {
             keep = try await write(response, head, keep: keep)
         } catch {
+            if let fault = bodyFault {
+                bodyFault = none
+                server.noteCutOff(fault, response.body, of: request)
+            }
+
             response.body.close()
             return false
         }
@@ -331,6 +355,12 @@ final class Http1ServerConnection: ServerConnection {
         }
 
         return keep
+    }
+
+    /// The error, kept as the body's own.
+    fn fault(_ error: IoError) -> IoError {
+        bodyFault = error
+        return error
     }
 
     /// The response written: whether the connection may be kept after it.
@@ -441,7 +471,7 @@ final class Http1ServerConnection: ServerConnection {
                     let sent = try await transport.sendFile(file, over: tcp, offset: offset, count: count)
                     body.close()
                     if sent < count {
-                        throw .UnexpectedEof
+                        throw fault(.UnexpectedEof)
                     }
 
                     return !close
@@ -457,10 +487,16 @@ final class Http1ServerConnection: ServerConnection {
             }
 
             while true {
-                let step = try await body.read(upTo: 65536)
+                var step: U8[] = []
+                do {
+                    step = try await body.read(upTo: 65536)
+                } catch {
+                    throw fault(error)
+                }
+
                 if step.isEmpty {
                     if body.isCut {
-                        throw .UnexpectedEof
+                        throw fault(.UnexpectedEof)
                     }
 
                     return !close
@@ -479,12 +515,12 @@ final class Http1ServerConnection: ServerConnection {
             do {
                 bytes.append(contentsOf: try await body.bytes())
             } catch {
-                throw error.asIoError
+                throw fault(error.asIoError)
             }
 
             try await transport.write(bytes)
             if bytes.count < start + count {
-                throw .UnexpectedEof
+                throw fault(.UnexpectedEof)
             }
 
             return !close
@@ -495,11 +531,17 @@ final class Http1ServerConnection: ServerConnection {
             bytes.append(repeating: 0, count: count)
             var filled = start
             while filled < start + count {
-                let got = try await body.read(into: &bytes[filled..<start + count])
+                var got = 0
+                do {
+                    got = try await body.read(into: &bytes[filled..<start + count])
+                } catch {
+                    throw fault(error)
+                }
+
                 if got == 0 {
                     bytes.removeLast(start + count - filled)
                     try await transport.write(bytes)
-                    throw .UnexpectedEof
+                    throw fault(.UnexpectedEof)
                 }
 
                 filled += got
@@ -510,9 +552,15 @@ final class Http1ServerConnection: ServerConnection {
             try await transport.write(bytes)
             var left = count
             while left > 0 {
-                let step = try await body.read(upTo: left < 65536 ? left : 65536)
+                var step: U8[] = []
+                do {
+                    step = try await body.read(upTo: left < 65536 ? left : 65536)
+                } catch {
+                    throw fault(error)
+                }
+
                 if step.isEmpty {
-                    throw .UnexpectedEof
+                    throw fault(.UnexpectedEof)
                 }
 
                 try await transport.write(step)
@@ -520,7 +568,12 @@ final class Http1ServerConnection: ServerConnection {
             }
         }
 
-        try await HttpServer.finish(body)
+        do {
+            try await HttpServer.finish(body)
+        } catch {
+            throw fault(error)
+        }
+
         return !close
     }
 
@@ -538,11 +591,17 @@ final class Http1ServerConnection: ServerConnection {
             buffer[8] = 13
             buffer[9] = 10
             while true {
-                let got = try await body.read(into: &buffer[10..<10 + 65536])
+                var got = 0
+                do {
+                    got = try await body.read(into: &buffer[10..<10 + 65536])
+                } catch {
+                    throw fault(error)
+                }
+
                 if got == 0 {
                     // Closed before its end, it has no last chunk.
                     if body.isCut {
-                        throw .UnexpectedEof
+                        throw fault(.UnexpectedEof)
                     }
 
                     break
@@ -562,7 +621,14 @@ final class Http1ServerConnection: ServerConnection {
                 try await sender.send(buffer[start..<12 + got])
             }
 
-            try await sender.send(try Http1ServerConnection.lastChunk(body.trailers))
+            var last: U8[] = []
+            do {
+                last = try Http1ServerConnection.lastChunk(body.trailers)
+            } catch {
+                throw fault(error)
+            }
+
+            try await sender.send(last)
         } catch {
             failed = error
         }

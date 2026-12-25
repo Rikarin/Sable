@@ -130,7 +130,14 @@ public final class Authorizer: Sendable {
     /// requirements decided by their handlers of the resource's type.
     public fn check<R: Sendable>(_ principal: Principal, _ policy: Policy, resource: R) async throws -> AuthorizationResult {
         let entries = handlers.withLock { $0 }
-        return (try await Authorizer.decide(principal, policy, resource, entries)).result
+        return (try await Authorizer.decide(principal, policy, resource, entries, orNone: false)).result
+    }
+
+    // As `check` of the resource, the handlers that decide of none asked
+    // too: a request is a resource only to the handlers that read it.
+    package fn check<R: Sendable>(_ principal: Principal, _ policy: Policy, resource: R, orNone: Bool) async throws -> AuthorizationResult {
+        let entries = handlers.withLock { $0 }
+        return (try await Authorizer.decide(principal, policy, resource, entries, orNone: orNone)).result
     }
 
     /// Whether the current principal meets the policy for the resource.
@@ -176,12 +183,12 @@ public final class Authorizer: Sendable {
     }
 
     // A policy decided by the handlers, of the resource.
-    static async fn decide<R: Sendable>(_ principal: Principal, _ policy: Policy, _ resource: R, _ entries: HandlerEntry[]) throws -> PolicyVerdict {
+    static async fn decide<R: Sendable>(_ principal: Principal, _ policy: Policy, _ resource: R, _ entries: HandlerEntry[], orNone: Bool) throws -> PolicyVerdict {
         match policy {
             case .All(let policies) => {
                 var all = PolicyVerdict.met
                 for part in policies {
-                    all.join(try await Authorizer.decide(principal, part, resource, entries), isAll: true)
+                    all.join(try await Authorizer.decide(principal, part, resource, entries, orNone: orNone), isAll: true)
                 }
 
                 return all
@@ -189,7 +196,7 @@ public final class Authorizer: Sendable {
             case .AnyOf(let policies) => {
                 var any = PolicyVerdict.notMet(policies.isEmpty ? [Authorizer.denial(policy)] : [])
                 for part in policies {
-                    let verdict = try await Authorizer.decide(principal, part, resource, entries)
+                    let verdict = try await Authorizer.decide(principal, part, resource, entries, orNone: orNone)
                     if verdict.outcome == .Met {
                         return verdict
                     }
@@ -199,8 +206,8 @@ public final class Authorizer: Sendable {
 
                 return any
             }
-            case .Not(let inner)        => return (try await Authorizer.decide(principal, inner, resource, entries)).negated(Authorizer.denial(policy))
-            case .Requirement(let name) => return try await Authorizer.requirement(principal, name, resource, entries)
+            case .Not(let inner)        => return (try await Authorizer.decide(principal, inner, resource, entries, orNone: orNone)).negated(Authorizer.denial(policy))
+            case .Requirement(let name) => return try await Authorizer.requirement(principal, name, resource, entries, orNone: orNone)
             default                     => return Authorizer.local(principal, policy)
         }
     }
@@ -208,7 +215,7 @@ public final class Authorizer: Sendable {
     // A named requirement, decided by its handlers of the resource's type:
     // met if one allows and none denies, not met if one denies, and
     // undecided if none does either.
-    static async fn requirement<R: Sendable>(_ principal: Principal, _ name: String, _ resource: R, _ entries: HandlerEntry[]) throws -> PolicyVerdict {
+    static async fn requirement<R: Sendable>(_ principal: Principal, _ name: String, _ resource: R, _ entries: HandlerEntry[], orNone: Bool) throws -> PolicyVerdict {
         var allowed = false
         var asked = false
         var reasons: String[] = []
@@ -217,7 +224,12 @@ public final class Authorizer: Sendable {
                 continue
             }
 
-            guard let decision = try await entry.decide(principal, resource) else {
+            var decided = try await entry.decide(principal, resource)
+            if decided == none && orNone {
+                decided = try await entry.decide(principal, ())
+            }
+
+            guard let decision = decided else {
                 continue
             }
 

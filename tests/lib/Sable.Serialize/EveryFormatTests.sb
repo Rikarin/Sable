@@ -332,9 +332,9 @@ fn anArrayOrAMapHoldsWhatItWasSaidTo() {
     (3.0, "3"),
     (-1.5, "-1.5"),
     (1e21, "1e+21"),
-    (F64.nan, "null"),
-    (F64.infinity, "null"),
-    (-F64.infinity, "null"),
+    (F64.nan, "nan"),
+    (F64.infinity, "inf"),
+    (-F64.infinity, "-inf"),
 ])
 fn aNumberIsTheShortestTextOfIt(_ value: F64, _ text: String) {
     expect(formatNumber(value) == text, formatNumber(value))
@@ -634,7 +634,7 @@ fn aLargeNumberOfADocumentKeepsItsDigits() throws {
     for digits in ["12345678901234567890123", "-0.12345678901234567890123", "1e+400"] {
         let value = try Json.decode(JsonValue.self, from: digits)
         assertEqual(try Yaml.encode(value), digits + "\n")
-        assertEqual(try Csv.encode([[value]]), digits + "\r\n")
+        assertEqual(try Csv.encode([[value]], dialect: CsvDialect(hasHeader: false)), digits + "\r\n")
         assertEqual(render(try Yaml.decode(JsonValue.self, from: digits)), digits)
         assertEqual(render(try Cbor.decode(JsonValue.self, from: try Cbor.encode(value))), digits)
         assertEqual(try Json.encode(try Yaml.decode(YamlNode.self, from: digits)), digits)
@@ -824,4 +824,124 @@ fn aFieldIsFoundAfterOneOfAMapInIt() throws {
         assertEqual(try root.field("x").field("a").decodeInt(), 2)
         assertEqual(try root.field("a").decodeInt(), 3)
     }
+}
+
+/// JSON has no such number, nor has a Decimal: neither is made of the word.
+@test(arguments: [(F64.infinity, "inf"), (-F64.infinity, "-inf"), (F64.nan, "nan")])
+fn whatIsNotFiniteIsNoNumbersDigits(_ value: F64, _ word: String) throws {
+    try expectNotFinite(try CborDecoder.parse(try Cbor.encode(value)), word)
+    try expectNotFinite(try MessagePackDecoder.parse(try MessagePack.encode(value)), word)
+    try expectNotFinite(try TomlDecoder.parse("v = \(word)").field("v"), word)
+    try expectNotFinite(try YamlDecoder.parse(try Yaml.encode(value)), word)
+    assertEqual(render(number(value)), "null")
+}
+
+fn expectNotFinite<D: Decoder>(_ decoder: D, _ word: String) throws {
+    let path = decoder.path
+    assertEqual(try decoder.decodeNumberText(), word)
+    expectThrows(SerializeError.InvalidValue(path: path, reason: "JSON has no \(word)")) { _ = try JsonValue.decode(from: decoder) }
+    expectThrows(SerializeError.InvalidValue(path: path, reason: "\(word) is not a Decimal")) { _ = try Decimal.decode(from: decoder) }
+}
+
+/// An integer a format's value has no integer for is not the float near it:
+/// it is refused, or in CBOR a bignum. A float is one still.
+@test
+fn aFormatsValueRoundsNoInteger() throws {
+    for digits in ["18446744073709551615", "9223372036854775808", "36893488147419103233", "-9223372036854775809"] {
+        let text = "{\"id\":\(digits)}"
+        expectThrows(SerializeError.InvalidValue(path: "$.id", reason: "TOML has no integer as large as \(digits)")) {
+            _ = try Json.decode(TomlValue.self, from: text)
+        }
+        expectThrows(SerializeError.InvalidValue(path: "$.id", reason: "TOML has no integer as large as \(digits)")) {
+            _ = try Cbor.decode(TomlValue.self, from: try Cbor.encode(try parse(text)))
+        }
+        let value = try Json.decode(CborValue.self, from: text)
+        assertEqual(try Json.encode(value), text)
+        assertEqual(try Cbor.encode(value), try Cbor.encode(try parse(text)))
+    }
+
+    assertEqual(try Json.encode(try Json.decode(MessagePackValue.self, from: "[18446744073709551615]")), "[18446744073709551615]")
+    for digits in ["18446744073709551617", "-9223372036854775809"] {
+        expectThrows(SerializeError.InvalidValue(path: "$", reason: "MessagePack has no integer as large as \(digits)")) {
+            _ = try Json.decode(MessagePackValue.self, from: digits)
+        }
+    }
+
+    for (text, value) in [("1.5", 1.5), ("1e3", 1000.0), ("1e300", 1e300), ("36893488147419103232.5", 36893488147419103232.0)] {
+        assertEqual(try Json.decode(TomlValue.self, from: text), .Float(value: value))
+        assertEqual(try Json.decode(CborValue.self, from: text), .Float(value: value))
+        assertEqual(try Json.decode(MessagePackValue.self, from: text), .Float(value: value))
+        assertEqual(try Cbor.decode(TomlValue.self, from: try Cbor.encode(value)), .Float(value: value))
+    }
+
+    assertEqual(try Cbor.decode(TomlValue.self, from: try Cbor.encode(1e19)), .Float(value: 1e19))
+    assertEqual(try Cbor.decode(TomlValue.self, from: try Cbor.encode(F64.infinity)), .Float(value: .infinity))
+}
+
+/// A struct that keeps the keys it does not know as a value of a format.
+@derive(Serializable)
+struct Keeping<T: Serializable> {
+    var name: String
+
+    @serialize(flatten)
+    var rest: T
+}
+
+/// Another around it, whose own key it does not hold either.
+@derive(Serializable)
+struct Around<T: Serializable> {
+    var id: Int
+
+    @serialize(flatten)
+    var inner: Keeping<T>
+}
+
+@test
+fn aFlattenedValueOfAFormatHoldsOnlyWhatIsLeft() throws {
+    let all = #"{"id":1,"name":"n","x":"1","deep":{"name":"m"}}"#
+    let wanted = #"{"x":"1","deep":{"name":"m"}}"#
+    let tree = try parse(all)
+
+    let json = try Json.decode(Around<JsonValue>.self, from: all)
+    assertEqual(render(json.inner.rest), wanted)
+    assertEqual(try Json.encode(json), all)
+
+    let yaml = try Yaml.decode(Around<YamlNode>.self, from: try Yaml.encode(tree))
+    assertEqual(try Json.encode(yaml.inner.rest), wanted)
+    assertEqual(render(try Yaml.decode(JsonValue.self, from: try Yaml.encode(yaml))), all)
+
+    let toml = try Toml.decode(Around<TomlValue>.self, from: try Toml.encode(tree))
+    assertEqual(try Json.encode(toml.inner.rest), wanted)
+    assertEqual(render(try Toml.decode(JsonValue.self, from: try Toml.encode(toml))), all)
+
+    let cbor = try Cbor.decode(Around<CborValue>.self, from: try Cbor.encode(tree))
+    assertEqual(try Json.encode(cbor.inner.rest), wanted)
+    assertEqual(render(try Cbor.decode(JsonValue.self, from: try Cbor.encode(cbor))), all)
+
+    let pack = try MessagePack.decode(Around<MessagePackValue>.self, from: try MessagePack.encode(tree))
+    assertEqual(try Json.encode(pack.inner.rest), wanted)
+    assertEqual(render(try MessagePack.decode(JsonValue.self, from: try MessagePack.encode(pack))), all)
+
+    // Every key counts as read, of a field or of the rest.
+    _ = try Toml.decode(Around<TomlValue>.self, from: try Toml.encode(tree), rejectUnknownMembers: true)
+}
+
+// A key that no name is stays, and a tag, which is the whole map's, does not.
+@test
+fn theRestOfABinaryMapKeepsItsOtherKeys() throws {
+    let entries = [
+        CborEntry(key: .Text(value: "name"), value: .Text(value: "n")), CborEntry(key: .Null, value: .Bool(value: true)),
+        CborEntry(key: .Unsigned(value: 7), value: .Null),
+    ]
+    let bytes = try CborValue.Tagged(tag: 55799, value: .Map(entries: entries)).bytes()
+    let read = try Cbor.decode(Keeping<CborValue>.self, from: bytes)
+    expect(read.rest == .Map(entries: [entries[1], entries[2]]))
+    expect(try Cbor.decode(CborValue.self, from: try Cbor.encode(read)) == .Map(entries: entries))
+
+    let packed = [
+        MessagePackEntry(key: .Null, value: .Bool(value: true)), MessagePackEntry(key: .Text(value: "name"), value: .Text(value: "n")),
+        MessagePackEntry(key: .Integer(value: -7), value: .Null),
+    ]
+    let unpacked = try MessagePack.decode(Keeping<MessagePackValue>.self, from: try MessagePackValue.Map(entries: packed).bytes())
+    expect(unpacked.rest == .Map(entries: [packed[0], packed[2]]))
 }

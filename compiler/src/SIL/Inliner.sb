@@ -212,7 +212,8 @@ public final class Inliner: SilPass {
     /// when it calls itself, which no inliner can. Otherwise the callee's
     /// cost decides.
     static fn inlinable(_ callee: SilFunction, _ caller: SilFunction, _ call: SilInstruction, _ references: Dictionary<String, Int>?, _ known: KnownCallees, _ loops: LoopBlocks) -> Bool {
-        if callee === caller || callee.inline == .Never || callee.vectorised || callee.blocks.isEmpty || callee.isUnspecialised && !Inliner.concreteWitness(callee) {
+        if callee === caller || callee.inline == .Never || callee.vectorised || callee.blocks.isEmpty || callee.isUnspecialised && !Inliner.concreteWitness(callee)
+            || Inliner.reachesOwnGlobal(callee, caller) {
             return false
         }
 
@@ -254,6 +255,23 @@ public final class Inliner: SilPass {
         return Inliner.hotCost(callee, budget, Inliner.calledOnlyCold(callee, call) != none) <= budget && facts.mayLoop
     }
 
+    /// Whether the caller is the initialiser of a global set up on first use,
+    /// and the callee reaches that global. Reached so, it needs itself, which
+    /// traps; in the initialiser's own code nothing tests for it, as there the
+    /// global is what is being set (FunctionEmitter.setsUp), and its memory
+    /// would be read as it is before (#2129).
+    static fn reachesOwnGlobal(_ callee: SilFunction, _ caller: SilFunction) -> Bool {
+        guard caller.name.hasPrefix(SilGen.globalInitPrefix) else {
+            return false
+        }
+
+        return callee.blocks.contains(where: { block in
+            block.instructions.contains(where: { instruction in
+                (instruction as? GlobalAddrInst).map({ SilGen.globalInitPrefix + $0.global == caller.name }) ?? false
+            })
+        })
+    }
+
     /// Whether to inline a call an '@immortal' global's initialiser makes for
     /// the value it stores in the global (immortalValues), whatever the
     /// callee's size: the initialiser runs once, and the objects the callee
@@ -261,7 +279,7 @@ public final class Inliner: SilPass {
     /// (StaticObjects, #761). Not a callee that calls itself, never comes
     /// back or loops, which makes no object once.
     static fn inlinableOnce(_ callee: SilFunction, _ caller: SilFunction) -> Bool {
-        if callee === caller || callee.inline == .Never || callee.vectorised || callee.blocks.isEmpty || callee.isUnspecialised {
+        if callee === caller || callee.inline == .Never || callee.vectorised || callee.blocks.isEmpty || callee.isUnspecialised || Inliner.reachesOwnGlobal(callee, caller) {
             return false
         }
 

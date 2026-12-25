@@ -225,6 +225,10 @@ final class Http1ClientConnection {
     var pool: ConnectionPool? = none
     var key: String = ""
 
+    /// How often the pool had been closed when it was made: it is kept no
+    /// longer once the pool is closed again.
+    var closings: Int = 0
+
     init(_ transport: Transport) {
         self.transport = transport
         reader = Http1Reader(transport)
@@ -245,73 +249,56 @@ final class Http1ClientConnection {
     }
 }
 
-/// Requests that wait to look again at something, each by a oneshot of
-/// its own.
+/// Requests that wait for their turn, which comes in the order they did.
+/// Each is found by its number, so that one that gives up is taken out
+/// without going over the others.
 struct WaitingRequests {
-    var all: Oneshot<Bool>[] = []
+    var waiting: Dictionary<Int, Oneshot<Bool>> = Dictionary()
 
-    /// Every one woken.
-    mutating fn wake() {
-        for waiter in all {
-            waiter.send(true)
-        }
+    /// No request before this number waits any longer.
+    var first: Int = 0
+    var next: Int = 0
 
-        all = []
+    /// One more, the last: its number, and what tells it of its turn.
+    mutating fn add() -> (Int, Oneshot<Bool>) {
+        let number = next
+        let turn = Oneshot<Bool>()
+        next += 1
+        waiting[number] = turn
+        return (number, turn)
     }
 
-    /// One that waits no longer, forgotten.
-    mutating fn forget(_ waiter: Oneshot<Bool>) {
-        all.removeAll(where: { $0 === waiter })
+    /// The one that has waited longest told of its turn: its number; none
+    /// where none waits.
+    mutating fn wakeFirst() -> Int? {
+        while first < next {
+            let number = first
+            first += 1
+            if let turn = waiting.remove(number) {
+                turn.send(true)
+                return number
+            }
+        }
+
+        return none
+    }
+
+    /// The request waits no longer: false where its turn had come.
+    mutating fn remove(_ number: Int) -> Bool {
+        return waiting.remove(number) != none
     }
 }
 
-/// What lets one request at a time make a connection to an origin that
-/// they may share: those that come meanwhile wait until it is made, or
-/// until they are cancelled.
-@immutable
-final class OpeningGate {
-    /// Whether a request is in, and those that wait for it.
-    let state: Mutex<(Bool, WaitingRequests)> = Mutex((false, WaitingRequests()))
+/// What an origin has for a request that wants an HTTP/1.1 connection.
+union Http1Claim {
+    /// One that was idle, the request's from now on.
+    Kept(Http1ClientConnection)
 
-    /// In, once no other is; `Cancelled` if the task is before that.
-    fn enter() async throws(HttpError) {
-        while true {
-            let taken = state.withLock { all in
-                let was = all.0
-                all.0 = true
-                return !was
-            }
+    /// Room for a new one, reserved.
+    Room
 
-            if taken {
-                return
-            }
-
-            let waiter = Oneshot<Bool>()
-            let waits = state.withLock { all in
-                if all.0 {
-                    all.1.all.append(waiter)
-                }
-
-                return all.0
-            }
-
-            if waits {
-                _ = await waiter.receive()
-                if Task.isCancelled {
-                    state.withLock { $0.1.forget(waiter) }
-                    throw .Cancelled
-                }
-            }
-        }
-    }
-
-    /// Out: those that wait look again.
-    fn leave() {
-        state.withLock { all in
-            all.0 = false
-            all.1.wake()
-        }
-    }
+    /// Neither: the request waits, by this number, for its turn.
+    Wait(Int, Oneshot<Bool>)
 }
 
 /// The connections of an origin kept for another request.
@@ -319,9 +306,6 @@ struct OriginConnections {
     var idle: Http1ClientConnection[] = []
     var http2: Http2ClientConnection? = none
     var http3: Http3ClientConnection? = none
-
-    /// The port the origin's Alt-Svc offered HTTP/3 on, at its own host.
-    var http3Port: Int? = none
 
     /// Whether the origin answered in HTTP/1.1 when HTTP/2 was offered, so
     /// that the next connection is not raced for HTTP/2.
@@ -336,29 +320,82 @@ struct OriginConnections {
     var http1Count: Int = 0
 
     /// Requests waiting for an HTTP/1.1 connection, the origin having as
-    /// many as it may.
+    /// many as it may and none idle.
     var waiting: WaitingRequests = WaitingRequests()
+
+    /// The connections given back to requests that waited, by their numbers,
+    /// until each has taken its own: one told of its turn and not here has
+    /// room for a new one.
+    var handed: Dictionary<Int, Http1ClientConnection> = Dictionary()
+
+    /// Room for a connection given up: the first that waits has it.
+    mutating fn giveUpRoom() {
+        if waiting.wakeFirst() == none {
+            http1Count -= 1
+        }
+    }
+
+    /// Whether it has no connection, and nobody waits for one.
+    var isVacant: Bool => http1Count == 0 && http2 == none && http3 == none && waiting.waiting.isEmpty
+}
+
+/// What an origin's Alt-Svc said of HTTP/3, and what came of it.
+struct Http3Offer {
+    /// The port it is offered on, at the origin's own host, and until when.
+    var port: Int? = none
+    var until: Duration = .zero
+
+    /// Until when it is not tried, having failed; zero where it did not.
+    var blockedUntil: Duration = .zero
+}
+
+/// The most origins whose offers of HTTP/3 are remembered.
+let http3MostOffers: Int = 256
+
+/// How long an offer of HTTP/3 that did not work is let be, whatever the
+/// origin says meanwhile: as long as .NET does.
+let http3BlockedFor: Duration = .minutes(10)
+
+/// What the tasks that use a pool share.
+struct PoolState {
+    var origins: Dictionary<String, OriginConnections> = Dictionary()
+
+    /// The offers of HTTP/3, by origin: they outlive its connections.
+    var offers: Dictionary<String, Http3Offer> = Dictionary()
+
+    /// How often every connection kept was closed.
+    var closings: Int = 0
+
+    /// What closes the connections idle for too long, while there are any.
+    var sweeper: Task<()>? = none
+
+    /// Whether the pool's handler is gone, and nothing is kept any more.
+    var isOver: Bool = false
 }
 
 /// The connections a handler keeps, by origin: HTTP/1.1 ones idle between
 /// requests, and an HTTP/2 one and an HTTP/3 one shared by them all.
 @immutable
 final class ConnectionPool {
-    let origins: Mutex<Dictionary<String, OriginConnections>> = Mutex(Dictionary())
+    let state: Mutex<PoolState> = Mutex(PoolState())
 
-    /// A gate of each origin, for making a connection that may be HTTP/2,
-    /// so that requests that come meanwhile share it.
-    let opening: Mutex<Dictionary<String, OpeningGate>> = Mutex(Dictionary())
+    /// The origins one request is making a connection to that others may
+    /// share, and those that came meanwhile, who wait for it.
+    let opening: Mutex<Dictionary<String, WaitingRequests>> = Mutex(Dictionary())
     let idleTimeout: Duration
     let lifetime: Duration?
     let maxPerOrigin: Int
     let now: @Sendable () -> Duration
+    let sleep: @Sendable async (Duration) throws -> ()
 
-    init(idleTimeout: Duration, lifetime: Duration? = none, maxPerOrigin: Int = Int.max, now: @escaping @Sendable () -> Duration) {
+    init(
+        idleTimeout: Duration, lifetime: Duration?, maxPerOrigin: Int, now: @escaping @Sendable () -> Duration, sleep: @escaping @Sendable async (Duration) throws -> ()
+    ) {
         self.idleTimeout = idleTimeout
         self.lifetime = lifetime
         self.maxPerOrigin = maxPerOrigin
         self.now = now
+        self.sleep = sleep
     }
 
     /// Whether a connection made then has lived its lifetime by now.
@@ -370,107 +407,315 @@ final class ConnectionPool {
         return false
     }
 
-    /// An idle HTTP/1.1 connection to the origin, the most recently used;
-    /// those idle too long, past their lifetime, or on which the server
-    /// closed or sent something meanwhile, are closed.
-    fn takeIdle(_ key: String) -> Http1ClientConnection? {
-        let at = now()
-        while true {
-            let last = origins.withLock { (all: inout Dictionary<String, OriginConnections>) -> Http1ClientConnection? in
-                guard var entry = all[key], !entry.idle.isEmpty else {
-                    return none
+    /// How long a connection may be kept that has been idle since then and was
+    /// made then: nothing or less once it is to be closed.
+    fn timeLeft(idleSince: Duration, openedAt: Duration, _ at: Duration) -> Duration {
+        let idle = idleTimeout - (at - idleSince)
+        guard let most = lifetime else {
+            return idle
+        }
+
+        let life = most - (at - openedAt)
+        return life < idle ? life : idle
+    }
+
+    /// Has the connections idle for too long closed from now on, by a task
+    /// that goes on while any is kept. Called as one is.
+    fn startSweeping(_ all: inout PoolState) {
+        if all.isOver || all.sweeper != none {
+            return
+        }
+
+        let pool = self
+        all.sweeper = Task.detached {
+            var wait = pool.timeLeft(idleSince: .zero, openedAt: .zero, .zero)
+            while (try? await pool.sleep(wait)) != none {
+                guard let next = pool.sweep() else {
+                    return
                 }
 
-                let taken = entry.idle.removeLast()
-                all[key] = entry
-                // Taken out: the caller's until it gives it back.
-                return unsafe { taken }
+                wait = next
             }
+        }
+    }
 
-            guard let candidate = last else {
+    /// The connections closed that have been idle for too long or outlived
+    /// their lifetime, and the origins forgotten that have none left: how
+    /// long until this is to be done again, none where nothing is left.
+    /// Those due soon after others wait for the next time, so that many
+    /// origins are not gone over for each connection.
+    fn sweep() -> Duration? {
+        let at = now()
+        return state.withLock { all in
+            // Another's to do, if anyone's: every connection was closed.
+            if Task.isCancelled {
                 return none
             }
 
-            if at - candidate.idleSince < idleTimeout && !hasOutlived(candidate.openedAt, at) && candidate.isSound {
-                return candidate
+            var next = idleTimeout
+            var keys: String[] = []
+            for (key, _) in all.origins {
+                keys.append(key)
             }
 
-            candidate.close()
-        }
-    }
-
-    /// Room reserved for a new HTTP/1.1 connection to the origin, if it has
-    /// fewer than it may: none. Else what wakes the request when one is
-    /// given back or closed, or one already woken where one is idle.
-    fn reserve(_ key: String) -> Oneshot<Bool>? {
-        return origins.withLock { all in
-            var entry = all[key] ?? OriginConnections()
-            var waiter: Oneshot<Bool>? = none
-            if entry.http1Count < maxPerOrigin {
-                entry.http1Count += 1
-            } else {
-                let woken = Oneshot<Bool>()
-                if entry.idle.isEmpty {
-                    entry.waiting.all.append(woken)
-                } else {
-                    _ = woken.send(true)
+            for key in keys {
+                var isVacant = false
+                all.origins.modify(key) { entry in
+                    let least = sweep(&entry, at)
+                    next = least < next ? least : next
+                    isVacant = entry.isVacant
                 }
 
-                waiter = woken
+                if isVacant {
+                    all.origins.remove(key)
+                }
             }
 
-            all[key] = entry
-            return waiter
+            if all.origins.isEmpty {
+                all.sweeper = none
+                return none
+            }
+
+            let least = idleTimeout / 8 < .milliseconds(100) ? .milliseconds(100) : idleTimeout / 8
+            return next < least ? least : next
         }
     }
 
-    /// Waits for what `reserve` gave to be woken; `Cancelled` if the task is,
-    /// and it is waited for no more.
-    fn wait(_ key: String, for waiter: Oneshot<Bool>) async throws(HttpError) {
-        _ = await waiter.receive()
-        if Task.isCancelled {
-            _ = origins.withLock { all in
-                all.modify(key) { $0.waiting.forget(waiter) }
+    /// The origin's connections closed that are due: how long until the next
+    /// is, or may be.
+    fn sweep(_ entry: inout OriginConnections, _ at: Duration) -> Duration {
+        var next = idleTimeout
+        var kept: Http1ClientConnection[] = []
+        for connection in entry.idle {
+            let left = timeLeft(idleSince: connection.idleSince, openedAt: connection.openedAt, at)
+            if left <= .zero {
+                // Its place given up here: closing it takes no lock. None
+                // waits for it, as one is idle.
+                connection.pool = none
+                connection.close()
+                entry.http1Count -= 1
+            } else {
+                kept.append(connection)
+                next = left < next ? left : next
+            }
+        }
+
+        if kept.count < entry.idle.count {
+            entry.idle = kept
+        }
+
+        if let shared = entry.http2 {
+            if !shared.isUsable || hasOutlived(entry.http2OpenedAt, at) {
+                shared.retire()
+                entry.http2 = none
+            } else if let left = shared.closeIfIdle(for: idleTimeout) {
+                next = left < next ? left : next
+            } else {
+                entry.http2 = none
+            }
+        }
+
+        if let shared = entry.http3 {
+            if !shared.isUsable || hasOutlived(entry.http3OpenedAt, at) {
+                shared.retire()
+                entry.http3 = none
+            } else if let left = shared.closeIfIdle(for: idleTimeout) {
+                next = left < next ? left : next
+            } else {
+                entry.http3 = none
+            }
+        }
+
+        return next
+    }
+
+    /// Whether a connection that was idle may take a request: not for too
+    /// long, nor past its lifetime, and the server neither closed it nor
+    /// sent something meanwhile.
+    fn isFit(_ connection: Http1ClientConnection, _ at: Duration) -> Bool {
+        return at - connection.idleSince < idleTimeout && !hasOutlived(connection.openedAt, at) && connection.isSound
+    }
+
+    /// The idle HTTP/1.1 connection to the origin used last, for a request at
+    /// this time; those no longer fit are closed.
+    fn takeIdle(_ key: String, _ at: Duration) -> Http1ClientConnection? {
+        while true {
+            let last = state.withLock { all in
+                var last: Http1ClientConnection? = none
+                all.origins.modify(key) { entry in
+                    if !entry.idle.isEmpty {
+                        last = entry.idle.removeLast()
+                    }
+                }
+
+                // Taken out: the caller's until it gives it back.
+                return unsafe { last }
+            }
+
+            guard let connection = last else {
+                return none
+            }
+
+            if isFit(connection, at) {
+                return connection
+            }
+
+            connection.close()
+        }
+    }
+
+    /// An HTTP/1.1 connection to the origin for a request: the idle one used
+    /// last, those no longer fit closed; or room for a new one, if it has
+    /// fewer than it may; or a place among those that `wait`. None waits
+    /// while one is idle or there is room, so none is passed over.
+    fn claim(_ key: String, _ at: Duration) -> Http1Claim {
+        while true {
+            let claim = state.withLock { all in
+                var claim = Http1Claim.Room
+                all.origins.modify(key, default: OriginConnections()) { entry in
+                    if !entry.idle.isEmpty {
+                        claim = .Kept(entry.idle.removeLast())
+                    } else if entry.http1Count < maxPerOrigin {
+                        entry.http1Count += 1
+                    } else {
+                        let (number, turn) = entry.waiting.add()
+                        claim = .Wait(number, turn)
+                    }
+                }
+
+                // Taken out: the caller's until it gives it back.
+                return unsafe { claim }
+            }
+
+            if case .Kept(let connection) = claim, !isFit(connection, at) {
+                connection.close()
+                continue
+            }
+
+            return claim
+        }
+    }
+
+    /// Waits for the turn that `claim` gave: the connection another request
+    /// gave back, or none for room for a new one, reserved. `Cancelled` if
+    /// the task is, and what it was given meanwhile goes to the next.
+    fn wait(_ key: String, _ number: Int, for turn: Oneshot<Bool>) async throws(HttpError) -> Http1ClientConnection? {
+        _ = await turn.receive()
+        let isCancelled = Task.isCancelled
+        let (hadTurn, given, isOfNow) = state.withLock { all in
+            var hadTurn = true
+            var given: Http1ClientConnection? = none
+            all.origins.modify(key) { entry in
+                hadTurn = !entry.waiting.remove(number)
+                given = entry.handed.remove(number)
+            }
+
+            let isOfNow = given?.closings == all.closings
+            return unsafe { (hadTurn, given, isOfNow) }
+        }
+
+        if isCancelled {
+            if let connection = given {
+                giveBack(key, connection)
+            } else if hadTurn {
+                release(key)
             }
 
             throw .Cancelled
         }
+
+        guard let connection = given else {
+            return none
+        }
+
+        if isOfNow && isFit(connection, now()) {
+            return connection
+        }
+
+        // Its room is this request's.
+        connection.pool = none
+        connection.close()
+        return none
     }
 
     /// The connection made in the room reserved counted against the
     /// origin: closing it gives the room up.
     fn count(_ key: String, _ connection: Http1ClientConnection) {
         connection.openedAt = now()
+        connection.closings = state.withLock { $0.closings }
         connection.key = key
         connection.pool = self
     }
 
-    /// Room reserved, or a connection's, given up, and the origin's waiters
-    /// woken.
+    /// Room reserved, or a connection's, given up, to the request that has
+    /// waited longest for one.
     fn release(_ key: String) {
-        origins.withLock { all in
-            all.modify(key, default: OriginConnections()) { entry in
-                entry.http1Count -= 1
-                entry.waiting.wake()
+        state.withLock { all in
+            var isVacant = false
+            var isKnown = false
+            all.origins.modify(key) { entry in
+                entry.giveUpRoom()
+                isVacant = entry.isVacant
+                isKnown = entry.noHttp2
+            }
+
+            if isVacant && !isKnown {
+                all.origins.remove(key)
+            } else if isVacant {
+                // What it said is forgotten with the next sweep.
+                startSweeping(&all)
             }
         }
     }
 
-    /// The gate a connection to the origin is made behind.
-    fn openingGate(_ key: String) -> OpeningGate {
-        return opening.withLock { all in
-            if let gate = all[key] {
-                return gate
+    /// Lets one request at a time make a connection to the origin that others
+    /// may share: those that come meanwhile wait until it does `leaveOpening`,
+    /// and are let in one by one. `Cancelled` if the task is before that.
+    fn enterOpening(_ key: String) async throws(HttpError) {
+        let place = opening.withLock { all in
+            var place: (Int, Oneshot<Bool>)? = none
+            if !all.modify(key, { place = $0.add() }) {
+                all[key] = WaitingRequests()
             }
 
-            let gate = OpeningGate()
-            all[key] = gate
-            return gate
+            return place
+        }
+
+        guard let (number, turn) = place else {
+            return
+        }
+
+        _ = await turn.receive()
+        if Task.isCancelled {
+            let waited = opening.withLock { all in
+                var waited = false
+                all.modify(key) { waited = $0.remove(number) }
+                return waited
+            }
+
+            // Let in meanwhile: the next is, in its place.
+            if !waited {
+                leaveOpening(key)
+            }
+
+            throw .Cancelled
         }
     }
 
-    /// The connection kept for another request to the origin, unless it
-    /// has lived its lifetime, when it is closed.
+    /// Out: the one that has waited longest is let in.
+    fn leaveOpening(_ key: String) {
+        opening.withLock { all in
+            var next: Int? = none
+            all.modify(key) { next = $0.wakeFirst() }
+            if next == none {
+                all.remove(key)
+            }
+        }
+    }
+
+    /// The connection given to the request that has waited longest for one, or
+    /// kept for another; closed where it has lived its lifetime, or the pool
+    /// was closed since it was made.
     fn giveBack(_ key: String, _ connection: Http1ClientConnection) {
         let at = now()
         if hasOutlived(connection.openedAt, at) {
@@ -479,20 +724,33 @@ final class ConnectionPool {
         }
 
         connection.idleSince = at
-        origins.withLock { all in
-            // Given back: its last request has ended.
-            all[key, default: OriginConnections()].idle.append(unsafe { connection })
-            // Only an origin of limited connections is waited for.
-            if maxPerOrigin != .max {
-                all[key]!.waiting.wake()
+        let kept = state.withLock { all in
+            if connection.closings != all.closings {
+                return false
             }
+
+            all.origins.modify(key, default: OriginConnections()) { entry in
+                // Given back: its last request has ended.
+                if let number = entry.waiting.wakeFirst() {
+                    entry.handed[number] = unsafe { connection }
+                } else {
+                    entry.idle.append(unsafe { connection })
+                }
+            }
+
+            startSweeping(&all)
+            return true
+        }
+
+        if !kept {
+            connection.close()
         }
     }
 
     /// How many HTTP/1.1 connections are idle, of every origin.
-    var idleCount: Int => origins.withLock { all in
+    var idleCount: Int => state.withLock { all in
         var count = 0
-        for (_, entry) in all {
+        for (_, entry) in all.origins {
             count += entry.idle.count
         }
 
@@ -504,8 +762,8 @@ final class ConnectionPool {
     /// to close once its streams end.
     fn http2(_ key: String) -> Http2ClientConnection? {
         let at = now()
-        let (found, retired) = origins.withLock { (all: inout Dictionary<String, OriginConnections>) -> (Http2ClientConnection?, Http2ClientConnection?) in
-            guard var entry = all[key] else {
+        let (found, retired) = state.withLock { (all: inout PoolState) -> (Http2ClientConnection?, Http2ClientConnection?) in
+            guard var entry = all.origins[key] else {
                 return (none, none)
             }
 
@@ -514,7 +772,7 @@ final class ConnectionPool {
             if let connection = entry.http2 {
                 if hasOutlived(entry.http2OpenedAt, at) {
                     entry.http2 = none
-                    all[key] = entry
+                    all.origins[key] = entry
                     return unsafe { (none, connection) }
                 }
 
@@ -533,8 +791,8 @@ final class ConnectionPool {
     /// The origin's HTTP/2 connection: the one given, unless another came
     /// first, which is kept and the one given closed.
     fn adoptHttp2(_ key: String, _ connection: Http2ClientConnection) -> Http2ClientConnection {
-        let kept = origins.withLock { all in
-            var entry = all[key] ?? OriginConnections()
+        let kept = state.withLock { all in
+            var entry = all.origins[key] ?? OriginConnections()
             if let other = entry.http2 {
                 if other.isUsable {
                     return unsafe { other }
@@ -544,7 +802,8 @@ final class ConnectionPool {
             // For many requests at once, as `http2` says.
             entry.http2 = unsafe { connection }
             entry.http2OpenedAt = now()
-            all[key] = entry
+            all.origins[key] = entry
+            startSweeping(&all)
             return connection
         }
 
@@ -560,15 +819,15 @@ final class ConnectionPool {
     /// and closes once its requests end.
     fn http3(_ key: String) -> Http3ClientConnection? {
         let at = now()
-        let (found, retired) = origins.withLock { (all: inout Dictionary<String, OriginConnections>) -> (Http3ClientConnection?, Http3ClientConnection?) in
-            guard var entry = all[key] else {
+        let (found, retired) = state.withLock { (all: inout PoolState) -> (Http3ClientConnection?, Http3ClientConnection?) in
+            guard var entry = all.origins[key] else {
                 return (none, none)
             }
 
             if let connection = entry.http3 {
                 if hasOutlived(entry.http3OpenedAt, at) {
                     entry.http3 = none
-                    all[key] = entry
+                    all.origins[key] = entry
                     return (none, connection)
                 }
 
@@ -587,47 +846,123 @@ final class ConnectionPool {
     /// The origin's HTTP/3 connection from now on; one opened while the
     /// opening gate was held, so no other came first.
     fn adoptHttp3(_ key: String, _ connection: Http3ClientConnection) {
-        let replaced = origins.withLock { all in
+        let replaced = state.withLock { all in
             var old: Http3ClientConnection? = none
-            all.modify(key, default: OriginConnections()) { entry in
+            all.origins.modify(key, default: OriginConnections()) { entry in
                 old = entry.http3
                 entry.http3 = connection
                 entry.http3OpenedAt = now()
             }
 
+            startSweeping(&all)
             return old
         }
 
         replaced?.retire()
     }
 
-    /// What the origin's Alt-Svc said of HTTP/3: the port it is offered
-    /// on, or none where that was cleared.
-    fn noteHttp3(_ key: String, port: Int?) {
-        origins.withLock { all in all[key, default: OriginConnections()].http3Port = port }
+    /// What the origin's Alt-Svc said of HTTP/3: the port it is offered on
+    /// for so long, or none where it no longer is.
+    fn noteHttp3(_ key: String, port: Int?, for lifetime: Duration = .zero) {
+        let at = now()
+        state.withLock { all in
+            if port == none && all.offers[key] == none {
+                return
+            }
+
+            all.offers.modify(key, default: Http3Offer()) { offer in
+                offer.port = port
+                offer.until = at + lifetime
+            }
+
+            trimOffers(&all, at)
+        }
     }
 
-    /// The port the origin offered HTTP/3 on, if it did.
+    /// The offers that are over forgotten where there are too many, and, if
+    /// that is not enough, the one that is over first.
+    fn trimOffers(_ all: inout PoolState, _ at: Duration) {
+        if all.offers.count <= http3MostOffers {
+            return
+        }
+
+        var over: String[] = []
+        var next: (String, Duration)? = none
+        for (key, offer) in all.offers {
+            let end = offer.until < offer.blockedUntil ? offer.blockedUntil : offer.until
+            if end <= at {
+                over.append(key)
+            } else if next == none || end < next!.1 {
+                next = (key, end)
+            }
+        }
+
+        if over.isEmpty {
+            all.offers.remove(next!.0)
+        }
+
+        for key in over {
+            all.offers.remove(key)
+        }
+    }
+
+    /// The port the origin offers HTTP/3 on, if it does and it is not blocked.
     fn http3Port(_ key: String) -> Int? {
-        return origins.withLock { all in all[key]?.http3Port }
+        let at = now()
+        return state.withLock { all in
+            guard let offer = all.offers[key], at < offer.until && at >= offer.blockedUntil else {
+                return none
+            }
+
+            return offer.port
+        }
+    }
+
+    /// HTTP/3 to the origin not tried for a while, as it did not work.
+    fn blockHttp3(_ key: String) {
+        let at = now()
+        state.withLock { all in
+            all.offers.modify(key, default: Http3Offer()) { $0.blockedUntil = at + http3BlockedFor }
+            trimOffers(&all, at)
+        }
+    }
+
+    fn isHttp3Blocked(_ key: String) -> Bool {
+        let at = now()
+        return state.withLock { all in
+            guard let offer = all.offers[key] else {
+                return false
+            }
+
+            return at < offer.blockedUntil
+        }
     }
 
     fn markNoHttp2(_ key: String) {
-        origins.withLock { all in all[key, default: OriginConnections()].noHttp2 = true }
+        state.withLock { all in
+            all.origins[key, default: OriginConnections()].noHttp2 = true
+            startSweeping(&all)
+        }
     }
 
     fn knowsNoHttp2(_ key: String) -> Bool {
-        return origins.withLock { all in all[key]?.noHttp2 ?? false }
+        return state.withLock { all in all.origins[key]?.noHttp2 ?? false }
     }
 
     /// Every connection kept closed; those in use close as they end, and
     /// count against their origins until then. HTTP/2's and HTTP/3's, which
     /// requests share, close once those they have end, or at once, their
-    /// requests failing, where they are to be ended.
-    fn closeAll(ending: Bool = false) {
-        origins.withLock { all in
+    /// requests failing, where they are to be ended. Nothing is kept after,
+    /// where it is the pool's end.
+    fn closeAll(ending: Bool = false, isOver: Bool = false) {
+        state.withLock { all in
+            all.closings += 1
+            all.isOver = isOver
+            all.offers = Dictionary()
+            all.sweeper?.cancel()
+            all.sweeper = none
             var kept = Dictionary<String, OriginConnections>()
-            for (key, entry) in all {
+            for (key, entry) in all.origins {
                 for connection in entry.idle {
                     // Its place given up with the origin's count, so that
                     // closing it does not take the lock.
@@ -652,16 +987,16 @@ final class ConnectionPool {
                 }
 
                 let inUse = entry.http1Count - entry.idle.count
-                if inUse > 0 || !entry.waiting.all.isEmpty {
+                if inUse > 0 || !entry.waiting.waiting.isEmpty {
                     var left = OriginConnections()
                     left.http1Count = inUse
                     left.waiting = entry.waiting
-                    left.waiting.wake()
+                    left.handed = entry.handed
                     kept[key] = left
                 }
             }
 
-            all = kept
+            all.origins = kept
         }
     }
 }

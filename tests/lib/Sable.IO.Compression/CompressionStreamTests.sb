@@ -471,3 +471,108 @@ fn aZstdFrameThatSaysAnySizeIsAnErrorWhenReadAsynchronously() async throws {
 
     expect(said.contains("a frame shorter than it says"), said)
 }
+
+/// A reader of a hundred bytes a read whose third read throws, once.
+final class Hiccup: Reader {
+    let bytes: U8[]
+    var position: Int = 0
+    var reads: Int = 0
+
+    init(_ bytes: U8[]) {
+        self.bytes = bytes
+    }
+
+    fn read(into buffer: inout U8[:]) throws(IoError) -> Int {
+        reads += 1
+        if reads == 3 {
+            throw .TimedOut
+        }
+
+        let take = buffer.count < 100 ? buffer.count : 100
+        let end = position + take < bytes.count ? position + take : bytes.count
+        buffer[0..<end - position] = bytes[position..<end]
+        let got = end - position
+        position = end
+        return got
+    }
+}
+
+/// The same, asynchronous.
+final class AsyncHiccup: AsyncReader {
+    let inner: Hiccup
+
+    init(_ bytes: U8[]) {
+        inner = Hiccup(bytes)
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        throw .InvalidData(what: "read(upTo:)")
+    }
+
+    fn read(into buffer: inout U8[:]) async throws(IoError) -> Int {
+        return try inner.read(into: &buffer)
+    }
+}
+
+// What was read before a read threw is decoded once (#3717): every byte
+// comes, right, read by both kinds of reader, after the one error.
+fn readsOnAfterAnError<D: Decompressor>(_ name: String, _ decoder: D.Type, _ packed: U8[], _ bytes: U8[]) async {
+    require(packed.count > 300, "\(name): the third read is not reached")
+    var room = U8[](repeating: 0, count: 777)
+    var reader = DecompressingReader<D, Hiccup>(Hiccup(packed))
+    var got: U8[] = []
+    var errors: String[] = []
+    while errors.count < 3 {
+        do {
+            let n = try reader.read(into: &room[0...])
+            if n == 0 {
+                break
+            }
+
+            got.append(contentsOf: room[0..<n])
+        } catch {
+            errors.append("\(error:?)")
+        }
+    }
+
+    expect(got == bytes && errors == ["IoError.TimedOut"], "\(name): \(got.count) bytes, \(errors)")
+
+    let waiting = AsyncDecompressingReader<D, AsyncHiccup>(AsyncHiccup(packed))
+    got = []
+    errors = []
+    while errors.count < 3 {
+        do {
+            let n = try await waiting.read(into: &room[0...])
+            if n == 0 {
+                break
+            }
+
+            got.append(contentsOf: room[0..<n])
+        } catch {
+            errors.append("\(error:?)")
+        }
+    }
+
+    expect(got == bytes && errors == ["IoError.TimedOut"], "async \(name): \(got.count) bytes, \(errors)")
+}
+
+@test
+fn aReaderReadAgainAfterAnErrorGoesOnWhereItWas() async {
+    // Bytes that no format makes much shorter.
+    var bytes = sample(0, 2000)
+    for i in 0..<bytes.count {
+        bytes[i] = bytes[i] & 63
+    }
+
+    await readsOnAfterAnError("deflate, stored", DeflateDecoder.self, Deflate.compress(bytes, level: 0), bytes)
+    await readsOnAfterAnError("deflate", DeflateDecoder.self, Deflate.compress(bytes), bytes)
+    await readsOnAfterAnError("gzip", GzipDecoder.self, Gzip.compress(bytes), bytes)
+    await readsOnAfterAnError("zlib", ZlibDecoder.self, Zlib.compress(bytes), bytes)
+    await readsOnAfterAnError("brotli", BrotliDecoder.self, Brotli.compress(bytes), bytes)
+    await readsOnAfterAnError("zstd", ZstdDecoder.self, Zstd.compress(bytes), bytes)
+    await readsOnAfterAnError("lz4", Lz4Decoder.self, Lz4.compress(bytes), bytes)
+    await readsOnAfterAnError("snappy", SnappyDecoder.self, Snappy.compress(bytes, framed: true), bytes)
+    await readsOnAfterAnError("bzip2", Bzip2Decoder.self, Bzip2.compress(bytes), bytes)
+    await readsOnAfterAnError("lzma", LzmaDecoder.self, Lzma.compress(bytes), bytes)
+    await readsOnAfterAnError("xz", XzDecoder.self, Xz.compress(bytes), bytes)
+}

@@ -1,12 +1,15 @@
 module Sable.Web
 
+import Sable.Caching
 import Sable.Concurrency
+import Sable.Crypto
 import Sable.Crypto.DataProtection
 import Sable.Net
 import Sable.Net.Http
 import Sable.Security
 import Sable.Serialize
 import Sable.Serialize.Json
+import Sable.Text
 import Sable.Time
 import Sable.Validation
 import Sable.Web.Server
@@ -52,7 +55,83 @@ public struct CookieSchemeOptions: Sendable {
     public init() { }
 }
 
-/// What a sign-in's cookie holds, protected: the principal, when it was
+/// What a `SignInValidator` finds of a sign-in.
+///
+/// ```sable
+/// let gone = SignInValidation.Invalid(reason: "the user is disabled")
+/// assert(gone != .Valid)
+/// ```
+@derive(Equatable, Debug)
+public union SignInValidation: Sendable {
+    /// It is good as it is.
+    Valid
+
+    /// It goes on as this principal, with the `items`, `isPersistent` and
+    /// `allowsRenewal` of these properties. It is written again as one
+    /// issued now, so that a validator that asks by `issuedAt` whether to
+    /// look again does not at every request: for its whole span where it
+    /// may be renewed, else until it would have ended.
+    Replaced(principal: Principal, properties: AuthenticationProperties)
+
+    /// It ends: the request is nobody's, the cookie is removed and, where
+    /// the scheme has a store, every copy of it is of no more use. The
+    /// reason is `AuthenticateResult.Failure`'s; the client is not told it.
+    Invalid(reason: String)
+}
+
+/// What a `CookieScheme` asks of each request's sign-in before it takes it:
+/// whether the user is still there and may still sign in, whether they have
+/// changed their password since. ASP.NET Core's `OnValidatePrincipal`, and
+/// with `UserManager.validate` its security stamp's validator.
+///
+/// It is asked once for each request that has a sign-in, so one that asks a
+/// database does so for each, unless it goes by when the sign-in was issued.
+/// What it throws the request fails with; the sign-in is not ended.
+///
+/// ```sable
+/// @immutable
+/// final class StampValidator: SignInValidator {
+///     let users: UserManager
+///     let clock: TestClock<UtcDateTime>
+///
+///     init(_ users: UserManager, _ clock: TestClock<UtcDateTime>) {
+///         self.users = users
+///         self.clock = clock
+///     }
+///
+///     async fn validate(_ principal: Principal, _ properties: AuthenticationProperties, _ context: RequestContext) throws -> SignInValidation {
+///         // Looked at every half hour.
+///         if clock.now().durationSince(properties.issuedAt!) < .minutes(30) {
+///             return .Valid
+///         }
+///
+///         guard let user = try await users.validate(principal) else {
+///             return .Invalid(reason: "the user is gone, or their security stamp changed")
+///         }
+///
+///         return .Replaced(principal: users.principal(for: user), properties: properties)
+///     }
+/// }
+///
+/// let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+/// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+/// let ada = try! await users.create(userName: "ada")
+/// let cookies = CookieScheme(validator: StampValidator(users, clock), clock: clock)
+/// let page = RequestContext(HttpServerRequest(.post, "/login"))
+/// try! await cookies.signIn(users.principal(for: ada), page, AuthenticationProperties())
+/// let cookie = page.responseHeaders["Set-Cookie"]!.split(';')[0].toString()
+/// _ = try! await users.updateSecurityStamp(ada)
+/// await clock.advance(by: .minutes(31))
+/// let next = RequestContext(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("Cookie", cookie)])))
+/// assert(try! await cookies.authenticate(next).principal == none)
+/// ```
+public protocol SignInValidator: Sendable {
+    /// Whether the sign-in is still good, which was issued at
+    /// `properties.issuedAt` and holds until `properties.expiresAt`.
+    async fn validate(_ principal: Principal, _ properties: AuthenticationProperties, _ context: RequestContext) throws -> SignInValidation
+}
+
+/// What a sign-in's cookie, or the scheme's store, holds, protected: the principal, when it was
 /// issued and until when it holds (Unix milliseconds), whether it is
 /// persistent, the properties' items, and whether it is renewed (none
 /// where it is, as most are: a cookie has little room).
@@ -66,6 +145,16 @@ struct CookieTicket {
     var renewed: Bool?
 }
 
+/// What the cookie holds, protected, of a sign-in that is in the scheme's
+/// store: where it is there, and when this cookie was issued and until when
+/// it holds, which are the sign-in's own.
+@derive(Serializable)
+struct StoredSignIn {
+    var id: String
+    var issued: Int
+    var expires: Int
+}
+
 /// The scheme of a sign-in kept in a cookie, encrypted and authenticated
 /// by Sable.Crypto.DataProtection's `DataProtector` (of the purpose
 /// "Sable.Web.Authentication", then "Cookies" and the scheme's name), so
@@ -76,7 +165,27 @@ struct CookieTicket {
 /// scheme's clock; with sliding expiration a sign-in used after half its
 /// lifetime is set again, for as long as it was for. A principal of no authenticated identity is not
 /// signed in. A cookie of more than 4096 bytes, which browsers do not
-/// keep, is refused at sign-in (`SignInFailed`): keep few claims in it.
+/// keep, is refused at sign-in (`SignInFailed`): keep few claims in it, or
+/// give the scheme a store.
+///
+/// A sign-in kept in the cookie alone is good until it expires for whoever
+/// has a copy of it, whatever `signOut` tells the browser. Two things end
+/// one before:
+///
+/// - a `SignInValidator`, asked of each request's sign-in, which may refuse
+///   it or replace its principal;
+/// - a store, any `DistributedCache` (`MemoryDistributedCache` for one
+///   process, a shared one for several): the sign-in is kept there, of
+///   whatever size and protected as a cookie is, and the cookie holds no
+///   more than its random name in it, protected. A sign-out ends it for
+///   every copy of the cookie, and so does whatever empties the store. A
+///   sign-in in place of another ends that one. ASP.NET Core's
+///   `ITicketStore`.
+///
+/// While the key ring or the store cannot be read, whether a cookie is good
+/// is not known: the request of one is answered 503
+/// (`AuthenticationError.Unavailable`), rather than its user sent to sign in
+/// again, and the reason is logged under "Sable.Web.Authentication".
 ///
 /// A cookie is sent with every request the browser makes to the site,
 /// those another site's page makes it make too: `SameSite=Lax` keeps it
@@ -102,6 +211,12 @@ public final class CookieScheme: AuthenticationScheme {
     /// "Cookies" and the scheme's name.
     public let protector: DataProtector
 
+    /// What is asked of each request's sign-in.
+    public let validator: (any SignInValidator)?
+
+    /// Where the sign-ins are kept; none for the cookies themselves.
+    public let store: (any DistributedCache)?
+
     let clock: AuthClock
 
     /// The scheme, its cookie protected by a protector of the one given
@@ -110,19 +225,22 @@ public final class CookieScheme: AuthenticationScheme {
     /// clock's time.
     public init<C: Clock>(
         name: String = "Cookies", options: CookieSchemeOptions = CookieSchemeOptions(), protector: DataProtector = DataProtector(purpose: "Sable.Web.Authentication"),
-        clock: C
+        validator: (any SignInValidator)? = none, store: (any DistributedCache)? = none, clock: C
     ) where C.Instant == UtcDateTime {
         self.name = name
         self.options = options
         self.protector = protector.protector(purpose: "Cookies").protector(purpose: name)
+        self.validator = validator
+        self.store = store
         self.clock = AuthClock(clock)
     }
 
     /// The scheme by the system's time.
     public convenience init(
-        name: String = "Cookies", options: CookieSchemeOptions = CookieSchemeOptions(), protector: DataProtector = DataProtector(purpose: "Sable.Web.Authentication")
+        name: String = "Cookies", options: CookieSchemeOptions = CookieSchemeOptions(), protector: DataProtector = DataProtector(purpose: "Sable.Web.Authentication"),
+        validator: (any SignInValidator)? = none, store: (any DistributedCache)? = none
     ) {
-        self.init(name: name, options: options, protector: protector, clock: SystemClock())
+        self.init(name: name, options: options, protector: protector, validator: validator, store: store, clock: SystemClock())
     }
 
     public async fn authenticate(_ context: RequestContext) throws -> AuthenticateResult {
@@ -130,36 +248,110 @@ public final class CookieScheme: AuthenticationScheme {
             return .NoResult
         }
 
-        guard let text = try? protector.unprotect(value), let ticket = try? Json.decode(CookieTicket.self, from: text) else {
-            return .Failure(reason: "the cookie is not one this scheme protected, or was changed")
+        guard let text = try read(value, context) else {
+            return CookieScheme.notGood
         }
 
         let now = clock.now()
+        var id: String? = none
+        var found: CookieTicket? = none
+        if let kept = store {
+            guard let entry = try? Json.decode(StoredSignIn.self, from: text) else {
+                return CookieScheme.notGood
+            }
+
+            if now >= UtcDateTime.fromUnixMilliseconds(entry.expires) {
+                return CookieScheme.expired
+            }
+
+            id = entry.id
+            found = try await stored(entry.id, in: kept, context)
+            if found == none {
+                return .Failure(reason: "the sign-in was ended")
+            }
+
+            found!.issued = entry.issued
+            found!.expires = entry.expires
+        } else {
+            found = try? Json.decode(CookieTicket.self, from: text)
+        }
+
+        guard let ticket = found else {
+            return CookieScheme.notGood
+        }
+
         let issued = UtcDateTime.fromUnixMilliseconds(ticket.issued)
         let expires = UtcDateTime.fromUnixMilliseconds(ticket.expires)
         if now >= expires {
-            return .Failure(reason: "the sign-in expired")
+            return CookieScheme.expired
         }
 
+        var principal = ticket.principal
         var properties = AuthenticationProperties()
         properties.isPersistent = ticket.persistent
         properties.issuedAt = issued
         properties.expiresAt = expires
         properties.items = ticket.items
         properties.allowsRenewal = ticket.renewed ?? true
-        if options.slidingExpiration && properties.allowsRenewal && now.durationSince(issued).totalMilliseconds * 2 > expires.durationSince(issued).totalMilliseconds {
-            properties.issuedAt = now
-            properties.expiresAt = now.adding(expires.durationSince(issued))
-            try write(ticket.principal, properties, context)
+        var isReplaced = false
+        if let checking = validator {
+            match try await checking.validate(principal, properties, context) {
+                case .Valid => { }
+                case .Replaced(let other, let changed) => {
+                    principal = other
+                    properties.isPersistent = changed.isPersistent
+                    properties.items = changed.items
+                    properties.allowsRenewal = changed.allowsRenewal
+                    isReplaced = true
+                }
+                case .Invalid(let reason) => {
+                    try await forget(id)
+                    context.removeCookie(options.cookie)
+                    return .Failure(reason: reason)
+                }
+            }
         }
 
-        return .Success(principal: ticket.principal, properties: properties)
+        let span = expires.durationSince(issued)
+        let isRenewed = slides(properties) && (isReplaced || now.durationSince(issued).totalMilliseconds * 2 > span.totalMilliseconds)
+        if isReplaced || isRenewed {
+            properties.issuedAt = now
+            if isRenewed {
+                properties.expiresAt = now.adding(span)
+            }
+
+            if let kept = store, isReplaced {
+                // One signed out while it was validated is not kept again.
+                if try await kept.get(CookieScheme.key(id!)) == none {
+                    return .Failure(reason: "the sign-in was ended")
+                }
+
+                try await keep(id!, principal, properties, in: kept)
+            }
+
+            // Of one that is only renewed the store has nothing to write,
+            // and so cannot bring back one that is signed out meanwhile: the
+            // read kept it from going.
+            try write(id, principal, properties, context)
+        }
+
+        return .Success(principal: principal, properties: properties)
     }
 
-    /// The principal kept in the cookie until the properties' expiration,
-    /// or for the scheme's lifetime; `Max-Age` set if it is persistent.
-    /// `SignInFailed` for a principal not authenticated, or a cookie too
-    /// big.
+    static var notGood: AuthenticateResult => .Failure(reason: "the cookie is not one this scheme protected, or was changed")
+
+    static var expired: AuthenticateResult => .Failure(reason: "the sign-in expired")
+
+    /// Whether the sign-in is renewed as it is used.
+    fn slides(_ properties: AuthenticationProperties) -> Bool {
+        return options.slidingExpiration && properties.allowsRenewal
+    }
+
+    /// The principal kept in the cookie, or in the scheme's store, until the
+    /// properties' expiration, or for the scheme's lifetime; `Max-Age` set
+    /// if it is persistent. The sign-in there was before is ended in the
+    /// store. `SignInFailed` for a principal not authenticated, or a cookie
+    /// too big.
     public async fn signIn(_ principal: Principal, _ context: RequestContext, _ properties: AuthenticationProperties) throws {
         if !principal.isAuthenticated {
             throw AuthenticationError.SignInFailed(reason: "the principal is not authenticated")
@@ -169,28 +361,128 @@ public final class CookieScheme: AuthenticationScheme {
         let now = clock.now()
         kept.issuedAt = now
         kept.expiresAt = properties.expiresAt ?? now.adding(options.lifetime)
-        try write(principal, kept, context)
+        guard let store = store else {
+            try write(none, principal, kept, context)
+            return
+        }
+
+        // Never the name one had before the sign-in, which another may know.
+        let before = try current(context)
+        let id = Session.newId()
+        try await keep(id, principal, kept, in: store)
+        try await forget(before)
+        try write(id, principal, kept, context)
+        context.setItem(currentKey, id)
     }
 
-    /// The cookie removed.
-    public async fn signOut(_ context: RequestContext, _ properties: AuthenticationProperties) throws {
+    /// The cookie removed, and the sign-in ended in the scheme's store, so
+    /// that no copy of the cookie is of use. Where the store cannot be
+    /// asked, it throws and the cookie stays, to be signed out by again.
+    public async fn signOut(_ context: RequestContext, _ properties: AuthenticationProperties) throws -> HttpResponse? {
+        if store != none {
+            try await forget(try current(context))
+            context.items[currentKey] = none
+        }
+
         context.removeCookie(options.cookie)
+        return none
     }
 
-    fn write(_ principal: Principal, _ properties: AuthenticationProperties, _ context: RequestContext) throws {
-        let issued = properties.issuedAt ?? clock.now()
-        let expires = properties.expiresAt ?? issued.adding(options.lifetime)
-        let ticket = CookieTicket(principal: principal, issued: issued.unixMilliseconds, expires: expires.unixMilliseconds, persistent: properties.isPersistent, items: properties.items,
-            renewed: properties.allowsRenewal ? none : false)
-        let value = try protector.protect(try Json.encode(ticket))
+    // Under which the context has the sign-in made in its own request.
+    var currentKey: String => "Sable.Web.SignIn:" + name
+
+    static fn key(_ id: String) -> String {
+        return "Sable.Web.SignIn:" + id
+    }
+
+    /// The name in the store of the sign-in the request has: one made in
+    /// it, or its cookie's.
+    fn current(_ context: RequestContext) throws -> String? {
+        if let made = context.item(currentKey, as: String.self) {
+            return made
+        }
+
+        guard let value = context.cookie(options.cookie.name) else {
+            return none
+        }
+
+        guard let text = try read(value, context) else {
+            return none
+        }
+
+        return (try? Json.decode(StoredSignIn.self, from: text))?.id
+    }
+
+    /// What the cookie holds; none if it is not one of this scheme's.
+    fn read(_ value: String, _ context: RequestContext) throws(AuthenticationError) -> String? {
+        do {
+            return try unprotected(value, by: protector)
+        } catch {
+            throw unavailable(context, name, error)
+        }
+    }
+
+    // What protects the sign-ins in the store: of a purpose of its own, so
+    // that none of them is a cookie.
+    var storeProtector: DataProtector => protector.protector(purpose: "Store")
+
+    /// The sign-in of the name; none if it is not there, or is not one this
+    /// scheme kept.
+    fn stored(_ id: String, in store: any DistributedCache, _ context: RequestContext) async throws(AuthenticationError) -> CookieTicket? {
+        do {
+            guard let bytes = try await store.get(CookieScheme.key(id)) else {
+                return none
+            }
+
+            guard let text = try? String.fromUtf8(bytes), let plain = try unprotected(text, by: storeProtector) else {
+                return none
+            }
+
+            return try? Json.decode(CookieTicket.self, from: plain)
+        } catch {
+            throw unavailable(context, name, error)
+        }
+    }
+
+    /// The sign-in kept under the name: for as long as it lasts, or, if it
+    /// slides, until it was not read for as long.
+    fn keep(_ id: String, _ principal: Principal, _ properties: AuthenticationProperties, in store: any DistributedCache) async throws {
+        let ticket = CookieScheme.ticket(principal, properties)
+        let span = properties.expiresAt!.durationSince(properties.issuedAt!)
+        let expiration = slides(properties) ? CacheEntryOptions(sliding: span) : CacheEntryOptions(expiresAfter: span)
+        try await store.set(CookieScheme.key(id), try storeProtector.protect(try Json.encode(ticket)).utf8Bytes(), options: expiration)
+    }
+
+    fn forget(_ id: String?) async throws {
+        if let store = store, let id = id {
+            try await store.remove(CookieScheme.key(id))
+        }
+    }
+
+    static fn ticket(_ principal: Principal, _ properties: AuthenticationProperties) -> CookieTicket {
+        return CookieTicket(principal: principal, issued: properties.issuedAt!.unixMilliseconds, expires: properties.expiresAt!.unixMilliseconds, persistent: properties.isPersistent,
+            items: properties.items, renewed: properties.allowsRenewal ? none : false)
+    }
+
+    /// The cookie set: of the sign-in, or of its name in the store.
+    fn write(_ id: String?, _ principal: Principal, _ properties: AuthenticationProperties, _ context: RequestContext) throws {
+        let issued = properties.issuedAt!
+        let expires = properties.expiresAt!
+        var text = ""
+        if let id = id {
+            text = try Json.encode(StoredSignIn(id: id, issued: issued.unixMilliseconds, expires: expires.unixMilliseconds))
+        } else {
+            text = try Json.encode(CookieScheme.ticket(principal, properties))
+        }
+
         var cookie = options.cookie
         if properties.isPersistent {
             cookie.maxAge = expires.durationSince(issued)
         }
 
-        let field = cookie.setCookie(value, secure: context.request.scheme == "https")
+        let field = cookie.setCookie(try protector.protect(text), secure: context.request.scheme == "https")
         if field.utf8Count > 4096 {
-            throw AuthenticationError.SignInFailed(reason: "the cookie would be \(field.utf8Count) bytes, more than the 4096 a browser keeps")
+            throw AuthenticationError.SignInFailed(reason: "the cookie would be \(field.utf8Count) bytes, more than the 4096 a browser keeps: keep less in it, or give the scheme a store")
         }
 
         context.responseHeaders.add("Set-Cookie", field)

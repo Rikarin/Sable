@@ -876,12 +876,14 @@ static void switch_to(SableTask *task) {
 
 // executors.c's: whether a LocalExecutor's task goes on there, put in its
 // queue; whether the code that runs it there is on the actor already; the
-// task made; and what is done with it as it finishes, is dropped, and is freed.
+// task made; and what is done with it as it finishes, has finished, is
+// dropped, and is freed.
 static bool local_bound(const SableTask *task);
 static void local_push(SableTask *task, bool behind, bool counted);
 static bool local_lent(const SableTask *task, void *actor);
 static SableTask *local_spawn(void *(*start)(void *), bool (*resume)(void *), void (*drop)(void *), void *context);
 static void local_leave(SableTask *task);
+static void local_finished(SableTask *task, bool by_child);
 static void local_discard(SableTask *task);
 
 // The LocalExecutor the next task this thread spawns is started on, or NULL.
@@ -2829,7 +2831,7 @@ static bool group_ready(const SableGroup *group) {
 // Finished, its children too: whoever waits for it may go on, its group
 // hears of it, and a parent waiting only for it finishes as well.
 static void complete(SableTask *task) {
-    while (task != NULL) {
+    for (bool by_child = false; task != NULL; by_child = true) {
         // Before the last of the lists: a child still in one may be swept
         // out of it as soon as it is done.
         if (__atomic_load_n(&task->children, __ATOMIC_RELAXED) != NULL) {
@@ -2879,6 +2881,10 @@ static void complete(SableTask *task) {
             if (waiter != NULL) {
                 schedule(waiter);
             }
+        }
+
+        if (task->local != NULL) {
+            local_finished(task, by_child);
         }
 
         // Followed no more: from here on the parent may be freed.

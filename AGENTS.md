@@ -71,8 +71,8 @@ tools/stdlib-coverage.sh Sable.Core
 - Before calling a change done, run unfiltered the `tests/compiler` files it
   can touch and every test whose expected text or messages it changed (grep
   `tests/` for the old text). Selected tests alone have let red changes in.
-  `tools/affected-tests.py` prints which `tests/compiler` files, library
-  modules, doc examples and coverage a branch's change
+  `tools/affected-tests.py` prints which `tests/compiler` files, unit tests
+  of the compiler, library modules, doc examples and coverage a branch's change
   reaches, and `--run` runs them: start there rather than with a whole
   directory, and add what it cannot know (the old text's tests).
 - Before a batch's pull request (once, by whoever opens it, not for each

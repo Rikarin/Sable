@@ -11,8 +11,9 @@ import Sable.Web.Server
 /// The middleware that logs a record of each request once it is answered:
 /// method, path, protocol, status and how long it took, and the fields
 /// the options show (`HttpLoggingOptions`, others redacted). ASP.NET Core's
-/// `HttpLoggingMiddleware` (`AddHttpLogging`). A request that throws is
-/// logged at `Error`, and goes on throwing.
+/// `HttpLoggingMiddleware` (`AddHttpLogging`). A request whose handler
+/// throws is logged at `Error`, and goes on throwing; one that is not valid
+/// is a response as any other, of its 4xx status.
 ///
 /// ```sable
 /// let log = Logger("http", sinks: [])
@@ -75,13 +76,20 @@ public final class HttpLoggingMiddleware: Middleware {
 }
 
 /// The middleware that answers a request that threw with a response of its
-/// own, and logs the error: ASP.NET Core's `ExceptionHandlerMiddleware`
+/// own, and logs the error, to the logger it is given or the application's
+/// "Sable.Web", and notes it in the request's span: ASP.NET Core's `ExceptionHandlerMiddleware`
 /// (`UseExceptionHandler`). Put it first, so that it sees what every
-/// other middleware throws.
+/// other middleware throws. A request that is not valid (a parameter that
+/// cannot be bound, a body past its limit) is no error of the handler's: its
+/// endpoint answers it, 400, 413 or 415.
 ///
 /// Secure default: a problem of 500 that says nothing of the error (which
 /// may tell an attacker of the system); `handle` answers otherwise, given
-/// the context with the error left in its items as "Sable.Web.Error".
+/// the context with the error left in its items as "Sable.Web.Error". The
+/// answer is `Cache-Control: no-store` unless it says otherwise, and has none
+/// of the fields the handler had set for its own content in
+/// `RequestContext.responseHeaders` (`Cache-Control`, `ETag`); those that are
+/// of no content, a `Set-Cookie` among them, are sent.
 ///
 /// ```sable
 /// let app = WebApplication()
@@ -107,17 +115,14 @@ public final class ExceptionHandlerMiddleware: Middleware {
     }
 
     public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        context.answersErrors = true
         do {
             return try await next.run(context)
         } catch {
-            logger.withLock { found in
-                if let log = found {
-                    log.error("a request failed", [field("method", context.request.method.name), field("path", context.request.path), field("error", error.description())])
-                }
-            }
-
+            HttpServer.note(error, of: context.request, logger.withLock({ $0 }) ?? context.logger("Sable.Web"))
             context.setItem("Sable.Web.Error", error)
-            return try await answer(context, error)
+            context.dropContentFields()
+            return context.unkept(try await answer(context, error))
         }
     }
 }
@@ -127,7 +132,8 @@ public final class ExceptionHandlerMiddleware: Middleware {
 /// For development alone: it shows the error's description, the
 /// request's fields (but not their values of `Authorization` and
 /// `Cookie`) and the query, to whoever sent the request. HTML to a
-/// browser, plain text to anything else.
+/// browser, plain text to anything else. The error is logged, as one no
+/// middleware answers is.
 ///
 /// ```sable
 /// let app = WebApplication()
@@ -141,10 +147,13 @@ public final class DeveloperExceptionPageMiddleware: Middleware {
     public init() { }
 
     public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        context.answersErrors = true
         do {
             return try await next.run(context)
         } catch {
-            return DeveloperExceptionPageMiddleware.page(context.request, error)
+            HttpServer.note(error, of: context.request, context.logger("Sable.Web"))
+            context.dropContentFields()
+            return context.unkept(DeveloperExceptionPageMiddleware.page(context.request, error))
         }
     }
 

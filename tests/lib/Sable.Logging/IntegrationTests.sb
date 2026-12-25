@@ -43,13 +43,54 @@ fn aRequestThatThrowsIsAnErrorWithItsError() async {
     let sink = InMemoryEventSink()
     let (app, log) = app(sink)
     app.get("/fail") { () throws -> String in
-        throw BindingError.Missing("everything")
+        throw ParseError.Empty
     }
 
     _ = await app.handle(HttpServerRequest(.get, "/fail"))
     await log.flush()
     expect(sink.events[0].level == .Error && sink.events[0].property("StatusCode") == .Int(500))
     expect(sink.events[0].error != none)
+}
+
+@test(arguments: [(false, 400), (true, 500)])
+fn whatAHandlerThrowsIsLoggedWithTheStatusItIsAnswered(_ isHandled: Bool, _ status: Int) async {
+    let sink = InMemoryEventSink()
+    let app = WebApplication()
+    if isHandled {
+        app.use(ExceptionHandlerMiddleware(Logger("quiet", sinks: [])))
+    }
+
+    let log = LoggerConfiguration().writeTo(sink).create()
+    app.use(RequestLoggingMiddleware(log))
+    app.get("/fail") { () throws -> String in
+        throw BindingError.Missing("everything")
+    }
+
+    let response = await app.handle(HttpServerRequest(.get, "/fail"))
+    await log.flush()
+    expect(response.status.code == status && sink.events[0].property("StatusCode") == .Int(status))
+    expect(sink.events[0].level == (isHandled ? .Error : .Info) && sink.events[0].error != none)
+}
+
+@test
+fn aRequestThatIsNotValidIsNoErrorOfTheLog() async {
+    let sink = InMemoryEventSink()
+    let (app, log) = app(sink)
+    app.get("/i/{id}") { (id: RouteValue<Int>) in "\(id.value)" }
+    app.post("/form") { (form: FormData) in "\(form.fields.count)" }
+    app.post("/json") { (body: JsonBody<Int>) in "\(body.value)" }
+    app.post("/small") { (request: HttpServerRequest) in "\((try await request.body.bytes(limit: 2)).count)" }
+    let json = HttpHeaders([HttpField("Content-Type", "application/json")])
+    let text = HttpHeaders([HttpField("Content-Type", "text/plain")])
+    for (request, status) in [
+        (HttpServerRequest(.get, "/i/x"), 400), (HttpServerRequest(.post, "/form", headers: text, body: HttpBody(text: "a=1")), 415),
+        (HttpServerRequest(.post, "/json", headers: json, body: HttpBody(text: "{")), 400), (HttpServerRequest(.post, "/small", body: HttpBody(text: "long")), 413),
+    ] {
+        expect((await app.handle(request)).status.code == status)
+        await log.flush()
+        let event = sink.events[sink.events.count - 1]
+        expect(event.level == .Info && event.property("StatusCode") == .Int(status) && event.error == none)
+    }
 }
 
 @test

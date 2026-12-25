@@ -13,10 +13,8 @@ module Compiler.SIL
 // access in progress traps.
 //
 // An access path's root, a symbol or the string "self" in the C#, is a
-// CaptureKey. The C#'s local functions of OuterVariables and SelfAccesses
-// are a static function and a walk object here; the variables a closure
-// uses are kept in the order they were first found, as the C#'s
-// Dictionary enumerates them.
+// CaptureKey. What a closure reads and changes is a walk object's here
+// (ClosureAccessWalk), in the order found.
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -64,10 +62,15 @@ struct AccessPath {
     let steps: String[]
     let text: String
 
-    init(_ root: CaptureKey, _ steps: String[], _ text: String) {
+    /// How many of the steps lead to the reference whose object has the
+    /// rest, 1 of 'p.box.n'; none of a place that is in no object.
+    let objectAt: Int?
+
+    init(_ root: CaptureKey, _ steps: String[], _ text: String, objectAt: Int? = none) {
         self.root = root
         self.steps = steps
         self.text = text
+        self.objectAt = objectAt
     }
 
     fn overlaps(_ other: AccessPath) -> Bool {
@@ -89,11 +92,16 @@ struct AccessPath {
         return true
     }
 
-    /// The path with one more step.
-    fn adding(_ step: String, _ text: String) -> AccessPath {
+    /// Whether one is of an object this place refers to, or refers to by a
+    /// part of it: 'b' and 'b.n' of an object 'b'. What changes the object
+    /// leaves the place as it is.
+    fn refers(to inner: AccessPath) -> Bool => inner.objectAt.map({ $0 >= steps.count }) ?? false
+
+    /// The path with one more step, 'ofObject' where that is into an object.
+    fn adding(_ step: String, _ text: String, ofObject: Bool = false) -> AccessPath {
         var more = steps
         more.append(step)
-        return AccessPath(root, more, text)
+        return AccessPath(root, more, text, objectAt: ofObject ? steps.count : objectAt)
     }
 }
 
@@ -104,18 +112,52 @@ struct CallAccess {
     let what: String
     let inClosure: Bool
     let syntax: SyntaxNode?
+
+    /// Whether the two may not be at once: of storage they share, which one
+    /// of them changes. A closure may change an object while the call only
+    /// reads the variable that refers to it, and the other way round.
+    fn overlaps(_ other: CallAccess) -> Bool {
+        if !(modify || other.modify) || inClosure && other.inClosure || !path.overlaps(other.path) {
+            return false
+        }
+
+        return !(inClosure || other.inClosure) || !(!modify && path.refers(to: other.path) || !other.modify && other.path.refers(to: path))
+    }
 }
 
-/// What a closure inside a mutating member reads and changes of the
-/// member's self (SelfAccesses' local functions, Place, Indices and Visit).
-final class SelfAccessWalk {
+/// What a closure reads and changes of the variables around it, and inside
+/// a mutating member of the member's self, each as the path it names: one
+/// that changes 'count' may run while 'items' changes, as in Swift.
+final class ClosureAccessWalk {
+    let closure: BoundClosure
     var found: (path: AccessPath, modify: Bool)[] = []
 
-    init() { }
+    init(_ closure: BoundClosure) {
+        self.closure = closure
+    }
+
+    /// Whether a symbol is declared in the closure.
+    fn isInside(_ symbol: Symbol) -> Bool {
+        var container = symbol.containingSymbol
+        while let at = container {
+            if at === closure.symbol {
+                return true
+            }
+
+            container = at.containingSymbol
+        }
+
+        return false
+    }
 
     fn place(_ place: BoundExpression, _ modify: Bool) {
         if let path = FunctionLowering.pathOf(place) {
-            if case .SelfKey = path.root {
+            var isAround = true
+            if case .Of(let variable) = path.root {
+                isAround = !isInside(variable)
+            }
+
+            if isAround {
                 found.append((path: path, modify: modify))
             }
 
@@ -198,7 +240,13 @@ final class SelfAccessWalk {
             return
         }
 
-        if node is BoundSelfAccess || node is BoundFieldAccess || node is BoundIndexAccess || node is BoundTupleElementAccess {
+        // 'n++' of an operator that takes its operand 'inout'.
+        if let unary = node as? BoundUnaryOperator, let method = unary.method, method.isMutating || method.parameters.contains(where: { $0.modifier == .InOut }) {
+            place(unary.operand, true)
+            return
+        }
+
+        if node is BoundLocalAccess || node is BoundParameterAccess || node is BoundSelfAccess || node is BoundFieldAccess || node is BoundIndexAccess || node is BoundTupleElementAccess {
             var isLazy = false
             if let access = node as? BoundFieldAccess {
                 isLazy = access.field.isLazy
@@ -283,7 +331,7 @@ extension FunctionLowering {
         // tell.
         if let access = expression as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed && !access.field.isStatic,
             let owner = FunctionLowering.pathOf(receiver) {
-            return owner.adding(access.field.name, "\(owner.text).\(access.field.name)")
+            return owner.adding(access.field.name, "\(owner.text).\(access.field.name)", ofObject: access.writesObject)
         }
 
         if let element = expression as? BoundTupleElementAccess, let owner = FunctionLowering.pathOf(element.receiver) {
@@ -296,7 +344,7 @@ extension FunctionLowering {
 
         // An element is an access to the whole collection.
         if let index = expression as? BoundIndexAccess, let collection = FunctionLowering.pathOf(index.receiver) {
-            return collection.adding("[]", "\(collection.text)[…]")
+            return collection.adding("[]", "\(collection.text)[…]", ofObject: index.writesObject)
         }
 
         return none
@@ -308,65 +356,6 @@ extension FunctionLowering {
         }
 
         return expression
-    }
-
-    /// The variables of the code around a closure that its body uses, and
-    /// whether it assigns to each, in the order first found.
-    static fn outerVariables(_ closure: BoundClosure) -> (variable: Symbol, changes: Bool)[] {
-        var found: (variable: Symbol, changes: Bool)[] = []
-        var index: Dictionary<Symbol, Int> = [:]
-        FunctionLowering.visitOuter(closure.body, closure, &found, &index)
-        return found
-    }
-
-    /// OuterVariables' Inside: whether a symbol is declared in the closure.
-    static fn insideClosure(_ symbol: Symbol, _ closure: BoundClosure) -> Bool {
-        var container = symbol.containingSymbol
-        while let at = container {
-            if at === closure.symbol {
-                return true
-            }
-
-            container = at.containingSymbol
-        }
-
-        return false
-    }
-
-    /// OuterVariables' Visit.
-    static fn visitOuter(_ node: BoundNode, _ closure: BoundClosure, _ found: inout (variable: Symbol, changes: Bool)[], _ index: inout Dictionary<Symbol, Int>) {
-        if let assignment = node as? BoundAssignment, let path = FunctionLowering.pathOf(assignment.target), case .Of(let assigned) = path.root,
-            !FunctionLowering.insideClosure(assigned, closure) {
-            if let at = index[assigned] {
-                found[at] = (variable: assigned, changes: true)
-            } else {
-                index[assigned] = found.count
-                found.append((variable: assigned, changes: true))
-            }
-        } else if let local = node as? BoundLocalAccess, !FunctionLowering.insideClosure(local.local, closure) {
-            if index[local.local] == none {
-                index[local.local] = found.count
-                found.append((variable: local.local as Symbol, changes: false))
-            }
-        } else if let parameter = node as? BoundParameterAccess, !FunctionLowering.insideClosure(parameter.parameter, closure) {
-            if index[parameter.parameter] == none {
-                index[parameter.parameter] = found.count
-                found.append((variable: parameter.parameter as Symbol, changes: false))
-            }
-        }
-
-        for child in node.children {
-            FunctionLowering.visitOuter(child, closure, &found, &index)
-        }
-    }
-
-    /// What a closure inside a mutating member reads and changes of the
-    /// member's self, each as the path it names: a closure that changes
-    /// 'count' may run while 'items' changes, as in Swift.
-    static fn selfAccesses(_ closure: BoundClosure) -> (path: AccessPath, modify: Bool)[] {
-        let walk = SelfAccessWalk()
-        walk.visit(closure.body)
-        return walk.found
     }
 
     /// Where a @noncopy value a call is lent is: one that can be copied is,
@@ -464,23 +453,28 @@ extension FunctionLowering {
     }
 
     fn closureAccesses(_ closure: BoundClosure, _ which: String, _ accesses: inout CallAccess[]) {
-        for (variable, changes) in FunctionLowering.outerVariables(closure) {
-            accesses.append(CallAccess(path: AccessPath(.Of(variable), [], variable.name), modify: changes, what: "\(which) \(changes ? "changes" : "reads") it", inClosure: true, syntax: closure.syntax))
-        }
+        let walk = ClosureAccessWalk(closure)
+        walk.visit(closure.body)
 
-        for (path, changes) in FunctionLowering.selfAccesses(closure) {
-            accesses.append(CallAccess(path: path, modify: changes, what: "\(which) \(changes ? "changes" : "reads") it", inClosure: true, syntax: closure.syntax))
+        // What it changes first: that says more than that it reads it too.
+        for changes in [true, false] {
+            for access in walk.found where access.modify == changes {
+                accesses.append(CallAccess(path: access.path, modify: changes, what: "\(which) \(changes ? "changes" : "reads") it", inClosure: true, syntax: closure.syntax))
+            }
         }
     }
 
     /// Reports the first two accesses that overlap, one of them a change.
+    /// Those of closures come after the call's own, which alone they are
+    /// held to.
     fn reportOverlap(_ accesses: CallAccess[], _ syntax: SyntaxNode, lends: Bool) {
+        let own = accesses.firstIndex(where: { $0.inClosure }) ?? accesses.count
         var j = 1
-        while j < accesses.count {
-            for k in 0..<j {
+        while j < accesses.count && own > 0 {
+            for k in 0..<(j < own ? j : own) {
                 let first = accesses[k]
                 let second = accesses[j]
-                if (first.modify || second.modify) && !(first.inClosure && second.inClosure) && first.path.overlaps(second.path) {
+                if first.overlaps(second) {
                     let shorter = first.path.steps.count <= second.path.steps.count ? first.path : second.path
                     // Each access, where it is written, beside the call.
                     var diagnostic = SableDiagnostic.error(

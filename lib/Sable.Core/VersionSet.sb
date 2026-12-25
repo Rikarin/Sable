@@ -8,11 +8,15 @@ module Sable.Core
 /// requirement's bounds, pre-releases and all, its rule for pre-releases
 /// left to whoever uses the set.
 ///
+/// Sets are compared by the versions they hold, however their bounds were
+/// given: 1.2.4-0 is the first version past 1.2.3, so `<1.2.4` and
+/// `<=1.2.3` are one set, and `>1.2.3, <1.2.4` holds nothing.
+///
 /// ```sable
 /// let a = (try! VersionRequirement.parse("^1.2")).versions
 /// let b = (try! VersionRequirement.parse(">=1.5, <3")).versions
 /// assert(a.intersection(b).toString() == "^1.5.0")
-/// assert(a.union(b).complement().toString() == "<1.2.0 or >=3.0.0-0")
+/// assert(a.union(b).complement().toString() == "(,1.2.0) or >=3.0.0-0")
 /// assert(a.subtracting(b).isDisjoint(with: b) && a.intersection(b).isSubset(of: a))
 /// assert(a.contains(try! Version.parse("1.9.0-rc.1")))
 /// ```
@@ -87,27 +91,26 @@ public struct VersionSet {
     }
 
     /// Whether it holds no version.
+    ///
+    /// ```sable
+    /// assert((try! VersionRequirement.parse(">1.0.0, <1.0.1")).versions.isEmpty)
+    /// ```
     public var isEmpty: Bool => intervals.isEmpty
 
-    /// Whether it holds every version.
-    public var isAnyVersion: Bool => intervals.count == 1 && intervals[0].lower == none && intervals[0].upper == none
+    /// Whether it holds every version: 0.0.0-0 is the lowest there is.
+    public var isAnyVersion: Bool => intervals.count == 1 && intervals[0].start.isLowest && intervals[0].end.isHighest
 
     /// The one version it holds, if it holds exactly one.
     ///
     /// ```sable
     /// assert((try! VersionRequirement.parse("=1.2.3")).versions.single == Version(1, 2, 3))
+    /// assert((try! VersionRequirement.parse("^0.0.3")).versions.single == Version(0, 0, 3))
     /// assert((try! VersionRequirement.parse("=1.2")).versions.single == none)
     /// ```
     public var single: Version? {
         get {
-            if intervals.count == 1 && intervals[0].lowerInclusive && intervals[0].upperInclusive {
-                if let low = intervals[0].lower {
-                    if let high = intervals[0].upper {
-                        if low == high {
-                            return low
-                        }
-                    }
-                }
+            if intervals.count == 1, let first = intervals[0].start.next, VersionCut.above(first).compare(intervals[0].end) == .Equal {
+                return first
             }
 
             return none
@@ -151,7 +154,7 @@ public struct VersionSet {
     /// The versions it does not hold.
     ///
     /// ```sable
-    /// assert((try! VersionRequirement.parse("^1.2")).versions.complement().toString() == "<1.2.0 or >=2.0.0-0")
+    /// assert((try! VersionRequirement.parse("^1.2")).versions.complement().toString() == "(,1.2.0) or >=2.0.0-0")
     /// ```
     public fn complement() -> VersionSet {
         var result: VersionInterval[] = []
@@ -205,7 +208,7 @@ public struct VersionSet {
             }
 
             var at = sorted.count
-            while at > 0 && VersionSet.compareLower(sorted[at - 1], interval) == .Greater {
+            while at > 0 && sorted[at - 1].start.compare(interval.start) == .Greater {
                 at -= 1
             }
 
@@ -225,60 +228,21 @@ public struct VersionSet {
         return VersionSet(intervals: merged)
     }
 
-    // The order of two intervals' lower bounds: none lowest, an included
-    // bound below the same one left out.
-    static fn compareLower(_ x: VersionInterval, _ y: VersionInterval) -> Ordering {
-        guard let xl = x.lower else {
-            return y.lower == none ? .Equal : .Less
-        }
-
-        guard let yl = y.lower else {
-            return .Greater
-        }
-
-        let c = xl.compare(yl)
-        if c != .Equal || x.lowerInclusive == y.lowerInclusive {
-            return c
-        }
-
-        return x.lowerInclusive ? .Less : .Greater
-    }
-
-    // Whether 'b', starting no earlier than 'a', overlaps or abuts it.
+    // Whether 'b', starting no earlier than 'a', overlaps or abuts it: no
+    // version is between them.
     static fn touches(_ a: VersionInterval, _ b: VersionInterval) -> Bool {
-        guard let upper = a.upper, let lower = b.lower else {
-            return true
-        }
-
-        let c = lower.compare(upper)
-        return c == .Less || (c == .Equal && (a.upperInclusive || b.lowerInclusive))
+        return b.start.compare(a.end) != .Greater
     }
 
     // 'a' reaching as far as 'a' or 'b' does: 'b' starts no earlier and touches it.
     static fn joined(_ a: VersionInterval, _ b: VersionInterval) -> VersionInterval {
-        var upper = a.upper
-        var upperInclusive = a.upperInclusive
-        if let au = a.upper {
-            if let bu = b.upper {
-                let c = au.compare(bu)
-                if c == .Less {
-                    upper = bu
-                    upperInclusive = b.upperInclusive
-                } else if c == .Equal {
-                    upperInclusive = a.upperInclusive || b.upperInclusive
-                }
-            } else {
-                upper = none
-                upperInclusive = false
-            }
-        }
-
-        return VersionInterval(lower: a.lower, lowerInclusive: a.lowerInclusive, upper: upper, upperInclusive: upperInclusive)
+        let last = a.end.compare(b.end) == .Less ? b : a
+        return VersionInterval(lower: a.lower, lowerInclusive: a.lowerInclusive, upper: last.upper, upperInclusive: last.upperInclusive)
     }
 }
 
 extension VersionSet: Equatable {
-    /// The same versions.
+    /// The same versions, however the bounds were given.
     public operator == (lhs: VersionSet, rhs: VersionSet) -> Bool {
         if lhs.intervals.count != rhs.intervals.count {
             return false
@@ -301,14 +265,18 @@ extension VersionSet: Formattable {
     }
 
     /// The set written the way requirements would be, its intervals joined
-    /// by ` or `: `^1.2.0`, `~1.2.3`, `1.4.0`, `>=1.0.0, <1.5.0`; and
-    /// `any version` or `no version`. An upper bound `x.y.z-0`, below
-    /// `x.y.z` and its pre-releases, is written `<x.y.z`, as a requirement
-    /// means it.
+    /// by ` or `: `^1.2.0`, `~1.2.3`, `>=1.0.0, <1.5.0`, one version as
+    /// itself (`1.4.0`); and `any version` or `no version`. Sets that hold
+    /// different versions are written differently. `<x.y.z` leaves out the
+    /// pre-releases of `x.y.z`, as a requirement means it, and so do `^`
+    /// and `~`: the bound is `x.y.z-0`. A set that goes up to `x.y.z` with
+    /// its pre-releases is written as an interval, `[1.2.0,2.0.0)` or
+    /// `(,2.0.0)`, which a requirement reads as that.
     ///
     /// ```sable
     /// assert((try! VersionRequirement.parse("0.6")).versions.toString() == "^0.6.0")
     /// assert((try! VersionRequirement.parse("1.2.*")).versions.toString() == "~1.2.0")
+    /// assert(VersionSet.below(Version(2, 0, 0)).toString() == "(,2.0.0)")
     /// assert(VersionSet.anyVersion.toString() == "any version" && VersionSet.noVersion.toString() == "no version")
     /// ```
     public fn toString() -> String {
@@ -357,6 +325,99 @@ extension VersionRequirement {
     }
 }
 
+// A place between two versions that follow each other, or before or after
+// all of them: where an interval starts or ends. Between x.y.z and
+// x.y.(z+1)-0, and between a pre-release p and p.0, there is no other
+// version, so the place above the one is the place below the other.
+struct VersionCut {
+    // The version it is next to, and whether it is above it; none for the
+    // place before all versions, or, above, after all.
+    let version: Version?
+    let isAbove: Bool
+
+    static fn below(_ version: Version) -> VersionCut {
+        let isFirst = version.major == 0 && version.minor == 0 && version.patch == 0 && VersionInterval.isFirstPreRelease(version)
+        return VersionCut { version: isFirst ? none : version, isAbove: false }
+    }
+
+    static fn above(_ version: Version) -> VersionCut {
+        let isLast = version.major == .max && version.minor == .max && version.patch == .max && !version.isPreRelease
+        return VersionCut { version: isLast ? none : version, isAbove: true }
+    }
+
+    var isLowest: Bool => version == none && !isAbove
+
+    var isHighest: Bool => version == none && isAbove
+
+    // The first version above it, or none after them all.
+    var next: Version? {
+        get {
+            guard let version = version else {
+                return isAbove ? none : Version(0, 0, 0).firstPreRelease
+            }
+
+            if !isAbove {
+                return version
+            }
+
+            if version.isPreRelease {
+                var identifiers = version.preRelease
+                identifiers.append("0")
+                return Version(version.major, version.minor, version.patch, preRelease: identifiers)
+            }
+
+            let following = version.patch != .max ? version.nextPatch : version.minor != .max ? version.nextMinor : version.nextMajor
+            return following.firstPreRelease
+        }
+    }
+
+    fn compare(_ other: VersionCut) -> Ordering {
+        guard let ours = version else {
+            return isAbove == other.isAbove && other.version == none ? .Equal : isAbove ? .Greater : .Less
+        }
+
+        guard let theirs = other.version else {
+            return other.isAbove ? .Less : .Greater
+        }
+
+        let c = ours.compare(theirs)
+        if c == .Equal {
+            return isAbove == other.isAbove ? .Equal : isAbove ? .Greater : .Less
+        }
+
+        // Above the lower and below the higher, with none between them.
+        if c == .Less ? isAbove && !other.isAbove && VersionCut.follows(ours, theirs) : !isAbove && other.isAbove && VersionCut.follows(theirs, ours) {
+            return .Equal
+        }
+
+        return c
+    }
+
+    // Whether no version is between 'low' and the higher 'high'.
+    static fn follows(_ low: Version, _ high: Version) -> Bool {
+        if low.isPreRelease {
+            // Higher and one identifier longer, that a 0: p.0, if the rest is p.
+            let count = low.preRelease.count
+            return high.preRelease.count == count + 1 && high.preRelease[count] == "0" && high.preRelease[..<count].elementsEqual(low.preRelease)
+                && high.major == low.major && high.minor == low.minor && high.patch == low.patch
+        }
+
+        if !VersionInterval.isFirstPreRelease(high) {
+            return false
+        }
+
+        if low.patch != .max {
+            return high.major == low.major && high.minor == low.minor && high.patch == low.patch + 1
+        }
+
+        if low.minor != .max {
+            return high.major == low.major && high.minor == low.minor + 1 && high.patch == 0
+        }
+
+        return low.major != .max && high.major == low.major + 1 && high.minor == 0 && high.patch == 0
+    }
+}
+
 // An interval of versions: either end may be open (none), and each may
 // include its bound.
 struct VersionInterval {
@@ -381,22 +442,32 @@ struct VersionInterval {
         return true
     }
 
-    var isEmpty: Bool {
+    // Where its versions start and end.
+    var start: VersionCut {
         get {
-            if let low = lower {
-                if let high = upper {
-                    let c = low.compare(high)
-                    return c == .Greater || (c == .Equal && !(lowerInclusive && upperInclusive))
-                }
+            guard let lower = lower else {
+                return VersionCut { version: none, isAbove: false }
             }
 
-            return false
+            return lowerInclusive ? .below(lower) : .above(lower)
         }
     }
 
-    // The same bounds, each included or not alike.
+    var end: VersionCut {
+        get {
+            guard let upper = upper else {
+                return VersionCut { version: none, isAbove: true }
+            }
+
+            return upperInclusive ? .above(upper) : .below(upper)
+        }
+    }
+
+    var isEmpty: Bool => start.compare(end) != .Less
+
+    // The same versions.
     fn same(_ other: VersionInterval) -> Bool {
-        return lower == other.lower && upper == other.upper && lowerInclusive == other.lowerInclusive && upperInclusive == other.upperInclusive
+        return start.compare(other.start) == .Equal && end.compare(other.end) == .Equal
     }
 
     // Whether the version is x.y.z-0, the lowest of x.y.z's pre-releases.
@@ -405,7 +476,9 @@ struct VersionInterval {
     }
 
     // The interval written as a requirement would be: ^ or ~ where it is
-    // one, else its comparators. No release follows the largest number.
+    // one, else its comparators, or an interval for an upper bound that
+    // leaves out a release and not its pre-releases, which no comparator
+    // does. No release follows the largest number.
     fn toString() -> String {
         if let l = lower {
             if let u = upper {
@@ -413,8 +486,8 @@ struct VersionInterval {
                     return l.toString()
                 }
 
-                if lowerInclusive && !upperInclusive && (!u.isPreRelease || VersionInterval.isFirstPreRelease(u)) {
-                    let top = VersionInterval.isFirstPreRelease(u) ? u.release : u
+                if lowerInclusive && !upperInclusive && VersionInterval.isFirstPreRelease(u) {
+                    let top = u.release
                     if l.major > 0 && l.major != .max && top == l.release.nextMajor {
                         return "^\(l)"
                     }
@@ -434,14 +507,18 @@ struct VersionInterval {
             }
         }
 
+        if let u = upper, !upperInclusive && !u.isPreRelease {
+            return "\(lowerInclusive ? "[" : "(")\(lower.map { "\($0)" } ?? ""),\(u))"
+        }
+
         var parts: String[] = []
         if let l = lower {
             parts.append("\(lowerInclusive ? ">=" : ">")\(l)")
         }
 
         if let u = upper {
-            // The upper bound x.y.z-0 is 'below x.y.z and its pre-releases': written as <x.y.z.
-            let written = VersionInterval.isFirstPreRelease(u) ? u.release : u
+            // The bound x.y.z-0, left out, is 'below x.y.z and its pre-releases': written as <x.y.z.
+            let written = !upperInclusive && VersionInterval.isFirstPreRelease(u) ? u.release : u
             parts.append("\(upperInclusive ? "<=" : "<")\(written)")
         }
 

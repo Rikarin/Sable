@@ -53,10 +53,14 @@ public struct EmbedArguments {
     }
 }
 
+/// Each reads what a file in 'directory' names, 'within' the directories
+/// that file's package is held to: a dependency's own, so that it puts no
+/// other file of the machine that builds into the program (#4562). None for
+/// a file of the package being built, whose files are its owner's.
 public struct EmbeddedFiles {
     /// A file's text; or why it cannot be read, or is not UTF-8.
-    public static fn text(_ directory: String, _ path: String) -> (String?, String?) {
-        let (read, problem) = EmbeddedFiles.bytes(directory, path)
+    public static fn text(_ directory: String, _ path: String, within: PathBounds?) -> (String?, String?) {
+        let (read, problem) = EmbeddedFiles.bytes(directory, path, within: within)
         guard let bytes = read else {
             return (none, problem)
         }
@@ -66,8 +70,12 @@ public struct EmbeddedFiles {
 
     /// A file's bytes, as they are ('#embed("file", bytes: true)'); or why
     /// it cannot be read.
-    public static fn bytes(_ directory: String, _ path: String) -> (U8[]?, String?) {
+    public static fn bytes(_ directory: String, _ path: String, within: PathBounds?) -> (U8[]?, String?) {
         let full = EmbeddedFiles.resolve(directory, path)
+        if let bounds = within, !bounds.holds(full) {
+            return (none, EmbeddedFiles.outside(path))
+        }
+
         if !File.exists(full) || Directory.exists(full) {
             return (none, "there is no file '\(path)' to embed")
         }
@@ -86,8 +94,8 @@ public struct EmbeddedFiles {
     /// The pattern is a glob over the path in the directory: '*' is any run
     /// of characters but '/', '?' one of them, and '**/' any number of
     /// directories, none included.
-    public static fn directory(_ directory: String, _ path: String, _ matching: String?) -> ((path: String, text: String)[]?, String?) {
-        let (read, problem) = EmbeddedFiles.directoryBytes(directory, path, matching)
+    public static fn directory(_ directory: String, _ path: String, _ matching: String?, within: PathBounds?) -> ((path: String, text: String)[]?, String?) {
+        let (read, problem) = EmbeddedFiles.directoryBytes(directory, path, matching, within: within)
         guard let found = read else {
             return (none, problem)
         }
@@ -114,18 +122,22 @@ public struct EmbeddedFiles {
     /// 'directory' finds them, with its bytes as they are
     /// ('#embed(directory: "dir", bytes: true)'); or why not, when the
     /// directory is not there or a file cannot be read.
-    public static fn directoryBytes(_ directory: String, _ path: String, _ matching: String?) -> ((path: String, bytes: U8[])[]?, String?) {
+    public static fn directoryBytes(_ directory: String, _ path: String, _ matching: String?, within: PathBounds?) -> ((path: String, bytes: U8[])[]?, String?) {
         let full = EmbeddedFiles.resolve(directory, path)
+        if let bounds = within, !bounds.holds(full) {
+            return (none, EmbeddedFiles.outside(path))
+        }
+
         if !Directory.exists(full) {
             return (none, "there is no directory '\(path)' to embed")
         }
 
         var files: (path: String, bytes: U8[])[] = []
-        var found: String[] = []
+        var found: (path: String, isLink: Bool)[] = []
         do {
             for try entry in try Directory.walk(full) {
                 if !entry.isDirectory {
-                    found.append("\(entry.path)")
+                    found.append((path: "\(entry.path)", isLink: entry.isSymlink))
                 }
             }
         } catch {
@@ -137,10 +149,15 @@ public struct EmbeddedFiles {
             trimmed = trimmed.slice(from: 0, to: trimmed.count - 1)
         }
 
-        for file in found {
+        for (file, isLink) in found {
             let relative = (Path.relative(file, to: full) ?? file).replacing("\\", with: "/")
             if let pattern = matching, !EmbeddedFiles.matches(pattern.utf8Bytes(), 0, relative.utf8Bytes(), 0) {
                 continue
+            }
+
+            // The walk goes into no link, so what is no link is inside.
+            if isLink, let bounds = within, !bounds.holds(file) {
+                return (none, EmbeddedFiles.outside("\(trimmed)/\(relative)"))
             }
 
             guard let bytes = try? File.readBytes(file) else {
@@ -160,7 +177,7 @@ public struct EmbeddedFiles {
     /// those of the parsed file, so that each is found however it is written.
     /// 'options' are what the build parses it with: a branch it does not take
     /// embeds nothing.
-    public static fn fingerprint(_ directory: String?, _ text: String, _ options: ParseOptions) -> String {
+    public static fn fingerprint(_ directory: String?, _ text: String, _ options: ParseOptions, within: PathBounds?) -> String {
         guard let base = directory, text.contains("embed") && EmbeddedFiles.mayEmbed(text.utf8Bytes()) else {
             return ""
         }
@@ -175,26 +192,26 @@ public struct EmbeddedFiles {
             if found.isBytes {
                 // Bytes are hashed as they are: they need be no text.
                 if found.isDirectory {
-                    let (files, problem) = EmbeddedFiles.directoryBytes(base, found.path, found.matching)
+                    let (files, problem) = EmbeddedFiles.directoryBytes(base, found.path, found.matching, within: within)
                     hashed.append("\(problem ?? "")\n")
                     for file in files ?? [] {
                         hashed.append("\(file.path)\n\(file.bytes.count)\n\(HashAlgorithm.Sha256.digest(of: file.bytes))\n")
                     }
                 } else {
-                    let (contents, problem) = EmbeddedFiles.bytes(base, found.path)
+                    let (contents, problem) = EmbeddedFiles.bytes(base, found.path, within: within)
                     hashed.append("\(problem ?? "")\n")
                     if let read = contents {
                         hashed.append("\(read.count)\n\(HashAlgorithm.Sha256.digest(of: read))\n")
                     }
                 }
             } else if found.isDirectory {
-                let (files, problem) = EmbeddedFiles.directory(base, found.path, found.matching)
+                let (files, problem) = EmbeddedFiles.directory(base, found.path, found.matching, within: within)
                 hashed.append("\(problem ?? "")\n")
                 for file in files ?? [] {
                     hashed.append("\(file.path)\n\(EmbeddedFiles.utf16Count(file.text))\n\(file.text)\n")
                 }
             } else {
-                let (contents, problem) = EmbeddedFiles.text(base, found.path)
+                let (contents, problem) = EmbeddedFiles.text(base, found.path, within: within)
                 hashed.append("\(problem ?? "")\n")
                 if let read = contents {
                     hashed.append("\(EmbeddedFiles.utf16Count(read))\n\(read)\n")
@@ -263,6 +280,9 @@ public struct EmbeddedFiles {
         let joined = FilePath(Path.join(directory, path))
         return Path.normalized("\((try? joined.absolute()) ?? joined)")
     }
+
+    static fn outside(_ path: String) -> String =>
+        "'\(path)' is outside the package: a dependency embeds files of its own directory alone (spec/SYNTAX.md §21.1)"
 
     static fn decode(_ bytes: U8[], _ path: String) -> (String?, String?) {
         guard let text = try? String.fromUtf8(bytes) else {

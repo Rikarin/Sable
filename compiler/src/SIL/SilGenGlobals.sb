@@ -1532,41 +1532,57 @@ extension SilGen {
         return TypeSubstitution(map)
     }
 
-    /// How long a chain of instances, each asked for by the one before, may
-    /// grow. Ordinary generic code comes nowhere near; it is a backstop for
-    /// growth 'grows' does not see.
+    /// How many types may be laid out each for the one before, and how many
+    /// copies of one generic function asked for each through the one before.
+    /// Ordinary generic code comes nowhere near; it is a backstop for growth
+    /// 'grows' does not see.
     static var maxInstanceDepth: Int => 200
+
+    /// How many copies of a function, each asked for through the one before
+    /// with a type built from its own, make a series without end: a type
+    /// that grows once or twice may be of a call that ends there (#2147).
+    static var maxInstanceGrowth: Int => 3
 
     /// Why a new instance would be one of an endless series, or none: a
     /// generic function that calls itself, directly or through others, with
-    /// a type argument built from its own, as 'deep((x, x), n - 1)' in
-    /// 'deep<T>' does (grows), or a chain of instances too long to be
-    /// anything else. Each copy would ask for a larger one, and
-    /// monomorphisation would never end.
+    /// a type argument built from its own, again and again, as
+    /// 'deep((x, x), n - 1)' in 'deep<T>' does (grows), or one asked for
+    /// through itself too often to be anything else. Each copy would ask for
+    /// a larger one, and monomorphisation would never end. A chain of
+    /// different functions ends, however long.
     fn endlessInstances(_ symbol: FunctionSymbol, _ substitution: TypeSubstitution) -> (message: String, grows: Bool)? {
-        var depth = 0
+        // For each type parameter, its arguments in the copies this one is
+        // asked for through that its argument now is made of, the last first.
+        let parameters = SilGen.typeParametersOf(symbol)
+        var grown = TypeSymbol[][](repeating: [], count: parameters.count)
+        var copies = 0
         var requester = loweringInstance
         while let asking = requester, let origin = instanceOrigins[asking] {
-            depth += 1
-            if depth >= SilGen.maxInstanceDepth {
-                return (message: "'\(symbol.name)' is reached through more than \(SilGen.maxInstanceDepth) generic calls, each needing a copy "
-                    + "of a generic function for new types: a generic function is compiled once for each type it is used with, "
-                    + "so this would not finish compiling", grows: false)
-            }
-
             requester = origin.requester
             if origin.symbol !== symbol {
                 continue
             }
 
-            for parameter in SilGen.typeParametersOf(symbol) {
-                if let before = origin.substitution.lookup(parameter), let after = substitution.lookup(parameter), SilGen.grows(before, after) {
+            copies += 1
+            for (i, parameter) in parameters.enumerated() {
+                guard let before = origin.substitution.lookup(parameter), let after = substitution.lookup(parameter), SilGen.grows(before, after) else {
+                    continue
+                }
+
+                grown[i].append(before)
+                if grown[i].count == SilGen.maxInstanceGrowth {
                     return (message: "'\(symbol.name)' with \(parameter.name) = '\(before.toDisplayString())' leads to a call of it with "
-                        + "\(parameter.name) = '\(after.toDisplayString())', which leads to a larger type again, without end: "
+                        + "\(parameter.name) = '\(grown[i][grown[i].count - 2].toDisplayString())', which leads to a larger type again, without end: "
                         + "a generic function is compiled once for each type it is used with, so this would not finish compiling, "
                         + "and it cannot be compiled once for every type here"
                         + (refusals[symbol].map({ " (\($0))" }) ?? ""), grows: true)
                 }
+            }
+
+            if copies >= SilGen.maxInstanceDepth {
+                return (message: "'\(symbol.name)' is reached through \(SilGen.maxInstanceDepth) calls of itself, each needing another copy of it: "
+                    + "a generic function is compiled once for each type it is used with, and \(SilGen.maxInstanceDepth) copies, "
+                    + "each asked for by the one before, is the limit", grows: false)
             }
         }
 
@@ -1809,18 +1825,32 @@ extension SilGen {
     /// 'take(_ x: T)' is 'take$T' — and an accessor is named for its
     /// property, which an override shares. A subscript's getter or setter
     /// is named for the subscript it overrides, its labels too:
-    /// 'get$subscript$Int$$row' (#818).
+    /// 'get$subscript$Int$$row' (#818). One that has the name of a base
+    /// class's it does not see, a private one's, has the class in its slot's
+    /// too, as it is another member (#2149).
     public static fn vTableSlot(_ method: FunctionSymbol) -> String {
         if method.functionKind == .Accessor, let property = method.containingSymbol as? FieldSymbol {
-            return "\(method.name)$\(property.name)"
+            return "\(method.name)$\(SilGen.slotOwner(ConformanceChecker.rootProperty(property)))\(property.name)"
         }
 
         if let indexer = SilGen.indexerOf(method) {
             let root = ConformanceChecker.rootOverridden(indexer) ?? indexer
-            return (method.functionKind == .Subscript ? "get" : method.name) + "$" + SilGen.subscriptName(root) + SilGen.labelsKey(root)
+            return (method.functionKind == .Subscript ? "get" : method.name) + "$" + SilGen.slotOwner(root) + SilGen.subscriptName(root) + SilGen.labelsKey(root)
         }
 
-        return SilGen.slotName(ConformanceChecker.rootOverridden(method) ?? method)
+        let root = ConformanceChecker.rootOverridden(method) ?? method
+        return SilGen.slotOwner(root) + SilGen.slotName(root)
+    }
+
+    /// What the slot of a member that hides a base class's begins with: its
+    /// class; nothing for any other.
+    static fn slotOwner(_ root: Symbol) -> String {
+        guard ConformanceChecker.hidesUnseen(root) else {
+            return ""
+        }
+
+        let owner = (root.containingSymbol as? ExtensionSymbol)?.extendedType ?? root.containingSymbol as! NamedTypeSymbol
+        return SilGen.qualifiedName(owner.originalDefinition) + "."
     }
 
     /// How a message names a member: "the method 'take'", "the setter of

@@ -6,6 +6,7 @@ module PipeTests
 // copy, and reads and flushes canceled.
 
 import Sable.IO
+import Sable.Process
 import Sable.Testing
 
 /// Lines of bytes 0...9, the last maybe without its newline, and how they
@@ -410,4 +411,95 @@ fn readsAndFlushesAreCanceledAndEndsComplete() async {
     expect((await pipe.writer.flush()).isCompleted)
     await expectThrows(saying: IoError.Disconnected.description()) { try await pipe.writer.write([1]) }
     await pipe.writer.complete()
+}
+
+// The retains and allocations of a message of so many segments written a
+// segment at a time and examined, none of it consumed until it is whole;
+// 'kept' where the reader holds each result until the next has come.
+fn costOfAMessage(_ segments: Int, kept: Bool) async throws -> (retains: Int, bytes: Int) {
+    let pipe = Pipe(pauseWriterThreshold: .max, resumeWriterThreshold: .max, segmentSize: 256)
+    let piece = U8[](repeating: 1, count: 256)
+    let before = MemoryStatistics.current()
+    var last: ReadResult? = none
+    for i in 1...segments {
+        try await pipe.writer.write(piece)
+        let result = await pipe.reader.read()
+        assertEqual(result.buffer.count, i * 256)
+        await pipe.reader.advance(consumed: 0, examined: result.buffer.count)
+        last = kept ? result : none
+    }
+
+    let after = MemoryStatistics.current()
+    if let last {
+        assertEqual(last.buffer.segmentCount, segments)
+    }
+
+    return (after.retains - before.retains, after.bytesAllocated - before.bytesAllocated)
+}
+
+// A read costs what came since the last, not all that is buffered (#3357).
+// Retains are counted where the program is run for that, and for all its
+// threads, so the test is run again on its own.
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
+fn readingAMessageOnlyExaminedIsLinear() async throws {
+    if Runtime.environment("SABLE_TEST_PIPE") != "1" {
+        let child = try await Command(Runtime.executablePath())
+            .arguments(["--run-test", "PipeTests.readingAMessageOnlyExaminedIsLinear"])
+            .environment("SABLE_TEST_PIPE", "1")
+            .environment("SABLE_STATS", "1")
+            .stdout(.Piped)
+            .stderr(.Piped)
+            .output()
+        expect(child.status.success, "\(child.output)\(child.errors)")
+        return
+    }
+
+    for kept in [false, true] {
+        _ = try await costOfAMessage(500, kept: kept)
+        let small = try await costOfAMessage(500, kept: kept)
+        let large = try await costOfAMessage(4000, kept: kept)
+        expect(small.retains > 0, "retains are not counted")
+        // Eight times the message: sixty-four times the work, were it
+        // quadratic.
+        expect(large.retains < small.retains * 12, "\(small) and \(large), kept: \(kept)")
+        expect(large.bytes < small.bytes * 20, "\(small) and \(large), kept: \(kept)")
+    }
+}
+
+// Whatever is written, consumed and examined between them, a read gives the
+// bytes that are there, and those of an earlier result stay as they were
+// while they are held and not consumed.
+@test
+fn readsGiveWhatIsThereWhateverIsHeld() async throws {
+    var random = SeededRandomNumberGenerator(seed: 3357)
+    for _ in 0..<200 {
+        let pipe = Pipe(pauseWriterThreshold: .max, resumeWriterThreshold: .max, segmentSize: .random(in: 1...300, using: &random))
+        var there: U8[] = []
+        var next: U8 = 0
+        var results: (result: ReadResult, bytes: U8[])[] = []
+        for _ in 0..<30 {
+            var written: U8[] = []
+            for _ in 0..<.random(in: 1...400, using: &random) {
+                written.append(next)
+                next = next &+ 1
+            }
+
+            try await pipe.writer.write(written)
+            there.append(contentsOf: written)
+            let result = await pipe.reader.read()
+            assertEqual(result.buffer.toArray(), there)
+            results.append((result: result, bytes: there))
+            while results.count > .random(in: 0...3, using: &random) {
+                results.remove(at: 0)
+            }
+
+            for held in results {
+                assertEqual(held.result.buffer.toArray(), held.bytes)
+            }
+
+            let consumed = .random(in: 0...2, using: &random) == 0 ? .random(in: 0...there.count, using: &random) : 0
+            await pipe.reader.advance(consumed: consumed, examined: there.count)
+            there = there[consumed...].toArray()
+        }
+    }
 }

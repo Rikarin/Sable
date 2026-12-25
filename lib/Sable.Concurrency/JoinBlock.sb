@@ -5,7 +5,7 @@ module Sable.Concurrency
 /// streams meet — an order and its payment. Each target holds at most
 /// `capacity` items waiting for their pair; the block completes once either
 /// target has completed and has nothing left to pair. A target faulting
-/// faults the block.
+/// faults the block at once, and the other target with it.
 ///
 /// ```sable
 /// let join = JoinBlock<String, Int>()
@@ -30,20 +30,20 @@ public final class JoinBlock<A: Sendable, B: Sendable>: AsyncSequence {
     public let second: BufferBlock<B>
 
     let outlet: BlockOutlet<(A, B)>
-    let status: BlockStatus
+    let pairing: JoinPairing<(A, B)>
 
     /// A block pairing its targets' items, each holding at most so many
     /// (none: as many as come), as many pairs as that held not yet taken.
     public init(capacity: Int? = none) {
-        first = BufferBlock(capacity: capacity)
-        second = BufferBlock(capacity: capacity)
         let outlet = BlockOutlet<(A, B)>(capacity, toEvery: false)
         self.outlet = outlet
-        let status = BlockStatus()
-        self.status = status
+        let pairing = JoinPairing(outlet)
+        self.pairing = pairing
+        first = BufferBlock(capacity: capacity, faulted: { pairing.stop($0) })
+        second = BufferBlock(capacity: capacity, faulted: { pairing.stop($0) })
         let first = self.first
         let second = self.second
-        _ = Task.detached {
+        let task = Task.detached {
             do {
                 while true {
                     guard let a = try await first.receive() else {
@@ -59,14 +59,23 @@ public final class JoinBlock<A: Sendable, B: Sendable>: AsyncSequence {
                     }
                 }
             } catch {
-                _ = status.record(error)
+                // The target's fault, which may not have come to this yet.
+                pairing.stop(error)
             }
 
-            first.complete()
-            second.complete()
-            outlet.finish(status.failure)
-            status.finished.succeed(true)
+            if let error = pairing.status.failure {
+                first.fault(error)
+                second.fault(error)
+            } else {
+                first.complete()
+                second.complete()
+            }
+
+            pairing.end()
         }
+
+        // It cannot have ended: neither target is anyone else's yet.
+        pairing.task.withLock { $0 = task }
     }
 
     /// Both targets completed: the block pairs what they hold, then
@@ -76,19 +85,22 @@ public final class JoinBlock<A: Sendable, B: Sendable>: AsyncSequence {
         second.complete()
     }
 
-    /// The block, and its targets, stopped with the error.
+    /// The block, and its targets, stopped with the error. Nothing, once it
+    /// has completed.
     public fn fault(_ error: any Error) {
-        first.fault(error)
-        second.fault(error)
+        if pairing.stop(error) {
+            first.fault(error)
+            second.fault(error)
+        }
     }
 
     /// The error it faulted with, if it has.
-    public var failure: (any Error)? => status.failure
+    public var failure: (any Error)? => pairing.status.failure
 
     /// Waits until the block has paired all it can and its pairs are
     /// taken; throws what it faulted with.
     public fn completion() async throws {
-        try await status.completion(outlet.drained)
+        try await pairing.status.completion(outlet.drained)
     }
 
     /// Its pairs given to the target, if the predicate takes them: as
@@ -109,5 +121,40 @@ public final class JoinBlock<A: Sendable, B: Sendable>: AsyncSequence {
     /// Its pairs as they come: as `receive()`.
     public fn makeAsyncIterator() -> DataflowIterator<(A, B)> {
         return DataflowIterator(outlet)
+    }
+}
+
+// What a join's targets, and the block, stop when they fault: its outlet, and
+// the task that pairs, which may wait for the other target's item, or for
+// room for a pair, and which then faults both targets.
+@immutable
+final class JoinPairing<Pair: Sendable> {
+    let outlet: BlockOutlet<Pair>
+    let status: BlockStatus
+    let task: Mutex<Task<Void>?>
+
+    init(_ outlet: BlockOutlet<Pair>) {
+        self.outlet = outlet
+        status = BlockStatus()
+        task = Mutex(none)
+    }
+
+    // Whether it was this that stopped it.
+    @discardable
+    fn stop(_ error: any Error) -> Bool {
+        if !status.record(error, outlet.drained) {
+            return false
+        }
+
+        outlet.finish(error)
+        task.withLock { $0 }?.cancel()
+        return true
+    }
+
+    // The task is done, and let go: it holds the targets, which hold this.
+    fn end() {
+        outlet.finish(status.failure)
+        status.finished.succeed(true)
+        task.withLock { $0 = none }
     }
 }

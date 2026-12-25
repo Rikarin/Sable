@@ -11,7 +11,7 @@ import Sable.Web.Server
 /// The values a user's requests keep between them, by name: ASP.NET
 /// Core's `ISession`. A request's is `context.session`, once
 /// `SessionMiddleware` has loaded it; what is set is saved once the
-/// request is answered.
+/// request is answered, with an error too.
 public final class Session {
     /// Its identifier, the cookie's value: 32 random bytes.
     public internal(set) var id: String
@@ -98,8 +98,8 @@ extension RequestContext {
 }
 
 /// The middleware that loads each request's session from a store, and
-/// saves it once the request is answered: ASP.NET Core's
-/// `SessionMiddleware`. The store is any `DistributedCache`:
+/// saves it once the request is answered, whether its handler returned or
+/// threw: ASP.NET Core's `SessionMiddleware`. The store is any `DistributedCache`:
 /// `MemoryDistributedCache` for one process, a shared one for several.
 ///
 /// ```sable
@@ -133,9 +133,26 @@ public final class SessionMiddleware: Middleware {
     public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
         let session = try await load(context)
         context.setItem("Sable.Web.Session", session)
-        let response = try await next.run(context)
+        var response: HttpResponse? = none
+        do {
+            response = try await next.run(context)
+        } catch {
+            await keep(session, context)
+            throw error
+        }
+
         try await save(session, context)
-        return response
+        return response!
+    }
+
+    /// The session saved after what follows threw: a failure to is logged,
+    /// and the error that was thrown goes on.
+    fn keep(_ session: Session, _ context: RequestContext) async {
+        do {
+            try await save(session, context)
+        } catch {
+            ResponseFailure(context).log("a session could not be saved", error, isGone: context.request.aborted.isCancellationRequested)
+        }
     }
 
     fn load(_ context: RequestContext) async throws -> Session {

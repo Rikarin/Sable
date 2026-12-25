@@ -39,6 +39,12 @@ extension UserManager {
     /// changed, its users' `roles` say the new one. Throws as `createRole`
     /// does, and `ConcurrencyFailure` if it was changed meanwhile.
     ///
+    /// The role is saved first, and then its users, each as the store has
+    /// them. Where that fails half way, the store's failure is thrown, and
+    /// the same call made again finishes it, as does any other update of the
+    /// role; until then no other role can have the old name
+    /// (`Role.formerNames`).
+    ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), roleStore: MemoryRoleStore(), hasher: .pbkdf2Sha256(iterations: 1000))
     /// var role = try! await users.createRole("Editor")
@@ -56,22 +62,64 @@ extension UserManager {
             throw .ConcurrencyFailure
         }
 
-        var saved = role
-        saved.concurrencyStamp = "\(UUID.random())"
-        try await roles.update(saved, expectedStamp: role.concurrencyStamp)
-        if before.normalizedName != saved.normalizedName {
-            for user in try await store.usersInRole(before.normalizedName) {
-                var changed = user
-                changed.roles = user.roles.map { normalizedName($0) == before.normalizedName ? saved.name : $0 }
-                _ = try await save(changed)
+        // The call that did not finish, made again: of the copy from before
+        // it, and asking for what is stored.
+        let isAgain = !before.formerNames.isEmpty && role.name == before.name && role.claims == before.claims
+        var saved = isAgain ? before : role
+        if !isAgain {
+            var former = before.formerNames
+            if !former.contains(before.normalizedName) {
+                former.append(before.normalizedName)
+            }
+
+            saved.formerNames = former.filter { $0 != saved.normalizedName }
+            saved.concurrencyStamp = "\(UUID.random())"
+            try await roles.update(saved, expectedStamp: role.concurrencyStamp)
+        }
+
+        if saved.formerNames.isEmpty {
+            return saved
+        }
+
+        for former in saved.formerNames {
+            for user in try await store.usersInRole(former) {
+                _ = try await saving(user) { renamed($0, former, saved.name) }
             }
         }
 
-        return saved
+        var finished = saved
+        finished.formerNames = []
+        finished.concurrencyStamp = "\(UUID.random())"
+        try await roles.update(finished, expectedStamp: saved.concurrencyStamp)
+        return finished
+    }
+
+    // The user in the role of the name instead of the one of the normalized
+    // name; none, if they are not in that.
+    fn renamed(_ user: User, _ former: String, _ name: String) -> User? {
+        if !user.isInRole(former) {
+            return none
+        }
+
+        let isInBoth = user.isInRole(name)
+        var changed = user
+        changed.roles = []
+        for role in user.roles {
+            if normalizedName(role) != former {
+                changed.roles.append(role)
+            } else if !isInBoth && !changed.isInRole(name) {
+                changed.roles.append(name)
+            }
+        }
+
+        return changed
     }
 
     /// The role taken out of the store, and out of each of its users'
-    /// `roles` (each a new security stamp).
+    /// `roles` (each a new security stamp). Throws `ConcurrencyFailure` if
+    /// it was changed, or deleted, since the copy given was read, and takes
+    /// no user out of a role then. The role is deleted last: where it fails
+    /// half way, the same call made again finishes it.
     ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), roleStore: MemoryRoleStore(), hasher: .pbkdf2Sha256(iterations: 1000))
@@ -82,11 +130,23 @@ extension UserManager {
     /// ```
     public fn deleteRole(_ role: Role) async throws(IdentityError) {
         let roles = roleStoreOrTrap()
-        for user in try await store.usersInRole(role.normalizedName) {
-            _ = try await removeFromRole(user, role.name)
+        guard let stored = try await roles.findById(role.id) else {
+            throw .ConcurrencyFailure
         }
 
-        try await roles.delete(id: role.id)
+        if stored.concurrencyStamp != role.concurrencyStamp {
+            throw .ConcurrencyFailure
+        }
+
+        var names = stored.formerNames
+        names.append(stored.normalizedName)
+        for name in names {
+            for user in try await store.usersInRole(name) {
+                _ = try await saving(user) { $0.isInRole(name) ? without($0, name) : none }
+            }
+        }
+
+        try await roles.delete(id: stored.id)
     }
 
     // ---- Users in roles ----------------------------------------------------------------
@@ -138,11 +198,16 @@ extension UserManager {
             throw .UserNotInRole(role: role)
         }
 
-        let wanted = normalizedName(role)
+        return try await save(without(user, normalizedName(role)))
+    }
+
+    // The user out of the role of the normalized name, of a new security
+    // stamp.
+    fn without(_ user: User, _ role: String) -> User {
         var changed = user
-        changed.roles = user.roles.filter { normalizedName($0) != wanted }
+        changed.roles = user.roles.filter { normalizedName($0) != role }
         changed.securityStamp = newStamp()
-        return try await save(changed)
+        return changed
     }
 
     /// The users in the role, compared as normalized.

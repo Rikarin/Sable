@@ -342,7 +342,7 @@ fn anAndroidKeyAttestationIsCheckedAsItsFormatSays() {
     assertEqual(attest("android-key", data, [algorithm(-7)]), "an android-key attestation has no signature")
     assertEqual(attest("android-key", data, [algorithm(-7), signature(good), chain([.Bytes(value: [1])])]), "an android-key attestation's certificate is not one")
     let leaf = certificate(credential.anyKey, [keyDescription(challenge)])
-    assertEqual(attest("android-key", data, [algorithm(-9), signature(good), chain([leaf])]), "an android-key attestation of the COSE algorithm -9")
+    assertEqual(attest("android-key", data, [algorithm(-47), signature(good), chain([leaf])]), "an android-key attestation of the COSE algorithm -47")
     assertEqual(attest("android-key", data, [algorithm(-7), signature(credential.sign(data).der), chain([leaf])]), "the android-key attestation's signature is not its certificate's")
     let other = EcdsaPrivateKey<P256>.generate()
     assertEqual(attest("android-key", data, [algorithm(-7), signature(other.sign(signed).der), chain([certificate(other.anyKey, [keyDescription(challenge)])])]), "the android-key attestation certificate is of another key")
@@ -543,8 +543,8 @@ fn aTpmAttestationIsCheckedAsItsFormatSays() {
     assertEqual(tpm.check(changed), "a tpm attestation has no algorithm")
     changed.algorithm = -8
     assertEqual(tpm.check(changed), "a tpm attestation of the COSE algorithm -8")
-    changed.algorithm = -9
-    assertEqual(tpm.check(changed), "a tpm attestation of the COSE algorithm -9")
+    changed.algorithm = -47
+    assertEqual(tpm.check(changed), "a tpm attestation of the COSE algorithm -47")
     changed = good
     changed.signature = none
     assertEqual(tpm.check(changed), "a tpm attestation has no signature")
@@ -685,11 +685,13 @@ fn anEd448KeyIsRefused() {
 
 @test
 fn aCeremonyInAFrameOfAnotherOriginIsRefusedUnlessTaken() throws {
-    for name in ["none-es256-crossOrigin", "none-es256-topOrigin"] {
+    // The second names the top page's origin, https://example.com.
+    for (name, reason) in [("none-es256-crossOrigin", "the ceremony was in a frame of another origin"), ("none-es256-topOrigin", "the ceremony was in a frame of https://example.com, which is not one that may")] {
         let v = vector(name)
-        assertEqual(rejection { _ = try site().verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start) }, "the ceremony was in a frame of another origin")
+        assertEqual(rejection { _ = try site().verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start) }, reason)
         var framed = site()
-        framed.allowCrossOrigin = true
+        framed.allowCrossOrigin = name == "none-es256-crossOrigin"
+        framed.topOrigins = framed.allowCrossOrigin ? [] : ["https://example.com"]
         let passkey = try framed.verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start)
         _ = try framed.verifyAssertion(assertion(v), of: passkey, challenge: hex(v.assertionChallenge), at: start)
     }
@@ -887,12 +889,12 @@ fn aCredentialsKeyThatIsNotOneIsRefused() {
     let x: CborValue = .Bytes(value: p256[1..<33].toArray())
     let y: CborValue = .Bytes(value: p256[33...].toArray())
     var party = site()
-    party.algorithms = [-7, -8, -257, -35, -9]
+    party.algorithms = [-7, -8, -257, -35, -47]
     let cases: (U8[], String)[] = [
         ([0x18], "the authenticator data's CBOR is not well formed"),
         (coseKey([(3, .integer(-7))]), "the credential's key has no type"),
         (coseKey([(1, .integer(2))]), "the credential's key has no algorithm"),
-        (coseKey([(1, .integer(2)), (3, .integer(-9))]), "a credential's key of the COSE algorithm -9"),
+        (coseKey([(1, .integer(2)), (3, .integer(-47))]), "a credential's key of the COSE algorithm -47"),
         (coseKey([(1, .integer(2)), (3, .integer(-7)), (-1, .integer(1)), (-3, y)]), "an EC2 key has no x"),
         (coseKey([(1, .integer(2)), (3, .integer(-7)), (-1, .integer(1)), (-2, x)]), "an EC2 key has no y (a compressed point is not taken)"),
         (coseKey([(1, .integer(2)), (3, .integer(-7)), (-1, .integer(2)), (-2, x), (-3, y)]), "an EC2 key of the curve 2 for the algorithm -7"),
@@ -1423,4 +1425,172 @@ async fn aPasskeySignsInToTheUserAsSavedMeanwhile() throws {
     store.change.withLock { $0 = .PasskeyRemoved }
 
     assertEqual(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())), .Failed)
+}
+
+// ---- Pages that frame a ceremony ----------------------------------------------------------------
+
+// The client's data of a ceremony of the challenge [7], and this besides.
+fn framedClientData(_ type: String, _ extra: String) -> U8[] {
+    return "{\"type\":\"\(type)\",\"challenge\":\"Bw\",\"origin\":\"https://example.org\"\(extra)}".utf8Bytes()
+}
+
+@test(arguments: [
+    ("", true),
+    (",\"crossOrigin\":false", true),
+    (",\"crossOrigin\":true,\"topOrigin\":\"https://partner.example\"", true),
+    (",\"topOrigin\":\"https://partner.example\"", true),
+    (",\"crossOrigin\":true,\"topOrigin\":\"https://evil.example\"", false),
+    // Whatever is said beside it.
+    (",\"crossOrigin\":false,\"topOrigin\":\"https://evil.example\"", false),
+    (",\"topOrigin\":\"https://evil.example\"", false),
+    (",\"topOrigin\":\"https://partner.example.evil.example\"", false),
+    (",\"topOrigin\":null", false),
+    (",\"topOrigin\":[\"https://partner.example\"]", false),
+])
+fn aCeremonyIsFramedByTheOriginsListedAlone(_ extra: String, _ isTaken: Bool) throws {
+    let key = EcdsaPrivateKey<P256>.generate()
+    let v = vector("none-es256")
+    let own = try site().verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start)
+    let object = attestationObject("none", attestedData(p256Key(key)))
+    // Of a browser that says it is framed and not by whom, or of any.
+    for allowed in [false, true] {
+        var party = site()
+        party.topOrigins = ["https://partner.example"]
+        party.allowCrossOrigin = allowed
+        let registered = rejection { _ = try party.verifyRegistration(PasskeyRegistration(clientDataJson: framedClientData("webauthn.create", extra), attestationObject: object), challenge: [7], at: start) }
+        // A signature that is not the credential's is what is looked at next.
+        let assertion = PasskeyAssertion(credentialId: own.credentialId, clientDataJson: framedClientData("webauthn.get", extra), authenticatorData: hex(v.authenticatorData), signature: [1])
+        let asserted = rejection { _ = try party.verifyAssertion(assertion, of: own, challenge: [7], at: start) }
+        if isTaken {
+            assertEqual(registered, "accepted")
+            assertEqual(asserted, "the assertion's signature is not the credential's")
+        } else {
+            expect(registered == asserted && registered.contains("frame of https://") || registered == "the client's data's top origin is not text", registered)
+        }
+    }
+}
+
+@test
+fn aFrameNotNamedIsTakenOnlyWhereAnyIs() {
+    let key = EcdsaPrivateKey<P256>.generate()
+    let given = PasskeyRegistration(clientDataJson: framedClientData("webauthn.create", ",\"crossOrigin\":true"), attestationObject: attestationObject("none", attestedData(p256Key(key))))
+    var party = site()
+    party.topOrigins = ["https://partner.example"]
+    assertEqual(rejection { _ = try party.verifyRegistration(given, challenge: [7], at: start) }, "the ceremony was in a frame of another origin")
+    party.allowCrossOrigin = true
+    assertEqual(rejection { _ = try party.verifyRegistration(given, challenge: [7], at: start) }, "accepted")
+}
+
+// ---- What a passkey's sign-in says of an account -------------------------------------------------
+
+@test
+async fn theStateOfAnAccountIsSaidToWhoeverHasItsPasskeyAlone() throws {
+    let store = MemoryUserStore()
+    let options = IdentityOptions(requireConfirmedEmail: true, relyingParty: site())
+    let users = UserManager(store: store, hasher: .pbkdf2Sha256(iterations: 100), options: options, clock: TestClock(at: start))
+    var ada = try await users.create(userName: "ada", email: "ada@example.com")
+    var authenticator = Authenticator()
+    ada = try await users.addPasskey(ada, authenticator.register(users.passkeyCreationOptions(for: ada)))
+    // Someone who knows the credential's id, and not its key.
+    var stranger = Authenticator(id: authenticator.id)
+    let locked = SignInResult.LockedOut(until: start.adding(.hours(1)))
+    for state in [.NotAllowed(reason: "the address is not confirmed"), locked] {
+        if state == locked {
+            ada = try await users.setLockoutEnd(ada, start.adding(.hours(1)))
+        }
+
+        assertEqual(try await users.signIn(passkey: stranger.assert(users.passkeyRequestOptions())), .Failed)
+        let elsewhere = authenticator.assert(users.passkeyRequestOptions(), handle: "someone else".utf8Bytes())
+        assertEqual(try await users.signIn(passkey: elsewhere), .Failed)
+        assertEqual(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())), state)
+    }
+
+    // The same answer as of an account that may sign in, whose passkey a
+    // refusal left as it was.
+    ada = try await users.setLockoutEnd(ada, none)
+    ada.emailConfirmed = true
+    ada = try await users.update(ada)
+    assertEqual(ada.passkeys[0].signCount, 0)
+    assertEqual(try await users.signIn(passkey: stranger.assert(users.passkeyRequestOptions())), .Failed)
+    expect(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())).succeeded)
+}
+
+// ---- RFC 9864's algorithms ----------------------------------------------------------------------
+
+// A key as a COSE_Key of the algorithm, of an elliptic curve's or Ed25519's.
+fn keyOf(_ cose: Int, _ key: PrivateKey) -> U8[] {
+    return match key.publicKey {
+        case .P256(let ec)    => ecKey(cose, 1, ec.bytes)
+        case .P384(let ec)    => ecKey(cose, 2, ec.bytes)
+        case .P521(let ec)    => ecKey(cose, 3, ec.bytes)
+        case .Ed25519(let ed) => coseKey([(1, .integer(1)), (3, .integer(cose)), (-1, .integer(6)), (-2, .Bytes(value: ed.bytes))])
+        case _                => []
+    }
+}
+
+fn ecKey(_ cose: Int, _ curve: Int, _ point: U8[]) -> U8[] {
+    let half = 1 + point.count / 2
+    return coseKey([(1, .integer(2)), (3, .integer(cose)), (-1, .integer(curve)), (-2, .Bytes(value: point[1..<half].toArray())), (-3, .Bytes(value: point[half...].toArray()))])
+}
+
+// The message signed by the key, as WebAuthn has the algorithm's signature.
+fn signed(_ message: U8[], _ key: PrivateKey) -> U8[] {
+    return match key {
+        case .P256(let ec)    => ec.sign(message).der
+        case .P384(let ec)    => ec.sign(message, hash: .Sha384).der
+        case .P521(let ec)    => ec.sign(message, hash: .Sha512).der
+        case .Ed25519(let ed) => ed.sign(message)
+        case _                => []
+    }
+}
+
+@test(arguments: [(-9, -7), (-51, -35), (-52, -36), (-19, -8)])
+fn anAlgorithmOfRfc9864IsTakenByItsOwnNumber(_ cose: Int, _ older: Int) throws {
+    let key = match cose {
+        case -9  => EcdsaPrivateKey<P256>.generate().anyKey
+        case -51 => EcdsaPrivateKey<P384>.generate().anyKey
+        case -52 => EcdsaPrivateKey<P521>.generate().anyKey
+        case _   => Ed25519PrivateKey.generate().anyKey
+    }
+
+    let data = attestedData(keyOf(cose, key))
+    let registration = PasskeyRegistration(clientDataJson: clientData("webauthn.create", [7]), attestationObject: attestationObject("packed", data, .Map(entries: [algorithm(cose), signature(signed(signedData(data), key))])))
+    var party = site()
+    // The older number of the same signature is another.
+    party.algorithms = [older]
+    assertEqual(rejection { _ = try party.verifyRegistration(registration, challenge: [7], at: start) }, "a credential's key of the COSE algorithm \(cose), not one asked for")
+    party.algorithms = [cose]
+    let passkey = try party.verifyRegistration(registration, challenge: [7], at: start)
+    assertEqual(passkey.algorithm, cose)
+    // It signs in.
+    var asserted = Sha256.hash(utf8: "example.org").bytes
+    asserted.append(contentsOf: [0x05, 0, 0, 0, 1])
+    let client = clientData("webauthn.get", [8])
+    var message = asserted
+    message.append(contentsOf: Sha256.hash(client).bytes)
+    let assertion = PasskeyAssertion(credentialId: passkey.credentialId, clientDataJson: client, authenticatorData: asserted, signature: signed(message, key))
+    assertEqual(try party.verifyAssertion(assertion, of: passkey, challenge: [8], at: start).signCount, 1)
+}
+
+@test
+fn anAlgorithmOfRfc9864IsOfItsCurveAlone() {
+    let key = EcdsaPrivateKey<P384>.generate()
+    var party = site()
+    party.algorithms = [-9, -51, -19]
+    let register = { (data: U8[], entries: CborEntry[]) in
+        let registration = PasskeyRegistration(clientDataJson: clientData("webauthn.create", [7]), attestationObject: attestationObject("packed", data, .Map(entries: entries)))
+        return rejection { _ = try party.verifyRegistration(registration, challenge: [7], at: start) }
+    }
+
+    assertEqual(register(attestedData(ecKey(-9, 2, key.publicKey.bytes)), []), "an EC2 key of the curve 2 for the algorithm -9")
+    // An attestation certificate's key too, which ES256 may be of any curve.
+    let data = attestedData(keyOf(-51, key.anyKey))
+    let by = { (cose: Int, hash: HashAlgorithm) in
+        let made = key.sign(signedData(data), hash: hash).der
+        return register(data, [algorithm(cose), signature(made), chain([certificate(key.anyKey)])])
+    }
+
+    let refused = "the packed attestation's signature is not its certificate's"
+    assertEqual(by(-9, .Sha256), refused)
+    expect(by(-7, .Sha256) != refused && by(-51, .Sha384) != refused)
 }

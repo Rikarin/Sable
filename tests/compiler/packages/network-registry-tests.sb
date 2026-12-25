@@ -785,3 +785,103 @@ wait server Serving the registry in .* at (?P<url>http://localhost:\d+/)$
 sable search nothing --registry {url}
 kill server
 sable registry serve --root server --listen http://registry.example:8742/
+//=== yank-and-owners-take-no-path-for-a-name
+// #3095: with a token, a name that is a path said whether there is such a
+// file on the server, and on Windows opened one on another machine. The
+// answer is the same for a file that is there and one that is not.
+start token sable registry token --root server --user alice | -
+wait token ^(?P<alice>sbl_\S+)$
+end token
+start server sable registry serve --root server --listen http://127.0.0.1:0/
+wait server Serving the registry in .* at (?P<url>http://\S+)
+$ {python} -I {case}/names.py {url} {alice} {case}
+kill server
+//--- names.py
+import json, sys, urllib.error, urllib.request
+
+url, token, case = sys.argv[1:]
+for endpoint in ["yank", "owners"]:
+    for name in ["../../tokens", "../../nothing", case + "/server/tokens"]:
+        body = {"name": name, "version": "1.0.0", "yanked": True, "action": "add", "owner": "k", "key": "k", "signature": "s"}
+        request = urllib.request.Request(f"{url}api/v1/{endpoint}", data=json.dumps(body).encode(), method="POST", headers={"Authorization": f"Bearer {token}"})
+        try:
+            urllib.request.urlopen(request)
+            print("taken")
+        except urllib.error.HTTPError as e:
+            print(endpoint, e.code, json.loads(e.read())["error"].replace(name, "<name>").split(":")[0])
+//=== a-body-is-read-only-of-who-may-send-it
+// #3096: the server read a whole upload into memory before it looked at the
+// token. Here only the head is sent, and the body not before the answer has
+// come: were the server to wait for it, neither would end. With a token, a
+// yank's body has a limit of its own, told by its length.
+start token sable registry token --root server --user alice | -
+wait token ^(?P<alice>sbl_\S+)$
+end token
+start server sable registry serve --root server --listen http://127.0.0.1:0/
+wait server Serving the registry in .* at (?P<url>http://\S+)
+$ {python} -I {case}/heads.py {url} {alice}
+kill server
+//--- heads.py
+import json, socket, sys, urllib.parse
+
+url, alice = urllib.parse.urlsplit(sys.argv[1]), sys.argv[2]
+
+
+def ask(line, token, length):
+    with socket.create_connection((url.hostname, url.port), timeout=120) as s:
+        head = f"{line} HTTP/1.1\r\nHost: {url.netloc}\r\nContent-Length: {length}\r\n"
+        head += f"Authorization: Bearer {token}\r\n" if token else ""
+        s.sendall((head + "\r\n").encode())
+        with s.makefile("rb") as answer:
+            status = int(answer.readline().split()[1])
+            size = 0
+            while (field := answer.readline().strip()):
+                name, value = field.split(b":", 1)
+                size = int(value) if name.lower() == b"content-length" else size
+            print(line, status, json.loads(answer.read(size))["error"])
+
+
+ask("PUT /api/v1/packages", None, 28000001)
+ask("PUT /api/v1/packages", "sbl_wrong", 28000001)
+ask("PUT /api/v1/other", alice, 28000001)
+ask("POST /api/v1/yank", None, 100)
+ask("POST /api/v1/yank", alice, 28000001)
+ask("POST /api/v1/owners", alice, 28000001)
+//=== what-a-registry-says-is-shown-as-text
+// #2857: a description of a package's and a refusal's reason are whoever's
+// wrote them: the codes in one cleared the line, and its line break made a
+// package of the rest. A name that is none is refused.
+start server $ {python} -I {case}/says.py
+wait server registry at (?P<url>http://\S+)
+sable search nice --registry {url}
+sable search nice --registry {url} --json
+sable search refused --registry {url}
+sable search name --registry {url}
+kill server
+//--- says.py
+import http.server, json
+
+
+class Answers(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        status, said = 200, {}
+        evil = "nice\x1b[2K\x1b[1G\x1b[31mfake\x1b[0m\nother = \"9.9.9\""
+        if "q=nice" in self.path:
+            said = {"packages": [{"name": "evil", "version": "1.0.0", "description": evil}]}
+        elif "q=refused" in self.path:
+            status, said = 400, {"error": "\x1b[31mfake\x1b[0m\r\n   Installed all"}
+        elif "q=name" in self.path:
+            said = {"packages": [{"name": "evil\nother", "version": "1.0.0", "description": None}]}
+        content = json.dumps(said).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    def log_message(self, *_):
+        pass
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Answers)
+print(f"registry at http://127.0.0.1:{server.server_address[1]}/", flush=True)
+server.serve_forever()

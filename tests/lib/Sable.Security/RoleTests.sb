@@ -122,3 +122,180 @@ async fn aPrincipalOfAUserSignedInHasItsRolesAndTheirClaims() throws {
     _ = try await users.removeFromRole(try await users.findById(ada.id)!, "Admin")
     expect(try await users.validate(principal) == none)
 }
+
+// ---- A role renamed or deleted while its users are changed ---------------------------------------
+
+/// A store that refuses the next so many updates of the user "bob", by the
+/// error.
+@immutable
+final class RefusingStore: UserStore {
+    let inner: MemoryUserStore = MemoryUserStore()
+    let refusals: Atomic<Int> = Atomic(0)
+    let error: IdentityError
+
+    init(_ error: IdentityError = .ConcurrencyFailure) {
+        self.error = error
+    }
+
+    async fn create(_ user: User) throws(IdentityError) {
+        try await inner.create(user)
+    }
+
+    async fn update(_ user: User, expectedStamp: String) throws(IdentityError) {
+        if user.userName == "bob" && refusals.load() > 0 {
+            refusals.add(-1)
+            if error == .ConcurrencyFailure {
+                // Changed by someone else.
+                var other = try await inner.findById(user.id)!
+                let stamp = other.concurrencyStamp
+                other.phoneNumber = "+15555550100"
+                other.concurrencyStamp = stamp + "+"
+                try await inner.update(other, expectedStamp: stamp)
+            }
+
+            throw error
+        }
+
+        try await inner.update(user, expectedStamp: expectedStamp)
+    }
+
+    async fn delete(id: String) throws(IdentityError) {
+        try await inner.delete(id: id)
+    }
+
+    async fn findById(_ id: String) throws(IdentityError) -> User? {
+        return try await inner.findById(id)
+    }
+
+    async fn findByName(_ normalized: String) throws(IdentityError) -> User? {
+        return try await inner.findByName(normalized)
+    }
+
+    async fn findByEmail(_ normalized: String) throws(IdentityError) -> User? {
+        return try await inner.findByEmail(normalized)
+    }
+
+    async fn findByPasskey(_ credentialId: U8[]) throws(IdentityError) -> User? {
+        return try await inner.findByPasskey(credentialId)
+    }
+
+    async fn usersInRole(_ normalized: String) throws(IdentityError) -> User[] {
+        return try await inner.usersInRole(normalized)
+    }
+
+    // Each user's roles, in the order they were made.
+    async fn roles() -> String[] {
+        var all: String[] = []
+        for name in ["ADA", "BOB", "EVE"] {
+            all.append((try! await inner.findByName(name))!.roles.joined(separator: "+"))
+        }
+
+        return all
+    }
+}
+
+// A manager of the store, and its role "Admin", which ada, bob and eve are in.
+async fn staffed(_ store: RefusingStore) -> (UserManager, Role) {
+    let users = UserManager(store: store, roleStore: MemoryRoleStore(), hasher: .pbkdf2Sha256(iterations: 100), clock: TestClock(at: start))
+    let admin = try! await users.createRole("Admin")
+    for name in ["ada", "bob", "eve"] {
+        _ = try! await users.addToRole(try! await users.create(userName: name), "Admin")
+    }
+
+    return (users, admin)
+}
+
+@test
+async fn aUserChangedMeanwhileIsRenamedOrTakenOutAllTheSame() throws {
+    let store = RefusingStore()
+    let (users, admin) = await staffed(store)
+    var renamed = admin
+    renamed.name = "Owner"
+    store.refusals.store(1)
+    renamed = try await users.updateRole(renamed)
+    assertEqual(await store.roles(), ["Owner", "Owner", "Owner"])
+    expect(renamed.formerNames.isEmpty && try await users.findRole("Owner")?.concurrencyStamp == renamed.concurrencyStamp)
+    // What the other changed is kept.
+    assertEqual(try await users.findByName("bob")?.phoneNumber, "+15555550100")
+    store.refusals.store(1)
+    let before = try await users.findByName("bob")!.securityStamp
+    try await users.deleteRole(renamed)
+    assertEqual(await store.roles(), ["", "", ""])
+    expect(try await users.findRole("Owner") == none && try await users.findByName("bob")!.securityStamp != before)
+}
+
+@test
+async fn aRenameThatFailedHalfWayIsFinishedByTheSameCall() throws {
+    // Not of a change meanwhile: the store itself fails.
+    let failure = IdentityError.UserNotFound(id: "bob")
+    let store = RefusingStore(failure)
+    let (users, admin) = await staffed(store)
+    var renamed = admin
+    renamed.name = "Owner"
+    store.refusals.store(1)
+    await expectThrows(failure) { _ = try await users.updateRole(renamed) }
+    assertEqual(await store.roles(), ["Owner", "Admin", "Admin"])
+    // No other role can be of the old name, and so have the rest.
+    await expectThrows(IdentityError.DuplicateRoleName(name: "admin")) { _ = try await users.createRole("admin") }
+    var other = try await users.createRole("Reader")
+    other.name = "Admin"
+    await expectThrows(IdentityError.DuplicateRoleName(name: "Admin")) { _ = try await users.updateRole(other) }
+    // Another change of an old copy is refused still.
+    var changed = renamed
+    changed.claims = [Claim("permission", "all")]
+    await expectThrows(IdentityError.ConcurrencyFailure) { _ = try await users.updateRole(changed) }
+    let finished = try await users.updateRole(renamed)
+    assertEqual(await store.roles(), ["Owner", "Owner", "Owner"])
+    expect(finished.formerNames.isEmpty && finished.name == "Owner")
+    // The name is free, and a role of it has no one.
+    _ = try await users.createRole("Admin")
+    assertEqual(try await users.usersInRole("Admin").count, 0)
+    await expectThrows(IdentityError.ConcurrencyFailure) { _ = try await users.updateRole(renamed) }
+}
+
+@test
+async fn aRenameThatFailedHalfWayIsFinishedByAnotherOrADeletion() throws {
+    let failure = IdentityError.UserNotFound(id: "bob")
+    for deletes in [false, true] {
+        let store = RefusingStore(failure)
+        let (users, admin) = await staffed(store)
+        var renamed = admin
+        renamed.name = "Owner"
+        store.refusals.store(1)
+        await expectThrows(failure) { _ = try await users.updateRole(renamed) }
+        var stored = try await users.findRole("Owner")!
+        assertEqual(stored.formerNames, ["ADMIN"])
+        if deletes {
+            // Half way, too, and again.
+            store.refusals.store(1)
+            await expectThrows(failure) { try await users.deleteRole(stored) }
+            try await users.deleteRole(stored)
+            assertEqual(await store.roles(), ["", "", ""])
+            expect(try await users.findRole("Owner") == none)
+        } else {
+            stored.name = "Chief"
+            // The names are the manager's to say, not the copy's.
+            stored.formerNames = []
+            _ = try await users.updateRole(stored)
+            assertEqual(await store.roles(), ["Chief", "Chief", "Chief"])
+        }
+    }
+}
+
+@test
+async fn aRoleIsNotDeletedByAnOldCopy() throws {
+    let store = RefusingStore()
+    let (users, admin) = await staffed(store)
+    var renamed = admin
+    renamed.name = "Owner"
+    renamed = try await users.updateRole(renamed)
+    // Another role of the old name, whose user keeps it.
+    _ = try await users.createRole("Admin")
+    _ = try await users.addToRole(try await users.findByName("ada")!, "Admin")
+    await expectThrows(IdentityError.ConcurrencyFailure) { try await users.deleteRole(admin) }
+    assertEqual(await store.roles(), ["Owner+Admin", "Owner", "Owner"])
+    expect(try await users.findRole("Owner") != none)
+    try await users.deleteRole(renamed)
+    assertEqual(await store.roles(), ["Admin", "", ""])
+    await expectThrows(IdentityError.ConcurrencyFailure) { try await users.deleteRole(renamed) }
+}

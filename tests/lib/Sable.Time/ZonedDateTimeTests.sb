@@ -221,3 +221,93 @@ fn zonedDateTimesReadRfc9557(_ text: String, _ instant: String) throws {
 fn aZonedDateTimeReadsWhatItWrites() {
     assertEqual(try! ZonedDateTime.parse("2026-11-17T09:05:03+01:00[Europe/Prague]").toString(), "2026-11-17T09:05:03+01:00[Europe/Prague]")
 }
+
+// #3364: `Z` and `-00:00` say that the moment is in UTC, and nothing of the
+// zone's offset (RFC 9557).
+@test(arguments: [
+    ("2026-07-01T10:00:00Z[Europe/Prague]", "2026-07-01T12:00:00+02:00[Europe/Prague]"),
+    ("2026-07-01T10:00:00z[Europe/Prague]", "2026-07-01T12:00:00+02:00[Europe/Prague]"),
+    ("2026-01-01T10:00:00Z[Europe/Prague]", "2026-01-01T11:00:00+01:00[Europe/Prague]"),
+    ("2026-07-01T10:00:00-00:00[Europe/Prague]", "2026-07-01T12:00:00+02:00[Europe/Prague]"),
+    ("2026-01-01T10:00:00-00:00[Europe/Prague]", "2026-01-01T11:00:00+01:00[Europe/Prague]"),
+    // Either side of the change, at one local time.
+    ("2026-10-25T00:30:00Z[Europe/Prague]", "2026-10-25T02:30:00+02:00[Europe/Prague]"),
+    ("2026-10-25T01:30:00Z[Europe/Prague]", "2026-10-25T02:30:00+01:00[Europe/Prague]"),
+    // A time the zone's clocks skip is one in UTC.
+    ("2026-03-29T02:30:00Z[Europe/Prague]", "2026-03-29T04:30:00+02:00[Europe/Prague]"),
+    ("2026-01-01T10:00:00+00:00[Europe/London]", "2026-01-01T10:00:00+00:00[Europe/London]"),
+    ("2026-01-01T23:30:00.5Z[Asia/Kolkata]", "2026-01-02T05:00:00.5+05:30[Asia/Kolkata]"),
+], skip(if: !hasDatabase, "there is no time zone database"))
+fn aMomentInUtcIsShownInTheZone(_ text: String, _ shown: String) throws {
+    assertEqual(try ZonedDateTime.parse(text).toString(), shown)
+}
+
+@test(arguments: [
+    ("2026-07-01T10:00:00+00:00[Europe/Prague]", 19),
+    ("2026-01-01T10:00:00+00:00[Europe/Prague]", 19),
+    ("2026-07-01T10:00:00+00:00[Europe/London]", 19),
+    ("2026-10-25T02:30:00+00:00[Europe/Prague]", 19),
+], skip(if: !hasDatabase, "there is no time zone database"))
+fn anOffsetOfZeroIsOneTheZoneMustHave(_ text: String, _ position: Int) {
+    expectThrows(ParseError.Invalid(at: position)) { _ = try ZonedDateTime.parse(text) }
+}
+
+// #3365: whatever zone it is in, a moment written is read back.
+@test
+fn aMomentInAZoneOfNoDatabaseReadsBack() {
+    let zones: TimeZone[] = [
+        .utc,
+        .fixed(offset("+05:30")),
+        .fixed(offset("-03:00")),
+        .fixed(offset("+00:19:32")),
+        .fixed(offset("-25:59:59")),
+        try! .posix("CET-1CEST,M3.5.0,M10.5.0/3"),
+        try! .posix("<+0530>-5:30"),
+        try! .posix("<-03>3<-02>,M3.5.0/-2,M10.5.0/-1"),
+        try! .posix("JST-9"),
+    ]
+    forAll(Gen.number(in: 0...(zones.count - 1)), Gen.number(in: -5_000_000_000...5_000_000_000), Gen.number(in: 0...999_999_999), cases: 400) { index, second, nanosecond in
+        var moment = UtcDateTime.fromUnix(second)
+        moment.nanosecond = nanosecond
+        let at = zones[index].at(moment)
+        let read = try ZonedDateTime.parse(at.toString())
+        expect(read == at && read.offset == at.offset && read.zone.id == at.zone.id, at.toString())
+    }
+}
+
+@test(skip(if: !hasDatabase, "there is no time zone database"))
+fn aMomentInAZoneOfTheDatabaseReadsBack() {
+    let zones = [zone("Europe/Prague"), zone("America/New_York"), zone("Asia/Kolkata"), zone("Australia/Lord_Howe")]
+    forAll(Gen.number(in: 0...(zones.count - 1)), Gen.number(in: 0...4_000_000_000), cases: 200) { index, second in
+        let at = zones[index].at(.fromUnix(second))
+        let read = try ZonedDateTime.parse(at.toString())
+        expect(read == at && read.offset == at.offset, at.toString())
+    }
+}
+
+@test
+fn bothTimesOfAFoldOfAPosixZoneReadBack() throws {
+    let zone = try TimeZone.posix("CET-1CEST,M3.5.0,M10.5.0/3")
+    for policy in [Disambiguation.Earlier, .Later] {
+        let at = local(2026, 10, 25, 2, 30).zoned(in: zone, policy)
+        let read = try ZonedDateTime.parse(at.toString())
+        assertEqual(read, at)
+        assertEqual(read.offset, at.offset)
+    }
+
+    assertEqual(try ZonedDateTime.parse("2026-07-01T10:00:00Z[CET-1CEST,M3.5.0,M10.5.0/3]").toString(), "2026-07-01T12:00:00+02:00[CET-1CEST,M3.5.0,M10.5.0/3]")
+    assertEqual(try ZonedDateTime.parse("2026-07-01T10:00[+05:30]").toString(), "2026-07-01T10:00:00+05:30[+05:30]")
+}
+
+@test(arguments: [
+    ("2026-07-01T10:00:00+05:00[+05:30]", 19),
+    ("2026-07-01T10:00:00+01:00[CET-1CEST,M3.5.0,M10.5.0/3]", 19),
+    ("2026-07-01T10:00:00+05:30[+26:00]", 26),
+    ("2026-07-01T10:00:00+05:30[+05:30x]", 26),
+    ("2026-07-01T10:00:00+05:30[+]", 26),
+    ("2026-07-01T10:00:00+05:30[]", 26),
+    ("2026-07-01T10:00:00+01:00[CET-1CEST,M3.5.0]", 26),
+])
+fn bracketsThatHoldNoZoneOrAnotherAreRefused(_ text: String, _ position: Int) {
+    expectThrows(ParseError.Invalid(at: position)) { _ = try ZonedDateTime.parse(text) }
+}

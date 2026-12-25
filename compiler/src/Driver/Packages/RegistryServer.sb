@@ -124,6 +124,10 @@ struct RegistryServer {
     /// The largest archive accepted: a registry is for source.
     static var maximumArchive: Int => 32 * 1024 * 1024
 
+    /// The most a request to yank a version or change the owners is: names,
+    /// a key and a signature.
+    static var maximumRequest: Int => 16 * 1024
+
     /// Held while the store is written: one write at a time.
     static let writing: Mutex<Int> = Mutex(0)
 
@@ -211,7 +215,8 @@ struct RegistryServer {
 
             var body: U8[] = []
             if request.method.name == "PUT" || request.method.name == "POST" {
-                body = try await request.body.bytes(limit: RegistryServer.maximumArchive * 2)
+                let most = try RegistryServer.admitted(root, request.method.name, path, request)
+                body = try await request.body.bytes(limit: most)
             }
 
             reply = try RegistryServer.route(root, request.method.name, path, request, body)
@@ -227,6 +232,21 @@ struct RegistryServer {
         _ = try? Console.flush()
         return reply
     }
+
+    /// The most the body of a request that writes may be, known before any of
+    /// it is read (#3096): there is such an endpoint, and the token is one
+    /// of the registry's. A body refused is read past, not kept.
+    static fn admitted(_ root: String, _ method: String, _ path: String, _ request: HttpServerRequest) throws(RegistryRefusal) -> Int {
+        let isPublish = method == "PUT" && path == "api/v1/packages"
+        if !isPublish && !(method == "POST" && (path == "api/v1/yank" || path == "api/v1/owners")) {
+            throw RegistryServer.noEndpoint(method, path)
+        }
+
+        _ = try RegistryServer.user(root, request)
+        return isPublish ? RegistryServer.maximumArchive * 2 : RegistryServer.maximumRequest
+    }
+
+    static fn noEndpoint(_ method: String, _ path: String) -> RegistryRefusal => RegistryRefusal(status: 404, message: "no such endpoint: \(method) /\(path)")
 
     static fn json(_ node: ClangNode) -> RegistryReply => RegistryReply(status: 200, body: RegistryJson.compact(node).utf8Bytes(), type: "application/json")
 
@@ -245,7 +265,7 @@ struct RegistryServer {
                 throw RegistryRefusal(status: 404, message: "no package called '\(name)'")
             }
 
-            guard let text = store.indexText(name) else {
+            guard let text = try store.indexText(name) else {
                 throw RegistryRefusal(status: 404, message: "no package called '\(name)'")
             }
 
@@ -314,7 +334,6 @@ struct RegistryServer {
         }
 
         if method == "POST" && path == "api/v1/yank" {
-            _ = try RegistryServer.user(root, request)
             let body = try RegistryServer.read(given)
             let versionText = try RegistryServer.field(body, "version")
             guard let version = try? Version.parse(versionText), let yanked = ClangJson.bool(body, "yanked") else {
@@ -329,7 +348,6 @@ struct RegistryServer {
         }
 
         if method == "POST" && path == "api/v1/owners" {
-            _ = try RegistryServer.user(root, request)
             let body = try RegistryServer.read(given)
             let action = try RegistryServer.field(body, "action")
             if action != "add" && action != "remove" {
@@ -344,7 +362,7 @@ struct RegistryServer {
             return RegistryServer.json(RegistryJson.object([("ok", RegistryJson.bool(true))]))
         }
 
-        throw RegistryRefusal(status: 404, message: "no such endpoint: \(method) /\(path)")
+        throw RegistryServer.noEndpoint(method, path)
     }
 
     static fn read(_ body: U8[]) throws(RegistryRefusal) -> ClangNode {

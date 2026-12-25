@@ -415,3 +415,88 @@ fn whatHappensJustAfterAMoveOutDoesNotCome(temp: TemporaryFiles) async throws {
     expect(second.kind == .Created && second.path == inside.appending("after"), "\(second:?)")
 }
 #endif
+
+// The events up to the first of the path, that one among them, without
+// .Rescan; none if it does not come in ten seconds.
+fn eventsUpTo(_ watcher: FileWatcher, _ path: FilePath) async -> FileEvent[]? {
+    return try? await withTimeout(.seconds(10)) {
+        var events: FileEvent[] = []
+        for await event in watcher {
+            if event.kind != .Rescan {
+                events.append(event)
+            }
+
+            if event.path == path {
+                break
+            }
+        }
+
+        return events
+    }
+}
+
+// A rename is told by the kinds wanted where .Renamed is not among them
+// (#3341): as a making by its new name and a removal by its old, each where
+// the filter matches that name.
+@test
+fn aRenameComesAsTheKindsThatAreWanted(temp: TemporaryFiles) async throws {
+    fn inside(_ name: String) -> FilePath => temp.path.appending(name)
+
+    for name in ["a.tmp", "b.txt", "c.txt", "d.tmp"] {
+        try File.write(inside(name), name)
+    }
+
+    let filter = try Glob("*.txt")
+    let made = try FileWatcher.watch(temp.path, filter: filter, kinds: [.Created])
+    let changed = try FileWatcher.watch(temp.path, filter: filter, kinds: [.Created, .Modified])
+    let gone = try FileWatcher.watch(temp.path, filter: filter, kinds: [.Removed])
+    let both = try FileWatcher.watch(temp.path, filter: filter, kinds: [.Created, .Removed])
+    let modified = try FileWatcher.watch(temp.path, filter: filter, kinds: [.Modified])
+    // Into the watched name, out of it, from one to another, and of none.
+    try File.rename(from: inside("a.tmp"), to: inside("a.txt"))
+    try File.rename(from: inside("b.txt"), to: inside("b.tmp"))
+    try File.rename(from: inside("c.txt"), to: inside("e.txt"))
+    try File.rename(from: inside("d.tmp"), to: inside("f.tmp"))
+    try File.write(inside("last.txt"), "x")
+    try File.remove(inside("last.txt"))
+
+    #if os(macos)
+    // One may come twice there, and what was before the watching: only
+    // that they come.
+    for watcher in [made, changed] {
+        for name in ["a.txt", "e.txt"] {
+            expect(await comes(watcher, .Created, inside(name)), name)
+        }
+    }
+
+    expect(await comes(gone, .Removed, inside("b.txt")))
+    expect(await comes(both, .Created, inside("a.txt")))
+    #else
+    fn event(_ kind: FileEventKind, _ name: String) -> FileEvent => FileEvent { kind: kind, path: inside(name), oldPath: none }
+
+    let last = inside("last.txt")
+    assertEqual(await eventsUpTo(made, last) ?? [], [event(.Created, "a.txt"), event(.Created, "e.txt"), event(.Created, "last.txt")])
+    let first = await eventsUpTo(changed, last) ?? []
+    assertEqual(first.filter { $0.kind == .Created }, [event(.Created, "a.txt"), event(.Created, "e.txt"), event(.Created, "last.txt")])
+    assertEqual(await eventsUpTo(gone, last) ?? [], [event(.Removed, "b.txt"), event(.Removed, "c.txt"), event(.Removed, "last.txt")])
+    assertEqual(await eventsUpTo(both, last) ?? [], [
+        event(.Created, "a.txt"), event(.Removed, "b.txt"), event(.Removed, "c.txt"), event(.Created, "e.txt"), event(.Created, "last.txt"),
+    ])
+    for event in await eventsUpTo(modified, last) ?? [] {
+        expect(event.kind == .Modified, "\(event:?)")
+    }
+    #endif
+}
+
+// The second of the two a rename comes as waits for the next to ask,
+// whoever that is.
+@test
+fn theTwoHalvesOfARenameComeToTwoLoops(temp: TemporaryFiles) async throws {
+    let old = temp.path.appending("old")
+    let new = temp.path.appending("new")
+    try File.write(old, "x")
+    let watcher = try FileWatcher.watch(temp.path, kinds: [.Created, .Removed])
+    try File.rename(from: old, to: new)
+    expect(await comes(watcher, .Removed, old))
+    expect(await comes(watcher, .Created, new))
+}

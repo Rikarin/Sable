@@ -11,8 +11,8 @@ import Sable.Text
 /// only when it is asked for, and a number read straight from its bytes.
 ///
 /// The header, when the dialect has one, is read with the first record and
-/// kept apart (`header`, `field(named:)`). Blank lines and comments are
-/// skipped. A record's bytes must be UTF-8; a quote in a field that is not
+/// kept apart (`header`, `field(named:)`). Comments are skipped, and blank
+/// lines unless the dialect's `skipsBlankLines` is false. A record's bytes must be UTF-8; a quote in a field that is not
 /// quoted is taken as it is, and anything but a delimiter or a line break
 /// after a closing quote is an error. A byte order mark that the bytes begin
 /// with, as Excel's "CSV UTF-8" files do, is passed over.
@@ -57,8 +57,9 @@ public struct CsvReader {
     var at: Int = 0
     var recordStart: Int = 0
 
-    // Whether 'at' is in a comment whose line has not ended yet.
-    var isInComment: Bool = false
+    // Whether 'at' is in a line whose rest is passed over, and which has not
+    // ended yet: a comment, or what follows an error in a record.
+    var isPassingLine: Bool = false
 
     // The record last read: where each field's bytes begin and end, between
     // its quotes for a quoted one, and whether they hold escapes or quotes
@@ -221,6 +222,15 @@ public struct CsvReader {
         return .Syntax(at: position(at), reason: reason)
     }
 
+    // An error in the record being read, there: the next is looked for after
+    // the line break that ends that line, or the bytes, if none does.
+    @inline(never)
+    mutating fn broken(_ at: Int, _ reason: String) -> CsvError {
+        self.at = at
+        isPassingLine = true
+        return syntax(at, reason)
+    }
+
     // ---- Records ---------------------------------------------------------------
 
     /// Reads the next record: false at the end of the text, or, of a
@@ -228,6 +238,29 @@ public struct CsvReader {
     /// The header, the first time, is read too, and kept apart. After false,
     /// and after an error but `CsvError.FieldCount`, whose record is whole,
     /// there are no fields: `count` is 0.
+    ///
+    /// After an error the next call goes on: past the record, where it is of
+    /// the wrong number of fields or not UTF-8, and past the line that
+    /// `CsvError.Syntax` is at, for any other. A header that is an error is
+    /// passed over too, and the record after it is taken for the header. Only
+    /// `CsvError.RecordTooLong`, whose end is not known, is thrown again each
+    /// time.
+    ///
+    /// ```sable
+    /// var reader = CsvReader("a,b\nc,\"d\"x\ne,f\n", dialect: CsvDialect(hasHeader: false))
+    /// var records: String[][] = []
+    /// var errors: String[] = []
+    /// while !reader.isAtEnd {
+    ///     do {
+    ///         if try reader.next() {
+    ///             records.append(reader.record)
+    ///         }
+    ///     } catch {
+    ///         errors.append(error.description())
+    ///     }
+    /// }
+    /// assert(records == [["a", "b"], ["e", "f"]] && errors.count == 1)
+    /// ```
     public mutating fn next() throws(CsvError) -> Bool {
         while true {
             guard let read = try record() else {
@@ -421,12 +454,10 @@ public struct CsvReader {
         // reader they would be kept, and gone over again for each chunk,
         // until a record is whole.
         while true {
-            if isInComment {
+            if isPassingLine {
                 while p < count && bytes[p] != 0x0A && bytes[p] != 0x0D {
                     p += 1
                 }
-
-                isInComment = p >= count
             }
 
             if p >= count {
@@ -443,12 +474,18 @@ public struct CsvReader {
                     return none
                 }
 
-                p += 1
+                if !isPassingLine && !dialect.skipsBlankLines {
+                    // A record of one empty field.
+                    break
+                }
+
+                isPassingLine = false
+                p += byte == 0x0D && p + 1 < count && bytes[p + 1] == 0x0A ? 2 : 1
                 continue
             }
 
             if Int(byte) == comment {
-                isInComment = true
+                isPassingLine = true
                 continue
             }
 
@@ -471,7 +508,7 @@ public struct CsvReader {
 
         while !isEnded {
             if dialect.trim {
-                while p < count && (bytes[p] == 0x20 || bytes[p] == 0x09) {
+                while p < count && isTrimmed(bytes[p]) {
                     p += 1
                 }
             }
@@ -531,6 +568,7 @@ public struct CsvReader {
 
         let invalid = Runtime.validateUtf8(bytes: bytes[start..<p])
         if invalid >= 0 {
+            at = p
             throw syntax(start + invalid, "the record is not UTF-8")
         }
 
@@ -613,11 +651,18 @@ public struct CsvReader {
         return (stop + (isPair ? 2 : 1), true)
     }
 
+    // Whether the byte is one 'trim' leaves out around a field: never the
+    // delimiter, which a tab or a space may be.
+    @inline(always)
+    fn isTrimmed(_ byte: U8) -> Bool {
+        return (byte == 0x20 || byte == 0x09) && byte != delimiter
+    }
+
     @inline(always)
     mutating fn addUnquoted(_ start: Int, _ stop: Int) {
         var end = stop
         if dialect.trim {
-            while end > start && (bytes[end - 1] == 0x20 || bytes[end - 1] == 0x09) {
+            while end > start && isTrimmed(bytes[end - 1]) {
                 end -= 1
             }
         }
@@ -630,17 +675,17 @@ public struct CsvReader {
     // Past a closing quote: where the delimiter or line break after it is,
     // or the count.
     @inline(always)
-    fn afterQuote(_ from: Int) throws(CsvError) -> Int {
+    mutating fn afterQuote(_ from: Int) throws(CsvError) -> Int {
         let count = bytes.count
         var stop = from
         if dialect.trim {
-            while stop < count && (bytes[stop] == 0x20 || bytes[stop] == 0x09) {
+            while stop < count && isTrimmed(bytes[stop]) {
                 stop += 1
             }
         }
 
         if stop < count && bytes[stop] != delimiter && bytes[stop] != 0x0A && bytes[stop] != 0x0D {
-            throw syntax(stop, "a quoted field is followed by something other than a delimiter or a line break")
+            throw broken(stop, "a quoted field is followed by something other than a delimiter or a line break")
         }
 
         return stop
@@ -660,7 +705,7 @@ public struct CsvReader {
 
             if q >= count {
                 if isFinal {
-                    throw syntax(open, "a quoted field is not closed")
+                    throw broken(open, "a quoted field is not closed")
                 }
 
                 break
@@ -671,7 +716,7 @@ public struct CsvReader {
             if Int(bytes[q]) == escape {
                 if q + 1 >= count {
                     if isFinal {
-                        throw syntax(q, "an escape ends the text")
+                        throw broken(q, "an escape ends the text")
                     }
 
                     break

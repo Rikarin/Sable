@@ -344,17 +344,28 @@ public struct FilePath {
     /// with a prefix; one with a root but no prefix (`\b`) keeps this
     /// one's prefix.
     ///
+    /// In a verbatim path (`\\?\`) `/`, `.` and `..` are names as any other,
+    /// so the other path is joined to one part by part: with `\` between
+    /// them, `.` left out, and `..` taking away the name before it, but
+    /// never the root. A `??` joined to a lone root is written after a `.\`,
+    /// as `lexicallyNormalized()` has it.
+    ///
     /// ```sable
     /// assert(FilePath("/a").appending("b") == FilePath("/a/b"))
     /// assert(FilePath("/a").appending("/b") == FilePath("/b"))
     /// assert(FilePath("C:\\a", style: .Windows).appending("\\b").string! == "C:\\b")
     /// assert(FilePath("C:", style: .Windows).appending("b").string! == "C:b")
+    /// assert(FilePath("\\\\?\\C:\\a\\b", style: .Windows).appending("../c/d").string! == "\\\\?\\C:\\a\\c\\d")
     /// ```
     public fn appending(_ other: FilePath) -> FilePath {
         let mine = parse()
         let theirs = other.parse()
         if theirs.leading != none || style == .Posix && theirs.rooted {
             return other
+        }
+
+        if mine.verbatim {
+            return appendingParts(of: other, theirs, to: mine)
         }
 
         var joined: U8[] = []
@@ -371,6 +382,43 @@ public struct FilePath {
         }
 
         joined.append(contentsOf: other.bytes)
+        // '\' and '\??' alone come before what may make them '\??\'.
+        let mayBePrefix = mine.physicalRoot && mine.leading == none && !theirs.rooted && bytes.count <= 3
+        return mayBePrefix ? withoutPrefix(joined) : FilePath(bytes: joined, style: style)
+    }
+
+    // The parts of the other path joined to this verbatim one, as Rust's
+    // PathBuf::push does: its own are names whatever they are.
+    fn appendingParts(of other: FilePath, _ theirs: ParsedPath, to mine: ParsedPath) -> FilePath {
+        if theirs.spans.isEmpty {
+            return self
+        }
+
+        var names: U8[:][] = []
+        if !theirs.rooted {
+            for span in mine.spans where span.kind != .Prefix && span.kind != .Root {
+                names.append(bytes[span.start..<span.end])
+            }
+        }
+
+        for span in theirs.spans {
+            if span.kind == .Normal {
+                names.append(other.bytes[span.start..<span.end])
+            } else if span.kind == .ParentDirectory && !names.isEmpty {
+                names.removeLast()
+            }
+        }
+
+        var joined = bytes[0..<mine.prefixEnd].toArray()
+        if names.isEmpty && (mine.physicalRoot || theirs.rooted) {
+            joined.append(pathBackslash)
+        }
+
+        for name in names {
+            joined.append(pathBackslash)
+            joined.append(contentsOf: name)
+        }
+
         return FilePath(bytes: joined, style: style)
     }
 
@@ -495,6 +543,50 @@ public struct FilePath {
         guarded.append(separatorByte())
         guarded.append(contentsOf: text[start...])
         return FilePath(bytes: guarded, style: style)
+    }
+
+    /// A verbatim path of Windows as it is written otherwise, without the
+    /// `\\?\`: `C:\a` of `\\?\C:\a`, and `\\server\share\a` of
+    /// `\\?\UNC\server\share\a`. The path as it is where that would name
+    /// another file, or none: where a name in it ends in a dot or a space,
+    /// is a device's (`nul`) or has a `/` in it, or where it starts with
+    /// neither a drive nor a share. Any other path is given back as it is.
+    ///
+    /// The plain path may be longer than the 259 characters that programs
+    /// that do not ask for more may use; what is here takes any length.
+    ///
+    /// ```sable
+    /// let path = FilePath("\\\\?\\C:\\Users\\ana", style: .Windows)
+    /// assert(path.withoutVerbatimPrefix().string! == "C:\\Users\\ana")
+    /// ```
+    public fn withoutVerbatimPrefix() -> FilePath {
+        let parsed = parse()
+        let isShare = parsed.leading == .VerbatimUnc
+        if !isShare && !(parsed.leading == .VerbatimDisk && parsed.physicalRoot) {
+            return self
+        }
+
+        // Each name, a share's server and its own among them.
+        let start = isShare ? 8 : parsed.rootEnd
+        var at = start
+        var names = 0
+        while at < bytes.count {
+            let end = nextSeparator(at, verbatim: true)
+            if !isPlainName(bytes[at..<end]) {
+                return self
+            }
+
+            names += 1
+            at = end + 1
+        }
+
+        if isShare && names < 2 {
+            return self
+        }
+
+        var plain = isShare ? [pathBackslash, pathBackslash] : []
+        plain.append(contentsOf: bytes[(isShare ? start : 4)...])
+        return FilePath(bytes: plain, style: style)
     }
 
     // Whether the path starts with '\??\' as it is written.
@@ -674,7 +766,9 @@ public struct FilePath {
 
     /// The path as the system resolves it: absolute, with every link and
     /// every `.` and `..` resolved (realpath, or a handle's final path on
-    /// Windows). It must be there.
+    /// Windows). It must be there. On Windows it is written as any other
+    /// path is, `C:\a` or `\\server\share\a`, and with the `\\?\` the
+    /// system gives only where it has to be (`withoutVerbatimPrefix()`).
     ///
     /// ```sable
     /// let here = try! FilePath(".").canonical()
@@ -686,7 +780,7 @@ public struct FilePath {
             throw .lastFileError(.fromUtf8Lossy(bytes))
         }
 
-        return FilePath(resolved, style: style)
+        return FilePath(resolved, style: style).withoutVerbatimPrefix()
     }
 
     // The bytes as the String the runtime's calls take, UTF-8 or not: the
@@ -813,6 +907,45 @@ const pathBackslash: U8 = 0x5C
 const pathDot: U8 = 0x2E
 const pathColon: U8 = 0x3A
 const pathQuestion: U8 = 0x3F
+
+// Whether a name of a verbatim path is the same file's in a plain one: there
+// the system drops the dots and spaces a name ends with, '.' and '..' among
+// them, and opens a device for some.
+fn isPlainName(_ name: U8[:]) -> Bool {
+    if name.isEmpty || name[name.count - 1] == pathDot || name[name.count - 1] == 0x20 {
+        return false
+    }
+
+    var end = name.count
+    for i in 0..<name.count {
+        let byte = name[i]
+        if byte == pathSlash || byte == pathQuestion {
+            return false
+        }
+
+        // A device's name is one whatever follows a dot or a colon.
+        if end == name.count && (byte == pathDot || byte == pathColon) {
+            end = i
+        }
+    }
+
+    while end > 0 && name[end - 1] == 0x20 {
+        end -= 1
+    }
+
+    // None is longer, a superscript digit's two bytes among them.
+    if end < 3 || end > 7 {
+        return true
+    }
+
+    let stem = String.fromUtf8Lossy(name[0..<end]).asciiLowercased()
+    if ["con", "prn", "aux", "nul", "conin$", "conout$"].contains(stem) {
+        return false
+    }
+
+    let isPort = stem.hasPrefix("com") || stem.hasPrefix("lpt")
+    return !isPort || !["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "\u{B9}", "\u{B2}", "\u{B3}"].contains(String(stem.dropFirst(3)))
+}
 
 fn isDriveLetter(_ byte: U8) -> Bool {
     return byte >= 0x41 && byte <= 0x5A || byte >= 0x61 && byte <= 0x7A

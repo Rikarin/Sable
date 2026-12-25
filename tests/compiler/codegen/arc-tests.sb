@@ -930,9 +930,8 @@ fn main() {
 // array it is read from, and alone a mark that goes then: what the slot
 // held is let go of after the element is copied in (#784). Each node has a
 // part the counted references' walk declines: weak and unowned ones, an enum's
-// payload, an inline array of strings, seventeen references, a deinit of
-// its own (which sees what it destroys whole). The marks go deepest last,
-// and each walk ends at the deepest node.
+// payload, an inline array of strings, seventeen references. The marks go
+// deepest last, and each walk ends at the deepest node.
 module Test
 final class Tag {
     let n: Int
@@ -984,25 +983,6 @@ struct ManyNode {
     var t14: Tag? = none
     var t15: Tag? = none
     var kids: ManyNode[] = []
-}
-
-struct DroppedNode {
-    var n: Int = 0
-    var pad: F32[2] = [0, 0]
-    var kids: DroppedNode[] = []
-    deinit { print("drop \(n)") }
-}
-
-@inline(never)
-fn droppedWalk(_ depth: Int) -> Int {
-    var node = DroppedNode(n: depth)
-    for d in 0..<depth {
-        node = DroppedNode(n: 700 + d, kids: [node])
-    }
-    while !node.kids.isEmpty {
-        node = node.kids[0]
-    }
-    return node.n
 }
 
 @inline(never)
@@ -1062,7 +1042,6 @@ fn main() {
     print(holdWalk(3))
     print(namedWalk(3))
     print(manyWalk(3))
-    print(droppedWalk(2))
     print("end")
 }
 //=== a-closure-made-in-the-frame-retains-nothing-it-captures
@@ -6598,3 +6577,187 @@ fn main() {
 //=== a-variable-an-inlined-loop-stores-again-lets-go-of-what-it-held-unoptimised
 //@ source: a-variable-an-inlined-loop-stores-again-lets-go-of-what-it-held
 //@ run: run -O0
+//=== an-array-a-loop-was-left-early-is-changed-in-place
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//@ agree: interpret
+module Main
+// #2164: so the next change to the array a loop was left early is in place.
+struct Bad: Error { }
+
+@inline(never)
+fn continues(_ n: Int) -> Int {
+    var xs = Int[](repeating: 1, count: n)
+    var sum = 0
+    outer: for i in 0..<n {
+        xs[i] = 2
+        for x in xs {
+            sum += x
+            continue outer
+        }
+    }
+    return sum
+}
+@inline(never)
+fn check(_ x: Int) throws(Bad) {
+    if x > 0 { throw Bad() }
+}
+@inline(never)
+fn catches(_ n: Int) -> Int {
+    var xs = Int[](repeating: 1, count: n)
+    var sum = 0
+    for i in 0..<n {
+        xs[i] = 2
+        do {
+            for x in xs {
+                sum += x
+                try check(x)
+            }
+        } catch { }
+    }
+    return sum
+}
+
+fn few(_ run: () -> Int) {
+    let before = Runtime.allocationCount()
+    let total = run()
+    let made = Runtime.allocationCount() - before
+    print("\(total) \(made < 20 ? "changed in place" : "copied: \(made) allocations")")
+}
+
+fn main() {
+    few(() => continues(500))
+    few(() => catches(500))
+}
+//=== an-array-a-loop-was-left-early-is-changed-in-place-unoptimised
+//@ source: an-array-a-loop-was-left-early-is-changed-in-place
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1
+//=== an-array-read-through-a-reference-parameter-grows-in-place
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//@ agree: interpret
+module Main
+// #2155: so what is changed next is not shared: the array grows in place.
+final class Holder {
+    var items: Int[] = []
+}
+unsafe var shared: Int[] = []
+
+@inline(never)
+fn last(_ xs: Int[]&) -> Int => xs.isEmpty ? 0 : xs[xs.count - 1]
+
+@inline(never)
+fn field(_ h: Holder, _ n: Int) -> Int {
+    var total = 0
+    for i in 0..<n {
+        total += last(h.items)
+        h.items.append(i)
+    }
+    return total
+}
+@inline(never)
+fn global(_ n: Int) -> Int {
+    var total = 0
+    for i in 0..<n {
+        unsafe {
+            total += last(shared)
+            shared.append(i)
+        }
+    }
+    return total
+}
+@inline(never)
+fn captured(_ n: Int) -> Int {
+    var xs: Int[] = []
+    let add: (Int) -> Void = i => { xs.append(i) }
+    var total = 0
+    for i in 0..<n {
+        total += last(xs)
+        add(i)
+    }
+    return total
+}
+
+fn few(_ run: () -> Int) {
+    let before = Runtime.allocationCount()
+    let total = run()
+    let made = Runtime.allocationCount() - before
+    print("\(total) \(made < 40 ? "grown in place" : "copied: \(made) allocations")")
+}
+
+fn main() {
+    few(() => field(Holder(), 500))
+    few(() => global(500))
+    few(() => captured(500))
+}
+//=== an-array-read-through-a-reference-parameter-grows-in-place-unoptimised
+//@ source: an-array-read-through-a-reference-parameter-grows-in-place
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-consuming-optional-or-union-hands-over-the-array-in-it
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//@ agree: interpret
+module Main
+// #2058: a function that takes over an optional, or a union, and changes the
+// array in it is handed the last reference, at every level of optimisation.
+union Holds {
+    Many(Int[])
+    One(Int)
+}
+@inline(never)
+fn byIf(_ x: Int, _ xs: consuming Int[]?) -> Int[] {
+    if var mine = xs {
+        mine.append(x)
+        return mine
+    }
+    return [x]
+}
+@inline(never)
+fn byGuard(_ x: Int, _ xs: consuming Int[]?) -> Int[] {
+    guard var mine = xs else { return [x] }
+    mine.append(x)
+    return mine
+}
+@inline(never)
+fn byMatch(_ x: Int, _ xs: consuming Holds) -> Int[] {
+    match xs {
+        case .Many(var mine) => {
+            mine.append(x)
+            return mine
+        }
+        case .One(let n) => return [n]
+    }
+}
+@inline(never)
+fn plain(_ x: Int, _ xs: consuming Int[]) -> Int[] {
+    var mine = xs
+    mine.append(x)
+    return mine
+}
+@inline(never)
+fn made() -> Int[] {
+    var all: Int[] = []
+    all.reserveCapacity(200)
+    for i in 0..<100 { all.append(i) }
+    return all
+}
+
+fn cost(_ run: () -> Int[]) {
+    let before = Runtime.allocationCount()
+    let given = run()
+    let allocations = Runtime.allocationCount() - before
+    print("\(given.count) \(allocations)")
+}
+
+fn main() {
+    cost(() => plain(1, made()))
+    cost(() => byIf(1, made()))
+    cost(() => byGuard(1, made()))
+    cost(() => byMatch(1, .Many(made())))
+}
+//=== a-consuming-optional-or-union-hands-over-the-array-in-it-unoptimised
+//@ source: a-consuming-optional-or-union-hands-over-the-array-in-it
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1

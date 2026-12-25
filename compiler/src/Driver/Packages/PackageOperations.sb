@@ -420,7 +420,12 @@ struct PackageOperations {
             }
         }
 
-        // It must type-check.
+        // It must type-check, as those who depend on it compile it.
+        workspace.held = pkg.name
+        defer {
+            workspace.held = none
+        }
+
         if try PackageBuilder.check(workspace, BuildRequest(packageNames: [pkg.name])) != 0 {
             throw PackageError("\(pkg.name) has errors, so it cannot be published")
         }
@@ -449,13 +454,28 @@ struct PackageOperations {
             readme = named.hasPrefix("./") ? String(named.dropFirst(2)) : named
         }
 
-        var files: Dictionary<String, U8[]> = [:]
+        var paths: String[] = []
+        try PackageOperations.walk(directory, "", &paths)
         let include = info?.include ?? []
         let exclude = info?.exclude ?? []
-        for (path, bytes) in try PackageOperations.files(directory) {
+        for (key, patterns) in [("include", include), ("exclude", exclude)] {
+            for pattern in patterns where !paths.contains(where: { FileGlob.matches(pattern, $0) }) && !(key == "exclude" && PackageOperations.isNeverPublished(pattern)) {
+                Lines.error("warning: \(ManifestFiles.pathIn(directory)): package.\(key): '\(pattern)' matches no file of the package")
+            }
+        }
+
+        let ignored = try PackageOperations.ignored(directory)
+        var files: Dictionary<String, U8[]> = [:]
+        for path in paths {
             let always = path == ManifestFiles.packageFile || path == readme
-            if always || ((include.isEmpty || FileGlob.matchesAny(include, path)) && !FileGlob.matchesAny(exclude, path)) {
-                files[path] = bytes
+            let included = include.isEmpty ? !ignored.contains(where: { path == $0 || ($0.hasSuffix("/") && path.hasPrefix($0)) }) : FileGlob.matchesAny(include, path)
+            if always || (included && !FileGlob.matchesAny(exclude, path)) {
+                let file = Path.join(directory, path)
+                do {
+                    files[path] = try File.readBytes(file)
+                } catch {
+                    throw PackageError("\(file): \(error)")
+                }
             }
         }
 
@@ -467,16 +487,44 @@ struct PackageOperations {
         return files
     }
 
-    /// The files a package publishes, by path relative to it with '/',
-    /// sorted.
-    static fn files(_ directory: String) throws(PackageError) -> (String, U8[])[] {
-        var files: (String, U8[])[] = []
-        try PackageOperations.walk(directory, "", &files)
-        files.sort(by: { $0.0 < $1.0 })
-        return files
+    /// What git ignores of a package, by path in it, a directory ignored
+    /// whole with a '/' after it: no commit has it, so it is published only
+    /// where 'include' names it (#3090). None outside a repository, and none
+    /// in one that ignores the package itself, which it does not keep.
+    static fn ignored(_ directory: String) throws(PackageError) -> String[] {
+        if PackageOperations.git(directory, ["check-ignore", "-q", ManifestFiles.packageFile]) != none {
+            return []
+        }
+
+        // Names as the file system has them, as 'walk' does.
+        if let output = PackageOperations.git(directory, ["-c", "core.precomposeunicode=false", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]) {
+            return AffectedScopes.fields(output)
+        }
+
+        var above = NativeBuild.fullPath(directory)
+        while !PackageOperations.exists(Path.join(above, ".git")) {
+            let parent = Path.directory(above)
+            if parent == above {
+                return []
+            }
+
+            above = parent
+        }
+
+        throw PackageError("git does not say which files of \(directory) it ignores, and they are not to be published: 'git status' there says why")
     }
 
-    static fn walk(_ current: String, _ relative: String, _ files: inout (String, U8[])[]) throws(PackageError) {
+    /// Whether what an 'exclude' pattern names is left out anyway ('walk'):
+    /// it says so for whoever reads it, and matches no file (#2448).
+    static fn isNeverPublished(_ pattern: String) -> Bool {
+        let parts = FileGlob.trimmed(pattern, start: true).split(separator: '/')
+        return parts.contains(where: { $0.hasPrefix(".") }) || ["target", "vendor", Workspace.lockName].contains(parts[0])
+    }
+
+    /// The files a package may publish, by path relative to it with '/': not
+    /// those of a name with a '.' first, of 'target/' and 'vendor/', of a
+    /// package inside it, and its lock file.
+    static fn walk(_ current: String, _ relative: String, _ files: inout String[]) throws(PackageError) {
         var names: String[] = []
         do {
             names = try Directory.list(current)
@@ -501,11 +549,7 @@ struct PackageOperations {
                 continue
             }
 
-            do {
-                files.append((path, try File.readBytes(entry)))
-            } catch {
-                throw PackageError("\(entry): \(error)")
-            }
+            files.append(path)
         }
     }
 

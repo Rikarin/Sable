@@ -498,11 +498,10 @@ put in an existential of the protocol is an error at the type's declaration
 `rethrows` requirement throws what its closures may, and a caller that gives
 it none that does takes the call to throw nothing; that of an `async get` is
 awaited as an async method's is. A requirement that convention cannot pass yet
-(an initialiser, a `rethrows` one generic over parameters of its own, a
-`consuming` value of `Self` or of a type made of it, async with a value of
-`Self` or an associated type other than `self`, or `Self` inside another type
-than an optional or a tuple) has an empty entry, and a call of it through an
-existential is not lowered (S7000). Each witness
+(an initialiser, a `consuming` value of `Self` or of a type made of it,
+async with a value of `Self` or an associated type other than `self`, or
+`Self` inside another type than an optional or a tuple) has an empty entry,
+and a call of it through an existential is not lowered (S7000). Each witness
 (`$generic$witness$T$P$i$name`) is the requirement lowered as if its body
 called itself on the conforming type, so it is met as code that knows the type
 meets it: the type's member — through its vtable for a class a subclass may
@@ -614,10 +613,15 @@ so it is held indirectly, and nothing is allocated on the heap for it.
   `destroy`; a move is a copy of its bits, as every type's take is.
 - `T.self` is the metadata, `T.self == Int.self` asks `metadata_equal`,
   `type(of: x)` the metadata or an object's own class (`sable_opaque_type`).
-  `x as! U` from one type parameter or associated type to another (a range's
-  bound made a collection's index, `lowerBound as! C.Index`) is the same
-  value, seen as the other, when the two metadata are the same, and a trap
-  when not.
+  `x as? U` and `x as! U` from one type parameter or associated type to
+  another, or to a type made of them (`U?`, `U[]`), gives what the function
+  specialised for the two types gives. Where the two metadata are the same (a
+  range's bound made a collection's index, `lowerBound as! C.Index`) it is
+  the same value, seen as the other; where they are not, the value is boxed
+  as an `any Any` is and the box asked (`existential_cast`): a subclass's
+  object is its base class's, what an optional holds is asked, a value is an
+  optional of itself and an existential of a protocol it conforms to, and
+  any other is `none` or a trap (FunctionLowering.opaqueCast, #2203).
   A requirement is called through the table's generic entry; one of a
   protocol a given one refines, through the table's bases.
 - `"\(x)"` asks the runtime for the **describer** of the type
@@ -738,7 +742,8 @@ is made the same way (`sable_array_type`), so that an array of one can be a
 type argument: **polymorphic recursion** — `nest<T>` calling `nest([x])` —
 is one function. A specialised build makes the copies the program's calls
 ask for, until one would ask for a copy that is one of an endless series
-(`SilGen.growsWithoutEnd`): that call goes to the function compiled once,
+(`SilGen.growsWithoutEnd`), its type built from those of three copies it is
+asked for through: that call goes to the function compiled once,
 its `$generic` instance, given the metadata of the type it built, made at
 run time, as a call that opens a `Type` does (#650). So `type(of:)` there
 says `Int[][][]`, and a parameter that holds the type parameter (`T[]`), or
@@ -1123,7 +1128,11 @@ type's boxer boxes (`opaque_box`), or, of one that is an existential already,
 as the box it holds, and of one that is a structural union (`Int | String`),
 as the value it holds, its metadata and tables then asked of the box
 (docs/03 §3.1); `x as? any P`, `x as? Dog` and `x is P` ask the box or the
-dynamic type of what the value holds (`opaque_held_type`). A value of a struct, a class, a union or a
+dynamic type of what the value holds (`opaque_held_type`). So do they for an
+array of any kind, a tuple, a closure, an optional or a union (`x as? U8[]`,
+`x is (Int | String)`): the box is asked by the cast function an `any Any`'s
+is, an optional asked for of the value whole, any other of what an optional
+holds (FunctionLowering.opaqueAsked, #2207). A value of a struct, a class, a union or a
 tuple made of them, laid out at run time (`Box<T>`, `(T, String)`), is erased
 the same way, its metadata made at run time and boxed as a value of the type
 known is, so `as? Box<Int[]>` where the types are known finds it; for `any P`
@@ -1908,8 +1917,8 @@ Sable.Serialize.Xml XML 1.0 and Namespaces 1.0: XmlReader (a node at a
                     XPath 1.0 (XPath, XPathNode, XPathValue: every axis
                     and core function), XmlEncoder and XmlDecoder
                     (fields as elements, `@name` attributes, `#text`),
-                    Xml.encode/decode. Not yet: XSD, XSLT (#120); XML
-                    signatures are #283
+                    Xml.encode/decode; XML Schema (XmlSchemaSet) and
+                    XSLT 1.0 (XslTransform). XML signatures are #283
 Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
                     the binary wire format a field at a time (varints,
                     ZigZag, fixed widths, lengths, packed fields, groups,
@@ -2162,8 +2171,8 @@ Sable.Web           WebApplication and its builder (a host and a server),
                     limits); the standard middleware (below, "Middleware");
                     controllers (@controller, found at compile
                     time): ControllerAction, ActionContext, ActionFilter,
-                    ActionResult, AuthorizationPolicies, ResponseFormat
-                    (JSON, XML), ApiVersion and ApiVersioning, conventions;
+                    ActionResult, ResponseFormat (JSON, XML), ApiVersion
+                    and ApiVersioning, conventions;
                     TestServer and TestApplication (an application tested
                     in memory through HttpClient, its services and
                     configuration changed, cookies, WebSockets, or on a
@@ -3968,10 +3977,16 @@ time format strings, in the invariant culture, and
 `tests/lib/Sable.Time/PatternTableTests.sb` holds it to what .NET 11's
 DateTimeOffset.ToString writes for each specifier (generated by
 `tools/time/dotnet-patterns.cs`); fractions go to nine digits, .NET's
-seven. `parse(_:pattern:)` reads what the pattern writes, as ParseExact.
+seven. `parse(_:pattern:)` reads what the pattern writes, as ParseExact:
+the point before an `F` may be missing, as `format` leaves it out where the
+fraction is zero.
 Every type is `Parsable` as ISO 8601 (calendar, ordinal and week dates,
 basic and extended, reduced times with a fraction on the last part,
-24:00), and `ZonedDateTime` as RFC 9557 (`...+01:00[Europe/Prague]`).
+24:00), and `ZonedDateTime` as RFC 9557 (`...+01:00[Europe/Prague]`): an
+offset the zone has not is refused, while `Z` and `-00:00` say that the
+local offset is not known, and the zone gives it. The brackets may hold an
+offset (`[+05:30]`, a fixed zone) and, beyond RFC 9557, a POSIX rule, so that
+`parse` reads what `toString()` writes for any zone.
 
 ### The file system
 
@@ -5591,7 +5606,8 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   certificates, then HTTP/2 if ALPN chose `h2`, or, over cleartext, if
   the client opens with HTTP/2's preface (read and given back), else
   HTTP/1.1. A connection past `maxConcurrentConnections` is closed as it
-  is accepted. TLS's certificates are read as each connection is made, so
+  is accepted. An accept that fails is tried again after 5 ms, then twice
+  as long each time, to a second. TLS's certificates are read as each connection is made, so
   `ServerCertificates.reload` reaches new ones; a client that names a
   server (SNI) is sent the first of `TlsServerOptions.namedCertificates`
   that has the name.
@@ -5609,6 +5625,13 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   what the handler gives, which writes its own 101 (`WebSocket.accept`).
   A body of no known length is written a read at a time, as it comes, so
   that server-sent events are sent as they happen.
+- **`Expect`.** `100 Continue` is sent before the first read of the body of
+  a request that says `100-continue`, over every version, unless its
+  response has begun; one that expects something else is 417.
+- **Heads too large.** One past `maxRequestHeadSize` or
+  `maxRequestHeaderCount` is 431 over every version. Over HTTP/2 and
+  HTTP/3 the other requests go on, HPACK's table kept in step; a header
+  block of HTTP/2 of more than twice the size ends the connection.
 - **HTTP/2.** A task reads every frame and keeps the streams' states; each
   request is answered by a task of its own, its frames written under a
   lock with HPACK's table. Flow control both ways: what is sent waits for
@@ -5622,7 +5645,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   more than `maxRapidResets` streams before their responses
   (CVE-2023-44487), or has the server reset them by faults of its own
   (CVE-2025-8671), or sends `maxControlFrameFlood` frames that carry
-  nothing in a row, is told ENHANCE_YOUR_CALM. Over HTTP/3 a request is
+  nothing in a row, besides those that answer the DATA it was sent and those
+  that come slowly, is told ENHANCE_YOUR_CALM. What was sent on a stream
+  refused is dropped, and its window given back. Over HTTP/3 a request is
   rejected while more than `maxRapidResets` handlers run of requests given
   up. SETTINGS_ENABLE_CONNECT_PROTOCOL is sent, and an extended CONNECT (RFC 8441: `:protocol`, with a scheme and a path) is a
   request whose `connectProtocol` says what it asks for; its stream's bytes
@@ -5720,7 +5745,17 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   `FromRequest` before calling it, which is decided as the program is
   compiled, as axum's extractors are, and its result is a `WebResult`. A
   binding that fails is a 400 (415 for a body of another type) of
-  `ProblemDetails`; a handler that throws, a 500 that says nothing of why.
+  `ProblemDetails`, one of rules broken a 400, a body past its limit a 413:
+  the endpoint answers them, so that every middleware sees a response, logs
+  its status and answers no 500 for it; a handler that throws, a 500 that
+  says nothing of why:
+  the error is logged at `Error` under "Sable.Web" and is the request's
+  span's "exception", its type `error.type`; what a WebSocket's handler or an
+  event stream's sequence throws later is logged so too. The server's own
+  log is `HttpServerOptions.logger`, "Sable.Web.Server" of the host's in a
+  `WebApplication`: a handler that threw, a response cut off as its body's
+  stream threw (in the request's trace), a connection not accepted
+  (`Warning`), a TLS handshake that failed (`Debug`).
   Each request has a scope of the application's services.
 - **Tests.** A `TestServer` is an `HttpHandler`: `HttpClient` sends through
   it, and each request goes to the application's pipeline as the server's
@@ -5750,8 +5785,10 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   unless it takes the `ValidationResult`. `ActionFilter`s — the
   application's (`ControllerOptions.filters`), the controller's, the
   action's (`@filter`) — have the stages of MVC's authorization, action,
-  result and exception filters; `@authorize("policy")` names
-  `AuthorizationPolicies` (403), `@allowAnonymous` skips them. The versions
+  result and exception filters; `@authorize("policy")` is
+  `requireAuthorization("policy")` of the action, the same policies of
+  `AuthorizationOptions` held to by `AuthorizationMiddleware`, and
+  `@allowAnonymous` is `allowAnonymous()`. The versions
   of one route and method are one endpoint, which middleware sees before the
   version is chosen: they say the same of it (`ControllerAction.metadata`,
   its name), or `mapActions` refuses them (`ControllerError`), while policies
@@ -5834,19 +5871,19 @@ on another (`HttpServerRequest.replacing`, `context.request`).
 | `HostFilteringMiddleware` | `UseHostFiltering` | no host until named; no empty `Host`, nor one that is no host with a port or without, whatever is named; the refusal says nothing |
 | `ForwardedHeadersMiddleware` | `UseForwardedHeaders` | `X-Forwarded-For`/`-Proto` believed from loopback alone, one proxy deep; `X-Forwarded-Host` off until hosts are named; a scheme or host that is not valid passed over alone, the same proxy's address taken |
 | `HttpsRedirectionMiddleware`, `HstsMiddleware` | `UseHttpsRedirection`, `UseHsts` | 307 (keeps method and body, not remembered); HSTS 30 days, over HTTPS only, not subdomains, not preloaded, never for loopback |
-| `CorsMiddleware` (`CorsPolicy`) | `UseCors` | no origin, simple methods and fields only (`Content-Type` is named to be allowed), no credentials; any origin with credentials refused (`CorsError`); `Vary: Origin` |
+| `CorsMiddleware` (`CorsPolicy`) | `UseCors` | no origin, simple methods and fields only (`Content-Type` is named to be allowed), no credentials; any origin with credentials refused (`CorsError`); `Vary: Origin`; a preflight held to the policy of the endpoint which answers the method it asks for |
 | `StaticFileMiddleware` | `UseStaticFiles`, `UseDefaultFiles`, `UseDirectoryBrowser` | unknown media types, hidden names (".env", ".git"), Windows' short names ("PRIVAT~1") and paths out of the root are not served; no directory listing; `ETag`, `Last-Modified`, 304/412, one byte range (206/416), `.br`/`.gz` beside a file; a file on disk read as it is sent (`FileSystem.openFile`), and not opened where none of it is |
 | `StaticAssets` | `MapStaticAssets` | content fingerprints (SHA-256, ten base-36 digits); fingerprinted URLs `immutable` for a year, plain ones `no-cache`; Brotli and gzip made once |
 | `ResponseCompressionMiddleware` | `UseResponseCompression` | br, zstd, gzip; not over HTTPS (BREACH) until enabled; text types only; only bodies of known length, 256 B to 8 MB; a strong `ETag` made weak |
 | `RequestDecompressionMiddleware` | `UseRequestDecompression` | held to the request's limit (else 30 MB) and to 100 times its coded length (413); unknown codings 415 |
-| `RateLimitingMiddleware` (`RateLimiterOptions`, `RateLimitPartition`) | `UseRateLimiter` | 429 with `Retry-After`; a policy named but not there refuses (503) rather than runs unlimited; a client's address is its /64 where it is IPv6; a lease held while the request is answered |
-| `RequestTimeoutMiddleware` | `UseRequestTimeouts` | none by default; 504, the handler's task and `context.cancellation` cancelled |
+| `RateLimitingMiddleware` (`RateLimiterOptions`, `RateLimitPartition`) | `UseRateLimiter` | 429 with `Retry-After`; a policy named but not there refuses (503) rather than runs unlimited; a client's address is its /64 where it is IPv6; a lease held while the request is answered, to the end of a body that is a file or a stream, and of a WebSocket's handler |
+| `RequestTimeoutMiddleware` | `UseRequestTimeouts` | none by default; the handler's task and `context.cancellation` cancelled as the time runs out, and 504 once it has stopped: one that watches neither is waited for |
 | `OutputCacheMiddleware` | `UseOutputCache` | only what asks; GET/HEAD and 200 only; never with `Authorization`, a cookie or a principal, nor a response that sets one, is `private`/`no-store`, or has a `Vary` the policy does not vary by, whether the endpoint or a middleware inside set the field; what a middleware outside sets is not kept; tags evicted together, and forgotten with their entries; 100 MB in all (`maximumSize`), the oldest going for the new |
 | `HttpLoggingMiddleware` | `UseHttpLogging` | fields not listed logged as "[Redacted]", `Authorization`, `Cookie`, `Set-Cookie` always; no query, no bodies |
 | `HeaderPropagationMiddleware` | `UseHeaderPropagation` | only the fields named go on to the clients a request calls (`HeaderPropagationHandler`) |
-| `ExceptionHandlerMiddleware`, `DeveloperExceptionPageMiddleware`, `StatusCodePagesMiddleware` | `UseExceptionHandler`, `UseDeveloperExceptionPage`, `UseStatusCodePages` | a 500 that says nothing of the error; the developer page (development only) hides `Authorization` and `Cookie`; empty errors get a problem's details |
+| `ExceptionHandlerMiddleware`, `DeveloperExceptionPageMiddleware`, `StatusCodePagesMiddleware` | `UseExceptionHandler`, `UseDeveloperExceptionPage`, `UseStatusCodePages` | a 500 that says nothing of the error, which is logged; `no-store`, without the `Cache-Control`, `ETag` and the like that the handler had set, but with its `Set-Cookie` and other fields; a request that is not valid is none, and stays 400, 413 or 415; the developer page (development only) hides `Authorization` and `Cookie`; empty errors get a problem's details |
 | `AntiforgeryMiddleware` (`Antiforgery`) | `UseAntiforgery` | form posts (and `text/plain`, which a cross-site form can send) need the page's token: an `HttpOnly`, `SameSite=Strict` cookie's random token protected by a `DataProtector` with whose page it is, compared in constant time; another user's token, or one of before the sign-in, is refused |
-| `SessionMiddleware` (`Session`) | `UseSession` | `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS; 20 idle minutes; an unknown identifier never taken up; `renew()` on sign-in; no cookie until something is set; any `DistributedCache` as the store |
+| `SessionMiddleware` (`Session`) | `UseSession` | `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS; 20 idle minutes; an unknown identifier never taken up; `renew()` on sign-in; no cookie until something is set; saved when the handler throws too; any `DistributedCache` as the store |
 | `mapHealthChecks` (Sable.Hosting's `HealthChecks` and `ClosureHealthCheck`, `DistributedCacheHealthCheck`) | `MapHealthChecks` | text of the status by default (the JSON report, `detailed`, says more than a stranger should know); 503 when unhealthy; `no-store`; each check within its timeout |
 
 Time is a clock each is given (a test's `TestClock`). Not here: a
@@ -5866,7 +5903,8 @@ and `JsonWebKeySetCache`, and Sable.Crypto.DataProtection's `DataProtector`.
   (`AuthenticateResult`: nothing of its own, a principal, or credentials
   that are not good), challenges one that must authenticate (401, or a
   redirect), forbids one that may not (403), and, where it keeps a sign-in,
-  signs in and out; one that is a round trip elsewhere answers its own
+  signs in and out (a sign-out may give the response that takes the browser
+  to where it goes on); one that is a round trip elsewhere answers its own
   callback (`handleRequest`). `Authentication` holds the schemes, the
   default one (the first) and the challenge's and forbidding's, and a
   `ClaimsTransformation` run on every principal a scheme authenticates.
@@ -5879,10 +5917,16 @@ and `JsonWebKeySetCache`, and Sable.Crypto.DataProtection's `DataProtector`.
   not, at most once each refetch interval), `CookieScheme` (the principal
   in a cookie protected by a `DataProtector` of the scheme's purpose, its
   lifetime protected with it, sliding by the span it was issued for unless
-  the sign-in says it is not renewed), `CertificateScheme` (the client
+  the sign-in says it is not renewed; a `SignInValidator` asked of each
+  request's may refuse it or replace its principal, and with a store, any
+  `DistributedCache`, the cookie holds only the sign-in's name there, so
+  that a sign-out ends every copy of it), `CertificateScheme` (the client
   certificate the server's TLS verified, `ConnectionInfo.clientCertificates`)
   and `OpenIdConnectScheme` (the authorization code flow with PKCE, the state
-  and the nonce, signing in by a cookie scheme). Each takes a `Clock` of UTC
+  and the nonce, signing in by a cookie scheme; the client's secret sent as
+  the provider says it takes it, the userinfo endpoint's claims and the
+  provider's tokens where asked, and a sign-out that goes to the provider's
+  `end_session_endpoint` and back). Each takes a `Clock` of UTC
   time, a `TestClock` in tests.
 - **Authorization of endpoints** is by conventions, as CORS and rate
   limiting are: `requireAuthorization()` (the default policy, authenticated),
@@ -5893,8 +5937,11 @@ and `JsonWebKeySetCache`, and Sable.Crypto.DataProtection's `DataProtector`.
   evaluates them by an `Authorizer`, a policy naming schemes
   (`Policy.scheme`) of the principal those schemes authenticate; a handler
   authorizes a resource it has read by `context.authorize(policy,
-  resource:)`, through the authorizer's `ResourceHandler`s. There is no
-  `@authorize` attribute: an attribute of the library's own would make
+  resource:)`, through the authorizer's `ResourceHandler`s. A policy that
+  goes by the request (a route's tenant, a client's address) is a named
+  requirement whose handler takes a `RequestResource`. A controller's
+  action says `@authorize("name")`, each version of a route its own, which
+  comes to the same; a handler has no such attribute: an attribute of the library's own would make
   every program read the library from its source (docs/05 §5.4), and the
   convention says the same where the route is made.
 
@@ -5905,22 +5952,24 @@ The security review the issue asks for, each point a test of
 |---|---|
 | Algorithm confusion | A bearer scheme or an OpenID Connect scheme allows the algorithms named and no other, never "none" (a validator allowing it is a programming error), and the provider's asymmetric ones where none is named, never its HMACs; a key is used only by the algorithm of its type, so an RSA or EC public key is never taken as an HMAC secret, even where HS256 is allowed too. |
 | Audience | A token that names whom it is for (`aud`) is refused by a validator without `audiences`, unless `JwtValidator.acceptsAnyAudience` says that any will do; `JwtBearerScheme.discover` asks for the audience it is given, `OpenIdConnectScheme` for its client. |
+| Userinfo | Its `sub` must be the ID token's (OpenID Connect Core §5.3.2), and what the ID token says stands over it. |
 | Clock skew | A token's `exp`, `nbf` and `iat` are held to the scheme's clock, a minute of skew allowed (`JwtValidator.clockSkew`); a cookie's and a correlation's lifetimes are protected with them and read by the scheme's clock, with no skew. |
 | Keys | The JWK Set is fetched over https unless told, kept as its `Cache-Control` says (a day at most), fetched again for a key id it has not at most once each five minutes, so a flood of made-up key ids cannot hammer the issuer. A set past its age is used for an hour more at most (`maximumStaleAge`) while a new one is fetched, so an issuer that is slow stalls no request, and a key it withdrew is not taken for longer. A fetch that failed is tried again after ten seconds. A fetch is no one request's: one given up while it waits ends its own wait, not the fetch. |
 | The provider's URLs | Its JWK Set's and its endpoints' must be https ones unless told, of a configuration parsed as of one fetched: the code and the client's secret are sent to one of them, which has no redirect to another origin followed. |
 | Tokens elsewhere | A bearer token is read from `Authorization` alone, never from the query; a client certificate from the connection alone, never from a field a proxy could set. |
 | Tampered cookies | A sign-in cookie is AES-256-GCM under a key of the scheme's purposes (`DataProtector`): a changed byte, or a cookie of another scheme or application, is refused. |
+| Sign-ins that must end | A cookie alone is good until it expires. A `SignInValidator` ends one whose user is disabled or whose security stamp changed (`UserManager.validate`); with a store a sign-out, or a sign-in in its place, takes it out of the store, where it is protected as a cookie is, and one renewed meanwhile is not put back. |
 | Cookie flags | `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS, of the browser's session unless persistent; a sign-in cookie over 4096 bytes is refused at sign-in rather than dropped by the browser; the correlation cookie of OpenID Connect is `HttpOnly`, `SameSite=Lax`, of the callback path and of 15 minutes. |
 | CSRF | `SameSite=Lax` keeps the sign-in cookie from a cross-site POST, and `AntiforgeryMiddleware` still refuses an unsafe form request without the page's token, which is the signed-in user's own, and any unsafe request of an endpoint that `requireAntiforgery()`; OpenID Connect's state is 32 random bytes kept in the correlation cookie and compared in constant time, so a callback started in another browser (login CSRF) is refused, and the cookie is removed whatever the outcome, so a callback is answered once. |
 | Replay and injection | The ID token's nonce must be the one sent; the code is exchanged with the PKCE verifier (S256); an ID token of several audiences must name the client as `azp`. |
-| Open redirects | A challenge's return URL is the request's own path; after a sign-in, only a path of this site is followed (`TypedResults.isLocalUrl`: a single leading `/`, no `\`, no control character), else `/`. |
-| What is said | A challenge says `invalid_token` and why the token was refused, nothing of the keys. While the issuer's keys cannot be fetched and none came before, a token is not called bad: a challenge, and an OpenID Connect callback, is 503 with nothing of why, which is logged under "Sable.Web.Authentication". A 403 says nothing of the policy. A policy named and not in the options is answered 500, never let through. |
+| Open redirects | A challenge's return URL is the request's own path; after a sign-in, only a path of this site is followed (`TypedResults.isLocalUrl`: a single leading `/`, no `\`, no control character), else `/`; so after a sign-out at the provider, whose state is protected. |
+| The provider's tokens | Kept only where asked (`savesTokens`), among the sign-in's items and encrypted with it; `AuthenticationProperties` printed says the items' names alone. Past a cookie's 4096 bytes the sign-in fails, and says to give the `CookieScheme` a store. |
+| What is said | A challenge says `invalid_token` and why the token was refused, nothing of the keys. While the issuer's keys cannot be fetched and none came before, a token is not called bad: a challenge, and an OpenID Connect callback, is 503 with nothing of why, which is logged under "Sable.Web.Authentication"; so is a request of a cookie while the key ring or the sign-ins' store cannot be read, whose user is not sent to sign in again. A 403 says nothing of the policy. A policy named and not in the options is answered 500 and logged under "Sable.Web.Authorization", never let through. The `error` a token endpoint gives is logged by its name and status, and the user told only that the code was not exchanged. |
 
 Not here: token acquisition as a client beyond the code flow's one token
-request (#280; refresh tokens, `private_key_jwt`, `client_secret_basic`),
-RP-initiated logout at the provider's `end_session_endpoint`, a
-`form_post` response mode, issuing tokens (#282), SAML (#283), a cookie
-split into chunks or kept in a store, and a certificate forwarded by a
+request (#280; refresh tokens, `private_key_jwt`), a sign-out the provider
+begins (front- and back-channel logout), a `form_post` response mode, issuing tokens (#282), SAML (#283), a cookie
+split into chunks (a large sign-in has a store), and a certificate forwarded by a
 proxy that ends TLS.
 
 ### Command line
@@ -7286,6 +7335,10 @@ actor or the task that started them may start or run any.
   runs, which so comes to an end. A wait for the next frame is a `WaitList`
   woken once a frame: a loop of them goes round once a frame, however often
   `runReady()` is called.
+- *A task that finishes elsewhere*, as the last task it made does, after its own
+  code, is said to the loop as one made ready is: `hasReady` is true until the
+  next turn, and `arrivals` is woken. A loop that runs turns until
+  `task.isFinished` so may wait between them.
 - *`start` in a task of it* runs the new one at once, in the middle of that
   one, as it does in any code. It is a call: in a checked build an access in
   progress around it is one for the task too (docs/02 §2.3).

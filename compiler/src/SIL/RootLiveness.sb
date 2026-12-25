@@ -63,14 +63,26 @@ struct GoneUse: Hashable {
     }
 }
 
+/// What a block does to a variable's value: gives it one, or ends it.
+union ValueEvent {
+    Given
+    Ended(SilInstruction)
+
+    var end: SilInstruction? {
+        get {
+            if case .Ended(let at) = self {
+                return at
+            }
+
+            return none
+        }
+    }
+}
+
 /// What is so at a point of the function, on some path to it.
 struct LivenessState {
     /// What each variable's value, and each closure's context and shared box, may hold.
     var held: Dictionary<SilValue, Set<Holding>> = [:]
-
-    /// The variables whose value was moved out, or whose scope ended, and
-    /// that were given none since; and where.
-    var dead: Dictionary<AllocStackInst, SilInstruction> = [:]
 
     /// What each value held that a reset, or a change of an inline block, took since it was made.
     var lost: Dictionary<SilValue, Set<Holding>> = [:]
@@ -78,10 +90,6 @@ struct LivenessState {
     mutating fn join(_ other: LivenessState) {
         for (holder, holdings) in other.held {
             held[holder, default: Set<Holding>()].formUnion(holdings)
-        }
-
-        for (slot, at) in other.dead where !dead.contains(slot) {
-            dead[slot] = at
         }
 
         for (value, holdings) in other.lost {
@@ -98,7 +106,7 @@ struct LivenessState {
     /// How much it says: as the passes go on it only grows.
     var count: Int {
         get {
-            var all = dead.count
+            var all = 0
             for (_, holdings) in held {
                 all += holdings.count
             }
@@ -141,6 +149,35 @@ final class RootLiveness {
     /// the region goes as that does.
     var holders: Dictionary<SilValue, AllocStackInst> = [:]
 
+    /// What finds the switch a block's argument is of.
+    let arrivals: Arrivals
+
+    /// The blocks that go on to each, of those that run.
+    var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
+
+    /// For each variable something is rooted in, what each block does to its
+    /// value last. Whether it is there is asked where it is used ('gone'),
+    /// not carried from block to block with every other's (#2093).
+    var last: Dictionary<AllocStackInst, Dictionary<SilBlock, ValueEvent>> = [:]
+
+    /// The blocks each is known to come to with its value, and those it
+    /// comes to without, and where that ended.
+    var there: Dictionary<AllocStackInst, Set<SilBlock>> = [:]
+    var ended: Dictionary<AllocStackInst, Dictionary<SilBlock, SilInstruction>> = [:]
+
+    /// The variables holding something whose value may still be read where a
+    /// block ends, with none given them first: what the others hold is said
+    /// no further (#2093).
+    var wanted: Dictionary<SilBlock, Set<AllocStackInst>> = [:]
+
+    /// The block looked at, and what it did to each variable so far.
+    var block: SilBlock
+    var done: Dictionary<AllocStackInst, ValueEvent> = [:]
+
+    /// How much was looked at: instructions, what is so after each block, and
+    /// blocks gone back over (compiler/tests/SIL/PassWorkTests.sb).
+    var work = 0
+
     /// What each value may hold, as it is made.
     var values: Dictionary<SilValue, Set<Holding>> = [:]
     var reported = Set<SilValue>()
@@ -154,6 +191,8 @@ final class RootLiveness {
         self.source = source
         self.diagnostics = diagnostics
         contexts = RootChecker.contexts(function)
+        arrivals = Arrivals(function)
+        block = function.entry
         resets = function.blocks.contains(where: { b in
             b.instructions.contains(where: { RootLiveness.invalidates($0) })
         })
@@ -186,12 +225,84 @@ final class RootLiveness {
         return held
     }
 
+    /// Gives how much was looked at ('work').
+    @discardable
     static fn check(_ function: SilFunction, _ anchors: Dictionary<SilValue, Set<Anchor>>, _ contents: Dictionary<AllocStackInst, Set<Anchor>>, _ source: SourceLines,
-        _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        _ diagnostics: Compiler.Syntax.DiagnosticBag) -> Int {
         let checker = RootLiveness(function, anchors, contents, source, diagnostics)
         if checker.hasAny() {
             checker.run()
         }
+
+        return checker.work
+    }
+
+    /// What an instruction does to a variable's value: gives it one, or ends
+    /// the one it has, moved out or destroyed.
+    static fn event(_ instruction: SilInstruction) -> (slot: AllocStackInst, event: ValueEvent)? {
+        if let store = instruction as? StoreInst {
+            return (store.address as? AllocStackInst).map({ (slot: $0, event: .Given) })
+        }
+
+        if let load = instruction as? LoadInst, load.kind == .Take {
+            return (load.address as? AllocStackInst).map({ (slot: $0, event: .Ended(load)) })
+        }
+
+        // Another variable each time a loop comes there.
+        if let slot = instruction as? AllocStackInst {
+            return (slot: slot, event: .Given)
+        }
+
+        if let destroyed = instruction as? DestroyAddrInst {
+            return (destroyed.address as? AllocStackInst).map({ (slot: $0, event: .Ended(destroyed)) })
+        }
+
+        return none
+    }
+
+    /// Where the value of a variable was moved out or ended, on some path to
+    /// here on which it was given none since; none where it has one.
+    fn gone(_ slot: AllocStackInst) -> SilInstruction? {
+        if let event = done[slot] {
+            return event.end
+        }
+
+        if let known = ended[slot]?[block] {
+            return known
+        }
+
+        guard let events = last[slot], !(there[slot]?.contains(block) ?? false) else {
+            return none
+        }
+
+        // Back to what was done to it last on each path. Where none ended it,
+        // it is there in every block come through: that is asked once.
+        var seen = Set([block])
+        var pending = [block]
+        var i = 0
+        while i < pending.count {
+            for from in predecessors[pending[i]] ?? [] {
+                if let event = events[from] {
+                    if let end = event.end {
+                        var known = ended.remove(slot) ?? [:]
+                        known[block] = end
+                        ended[slot] = known
+                        work += i
+                        return end
+                    }
+                } else if !(there[slot]?.contains(from) ?? false), seen.insert(from) {
+                    pending.append(from)
+                }
+            }
+
+            i += 1
+        }
+
+        work += i
+        var known = there.remove(slot) ?? Set<SilBlock>()
+        known.formUnion(seen)
+        there[slot] = known
+        return none
     }
 
     /// Whether anything but the lowering's own uses of a variable refers to
@@ -239,12 +350,21 @@ final class RootLiveness {
 
     fn run() {
         let blocks = SilVerifier.reversePostorder(function)
-        var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
+        var events: Dictionary<AllocStackInst, Dictionary<SilBlock, ValueEvent>> = [:]
         for block in blocks {
             for successor in block.successors {
                 predecessors[successor, default: []].append(block)
             }
+
+            for instruction in block.instructions {
+                if let (slot, event) = RootLiveness.event(instruction) {
+                    events[slot, default: [:]][block] = event
+                }
+            }
         }
+
+        last = events
+        findWanted(blocks)
 
         for (i, argument) in function.entry.arguments.enumerated() where resets && RootChecker.holdsReference(argument.type) {
             // The place an 'inout' parameter is, is there whatever becomes of
@@ -254,6 +374,8 @@ final class RootLiveness {
 
         var exits: Dictionary<SilBlock, LivenessState> = [:]
         fn entering(_ block: SilBlock) -> LivenessState {
+            self.block = block
+            done = [:]
             var state = LivenessState()
             for predecessor in predecessors[block] ?? [] {
                 if let incoming = exits[predecessor] {
@@ -272,9 +394,17 @@ final class RootLiveness {
                 var state = entering(block)
                 for instruction in block.instructions {
                     step(instruction, &state)
+                    did(instruction)
+                }
+
+                for (holder, _) in state.held {
+                    if let slot = holder as? AllocStackInst, !(wanted[block]?.contains(slot) ?? false) {
+                        state.held.remove(slot)
+                    }
                 }
 
                 said += state.count
+                work += state.count + block.instructions.count
                 exits[block] = state
             }
 
@@ -294,7 +424,55 @@ final class RootLiveness {
             for instruction in block.instructions {
                 check(instruction, state)
                 step(instruction, &state)
+                did(instruction)
             }
+        }
+    }
+
+    /// Finds the blocks each variable's value is wanted after: back from
+    /// where it is read, or part of it changed, to where it was given whole.
+    fn findWanted(_ blocks: SilBlock[]) {
+        var pending: (slot: AllocStackInst, block: SilBlock)[] = []
+        var given: Dictionary<SilBlock, Set<AllocStackInst>> = [:]
+        for block in blocks {
+            var here = Set<AllocStackInst>()
+            var read = Set<AllocStackInst>()
+            for instruction in block.instructions {
+                if instruction is DeallocStackInst || instruction is DestroyAddrInst {
+                    continue
+                }
+
+                let store = instruction as? StoreInst
+                for operand in instruction.operands {
+                    if let slot = RootChecker.rootSlot(operand), contents[slot] != none, store?.address !== slot, !here.contains(slot), read.insert(slot) {
+                        pending.append((slot: slot, block: block))
+                    }
+                }
+
+                if let slot = store?.address as? AllocStackInst {
+                    here.insert(slot)
+                }
+            }
+
+            given[block] = here
+        }
+
+        while let (slot, block) = pending.popLast() {
+            for from in predecessors[block] ?? [] {
+                var known = wanted.remove(from) ?? Set()
+                if known.insert(slot) && !(given[from]?.contains(slot) ?? false) {
+                    pending.append((slot: slot, block: from))
+                }
+
+                wanted[from] = known
+                work += 1
+            }
+        }
+    }
+
+    fn did(_ instruction: SilInstruction) {
+        if let (slot, event) = RootLiveness.event(instruction) {
+            done[slot] = event
         }
     }
 
@@ -398,7 +576,7 @@ final class RootLiveness {
                 if !known {
                     var ended: SilInstruction? = none
                     if case .Local(let slot) = anchor {
-                        ended = state.dead[slot]
+                        ended = gone(slot)
                     }
 
                     all.insert(Holding(anchor.root, ended: ended))
@@ -444,7 +622,7 @@ final class RootLiveness {
 
     /// The last hold on a value that holds a region, as far as is seen, goes.
     fn letGo(_ value: SilValue, _ at: SilInstruction, _ state: inout LivenessState) {
-        for anchor in RootChecker.blockAnchors(value, function, { _ in [] }) where RootLiveness.temporary(anchor) != none {
+        for anchor in RootChecker.blockAnchors(value, arrivals, { _ in [] }) where RootLiveness.temporary(anchor) != none {
             end(anchor, at, &state, regions: false)
         }
     }
@@ -476,7 +654,6 @@ final class RootLiveness {
         if let load = instruction as? LoadInst {
             loaded(load, load.address, &state)
             if load.kind == .Take, let slot = load.address as? AllocStackInst {
-                state.dead[slot] = load
                 state.held.remove(slot)
             }
 
@@ -495,7 +672,6 @@ final class RootLiveness {
                 }
 
                 end(.Local(slot), destroyed, &state, regions: true)
-                state.dead[slot] = destroyed
                 state.held.remove(slot)
             }
 
@@ -560,7 +736,6 @@ final class RootLiveness {
                 end(.Local(slot), store, &state, regions: true)
             }
 
-            state.dead.remove(slot)
             state.held.remove(slot)
             if let roots = contents[slot] {
                 state.add(slot, kept(given, roots, slot.elementType, made: false))
@@ -642,7 +817,7 @@ final class RootLiveness {
             }
 
             // A region the heap holds: what holds it here.
-            for anchor in RootChecker.blockAnchors(changed, function, { v in (self.anchors[v] ?? Set<Anchor>()).toArray() }) where mayGo(anchor) {
+            for anchor in RootChecker.blockAnchors(changed, arrivals, { v in (self.anchors[v] ?? Set<Anchor>()).toArray() }) where mayGo(anchor) {
                 roots.insert(anchor.root)
             }
         }
@@ -744,7 +919,7 @@ final class RootLiveness {
         for holding in expanded(holdings, state) {
             var found = holding.ended
             if found == none, case .Local(let slot) = holding.root {
-                found = state.dead[slot]
+                found = gone(slot)
             }
 
             guard let ended = found else {

@@ -4,6 +4,11 @@ module Sable.IO
 /// `FileAccess` together. Start from one of the common ones and change what
 /// differs.
 ///
+/// A file is opened to be read, written or appended to, or it is not opened:
+/// `File.open` throws `.InvalidInput`, and leaves the file as it is, for
+/// options with none of `read`, `write` and `append`, and for `create`,
+/// `createNew` or `truncate` with neither `write` nor `append`.
+///
 /// ```sable
 /// var options = OpenOptions.writing
 /// options.createNew = true
@@ -20,13 +25,14 @@ public struct OpenOptions {
     /// emptied first.
     public var append: Bool = false
 
-    /// Made if it is not there.
+    /// Made if it is not there: with `write` or `append`.
     public var create: Bool = false
 
-    /// Made, and an error if something is there already.
+    /// Made, and an error if something is there already: with `write` or
+    /// `append`.
     public var createNew: Bool = false
 
-    /// Emptied as it is opened.
+    /// Emptied as it is opened: with `write` or `append`.
     public var truncate: Bool = false
 
     /// The permissions a file made gets, POSIX's mode bits (Windows takes
@@ -65,6 +71,10 @@ public struct OpenOptions {
             return options
         }
     }
+
+    // Whether they say what is to be done with the file, and make or empty
+    // only one that is written to.
+    var makeSense: Bool => write || append || read && !create && !createNew && !truncate
 
     // The runtime's flags (platform.h's FILE_READ and the rest).
     var flags: Int {
@@ -147,6 +157,17 @@ public final class FileHandle: Reader, Writer, Seekable {
         return handle
     }
 
+    // An offset asked for: one below 0 is an error, and not the position,
+    // which the runtime takes it for.
+    @discardable
+    fn checked(_ offset: Int) throws(IoError) -> Int {
+        if offset < 0 {
+            throw .InvalidInput(path: path)
+        }
+
+        return offset
+    }
+
     /// Up to as many bytes as the slice has, read into it from the
     /// position, which moves past them: how many, none at the end.
     public fn read(into bytes: inout U8[:]) throws(IoError) -> Int {
@@ -172,14 +193,19 @@ public final class FileHandle: Reader, Writer, Seekable {
     /// try! File.remove(path)
     /// ```
     public fn read(upTo count: Int) throws(IoError) -> U8[] {
-        return try read(at: -1, upTo: count)
+        return try reading(upTo: count, at: -1)
     }
 
     /// Up to 'count' bytes from the offset, the position left alone where
     /// the system allows (POSIX; Windows moves it): none past the end. Room
     /// is made for no more than the file has left, so any count may be asked
-    /// for.
+    /// for. `.InvalidInput` for a negative offset.
     public fn read(at offset: Int, upTo count: Int) throws(IoError) -> U8[] {
+        return try reading(upTo: count, at: try checked(offset))
+    }
+
+    // From the offset, or, for -1, from the position.
+    fn reading(upTo count: Int, at offset: Int) throws(IoError) -> U8[] {
         let bytes = Runtime.fileRead(try live(), count, offset)
         if bytes.isEmpty && Runtime.fileError() != 0 {
             throw .lastFileError(path)
@@ -190,9 +216,10 @@ public final class FileHandle: Reader, Writer, Seekable {
 
     /// Up to as many bytes as the slice has, read into it from the offset,
     /// the position left alone where the system allows (POSIX; Windows
-    /// moves it): how many, none past the end.
+    /// moves it): how many, none past the end. `.InvalidInput` for a
+    /// negative offset.
     public fn read(at offset: Int, into bytes: inout U8[:]) throws(IoError) -> Int {
-        let got = bytes.readFile(try live(), at: offset)
+        let got = bytes.readFile(try live(), at: try checked(offset))
         if got < 0 {
             throw .lastFileError(path)
         }
@@ -213,8 +240,10 @@ public final class FileHandle: Reader, Writer, Seekable {
         }
     }
 
-    /// Every one of the bytes written at the offset.
+    /// Every one of the bytes written at the offset. `.InvalidInput` for a
+    /// negative one, with none written.
     public fn write(at offset: Int, _ bytes: U8[:]) throws(IoError) {
+        try checked(offset)
         var from = 0
         while from < bytes.count {
             let put = Runtime.fileWrite(try live(), bytes[from...], offset + from)

@@ -2571,7 +2571,7 @@ extension Binder {
 
     fn used(_ chosen: UserOperator, _ made: BoundBinaryOperator) -> BoundBinaryOperator {
         checkIsolatedOperator(chosen.method, [made.left, made.right], made.type, made.syntax)
-        if let owners = chosen.owner, chosen.leftParameter == none {
+        if let owners = chosen.owner, chosen.leftParameter == none || Binder.declaringTypeOf(chosen.method)?.typeKind == .Protocol {
             made.owners = owners
         }
 
@@ -2646,45 +2646,25 @@ extension Binder {
         if Binder.takesRequiredOperators(left) && left.equals(right) {
             for proto in constraintProtocols(left) {
                 for member in proto.members {
-                    if let requirement = member as? FunctionSymbol, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.isGenericOperator, reaches(requirement) {
-                        return UserOperator(requirement, none, none)
+                    if let requirement = member as? FunctionSymbol, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.isGenericOperator, reaches(requirement),
+                        requirement.parameters.allSatisfy({ Binder.isSelf($0.type, of: proto) }) {
+                        return UserOperator(requirement, none, none, Binder.conforming(left, to: proto))
                     }
                 }
             }
-
-            return none
         }
 
         // 'v * 0.5' on a V: Scalable whose requirement is 'operator * (lhs:
-        // Self, rhs: F32) -> Self': the requirement, Self the left operand's
-        // type, the other operand converted to what it says.
-        if !swapped && Binder.takesRequiredOperators(left) && !Binder.takesRequiredOperators(right) {
-            var choice = OperatorChoice()
-            for proto in constraintProtocols(left) {
-                for member in proto.members {
-                    guard let requirement = member as? FunctionSymbol, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.isGenericOperator, reaches(requirement) else {
-                        continue
-                    }
-
-                    let first = requirement.parameters[0].type
-                    let second = requirement.parameters[1].type
-                    var firstIsSelf = first.equals(proto)
-                    if !firstIsSelf, let own = proto.selfTypeParameter {
-                        firstIsSelf = first === own
-                    }
-
-                    guard firstIsSelf, let plain = second as? NamedTypeSymbol, !plain.isConstructed, plain.typeKind != .Protocol, plain.typeParameters.isEmpty else {
-                        continue
-                    }
-
-                    if let cost = passingCost(right, second, isLiteral: rightLiteral) {
-                        choose(UserOperator(requirement, none, second), cost, &choice)
-                    }
-                }
+        // Self, rhs: F32) -> Self', and '3 * v' where it is 'operator * (lhs:
+        // Int, rhs: Self)': the requirement, Self that operand's type, the
+        // other operand converted to what it says (#2166).
+        if Binder.takesRequiredOperators(left) || Binder.takesRequiredOperators(right) {
+            if let found = requiredOperator(symbol, left, right, swapped, leftLiteral, rightLiteral) {
+                return found
             }
 
-            if let found = chosen(choice) {
-                return found
+            if left.equals(right) {
+                return none
             }
         }
 
@@ -2819,6 +2799,45 @@ extension Binder {
         }
 
         return none
+    }
+
+    /// The infix operator of the name that the protocols one operand is
+    /// constrained to require, that operand as Self and the other passed to
+    /// what the requirement says of it, read through that operand's type.
+    fn requiredOperator(_ symbol: String, _ left: TypeSymbol, _ right: TypeSymbol, _ swapped: Bool, _ leftLiteral: Bool, _ rightLiteral: Bool) -> UserOperator? {
+        var choice = OperatorChoice()
+        for isLeft in [true, false] {
+            let conformer = isLeft ? left : right
+            if !Binder.takesRequiredOperators(conformer) {
+                continue
+            }
+
+            let own = isLeft == swapped ? 1 : 0
+            for proto in constraintProtocols(conformer) {
+                for member in proto.members {
+                    guard let requirement = member as? FunctionSymbol, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.isGenericOperator, reaches(requirement),
+                        Binder.isSelf(requirement.parameters[own].type, of: proto) else {
+                        continue
+                    }
+
+                    let owners = Binder.conforming(conformer, to: proto)
+                    let written = requirement.parameters[1 - own].type
+                    let other = Binder.isSelf(written, of: proto) ? conformer : conversions.equivalence.canonical(owners.apply(written))
+                    if let cost = isLeft ? passingCost(right, other, isLiteral: rightLiteral) : passingCost(left, other, isLiteral: leftLiteral) {
+                        choose(UserOperator(requirement, isLeft ? none : other, isLeft ? other : none, owners), cost, &choice)
+                    }
+                }
+            }
+        }
+
+        return chosen(choice)
+    }
+
+    /// Whether an operand a protocol's operator takes is a Self: written so,
+    /// or as the protocol itself, and by reference or not.
+    public static fn isSelf(_ parameter: TypeSymbol, of proto: NamedTypeSymbol) -> Bool {
+        let type = (parameter as? ReferenceTypeSymbol)?.referencedType ?? parameter
+        return type.equals(proto) || (proto.originalDefinition.selfTypeParameter.map({ $0 === type }) ?? false)
     }
 
     /// The infix operators of the name that the protocols of an 'any P'

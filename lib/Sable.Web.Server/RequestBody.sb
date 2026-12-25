@@ -1,7 +1,19 @@
 module Sable.Web.Server
 
+import Sable.Diagnostics
 import Sable.IO
 import Sable.Net.Http
+
+/// The trace of a request whose response's body is still to be read once its
+/// span has ended: what the log of a body that fails is of.
+@immutable
+final class RequestTrace {
+    let context: SpanContext
+
+    init(_ context: SpanContext) {
+        self.context = context
+    }
+}
 
 /// How much of a request's body may be read, and how much has been.
 final class BodyState {
@@ -13,6 +25,10 @@ final class BodyState {
     /// Whether what came of it was not a body, or ended short: nothing
     /// after it is a request, and the answer is 400.
     var malformed: Bool = false
+
+    /// Whether a read of it failed, for whatever reason: what sends it back,
+    /// a response that echoes it, failed for the client's.
+    var broken: Bool = false
 
     /// The body a middleware put in the place of the request's, if one did
     /// (`HttpServerRequest.replacing`), whose reader may set a limit too.
@@ -31,15 +47,28 @@ final class BodyState {
 
     var declaredCount: Int = -1
 
-    /// The fewest bytes a second the body must come at, while waited for.
-    var rate: Int?
+    /// The fewest bytes a second the body must come at, while waited for:
+    /// kept as the least number there is for none, in the size of one.
+    var rate: Int? {
+        get {
+            return leastRate == .min ? none : leastRate
+        }
+        set {
+            leastRate = newValue ?? .min
+        }
+    }
+
+    var leastRate: Int
+
+    /// The request's trace, kept for its response's body where one may fail.
+    var trace: RequestTrace? = none
 
     /// The fewest bytes a second the response must be taken at.
     var responseRate: Int?
 
     init(limit: Int?, rate: Int? = none, responseRate: Int? = none) {
         self.limit = limit
-        self.rate = rate
+        leastRate = rate ?? .min
         self.responseRate = responseRate
     }
 }
@@ -132,6 +161,7 @@ final class RequestBodyReader: AsyncReader {
 
     /// Why a read failed, kept for the answer.
     fn broke(_ error: IoError) {
+        state.broken = true
         if case .InvalidData(_) = error {
             state.malformed = true
         } else if case .UnexpectedEof = error {
@@ -143,6 +173,7 @@ final class RequestBodyReader: AsyncReader {
         state.read += count
         if let clock = timer {
             if clock.readCame(id, counts ? count : 0, whole: count > 0 && state.read == state.declared) {
+                state.broken = true
                 throw .InvalidData(what: "the request's body came too slowly")
             }
         }

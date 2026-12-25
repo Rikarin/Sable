@@ -136,6 +136,8 @@ final class ResolvedPackage {
 /// What a package's build script left for its build: the Sable it wrote,
 /// and what the link needs (BuildScripts.cs).
 struct BuildScriptOutput {
+    /// Where it wrote it.
+    let directory: String
     let sources: String[]
     let linkArguments: String[]
     let fingerprint: String
@@ -151,14 +153,14 @@ final class PackageReads {
 
     /// The file of that name, parsed so: the one given before, while it says
     /// the same.
-    fn file(_ name: String, _ options: ParseOptions, _ pkg: ResolvedPackage, _ path: String) -> SourceFile {
+    fn file(_ name: String, _ options: ParseOptions, _ pkg: ResolvedPackage, _ path: String, embedsWithin: PathBounds?) -> SourceFile {
         let key = "\(path)\n\(name)\n\(GeneratorFrontKey.optionsText(options))"
         let text = Library.source(path)
         if let known = files[key], known.text == text {
             return known
         }
 
-        let made = SourceFile(deferred: name, text, options, packageName: pkg.name, directory: Path.directory(path))
+        let made = SourceFile(deferred: name, text, options, packageName: pkg.name, directory: Path.directory(path), embedsWithin: embedsWithin)
         files[key] = made
         return made
     }
@@ -168,7 +170,7 @@ final class PackageReads {
     fn forgetNodes() {
         for (key, tree) in files {
             if tree.isParsed {
-                files[key] = SourceFile(tree.path, tree.parsed, packageName: tree.packageName, workspace: tree.workspace, directory: tree.directory)
+                files[key] = tree.unread()
             }
         }
     }
@@ -219,6 +221,27 @@ final class PackageGraph {
         }
 
         return try found.fetch(pkg.name, pkg.version, pkg.checksum)
+    }
+
+    /// What the file 'path' of a package may not embed out of (#4562): a
+    /// dependency's package, and the directory what its build script or its
+    /// generators wrote is in, where the file is of that. None for a file of
+    /// the workspace's own, the user's: it may embed any, as the compiler's
+    /// embeds the library beside it. Of a member that is held, only its
+    /// tests may, which nobody who depends on it compiles.
+    fn embedsWithin(_ pkg: ResolvedPackage, _ path: String) -> PathBounds? {
+        let directory = pkg.pkg.directory
+        if pkg.isOnDisk && workspace.members.contains(where: { $0.name == pkg.name })
+            && (workspace.held != pkg.name || PackageBuilder.harnessDirectories.contains(where: { BuildScripts.isUnder(path, Path.join(directory, $0)) })) {
+            return none
+        }
+
+        var roots = [directory]
+        if !BuildScripts.isUnder(path, directory) {
+            roots.append(buildOutputs[pkg.name].flatMap { output in BuildScripts.isUnder(path, output.directory) ? output.directory : none } ?? Path.directory(path))
+        }
+
+        return PathBounds(roots, followsLinks: !pkg.isOnDisk)
     }
 
     /// The name a resolution gives the workspace when it has several members.
@@ -313,6 +336,7 @@ final class PackageGraph {
         store.vendoring = options.vendoring
         let source = GraphSource(workspace, locals.packages, registry, previous, store)
         source.git = git.checkouts
+        source.isLocked = options.locked
 
         // The lock file holds what every feature of every member could need.
         var preferred: Dictionary<String, Version> = [:]
@@ -607,7 +631,10 @@ final class GraphSource: PackageSource {
 
     /// The packages that came from git, by name (GitCheckouts.checkouts).
     var git: Dictionary<String, GitCheckout> = [:]
-    var entryCache: Dictionary<String, IndexEntry[]> = [:]
+    var indexCache: Dictionary<String, PackageIndex?> = [:]
+
+    /// Whether the lock file is to stay as it is ('--locked').
+    var isLocked: Bool = false
     var members = Set<String>()
     var root: String = ""
     var rootVersion: Version = Version(0, 0, 0)
@@ -681,14 +708,20 @@ final class GraphSource: PackageSource {
         return pkg
     }
 
-    fn entries(_ name: String) throws(PackageError) -> IndexEntry[] {
-        if let known = entryCache[name] {
+    /// A package's index, read once; none where the registry has no such
+    /// package or cannot be read.
+    fn index(_ name: String) throws(PackageError) -> PackageIndex? {
+        if let known = indexCache[name] {
             return known
         }
 
-        let entries = registry.isAvailable ? try registry.entries(name) : []
-        entryCache[name] = entries
-        return entries
+        let index = registry.isAvailable ? try registry.index(name) : none
+        indexCache[name] = index
+        return index
+    }
+
+    fn entries(_ name: String) throws(PackageError) -> IndexEntry[] {
+        return (try index(name))?.versions ?? []
     }
 
     fn locked(_ name: String) -> LockedPackage? {
@@ -930,7 +963,7 @@ final class GraphSource: PackageSource {
     }
 
     /// The lock file for a resolution: each real package, its source,
-    /// checksum and dependencies.
+    /// checksum, owners and dependencies.
     fn lockFor(_ decisions: Dictionary<String, Version>) throws(PackageError) -> LockFile {
         var packages: LockedPackage[] = []
         for (name, version) in GraphSource.real(decisions) {
@@ -944,24 +977,28 @@ final class GraphSource: PackageSource {
             } else if let local = locals[name] {
                 packages.append(LockedPackage(name: name, version: version, source: "path+\(workspace.relative(local.directory))", checksum: none, dependencies: dependencies))
             } else {
-                var lockedChecksum: String? = none
-                if let held = locked(name), held.version == version {
-                    lockedChecksum = held.checksum
-                }
-
-                var checksum = lockedChecksum
-                for entry in try entries(name) {
-                    if entry.version == version {
-                        checksum = entry.checksum
-                        break
-                    }
-                }
+                let held = locked(name)
+                let isHeld = held?.version == version
+                let lockedChecksum = isHeld ? held?.checksum : none
+                let index = try self.index(name)
+                let entry = index?.versions.first(where: { $0.version == version })
+                let checksum = entry?.checksum ?? lockedChecksum
 
                 if let expected = lockedChecksum, checksum != expected {
                     throw PackageError("\(name) \(version) in the registry has checksum \(checksum ?? ""), but \(Workspace.lockName) has \(expected): the registry has been tampered with, or the lock file has")
                 }
 
-                packages.append(LockedPackage(name: name, version: version, source: "registry", checksum: checksum, dependencies: dependencies))
+                // What the index says of the version, its dependencies above
+                // among it, is its owner's to say: also of one fetched before.
+                var owners = held?.owners ?? []
+                if let found = index, let chosen = entry {
+                    try found.verify(chosen)
+                    if !(isLocked && isHeld && owners.isEmpty) {
+                        owners = try found.ownersKept(chosen, held: owners)
+                    }
+                }
+
+                packages.append(LockedPackage(name: name, version: version, source: "registry", checksum: checksum, dependencies: dependencies, owners: owners))
             }
         }
 

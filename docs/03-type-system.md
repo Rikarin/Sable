@@ -383,7 +383,10 @@ is: on a `T: P`, on a `some P` (a parameter's is a type parameter), and on
 an `any P` where the same requirement written as a method could be called
 on it: `Self` is the first operand's type, which the existential is opened
 for as a method's receiver is, and the other operand's type mentions
-neither `Self` nor an associated type. A type parameter of the protocol is
+neither `Self` nor an associated type. On a `T: P` either operand may be the
+`Self`, and the other any type the requirement says: `3 * t` of
+`operator * (a: Int, b: Self) -> Int`, `t + [1, 2]` of
+`operator + (a: Self, b: Int[]) -> Self`. A type parameter of the protocol is
 known there: an `Int` on an `any Scales<Int>`. A result of `Self` is erased again,
 as a method's is: `x - 1` of `operator - (a: Self, b: Int) -> Self` is an
 `any P`. Where the other operand is a `Self`, as in `operator * (a: Self,
@@ -651,11 +654,11 @@ witnesses that convert each argument and the result and call its own; one held
 as an existential is boxed as it is, and a cast, a test or `type(of:)` asks
 about the value behind it: an `any Producer<any Pet>` made of an `any
 Producer<Cat>` that holds a `Cats` is a `Cats`. A function a requirement takes
-or gives, `(T) -> Int` or `() -> T`, is wrapped in a closure that converts
-likewise. That is not possible for a protocol with a requirement that takes or
-gives the parameter inside a type that does not convert, such as `(T, Int)` or
-an optional function, `(() -> T)?`, nor for one with static members, an
-initialiser, or `Self` in a parameter, and there the conversion is refused.
+or gives, `(T) -> Int`, `() -> T` or `(() -> T)?`, is wrapped in a closure that
+converts likewise. That is not possible for a protocol with a requirement that
+takes or gives the parameter inside a type that does not convert, such as `(T,
+Int)`, nor for one with static members, an initialiser, or `Self` in a
+parameter, and there the conversion is refused.
 
 A protocol's existential is all that varies: a `T: Producer<Animal>` is not met
 by a type that conforms to `Producer<Dog>`. Nor do `Type.isSubtype(of:)`, `is`,

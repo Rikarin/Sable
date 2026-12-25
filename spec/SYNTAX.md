@@ -867,7 +867,8 @@ enum cases.
   that throws part way through made nothing: the fields it had set are
   destroyed, those it had not are left alone, and no `deinit` runs.
 - Structs may conform to protocols, be generic, and nest other types.
-- `@noncopy struct` makes the type move-only and may declare `deinit`. The
+- `@noncopy struct` makes the type move-only and may declare `deinit`, which no
+  other value type, nor an extension, may (S3674): it has no one end. The
   value is the `deinit`'s own until it ends: it may set the struct's fields,
   call `mutating` methods of them and of the struct, and lend them `inout`.
   What it leaves in them is destroyed after it.
@@ -994,12 +995,15 @@ public open class Document: Serializable, Equatable {
   is not its own.
 - `override` is mandatory when overriding, of a method, a property and a
   subscript alike (S3042), and a call through a base class runs the override.
-  A class in another module overrides only what is `open` (S3044). A property
-  has the name of a base's that the class sees only to override it: one of the
-  two that is stored needs another name. What cannot be dispatched is not overridden: a method with
-  type parameters of its own (S3043), a stored property, which overrides
-  nothing either (S3116; a computed, observed or `lazy` one does both), and a
-  member of an extension that has no part in the class's vtable (S3116, §11).
+  A class in another module overrides only what is `open` (S3044). A member the
+  class does not see, `private` or internal to another module, is not there to
+  override: one of its name is another member, which the base class's code does
+  not call. A property has the name of a base's that the class sees only to
+  override it: one of the two that is stored needs another name. What cannot be
+  dispatched is not overridden: a method with type parameters of its own
+  (S3043), a stored property, which overrides nothing either (S3116; a computed,
+  observed or `lazy` one does both), and a member of an extension that has no
+  part in the class's vtable (S3116, §11).
 - `final` seals a single member.
 
 ### Explicit protocol implementation
@@ -3651,6 +3655,14 @@ which comes inside the compiler), are S3690. An embedded file is part of the
 build: changing it builds the files that embed it again. A global's type may be
 left out when its value is an `#embed`, as for any literal.
 
+The package being built, and every other member of its workspace, may embed any
+file, `#embed("../shared/notes.txt")` or one named by its whole path. A
+dependency embeds files of its own directory alone: a path that leads out of it,
+by `..` or whole, is S3690, whether the file is there or not, and so, in a
+package from a registry or git, is a link that leads out. What its build script
+and its generators write may embed what they write beside it, too
+([docs/05](../docs/05-toolchain.md) §5.2.2).
+
 ### 21.2 Closures read while compiling
 
 ```sable
@@ -3941,8 +3953,9 @@ C's, and a struct that holds one beside other fields does not cross by value.)
 module for C, which reads and writes its storage by that name; it holds its
 initial value once the program has started. It is `unsafe` (§3), since C may
 write it from any thread.
-A variadic C function takes `CVarArg...` (Sable.Core: the integers, the floats,
-`Bool` and `RawPtr`) after at least one fixed parameter, and an `@extern` alone may: each
+A variadic C function takes `CVarArg...` (Sable.Core: the integers of up to 64
+bits, the floats, `Bool` and `RawPtr`; no other type can conform, S3224) after
+at least one fixed parameter, and an `@extern` alone may: each
 call passes its values with C's default promotions (an integer narrower than
 32 bits and `Bool` as an `int`, `F32` as a `double`), where the platform's C
 passes variable arguments — on arm64 macOS the stack, whatever registers are

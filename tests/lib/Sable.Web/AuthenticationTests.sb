@@ -11,6 +11,7 @@ module AuthenticationTests
 // endpoint (which checks the code, the PKCE verifier and the client's
 // secret). Nothing goes on the network, and every clock is a TestClock.
 
+import Sable.Caching
 import Sable.Concurrency
 import Sable.Crypto
 import Sable.Crypto.DataProtection
@@ -18,6 +19,7 @@ import Sable.Crypto.Jose
 import Sable.Crypto.X509
 import Sable.DependencyInjection
 import Sable.Diagnostics
+import Sable.IO
 import Sable.Net
 import Sable.Net.Http
 import Sable.Net.Tls
@@ -55,6 +57,16 @@ struct ProviderState {
     var otherAudience: String? = none
     var party: String? = none
 
+    /// How it takes a client's secret, as its document names them; Basic
+    /// alone where it names none.
+    var methods: String[] = []
+
+    /// What its userinfo endpoint answers.
+    var userInfo: String = "{\"sub\":\"u_1\",\"name\":\"Another\",\"email\":\"ada@id.test\"}"
+
+    /// The query of the last sign-out there.
+    var signedOut: String = ""
+
     init(_ keys: JsonWebKey[]) {
         self.keys = keys
     }
@@ -70,8 +82,11 @@ fn json(_ text: String) -> HttpResponse {
 fn provider(_ state: Mutex<ProviderState>, _ clock: TestClock<UtcDateTime>) -> WebApplication {
     let app = WebApplication()
     app.get("/.well-known/openid-configuration") {
-        json(
+        let methods = state.withLock { $0.methods }
+        let named = methods.isEmpty ? "" : "\"token_endpoint_auth_methods_supported\":[\"" + methods.joined(separator: "\",\"") + "\"],"
+        return json(
             "{\"issuer\":\"\(issuer)\",\"jwks_uri\":\"\(issuer)/keys\",\"authorization_endpoint\":\"\(issuer)/authorize\",\"token_endpoint\":\"\(issuer)/token\","
+            + "\"userinfo_endpoint\":\"\(issuer)/userinfo\",\"end_session_endpoint\":\"\(issuer)/logout\",\(named)"
             + "\"id_token_signing_alg_values_supported\":[\"ES256\",\"HS256\",\"none\"],\"code_challenge_methods_supported\":[\"S256\"]}")
     }
 
@@ -105,7 +120,20 @@ fn provider(_ state: Mutex<ProviderState>, _ clock: TestClock<UtcDateTime>) -> W
         return TypedResults.redirect(redirect + "?" + QueryItem.serialize([QueryItem("code", code), QueryItem("state", context.query("state")!)]))
     }
 
-    app.post("/token") { (form: FormData) in
+    app.get("/userinfo") { (context: RequestContext) in
+        if context.header("Authorization") != "Bearer opaque-access" {
+            return HttpResponse(.unauthorized)
+        }
+
+        return json(state.withLock { $0.userInfo })
+    }
+
+    app.get("/logout") { (context: RequestContext) in
+        state.withLock { $0.signedOut = context.request.query }
+        return TypedResults.redirect(context.query("post_logout_redirect_uri")! + "?" + QueryItem.serialize([QueryItem("state", context.query("state")!)]))
+    }
+
+    app.post("/token") { (form: FormData, context: RequestContext) in
         let code = form["code"] ?? ""
         let found = state.withLock { (all: inout ProviderState) in
             let grant = all.codes[code]
@@ -119,10 +147,24 @@ fn provider(_ state: Mutex<ProviderState>, _ clock: TestClock<UtcDateTime>) -> W
         }
 
         // A public client has no secret; the others, this one.
-        let secret = grant.clientId == "public" ? none : "s3cret"
+        let secret = grant.clientId == "public" ? none : "s3cret+%:"
+        var client = form["client_id"]
+        var sent = form["client_secret"]
+        if let basic = context.request.headers.authorization?.basicCredentials, client == none && (now.methods.isEmpty || now.methods.contains("client_secret_basic")) {
+            // Each is form-encoded (RFC 6749 §2.3.1).
+            let (user, password) = basic
+            client = QueryItem.parse("v=" + user)[0].value
+            sent = QueryItem.parse("v=" + password)[0].value
+        } else if sent != none && !now.methods.contains("client_secret_post") {
+            sent = none
+        }
+
+        if client != grant.clientId || sent != secret {
+            return HttpResponse(.unauthorized, body: HttpBody(text: "{\"error\":\"invalid_client\",\"error_description\":\"no \(sent ?? "")\"}", contentType: "application/json"))
+        }
+
         let verifier = form["code_verifier"] ?? ""
-        if form["grant_type"] != "authorization_code" || form["redirect_uri"] != grant.redirect || form["client_id"] != grant.clientId || form["client_secret"] != secret
-            || OpenIdConnectScheme.codeChallenge(verifier) != grant.challenge {
+        if form["grant_type"] != "authorization_code" || form["redirect_uri"] != grant.redirect || OpenIdConnectScheme.codeChallenge(verifier) != grant.challenge {
             return HttpResponse(.badRequest)
         }
 
@@ -140,7 +182,7 @@ fn provider(_ state: Mutex<ProviderState>, _ clock: TestClock<UtcDateTime>) -> W
         claims.issuedAt = clock.now()
         claims.expiration = clock.now().adding(.minutes(10))
         let idToken = try! JsonWebToken.sign(claims, with: key, algorithm: .Es256)
-        return json("{\"access_token\":\"opaque\",\"token_type\":\"Bearer\",\"id_token\":\"\(idToken)\"}")
+        return json("{\"access_token\":\"opaque-access\",\"token_type\":\"Bearer\",\"refresh_token\":\"opaque-refresh\",\"expires_in\":3600,\"id_token\":\"\(idToken)\"}")
     }
 
     return app
@@ -841,7 +883,7 @@ fn oidcApp(_ oidc: OpenIdConnectScheme, _ clock: TestClock<UtcDateTime>) -> WebA
 }
 
 fn oidcOptions() -> OpenIdConnectOptions {
-    var options = OpenIdConnectOptions(clientId: "web", clientSecret: "s3cret")
+    var options = OpenIdConnectOptions(clientId: "web", clientSecret: "s3cret+%:")
     options.redirectUri = "https://app.test/signin-oidc"
     return options
 }
@@ -1017,7 +1059,7 @@ fn aPublicClientSignsInByPkceAlone() async throws {
     let browser = TestServer(app, baseAddress: "https://app.test/").client()
     let callback = try await throughProvider(try await browser.get("/account"), client)
     // The request's own scheme and host, where no redirect URI is given.
-    expect(callback.hasPrefix("http://app.test/signin-oidc?code="))
+    expect(callback.hasPrefix("https://app.test/signin-oidc?code="))
     expect((try await browser.get(callback)).status == .found)
     expect(try await browser.getText("/account") == "Ada OpenIdConnect")
     // It authenticates nothing itself, and answers no callback where no
@@ -1425,4 +1467,553 @@ fn aSignInWhoseProvidersKeysCannotBeFetchedIsNotCalledBad() async throws {
     let answer = try await browser.get(try await throughProvider(try await browser.get("/account"), client))
     let text = try await told(answer)
     expect(answer.status == .serviceUnavailable && !text.contains("keys"), text)
+}
+
+// A cookie sign-in checked again, and one ended (#3787).
+
+/// Asks the closure, which is told when the sign-in was issued.
+@immutable
+final class AskedValidator: SignInValidator {
+    let answer: @Sendable (Principal, AuthenticationProperties) -> SignInValidation
+
+    init(_ answer: @escaping @Sendable (Principal, AuthenticationProperties) -> SignInValidation) {
+        self.answer = answer
+    }
+
+    async fn validate(_ principal: Principal, _ properties: AuthenticationProperties, _ context: RequestContext) throws -> SignInValidation {
+        return answer(principal, properties)
+    }
+}
+
+@test
+fn aValidatorEndsASignInThatIsNoLongerGood() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let disabled = Mutex(false)
+    let issued = Mutex<UtcDateTime?>(none)
+    let validator = AskedValidator { principal, properties in
+        issued.withLock { $0 = properties.issuedAt }
+        return principal.name == "ada" && disabled.withLock { $0 } ? .Invalid(reason: "ada is disabled") : .Valid
+    }
+
+    let app = cookieApp(CookieScheme(validator: validator, clock: clock))
+    let cookie = cookieOf(await app.handle(HttpServerRequest(.post, "/login")))
+    await clock.advance(by: .hours(1))
+    let good = await withCookie(app, cookie)
+    expect(good.status == .ok && good.headers["Set-Cookie"] == none)
+    expect(issued.withLock { $0 } == UtcDateTime.fromUnix(1000))
+    disabled.withLock { $0 = true }
+    let refused = await withCookie(app, cookie)
+    expect(refused.status == .unauthorized && refused.headers["Set-Cookie"]!.contains("; Max-Age=0"))
+    expect(!(try await told(refused)).contains("disabled"))
+}
+
+@test(arguments: [false, true])
+fn aValidatorReplacesThePrincipalOfASignIn(_ isStored: Bool) async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let asked = Mutex(0)
+    // Looks again each hour.
+    let validator = AskedValidator { principal, properties in
+        if clock.now().durationSince(properties.issuedAt!) < .hours(1) {
+            return .Valid
+        }
+
+        let count = asked.withLock { all in
+            all += 1
+            return all
+        }
+
+        var changed = properties
+        changed.items["seen"] = "\(count)"
+        return .Replaced(principal: .authenticated("ada \(count)", scheme: "Cookies"), properties: changed)
+    }
+
+    let cookies = CookieScheme(validator: validator, store: isStored ? MemoryDistributedCache(clock: clock) : none, clock: clock)
+    for slides in [true, false] {
+        asked.withLock { $0 = 0 }
+        var given = AuthenticationProperties()
+        given.allowsRenewal = slides
+        given.expiresAt = clock.now().adding(.hours(3))
+        let first = try await signedIn(cookies, given)
+        await clock.advance(by: .hours(1))
+        let context = RequestContext(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("Cookie", first.split(';')[0].toString())])))
+        let result = try await cookies.authenticate(context)
+        expect(result.principal?.name == "ada 1")
+        // Issued again, for as long as it may be: a second request does not
+        // ask again.
+        let (properties, _) = try await authenticated(cookies, context.responseHeaders["Set-Cookie"]!)
+        expect(properties?.issuedAt == clock.now() && properties?.items["seen"] == "1")
+        expect(properties?.expiresAt == clock.now().adding(.hours(slides ? 3 : 2)))
+        expect(asked.withLock { $0 } == 1)
+    }
+}
+
+@test
+fn aSignOutEndsEveryCopyOfAStoredSignIn() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let store = MemoryDistributedCache(clock: clock)
+    let app = cookieApp(CookieScheme(store: store, clock: clock))
+    let cookie = cookieOf(await app.handle(HttpServerRequest(.post, "/login")))
+    let other = cookieOf(await app.handle(HttpServerRequest(.post, "/login")))
+    expect((await withCookie(app, cookie)).status == .ok && store.entries.count == 2)
+    let headers = HttpHeaders([HttpField("Cookie", cookie)])
+    let left = await app.handle(HttpServerRequest(.post, "/logout", headers: headers))
+    expect(left.status == .noContent && left.headers["Set-Cookie"]!.contains("; Max-Age=0"))
+    expect((await withCookie(app, cookie)).status == .unauthorized)
+    // The other device's goes on, until its user signs in again there.
+    expect((await withCookie(app, other)).status == .ok)
+    let again = await app.handle(HttpServerRequest(.post, "/login", headers: HttpHeaders([HttpField("Cookie", other)])))
+    expect((await withCookie(app, other)).status == .unauthorized)
+    expect((await withCookie(app, cookieOf(again))).status == .ok && store.entries.count == 1)
+}
+
+@test
+fn aSignOutInTheSignInsOwnRequestEndsIt() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let store = MemoryDistributedCache(clock: clock)
+    let cookies = CookieScheme(store: store, clock: clock)
+    let context = RequestContext(HttpServerRequest(.post, "/login"))
+    try await cookies.signIn(.authenticated("ada"), context, AuthenticationProperties())
+    expect(store.entries.count == 1)
+    try await cookies.signOut(context, AuthenticationProperties())
+    expect(store.entries.count == 0)
+}
+
+@test
+fn aStoredSignInHasAPrincipalOfAnySize() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    var roles: String[] = []
+    for i in 0..<500 {
+        roles.append("role number \(i)")
+    }
+
+    let ada = Principal.authenticated("ada", roles: roles, scheme: "Cookies")
+    let alone = await expectThrows(AuthenticationError.self) {
+        try await CookieScheme(clock: clock).signIn(ada, RequestContext(HttpServerRequest(.post, "/login")), AuthenticationProperties())
+    }
+    expect(alone?.description().contains("4096") == true)
+    let store = MemoryDistributedCache(clock: clock)
+    let cookies = CookieScheme(store: store, clock: clock)
+    let context = RequestContext(HttpServerRequest(.post, "/login"))
+    try await cookies.signIn(ada, context, AuthenticationProperties())
+    let cookie = context.responseHeaders["Set-Cookie"]!
+    expect(cookie.utf8Count < 512)
+    let next = RequestContext(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("Cookie", cookie.split(';')[0].toString())])))
+    expect(try await cookies.authenticate(next).principal?.isInRole("role number 499") == true)
+    // One of another store, or of a scheme of none, is no sign-in.
+    let (elsewhere, _) = try await authenticated(CookieScheme(protector: DataProtector(purpose: "Other"), store: store, clock: clock), cookie)
+    let (unstored, _) = try await authenticated(CookieScheme(clock: clock), cookie)
+    expect(elsewhere == none && unstored == none)
+}
+
+@test
+fn aStoredSignInSlidesAndExpiresAsACookiesDoes() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let store = MemoryDistributedCache(clock: clock)
+    let cookies = CookieScheme(store: store, clock: clock)
+    var cookie = try await signedIn(cookies, AuthenticationProperties())
+    let copy = cookie
+    for _ in 0..<3 {
+        await clock.advance(by: .days(8))
+        let (properties, renewed) = try await authenticated(cookies, cookie)
+        expect(properties?.expiresAt == clock.now().adding(.days(14)))
+        cookie = renewed!
+    }
+
+    // A copy of before holds no longer than it was set for.
+    expect(try await authenticated(cookies, copy).0 == none)
+    await clock.advance(by: .days(15))
+    expect(try await authenticated(cookies, cookie).0 == none)
+    expect(store.entries.get("Sable.Web.SignIn:x") == none)
+
+    var short = AuthenticationProperties()
+    short.expiresAt = clock.now().adding(.hours(1))
+    short.allowsRenewal = false
+    let fixed = try await signedIn(cookies, short)
+    await clock.advance(by: .minutes(59))
+    let (kept, again) = try await authenticated(cookies, fixed)
+    expect(kept?.expiresAt == short.expiresAt && again == none)
+    await clock.advance(by: .minutes(1))
+    expect(try await authenticated(cookies, fixed).0 == none)
+}
+
+@test
+fn aSignInEndedWhileItIsValidatedIsNotKeptAgain() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let store = MemoryDistributedCache(clock: clock)
+    let ends = Mutex(false)
+    // The sign-out of another request comes while this one is validated.
+    let validator = AskedValidator { principal, properties in
+        if ends.withLock({ $0 }) {
+            store.entries.clear()
+        }
+
+        return .Replaced(principal: principal, properties: properties)
+    }
+
+    let cookies = CookieScheme(validator: validator, store: store, clock: clock)
+    let cookie = try await signedIn(cookies, AuthenticationProperties())
+    expect(try await authenticated(cookies, cookie).0 != none)
+    ends.withLock { $0 = true }
+    expect(try await authenticated(cookies, cookie).0 == none)
+    expect(store.entries.count == 0)
+}
+
+/// A repository of keys that can be away.
+@immutable
+final class AwayRepository: KeyRepository {
+    let isAway: Mutex<Bool> = Mutex(false)
+    let kept: Mutex<KeyDocument[]> = Mutex([])
+
+    init() { }
+
+    fn documents() throws -> KeyDocument[] {
+        if isAway.withLock({ $0 }) {
+            throw IoError.InvalidData(what: "the vault at vault.internal is away")
+        }
+
+        return kept.withLock { $0 }
+    }
+
+    fn store(_ document: U8[:], name: String) throws {
+        let made = KeyDocument(name: name, bytes: document.toArray())
+        kept.withLock { $0.append(made) }
+    }
+}
+
+/// A store that can be away.
+@immutable
+final class AwayStore: DistributedCache {
+    let isAway: Mutex<Bool> = Mutex(false)
+    let inner: MemoryDistributedCache
+
+    init(_ inner: MemoryDistributedCache) {
+        self.inner = inner
+    }
+
+    async fn get(_ key: String) throws -> U8[]? {
+        if isAway.withLock({ $0 }) {
+            throw IoError.InvalidData(what: "the store at store.internal is away")
+        }
+
+        return try await inner.get(key)
+    }
+
+    async fn set(_ key: String, _ value: U8[], options: CacheEntryOptions) throws {
+        try await inner.set(key, value, options: options)
+    }
+
+    async fn refresh(_ key: String) throws {
+        try await inner.refresh(key)
+    }
+
+    async fn remove(_ key: String) throws {
+        try await inner.remove(key)
+    }
+}
+
+// Whether the cookie is good is not known (#4543): its user is not sent to
+// sign in again, by a provider either.
+@test(arguments: [false, true])
+fn aSignInIsNotCalledBadWhileItsKeysOrItsStoreCannotBeRead(_ isOfStore: Bool) async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let repository = AwayRepository()
+    let store = AwayStore(MemoryDistributedCache(clock: clock))
+    let sink = InMemoryLogSink()
+    let ring = KeyRing(repository: repository, clock: clock)
+    _ = try ring.defaultKey()
+    fn application(_ ring: KeyRing) throws -> WebApplication {
+        let cookies = CookieScheme(protector: DataProtector(purpose: "App", keyRing: ring), store: isOfStore ? store : none, clock: clock)
+        let oidc = try OpenIdConnectScheme(try OpenIdConfiguration.parse(fakeConfiguration), options: oidcOptions(), client: HttpClient(FakeHttpHandler()), clock: clock)
+        let app = WebApplication(services: try logging(sink))
+        app.use(AuthenticationMiddleware(Authentication([cookies, oidc], challengeScheme: "OpenIdConnect")))
+        app.use(AuthorizationMiddleware())
+        app.post("/login") { (context: RequestContext) in
+            try await context.signIn(.authenticated("ada", scheme: "Cookies"))
+            return HttpResponse(.noContent)
+        }
+
+        app.get("/me") { (principal: Principal) in principal.name ?? "" }.requireAuthorization()
+        app.get("/open") { (principal: Principal) in principal.name ?? "nobody" }
+        return app
+    }
+
+    let app = try application(ring)
+    let cookie = cookieOf(await app.handle(HttpServerRequest(.post, "/login")))
+    expect((await withCookie(app, cookie)).status == .ok)
+    (isOfStore ? store.isAway : repository.isAway).withLock { $0 = true }
+    // A process begun meanwhile, which has read no key.
+    let asked = isOfStore ? app : try application(KeyRing(repository: repository, clock: clock))
+    for path in ["/me", "/open"] {
+        let before = sink.records.count
+        let answer = await withCookie(asked, cookie, path)
+        expect(answer.status == .serviceUnavailable && answer.headers["Location"] == none && answer.headers["Set-Cookie"] == none)
+        let text = try await told(answer)
+        expect(!text.contains("internal") && !text.contains("away"), text)
+        let last = sink.records[sink.records.count - 1]
+        expect(sink.records.count == before + 1 && last.name == "Sable.Web.Authentication" && last.level == .Error)
+        expect(last.field("scheme") == "Cookies" && last.field("error")!.contains("away"))
+    }
+
+    // One of no cookie is served, and one of no cookie of the scheme's is as
+    // it was.
+    expect((await asked.handle(HttpServerRequest(.get, "/open"))).status == .ok)
+    expect((await withCookie(asked, ".Sable.Authentication=junk")).status == .found)
+    (isOfStore ? store.isAway : repository.isAway).withLock { $0 = false }
+    await clock.advance(by: .minutes(1))
+    expect((await withCookie(asked, cookie)).status == .ok)
+}
+
+@test
+fn aTokenOrACallbackIsNotCalledBadWhileTheKeysCannotBeRead() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let repository = AwayRepository()
+    fn protector() -> DataProtector => DataProtector(purpose: "App", keyRing: KeyRing(repository: repository, clock: clock))
+    fn application() throws -> WebApplication {
+        let shared = protector()
+        let configuration = try OpenIdConfiguration.parse(fakeConfiguration)
+        let oidc = try OpenIdConnectScheme(configuration, options: oidcOptions(), client: HttpClient(FakeHttpHandler()), protector: shared, clock: clock)
+        let app = WebApplication(services: try logging(InMemoryLogSink()))
+        app.use(AuthenticationMiddleware(Authentication([CookieScheme(protector: shared, clock: clock), oidc], challengeScheme: "OpenIdConnect")))
+        app.use(AntiforgeryMiddleware(Antiforgery(protector: shared)))
+        app.get("/signin") { (context: RequestContext) in try await context.challenge() }
+        app.post("/send") { () in "sent" }.requireAntiforgery()
+        return app
+    }
+
+    let antiforgery = Antiforgery(protector: protector())
+    let page = RequestContext(HttpServerRequest(.get, "/form"))
+    let token = try antiforgery.tokens(for: page)
+    let send = HttpHeaders([HttpField("Cookie", page.responseHeaders["Set-Cookie"]!.split(';')[0].toString()), HttpField(token.headerName, token.requestToken)])
+    let challenge = await (try application()).handle(HttpServerRequest(.get, "/signin"))
+    let callback = "/signin-oidc?code=c&state=" + queryValue(challenge.headers["Location"]!, "state")!
+    let back = HttpHeaders([HttpField("Cookie", cookieOf(challenge))])
+    expect((await (try application()).handle(HttpServerRequest(.post, "/send", headers: send))).status == .ok)
+    repository.isAway.withLock { $0 = true }
+    expect((await (try application()).handle(HttpServerRequest(.post, "/send", headers: send))).status == .internalServerError)
+    let answer = await (try application()).handle(HttpServerRequest(.get, callback, headers: back))
+    expect(answer.status == .serviceUnavailable && answer.headers["Set-Cookie"] == none)
+}
+
+// Sign-out at the provider, its userinfo, its tokens and how the secret is
+// sent (#3804).
+
+/// The application, its cookies' store, what it logs and its browser, of the
+/// mock provider and the options.
+fn signedInApp(_ state: Mutex<ProviderState>, _ options: OpenIdConnectOptions, _ sink: InMemoryLogSink) async throws -> (HttpClient, HttpClient) {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let client = providerClient(state, clock)
+    let oidc = try await OpenIdConnectScheme.discover(authority: issuer, options: options, client: client, clock: clock)
+    let app = WebApplication(services: try logging(sink))
+    let cookies = CookieScheme(store: MemoryDistributedCache(clock: clock), clock: clock)
+    app.use(AuthenticationMiddleware(Authentication([cookies, oidc], challengeScheme: "OpenIdConnect")))
+    app.use(AuthorizationMiddleware())
+    app.get("/account") { (principal: Principal) in "\(principal.name ?? "") \(principal.first(.email)?.value ?? "")" }.requireAuthorization()
+    app.get("/tokens") { (context: RequestContext) in
+        guard case .Success(_, let properties) = try await context.authenticate() else {
+            return "none"
+        }
+
+        var lines: String[] = []
+        for (name, value) in properties.items {
+            lines.append("\(name)=\(value)")
+        }
+
+        lines.sort()
+        return lines.joined(separator: "\n")
+    }
+
+    app.post("/logout") { (context: RequestContext) in
+        try await context.signOut(scheme: "OpenIdConnect", properties: AuthenticationProperties(redirectUri: context.query("to"))) ?? HttpResponse(.noContent)
+    }
+
+    return (TestServer(app, baseAddress: "https://app.test/").client(), client)
+}
+
+/// Signed in by the provider: what the callback was answered.
+fn signIn(_ browser: HttpClient, _ client: HttpClient) async throws -> HttpResponse {
+    return try await browser.get(try await throughProvider(try await browser.get("/account"), client))
+}
+
+@test(arguments: [false, true])
+fn aSignOutGoesToTheProviderAndBack(_ savesTokens: Bool) async throws {
+    let state = Mutex(ProviderState([newKey("k1")]))
+    var options = oidcOptions()
+    options.savesTokens = savesTokens
+    if savesTokens {
+        options.signedOutRedirectUri = "https://app.test/signout-callback-oidc"
+    }
+
+    let (browser, client) = try await signedInApp(state, options, InMemoryLogSink())
+    expect((try await signIn(browser, client)).status == .found)
+    expect((try await browser.get("/account")).status == .ok)
+    let token = try await browser.getText("/tokens")
+    let answer = try await browser.post("/logout?to=%2Fbye", body: .empty)
+    let there = answer.headers["Location"]!
+    expect(answer.status == .found && there.hasPrefix(issuer + "/logout?"))
+    expect(queryValue(there, "client_id") == "web" && queryValue(there, "post_logout_redirect_uri") == "https://app.test/signout-callback-oidc")
+    let hint = queryValue(there, "id_token_hint")
+    expect(savesTokens ? hint != none && token.contains("id_token=" + hint!) : hint == none)
+    // Signed out here already, and sent back from there.
+    expect((try await browser.get("/account")).status == .found)
+    let back = try await client.get(there)
+    expect(state.withLock { $0.signedOut }.contains("client_id=web"))
+    let home = try await browser.get(back.headers["Location"]!)
+    expect(home.status == .found && home.headers["Location"] == "/bye")
+    // Elsewhere it does not lead, nor by a state that is another's.
+    let evil = try await browser.post("/logout?to=https%3A%2F%2Fevil.test%2F", body: .empty)
+    let led = try await browser.get((try await client.get(evil.headers["Location"]!)).headers["Location"]!)
+    expect(led.headers["Location"] == "/")
+    expect((try await browser.get("/signout-callback-oidc?state=junk")).headers["Location"] == "/")
+    expect((try await browser.get("/signout-callback-oidc")).headers["Location"] == "/")
+}
+
+@test
+fn aSignOutOfAProviderOfNoSuchEndpointIsRefused() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let oidc = try OpenIdConnectScheme(try OpenIdConfiguration.parse(fakeConfiguration), options: oidcOptions(), clock: clock)
+    let context = RequestContext(HttpServerRequest(.post, "/logout"))
+    context.setItem("Sable.Web.Authentication", Authentication([CookieScheme(clock: clock), oidc]))
+    let none1 = await expectThrows(AuthenticationError.self) { _ = try await context.signOut(scheme: "OpenIdConnect") }
+    expect(none1?.description().contains("end_session_endpoint") == true && context.responseHeaders["Set-Cookie"] == none)
+    // The scheme alone keeps no sign-in to end.
+    let ending = fakeConfiguration.replacing("\"token_endpoint\"", with: "\"end_session_endpoint\":\"https://id.test/logout\",\"token_endpoint\"")
+    let alone = try OpenIdConnectScheme(try OpenIdConfiguration.parse(ending), options: oidcOptions(), clock: clock)
+    context.setItem("Sable.Web.Authentication", Authentication([alone]))
+    let none2 = await expectThrows(AuthenticationError.self) { _ = try await context.signOut(scheme: "OpenIdConnect") }
+    expect(none2?.description().contains("signInScheme") == true)
+}
+
+@test
+fn theProvidersUserInfoIsTheSubjectsAlone() async throws {
+    let state = Mutex(ProviderState([newKey("k1")]))
+    var options = oidcOptions()
+    let sink = InMemoryLogSink()
+    let (without, first) = try await signedInApp(state, options, sink)
+    _ = try await signIn(without, first)
+    expect(try await without.getText("/account") == "Ada ")
+    options.getsClaimsFromUserInfo = true
+    let (browser, client) = try await signedInApp(state, options, sink)
+    _ = try await signIn(browser, client)
+    // What the ID token says stands.
+    expect(try await browser.getText("/account") == "Ada ada@id.test")
+    expect(sink.records.count == 0)
+    for (answer, why) in [("{\"sub\":\"u_2\",\"email\":\"eve@id.test\"}", "'sub'"), ("{\"email\":\"eve@id.test\"}", "'sub'"), ("not JSON", "named none")] {
+        state.withLock { $0.userInfo = answer }
+        let (other, provider) = try await signedInApp(state, options, sink)
+        let refused = try await signIn(other, provider)
+        expect(refused.status == .badRequest && !(try await told(refused)).contains(".Sable.Authentication"))
+        let last = sink.records[sink.records.count - 1]
+        expect(last.name == "Sable.Web.Authentication" && last.level == .Error && last.field("error")!.contains(why))
+    }
+
+    expectThrows { _ = try OpenIdConnectScheme(try OpenIdConfiguration.parse(fakeConfiguration), options: options, clock: TestClock(at: UtcDateTime.fromUnix(1000))) }
+}
+
+@test
+fn theProvidersTokensAreKeptWhereAsked() async throws {
+    let state = Mutex(ProviderState([newKey("k1")]))
+    var options = oidcOptions()
+    let (without, first) = try await signedInApp(state, options, InMemoryLogSink())
+    _ = try await signIn(without, first)
+    expect(try await without.getText("/tokens") == "")
+    options.savesTokens = true
+    let (browser, client) = try await signedInApp(state, options, InMemoryLogSink())
+    let answer = try await signIn(browser, client)
+    // Encrypted, and in no field as they are.
+    expect(!(try await told(answer)).contains("opaque"))
+    let lines = (try await browser.getText("/tokens")).split('\n')
+    expect(lines.count == 5 && lines[0] == "access_token=opaque-access" && lines[1] == "expires_at=1970-01-01T01:16:40Z")
+    expect(lines[2].hasPrefix("id_token=ey") && lines[3] == "refresh_token=opaque-refresh" && lines[4] == "token_type=Bearer")
+    // Nor are they printed.
+    var kept = AuthenticationProperties()
+    kept.items["access_token"] = "opaque-access"
+    let result = AuthenticateResult.Success(principal: Principal(), properties: kept)
+    expect(!"\(result)".contains("opaque") && !"\(kept)".contains("opaque") && "\(kept)".contains("access_token"))
+}
+
+@test
+fn aClientsSecretIsSentAsTheProviderTakesIt() async throws {
+    // The methods named, what the options say, and whether the sign-in is.
+    let cases: (String[], ClientAuthentication?, Bool)[] = [
+        ([], none, true), (["client_secret_basic"], none, true), (["client_secret_post"], none, true), (["client_secret_post", "client_secret_basic"], none, true),
+        (["client_secret_post"], .Basic, false), (["client_secret_basic"], .Form, false), (["client_secret_post"], .Form, true),
+    ]
+    for (methods, told, isGood) in cases {
+        var provider = ProviderState([newKey("k1")])
+        provider.methods = methods
+        var options = oidcOptions()
+        options.clientAuthentication = told
+        let sink = InMemoryLogSink()
+        let (browser, client) = try await signedInApp(Mutex(provider), options, sink)
+        let answer = try await signIn(browser, client)
+        expect(answer.status == (isGood ? .found : .badRequest), "\(methods)")
+        if !isGood {
+            // Why is logged by its name, without what the provider echoes,
+            // and the user is not told.
+            expect(!(try await answer.body.text()).contains("invalid_client"))
+            let last = sink.records[sink.records.count - 1]
+            expect(last.field("error") == "invalid_client" && last.field("status") == "401" && last.field("scheme") == "OpenIdConnect")
+        }
+    }
+
+    let jwt = fakeConfiguration.replacing("\"token_endpoint\"", with: "\"token_endpoint_auth_methods_supported\":[\"private_key_jwt\"],\"token_endpoint\"")
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    expectThrows(JoseError.self) { _ = try OpenIdConnectScheme(try OpenIdConfiguration.parse(jwt), options: oidcOptions(), clock: clock) }
+    // A client of no secret shows none.
+    expect(try OpenIdConnectScheme(try OpenIdConfiguration.parse(jwt), options: OpenIdConnectOptions(clientId: "public"), clock: clock).name == "OpenIdConnect")
+}
+
+// What a challenge says of the sign-in to come by name comes back with it
+// (#4325).
+@test
+fn aChallengesItemsAreTheSignIns() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let client = providerClient(Mutex(ProviderState([newKey("k1")])), clock)
+    var options = oidcOptions()
+    options.savesTokens = true
+    let oidc = try await OpenIdConnectScheme.discover(authority: issuer, options: options, client: client, clock: clock)
+    let app = oidcApp(oidc, clock)
+    app.get("/tenant") { (context: RequestContext) in
+        var properties = AuthenticationProperties(redirectUri: "/account")
+        properties.items = ["tenant": "acme", "access_token": "mine"]
+        return try await context.challenge(properties: properties)
+    }
+
+    app.get("/items") { (context: RequestContext) in
+        guard case .Success(_, let properties) = try await context.authenticate() else {
+            return "none"
+        }
+
+        return "\(properties.items["tenant"] ?? "") \(properties.items["access_token"] ?? "")"
+    }
+
+    let browser = TestServer(app, baseAddress: "https://app.test/").client()
+    let callback = try await throughProvider(try await browser.get("/tenant"), client)
+    expect((try await browser.get(callback)).status == .found)
+    // The provider's own stand over the challenge's.
+    expect(try await browser.getText("/items") == "acme opaque-access")
+}
+
+@test
+fn aChallengeOfMoreThanACookieHoldsSaysSo() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let oidc = try OpenIdConnectScheme(try OpenIdConfiguration.parse(fakeConfiguration), options: oidcOptions(), clock: clock)
+    var properties = AuthenticationProperties()
+    // As much as goes in, and some more.
+    for (count, fits) in [(2000, true), (3000, false)] {
+        properties.items["state"] = "x".repeated(count)
+        let context = RequestContext(HttpServerRequest(.get, "/"))
+        if fits {
+            _ = try await oidc.challenge(context, properties)
+            expect(context.responseHeaders["Set-Cookie"]!.utf8Count <= 4096)
+        } else {
+            let error = await expectThrows(AuthenticationError.self) { _ = try await oidc.challenge(context, properties) }
+            expect(error?.description().contains("4096") == true && context.responseHeaders["Set-Cookie"] == none)
+        }
+    }
+
+    // A path anyone may send is no error of the application's.
+    let long = RequestContext(HttpServerRequest(.get, "/search?q=" + "x".repeated(5000)))
+    expect((try await oidc.challenge(long, AuthenticationProperties())).status == .found)
+    expect(long.responseHeaders["Set-Cookie"]!.utf8Count < 1000)
 }

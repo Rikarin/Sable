@@ -747,3 +747,215 @@ fn main() {
 //@ source: a-closure-a-deinit-calls-as-the-program-ends-reads-a-global
 //@ run: run -O2
 //@ stderr: none
+//=== a-loops-copy-of-an-array-goes-whichever-way-the-loop-is-left
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//@ agree: interpret
+module Main
+// #2164: a loop's copy of the array goes whichever way the loop is left.
+class Token {
+    let n: Int
+    init(_ n: Int) {
+        self.n = n
+    }
+    deinit {
+        print("deinit \(n)")
+    }
+}
+struct Bad: Error { }
+
+fn make(_ n: Int) -> Token[] => [Token(n)]
+fn boom() throws {
+    throw Bad()
+}
+
+fn continues() {
+    outer: for i in 0..<2 {
+        print("turn \(i)")
+        for t in make(i) {
+            if t.n >= 0 { continue outer }
+        }
+    }
+    print("after continue")
+}
+
+fn breaks() {
+    outer: for i in 0..<2 {
+        print("turn \(i)")
+        for t in make(i + 10) {
+            if t.n >= 0 { break outer }
+        }
+    }
+    print("after break")
+}
+
+fn catches() {
+    do {
+        for t in make(20) {
+            print("walks \(t.n)")
+            try boom()
+        }
+    } catch {
+        print("caught")
+    }
+    print("after catch")
+}
+
+fn returns() -> Int {
+    for t in make(30) {
+        return t.n
+    }
+    return 0
+}
+
+// One the body's closure keeps, and an array in place.
+fn inline() {
+    outer: for i in 0..<2 {
+        let two: Token[2] = [Token(40 + i), Token(50 + i)]
+        for t in two {
+            if t.n > 40 { continue outer }
+        }
+    }
+    print("after inline")
+}
+
+fn main() {
+    continues()
+    breaks()
+    catches()
+    print(returns())
+    inline()
+}
+//=== a-loops-copy-of-an-array-goes-whichever-way-the-loop-is-left-unoptimised
+//@ source: a-loops-copy-of-an-array-goes-whichever-way-the-loop-is-left
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1
+//=== an-array-a-match-is-given-goes-whichever-way-the-match-is-left
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//@ agree: interpret
+module Main
+// #2164: so do a slice of @noncopy values a loop walks, and an array of them
+// a 'match' is given.
+@noncopy
+struct Held {
+    let n: Int
+    deinit {
+        print("deinit \(n)")
+    }
+}
+struct Bad: Error { }
+fn boom() throws {
+    throw Bad()
+}
+fn make(_ n: Int) -> Held[] {
+    var all: Held[] = []
+    all.append(Held { n: n })
+    return all
+}
+
+fn matches() {
+    outer: for i in 0..<2 {
+        print("turn \(i)")
+        match make(i) {
+            case [let one] => {
+                if one.n >= 0 { continue outer }
+            }
+            default => print("other")
+        }
+    }
+    print("after match")
+}
+
+fn catches() {
+    do {
+        match make(5) {
+            case [let one] => {
+                print("sees \(one.n)")
+                try boom()
+            }
+            default => print("other")
+        }
+    } catch {
+        print("caught")
+    }
+    print("after catch")
+}
+
+fn main() {
+    matches()
+    catches()
+}
+//=== an-array-a-match-is-given-goes-whichever-way-the-match-is-left-unoptimised
+//@ source: an-array-a-match-is-given-goes-whichever-way-the-match-is-left
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-copy-lent-to-a-reference-parameter-goes-as-the-call-returns
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//@ agree: interpret
+module Main
+// #2155: a copy made for a 'T&' argument goes as the call returns.
+class Obj {
+    let name: String
+    init(_ name: String) {
+        self.name = name
+    }
+    deinit {
+        print("gone \(name)")
+    }
+}
+final class Holder {
+    var obj: Obj = Obj("first")
+    var items: Int[] = [1, 2, 3]
+}
+struct Bad: Error { }
+
+fn look(_ o: Obj&) -> Int => o.name.count
+fn fails(_ o: Obj&, _ n: Int) throws -> Int {
+    throw Bad()
+}
+fn refuse() throws -> Int {
+    throw Bad()
+}
+fn both(_ o: Obj&, _ n: Int) -> Int => o.name.count + n
+fn first(_ xs: Int[]&) -> Int& => &xs[0]
+
+fn main() {
+    let h = Holder()
+    print(look(h.obj))
+    h.obj = Obj("second")
+    print("after replacing")
+    print(look(Obj("temporary")))
+    print("after the temporary")
+    do {
+        print(try fails(Obj("thrown over"), 1))
+    } catch {
+        print("caught")
+    }
+    do {
+        print(try both(Obj("never lent"), refuse()))
+    } catch {
+        print("caught again")
+    }
+    for i in 0..<2 {
+        print(both(Obj("turn \(i)"), i))
+    }
+    let asked: (Obj&) -> Int = o => o.name.count
+    let asking = Obj("asked")
+    print(asked(asking))
+    print("after the closure")
+    // What it gives refers into the copy, which is kept.
+    let r = first(h.items)
+    h.items = [9]
+    print(r)
+    var kept = Obj("captured")
+    let change = () => { kept = Obj("changed") }
+    print(look(kept))
+    change()
+    print("after the capture")
+}
+//=== a-copy-lent-to-a-reference-parameter-goes-as-the-call-returns-unoptimised
+//@ source: a-copy-lent-to-a-reference-parameter-goes-as-the-call-returns
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1

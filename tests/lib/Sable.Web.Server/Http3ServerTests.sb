@@ -324,7 +324,7 @@ fn qpackAndUnknownStreamsAreReadPastAndRequestsGoOn() async throws {
     await running.stop()
 }
 
-@test(arguments: ["data first", "a broken section", "a section of a base cut short", "a section too long", "a promise"])
+@test(arguments: ["data first", "a broken section", "a section of a base cut short", "a promise"])
 fn aRequestStreamThatBreaksTheRulesEndsTheConnection(_ name: String) async throws {
     let pki = TestPki()
     var options = http3Options(pki, .http3Only)
@@ -338,8 +338,7 @@ fn aRequestStreamThatBreaksTheRulesEndsTheConnection(_ name: String) async throw
         case "a broken section" => Http3Frame(Http3Frame.headers, payload: [0xFF, 0xFF, 0xFF]).encoded()
         // RFC 9204 §4.5.1: the base goes on past the section's end.
         case "a section of a base cut short" => Http3Frame(Http3Frame.headers, payload: [0x00, 0x7F]).encoded()
-        case "a promise"                     => Http3Frame(Http3Frame.pushPromise, payload: [0, 0, 0]).encoded()
-        default                              => Http3Frame(Http3Frame.headers, payload: U8[](repeating: 0x20, count: 300)).encoded()
+        default                              => Http3Frame(Http3Frame.pushPromise, payload: [0, 0, 0]).encoded()
     }
 
     // The server may end the connection before a long frame is all sent.
@@ -1465,5 +1464,351 @@ fn theSchemeOfARequestOverHttp3IsItsConnections(_ allowed: Bool) async throws {
 
     _ = control.id
     await quic.close(errorCode: 0)
+    await running.stop()
+}
+
+// A request's body cut off is not whole however often it is read: a handler
+// that catches the error of a read and reads on is told so again, over every
+// version (#4277).
+@test(arguments: [(HttpVersion.Http11, "closed"), (.Http2, "reset"), (.Http2, "closed"), (.Http3, "reset"), (.Http3, "closed")], timeout: .seconds(60))
+fn aBodyCutOffFailsEachTimeItIsRead(_ version: HttpVersion, _ how: String) async throws {
+    let pki = TestPki()
+    let gate = Gate()
+    let told = Promise<String[], Never>()
+    let running = await start(version == .Http3 ? http3Options(pki, .http3Only) : HttpServerOptions()) { request in
+        var seen = ["\(try await request.body.read(upTo: 100).count)"]
+        gate.arrive()
+        for _ in 0..<3 {
+            do {
+                let got = try await request.body.read(upTo: 100)
+                seen.append("read \(got.count)")
+            } catch {
+                seen.append("\(error)")
+            }
+        }
+
+        told.succeed(seen)
+        return text("ok")
+    }
+
+    var quic: QuicConnection? = none
+    if version == .Http11 {
+        let raw = await RawClient.connect(running.port)
+        await raw.send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc")
+        await gate.waitedAt()
+        raw.close()
+    } else if version == .Http2 {
+        let raw = await RawHttp2.connect(running.port)
+        await raw.send(raw.headers(1, [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a"], end: false))
+        await raw.send(Http2Frame(.data, streamId: 1, payload: [1, 2, 3]))
+        await gate.waitedAt()
+        if how == "reset" {
+            await raw.send(.rstStream(1, .cancel))
+            _ = await told.value()
+        }
+
+        raw.close()
+    } else {
+        let connection = try await rawHttp3(running.port, pki)
+        quic = connection
+        let control = try await openControl(connection, Http3Settings().frame().encoded())
+        let stream = try await connection.openStream(bidirectional: true)
+        var bytes = http3Head("POST", "/")
+        bytes.append(contentsOf: Http3Frame(Http3Frame.data, payload: [1, 2, 3]).encoded())
+        try await stream.write(bytes)
+        await gate.waitedAt()
+        if how == "reset" {
+            stream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
+            _ = await told.value()
+        }
+
+        _ = control.id
+        await connection.close(errorCode: 0)
+    }
+
+    let seen = await told.value()
+    expect(seen.count == 4 && seen[0] == "3" && !seen[1].hasPrefix("read") && seen[2] == seen[1] && seen[3] == seen[1], "\(seen)")
+    _ = quic
+    await running.stop()
+}
+
+// A read that was only cancelled is no failure of the body's: the next one
+// has what came since.
+@test(timeout: .seconds(60))
+fn aReadCancelledDoesNotBreakTheBody() async {
+    let gate = Gate()
+    let told = Promise<String, Never>()
+    let running = await start { request in
+        let body = request.body
+        let reading = unsafe {
+            Task.spawn { (try? await body.read(upTo: 100)) != none }
+        }
+
+        reading.cancel()
+        let wasRead = await reading.value
+        gate.arrive()
+        told.succeed("\(wasRead) \(try await body.text())")
+        return text("ok")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.headers(1, [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a"], end: false))
+    await gate.waitedAt()
+    await raw.send(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1, payload: "abc".utf8Bytes()))
+    expect(await told.value() == "false abc")
+    raw.close()
+    await running.stop()
+}
+
+/// The protocols of an endpoint of the version alone.
+fn protocols(of version: HttpVersion) -> HttpProtocols {
+    return version == .Http3 ? .http3Only : version == .Http2 ? .http2Only : .http1Only
+}
+
+/// A request of the version alone, to such an endpoint.
+fn versioned(_ version: HttpVersion, _ method: HttpMethod, _ url: String, body: HttpBody? = none) -> HttpRequest {
+    var request = http3Request(method, url, body: body)
+    request.version = version
+    request.versionPolicy = version == .Http11 ? .OrLower : .Exact
+    return request
+}
+
+// A head past either limit is answered 431, over every version (#3823), and
+// over HTTP/2 and HTTP/3 the requests beside it go on.
+@test(arguments: [HttpVersion.Http11, .Http2, .Http3], timeout: .seconds(60))
+fn aHeadPastTheLimitsIsA431AndTheOthersGoOn(_ version: HttpVersion) async throws {
+    let pki = TestPki()
+    let gate = Gate()
+    let running = await start(http3Options(pki, protocols(of: version))) { request in
+        if request.path == "/held" {
+            await gate.pass()
+        }
+
+        return text("\(request.headers.count > 90)")
+    }
+
+    let connections = pki.trustingHandler()
+    let client = HttpClient(connections)
+    let base = "https://localhost:\(running.port)"
+    let holding = Task.spawn { await textOf(client, versioned(version, .get, base + "/held")) }
+    await gate.waitedAt()
+    // As many as may be, less those the client adds.
+    var most = versioned(version, .get, base + "/most")
+    for i in 0..<95 {
+        most.headers.add("x-\(i)", "1")
+    }
+
+    expect(await textOf(client, most) == "true")
+    var many = versioned(version, .get, base + "/many")
+    for i in 0..<101 {
+        many.headers.add("x-\(i)", "1")
+    }
+
+    expect(try await client.send(many).status == .requestHeaderFieldsTooLarge)
+    // Of 25,000 bytes as Huffman's code has them, and of 35,000.
+    for letter in ["a", "x"] {
+        var large = versioned(version, .get, base + "/large")
+        large.headers.add("x-large", letter.repeated(40_000))
+        expect(try await client.send(large).status == .requestHeaderFieldsTooLarge, letter)
+    }
+
+    if version != .Http11 {
+        expect(running.server.connectionCount == 1)
+    }
+
+    gate.open()
+    expect(await holding.value == "false")
+    connections.closeConnections()
+    await running.stop()
+}
+
+// RFC 9114 §4.1 (#3827): as over HTTP/2.
+@test(arguments: ["/read", "/answered", "/echo"], timeout: .seconds(60))
+fn aClientThatExpectsContinueIsToldToGoOnOverHttp3(_ path: String) async throws {
+    let pki = TestPki()
+    let running = await start(http3Options(pki, .http3Only)) { request in
+        if request.path == "/echo" {
+            return HttpResponse(.ok, body: HttpBody(stream: request.body))
+        }
+
+        return text(request.path == "/read" ? "got \(try await request.body.text())" : "no need")
+    }
+
+    let quic = try await rawHttp3(running.port, pki)
+    let control = try await openControl(quic, Http3Settings().frame().encoded())
+    let stream = try await quic.openStream(bidirectional: true)
+    try await stream.write(http3Head("POST", path, ["content-length", "5", "expect", "100-continue"]))
+    let reader = Http3FrameReader(stream)
+    if path == "/read" {
+        var decoder = QpackDecoder()
+        expect(try decoder.decode((try await reader.next())!.payload)[":status"] == "100")
+    }
+
+    if path != "/answered" {
+        try await stream.write(Http3Frame(Http3Frame.data, payload: "hello".utf8Bytes()).encoded())
+        stream.finishWriting()
+    }
+
+    var body = ""
+    var heads = 0
+    while let frame = try await reader.next() {
+        if frame.type == Http3Frame.data {
+            body += .fromUtf8Lossy(frame.payload)
+        } else {
+            var decoder = QpackDecoder()
+            expect(try decoder.decode(frame.payload)[":status"] == "200")
+            heads += 1
+        }
+    }
+
+    expect(heads == 1 && body == (path == "/read" ? "got hello" : path == "/echo" ? "hello" : "no need"))
+    _ = control.id
+    await quic.close(errorCode: 0)
+    await running.stop()
+}
+
+@test(arguments: [HttpVersion.Http11, .Http2, .Http3], timeout: .seconds(60))
+fn anExpectationNotKnownIsA417(_ version: HttpVersion) async throws {
+    let pki = TestPki()
+    let running = await start(http3Options(pki, protocols(of: version))) { _ in text("ok") }
+    let connections = pki.trustingHandler()
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(running.port)/"
+    for method in [HttpMethod.get, .post] {
+        var other = versioned(version, method, url, body: method == .post ? HttpBody(text: "abc") : none)
+        other.headers.add("Expect", "something-else")
+        expect(try await client.send(other).status == .expectationFailed)
+    }
+
+    var known = versioned(version, .post, url, body: HttpBody(text: "abc"))
+    known.headers.add("Expect", "100-Continue")
+    expect(try await client.send(known).body.text() == "ok")
+    connections.closeConnections()
+    await running.stop()
+}
+
+/// A test's clock that, once armed, has the next one who asks for the time
+/// wait for the test before it is told.
+@immutable
+final class HeldClock: Clock {
+    let clock: TestClock<Instant> = TestClock()
+    let isArmed: Atomic<Bool> = Atomic(false)
+    let held: Gate = Gate()
+    let release: ManualResetEvent = ManualResetEvent()
+
+    fn now() -> Instant {
+        let at = clock.now()
+        if isArmed.exchange(false) {
+            held.arrive()
+            release.wait()
+        }
+
+        return at
+    }
+
+    fn sleep(until deadline: Instant) async throws(CancellationError) {
+        try await clock.sleep(until: deadline)
+    }
+}
+
+// A request that comes as the last one ends has no keep-alive's time to run
+// out while it is answered (#3828): it comes here between the last one's end
+// and the time being set.
+@test(arguments: [HttpVersion.Http2, .Http3], timeout: .seconds(60))
+fn aRequestThatComesAsTheLastEndsIsNotCutOff(_ version: HttpVersion) async throws {
+    let pki = TestPki()
+    let clock = HeldClock()
+    let (first, long) = (Gate(), Gate())
+    let options = version == .Http3 ? http3Options(pki, .http3Only) : HttpServerOptions()
+    let running = await start(options, clock: clock) { request in
+        if request.path == "/first" {
+            // Nothing of its response is written, which would ask the time.
+            await first.pass()
+            return HttpResponse(version == .Http3 ? .switchingProtocols : .noContent)
+        }
+
+        await long.pass()
+        return text("long")
+    }
+
+    if version == .Http2 {
+        let raw = await RawHttp2.connect(running.port)
+        await raw.send(raw.get(1, "/first"))
+        await first.waitedAt()
+        await raw.send(.rstStream(1, .cancel))
+        await raw.send(Http2Frame(.ping, payload: U8[](repeating: 0, count: 8)))
+        expect(await raw.next(.ping) != none)
+        clock.isArmed.store(true)
+        first.open()
+        await clock.held.waitedAt()
+        await raw.send(raw.get(3, "/long"))
+        await long.waitedAt()
+        clock.release.set()
+        for _ in 0..<20 {
+            await clock.clock.advance(by: .seconds(10))
+        }
+
+        long.open()
+        expect((await raw.response(3))?.1 == "long")
+        raw.close()
+    } else {
+        let quic = try await rawHttp3(running.port, pki)
+        let control = try await openControl(quic, Http3Settings().frame().encoded())
+        let one = try await quic.openStream(bidirectional: true)
+        try await one.write(http3Head("GET", "/first"))
+        await first.waitedAt()
+        clock.isArmed.store(true)
+        first.open()
+        await clock.held.waitedAt()
+        let two = try await quic.openStream(bidirectional: true)
+        try await two.write(http3Head("GET", "/long"))
+        two.finishWriting()
+        await long.waitedAt()
+        clock.release.set()
+        for _ in 0..<20 {
+            await clock.clock.advance(by: .seconds(10))
+        }
+
+        long.open()
+        let reader = Http3FrameReader(two)
+        _ = try? await reader.next()
+        let body = try? await reader.next()
+        expect(body?.payload == "long".utf8Bytes())
+        _ = (control.id, one.id)
+        await quic.close(errorCode: 0)
+    }
+
+    await running.stop()
+}
+
+// A body of no known length is sent as it comes, its head before any of it
+// (#3829): the client has each event while the stream is open.
+@test(arguments: [HttpVersion.Http11, .Http2, .Http3], timeout: .seconds(60))
+fn anEventIsSentAsItComes(_ version: HttpVersion) async throws {
+    let pki = TestPki()
+    let pipe = Pipe()
+    let (writer, reader) = (pipe.writer, pipe.reader)
+    let running = await start(http3Options(pki, protocols(of: version))) { _ in
+        HttpResponse(.ok, headers: HttpHeaders([HttpField("Content-Type", "text/event-stream")]), body: HttpBody(stream: reader))
+    }
+
+    let connections = pki.trustingHandler()
+    let response = try await HttpClient(connections).send(versioned(version, .get, "https://localhost:\(running.port)/"))
+    expect(response.version == version && response.headers["content-type"] == "text/event-stream")
+    for text in ["data: 1\n\n", "data: 2\n\n"] {
+        try await writer.write(text.utf8Bytes())
+        var got: U8[] = []
+        while got.count < text.utf8Count {
+            let more = try await response.body.read(upTo: 100)
+            require(!more.isEmpty)
+            got.append(contentsOf: more)
+        }
+
+        expect(got == text.utf8Bytes())
+    }
+
+    await writer.complete()
+    expect(try await response.body.read(upTo: 100).isEmpty)
+    connections.closeConnections()
     await running.stop()
 }

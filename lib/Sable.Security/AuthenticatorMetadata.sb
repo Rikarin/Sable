@@ -75,17 +75,9 @@ public struct MetadataStatement: Sendable {
     public var isTrusted: Bool => untrustedStatus == none
 
     /// The first status reported of it that says it is not to be trusted.
-    public var untrustedStatus: String? {
-        get {
-            for status in statusReports {
-                if MetadataStatement.untrustedStatuses.contains(status) {
-                    return status
-                }
-            }
+    public var untrustedStatus: String? => MetadataStatement.firstUntrusted(statusReports)
 
-            return none
-        }
-    }
+    static fn firstUntrusted(_ statuses: String[]) -> String? => statuses.first { untrustedStatuses.contains($0) }
 
     /// Whether it makes attestation of the type, as the statement names it.
     public fn allows(_ attestationType: String) -> Bool => attestationTypes.contains(attestationType)
@@ -93,7 +85,8 @@ public struct MetadataStatement: Sendable {
     /// The statement of the JSON: a Metadata Statement, as the conformance
     /// tool hands them out, or an entry of a Metadata Service BLOB (its
     /// `metadataStatement` and `statusReports`). Throws `InvalidMetadata`
-    /// for JSON that is not one; numbers of any size are taken.
+    /// for JSON that is not one; numbers of any size are taken, and white
+    /// space in a certificate's Base64.
     public static fn parse(json: String) throws(IdentityError) -> MetadataStatement {
         guard let value = metadataJson(json) else {
             throw .InvalidMetadata(reason: "the metadata statement is not JSON")
@@ -108,11 +101,7 @@ public struct MetadataStatement: Sendable {
         var statuses: String[] = []
         if let inner = field(value, "metadataStatement") {
             statement = inner
-            for report in itemsOf(field(value, "statusReports") ?? .Null) {
-                if let status = field(report, "status").flatMap({ asText($0) }) {
-                    statuses.append(status)
-                }
-            }
+            statuses = statusesOf(value)
         }
 
         if kindOf(statement) != "object" {
@@ -121,13 +110,8 @@ public struct MetadataStatement: Sendable {
 
         var aaguid: U8[]? = none
         if let text = field(statement, "aaguid").flatMap({ asText($0) }) {
-            do {
-                aaguid = try Hex.decode(text.replacing(where: { $0 == '-' }, with: ""))
-            } catch {
-                throw .InvalidMetadata(reason: "the metadata statement's AAGUID '\(text)' is not one")
-            }
-
-            if aaguid!.count != 16 {
+            aaguid = aaguidOf(text)
+            if aaguid == none {
                 throw .InvalidMetadata(reason: "the metadata statement's AAGUID '\(text)' is not one")
             }
         }
@@ -139,7 +123,7 @@ public struct MetadataStatement: Sendable {
             }
 
             do {
-                roots.append(try Certificate.parse(der: try Base64.decode(encoded, padding: .Either)))
+                roots.append(try Certificate.parse(der: try Base64.decode(encoded.replacing(where: { $0.isWhitespace }, with: ""), padding: .Either)))
             } catch {
                 throw .InvalidMetadata(reason: "an attestation root of the metadata statement is not a certificate")
             }
@@ -156,9 +140,67 @@ public struct MetadataStatement: Sendable {
     }
 }
 
+/// An entry of a Metadata Service BLOB that was left out, its metadata
+/// statement missing or not one that can be read: which model it is of, as
+/// far as it says, what has been reported of that, and why it was left out.
+/// An authenticator of the model is refused as one no statement names, and
+/// for what was reported where that says it is not to be trusted.
+///
+/// ```sable
+/// let skipped = SkippedMetadata(description: "Odd Key", reason: "the entry has no metadata statement", statusReports: ["REVOKED"])
+/// assert(skipped.untrustedStatus == "REVOKED" && skipped.aaguid == none)
+/// ```
+@derive(Equatable, Debug)
+public struct SkippedMetadata: Sendable {
+    /// What the authenticator is called; empty, if the entry does not say.
+    public let description: String
+
+    /// Why the entry was left out.
+    public let reason: String
+
+    /// The AAGUID of a FIDO2 authenticator, 16 bytes; none for U2F's, and
+    /// where the entry has none that is one.
+    public let aaguid: U8[]?
+
+    /// A U2F authenticator's attestation certificates' key identifiers, in
+    /// lower-case hexadecimal.
+    public let attestationCertificateKeyIdentifiers: String[]
+
+    /// The statuses reported of it, in the order given.
+    public let statusReports: String[]
+
+    public init(description: String, reason: String, aaguid: U8[]? = none, attestationCertificateKeyIdentifiers: String[] = [], statusReports: String[] = []) {
+        self.description = description
+        self.reason = reason
+        self.aaguid = aaguid
+        self.attestationCertificateKeyIdentifiers = attestationCertificateKeyIdentifiers.map { $0.asciiLowercased() }
+        self.statusReports = statusReports
+    }
+
+    /// The first status reported of it that says it is not to be trusted.
+    public var untrustedStatus: String? => MetadataStatement.firstUntrusted(statusReports)
+
+    // Of the BLOB's entry, which names its model itself, beside what it has
+    // of a statement.
+    init(entry: JsonValue, reason: String) {
+        let statement = field(entry, "metadataStatement") ?? .Null
+        var identifiers = jsonTexts(field(entry, "attestationCertificateKeyIdentifiers"))
+        identifiers.append(contentsOf: jsonTexts(field(statement, "attestationCertificateKeyIdentifiers")))
+        let named = [entry, statement].map { field($0, "aaguid").flatMap({ asText($0) }).flatMap({ aaguidOf($0) }) }
+        self.init(
+            description: field(statement, "description").flatMap({ asText($0) }) ?? "",
+            reason: reason,
+            aaguid: named[0] ?? named[1],
+            attestationCertificateKeyIdentifiers: identifiers,
+            statusReports: statusesOf(entry)
+        )
+    }
+}
+
 /// A Metadata Service BLOB that was believed
-/// (`AuthenticatorMetadata.add(blob:roots:revocationLists:at:)`): its
-/// serial number, when the next is due, and its statements.
+/// (`AuthenticatorMetadata.add(blob:roots:signer:revocationLists:at:)`): its
+/// serial number, when the next is due, its statements, the entries left
+/// out, and who signed it.
 ///
 /// ```sable
 /// let blob = MetadataBlob(number: 7, nextUpdate: Date.of(year: 2026, month: 12, day: 20)!, statements: [])
@@ -176,10 +218,20 @@ public struct MetadataBlob: Sendable {
     /// What it says of each model of authenticator.
     public let statements: MetadataStatement[]
 
-    public init(number: Int, nextUpdate: Date, statements: MetadataStatement[]) {
+    /// The entries that could not be read, each with why: worth a look, as
+    /// their models' authenticators are refused.
+    public let skipped: SkippedMetadata[]
+
+    /// The certificate whose key signed it; none for one that was put
+    /// together by hand.
+    public let signer: Certificate?
+
+    public init(number: Int, nextUpdate: Date, statements: MetadataStatement[], skipped: SkippedMetadata[] = [], signer: Certificate? = none) {
         self.number = number
         self.nextUpdate = nextUpdate
         self.statements = statements
+        self.skipped = skipped
+        self.signer = signer
     }
 
     /// Whether the next is out at the time, the day of `nextUpdate` being
@@ -194,9 +246,9 @@ public struct MetadataBlob: Sendable {
 /// Metadata Statements: what `RelyingParty.metadata` holds an attestation
 /// to. Statements are added one at a time (as the FIDO conformance tool
 /// hands them out) or by a Metadata Service BLOB, which is believed only
-/// if it is signed by a certificate that chains to one of the roots given,
-/// none of whose certificates the revocation lists given revoke, and which
-/// is newer than the one held.
+/// if it is signed by a certificate of the service's name that chains to
+/// one of the roots given, none of whose certificates the revocation lists
+/// given revoke, and which is newer than the one held.
 ///
 /// It is of one Metadata Service, whose BLOBs each stand for all it has to
 /// say: a newer one takes the older's place. The number of the last is held
@@ -245,16 +297,7 @@ public struct AuthenticatorMetadata: Sendable {
     /// The statement of the AAGUID; none for the AAGUID of zeros, which
     /// names no model.
     public fn statement(aaguid: U8[:]) -> MetadataStatement? {
-        var zero = true
-        for byte in aaguid {
-            zero = zero && byte == 0
-        }
-
-        if zero {
-            return none
-        }
-
-        return first { $0.aaguid.map { $0 == aaguid } ?? false }
+        return isZero(aaguid) ? none : first { $0.aaguid.map { $0 == aaguid } ?? false }
     }
 
     /// The statement of a U2F authenticator one of whose attestation
@@ -262,6 +305,27 @@ public struct AuthenticatorMetadata: Sendable {
     public fn statement(keyIdentifier: String) -> MetadataStatement? {
         let wanted = keyIdentifier.asciiLowercased()
         return first { $0.attestationCertificateKeyIdentifiers.contains(wanted) }
+    }
+
+    /// The entry of the AAGUID that the BLOB has and could not be read, where
+    /// no statement is of it: what was reported of the model is known all
+    /// the same.
+    public fn skipped(aaguid: U8[:]) -> SkippedMetadata? {
+        if isZero(aaguid) || statement(aaguid: aaguid) != none {
+            return none
+        }
+
+        return blob?.skipped.first { $0.aaguid.map { $0 == aaguid } ?? false }
+    }
+
+    /// The same, of a U2F authenticator by its certificate's key identifier.
+    public fn skipped(keyIdentifier: String) -> SkippedMetadata? {
+        if statement(keyIdentifier: keyIdentifier) != none {
+            return none
+        }
+
+        let wanted = keyIdentifier.asciiLowercased()
+        return blob?.skipped.first { $0.attestationCertificateKeyIdentifiers.contains(wanted) }
     }
 
     // The first of the statements that is so.
@@ -295,11 +359,25 @@ public struct AuthenticatorMetadata: Sendable {
     /// held, by the service's processing rules (§3.1.8): a JWS in compact
     /// form whose header's x5c is the certificate that signed it and those
     /// up to one of the roots, none revoked by its issuer's list of those
-    /// given; each certificate of the path but the root must have one.
-    /// Gives the BLOB. Throws `InvalidMetadata` if it is not to be
-    /// believed, and `MetadataNotNewer` for one whose serial number is not
-    /// greater than the held one's: that one again, or an older one; what
-    /// is held is then as it was.
+    /// given; each certificate of the path but the root must have one that
+    /// is of it (`CertificateRevocationList.covers`), not of authorities or
+    /// another distribution point alone, and of every reason. Gives the
+    /// BLOB. Throws `InvalidMetadata` if it is not to be believed, and
+    /// `MetadataNotNewer` for one whose serial number is not greater than
+    /// the held one's: that one again, or an older one; what is held is then
+    /// as it was.
+    ///
+    /// The certificate that signed it must be of the signer's name. The
+    /// FIDO Alliance's service (https://mds3.fidoalliance.org) signs as
+    /// `mds.fidoalliance.org`, the default, under the root "GlobalSign Root
+    /// R46", a public authority's: any web site's certificate may chain to
+    /// it, and only the name tells the service's from theirs. None, for a
+    /// service under a root that is its own, a test's say, asks for no name:
+    /// `MetadataBlob.signer` says who it was.
+    ///
+    /// An entry that cannot be read is left out, and is one of the BLOB's
+    /// `skipped`: the others, and what is reported in them, are not lost by
+    /// it.
     ///
     /// One past its `nextUpdate` is taken, as the last there is to be had,
     /// and said to be stale (`MetadataBlob.isStale(at:)`): the caller
@@ -314,7 +392,7 @@ public struct AuthenticatorMetadata: Sendable {
     /// }
     /// ```
     @discardable
-    public mutating fn add(blob: String, roots: TrustStore, revocationLists: CertificateRevocationList[], at time: UtcDateTime) throws(IdentityError) -> MetadataBlob {
+    public mutating fn add(blob: String, roots: TrustStore, signer: String? = "mds.fidoalliance.org", revocationLists: CertificateRevocationList[], at time: UtcDateTime) throws(IdentityError) -> MetadataBlob {
         var jws = JsonWebSignature(payload: [])
         do {
             jws = try .parse(compact: blob.trimmed().toString())
@@ -336,15 +414,15 @@ public struct AuthenticatorMetadata: Sendable {
             throw .InvalidMetadata(reason: "the BLOB's header has no x5c")
         }
 
-        var signer: PublicKey? = none
+        var key: PublicKey? = none
         do {
-            signer = try chain[0].publicKey()
+            key = try chain[0].publicKey()
         } catch {
             throw .InvalidMetadata(reason: "the key of the BLOB's certificate is not one known")
         }
 
         do {
-            try jws.verify(with: JsonWebKey(signer!), algorithms: [.Es256, .Es384, .Es512, .Rs256, .Rs384, .Rs512, .Ps256, .Ps384, .Ps512, .EdDsa, .Ed25519])
+            try jws.verify(with: JsonWebKey(key!), algorithms: [.Es256, .Es384, .Es512, .Rs256, .Rs384, .Rs512, .Ps256, .Ps384, .Ps512, .EdDsa, .Ed25519])
         } catch {
             throw .InvalidMetadata(reason: "the BLOB's signature is not its certificate's: \(error.description())")
         }
@@ -358,14 +436,18 @@ public struct AuthenticatorMetadata: Sendable {
             throw .InvalidMetadata(reason: "the BLOB's certificate does not chain to a root trusted: \(error.description())")
         }
 
-        // Each certificate's issuer must have said it still holds.
-        for i in 0..<path.count - 1 {
-            var listed = false
-            for list in revocationLists {
-                listed = listed || list.issuer == path[i + 1].subject
+        if let signer {
+            if !chain[0].isFor(host: signer) {
+                throw .InvalidMetadata(reason: "the BLOB's certificate, '\(chain[0].subject)', is not of \(signer)")
             }
+        }
 
-            if !listed {
+        // Each certificate's issuer must have said it still holds, by a list
+        // that is of it and of every reason. The verifier checked those: it
+        // passes over one of other certificates, its signature with it.
+        for i in 0..<path.count - 1 {
+            let isListed = revocationLists.contains { $0.covers(path[i]) && $0.issuingDistributionPoint?.reasons == none }
+            if !isListed {
                 throw .InvalidMetadata(reason: "no revocation list of the issuer of the BLOB's certificate '\(path[i].subject)' was given")
             }
         }
@@ -394,16 +476,26 @@ public struct AuthenticatorMetadata: Sendable {
             }
         }
 
-        guard let entries = field(payload, "entries") else {
+        guard let entries = field(payload, "entries"), kindOf(entries) == "array" else {
             throw .InvalidMetadata(reason: "the BLOB has no entries")
         }
 
         var read: MetadataStatement[] = []
+        var skipped: SkippedMetadata[] = []
         for entry in itemsOf(entries) {
-            read.append(try MetadataStatement.read(entry))
+            if field(entry, "metadataStatement") == none {
+                skipped.append(SkippedMetadata(entry: entry, reason: "the entry has no metadata statement"))
+                continue
+            }
+
+            do {
+                read.append(try MetadataStatement.read(entry))
+            } catch {
+                skipped.append(SkippedMetadata(entry: entry, reason: error.description()))
+            }
         }
 
-        let taken = MetadataBlob(number: number, nextUpdate: nextUpdate, statements: read)
+        let taken = MetadataBlob(number: number, nextUpdate: nextUpdate, statements: read, skipped: skipped, signer: chain[0])
         self.blob = taken
         return taken
     }
@@ -416,6 +508,31 @@ fn metadataJson(_ json: String) -> JsonValue? {
     } catch {
         return none
     }
+}
+
+// The AAGUID of the text, with its dashes or without; none if it is not one.
+fn aaguidOf(_ text: String) -> U8[]? {
+    do {
+        let bytes = try Hex.decode(text.replacing(where: { $0 == '-' }, with: ""))
+        return bytes.count == 16 ? bytes : none
+    } catch {
+        return none
+    }
+}
+
+// Whether the AAGUID is of zeros, which names no model.
+fn isZero(_ aaguid: U8[:]) -> Bool => !aaguid.contains { $0 != 0 }
+
+// The statuses a BLOB's entry reports.
+fn statusesOf(_ entry: JsonValue) -> String[] {
+    var statuses: String[] = []
+    for report in itemsOf(field(entry, "statusReports") ?? .Null) {
+        if let status = field(report, "status").flatMap({ asText($0) }) {
+            statuses.append(status)
+        }
+    }
+
+    return statuses
 }
 
 // The texts of a JSON array; none of another value.

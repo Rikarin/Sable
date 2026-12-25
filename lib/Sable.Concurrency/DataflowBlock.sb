@@ -7,6 +7,8 @@ module Sable.Concurrency
 // does. A link is a task that goes through the source's buffer and offers
 // each item to its targets in order: to the first whose predicate takes it
 // and that has room, or else waits for room in the first that takes it.
+// An item that no link's predicate takes stays at the head of the buffer, for
+// 'receive', and one whose target ended as it waited for room is there again.
 // Completion and faults flow along the links that propagate them: a source
 // that has given its last item completes its targets, and one that faulted
 // faults them; a target that faulted faults the source that links to it,
@@ -37,7 +39,7 @@ public protocol DataflowTarget {
     fn complete()
 
     /// Stopped with the error: what it holds is dropped, and its
-    /// completion throws the error.
+    /// completion throws the error. Nothing, once it has completed.
     fn fault(_ error: any Error)
 
     /// The error it faulted with, if it has.
@@ -96,6 +98,10 @@ final class DataflowLink<T: Sendable> {
     let given: Atomic<Int>
 
     init<Target: DataflowTarget>(_ target: Target, _ options: DataflowLinkOptions, _ accepts: @escaping @Sendable (T) -> Bool) where Target.Input == T, Target: Sendable {
+        if let limit = options.maxMessages {
+            precondition(limit > 0, "a link that gives \(limit) items")
+        }
+
         send = { await target.send($0) }
         trySend = { target.trySend($0) }
         complete = { target.complete() }
@@ -130,16 +136,58 @@ struct OutletLinks<T: Sendable> {
     // What the block faulted with: the buffer may have been closed before.
     var failure: (any Error)? = none
 
+    // How often the head of the buffer, or the links, changed: an item the
+    // links' task looked at is still the head, and was offered to every link,
+    // where this has not moved.
+    var changes: Int = 0
+
+    // Whether every link refused the head of the buffer: it is 'receive's.
+    var refused: Bool = false
+
     init() { }
 }
 
+extension OutletLinks {
+    // The head of the buffer is another, or the links are: whether the head
+    // was one the links had refused.
+    mutating fn moved() -> Bool {
+        let wasRefused = refused
+        changes += 1
+        refused = false
+        return wasRefused
+    }
+}
+
+// What a receiver finds: an item, the end, nothing yet, with the ticket to
+// wait for an item since, or an item, or the end, that is the links' first.
+union OutletPoll<T> {
+    Item(T)
+    Ended
+    Empty(Int)
+    Linked
+}
+
+// What the links' task finds: an item, and which change it was found at; the
+// end; nothing yet; or no link.
+union OutletLook<T: Sendable> {
+    Item(T, Int)
+    Ended
+    Empty(Int)
+    Unlinked
+}
+
 // What a source block has made and not yet given: a bounded buffer, and
-// its links, which a task gives the items to.
+// its links, which a task gives the items to. That task looks at the head of
+// the buffer and takes it only for a link that does; one they all refuse
+// stays there, for 'receive', until it is taken or another link comes.
 @immutable
 final class BlockOutlet<T: Sendable> {
     let buffer: ThrowingChannel<T, any Error>
     let links: Mutex<OutletLinks<T>>
-    let linked: WaitList
+
+    // Woken as a link comes, as the links refuse the head of the buffer, as
+    // one refused is taken, and as the links' task ends.
+    let changed: WaitList
     let drained: Promise<Bool, Never>
 
     // Whether no more items will be made: set once the buffer is closed, so
@@ -155,7 +203,7 @@ final class BlockOutlet<T: Sendable> {
         }
 
         links = Mutex(OutletLinks())
-        linked = WaitList()
+        changed = WaitList()
         drained = Promise()
         ended = Atomic(false)
         self.toEvery = toEvery
@@ -202,27 +250,96 @@ final class BlockOutlet<T: Sendable> {
         }
     }
 
+    // The next item no link takes. While there are links it waits for one they
+    // refuse; one that waited for an item before there was a link has its
+    // turn before them, for that one.
     fn receive() async throws -> T? {
-        guard let item = try await buffer.receive() else {
-            // Closed as it was completed, and faulted since.
-            if ended.load(), let error = failure {
-                throw error
+        var isAhead = false
+        while true {
+            let ticket = changed.ticket
+            match poll(isAhead) {
+                case .Item(let item) => {
+                    return item
+                }
+                case .Linked => {
+                    if Task.isCancelled {
+                        return none
+                    }
+
+                    isAhead = false
+                    await changed.parkCancellably(since: ticket)
+                }
+                case .Empty(let ticket) => {
+                    if Task.isCancelled {
+                        return none
+                    }
+
+                    isAhead = true
+                    await buffer.receivers.parkCancellably(since: ticket)
+                }
+                case .Ended => {
+                    // Faulted, or closed as it was completed and faulted since.
+                    if let error = failure {
+                        throw error
+                    }
+
+                    return none
+                }
+            }
+        }
+    }
+
+    fn poll(_ isAhead: Bool) -> OutletPoll<T> {
+        let (found, wasRefused) = links.withLock { (state: inout OutletLinks<T>) -> (OutletPoll<T>, Bool) in
+            if state.dispatching && !state.refused && !isAhead {
+                return (.Linked, false)
             }
 
-            return none
+            match buffer.poll(waiting: true) {
+                case .Value(let item) => {
+                    return (.Item(item), state.moved())
+                }
+                case .Empty(let ticket) => {
+                    return (.Empty(ticket), false)
+                }
+                case _ => {
+                    // The links' task may hold the last, and give it back.
+                    return (state.dispatching ? .Linked : .Ended, false)
+                }
+            }
         }
 
-        tookLast()
-        return item
+        if case .Item(_) = found {
+            took(wasRefused)
+        }
+
+        return found
     }
 
     fn tryReceive() -> T? {
-        guard let item = buffer.tryReceive() else {
-            return none
+        let (found, wasRefused) = links.withLock { (state: inout OutletLinks<T>) -> (T?, Bool) in
+            guard let item = buffer.tryReceive() else {
+                return (none, false)
+            }
+
+            return (item, state.moved())
+        }
+
+        if found != none {
+            took(wasRefused)
+        }
+
+        return found
+    }
+
+    // The head was taken, by other than the links: their task, if it waits
+    // because they refused it, goes on to the next.
+    fn took(_ wasRefused: Bool) {
+        if wasRefused {
+            changed.wakeAll()
         }
 
         tookLast()
-        return item
     }
 
     // A link added; the task that gives items to the links started where
@@ -231,6 +348,7 @@ final class BlockOutlet<T: Sendable> {
     fn link(_ link: DataflowLink<T>, fault: @escaping @Sendable (any Error) -> Void) {
         let start = links.withLock { (state: inout OutletLinks<T>) in
             state.links.append(link)
+            _ = state.moved()
             if state.dispatching {
                 return none as Int?
             }
@@ -240,7 +358,7 @@ final class BlockOutlet<T: Sendable> {
             return state.dispatches
         }
 
-        linked.wakeAll()
+        changed.wakeAll()
         if let number = start {
             let outlet = self
             let task = Task.detached {
@@ -262,10 +380,6 @@ final class BlockOutlet<T: Sendable> {
         }
     }
 
-    fn current() -> DataflowLink<T>[] {
-        return links.withLock { $0.links }
-    }
-
     fn unlink(_ gone: DataflowLink<T>) {
         links.withLock { (state: inout OutletLinks<T>) in
             var kept: DataflowLink<T>[] = []
@@ -285,29 +399,45 @@ final class BlockOutlet<T: Sendable> {
     // link gone it takes no item more, and ends: they are 'receive's.
     fn dispatch(_ fault: (any Error) -> Void) async {
         while true {
-            if isUnlinked() {
-                tookLast()
-                return
-            }
+            match look() {
+                case .Item(let item, let at) => {
+                    let isRefused = !(await offer(item, at, fault))
+                    if failure != none {
+                        // One refused is dropped, not kept, by a block that
+                        // faulted.
+                        if isRefused {
+                            _ = claim(at)
+                        }
 
-            var item: T? = none
-            do {
-                item = try await buffer.receive()
-            } catch {
-                break
-            }
+                        continue
+                    }
 
-            guard let next = item else {
-                if !buffer.isClosed {
-                    // Cancelled: the program is ending.
+                    if Task.isCancelled {
+                        // The program is ending.
+                        return
+                    }
+
+                    if isRefused, let ticket = refuse(at) {
+                        await changed.parkCancellably(since: ticket)
+                    }
+                }
+                case .Empty(let ticket) => {
+                    if !Task.isCancelled {
+                        await buffer.receivers.parkCancellably(since: ticket)
+                    } else if failure == none {
+                        return
+                    } else {
+                        break
+                    }
+                }
+                case .Unlinked => {
+                    wakeReceivers()
+                    tookLast()
                     return
                 }
-
-                break
-            }
-
-            if !(await offer(next, fault)) && Task.isCancelled && failure == none {
-                return
+                case .Ended => {
+                    break
+                }
             }
         }
 
@@ -332,85 +462,144 @@ final class BlockOutlet<T: Sendable> {
         }
 
         drained.succeed(true)
+        wakeReceivers()
     }
 
-    // Whether no link is left, and so the task that gives items to them ends.
-    fn isUnlinked() -> Bool {
+    // The head of the buffer; with no link left, the task that asks ends.
+    fn look() -> OutletLook<T> {
         return links.withLock { (state: inout OutletLinks<T>) in
-            if !state.links.isEmpty {
+            if state.links.isEmpty {
+                state.dispatching = false
+                state.dispatcher = none
+                return .Unlinked
+            }
+
+            match buffer.peek() {
+                case .Value(let item) => {
+                    return .Item(item, state.changes)
+                }
+                case .Empty(let ticket) => {
+                    return .Empty(ticket)
+                }
+                case _ => {
+                    return .Ended
+                }
+            }
+        }
+    }
+
+    // The head of the buffer taken for a link, if it is still the one looked
+    // at: a 'receive' may have come first.
+    fn claim(_ at: Int) -> Bool {
+        let taken = links.withLock { (state: inout OutletLinks<T>) -> T? in
+            if state.changes != at {
+                return none
+            }
+
+            _ = state.moved()
+            return buffer.tryReceive()
+        }
+
+        return taken != none
+    }
+
+    // The head of the buffer left to 'receive', if nothing changed since the
+    // links were asked: the ticket to wait for a change since, taken once the
+    // receivers are woken, which wakes this list too.
+    fn refuse(_ at: Int) -> Int? {
+        let isStill = links.withLock { (state: inout OutletLinks<T>) in
+            if state.changes != at {
                 return false
             }
 
-            state.dispatching = false
-            state.dispatcher = none
+            state.refused = true
             return true
         }
+
+        if !isStill {
+            return none
+        }
+
+        wakeReceivers()
+        let ticket = changed.ticket
+        return links.withLock({ $0.changes }) == at ? ticket : none
+    }
+
+    // An item taken for a link that then did not take it, the head again.
+    fn giveBack(_ item: T) {
+        links.withLock { (state: inout OutletLinks<T>) in
+            _ = state.moved()
+            buffer.putBack(item)
+        }
+    }
+
+    // Those that wait beside the links, and those from before there were any.
+    fn wakeReceivers() {
+        changed.wakeAll()
+        buffer.receivers.wakeAll()
     }
 
     // The item given to the first link that takes it and has room, or else
     // to the first that takes it, once it has room; to every one that takes
-    // it, for a broadcast. With no link to take it, it waits for one. False
-    // if it was not given: the task was cancelled, or a target's fault is this
-    // block's.
-    fn offer(_ item: T, _ fault: (any Error) -> Void) async -> Bool {
-        while true {
-            let ticket = linked.ticket
-            let all = current()
-            var first: DataflowLink<T>? = none
-            var given = false
-            for link in all {
-                if !link.takes(item) {
-                    continue
-                }
-
-                if toEvery {
-                    if await deliver(item, link, fault) {
-                        given = true
-                    }
-
-                    continue
-                }
-
-                match link.trySend(item) {
-                    case .Sent => {
-                        counted(link)
-                        return true
-                    }
-                    case .Full => {
-                        if first == none {
-                            first = link
-                        }
-                    }
-                    case _ => {
-                        if !gone(link, fault) {
-                            return false
-                        }
-                    }
-                }
+    // it, for a broadcast. Before the first is given it, it is taken from the
+    // buffer. False if every link refused it, and it is in the buffer still.
+    fn offer(_ item: T, _ at: Int, _ fault: (any Error) -> Void) async -> Bool {
+        var first: DataflowLink<T>? = none
+        var isTaken = false
+        var given = false
+        for link in links.withLock({ $0.links }) {
+            if !link.takes(item) {
+                continue
             }
 
-            if given {
-                return true
-            }
-
-            if let waitFor = first {
-                if await deliver(item, waitFor, fault) {
+            if !isTaken {
+                if !claim(at) {
                     return true
                 }
 
-                if Task.isCancelled {
-                    return false
+                isTaken = true
+            }
+
+            if toEvery {
+                if await deliver(item, link, fault) {
+                    given = true
                 }
 
                 continue
             }
 
-            if Task.isCancelled {
-                return false
+            match link.trySend(item) {
+                case .Sent => {
+                    counted(link)
+                    return true
+                }
+                case .Full => {
+                    if first == none {
+                        first = link
+                    }
+                }
+                case _ => {
+                    if !gone(link, fault) {
+                        return true
+                    }
+                }
             }
-
-            await linked.parkCancellably(since: ticket)
         }
+
+        if !isTaken {
+            return false
+        }
+
+        if !given, let waitFor = first {
+            given = await deliver(item, waitFor, fault)
+        }
+
+        // The targets have ended without it. A block that faulted drops it.
+        if !given && failure == none {
+            giveBack(item)
+        }
+
+        return true
     }
 
     // The item sent to the link, waiting for room: whether it took it.
@@ -464,11 +653,13 @@ final class BlockStatus {
         finished = Promise()
     }
 
-    // The fault recorded: whether it is the first.
-    fn record(_ error: any Error) -> Bool {
+    // The fault recorded: whether it is the first, and the block had not
+    // completed. Asked under the lock 'completion' reads the fault under, so
+    // that a completion that has returned stays one.
+    fn record(_ error: any Error, _ drained: Promise<Bool, Never>?) -> Bool {
         Runtime.share(error)
         return failed.withLock { (failed: inout (any Error)?) in
-            if failed != none {
+            if failed != none || finished.isCompleted && (drained?.isCompleted ?? true) {
                 return false
             }
 
@@ -699,7 +890,7 @@ final class BlockEngine<In: Sendable, Out: Sendable> {
     // Stopped: no more items taken, those held dropped, the workers
     // cancelled, the outlet closed with the error.
     fn fault(_ error: any Error) {
-        if !status.record(error) {
+        if !status.record(error, outlet?.drained) {
             return
         }
 

@@ -10,10 +10,12 @@ tests (tests/lib/<Module>) in AGENTS.md's modes, and its doc examples.
 A unit is a module in a mode, '<Module>:<mode>':
 
     default        sable test tests/lib/<Module>
-    doc            sable test --doc lib/<Module>
+    doc            sable test --doc --deny-warnings lib/<Module>: an example
+                   that warns is one its reader is warned of too
 
 Each unit is one `sable test` run (its tests side by side on the processors),
-one unit after another. `sable test` runs every test with the shared check
+one unit after another; one that takes over LIMIT seconds is stopped, with
+all it started, and has failed. `sable test` runs every test with the shared check
 on (SABLE_CHECK_SHARED=1, docs/02 §2.7), so no mode sets it. A unit that cannot run is skipped and named with its
 reason (SKIPS below), never passed in silence.
 
@@ -44,6 +46,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -54,6 +57,11 @@ WEIGHTS_HEADER = (
     "# tools/library-tests.py --shard balances the shards. Written by\n"
     "# 'tools/library-tests.py --weigh' from the records of runs (CI's shards\n"
     "# upload theirs); a unit not listed weighs the median.\n")
+
+# The most seconds a unit may take: some six times what the longest does in
+# CI, and a third of what the CI job has for all of its shard (ci.yml), so
+# that a unit that hangs is named, with what it said.
+LIMIT = 1200
 
 MODES = {
     "default": {},
@@ -67,11 +75,9 @@ MODES = {
 # skips itself where a runner lacks what it needs (skip(if:)), and so does a
 # doc example, by its info string ('```sable !os(windows)', '```sable
 # skip(if: ...)', docs/05 §5.2): neither is named here.
-SKIPS = [
-    # The C# TestRunnerTests.TheLibrarysOwnTestsPass took only the
-    # directories of tests/lib with Sable files in them; this one has none.
-    ("Sable.Generators:default", None, "no tests in tests/lib/Sable.Generators yet (its coverage thresholds say the same)", None),
-]
+# That a module has no tests is not said here: it is looked up (skips), so
+# that its first test is run.
+SKIPS = []
 
 # tools/compiler-tests.py's shard plan and weighing, the same split.
 _spec = importlib.util.spec_from_file_location("compiler_tests", os.path.join(ROOT, "tools", "compiler-tests.py"))
@@ -93,9 +99,15 @@ def this_os():
     return {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
 
 
+def has_tests(module):
+    return any(name.endswith(".sb") for _, _, names in os.walk(os.path.join(ROOT, "tests", "lib", module)) for name in names)
+
+
 def skips(unit):
     """What of the unit is not run on this runner: (reason, tests or None)."""
-    module, _ = unit.split(":")
+    module, mode = unit.split(":")
+    if mode == "default" and not has_tests(module):
+        return [(f"no tests in tests/lib/{module} yet", None)]
     return [(reason, tests) for key, os_name, reason, tests in SKIPS
             if key in (unit, f"{module}:*") and os_name in (None, this_os())]
 
@@ -108,7 +120,7 @@ def skipped(unit):
 def command(sable, unit, timeout):
     module, mode = unit.split(":")
     left_out = [test for _, tests in skips(unit) for test in tests or []]
-    where = ["--doc", f"lib/{module}"] if mode == "doc" else [f"tests/lib/{module}"]
+    where = ["--doc", "--deny-warnings", f"lib/{module}"] if mode == "doc" else [f"tests/lib/{module}"]
     selection = ["--filter", " & ".join(f"!name:{test}" for test in left_out)] if left_out else []
     return [*sable, "test", *where, *selection, "--timeout", str(timeout)]
 
@@ -116,6 +128,40 @@ def command(sable, unit, timeout):
 def passed(status, out):
     # 'sable test' exits 0 only when no test failed; its last line says so.
     return status == 0 and re.search(r"^test result: ok\.", out, re.M) is not None
+
+
+def stop(process):
+    """Ends a process run_unit started, and what it started."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        try:
+            os.killpg(process.pid, 9)
+        except OSError:
+            pass
+    if process.poll() is None:
+        process.kill()
+    process.wait()
+
+
+def run_unit(arguments, env, limit):
+    """Runs a unit's command for at most so many seconds: its exit status
+    (None when it was stopped) and its output. The output goes to a file, not
+    a pipe, whose end would come only once all that holds it had ended."""
+    with tempfile.TemporaryFile() as out:
+        process = subprocess.Popen(arguments, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                                   stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        note = ""
+        try:
+            status = process.wait(timeout=limit)
+        except subprocess.TimeoutExpired:
+            stop(process)
+            status, note = None, f"\n(stopped after {limit} seconds)\n"
+        except BaseException:  # Ctrl-C, which a session of its own does not get
+            stop(process)
+            raise
+        out.seek(0)
+        return status, out.read().decode("utf-8", errors="replace") + note
 
 
 def main(argv):
@@ -202,12 +248,7 @@ def main(argv):
             print(f"skip {len(tests)} tests of {unit}: {reason}: {', '.join(tests)}", flush=True)
         env = dict(os.environ, **MODES[unit.split(":")[1]])
         started = time.monotonic()
-        try:
-            run = subprocess.run(command(runner, unit, timeout), cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=3600)
-            status, out = run.returncode, run.stdout.decode("utf-8", errors="replace")
-        except subprocess.TimeoutExpired as e:
-            status, out = None, (e.stdout or b"").decode("utf-8", errors="replace") + "\n(stopped after an hour)\n"
+        status, out = run_unit(command(runner, unit, timeout), env, LIMIT)
         spent = seconds[unit] = time.monotonic() - started
         ok = passed(status, out)
         if not ok:

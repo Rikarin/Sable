@@ -225,7 +225,7 @@ fn aTamperedArchiveIsRefused() throws {
 fn rewriteIndex(_ registry: Registry, _ name: String, _ change: (IndexEntry) -> IndexEntry) throws {
     var index = require(try registry.index(name))
     index.versions[0] = change(index.versions[0])
-    try File.write(registry.indexPath(name), index.write())
+    try File.write(try registry.indexPath(name), index.write())
 }
 
 @test
@@ -385,4 +385,76 @@ fn aSlowAnswerIsReadWhole() async throws {
     }
 
     expect(bytes.count == 10)
+}
+
+/// A name that is a path is refused before a path is made of it, the same
+/// whether or not a file is there (#3095).
+@test(arguments: ["../../tokens", "../../nothing", "..", "a/../../b", "/tokens", "C:/tokens", "\\\\localhost\\share\\x", ""])
+fn aRegistryTakesNoPathForAName(_ name: String) throws {
+    try withTemporaryDirectory({ root in
+        try writeUnder(root, "tokens.json", "hello")
+        let registry = Registry(Path.join(root, "server/store"))
+        let key = EcdsaPrivateKey<P256>.generate()
+        let publicKey = Registry.publicKeyOf(key)
+        let said = require(Manifest.packageNameProblem(name))
+        let refusals = [
+            registryErrorOf({ () throws(PackageError) in _ = try registry.index(name) }),
+            registryErrorOf({ () throws(PackageError) in try registry.yankSigned(name, Version(1, 0, 0), true, publicKey, "") }),
+            registryErrorOf({ () throws(PackageError) in try registry.changeOwnerSigned(name, publicKey, true, publicKey, "") }),
+        ]
+        for refused in refusals {
+            expect(refused == said, refused)
+        }
+    })
+}
+
+/// A registry's text is given to a terminal as text (#2857).
+@test(arguments: [
+    ("Integer helpers, größe, 数", "Integer helpers, größe, 数"),
+    ("nice\u{1B}[2K\u{1B}[31mfake\nother = \"9.9.9\"", "nice\\u{1B}[2K\\u{1B}[31mfake other = \"9.9.9\""),
+    ("a\r\n\tb\u{7}\u{7F}\u{9B}c", "a   b\\u{7}\\u{7F}\\u{9B}c"),
+    ("a\u{202E}b\u{2028}c", "a\\u{202E}b c"),
+])
+fn aRegistrysTextIsShownOnOneLine(_ text: String, _ shown: String) {
+    expect(Registry.shown(text) == shown, Registry.shown(text))
+}
+
+/// A key is an owner's to a client by an owner it knew, however many
+/// between, and not because the index says so (#3098).
+@test
+fn anOwnerIsFollowedFromTheOnesKnown() throws {
+    try withPublishedRegistry({ registry, first, published in
+        let second = EcdsaPrivateKey<P256>.generate()
+        let third = EcdsaPrivateKey<P256>.generate()
+        let keys = [first, second, third].map { Registry.publicKeyOf($0) }
+        try registry.changeOwner("numbers", keys[1], true, first)
+        try registry.changeOwner("numbers", keys[2], true, second)
+        try registry.changeOwner("numbers", keys[0], false, third)
+        var index = require(try registry.index("numbers"))
+        expect(index.changes.map { $0.adds } == [true, true, false])
+        let byThird = Registry.sign(published, third)
+
+        // Nothing is known yet: every key it has. Known, the same while it
+        // signed; and those that were added since where one of them did.
+        expect(try index.ownersKept(published, held: []) == keys.sorted())
+        expect(try index.ownersKept(published, held: [keys[0]]) == [keys[0]])
+        expect(try index.ownersKept(byThird, held: [keys[0]]) == keys.sorted())
+        expect(try index.ownersKept(byThird, held: [keys[1]]) == [keys[1], keys[2]].sorted())
+
+        let refused = { (known: String) in
+            registryErrorOf({ () throws(PackageError) in _ = try index.ownersKept(byThird, held: [known]) })
+        }
+
+        // One no owner added; and an addition signed by another than it says,
+        // of another owner than was signed, or of none left.
+        let stranger = Registry.publicKeyOf(.generate())
+        expect(refused(stranger).contains("is signed by a key that is not among the owners sable.lock has for it, nor added by one of them"), refused(stranger))
+        let changes = index.changes
+        index.changes[1] = OwnerChange(adds: true, owner: keys[2], owners: changes[1].owners, signer: keys[0], signature: changes[1].signature)
+        expect(!refused(keys[0]).isEmpty)
+        index.changes[1] = OwnerChange(adds: true, owner: keys[2], owners: changes[0].owners, signer: keys[0], signature: changes[0].signature)
+        expect(!refused(keys[0]).isEmpty)
+        index.changes = []
+        expect(!refused(keys[0]).isEmpty)
+    })
 }

@@ -2123,3 +2123,119 @@ fn aSecretFieldIsSentNeverIndexedOverHttp2() async throws {
     listener.close()
     await server.value
 }
+
+// ---- Responses that end before their requests (#3460) ------------------------------
+
+/// A server of one connection and one stream at a time that answers the first
+/// request as soon as it has some of its body, without a reset, and those
+/// after once they have ended: the types of the frames that came of any
+/// stream, and the code of each reset.
+fn answersBeforeTheEnd(_ listener: TcpListener) async -> String[] {
+    var seen: String[] = []
+    guard let tcp = try? await listener.accept() else {
+        return seen
+    }
+
+    let reader = Http2FrameReader(tcp)
+    var settings = Http2Settings()
+    settings.maxConcurrentStreams = 1
+    var isAnswered = false
+    do {
+        _ = try await reader.readPreface()
+        try await tcp.write(settings.frame().encoded())
+        while let frame = try await reader.next() {
+            if frame.streamId == 0 {
+                continue
+            }
+
+            if frame.type == .rstStream {
+                seen.append("reset \(frame.streamId) \(frame.errorCode)")
+            } else if frame.type == .headers {
+                seen.append("request \(frame.streamId)")
+            }
+
+            if frame.streamId == 1 && !isAnswered && frame.type == .data || frame.streamId > 1 && frame.has(Http2Frame.endStream) {
+                isAnswered = true
+                try await tcp.write(answer(frame.streamId))
+            }
+        }
+    } catch { }
+
+    tcp.close()
+    return seen
+}
+
+// RFC 9113 §8.1: the server is told that the rest does not come, whether the
+// body waits for the window or for the program; and the next request has to
+// wait for that, as the stream is one of the server's till then (§5.1.2).
+@test(arguments: ["waits for the window", "waits for the program"], timeout: .seconds(60))
+fn aRequestsBodyNotSentAsItsResponseEndedResetsItsStreamOverHttp2(_ how: String) async throws {
+    let listener = listen()
+    let server = Task.spawn { await answersBeforeTheEnd(listener) }
+    let connections = directHandler()
+    let client = HttpClient(connections, timeout: none)
+    let pipe = Pipe()
+    var body = HttpBody(bytes: U8[](repeating: 1, count: 1 << 20))
+    if how == "waits for the program" {
+        body = HttpBody(stream: pipe.reader)
+        try await pipe.writer.write("some".utf8Bytes())
+    }
+
+    let first = try await client.send(priorKnowledge(.post, base(listener) + "/", body: body))
+    expect(first.status == .ok)
+    _ = try await first.body.bytes()
+    let second = try await client.send(priorKnowledge(.get, base(listener) + "/"))
+    _ = try await second.body.bytes()
+    connections.closeConnections()
+    expect(await server.value == ["request 1", "reset 1 CANCEL", "request 3"])
+    listener.close()
+}
+
+// One whose body has all been sent is not reset, however soon its response
+// is there.
+@test(timeout: .seconds(60))
+fn aRequestSentWholeIsNotResetOverHttp2() async throws {
+    let listener = listen()
+    let seen = Channel<Http2Frame>()
+    let server = Task.spawn {
+        guard let tcp = try? await listener.accept() else {
+            return
+        }
+
+        let reader = Http2FrameReader(tcp)
+        do {
+            _ = try await reader.readPreface()
+            try await tcp.write(Http2Settings().frame().encoded())
+            while let frame = try await reader.next() {
+                seen.trySend(frame)
+                if frame.streamId > 0 && frame.has(Http2Frame.endStream) {
+                    try await tcp.write(answer(frame.streamId))
+                }
+            }
+        } catch { }
+
+        seen.close()
+        tcp.close()
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections, timeout: none)
+    for _ in 0..<50 {
+        let pipe = Pipe()
+        try await pipe.writer.write("some".utf8Bytes())
+        await pipe.writer.complete()
+        let response = try await client.send(priorKnowledge(.post, base(listener) + "/", body: HttpBody(stream: pipe.reader)))
+        _ = try await response.body.bytes()
+    }
+
+    connections.closeConnections()
+    await server.value
+    var ended = 0
+    while let frame = await seen.receive() {
+        expect(frame.type != .rstStream)
+        ended += frame.type == .data && frame.has(Http2Frame.endStream) ? 1 : 0
+    }
+
+    expect(ended == 50)
+    listener.close()
+}

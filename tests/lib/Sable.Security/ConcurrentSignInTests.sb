@@ -331,3 +331,131 @@ async fn aClientThrottledMeanwhileIsNotToldWhetherItWasRight() throws {
         assertEqual(try await users.signIn(challenge: pending, code: code, method: .RecoveryCode, from: "a"), .Throttled(until: until), code)
     }
 }
+
+// ---- A password guessed by who has a session -----------------------------------------------------
+
+// What became of the body: what it says, or its error's text.
+async fn ended(_ body: async () throws(IdentityError) -> String) -> String {
+    do {
+        return try await body()
+    } catch {
+        return error.description()
+    }
+}
+
+@test
+async fn wrongPasswordsOfAUserSignedInAreBounded() throws {
+    let clock = TestClock(at: start)
+    let store = MemoryUserStore()
+    let users = UserManager(store: store, hasher: .pbkdf2Sha256(iterations: 100), clock: clock)
+    let ada = try await users.create(userName: "ada", password: "correct horse")
+    let eve = try await users.create(userName: "eve", password: "correct horse")
+    // Right ones are as many as are asked for.
+    for _ in 0..<20 {
+        expect(try await users.checkPassword(ada, "correct horse"))
+    }
+
+    // The three have the tries together, five in a quarter of an hour.
+    expect(!(try await users.checkPassword(ada, "guess 1")))
+    await clock.advance(by: .minutes(5))
+    await expectThrows(IdentityError.PasswordMismatch) { _ = try await users.changePassword(ada, from: "guess 2", to: "battery staple") }
+    await expectThrows(IdentityError.PasswordMismatch) { try await users.deletePersonalData(ada, password: "guess 3") }
+    // One left out is no guess.
+    await expectThrows(IdentityError.PasswordMismatch) { try await users.deletePersonalData(ada) }
+    expect(!(try await users.checkPassword(ada, "guess 4")))
+    await expectThrows(IdentityError.PasswordMismatch) { _ = try await users.changePassword(ada, from: "guess 5", to: "battery staple") }
+    for password in ["guess 6", "correct horse"] {
+        await expectThrows(IdentityError.TooManyTries) { _ = try await users.checkPassword(ada, password) }
+        await expectThrows(IdentityError.TooManyTries) { _ = try await users.changePassword(ada, from: password, to: "battery staple") }
+        await expectThrows(IdentityError.TooManyTries) { try await users.deletePersonalData(ada, password: password) }
+    }
+
+    // Another user has their own, and the owner is not locked out.
+    expect(try await users.checkPassword(eve, "correct horse"))
+    let kept = try await users.findById(ada.id)!
+    expect(kept.accessFailedCount == 0 && !users.isLockedOut(kept))
+    expect(try await users.signIn("ada", password: "correct horse").succeeded)
+    // The first is forgotten a quarter of an hour after it was given: one
+    // more guess, and no more until the next is.
+    await clock.advance(by: .minutes(10))
+    expect(!(try await users.checkPassword(ada, "guess 7")))
+    await expectThrows(IdentityError.TooManyTries) { _ = try await users.checkPassword(ada, "correct horse") }
+    await clock.advance(by: .minutes(5))
+    expect(try await users.changePassword(ada, from: "correct horse", to: "battery staple").hasPassword)
+}
+
+@test
+async fn passwordsOfAUserSignedInAreNotGuessedAtAtOnce() throws {
+    var options = IdentityOptions()
+    options.maximumPasswordTries = 3
+    options.passwordTryWindow = .minutes(2)
+    let clock = TestClock(at: start)
+    let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 100), options: options, clock: clock)
+    let ada = try await users.create(userName: "ada", password: "correct horse")
+    var said: String[] = []
+    await withTaskGroup(of: String.self) { group in
+        for i in 0..<8 {
+            group.spawn {
+                await ended { () async throws(IdentityError) in try await users.checkPassword(ada, "guess \(i)") ? "right" : "wrong" }
+            }
+        }
+
+        for await one in group {
+            said.append(one)
+        }
+    }
+
+    let refused = IdentityError.TooManyTries.description()
+    assertEqual(said.sorted(), [refused, refused, refused, refused, refused, "wrong", "wrong", "wrong"])
+    await clock.advance(by: .minutes(2))
+    expect(try await users.checkPassword(ada, "correct horse"))
+}
+
+@test
+async fn theRightPasswordIsNotSaidOnceOthersUsedUpTheTries() throws {
+    // Wrong ones given while the right one is looked at: the store of uses
+    // does the others' work itself.
+    let uses = MemorySingleUseStore()
+    var options = IdentityOptions()
+    options.singleUses = uses
+    let key = SymmetricKey.random(byteCount: 32)
+    let clock = TestClock(at: start)
+    let store = MemoryUserStore()
+    let cheap = PasswordHasher.pbkdf2Sha256(iterations: 100)
+    let others = UserManager(store: store, hasher: cheap, options: options, tokenKey: key, clock: clock)
+    let ada = try await others.create(userName: "ada", password: "correct horse")
+    options.singleUses = BusyUses(uses, others, ada)
+    let users = UserManager(store: store, hasher: cheap, options: options, tokenKey: key, clock: clock)
+    await expectThrows(IdentityError.TooManyTries) { _ = try await users.checkPassword(ada, "correct horse") }
+}
+
+/// Uses as a server under load has them: once it was first asked about one,
+/// others give five wrong passwords of the user.
+@immutable
+final class BusyUses: SingleUseStore {
+    let inner: MemorySingleUseStore
+    let others: UserManager
+    let user: User
+    let asked: Atomic<Int> = Atomic(0)
+
+    init(_ inner: MemorySingleUseStore, _ others: UserManager, _ user: User) {
+        self.inner = inner
+        self.others = others
+        self.user = user
+    }
+
+    async fn take(_ key: String, of userId: String, until end: UtcDateTime, at now: UtcDateTime) throws(IdentityError) -> Bool {
+        return try await inner.take(key, of: userId, until: end, at: now)
+    }
+
+    async fn isTaken(_ key: String, at now: UtcDateTime) throws(IdentityError) -> Bool {
+        let taken = try await inner.isTaken(key, at: now)
+        if asked.add(1) == 0 {
+            for i in 0..<5 {
+                expect(!(try await others.checkPassword(user, "guess \(i)")))
+            }
+        }
+
+        return taken
+    }
+}

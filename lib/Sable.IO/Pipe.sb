@@ -60,7 +60,7 @@ public final class Pipe {
         self.pauseWriterThreshold = pauseWriterThreshold
         self.resumeWriterThreshold = resumeWriterThreshold
         self.segmentSize = segmentSize
-        self.state = Mutex(PipeState(segmentSize))
+        self.state = Mutex(PipeState())
         self.readers = WaitList()
         self.writers = WaitList()
     }
@@ -98,7 +98,7 @@ public final class Pipe {
     // ---- Writing -----------------------------------------------------------
 
     fn copyIn(_ bytes: U8[:]) {
-        state.withLock { $0.copyIn(bytes) }
+        state.withLock { $0.copyIn(bytes, segmentSize) }
     }
 
     fn takeIn(_ segment: U8[]) {
@@ -114,7 +114,7 @@ public final class Pipe {
     fn flushed(_ bytes: U8[:]) async -> FlushResult {
         let (wakes, ended) = state.withLock { (state: inout PipeState) in
             let onto = state.copyOn(bytes)
-            state.copyIn(bytes[onto..<bytes.count])
+            state.copyIn(bytes[onto..<bytes.count], segmentSize)
             let published = state.publish()
             let wakes = (published || onto > 0) && state.readerWaits
             if wakes {
@@ -228,13 +228,17 @@ let sharedSegments: Mutex<BufferPool> = Mutex(BufferPool(maximumPerSize: segment
 
 // What a pipe holds.
 struct PipeState {
-    let segmentSize: Int
     let pool: BufferPool
 
     // Flushed, for the reader: segments[first...], the first read from
     // 'head' on, 'buffered' bytes in all.
     var segments: U8[][]
+
+    // The list of segments the reader was given last, and the one before:
+    // each those from 'first' on, as far as there were any then. A reader
+    // that holds a result until it has the next is given them in turn.
     var lent: U8[][]
+    var spare: U8[][]
     var first: Int
     var head: Int
     var buffered: Int
@@ -261,11 +265,17 @@ struct PipeState {
     var readerWaits: Bool
     var writerWaits: Bool
 
-    init(_ segmentSize: Int) {
-        self.segmentSize = segmentSize
+    // Whether a list lent holds segments that were consumed since, and is of
+    // no more use; and whether one may hold the last segment, which is then
+    // not written on to until it is taken out.
+    var isStale: Bool
+    var isLastLent: Bool
+
+    init() {
         pool = BufferPool(maximumPerSize: segmentsKept)
         segments = []
         lent = []
+        spare = []
         first = 0
         head = 0
         buffered = 0
@@ -279,6 +289,8 @@ struct PipeState {
         flushCanceled = false
         readerWaits = false
         writerWaits = false
+        isStale = false
+        isLastLent = false
     }
 
     // What a flush gives once no more than this is buffered, or it need not
@@ -305,6 +317,10 @@ struct PipeState {
         let room = segments[last].capacity - segments[last].count
         let take = bytes.count < room ? bytes.count : room
         if take > 0 {
+            if isLastLent {
+                releaseLast()
+            }
+
             segments[last].append(contentsOf: bytes[0..<take])
             buffered += take
         }
@@ -312,7 +328,8 @@ struct PipeState {
         return take
     }
 
-    mutating fn copyIn(_ bytes: U8[:]) {
+    // The bytes copied into buffers of the size.
+    mutating fn copyIn(_ bytes: U8[:], _ segmentSize: Int) {
         var from = 0
         while from < bytes.count {
             if tail.capacity - tail.count == 0 {
@@ -341,6 +358,25 @@ struct PipeState {
         }
     }
 
+    // The last segment left to the pipe alone, to be written on to where it
+    // lies. Kept out of line: in copyOn it would cost that a retain.
+    @inline(never)
+    mutating fn releaseLast() {
+        release()
+        if !isStale {
+            let count = segments.count - first
+            if lent.count == count && lent.isUniquelyReferenced() {
+                lent.removeLast()
+            }
+
+            if spare.count == count && spare.isUniquelyReferenced() {
+                spare.removeLast()
+            }
+        }
+
+        isLastLent = false
+    }
+
     // What was written, made the reader's: whether anything was.
     mutating fn publish() -> Bool {
         if !tail.isEmpty {
@@ -363,21 +399,37 @@ struct PipeState {
         return added
     }
 
-    // The buffered bytes, in the list lent to the reader: refilled in place
+    // The buffered bytes, in the list lent to the reader: added to in place
     // once the reader has let go of what it was given before, so that a read
-    // allocates nothing.
+    // allocates nothing, and costs what was written since and not what is
+    // buffered.
     mutating fn current() -> ByteSequence {
-        if !lent.isUniquelyReferenced() {
+        release()
+        if isStale {
+            // Held by the reader still, which keeps them alone.
             lent = []
+            spare = []
+            isStale = false
+        } else if !lent.isUniquelyReferenced() {
+            Memory.swap(&lent, &spare)
+            if !lent.isUniquelyReferenced() {
+                lent = []
+            }
         }
 
-        lent.removeAll(keepingCapacity: true)
-        var i = first
+        let known = lent.count
+        if known > 0 && lent[known - 1].count != segments[first + known - 1].count {
+            // The last of them was written on to since.
+            lent.removeLast()
+        }
+
+        var i = first + lent.count
         while i < segments.count {
             lent.append(segments[i])
             i += 1
         }
 
+        isLastLent = true
         return ByteSequence(segments: lent, start: head, count: buffered)
     }
 
@@ -391,11 +443,24 @@ struct PipeState {
         return sharedSegments.withLock { $0.rent(minimumCapacity: minimumCapacity) }
     }
 
-    // The lent list emptied if the reader has let go of it, so that the
-    // segments it held are the pool's alone again.
+    // The lists that hold what was consumed emptied, if the reader has let
+    // go of them, so that the segments in them are the pool's alone again.
     mutating fn release() {
-        if lent.isUniquelyReferenced() {
+        if !isStale {
+            return
+        }
+
+        isStale = false
+        if lent.isEmpty || lent.isUniquelyReferenced() {
             lent.removeAll(keepingCapacity: true)
+        } else {
+            isStale = true
+        }
+
+        if spare.isEmpty || spare.isUniquelyReferenced() {
+            spare.removeAll(keepingCapacity: true)
+        } else {
+            isStale = true
         }
     }
 
@@ -426,7 +491,7 @@ struct PipeState {
     mutating fn advance(_ consumed: Int, _ seen: Int) {
         precondition(consumed >= 0 && consumed <= seen && seen <= buffered, "a pipe advanced by \(consumed) consumed and \(seen) examined of \(buffered)")
         held = 0
-        release()
+        let was = first
         var left = consumed
         while left > 0 {
             let inFirst = segments[first].count - head
@@ -435,6 +500,12 @@ struct PipeState {
                 left = 0
             } else {
                 left -= inFirst
+                if first == was {
+                    isStale = true
+                    release()
+                    isLastLent = isStale
+                }
+
                 let done = segments[first]
                 segments[first] = []
                 pool.giveBack(move done)
@@ -466,6 +537,7 @@ struct PipeState {
     mutating fn completeReading() {
         readerCompleted = true
         lent = []
+        spare = []
         for segment in segments {
             pool.giveBack(segment)
         }

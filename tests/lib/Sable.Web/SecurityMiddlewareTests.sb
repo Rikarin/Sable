@@ -529,3 +529,80 @@ fn aMultipartFormIsHeldToEachOfTheLimitsWheneverItIsRead() async throws {
         }
     }
 }
+
+// A preflight of the method at the path, of an origin: what it allows it.
+fn preflight(_ app: WebApplication, _ method: String, _ path: String, _ origin: String) async -> String? {
+    let answer = await send(app, .options, path, [HttpField("Origin", origin), HttpField("Access-Control-Request-Method", method)])
+    return answer.headers["Access-Control-Allow-Origin"]
+}
+
+@test
+fn aPreflightIsHeldToThePolicyOfTheEndpointItAsksFor() async throws {
+    var partners = CorsPolicy()
+    partners.origins = ["https://partner.example"]
+    partners.methods = [.put]
+    var staff = CorsPolicy()
+    staff.origins = ["https://staff.example"]
+    staff.methods = [.delete]
+    var anyone = CorsPolicy()
+    anyone.allowAnyOrigin = true
+    let app = WebApplication()
+    app.use(try CorsMiddleware(defaultPolicy: anyone, policies: ["partners": partners, "staff": staff]))
+    app.put("/orders/{id}") { () in "put" }.requireCors("partners")
+    app.delete("/orders/{id}") { () in "deleted" }.requireCors("staff")
+    app.get("/orders/{id}") { () in "got" }
+    app.map([.options], "/orders/{id}") { () in "options" }.requireCors("staff")
+    app.group("/api").requireCors("partners").put("/orders") { () in "put" }
+    app.put("/unknown") { () in "x" }.requireCors("nobody")
+    let partner = "https://partner.example"
+    expect(await preflight(app, "PUT", "/orders/7", partner) == partner)
+    expect(await preflight(app, "PUT", "/orders/7", "https://staff.example") == none)
+    expect(await preflight(app, "DELETE", "/orders/7", "https://staff.example") == "https://staff.example")
+    expect(await preflight(app, "DELETE", "/orders/7", partner) == none)
+    // The default policy's, as the GET is.
+    expect(await preflight(app, "GET", "/orders/7", "https://other.example") == "*")
+    expect(await preflight(app, "PUT", "/api/orders", partner) == partner)
+    expect(await preflight(app, "PUT", "/api/orders", "https://staff.example") == none)
+    // A policy there is none of allows nothing.
+    expect(await preflight(app, "PUT", "/unknown", partner) == none)
+    let put = await send(app, .put, "/orders/7", [HttpField("Origin", partner)])
+    expect(put.status == .ok && put.headers["Access-Control-Allow-Origin"] == partner)
+}
+
+// Inside or outside of what answers errors, or with nothing that does.
+@test(arguments: ["none", "outside", "inside"])
+fn aResponseMadeFromAnErrorHasItsCorsFields(_ place: String) async throws {
+    var policy = CorsPolicy()
+    policy.origins = ["https://app.example"]
+    policy.exposedHeaders = ["X-Total"]
+    let app = WebApplication()
+    if place == "outside" {
+        app.use(ExceptionHandlerMiddleware())
+    }
+
+    app.use(try CorsMiddleware(defaultPolicy: policy))
+    if place == "inside" {
+        app.use(ExceptionHandlerMiddleware())
+    }
+
+    app.post("/orders") { (order: JsonBody<Int[]>) in "made" }
+    app.get("/fails") { () throws -> String in
+        throw ParseError.Empty
+    }
+
+    let json = HttpField("Content-Type", "application/json")
+    for (method, path, text, status) in [
+        (HttpMethod.post, "/orders", "[1]", HttpStatus.ok), (.post, "/orders", "{", .badRequest), (.get, "/fails", "", .internalServerError),
+    ] {
+        let body = HttpBody(text: text, contentType: "application/json")
+        let fields = HttpHeaders([json, HttpField("Origin", "https://app.example")])
+        let ours = await app.handle(HttpServerRequest(method, path, headers: fields, body: body))
+        expect(ours.status == status)
+        expect(ours.headers.values(for: "Access-Control-Allow-Origin") == ["https://app.example"])
+        expect(ours.headers.values(for: "Vary") == ["Origin"] && ours.headers.values(for: "Access-Control-Expose-Headers") == ["X-Total"])
+        let other = HttpHeaders([json, HttpField("Origin", "https://evil.example")])
+        let theirs = await app.handle(HttpServerRequest(method, path, headers: other, body: HttpBody(text: text, contentType: "application/json")))
+        expect(theirs.headers["Access-Control-Allow-Origin"] == none && theirs.headers["Access-Control-Expose-Headers"] == none)
+        expect(theirs.headers.values(for: "Vary") == ["Origin"])
+    }
+}

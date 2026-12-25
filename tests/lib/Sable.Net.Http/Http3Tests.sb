@@ -3169,3 +3169,215 @@ fn aSecretFieldIsSentNeverIndexedOverHttp3() async throws {
     let sections = sizes.sections.withLock { $0 }
     expect(sections.count == 4 && sections.allSatisfy { $0.firstRange(of: line) != none })
 }
+
+// ---- Offers of HTTP/3 that are over, or do not work (#3466) ------------------------
+
+/// A handler on the clock that trusts the PKI.
+fn offeredHandler(_ pki: TestPki, _ clock: TestClock<Instant>, connectTimeout: Duration? = none) -> HttpClientHandler {
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    options.tls = pki.clientOptions()
+    options.connectTimeout = connectTimeout
+    return HttpClientHandler(options: options, clock: clock)
+}
+
+/// The version a GET that may go higher is answered in, or what it throws.
+fn versionTaken(_ client: HttpClient, _ url: String) async -> String {
+    var request = HttpRequest(.get, try! Url.parse(url))
+    request.versionPolicy = .OrHigher
+    do {
+        let response = try await client.send(request)
+        _ = try await response.body.bytes()
+        return "\(response.version)"
+    } catch {
+        return error.description()
+    }
+}
+
+/// Requests over TCP answered on any number of connections, each with the
+/// Alt-Svc.
+fn offering(_ listener: TcpListener, _ pki: TestPki, _ offer: String) async {
+    _ = await serve(listener, connections: 100, tls: pki.serverOptions(["http/1.1"])) { _ in
+        var headers = HttpHeaders()
+        headers.add("Alt-Svc", offer)
+        return Reply(.ok, text: "over tcp", headers: headers)
+    }
+}
+
+@test(arguments: [("; ma=60", 60), ("; persist=1; MA=\"60\"", 60), ("", 86400), ("; ma=0", 0), ("; ma=none", 86400)], timeout: .seconds(60))
+fn anOfferOfHttp3IsOverWhenItSays(_ parameters: String, _ seconds: Int) async throws {
+    let pki = TestPki()
+    let quic = listenHttp3(pki)
+    let tcp = listen()
+    let offer = "h3=\":\(quic.localAddress.port)\"\(parameters)"
+    let first = Task.spawn { await offering(tcp, pki, offer) }
+    let second = Task.spawn {
+        while let connection = try? await quic.accept() {
+            unsafe {
+                _ = Task.detached {
+                    do {
+                        let control = try await opensControl(connection)
+                        while let (stream, others) = await nextRequest(connection) {
+                            try await stream.write(frames([Http3Frame(Http3Frame.headers, payload: statusSection("200"))]))
+                            stream.finishWriting()
+                            _ = control.id + others.count
+                        }
+                    } catch { }
+                }
+            }
+        }
+    }
+
+    let clock = TestClock()
+    let connections = offeredHandler(pki, clock)
+    let client = HttpClient(connections, timeout: none)
+    let url = "https://localhost:\(tcp.port)/"
+    expect(await versionTaken(client, url) == "HTTP/1.1")
+    if seconds > 0 {
+        await clock.advance(by: .seconds(seconds - 1))
+        expect(await versionTaken(client, url) == "HTTP/3")
+        await clock.advance(by: .seconds(1))
+    }
+
+    expect(await versionTaken(client, url) == "HTTP/1.1")
+    connections.closeConnections()
+    tcp.close()
+    quic.close()
+    await first.value
+    await second.value
+}
+
+/// The first datagram of a sender other than the one given: who sent it.
+fn sender(_ socket: UdpSocket, not known: SocketAddress?) async throws -> SocketAddress {
+    while true {
+        let source = try await socket.receive().source
+        if source != known {
+            return source
+        }
+    }
+}
+
+// Only the requests that take the offer up wait for it, though every
+// response makes it again; after ten minutes it is tried once more.
+@test(timeout: .seconds(60))
+fn anOfferOfHttp3ThatDoesNotWorkIsLetBe() async throws {
+    let pki = TestPki()
+    let silent = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let tcp = listen()
+    let offer = "h3=\":\(silent.localAddress.port)\""
+    let server = Task.spawn { await offering(tcp, pki, offer) }
+    let clock = TestClock()
+    let connections = offeredHandler(pki, clock, connectTimeout: .seconds(10))
+    let client = HttpClient(connections, timeout: none)
+    let url = "https://localhost:\(tcp.port)/"
+    expect(await versionTaken(client, url) == "HTTP/1.1")
+    let slow = Task.spawn { await versionTaken(client, url) }
+    let first = try await sender(silent, not: none)
+    let beside = Task.spawn { await versionTaken(client, url) }
+    await clock.advance(by: .seconds(10))
+    expect(await slow.value == "HTTP/1.1")
+    expect(await beside.value == "HTTP/1.1")
+    for _ in 0..<3 {
+        expect(await versionTaken(client, url) == "HTTP/1.1")
+    }
+
+    await clock.advance(by: .minutes(10))
+    let again = Task.spawn { await versionTaken(client, url) }
+    _ = try await sender(silent, not: first)
+    await clock.advance(by: .seconds(10))
+    expect(await again.value == "HTTP/1.1")
+    connections.closeConnections()
+    tcp.close()
+    await server.value
+    silent.close()
+}
+
+// Nor does a request that is given up as it waits leave the offer to the
+// next, unless it was so at once.
+@test(arguments: [(5000, true), (500, false)], timeout: .seconds(60))
+fn anOfferOfHttp3ARequestTimedOutOnIsLetBe(_ milliseconds: Int, _ isBlocked: Bool) async throws {
+    let pki = TestPki()
+    let silent = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let tcp = listen()
+    let offer = "h3=\":\(silent.localAddress.port)\""
+    let server = Task.spawn { await offering(tcp, pki, offer) }
+    let clock = TestClock()
+    let connections = offeredHandler(pki, clock)
+    let limit = Duration.milliseconds(milliseconds)
+    let hasty = HttpClient(connections, timeout: limit, clock: clock)
+    let url = "https://localhost:\(tcp.port)/"
+    expect(await versionTaken(hasty, url) == "HTTP/1.1")
+    let slow = Task.spawn { await versionTaken(hasty, url) }
+    let first = try await sender(silent, not: none)
+    await clock.advance(by: limit)
+    expect(await slow.value == HttpError.Timeout(limit).description())
+    let next = Task.spawn { await versionTaken(hasty, url) }
+    if !isBlocked {
+        _ = try await sender(silent, not: first)
+        await clock.advance(by: limit)
+    }
+
+    expect(await next.value == (isBlocked ? "HTTP/1.1" : HttpError.Timeout(limit).description()))
+    if isBlocked {
+        // Its response made the offer again.
+        expect(await versionTaken(hasty, url) == "HTTP/1.1")
+    }
+
+    connections.closeConnections()
+    tcp.close()
+    await server.value
+    silent.close()
+}
+
+// ---- Requests whose connection fails (#3474) ---------------------------------------
+
+// The server reads a request and closes the connection, with or without an
+// error; the next it answers. What may be sent twice is, whole, and what may
+// not is sent once (RFC 9110 §9.2.2).
+@test(arguments: [("GET", 0, 0x100, true), ("PUT", 300_000, 0x102, true), ("POST", 4, 0x100, false)], timeout: .seconds(60))
+fn aRequestWhoseHttp3ConnectionFailsIsSentAgainWhereItMayBe(_ method: String, _ size: Int, _ code: Int, _ isRepeated: Bool) async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    let served = Atomic(0)
+    let server = Task.spawn {
+        while let connection = try? await listener.accept() {
+            guard let control = try? await opensControl(connection), let (stream, others) = await nextRequest(connection) else {
+                continue
+            }
+
+            if served.add(1) == 0 {
+                await connection.close(errorCode: code)
+                continue
+            }
+
+            let reader = Http3FrameReader(stream)
+            var count = 0
+            do {
+                while let frame = try await reader.next() {
+                    count += frame.type == Http3Frame.data ? frame.payload.count : 0
+                }
+
+                try await stream.write(frames([Http3Frame(Http3Frame.headers, payload: statusSection("200")), Http3Frame(Http3Frame.data, payload: "\(count)".utf8Bytes())]))
+                stream.finishWriting()
+                while (try? await connection.acceptStream()) != none { }
+            } catch { }
+
+            _ = control.id + others.count
+        }
+    }
+
+    let connections = http3Handler(pki)
+    let body = size == 0 ? none : HttpBody(bytes: U8[](repeating: 1, count: size))
+    let request = http3Request(HttpMethod(method), "https://localhost:\(listener.localAddress.port)/", body: body)
+    let answer = try? await HttpClient(connections, timeout: none).send(request)
+    if isRepeated {
+        expect(try await answer!.body.text() == "\(size)")
+    } else {
+        expect(answer == none)
+    }
+
+    connections.closeConnections()
+    listener.close()
+    await server.value
+    expect(served.load() == (isRepeated ? 2 : 1))
+}

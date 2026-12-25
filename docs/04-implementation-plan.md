@@ -1205,9 +1205,12 @@ allocations stay as they are; reuse across frames would be its own change.
       `tools/fuzz/inline_layout.sb` with AddressSanitizer and
       UndefinedBehaviorSanitizer over the runtime and fed `fromBytes`
       ten million mutations of valid orders and trees (with relative links,
-      cycles among them): about 990,000 are accepted, each walked entirely,
-      every reference followed, and written back byte for byte; the rest
-      are refused with a reason. No sanitizer report, no leak. A test runs
+      cycles among them). That run made only three of its six kinds of
+      mutation (#4231); of ten million of all six, run without the
+      sanitizers, which the nightly fuzzing has, 1,790,378 are accepted, each
+      walked entirely, every reference followed, and written back byte for
+      byte; the rest are refused with a reason. No sanitizer report, no leak
+      in the first. A test runs
       the same fuzzer for 3,000 cases through the interpreter and natively,
       and the two validators agree on every one
 

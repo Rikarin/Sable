@@ -1188,8 +1188,7 @@ def tiff(program, data, tally, scratch):
         try:
             pages = tiff_reference(path.read_bytes())
         except TiffTooLarge:
-            tally.skip(part, "more pixels than the reader reads")
-            tiff_libtiff(path, reply, scratch, tally)
+            tiff_large(part, path, reply, scratch, tally)
             continue
         except TIFF_REFUSED as refused:
             kind = "Unsupported" if getattr(refused, "unsupported", False) else "error"
@@ -1205,18 +1204,37 @@ def tiff(program, data, tally, scratch):
         tiff_libtiff(path, reply, scratch, tally)
 
 
+def tiff_large(part, path, reply, scratch, tally):
+    """Sable's answer for a TIFF the reader does not read, for its size, by
+    what there is to hold it to: itself, for one that does not come back the
+    same, and tiff2rgba. Skipped only where that says nothing of it."""
+    if reply.startswith("other"):
+        tally.check(part, False, f"{path.name}: {reply}")
+    elif reply.startswith("error") and shutil.which("tiff2rgba") is not None:
+        tally.check(part, not tiff2rgba(path, scratch / "libtiff.tif"), f"{path.name}: {reply}, and tiff2rgba reads it")
+    elif reply.startswith("error"):
+        tally.skip(part, "more pixels than the reader reads, refused, and no tiff2rgba on PATH")
+    elif not tiff_libtiff(path, reply, scratch, tally):
+        tally.skip(part, "more pixels than the reader reads")
+
+
+def tiff2rgba(path, rgba):
+    """Whether tiff2rgba, which is on PATH, reads the TIFF, and so wrote it."""
+    return subprocess.run(["tiff2rgba", "-c", "none", str(path), str(rgba)], stderr=subprocess.DEVNULL).returncode == 0
+
+
 def tiff_libtiff(path, reply, scratch, tally):
     """Sable's pixels of a TIFF of one page without extra samples against
-    tiff2rgba's, where it is on PATH."""
+    tiff2rgba's, where it is on PATH; whether they were compared."""
     if shutil.which("tiff2rgba") is None:
         tally.skip("TIFF against tiff2rgba", "no tiff2rgba on PATH")
-        return
+        return False
     if reply.startswith("error") or reply.startswith("other") or reply.split()[0] != "1" or 338 in tiff_ifds(path.read_bytes())[1][0]:
-        return
+        return False
     rgba = scratch / "libtiff.tif"
-    if subprocess.run(["tiff2rgba", "-c", "none", str(path), str(rgba)], stderr=subprocess.DEVNULL).returncode != 0:
+    if not tiff2rgba(path, rgba):
         tally.skip("TIFF against tiff2rgba", "tiff2rgba refuses it")
-        return
+        return False
     # tiff2rgba writes 8-bit RGBA, one strip, uncompressed: libtiff narrows
     # 16 bits to 8 by the high byte, Sable by rounding, so within 1.
     data = rgba.read_bytes()
@@ -1227,6 +1245,7 @@ def tiff_libtiff(path, reply, scratch, tally):
     ours = struct.unpack(f">{len(made) // 2}H", made)
     worst = max((abs((a * 255 + 32767) // 65535 - b) for a, b in zip(ours, theirs)), default=0)
     tally.check("TIFF against tiff2rgba", len(ours) == len(theirs) and worst <= 1, f"{path.name}: {worst} apart")
+    return True
 
 
 def main():
@@ -1291,4 +1310,5 @@ def main():
     tally.finish()
 
 
-main()
+if __name__ == "__main__":
+    main()

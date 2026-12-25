@@ -355,3 +355,462 @@ fn aResponseOverHttp3OutlivesItsHandler(_ parting: Parting, _ whole: Bool) async
     await server.value
     listener.close()
 }
+
+// ---- Connections given back when nobody keeps them (#3463) -------------------------
+
+/// A server of one HTTP/1.1 connection that answers its one request in two
+/// parts, the second once told to; it is over when the client has closed
+/// the connection.
+fn inPartsOverHttp1(_ listener: TcpListener, _ more: Oneshot<Bool>) async {
+    guard let tcp = try? await listener.accept() else {
+        return
+    }
+
+    do {
+        _ = try await Http1Reader(tcp).readRequestHead()
+        try await tcp.write("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\none".utf8Bytes())
+        if await more.receive() ?? false {
+            try await tcp.write("two".utf8Bytes())
+        }
+
+        while !(try await tcp.read(upTo: 100)).isEmpty { }
+    } catch { }
+
+    tcp.close()
+}
+
+@test(arguments: [(Parting.Closed, true), (Parting.Closed, false), (Parting.Dropped, true), (Parting.Dropped, false), (Parting.Expired, true), (Parting.Expired, false)], timeout: .seconds(60))
+fn aConnectionWhoseHandlerIsLetGoOfClosesAsItsResponseEnds(_ parting: Parting, _ whole: Bool) async throws {
+    let listener = listen()
+    let more = Oneshot<Bool>()
+    let server = Task.spawn { await inPartsOverHttp1(listener, more) }
+    try await read(try await answered(HttpRequest(.get, try Url.parse(base(listener) + "/")), parting) { directHandler() }, more, whole: whole)
+    // It sees the connection's end then.
+    await server.value
+    listener.close()
+}
+
+// The connection in use then is closed, and one made after is kept.
+@test(timeout: .seconds(60))
+fn aHandlerWhoseConnectionsWereClosedKeepsNewOnes() async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, connections: 2, log: log) { request in Reply(.ok, text: request.head.target) }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.get(base(listener) + "/1")
+    connections.closeConnections()
+    expect(try await response.body.text() == "/1")
+    expect(connections.idleConnectionCount == 0)
+    expect(try await client.getText(base(listener) + "/2") == "/2")
+    expect(connections.idleConnectionCount == 1)
+    expect(try await client.getText(base(listener) + "/3") == "/3")
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 3)
+    expect(log.requests.map { $0.connection } == [0, 1, 1])
+}
+
+// ---- Requests that wait for one of `maxConnectionsPerServer` (#3469) ---------------
+
+/// The clock of a handler that looks at it each time it looks for a
+/// connection: how often it did.
+struct LookedAtClock: Clock {
+    let looks: Atomic<Int> = Atomic(0)
+
+    fn now() -> Instant {
+        looks.add(1)
+        return .origin
+    }
+
+    // What sleeps on it, the sweep of idle connections, does so till the
+    // end, and does not read it for that.
+    fn sleep(for duration: Duration) async throws(CancellationError) {
+        try await sleep(until: .origin)
+    }
+
+    fn sleep(until deadline: Instant) async throws(CancellationError) {
+        _ = await Oneshot<Bool>().receive()
+        try Task.checkCancellation()
+    }
+}
+
+/// A server of a connection at a time, whose first response has its last
+/// byte once the gate opens; the requests after are answered at once.
+fn holdingTheFirst(_ listener: TcpListener, _ gate: Oneshot<Bool>, _ log: Channel<String>) async {
+    var isFirst = true
+    while let tcp = try? await listener.accept() {
+        let reader = Http1Reader(tcp)
+        do {
+            while let head = try await reader.readRequestHead() {
+                log.trySend(head.target)
+                try await tcp.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no".utf8Bytes())
+                if isFirst {
+                    isFirst = false
+                    _ = await gate.receive()
+                }
+
+                try await tcp.write("k".utf8Bytes())
+            }
+        } catch { }
+
+        tcp.close()
+    }
+
+    log.close()
+}
+
+// Each connection given back is one request's alone, the first that waits:
+// the others do not look. Every third is cancelled as it waits, and so is
+// one just as it may have been given the connection.
+@test(timeout: .seconds(120))
+fn requestsThatWaitForAConnectionHaveItInTheOrderTheyCame() async throws {
+    let listener = listen()
+    let gate = Oneshot<Bool>()
+    let log = Channel<String>()
+    let server = Task.spawn { await holdingTheFirst(listener, gate, log) }
+    let clock = LookedAtClock()
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    options.maxConnectionsPerServer = 1
+    let connections = HttpClientHandler(options: options, clock: clock)
+    let client = HttpClient(connections, timeout: none)
+    let url = base(listener)
+    let held = try await client.get(url + "/held")
+    var waiting: Task<String>[] = []
+    for i in 0..<300 {
+        waiting.append(Task.spawn { (try? await client.getText(url + "/\(i)")) ?? "none" })
+        // It waits by now: nothing of the network is between.
+        await Task.settle()
+    }
+
+    for i in 0..<300 {
+        if i % 3 == 1 {
+            waiting[i].cancel()
+            expect(await waiting[i].value == "none")
+        }
+    }
+
+    let before = clock.looks.load()
+    gate.send(true)
+    expect(try await held.body.text() == "ok")
+    waiting[0].cancel()
+    _ = await waiting[0].value
+    for i in 1..<300 {
+        expect(await waiting[i].value == (i % 3 == 1 ? "none" : "ok"))
+    }
+
+    // Two or three a request; it was 16,000 with all of them looking.
+    let looks = clock.looks.load() - before
+    expect(looks <= 200 * 6, "\(looks)")
+    connections.closeConnections()
+    listener.close()
+    await server.value
+    var order: Int[] = []
+    while let target = await log.receive() {
+        if let number = try? Int.parse(target.dropFirst(1)), number != 0 {
+            order.append(number)
+        }
+    }
+
+    expect(order == (1..<300).toArray().filter { $0 % 3 != 1 }, "\(order)")
+}
+
+// ---- First requests to a server without HTTP/2 (#3468) -----------------------------
+
+/// A server's end of a connection under TLS, HTTP/1.1 alone, and the first
+/// request on it read.
+fn greeted(_ tcp: TcpStream, _ options: TlsServerOptions) async throws -> TlsStream<TcpStream> {
+    let secured = try await TlsStream.accept(tcp, options: options)
+    _ = try await Http1Reader(secured).readRequestHead()
+    return secured
+}
+
+// The first tells the others that there is no HTTP/2 to share, and they
+// connect at once: the server takes the handshake of none before it has the
+// connections of all.
+@test(timeout: .seconds(60))
+fn theFirstRequestsToAServerWithoutHttp2ConnectSideBySide() async throws {
+    let pki = TestPki()
+    let listener = listen()
+    let options = pki.serverOptions(["http/1.1"])
+    let server = Task.spawn {
+        do {
+            var all = [try await listener.accept()]
+            // The other requests wait for this one's connection by now.
+            await Task.settle()
+            var secured = [try await greeted(all[0], options)]
+            for _ in 1..<4 {
+                all.append(try await listener.accept())
+            }
+
+            for tcp in all.dropFirst(1) {
+                secured.append(try await greeted(tcp, options))
+            }
+
+            for connection in secured {
+                try await connection.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".utf8Bytes())
+            }
+
+            for tcp in all {
+                while !(try await tcp.read(upTo: 100)).isEmpty { }
+
+                tcp.close()
+            }
+        } catch { }
+    }
+
+    let connections = directHandler { $0.tls = pki.clientOptions() }
+    let client = HttpClient(connections, timeout: none)
+    let url = "https://localhost:\(listener.port)/"
+    var asked: Task<String>[] = []
+    for _ in 0..<4 {
+        asked.append(Task.spawn { (try? await client.getText(url)) ?? "none" })
+    }
+
+    for each in asked {
+        expect(await each.value == "ok")
+    }
+
+    expect(connections.idleConnectionCount == 4)
+    connections.closeConnections()
+    await server.value
+    listener.close()
+}
+
+// ---- Idle connections (#3464) -----------------------------------------------------
+
+/// A handler on the clock whose connections are idle for ten seconds at most.
+fn keepingForTenSeconds(_ clock: TestClock<Instant>, _ configure: (inout HttpConnectionOptions) -> () = { _ in }) -> HttpClientHandler {
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    options.pooledConnectionIdleTimeout = .seconds(10)
+    configure(&options)
+    return HttpClientHandler(options: options, clock: clock)
+}
+
+// Each origin's is closed when it is due, with no other request; one used
+// meanwhile, later. The handler has nothing left to look after then.
+@test(timeout: .seconds(60))
+fn anIdleConnectionIsClosedAfterItsTimeout() async throws {
+    let first = listen()
+    let second = listen()
+    let one = Task.spawn { await serve(first) { _ in Reply(.ok, text: "one") } }
+    let two = Task.spawn { await serve(second) { _ in Reply(.ok, text: "two") } }
+    let clock = TestClock()
+    let connections = keepingForTenSeconds(clock)
+    let client = HttpClient(connections, timeout: none)
+    expect(try await client.getText(base(first) + "/") == "one")
+    expect(try await client.getText(base(second) + "/") == "two")
+    await clock.advance(by: .seconds(6))
+    expect(try await client.getText(base(second) + "/") == "two")
+    expect(connections.idleConnectionCount == 2)
+    await clock.advance(by: .seconds(4))
+    expect(connections.idleConnectionCount == 1)
+    expect(await one.value == 1)
+    await clock.advance(by: .seconds(6))
+    expect(connections.idleConnectionCount == 0)
+    expect(await two.value == 2)
+    expect(clock.sleeperCount == 0)
+    first.close()
+    second.close()
+}
+
+// Nor is one whose lifetime ends before that kept to the timeout.
+@test(timeout: .seconds(60))
+fn anIdleConnectionIsClosedAtItsLifetimesEnd() async throws {
+    let listener = listen()
+    let server = Task.spawn { await serve(listener) { _ in Reply(.ok, text: "ok") } }
+    let clock = TestClock()
+    let connections = keepingForTenSeconds(clock) { $0.pooledConnectionLifetime = .seconds(3) }
+    expect(try await HttpClient(connections, timeout: none).getText(base(listener) + "/") == "ok")
+    await clock.advance(by: .seconds(3))
+    expect(await server.value == 1)
+    listener.close()
+}
+
+@test(timeout: .seconds(60))
+fn aHandlerLetGoOfLooksAfterNothing() async throws {
+    let listener = listen()
+    let server = Task.spawn { await serve(listener, connections: 2) { _ in Reply(.ok, text: "ok") } }
+    let clock = TestClock()
+    do {
+        let connections = keepingForTenSeconds(clock)
+        expect(try await HttpClient(connections, timeout: none).getText(base(listener) + "/") == "ok")
+        try await clock.waitForSleepers(1)
+        connections.closeConnections()
+        await Task.settle()
+        expect(clock.sleeperCount == 0)
+        expect(try await HttpClient(connections, timeout: none).getText(base(listener) + "/") == "ok")
+        try await clock.waitForSleepers(1)
+    }
+
+    expect(await server.value == 2)
+    await Task.settle()
+    expect(clock.sleeperCount == 0)
+    listener.close()
+}
+
+/// The response in two parts, its connection kept however long the first is
+/// waited after, and closed ten seconds after the second.
+fn readSlowly(_ connections: HttpClientHandler, _ clock: TestClock<Instant>, _ request: HttpRequest, _ more: Oneshot<Bool>) async throws {
+    let response = try await HttpClient(connections, timeout: none).send(request)
+    expect(try await response.body.read(upTo: 100) == "one".utf8Bytes())
+    await clock.advance(by: .seconds(25))
+    more.send(true)
+    expect(try await response.body.text() == "two")
+    await clock.advance(by: .seconds(10))
+}
+
+@test(timeout: .seconds(60))
+fn anHttp2ConnectionWithNoStreamIsClosedAfterTheIdleTimeout() async throws {
+    let listener = listen()
+    let more = Oneshot<Bool>()
+    let server = Task.spawn { await inPartsOverHttp2(listener, more) }
+    let clock = TestClock()
+    let connections = keepingForTenSeconds(clock)
+    var request = HttpRequest(.get, try Url.parse(base(listener) + "/"))
+    request.version = .Http2
+    request.versionPolicy = .Exact
+    try await readSlowly(connections, clock, request, more)
+    await server.value
+    expect(clock.sleeperCount == 0)
+    listener.close()
+}
+
+@test(timeout: .seconds(60))
+fn anHttp3ConnectionWithNoRequestIsClosedAfterTheIdleTimeout() async throws {
+    let pki = TestPki()
+    var options = QuicListenerOptions(tls: pki.serverOptions(["h3"]))
+    options.connection.maxInboundUnidirectionalStreams = 3
+    options.connection.idleTimeout = .seconds(600)
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
+    let more = Oneshot<Bool>()
+    let server = Task.spawn { await inPartsOverHttp3(listener, more) }
+    let clock = TestClock()
+    let trusted = pki.clientOptions()
+    var quic = QuicConnectionOptions()
+    quic.idleTimeout = .seconds(600)
+    let kept = quic
+    let connections = keepingForTenSeconds(clock) { options in
+        options.tls = trusted
+        options.quic = kept
+    }
+
+    var request = HttpRequest(.get, try Url.parse("https://localhost:\(listener.localAddress.port)/"))
+    request.version = .Http3
+    request.versionPolicy = .Exact
+    try await readSlowly(connections, clock, request, more)
+    await server.value
+    expect(clock.sleeperCount == 0)
+    listener.close()
+}
+
+// ---- The time a connection may take to be made (#3465) -----------------------------
+
+/// A handler on the clock whose connections are to be made in ten seconds.
+fn connectingForTenSeconds(_ clock: TestClock<Instant>, _ configure: (inout HttpConnectionOptions) -> () = { _ in }) -> HttpClientHandler {
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    options.connectTimeout = .seconds(10)
+    configure(&options)
+    return HttpClientHandler(options: options, clock: clock)
+}
+
+/// What a GET of the URL in the version alone throws, in words.
+fn failing(_ connections: HttpClientHandler, _ url: String, _ version: HttpVersion = .Http11) async -> String {
+    var request = HttpRequest(.get, try! Url.parse(url))
+    request.version = version
+    request.versionPolicy = version == .Http11 ? .OrLower : .Exact
+    do {
+        _ = try await HttpClient(connections, timeout: none).send(request)
+        return "nothing"
+    } catch {
+        return error.description()
+    }
+}
+
+// The server, or the proxy, takes the TCP connection and what is sent on it,
+// and says nothing.
+@test(arguments: ["", "http", "https", "socks5h", "socks4"], timeout: .seconds(60))
+fn aServerOrAProxyThatSaysNothingIsLeftAfterTheConnectTimeout(_ proxy: String) async throws {
+    let listener = listen()
+    let greeted = Oneshot<Bool>()
+    let server = Task.spawn {
+        guard let tcp = try? await listener.accept() else {
+            return
+        }
+
+        while let bytes = try? await tcp.read(upTo: 65536), !bytes.isEmpty {
+            greeted.send(true)
+        }
+
+        tcp.close()
+    }
+
+    let clock = TestClock()
+    let port = listener.port
+    let connections = connectingForTenSeconds(clock) { options in
+        if !proxy.isEmpty {
+            options.proxy = try! HttpProxy(try! Url.parse("\(proxy)://127.0.0.1:\(port)"))
+        }
+    }
+
+    let asked = Task.spawn { await failing(connections, "https://127.0.0.1:\(port)/") }
+    _ = await greeted.receive()
+    await clock.advance(by: .seconds(9))
+    expect(!asked.isFinished)
+    await clock.advance(by: .seconds(1))
+    expect(await asked.value == IoError.TimedOut.description())
+    // It sees the connection's end.
+    await server.value
+    listener.close()
+}
+
+@test(timeout: .seconds(60))
+fn aPortThatDoesNotAnswerQuicIsLeftAfterTheConnectTimeout() async throws {
+    let silent = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let clock = TestClock()
+    let connections = connectingForTenSeconds(clock)
+    let url = "https://127.0.0.1:\(silent.localAddress.port)/"
+    let asked = Task.spawn { await failing(connections, url, .Http3) }
+    _ = try await silent.receive()
+    await clock.advance(by: .seconds(10))
+    expect(await asked.value == IoError.TimedOut.description())
+    silent.close()
+}
+
+// ---- `connectTo` over HTTP/3 (#3467) -----------------------------------------------
+
+// The URL's port is another's, which gets nothing; TLS and the request have
+// the URL's name still.
+@test(timeout: .seconds(60))
+fn anHttp3ConnectionGoesToTheAddressTheOptionsSay() async throws {
+    let pki = TestPki()
+    var options = QuicListenerOptions(tls: pki.serverOptions(["h3"]))
+    options.connection.maxInboundUnidirectionalStreams = 3
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
+    let named = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let more = Oneshot<Bool>()
+    let server = Task.spawn { await inPartsOverHttp3(listener, more) }
+    let wanted = listener.localAddress
+    let connections = directHandler { options in
+        options.tls = pki.clientOptions()
+        options.connectTo = wanted
+    }
+
+    var request = HttpRequest(.get, try Url.parse("https://localhost:\(named.localAddress.port)/"))
+    request.version = .Http3
+    request.versionPolicy = .Exact
+    let timer = HttpRequestTimer()
+    request.timer = timer
+    try await read(try await HttpClient(connections, timeout: none).send(request), more, whole: true)
+    expect(timer.timings.nameResolved == none && timer.timings.connected != none)
+    connections.closeConnections()
+    await server.value
+    listener.close()
+    named.close()
+}

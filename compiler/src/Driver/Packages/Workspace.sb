@@ -136,6 +136,27 @@ final class LocalPackage {
         }
     }
 
+    /// The first file the package is built of that is a link out of it, by
+    /// its path in it; none where each is its own. The paths its manifest
+    /// writes its reader has looked at (ManifestReader.ownPath). For a
+    /// package from git, which keeps links; an archive of the registry has
+    /// none, and those of a package on disk are the user's own.
+    var linkOut: String? {
+        get {
+            var files = librarySources()
+            for bin in bins {
+                files.append(contentsOf: bin.sources)
+            }
+
+            if let script = manifest.build?.script {
+                files.append(BuildScripts.fullPath(script, directory))
+            }
+
+            let own = PathBounds([directory], followsLinks: true)
+            return files.first(where: { !own.holds($0) }).map { Workspace.relativePath($0, directory) }
+        }
+    }
+
     /// A package name as a file name: 'org/name' becomes 'name'.
     static fn binaryName(_ name: String) -> String {
         let parts = name.split(separator: '/')
@@ -213,6 +234,11 @@ final class Workspace {
 
     /// The member the command was run in, if any: what 'build' builds by default.
     let current: LocalPackage?
+
+    /// The member held to its own directory as a dependency is
+    /// (PackageGraph.embedsWithin): one fetched to be installed, which is
+    /// not the user's own, and one to be published.
+    var held: String? = none
 
     /// Of 'current', where it is a member no command can work on.
     let currentProblem: UnusableMember?
@@ -792,6 +818,9 @@ final class Workspace {
                 } else {
                     directory = try Workspace.pathDirectory(pkg, dependency)
                     checkout = from
+                    if let repository = from, !PathBounds([repository.root], followsLinks: true).holds(directory) {
+                        throw Workspace.dependencyError(pkg, dependency, "'\(dependency.path!)' leads out of the repository it came from, \(repository.url)")
+                    }
                 }
 
                 if let known = locals[dependency.name] {
@@ -803,6 +832,10 @@ final class Workspace {
                 }
 
                 let local = try Workspace.dependencyPackage(pkg, dependency, directory)
+                if checkout != none, let link = local.linkOut {
+                    throw .manifest([ManifestError(file: local.manifestPath, line: 0, key: "targets", message: "'\(link)' is a link that leads out of the package: a package is built of its own files (docs/05 §5.2.2)")])
+                }
+
                 if var made = checkout, let fetcher = git {
                     made.directory = directory
                     fetcher.record(local.name, made)

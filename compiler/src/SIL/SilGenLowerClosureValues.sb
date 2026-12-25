@@ -817,8 +817,9 @@ extension FunctionLowering {
                 k += 1
             }
 
-            // One with a 'consuming' parameter is handed what the closure is lent.
-            if !entryType.owned.isEmpty || FunctionType(middle, entryType.result, thrown: entryType.thrown) != thick.signature {
+            // One with a 'consuming' parameter is handed what the closure is
+            // lent, and the main actor's is called there.
+            if !entryType.owned.isEmpty || entryType.isAsync && SilGen.onMainActor(callee) || FunctionType(middle, entryType.result, thrown: entryType.thrown, isAsync: entryType.isAsync) != thick.signature {
                 return callingClosure(reference, callee, receiver)
             }
 
@@ -870,16 +871,22 @@ extension FunctionLowering {
             return callingClosure(reference, reference.function, receiver)
         }
 
+        // An async one of an actor's, or the main actor's, may be awaited
+        // where another task runs: its call there goes to the actor.
+        let ofSuper = receiver is BoundSuperAccess
+        if type.isAsync && !SilGen.isNonisolated(callee) && (SilGen.actorOf(callee) != none || SilGen.onMainActor(callee)) {
+            return callingClosure(reference, reference.function, receiver)
+        }
+
         var rest: SilType[] = []
         for k in 1..<type.parameters.count {
             rest.append(type.parameters[k])
         }
 
-        if FunctionType(rest, type.result, thrown: type.thrown) != thick.signature {
+        if FunctionType(rest, type.result, thrown: type.thrown, isAsync: type.isAsync) != thick.signature {
             return missing(reference, "'\(callee.name)' as a value of type '\(reference.type.toDisplayString())'")
         }
 
-        let ofSuper = receiver is BoundSuperAccess
         let thunk = generator.boundMethodThunk(callee, name, type, ofSuper: ofSuper)
         guard let given = ofSuper ? borrow(receiver) : expression(receiver) else {
             return none
@@ -927,7 +934,10 @@ extension FunctionLowering {
 
         var captures: BoundCapture[] = []
         var through: BoundExpression? = none
-        if let given = receiver {
+        if receiver is BoundSuperAccess {
+            // 'super' is the 'self' the closure captures.
+            through = receiver
+        } else if let given = receiver {
             let held = LocalSymbol("$receiver", symbol, none, false)
             let heldType = given.type
             held.typeResolver = { heldType }
@@ -974,7 +984,7 @@ extension FunctionLowering {
 
     /// A property read through an existential or a getter.
     fn computedProperty(_ access: BoundFieldAccess, _ receiver: BoundExpression) -> SilValue? {
-        if isAnyError(receiver.type) {
+        if isAnyError(receiver.type) && !isMemberOfInstance(receiver, access.field, SilGen.getterSlot(access.field)) {
             return errorCall(receiver, SilGen.getterSlot(access.field), [], access)
         }
 

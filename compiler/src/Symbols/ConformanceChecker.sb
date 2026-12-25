@@ -203,6 +203,16 @@ public struct ConformanceChecker {
             ConformanceChecker.report(diagnostics, .ERR_DeclaredPlainDataIsNot, type, notPlain)
         }
 
+        // CVarArg, likewise: what C's '...' takes is what Sable.Core says (#2137).
+        if type.baseTypes.contains(where: { !$0.isError && Compilation.refinesCVarArg($0) }), !Compilation.isCVarArg(type) {
+            ConformanceChecker.report(
+                diagnostics,
+                .ERR_NotACType,
+                type,
+                "'\(name)' cannot be 'CVarArg': C's '...' takes the integers of up to 64 bits, 'F32', 'F64', 'Bool' and 'RawPtr'; pass what it holds, or a pointer to it"
+            )
+        }
+
         if classBases > 1 {
             ConformanceChecker.report(
                 diagnostics,
@@ -661,6 +671,11 @@ public struct ConformanceChecker {
                     continue
                 }
 
+                if let unseen = ConformanceChecker.findOverridden(type, function, unseenBy: type)?.method {
+                    ConformanceChecker.reportUnseen(type, function, name, unseen, diagnostics)
+                    continue
+                }
+
                 // #466: a call of a generic method is made direct, for the
                 // vtable has no slot for its instances, so none can replace it.
                 if let generic = ConformanceChecker.genericNamesake(type, function) {
@@ -742,6 +757,20 @@ public struct ConformanceChecker {
             )
             ConformanceChecker.reportIsolatedOverride(type, function, overridden, diagnostics)
         }
+    }
+
+    /// An 'override' of a member the class does not see, which it cannot
+    /// replace (#2149).
+    static fn reportUnseen(_ type: NamedTypeSymbol, _ member: Symbol, _ name: String, _ unseen: Symbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        let given = "\(ConformanceChecker.ownerName(unseen)).\((unseen as? FunctionSymbol).map({ ConformanceChecker.memberName($0) }) ?? unseen.name)"
+        let access = unseen.declaredAccessibility == .Private ? "private" : unseen.declaredAccessibility == .Internal ? "internal to its module" : "seen in its package alone"
+        ConformanceChecker.report(
+            diagnostics,
+            .ERR_NotOpen,
+            member,
+            "'\(given)' is \(access), so '\(type.name)' cannot override it; without 'override', '\(type.name).\(name)' is a member of its own",
+            unseen.declaredHere("the member '\(type.name)' does not see")
+        )
     }
 
     /// The main actor's member that overrides one that is not: a call
@@ -987,8 +1016,7 @@ public struct ConformanceChecker {
     /// 'var p', not marked 'override', where a base class has a property 'p'
     /// (#1065): it needs the mark, or, where one of the two is stored and so
     /// takes part in no override, another name. A base's that this class does
-    /// not see takes no name here, unless both are computed, when they would
-    /// have one slot of the vtable, as two methods do.
+    /// not see takes no name here (#2149).
     static fn checkPropertyReplaces(_ type: NamedTypeSymbol, _ property: FieldSymbol, _ takesSlot: Bool, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
         // The storage of a property is the compiler's, named for it.
         if property.backedProperty != none {
@@ -1002,7 +1030,7 @@ public struct ConformanceChecker {
         let slotted = ConformanceChecker.findOverriddenProperty(type, property.name)?.property
         if takesSlot, let replaced = slotted, replaced.isStatic == property.isStatic {
             let dispatched = replaced.isComputed && property.isComputed
-            if !seesIt(replaced) && (!dispatched || property.isStatic) {
+            if !ConformanceChecker.isSeen(replaced, by: type) || !seesIt(replaced) && (!dispatched || property.isStatic) {
                 return
             }
 
@@ -1046,6 +1074,11 @@ public struct ConformanceChecker {
         }
 
         let overridden = found.property
+        if !ConformanceChecker.isSeen(overridden, by: type) {
+            ConformanceChecker.reportUnseen(type, property, property.name, overridden, diagnostics)
+            return
+        }
+
         if overridden.isFinal {
             ConformanceChecker.report(
                 diagnostics,
@@ -1108,9 +1141,9 @@ public struct ConformanceChecker {
     }
 
     /// The nearest base-class property of this name, if any, and the base's
-    /// type arguments as this type sees them. 'dispatched': as in
-    /// 'findOverridden'.
-    static fn findOverriddenProperty(_ type: NamedTypeSymbol, _ name: String, _ outer: TypeSubstitution? = none, dispatched: Bool = true) -> OverriddenProperty? {
+    /// type arguments as this type sees them. 'dispatched' and 'unseenBy':
+    /// as in 'findOverridden', but that a stored one is found seen or not.
+    static fn findOverriddenProperty(_ type: NamedTypeSymbol, _ name: String, _ outer: TypeSubstitution? = none, dispatched: Bool = true, unseenBy subclass: NamedTypeSymbol? = none) -> OverriddenProperty? {
         for baseType in type.baseTypes {
             guard let baseClass = (outer ?? TypeSubstitution.empty).apply(baseType) as? NamedTypeSymbol, baseClass.typeKind == .Class else {
                 continue
@@ -1118,12 +1151,13 @@ public struct ConformanceChecker {
 
             let seen = TypeSubstitution.forType(baseClass)
             for member in baseClass.members(named: name) {
-                if let found = member as? FieldSymbol, ConformanceChecker.mayTakeSlot(found) == dispatched {
+                if let found = member as? FieldSymbol, ConformanceChecker.mayTakeSlot(found) == dispatched,
+                    subclass.map({ found.isComputed && !found.isStatic && !ConformanceChecker.isSeen(found, by: $0) }) ?? true {
                     return OverriddenProperty(property: found, seen: seen)
                 }
             }
 
-            if let inherited = ConformanceChecker.findOverriddenProperty(baseClass.originalDefinition, name, seen, dispatched: dispatched) {
+            if let inherited = ConformanceChecker.findOverriddenProperty(baseClass.originalDefinition, name, seen, dispatched: dispatched, unseenBy: subclass) {
                 return inherited
             }
         }
@@ -1151,6 +1185,68 @@ public struct ConformanceChecker {
         return root
     }
 
+    /// Whether a member of a base class is seen where a subclass is
+    /// declared: a private one only inside the class that has it, an internal
+    /// one in its module, and a 'package' one in its package.
+    static fn isSeen(_ member: Symbol, by subclass: NamedTypeSymbol) -> Bool {
+        let access = member.declaredAccessibility
+        if access == .Public {
+            return true
+        }
+
+        if access == .Private {
+            var owner = member.containingSymbol
+            if let ext = owner as? ExtensionSymbol {
+                owner = ext.extendedType
+            }
+
+            var here: Symbol? = subclass
+            while let at = here {
+                if at === owner || ((at as? ExtensionSymbol).map({ $0.extendedType === owner }) ?? false) {
+                    return true
+                }
+
+                here = at.containingSymbol
+            }
+
+            return false
+        }
+
+        guard let home = Visibility.moduleOf(member), let own = Visibility.moduleOf(subclass) else {
+            return true
+        }
+
+        return ModuleSymbol.areOne(home, own) || access != .Internal && Visibility.sees(subclass.file, member, access, of: home)
+    }
+
+    /// Whether a member of a class has the name, and what it takes, of one of
+    /// a base class's that it does not see: the two are different members, so
+    /// this one takes a slot of its own in the vtable, and so does what
+    /// overrides it (#2149). Asked of one that overrides nothing itself.
+    public static fn hidesUnseen(_ member: Symbol) -> Bool {
+        let container = member.containingSymbol
+        guard let type = (container as? ExtensionSymbol)?.extendedType ?? container as? NamedTypeSymbol, type.typeKind == .Class else {
+            return false
+        }
+
+        if let function = member as? FunctionSymbol {
+            return ConformanceChecker.findOverridden(type, function, unseenBy: type) != none
+        }
+
+        return ConformanceChecker.findOverriddenProperty(type, member.name, unseenBy: type) != none
+    }
+
+    /// 'rootOverridden' of a property: the one that gives its accessors'
+    /// slots their names; itself for one that overrides nothing.
+    public static fn rootProperty(_ property: FieldSymbol) -> FieldSymbol {
+        var root = property
+        while root.isOverride, let type = root.containingSymbol as? NamedTypeSymbol, let next = ConformanceChecker.findOverriddenProperty(type, root.name)?.property {
+            root = next
+        }
+
+        return root
+    }
+
     /// The member of a base class a class's own is marked to override: the
     /// nearest, which may override another itself.
     public static fn overridden(_ type: NamedTypeSymbol, _ member: Symbol) -> Symbol? {
@@ -1173,8 +1269,9 @@ public struct ConformanceChecker {
     /// base's type parameters are where this type inherits it: 'class Ints:
     /// Box<Int>' sees 'Box.get() -> T' as returning Int. One that may take a
     /// slot, or, not 'dispatched', one that takes none and so is replaced by
-    /// nothing.
-    static fn findOverridden(_ type: NamedTypeSymbol, _ function: FunctionSymbol, _ outer: TypeSubstitution? = none, dispatched: Bool = true) -> Overridden? {
+    /// nothing. One the class does not see it does not replace, whatever its
+    /// name (#2149): with 'unseenBy', the class, that one alone is found.
+    static fn findOverridden(_ type: NamedTypeSymbol, _ function: FunctionSymbol, _ outer: TypeSubstitution? = none, dispatched: Bool = true, unseenBy subclass: NamedTypeSymbol? = none, seenBy viewer: NamedTypeSymbol? = none) -> Overridden? {
         for baseType in type.baseTypes {
             guard let baseClass = (outer ?? TypeSubstitution.empty).apply(baseType) as? NamedTypeSymbol, baseClass.typeKind == .Class else {
                 continue
@@ -1183,7 +1280,8 @@ public struct ConformanceChecker {
             let seen = TypeSubstitution.forType(baseClass)
 
             for candidate in baseClass.members(named: function.name) {
-                guard let other = candidate as? FunctionSymbol, ConformanceChecker.mayTakeSlot(other) == dispatched, ConformanceChecker.sameExplicit(other, function, seen: seen) else {
+                guard let other = candidate as? FunctionSymbol, ConformanceChecker.mayTakeSlot(other) == dispatched, ConformanceChecker.sameExplicit(other, function, seen: seen),
+                    ConformanceChecker.isSeen(other, by: subclass ?? viewer ?? type) == (subclass == none) else {
                     continue
                 }
 
@@ -1212,7 +1310,7 @@ public struct ConformanceChecker {
                 }
             }
 
-            if let inherited = ConformanceChecker.findOverridden(baseClass.originalDefinition, function, seen, dispatched: dispatched) {
+            if let inherited = ConformanceChecker.findOverridden(baseClass.originalDefinition, function, seen, dispatched: dispatched, unseenBy: subclass, seenBy: viewer ?? type) {
                 return inherited
             }
         }

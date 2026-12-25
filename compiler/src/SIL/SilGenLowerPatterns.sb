@@ -453,6 +453,20 @@ extension FunctionLowering {
                 return
             }
 
+            // 'let n as Int?' of a 'T' this instance makes an 'Int?': itself (#2180).
+            if sub(test.inputType) is OptionalTypeSymbol && !isOpaqueHere(test.inputType) && sub(test.inputType).equals(sub(test.testedType)) {
+                if let local = test.local {
+                    if patternBinding == .Binds {
+                        bindLocal(local, value.type.isTrivial ? value : emit(CopyValueInst(value)), test.syntax)
+                    } else if patternBinding == .Lends {
+                        chainedLent[local] = value
+                    }
+                }
+
+                branch(matched)
+                return
+            }
+
             // A union asked of a value that is none: whether it is one of
             // its types (#983).
             if asksUnion(test.inputType, test.testedType) || asksOptional(test.inputType, test.testedType) {
@@ -608,13 +622,12 @@ extension FunctionLowering {
             }
 
             // ... and on a type parameter's value only its metadata knows:
-            // matched where 'value as? T' gives some, what an optional holds
-            // asked at any depth, none not; the binding what it gives.
-            if isOpaqueHere(test.inputType), !(sub(test.testedType) is OptionalTypeSymbol), let opaque = value.type as? OpaqueType, let metadata = metadataOf(sub(test.inputType)) {
+            // matched where 'value as? T' gives some; the binding what it gives.
+            if isOpaqueHere(test.inputType), let opaque = value.type as? OpaqueType, let metadata = metadataOf(sub(test.inputType)) {
                 generator.erasesAny()
                 let buffer = emit(BuiltinInst("opaque_alloc", .address(opaque), [metadata]))
                 _ = emit(StoreInst(emit(CopyValueInst(value)), buffer, .Init))
-                guard let found = unwrapped(castTarget(test.testedType), test.syntax, buffer, metadata) else {
+                guard let found = opaqueAsked(castTarget(test.testedType), test.syntax, buffer, metadata) else {
                     fail(node.syntax, "the pattern '\(FunctionLowering.describe(node.syntax))'")
                     return
                 }
@@ -689,15 +702,16 @@ extension FunctionLowering {
     }
 
     /// Whether a value of the known type is one of the type asked for is
-    /// known now: a type its values alone tell, or asked for one; or an
-    /// object whose class conforms to the existential asked for.
+    /// known now: a type its values alone tell, or asked for one; an array,
+    /// a tuple, a closure or a type asked for, which no object is (#2179); or
+    /// an object whose class conforms to the existential asked for.
     fn isSettledHere(_ known: TypeSymbol, _ asked: TypeSymbol) -> Bool {
         guard known is NamedTypeSymbol && StructuralUnionTypeSymbol.of(known) == none && !(asked is OptionalTypeSymbol) && StructuralUnionTypeSymbol.of(asked) == none
             && !isOpaqueHere(asked) else {
             return false
         }
 
-        if FunctionLowering.isPlain(known) || FunctionLowering.isPlain(asked) {
+        if FunctionLowering.isPlain(known) || FunctionLowering.isPlain(asked) || FunctionLowering.isOwnTypeAlone(asked) || asked is MetatypeTypeSymbol {
             return true
         }
 

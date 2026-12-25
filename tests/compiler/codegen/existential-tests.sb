@@ -4654,3 +4654,458 @@ fn main() {
     let forwards: any P = Forwards(to: G(items: ["a", "b", "c"]))
     deep(forwards, 0)
 }
+//=== an-extension-method-chosen-among-the-conforming-types-lets-all-go-where-it-throws
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// (#2187) A throwing method of a protocol's extension, chosen among the types
+// that conform, ends the copy of its value and its arguments when it throws,
+// or when a later argument does.
+module Test
+
+struct Bad: Error { let why: String }
+
+struct Rules<T> {
+    var made: Int = 0
+    mutating fn add(_ f: (T) -> Int, _ v: T) { made += f(v) }
+}
+
+protocol Ruled { static fn rules(_ r: inout Rules<Self>, _ v: Self) }
+
+extension Ruled {
+    fn check(_ s: String, _ n: Int) throws -> String {
+        var r = Rules<Self>()
+        Self.rules(&r, self)
+        if r.made > n { throw Bad(why: s + "!") }
+        return "\(r.made) \(s)"
+    }
+}
+
+final class A: Ruled {
+    let t: String
+    init(_ t: String) { self.t = t }
+
+    static fn rules(_ r: inout Rules<A>, _ v: A) {
+        r.add({ $0.t.count }, v)
+    }
+}
+
+struct B: Ruled {
+    let t: String
+
+    static fn rules(_ r: inout Rules<B>, _ v: B) {
+        r.add({ $0.t.count * 2 }, v)
+    }
+}
+
+// Reached through a protocol that refines a generic one.
+protocol Holds<V> { fn held() -> V }
+
+extension Holds {
+    fn twice(_ s: String) throws -> String {
+        var r = Rules<Self>()
+        r.add({ _ in 1 }, self)
+        if s.isEmpty { throw Bad(why: "empty") }
+        return "\(held()) \(s) \(r.made)"
+    }
+}
+
+protocol HoldsInt: Holds<Int> { }
+
+struct C: HoldsInt {
+    let t: String
+    fn held() -> Int => t.count
+}
+
+fn number(_ n: Int) throws -> Int {
+    if n < 0 { throw Bad(why: "below \(n)") }
+    return n
+}
+
+fn main() {
+    let all: (any Ruled)[] = [A("ab" + "c"), B(t: "de" + "f")]
+    for i in 0..<3 {
+        for e in all {
+            do {
+                print(try e.check("f\(i)", try number(i * 4 - 1)))
+            } catch let bad as Bad {
+                print("bad \(bad.why)")
+            } catch {
+                print("other")
+            }
+
+            print((try? e.check("g\(i)", i * 4)) ?? "none")
+        }
+    }
+
+    let c: any HoldsInt = C(t: "x" + "y")
+    for s in ["one", ""] {
+        do {
+            print(try c.twice(s + ""))
+        } catch {
+            print("caught")
+        }
+    }
+}
+//=== an-extension-method-chosen-among-the-conforming-types-lets-all-go-where-it-throws-optimised
+//@ source: an-extension-method-chosen-among-the-conforming-types-lets-all-go-where-it-throws
+//@ run: run -O2
+//@ agree:
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-generic-requirement-calls-the-default-another-types-protocol-extension-has
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// (#4538) A generic method that meets a requirement calls another type's
+// default of a protocol's extension: compiled once, for a call through an
+// existential, its Self that type.
+module Test
+
+protocol Files {
+    fn read(_ p: some Equatable) -> Int
+    fn both(_ p: some Equatable) -> Int
+    fn third<T: Equatable>(_ p: T, _ s: String) -> String
+}
+
+extension Files {
+    fn both(_ p: some Equatable) -> Int => read(p) + 1
+    fn third<T: Equatable>(_ p: T, _ s: String) -> String => "\(s) \(both(p)) \(p == p)"
+}
+
+struct Memory: Files {
+    let at: String
+    fn read(_ p: some Equatable) -> Int => at.count
+}
+
+final class Disk: Files {
+    let at: String
+    init(_ at: String) { self.at = at }
+    fn read(_ p: some Equatable) -> Int => at.count * 10
+}
+
+struct Wrapper: Files {
+    let files: Memory
+    let disk: Disk
+    fn read(_ p: some Equatable) -> Int => files.read(p)
+    fn both(_ p: some Equatable) -> Int => files.both(p) + disk.both(p)
+    fn third<T: Equatable>(_ p: T, _ s: String) -> String => files.third(p, s) + disk.third([p], s)
+}
+
+fn main() {
+    let f: any Files = Wrapper(files: Memory(at: "m" + "n"), disk: Disk("d"))
+    print(f.both(3))
+    print(f.both("a" + "b"))
+    print(f.third("a" + "b", "s"))
+    let one: any Files = Memory(at: "abc")
+    print("\(one.both(1)) \(one.third(2, "t"))")
+}
+//=== a-generic-requirement-calls-the-default-another-types-protocol-extension-has-optimised
+//@ source: a-generic-requirement-calls-the-default-another-types-protocol-extension-has
+//@ run: run -O2
+//@ agree:
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-requirement-that-rethrows-its-closures-error-is-called-through-an-existential
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// (#4077) A 'rethrows(E)' requirement, and a 'rethrows' one generic over
+// parameters of its own, called through an existential.
+module Test
+
+struct Low: Error { let s: String }
+
+struct Other: Error { }
+
+protocol P {
+    fn only<E: Error>(_ f: (Int) throws(E) -> Void) rethrows(E)
+    fn mapped<U>(_ f: (Int) throws -> U) rethrows -> U[]
+    fn made<U, E: Error>(_ s: String, _ f: (String) throws(E) -> U) rethrows(E) -> U
+}
+
+struct Q: P {
+    let n: Int
+
+    fn only<E: Error>(_ f: (Int) throws(E) -> Void) rethrows(E) {
+        for i in 0..<n {
+            try f(i)
+        }
+    }
+
+    fn mapped<U>(_ f: (Int) throws -> U) rethrows -> U[] {
+        var all: U[] = []
+        for i in 0..<n {
+            all.append(try f(i))
+        }
+
+        return all
+    }
+
+    fn made<U, E: Error>(_ s: String, _ f: (String) throws(E) -> U) rethrows(E) -> U => try f(s + "!")
+}
+
+final class R: P {
+    fn only<E: Error>(_ f: (Int) throws(E) -> Void) rethrows(E) { try f(-1) }
+    fn mapped<U>(_ f: (Int) throws -> U) rethrows -> U[] => [try f(-1)]
+    fn made<U, E: Error>(_ s: String, _ f: (String) throws(E) -> U) rethrows(E) -> U => try f(s)
+}
+
+fn low(_ i: Int) throws(Low) {
+    if i == 1 { throw Low(s: "low \(i)") }
+}
+
+fn once<T: P>(_ p: T) -> String {
+    do {
+        try p.only(low)
+    } catch {
+        return error.s
+    }
+
+    return "fine"
+}
+
+fn main() {
+    let all: (any P)[] = [Q(n: 2), R()]
+    for p in all {
+        p.only({ print($0) })
+        do {
+            try p.only(low)
+            print("fine")
+        } catch {
+            print(error.s)
+        }
+
+        print(p.mapped({ "\($0)" }))
+        do {
+            print(try p.mapped({ i in
+                if i > 0 { throw Other() }
+                return i
+            }))
+        } catch {
+            print("other")
+        }
+
+        print(p.made("a" + "b", { $0.count }))
+        do {
+            print(try p.made("a" + "b", { (s: String) throws(Low) -> String in
+                if s.count > 2 { throw Low(s: s) }
+                return s + s
+            }))
+        } catch {
+            print("low \(error.s)")
+        }
+    }
+
+    print("\(once(Q(n: 2))) \(once(R()))")
+}
+//=== a-requirement-that-rethrows-its-closures-error-is-called-through-an-existential-optimised
+//@ source: a-requirement-that-rethrows-its-closures-error-is-called-through-an-existential
+//@ run: run -O2
+//@ agree:
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-generic-requirement-asks-its-value-for-an-array-an-optional-a-tuple-a-closure-or-a-union
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// (#2207) A generic method that meets a requirement asks its value for an
+// array, a slice, an optional, a tuple, a union or a closure: compiled once
+// for a call through an existential, it answers as the copy made for the type.
+module Test
+
+protocol Named { var name: String { get } }
+
+class Plain {
+    let id: Int
+    init(_ id: Int) { self.id = id }
+}
+
+struct S: Named { let name: String }
+
+protocol Sink {
+    fn casts<T>(_ value: T) -> String
+    fn tests<T>(_ value: T) -> String
+    fn matches<T>(_ value: T) -> String
+    fn forces<T>(_ value: T) -> String
+}
+
+struct Asking: Sink {
+    fn casts<T>(_ value: T) -> String {
+        var all = ""
+        if let r = value as? Int[] { all += "Int[] \(r.count) " }
+        if let r = value as? Int[:] { all += "Int[:] \(r.count) " }
+        if let r = value as? Int[2] { all += "Int[2] \(r[1]) " }
+        if let r = value as? Int[..4] { all += "Int[..4] \(r.count) " }
+        if let r = value as? Int? { all += "Int? \(r ?? -1) " }
+        if let r = value as? String[]? { all += "String[]? \(r?.count ?? -1) " }
+        if let r = value as? (any Named)? { all += "Named? \(r?.name ?? "-") " }
+        if let r = value as? (Int, String) { all += "(Int, String) \(r.1) " }
+        if let r = value as? (Int | String) { all += "Int | String \(r is Int) " }
+        if let r = value as? (Int | String)? { all += "(Int | String)? \(r == none) " }
+        if let r = value as? (() -> Int) { all += "() -> Int \(r()) " }
+        return all
+    }
+
+    fn tests<T>(_ value: T) -> String =>
+        "\(value is Int[]) \(value is Int[:]) \(value is Int[2]) \(value is Int[..4]) \(value is Int?) \(value is String[]?) \(value is (any Named)?) \(value is (Int, String)) \(value is (Int | String)) \(value is (Int | String)?) \(value is (() -> Int))"
+
+    fn matches<T>(_ value: T) -> String => match value {
+        case let r as Int[]          => "Int[] \(r.count)"
+        case let r as Int[:]         => "Int[:] \(r.count)"
+        case let r as Int[2]         => "Int[2] \(r[0])"
+        case let r as Int[..4]       => "Int[..4] \(r.count)"
+        case let r as (Int, String)  => "(Int, String) \(r.1)"
+        case let r as (() -> Int)    => "() -> Int \(r())"
+        case let r as (Int | String) => "Int | String \(r is Int)"
+        case let r as (any Named)?   => "Named? \(r?.name ?? "-")"
+        case is String[]?            => "String[]?"
+        default                      => "other"
+    }
+
+    fn forces<T>(_ value: T) -> String {
+        let isArray = value is Int[]
+        let isSlice = value is Int[:]
+        let isPair = value is (Int, String)
+        let isUnion = value is (Int | String)
+        let isNamed = value is (any Named)?
+        let isClosure = value is (() -> Int)
+        if isArray { return "\((value as! Int[]).count)" }
+        if isSlice { return "\((value as! Int[:]).count)" }
+        if isPair { return (value as! (Int, String)).1 }
+        if isUnion { return (value as! (Int | String)) is Int ? "Int" : "String" }
+        if isNamed { return (value as! (any Named)?)?.name ?? "-" }
+        if isClosure { return "\((value as! (() -> Int))())" }
+        return "other"
+    }
+}
+
+fn both<T>(_ value: T) {
+    let known = Asking()
+    let sink: any Sink = known
+    let a = "\(known.casts(value))| \(known.tests(value)) | \(known.matches(value)) | \(known.forces(value))"
+    let b = "\(sink.casts(value))| \(sink.tests(value)) | \(sink.matches(value)) | \(sink.forces(value))"
+    print(a)
+    print(a == b ? "same" : b)
+}
+
+fn main() {
+    let ints = [1, 2, 3]
+    let word = "w" + "x"
+    both(ints)
+    both(ints[1...])
+    both([4, 5] as Int[2])
+    both([6] as Int[..4])
+    both(5)
+    both(word)
+    both(5 as Int?)
+    both(none as Int?)
+    both(none as Plain?)
+    both(ints as Int[]?)
+    both([word] as String[]?)
+    both((1, word))
+    both((1, word) as (Int, String)?)
+    both(word as (Int | String))
+    both({ () -> Int in ints.count })
+    both(S(name: word))
+    both(S(name: word) as S?)
+    both(S(name: word) as any Any)
+    both(Plain(1))
+    both(Plain(1) as Plain?)
+    both(5 as Int??)
+}
+//=== a-generic-requirement-asks-its-value-for-an-array-an-optional-a-tuple-a-closure-or-a-union-optimised
+//@ source: a-generic-requirement-asks-its-value-for-an-array-an-optional-a-tuple-a-closure-or-a-union
+//@ run: run -O2
+//@ agree:
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-property-an-extension-adds-is-set-through-an-existential
+//@ run: run -O0
+//@ agree: interpret
+// #4697: by the setter compiled once, given the value in its box, as a
+// mutating method an extension adds is.
+module Test
+protocol Q {
+    var n: Int { get set }
+    var asked: Int { get }
+}
+extension Q {
+    var twice: Int { get => n * 2  set { n = newValue / 2 } }
+    var named: String { get => "n\(n)"  set { n = newValue.count } }
+    subscript(_ i: Int) -> Int { get => n + i  set { n = newValue - i } }
+    subscript(at name: String) -> Int[] { get => [n, name.count]  set { n = newValue.count } }
+}
+struct S: Q {
+    var n: Int
+    var asked: Int => 1
+}
+struct Large: Q {
+    var name: String = "large"
+    var n: Int = 1
+    var more: Int[] = [1, 2, 3]
+    var asked: Int => 2
+}
+final class C: Q {
+    var n: Int
+    var asked: Int => 3
+    init(_ n: Int) { self.n = n }
+}
+struct Holder { var q: any Q = Large()
+    var maybe: (any Q)? = none }
+
+protocol Counted<Item> { var count: Int { get set } }
+extension Counted { var half: Int { get => count / 2  set { count = newValue * 2 } } }
+struct Ints: Counted<Int> { var count: Int }
+
+let level: Atomic<Int> = Atomic(0)
+extension Error {
+    var severity: Int { get => level.load()  set { level.store(newValue) } }
+}
+struct Bad: Error { let why: String
+    init(_ why: String) { self.why = why } }
+
+fn bump(_ n: inout Int) { n += 100 }
+fn said(_ n: Int) -> Int { print("evaluated \(n)"); return n }
+
+fn main() {
+    for made in [S(n: 3), Large(), C(5)] as (any Q)[] {
+        var q = made
+        let before = q
+        q.twice = said(8)
+        print(q.n)
+        q.twice += 2
+        print(q.n)
+        q[1] = 10
+        q[1] += 10
+        print("\(q.n) \(q[1])")
+        q.named = "four"
+        q.named += "more"
+        print("\(q.n) \(q.named)")
+        q[at: "x"].append(3)
+        print(q.n)
+        bump(&q.twice)
+        print("\(q.n) \(before.n)")
+    }
+
+    var h = Holder()
+    h.q.twice = 20
+    h.q.twice -= 4
+    h.maybe?.twice = said(1)
+    h.maybe = S(n: 1)
+    h.maybe?.twice = 6
+    h.maybe!.twice += 6
+    print("\(h.q.n) \(h.maybe!.n)")
+    var all: (any Q)[] = [S(n: 1), C(2)]
+    all[0].twice = 14
+    all[1].twice += 14
+    print("\(all[0].n) \(all[1].n)")
+    var counted: any Counted<Int> = Ints(count: 4)
+    counted.half = 9
+    counted.half += 1
+    print(counted.count)
+    var e: any Error = Bad("first")
+    e.severity = 3
+    e.severity += 2
+    print(e.severity)
+}
+//=== a-property-an-extension-adds-is-set-through-an-existential-optimised
+//@ run: run -O2
+//@ agree:
+//@ source: a-property-an-extension-adds-is-set-through-an-existential

@@ -4,6 +4,7 @@ import Sable.Concurrency
 import Sable.IO
 import Sable.Net
 import Sable.Net.Http
+import Sable.Security
 import Sable.Serialize
 import Sable.Validation
 import Sable.Web
@@ -61,6 +62,25 @@ final class OrderStore {
 
     fn all() -> Order[] {
         return orders.withLock { $0 }
+    }
+}
+
+/// Who is calling, by the key they send: an application has its keys in a
+/// store, or a scheme of the library's (`JwtBearerScheme`, `CookieScheme`).
+@immutable
+final class KeyScheme: AuthenticationScheme {
+    var name: String => "Key"
+
+    async fn authenticate(_ context: RequestContext) throws -> AuthenticateResult {
+        return match context.header("X-Api-Key") {
+            case "bo's key"  => .Success(principal: .authenticated("bo", roles: ["clerk"], scheme: name), properties: AuthenticationProperties())
+            case "ada's key" => .Success(principal: .authenticated("ada", scheme: name), properties: AuthenticationProperties())
+            default          => .NoResult
+        }
+    }
+
+    async fn challenge(_ context: RequestContext, _ properties: AuthenticationProperties) throws -> HttpResponse {
+        return try ProblemDetails.of(.unauthorized).response(in: context)
     }
 }
 
@@ -124,14 +144,14 @@ final class OrdersV2Controller {
 }
 
 /// The client's side: a request and what came back.
-fn ask(_ client: HttpClient, _ method: HttpMethod, _ url: String, _ json: String? = none, role: String = "") async throws -> String {
+fn ask(_ client: HttpClient, _ method: HttpMethod, _ url: String, _ json: String? = none, key: String = "") async throws -> String {
     var request = HttpRequest(method, try Url.parse(url))
     if let text = json {
         request.body = HttpBody(text: text, contentType: "application/json")
     }
 
-    if !role.isEmpty {
-        request.headers.add("X-Role", role)
+    if !key.isEmpty {
+        request.headers.add("X-Api-Key", key)
     }
 
     let response = try await client.send(request)
@@ -146,8 +166,11 @@ fn main() async throws {
     let wanted = Environment.arguments().first
     builder.server.endpoints = [ServerEndpoint(wanted == none ? SocketAddress(.v4Loopback, port: 0) : try SocketAddress.parse(wanted!))]
     let app = try await builder.build()
+    var policies = AuthorizationOptions()
+    policies.addPolicy("orders:write", .role("clerk"))
+    app.use(AuthenticationMiddleware(Authentication([KeyScheme()])))
+    app.use(AuthorizationMiddleware(policies))
     var options = ControllerOptions()
-    options.policies.add("orders:write") { context in context.header("X-Role") == "clerk" }
     options.versioning.defaultVersion = ApiVersion(1)
     try app.mapControllers(options)
     if wanted != none {
@@ -162,10 +185,11 @@ fn main() async throws {
     connectionOptions.useEnvironmentProxy = false
     let connections = HttpClientHandler(options: connectionOptions)
     let client = HttpClient(connections)
-    print(try await ask(client, .post, base, "{\"item\":\"tea\",\"quantity\":3}", role: "clerk"))
-    print(try await ask(client, .post, base, "{\"item\":\"jam\",\"quantity\":2}", role: "clerk"))
-    print(try await ask(client, .post, base, "{\"item\":\"\",\"quantity\":0}", role: "clerk"))
+    print(try await ask(client, .post, base, "{\"item\":\"tea\",\"quantity\":3}", key: "bo's key"))
+    print(try await ask(client, .post, base, "{\"item\":\"jam\",\"quantity\":2}", key: "bo's key"))
+    print(try await ask(client, .post, base, "{\"item\":\"\",\"quantity\":0}", key: "bo's key"))
     print(try await ask(client, .post, base, "{\"item\":\"cake\",\"quantity\":1}"))
+    print(try await ask(client, .post, base, "{\"item\":\"cake\",\"quantity\":1}", key: "ada's key"))
     print(try await ask(client, .get, base + "/1"))
     print(try await ask(client, .get, base + "/7"))
     print(try await ask(client, .get, base))

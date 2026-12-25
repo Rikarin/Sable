@@ -185,11 +185,13 @@ fn aLiteralResultElementIsAStylesheet() throws {
 @test
 fn parametersMessagesAndTheResultTree() throws {
     let transform = try XslTransform(try! Xml.parse(sheet("<xsl:param name='p' select='1'/><xsl:template match='/'><xsl:message>m<xsl:value-of select='$p'/></xsl:message>t<e/></xsl:template>")))
-    let tree = try transform.transformToDocument(try! Xml.parse("<doc/>"), parameters: ["p": .Number(2)])
-    expect(transform.messages == ["m2"])
+    var said: String[] = []
+    let tree = try transform.transformToDocument(try! Xml.parse("<doc/>"), parameters: ["p": .Number(2)], message: { (text) in said.append(text) })
+    expect(said == ["m2"])
     expect(tree.children.count == 2)
     expect(try transform.transform(try! Xml.parse("<doc/>")) == "t<e/>")
-    expect(transform.messages == ["m1"])
+    expect(try transform.transform(try! Xml.parse("<doc/>"), message: { (text) in said.append(text) }) == "t<e/>")
+    expect(said == ["m2", "m1"])
 }
 
 @test
@@ -317,4 +319,233 @@ fn aModuleIsReadFromItsFileUrlOrItsPath() throws {
     // An encoded separator is in a name, and no file has it there.
     let climbing = try! Xml.parse(xslOpen + "<xsl:import href='x/..%2F50%25%20%C3%BC.xsl'/></xsl:stylesheet>")
     expectThrows { _ = try XslTransform(climbing, uri: base, resolver: XslTransform.files) }
+}
+
+// ---- Keys, formats, names, numbers and trees (#3659 to #3668) -----------------------
+
+// The transformation at "sheet.xsl" of a document at "src.xml".
+fn runAt(_ body: String, _ source: String, resolver: ((String) -> XmlDocument?)? = none) throws(XsltError) -> String {
+    return try XslTransform(try! Xml.parse(sheet(body)), uri: "sheet.xsl", resolver: resolver).transform(try! Xml.parse(source), uri: "src.xml")
+}
+
+@test(arguments: [
+    ("<xsl:key name='k' match='a' use=\"key('k', 1)\"/>", "key k"),
+    ("<xsl:key name='k' match=\"key('k', '1')\" use='.'/>", "key k"),
+    ("<xsl:key name='k' match='a' use=\"key('l', 1)\"/><xsl:key name='l' match='a' use=\"key('k', 1)\"/>", "key k"),
+    ("<xsl:key name='k' match='a' use='$v'/><xsl:variable name='v' select=\"key('k', 1)\"/>", "variable $v"),
+    // In a tree of its own each time.
+    ("<xsl:key name='k' match='a|text()' use=\"x:node-set('b')/text()[key('k', 1)]\" xmlns:x='http://exslt.org/common'/>", "key k"),
+])
+fn aKeyDefinedByItselfIsAnError(_ keys: String, _ name: String) {
+    let error = expectThrows(XsltError.self) { _ = try run(sheet(keys + "<xsl:template match='/'><xsl:value-of select=\"key('k', 1)\"/></xsl:template>"), "<a/>") }
+    expect(error?.reason.hasSuffix(": the \(name) is defined by itself") == true, "\(error?.reason ?? "")")
+}
+
+@test
+fn aKeyMayUseAnother() throws {
+    let keys = "<xsl:key name='k' match='a' use=\"key('l', @r)\"/><xsl:key name='l' match='b' use='@id'/>"
+    expect(try run(sheet(keys + "<xsl:template match='/'><xsl:value-of select=\"key('k', 'x')/@n\"/>,<xsl:value-of select=\"key('k', 'y')/@n\"/></xsl:template>"), "<d><a n='1' r='2'/><a n='2' r='1'/><b id='1'>x</b><b id='2'>y</b></d>") == "2,1")
+}
+
+@test
+fn keysThatUseEachOtherTooDeepAreAnError() {
+    var body = "<xsl:key name='k5000' match='a' use='1'/><xsl:template match='/'><xsl:value-of select=\"key('k0', 1)\"/></xsl:template>"
+    for i in 0..<5000 {
+        body += "<xsl:key name='k\(i)' match='a' use=\"key('k\(i + 1)', 1)\"/>"
+    }
+
+    let error = expectThrows(XsltError.self) { _ = try run(sheet(body), "<a/>") }
+    expect(error?.reason.hasSuffix(": the key k250: keys nested too deep") == true)
+}
+
+@test(arguments: ["decimal-separator", "grouping-separator", "minus-sign", "percent", "per-mille", "zero-digit", "digit", "pattern-separator"])
+fn aDecimalFormatsCharacterIsOne(_ name: String) throws {
+    for value in ["", "00"] {
+        expectThrows(XsltError("xsl:decimal-format: the \(name) '\(value)' is not one character")) {
+            _ = try XslTransform(try! Xml.parse(sheet("<xsl:decimal-format \(name)='\(value)'/>")))
+        }
+    }
+
+    // One of several bytes.
+    let one = name == "zero-digit" ? "\u{660}" : "\u{2192}"
+    expect(try run(sheet("<xsl:decimal-format \(name)='\(one)'/><xsl:template match='/'>x</xsl:template>"), "<a/>") == "x")
+}
+
+@test(arguments: ["1", "a", "\u{10FFFF}", "\u{661}", "\u{2070}", "\u{1D7CF}"])
+fn aZeroDigitIsADigitOfValueZero(_ value: String) {
+    expectThrows(XsltError("xsl:decimal-format: the zero-digit '\(value)' is no digit zero")) {
+        _ = try XslTransform(try! Xml.parse(sheet("<xsl:decimal-format zero-digit='\(value)'/>")))
+    }
+}
+
+@test(arguments: [("\u{660}", "\u{661}\u{662}"), ("\u{1D7D8}", "\u{1D7D9}\u{1D7DA}")])
+fn aZeroDigitGivesTheDigitsOfItsScript(_ zero: String, _ twelve: String) throws {
+    expect(try run(sheet("<xsl:decimal-format zero-digit='\(zero)'/><xsl:template match='/'><xsl:value-of select=\"format-number(12, '#')\"/></xsl:template>"), "<a/>") == twelve)
+}
+
+@test(arguments: [
+    ("<a xml:lang='en'/>", "<a xml:lang=\"en\"/>"),
+    ("<a><xsl:attribute name='xml:foo' namespace='urn:x'>1</xsl:attribute></a>", "<a xmlns:ns0=\"urn:x\" ns0:foo=\"1\"/>"),
+    ("<xsl:element name='xml:foo' namespace='urn:x'/>", "<ns0:foo xmlns:ns0=\"urn:x\"/>"),
+    ("<xsl:element name='xmlns:foo' namespace='urn:x'/>", "<ns0:foo xmlns:ns0=\"urn:x\"/>"),
+    ("<a><xsl:attribute name='lang' namespace='http://www.w3.org/XML/1998/namespace'>en</xsl:attribute></a>", "<a xml:lang=\"en\"/>"),
+    ("<xsl:element name='q:a' namespace='http://www.w3.org/XML/1998/namespace'/>", "<xml:a/>"),
+    ("<xsl:element name='xml:foo' namespace='urn:x'><xsl:attribute name='xml:b' namespace='urn:y'>1</xsl:attribute><xsl:attribute name='xml:c'>2</xsl:attribute></xsl:element>", "<ns0:foo xmlns:ns0=\"urn:x\" xmlns:ns1=\"urn:y\" ns1:b=\"1\" xml:c=\"2\"/>"),
+    ("<xsl:element name='xml:foo' namespace=''/>", "<foo/>"),
+    ("<a><xsl:copy-of select=\"document('')/*/namespace::*[name() = 'xml']\"/></a>", "<a/>"),
+    // No QName: the content alone, and no attribute.
+    ("<a><xsl:element name='a:' namespace='urn:x'>t</xsl:element><xsl:element name='a:1' namespace='urn:x'/><xsl:element name='a:b:c' namespace='urn:x'/></a>", "<a>t</a>"),
+    ("<a><xsl:attribute name='a:' namespace='urn:x'/><xsl:attribute name='a:1' namespace='urn:x'/><xsl:attribute name='a:b:c' namespace='urn:x'/></a>", "<a/>"),
+])
+fn thePrefixesXmlAndXmlnsAreNotDeclared(_ body: String, _ wanted: String) throws {
+    let transform = try XslTransform(try! Xml.parse(sheet("<xsl:template match='/'>" + body + "</xsl:template>")))
+    let source = try! Xml.parse("<d/>")
+    let text = try transform.transform(source)
+    assertEqual(text, wanted)
+
+    // What is read back has the names and namespaces of the tree.
+    let tree = try transform.transformToDocument(source).children[0].element!
+    let read = try Xml.parse(text).root
+    expect(read.localName == tree.localName && read.namespace == tree.namespace)
+    var names: String[] = []
+    for each in tree.attributes {
+        if !each.isNamespaceDeclaration {
+            names.append("{\(each.namespace)}\(each.localName)=\(each.value)")
+        }
+    }
+
+    var back: String[] = []
+    for each in read.attributes {
+        if !each.isNamespaceDeclaration {
+            back.append("{\(each.namespace)}\(each.localName)=\(each.value)")
+        }
+    }
+
+    expect(names == back)
+}
+
+@test(arguments: ["element", "attribute"])
+fn nothingIsInTheNamespaceOfDeclarations(_ kind: String) {
+    expectThrows(XsltError("xsl:\(kind): p:a is in the namespace http://www.w3.org/2000/xmlns/, which no prefix is bound to")) {
+        _ = try run(sheet("<xsl:template match='/'><a><xsl:\(kind) name='p:a' namespace='http://www.w3.org/2000/xmlns/'/></a></xsl:template>"), "<d/>")
+    }
+}
+
+@test(arguments: [
+    ("1", "\u{A7}1", "\u{A7}1"),
+    ("1", "\u{AB} 1 \u{BB}", "\u{AB} 1 \u{BB}"),
+    ("12", "1\u{3001}", "12\u{3001}"),
+    ("10", "\u{3B1}", "10"),
+    ("12", "\u{660}\u{661}", "\u{661}\u{662}"),
+    ("7", "\u{660}\u{660}\u{661}", "\u{660}\u{660}\u{667}"),
+    ("12", "\u{1D7CF}", "\u{1D7CF}\u{1D7D0}"),
+    // No digit one after zeros of its script: numbered as 1.
+    ("12", "\u{662}", "12"),
+    ("12", "0\u{661}", "12"),
+    ("12", "\u{661}\u{661}", "12"),
+    ("7", "00", "7"),
+    ("7", "12", "7"),
+    ("7", "001", "007"),
+    ("28", "a", "ab"),
+    ("28", "ab", "28"),
+    // A code point of no character is no letter.
+    ("12", "\u{10FFFF}", "\u{10FFFF}12"),
+])
+fn aNumbersFormatIsReadByUnicodesCategories(_ value: String, _ format: String, _ wanted: String) throws {
+    assertEqual(try run(sheet("<xsl:template match='/'><xsl:number value='\(value)' format='\(format)'/></xsl:template>"), "<a/>"), wanted)
+}
+
+@test
+fn aNumbersSeparatorIsAnyPunctuation() throws {
+    let body = "<xsl:template match='c'><xsl:number level='multiple' count='b|c' format='1\u{2013}1'/></xsl:template>"
+    expect(try run(sheet(body), "<a><b><c/><c/></b></a>") == "1\u{2013}11\u{2013}2")
+    let grouped = "<xsl:template match='/'><xsl:number value='1234567' format='\u{661}' grouping-separator='1' grouping-size='3'/></xsl:template>"
+    expect(try run(sheet(grouped), "<a/>") == "\u{661}1\u{662}\u{663}\u{664}1\u{665}\u{666}\u{667}")
+}
+
+@test(arguments: [
+    ("s", "multiple", "ch|s", "ch", "<d><ch/><ch><s/><s/></ch></d>", "1;2;"),
+    ("s", "multiple", "ch|s", "d", "<d><ch/><ch><s/><s/></ch></d>", "2.1;2.2;"),
+    // The node numbered is no ancestor of its own, whatever `from` says.
+    ("s", "multiple", "ch|s", "s", "<d><ch/><ch><s/><s/></ch></d>", "2.1;2.2;"),
+    ("s", "multiple", "s", "s", "<d><s/><s><s/></s></d>", "1;2;1;"),
+    ("s", "single", "ch", "s|d", "<d><ch/><ch><s/><s/></ch></d>", "2;2;"),
+    ("s", "single", "ch|x", "ch", "<d><ch><ch><s/></ch></ch></d>", ";"),
+])
+fn whatFromMatchesIsNotNumbered(_ of: String, _ level: String, _ count: String, _ from: String, _ source: String, _ wanted: String) throws {
+    let body = "<xsl:template match='\(of)'><xsl:number level='\(level)' count='\(count)' from='\(from)' format='1.1'/>;<xsl:apply-templates/></xsl:template>"
+    assertEqual(try run(sheet(body), source), wanted)
+}
+
+@test(arguments: [
+    ("one <b/> <![CDATA[x]]> ", "one |b| x "),
+    (" <![CDATA[ ]]> ", ""),
+    ("<![CDATA[ ]]>", ""),
+    ("<![CDATA[x]]> <b/> <![CDATA[ ]]>", "x |b"),
+    ("<![CDATA[x]]> <![CDATA[y]]>", "x y"),
+    ("<b/> <!--c--> <![CDATA[]]>x", "b| x"),
+])
+fn whiteSpaceIsStrippedByTheTextNode(_ content: String, _ wanted: String) throws {
+    // In the document, and in a template.
+    let list = "<xsl:for-each select='SET'><xsl:if test='position() > 1'>|</xsl:if><xsl:value-of select='name()'/><xsl:value-of select='.'/></xsl:for-each>"
+    let source = "<xsl:strip-space elements='*'/><xsl:template match='/'>" + list.replacing("SET", with: "/a/text()|/a/*") + "</xsl:template>"
+    assertEqual(try run(sheet(source), "<a>" + content + "</a>"), wanted)
+    let template = "<xsl:template match='/'><xsl:variable name='v'>" + content + "</xsl:variable>" + list.replacing("SET", with: "x:node-set($v)/node()") + "</xsl:template>"
+    let made = try run(sheet(template).replacing("version='1.0'", with: "version='1.0' xmlns:x='http://exslt.org/common' exclude-result-prefixes='x'"), "<a/>")
+    assertEqual(made, wanted)
+}
+
+@test
+fn whiteSpaceBesideCDataInATemplateIsKept() throws {
+    expect(try run(sheet("<xsl:template match='/'><o><![CDATA[a]]> <![CDATA[b]]></o><p>a<![CDATA[<b>]]> <![CDATA[<c>]]></p><q xml:space='preserve'><![CDATA[ ]]></q></xsl:template>"), "<a/>") == "<o>a b</o><p>a&lt;b&gt; &lt;c&gt;</p><q xml:space=\"preserve\"> </q>")
+}
+
+@test
+fn anEmptyReferenceIsTheDocumentOfItsBase() throws {
+    var asked: String[] = []
+    let resolver: (String) -> XmlDocument? = { uri in
+        asked.append(uri)
+        return try? Xml.parse("<read><in/></read>")
+    }
+
+    for (expression, wanted) in [
+        ("name(document('', /)/*)", "d"),
+        ("name(document('#x', /)/*)", "d"),
+        ("name(document(/d/@none, /)/*)", ""),
+        ("name(document(/d/@empty)/*)", "d"),
+        ("name(document('')/*)", "xsl:stylesheet"),
+        ("name(document('', document(''))/*)", "xsl:stylesheet"),
+        ("name(document('', document('other.xml')/read/in)/*)", "read"),
+        // The document's own address is the document, not a second copy.
+        ("count(document('src.xml') | /)", "1"),
+        ("count(document('src.xml', document('other.xml')) | document('', /) | /)", "1"),
+        ("count(document('sheet.xsl') | document(''))", "1"),
+        // A tree the stylesheet makes has the stylesheet's address.
+        ("name(document('', $made)/*)", "xsl:stylesheet"),
+    ] {
+        let body = "<xsl:template match='/'><xsl:variable name='made'><e/></xsl:variable><xsl:value-of select=\"\(expression)\"/>,<xsl:value-of select=\"name(document('src.xml')/*)\"/></xsl:template>"
+        assertEqual(try runAt(body, "<d empty=''/>", resolver: resolver), wanted + ",d")
+    }
+
+    expect(asked == ["other.xml", "other.xml"])
+
+    // With no resolver either; and by a path of Windows.
+    expect(try runAt("<xsl:template match='/'><xsl:value-of select=\"name(document('src.xml')/*)\"/></xsl:template>", "<d/>") == "d")
+    let transform = try XslTransform(try! Xml.parse(sheet("<xsl:template match='/'><xsl:value-of select=\"name(document('src.xml', /)/*)\"/></xsl:template>")))
+    expect(try transform.transform(try! Xml.parse("<d/>"), uri: "C:\\in\\src.xml") == "d")
+}
+
+@test
+fn theMessagesOfATransformationThatFailsAreRead() throws {
+    let body = "<xsl:template match='/'><xsl:message><xsl:value-of select='r'/></xsl:message><xsl:if test=\"r = 'bad'\"><xsl:message terminate='yes'>stopped</xsl:message></xsl:if></xsl:template>"
+    let transform = try XslTransform(try! Xml.parse(sheet(body)))
+    var good: String[] = []
+    var bad: String[] = []
+    _ = try transform.transform(try! Xml.parse("<r>good</r>"), message: { (text) in good.append(text) })
+    expectThrows(XsltError("xsl:message: stopped")) {
+        _ = try transform.transform(try! Xml.parse("<r>bad</r>"), message: { (text) in bad.append(text) })
+    }
+
+    expect(good == ["good"])
+    expect(bad == ["bad", "stopped"])
 }

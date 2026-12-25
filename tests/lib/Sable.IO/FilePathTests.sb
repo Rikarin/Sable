@@ -444,3 +444,125 @@ fn whatFollowsADriveIsNoShareAndNoPrefix() {
     assertEqual(shown(posix("a/C:/x").strippingPrefix(posix("a"))), "C:/x")
     assertEqual(shown(posix("a/C:/x").relative(to: posix("a"))), "C:/x")
 }
+
+// In a verbatim path '/', '.' and '..' are names as any other, so what is
+// joined to one is joined part by part (#3338), as Rust's push does.
+@test(arguments: [
+    ("\\\\?\\C:\\a", "b/c", "\\\\?\\C:\\a\\b\\c"),
+    ("\\\\?\\C:\\a", "b\\.\\c/", "\\\\?\\C:\\a\\b\\c"),
+    ("\\\\?\\C:\\a\\", "./b", "\\\\?\\C:\\a\\b"),
+    ("\\\\?\\C:\\a", "..", "\\\\?\\C:\\"),
+    ("\\\\?\\C:\\a\\b", "../c/../../d", "\\\\?\\C:\\d"),
+    ("\\\\?\\C:\\a", "../../../b", "\\\\?\\C:\\b"),
+    ("\\\\?\\C:\\a", "/b/c", "\\\\?\\C:\\b\\c"),
+    ("\\\\?\\C:\\a", "/../b", "\\\\?\\C:\\b"),
+    ("\\\\?\\C:\\a", "", "\\\\?\\C:\\a"),
+    ("\\\\?\\C:\\a", ".", "\\\\?\\C:\\a"),
+    ("\\\\?\\C:\\", "..", "\\\\?\\C:\\"),
+    ("\\\\?\\C:", "b", "\\\\?\\C:\\b"),
+    ("\\\\?\\C:\\a", "D:b", "D:b"),
+    ("\\\\?\\UNC\\s\\h", "a/b", "\\\\?\\UNC\\s\\h\\a\\b"),
+    ("\\\\?\\UNC\\s\\h\\a", "../../b", "\\\\?\\UNC\\s\\h\\b"),
+    ("\\\\?\\Volume{1}\\a", "../b/c", "\\\\?\\Volume{1}\\b\\c"),
+])
+fn aVerbatimPathIsJoinedPartByPart(_ path: String, _ added: String, _ joined: String) {
+    let made = windows(path).appending(added)
+    assertEqual(shown(made), joined)
+    expect(made.prefixKind == windows(joined).prefixKind)
+}
+
+// No join makes the system's own '\??\' (#3334).
+@test(arguments: [
+    ("\\", "??\\x", "\\.\\??\\x"),
+    ("/", "??/C:/x", "\\.\\??/C:/x"),
+    ("\\", "??", "\\.\\??"),
+    ("\\??", "x", "\\.\\??\\x"),
+    ("\\", "a\\??", "\\a\\??"),
+    ("\\a", "??\\x", "\\a\\??\\x"),
+    ("C:\\", "??\\x", "C:\\??\\x"),
+    ("", "??\\x", "??\\x"),
+    ("\\??\\C:\\a", "b", "\\??\\C:\\a\\b"),
+    ("a", "\\??\\C:\\x", "\\??\\C:\\x"),
+])
+fn joiningGivesNoPathAPrefix(_ path: String, _ added: String, _ joined: String) {
+    assertEqual(shown(windows(path).appending(added)), joined)
+}
+
+@test(arguments: [
+    ("\\\\?\\C:\\a\\b.txt", "C:\\a\\b.txt"),
+    ("\\\\?\\c:\\", "c:\\"),
+    ("\\\\?\\UNC\\server\\share\\a", "\\\\server\\share\\a"),
+    ("\\\\?\\UNC\\server\\share", "\\\\server\\share"),
+    ("\\\\?\\C:\\console\\com\\com10\\nul_", "C:\\console\\com\\com10\\nul_"),
+    ("\\\\?\\C:\\.a\\..b", "C:\\.a\\..b"),
+    // The plain path would be another file's, or no file's.
+    ("\\\\?\\C:", "\\\\?\\C:"),
+    ("\\\\?\\C:\\a.", "\\\\?\\C:\\a."),
+    ("\\\\?\\C:\\a \\b", "\\\\?\\C:\\a \\b"),
+    ("\\\\?\\C:\\..\\b", "\\\\?\\C:\\..\\b"),
+    ("\\\\?\\C:\\a/b", "\\\\?\\C:\\a/b"),
+    ("\\\\?\\C:\\a\\\\b", "\\\\?\\C:\\a\\\\b"),
+    ("\\\\?\\C:\\a\\nul", "\\\\?\\C:\\a\\nul"),
+    ("\\\\?\\C:\\Con.txt\\a", "\\\\?\\C:\\Con.txt\\a"),
+    ("\\\\?\\C:\\aux .c", "\\\\?\\C:\\aux .c"),
+    ("\\\\?\\C:\\lpt1", "\\\\?\\C:\\lpt1"),
+    ("\\\\?\\C:\\com\u{B2}.log", "\\\\?\\C:\\com\u{B2}.log"),
+    ("\\\\?\\C:\\CONOUT$", "\\\\?\\C:\\CONOUT$"),
+    ("\\\\?\\UNC\\server", "\\\\?\\UNC\\server"),
+    ("\\\\?\\UNC\\?\\C:\\x", "\\\\?\\UNC\\?\\C:\\x"),
+    ("\\\\?\\UNC\\.\\pipe\\x", "\\\\?\\UNC\\.\\pipe\\x"),
+    ("\\\\?\\Volume{1}\\a", "\\\\?\\Volume{1}\\a"),
+    ("\\\\.\\C:\\a", "\\\\.\\C:\\a"),
+    ("C:\\a.", "C:\\a."),
+    ("a", "a"),
+])
+fn aVerbatimPrefixIsTakenOffWhereThePlainPathIsTheSame(_ path: String, _ plain: String) {
+    assertEqual(shown(windows(path).withoutVerbatimPrefix()), plain)
+    assertEqual(shown(posix(path).withoutVerbatimPrefix()), path)
+}
+
+@test
+fn whatACanonicalPathIsJoinedToIsFound() throws {
+    let temp = try Temp.directory()
+    let root = temp.path
+    try Directory.create(root.appending("lib"))
+    try File.write(root.appending("lib").appending("x.txt"), "x")
+    let canonical = try root.canonical()
+    expect(File.exists(root.appending("lib/x.txt")))
+    expect(File.exists(canonical.appending("lib/x.txt")))
+    expect(File.exists(canonical.appending("lib").appending("x.txt")))
+    expect(Directory.exists(canonical.appending("lib").appending("..")))
+    // As any other path is written, so that they are told apart by it.
+    expect(canonical.prefixKind == (canonical.style == .Windows ? .Disk : none), "\(canonical)")
+    assertEqual(shown((try root.appending("lib").canonical()).relative(to: canonical)), "lib")
+}
+
+#if os(windows)
+@test
+fn aCanonicalPathNamesWhatIsThere() throws {
+    // A name only a verbatim path can say keeps its prefix, and one longer
+    // than the system takes of itself needs none here.
+    let temp = try Temp.directory()
+    let verbatim = FilePath("\\\\?\\\((try temp.path.canonical()).string!)")
+    expect(verbatim.prefixKind == .VerbatimDisk)
+    for name in ["dot.", "space ", "nul"] {
+        let odd = windows("\(verbatim)\\\(name)")
+        try File.write(odd, name)
+        let resolved = try odd.canonical()
+        expect(resolved.prefixKind == .VerbatimDisk)
+        assertEqual(try File.read(resolved), name)
+        try File.remove(odd)
+    }
+
+    var deep = temp.path
+    for _ in 0..<4 {
+        deep = deep.appending("d".repeated(100))
+    }
+
+    try Directory.create(deep, recursive: true)
+    try File.write(deep.appending("x"), "deep")
+    let resolved = try deep.appending("x").canonical()
+    expect(resolved.prefixKind == .Disk && resolved.bytes.count > 400)
+    assertEqual(try File.read(resolved), "deep")
+}
+#endif

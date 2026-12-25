@@ -244,19 +244,27 @@ fn anAttributesValueMayNameAnother(_ title: String) throws {
     assertEqual(try Xml.decode(LateLink.self, from: try Xml.encode(late, XmlPrintOptions(indent: "  "))), late)
 }
 
-// One set again takes the place of the first, and those after it stay.
+// One set again would take the place of the first (#3613), before a child
+// element and after one.
 @test
-fn anAttributeSetAgainKeepsTheOthers() throws {
-    let encoder = XmlEncoder(root: "a")
-    try encoder.beginStruct("A", count: none)
-    for (name, value) in [("@t", "x id="), ("@id", "1"), ("@z", " t="), ("@id", "22"), ("@t", "y z=")] {
-        try encoder.encodeField(name)
-        try encoder.encodeString(value)
-    }
+fn anAttributeSetAgainIsAnError() throws {
+    for hasChild in [false, true] {
+        let encoder = XmlEncoder(root: "a")
+        try encoder.beginStruct("A", count: none)
+        for (name, value) in [("@t", "x id="), ("@id", "1"), ("@z", " t=")] {
+            try encoder.encodeField(name)
+            try encoder.encodeString(value)
+        }
 
-    try encoder.endStruct()
-    let read = try Xml.parse(try encoder.text()).root
-    assertEqual(read.attributes.map({ $0.name + "=" + $0.value }).sorted(), ["id=22", "t=y z=", "z= t="])
+        if hasChild {
+            try encoder.encodeField("c")
+            try encoder.encodeInt(2)
+        }
+
+        try encoder.encodeField("@id")
+        let error = expectThrows(SerializeError.self) { try encoder.encodeString("22") }
+        expect(error?.description() == "$: the attribute 'id' is there already", "\(error?.description())")
+    }
 }
 
 @derive(Serializable, Equatable, Debug)
@@ -336,4 +344,136 @@ fn whiteSpaceBesideACommentIsText() throws {
 
     // White space alone holds no fields and no items.
     assertEqual(try Xml.decode(String[].self, from: "<v>\n</v>"), [])
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Ports {
+    var ports: Int[]
+}
+
+fn mismatchOf<T: Serializable>(_ type: T.Type, _ text: String) -> String {
+    do {
+        _ = try Xml.decode(type, from: text)
+        return "decoded"
+    } catch {
+        return error.description()
+    }
+}
+
+// Text is no empty sequence or map (#3601).
+@test
+fn textIsNoSequenceAndNoMap() throws {
+    for text in ["80", " 80 443\n", "<!--1-->8<!--2-->", "<![CDATA[8]]>", "&#56;"] {
+        for error in [mismatchOf(Int[].self, "<p>\(text)</p>"), mismatchOf([String: Int].self, "<p>\(text)</p>")] {
+            expect(error.hasPrefix("$: ") && error.contains("text"), error)
+        }
+
+        let error = mismatchOf(Ports.self, "<S><ports>\(text)</ports></S>")
+        expect(error.hasPrefix("$.ports: ") && error.contains("a sequence") && error.contains("text"), error)
+        expectThrows(SerializeError.self) {
+            _ = try XmlDecoder.parse("<p>\(text)</p>").decodeSequence()
+        }
+    }
+
+    for text in ["<p/>", "<p></p>", "<p> \r\n\t</p>", "<p> <!--1--> </p>", "<p>&#32;</p>"] {
+        expect(try Xml.decode(Int[].self, from: text).isEmpty && Xml.decode([String: Int].self, from: text).isEmpty, text)
+        expect(try XmlDecoder.parse(text).decodeSequence().isEmpty, text)
+    }
+}
+
+@derive(Serializable, Equatable, Debug)
+struct TextAndRest {
+    @serialize(rename: "#text")
+    var body: String
+
+    @serialize(flatten)
+    var rest: [String: String]
+}
+
+@test
+fn aMapFlattenedIntoAStructLeavesItItsText() throws {
+    let value = TextAndRest { body: "x", rest: [:] }
+    assertEqual(try Xml.decode(TextAndRest.self, from: try Xml.encode(value)), value)
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Keyed {
+    @serialize(rename: "@key")
+    var key: String?
+
+    var n: Int
+}
+
+@derive(Serializable, Equatable, Debug)
+struct KeyedInside {
+    @serialize(flatten)
+    var inner: Keyed
+
+    var m: Int
+}
+
+fn encodeErrorOf<T: Serializable>(_ value: T) -> String {
+    do {
+        return "encoded " + (try Xml.encode(value))
+    } catch {
+        return error.description()
+    }
+}
+
+// An entry's key is not written over by its value's own (#3613).
+@test
+fn aMapsKeyIsNotReplacedByItsValues() throws {
+    for key in ["k1", "", none] as String?[] {
+        let value = Keyed { key: key, n: 1 }
+        for error in [encodeErrorOf(["one": value]), encodeErrorOf(["one": KeyedInside { inner: value, m: 2 }])] {
+            expect(error.hasPrefix("$: ") && error.contains("the attribute 'key' is there already"), error)
+        }
+
+        // Anywhere else it is an attribute as any.
+        assertEqual(try Xml.decode(Keyed[].self, from: try Xml.encode([value])), [value])
+        let held = ["one": [value]]
+        assertEqual(try Xml.decode([String: Keyed[]].self, from: try Xml.encode(held)), held)
+    }
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Mixed {
+    var before: Int?
+
+    @serialize(rename: "#text")
+    var text: String
+
+    var after: String
+    var inner: SpacedText?
+}
+
+// The element's text is its own, not that of the elements in it (#3614, #3889).
+@test
+fn textBesideElementsComesBack() throws {
+    forAll(Gen.string(of: .element(of: [' ', '\t', '\n', '\r', 'a', '<', '&'] as Char[]), count: 0...5)) { text in
+        for (before, inner) in [(1, SpacedText { id: 1, body: text }), (none, none)] as (Int?, SpacedText?)[] {
+            let value = Mixed { before: before, text: text, after: "y", inner: inner }
+            for options in [XmlPrintOptions(), XmlPrintOptions(indent: "  ")] {
+                let written = try! Xml.encode(value, options)
+                let read = try! Xml.decode(Mixed.self, from: written)
+                expect(read == value, written)
+            }
+
+            let rest = TextAndRest { body: text, rest: ["k": "v", "l": text] }
+            expect(try! Xml.decode(TextAndRest.self, from: try! Xml.encode(rest)) == rest)
+        }
+    }
+}
+
+@test(arguments: [
+    ("<p>a <b>c</b> d</p>", "a  d"),
+    ("<p>a<b>c<i>x</i><![CDATA[y]]></b><![CDATA[ d]]>&#101;<!--f-->g</p>", "a deg"),
+    ("<p>\n  <b>c</b>\n</p>", ""),
+    ("<p>\n  <b/>&#32;<b> </b>\n</p>", " "),
+    ("<p><b>c</b></p>", ""),
+    ("<p> </p>", " "),
+    ("<p/>", ""),
+])
+fn theTextOfMixedContentIsTheElementsOwn(_ text: String, _ own: String) throws {
+    assertEqual(try XmlDecoder.parse(text).field("#text").decodeString(), own)
 }

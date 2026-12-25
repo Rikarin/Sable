@@ -17,9 +17,9 @@ import Sable.Net
 /// the module or document that names it. So the resolver decides what a
 /// stylesheet, and an address in the document it is applied to, can read
 /// and put in the output. With none nothing is read: an import, an include
-/// and a `document()` of anything but the stylesheet are errors. A program
-/// that trusts both gives `XslTransform.files`, which reads any file the
-/// program can.
+/// and a `document()` of anything but the stylesheet and the document it is
+/// applied to are errors. A program that trusts both gives
+/// `XslTransform.files`, which reads any file the program can.
 ///
 /// ```sable
 /// let stylesheet = try! Xml.parse("""
@@ -38,9 +38,6 @@ import Sable.Net
 public final class XslTransform {
     let sheet: XsltStylesheet
     let resolver: ((String) -> XmlDocument?)?
-
-    /// What the stylesheet's `xsl:message`s said, in the last transformation.
-    public private(set) var messages: String[] = []
 
     /// The stylesheet compiled, its URI the base its imports, includes and
     /// `document()` calls are resolved against, and what reads them; with no
@@ -66,7 +63,9 @@ public final class XslTransform {
     }
 
     /// The document transformed, written as the stylesheet's `xsl:output`
-    /// has it. Parameters are the global `xsl:param`s', by name.
+    /// has it. Parameters are the global `xsl:param`s', by name. `message`
+    /// is given what each `xsl:message` says as it is said, so those before
+    /// an error too, and that of one that ends the transformation.
     ///
     /// ```sable
     /// let transform = try! XslTransform(try! Xml.parse("""
@@ -79,20 +78,28 @@ public final class XslTransform {
     /// let document = try! Xml.parse("<name>world</name>")
     /// assert(try! transform.transform(document) == "hello, world")
     /// assert(try! transform.transform(document, parameters: ["greeting": .Text("hi")]) == "hi, world")
+    ///
+    /// let strict = try! XslTransform(try! Xml.parse("""
+    ///     <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///       <xsl:template match="/"><xsl:message terminate="yes">no price</xsl:message></xsl:template>
+    ///     </xsl:stylesheet>
+    ///     """))
+    /// var said: String[] = []
+    /// assert((try? strict.transform(document, message: { (text) in said.append(text) })) == none)
+    /// assert(said == ["no price"])
     /// ```
-    public fn transform(_ document: XmlDocument, uri: String = "", parameters: [String: XPathValue] = [:]) throws(XsltError) -> String {
-        let context = XsltContext(sheet, resolver, parameters)
+    public fn transform(_ document: XmlDocument, uri: String = "", parameters: [String: XPathValue] = [:], message: ((String) -> ())? = none) throws(XsltError) -> String {
+        let context = XsltContext(sheet, resolver, parameters, message)
         let result = try context.run(document, uri)
-        messages = context.messages
         return xsltSerialize(result, sheet.output)
     }
 
     /// The document transformed into a tree: the result's nodes, at the top
     /// of a document that may hold text and more than one element.
-    public fn transformToDocument(_ document: XmlDocument, uri: String = "", parameters: [String: XPathValue] = [:]) throws(XsltError) -> XmlDocument {
-        let context = XsltContext(sheet, resolver, parameters)
+    /// Parameters and `message` are `transform`'s.
+    public fn transformToDocument(_ document: XmlDocument, uri: String = "", parameters: [String: XPathValue] = [:], message: ((String) -> ())? = none) throws(XsltError) -> XmlDocument {
+        let context = XsltContext(sheet, resolver, parameters, message)
         let result = try context.run(document, uri)
-        messages = context.messages
         return result
     }
 
@@ -412,6 +419,20 @@ final class XsltCompiler {
                 for attribute in element.attributes {
                     let value = attribute.value
                     match attribute.name {
+                        case "decimal-separator", "grouping-separator", "minus-sign", "percent", "per-mille", "zero-digit", "digit", "pattern-separator" => {
+                            let codes = xpathScalars(value)
+                            if codes.count != 1 {
+                                throw XsltError("xsl:decimal-format: the \(attribute.name) '\(value)' is not one character")
+                            }
+
+                            if attribute.name == "zero-digit" && xsltDigit(codes[0]) != 0 {
+                                throw XsltError("xsl:decimal-format: the zero-digit '\(value)' is no digit zero")
+                            }
+                        }
+                        default => { }
+                    }
+
+                    match attribute.name {
                         case "decimal-separator"  => format.decimalSeparator = value
                         case "grouping-separator" => format.groupingSeparator = value
                         case "infinity"           => format.infinity = value
@@ -582,20 +603,25 @@ final class XsltCompiler {
         }
 
         var all: XsltInstruction[] = []
+        var space = XsltSpace(element.children)
+        var i = -1
         for child in element.children {
+            i += 1
             match child {
                 case .Element(let inner) => all.append(try instruction(inner, base, keep))
                 case .Text(let text) => {
-                    if keep || !xsltIsSpace(text) {
+                    if keep || !space.isSpace(i) {
                         let made = XsltInstruction(.Text, "text")
                         made.text = text
                         all.append(made)
                     }
                 }
                 case .CData(let text) => {
-                    let made = XsltInstruction(.Text, "text")
-                    made.text = text
-                    all.append(made)
+                    if keep || !space.isSpace(i) {
+                        let made = XsltInstruction(.Text, "text")
+                        made.text = text
+                        all.append(made)
+                    }
                 }
                 default => { }
             }
@@ -1179,6 +1205,47 @@ fn xsltIsSpace(_ text: String) -> Bool {
     }
 
     return true
+}
+
+// Which of an element's children are white space to strip (§3.4): each piece
+// of a text node, which is text and CDATA side by side, where all of the node
+// is white space. Asked for the children in order, it reads each once.
+struct XsltSpace {
+    let nodes: XmlNode[]
+
+    // The text node last looked at: where it ends, and whether it is space.
+    var end: Int = 0
+    var all: Bool = false
+
+    init(_ nodes: XmlNode[]) {
+        self.nodes = nodes
+    }
+
+    mutating fn isSpace(_ index: Int) -> Bool {
+        match nodes[index] {
+            case .Text(_), .CData(_) => { }
+            default                  => return false
+        }
+
+        if index < end {
+            return all
+        }
+
+        all = true
+        end = index
+        while end < nodes.count {
+            match nodes[end] {
+                case .Text(let text)     => all = all && xsltIsSpace(text)
+                case .CData(let text)    => all = all && xsltIsSpace(text)
+                case .EntityReference(_) => { }
+                default                  => break
+            }
+
+            end += 1
+        }
+
+        return all
+    }
 }
 
 // The prefixes in scope at the element and their namespaces, nearest

@@ -39,13 +39,16 @@ import Sable.Web.Server
 /// }
 ///
 /// let app = WebApplication()
+/// app.use(AuthenticationMiddleware(Authentication([CookieScheme()])))
+/// var policies = AuthorizationOptions()
+/// policies.addPolicy("greeter", .role("greeter"))
+/// app.use(AuthorizationMiddleware(policies))
 /// var options = ControllerOptions()
-/// options.policies.add("greeter") { context in context.header("X-Role") == "greeter" }
 /// options.versioning.defaultVersion = ApiVersion(1)
 /// try! app.mapControllers(options)
 /// let response = await app.handle(HttpServerRequest(.get, "/api/greetings/ada?times=2"))
 /// assert(try! await response.body.text() == "[\"hello ada\",\"hello ada\"]")
-/// assert((await app.handle(HttpServerRequest(.post, "/api/greetings"))).status == .forbidden)
+/// assert((await app.handle(HttpServerRequest(.post, "/api/greetings"))).status == .unauthorized)
 /// assert(app.url(name: "greeting", ["name": "bo"]) == "/api/greetings/bo")
 /// ```
 ///
@@ -95,11 +98,16 @@ public struct ControllerAction: Sendable {
     /// The versions it answers; none, any.
     public var versions: ApiVersion[] = []
 
-    /// The policies a request must meet.
+    /// The policies a request must meet, by their names in
+    /// `AuthorizationOptions`: what `Endpoint.requireAuthorization` says of an
+    /// endpoint, said of this action, and `AuthorizationMiddleware` holds its
+    /// requests to them.
     public var policies: String[] = []
 
-    /// Whether it is answered without authorization: its controller's
-    /// policies and the filters' `authorize` are not asked.
+    /// Whether it is answered without authorization, as an endpoint of
+    /// `allowAnonymous()` is: neither its own policies and its controller's,
+    /// nor its group's, the fallback policy or the filters' `authorize` are
+    /// asked.
     public var allowsAnonymous: Bool = false
 
     /// The media types of the bodies it reads; none, any its formats read.
@@ -160,21 +168,16 @@ public struct ControllerAction: Sendable {
     }
 }
 
-/// How controllers' actions are mapped: their filters, policies, formats,
-/// versions and conventions. ASP.NET Core's `MvcOptions`.
+/// How controllers' actions are mapped: their filters, formats, versions and conventions. ASP.NET Core's `MvcOptions`.
 ///
 /// ```sable
 /// var options = ControllerOptions()
 /// options.formats = [.Json, .Xml]
-/// options.policies.add("admin") { context in context.header("X-Role") == "admin" }
 /// options.conventions.append(ClosureConvention { action in action.metadata["area"] = "api" })
 /// ```
 public struct ControllerOptions: Sendable {
     /// Filters of every action, before the controllers' own.
     public var filters: (any ActionFilter)[] = []
-
-    /// The policies `@authorize` names.
-    public var policies: AuthorizationPolicies = AuthorizationPolicies()
 
     /// The formats actions write their values in, the first that a
     /// request's `Accept` takes; and read their bodies in.
@@ -234,12 +237,50 @@ final class MappedAction {
     }
 }
 
+/// Which action of an endpoint a request is for.
+union ActionChoice {
+    Chosen(action: MappedAction, version: ApiVersion)
+
+    /// None: it asks for no version, or one there is none of.
+    Refused(detail: String)
+}
+
+/// The actions of an endpoint whose versions require each something else.
+@immutable
+final class VersionedActions: Sendable {
+    let group: MappedAction[]
+    let versioning: ApiVersioning
+
+    // The context's item of what a request was authorized for.
+    static var itemKey: String => "Sable.Web.VersionedAction"
+
+    /// Whether any of them names a policy.
+    let requiresAny: Bool
+
+    init(_ group: MappedAction[], _ versioning: ApiVersioning) {
+        self.group = group
+        self.versioning = versioning
+        requiresAny = group.contains(where: { !$0.action.allowsAnonymous && !$0.action.policies.isEmpty })
+    }
+
+    /// The action the request asks for; none where it asks for none there
+    /// is, and is refused once it comes to the endpoint.
+    fn action(for context: RequestContext) -> ControllerAction? {
+        // What is authorized is what is run, whatever a middleware after this
+        // makes of the request.
+        let choice = ControllerDispatch.choose(context, group, versioning)
+        context.setItem(VersionedActions.itemKey, choice)
+        guard case .Chosen(let found, _) = choice else {
+            return none
+        }
+
+        return found.action
+    }
+}
+
 /// Why controllers' actions could not be mapped.
 @derive(Equatable, Debug)
 public union ControllerError: Error {
-    /// An action names a policy there is none of: the action, the policy.
-    UnknownPolicy(String, String)
-
     /// Actions of one route and method cannot be told apart by their
     /// versions: the route.
     Ambiguous(String)
@@ -254,7 +295,6 @@ public union ControllerError: Error {
 
     public fn description() -> String {
         return match self {
-            case .UnknownPolicy(let action, let policy)             => "the action '\(action)' needs the policy '\(policy)', which is not among the options' policies"
             case .Ambiguous(let route)                              => "the actions of '\(route)' cannot be told apart: give each its own route, or versions none of the others has"
             case .ConflictingMetadata(let route, let key)           => "the actions of '\(route)' are one endpoint, and do not say the same of it as '\(key)': give each the same metadata, or a route of its own"
             case .ConflictingNames(let route, let one, let another) => "the actions of '\(route)' are one endpoint, which cannot be named both '\(one)' and '\(another)': give each the same name, or a route of its own"
@@ -265,8 +305,8 @@ public union ControllerError: Error {
 extension RouteBuilder {
     /// The actions as endpoints, under the builder's prefix: one for each
     /// route and methods, which answers by the version asked for where
-    /// there are several. `UnknownPolicy` or `Ambiguous` if they are not
-    /// ones; `ConflictingMetadata` or `ConflictingNames` where those of one
+    /// there are several, held to that version's policies. `Ambiguous` if
+    /// versions do not tell them apart; `ConflictingMetadata` or `ConflictingNames` where those of one
     /// endpoint say or name it differently: middleware sees the endpoint,
     /// not yet the version, and would hold one version to what was said of
     /// another.
@@ -297,12 +337,6 @@ extension RouteBuilder {
 
             action.writing = ActionContext.writing(action, options.formats)
             action.reading = ActionContext.reading(action, options.formats)
-            for policy in action.policies {
-                if !options.policies.has(policy) {
-                    throw .UnknownPolicy("\(action.controller).\(action.name)", policy)
-                }
-            }
-
             let key = ControllerDispatch.key(action)
             if !groups.contains(key) {
                 keys.append(key)
@@ -328,6 +362,7 @@ extension RouteBuilder {
             }
 
             endpoint.with("controller", group[0].action.controller).with("action", group[0].action.name)
+            ControllerDispatch.authorize(endpoint, group, options.versioning)
             ControllerDispatch.describe(endpoint, group)
             endpoints.append(endpoint)
         }
@@ -420,49 +455,90 @@ struct ControllerDispatch {
         return name
     }
 
-    /// The request answered by the action of the version it asks for,
-    /// once it is authorized.
+    /// What the actions require of a request, said of their endpoint, for
+    /// `AuthorizationMiddleware`: which version's, where they differ, is known
+    /// at each request.
+    static fn authorize(_ endpoint: Endpoint, _ group: MappedAction[], _ versioning: ApiVersioning) {
+        let first = group[0].action
+        for mapped in group {
+            if mapped.action.allowsAnonymous != first.allowsAnonymous || mapped.action.policies != first.policies {
+                let versions = VersionedActions(group, versioning)
+                endpoint.settings.withLock { $0.authorization.append(.Versioned(actions: versions)) }
+                return
+            }
+        }
+
+        if first.allowsAnonymous {
+            endpoint.allowAnonymous()
+            return
+        }
+
+        endpoint.settings.withLock { all in
+            for policy in first.policies {
+                all.authorization.append(.Named(name: policy))
+            }
+        }
+    }
+
+    /// The action of the version the request asks for, or what is wrong with
+    /// what it asks for.
+    static fn choose(_ context: RequestContext, _ group: MappedAction[], _ versioning: ApiVersioning) -> ActionChoice {
+        var asked = versioning.defaultVersion
+        for reader in versioning.readers {
+            if let text = reader.read(context) {
+                guard let parsed = try? ApiVersion.parse(text) else {
+                    return .Refused(detail: "the API version '\(text)' is not valid")
+                }
+
+                asked = parsed
+                break
+            }
+        }
+
+        guard let wanted = asked else {
+            return .Refused(detail: "an API version is required: one of \(ControllerDispatch.list(ControllerDispatch.supported(group)))")
+        }
+
+        guard let found = group.first(where: { $0.action.versions.contains(wanted) }) else {
+            return .Refused(detail: "the API version '\(wanted)' is not supported: one of \(ControllerDispatch.list(ControllerDispatch.supported(group)))")
+        }
+
+        return .Chosen(action: found, version: wanted)
+    }
+
+    /// The versions the actions answer, in order.
+    static fn supported(_ group: MappedAction[]) -> ApiVersion[] {
+        var all: ApiVersion[] = []
+        for mapped in group {
+            all.append(contentsOf: mapped.action.versions)
+        }
+
+        all.sort()
+        return all
+    }
+
+    /// The request answered by the action of the version it asks for: its
+    /// policies were held to by `AuthorizationMiddleware`.
     static fn run(_ context: RequestContext, _ group: MappedAction[], _ options: ControllerOptions) async throws -> HttpResponse {
         var chosen = group[0]
         var version: ApiVersion? = none
         if !chosen.action.versions.isEmpty {
-            var supported: ApiVersion[] = []
-            for mapped in group {
-                supported.append(contentsOf: mapped.action.versions)
-            }
-
-            supported.sort()
             if options.versioning.reportsVersions {
                 var texts: String[] = []
-                for each in supported {
+                for each in ControllerDispatch.supported(group) {
                     texts.append("\(each)")
                 }
 
                 context.responseHeaders.add("api-supported-versions", texts.joined(separator: ", "))
             }
 
-            var asked = options.versioning.defaultVersion
-            for reader in options.versioning.readers {
-                if let text = reader.read(context) {
-                    guard let parsed = try? ApiVersion.parse(text) else {
-                        return try ProblemDetails.of(.badRequest, detail: "the API version '\(text)' is not valid").response(in: context)
-                    }
-
-                    asked = parsed
-                    break
+            match context.item(VersionedActions.itemKey, as: ActionChoice.self) ?? ControllerDispatch.choose(context, group, options.versioning) {
+                case .Refused(let detail) => return try ProblemDetails.of(.badRequest, detail: detail).response(in: context)
+                case .Chosen(let found, let wanted) => {
+                    chosen = found
+                    version = wanted
                 }
             }
-
-            guard let wanted = asked else {
-                return try ProblemDetails.of(.badRequest, detail: "an API version is required: one of \(ControllerDispatch.list(supported))").response(in: context)
-            }
-
-            guard let found = group.first(where: { $0.action.versions.contains(wanted) }) else {
-                return try ProblemDetails.of(.badRequest, detail: "the API version '\(wanted)' is not supported: one of \(ControllerDispatch.list(supported))").response(in: context)
-            }
-
-            chosen = found
-            version = wanted
         }
 
         var action = ActionContext(context, chosen, version)
@@ -482,12 +558,6 @@ struct ControllerDispatch {
         }
 
         if !chosen.action.allowsAnonymous {
-            for policy in chosen.action.policies {
-                if !(try await options.policies.allows(policy, context)) {
-                    return try ProblemDetails.of(.forbidden).response(in: context)
-                }
-            }
-
             for filter in chosen.action.filters {
                 if let answered = try await filter.authorize(action) {
                     return answered

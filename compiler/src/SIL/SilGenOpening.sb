@@ -431,6 +431,15 @@ extension SilGen {
         }
     }
 
+    /// Whether a value code compiled once boxes to cast it from one type its
+    /// metadata tells to another ('opaqueCast') may be asked by a caster that
+    /// tries each type that conforms, an instance of a generic protocol's: it
+    /// knows a box by its class, so values are boxed in the ones the program
+    /// names (#2203).
+    fn tellsBoxes() -> Bool => castingOpaques && silModule.casters.contains(where: { _, caster in
+        (caster.type as? StructType).map({ self.tabledProtocols($0) == none }) ?? false
+    })
+
     /// A value of a type known only at run time is boxed as an existential:
     /// in the box the program names the class of, where it does.
     fn erasesAny() {
@@ -1269,10 +1278,6 @@ extension FunctionLowering {
             return true
         }
 
-        guard let layout = lowerType(existential.type) as? StructType, generator.isExistentialLayout(layout) else {
-            return false
-        }
-
         var ofExtension = false
         if let container = member.containingSymbol {
             if container is ExtensionSymbol {
@@ -1280,6 +1285,17 @@ extension FunctionLowering {
             } else if container is FieldSymbol || container is FunctionSymbol, let outer = container.containingSymbol, outer is ExtensionSymbol {
                 ofExtension = true
             }
+        }
+
+        // An 'any Error' is an Error itself, an object that has Error's
+        // requirements in its vtable and no table to open it by: what an
+        // extension adds is compiled for it as for any error (#2135).
+        if isAnyError(existential.type) {
+            return ofExtension && !generator.errorSlots(generator.anyErrorType()).contains(where: { $0.slot == key })
+        }
+
+        guard let layout = lowerType(existential.type) as? StructType, generator.isExistentialLayout(layout) else {
+            return false
         }
 
         if !ofExtension || isRequirementOf(existential, key) {
@@ -1701,7 +1717,12 @@ extension FunctionLowering {
         let made = BoundCall(call.syntax, selfAs, callee, call.arguments, type: call.type)
         made.substitution = TypeSubstitution(map)
         calledAsItself = selfAs
-        guard let value = expression(made) else {
+
+        // Held, for the way out where the call throws (#2187).
+        let own = hold(existential)
+        let given = expression(made)
+        _ = unhold(own)
+        guard let value = given else {
             return none
         }
 
@@ -1795,7 +1816,8 @@ extension FunctionLowering {
         }
 
         // The arguments, evaluated once, read by each call as values
-        // evaluated already (a copy each), let go after it.
+        // evaluated already (a copy each), let go after it, or on the way
+        // out where it, or a later argument, throws (#2187).
         var reads: BoundExpression[] = []
         var values: SilValue[] = []
         for i in 0..<call.arguments.count {
@@ -1804,7 +1826,7 @@ extension FunctionLowering {
             }
 
             let read = BoundParameterAccess(call.arguments[i].syntax, .synthetic("$\(i)", symbol, call.arguments[i].type))
-            let kept = owned(value)
+            let kept = hold(owned(value))
             evaluated[read] = kept
             reads.append(read)
             values.append(kept)
@@ -1834,7 +1856,7 @@ extension FunctionLowering {
             jump(CondBranchInst(same, one, [], next, []))
 
             current = one
-            let copy = emit(BuiltinInst("opaque_copy_as", lowered, [selfValue]))
+            let copy = hold(emit(BuiltinInst("opaque_copy_as", lowered, [selfValue])))
             let selfAs = BoundParameterAccess(receiver.syntax, .synthetic("self", symbol, conformer))
             evaluated[selfAs] = copy
             var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
@@ -1850,6 +1872,7 @@ extension FunctionLowering {
             made.substitution = SilGen.withAssociatedTypes(callee, TypeSubstitution(map))
             let value = expression(made)
             evaluated.remove(selfAs)
+            _ = unhold(copy)
             if current != none {
                 var results: SilValue[] = []
                 if returnsValue, let result = value {
@@ -1879,7 +1902,7 @@ extension FunctionLowering {
 
         current = after
         for value in values {
-            destroy(value)
+            destroy(unhold(value))
         }
 
         return (value: joined, refused: none)

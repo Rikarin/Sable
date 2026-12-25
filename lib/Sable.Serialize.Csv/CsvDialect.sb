@@ -7,13 +7,20 @@ module Sable.Serialize.Csv
 /// have them. A record ends at `\r\n`, `\n` or `\r` when read, and with the
 /// terminator when written.
 ///
+/// A CsvReader or a CsvWriter made with a dialect that cannot work traps:
+/// one whose delimiter, quote, escape or comment is not ASCII or is a line
+/// break (0x0A or 0x0D), whose delimiter is its quote, escape or comment
+/// too, whose quote is its comment, or whose terminator is not one of the
+/// three line breaks.
+///
 /// ```sable
 /// let semicolons = CsvDialect(delimiter: 0x3B, hasHeader: false)
 /// assert(try! Csv.parse("a;\"b;c\"\n", dialect: semicolons) == [["a", "b;c"]])
 /// assert(Csv.write([["a", "b;c"]], dialect: semicolons) == "a;\"b;c\"\r\n")
 /// ```
 public struct CsvDialect {
-    /// The byte between fields: an ASCII one.
+    /// The byte between fields: an ASCII one, no line break, and none of
+    /// the bytes below.
     public var delimiter: U8 = 0x2C
 
     /// The byte a field is quoted with, so that it can hold a delimiter or a
@@ -30,12 +37,24 @@ public struct CsvDialect {
     public var hasHeader: Bool = true
 
     /// Whether spaces and tabs around a field, outside its quotes, are left
-    /// out of it when read; a field that begins or ends with one is quoted
-    /// when written.
+    /// out of it when read, but for the one that is the delimiter; a field
+    /// that begins or ends with one is quoted when written.
     public var trim: Bool = false
 
     /// The byte that begins a line the reader skips; none for no comments.
+    /// Not the quote, which begins a quoted field.
     public var comment: U8? = none
+
+    /// Whether a blank line is passed over when read. Where it is not, it is
+    /// a record of one empty field, as it is for a dialect that quotes
+    /// nothing; a line break that the text ends with begins none either way.
+    ///
+    /// ```sable
+    /// let kept = CsvDialect(hasHeader: false, skipsBlankLines: false)
+    /// assert(try! Csv.parse("a\n\nb\n", dialect: kept) == [["a"], [""], ["b"]])
+    /// assert(try! Csv.parse("a\n\nb\n") == [["a"], ["b"]])
+    /// ```
+    public var skipsBlankLines: Bool = true
 
     /// Whether records may have more or fewer fields than the first:
     /// otherwise one that has is an error (`CsvError.FieldCount`).
@@ -63,7 +82,8 @@ public struct CsvDialect {
     /// When the writer quotes a field.
     public var quoting: CsvQuoting = .Necessary
 
-    /// What the writer ends a record with.
+    /// What the writer ends a record with: `\r\n`, `\n` or `\r`, which are
+    /// what a reader ends one at.
     public var terminator: String = "\r\n"
 
     /// RFC 4180's CSV, its first record a header.
@@ -72,18 +92,29 @@ public struct CsvDialect {
     }
 
     /// Tab-separated values as IANA has them: nothing quoted, a record a
-    /// line ended by `\n`, a header first.
+    /// line ended by `\n`, a blank one among them, a header first.
     ///
     /// ```sable
     /// assert(try! Csv.parse("a\tb \"c\"\n", dialect: .tsv()) == [["a", "b \"c\""]])
     /// ```
     public static fn tsv() -> CsvDialect {
-        return CsvDialect(delimiter: 0x09, quote: none, quoting: .Never, terminator: "\n")
+        return CsvDialect(delimiter: 0x09, quote: none, skipsBlankLines: false, quoting: .Never, terminator: "\n")
     }
 
-    // One of a character's several bytes would cut the character in two.
+    // One of a character's several bytes would cut the character in two; a
+    // byte that is two parts, or a line break, would be read as one of them
+    // alone, and a terminator that is no line break as a part of a field.
     fn check() {
         precondition(delimiter < 0x80 && quoteByte < 0x80 && escapeByte < 0x80 && commentByte < 0x80, "a CSV dialect's delimiter, quote, escape or comment is not ASCII")
+        let between = Int(delimiter)
+        precondition(!isLineBreak(between) && !isLineBreak(quoteByte) && !isLineBreak(escapeByte) && !isLineBreak(commentByte), "a CSV dialect's delimiter, quote, escape or comment is a line break")
+        precondition(between != quoteByte && between != escapeByte && between != commentByte, "a CSV dialect's delimiter is its quote, escape or comment too")
+        precondition(quote == none || quoteByte != commentByte, "a CSV dialect's quote is its comment too")
+        precondition(terminator == "\r\n" || terminator == "\n" || terminator == "\r", "a CSV dialect's terminator is not a line break")
+    }
+
+    fn isLineBreak(_ byte: Int) -> Bool {
+        return byte == 0x0A || byte == 0x0D
     }
 
     // The bytes as Ints, -1 for none, which is no byte: what the reader and
@@ -99,13 +130,15 @@ public enum CsvQuoting {
     /// Only one that would not read back as itself otherwise: one holding a
     /// delimiter, a quote, an escape or a line break; one that begins with
     /// a comment, or begins or ends with a space where they are trimmed;
-    /// and an empty record's one field, which would be a blank line.
+    /// and a record's one field where it is empty, which would be a blank
+    /// line, if the reader skips those.
     Necessary
 
     /// Every field.
     Always
 
     /// None: the fields are written as they are, which can be read back
-    /// only if none holds a delimiter or a line break.
+    /// only if none holds a delimiter or a line break, and no record is one
+    /// empty field, a blank line, unless `skipsBlankLines` is false.
     Never
 }

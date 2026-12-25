@@ -743,3 +743,74 @@ fn aMarkIsFoundThoughItComesAByteAtATime(_ mark: U8[], _ letter: U8[], _ encodin
     var cut = TextReader(Pieces(pieces: [[0xEF], [0x79]]))
     assertEqual(try cut.read(), "\u{FFFD}y")
 }
+
+/// A writer whose first writes fail, each having taken nothing.
+final class Balking: Writer {
+    var got: U8[] = []
+    var failures: Int
+    var flushes: Int = 0
+
+    init(failures: Int) {
+        self.failures = failures
+    }
+
+    fn write(_ bytes: U8[:]) throws(IoError) {
+        if failures > 0 {
+            failures -= 1
+            throw .TimedOut
+        }
+
+        got.append(contentsOf: bytes)
+    }
+
+    fn flush() throws(IoError) {
+        flushes += 1
+    }
+}
+
+// What a failed write did not write is held still (#3330).
+@test
+fn aBufferedWriterKeepsWhatItCouldNotWrite() throws {
+    let writer = BufferedWriter(Balking(failures: 1), capacity: 4)
+    try writer.write([1, 2, 3])
+    expectIoError("TimedOut") { try writer.flush() }
+    expect(writer.inner.got.isEmpty && writer.inner.flushes == 0)
+    try writer.flush()
+    expect(writer.inner.got == [1, 2, 3] && writer.inner.flushes == 1)
+    try writer.flush()
+    assertEqual(writer.inner.got, [1, 2, 3])
+
+    // Failing as it makes room, it takes none of what it was given: that
+    // is written again, once.
+    try writer.write([4, 5, 6])
+    writer.inner.failures = 2
+    expectIoError("TimedOut") { try writer.write([7, 8]) }
+    expectIoError("TimedOut") { try writer.write([7, 8, 9, 10, 11]) }
+    try writer.write([7, 8])
+    try writer.flush()
+    assertEqual(writer.inner.got, [1, 2, 3, 4, 5, 6, 7, 8])
+}
+
+@test
+fn aBufferedWriterLetGoTriesAgain() throws {
+    let inner = Balking(failures: 1)
+    do {
+        let writer = BufferedWriter(inner)
+        try writer.write([1, 2, 3])
+        expectIoError("TimedOut") { try writer.flush() }
+    }
+
+    expect(inner.got == [1, 2, 3] && inner.flushes == 1)
+}
+
+@test
+fn aBufferedWriterFlushesWithoutAllocating() {
+    let writer = BufferedWriter(NullStream(), capacity: 4096)
+    let piece = U8[](repeating: 1, count: 100)
+    assertNoAllocations {
+        for _ in 0..<100 {
+            try! writer.write(piece)
+            try! writer.flush()
+        }
+    }
+}

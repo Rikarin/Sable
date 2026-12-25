@@ -39,13 +39,19 @@ struct Http3State {
     /// The server's settings, once they have come.
     var peer: Http3Settings? = none
 
-    /// Why the connection ended, once it has.
+    /// Why the connection ended, once it has, and whether for a fault that
+    /// this end found in what the server sent.
     var failure: HttpError? = none
+    var isFaulty: Bool = false
 
     /// Whether no request is sent on it any more, and it closes once those
     /// it has, so many, are over: their responses read, or let go of.
     var retired: Bool = false
     var live: Int = 0
+
+    /// Since when it has had no request, on the handler's clock, where it
+    /// has none.
+    var idleSince: Duration = .zero
 
     /// Tasks that wait for the server's settings.
     var settingsWaiters: Oneshot<Bool>[] = []
@@ -162,13 +168,17 @@ final class Http3ClientConnection {
     let maxPushes: Int
     let state: Mutex<Http3State>
 
+    /// The handler's clock.
+    let now: @Sendable () -> Duration
+
     /// Whether the server sent GOAWAY: what a request that waits for a stream
     /// asks with QUIC's lock held, so not under the state's.
     let isGoingAway: Atomic<Bool> = Atomic(false)
 
-    init(_ quic: QuicConnection, control: QuicStream, encoder: QuicStream, decoder: QuicStream, maxFieldSectionSize: Int, maxPushes: Int, sendsEarly: Bool) {
+    init(_ quic: QuicConnection, control: QuicStream, encoder: QuicStream, decoder: QuicStream, maxFieldSectionSize: Int, maxPushes: Int, sendsEarly: Bool, now: @escaping @Sendable () -> Duration) {
         self.quic = quic
         self.sendsEarly = sendsEarly
+        self.now = now
         self.control = control
         encoderStream = encoder
         decoderStream = decoder
@@ -176,6 +186,7 @@ final class Http3ClientConnection {
         self.maxFieldSectionSize = maxFieldSectionSize
         self.maxPushes = maxPushes > 0 ? maxPushes : 0
         var initial = Http3State()
+        initial.idleSince = now()
         initial.maxPushId = self.maxPushes - 1
         for id in 0..<self.maxPushes {
             initial.openPushes.append(id)
@@ -184,10 +195,12 @@ final class Http3ClientConnection {
         state = Mutex(move initial)
     }
 
-    /// A connection to the host at the port over QUIC, "h3" agreed, its
+    /// A connection to the host at the port, or to the address the options say
+    /// (`connectTo`), over QUIC, "h3" agreed, its
     /// control stream opened with its settings, and the task that takes
-    /// the server's streams started.
-    static fn connect(host: String, port: Int, options: HttpConnectionOptions, timing: HttpTimingRun? = none) async throws(HttpError) -> Http3ClientConnection {
+    /// the server's streams started. How long it is idle goes by the clock
+    /// given.
+    static fn connect(host: String, port: Int, options: HttpConnectionOptions, now: @escaping @Sendable () -> Duration, timing: HttpTimingRun? = none) async throws(HttpError) -> Http3ClientConnection {
         var quicOptions = QuicClientOptions(tls: options.tls)
         quicOptions.tls.applicationProtocols = ["h3"]
         if let given = options.quic {
@@ -198,7 +211,10 @@ final class Http3ClientConnection {
         quicOptions.connection.defaultStreamErrorCode = Http3ErrorCode.requestCancelled.code
         var quic: QuicConnection? = none
         do {
-            if let timing = timing {
+            if let address = options.connectTo {
+                quic = try await .connect(to: address, host: host, options: quicOptions)
+                timing?.connectedSecurely()
+            } else if let timing = timing {
                 quic = try await .connect(
                     host: host, port: port, options: quicOptions,
                     resolve: { (name, family) throws(IoError) in try await HttpClientHandler.resolve(name, family, timing) }
@@ -239,7 +255,7 @@ final class Http3ClientConnection {
             throw .Io(.Disconnected)
         }
 
-        let client = Http3ClientConnection(connection, control: streams[0], encoder: streams[1], decoder: streams[2], maxFieldSectionSize: options.maxResponseHeadersLength, maxPushes: options.maxPushes, sendsEarly: options.tls.earlyData)
+        let client = Http3ClientConnection(connection, control: streams[0], encoder: streams[1], decoder: streams[2], maxFieldSectionSize: options.maxResponseHeadersLength, maxPushes: options.maxPushes, sendsEarly: options.tls.earlyData, now: now)
         unsafe {
             _ = Task.detached { await client.acceptStreams() }
         }
@@ -261,12 +277,37 @@ final class Http3ClientConnection {
         }
     }
 
-    /// One more request on it. One that came as it was let go of may go on
-    /// another, as nothing of it was sent.
+    /// The connection closed if it has had no request for as long as the
+    /// timeout, and takes none then; else how long until it may have been.
+    fn closeIfIdle(for timeout: Duration) -> Duration? {
+        let at = now()
+        let left = state.withLock { (all: inout Http3State) -> Duration? in
+            if all.live > 0 {
+                return timeout
+            }
+
+            if at - all.idleSince < timeout {
+                return timeout - (at - all.idleSince)
+            }
+
+            all.retired = true
+            return none
+        }
+
+        if left == none {
+            Http3ClientConnection.closeLater(self)
+        }
+
+        return left
+    }
+
+    /// One more request on it. One that came as it was let go of, or had
+    /// ended, may go on another, as nothing of it was sent; but a fault of the
+    /// server's is this request's error too, as `openRequestStream` says.
     fn enter() throws(HttpError) {
         try state.withLock { (all: inout Http3State) throws(HttpError) in
             if let failure = all.failure {
-                throw failure
+                throw all.isFaulty ? failure : .Http3(.requestRejected, "the connection ended before the request was sent: \(failure.description())")
             }
 
             if all.retired {
@@ -284,10 +325,24 @@ final class Http3ClientConnection {
         quic.endUse()
         if state.withLock({ all in
             all.live -= 1
+            if all.live == 0 {
+                all.idleSince = now()
+            }
+
             return all.retired && all.live == 0
         }) {
             Http3ClientConnection.closeLater(self)
         }
+    }
+
+    /// Whether the connection failed, or the server ended it, rather than
+    /// this end: what a request with no response had no part in, so that one
+    /// that may be sent twice goes on another.
+    var isLost: Bool => match quic.error {
+        case .Some(.Application(_, _, let byPeer))                      => byPeer
+        case .Some(.Transport(_, _, let byPeer))                        => byPeer
+        case .Some(.IdleTimeout), .Some(.StatelessReset), .Some(.Io(_)) => true
+        default                                                         => false
     }
 
     /// The connection ended, the server told.
@@ -308,6 +363,7 @@ final class Http3ClientConnection {
         state.withLock { all in
             if all.failure == none {
                 all.failure = .Http3(code, why)
+                all.isFaulty = true
             }
 
             all.wakeSettingsWaiters()

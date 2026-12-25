@@ -161,7 +161,9 @@ it, an override.
 as `git apply` takes it. The edits are checked before they are shown, as the
 server's are (the diff names files from the workspace's directory), and one that would leave the program wrong, or meaning something
 else, is refused with the reason. Files that changed on disk meanwhile are not
-written over.
+written over. The files are changed all or none: each new text is written
+beside its file first, and where one cannot be written, or replaced, the
+others are as they were.
 
 *For a coding agent*, in place of what it would do with text:
 
@@ -1318,6 +1320,20 @@ let manifest = Package {
   levels.
 - `linkedLibraries:` are the C libraries the package's `@extern("c")`
   functions are in, with their folders (§5.2.18).
+- The files a package is built of are its own (#4565): the `path:` of its
+  library and of each executable, and its build script's, are relative to the
+  package and stay in it. One that is absolute or leaves it by `..` is an error
+  of the manifest, at the path. In a package from git a source file that is a
+  link out of the package is an error too, and so is a path dependency that
+  leads out of the repository.
+- What a dependency's files embed with `#embed` is in its own directory
+  (#4562): a path that leads out of it is an error at the path, whether it
+  does so by `..`, is absolute or, in a package from a registry or git, is
+  or goes through a link. So no dependency puts a file of the user's into the
+  program. A package of the user's own, the one built or another member of the
+  workspace, may embed any file, and needs to say nothing for it; `sable
+  publish` checks it as a dependency, its tests aside, since that is what it
+  becomes.
 - What `sable publish` does with the package is said in it too:
   `readme: "README.md"` (a file inside the package, always published, an
   error at publish if it is missing); `keywords:` (at most five, lower-case,
@@ -1325,7 +1341,12 @@ let manifest = Package {
   description is); `include:` and `exclude:`, globs of the files published
   (`*` within a name, `**` across directories, a pattern with no `/` a
   name at any depth, a directory standing for what is under it; with no
-  `include`, every file; the manifest and the readme whatever they say);
+  `include`, every file but those git ignores, in a repository: an ignored
+  file, a key or what a build wrote, is in no commit, and is published only
+  where `include:` names it (#3090); the manifest and the readme whatever they
+  say; never what has a name with a `.` first, `target/`, `vendor/` and
+  `sable.lock`; a pattern that matches no file is warned about, but for an
+  `exclude:` of what is never published, #2448);
   and `publish: false`, which `sable publish` refuses.
 
 ### 5.2.3 Workspaces: `workspace.sb`
@@ -1915,7 +1936,8 @@ missing one is said with where it is looked for and how to get one
 `sable target add <triple>` provides one (#396), as `rustup target add`
 does: `sable target list` names every target there is to build for, whether
 this machine can, what it needs where it cannot, and the sysroot found, and
-`sable target remove <triple>` takes one away. Linux's are
+`sable target remove <triple>` takes one away, and never what is not right
+under `$SABLE_HOME/sysroots`. Linux's are
 `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, made from
 Ubuntu 22.04's (`jammy`) packages — `libc6`, `libc6-dev`, `linux-libc-dev`,
 `libgcc-11-dev` and `libgcc-s1`: glibc 2.35, so a program built with them
@@ -2350,8 +2372,9 @@ compiler, `../tests/compiler/`, `../tests/lib/` and `../lib/` (the library's
 tests and doc examples), all run apart. A change to the formatter, a lint,
 the language server or the driver's commands does not reach them.
 `tools/affected-tests.py` takes the library's part of its plan from the
-selection in `lib/`, and from the one in `compiler/` whether to add the test
-files that build the library and the examples.
+selection in `lib/`, and from the one in `compiler/` the compiler's unit
+tests and whether to add the test files that build the library and the
+examples.
 
 *In CI.* A pull request runs what its change reaches. `ci.yml`'s first job,
 `select`, fetches the pinned release and runs `tools/ci/select.py`, which
@@ -4690,7 +4713,7 @@ release's package is a user's: the release profile's units unverified.
 **As built.** A registry is a directory or a URL (`$SABLE_REGISTRY`, a
 manifest's `[registry] path`, or `--registry`). A directory registry is a
 private or local one: `index/<name>.json` (the owners' keys, every key that
-ever owned it, and each version with its checksum, dependencies and ECDSA
+ever owned it, the signed changes of the owners, and each version with its checksum, dependencies and ECDSA
 P-256 signature) and `blobs/<sha256>.tar`. A network registry serves the same
 files, and an API for writing:
 
@@ -4713,7 +4736,8 @@ unprefixed name. The package's own key says who owns the package, and signs
 every version, yank and owner change — the last two over text naming the
 state they change, so a request cannot be replayed. The client verifies
 every entry and archive as it does a directory's, so the server is trusted
-to keep packages, not to vouch for them; the server checks besides that an
+to keep packages, not to vouch for them, but for who the owners are the first
+time a package is used (below); the server checks besides that an
 archive's `package.sb`, evaluated, is the package and version its entry claims.
 `sable registry serve --root <dir>` is the reference server, and `sable
 registry token` issues its tokens (only their hashes are kept). It listens at
@@ -4721,7 +4745,36 @@ the address of its `--listen` URL and no other, `http://127.0.0.1:8742/` where
 there is none: `http://[::1]:<port>/`, `localhost` for loopback, another
 address of the machine's, or every one it has for `[::]` alone, and every IPv4
 one for `0.0.0.0`.
-A path in the URL is one it serves under; a host's name is refused.
+A path in the URL is one it serves under; a host's name is refused. A request
+that writes is refused before its body is read where there is no such endpoint
+or its token is not the registry's (#3096), and one to yank or change owners has
+at most 16 KB of it.
+
+A signature is worth what is known of its key, and the index that has the
+signature has the owners' keys too (#3098). So the first use of a package,
+the resolution that puts it into `sable.lock`, trusts the keys the registry has
+for it then, and keeps them there as its `owners`. From then on a version is
+taken only where one of these keys signed it, or a key that one of them added
+with `sable owner --add`, directly or through another so added: the index keeps
+each change of the owners with its signature (`changes`), and a client follows
+them. The lock file gains the new keys when it takes such a version. A version
+by any other key is an error of `sable update`, and of every command that
+resolves; so is an entry whose signature does not verify, whether or not the
+package is in the cache already.
+
+Where a package's owner truly is another, or has lost the key, the error is
+right to ask: find out from the owner you know, take the package's
+`[[package]]` out of `sable.lock` and run `sable update`, a first use again. A
+lock file written before `owners` were kept gains them at the next command that
+writes it; `--locked` does not ask for them. What this does not protect
+against: a registry that is wrong at the first use (`sable install`, which has no
+lock file, is always one), a key that was stolen, and a removed owner's key,
+which the registry refuses and a client does not.
+
+What a registry says is printed on one line, a line break as a space and any
+other control character as an escape (`\u{1B}`): the descriptions `sable search`
+shows and the reason of a refusal. A name in an answer that is no package's name
+is an error (#2857).
 
 `publish` refuses a dirty tree (`--allow-dirty`), a commit without a tag for
 the version — `v1.2.0`, `1.2.0`, or a member's `name-v1.2.0` —
@@ -4849,9 +4902,10 @@ the package's library, and what it prints as `sable:link-lib=NAME`,
 `sable:warning=TEXT` goes to the link (and the test harness's), the cache and
 the user. A C library whose name and folder are known needs no script: the
 package names it (§5.2.18). It runs again only when its text, the manifest, the profile, the
-features, the target, the toolchain, a variable `allowEnv` names, a tool it runs (its locked version and
+features (its package's, or those of a build-dependency, which are the whole
+graph's), the target, the toolchain, a variable `allowEnv` names, a tool it runs (its locked version and
 source; for a path tool, the executable built), or a file it read or
-directory it listed changed —
+directory it listed changed, or what `$OUT_DIR` holds is not what it left —
 the sandbox records those, so they need not be declared; what a program it ran
 read, it names with `rerun-if-changed`. Its `buildDependencies` are resolved
 and locked with the rest, and the script is compiled with their libraries (and
@@ -4912,7 +4966,8 @@ the declarations but cannot read, write or run anything.
   implementing a `Lint` protocol against the `SemanticModel` API, are not
   offered: the .NET plugins the C# compiler loaded went with it (#496).
 - `sable fix` applies the fixes lints carry (`var` to `let`, an unused import
-  removed, ...), and `sable fix --check` says what it would change.
+  removed, ...), and `sable fix --check` says what it would change. A file it
+  cannot write is as it was, said with the reason, and the exit status is 1.
 
 ## 5.8 LLVM in the compiler (a design, its stages 2 to 9 built)
 

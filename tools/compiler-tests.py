@@ -1110,7 +1110,9 @@ def missing(requirements):
     `sable fuzz --replay` needs), or `llvm:<symbol>` (the sable-llvm the
     compiler loads exports the symbol: a function of tools/llvm/shim.cpp a
     release of the library may not have yet, #1233), or `ipv6` (this
-    machine has IPv6's loopback address, ::1). Two
+    machine has IPv6's loopback address, ::1), or `pseudoterminal` (it has
+    those: Windows from 10 1809 on), or `unprivileged` (the user is not root,
+    who may write a read-only file). Two
     programs must also work, not only be there: `lldb` start (`lldb:python`
     run its Python too, which the plugin is written in), and `clang++` (CXX
     or clang++, as bindgen --cpp runs it) read the C++ library's <string>.
@@ -1156,6 +1158,10 @@ def missing(requirements):
             continue
         elif need == "ipv6":
             ok = has_ipv6()
+        elif need == "pseudoterminal":
+            ok = has_pseudoterminal()
+        elif need == "unprivileged":
+            ok = os.name == "nt" or os.geteuid() != 0
         elif need == "clang++":
             problem = cxx_problem()
             if problem:
@@ -1177,6 +1183,20 @@ def has_ipv6():
             s.bind(("::1", 0))
         return True
     except OSError:
+        return False
+
+
+@functools.cache
+def has_pseudoterminal():
+    """Whether this machine makes a pseudoterminal (Runtime.ptyOpen)."""
+    if os.name == "nt":
+        return sys.getwindowsversion().build >= 17763
+    try:
+        import pty
+        for descriptor in pty.openpty():
+            os.close(descriptor)
+        return True
+    except (ImportError, OSError):
         return False
 
 

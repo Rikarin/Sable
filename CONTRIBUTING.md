@@ -49,6 +49,7 @@ python -I tools/compiler-tests.py --filter generics     # some of them
 python -I tools/compiler-tests.py --bless <path>        # write a case's expected output again
 python -I tools/library-tests.py Sable.Text             # a module's tests and its doc examples
 $SABLE test compiler/fuzz compiler/src compiler/tests   # the compiler's unit tests
+python -I tools/tools_tests.py                          # the tests of these scripts themselves, with no sable
 $SABLE run examples/01-hello.sb
 ```
 
@@ -176,8 +177,9 @@ written. Some properties are tested over whole directories, not single files:
 The whole of `tests/compiler` takes hours on one machine; what a change
 reaches is far less. `tools/affected-tests.py` maps a branch's changed files
 (since its merge base with `origin/master`, edits and new files included) to
-the test files of `tests/compiler`, library modules, doc examples and
-coverage they can affect, with the reason for each, and `--run` runs that
+the test files of `tests/compiler`, the compiler's unit tests
+(`compiler/tests`), library modules, doc examples and coverage they can
+affect, with the reason for each, and `--run` runs that
 plan under `nice`:
 
 ```bash
@@ -185,6 +187,10 @@ tools/affected-tests.py
 tools/affected-tests.py --run
 tools/affected-tests.py --files runtime/tasks.c --modes default
 ```
+
+It tests the checkout's `lib/` and `runtime/`, whatever library the `sable`
+it runs was built with: it sets `SABLE_LIBRARY_SOURCE` to the checkout,
+unless you have set it.
 
 It maps by layer, by name and by use, so it is a floor: tests whose expected
 text a change alters still need a grep, and CI runs everything.

@@ -1,5 +1,7 @@
 module Sable.IO
 
+import Sable.Concurrency
+
 /// Files watched as they change, gone through with 'for await', without
 /// end, until the task going through it is cancelled: .NET's
 /// `FileSystemWatcher`, Rust's `notify`. Over FSEvents on macOS, inotify on
@@ -24,7 +26,11 @@ module Sable.IO
 ///
 /// Only the events wanted come: of the kinds asked for, at a path whose
 /// name the filter matches (either name of a rename); `.Rescan` always
-/// comes. .NET's `NotifyFilter` and `Filter`.
+/// comes. .NET's `NotifyFilter` and `Filter`. Where `.Renamed` is not among
+/// the kinds asked for, a rename is a `.Removed` of the old path and a
+/// `.Created` of the new, as it is on macOS, and each comes if it is asked
+/// for and the filter matches its path: a file written under another name
+/// and renamed into place is `.Created` on every system.
 ///
 /// Watching lasts as long as the watcher is held. One task at a time may
 /// wait for the next event, and one waiting keeps no program going once its
@@ -52,14 +58,21 @@ public final class FileWatcher: AsyncSequence {
     /// What a name is to match for its event to come; none for any.
     public let filter: Glob?
 
-    /// The kinds of event that come; none for every kind.
+    /// The kinds of event that come; none for every kind. Without `.Renamed`
+    /// a rename comes as `.Removed` and `.Created`, those of the two that
+    /// are here.
     public let kinds: FileEventKind[]?
+
+    // The making a rename came as, whose removal was given first: the next
+    // event.
+    let made: Mutex<FileEvent?>
 
     init(handle: Int, path: FilePath, filter: Glob?, kinds: FileEventKind[]?) {
         self.handle = handle
         self.path = path
         self.filter = filter
         self.kinds = kinds
+        made = Mutex(none)
     }
 
     deinit {
@@ -68,9 +81,10 @@ public final class FileWatcher: AsyncSequence {
 
     /// The file, or the directory and, unless not 'recursive', all the
     /// directories in it, watched from now on: what happens to a name the
-    /// filter matches ("*.txt"), of the kinds asked for. A directory in it
-    /// that this process may not read is passed over on Linux and macOS,
-    /// and the rest is watched.
+    /// filter matches ("*.txt"), of the kinds asked for, a rename being a
+    /// `.Removed` and a `.Created` where `.Renamed` is not one of them. A
+    /// directory in it that this process may not read is passed over on
+    /// Linux and macOS, and the rest is watched.
     ///
     /// ```sable
     /// let directory = try! Temp.directory()
@@ -90,6 +104,36 @@ public final class FileWatcher: AsyncSequence {
         }
 
         return FileWatcher(handle: handle, path: watched, filter: filter, kinds: kinds)
+    }
+
+    // The event as it is asked for: a rename as the removal and the making
+    // it is where renames are not, the second kept for the next call; none
+    // for one that is not wanted.
+    fn wanted(_ event: FileEvent) -> FileEvent? {
+        guard let old = event.oldPath, let kinds = kinds, !kinds.contains(.Renamed) else {
+            return wants(event) ? event : none
+        }
+
+        let removal = FileEvent { kind: .Removed, path: old, oldPath: none }
+        let making = FileEvent { kind: .Created, path: event.path, oldPath: none }
+        if !wants(removal) {
+            return wants(making) ? making : none
+        }
+
+        if wants(making) {
+            made.withLock { $0 = making }
+        }
+
+        return removal
+    }
+
+    // The making kept, if there is one, given once.
+    fn takeMade() -> FileEvent? {
+        return made.withLock { (made: inout FileEvent?) in
+            let event = made
+            made = none
+            return event
+        }
     }
 
     // Whether the event is one asked for.
@@ -136,12 +180,16 @@ public struct FileWatcherIterator: AsyncIterator {
     /// The next event wanted, waiting for it; none once the task is
     /// cancelled.
     public mutating fn next() async -> FileEvent? {
+        if let event = watcher.takeMade() {
+            return event
+        }
+
         while true {
             let taken = Runtime.takeWatched(watcher.handle)
             if !taken.isEmpty {
                 let event = FileWatcherIterator.event(taken, watcher.path)
-                if watcher.wants(event) {
-                    return event
+                if let wanted = watcher.wanted(event) {
+                    return wanted
                 }
 
                 continue

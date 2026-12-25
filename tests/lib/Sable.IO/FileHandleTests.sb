@@ -358,3 +358,74 @@ fn aReadAtAnOffsetOfMoreThanAStepIsWhole() throws {
     expect(try file.read(at: 1_000_000, upTo: .max) == bytes[1_000_000...])
     file.close()
 }
+
+// A negative offset is no place in the file, and not its position (#3335).
+@test(arguments: [-1, Int.min])
+fn aNegativeOffsetIsRefused(_ offset: Int) throws {
+    let temp = try Temp.directory()
+    let path = temp.path.appending("n.bin")
+    try File.write(path, "0123456789")
+    var options = OpenOptions.reading
+    options.write = true
+    let file = try File.open(path, options: options)
+    try file.seek(5, from: .Start)
+    var room = U8[](repeating: 7, count: 2)
+    expectIoError("InvalidInput") { _ = try file.read(at: offset, upTo: 2) }
+    expectIoError("InvalidInput") { _ = try file.read(at: offset, into: &room[0...]) }
+    expectIoError("InvalidInput") { try file.write(at: offset, [0x41, 0x42]) }
+    expect(room == [7, 7] && (try file.position()) == 5)
+    assertEqual(try file.read(upTo: 2), [0x35, 0x36])
+    file.close()
+    assertEqual(try File.read(path), "0123456789")
+}
+
+// The options by a bit each.
+fn chosen(_ set: Int) -> OpenOptions {
+    var options = OpenOptions()
+    options.read = (set & 1) != 0
+    options.write = (set & 2) != 0
+    options.append = (set & 4) != 0
+    options.create = (set & 8) != 0
+    options.createNew = (set & 16) != 0
+    options.truncate = (set & 32) != 0
+    return options
+}
+
+// Of the 64 ways to set the options, those that open for nothing, or make or
+// empty a file they do not write to, are refused before it is touched
+// (#3339).
+@test
+fn optionsThatMakeNoSenseAreRefused() throws {
+    let temp = try Temp.directory()
+    let path = temp.path.appending("there")
+    let missing = temp.path.appending("missing")
+    var refused = 0
+    for set in 0..<64 {
+        let options = chosen(set)
+        let writes = options.write || options.append
+        if writes || set == 1 {
+            // Refused by the system or not, never for this.
+            continue
+        }
+
+        refused += 1
+        try File.write(path, "0123456789")
+        for target in [path, missing] {
+            expectIoError("InvalidInput", "options \(set)") { _ = try File.open(target, options: options) }
+        }
+
+        assertEqual(try File.read(path), "0123456789")
+        expect(!File.exists(missing), "options \(set)")
+    }
+
+    assertEqual(refused, 15)
+
+    // The sensible ones open it.
+    for set in [1, 2, 3, 4, 5, 10, 34, 42, 44] {
+        let options = chosen(set)
+        try File.write(path, "0123456789")
+        let file = try File.open(path, options: options)
+        assertEqual(try file.metadata().size, options.truncate ? 0 : 10)
+        file.close()
+    }
+}

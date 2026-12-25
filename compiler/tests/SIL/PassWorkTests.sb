@@ -4,6 +4,7 @@ module Compiler.SIL
 // the function, where it grew by the square of it, or faster. The work is
 // counted, by what each pass keeps for that, not timed.
 
+import Compiler.Syntax
 import Sable.Collections
 import Sable.Testing
 
@@ -488,4 +489,135 @@ fn localsGivenToConsumingParametersAreMovedInWorkThatGrowsWithThem() {
 
     // The callee is used by every line, and a search takes a step more.
     expect(work[1] < 6 * work[0], "\(work)")
+}
+
+/// A function, 'f', of 'n' lines alike, a block or two each, with references
+/// in them or not: as 'if c { … }' is lowered, 'loops' in a 'while'. With
+/// the places its exclusive references are at.
+fn lines(_ n: Int, _ line: String, loops: Bool = false) -> SilModule {
+    var text = """
+        sil_struct V { v: $Int }
+
+        sil_class C { v: $Int }
+
+        sil @make : $() -> String {
+        bb0:
+          %0 = string_literal "made"
+          return %0
+        }
+
+        sil @f : $(Bool, C) -> Int {
+        bb0(%0 : $Bool, %1 : $C):
+          %2 = alloc_stack $[V], var "xs"
+          %3 = integer_literal $Int, 1
+          %4 = struct $V (%3)
+          %5 = builtin "array_literal"(%4) : $[V]
+          store %5 to [init] %2
+          %6 = function_ref @make : $() -> String
+
+        """
+    var next = 7
+    var body = ""
+    fn value(_ made: String) -> Int {
+        body += "  %\(next) = \(made)\n"
+        next += 1
+        return next - 1
+    }
+
+    // The variables are made where the function begins, as they are lowered.
+    var slots: Int[] = []
+    for _ in 0..<n where line == "a variable" || line == "a field" || line == "a kept element" {
+        slots.append(next)
+        text += line == "a field" ? "  %\(next) = alloc_stack $C, var \"$object\"\n"
+            : "  %\(next) = alloc_stack $\(line == "a variable" ? "String" : "*V"), var \"s\"\n"
+        next += 1
+    }
+
+    var long = -1
+    if line == "across" {
+        long = next
+        text += "  %\(next) = builtin \"array_element_addr\"(%2, %3) : $*V\n"
+        next += 1
+    }
+
+    text += "  br bb1\n"
+    for i in 0..<n {
+        let skipped = i + 1 < n ? "bb\(2 * i + 3)" : loops ? "bb\(2 * n + 2)" : "bb\(2 * n + 1)"
+        body += "bb\(2 * i + 1):\n  cond_br %0, bb\(2 * i + 2), \(skipped)\nbb\(2 * i + 2):\n"
+        if line == "a variable" {
+            let made = value("apply %6() : $String")
+            body += "  store %\(made) to [init] %\(slots[i])\n"
+            let read = value("load_borrow %\(slots[i])")
+            _ = value("builtin \"string_count\"(%\(read)) : $Int")
+            body += "  end_borrow %\(read)\n  destroy_addr %\(slots[i])\n"
+        } else if line == "an element" {
+            let place = value("builtin \"array_element_addr\"(%2, %3) : $*V")
+            body += "  store %4 to [assign] %\(place)\n"
+        } else if line == "a kept element" {
+            let place = value("builtin \"array_element_addr\"(%2, %3) : $*V")
+            body += "  store %\(place) to [init] %\(slots[i])\n"
+            let read = value("load [trivial] %\(slots[i])")
+            _ = value("load [trivial] %\(read)")
+        } else if line == "a field" {
+            let object = value("copy_value %1")
+            body += "  store %\(object) to [assign] %\(slots[i])\n"
+            let place = value("builtin \"kept_field_address:0\"(%\(slots[i])) : $*Int")
+            body += "  store %3 to [assign] %\(place)\n"
+        } else {
+            _ = value("builtin \"add_Int\"(%3, %3) : $Int")
+        }
+
+        body += "  br \(skipped)\n"
+    }
+
+    if loops {
+        body += "bb\(2 * n + 2):\n  cond_br %0, bb1, bb\(2 * n + 1)\n"
+    }
+
+    body += "bb\(2 * n + 1):\n"
+    if long >= 0 {
+        _ = value("load [trivial] %\(long)")
+    }
+
+    for slot in slots.reversed() {
+        body += line == "a field" ? "  destroy_addr %\(slot)\n" : ""
+        body += "  dealloc_stack %\(slot)\n"
+    }
+
+    let made = passInput(text + body + "  destroy_addr %2\n  dealloc_stack %2\n  return %3\n}\n")
+    for block in require(made.find("f")).blocks {
+        for instruction in block.instructions {
+            if let place = instruction as? BuiltinInst, place.name == "array_element_addr" || place.name.hasPrefix("kept_field_address") {
+                block.function.exclusiveReferences.insert(place)
+            }
+        }
+    }
+
+    return made
+}
+
+/// How much the checks of the references of 'f' look at, and how many
+/// errors they report.
+fn checkedReferences(_ silModule: SilModule) -> (work: Int, errors: Int) {
+    let found = RootChecker.summarise(silModule)
+    let function = require(silModule.find("f"))
+    let source = SourceLines("")
+    let diagnostics = Compiler.Syntax.DiagnosticBag()
+    let walked = RootChecker.walkAnchors(function, found.summaries, found.localResults, found.stores)
+    let live = RootLiveness.check(function, walked.anchors, walked.contents, source, diagnostics)
+    let exclusive = RootChecker.checkExclusive(function, walked.anchors, found.summaries, source, diagnostics)
+    return (work: live + exclusive, errors: diagnostics.count)
+}
+
+// Each reference was looked for in the whole function, and each block was
+// given all that had ended before it: 2,000 blocks beside one took 1.8 s (#2093).
+@test(arguments: [("a variable", false), ("an element", false), ("an element", true), ("a kept element", false), ("a kept element", true), ("a field", true), ("across", false), ("across", true)])
+fn theReferencesOfAFunctionAreCheckedInWorkThatGrowsWithIt(_ line: String, _ loops: Bool) {
+    let few = checkedReferences(lines(50, line, loops: loops))
+    let many = checkedReferences(lines(200, line, loops: loops))
+    expect(few.errors == 0 && many.errors == 0, "\(few), then \(many)")
+
+    // One with no reference at all has nothing to look at.
+    expect(line == "a variable" ? many.work == 0 : few.work > 50, "\(few), then \(many)")
+    expect(many.work < 5 * few.work + 1, "\(few), then \(many)")
 }

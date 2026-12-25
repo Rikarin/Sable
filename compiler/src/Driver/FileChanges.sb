@@ -1,0 +1,207 @@
+module Main
+
+// Files written over so that a failure leaves them as they were (#2872): each
+// text is written beside its file first, and the files are replaced only
+// once all are written.
+
+import Sable.IO
+import Sable.Text
+
+/// One file's change: where it is before and after (none for a file made, or
+/// one removed), and its text after.
+struct FileChange {
+    let before: String?
+    let after: String?
+    let text: String
+
+    init(before: String?, after: String?, text: String) {
+        self.before = before
+        self.after = after
+        self.text = text
+    }
+
+    /// A file's text replaced.
+    init(_ path: String, _ text: String) {
+        self.init(before: path, after: path, text: text)
+    }
+}
+
+/// Why the changes were not made, and the files that are changed all the
+/// same, as they could not be put back.
+struct FileChangesError: Error {
+    let path: String
+    let reason: String
+    var changed: String[] = []
+}
+
+struct FileChanges {
+    /// What the files made beside others are called.
+    static let prefix: String = ".sable-change-"
+
+    /// A new text written beside where it goes.
+    struct Staged {
+        let path: String
+
+        /// The file itself, which a link at 'path' leads to.
+        let target: String
+        let beside: String
+        let isNew: Bool
+    }
+
+    /// A step made, and what undoes it: the file at 'target' removed, or the
+    /// one at 'kept' put there again.
+    struct Made {
+        let path: String
+        let target: String
+        let kept: String?
+    }
+
+    /// Makes the changes, all or none.
+    static fn make(_ changes: FileChange[]) throws(FileChangesError) {
+        var staged: Staged[] = []
+        var directories: String[] = []
+        do {
+            for change in changes {
+                if let path = change.after {
+                    try FileChanges.stage(path, change.text, isNew: change.before != path, &staged, &directories)
+                }
+            }
+        } catch {
+            FileChanges.discard(staged, directories)
+            throw error
+        }
+
+        var made: Made[] = []
+        do {
+            for each in staged {
+                try FileChanges.replace(each, &made)
+            }
+
+            for change in changes {
+                if let path = change.before, path != change.after {
+                    let kept = FileChanges.beside(path)
+                    try FileChanges.attempt(path) { () throws(IoError) in try File.rename(from: path, to: kept, overwrite: false) }
+                    made.append(Made(path: path, target: path, kept: kept))
+                }
+            }
+        } catch {
+            let changed = FileChanges.undo(made)
+            FileChanges.discard(staged, directories)
+            throw FileChangesError(path: error.path, reason: error.reason, changed: changed)
+        }
+
+        for step in made {
+            if let kept = step.kept {
+                _ = try? File.remove(kept)
+            }
+        }
+    }
+
+    /// The text written beside 'path', in 'staged' from when it is begun, so
+    /// that what there is of it is removed; the directories made for it, in
+    /// 'directories', the outermost first.
+    static fn stage(_ path: String, _ text: String, isNew: Bool, _ staged: inout Staged[], _ directories: inout String[]) throws(FileChangesError) {
+        if isNew {
+            var missing: String[] = []
+            var directory = Path.directory(path)
+            while !directory.isEmpty && !Directory.exists(directory) && Path.directory(directory) != directory {
+                missing.append(directory)
+                directory = Path.directory(directory)
+            }
+
+            while let next = missing.popLast() {
+                try FileChanges.attempt(path) { () throws(IoError) in try Directory.create(next) }
+                directories.append(next)
+            }
+
+            let each = Staged(path: path, target: path, beside: FileChanges.beside(path), isNew: true)
+            staged.append(each)
+            try FileChanges.attempt(path) { () throws(IoError) in try File.write(each.beside, text) }
+            return
+        }
+
+        // A link stays, and the file it leads to is the one replaced.
+        var target = path
+        try FileChanges.attempt(path) { () throws(IoError) in
+            if try File.metadata(path, followLinks: false).isSymlink {
+                target = "\(try FilePath(path).canonical())"
+            }
+
+            // One this program may not write is not replaced either, though
+            // POSIX's rename would.
+            var options = OpenOptions()
+            options.write = true
+            try File.open(target, options: options).close()
+        }
+
+        let each = Staged(path: path, target: target, beside: FileChanges.beside(target), isNew: false)
+        staged.append(each)
+        try FileChanges.attempt(path) { () throws(IoError) in
+            try File.write(each.beside, text)
+            try File.setPermissions(each.beside, try File.metadata(each.target).permissions)
+        }
+    }
+
+    /// The staged text put in its place, and what was there kept.
+    static fn replace(_ each: Staged, _ made: inout Made[]) throws(FileChangesError) {
+        if each.isNew {
+            try FileChanges.attempt(each.path) { () throws(IoError) in try File.rename(from: each.beside, to: each.target, overwrite: false) }
+            made.append(Made(path: each.path, target: each.target, kept: none))
+            return
+        }
+
+        let kept = FileChanges.beside(each.target)
+        try FileChanges.attempt(each.path) { () throws(IoError) in try File.replace(each.target, with: each.beside, backup: FilePath(kept)) }
+        made.append(Made(path: each.path, target: each.target, kept: kept))
+    }
+
+    /// Undoes the steps, the last first; the paths of those it could not.
+    static fn undo(_ made: Made[]) -> String[] {
+        var changed: String[] = []
+        for step in made.reversed() {
+            do {
+                if let kept = step.kept {
+                    try File.rename(from: kept, to: step.target)
+                } else {
+                    try File.remove(step.target)
+                }
+            } catch {
+                changed.append(step.path)
+            }
+        }
+
+        changed.reverse()
+        return changed
+    }
+
+    /// Removes what was written beside the files, and the directories made
+    /// that are empty.
+    static fn discard(_ staged: Staged[], _ directories: String[]) {
+        for each in staged {
+            _ = try? File.remove(each.beside)
+        }
+
+        for directory in directories.reversed() {
+            _ = try? Directory.remove(directory)
+        }
+    }
+
+    /// A name of no file, in the directory of 'path'.
+    static fn beside(_ path: String) -> String =>
+        Path.join(Path.directory(path), FileChanges.prefix + "\(UUID.random())".replacing("-", with: ""))
+
+    /// 'work' done, its error that of the file at 'path'.
+    static fn attempt(_ path: String, _ work: () throws(IoError) -> Void) throws(FileChangesError) {
+        do {
+            try work()
+        } catch {
+            // What names the file is said by who reports it.
+            let reason = match error {
+                case .PermissionDenied(_) => "permission denied"
+                default                   => error.description()
+            }
+
+            throw FileChangesError(path: path, reason: reason)
+        }
+    }
+}

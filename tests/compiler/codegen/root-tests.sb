@@ -1502,7 +1502,7 @@ struct Two<T: Keeps>: Keeps {
 }
 
 fn deeper<T: Keeps>(_ value: T, _ n: Int) -> String {
-    return n == 0 ? value.show() : deeper(Two(of: value), n - 1)  //! S3061 cannot give this value to code that is compiled once for any type: a 'Test.Two<Test.Ref>' holds a reference
+    return n == 0 ? value.show() : deeper(Two(of: value), n - 1)  //! S3061 cannot give this value to code that is compiled once for any type: a 'Test.Two<Test.Two<Test.Two<Test.Ref>>>' holds a reference
 }
 
 fn known<T: Keeps>(_ value: inout T, _ text: inout String) {
@@ -3005,3 +3005,137 @@ fn main() {
 
     run()
 }
+//=== a-variable-given-a-live-reference-again-refers-to-that-alone
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+struct H { let s: String& }
+fn text(_ n: Int) -> String => "a string long enough to be on the heap, number \(n)"
+fn long(_ s: String&) -> Int => s.count
+fn aStruct() {
+    var a = text(0)
+    a += "."
+    var h = H(s: a)
+    if a.count > 3 {
+        var inner = text(1)
+        inner += "."
+        h = H(s: inner)
+        print(h.s.count)
+    }
+    h = H(s: a)
+    print(h.s)
+}
+fn aTuple() {
+    var a = text(2)
+    a += "."
+    var h: (String&, Int) = (a, 1)
+    for i in 0..<2 {
+        var inner = text(3)
+        inner += "\(i)"
+        h = (inner, i)
+        print(h.0.count + h.1)
+        h = (a, i)
+        print(h.0)
+    }
+    print("\(h.0) \(h.1)")
+}
+fn anOptional() {
+    let a = text(4)
+    var h: H? = none
+    if a.count > 3 {
+        let inner = text(5)
+        h = H(s: inner)
+        print(long(h!.s))
+    }
+    h = H(s: a)
+    if let there = h { print(there.s) }
+}
+@main
+fn main() { aStruct(); aTuple(); anOptional() }
+//=== a-variable-given-a-live-reference-again-on-one-path-may-refer-to-what-is-gone
+//@ run: check
+//@ view: claims
+module Test
+struct H { let s: String& }
+fn text(_ n: Int) -> String => "a string long enough to be on the heap, number \(n)"
+fn aStruct(_ again: Bool) {
+    let a = text(0)
+    var h = H(s: a)
+    if a.count > 3 {
+        let inner = text(1)
+        h = H(s: inner)
+    }
+    if again { h = H(s: a) }
+    print(h.s)   //! S3061 this reference refers to local 'inner', which is gone
+}
+fn aTuple(_ again: Bool) {
+    let a = text(0)
+    var h: (String&, Int) = (a, 1)
+    if a.count > 3 {
+        let inner = text(1)
+        h = (inner, 2)
+    }
+    if again { h = (a, 3) }
+    print(h.0)   //! S3061 this reference refers to local 'inner', which is gone
+}
+fn anOptional(_ again: Bool) {
+    let a = text(0)
+    var h: H? = none
+    if a.count > 3 {
+        let inner = text(1)
+        h = H(s: inner)
+    }
+    if again { h = H(s: a) }
+    if let there = h { print(there.s) }   //! S3061 this reference refers to local 'inner', which is gone
+}
+@main
+fn main() { }
+//=== a-closure-captures-a-reference-to-an-element
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+struct Node { var v: Int }
+fn apply(_ f: (Int) -> Int) -> Int => f(1)
+fn given() {
+    var xs = [Node(v: 1), Node(v: 2)]
+    let r = &xs[0]
+    print(apply({ $0 + r.v }))
+    print(apply({ r.v += $0; return r.v }))
+    xs.append(Node(v: 3))
+    print("\(xs[0].v) \(xs.count)")
+}
+fn kept() {
+    var xs = [Node(v: 1), Node(v: 2)]
+    let r = &xs[1]
+    let f = { (n: Int) in n + r.v }
+    print(f(1))
+    r.v = 7
+    print(f(2))
+    xs.append(Node(v: 3))
+    print(xs.count)
+}
+@main
+fn main() { given(); kept() }
+//=== an-array-is-held-until-the-last-use-of-a-closure-that-captured-an-elements-reference
+//@ run: check
+//@ view: claims
+module Test
+struct Node { var v: Int }
+fn apply(_ f: (Int) -> Int) -> Int => f(1)
+fn kept() {
+    var xs = [Node(v: 1), Node(v: 2)]
+    let r = &xs[0]
+    let f = { (n: Int) in n + r.v }
+    print(f(1))
+    xs.append(Node(v: 3))   //! S3062 'xs' is used while a reference into it
+    print(f(2))
+}
+fn readToo() {
+    var xs = [Node(v: 1), Node(v: 2)]
+    let r = &xs[0]
+    let f = { (n: Int) in r.v += n; return r.v }
+    print(xs.count)   //! S3062 'xs' is used while a reference into it
+    print(f(2))
+}
+@main
+fn main() { }

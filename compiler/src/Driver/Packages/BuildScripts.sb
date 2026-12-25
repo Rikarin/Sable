@@ -122,6 +122,14 @@ struct BuildScripts {
             librariesText.append("\(library.path)\n\(library.text)\n")
         }
 
+        // Its build-dependencies' features, which are the whole graph's: the
+        // text is the same with others, but not what an '#if feature' of it
+        // compiles (#2438).
+        var closureKeys: String[] = []
+        for dependency in graph.buildClosure(pkg.name) {
+            closureKeys.append("\(dependency.name) \(dependency.version) \(dependency.features.joined(separator: ","))")
+        }
+
         // The variables its allowEnv names, which it may do as they say: with
         // other values it runs again.
         var allowedVariables: Dictionary<String, String> = [:]
@@ -134,6 +142,7 @@ struct BuildScripts {
 
         let key = CacheKey.checksum([
             CacheKey.checksum(librariesText.build()),
+            closureKeys.joined(separator: "\n"),
             variableKeys.joined(separator: "\n"),
             toolKeys.joined(separator: "\n"),
             "\(target.os)/\(target.arch)",
@@ -145,15 +154,26 @@ struct BuildScripts {
             outDirectory,
         ].joined(separator: "\n"))
 
-        if let (kept, written) = BuildScripts.fresh(stampPath, key) {
+        if let (kept, written) = BuildScripts.fresh(stampPath, key, outDirectory) {
             return BuildScripts.output(outDirectory, kept, written)
         }
 
-        if Directory.exists(outDirectory) {
-            _ = try? Directory.remove(outDirectory, recursive: true)
+        // The stamp goes first: with a script that fails, or a build that is
+        // stopped, there is none for what '$OUT_DIR' no longer holds (#2437).
+        do {
+            if File.exists(stampPath) {
+                try File.remove(stampPath)
+            }
+
+            if Directory.exists(outDirectory) {
+                try Directory.remove(outDirectory, recursive: true)
+            }
+
+            try Directory.create(outDirectory, recursive: true)
+        } catch {
+            throw PackageError("cannot empty \(outDirectory) for the build script of \(pkg.name): \(error.description())")
         }
 
-        _ = try? Directory.create(outDirectory, recursive: true)
         GlobalOptions.status("     Running build script of \(pkg.name) v\(pkg.version)")
         var shown: String[] = []
         for feature in features {
@@ -305,8 +325,8 @@ struct BuildScripts {
     }
 
     /// The link arguments and output a stamp kept, when everything the
-    /// script depended on is as it was.
-    static fn fresh(_ stampPath: String, _ key: String) -> (String[], String)? {
+    /// script depended on is as it was, and what it wrote is there still.
+    static fn fresh(_ stampPath: String, _ key: String, _ outDirectory: String) -> (String[], String)? {
         guard File.exists(stampPath), let text = try? File.read(stampPath) else {
             return none
         }
@@ -401,6 +421,10 @@ struct BuildScripts {
             }
         }
 
+        if BuildScripts.outputFingerprint(outDirectory) != written {
+            return none
+        }
+
         return (kept, written)
     }
 
@@ -440,7 +464,7 @@ struct BuildScripts {
         }
 
         sources.sort()
-        return BuildScriptOutput(sources: sources, linkArguments: link, fingerprint: fingerprint)
+        return BuildScriptOutput(directory: outDirectory, sources: sources, linkArguments: link, fingerprint: fingerprint)
     }
 
     /// Every file under a directory, at any depth, by its full path.
@@ -722,7 +746,7 @@ final class BuildSandbox: SilSandbox {
         var rest: String[] = []
         while true {
             if let resolved = try? FilePath(existing).canonical(), let real = resolved.string {
-                return BuildSandbox.path(BuildSandbox.withoutPrefix(real), rest)
+                return BuildSandbox.path(real, rest)
             }
 
             let parent = Path.directory(existing)
@@ -733,7 +757,7 @@ final class BuildSandbox: SilSandbox {
                     return none
                 }
 
-                return followed(BuildSandbox.path(BuildScripts.fullPath(BuildSandbox.withoutPrefix(target), parent), rest), links: links - 1)
+                return followed(BuildSandbox.path(BuildScripts.fullPath(FilePath(target).withoutVerbatimPrefix().string ?? target, parent), rest), links: links - 1)
             }
 
             if parent == existing || parent.isEmpty {
@@ -755,8 +779,4 @@ final class BuildSandbox: SilSandbox {
 
         return whole
     }
-
-    /// Windows gives a handle's final path as '\\?\C:\...'.
-    static fn withoutPrefix(_ path: String) -> String =>
-        path.hasPrefix("\\\\?\\") && !path.hasPrefix("\\\\?\\UNC\\") ? Lexer.slice(path, 4, path.utf8Count) : path
 }

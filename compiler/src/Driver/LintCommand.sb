@@ -104,7 +104,10 @@ struct LintCommand {
             return ToolCommands.badUsage("lint")
         }
 
-        let files = FmtCommand.sourceFiles(paths.isEmpty ? ["."] : paths)
+        guard let files = FmtCommand.sourceFiles(named: paths, for: "lint") else {
+            return 1
+        }
+
         if files.isEmpty {
             Lines.error("sable lint: no .sb files")
             return 1
@@ -353,10 +356,11 @@ struct FixCommand {
             return PackageCommand.guard({ try PackageBuilder.fix(try PackageCommand.loadWorkspace(), BuildRequest(), check, levels) })
         }
 
-        var files: String[] = []
-        for file in FmtCommand.sourceFiles(paths.isEmpty ? ["."] : paths) {
-            files.append(FixCommand.fullPath(file))
+        guard let named = FmtCommand.sourceFiles(named: paths, for: "fix") else {
+            return 1
         }
+
+        let files = named.map { FixCommand.fullPath($0) }
 
         if files.isEmpty {
             Lines.error("sable fix: no .sb files")
@@ -460,6 +464,8 @@ struct LintFixer {
         var fixedCount: Dictionary<String, Int> = [:]
         var beforePaths: String[] = []
         var before: Dictionary<String, String> = [:]
+        // The files that could not be written: each is tried once.
+        var unwritten = Set<String>()
         var round = 0
         while round < LintFixer.maxRounds {
             let program = parse()
@@ -514,11 +520,16 @@ struct LintFixer {
 
                 // A fix should never break a program; if one did, the files
                 // go back as they were.
+                var left: String[] = []
                 for path in beforePaths {
-                    LintFixer.write(path, before[path]!)
+                    if let problem = LintFixer.write(path, before[path]!) {
+                        Lines.error("sable fix: \(problem)")
+                        left.append("'\(path)'")
+                    }
                 }
 
-                Lines.error("sable fix: the fixes left the program not compiling, so the files are as they were before them; please report this")
+                let restored = left.isEmpty ? "so the files are as they were before them" : "and \(left.joined(separator: ", ")) could not be put back as before them"
+                Lines.error("sable fix: the fixes left the program not compiling, \(restored); please report this")
                 return 1
             }
 
@@ -541,6 +552,10 @@ struct LintFixer {
                 }
 
                 let path = pathOf(tree)
+                if unwritten.contains(path) {
+                    continue
+                }
+
                 if check {
                     say("\(tree.path): \(applied) fix(es) to make")
                     for diagnostic in diagnostics {
@@ -552,12 +567,16 @@ struct LintFixer {
                         say("  \(line): \(diagnostic.fixes[0].title) (\(diagnostic.message))")
                     }
                 } else {
+                    if let problem = LintFixer.write(path, text) {
+                        Lines.error("sable fix: \(problem)")
+                        unwritten.insert(path)
+                        continue
+                    }
+
                     if before[path] == none {
                         beforePaths.append(path)
                         before[path] = original
                     }
-
-                    LintFixer.write(path, text)
                 }
 
                 if fixedCount[tree.path] == none {
@@ -589,16 +608,21 @@ struct LintFixer {
             return total > 0 ? 1 : 0
         }
 
-        say(total == 0 ? "    Nothing to fix" : "    Fixed \(total) lint(s) in \(fixedNames.count) file(s)")
-        return 0
+        if total > 0 || unwritten.isEmpty {
+            say(total == 0 ? "    Nothing to fix" : "    Fixed \(total) lint(s) in \(fixedNames.count) file(s)")
+        }
+
+        return unwritten.isEmpty ? 0 : 1
     }
 
-    /// File.WriteAllText: UTF-8, no byte order mark.
-    static fn write(_ path: String, _ text: String) {
+    /// The file's text replaced, UTF-8 with no byte order mark; why not,
+    /// where it cannot be, and it is as it was.
+    static fn write(_ path: String, _ text: String) -> String? {
         do {
-            try File.write(path, text)
+            try FileChanges.make([FileChange(path, text)])
+            return none
         } catch {
-            Lines.error("sable fix: cannot write '\(path)'")
+            return "cannot write '\(path)': \(error.reason)"
         }
     }
 

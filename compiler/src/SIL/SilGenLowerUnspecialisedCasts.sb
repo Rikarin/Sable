@@ -12,23 +12,77 @@ import Sable.Collections
 import Sable.Syntax
 
 extension FunctionLowering {
-    /// 'lowerBound as! C.Index' between two types only their metadata
-    /// knows: the same value, seen as the other, when the two are one type —
-    /// their metadata the same — and a trap when not.
-    fn opaqueForcedCast(_ conversion: BoundConversion) -> SilValue? {
-        guard let from = metadataOf(conversion.operand.type), let to = metadataOf(conversion.type), let target = lowerType(conversion.type),
-            let value = expression(conversion.operand) else {
+    /// 'v as? U', 'v as! C.Index' and 'elements as? Element[]' of a value of
+    /// a type only its metadata knows, to one only its metadata knows too:
+    /// the same value, seen as the other, where the two metadata are the
+    /// same; otherwise boxed, and the box asked, as 'opaqueDowncast' asks any
+    /// existential's — for a base class of the object it is, for what an
+    /// optional holds, for an optional of it, for an existential — so that
+    /// the answer is the one a function specialised for the types gives
+    /// (#2203).
+    fn opaqueCast(_ conversion: BoundConversion) -> SilValue? {
+        let target = castTo(conversion)
+        guard let from = metadataOf(conversion.operand.type), let to = metadataOf(target), let wanted = lowerType(target), let resultType = lowerType(conversion.type),
+            let value = expression(conversion.operand), let opaque = value.type as? OpaqueType else {
+            return missing(conversion, "the cast to '\(target.toDisplayString())'")
+        }
+
+        // Held where its own type says, whichever way it goes.
+        let slot = newSlot(opaque)
+        _ = emit(StoreInst(owned(value), slot, .Init))
+        let into = newSlot(wanted)
+        let known = function.addBlock()
+        let other = function.addBlock()
+        let found = function.addBlock()
+        let failed = function.addBlock()
+        jump(CondBranchInst(emit(BuiltinInst("metadata_equal", .bool, [from, to])), known, [], other, []))
+
+        current = known
+        let seen = emit(BuiltinInst("opaque_cast", .address(wanted), [slot]))
+        _ = emit(StoreInst(emit(LoadInst(seen, wanted.isTrivial ? .Trivial : .Take)), into, .Init))
+        branch(found)
+
+        // In a box the runtime makes where the program has none for the type
+        // (no 'erasesAny'): only a cast to an instance of a generic protocol
+        // tells a box by its class, and has them made (SilGen.tellsBoxes).
+        current = other
+        generator.castsOpaquely(opaque)
+        generator.castingOpaques = true
+        let buffer = emit(BuiltinInst("opaque_alloc", .address(opaque), [from]))
+        _ = emit(StoreInst(emit(LoadInst(slot, .Take)), buffer, .Init))
+        let box = emit(BuiltinInst("opaque_box", generator.existentialBoxRoot(), [buffer, from]))
+        let isOne = emit(BuiltinInst("existential_cast", .bool, [box, to, into]))
+        destroy(box)
+        jump(CondBranchInst(isOne, found, [], failed, []))
+
+        // A struct with closures of them, held in its types' convention as
+        // a type parameter's value and in the generic one here (#883).
+        current = found
+        if holdsClosuresHere(target), !reconveneHere(into, target, to, toKnown: false) {
             return none
         }
 
-        let same = emit(BuiltinInst("metadata_equal", .bool, [from, to]))
-        _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", .bool, [same])), "cast to '\(conversion.type.toDisplayString())' failed"))
-        let held = owned(value)
-        if held.type == target {
-            return held
+        let cast = emit(LoadInst(into, wanted.isTrivial ? .Trivial : .Take))
+        guard SilGen.givesOptional(conversion, sub(conversion.type)), let optional = resultType as? EnumType else {
+            let after = current
+            current = failed
+            _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), "cast to '\(target.toDisplayString())' failed"))
+            jump(UnreachableInst())
+            current = after
+            return cast
         }
 
-        return emit(BuiltinInst("opaque_take_as", target, [held]))
+        let result = newSlot(optional)
+        let after = function.addBlock()
+        _ = emit(StoreInst(emit(EnumInst(optional, optional.caseIndex("Some"), cast)), result, .Init))
+        branch(after)
+
+        current = failed
+        _ = emit(StoreInst(emit(EnumInst(optional, optional.caseIndex("None"), none)), result, .Init))
+        branch(after)
+
+        current = after
+        return emit(LoadInst(result, .Take))
     }
 
     /// Two arrays, slices or optionals of a type parameter's values
@@ -78,59 +132,6 @@ extension FunctionLowering {
         }
 
         return emit(BuiltinInst("not_Bool", .bool, [same]))
-    }
-
-    /// 'elements as? Element[]' of a value of a type only its metadata
-    /// knows: the same value, seen as the array it is when its metadata is
-    /// the array's, else none (or a trap, for 'as!').
-    fn opaqueHeldCast(_ conversion: BoundConversion) -> SilValue? {
-        let target = castTo(conversion)
-        guard let from = metadataOf(conversion.operand.type), let to = metadataOf(target), let wanted = lowerType(target), let value = expression(conversion.operand) else {
-            return missing(conversion, "the cast to '\(target.toDisplayString())'")
-        }
-
-        // Held where its own type says, whichever way it goes.
-        let slot = newSlot(value.type)
-        _ = emit(StoreInst(owned(value), slot, .Init))
-        let same = emit(BuiltinInst("metadata_equal", .bool, [from, to]))
-        let seen = emit(BuiltinInst("opaque_cast", .address(wanted), [slot]))
-        var optional: EnumType? = none
-        if SilGen.givesOptional(conversion, sub(conversion.type)) {
-            optional = lowerType(conversion.type) as? EnumType
-        }
-
-        // A struct with closures of them, held in its types' convention as
-        // a type parameter's value and in the generic one here (#883).
-        let reconvenes = holdsClosuresHere(target)
-        guard let optionalType = optional else {
-            _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", .bool, [same])), "cast to '\(target.toDisplayString())' failed"))
-            if reconvenes {
-                guard reconveneHere(seen, target, to, toKnown: false) else {
-                    return none
-                }
-            }
-
-            return emit(LoadInst(seen, wanted.isTrivial ? .Trivial : .Take))
-        }
-
-        let yes = function.addBlock()
-        let no = function.addBlock()
-        let after = function.addBlock()
-        let made = after.addArgument(optionalType)
-        jump(CondBranchInst(same, yes, [], no, []))
-        current = yes
-        if reconvenes {
-            if !reconveneHere(seen, target, to, toKnown: false) {
-                return none
-            }
-        }
-
-        branch(after, [emit(EnumInst(optionalType, optionalType.caseIndex("Some"), emit(LoadInst(seen, wanted.isTrivial ? .Trivial : .Take))))])
-        current = no
-        _ = emit(DestroyAddrInst(slot))
-        branch(after, [emit(EnumInst(optionalType, optionalType.caseIndex("None"), none))])
-        current = after
-        return made
     }
 
     /// A value of a type only its metadata knows as an existential ('x as
@@ -358,50 +359,54 @@ extension FunctionLowering {
         let buffer = emit(BuiltinInst("opaque_alloc", .address(opaque), [metadata]))
         _ = emit(StoreInst(owned(value), buffer, .Init))
         let target = castTo(conversion)
-        if conversion.conversionKind != .Existential && !(target is OptionalTypeSymbol) {
-            return unwrappedCast(conversion, target, buffer, metadata)
+        if conversion.conversionKind != .Existential {
+            guard let found = opaqueAsked(target, conversion.syntax, buffer, metadata) else {
+                return missing(conversion, "the cast to '\(target.toDisplayString())'")
+            }
+
+            return castResult(conversion, target, found.result, found.optional)
         }
 
         let box = emit(BuiltinInst("opaque_box", generator.existentialBoxRoot(), [buffer, metadata]))
-        if conversion.conversionKind == .Existential {
-            guard let layout = lowerType(conversion.type) as? StructType, let protocols = generator.tabledProtocols(layout) else {
-                return missing(conversion, "the conversion to '\(conversion.type.toDisplayString())'")
-            }
-
-            var fields: SilValue[] = [box, emit(BuiltinInst("box_metadata", .metadata, [box]))]
-            // An error's may be a union's, of which the box holds the value in it (#983).
-            let asked = !protocols.isEmpty && mayBeUnion(type)
-            for protocolType in protocols {
-                fields.append(asked ? emit(BuiltinInst("witness_table_required:\(SilGen.qualifiedName(protocolType.originalDefinition))", .witnessTable, [fields[1]]))
-                    : tableFor(canonicalHere(type), protocolType))
-            }
-
-            return emit(StructInst(layout, fields))
+        guard let layout = lowerType(conversion.type) as? StructType, let protocols = generator.tabledProtocols(layout) else {
+            return missing(conversion, "the conversion to '\(conversion.type.toDisplayString())'")
         }
 
-        guard let cast = generator.existentialCast(target, conversion.syntax), let optional = cast.type.result as? EnumType else {
-            return missing(conversion, "the cast to '\(target.toDisplayString())'")
+        var fields: SilValue[] = [box, emit(BuiltinInst("box_metadata", .metadata, [box]))]
+        // An error's may be a union's, of which the box holds the value in it (#983).
+        let asked = !protocols.isEmpty && mayBeUnion(type)
+        for protocolType in protocols {
+            fields.append(asked ? emit(BuiltinInst("witness_table_required:\(SilGen.qualifiedName(protocolType.originalDefinition))", .witnessTable, [fields[1]]))
+                : tableFor(canonicalHere(type), protocolType))
         }
 
-        let result = emit(ApplyInst(emit(FunctionRefInst(cast.name, cast.type)), optional, [box]))
-        destroy(box)
-        return castResult(conversion, target, result, optional)
+        return emit(StructInst(layout, fields))
     }
 
-    /// 'value as? Name', 'value as? any Named' of a type parameter's value:
-    /// asked of what an optional holds, at any depth, as a specialised
-    /// build asks it ('held as? any Named' of a 'Name?'), none of none;
-    /// the buffer it is in taken.
-    fn unwrappedCast(_ conversion: BoundConversion, _ target: TypeSymbol, _ buffer: SilValue, _ metadata: SilValue) -> SilValue? {
-        guard let found = unwrapped(target, conversion.syntax, buffer, metadata) else {
-            return missing(conversion, "the cast to '\(target.toDisplayString())'")
+    /// What 'value as? target' gives of a type parameter's value in the
+    /// buffer, whose type the metadata tells, for every type known here:
+    /// what a cast, a type test and a pattern ask of one. An optional asked
+    /// for is asked of the value whole, which may be that optional itself
+    /// ('none' of an 'Int?' is some 'Int?', #2207); any other, of what an
+    /// optional holds at any depth, as a specialised build asks it ('held as?
+    /// any Named' of a 'Name?'), none of none. The buffer is taken.
+    fn opaqueAsked(_ target: TypeSymbol, _ at: SyntaxNode, _ buffer: SilValue, _ metadata: SilValue) -> (result: SilValue, optional: EnumType)? {
+        guard target is OptionalTypeSymbol else {
+            return unwrapped(target, at, buffer, metadata)
         }
 
-        return castResult(conversion, target, found.result, found.optional)
+        guard let cast = generator.existentialCast(target, at), let optional = cast.type.result as? EnumType else {
+            return none
+        }
+
+        let box = emit(BuiltinInst("opaque_box", generator.existentialBoxRoot(), [buffer, metadata]))
+        let result = emit(ApplyInst(emit(FunctionRefInst(cast.name, cast.type)), optional, [box]))
+        destroy(box)
+        return (result: result, optional: optional)
     }
 
     /// What 'value as? target' gives of the value in the buffer, of the
-    /// type the metadata tells: some of it cast where what an optional holds,
+    /// type the metadata tells, no optional: some of it cast where what an optional holds,
     /// at any depth, is one, none otherwise; and the optional the cast
     /// function gives. The buffer is taken.
     fn unwrapped(_ target: TypeSymbol, _ at: SyntaxNode, _ buffer: SilValue, _ metadata: SilValue) -> (result: SilValue, optional: EnumType)? {
@@ -425,12 +430,7 @@ extension FunctionLowering {
 
         current = absent
         destroy(unwrapped)
-        // A 'none' is one of any optional.
-        if target is OptionalTypeSymbol, let wanted = optional.cases[optional.caseIndex("Some")].payload as? EnumType {
-            branch(after, [emit(EnumInst(optional, optional.caseIndex("Some"), emit(EnumInst(wanted, wanted.caseIndex("None"), none))))])
-        } else {
-            branch(after, [emit(EnumInst(optional, optional.caseIndex("None"), none))])
-        }
+        branch(after, [emit(EnumInst(optional, optional.caseIndex("None"), none))])
 
         current = after
         return (result: result, optional: optional)

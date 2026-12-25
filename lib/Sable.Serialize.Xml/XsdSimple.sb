@@ -62,6 +62,46 @@ struct XsdBound {
     }
 }
 
+// A value, whatever text it was: an atomic one its primitive and text, a
+// list its items; a union's is that of the member that takes it. A binary
+// one's text is as this writes its bytes, a QName's its expanded name.
+struct XsdValue {
+    var primitive: Int = xsdAnySimple
+    var text: String = ""
+    var items: XsdValue[]? = none
+
+    fn isSame(as other: XsdValue) -> Bool {
+        guard let mine = items else {
+            return other.items == none && primitive == other.primitive && xsdCompare(text, other.text, primitive) == 0
+        }
+
+        guard let theirs = other.items, mine.count == theirs.count else {
+            return false
+        }
+
+        for i in 0..<mine.count {
+            if !mine[i].isSame(as: theirs[i]) {
+                return false
+            }
+        }
+
+        return true
+    }
+}
+
+// What a text was read as: with the white space its type has, or that of
+// the member of a union that takes it; and its value, where it is wanted.
+struct XsdReading {
+    var text: String = ""
+    var value: XsdValue? = none
+}
+
+// An enumeration's text in the schema, and its value.
+struct XsdLiteral {
+    let text: String
+    let value: XsdValue
+}
+
 // A simple type: atomic, a list of an item type, or a union of members,
 // and its facets, those of the types it restricts with it.
 final class XsdSimple {
@@ -90,7 +130,7 @@ final class XsdSimple {
     // 0 preserve, 1 replace, 2 collapse.
     var whiteSpace: Int = 0
 
-    var enumerations: String[]? = none
+    var enumerations: XsdLiteral[]? = none
 
     // For each restriction that has any, its patterns: a value matches one
     // of each.
@@ -150,29 +190,42 @@ final class XsdSimple {
         return other.name == "anySimpleType" && other.namespace == xsdNamespace
     }
 
-    // Why the text is not a value of the type, or none if it is one. A
-    // QName's prefix is looked up where the element is.
-    fn check(_ text: String, _ scope: XmlElement?) -> String? {
+    // The value the text is, or none if it is none of the type.
+    fn value(_ text: String, _ scope: XmlElement?) -> XsdValue? {
+        var reading = XsdReading()
+        return read(text, scope, &reading, wantsValue: true) == none ? reading.value : none
+    }
+
+    // Why the text is not a value of the type, or none if it is one, and
+    // what it was read as. A QName's prefix is looked up where the element is.
+    fn read(_ text: String, _ scope: XmlElement?, _ reading: inout XsdReading, wantsValue: Bool) -> String? {
+        let wanted = wantsValue || enumerations != none
         let value = xsdWhiteSpace(text, whiteSpace)
         if variety == 1 {
             let items = xsdItems(value)
+            var values: XsdValue[] = []
             for each in items {
-                if let why = item!.check(each, scope) {
+                if let why = item!.read(each, scope, &reading, wantsValue: wanted) {
                     return why
+                }
+
+                if wanted {
+                    values.append(reading.value!)
                 }
             }
 
-            if let why = checkLength(value, items.count) {
-                return why
+            reading.text = value
+            if wanted {
+                reading.value = XsdValue(items: values)
             }
 
-            return checkPatterns(value) ?? checkEnumerations(value)
+            return checkLength(value, items.count) ?? checkPatterns(value) ?? checkEnumerations(reading)
         }
 
         if variety == 2 {
             var matched = false
             for member in members {
-                if member.check(value, scope) == none {
+                if member.read(value, scope, &reading, wantsValue: wanted) == none {
                     matched = true
                     break
                 }
@@ -182,14 +235,19 @@ final class XsdSimple {
                 return "'\(value)' is not \(xsdArticle(described))"
             }
 
-            return checkPatterns(value) ?? checkEnumerations(value)
+            return checkPatterns(reading.text) ?? checkEnumerations(reading)
         }
 
         if !isLexical(value, scope) {
             return "'\(value)' is not \(xsdArticle(described))"
         }
 
-        if let why = checkPatterns(value) ?? checkEnumerations(value) {
+        reading.text = value
+        if wanted {
+            reading.value = XsdValue(primitive: primitive, text: comparable(value, scope))
+        }
+
+        if let why = checkPatterns(value) ?? checkEnumerations(reading) {
             return why
         }
 
@@ -200,6 +258,25 @@ final class XsdSimple {
         }
 
         return checkRange(value) ?? checkDigits(value)
+    }
+
+    // The atomic value's text as 'XsdValue' has it.
+    fn comparable(_ value: String, _ scope: XmlElement?) -> String {
+        if primitive == xsdHexBinary {
+            return value.asciiUppercased()
+        }
+
+        if primitive == xsdBase64Binary {
+            return Base64.encode((try? Base64.decode(value.replacing(" ", with: ""))) ?? [])
+        }
+
+        if primitive == xsdQName || primitive == xsdNotation {
+            if let namespace = scope?.namespace(forPrefix: xmlPrefix(value)) {
+                return "{\(namespace)}\(xmlLocalName(value))"
+            }
+        }
+
+        return value
     }
 
     fn checkPatterns(_ value: String) -> String? {
@@ -217,15 +294,15 @@ final class XsdSimple {
         return none
     }
 
-    fn checkEnumerations(_ value: String) -> String? {
+    fn checkEnumerations(_ reading: XsdReading) -> String? {
         if let all = enumerations {
             for each in all {
-                if xsdSame(value, each, variety == 0 ? primitive : xsdString) {
+                if reading.value!.isSame(as: each.value) {
                     return none
                 }
             }
 
-            return "'\(value)' is not one of " + all.map({ "'\($0)'" }).joined(separator: ", ")
+            return "'\(reading.text)' is not one of " + all.map({ "'\($0.text)'" }).joined(separator: ", ")
         }
 
         return none
@@ -754,11 +831,6 @@ fn xsdCompare(_ a: String, _ b: String, _ primitive: Int) -> Int? {
     }
 
     return a == b ? 0 : none
-}
-
-// Whether two texts are the same value of the primitive.
-fn xsdSame(_ a: String, _ b: String, _ primitive: Int) -> Bool {
-    return xsdCompare(a, b, primitive) == 0
 }
 
 fn xsdFloatValue(_ text: String) -> F64 {

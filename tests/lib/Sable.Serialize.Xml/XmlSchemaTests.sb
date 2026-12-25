@@ -1320,3 +1320,80 @@ fn aBoundNarrowsTheBases() {
     assertEqual(verdict(durations, "<v>P30D</v>"), "/v: 'P30D' cannot be compared with P1M")
     assertEqual(verdict(durations, "<v>P32D</v>"), "/v: 'P32D' is more than P1M")
 }
+
+// ---- Values, not texts (#3655) -----------------------------------------------------
+
+let valueTypes: String = "<xs:simpleType name='ints'><xs:list itemType='xs:int'/></xs:simpleType><xs:simpleType name='either'><xs:union memberTypes='xs:int xs:token'/></xs:simpleType>"
+    + "<xs:simpleType name='some'><xs:list itemType='either'/></xs:simpleType><xs:simpleType name='deep'><xs:union memberTypes='ints either'/></xs:simpleType>"
+
+// Of the type, a value in the schema and one in a document, and whether
+// they are the same.
+@test(arguments: [
+    ("xs:hexBinary", "0A", "0a", true),
+    ("xs:hexBinary", "0A", "0B", false),
+    ("xs:base64Binary", "AAEC", "AA EC", true),
+    ("xs:base64Binary", "AAEC", "AAED", false),
+    ("ints", "1 2", "01 2", true),
+    ("ints", "1 2", "1 2 3", false),
+    ("ints", "1 2", "2 1", false),
+    ("either", "1", "01", true),
+    ("either", "1", " 1 ", true),
+    ("either", "a", " a ", true),
+    ("either", "1", "1x", false),
+    ("some", "1 a", "+1  a", true),
+    ("some", "1 a", "1 b", false),
+    ("deep", "1 2", "01 2", true),
+    ("deep", "x", " x", true),
+    ("xs:QName", "p:n", "q:n", true),
+    ("xs:QName", "p:n", "p:m", false),
+    ("xs:QName", "p:n", "other:n", false),
+    ("xs:decimal", "1.0", "1", true),
+    ("xs:boolean", "true", "1", true),
+    ("xs:string", "a", " a", false),
+])
+fn anEnumerationAndAFixedValueAreValues(_ type: String, _ listed: String, _ value: String, _ isSame: Bool) throws {
+    let set = XmlSchemaSet()
+    try set.add("<xs:schema \(xs) xmlns:p='urn:p'>\(valueTypes)<xs:simpleType name='t'><xs:restriction base='\(type)'><xs:enumeration value='\(listed)'/></xs:restriction></xs:simpleType><xs:element name='e' type='t'/><xs:element name='f' type='\(type)' fixed='\(listed)'/><xs:element name='a'><xs:complexType><xs:attribute name='x' type='\(type)' fixed='\(listed)'/></xs:complexType></xs:element><xs:element name='c'><xs:complexType><xs:simpleContent><xs:restriction base='any'><xs:simpleType><xs:restriction base='\(type)'/></xs:simpleType><xs:enumeration value='\(listed)'/></xs:restriction></xs:simpleContent></xs:complexType></xs:element><xs:complexType name='any' mixed='true'><xs:sequence/></xs:complexType></xs:schema>")
+    let bound = "xmlns:p='urn:p' xmlns:q='urn:p' xmlns:other='urn:o'"
+    let shown = type == "xs:string" ? value : value.trimmed()
+    assertEqual(verdict(set, "<e \(bound)>\(value)</e>"), isSame ? "ok" : "/e: '\(shown)' is not one of '\(listed)'")
+    assertEqual(verdict(set, "<c \(bound)>\(value)</c>"), isSame ? "ok" : "/c: '\(shown)' is not one of '\(listed)'")
+    assertEqual(verdict(set, "<f \(bound)>\(value)</f>"), isSame ? "ok" : "/f: '\(value)' is not the fixed value '\(listed)'")
+    assertEqual(verdict(set, "<a \(bound) x='\(value)'/>"), isSame ? "ok" : "/a/@x: '\(value)' is not the fixed value '\(listed)'")
+
+    // An element with no text has the schema's, by the schema's prefixes.
+    assertEqual(verdict(set, "<f/>"), "ok")
+}
+
+// A name with no prefix is in the default namespace.
+@test
+fn aQNameWithNoPrefixIsInTheDefaultNamespace() throws {
+    let set = XmlSchemaSet()
+    try set.add("<xs:schema \(xs) targetNamespace='urn:p' xmlns:p='urn:p'><xs:element name='e'><xs:simpleType><xs:restriction base='xs:QName'><xs:enumeration value='p:n'/></xs:restriction></xs:simpleType></xs:element></xs:schema>")
+    assertEqual(verdict(set, "<e xmlns='urn:p'>n</e>"), "ok")
+    assertEqual(verdict(set, "<x:e xmlns:x='urn:p'>n</x:e>"), "/x:e: 'n' is not one of 'p:n'")
+}
+
+@test(arguments: [
+    ("int", "x", "the enumeration 'x' is no value of its base: 'x' is not an int"),
+    ("QName", "q:n", "the enumeration 'q:n' is no value of its base: 'q:n' is not a QName"),
+])
+fn anEnumerationThatIsNoValueOfTheBaseIsAnError(_ base: String, _ value: String, _ why: String) {
+    assertEqual(verdict(restricted(base, "<xs:enumeration value='\(value)'/>"), "<v>1</v>"), "error " + why)
+    let narrower = narrowed("<xs:enumeration value='1'/>", "<xs:enumeration value='1'/><xs:enumeration value='2'/>")
+    assertEqual(verdict(narrower, "<v>1</v>"), "error the enumeration '2' is no value of its base: '2' is not one of '1'")
+}
+
+// Each union in another reads the text once: read twice by each, these
+// would be 2^200 times.
+@test
+fn unionsInUnionsReadATextOnce() {
+    var body = "<xs:simpleType name='u0'><xs:restriction base='xs:int'><xs:enumeration value='1'/></xs:restriction></xs:simpleType>"
+    for i in 1...200 {
+        body += "<xs:simpleType name='m\(i)'><xs:union memberTypes='u\(i - 1)'/></xs:simpleType><xs:simpleType name='u\(i)'><xs:restriction base='m\(i)'><xs:enumeration value='01'/></xs:restriction></xs:simpleType>"
+    }
+
+    let set = schemaOf(body + "<xs:element name='v' type='u200' fixed='+1'/>")
+    assertEqual(verdict(set, "<v>1</v>"), "ok")
+    assertEqual(verdict(set, "<v>2</v>"), "/v: '2' is not an u200")
+}

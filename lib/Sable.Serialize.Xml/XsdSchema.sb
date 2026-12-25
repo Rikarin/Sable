@@ -68,6 +68,10 @@ final class XsdElement {
     var fixed: String? = none
     var defaultValue: String? = none
 
+    // Where it is declared, which is where the prefix of a QName it is fixed
+    // to, or has unless it says, is bound.
+    var scope: XmlElement? = none
+
     // The elements that may stand where it may: its substitution group.
     var substitutes: XsdElement[] = []
     var constraints: XsdConstraint[] = []
@@ -110,6 +114,9 @@ final class XsdAttribute {
     var type: XsdSimple
     var fixed: String? = none
 
+    // Where it is declared, as an element's.
+    var scope: XmlElement? = none
+
     init(_ name: String, _ namespace: String, _ type: XsdSimple) {
         self.name = name
         self.namespace = namespace
@@ -121,7 +128,11 @@ struct XsdAttributeUse {
     var attribute: XsdAttribute
     var isRequired: Bool
     var prohibited: Bool
+
+    // The value it is fixed to, by its own declaration or this, and where
+    // that says so.
     var fixed: String?
+    var scope: XmlElement?
 }
 
 // Which namespaces an `any` or `anyAttribute` lets in, and how what it
@@ -881,11 +892,16 @@ final class XsdLoader {
             made.restrict(try simpleOf(try qname(base, restriction, document)))
         } else if let inline = xsChild(restriction, "simpleType") {
             made.restrict(try simpleType(inline, document, ""))
-        } else if made.base == none {
+        } else {
             throw fail("a restriction with no base")
         }
 
-        var enumerations: String[] = []
+        try addFacets(made, restriction)
+    }
+
+    // The type narrowed by the facets in the restriction.
+    fn addFacets(_ made: XsdSimple, _ restriction: XmlElement) throws(XmlSchemaError) {
+        var enumerations: XsdLiteral[] = []
         var patterns: Regex[] = []
         var sides: Int[] = []
         for facet in xsChildren(restriction) {
@@ -903,7 +919,14 @@ final class XsdLoader {
             }
 
             if kind == "enumeration" {
-                enumerations.append(xsdWhiteSpace(value, made.whiteSpace))
+                // A value of the base (Part 2, §4.3.5.4).
+                let text = xsdWhiteSpace(value, made.whiteSpace)
+                var reading = XsdReading()
+                if let why = made.base!.read(text, facet, &reading, wantsValue: true) {
+                    throw fail("the enumeration '\(value)' is no value of its base: \(why)")
+                }
+
+                enumerations.append(XsdLiteral(text: text, value: reading.value!))
             } else if kind == "pattern" {
                 do {
                     patterns.append(try xsdRegex(value))
@@ -1021,19 +1044,15 @@ final class XsdLoader {
                     simple.restrict(inherited)
                 }
 
-                let facets = XmlElement("restriction", namespace: xsdNamespace)
-                for child in xsChildren(restriction) {
-                    let kind = child.localName
-                    if kind != "simpleType" && kind != "attribute" && kind != "attributeGroup" && kind != "anyAttribute" {
-                        facets.append(XmlElement(child.name, namespace: xsdNamespace, attributes: child.attributes))
-                    }
-                }
-
                 if let inline = xsChild(restriction, "simpleType") {
                     simple.restrict(try simpleType(inline, document, ""))
                 }
 
-                try restrict(simple, facets, document)
+                if simple.base == none {
+                    throw fail("a restriction with no base")
+                }
+
+                try addFacets(simple, restriction)
                 made.simple = simple
                 made.anyAttribute = try addAttributes(&made.attributes, restriction, document)
             }
@@ -1271,6 +1290,7 @@ final class XsdLoader {
         made.nillable = definition.attribute("nillable") == "true"
         made.isAbstract = definition.attribute("abstract") == "true"
         made.fixed = definition.attribute("fixed")
+        made.scope = definition
         made.defaultValue = definition.attribute("default")
         if let name = definition.attribute("type") {
             let (simple, complex) = try type(try qname(name, definition, document))
@@ -1347,6 +1367,7 @@ final class XsdLoader {
 
         let made = XsdAttribute(definition.attribute("name") ?? "", namespace, type)
         made.fixed = definition.attribute("fixed")
+        made.scope = definition
         return made
     }
 
@@ -1368,8 +1389,8 @@ final class XsdLoader {
                     made = try attribute(child, document, form == "qualified" ? document.target : "")
                 }
 
-                let fixed = child.attribute("fixed") ?? made.fixed
-                xsdAddUse(&uses, XsdAttributeUse { attribute: made, isRequired: use == "required", prohibited: use == "prohibited", fixed: fixed })
+                let value = child.attribute("fixed")
+                xsdAddUse(&uses, XsdAttributeUse { attribute: made, isRequired: use == "required", prohibited: use == "prohibited", fixed: value ?? made.fixed, scope: value != none ? child : made.scope })
             } else if kind == "attributeGroup" {
                 guard let named = child.attribute("ref") else {
                     throw fail("an attribute group with no ref")

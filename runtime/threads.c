@@ -304,6 +304,15 @@ __attribute__((noinline)) static SableThread *make_thread(void) {
     return thread;
 }
 
+// How many states there are, of threads at work and of those that ended,
+// which the next ones are given: what a test counts.
+int64_t sable_thread_states(void) {
+    spin_lock(&threads_lock);
+    int64_t count = all_threads == NULL ? 0 : all_threads->index + 1;
+    spin_unlock(&threads_lock);
+    return count;
+}
+
 // The calling thread's state, made the first time.
 static inline SableThread *current_thread(void) {
     SableThread *thread = this_thread_get();

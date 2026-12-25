@@ -308,3 +308,69 @@ fn arithmeticLeavesTheProducersElementsAsTheyWere(_ op: String, _ expected: F32)
         data.deallocate()
     }
 }
+
+// #1873: a deleter on threads of C's, one after another. It is given to the
+// system as the thread's own function, which its signature is enough alike.
+#if !os(wasi) && !os(browser)
+@extern("c", "sable_thread_states")
+unsafe fn threadStates() -> Int
+
+#if os(windows)
+@extern("c", "CreateThread")
+unsafe fn threadCreate(_ security: Int, _ stack: Int, _ start: Int, _ argument: Int, _ flags: I32, _ id: Int) -> Int
+
+@extern("c", "WaitForSingleObject")
+unsafe fn threadWait(_ thread: Int, _ milliseconds: I32) -> I32
+
+@extern("c", "CloseHandle")
+unsafe fn threadClose(_ thread: Int) -> I32
+
+unsafe fn callOnThreadOfCs(_ function: Int, _ argument: Int) {
+    let thread = threadCreate(0, 0, function, argument, 0, 0)
+    expect(thread != 0)
+    assertEqual(threadWait(thread, -1), 0)
+    _ = threadClose(thread)
+}
+#else
+@extern("c", "pthread_create")
+unsafe fn threadCreate(_ thread: Int, _ attributes: Int, _ start: Int, _ argument: Int) -> CInt
+
+@extern("c", "pthread_join")
+unsafe fn threadJoin(_ thread: Int, _ result: Int) -> CInt
+
+unsafe fn callOnThreadOfCs(_ function: Int, _ argument: Int) {
+    var thread = [0]
+    thread.withMutablePointer { place in
+        unsafe {
+            assertEqual(threadCreate(place.address, 0, function, argument), 0)
+        }
+    }
+
+    assertEqual(threadJoin(thread[0], 0), 0)
+}
+#endif
+
+/// The struct of a tensor that nothing else holds: its deleter ends it.
+@inline(never)
+fn handedOut(_ last: F64, _ versioned: Bool) -> RawPtr<Opaque> {
+    return Tensor(shape: [4], elements: [1.0, 2.0, 3.0, last]).toDLPack(versioned: versioned)
+}
+
+@test(arguments: [false, true])
+fn aDeleterOnThreadsOfCsLeavesNothingOfThem(_ versioned: Bool) throws {
+    try skip(if: Runtime.executablePath().isEmpty, "the interpreter has no threads of C's")
+    let before = unsafe { threadStates() }
+    for i in 0..<200 {
+        unsafe {
+            let managed = handedOut(F64(i), versioned)
+            // Where the deleter is: after the tensor (48) and the context, or
+            // after the version and the context.
+            let deleter = managed.cast(to: U8.self).load(as: Int.self, byteOffset: versioned ? 16 : 56)
+            callOnThreadOfCs(deleter, managed.address)
+        }
+    }
+
+    let made = unsafe { threadStates() } - before
+    expect(made < 20, "\(made) states of threads more")
+}
+#endif

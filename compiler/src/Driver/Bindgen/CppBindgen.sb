@@ -687,6 +687,19 @@ final class CppModel {
         }
     }
 
+    /// The integer the shim passes an enum as: of the enum's width, the same
+    /// on every platform, so none is a 'long', which has 32 bits on Windows.
+    static fn enumInteger(_ spelled: String) -> String {
+        return match spelled {
+            case "long", "__int128"                             => "long long"
+            case "unsigned long", "size_t", "unsigned __int128" => "unsigned long long"
+            case "char8_t"                                      => "unsigned char"
+            case "char16_t"                                     => "unsigned short"
+            case "char32_t"                                     => "unsigned int"
+            default                                             => CppModel.arithmetic(spelled) == none ? "int" : spelled
+        }
+    }
+
     /// The Sable integer an enum is, by the width and sign of its C++ one.
     static fn enumBase(_ spelled: String) -> String {
         return match CppModel.canonical(spelled) {
@@ -954,27 +967,50 @@ final class CppModel {
                 underlying = ClangJson.string(fixedType, "desugaredQualType") ?? ClangJson.string(fixedType, "qualType") ?? ""
             }
 
-            info.underlying = CppModel.canonical(CppModel.stripQualifiers(underlying))
-            if CppModel.arithmetic(info.underlying) == none {
-                info.underlying = "int"
-            }
-
-            let cases = TextBuilder()
-            var seen = Set<Int>()
-            var next = 0
+            // Its constants, with their values where they can be read.
+            var constants: (name: String, value: I128?, type: String)[] = []
+            var next: I128? = 0
             for constant in ClangJson.objects(info.node, "inner") {
                 if ClangJson.kind(constant) != "EnumConstantDecl" {
                     continue
                 }
 
-                let value = CppModel.findValue(constant) ?? next
-                next = value &+ 1
-                if !seen.insert(value) {
-                    skipped.append("\(info.qualified)::\(ClangJson.string(constant, "name") ?? ""): its value is another case's")
+                // The value written, under the cast to the enum's integer; one that is not follows the one before it.
+                let written = ClangJson.objects(constant, "inner").first(where: { CppModel.isExpression($0) })
+                let value = written == none ? next : CppModel.findValue(constant)
+                next = value.map { $0 + 1 }
+                constants.append((name: ClangJson.string(constant, "name") ?? "", value: value, type: written.map { Bindgen.qualType($0) } ?? ""))
+            }
+
+            // One of no type written is of an int, or of what clang takes for a constant past an
+            // int's: on Windows an int still, which keeps the constant's low bits.
+            let isFixed = ClangJson.isObject(ClangJson.get(info.node, "fixedUnderlyingType"))
+            if !isFixed && constants.contains(where: { ($0.value ?? 0) < -2147483648 || ($0.value ?? 0) > 2147483647 }) {
+                underlying = constants.first(where: { !$0.type.isEmpty })?.type ?? underlying
+            }
+
+            info.underlying = CppModel.enumInteger(CppModel.canonical(CppModel.stripQualifiers(underlying)))
+            let base = CppModel.enumBase(info.underlying)
+            let cases = TextBuilder()
+            var seen = Set<I128>()
+            for (name, given, _) in constants {
+                guard let read = given else {
+                    skipped.append("\(info.qualified)::\(name): its value is not one that can be read")
                     continue
                 }
 
-                cases.append("    \(Bindgen.identifier(ClangJson.string(constant, "name") ?? "")) = \(value)\n")
+                let value = !isFixed && base == "I32" ? (read unchecked as I32) as I128 : read
+                if value < (base.hasPrefix("U") ? 0 : -9223372036854775808) || value > (base == "U64" ? 18446744073709551615 : 9223372036854775807) {
+                    skipped.append("\(info.qualified)::\(name): its value, \(read), is past 64 bits")
+                    continue
+                }
+
+                if !seen.insert(value) {
+                    skipped.append("\(info.qualified)::\(name): its value is another case's")
+                    continue
+                }
+
+                cases.append("    \(Bindgen.identifier(name)) = \(value)\n")
             }
 
             // One C++ gives an operator| is a set of flags, any of which may be given together.
@@ -1033,7 +1069,13 @@ final class CppModel {
         return CppBindings(sable: sable.build(), shim: shim.build())
     }
 
-    static fn findValue(_ node: ClangNode) -> Int? {
+    /// Whether a node is an expression: an enum constant's value, and no comment or attribute.
+    static fn isExpression(_ node: ClangNode) -> Bool {
+        let kind = ClangJson.kind(node) ?? ""
+        return kind.hasSuffix("Expr") || kind.hasSuffix("Literal") || kind.hasSuffix("Operator")
+    }
+
+    static fn findValue(_ node: ClangNode) -> I128? {
         for inner in ClangJson.objects(node, "inner") {
             if let text = ClangJson.string(inner, "value"), let value = CppModel.parseSigned(text) {
                 return value
@@ -1047,8 +1089,8 @@ final class CppModel {
         return none
     }
 
-    /// An integer as .NET's long.TryParse(AllowLeadingSign) reads it.
-    static fn parseSigned(_ text: String) -> Int? {
+    /// An integer in decimal, of any that C++ has.
+    static fn parseSigned(_ text: String) -> I128? {
         let b = text.utf8Bytes()
         if b.isEmpty {
             return none
@@ -1069,7 +1111,7 @@ final class CppModel {
             }
         }
 
-        return try? Int.parse(text)
+        return try? I128.parse(text)
     }
 
     /// A function and, for each parameter with a default, the overload that leaves it out.

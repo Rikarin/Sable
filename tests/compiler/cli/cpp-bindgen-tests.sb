@@ -23,3 +23,86 @@
 //@ run: bindgen --cpp shelf/shelf.h --module ShelfCpp --bind shelf::Book,shelf::Colour -o ShelfCpp.sb -- -I {root}/tests/cpp
 //@ view: stdout
 // The shim is written beside the bindings, by their name, unasked.
+//=== an-enums-constants-have-their-values-over-the-whole-of-its-integer
+//@ steps
+// #2936: a constant of 2^63 or more was the value after the one before it, without a word. The
+// program sends each constant to C++ and back, a 'long' enum's too, which has 32 bits on Windows
+// and was read as 64.
+sable bindgen --cpp big.h --module Big -o src/big.sb --shim c/big.cpp | -
+file src/big.sb | grep public enum|^    \w+ = |^// .*::
+$ {python} -I native.py
+sable run -q
+//--- big.h
+#pragma once
+#include <cstdint>
+namespace big {
+enum class Whole : std::uint64_t { Low = 1, High = 0x8000000000000000ull, Next, All = 0xFFFFFFFFFFFFFFFFull };
+enum class Signed : std::int64_t { Least = INT64_MIN, Most = INT64_MAX };
+enum class Long : long { Negative = -5, Positive = 5 };
+enum class UnsignedLong : unsigned long { One = 1, Top = 0xFFFFFFFFul };
+enum class Character : char32_t { A = U'A', Top = 0xFFFFFFFF };
+#ifdef __SIZEOF_INT128__
+enum class Wide : unsigned __int128 { One = 1, Past = (unsigned __int128)1 << 100, After, Two = 2 };
+#endif
+inline unsigned long long whole(Whole v) { return static_cast<unsigned long long>(v); }
+inline Whole backWhole(unsigned long long v) { return static_cast<Whole>(v); }
+inline long long least(Signed v) { return static_cast<long long>(v); }
+inline long long negative(Long v) { return static_cast<long long>(v); }
+inline Long backNegative() { return Long::Negative; }
+inline unsigned long long top(UnsignedLong v) { return static_cast<unsigned long long>(v); }
+inline UnsignedLong backTop() { return UnsignedLong::Top; }
+inline unsigned int character(Character v) { return static_cast<unsigned int>(v); }
+}
+//--- native.py
+import os, shutil, subprocess
+# The module written does not import what it uses (#3048).
+text = open("src/big.sb", encoding="utf-8").read()
+if "import Sable.Text" not in text:
+    open("src/big.sb", "w", encoding="utf-8", newline="").write(text.replace("module Big\n", "module Big\n\nimport Sable.Text\n", 1))
+subprocess.run(["clang++", "-std=c++17", "-O1", "-w", "-I.", "-c", "c/big.cpp", "-o", "big.o"], check=True)
+made = "c/big_c.lib" if os.name == "nt" else "c/libbig_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "big.o"], check=True, stdout=subprocess.DEVNULL)
+//--- c/README
+The shim goes here.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [
+        .library("big_c", paths: ["c"]),
+        .library("stdc++", when: .os(.Linux)),
+        .library("c++", when: .os(.MacOS)),
+    ],
+}
+//--- src/main.sb
+module Main
+
+import Big
+
+fn main() throws {
+    print("\(try whole(.Low)) \(try whole(.High)) \(try whole(.Next)) \(try whole(.All))")
+    print("\(try backWhole(9223372036854775808) == .High) \(try backWhole(18446744073709551615) == .All)")
+    print("\(try least(.Least)) \(try least(.Most))")
+    print("\(try negative(.Negative)) \(try backNegative() == .Negative)")
+    print("\(try top(.Top)) \(try backTop() == .Top)")
+    print("\(try character(.Top))")
+}
+//=== an-enum-of-no-type-is-of-the-integer-its-constants-need
+//@ steps
+// #2936: a constant past an int's has the integer clang gives the enum; on Windows that is an
+// int whatever its constants are, which keeps their low bits.
+sable bindgen --cpp loose.h --module Loose -o linux.sb --shim linux.cpp -- --target=x86_64-unknown-linux-gnu | -
+file linux.sb | grep public enum|^    \w+ = 
+file linux.cpp | grep loose__same
+sable bindgen --cpp loose.h --module Loose -o windows.sb --shim windows.cpp -- --target=x86_64-pc-windows-msvc | -
+file windows.sb | grep public enum|^    \w+ = 
+//--- loose.h
+namespace loose {
+enum Small { SmallOne = 1, SmallTwo };
+enum Unsigned { UnsignedOne = 1, UnsignedTop = 0xFFFFFFFFu };
+enum Wide { WideOne = 1, WideTop = 0x100000002ll, WideNext };
+enum Negative { NegativeOne = -1, NegativeTop = 0xFFFFFFFFu };
+inline Wide same(Wide v) { return v; }
+}

@@ -107,6 +107,39 @@ struct IsoScanner {
         return value
     }
 
+    /// Two digits whose number is in the range.
+    mutating fn field(_ range: ClosedRange<Int>) throws(ParseError) -> Int {
+        let start = at
+        let value = try digits(2)
+        if !range.contains(value) {
+            throw .Invalid(at: position(start))
+        }
+
+        return value
+    }
+
+    /// The digits after a point, one at least, of a unit so many
+    /// nanoseconds long, in nanoseconds: each digit a tenth of the one
+    /// before, down to the nanosecond; the digits past it dropped.
+    mutating fn fraction(of unit: Int) throws(ParseError) -> Int {
+        if !isDigit(0) {
+            throw .InvalidDigit(at: position(at))
+        }
+
+        var nanos = 0
+        var step = unit
+        while isDigit(0) {
+            if step % 10 == 0 {
+                step /= 10
+                nanos += (Int(bytes[at]) - 48) * step
+            }
+
+            at += 1
+        }
+
+        return nanos
+    }
+
     mutating fn expect(_ c: Char) throws(ParseError) {
         if !isAt(c) {
             throw .Invalid(at: position(at))
@@ -235,23 +268,7 @@ struct IsoScanner {
 
         if isAt('.') || isAt(',') {
             at += 1
-            // Each digit a tenth of the one before, down to the nanosecond;
-            // the digits past it dropped.
-            var places = 0
-            var step = unit
-            while isDigit(0) {
-                if step % 10 == 0 {
-                    step /= 10
-                    nanos += (Int(bytes[at]) - 48) * step
-                }
-
-                places += 1
-                at += 1
-            }
-
-            if places == 0 {
-                throw .InvalidDigit(at: position(at))
-            }
+            nanos = try fraction(of: unit)
         }
 
         if hour == 24 && minute == 0 && second == 0 && nanos == 0 {
@@ -582,38 +599,51 @@ fn readOffset(_ chars: Char[:], _ at: inout Int, _ count: Int) throws(ParseError
     return UtcOffset(seconds: sign * (hours * 3600 + minutes * 60))
 }
 
-/// RFC 3339's date-time: a full date, 'T' (or 't', or a space), a full
-/// time with seconds and perhaps a fraction, and 'Z' or an offset.
+/// RFC 3339's date-time (§5.6), byte for byte: four, two and two digits,
+/// 'T' (or 't', or a space), two, two and two digits, perhaps '.' and
+/// digits, and 'Z' (or 'z') or a sign and hh:mm, the hours to 23.
 fn readRfc3339(_ text: String) throws(ParseError) -> OffsetDateTime {
     var scanner = IsoScanner(text)
-    let date = try scanner.date()
-    if scanner.at != 10 {
-        throw .Invalid(at: 4)
-    }
-
+    let year = try scanner.digits(4)
+    try scanner.expect('-')
+    let month = try scanner.field(1...12)
+    try scanner.expect('-')
+    let day = try scanner.field(1...daysInMonth(year, month))
     if !scanner.isAt('T') && !scanner.isAt('t') && !scanner.isAt(' ') {
         throw .Invalid(at: scanner.position(scanner.at))
     }
 
     scanner.at += 1
-    let timeAt = scanner.at
-    let time = try scanner.time()
-    if scanner.at < timeAt + 8 || scanner.bytes[timeAt + 2] != 58 || time.endOfDay {
-        throw .Invalid(at: scanner.position(timeAt))
+    let hour = try scanner.field(0...23)
+    try scanner.expect(':')
+    let minute = try scanner.field(0...59)
+    try scanner.expect(':')
+    let second = try scanner.field(0...59)
+    var nanos = 0
+    if scanner.isAt('.') {
+        scanner.at += 1
+        nanos = try scanner.fraction(of: 1000000000)
     }
 
-    if !scanner.isAt('Z') && !scanner.isAt('z') && !scanner.isAt('+') && !scanner.isAt('-') {
-        throw .Invalid(at: scanner.position(scanner.at))
-    }
+    var offset = 0
+    if scanner.isAt('Z') || scanner.isAt('z') {
+        scanner.at += 1
+    } else {
+        let sign = scanner.isAt('-') ? -1 : 1
+        if sign == 1 {
+            try scanner.expect('+')
+        } else {
+            scanner.at += 1
+        }
 
-    let offsetAt = scanner.at
-    let offset = try scanner.offset()
-    if scanner.at != offsetAt + 1 && scanner.at != offsetAt + 6 {
-        throw .Invalid(at: scanner.position(offsetAt))
+        let hours = try scanner.field(0...23)
+        try scanner.expect(':')
+        offset = sign * (hours * 3600 + (try scanner.field(0...59)) * 60)
     }
 
     try scanner.end()
-    return OffsetDateTime(local: LocalDateTime(date: date, time: time.time), offset: offset)
+    let time = TimeOfDay(nanosecondOfDay: ((hour * 60 + minute) * 60 + second) * 1000000000 + nanos)
+    return OffsetDateTime(local: LocalDateTime(date: Date(checkedYear: year, month: month, day: day), time: time), offset: UtcOffset(seconds: offset))
 }
 
 /// RFC 2822's (and RFC 5322's) date-time: "Tue, 17 Nov 2026 09:05:03

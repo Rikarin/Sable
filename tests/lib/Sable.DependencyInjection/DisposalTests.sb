@@ -194,7 +194,7 @@ fn aDisposedScopeGivesNothing() {
     services.addScoped(Int.self) { _scope in 1 }
     let provider = try! services.build()
     let scope = provider.withScope { scope in scope }
-    expectThrows(saying: "Int was asked for after its scope was disposed") { _ = try scope.resolve(Int.self) }
+    expectThrows(saying: "Int was asked for after its scope, or its provider, was disposed") { _ = try scope.resolve(Int.self) }
 }
 
 // Both: waited for where that can be, and else not.
@@ -382,4 +382,77 @@ fn anObjectNotedAgainIsDisposedInItsFirstPlace(_ count: Int) async {
     made.note(value)
     made.disposeAll()
     assertEqual(record.all, "value value")
+}
+
+/// A scope open past its provider's end gets the singletons there are, and no
+/// new one, which nobody would dispose (#3930).
+@test
+fn aDisposedProviderMakesNoSingleton() {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addSingleton(ClosingShared.self, key: "early") { _scope in ClosingShared("early", record) }
+    services.addSingleton(ClosingShared.self, key: "late") { _scope in ClosingShared("late", record) }
+    services.addScoped(Closing.self) { scope in
+        _ = try scope.resolve(ClosingShared.self, key: "early")
+        return Closing("scoped", record)
+    }
+
+    let provider = try! services.build()
+    provider.withScope { scope in
+        let early = try! scope.resolve(ClosingShared.self, key: "early")
+        provider.dispose()
+        expect((try! scope.resolve(ClosingShared.self, key: "early")) === early)
+        expectThrows(saying: "DisposalTests.ClosingShared (\"late\") was asked for after its scope, or its provider, was disposed") { _ = try scope.resolve(ClosingShared.self, key: "late") }
+        _ = try! scope.resolve(Closing.self)
+    }
+
+    assertEqual(record.all, "early scoped")
+}
+
+/// A singleton whose provider is disposed as it is made is disposed at once,
+/// what is around it too, and given to nobody.
+@test(arguments: [false, true])
+fn aSingletonMadeAsItsProviderEndsIsDisposed(_ released: Bool) {
+    let record = Record()
+    let its = Mutex<ServiceProvider?>(none)
+    var services = ServiceCollection()
+    services.addSingleton(ClosingShared.self) { _scope in
+        its.withLock { $0 }?.dispose()
+        return ClosingShared("made", record)
+    }
+
+    if released {
+        services.onRelease(ClosingShared.self) { _value in record.add("released") }
+    }
+
+    let provider = try! services.build()
+    its.withLock { $0 = provider }
+    expectThrows(saying: "DisposalTests.ClosingShared was asked for after its scope, or its provider, was disposed") { _ = try provider.resolve(ClosingShared.self) }
+    expect(record.all.split(separator: ' ').sorted().toArray() == (released ? ["made", "released"] : ["made"]))
+    its.withLock { $0 = none }
+}
+
+@test
+fn sharedDisposalsDisposeWhatComesLate() async {
+    let record = Record()
+    let made = SharedDisposals()
+    _ = made.noted(Closing("a", record))
+    made.dispose()
+    let late = made.noted(Closing("late", record))
+    assertEqual(late.name, "late")
+    assertEqual(record.all, "a late")
+    made.dispose()
+    assertEqual(record.all, "a late")
+
+    // Nothing here waits: a task of its own does.
+    let ended = Oneshot<Bool>()
+    _ = made.noted(ClosingTold(ended))
+    _ = await ended.receive()
+}
+
+@immutable
+final class ClosingTold: AsyncDisposable {
+    let ended: Oneshot<Bool>
+    init(_ ended: Oneshot<Bool>) { self.ended = ended }
+    async fn disposeAsync() { ended.send(true) }
 }

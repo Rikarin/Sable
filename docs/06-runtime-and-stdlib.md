@@ -5082,7 +5082,11 @@ provider.withScope { scope in
   likewise, whatever its service holds. It disposes an object once, in its
   first place, however many registrations or decorators gave it, where .NET
   disposes it for each; a struct has no identity, so two copies are two.
-  A value given to `addSingleton` was not made here and stays its owner's, but
+  What would be made for an owner that has ended is not: a scope still open
+  past its provider's end gets the singletons there are, and
+  `ServiceError.Disposed` for any other, and one that was being made is disposed
+  at once. A container's `resolve` never throws, so there it is given, already
+  disposed. A value given to `addSingleton` was not made here and stays its owner's, but
   not the decorators around it, which were. A container's `withScope` waits
   where it must be awaited; a `ServiceProvider`'s is `withAsyncScope`, and
   an `Owned` has a `disposeAsync`; one that is only let go ends in a task of

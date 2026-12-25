@@ -113,7 +113,13 @@ package final class ServiceEntry {
             throw .Circular(path: scope.path(to: key))
         }
 
-        let root = ServiceScope(root: scope, scope.provider.owner(of: self))
+        // Nobody would dispose it: a scope may be open past its provider's end.
+        let owner = scope.provider.owner(of: self)
+        if owner.isDisposed {
+            throw .Disposed(service: key)
+        }
+
+        let root = ServiceScope(root: scope, owner)
         return try making.withLock { (_done: inout Bool) throws(ServiceError) in
             if let made = cell.whole.get() {
                 return made
@@ -157,51 +163,57 @@ package final class ServiceEntry {
 
     fn build(_ scope: ServiceScope) throws(ServiceError) -> any Any {
         try scope.begin(self)
+        let made: any Any
         do {
-            let made = try maker.make(scope)
-            scope.finish()
-            if owned && !isPlain(type(of: made)) {
-                scope.note(made)
-            }
-
-            return made
+            made = try maker.make(scope)
         } catch {
             scope.finish()
             throw error as? ServiceError ?? ServiceError.Failed(service: key, error: error)
         }
+
+        scope.finish()
+        if owned && !isPlain(type(of: made)) {
+            try scope.note(made, of: key)
+        }
+
+        return made
     }
 
     // A transient one's, given as it is made.
     fn build<T>(_ maker: TypedMaker<T>, _ scope: ServiceScope) throws(ServiceError) -> T {
         try scope.begin(self)
+        let made: T
         do {
-            let made = try maker.make(scope)
-            scope.finish()
-            if owned && !isPlain(type(of: made)) {
-                scope.note(made)
-            }
-
-            return made
+            made = try maker.make(scope)
         } catch {
             scope.finish()
             throw error as? ServiceError ?? ServiceError.Failed(service: key, error: error)
         }
+
+        scope.finish()
+        if owned && !isPlain(type(of: made)) {
+            try scope.note(made, of: key)
+        }
+
+        return made
     }
 
     // Made as its provider is built, by a closure that waits.
     async fn begin(_ start: async (ServiceScope) throws -> any Any, in scope: ServiceScope) throws(ServiceError) {
         try scope.begin(self)
+        let made: any Any
         do {
-            let made = try await start(scope)
-            scope.finish()
-            if owned && !isPlain(type(of: made)) {
-                scope.note(made)
-            }
-
-            _ = cell.keep(made)
+            made = try await start(scope)
         } catch {
             scope.finish()
             throw error as? ServiceError ?? ServiceError.Failed(service: key, error: error)
         }
+
+        scope.finish()
+        if owned && !isPlain(type(of: made)) {
+            try scope.note(made, of: key)
+        }
+
+        _ = cell.keep(made)
     }
 }

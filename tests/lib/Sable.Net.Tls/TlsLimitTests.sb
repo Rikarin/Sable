@@ -565,3 +565,75 @@ fn keysAreRenewedOnlyWhereTheyCanBe() throws {
     try exchange(&client, &server)
     expect(server.takeReceived() == [0, 1, 2, 3, 4])
 }
+
+@test
+fn aUserCanceledIsPassedOverAndTheCloseAfterItIsAnEnd() throws {
+    for level in [U8(1), 2] {
+        var ends = try Connected()
+        try ends.client.receive(try ends.asServer.seal([5], type: .ApplicationData))
+        try ends.client.receive(try ends.asServer.seal([level, 90], type: .Alert))
+        expect(!ends.client.isPeerClosed)
+        try ends.client.receive(try ends.asServer.seal([1, 0], type: .Alert))
+        expect(ends.client.isPeerClosed && ends.client.takeReceived() == [5])
+        try ends.server.receive(try ends.asClient.seal([level, 90], type: .Alert))
+        try ends.server.receive(try ends.asClient.seal([1, 0], type: .Alert))
+        expect(ends.server.isPeerClosed && ends.server.takeOutgoing().isEmpty)
+    }
+
+    // TLS 1.3 has no other warning.
+    var ends = try Connected()
+    let error = catching { () throws(TlsError) in try ends.client.receive(try! ends.asServer.seal([1, 112], type: .Alert)) }
+    expect(error?.alert?.code == 112, "\(error:?)")
+    // Nor are user_canceleds taken without end.
+    for i in 0..<33 {
+        let alert = try ends.asClient.seal([1, 90], type: .Alert)
+        let flood = catching { () throws(TlsError) in try ends.server.receive(alert) }
+        expect(flood?.alert == (i < 32 ? none : .unexpectedMessage), "\(i): \(flood:?)")
+    }
+}
+
+@test
+fn aWarningOfTls12IsPassedOver() throws {
+    // unrecognized_name: before the ServerHello, before the ClientHello, and
+    // a certificate_unknown sealed, once connected.
+    let warning: U8[] = [21, 3, 3, 0, 2, 1, 112]
+    let pki = testPki()
+    let secrets = Secrets()
+    var options = pki.clientOptions()
+    options.cipherSuites = [.EcdheEcdsaAes128GcmSha256, .Aes128GcmSha256]
+    options.keyLog = TlsKeyLog(secrets)
+    var serverOptions = pki.serverOptions()
+    serverOptions.maximumVersion = .Tls12
+    var client = TlsClientConnection(host: "localhost", options: options)
+    var server = TlsServerConnection(options: serverOptions)
+    let hello = client.takeOutgoing()
+    try server.receive(warning)
+    try server.receive(hello)
+    let flight = server.takeOutgoing()
+    try client.receive(warning)
+    try client.receive(flight)
+    try client.receive(warning)
+    try exchange(&client, &server)
+    require(client.isHandshakeComplete && server.isHandshakeComplete && server.version == .Tls12)
+    var writer = try Tls12Writer(master: secrets.secret("CLIENT_RANDOM"), clientRandom: hello[11..<43], serverRandom: flight[11..<43])
+    try server.receive(try writer.seal([1, 46], type: 21))
+    try server.receive(try writer.seal([1, 90], type: 21))
+    try server.receive(try writer.seal([8], type: 23))
+    expect(server.takeReceived() == [8])
+    for _ in 0..<32 {
+        try server.receive(try writer.seal([1, 46], type: 21))
+    }
+
+    let flood = catching { () throws(TlsError) in try server.receive(try! writer.seal([1, 46], type: 21)) }
+    expect(flood?.alert == .unexpectedMessage, "\(flood:?)")
+
+    // A fatal one ends it, and so does a warning where TLS 1.3 alone may be
+    // spoken.
+    client = TlsClientConnection(host: "localhost", options: options)
+    let fatal = catching { () throws(TlsError) in try client.receive([21, 3, 3, 0, 2, 2, 112]) }
+    expect(fatal?.alert?.code == 112, "\(fatal:?)")
+    options.minimumVersion = .Tls13
+    client = TlsClientConnection(host: "localhost", options: options)
+    let alone = catching { () throws(TlsError) in try client.receive(warning) }
+    expect(alone?.alert?.code == 112, "\(alone:?)")
+}

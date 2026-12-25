@@ -88,13 +88,9 @@ public final class CookieJar {
             return kept.withLock { all in
                 var live: Cookie[] = []
                 for cookie in all {
-                    if let expires = cookie.expires {
-                        if expires <= now {
-                            continue
-                        }
+                    if !CookieJar.isExpired(cookie, now) {
+                        live.append(cookie)
                     }
-
-                    live.append(cookie)
                 }
 
                 return live
@@ -109,25 +105,63 @@ public final class CookieJar {
 
     /// The cookie kept, in the place of one of its name, domain and path.
     public fn add(_ cookie: Cookie) {
+        put(cookie, overCleartext: false)
+    }
+
+    /// The cookie in the place of one of its name, domain and path, which it
+    /// removes alone where it has expired. One that came over cleartext is
+    /// let be where it would hide a Secure one.
+    fn put(_ cookie: Cookie, overCleartext: Bool) {
+        let now = time()
         kept.withLock { all in
             var next: Cookie[] = []
             for other in all {
+                if overCleartext && !CookieJar.isExpired(other, now) && CookieJar.hides(cookie, other) {
+                    return
+                }
+
                 if !(other.name == cookie.name && other.domain == cookie.domain && other.path == cookie.path) {
                     next.append(other)
                 }
             }
 
-            next.append(cookie)
+            if !CookieJar.isExpired(cookie, now) {
+                next.append(cookie)
+            }
+
             all = next
         }
+    }
+
+    static fn isExpired(_ cookie: Cookie, _ now: UtcDateTime) -> Bool {
+        guard let expires = cookie.expires else {
+            return false
+        }
+
+        return expires <= now
+    }
+
+    /// Whether the cookie would go to the server in the place of the Secure
+    /// one, or before it (RFC 6265bis §5.7): it has its name, a domain that
+    /// is the other's, above it or under it, and a path under the other's.
+    static fn hides(_ cookie: Cookie, _ secure: Cookie) -> Bool {
+        return secure.secure && cookie.name == secure.name
+            && (cookie.domain == secure.domain || cookie.domain.hasSuffix("." + secure.domain) || secure.domain.hasSuffix("." + cookie.domain))
+            && CookieJar.isUnder(cookie.path, secure.path)
+    }
+
+    /// Whether the path is the cookie's or under it (RFC 6265 §5.1.4).
+    static fn isUnder(_ path: String, _ cookiePath: String) -> Bool {
+        return path == cookiePath || path.hasPrefix(cookiePath.hasSuffix("/") ? cookiePath : cookiePath + "/")
     }
 
     /// What a `Set-Cookie` field of a response from the URL says, kept: a
     /// cookie whose domain is not the URL's host or above it is not, nor one
     /// of a public suffix or of a part of an IP address (RFC 6265 §5.3,
     /// §5.1.3) — where either is the host itself, the cookie is the host's
-    /// alone — nor a Secure one set over cleartext; an expired one removes the one it
-    /// names. One with a control character but a tab is not kept, and none
+    /// alone — nor a Secure one set over cleartext, nor any set over
+    /// cleartext that would replace, remove or hide a Secure one
+    /// (RFC 6265bis §5.7); an expired one removes the one it names. One with a control character but a tab is not kept, and none
     /// is kept for longer than 400 days (RFC 6265bis §5.5).
     public fn store(_ setCookie: String, from url: Url) {
         // What no `Cookie` field could send back.
@@ -220,28 +254,12 @@ public final class CookieJar {
         }
 
         cookie.expires = aged ?? cookie.expires
-        if cookie.secure && url.scheme != "https" && url.scheme != "wss" {
+        let isCleartext = url.scheme != "https" && url.scheme != "wss"
+        if cookie.secure && isCleartext {
             return
         }
 
-        if let expires = cookie.expires {
-            if expires <= now {
-                kept.withLock { all in
-                    var next: Cookie[] = []
-                    for other in all {
-                        if !(other.name == cookie.name && other.domain == cookie.domain && other.path == cookie.path) {
-                            next.append(other)
-                        }
-                    }
-
-                    all = next
-                }
-
-                return
-            }
-        }
-
-        add(cookie)
+        put(cookie, overCleartext: isCleartext)
     }
 
     /// The longest a cookie is kept for, whatever its server asks: what
@@ -413,8 +431,7 @@ public final class CookieJar {
                 continue
             }
 
-            let pathMatches = path == cookie.path || (path.hasPrefix(cookie.path) && (cookie.path.hasSuffix("/") || path.utf8Bytes()[cookie.path.utf8Count] == 0x2F))
-            if pathMatches {
+            if CookieJar.isUnder(path, cookie.path) {
                 matched.append(cookie)
             }
         }

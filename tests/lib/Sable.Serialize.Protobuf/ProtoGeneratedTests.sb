@@ -853,3 +853,80 @@ fn theFilesDescriptorHasTheJsonName(_ name: String) {
     written.append(utf8: name)
     expect(Cased.protoFiles()[0].bytes.contains(written))
 }
+
+@protobuf(source: """
+    syntax = "proto3";
+    package kept;
+    import "google/protobuf/wrappers.proto";
+    import "google/protobuf/timestamp.proto";
+    import "google/protobuf/duration.proto";
+    message Plain { int32 n = 1; string s = 2; repeated int64 all = 3; bytes data = 4; double d = 5; map<int32, bool> by = 6; }
+    message Wrapped {
+      google.protobuf.DoubleValue double = 1;
+      google.protobuf.FloatValue float = 2;
+      google.protobuf.Int64Value wide = 3;
+      google.protobuf.UInt64Value unsigned = 4;
+      google.protobuf.Int32Value small = 5;
+      google.protobuf.UInt32Value natural = 6;
+      google.protobuf.BoolValue truth = 7;
+      google.protobuf.StringValue text = 8;
+      google.protobuf.BytesValue data = 9;
+      google.protobuf.Timestamp at = 10;
+      google.protobuf.Duration took = 11;
+    }
+    """)
+enum Kept { }
+
+@test(arguments: [
+    "{\"double\":1.5,\"float\":0.25,\"wide\":\"-9223372036854775808\",\"unsigned\":\"18446744073709551615\"}",
+    "{\"small\":-2147483648,\"natural\":4294967295,\"truth\":true,\"text\":\"a\",\"data\":\"AQI=\"}",
+    "{\"double\":\"NaN\",\"float\":\"-Infinity\",\"wide\":\"0\",\"unsigned\":\"0\",\"small\":0,\"natural\":0,\"truth\":false,\"text\":\"\",\"data\":\"\"}",
+    "{\"at\":\"0001-01-01T00:00:00Z\",\"took\":\"-315576000000s\"}", "{\"at\":\"9999-12-31T23:59:59.999999999Z\",\"took\":\"315576000000.999999999s\"}",
+    "{\"at\":\"1969-12-31T23:59:59.000001Z\",\"took\":\"-0.000001s\"}", "{\"at\":\"2024-02-29T10:05:09.010Z\",\"took\":\"0s\"}",
+])
+fn aWellKnownTypesJsonIsWhatItsDescriptorSays(_ json: String) throws {
+    let message = try Kept.Wrapped.parse(json: json)
+    expect(try message.jsonString() == json)
+    let dynamic = try ProtoJson.read(json, as: Kept.Wrapped.protoDescriptor, registry: Kept.protoRegistry())
+    expect(try ProtoJson.write(dynamic) == json)
+    expect(dynamic.serialize() == message.serializedBytes())
+}
+
+@test(arguments: [
+    "{\"at\":\"2024-02-30T00:00:00Z\"}", "{\"at\":5}", "{\"took\":\"1.5\"}", "{\"took\":\"315576000001s\"}", "{\"small\":2147483648}", "{\"natural\":-1}",
+    "{\"truth\":\"true\"}", "{\"text\":1}", "{\"data\":\"*\"}", "{\"wide\":\"1.5\"}", "{\"double\":true}", "{\"float\":1e300}",
+])
+fn aWellKnownTypesWrongJsonIsRefusedAsByItsDescriptor(_ json: String) {
+    let generated = require(expectThrows(ProtoError.self) { _ = try Kept.Wrapped.parse(json: json) })
+    let dynamic = require(expectThrows(ProtoError.self) { _ = try ProtoJson.read(json, as: Kept.Wrapped.protoDescriptor, registry: Kept.protoRegistry()) })
+    expect("\(generated)" == "\(dynamic)")
+}
+
+@test
+fn aTimeOutOfRangeIsNotWritten() {
+    expectThrows(ProtoError.self) { _ = try ProtoTimestamp(seconds: 253402300800).jsonString() }
+    expectThrows(ProtoError.self) { _ = try ProtoTimestamp(seconds: 0, nanos: -1).jsonString() }
+    expectThrows(ProtoError.self) { _ = try ProtoDuration(seconds: 1, nanos: -1).jsonString() }
+    expectThrows(ProtoError.self) { _ = try ProtoDuration(seconds: 315576000001).jsonString() }
+}
+
+@test
+fn aMessagesJsonMakesNoRegistry() throws {
+    let plain = "{\"n\":1,\"s\":\"a\",\"all\":[\"1\",\"2\"],\"data\":\"AQI=\",\"d\":1.5,\"by\":{\"1\":true}}"
+    let known = "{\"small\":7,\"text\":\"a\",\"at\":\"2026-12-01T08:30:00.250Z\",\"took\":\"90.500s\"}"
+    expect(try Kept.Plain.parse(json: plain).jsonString() == plain && Kept.Wrapped.parse(json: known).jsonString() == known)
+    // A registry of the well-known types' own descriptors took 83.
+    expect(allocations(during: () => { _ = try! Kept.Plain.parse(json: plain) }) < 40)
+    expect(allocations(during: () => { _ = try! Kept.Wrapped.parse(json: known) }) < 20)
+    expect(allocations(during: () => { _ = ProtoRegistry() }) <= 1)
+}
+
+@test
+fn aTypeAddedUnderAWellKnownNameIsFoundInItsPlace() {
+    let registry = ProtoRegistry()
+    let own = ProtoMessageDescriptor("google.protobuf.Empty", fields: [ProtoField(number: 1, name: "a", type: .Int32)])
+    registry.add(own)
+    expect(registry.message(".google.protobuf.Empty")! === own && ProtoRegistry().message("google.protobuf.Empty")!.fields.isEmpty)
+    expect(registry.message("google.protobuf.Struct.FieldsEntry")!.isMapEntry)
+    expect(registry.enumeration("google.protobuf.NullValue")!.number(of: "NULL_VALUE") == 0 && registry.enumeration("google.protobuf.Null") == none)
+}

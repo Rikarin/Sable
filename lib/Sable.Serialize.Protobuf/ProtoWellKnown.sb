@@ -1,50 +1,30 @@
 module Sable.Serialize.Protobuf
 
+import Sable.Text
+
 // The well-known types of google/protobuf/*.proto, as protoc describes them:
 // every ProtoRegistry has them, and ProtoJson writes and reads each in the
-// form the JSON mapping gives it.
+// form the JSON mapping gives it. Made once, for every registry.
+let protoWellKnownMessages: [String: ProtoMessageDescriptor] = protoWellKnownTable()
 
-fn protoWellKnownMessages() -> ProtoMessageDescriptor[] {
-    let wkt = "google.protobuf."
-    var all = [
-        ProtoMessageDescriptor(wkt + "Any", fields: [
-            ProtoField(number: 1, name: "type_url", type: .String),
-            ProtoField(number: 2, name: "value", type: .Bytes),
-        ]),
-        ProtoMessageDescriptor(wkt + "Timestamp", fields: [
-            ProtoField(number: 1, name: "seconds", type: .Int64),
-            ProtoField(number: 2, name: "nanos", type: .Int32),
-        ]),
-        ProtoMessageDescriptor(wkt + "Duration", fields: [
-            ProtoField(number: 1, name: "seconds", type: .Int64),
-            ProtoField(number: 2, name: "nanos", type: .Int32),
-        ]),
-        ProtoMessageDescriptor(wkt + "FieldMask", fields: [ProtoField(number: 1, name: "paths", type: .String, isRepeated: true)]),
-        ProtoMessageDescriptor(wkt + "Empty", fields: []),
-        ProtoMessageDescriptor(wkt + "Struct", fields: [ProtoField(number: 1, name: "fields", type: .Message, typeName: wkt + "Struct.FieldsEntry", isRepeated: true)]),
-        ProtoMessageDescriptor(wkt + "Struct.FieldsEntry", fields: [
+fn protoWellKnownTable() -> [String: ProtoMessageDescriptor] {
+    let all = [
+        ProtoAny.protoDescriptor, ProtoTimestamp.protoDescriptor, ProtoDuration.protoDescriptor, ProtoFieldMask.protoDescriptor,
+        ProtoEmpty.protoDescriptor, ProtoStruct.protoDescriptor, ProtoStructValue.protoDescriptor, ProtoListValue.protoDescriptor,
+        ProtoDoubleValue.protoDescriptor, ProtoFloatValue.protoDescriptor, ProtoInt64Value.protoDescriptor, ProtoUInt64Value.protoDescriptor,
+        ProtoInt32Value.protoDescriptor, ProtoUInt32Value.protoDescriptor, ProtoBoolValue.protoDescriptor, ProtoStringValue.protoDescriptor,
+        ProtoBytesValue.protoDescriptor,
+        ProtoMessageDescriptor("google.protobuf.Struct.FieldsEntry", fields: [
             ProtoField(number: 1, name: "key", type: .String),
-            ProtoField(number: 2, name: "value", type: .Message, typeName: wkt + "Value"),
+            ProtoField(number: 2, name: "value", type: .Message, typeName: "google.protobuf.Value"),
         ], isMapEntry: true),
-        ProtoMessageDescriptor(wkt + "Value", fields: [
-            ProtoField(number: 1, name: "null_value", type: .Enum, typeName: wkt + "NullValue", oneof: "kind"),
-            ProtoField(number: 2, name: "number_value", type: .Double, oneof: "kind"),
-            ProtoField(number: 3, name: "string_value", type: .String, oneof: "kind"),
-            ProtoField(number: 4, name: "bool_value", type: .Bool, oneof: "kind"),
-            ProtoField(number: 5, name: "struct_value", type: .Message, typeName: wkt + "Struct", oneof: "kind"),
-            ProtoField(number: 6, name: "list_value", type: .Message, typeName: wkt + "ListValue", oneof: "kind"),
-        ]),
-        ProtoMessageDescriptor(wkt + "ListValue", fields: [ProtoField(number: 1, name: "values", type: .Message, typeName: wkt + "Value", isRepeated: true)]),
     ]
-    let wrappers: (String, ProtoFieldType)[] = [
-        ("DoubleValue", .Double), ("FloatValue", .Float), ("Int64Value", .Int64), ("UInt64Value", .UInt64), ("Int32Value", .Int32),
-        ("UInt32Value", .UInt32), ("BoolValue", .Bool), ("StringValue", .String), ("BytesValue", .Bytes),
-    ]
-    for (name, type) in wrappers {
-        all.append(ProtoMessageDescriptor(wkt + name, fields: [ProtoField(number: 1, name: "value", type: type)]))
+    var table: [String: ProtoMessageDescriptor] = [:]
+    for message in all {
+        table[message.fullName] = message
     }
 
-    return all
+    return table
 }
 
 // Whether the type is one of the wrappers, which JSON writes as the value
@@ -104,31 +84,33 @@ fn protoDate(_ days: Int) -> (Int, Int, Int) {
 }
 
 // The number in that many digits, zeros first.
-fn protoDigits(_ value: Int, _ count: Int) -> String {
-    var text = "\(value)"
-    while text.count < count {
-        text = "0" + text
+fn protoAppendDigits(_ bytes: inout U8[], _ value: Int, _ count: Int) {
+    var power = 1
+    for _ in 1..<count {
+        power *= 10
     }
 
-    return text
+    while power > 0 {
+        bytes.append(U8(0x30 + value / power % 10))
+        power /= 10
+    }
 }
 
 // Nanoseconds as a fraction of 0, 3, 6 or 9 digits, as protobuf writes
 // them: "" for none, ".5" never, ".500".
-fn protoFraction(_ nanos: Int) -> String {
+fn protoAppendFraction(_ bytes: inout U8[], _ nanos: Int) {
     if nanos == 0 {
-        return ""
+        return
     }
 
+    bytes.append(0x2E)
     if nanos % 1000000 == 0 {
-        return "." + protoDigits(nanos / 1000000, 3)
+        protoAppendDigits(&bytes, nanos / 1000000, 3)
+    } else if nanos % 1000 == 0 {
+        protoAppendDigits(&bytes, nanos / 1000, 6)
+    } else {
+        protoAppendDigits(&bytes, nanos, 9)
     }
-
-    if nanos % 1000 == 0 {
-        return "." + protoDigits(nanos / 1000, 6)
-    }
-
-    return "." + protoDigits(nanos, 9)
 }
 
 // A Timestamp as RFC 3339 in UTC: "1972-01-01T10:00:20.021Z".
@@ -140,8 +122,21 @@ fn protoTimestampText(_ seconds: Int, _ nanos: Int) -> String? {
     let days = seconds >= 0 ? seconds / 86400 : (seconds - 86399) / 86400
     let rest = seconds - days * 86400
     let (year, month, day) = protoDate(days)
-    return protoDigits(year, 4) + "-" + protoDigits(month, 2) + "-" + protoDigits(day, 2) + "T" + protoDigits(rest / 3600, 2) + ":"
-        + protoDigits(rest / 60 % 60, 2) + ":" + protoDigits(rest % 60, 2) + protoFraction(nanos) + "Z"
+    var bytes = U8[](capacity: 30)
+    protoAppendDigits(&bytes, year, 4)
+    bytes.append(0x2D)
+    protoAppendDigits(&bytes, month, 2)
+    bytes.append(0x2D)
+    protoAppendDigits(&bytes, day, 2)
+    bytes.append(0x54)
+    protoAppendDigits(&bytes, rest / 3600, 2)
+    bytes.append(0x3A)
+    protoAppendDigits(&bytes, rest / 60 % 60, 2)
+    bytes.append(0x3A)
+    protoAppendDigits(&bytes, rest % 60, 2)
+    protoAppendFraction(&bytes, nanos)
+    bytes.append(0x5A)
+    return .fromUtf8Lossy(bytes)
 }
 
 // The seconds and nanoseconds of RFC 3339 text: "Z" or an offset.
@@ -257,7 +252,15 @@ fn protoDurationText(_ seconds: Int, _ nanos: Int) -> String? {
     let negative = seconds < 0 || nanos < 0
     let whole = seconds < 0 ? -seconds : seconds
     let part = nanos < 0 ? -nanos : nanos
-    return (negative ? "-" : "") + "\(whole)" + protoFraction(part) + "s"
+    var bytes = U8[](capacity: 24)
+    if negative {
+        bytes.append(0x2D)
+    }
+
+    bytes.append(utf8: "\(whole)")
+    protoAppendFraction(&bytes, part)
+    bytes.append(0x73)
+    return .fromUtf8Lossy(bytes)
 }
 
 // The seconds and nanoseconds of a Duration's JSON.

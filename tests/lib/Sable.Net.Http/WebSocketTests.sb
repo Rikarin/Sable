@@ -1148,3 +1148,39 @@ fn aSendCanceledBeforeItWritesLeavesTheWebSocketOpen() async throws {
     try await socket.send(text: "cd")
     expect(writer.bytes == [0x81, 2, 97, 98, 0x81, 2, 99, 100])
 }
+
+/// A client's compressed text frame, whole, its mask zeros.
+fn compressedFrame(_ payload: U8[]) -> U8[] {
+    var frame = [0xC1, U8(0x80 | payload.count), 0, 0, 0, 0]
+    frame.append(contentsOf: payload)
+    return frame
+}
+
+fn ended(_ stream: U8[], _ rest: U8[]) -> U8[] {
+    var all = stream
+    all.append(contentsOf: rest)
+    return all
+}
+
+// RFC 7692 §7.2.3: "Hello" in a block with BFINAL and without, and as a copy
+// of what the message before it had; the window goes on from each to the next.
+@test
+fn aMessageWhoseDeflateStreamEndsIsFollowedByOthers() async throws {
+    let final: U8[] = [0xF3, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00]
+    let copied: U8[] = [0xF2, 0x00, 0x11, 0x00, 0x00]
+    let frames: (U8[], String)[] = [
+        (ended(final, [0]), "Hello"), (ended(final, [0]), "Hello"), (copied, "Hello"),
+        ([0xF2, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00], "Hello"),
+        // Two streams in a message, and one without the empty block after it.
+        (ended(final, ended(final, [0])), "HelloHello"), (final, "Hello"), (copied, "Hello"),
+    ]
+    let input = Pipe()
+    for (payload, _) in frames {
+        try await input.writer.write(compressedFrame(payload))
+    }
+
+    let socket = WebSocket.over(input.reader, writer: Pipe().writer, WebSocket.agree(offering(["permessage-deflate"]), compression: true))
+    for (_, text) in frames {
+        expect(try await socket.receive() == .Text(text))
+    }
+}

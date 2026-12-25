@@ -1,0 +1,81 @@
+//=== recording-takes-more-than-the-ring-holds-on-linux
+//@ steps: record.steps
+//@ requires: os:linux clang
+// AudioInput and AudioOutput (Sable.Audio) on a stand-in for libasound, which
+// the program loads as it would the system's: no device is opened, nothing is
+// heard, and what the stand-in does depends on no clock.
+//
+// A microphone whose frames are numbered: more of them than the ring has room
+// for are recorded (#1803).
+//--- record.sb
+module Record
+
+import Sable.Audio
+
+fn main() throws {
+    let input = try AudioInput(sampleRate: 48000, channels: 2, bufferFrames: 500)
+    let sound = input.record(frames: 20_000)
+    var rising = true
+    for i in 1..<sound.frameCount {
+        rising = rising && sound.samples[i * 2] > sound.samples[i * 2 - 2] && sound.samples[i * 2 + 1] == sound.samples[i * 2]
+    }
+
+    print("recorded \(sound.frameCount), in order: \(rising), still recording: \(input.isRecording)")
+    input.close()
+}
+
+//--- asound.c
+// The calls runtime/audio.c makes of ALSA.
+#include <stdlib.h>
+
+typedef struct {
+    int capture, channels, rate;
+    long frames;
+} Pcm;
+
+int snd_pcm_open(void **pcm, const char *name, int stream, int mode) {
+    Pcm *made = calloc(1, sizeof *made);
+    made->capture = stream == 1;
+    *pcm = made;
+    return 0;
+}
+
+int snd_pcm_set_params(void *pcm, int format, int access, unsigned channels, unsigned rate, int resample, unsigned latency) {
+    ((Pcm *)pcm)->channels = (int)channels;
+    ((Pcm *)pcm)->rate = (int)rate;
+    return 0;
+}
+
+long snd_pcm_readi(void *pcm, void *into, unsigned long frames) {
+    Pcm *in = pcm;
+    for (unsigned long i = 0; i < frames; i++, in->frames++) {
+        for (int c = 0; c < in->channels; c++) {
+            ((float *)into)[i * in->channels + c] = (float)in->frames / 16777216;
+        }
+    }
+
+    return (long)frames;
+}
+
+long snd_pcm_writei(void *pcm, const void *from, unsigned long frames) {
+    return (long)frames;
+}
+
+int snd_pcm_recover(void *pcm, int error, int silent) {
+    return error;
+}
+
+int snd_pcm_drop(void *pcm) {
+    return 0;
+}
+
+int snd_pcm_close(void *pcm) {
+    free(pcm);
+    return 0;
+}
+
+//--- record.steps
+$ clang -w -shared -fPIC asound.c -o libasound.so.2
+sable build record.sb -o record | -
+env LD_LIBRARY_PATH={case}
+$ ./record

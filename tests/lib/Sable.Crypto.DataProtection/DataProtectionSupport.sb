@@ -3,6 +3,7 @@ module DataProtectionSupport
 // What several files of Sable.Crypto.DataProtection's tests use.
 
 import Sable.Concurrency
+import Sable.Crypto
 import Sable.Crypto.DataProtection
 import Sable.IO
 import Sable.Testing
@@ -84,5 +85,72 @@ public final class Failures {
             options.onFailure = { error in self.add(error) }
             return options
         }
+    }
+}
+
+/// A repository in memory that counts what is asked of it, and fails when
+/// told to.
+@immutable
+public final class Shared: KeyRepository {
+    let stored: Mutex<KeyDocument[]> = Mutex([])
+    public let reads: Atomic<Int> = Atomic(0)
+    public let writes: Atomic<Int> = Atomic(0)
+    public let isAway: Atomic<Bool> = Atomic(false)
+    public let isReadOnly: Atomic<Bool> = Atomic(false)
+
+    public init() { }
+
+    public fn documents() throws -> KeyDocument[] {
+        reads.add(1)
+        if isAway.load() {
+            throw IoError.Failed(path: "share")
+        }
+
+        return stored.withLock { $0 }
+    }
+
+    public fn store(_ document: U8[:], name: String) throws {
+        writes.add(1)
+        if isAway.load() || isReadOnly.load() {
+            throw IoError.Failed(path: "share")
+        }
+
+        let made = KeyDocument(name: name, bytes: document.toArray())
+        stored.withLock { $0.append(made) }
+    }
+
+    /// The bytes put in the place of the document's.
+    public fn damage(_ name: String, _ bytes: U8[]) {
+        stored.withLock { stored in
+            for i in 0..<stored.count where stored[i].name == name {
+                stored[i] = KeyDocument(name: name, bytes: bytes)
+            }
+        }
+    }
+}
+
+/// An encryptor of another service's, which counts what it decrypts and does
+/// not answer when told to.
+@immutable
+public final class Vault: KeyEncryptor {
+    let inner: SecretKeyEncryptor = SecretKeyEncryptor(key: .random(byteCount: 32))
+    public let decryptions: Atomic<Int> = Atomic(0)
+    public let isAway: Atomic<Bool> = Atomic(false)
+
+    public init() { }
+
+    public var name: String => "vault"
+
+    public fn encrypt(_ secret: SymmetricKey, associatedData: U8[:]) throws(CryptoError) -> U8[] {
+        return try inner.encrypt(secret, associatedData: associatedData)
+    }
+
+    public fn decrypt(_ encrypted: U8[:], associatedData: U8[:]) throws(CryptoError) -> SymmetricKey {
+        decryptions.add(1)
+        if isAway.load() {
+            throw .Unavailable(reason: "the vault does not answer")
+        }
+
+        return try inner.decrypt(encrypted, associatedData: associatedData)
     }
 }

@@ -6439,9 +6439,23 @@ purposes over the same `KeyRing`.
   process has read it before it protects anything. A key lives 90 days; it
   unprotects for as long as it is in the ring and not revoked. Revocations
   (`revoke`, `revokeAll(createdBefore:)`) are documents too. The ring reads
-  its repository again after `refreshInterval` (a day) and whenever a
+  its repository again after `refreshInterval` (a day) and when a
   payload names a key it does not have. Its time is a `Clock`'s, a
   `TestClock` in tests.
+- **What a ring asks again.** Anyone who sends a payload names its key, so
+  unknown ids have the repository read once in a `retryInterval` (5 seconds)
+  at the most, and are `.KeyNotFound` meanwhile; the first is read for at
+  once. A key whose document is as it was is not decrypted again. What fails
+  is tried again after a `retryInterval` too: a read of the repository, a
+  successor that could not be stored, a key whose encryptor failed with
+  another error than `.AuthenticationFailed` (one that is no encryptor's waits
+  for `refreshInterval`). Until then the ring goes on with the keys and
+  revocations it has: the default key protects though its successor is not
+  stored, and what it has unprotects though the repository is away. It sees no
+  revocations meanwhile, so it stops `maximumStaleness` (three days) after its
+  last whole read, and throws `.KeyStorage`, as does a ring that never read
+  its repository or has no active key. Every failure is said to
+  `KeyRingOptions.onFailure`, a closure for the program's log.
 - **Storage** is a `KeyRepository` of named documents (JSON):
   `DirectoryKeyRepository` puts each in a file of its own by
   `FileSystem.replaceBytes`, on disk or in an `InMemoryFileSystem`: whole, and

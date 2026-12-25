@@ -403,3 +403,266 @@ fn aDamagedDocumentIsSaid() throws {
     expectThrows(DataProtectionError.KeyRevoked(id)) { _ = try DataProtector(purpose: "test", keyRing: third).unprotect(payload) }
     assertEqual(failures.take(), ["the key ring's document 'revocation-\(id)' is damaged (0 bytes): a revocation, of the key it is named for or of many"])
 }
+
+let unread: String = "the key ring could not be read: IoError.Failed(path: \"share\")"
+
+/// A payload as a client may make one up, of a key no ring has.
+fn forged() -> U8[] {
+    var payload: U8[] = [0x53, 0x44, 0x50, 1]
+    payload.append(contentsOf: UUID.random().bytes)
+    payload.append(contentsOf: U8[](repeating: 7, count: 44))
+    return payload
+}
+
+// Each forged payload had the whole repository read and decrypted again
+// (#3562).
+@test
+fn forgedPayloadsReadTheRepositoryOnceInAWhile() async throws {
+    let clock = testClock()
+    let shared = Shared()
+    let vault = Vault()
+    var options = KeyRingOptions()
+    options.keyEncryptor = vault
+    let a = DataProtector(purpose: "test", keyRing: KeyRing(repository: shared, options: options, clock: clock))
+    let payload = try a.protect([1])
+    let b = DataProtector(purpose: "test", keyRing: KeyRing(repository: shared, options: options, clock: clock))
+    expect(try b.unprotect(payload) == [1])
+    let reads = shared.reads.load()
+    assertEqual(vault.decryptions.load(), 1)
+    for _ in 0..<1000 {
+        let made = forged()
+        expectThrows(DataProtectionError.KeyNotFound(keyId(made))) { _ = try b.unprotect(made) }
+    }
+
+    assertEqual(shared.reads.load() - reads, 1)
+    assertEqual(vault.decryptions.load(), 1, "a key that is decrypted is not again")
+
+    // A key made by another process meanwhile is found once the wait is over.
+    await clock.advance(by: .seconds(1))
+    _ = try a.keyRing.createKey()
+    let new = try a.protect([2])
+    expectThrows(DataProtectionError.KeyNotFound(keyId(new))) { _ = try b.unprotect(new) }
+    await clock.advance(by: .seconds(4))
+    expect(try b.unprotect(new) == [2])
+    assertEqual(shared.reads.load() - reads, 2)
+    assertEqual(vault.decryptions.load(), 2)
+}
+
+// With nothing forged, another process's new key is found at once, though the
+// repository was just read for another reason.
+@test
+fn anothersKeyIsFoundAtOnce() async throws {
+    let clock = testClock()
+    let shared = Shared()
+    let a = DataProtector(purpose: "test", keyRing: KeyRing(repository: shared, clock: clock))
+    let b = DataProtector(purpose: "test", keyRing: KeyRing(repository: shared, clock: clock))
+    _ = try b.protect([0])
+    await clock.advance(by: .milliseconds(1))
+    _ = try a.keyRing.createKey()
+    expect(try b.unprotect(try a.protect([1])) == [1])
+}
+
+// The clock set back does not put the next read off.
+@test
+fn aClockSetBackPutsNoReadOff() throws {
+    let now = Mutex(start())
+    let clock = SetClock(now)
+    let shared = Shared()
+    let ring = DataProtector(purpose: "test", keyRing: KeyRing(repository: shared, clock: clock))
+    _ = try ring.protect([1])
+    _ = try? ring.unprotect(forged())
+    let reads = shared.reads.load()
+    now.withLock { $0 = start().adding(.days(-300)) }
+    _ = try? ring.unprotect(forged())
+    assertEqual(shared.reads.load() - reads, 1)
+}
+
+// One failed read stopped every call, though the ring had good keys (#3563).
+@test
+fn aRingGoesOnWithItsKeysWhileItsRepositoryIsAway() async throws {
+    let clock = testClock()
+    let shared = Shared()
+    let failures = Failures()
+    let ring = KeyRing(repository: shared, options: failures.options, clock: clock)
+    let protector = DataProtector(purpose: "test", keyRing: ring)
+    let old = try protector.protect([1])
+    shared.isAway.store(true)
+    await clock.advance(by: .hours(24))
+    let reads = shared.reads.load()
+    for _ in 0..<10 {
+        expect(try protector.unprotect(old) == [1])
+        assertEqual(keyId(try protector.protect([2])), keyId(old))
+        assertEqual(try ring.keys().count, 1)
+    }
+
+    assertEqual(shared.reads.load() - reads, 1, "not at each call")
+    assertEqual(failures.take(), [unread])
+
+    // A key it does not have may be there.
+    expectThrows(DataProtectionError.KeyStorage(reason: unread)) { _ = try protector.unprotect(forged()) }
+
+    // Another's revocation is seen soon after the repository is back, and not
+    // a day later.
+    shared.isAway.store(false)
+    try KeyRing(repository: shared, clock: clock).revoke(keyId(old))
+    await clock.advance(by: .seconds(5))
+    expectThrows(DataProtectionError.KeyRevoked(keyId(old))) { _ = try protector.unprotect(old) }
+    _ = failures.take()
+
+    // With no word of revocations it goes on for three days, and no more.
+    let new = try protector.protect([3])
+    shared.isAway.store(true)
+    await clock.advance(by: .seconds(3 * 86400 - 1))
+    expect(try protector.unprotect(new) == [3])
+    await clock.advance(by: .seconds(5))
+    expectThrows(DataProtectionError.KeyStorage(reason: unread)) { _ = try protector.unprotect(new) }
+    expectThrows(DataProtectionError.KeyStorage(reason: unread)) { _ = try protector.protect([4]) }
+    expectThrows(DataProtectionError.KeyStorage(reason: unread)) { _ = try ring.keys() }
+    shared.isAway.store(false)
+    await clock.advance(by: .seconds(5))
+    expect(try protector.unprotect(new) == [3])
+}
+
+@test
+fn aSuccessorThatCannotBeStoredIsTriedAgain() async throws {
+    let clock = testClock()
+    let shared = Shared()
+    let failures = Failures()
+    let ring = KeyRing(repository: shared, options: failures.options, clock: clock)
+    let first = try ring.defaultKey()
+    shared.isReadOnly.store(true)
+    await clock.advance(by: .days(89))
+    let writes = shared.writes.load()
+    for _ in 0..<10 {
+        assertEqual(try ring.defaultKey().id, first.id)
+    }
+
+    assertEqual(shared.writes.load() - writes, 1)
+    let said = failures.take()
+    expect(said.count == 1 && said[0].hasPrefix("the key ring could not store 'key-"), "\(said)")
+    shared.isReadOnly.store(false)
+    await clock.advance(by: .seconds(5))
+    assertEqual(try ring.defaultKey().id, first.id)
+    assertEqual(try ring.keys().count, 2)
+    assertEqual(failures.take(), [])
+    await clock.advance(by: .days(1))
+    expect(try ring.defaultKey().id != first.id)
+
+    // With no key active there is nothing to go on with.
+    shared.isReadOnly.store(true)
+    await clock.advance(by: .days(91))
+    let error = expectThrows(DataProtectionError.self) { _ = try ring.defaultKey() }
+    expect(error!.description().hasPrefix("the key ring could not store 'key-"), error!.description())
+    expectThrows(error!) { _ = try ring.defaultKey() }
+    assertEqual(failures.take().count, 1)
+}
+
+// 'onFailure' is told with the ring's lock let go of.
+@test
+fn whoHearsOfAFailureMayAskTheRing() async throws {
+    let clock = testClock()
+    let shared = Shared()
+    let asked = Mutex<KeyRing?>(none)
+    let counts = Mutex<Int[]>([])
+    var options = KeyRingOptions()
+    options.onFailure = { _ in
+        let ring = asked.withLock { $0 }!
+        let count = (try? ring.keys())?.count ?? -1
+        counts.withLock { $0.append(count) }
+    }
+
+    let ring = KeyRing(repository: shared, options: options, clock: clock)
+    asked.withLock { $0 = ring }
+    _ = try ring.defaultKey()
+    shared.isAway.store(true)
+    await clock.advance(by: .hours(24))
+    _ = try ring.defaultKey()
+    assertEqual(counts.withLock { $0 }, [1])
+    asked.withLock { $0 = none }
+}
+
+// A key or a revocation that was read, and whose document is damaged after,
+// is had still.
+@test
+fn whatWasReadBeforeItWasDamagedIsKept() async throws {
+    let clock = testClock()
+    let shared = Shared()
+    let ring = KeyRing(repository: shared, clock: clock)
+    let protector = DataProtector(purpose: "test", keyRing: ring)
+    let old = try protector.protect([1])
+    await clock.advance(by: .seconds(1))
+    try ring.revokeAll(createdBefore: clock.now())
+    let new = try protector.protect([2])
+    for document in try shared.documents() {
+        shared.damage(document.name, [])
+    }
+
+    await clock.advance(by: .hours(25))
+    expectThrows(DataProtectionError.KeyRevoked(keyId(old))) { _ = try protector.unprotect(old) }
+    expect(try protector.unprotect(new) == [2])
+}
+
+// A key whose encryptor failed once was unreadable for a day, and why was not
+// said (#3565).
+@test
+fn aKeyIsDecryptedOnceItsEncryptorAnswersAgain() async throws {
+    let clock = testClock()
+    let shared = Shared()
+    let vault = Vault()
+    let failures = Failures()
+    var options = failures.options
+    options.keyEncryptor = vault
+    let old = try DataProtector(purpose: "test", keyRing: KeyRing(repository: shared, options: options, clock: clock)).protect([1])
+    vault.isAway.store(true)
+    let protector = DataProtector(purpose: "test", keyRing: KeyRing(repository: shared, options: options, clock: clock))
+    let why = "the key \(keyId(old)) is encrypted with 'vault', and no key encryptor given decrypts it: the vault does not answer"
+    for _ in 0..<10 {
+        expectThrows(DataProtectionError.KeyStorage(reason: why)) { _ = try protector.unprotect(old) }
+    }
+
+    assertEqual(vault.decryptions.load(), 1, "not at each call")
+    assertEqual(failures.take(), [why])
+    vault.isAway.store(false)
+    await clock.advance(by: .seconds(5))
+    expect(try protector.unprotect(old) == [1])
+    assertEqual(keyId(try protector.protect([2])), keyId(old), "it is the default again")
+    assertEqual(shared.writes.load(), 1)
+    assertEqual(shared.reads.load(), 2, "the repository is not read for it")
+    assertEqual(vault.decryptions.load(), 2)
+}
+
+// One that is no encryptor's is tried again with the next refresh alone.
+@test
+fn aKeyOfNoEncryptorsIsNotTriedAtEachRead() async throws {
+    let clock = testClock()
+    let shared = Shared()
+    var options = KeyRingOptions()
+    options.keyEncryptor = Vault()
+    let old = try DataProtector(purpose: "test", keyRing: KeyRing(repository: shared, options: options, clock: clock)).protect([1])
+    let other = Vault()
+    options.keyEncryptor = other
+    let protector = DataProtector(purpose: "test", keyRing: KeyRing(repository: shared, options: options, clock: clock))
+    for _ in 0..<10 {
+        expectThrows(DataProtectionError.KeyStorage(reason: "the key \(keyId(old)) is encrypted with 'vault', and no key encryptor given decrypts it")) { _ = try protector.unprotect(old) }
+        _ = try? protector.unprotect(forged())
+        await clock.advance(by: .seconds(5))
+    }
+
+    assertEqual(other.decryptions.load(), 1)
+    await clock.advance(by: .hours(24))
+    _ = try? protector.unprotect(old)
+    assertEqual(other.decryptions.load(), 2)
+}
+
+/// A clock that says what it is set to.
+@immutable
+final class SetClock: Clock {
+    let time: Mutex<UtcDateTime>
+
+    init(_ time: Mutex<UtcDateTime>) {
+        self.time = time
+    }
+
+    fn now() -> UtcDateTime => time.withLock { $0 }
+    fn sleep(until deadline: UtcDateTime) async throws(CancellationError) { }
+}

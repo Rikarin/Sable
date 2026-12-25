@@ -148,6 +148,13 @@ final class DebugInfo {
     /// ('blockKey'), made as an instruction or a variable is first in one.
     var blocks: Dictionary<String, LlvmMetadata> = [:]
 
+    /// The program's globals that are not C's, with their symbols: where
+    /// each is, by its whole name, is kept with the types (metadata).
+    var globals: (name: String, type: SilType, symbol: String)[] = []
+
+    /// The last parts of names that more than one global's ends in.
+    var ambiguous: Set<String> = Set()
+
     /// Each '@inline_layout' struct's 'inlineValue', reserved before it is
     /// described: an array of it may be in it.
     var inlineValues: Dictionary<String, (node: LlvmMetadata, bytes: Int)> = [:]
@@ -190,6 +197,11 @@ final class DebugInfo {
         var entry: String? = none
         if let name = silModule.entryPoint, let found = silModule.find(name) {
             entry = found.sourceFile
+        }
+
+        var lastParts = Set<String>()
+        for global in silModule.globals where !lastParts.insert(DebugInfo.lastPart(global.name)) {
+            ambiguous.insert(DebugInfo.lastPart(global.name))
         }
 
         // A part's own first, which keys it (UnitParts.plan).
@@ -409,15 +421,28 @@ final class DebugInfo {
 
     /// A global of the program's, for 'target variable' and for expressions
     /// to read: named by its last part ('limit' for 'Demo.limit'), since a
-    /// debugger reads a dot in a name as a member's. The '!dbg' for its
-    /// definition; none for one with no values.
+    /// debugger reads a dot in a name as a member's. Where another has that
+    /// name too, a static variable of another type, its whole name is its
+    /// linkage name, which gdb then knows it by ('Demo.Config.shared'), and
+    /// lldb's API says. The '!dbg' for its definition; none for one with no
+    /// values.
     fn globalVariable(_ name: String, _ type: SilType, local: Bool) -> LlvmMetadata? {
         guard let typeNode = self.type(type) else {
             return none
         }
 
         let unitNode = unit
-        return builder.globalVariable(DebugInfo.lastPart(name), unitNode, file: firstFile!, line: 0, type: typeNode, local: local)
+        let shown = DebugInfo.lastPart(name)
+        return builder.globalVariable(shown, linkageName: ambiguous.contains(shown) ? name : none, unitNode, file: firstFile!, line: 0, type: typeNode, local: local)
+    }
+
+    /// Keeps where a global is, by its symbol, for a formatter to find it by
+    /// its whole name, which a PDB has no place for ('globals'). Not in an
+    /// optimized program, which has only the globals it needs.
+    fn places(_ name: String, _ type: SilType, _ symbol: String) {
+        if !optimized {
+            globals.append((name: name, type: type, symbol: symbol))
+        }
     }
 
     /// What follows a name's last dot; the whole name when it has none.
@@ -1142,10 +1167,19 @@ final class DebugInfo {
     /// its metadata's name; there it also has a member per function whose
     /// symbol is not its name ('functionNames'), by the symbol, a pointer to
     /// an empty struct named as Sable writes the function.
-    fn metadata(_ variables: LlvmModule) {
+    ///
+    /// And a member per global of the program's, '$global.Main.Config.shared',
+    /// a pointer to it, which is one in the program too: where it is, as the
+    /// type metadata's records say where data is ('relative', the distance
+    /// from the pointer). So a formatter tells the static variables of two
+    /// types apart, and a linker keeps one whose every read was made its
+    /// value, a 'let', which '-dead_strip' and '/OPT:REF' leave out, and
+    /// 'dsymutil' its description with it.
+    fn metadata(_ variables: LlvmModule, relative: Bool) {
+        let placed = relative || codeView ? globals : []
         builder.flag(codeView ? .Warning : .Most, codeView ? "CodeView" : "Dwarf Version", codeView ? 1 : 5)
         builder.flag(.Warning, "Debug Info Version", 3)
-        let slots = kept.count + functionNames.count + asyncFrames.count + declaredLines.count + 1
+        let slots = kept.count + functionNames.count + asyncFrames.count + declaredLines.count + placed.count + 1
         let holderSize = 8 * slots
         var holderMembers = [member("$dynamic", pointer(dynamic), 8, 0)]
         var names: String[] = []
@@ -1194,6 +1228,11 @@ final class DebugInfo {
             holderMembers.append(member("$lines." + symbol, pointer(builder.enumeration("$lines." + symbol, bits: 32, base: uInt32, lines)), 8, 8 * holderMembers.count))
         }
 
+        let firstPlace = holderMembers.count
+        for global in placed {
+            holderMembers.append(member("$global." + global.name, pointer(self.type(global.type)), 8, 8 * holderMembers.count))
+        }
+
         let holder = structure("$SableTypes", holderSize, holderMembers)
         let unitNode = unit
         let expression = builder.globalVariable("sable.debug.types", unitNode, file: firstFile!, line: 0, type: holder, local: true)
@@ -1202,7 +1241,24 @@ final class DebugInfo {
         // no such mark for a local symbol, and '/OPT:REF' drops the COMDAT
         // section '-fdata-sections' gives it, leaving it in the PDB at no
         // address. A section named is not a COMDAT, and is never dropped.
-        variables.constant("\"sable.debug.types\"", .array(slots, .i64), linkage: .Internal, section: codeView ? ".rdata" : none, debug: expression).zero()
+        let places = variables.constant("\"sable.debug.types\"", .array(slots, codeView ? .pointer : .i64), linkage: .Internal, section: codeView ? ".rdata" : none, debug: expression)
+        if placed.isEmpty {
+            places.zero()
+        } else {
+            places.open()
+            for i in 0..<slots {
+                if i < firstPlace || i >= firstPlace + placed.count {
+                    places.zero()
+                } else if codeView {
+                    places.address(placed[i - firstPlace].symbol)
+                } else {
+                    places.distance(to: placed[i - firstPlace].symbol)
+                }
+            }
+
+            places.close()
+        }
+
         var used = ["\"sable.debug.types\""]
         if gdbScripts {
             // gdb's inline script (SECTION_SCRIPT_ID_PYTHON_TEXT, 4): the

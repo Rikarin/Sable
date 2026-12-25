@@ -3607,6 +3607,17 @@ and every type the program has metadata of, is also a member of an unread
 global, `sable.debug.types` (one in each unit), which keeps it past `dsymutil`
 and lets the plugin find a dynamic type by the name in its metadata.
 
+Its member `$global.Demo.Config.shared` is a pointer to that global, and
+its place in `sable.debug.types` holds the address (on ELF and Mach-O the
+distance from the place, which needs no relocation at run time; on
+WebAssembly there is none). So `p Config.shared` and `p Cache.shared` are
+found by their types' names, in a PDB too, which has no linkage names
+(#2420); and a constant that was folded wherever it is read is still
+referred to: a linker that drops what is unused (`-dead_strip`, `/OPT:REF`)
+dropped it, and the debugger found no `limit` (#2798). In DWARF, statics
+that share a name have their full names as linkage names too: lldb's API and
+gdb's `print 'Demo.Config.shared'` take them.
+
 `tools/lldb/sable_lldb.py` (summaries and synthetic children, Python 3.9+):
 
 ```

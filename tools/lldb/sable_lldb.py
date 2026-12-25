@@ -200,23 +200,60 @@ def _types(target):
     if known is not None and known[0] == count:
         return known[1]
     types = {}
+    for holder in _holders(target):
+        sbtype = holder.GetType()
+        for j in range(sbtype.GetNumberOfFields()):
+            field = sbtype.GetFieldAtIndex(j)
+            if field.GetName() not in types:
+                types[field.GetName()] = field.GetType().GetPointeeType()
+    _type_cache[key] = (count, types)
+    return types
+
+
+def _holders(target):
+    """The program's globals sable.debug.types."""
     # Looked for in the program and the Sable libraries it has loaded alone:
     # asked of the whole target, lldb also searches the system's Swift
     # libraries, and tries to load Swift for them.
     executable = target.FindModule(target.GetExecutable())
-    modules = [executable] + [m for m in (target.GetModuleAtIndex(i) for i in range(count)) if m != executable and _is_sable(m)]
+    modules = [executable] + [m for m in (target.GetModuleAtIndex(i) for i in range(target.GetNumModules())) if m != executable and _is_sable(m)]
     for module in modules:
         if not module.IsValid():
             continue
         holders = module.FindGlobalVariables(target, "sable.debug.types", 1 << 20)
         for i in range(holders.GetSize()):
-            sbtype = holders.GetValueAtIndex(i).GetType()
-            for j in range(sbtype.GetNumberOfFields()):
-                field = sbtype.GetFieldAtIndex(j)
-                if field.GetName() not in types:
-                    types[field.GetName()] = field.GetType().GetPointeeType()
-    _type_cache[key] = (count, types)
-    return types
+            yield holders.GetValueAtIndex(i)
+
+
+_global_cache = {}
+
+
+def _globals(target):
+    """The program's globals, by their whole names, 'Main.Config.shared': where the pointer to each is, and its type.
+
+    The compiler keeps them with the types, in a program that is not
+    optimized, each a pointer to the global that is one in the program too.
+    """
+    count = target.GetNumModules()
+    key = (target.GetProcess().GetUniqueID(), target.GetExecutable().fullpath)
+    known = _global_cache.get(key)
+    if known is not None and known[0] == count:
+        return known[1]
+    named = {}
+    for holder in _holders(target):
+        start, sbtype = holder.GetLoadAddress(), holder.GetType()
+        if start == lldb.LLDB_INVALID_ADDRESS:
+            return {}
+        for i in range(sbtype.GetNumberOfFields()):
+            field = sbtype.GetFieldAtIndex(i)
+            if (field.GetName() or "").startswith(GLOBAL_PREFIX):
+                named.setdefault(field.GetName()[len(GLOBAL_PREFIX):], (start + field.GetOffsetInBytes(), field.GetType().GetPointeeType()))
+    _global_cache[key] = (count, named)
+    return named
+
+
+# What a global's member of sable.debug.types is named, before its name.
+GLOBAL_PREFIX = "$global."
 
 
 def _is_sable(module):
@@ -1967,7 +2004,8 @@ def break_command(debugger, command, result, internal_dict):
 # Expressions
 # ---------------------------------------------------------------------------
 #
-# 'p' reads an expression in Sable's syntax: variables and globals, fields
+# 'p' reads an expression in Sable's syntax: variables, globals ('limit',
+# 'Config.shared' for a type's static variable, 'Main.Config.shared'), fields
 # ('line.from.x', 'pair.0', a class's, a union case's), subscripts of a list,
 # a slice, an inline array or a dictionary ('numbers[1]', 'ages["ann"]'),
 # '.count' and '.isEmpty' of those and of a string, optionals ('a?.b', 'a!',
@@ -2554,16 +2592,51 @@ class _FrameScope(object):
         value = _field_of_self(self.frame.FindVariable("self"), name)
         if value is not None:
             return value
-        value = self.frame.FindValue(name, lldb.eValueTypeVariableGlobal)
-        if value.IsValid():
-            return value
+        value = self._global(name)
+        if value is None:
+            value = self._described_global(name)
+        if value is None:
+            raise SableExpressionError("no variable named '%s' here" % name)
+        return value
+
+    def qualified(self, path):
+        """The global a dotted name says, 'Config.shared', by the end of its whole name; None for none, and where the name's start is a variable."""
+        first = path.split(".")[0]
+        if self.frame.FindVariable(first).IsValid() or _field_of_self(self.frame.FindVariable("self"), first) is not None:
+            return None
+        return self._global(path)
+
+    def _global(self, name):
+        """The global whose whole name ends in the name, one of the module the frame's function is in before another's; None for none."""
         target = self.frame.GetThread().GetProcess().GetTarget()
-        found = target.FindGlobalVariables(name, 2)
+        named = _globals(target)
+        found = [full for full in named if full == name or full.endswith("." + name)]
+        symbol = self.frame.GetFunctionName() or ""
+        module = (_function_names(target).get(symbol) or _unprefixed(symbol)).split(".")[0]
+        found = [full for full in found if full.split(".")[0] == module] or found
+        if len(found) > 1:
+            raise _more_than_one(name, found)
+        if not found:
+            return None
+        slot, sbtype = named[found[0]]
+        address = _word(target.GetProcess(), slot)
+        # The distance from the pointer, or, on Windows, the address (_ref).
+        if address and "windows" not in (target.GetTriple() or ""):
+            address = (slot + address) & 0xFFFFFFFFFFFFFFFF
+        value = target.CreateValueFromAddress(name, lldb.SBAddress(address, target), sbtype) if address else None
+        return value if value is not None and value.IsValid() else None
+
+    def _described_global(self, name):
+        """A global as the debug information alone has it, by its last part: an optimized program's."""
+        found = self.frame.GetThread().GetProcess().GetTarget().FindGlobalVariables(name, 64)
         if found.GetSize() > 1:
-            raise SableExpressionError("more than one global is named '%s'" % name)
-        if found.GetSize() == 1:
-            return found.GetValueAtIndex(0)
-        raise SableExpressionError("no variable named '%s' here" % name)
+            value = self.frame.FindValue(name, lldb.eValueTypeVariableGlobal)
+            # Two of one module, by their linkage names.
+            names = {found.GetValueAtIndex(i).GetName() or "" for i in range(found.GetSize())}
+            if not value.IsValid() or len(names) > 1:
+                raise _more_than_one(name, names)
+            return value
+        return found.GetValueAtIndex(0) if found.GetSize() == 1 else None
 
     def _check_declared(self, value, name):
         """An error for a local the frame is not past the declaration of: what is there is no value of its."""
@@ -2603,6 +2676,19 @@ class _FrameScope(object):
         return min([line for line in lines if line >= start], default=0)
 
 
+def _more_than_one(name, found):
+    whole = sorted(full for full in found if "." in full)
+    return SableExpressionError("more than one global is named '%s'%s" % (name, ": " + ", ".join(whole) if whole else ""))
+
+
+def _dotted(tree):
+    """A tree that is names alone as they are written, 'Config.shared'; None for any other."""
+    if tree[0] == "name":
+        return tree[1]
+    first = _dotted(tree[1]) if tree[0] == "member" else None
+    return "%s.%s" % (first, tree[2]) if first is not None else None
+
+
 def _field_of_self(value, name):
     """A field of the 'self' a method runs on, which its code names alone; None for none."""
     if not value.IsValid() or name.startswith("$"):
@@ -2632,6 +2718,10 @@ def evaluate(scope, tree):
     if kind == "name":
         return scope.lookup(tree[1])
     if kind == "member":
+        path = _dotted(tree)
+        value = scope.qualified(path) if path is not None else None
+        if value is not None:
+            return value
         return _child(evaluate(scope, tree[1]), tree[2], _operand(tree[1]))
     if kind == "chain":
         base = evaluate(scope, tree[1])
@@ -3155,6 +3245,9 @@ class _CallScope(object):
         if found is None:
             raise SableExpressionError("no variable named '%s' in %s where it is suspended" % (name, self.call.name))
         return found
+
+    def qualified(self, path):
+        return None
 
 
 def _function_name_at(target, address):

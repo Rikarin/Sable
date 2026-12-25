@@ -3950,8 +3950,9 @@ C's, and a struct that holds one beside other fields does not cross by value.)
 module for C, which reads and writes its storage by that name; it holds its
 initial value once the program has started. It is `unsafe` (§3), since C may
 write it from any thread.
-A variadic C function takes `CVarArg...` (Sable.Core: the integers, the floats,
-`Bool` and `RawPtr`) after at least one fixed parameter, and an `@extern` alone may: each
+A variadic C function takes `CVarArg...` (Sable.Core: the integers of up to 64
+bits, the floats, `Bool` and `RawPtr`; no other type can conform, S3224) after
+at least one fixed parameter, and an `@extern` alone may: each
 call passes its values with C's default promotions (an integer narrower than
 32 bits and `Bool` as an `int`, `F32` as a `double`), where the platform's C
 passes variable arguments — on arm64 macOS the stack, whatever registers are

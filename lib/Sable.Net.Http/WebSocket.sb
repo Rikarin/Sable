@@ -887,7 +887,7 @@ public final class WebSocket {
 
         // Fragments, written under the lock together: no other message's
         // frame comes between them.
-        try await lockWrites()
+        try await lockWrites(opcode)
         var at = 0
         while at < payload.count {
             let end = payload.count - at > size ? at + size : payload.count
@@ -923,10 +923,15 @@ public final class WebSocket {
     }
 
     /// A ping sent, its payload at most 125 bytes; the pong that answers is
-    /// passed over as it comes.
+    /// passed over as it comes. Throws once the WebSocket is closed, as
+    /// `send` does.
     public fn ping(_ payload: U8[:] = []) async throws(HttpError) {
         if payload.count > 125 {
             throw .InvalidRequest("a ping's payload is longer than 125 bytes")
+        }
+
+        if closeSent || isEnded {
+            throw over()
         }
 
         try await writeFrame(9, payload.toArray(), compressed: false)
@@ -969,6 +974,11 @@ public final class WebSocket {
                 } catch {
                     break
                 }
+            }
+
+            // The one who reads may be answering the other end's close still.
+            if !isOwn {
+                await socket.waitForCloseWritten()
             }
         }
 
@@ -1021,8 +1031,26 @@ public final class WebSocket {
         }
     }
 
+    /// Waits until the close another task writes is, or cannot be.
+    fn waitForCloseWritten() async {
+        let events = Channel<WebSocketEvent>()
+        let number = watch(events)
+        while !state.withLock({ $0.closeOver || $0.ended }) {
+            if await events.receive() == none {
+                break
+            }
+        }
+
+        unwatch(number)
+    }
+
     /// The close frame written, by who `beginClose` said is to.
     fn sendClose(_ status: WebSocketCloseStatus, _ reason: String) async throws(HttpError) {
+        defer {
+            state.withLock { $0.closeOver = true }
+            tell()
+        }
+
         var payload: U8[] = []
         if status != .noStatus && status != .abnormalClosure {
             payload.append(U8(status.code >> 8))
@@ -1046,16 +1074,27 @@ public final class WebSocket {
 
     /// The write lock taken, once no other task writes: nothing is written
     /// where the task is canceled by then, and the WebSocket goes on, nor
-    /// where the write waited for broke the connection.
-    fn lockWrites() async throws(HttpError) {
+    /// where the write waited for broke the connection, or was the close,
+    /// which no frame follows (RFC 6455 §5.5.1).
+    fn lockWrites(_ opcode: Int) async throws(HttpError) {
         do {
             try await writeLock.lock()
         } catch {
             throw .Canceled
         }
 
-        if isEnded || Task.isCanceled {
-            let failure = isEnded ? over() : .Canceled
+        let isCanceled = Task.isCanceled
+        let isOver = state.withLock { all in
+            if all.ended || all.closeWritten {
+                return true
+            }
+
+            all.closeWritten = opcode == 8 && !isCanceled
+            return false
+        }
+
+        if isOver || isCanceled {
+            let failure = isOver ? over() : .Canceled
             writeLock.unlock()
             throw failure
         }
@@ -1064,7 +1103,7 @@ public final class WebSocket {
     /// A frame written: its head, masked by a key of its own if this end
     /// masks, and its payload.
     fn writeFrame(_ opcode: Int, _ payload: U8[:], compressed: Bool) async throws(HttpError) {
-        try await lockWrites()
+        try await lockWrites(opcode)
         do {
             try await writeHeld(opcode, payload, compressed: compressed, fin: true)
         } catch {
@@ -1393,7 +1432,15 @@ public final class WebSocket {
                 }
                 case 9 => {
                     if !closeSent {
-                        try await writeFrame(10, payload, compressed: false)
+                        do {
+                            try await writeFrame(10, payload, compressed: false)
+                        } catch {
+                            // A close got ahead of it: what comes before the
+                            // other end's is still read.
+                            if !closeSent || isEnded {
+                                throw error
+                            }
+                        }
                     }
                 }
                 case 10 => { }
@@ -1776,7 +1823,13 @@ struct KeptMessages {
 
 /// What changes of a WebSocket as it is read and written.
 struct WebSocketState {
+    /// Whether this end's close was begun, and whether it is written, or
+    /// being so, by the task that holds the write lock.
     var closeSent: Bool = false
+    var closeWritten: Bool = false
+
+    /// Whether that is done, or has failed.
+    var closeOver: Bool = false
     var closeReceived: Bool = false
     var ended: Bool = false
 

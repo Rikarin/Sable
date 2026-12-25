@@ -57,9 +57,8 @@ public enum JweEncryption: Sendable {
     /// The plaintext encrypted under the key, with the IV, and the tag of
     /// it and the additional data.
     fn encrypt(_ plaintext: U8[:], key: SymmetricKey, iv: U8[:], additionalData: U8[:]) throws(JoseError) -> (U8[], U8[]) {
-        let bytes = key.bytes()
-        if bytes.count != keyByteCount {
-            throw .UnsuitableKey(reason: "a key of \(bytes.count) bytes for \(name), which takes \(keyByteCount)")
+        if key.byteCount != keyByteCount {
+            throw .UnsuitableKey(reason: "a key of \(key.byteCount) bytes for \(name), which takes \(keyByteCount)")
         }
 
         do {
@@ -68,9 +67,9 @@ public enum JweEncryption: Sendable {
                 return (box.ciphertext, box.tag)
             }
 
-            let half = keyByteCount / 2
-            let ciphertext = try Hazmat.AesCbc(key: SymmetricKey(bytes[half...])).encrypt(plaintext, iv: iv)
-            return (ciphertext, cbcTag(SymmetricKey(bytes[..<half]), iv, ciphertext, additionalData))
+            let (macKey, cipherKey) = halves(key)
+            let ciphertext = try Hazmat.AesCbc(key: cipherKey).encrypt(plaintext, iv: iv)
+            return (ciphertext, cbcTag(macKey, iv, ciphertext, additionalData))
         } catch {
             throw .Unsupported(reason: error.description())
         }
@@ -79,9 +78,8 @@ public enum JweEncryption: Sendable {
     /// The plaintext, if the tag is the key's of it and the additional
     /// data.
     fn decrypt(_ ciphertext: U8[:], key: SymmetricKey, iv: U8[:], tag: U8[:], additionalData: U8[:]) throws(JoseError) -> U8[] {
-        let bytes = key.bytes()
         let tagCount = isGcm ? 16 : keyByteCount / 2
-        if bytes.count != keyByteCount || iv.count != ivByteCount || tag.count != tagCount {
+        if key.byteCount != keyByteCount || iv.count != ivByteCount || tag.count != tagCount {
             throw .DecryptionFailed
         }
 
@@ -93,16 +91,25 @@ public enum JweEncryption: Sendable {
             return plaintext
         }
 
-        let half = keyByteCount / 2
-        if !constantTimeEquals(cbcTag(SymmetricKey(bytes[..<half]), iv, ciphertext, additionalData), tag) {
+        let (macKey, cipherKey) = halves(key)
+        if !constantTimeEquals(cbcTag(macKey, iv, ciphertext, additionalData), tag) {
             throw .DecryptionFailed
         }
 
-        guard let plaintext = try? Hazmat.AesCbc(key: SymmetricKey(bytes[half...])).decrypt(ciphertext, iv: iv) else {
+        guard let plaintext = try? Hazmat.AesCbc(key: cipherKey).decrypt(ciphertext, iv: iv) else {
             throw .DecryptionFailed
         }
 
         return plaintext
+    }
+
+    /// The key of the MAC and that of the cipher, which a CBC one's key is
+    /// (RFC 7518 §5.2.2.1).
+    fn halves(_ key: SymmetricKey) -> (SymmetricKey, SymmetricKey) {
+        return zeroing(key.bytes()) { (bytes) in
+            let half = bytes.count / 2
+            return (SymmetricKey(bytes[..<half]), SymmetricKey(bytes[half...]))
+        }
     }
 
     /// RFC 7518 §5.2.2.1: the HMAC of the additional data, the IV, the

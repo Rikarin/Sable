@@ -137,7 +137,8 @@ public enum JweAlgorithm: Sendable {
             try checkRsa(theirs)
             let content = SymmetricKey.random(byteCount: encryption.keyByteCount)
             do {
-                return (content, try theirs.encrypt(content.bytes(), padding: padding), [])
+                let encrypted = try zeroing(content.bytes()) { (bytes) throws(CryptoError) in try theirs.encrypt(bytes, padding: padding) }
+                return (content, encrypted, [])
             } catch {
                 throw .UnsuitableKey(reason: error.description())
             }
@@ -183,7 +184,8 @@ public enum JweAlgorithm: Sendable {
         if isGcmKw {
             let iv = SecureRandom.bytes(12)
             do {
-                let box = try AesGcm(key: secret).seal(content.bytes(), nonce: iv, associatedData: [])
+                let cipher = try AesGcm(key: secret)
+                let box = try zeroing(content.bytes()) { (bytes) throws(CryptoError) in try cipher.seal(bytes, nonce: iv, associatedData: []) }
                 return (content, box.ciphertext, [member("iv", text(Base64Url.encode(iv))), member("tag", text(Base64Url.encode(box.tag)))])
             } catch {
                 throw .Unsupported(reason: error.description())
@@ -207,10 +209,12 @@ public enum JweAlgorithm: Sendable {
             // another key's, and nothing says which it was.
             let random = SymmetricKey.random(byteCount: encryption.keyByteCount)
             var content: SymmetricKey? = none
-            if let bytes = try? mine.decrypt(encrypted, padding: padding) {
+            if var bytes = try? mine.decrypt(encrypted, padding: padding) {
                 if bytes.count == encryption.keyByteCount {
                     content = SymmetricKey(bytes)
                 }
+
+                secureZero(&bytes)
             }
 
             if let content {
@@ -286,7 +290,7 @@ public enum JweAlgorithm: Sendable {
                 throw .DecryptionFailed
             }
 
-            return SymmetricKey(bytes)
+            return zeroing(bytes) { (bytes) in SymmetricKey(bytes) }
         }
 
         return try JweAlgorithm.aesUnwrap(secret, encrypted)
@@ -432,9 +436,9 @@ public enum JweAlgorithm: Sendable {
         var shared: SymmetricKey
         do {
             shared = match (mine, theirs) {
-                case (.P256(let a), .P256(let b))     => try EcdhPrivateKey<P256>(a.bytes()).sharedSecret(with: try EcdhPublicKey<P256>(b.bytes))
-                case (.P384(let a), .P384(let b))     => try EcdhPrivateKey<P384>(a.bytes()).sharedSecret(with: try EcdhPublicKey<P384>(b.bytes))
-                case (.P521(let a), .P521(let b))     => try EcdhPrivateKey<P521>(a.bytes()).sharedSecret(with: try EcdhPublicKey<P521>(b.bytes))
+                case (.P256(_), .P256(let b))         => try EcdhPrivateKey<P256>(mine).sharedSecret(with: try EcdhPublicKey<P256>(b.bytes))
+                case (.P384(_), .P384(let b))         => try EcdhPrivateKey<P384>(mine).sharedSecret(with: try EcdhPublicKey<P384>(b.bytes))
+                case (.P521(_), .P521(let b))         => try EcdhPrivateKey<P521>(mine).sharedSecret(with: try EcdhPublicKey<P521>(b.bytes))
                 case (.X25519(let a), .X25519(let b)) => try a.sharedSecret(with: b)
                 default                               => throw CryptoError.InvalidKey(reason: "keys that ECDH-ES does not agree with: \(mine.debugDescription()) and \(theirs.debugDescription())")
             }
@@ -455,18 +459,7 @@ public enum JweAlgorithm: Sendable {
         }
 
         other.append(contentsOf: JweAlgorithm.bigEndian(count * 8))
-        var derived: U8[] = []
-        var counter = 1
-        let secret = shared.bytes()
-        while derived.count < count {
-            var input = JweAlgorithm.bigEndian(counter)
-            input.append(contentsOf: secret)
-            input.append(contentsOf: other)
-            derived.append(contentsOf: Sha256.hash(input).bytes)
-            counter += 1
-        }
-
-        return SymmetricKey(derived[..<count])
+        return hashedKey(of: shared, by: .Sha256, counterFirst: true, info: other, byteCount: count)
     }
 
     static fn bigEndian(_ value: Int) -> U8[] {

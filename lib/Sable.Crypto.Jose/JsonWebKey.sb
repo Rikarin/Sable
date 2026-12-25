@@ -2,6 +2,7 @@ module Sable.Crypto.Jose
 
 import Sable.Crypto
 import Sable.Serialize.Json
+import Sable.Text
 
 /// What a JWK's key is: a private key, which has its public one; a public
 /// key alone; or a secret one, of a JWK whose 'kty' is "oct".
@@ -66,30 +67,38 @@ public struct JsonWebKey: Sendable {
         self.init(.Symmetric(key), keyId: keyId, algorithm: algorithm, use: use)
     }
 
-    /// The JWK the JSON object is.
+    /// The JWK the JSON object is. A secret or private key's is a secret
+    /// itself: nothing of it is left behind but the string given, which
+    /// nothing zeroes.
     public static fn parse(_ json: String) throws(JoseError) -> JsonWebKey {
-        return try JsonWebKey(Base64Url.parseObject(text: json, "a JWK"))
+        return try zeroing(JsonText.utf8(json)) { (text) throws(JoseError) in try JsonWebKey(text: text) }
     }
 
+    /// The JWK of a JSON value, whose key is no secret of this program's.
     init(_ value: JsonValue) throws(JoseError) {
+        try self.init(text: render(value).utf8.toArray())
+    }
+
+    /// The JWK of a JSON object's text, for the caller to zero.
+    init(text json: U8[:]) throws(JoseError) {
         let what = "a JWK"
+        let (value, secret) = try JsonText.object(json, what, setAside: JsonWebKey.secretMembers)
         guard let kind = try Base64Url.textMember(value, "kty", what) else {
             throw .Malformed(reason: "a JWK without 'kty'")
         }
 
         if kind == "oct" {
-            guard let secret = try Base64Url.bytesMember(value, "k", what) else {
+            guard let secret = secret["k"] else {
                 throw .Malformed(reason: "a JWK of a secret key without 'k'")
             }
 
-            material = .Symmetric(SymmetricKey(secret))
+            material = .Symmetric(zeroing(try JsonText.bytes(secret, "'k' of a JWK")) { (bytes) in SymmetricKey(bytes) })
         } else if kind == "RSA" || kind == "EC" || kind == "OKP" {
-            let text = render(value)
             do {
-                if field(value, "d") != none {
-                    material = .Private(try PrivateKey.parse(jwk: text))
+                if secret["d"] != none {
+                    material = .Private(try PrivateKey.parse(jwkText: json))
                 } else {
-                    material = .Public(try PublicKey.parse(jwk: text))
+                    material = .Public(try PublicKey.parse(jwk: render(value)))
                 }
             } catch {
                 throw .Unsupported(reason: error.description())
@@ -149,25 +158,36 @@ public struct JsonWebKey: Sendable {
         case .Symmetric(_)     => none
     }
 
-    /// The key's members: 'kty' and those of its kind (RFC 7518 §6, RFC
-    /// 8037).
-    var keyMembers: Member[] {
-        get {
-            let text = match material {
-                case .Private(let key)   => key.jwk()
-                case .Public(let key)    => key.jwk
-                case .Symmetric(let key) => "{\"kty\":\"oct\",\"k\":\"\(Base64Url.encode(key.bytes()))\"}"
-            }
+    /// The members whose values are secrets, of a JWK of any kind.
+    static let secretMembers: String[] = ["k", "d", "p", "q", "dp", "dq", "qi", "oth"]
 
-            return membersOf(try! Base64Url.parseObject(text: text, "a JWK"))
+    /// The text of a JWK of the key alone, for the caller to zero: 'kty' and
+    /// the members of its kind (RFC 7518 §6, RFC 8037).
+    var keyText: U8[] {
+        get {
+            match material {
+                case .Private(let key) => return key.jwkText()
+                case .Public(let key)  => return key.jwk.utf8.toArray()
+                case .Symmetric(let key) => {
+                    var secrets = [("k", key.bytes())]
+                    let text = jwkText([("kty", "oct")], secrets)
+                    zeroSecrets(&secrets)
+                    return text
+                }
+            }
         }
     }
 
     /// The JWK as JSON, on one line: its key's members, then 'kid', 'alg',
-    /// 'use' and 'key_ops' where they are said.
-    public var json: String {
+    /// 'use' and 'key_ops' where they are said. Of a secret or private key
+    /// the string is the key: nothing zeroes it, and its memory keeps it
+    /// after the string is gone.
+    public var json: String => zeroing(jsonBytes) { (text) in .fromUtf8Lossy(text) }
+
+    /// The JWK as JSON, for the caller to zero.
+    var jsonBytes: U8[] {
         get {
-            var members = keyMembers
+            var members: Member[] = []
             if let keyId {
                 members.append(member("kid", text(keyId)))
             }
@@ -184,7 +204,18 @@ public struct JsonWebKey: Sendable {
                 members.append(member("key_ops", array(operations.map({ text($0.name) }))))
             }
 
-            return render(object(members))
+            // The key's object, then what is said of it, as one.
+            return zeroing(keyText) { (key) in
+                let said = render(object(members))
+                var all = secretArray(capacity: key.count + said.utf8Count)
+                all.append(contentsOf: key[..<key.count - 1])
+                if !members.isEmpty {
+                    all.append(0x2C)
+                }
+
+                all.append(contentsOf: said.utf8.toArray()[1...])
+                return all
+            }
         }
     }
 
@@ -197,7 +228,21 @@ public struct JsonWebKey: Sendable {
     /// assert(key.thumbprint() == "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k")
     /// ```
     public fn thumbprint(hash: HashAlgorithm = .Sha256) -> String {
-        let all = (publicJwk ?? self).keyMembers
+        if case .Symmetric(let key) = material {
+            var secrets = [("k", key.bytes())]
+            // 'k' is before 'kty', as RFC 7638 §3.3 has them in order.
+            let text = zeroing(jwkText([], secrets)) { (key) in
+                var text = secretArray(capacity: key.count + 12)
+                text.append(contentsOf: key[..<key.count - 1])
+                text.append(utf8: ",\"kty\":\"oct\"}")
+                return text
+            }
+
+            zeroSecrets(&secrets)
+            return Base64Url.encode(zeroing(text) { (text) in hash.digest(of: text).bytes })
+        }
+
+        let all = membersOf(try! Base64Url.parseObject(text: publicKey!.jwk, "a JWK"))
         var kind = ""
         for one in all {
             if one.key == "kty" {
@@ -208,8 +253,7 @@ public struct JsonWebKey: Sendable {
         let names = match kind {
             case "RSA" => ["e", "kty", "n"]
             case "EC"  => ["crv", "kty", "x", "y"]
-            case "OKP" => ["crv", "kty", "x"]
-            case _     => ["k", "kty"]
+            case _     => ["crv", "kty", "x"]
         }
 
         var picked: Member[] = []

@@ -3,6 +3,7 @@ module Sable.Crypto.Jose
 import Sable.Crypto
 import Sable.Serialize.Cbor
 import Sable.Serialize.Json
+import Sable.Text
 
 /// A COSE_Key (RFC 9052 §7, RFC 9053 §7, RFC 8230): a key, its id and the
 /// one algorithm it is for, as CBOR — what a WebAuthn authenticator gives
@@ -42,18 +43,55 @@ public struct CoseKey: Sendable {
         self.baseIv = baseIv
     }
 
-    /// The key the CBOR is.
+    /// The key the CBOR is. A secret or private one's bytes are a secret
+    /// themselves, which are the caller's to zero (`secureZero`): nothing
+    /// else of it is left behind.
     public static fn parse(_ bytes: U8[]) throws(JoseError) -> CoseKey {
-        guard let value = try? CborValue.parse(bytes, conformance: .Strict) else {
-            throw .Malformed(reason: "a COSE_Key is not CBOR")
-        }
+        let what = "a COSE_Key"
+        do {
+            guard let entries = try CborValue.entries(ofMap: bytes, conformance: .Strict) else {
+                throw .Malformed(reason: "\(what) is not a CBOR map")
+            }
 
-        return try CoseKey(reading: value)
+            // No value is made of a secret, but where it is, is known.
+            var kind = 0
+            for (label, start, end) in entries {
+                if label.int == 1 {
+                    kind = (try CborValue.parse(bytes[start..<end].toArray())).int ?? 0
+                }
+            }
+
+            var map: CborEntry[] = []
+            var secrets: Dictionary<Int, Int> = [:]
+            for (label, start, end) in entries {
+                if let number = label.int, CoseKey.isSecret(number, kind) {
+                    secrets[number] = start
+                    map.append(CborEntry(key: label, value: .Null))
+                } else {
+                    map.append(CborEntry(key: label, value: try CborValue.parse(bytes[start..<end].toArray())))
+                }
+            }
+
+            return try CoseKey(try CoseHeader(reading: .Map(entries: map), what)) { (label) in
+                secrets[label].flatMap({ CborValue.data(in: bytes, at: $0) })
+            }
+        } catch let error as JoseError {
+            throw error
+        } catch {
+            throw .Malformed(reason: "\(what) is not CBOR")
+        }
     }
 
-    /// The key a CBOR map is.
+    /// The key a CBOR map is. The value is the caller's, and what secrets it
+    /// has are left in it, for nothing zeroes it: `parse` is for those.
     public init(reading value: CborValue) throws(JoseError) {
         let map = try CoseHeader(reading: value, "a COSE_Key")
+        try self.init(map) { (label) in map.bytes(label) }
+    }
+
+    /// The key of a map, of whose secrets the arrays are given by their
+    /// labels, to be zeroed.
+    init(_ map: CoseHeader, _ secret: (Int) -> U8[]?) throws(JoseError) {
         guard let kind = map[1]?.int else {
             throw .Malformed(reason: "a COSE_Key without a 'kty' the library has")
         }
@@ -110,11 +148,15 @@ public struct CoseKey: Sendable {
         }
 
         if kind == 4 {
-            material = .Symmetric(SymmetricKey(try CoseKey.bytes(map, -1, "k")))
+            guard let bytes = secret(-1) else {
+                throw .Malformed(reason: "a COSE_Key without 'k'")
+            }
+
+            material = .Symmetric(zeroing(bytes) { (bytes) in SymmetricKey(bytes) })
             return
         }
 
-        var members: Member[] = []
+        var members: (String, String)[] = []
         if kind == 1 {
             let curve = match map[-1]?.int ?? 0 {
                 case 4 => "X25519"
@@ -122,7 +164,7 @@ public struct CoseKey: Sendable {
                 case _ => throw .Unsupported(reason: "a COSE_Key of an OKP curve the library does not have")
             }
 
-            members = [member("kty", text("OKP")), member("crv", text(curve)), member("x", text(Base64Url.encode(try CoseKey.bytes(map, -2, "x"))))]
+            members = [("kty", "OKP"), ("crv", curve), ("x", Base64Url.encode(try CoseKey.bytes(map, -2, "x")))]
         } else if kind == 2 {
             let curve: NamedCurve = match map[-1]?.int ?? 0 {
                 case 1   => .P256
@@ -154,27 +196,56 @@ public struct CoseKey: Sendable {
                 throw .Malformed(reason: "a COSE_Key whose point is not one of \(curve)")
             }
 
-            members = membersOf(try! Base64Url.parseObject(text: publicKey.jwk, "a key"))
-        } else if kind == 3 {
-            members = [member("kty", text("RSA")), member("n", text(Base64Url.encode(try CoseKey.bytes(map, -1, "n")))), member("e", text(Base64Url.encode(try CoseKey.bytes(map, -2, "e"))))]
-            if map[-3] != none {
-                for (label, name) in [(-3, "d"), (-4, "p"), (-5, "q"), (-6, "dp"), (-7, "dq"), (-8, "qi")] {
-                    members.append(member(name, text(Base64Url.encode(try CoseKey.bytes(map, label, name)))))
-                }
+            for one in membersOf(try! Base64Url.parseObject(text: publicKey.jwk, "a key")) {
+                members.append((one.key, asText(one.value)!))
             }
+        } else if kind == 3 {
+            members = [("kty", "RSA"), ("n", Base64Url.encode(try CoseKey.bytes(map, -1, "n"))), ("e", Base64Url.encode(try CoseKey.bytes(map, -2, "e")))]
         } else {
             throw .Unsupported(reason: "a COSE_Key of a kind the library does not have: \(kind)")
         }
 
-        if kind != 3 && map[-4] != none {
-            members.append(member("d", text(Base64Url.encode(try CoseKey.bytes(map, -4, "d")))))
+        var secrets: (String, U8[])[] = []
+        defer {
+            zeroSecrets(&secrets)
         }
 
-        material = try JsonWebKey(object(members)).material
+        let named = CoseKey.secretLabels(kind)
+        if map[named[0].1] != none {
+            for (name, label) in named {
+                guard let bytes = secret(label) else {
+                    throw .Malformed(reason: "a COSE_Key without '\(name)'")
+                }
+
+                secrets.append((name, bytes))
+            }
+        }
+
+        do {
+            material = try zeroing(jwkText(members, secrets)) { (text) throws(CryptoError) in
+                secrets.isEmpty ? .Public(try PublicKey.parse(jwk: .fromUtf8Lossy(text))) : .Private(try PrivateKey.parse(jwkText: text))
+            }
+        } catch {
+            throw .Unsupported(reason: error.description())
+        }
+    }
+
+    /// The labels of a private key's secrets, by their names in a JWK, of a
+    /// key of the kind; of a secret one, of the key itself.
+    static fn secretLabels(_ kind: Int) -> (String, Int)[] {
+        return match kind {
+            case 1 | 2 => [("d", -4)]
+            case 3     => [("d", -3), ("p", -4), ("q", -5), ("dp", -6), ("dq", -7), ("qi", -8)]
+            case _     => [("k", -1)]
+        }
+    }
+
+    static fn isSecret(_ label: Int, _ kind: Int) -> Bool {
+        return CoseKey.secretLabels(kind).contains(where: { $0.1 == label })
     }
 
     static fn bytes(_ map: CoseHeader, _ label: Int, _ name: String) throws(JoseError) -> U8[] {
-        guard case .Bytes(let bytes) = map[label] ?? CborValue.Null else {
+        guard let bytes = map.bytes(label) else {
             throw .Malformed(reason: "a COSE_Key without '\(name)'")
         }
 
@@ -195,87 +266,78 @@ public struct CoseKey: Sendable {
     }
 
     /// The key as CBOR: 'kty', then 'kid', 'alg', 'key_ops' and 'Base IV' if
-    /// said, then its own parameters.
-    public var bytes: U8[] {
-        get {
-            var map = CoseHeader()
-            map[1] = .integer(kind)
-            map[2] = keyId.map({ CborValue.Bytes(value: $0) })
-            map[3] = algorithm.map({ CborValue.integer($0.identifier) })
-            map[4] = operations.map({ (list) in
-                CborValue.Array(items: list.map({ $0.identifier.map({ CborValue.integer($0) }) ?? CborValue.Text(value: $0.name) }))
+    /// said, then its own parameters. Of a secret or private key the array
+    /// is the key, and the caller's to zero (`secureZero`).
+    public var bytes: U8[] => self.written()
+
+    fn written() -> U8[] {
+        // The public key's members, and the secrets apart from them.
+        var secrets: (String, U8[])[] = []
+        defer {
+            zeroSecrets(&secrets)
+        }
+
+        var known: JsonValue = .Null
+        match material {
+            case .Private(let key) => {
+                known = try! Base64Url.parseObject(text: key.publicKey.jwk, "a key")
+                secrets = key.jwkSecrets()
+            }
+            case .Public(let key)    => known = try! Base64Url.parseObject(text: key.jwk, "a key")
+            case .Symmetric(let key) => secrets.append(("k", key.bytes()))
+        }
+
+        let kind = match field(known, "kty").flatMap({ asText($0) }) ?? "" {
+            case "OKP" => 1
+            case "EC"  => 2
+            case "RSA" => 3
+            case _     => 4
+        }
+
+        var map = CoseHeader()
+        map[1] = .integer(kind)
+        map[2] = keyId.map({ CborValue.Bytes(value: $0) })
+        map[3] = algorithm.map({ CborValue.integer($0.identifier) })
+        map[4] = operations.map({ (list) in
+            CborValue.Array(items: list.map({ $0.identifier.map({ CborValue.integer($0) }) ?? CborValue.Text(value: $0.name) }))
+        })
+
+        map[5] = baseIv.map({ CborValue.Bytes(value: $0) })
+        if let curve = field(known, "crv").flatMap({ asText($0) }) {
+            map[-1] = .integer(match curve {
+                case "P-256"           => 1
+                case "P-384"           => 2
+                case "P-521"           => 3
+                case "secp256k1"       => 8
+                case "brainpoolP256r1" => 256
+                case "brainpoolP384r1" => 258
+                case "brainpoolP512r1" => 259
+                case "X25519"          => 4
+                case _                 => 6
             })
-
-            map[5] = baseIv.map({ CborValue.Bytes(value: $0) })
-            if let curve = jwkMember("crv") {
-                map[-1] = .integer(match curve {
-                    case "P-256"           => 1
-                    case "P-384"           => 2
-                    case "P-521"           => 3
-                    case "secp256k1"       => 8
-                    case "brainpoolP256r1" => 256
-                    case "brainpoolP384r1" => 258
-                    case "brainpoolP512r1" => 259
-                    case "X25519"          => 4
-                    case _                 => 6
-                })
-            }
-
-            for (name, label) in labels {
-                map[label] = .Bytes(value: try! Base64Url.decode(jwkMember(name) ?? "", name))
-            }
-
-            return try! map.value.bytes()
-        }
-    }
-
-    var jwk: JsonValue {
-        get {
-            let text = match material {
-                case .Private(let key)   => key.jwk()
-                case .Public(let key)    => key.jwk
-                case .Symmetric(let key) => "{\"kty\":\"oct\",\"k\":\"\(Base64Url.encode(key.bytes()))\"}"
-            }
-
-            return try! Base64Url.parseObject(text: text, "a key")
-        }
-    }
-
-    fn jwkMember(_ name: String) -> String? {
-        if let value = field(jwk, name) {
-            return asText(value)
         }
 
-        return none
-    }
-
-    /// 'kty': 1 OKP, 2 EC2, 3 RSA, 4 symmetric.
-    var kind: Int => match jwkMember("kty") ?? "" {
-        case "OKP" => 1
-        case "EC"  => 2
-        case "RSA" => 3
-        case _     => 4
-    }
-
-    /// The labels of the key's parameters it has, by their names in a JWK;
-    /// 'crv' is set apart, as a number.
-    var labels: (String, Int)[] {
-        get {
-            let all = match kind {
-                case 1 => [("x", -2), ("d", -4)]
-                case 2 => [("x", -2), ("y", -3), ("d", -4)]
-                case 3 => [("n", -1), ("e", -2), ("d", -3), ("p", -4), ("q", -5), ("dp", -6), ("dq", -7), ("qi", -8)]
-                case _ => [("k", -1)]
+        for (name, label) in kind == 3 ? [("n", -1), ("e", -2)] : [("x", -2), ("y", -3)] {
+            if let value = field(known, name) {
+                map[label] = .Bytes(value: try! Base64Url.decode(asText(value)!, name))
             }
+        }
 
-            var present: (String, Int)[] = []
-            for (name, label) in all {
-                if jwkMember(name) != none {
-                    present.append((name, label))
+        // One map of both: fewer than 24 entries, whose head is one byte.
+        // A secret is written into the one array, its label a byte too.
+        let written = try! map.value.bytes()
+        var all = secretArray(capacity: written.count + secrets.reduce(0, { $0 + $1.1.count + 10 }))
+        all.append(0xA0 | U8(map.entries.count + secrets.count))
+        all.append(contentsOf: written[1...])
+        for (name, label) in CoseKey.secretLabels(kind) {
+            for secret in secrets {
+                if secret.0 == name {
+                    all.append(0x20 | U8(-1 - label))
+                    CborValue.append(data: secret.1, to: &all)
                 }
             }
-
-            return present
         }
+
+        return all
     }
 }

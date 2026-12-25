@@ -2,7 +2,8 @@
 """Tests of the scripts that run the tests, with no `sable`: what
 tools/library-tests.py leaves out, and how it stops what hangs; and what
 tools/conformance/drawing/run.py makes of a TIFF too large for its reader;
-and what tools/affected-tests.py plans and runs.
+what tools/affected-tests.py plans and runs; and what
+tools/selfhost/baseline.py --hold compares.
 
     python -I tools/tools_tests.py
 """
@@ -36,6 +37,7 @@ def load(path):
 
 library_tests = load("library-tests.py")
 affected_tests = load("affected-tests.py")
+baseline = load("selfhost/baseline.py")
 
 
 class WhatTheLibrarysTestsLeaveOut(unittest.TestCase):
@@ -220,6 +222,46 @@ class WhatAChangeRuns(unittest.TestCase):
         said, commands = self.selected([])
         self.assertNotIn("unit tests", said)
         self.assertNotIn(self.UNIT_TESTS, [command[-4:] for command, _ in commands])
+
+
+class TheCompilerHeldToTheCSharp(unittest.TestCase):
+    def held(self, *rows):
+        """--hold's exit code and what it says, with abc1234 checked out, of
+        rows of a commit, a compiler, a measure and its milliseconds."""
+        where = f"{baseline.platform.system().lower()}-{baseline.platform.machine().lower()}"
+        said = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            history = pathlib.Path(directory) / "history.tsv"
+            history.write_text(baseline.HEADER + "".join(f"2026-12-25\t{commit}\t{compiler}\t{where}\t{measure}\t{ms}\t100\n"
+                                                         for commit, compiler, measure, ms in rows), encoding="utf-8")
+            with mock.patch.object(baseline, "HISTORY", history), mock.patch.object(baseline, "commit", lambda tree: "abc1234+"), \
+                    contextlib.redirect_stdout(said):
+                return baseline.hold(0.2, 0.1), said.getvalue()
+
+    CSHARP = [("old", "csharp-r2r", "check-A", 1000), ("old", "csharp-r2r", "check-B", 1000)]
+
+    def test_what_this_commit_measured_is_compared(self):
+        status, _ = self.held(*self.CSHARP, ("abc1234", "port-release", "check-A", 900), ("abc1234+", "port-release", "check-B", 900))
+        self.assertEqual(status, 0)
+        status, said = self.held(*self.CSHARP, ("abc1234", "port-release", "check-A", 900), ("abc1234", "port-release", "check-B", 1900))
+        self.assertEqual(status, 1)
+        self.assertIn("over csharp-r2r", said)
+
+    def test_a_measure_this_commit_did_not_take_is_an_error(self):
+        status, said = self.held(*self.CSHARP, ("old", "port-release", "check-A", 900), ("old", "port-release", "check-B", 900),
+                                 ("abc1234", "port-release", "check-A", 900), ("abc1234", "port-release", "check-B.C", 900))
+        self.assertEqual(status, 1)
+        self.assertIn("has rows of check-B on", said)
+        self.assertRegex(said, r"check-B\.C +900 +not held")
+
+    def test_a_commit_that_was_not_measured_is_an_error(self):
+        status, said = self.held(*self.CSHARP, ("old", "port-release", "check-A", 900), ("old", "port-release", "check-B", 900))
+        self.assertEqual(status, 1)
+        self.assertIn("no port-release rows of abc1234", said)
+
+    def test_each_module_checked_has_a_row_of_the_csharp(self):
+        rows = [line.split("\t") for line in baseline.HISTORY.read_text(encoding="utf-8").splitlines()]
+        self.assertLessEqual({f"check-{module}" for module in baseline.MODULES}, {row[4] for row in rows if row[2] == "csharp-r2r"})
 
 
 if __name__ == "__main__":

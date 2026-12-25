@@ -1922,8 +1922,9 @@ after the other with the same tool):
 
 The *Benchmarks* `compiler` job now holds the port to the C#
 (`baseline.py --hold`, after both are measured): the newest `port-release`
-row of each measure against the newest `csharp-r2r` row of the same
-platform, slower by more than 20% and 10 ms, or bigger by more than 10% and
+row of each measure, made of the commit checked out, against the newest
+`csharp-r2r` row of the same platform; a measure of the C#'s that the commit
+has no row of, slower by more than 20% and 10 ms, or bigger by more than 10% and
 16 MB, fails the job (`--tolerance`, `--memory-tolerance`); a platform with
 no C# rows passes, saying so. The table is in the job's summary.
 

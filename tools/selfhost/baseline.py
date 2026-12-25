@@ -49,12 +49,15 @@ megabytes. The compiler's rows are compared with the C# one's of the same OS
 bar): no slower and no bigger (#496, "No slower, no bigger").
 
 --hold measures nothing: it holds the newest port-release row of each
-measure in history.tsv, for this OS and architecture, to the newest
-csharp-r2r row of the same measure, and exits 1 if one is slower by more
-than --tolerance (default 0.20, a fifth, for the runners' noise) plus 10 ms,
-or bigger by more than --memory-tolerance (default 0.10) plus 16 MB. A
-measure the C# has no row of, or an OS with none of its rows, is not held
-(the Benchmarks workflow's `compiler` job runs it after measuring both).
+measure in history.tsv made of this checkout's commit (by --record, before),
+for this OS and architecture, to the newest csharp-r2r row of the same
+measure, and exits 1 if one is slower by more than --tolerance (default
+0.20, a fifth, for the runners' noise) plus 10 ms, or bigger by more than
+--memory-tolerance (default 0.10) plus 16 MB. It exits 1 too where the C#
+has a row of a measure this commit has none of: an older commit's number is
+not this one's. A measure the C# has no row of is named and not held, nor is
+an OS with none of its rows (the Benchmarks workflow's `compiler` job runs
+it after measuring both).
 """
 
 import argparse
@@ -79,7 +82,8 @@ git_environment.leave_repository()
 
 HISTORY = ROOT / "benchmarks" / "selfhost" / "history.tsv"
 HEADER = "date\tcommit\tcompiler\tplatform\tmeasure\tms\tpeak_mb\n"
-MODULES = ["Sable.Core", "Sable.Collections", "Sable.Text", "Sable.Serialize.Json", "Sable.Net.Http"]
+# Each in the C#'s library (--tree's v0.9.3) too, by this name, as its rows are.
+MODULES = ["Sable.Core", "Sable.Collections", "Sable.Text", "Sable.Serialize", "Sable.Net.Http"]
 
 
 def commit(tree):
@@ -252,19 +256,22 @@ def hold(tolerance, memory_tolerance, compiler="port-release", bar="csharp-r2r")
     """Holds the compiler's newest rows to the C#'s of the same platform: the exit code."""
     where = f"{platform.system().lower()}-{platform.machine().lower()}"
     rows = [line.split("\t") for line in HISTORY.read_text(encoding="utf-8").splitlines()[1:] if line.strip()]
-    ours = newest(rows, compiler, where)
+    # "+" is uncommitted changes, which recording the first row makes.
+    measured = commit(ROOT).rstrip("+")
+    ours = newest([row for row in rows if row[1].rstrip("+") == measured], compiler, where)
     theirs = newest(rows, bar, where)
     if not theirs:
         print(f"baseline: no {bar} rows for {where} in {HISTORY.name}: nothing to hold {compiler} to")
         return 0
     if not ours:
-        print(f"baseline: no {compiler} rows for {where} in {HISTORY.name}")
+        print(f"baseline: no {compiler} rows of {measured} for {where} in {HISTORY.name}: measure it first, with --record")
         return 1
 
     over = []
     print(f"{'measure':24} {compiler + ' ms':>16} {bar + ' ms':>14} {'MB':>8} {'C# MB':>8}")
     for measure, (ms, mb, _) in ours.items():
         if measure not in theirs:
+            print(f"{measure:24} {ms:16.0f} {'not held':>14} {mb:8.0f}")
             continue
         their_ms, their_mb, _ = theirs[measure]
         slow = ms > their_ms * (1 + tolerance) + 10
@@ -274,11 +281,13 @@ def hold(tolerance, memory_tolerance, compiler="port-release", bar="csharp-r2r")
         print(f"{measure:24} {ms:16.0f} {their_ms:14.0f} {mb:8.0f} {their_mb:8.0f}{flag}")
         if slow or big:
             over.append(measure)
+    missing = [measure for measure in theirs if measure not in ours]
+    if missing:
+        print(f"baseline: {bar} has rows of {', '.join(missing)} on {where}, and {compiler} none of {measured}: measure what is compared")
     if over:
         print(f"baseline: {compiler} is over {bar} on {where} in {', '.join(over)} "
               f"(time beyond {tolerance:.0%} + 10 ms, memory beyond {memory_tolerance:.0%} + 16 MB)")
-        return 1
-    return 0
+    return 1 if over or missing else 0
 
 
 def main():

@@ -183,3 +183,27 @@ fn anEncodingNotSupportedIsRecorded() async throws {
     require(spans.count == 1)
     expect(spans[0].attribute("error.type") == .Text("UNIMPLEMENTED") && spans[0].parentSpanId == none)
 }
+
+// #3398: a list header may come in several lines, and all count.
+@test
+fn metadataInSeveralLinesIsReadAsOne() async throws {
+    let heard = Mutex("")
+    let unary = GrpcMethod.unary("/traced.Five/Unary", { (request: GrpcHealthCheckRequest, context: GrpcContext) throws in
+        heard.withLock { $0 = "\(Baggage.current.names.joined(separator: " "))|\(Tracing.currentContext?.traceState ?? "none")" }
+        return GrpcHealthCheckResponse(status: .Serving)
+    })
+
+    let app = WebApplication()
+    app.mapGrpcService(Methods(methods: [unary]))
+    let headers = HttpHeaders([
+        HttpField("content-type", "application/grpc"), HttpField("te", "trailers"),
+        HttpField("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+        HttpField("tracestate", "x=1"), HttpField("tracestate", "y=2"), HttpField("baggage", "a=1"), HttpField("baggage", "b=2"),
+    ])
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let body = HttpBody(bytes: GrpcFrame.encode(GrpcHealthCheckRequest().serializedBytes()))
+    _ = await app.handle(HttpServerRequest(.post, "/traced.Five/Unary", headers: headers, body: body))
+    listening.cancel()
+    expect(heard.withLock { $0 } == "a b|x=1, y=2")
+}

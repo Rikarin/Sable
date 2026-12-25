@@ -279,3 +279,23 @@ fn aServersSpanHasTheQueryOnlyWhereItIsAskedFor() async throws {
     let server = exporter.spans.filter { $0.tracer == "Sable.Web.Server" && attribute($0, "url.path") == .Text("/query") }
     expect(server.map { attribute($0, "url.query") } == [.Text("*"), .Text("b=1")])
 }
+
+// #3398: a list header may come in several lines, and all count; two of
+// 'traceparent' are no context.
+@test
+fn headersInSeveralLinesAreReadAsOne() async {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let running = await start { request in
+        text("\(Baggage.current.names.joined(separator: " "))|\(Tracing.currentContext?.traceState ?? "none")|\(Tracing.currentContext?.traceId.hex ?? "none")", .ok)
+    }
+
+    let parent = "traceparent: 00-\(caller)-00f067aa0ba902b7-01\r\n"
+    let several = await answered(running, parent + "tracestate: x=1\r\nbaggage: a=1\r\ntracestate: y=2\r\nBaggage: b=2,c=3\r\n")
+    expect(several == "a b c|x=1, y=2|\(caller)")
+    expect((await answered(running, parent + "tracestate: x=1\r\nbaggage: a=1\r\n")) == "a|x=1|\(caller)")
+    let twice = await answered(running, parent + parent + "tracestate: x=1\r\n")
+    expect(twice.hasPrefix("||") && !twice.contains(caller))
+    await running.stop()
+    listening.cancel()
+}

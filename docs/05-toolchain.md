@@ -814,8 +814,9 @@ process, and so far its seconds, inputs, edges, inputs a second and new
 failing inputs. `--status` in another terminal, or another day, shows it as
 `running, 3 h of 8 h` with those numbers (#1189). As the fuzzer ends, and
 before anything is replayed, the run becomes a line of `runs.tsv` and the file
-goes. Where the process is gone and the file is not (it was killed, or the
-machine went down), the run was `cut short`: `--status` says so with the
+goes. A fuzzer killed before its time leaves a run that was `cut short`. Where
+the process is gone and the file is not (it was killed, or the
+machine went down), it was too: `--status` says so with the
 numbers it had last, and the next run of the target makes it a line of
 `runs.tsv` and replays, minimizes and groups its failures with its own. A
 process that is another's now, by the time it started, is not the run's.

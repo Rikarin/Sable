@@ -11,6 +11,7 @@ import Sable.Net.Tls
 import Sable.Testing
 import Sable.Text
 import Sable.Time
+import TlsSupport
 
 /// The trace's server certificate: RSA, self-signed, of the name "rsa".
 fn traceCertificate() -> Certificate {
@@ -476,13 +477,17 @@ fn alertsHaveTheirNames() {
     expect(TlsError.Closed.alert == none)
 }
 
-/// A HelloRetryRequest of the trace's suite for the group, with a cookie
-/// or not.
-fn retryRequest(group: U8, cookie: Bool = true) -> U8[] {
+/// A HelloRetryRequest of the trace's suite for the group, if any, with a
+/// cookie or not.
+fn retryRequest(group: U8?, cookie: Bool = true) -> U8[] {
     var body: U8[] = [3, 3]
     body.append(contentsOf: hex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"))
     body.append(contentsOf: [0, 0x13, 0x01, 0])
-    var extensions = [0, 43, 0, 2, 3, 4, 0, 51, 0, 2, 0, group]
+    var extensions: U8[] = [0, 43, 0, 2, 3, 4]
+    if let asked = group {
+        extensions.append(contentsOf: [0, 51, 0, 2, 0, asked])
+    }
+
     if cookie {
         extensions.append(contentsOf: [0, 44, 0, 5, 0, 3, 9, 8, 7])
     }
@@ -547,4 +552,86 @@ fn aCookieInAServerHelloIsRefused() {
     record.append(contentsOf: hello)
     let error = expectThrows(TlsError.self) { try client.receive(record) }
     expect(error?.alert == .unsupportedExtension)
+}
+
+/// What a server played by hand sends after both ClientHellos and its
+/// HelloRetryRequest: its ServerHello of an X25519 share, and its flight
+/// of the certificate, sealed.
+fn answer(_ first: U8[], _ request: U8[], _ second: U8[], certificate: Certificate, key: EcdsaPrivateKey<P256>) throws -> (U8[], U8[]) {
+    let suite = TlsCipherSuite.Aes128GcmSha256
+    let shares = helloExtensions(second)[51]!
+    // Of a list of shares, X25519's: its group and its length, then its 32
+    // bytes.
+    var at = 2
+    while !(shares[at] == 0 && shares[at + 1] == 0x1D) {
+        at += 4 + (Int(shares[at + 2]) << 8 | Int(shares[at + 3]))
+    }
+
+    let own = X25519PrivateKey.generate()
+    let shared = try own.sharedSecret(with: try X25519PublicKey(shares[at + 4..<at + 36]))
+    var hello: U8[] = [3, 3]
+    hello.append(repeating: 5, count: 32)
+    hello.append(contentsOf: [0, 0x13, 0x01, 0, 0, 46, 0, 43, 0, 2, 3, 4, 0, 51, 0, 36, 0, 0x1D, 0, 32])
+    hello.append(contentsOf: own.publicKey.bytes)
+    let serverHello = message(2, hello)
+    var transcript: U8[] = [254, 0, 0, 32]
+    transcript.append(contentsOf: HashAlgorithm.Sha256.digest(of: first[5..<first.count]).bytes)
+    transcript.append(contentsOf: request[5..<request.count])
+    transcript.append(contentsOf: second[5..<second.count])
+    transcript.append(contentsOf: serverHello)
+    var schedule = TlsKeySchedule(suite)
+    schedule.advance(sharedSecret: shared)
+    let secret = schedule.deriveSecret("s hs traffic", transcriptHash: HashAlgorithm.Sha256.digest(of: transcript).bytes)
+
+    let der = certificate.der
+    let entry = [U8(der.count >> 16), U8(der.count >> 8 & 0xFF), U8(der.count & 0xFF)]
+    let list = der.count + 5
+    var body = [0, U8(list >> 16), U8(list >> 8 & 0xFF), U8(list & 0xFF)]
+    body.append(contentsOf: entry)
+    body.append(contentsOf: der)
+    body.append(contentsOf: [0, 0])
+    var sent = joined(message(8, [0, 0]), message(11, body))
+    transcript.append(contentsOf: sent)
+    var content = U8[](repeating: 0x20, count: 64)
+    content.append(contentsOf: "TLS 1.3, server CertificateVerify".utf8Bytes())
+    content.append(0)
+    content.append(contentsOf: HashAlgorithm.Sha256.digest(of: transcript).bytes)
+    let signature = key.sign(content, hash: .Sha256).der
+    let verify = message(15, joined([4, 3, 0, U8(signature.count)], signature))
+    transcript.append(contentsOf: verify)
+    sent.append(contentsOf: verify)
+    sent.append(contentsOf: message(20, TlsKeySchedule.finishedData(suite, trafficSecret: secret, transcriptHash: HashAlgorithm.Sha256.digest(of: transcript).bytes)))
+    var writer = TlsRecordCipher(suite, trafficSecret: secret)
+    return (joined([22, 3, 3, 0, U8(serverHello.count)], serverHello), try writer.seal(sent, type: .Handshake))
+}
+
+@test
+fn aHelloRetryRequestForItsCookieAloneIsAnsweredWithTheSameShares() throws {
+    let key = EcdsaPrivateKey<P256>.generate()
+    let pki = TestPki(key: key.anyKey)
+    var client = TlsClientConnection(host: "localhost", options: pki.clientOptions())
+    let first = client.takeOutgoing()
+    let request = retryRequest(group: none)
+    try client.receive(request)
+    let second = client.takeOutgoing()
+    // The same hello, with the cookie.
+    let (before, after) = (helloExtensions(first), helloExtensions(second))
+    expect(after[44] == [0, 3, 9, 8, 7] && before[44] == none)
+    for (type, data) in before {
+        expect(after[type] == data, "\(type)")
+    }
+
+    expect(first[11..<43] == second[11..<43] && after.count == before.count + 1)
+    // And the handshake goes on to its end.
+    let (hello, flight) = try answer(first, request, second, certificate: pki.leaf, key: key)
+    try client.receive(hello)
+    try client.receive(flight)
+    expect(client.isHandshakeComplete && client.group == .X25519)
+}
+
+@test
+fn aHelloRetryRequestForNothingIsRefused() {
+    var client = TlsClientConnection(host: "localhost", options: TlsClientOptions(trust: .Pinned([])))
+    let error = expectThrows(TlsError.self) { try client.receive(retryRequest(group: none, cookie: false)) }
+    expect(error?.alert == .illegalParameter, "\(error:?)")
 }

@@ -92,45 +92,52 @@ public union EndpointError: Error {
     }
 }
 
+/// What metadata may say that only a middleware holds a request to.
+@flags
+enum MetadataRequirement {
+    None = 0
+    AllowsAnonymous = 1
+    Antiforgery = 2
+    RateLimit = 4
+    Timeout = 8
+}
+
 /// What an endpoint and its groups say that only a middleware holds a
-/// request to: read as the endpoint is run, so that what nothing checked is
+/// request to: asked as the endpoint is run, so that what nothing checked is
 /// refused, never let through.
 struct EndpointRequirements {
     var requiresAuthorization = false
-    var allowsAnonymous = false
-    var requiresAntiforgery = false
-    var isRateLimited = false
-    var hasTimeout = false
+
+    // What the metadata says anything of, and those of it that hold.
+    var said: MetadataRequirement = .None
+    var holding: MetadataRequirement = .None
+
+    /// Notes what the metadata says as it is given, once, rather than look
+    /// for it at each request.
+    mutating fn note(_ key: String, _ value: String) {
+        if key == AuthorizationMiddleware.metadataKey {
+            note(.AllowsAnonymous, value == "anonymous")
+        } else if key == AntiforgeryMiddleware.metadataKey {
+            note(.Antiforgery, value == "required")
+        } else if key == RateLimitingMiddleware.policyKey {
+            note(.RateLimit, value != "disabled")
+        } else if key == RequestTimeoutMiddleware.timeoutKey {
+            note(.Timeout, value != "disabled")
+        }
+    }
+
+    mutating fn note(_ requirement: MetadataRequirement, _ holds: Bool) {
+        said |= requirement
+        holding = holds ? holding | requirement : holding & ~requirement
+    }
 
     /// These with what a group says, or the endpoint itself: what is said
     /// later stands, as in `Endpoint.metadata`; authorization is added up.
-    fn adding(_ metadata: Dictionary<String, String>, _ authorization: AuthorizeData[]) -> EndpointRequirements {
-        var all = self
-        if !authorization.isEmpty {
-            all.requiresAuthorization = true
-        }
-
-        if metadata.isEmpty {
-            return all
-        }
-
-        if let said = metadata[AuthorizationMiddleware.metadataKey] {
-            all.allowsAnonymous = said == "anonymous"
-        }
-
-        if let said = metadata[AntiforgeryMiddleware.metadataKey] {
-            all.requiresAntiforgery = said == "required"
-        }
-
-        if let said = metadata[RateLimitingMiddleware.policyKey] {
-            all.isRateLimited = said != "disabled"
-        }
-
-        if let said = metadata[RequestTimeoutMiddleware.timeoutKey] {
-            all.hasTimeout = said != "disabled"
-        }
-
-        return all
+    fn adding(_ later: EndpointRequirements, _ authorization: AuthorizeData[]) -> EndpointRequirements {
+        return EndpointRequirements(
+            requiresAuthorization: requiresAuthorization || !authorization.isEmpty,
+            said: said | later.said,
+            holding: holding & ~later.said | later.holding)
     }
 
     /// `Unchecked` for the first requirement whose middleware left no mark
@@ -138,19 +145,19 @@ struct EndpointRequirements {
     /// their middleware a browser gives no other origin the answer, and
     /// nothing is kept.
     fn check(_ context: RequestContext) throws(EndpointError) {
-        if requiresAuthorization && !allowsAnonymous && !context.hasItem(AuthorizationMiddleware.itemKey) {
+        if requiresAuthorization && !holding.contains(.AllowsAnonymous) && !context.hasItem(AuthorizationMiddleware.itemKey) {
             throw .Unchecked(requirement: "authorization", middleware: "AuthorizationMiddleware")
         }
 
-        if requiresAntiforgery && !context.hasItem(AntiforgeryMiddleware.itemKey) {
+        if holding.contains(.Antiforgery) && !context.hasItem(AntiforgeryMiddleware.itemKey) {
             throw .Unchecked(requirement: "an antiforgery token", middleware: "AntiforgeryMiddleware")
         }
 
-        if isRateLimited && !context.hasItem(RateLimitingMiddleware.itemKey) {
+        if holding.contains(.RateLimit) && !context.hasItem(RateLimitingMiddleware.itemKey) {
             throw .Unchecked(requirement: "a rate limit", middleware: "RateLimitingMiddleware")
         }
 
-        if hasTimeout && !context.hasItem(RequestTimeoutMiddleware.itemKey) {
+        if holding.contains(.Timeout) && !context.hasItem(RequestTimeoutMiddleware.itemKey) {
             throw .Unchecked(requirement: "a time limit", middleware: "RequestTimeoutMiddleware")
         }
     }
@@ -159,6 +166,10 @@ struct EndpointRequirements {
 struct EndpointSettings {
     var name: String? = none
     var metadata: Dictionary<String, String> = Dictionary()
+
+    /// What the metadata says that only a middleware holds a request to.
+    var requirements = EndpointRequirements()
+
     var filters: (any EndpointFilter)[] = []
 
     /// What it says of its operations, for OpenAPI documents.
@@ -228,7 +239,11 @@ public final class Endpoint {
     /// With the metadata.
     @discardable
     public fn with(_ key: String, _ value: String) -> Endpoint {
-        settings.withLock { $0.metadata[key] = value }
+        settings.withLock {
+            $0.metadata[key] = value
+            $0.requirements.note(key, value)
+        }
+
         return self
     }
 
@@ -261,14 +276,14 @@ public final class Endpoint {
         var requirements = EndpointRequirements()
         for group in groups.withLock({ $0 }) {
             let before = requirements
-            let said = group.withLock { (filters: $0.filters, requirements: before.adding($0.metadata, $0.authorization)) }
+            let said = group.withLock { (filters: $0.filters, requirements: before.adding($0.requirements, $0.authorization)) }
             filters.append(contentsOf: said.filters)
             requirements = said.requirements
         }
 
         // A closure that changed the locals would put them on the heap.
         let before = requirements
-        let said = settings.withLock { (filters: $0.filters, requirements: before.adding($0.metadata, $0.authorization)) }
+        let said = settings.withLock { (filters: $0.filters, requirements: before.adding($0.requirements, $0.authorization)) }
         filters.append(contentsOf: said.filters)
         requirements = said.requirements
         try requirements.check(context)

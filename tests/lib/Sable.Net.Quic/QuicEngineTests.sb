@@ -784,3 +784,52 @@ fn theHandshakeCompletesWhenOneEndsFlightsAreLostSeveralTimes(clientLoses: Bool)
     pair.advance(.seconds(1))
     expect(pair.client.error == none && pair.server.error == none)
 }
+
+/// The server's timers gone off and what it sends dropped, until its next
+/// timer is its idle timeout, 30 seconds on: that it is within so many turns.
+fn runsOut(_ server: inout QuicEngine, _ now: inout Instant, turns: Int = 30) -> Bool {
+    for _ in 0..<turns {
+        while server.poll(now: now) != none { }
+
+        guard let next = server.nextTimeout else {
+            return false
+        }
+
+        if next - now > .seconds(15) {
+            return true
+        }
+
+        now = next > now ? next : now
+        server.handleTimeout(now: now)
+    }
+
+    return false
+}
+
+@test
+fn aServerThatMaySendNoMoreWaitsForBytesToSendTheAckItOwes() {
+    // RFC 9000 §8.1: the ACK of a packet that came from another address is
+    // owed at once, but may not go till the client's own sends more. Its
+    // time was the next timer all the same, which its task spun on.
+    let identity = QuicTestIdentity()
+    let (one, two) = (clientAddress, SocketAddress(.v4Loopback, port: 50001))
+    var now = Instant.origin
+    // One group, whose ClientHello one datagram holds.
+    var options = identity.clientOptions()
+    options.tls.groups = [.X25519]
+    var client = QuicEngine(host: "localhost", address: serverAddress, options: options, now: now)
+    var server = QuicEngine.accepting(client.poll(now: now)!, from: one, options: identity.serverOptions(), now: now)!
+    require(runsOut(&server, &now))
+    let at = client.nextTimeout!
+    client.handleTimeout(now: at)
+    now = at > now ? at : now
+    let probe = client.poll(now: now)!
+    let before = server.packetsReceived
+    server.receive(probe, from: two, now: now)
+    expect(server.packetsReceived == before + 1)
+    expect(server.poll(now: now) == none)
+    expect(server.nextTimeout! > now)
+    // Nothing is lost by it: the ACK goes as soon as it may.
+    server.receive(client.poll(now: now)!, from: one, now: now)
+    expect(server.poll(now: now) != none)
+}

@@ -5857,7 +5857,8 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   subprotocols (the first the client offers that the server has), whether
   permessage-deflate is agreed, the largest message (1009 past it), the
   fragment size, the keep-alive's interval and timeout (pings on the
-  application's clock; 1001 once nothing comes), and the origins taken
+  application's clock, a client's from `WebSocket.connect` on until it is
+  closed or let go of; 1001 once nothing comes), and the origins taken
   (403 otherwise). Any other request is 426 (400 over HTTP/2). Once the
   handler returns the WebSocket is closed, 1011 if it threw.
   `context.acceptWebSocket` is the same from any handler or middleware.

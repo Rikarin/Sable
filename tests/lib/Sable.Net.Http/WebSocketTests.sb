@@ -628,8 +628,10 @@ fn aWebSocketGoesOverAnHttp2Tunnel(_ what: String) async throws {
         ])
     let server = Task.spawn { await http2AtOnce(listener, first, then) }
     do {
-        let socket = try await WebSocket.connect(url(listener), options: overHttp2())
-        expect(what == "tunnel")
+        var options = overHttp2()
+        options.fragmentSize = 5
+        let socket = try await WebSocket.connect(url(listener), options: options)
+        expect(what == "tunnel" && socket.fragmentSize == 5)
         expect(try await socket.receive() == .Text("hi"))
         expect(try await socket.receive() == none)
         expect(socket.closeStatus == .normalClosure)
@@ -1327,4 +1329,105 @@ fn aReaderAndACloseShareTheMessagesInOrder() async throws {
         let isClosed = await closing.value
         require(all == expected && isClosed, "round \(round): \(all)")
     }
+}
+
+/// The payload of a client's short frame, unmasked, and its first byte.
+fn clientFrame(_ reader: PipeReader) async throws -> (U8, U8[]) {
+    var bytes: U8[] = []
+    while bytes.count < 6 || bytes.count < 6 + Int(bytes[1] & 0x7F) {
+        let left = bytes.count < 6 ? 6 - bytes.count : 6 + Int(bytes[1] & 0x7F) - bytes.count
+        let got = try await reader.read(upTo: left)
+        require(!got.isEmpty)
+        bytes.append(contentsOf: got)
+    }
+
+    var payload = bytes[6...].toArray()
+    for i in 0..<payload.count {
+        payload[i] = payload[i] ^ bytes[2 + (i & 3)]
+    }
+
+    return (bytes[0], payload)
+}
+
+/// A client connected over pipes, its keep-alive on the clock, and what the
+/// server's end reads and writes.
+fn connected<C: Clock>(_ options: WebSocketOptions, _ clock: C, ending: @escaping @Sendable () -> () = { }) async throws -> (WebSocket, PipeReader, PipeWriter) {
+    let up = Pipe()
+    let down = Pipe()
+    let connecting = Task.spawn { try? await WebSocket.connect(try! Url.parse("ws://localhost/"), reader: Http1Reader(down.reader), writer: up.writer, options: options, clock: clock, ending: ending) }
+    var head = ""
+    while !head.hasSuffix("\r\n\r\n") {
+        head += String.fromUtf8Lossy(try await up.reader.read(upTo: 1))
+    }
+
+    let at = head.firstRange(of: "Sec-WebSocket-Key: ")!.upperBound
+    let key = head[at...].split('\r')[0].toString()
+    try await down.writer.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(WebSocket.acceptKey(key))\r\n\r\n".utf8Bytes())
+    return ((await connecting.value)!, up.reader, down.writer)
+}
+
+/// A client's options are its WebSocket's: messages go in fragments, a
+/// ping is sent each interval, and one that is not answered ends it
+/// (#3476).
+@test(timeout: .seconds(60))
+fn aClientKeepsToItsOptionsKeepAliveAndFragmentSize() async throws {
+    let clock = TestClock()
+    var options = plain()
+    options.fragmentSize = 4
+    options.keepAliveInterval = .seconds(10)
+    options.keepAliveTimeout = .seconds(3)
+    let ended = Atomic(false)
+    let (socket, output, input) = try await connected(options, clock, ending: { ended.store(true) })
+    expect(socket.fragmentSize == 4)
+    try await socket.send(text: "hello")
+    let (first, start) = try await clientFrame(output)
+    let (second, rest) = try await clientFrame(output)
+    expect(first == 0x01 && start == "hell".utf8Bytes() && second == 0x80 && rest == "o".utf8Bytes())
+    let reading = Task.spawn { try? await socket.receive() }
+    for _ in 0..<3 {
+        try await clock.waitForSleepers()
+        await clock.advance(by: .seconds(10))
+        expect((try await clientFrame(output)).0 == 0x89)
+        try await input.write([0x8A, 0])
+        await Task.settle()
+        expect(!socket.isClosed)
+    }
+
+    await clock.advance(by: .seconds(10))
+    expect((try await clientFrame(output)).0 == 0x89)
+    await Task.settle()
+    await clock.advance(by: .seconds(3))
+    expect((try await clientFrame(output)).0 == 0x88)
+    await Task.settle()
+    expect(socket.closeStatus == .goingAway && ended.load())
+    await input.complete()
+    _ = await reading.value
+}
+
+/// What holds a WebSocket no longer than others do.
+struct Held {
+    weak var socket: WebSocket?
+}
+
+/// The keep-alive of a client's options does not hold the WebSocket: one let
+/// go of is gone, and nothing sleeps for it any more.
+@test(timeout: .seconds(60))
+fn aClientLetGoOfIsPingedNoMore() async throws {
+    let clock = TestClock()
+    var options = plain()
+    options.keepAliveInterval = .seconds(10)
+    var held = Held { socket: none }
+    var output: PipeReader? = none
+    var input: PipeWriter? = none
+    if true {
+        let (socket, reader, writer) = try await connected(options, clock)
+        held.socket = socket
+        output = reader
+        input = writer
+        try await clock.waitForSleepers()
+    }
+
+    await Task.settle()
+    expect(held.socket == none && clock.sleeperCount == 0)
+    _ = (output, input)
 }

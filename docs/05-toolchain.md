@@ -4597,6 +4597,15 @@ are walked once for all the modules (`SilProgram.walking`). With no entry
 point, the module checked last orders every global of the program
 (`SilUnit.setsUpGlobals`), as the whole does (S3411).
 
+A generic body is lowered as an instance of it, so one nothing calls is
+given one for the checks alone (`SilGenStandIns.sb`, #4287): a type
+parameter that asks nothing of its type is a struct nothing is known of,
+`@noncopy` for a `T: ~Copyable`, and one with constraints is the first type
+that meets them, of a few of the library's, of the module's own, or `any P`.
+Of that instance the checks on SIL are said and nothing else. A body no such
+type is found for is checked once something calls it, as is a generic
+function in a body.
+
 A module by itself sees less than the whole, so what it finds is not what
 is said: a module that finds an error is checked once more after the
 others, against what they found — modules that import one another cannot

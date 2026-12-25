@@ -1,0 +1,303 @@
+module Compiler.SIL
+
+// What 'sable check' looks into of generic code nothing calls (#4287). The
+// checks of moves, copies, exclusivity and roots (S3057 to S3062, S3461) run
+// on lowered SIL, and a generic body is lowered only as an instance of it.
+// One the program has no instance of is given one here, with a type standing
+// in for each of its type parameters:
+//
+// - a struct of the parameter's own name that nothing is known of, for one
+//   that asks nothing of its type: copied by counting a reference, or
+//   @noncopy for a 'T: ~Copyable';
+// - for one with constraints, the first type that meets them: of the
+//   library's most used ones, of the types of the module the function is in,
+//   and 'any P'.
+//
+// One no such type is found for is not looked into. What else lowering the
+// instance says than these checks do is about the type standing in, and is
+// left out, as is what an instance before it said at the same place.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+
+extension SilGen {
+    /// Notes what an instance is of, and what asked for it.
+    fn noteInstance(_ name: String, _ symbol: FunctionSymbol, _ substitution: TypeSubstitution) {
+        instanceOrigins[name] = (symbol: symbol, substitution: substitution, requester: loweringInstance)
+        if checking {
+            instanced.insert(symbol)
+            if substitution.parameters.contains(where: { parameter in
+                parameter.allowsNoncopyable && (substitution.lookup(parameter).map({ Copyability.isNoncopyable($0) }) ?? false)
+            }) {
+                instancedMoving.insert(symbol)
+            }
+        }
+    }
+
+    /// Lowers an instance of each generic function that has none, of the
+    /// files checked.
+    fn lowerStandIns(_ functions: FunctionSource[]) {
+        let before = diagnosticBag.items.count
+        for source in functions {
+            let symbol = source.symbol
+            let tree = source.model.tree
+            guard SilGen.isGeneric(symbol), names[symbol] != none, symbol.foreignName == none, !SilGen.isCompilerWritten(symbol), ownsOrWhole(tree), onDemand?(tree) != true else {
+                continue
+            }
+
+            let parameters = SilGen.typeParametersOf(symbol)
+            // One an instance before it reached has been looked into too.
+            if parameters.contains(where: { $0.allowsNoncopyable }) ? instancedMoving.contains(symbol) : instanced.contains(symbol) {
+                continue
+            }
+
+            if let substitution = standIns(symbol, parameters) {
+                _ = instance(symbol, substitution, source.syntax)
+                lowerReached()
+            }
+        }
+
+        keepChecks(since: before)
+    }
+
+    /// Of what was reported since 'before', leaves what the checks on SIL
+    /// say, once at each place.
+    fn keepChecks(since before: Int) {
+        var said = Set<String>()
+        let placed = placedDiagnostics
+        let key = { (at: (diagnostic: SableDiagnostic, tree: SourceFile?)) in
+            "\(at.tree?.path ?? ""):\(at.diagnostic.span.start):\(at.diagnostic.id)"
+        }
+
+        for i in 0..<before {
+            said.insert(key(placed[i]))
+        }
+
+        diagnosticBag.items.removeLast(placed.count - before)
+        for i in before..<placed.count {
+            files.remove(i)
+        }
+
+        for i in before..<placed.count {
+            let code = placed[i].diagnostic.code
+            let checks = code == .ERR_UsedAfterMove || code == .ERR_CopyOfNoncopyable || code == .ERR_PartialMove || code == .ERR_OverlappingAccess || code == .ERR_CannotTake
+            if checks, let tree = placed[i].tree, ownsOrWhole(tree), onDemand?(tree) != true, said.insert(key(placed[i])) {
+                files[diagnosticBag.items.count] = tree
+                diagnosticBag.items.append(placed[i].diagnostic)
+            }
+        }
+    }
+
+    /// A type for each type parameter of a function that together meet what
+    /// it asks of them; none where none are found.
+    fn standIns(_ symbol: FunctionSymbol, _ parameters: TypeParameterSymbol[]) -> TypeSubstitution? {
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        var choices: TypeSymbol[][] = []
+        for parameter in parameters {
+            choices.append(standInsFor(parameter, symbol, parameters))
+            if choices.last!.isEmpty {
+                return none
+            }
+        }
+
+        // Each in turn, the last the fastest, for so many of them.
+        var at = parameters.map({ _ in 0 })
+        for _ in 0..<200 {
+            for i in 0..<parameters.count {
+                map[parameters[i]] = choices[i][at[i]]
+            }
+
+            let substitution = TypeSubstitution(map)
+            if standInsMeet(symbol, parameters, substitution) {
+                return substitution
+            }
+
+            var i = parameters.count - 1
+            while i >= 0 {
+                at[i] += 1
+                if at[i] < choices[i].count {
+                    break
+                }
+
+                at[i] = 0
+                i -= 1
+            }
+
+            if i < 0 {
+                return none
+            }
+        }
+
+        return none
+    }
+
+    /// The types that may stand in for a type parameter, the least known first.
+    fn standInsFor(_ parameter: TypeParameterSymbol, _ symbol: FunctionSymbol, _ all: TypeParameterSymbol[]) -> TypeSymbol[] {
+        if parameter.isValue {
+            return [ValueTypeArgumentSymbol(2)]
+        }
+
+        if parameter === symbol.dynamicSelf, let owner = SilGen.owner(symbol) {
+            return [owner.typeParameters.isEmpty ? owner : TypeBinder.ownConstruction(owner)]
+        }
+
+        var constraints: TypeSymbol[] = []
+        for constraint in parameter.constraints {
+            constraints.append(contentsOf: CompositionTypeSymbol.partsOf(constraint))
+        }
+
+        // A protocol's Self, in what its extensions give.
+        if let owner = parameter.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol, owner.selfTypeParameter === parameter {
+            constraints.append(owner.typeParameters.isEmpty ? owner : TypeBinder.ownConstruction(owner))
+        }
+
+        var found: TypeSymbol[] = []
+        if constraints.allSatisfy({ Sendability.isSendableProtocol($0) }) {
+            found.append(standIn(parameter.name, moving: parameter.allowsNoncopyable))
+        }
+
+        var others: TypeSymbol[] = [core.string, core.int, core.f64, core.bool]
+        others.append(ArrayTypeSymbol(core.string, .Grow))
+        others.append(ArrayTypeSymbol(core.int, .Grow))
+        for other in all {
+            if other !== parameter && !other.isValue && other.constraints.isEmpty && !other.allowsNoncopyable {
+                others.append(ArrayTypeSymbol(standIn(other.name, moving: false), .Grow))
+            }
+        }
+
+        if !constraints.isEmpty {
+            // A class asked for is one itself.
+            for constraint in constraints {
+                if constraint.typeKind == .Class || constraint.typeKind == .Actor {
+                    others.append(constraint)
+                }
+            }
+
+            others.append(contentsOf: standInsIn(symbol))
+            let asked = constraints.count == 1 ? constraints[0] : CompositionTypeSymbol(constraints)
+            if SilGen.existentialProtocols(asked) != none {
+                others.append(ExistentialTypeSymbol(asked))
+            }
+        }
+
+        for other in others {
+            if constraints.allSatisfy({ constraint in
+                all.contains(where: { SilGen.occurs($0, constraint) }) || Conversions.satisfies(other, constraint) && Conversions.whyNotItself(other, constraint) == none
+            }) {
+                found.append(other)
+            }
+        }
+
+        return found
+    }
+
+    /// Whether the types meet what the function, its type and the extension
+    /// it is in ask of them.
+    fn standInsMeet(_ symbol: FunctionSymbol, _ parameters: TypeParameterSymbol[], _ given: TypeSubstitution) -> Bool {
+        let substitution = SilGen.withAssociatedTypes(symbol, given)
+        let same = { (requirement: SameTypeRequirement) in
+            substitution.apply(requirement.left).equals(substitution.apply(requirement.right))
+        }
+
+        let conforms = { (requirement: ConformanceRequirement) in
+            Conversions.satisfies(substitution.apply(requirement.subject), substitution.apply(requirement.constraint))
+        }
+
+        for parameter in parameters {
+            guard let type = substitution.lookup(parameter) else {
+                return false
+            }
+
+            for constraint in parameter.constraints {
+                if !Conversions.satisfies(type, substitution.apply(constraint)) {
+                    return false
+                }
+            }
+
+            // 'some Sequence<Int>': what the protocol's associated types are.
+            if let opaque = parameter.opaqueParameter, let proto = opaque.constraint as? NamedTypeSymbol {
+                let associated = proto.originalDefinition.associatedTypes
+                for i in 0..<opaque.arguments.count {
+                    if i < associated.count && !substitution.apply(DependentMemberTypeSymbol(parameter, associated[i])).equals(substitution.apply(opaque.arguments[i])) {
+                        return false
+                    }
+                }
+            }
+        }
+
+        if let owner = SilGen.owner(symbol)?.originalDefinition {
+            if !owner.valuePredicates.isEmpty || !owner.sameTypeRequirements.allSatisfy(same) || !owner.conformanceRequirements.allSatisfy(conforms) {
+                return false
+            }
+        }
+
+        var container = symbol.containingSymbol
+        while let at = container {
+            if let ext = at as? ExtensionSymbol {
+                if ext.unmet(substitution, none) != none {
+                    return false
+                }
+
+                break
+            }
+
+            if let indexer = at as? FunctionSymbol, !indexer.sameTypeRequirements.allSatisfy(same) || !indexer.conformanceRequirements.allSatisfy(conforms) {
+                return false
+            }
+
+            container = at.containingSymbol
+        }
+
+        return symbol.sameTypeRequirements.allSatisfy(same) && symbol.conformanceRequirements.allSatisfy(conforms)
+    }
+
+    /// The struct nothing is known of that stands in for the type parameters
+    /// of a name: it holds a string, so a copy of it counts a reference.
+    fn standIn(_ name: String, moving: Bool) -> NamedTypeSymbol {
+        let key = moving ? "~" + name : name
+        if let found = standInTypes[key] {
+            return found
+        }
+
+        let type = NamedTypeSymbol(name, .Struct, core.unit, none, .Public)
+        type.baseTypes = []
+        type.isNoncopyable = moving
+        let held = FieldSymbol("held", type, none, .Private, false)
+        let text: TypeSymbol = core.string
+        held.typeResolver = { text }
+        type.addMember(held)
+        standInTypes[key] = type
+        return type
+    }
+
+    /// The types of the module a function is in that are not generic, and
+    /// none a protocol.
+    fn standInsIn(_ function: FunctionSymbol) -> TypeSymbol[] {
+        var at: Symbol? = function
+        while let here = at, !(here is ModuleSymbol) {
+            at = here.containingSymbol
+            if let ext = here as? ExtensionSymbol, let home = ext.declaringModule {
+                at = home
+            }
+        }
+
+        guard let found = at as? ModuleSymbol else {
+            return []
+        }
+
+        if let known = standInsOf[found] {
+            return known
+        }
+
+        var types: TypeSymbol[] = []
+        for member in found.members {
+            if let type = member as? NamedTypeSymbol, type.typeParameters.isEmpty, type.typeKind != .Protocol, type.typeKind != .Builtin {
+                types.append(type)
+            }
+        }
+
+        standInsOf[found] = types
+        return types
+    }
+}

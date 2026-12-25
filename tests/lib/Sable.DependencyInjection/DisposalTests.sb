@@ -1,5 +1,6 @@
 module DisposalTests
 
+import Sable.Concurrency
 import Sable.DependencyInjection
 import Sable.Testing
 
@@ -259,4 +260,47 @@ fn disposalsAreMadeTheLastFirst() async {
     made.note(ClosingLate("late", record))
     await made.disposeAllAsync()
     expect(made.isEmpty && record.all == "now a late b later")
+}
+
+@immutable
+final class Flushing: AsyncDisposable {
+    let record: Record
+    init(_ record: Record) { self.record = record }
+
+    async fn disposeAsync() {
+        do {
+            try Task.checkCancellation()
+            await Task.yield()
+            record.add("flushed")
+        } catch {
+            record.add("cut short")
+        }
+    }
+}
+
+/// What ends with a task's scope is not canceled as the task is (#3875).
+@test
+fn whatIsWaitedForAsAScopeEndsIsNotCanceled() async {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addScoped(Flushing.self) { _scope in Flushing(record) }
+    services.addSingleton(Flushing.self, key: "one") { _scope in Flushing(record) }
+    let provider = try! services.build()
+    let open = Oneshot<Bool>()
+    let task = Task.spawn {
+        await provider.withAsyncScope { scope in
+            _ = try! scope.resolve(Flushing.self)
+            _ = try! scope.resolve(Flushing.self, key: "one")
+            _ = await open.receive()
+            record.add(Task.isCanceled ? "canceled" : "going")
+        }
+
+        await provider.disposeAsync()
+        record.add(Task.isCanceled ? "still" : "lost")
+    }
+
+    task.cancel()
+    open.send(true)
+    await task.value
+    assertEqual(record.all, "canceled flushed flushed still")
 }

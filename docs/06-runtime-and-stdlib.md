@@ -5082,7 +5082,10 @@ provider.withScope { scope in
   likewise, whatever its service holds. A container's `withScope` waits
   where it must be awaited; a `ServiceProvider`'s is `withAsyncScope`, and
   an `Owned` has a `disposeAsync`; one that is only let go ends in a task of
-  its own where something made for it must be waited for. A
+  its own where something made for it must be waited for. What
+  is waited for is shielded from the task's cancellation, so a request given up
+  still flushes and rolls back what it must (.NET's `DisposeAsync` is given no
+  token either). A
   singleton's `Lazy` and factories do not keep their provider.
 
 What Autofac has beyond Microsoft.Extensions.DependencyInjection (#82) is

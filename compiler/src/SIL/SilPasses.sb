@@ -1000,55 +1000,71 @@ public final class PromoteSlots: SilFunctionPass {
     }
 
     /// Whether nothing but the slot's 'dealloc_stack' follows a take or a
-    /// destroy of it on any path, before its store comes again.
+    /// destroy of it on any path, before its store comes again; and whether
+    /// the store comes again, in a loop, only after one of them: one that
+    /// finds the slot full releases what it held, which nothing else would
+    /// (#2304).
     static fn emptiedOnce(_ slot: AllocStackInst, _ store: StoreInst, _ uses: Uses) -> Bool {
         var users = Set<SilInstruction>()
+        var emptying = Set<SilInstruction>()
         for user in uses.of(slot) {
-            users.insert(user)
-        }
-
-        for user in uses.of(slot) {
-            let empties = user is DestroyAddrInst || ((user as? LoadInst)?.kind == .Take)
-            if !empties {
+            if user === store || user is DeallocStackInst {
                 continue
             }
 
-            // The rest of the block, then every block after it.
-            var visited = Set<SilBlock>()
-            var pending = [user.block!]
-            var from = SilEdit.indexOf(user.block!.instructions, user) + 1
-            while !pending.isEmpty {
-                let block = pending.removeLast()
-                var stopped = false
-                var i = from
-                from = 0
-                while i < block.instructions.count {
-                    let instruction = block.instructions[i]
-                    if instruction === store {
-                        stopped = true
-                        break
-                    }
+            users.insert(user)
+            if user is DestroyAddrInst || (user as? LoadInst)?.kind == .Take {
+                emptying.insert(user)
+            }
+        }
 
-                    if users.contains(instruction) && !(instruction is DeallocStackInst) {
-                        return false
-                    }
+        var stores = Set<SilInstruction>()
+        stores.insert(store)
+        if PromoteSlots.reaches(stores, from: store, before: emptying) {
+            return false
+        }
 
-                    i += 1
+        return emptying.allSatisfy({ !PromoteSlots.reaches(users, from: $0, before: stores) })
+    }
+
+    /// Whether code after 'start', on some path, comes to one of the
+    /// instructions before it comes to one of 'ends'.
+    static fn reaches(_ wanted: Set<SilInstruction>, from start: SilInstruction, before ends: Set<SilInstruction>) -> Bool {
+        // The rest of the block, then every block after it.
+        var visited = Set<SilBlock>()
+        var pending = [start.block!]
+        var from = SilEdit.indexOf(start.block!.instructions, start) + 1
+        while !pending.isEmpty {
+            let block = pending.removeLast()
+            var stopped = false
+            var i = from
+            from = 0
+            while i < block.instructions.count {
+                let instruction = block.instructions[i]
+                if wanted.contains(instruction) {
+                    return true
                 }
 
-                if stopped {
-                    continue
+                if ends.contains(instruction) {
+                    stopped = true
+                    break
                 }
 
-                for successor in block.successors {
-                    if visited.insert(successor) {
-                        pending.append(successor)
-                    }
+                i += 1
+            }
+
+            if stopped {
+                continue
+            }
+
+            for successor in block.successors {
+                if visited.insert(successor) {
+                    pending.append(successor)
                 }
             }
         }
 
-        return true
+        return false
     }
 
     static fn replaceStoredOnce(_ slot: AllocStackInst, _ store: StoreInst, _ uses: Uses) {

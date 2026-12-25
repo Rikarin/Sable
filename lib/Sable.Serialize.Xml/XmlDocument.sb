@@ -1,5 +1,7 @@
 module Sable.Serialize.Xml
 
+import Sable.IO
+
 /// A whole document: its declaration, if it has one, its DOCTYPE's name
 /// and internal subset, and its children — the root element, with the
 /// comments and processing instructions around it. Text of only white
@@ -155,61 +157,119 @@ public final class XmlDocument {
         }
     }
 
-    /// The document the reader reads, from where it is to the end.
+    // A node read, after the others.
+    fn add(_ node: XmlNode) {
+        children.append(node)
+    }
+
+    /// The document the reader reads, from where it is to the end; an error
+    /// where a streaming reader needs more bytes for that. One given all of
+    /// them is told so (`finish`), and `read(from:source:)` reads on as it
+    /// needs.
     ///
     /// ```sable
     /// let document = try! XmlDocument.read(from: XmlReader("<a><b>1</b></a>"))
     /// assert(document.root.element("b")!.text == "1")
     /// ```
     public static fn read(from reader: XmlReader) throws(XmlError) -> XmlDocument {
-        let document = XmlDocument()
-        var openNames: XmlElement[] = []
+        var building = XmlDocumentBuilder()
         while let kind = try reader.next() {
-            var node: XmlNode? = none
-            match kind {
-                case .Declaration => {
-                    document.hasDeclaration = true
-                    document.version = reader.version
-                    document.encoding = reader.encoding
-                    document.standalone = reader.standalone
-                }
-                case .DocumentType => {
-                    document.documentType = reader.name
-                    document.internalSubset = reader.value
-                    document.publicId = reader.publicId
-                    document.systemId = reader.systemId
-                    document.documentTypeAt = document.children.count
-                }
-                case .StartElement => {
-                    let element = XmlElement(reader.name, namespace: reader.namespace)
-                    element.attributes = reader.attributes
-                    if openNames.isEmpty {
-                        document.idAttributes = reader.declaredIds
-                        element.owner = document
-                        document.children.append(.Element(element))
-                    } else {
-                        openNames[openNames.count - 1].adopt(.Element(element))
-                    }
-
-                    openNames.append(element)
-                }
-                case .EndElement            => { openNames.removeLast() }
-                case .Text                  => { node = .Text(reader.value) }
-                case .CData                 => { node = .CData(reader.value) }
-                case .Comment               => { node = .Comment(reader.value) }
-                case .ProcessingInstruction => { node = .ProcessingInstruction(target: reader.name, data: reader.value) }
-                case .EntityReference       => { node = .EntityReference(reader.name) }
-            }
-
-            if let node = node {
-                if openNames.isEmpty {
-                    document.children.append(node)
-                } else {
-                    openNames[openNames.count - 1].adopt(node)
-                }
-            }
+            building.add(kind, of: reader)
         }
 
-        return document
+        if reader.needsMore {
+            throw reader.fail("the document is not all there: more bytes are needed")
+        }
+
+        return building.document
+    }
+
+    /// The document a streaming reader reads, from where it is to the end,
+    /// its bytes read from the source as they are needed, at most that many
+    /// at a time.
+    ///
+    /// ```sable
+    /// var source = MemoryStream([0x3C, 0x61, 0x3E, 0x68, 0x69, 0x3C, 0x2F, 0x61, 0x3E])
+    /// let document = try! XmlDocument.read(from: .streaming(), source: &source)
+    /// assert(document.root.name == "a" && document.root.text == "hi")
+    /// ```
+    public static fn read<R: Reader>(from reader: XmlReader, source: inout R, upTo count: Int = 65536) throws(XmlStreamError) -> XmlDocument {
+        var building = XmlDocumentBuilder()
+        while let kind = try reader.next(from: &source, upTo: count) {
+            building.add(kind, of: reader)
+        }
+
+        return building.document
+    }
+
+    /// The document a streaming reader reads, from where it is to the end,
+    /// its bytes read from the source as they are needed, the task suspended
+    /// while it waits for them.
+    ///
+    /// ```sable
+    /// fn titleOf<R: AsyncReader>(_ body: R) async throws(XmlStreamError) -> String? {
+    ///     let document = try await XmlDocument.read(from: .streaming(), source: body)
+    ///     return document.root.element("title")?.text
+    /// }
+    /// ```
+    public static fn read<R: AsyncReader>(from reader: XmlReader, source: R, upTo count: Int = 65536) async throws(XmlStreamError) -> XmlDocument {
+        var building = XmlDocumentBuilder()
+        while let kind = try await reader.next(from: source, upTo: count) {
+            building.add(kind, of: reader)
+        }
+
+        return building.document
+    }
+}
+
+// A document made of the nodes a reader is at, one after another.
+struct XmlDocumentBuilder {
+    let document: XmlDocument = XmlDocument()
+    var openNames: XmlElement[] = []
+
+    mutating fn add(_ kind: XmlNodeKind, of reader: XmlReader) {
+        var node: XmlNode? = none
+        match kind {
+            case .Declaration => {
+                document.hasDeclaration = true
+                document.version = reader.version
+                document.encoding = reader.encoding
+                document.standalone = reader.standalone
+            }
+            case .DocumentType => {
+                document.documentType = reader.name
+                document.internalSubset = reader.value
+                document.publicId = reader.publicId
+                document.systemId = reader.systemId
+                document.documentTypeAt = document.children.count
+            }
+            case .StartElement => {
+                let element = XmlElement(reader.name, namespace: reader.namespace)
+                element.attributes = reader.attributes
+                if openNames.isEmpty {
+                    document.idAttributes = reader.declaredIds
+                    element.owner = document
+                    document.add(.Element(element))
+                } else {
+                    openNames[openNames.count - 1].adopt(.Element(element))
+                }
+
+                openNames.append(element)
+            }
+            case .EndElement            => { openNames.removeLast() }
+            case .Text                  => { node = .Text(reader.value) }
+            case .CData                 => { node = .CData(reader.value) }
+            case .Comment               => { node = .Comment(reader.value) }
+            case .ProcessingInstruction => { node = .ProcessingInstruction(target: reader.name, data: reader.value) }
+            case .EntityReference       => { node = .EntityReference(reader.name) }
+        }
+
+        if let node = node {
+            if openNames.isEmpty {
+                document.add(node)
+            } else {
+                openNames[openNames.count - 1].adopt(node)
+            }
+        }
     }
 }

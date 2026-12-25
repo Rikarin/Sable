@@ -462,3 +462,77 @@ fn aNodeOfTheBoundIsRead(_ size: Int) throws {
         assertEqual(count, isRead ? 402 : 3)
     }
 }
+
+// ---- Whole elements and documents --------------------------------------------------
+
+let nested = "<?xml version='1.0'?><!--h--><a x='1'><b>1</b><c>t<d/>u</c><e/></a>\n<!--e-->"
+
+// A document cut anywhere is an error, and no half of one (#3615).
+@test
+fn aDocumentCutShortIsAnError() throws {
+    let bytes = utf8(nested)
+    for count in 0...bytes.count {
+        let reader = XmlReader.streaming()
+        try reader.append(bytes[..<count])
+        let error = expectThrows(XmlError.self) { _ = try XmlDocument.read(from: reader) }
+        expect(error?.reason.contains("more bytes are needed") == true && error!.line >= 1, "\(count): \(error)")
+        expect(reader.needsMore)
+    }
+
+    let reader = XmlReader.streaming()
+    try reader.append(bytes)
+    try reader.finish()
+    expect(try Xml.print(try XmlDocument.read(from: reader)) == Xml.print(Xml.parse(nested)))
+}
+
+@test
+fn anElementCutShortIsNotSkipped() throws {
+    let bytes = utf8("<a><b>1</b><c/></a>")
+    // From four bytes on, which say the encoding.
+    for count in 4...bytes.count {
+        for inner in [false, true] {
+            let reader = XmlReader.streaming()
+            try reader.append(bytes[..<count])
+            require(try reader.next() == .StartElement)
+            if inner {
+                // Of 'b' it is enough that its end is there.
+                if count < 6 {
+                    continue
+                }
+
+                require(try reader.next() == .StartElement)
+            }
+
+            let isThere = count >= (inner ? 11 : bytes.count)
+            if isThere {
+                try reader.skip()
+                expect(reader.kind == .EndElement && reader.name == (inner ? "b" : "a"), "\(count)")
+            } else {
+                let error = expectThrows(XmlError.self) { try reader.skip() }
+                expect(error?.reason.contains("more bytes are needed") == true, "\(count): \(error)")
+            }
+        }
+    }
+}
+
+@test
+fn aDocumentIsReadFromASource() async throws {
+    let whole = try Xml.print(Xml.parse(nested))
+    for count in [1, 7, 65536] {
+        var source = MemoryStream(utf8(nested))
+        expect(try Xml.print(XmlDocument.read(from: .streaming(), source: &source, upTo: count)) == whole)
+        let document = try await XmlDocument.read(from: .streaming(), source: AsyncTrickle([utf8(nested)]), upTo: count)
+        expect(try Xml.print(document) == whole)
+
+        // One that ends too early is no document.
+        var short = MemoryStream(utf8("<a><b>1</b><c>"))
+        let error = expectThrows(XmlStreamError.self) { _ = try XmlDocument.read(from: .streaming(), source: &short, upTo: count) }
+        expect(error?.description().contains("the text ends inside <c>") == true, "\(error)")
+        do {
+            _ = try await XmlDocument.read(from: .streaming(), source: AsyncTrickle([utf8("<a><b>1</b><c>")]), upTo: count)
+            expect(false)
+        } catch {
+            expect(error.description().contains("the text ends inside <c>"), error.description())
+        }
+    }
+}

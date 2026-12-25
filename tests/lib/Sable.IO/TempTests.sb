@@ -106,3 +106,103 @@ fn noTwoHaveOneName(temp: TemporaryFiles) throws {
         _ = try Temp.directory(in: temp.path.appending("missing"))
     }
 }
+
+#if os(windows)
+@extern("c", "CreateFileW")
+unsafe fn createFile(_ name: RawPtr<U16>, _ access: U32, _ share: U32, _ security: Int, _ creation: U32, _ flags: U32, _ template: Int) -> Int
+
+@extern("c", "CloseHandle")
+unsafe fn closeHandle(_ handle: Int) -> I32
+#endif
+
+/// Has 'body' run while nothing may be removed from the directory: on
+/// Windows the file in it is open to one who shares it for reading and
+/// writing alone, as a scanner's is, and elsewhere its permissions say so.
+fn unremovable(_ directory: FilePath, _ file: FilePath, _ body: () throws -> Void) throws {
+    #if os(windows)
+    // To read, sharing reads and writes, as it is there.
+    var name = file.string!.utf16Units()
+    name.append(0)
+    let handle = name.withPointer { units in
+        unsafe {
+            createFile(units, 0x8000_0000, 3, 0, 3, 0, 0)
+        }
+    }
+
+    require(handle != -1, "the file could not be opened")
+    defer {
+        _ = unsafe { closeHandle(handle) }
+    }
+
+    try body()
+    #else
+    try File.setPermissions(directory, FilePermissions(mode: 0o500))
+    defer {
+        try! File.setPermissions(directory, FilePermissions(mode: 0o700))
+    }
+
+    let probe = directory.appending("probe")
+    if (try? File.write(probe, "")) != none {
+        try File.remove(probe)
+        try skip("this user may write in any directory")
+    }
+
+    try body()
+    #endif
+}
+
+// What could not be removed is removed by the next try, or as it goes
+// (#3360).
+@test(arguments: [true, false])
+fn aRemovalThatFailedIsTriedAgain(_ again: Bool, temp: TemporaryFiles) throws {
+    var paths: FilePath[] = []
+    do {
+        let file = try Temp.file(in: temp.path)
+        try file.file.write([1])
+        try unremovable(temp.path, file.path) {
+            expectThrows { try file.remove() }
+            expectThrows { try file.remove() }
+        }
+
+        let directory = try Temp.directory(in: temp.path)
+        let inside = directory.path.appending("inside")
+        try File.write(inside, "x")
+        try unremovable(temp.path, inside) {
+            expectThrows { try directory.remove() }
+        }
+
+        paths = [file.path, directory.path]
+        expect(File.exists(file.path) && Directory.exists(directory.path))
+        if again {
+            try file.remove()
+            try directory.remove()
+            expect(!File.exists(file.path) && !Directory.exists(directory.path))
+            try file.remove()
+            try directory.remove()
+        }
+    }
+
+    expect(!File.exists(paths[0]) && !Directory.exists(paths[1]))
+}
+
+// One that is gone already is said to be, once: another by its name is left.
+@test
+fn whatIsGoneAlreadyIsNotRemovedAgain(temp: TemporaryFiles) throws {
+    var paths: FilePath[] = []
+    do {
+        let file = try Temp.file(in: temp.path)
+        file.file.close()
+        try File.remove(file.path)
+        expectIoError("NotFound") { try file.remove() }
+        let directory = try Temp.directory(in: temp.path)
+        try Directory.remove(directory.path)
+        expectIoError("NotFound") { try directory.remove() }
+        paths = [file.path, directory.path]
+        try File.write(file.path, "another's")
+        try Directory.create(directory.path)
+        try file.remove()
+        try directory.remove()
+    }
+
+    expect(File.exists(paths[0]) && Directory.exists(paths[1]))
+}

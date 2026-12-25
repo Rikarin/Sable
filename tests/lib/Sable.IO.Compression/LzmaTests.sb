@@ -343,3 +343,131 @@ fn whatFollowsAKnownLengthLosesNoBytes(_ count: Int) throws {
     let rest = try decoder.decompress(stream[cut.consumed...], into: &output)
     expect(rest.status == .Finished && rest.produced == 0)
 }
+
+// A range encoder of the bytes as literals alone, under any properties, which
+// ours does not write: a `.lzma` stream of a known length.
+struct LiteralEncoder {
+    var bytes: U8[] = []
+    var low: U64 = 0
+    var range: U64 = 0xFFFF_FFFF
+    var cache: U8 = 0
+    var held = 1
+
+    mutating fn shift() {
+        if low < 0xFF00_0000 || low > 0xFFFF_FFFF {
+            let carry = U8(low >> 32)
+            while held > 0 {
+                bytes.append(cache &+ carry)
+                cache = 0xFF
+                held -= 1
+            }
+
+            cache = U8((low >> 24) & 0xFF)
+        }
+
+        held += 1
+        low = (low & 0xFF_FFFF) << 8
+    }
+
+    mutating fn write(_ bit: Int, _ probability: inout U64) {
+        let bound = (range >> 11) * probability
+        if bit == 0 {
+            range = bound
+            probability += (2048 - probability) >> 5
+        } else {
+            low += bound
+            range -= bound
+            probability -= probability >> 5
+        }
+
+        while range < 0x100_0000 {
+            range = range << 8
+            shift()
+        }
+    }
+}
+
+fn literals(_ bytes: U8[], lc: Int, lp: Int, pb: Int) -> U8[] {
+    var encoder = LiteralEncoder()
+    var isMatch = U64[](repeating: 1024, count: 16)
+    var model = U64[](repeating: 1024, count: 0x300 << (lc + lp))
+    for (i, byte) in bytes.enumerated() {
+        encoder.write(0, &isMatch[i & ((1 << pb) - 1)])
+        let previous = i > 0 ? Int(bytes[i - 1]) : 0
+        let context = ((i & ((1 << lp) - 1)) << lc) + (previous >> (8 - lc))
+        var symbol = 1
+        for shift in 0..<8 {
+            let bit = Int(byte) >> (7 - shift) & 1
+            encoder.write(bit, &model[0x300 * context + symbol])
+            symbol = symbol << 1 | bit
+        }
+    }
+
+    for _ in 0..<5 {
+        encoder.shift()
+    }
+
+    var header = [U8((pb * 5 + lp) * 9 + lc), 0, 0, 1, 0]
+    header.append(contentsOf: U64(bytes.count).littleEndianBytes())
+    return join(header, encoder.bytes)
+}
+
+// The probabilities, 6 MB of them under the first properties, were copied and
+// copied back wherever the input ended (#3737). There is no second model now
+// that they could be copied to: the memory is the input's, the window's and
+// one model's, and that of the usual properties, which it has first.
+@test(arguments: [(8, 4, 4), (3, 0, 2), (0, 2, 0)], [1, 128])
+fn whereTheInputEndsNothingIsCopied(_ properties: (Int, Int, Int), _ size: Int) throws {
+    let (lc, lp, pb) = properties
+    let bytes = sample(4, 6000)
+    let packed = literals(bytes, lc: lc, lp: lp, pb: pb)
+    var buffer = ByteBuffer()
+    buffer.reserveCapacity(2 * bytes.count)
+    Runtime.countMemory(true)
+    let before = Runtime.memoryStatistic(9)
+    let decoder = LzmaDecoder()
+    var at = 0
+    while at < packed.count {
+        let end = at + size < packed.count ? at + size : packed.count
+        at += (try decoder.decompress(packed[at..<end], into: &buffer)).consumed
+    }
+
+    let made = Runtime.memoryStatistic(9) - before
+    Runtime.countMemory(false)
+    let usual = 2 * (1847 + (0x300 << 3))
+    let model = lc + lp > 3 ? 2 * (1847 + (0x300 << (lc + lp))) : 0
+    // The input's 64 KiB, the window's, and those of its history of as much.
+    expect(made > model && made < 5 * 65536 + usual + model, "\(made) bytes")
+    expect(decoder.isFinished && buffer.bytes == bytes)
+}
+
+@test(arguments: [LzmaFormat.Alone, .Lzip])
+fn aStreamMayBeCutAtAnyPlace(_ format: LzmaFormat) throws {
+    for kind in 0..<8 {
+        let bytes = sample(kind, 700)
+        var streams = [Lzma.compress(bytes, format: format)]
+        if format == .Alone {
+            // Of a known length, with no end marker.
+            streams.append(literals(bytes, lc: 2, lp: 2, pb: 1))
+        }
+
+        for packed in streams {
+            for cut in 0...packed.count {
+                let decoder = LzmaDecoder(format: format)
+                var buffer = ByteBuffer()
+                let first = try decoder.decompress(packed[..<cut], into: &buffer)
+                let second = try decoder.decompress(packed[first.consumed...], into: &buffer)
+                expect(first.consumed + second.consumed == packed.count && second.status == .Finished, "kind \(kind) cut at \(cut)")
+                expect(buffer.bytes == bytes, "kind \(kind) cut at \(cut)")
+            }
+
+            let decoder = LzmaDecoder(format: format)
+            var buffer = ByteBuffer()
+            for byte in packed {
+                try decoder.decompress([byte], into: &buffer)
+            }
+
+            expect(decoder.isFinished && buffer.bytes == bytes, "kind \(kind) a byte at a time")
+        }
+    }
+}

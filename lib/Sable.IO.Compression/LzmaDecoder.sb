@@ -36,7 +36,6 @@ public final class LzmaDecoder: Decompressor {
     var input: InputBuffer
     var window: OutputWindow
     let lzma: LzmaState
-    let saved: LzmaState
     var stage: Stage
 
     /// How many bytes the stream is, where that is known, and how many of
@@ -68,7 +67,6 @@ public final class LzmaDecoder: Decompressor {
         input = InputBuffer(capacity: 65536)
         window = OutputWindow(history: 0, room: 65536)
         lzma = LzmaState()
-        saved = LzmaState()
         stage = .Start
         expected = -1
         crc = Crc32()
@@ -100,7 +98,6 @@ public final class LzmaDecoder: Decompressor {
         input = InputBuffer(capacity: 65536)
         window = OutputWindow(history: 0, room: 65536)
         lzma = LzmaState()
-        saved = LzmaState()
         stage = .Start
         expected = -1
         crc = Crc32()
@@ -317,20 +314,17 @@ public final class LzmaDecoder: Decompressor {
                 most = expected - lzma.position
             }
 
-            let before = window.end
             var at = input.position
-            lzma.isShort = false
             var written = try lzma.decode(&at, input.end, isLast: false, window: &window, most: most, isExact: expected >= 0 && most == expected - lzma.position, allowsEnd: expected < 0 || format == .Alone)
             if written == 0 && !lzma.sawEnd {
-                // Near the end of what is here: what can be decoded of it,
-                // or nothing where it ends within a symbol.
-                saved.copy(from: lzma)
-                written = try lzma.decode(&at, input.end, isLast: true, window: &window, most: most, isExact: expected >= 0 && most == expected - lzma.position, allowsEnd: expected < 0 || format == .Alone)
-                if lzma.isShort {
-                    lzma.copy(from: saved)
-                    window.end = before
+                // Near the end of what is here: a symbol at a time, while
+                // the next is there whole. The rest of a match of more than
+                // one byte is for the next call.
+                if !lzma.hasSymbol(at: at, input.end, window: window) {
                     return false
                 }
+
+                written = try lzma.decode(&at, input.end, isLast: true, window: &window, most: 1, isExact: most == 1 && expected == lzma.position + 1, allowsEnd: expected < 0 || format == .Alone)
             }
 
             input.position = at
@@ -366,18 +360,13 @@ public final class LzmaDecoder: Decompressor {
         }
 
         unsafe {
-            saved.copy(from: lzma)
             window.makeRoom(for: 1)
-            let before = window.end
             var at = input.position
-            lzma.isShort = false
-            let written = try lzma.decode(&at, input.end, isLast: true, window: &window, most: 1, isExact: true, allowsEnd: true)
-            if lzma.isShort {
-                lzma.copy(from: saved)
-                window.end = before
+            if !lzma.hasSymbol(at: at, input.end, window: window) {
                 return false
             }
 
+            let written = try lzma.decode(&at, input.end, isLast: true, window: &window, most: 1, isExact: true, allowsEnd: true)
             if written != 0 || !lzma.sawEnd {
                 throw .Corrupt("an LZMA stream of another length than it says")
             }

@@ -115,32 +115,6 @@ final class LzmaState {
         sawEnd = false
     }
 
-    /// Everything of another's taken, to go back to.
-    fn copy(from other: LzmaState) {
-        if probabilities.count < other.probabilities.count {
-            probabilities = Block(count: other.probabilities.count)
-        }
-
-        lc = other.lc
-        lp = other.lp
-        pb = other.pb
-        unsafe {
-            copyBytes(from: other.probabilities.address, to: probabilities.address, 2 * (lzmaLiterals + (0x300 << (lc + lp))))
-        }
-
-        state = other.state
-        rep0 = other.rep0
-        rep1 = other.rep1
-        rep2 = other.rep2
-        rep3 = other.rep3
-        range = other.range
-        code = other.code
-        position = other.position
-        remaining = other.remaining
-        sawEnd = other.sawEnd
-        isShort = other.isShort
-    }
-
     /// The range coder started from five bytes at an address: false where
     /// they are not its start.
     unsafe fn startRange(_ address: Int) -> Bool {
@@ -151,6 +125,71 @@ final class LzmaState {
         code = (load8(address &+ 1) << 24 | load8(address &+ 2) << 16 | load8(address &+ 3) << 8 | load8(address &+ 4)) unchecked as U32
         range = 0xFFFF_FFFF
         return code != range
+    }
+
+    /// Whether the next symbol ends by 'end', where fewer than
+    /// 'lzmaMaxInput' bytes are left before it: read as 'decode' reads it,
+    /// but learning nothing, so that where it does not nothing has changed.
+    /// One that 'decode' finds wrong before its end is said to.
+    unsafe fn hasSymbol(at: Int, _ end: Int, window: OutputWindow) -> Bool {
+        let p = probabilities.address
+        let to = window.end
+        let reach = to &- window.start
+        var rc = LzmaRange(range: range, code: code, at: at)
+        let posState = position & ((1 << pb) &- 1)
+        if rc.bit(p &+ 2 &* (lzmaIsMatch &+ 16 &* state &+ posState), learns: false) == 0 {
+            let previous = reach > 0 ? load8(to &- 1) : 0
+            let context = ((position & ((1 << lp) &- 1)) << lc) &+ (previous >> (8 &- lc))
+            let literals = p &+ 2 &* (lzmaLiterals &+ 0x300 &* context)
+            var symbol = 1
+            if state >= 7 {
+                if rep0 >= reach {
+                    return true
+                }
+
+                var matchByte = load8(to &- rep0 &- 1)
+                while symbol < 0x100 {
+                    let matchBit = matchByte >> 7 & 1
+                    matchByte = matchByte << 1
+                    let b = rc.bit(literals &+ 2 &* (((1 &+ matchBit) << 8) &+ symbol), learns: false)
+                    symbol = symbol << 1 | b
+                    if matchBit != b {
+                        break
+                    }
+                }
+            }
+
+            while symbol < 0x100 {
+                symbol = symbol << 1 | rc.bit(literals &+ 2 &* symbol, learns: false)
+            }
+
+            return rc.at <= end
+        }
+
+        if rc.bit(p &+ 2 &* (lzmaIsRep &+ state), learns: false) == 0 {
+            let count = rc.length(p &+ 2 &* lzmaLength, posState, learns: false)
+            let slot = rc.tree(p &+ 2 &* (lzmaSlots &+ 64 &* (count < 3 ? count : 3)), 6, learns: false)
+            if slot >= 14 {
+                _ = rc.direct((slot >> 1) &- 5)
+                _ = rc.reverse(p &+ 2 &* lzmaAlign, 4, learns: false)
+            } else if slot >= 4 {
+                let direct = (slot >> 1) &- 1
+                _ = rc.reverse(p &+ 2 &* (lzmaSpecial &+ ((2 | (slot & 1)) << direct) &- slot), direct, learns: false)
+            }
+
+            return rc.at <= end
+        }
+
+        if rc.bit(p &+ 2 &* (lzmaIsRepG0 &+ state), learns: false) == 0 {
+            if rc.bit(p &+ 2 &* (lzmaIsRep0Long &+ 16 &* state &+ posState), learns: false) == 0 {
+                return rc.at <= end
+            }
+        } else if rc.bit(p &+ 2 &* (lzmaIsRepG1 &+ state), learns: false) == 1 {
+            _ = rc.bit(p &+ 2 &* (lzmaIsRepG2 &+ state), learns: false)
+        }
+
+        _ = rc.length(p &+ 2 &* lzmaRepLength, posState, learns: false)
+        return rc.at <= end
     }
 
     /// Symbols decoded from 'at' into the window's end while there are
@@ -347,19 +386,25 @@ struct LzmaRange {
     var code: U32
     var at: Int
 
-    /// One bit by the probability at 'slot', which learns from it.
+    /// One bit by the probability at 'slot', which learns from it unless the
+    /// symbol is only looked at.
     @inline(always)
-    unsafe mutating fn bit(_ slot: Int) -> Int {
+    unsafe mutating fn bit(_ slot: Int, learns: Bool = true) -> Int {
         let probability = load16(slot) unchecked as U32
         let bound = (range >> 11) &* probability
         var result = 0
         if code < bound {
             range = bound
-            store16((probability &+ ((2048 &- probability) >> 5)) unchecked as Int, slot)
+            if learns {
+                store16((probability &+ ((2048 &- probability) >> 5)) unchecked as Int, slot)
+            }
         } else {
             range = range &- bound
             code = code &- bound
-            store16((probability &- (probability >> 5)) unchecked as Int, slot)
+            if learns {
+                store16((probability &- (probability >> 5)) unchecked as Int, slot)
+            }
+
             result = 1
         }
 
@@ -401,11 +446,11 @@ struct LzmaRange {
     /// A number of so many bits, by a tree of probabilities from 'base', the
     /// most significant first.
     @inline(always)
-    unsafe mutating fn tree(_ base: Int, _ bits: Int) -> Int {
+    unsafe mutating fn tree(_ base: Int, _ bits: Int, learns: Bool = true) -> Int {
         var m = 1
         var i = 0
         while i < bits {
-            m = m << 1 | self.bit(base &+ 2 &* m)
+            m = m << 1 | self.bit(base &+ 2 &* m, learns: learns)
             i = i &+ 1
         }
 
@@ -414,12 +459,12 @@ struct LzmaRange {
 
     /// The same, the least significant first.
     @inline(always)
-    unsafe mutating fn reverse(_ base: Int, _ bits: Int) -> Int {
+    unsafe mutating fn reverse(_ base: Int, _ bits: Int, learns: Bool = true) -> Int {
         var m = 1
         var symbol = 0
         var i = 0
         while i < bits {
-            let b = self.bit(base &+ 2 &* m)
+            let b = self.bit(base &+ 2 &* m, learns: learns)
             m = m << 1 | b
             symbol = symbol | b << i
             i = i &+ 1
@@ -430,15 +475,15 @@ struct LzmaRange {
 
     /// A length, less 2, by the coder at 'coder'.
     @inline(always)
-    unsafe mutating fn length(_ coder: Int, _ posState: Int) -> Int {
-        if self.bit(coder &+ 2 &* lzmaChoice) == 0 {
-            return self.tree(coder &+ 2 &* (lzmaLow &+ 8 &* posState), 3)
+    unsafe mutating fn length(_ coder: Int, _ posState: Int, learns: Bool = true) -> Int {
+        if self.bit(coder &+ 2 &* lzmaChoice, learns: learns) == 0 {
+            return self.tree(coder &+ 2 &* (lzmaLow &+ 8 &* posState), 3, learns: learns)
         }
 
-        if self.bit(coder &+ 2 &* lzmaChoice2) == 0 {
-            return 8 &+ self.tree(coder &+ 2 &* (lzmaMid &+ 8 &* posState), 3)
+        if self.bit(coder &+ 2 &* lzmaChoice2, learns: learns) == 0 {
+            return 8 &+ self.tree(coder &+ 2 &* (lzmaMid &+ 8 &* posState), 3, learns: learns)
         }
 
-        return 16 &+ self.tree(coder &+ 2 &* lzmaHigh, 8)
+        return 16 &+ self.tree(coder &+ 2 &* lzmaHigh, 8, learns: learns)
     }
 }

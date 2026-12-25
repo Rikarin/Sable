@@ -24,7 +24,8 @@ public enum TwoFactorMethod: Sendable {
 /// An authenticator app being set up for a user: the key to show, as text
 /// and as the `otpauth://` URI a QR code is made of, and the user with it.
 /// The second factor is on once the user gives a code of it
-/// (`UserManager.enableTwoFactor(_:code:)`).
+/// (`UserManager.enableTwoFactor(_:code:)`). Printed, it does not say the
+/// key.
 public struct AuthenticatorSetup: Sendable {
     public let user: User
 
@@ -36,10 +37,24 @@ public struct AuthenticatorSetup: Sendable {
 }
 
 /// Recovery codes just made for a user, and the user with their hashes:
-/// shown once, as only the hashes are kept.
+/// shown once, as only the hashes are kept. Printed, it says how many.
 public struct RecoveryCodes: Sendable {
     public let user: User
     public let codes: String[]
+}
+
+extension AuthenticatorSetup: Debug {
+    /// The user alone: the URI has the key as well.
+    public fn debugDescription() -> String {
+        return "AuthenticatorSetup(user: \(user.debugDescription()), secret: \(hiddenText), uri: \(hiddenText))"
+    }
+}
+
+extension RecoveryCodes: Debug {
+    /// The user, and how many codes there are.
+    public fn debugDescription() -> String {
+        return "RecoveryCodes(user: \(user.debugDescription()), codes: \(codes.count) \(hiddenText))"
+    }
 }
 
 extension UserManager {
@@ -70,7 +85,8 @@ extension UserManager {
     /// The user with the second factor on, given a code of the authenticator
     /// set up for them, and new recovery codes; a new security stamp.
     /// Throws `InvalidCode` for a code that is not right, or a user with no
-    /// authenticator, and `CodeUsed` for a code taken before.
+    /// authenticator, `CodeUsed` for a code taken before, and
+    /// `TooManyTries` as `verifyAuthenticatorCode` does.
     public fn enableTwoFactor(_ user: User, code: String) async throws(IdentityError) -> RecoveryCodes {
         guard let checked = try await verifyAuthenticatorCode(user, code) else {
             throw .InvalidCode
@@ -124,23 +140,26 @@ extension UserManager {
 
     /// The user, the recovery code used up, if it is one of theirs (in any
     /// case, its dash left out or not); none, if not. Each is compared, in
-    /// constant time.
+    /// constant time. Where the store has a newer copy of the user than the
+    /// one given, the code is used up of that.
     public fn redeemRecoveryCode(_ user: User, _ code: String) async throws(IdentityError) -> User? {
         let given = recoveryCodeHash(code).utf8Bytes()
-        var found = -1
-        for i in 0..<user.recoveryCodes.count {
-            if constantTimeEquals(user.recoveryCodes[i].utf8Bytes(), given) && found < 0 {
-                found = i
+        return try await saving(user) { current in
+            var found = -1
+            for i in 0..<current.recoveryCodes.count {
+                if constantTimeEquals(current.recoveryCodes[i].utf8Bytes(), given) && found < 0 {
+                    found = i
+                }
             }
-        }
 
-        if found < 0 {
-            return none
-        }
+            if found < 0 {
+                return none
+            }
 
-        var changed = user
-        changed.recoveryCodes.remove(at: found)
-        return try await save(changed)
+            var changed = current
+            changed.recoveryCodes.remove(at: found)
+            return changed
+        }
     }
 
     /// The user, if the code is their authenticator's now (a period either
@@ -148,30 +167,61 @@ extension UserManager {
     /// RFC 6238 §5.2 has it: throws `CodeUsed` for one of a period taken,
     /// or of one before it. The period is the user's own
     /// (`User.authenticatorTimeStep`), so every server that shares the
-    /// users' store knows it.
+    /// users' store knows it. Where the store has a newer copy of the user
+    /// than the one given, the code is checked of that.
+    ///
+    /// One that is not right counts to the user's lockout, as at signing
+    /// in, so that the six digits cannot be guessed: throws `TooManyTries`
+    /// for a user locked out, by this code or before it, whether or not it
+    /// is right.
     public fn verifyAuthenticatorCode(_ user: User, _ code: String) async throws(IdentityError) -> User? {
-        guard let secret = user.authenticatorKey else {
+        if let checked = try await takeAuthenticatorCode(user, code) {
+            return checked
+        }
+
+        if user.authenticatorKey == none {
             return none
         }
 
-        var totp: Totp? = none
-        do {
-            totp = try Totp(secret: secret)
-        } catch {
-            return none
+        if isLockedOut(try await accessFailed(user)) {
+            throw .TooManyTries
         }
 
-        guard let step = totp!.verify(compactCode(code), at: now) else {
-            return none
-        }
+        return none
+    }
 
-        if step <= user.authenticatorTimeStep {
-            throw .CodeUsed
-        }
+    // The user, the code of their authenticator taken; none, with nothing
+    // counted, if it is not right, or they are locked out.
+    fn takeAuthenticatorCode(_ user: User, _ code: String) async throws(IdentityError) -> User? {
+        let now = now
+        return try await saving(user) { (current) throws(IdentityError) in
+            if isLockedOut(current) {
+                return none
+            }
 
-        var changed = user
-        changed.authenticatorTimeStep = step
-        return try await save(changed)
+            guard let secret = current.authenticatorKey else {
+                return none
+            }
+
+            var totp: Totp? = none
+            do {
+                totp = try Totp(secret: secret)
+            } catch {
+                return none
+            }
+
+            guard let step = totp!.verify(compactCode(code), at: now) else {
+                return none
+            }
+
+            if step <= current.authenticatorTimeStep {
+                throw .CodeUsed
+            }
+
+            var changed = current
+            changed.authenticatorTimeStep = step
+            return changed
+        }
     }
 
     /// A code of six digits, for the user and the purpose, to send them:
@@ -205,7 +255,26 @@ extension UserManager {
     /// and purpose, not yet expired: compared in constant time, and taken,
     /// if so. Throws `CodeUsed` for one taken before, which the options'
     /// `singleUses` remembers.
+    ///
+    /// Each call is a try, right or wrong, and the user has a few of them
+    /// for each purpose: `IdentityOptions.maximumCodeTries` within its
+    /// `codeTryWindow`. Throws `TooManyTries` past them, whether or not the
+    /// code is right. They are counted by `singleUses`, too.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let ada = try! await users.create(userName: "ada")
+    /// for _ in 0..<users.options.maximumCodeTries {
+    ///     assert(!(try! await users.verifyOneTimeCode("not it", for: ada, purpose: "Confirm")))
+    /// }
+    /// do {
+    ///     _ = try await users.verifyOneTimeCode(users.oneTimeCode(for: ada, purpose: "Confirm"), for: ada, purpose: "Confirm")
+    /// } catch {
+    ///     assert(error == .TooManyTries)
+    /// }
+    /// ```
     public fn verifyOneTimeCode(_ code: String, for user: User, purpose: String) async throws(IdentityError) -> Bool {
+        try await takeTry(of: user, purpose)
         let now = now
         let totp = oneTimeTotp(user, purpose)
         guard let step = totp.verify(compactCode(code), at: now, window: oneTimeCodeWindow) else {
@@ -231,8 +300,8 @@ extension UserManager {
         return oneTimeCode(for: user, purpose: twoFactorPurpose(method, challenge))
     }
 
-    /// The user whose password a `RequiresTwoFactor` challenge is of, while
-    /// it is good: to send them a code. None, if it is not good. Throws
+    /// The user a `RequiresTwoFactor` challenge was given to, while it is
+    /// good: to send them a code. None, if it is not good. Throws
     /// `ChallengeUsed` for one they signed in by.
     public fn twoFactorUser(challenge: String) async throws(IdentityError) -> User? {
         let parts = challenge.split('.')
@@ -311,7 +380,7 @@ extension UserManager {
         var used = false
         do {
             passed = match method {
-                case .Authenticator => try await verifyAuthenticatorCode(user, code)
+                case .Authenticator => try await takeAuthenticatorCode(user, code)
                 case .RecoveryCode  => try await redeemRecoveryCode(user, code)
                 case .Email         => user.emailConfirmed && isOneTimeCode(code, user, twoFactorPurpose(method, challenge)) ? user : none
                 case .Phone         => user.phoneNumberConfirmed && isOneTimeCode(code, user, twoFactorPurpose(method, challenge)) ? user : none
@@ -324,9 +393,15 @@ extension UserManager {
             used = true
         }
 
+        // As after a password: others may have failed while this was checked.
+        let refused = throttled(client)
         guard let checked = passed else {
             countFailure(client)
             let result = try await failed(user)
+            if let refused = refused {
+                return refused
+            }
+
             if used && result == .Failed {
                 throw .CodeUsed
             }
@@ -334,28 +409,41 @@ extension UserManager {
             return result
         }
 
+        if let refused = refused {
+            return refused
+        }
+
         // Of two sign-ins by it at once, one takes it.
         try await takeChallenge(challenge.split('.')[1].utf8Bytes(), of: user, lifetime: options.twoFactorLifetime)
-        return try await succeeded(checked)
+        // The challenge is of the stamp.
+        return try await succeeded(checked, asksSecondFactor: false) { $0.securityStamp == user.securityStamp }
     }
 
     /// A code the user changes their phone number to the new one with:
-    /// sent to the new one by SMS.
-    public fn changePhoneNumberCode(for user: User, to phoneNumber: String) -> String {
+    /// sent to the new one by SMS. Throws `InvalidPhoneNumber` for an empty
+    /// one, or one with a control character or a line break.
+    public fn changePhoneNumberCode(for user: User, to phoneNumber: String) throws(IdentityError) -> String {
+        try checkPhoneNumber(phoneNumber)
         return oneTimeCode(for: user, purpose: "ChangePhoneNumber:" + phoneNumber)
     }
 
     /// The user of the new phone number, confirmed, given a code of
-    /// `changePhoneNumberCode(for:to:)` of it; a new security stamp.
+    /// `changePhoneNumberCode(for:to:)` of it; a new security stamp. Throws
+    /// `InvalidCode` for a code that is not right, and `TooManyTries` for
+    /// any code once the user has tried too many, of one number or several,
+    /// as `verifyOneTimeCode` does.
     ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
     /// let ada = try! await users.create(userName: "ada")
-    /// let code = users.changePhoneNumberCode(for: ada, to: "+15555550100")
+    /// let code = try! users.changePhoneNumberCode(for: ada, to: "+15555550100")
     /// let changed = try! await users.changePhoneNumber(ada, to: "+15555550100", code: code)
     /// assert(changed.phoneNumber == "+15555550100" && changed.phoneNumberConfirmed)
     /// ```
     public fn changePhoneNumber(_ user: User, to phoneNumber: String, code: String) async throws(IdentityError) -> User {
+        try checkPhoneNumber(phoneNumber)
+        // Not of the number: a code need not have been sent to be guessed.
+        try await takeTry(of: user, "ChangePhoneNumber")
         // Good once by the stamp it changes: no need to remember it.
         if !isOneTimeCode(code, user, "ChangePhoneNumber:" + phoneNumber) {
             throw .InvalidCode
@@ -368,7 +456,7 @@ extension UserManager {
         return try await save(changed)
     }
 
-    // The challenge a user who gave their password is given: their id, a
+    // The challenge a user who gave their password or passkey is given: their id, a
     // nonce, by which it is remembered once used, and a token of both, good
     // for the options' two-factor lifetime.
     fn twoFactorChallenge(_ user: User) -> String {

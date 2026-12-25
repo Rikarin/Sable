@@ -104,36 +104,47 @@ final class SampleLatest<E: Sendable, Failure: Error> {
         self.output = output
     }
 
+    // What each takes out of the state or drops from the stream it gives
+    // back, so that a value nobody else has goes once the lock is let go: its
+    // deinit may take long.
+
     fn got(_ value: E) {
-        state.withLock { $0.newest = value }
+        let _skipped = state.withLock { (state: inout SampleState<E>) in
+            let old = state.newest
+            state.newest = value
+            return old
+        }
     }
 
     fn tick() {
         let output = self.output
-        state.withLock { (state: inout SampleState<E>) in
-            if !state.ended {
-                if let value = state.newest {
-                    state.newest = none
-                    output.yield(value)
-                }
-            }
+        let _dropped = state.withLock { (state: inout SampleState<E>) -> (E?, YieldResult<E>?) in
+            return state.ended ? (none, none) : SampleLatest.give(&state, output)
         }
     }
 
     fn end(_ error: Failure?) {
         let output = self.output
-        state.withLock { (state: inout SampleState<E>) in
+        let _dropped = state.withLock { (state: inout SampleState<E>) in
             state.ended = true
-            if let value = state.newest {
-                state.newest = none
-                output.yield(value)
-            }
-
+            let dropped = SampleLatest.give(&state, output)
             if let error = error {
                 output.finish(throwing: error)
             } else {
                 output.finish()
             }
+
+            return dropped
         }
+    }
+
+    // The newest, if it has not been given, given: it, and what became of it.
+    static fn give(_ state: inout SampleState<E>, _ output: StreamContinuation<E, Failure>) -> (E?, YieldResult<E>?) {
+        guard let value = state.newest else {
+            return (none, none)
+        }
+
+        state.newest = none
+        return (value, output.yield(value))
     }
 }

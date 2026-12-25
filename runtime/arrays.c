@@ -191,6 +191,7 @@ static SableArrayInstance *array_instance(const SableTypeMetadata *element) {
     made->argument = element;
     sable_set_ref(&made->argument_ref, element);
     made->type.kind = SABLE_KIND_ARRAY;
+    made->type.flags = made->slice.flags = element->flags & SABLE_TYPE_SENDABLE;
     sable_set_ref(&made->type.name, name);
     made->type.size = (int64_t)sizeof(void *);
     made->type.alignment = (int64_t)_Alignof(void *);
@@ -260,6 +261,10 @@ static bool elements_in_frame(const SableArray *array) {
 void *sable_stack_array(void *memory, const SableMetadata *type, int64_t count) {
     SableArray *array = memory;
     memset(array, 0, sizeof *array);
+    if (__builtin_expect(tracking, 0)) {
+        memset((char *)memory + SABLE_FRAME_ELEMENTS, 0, (size_t)(count * type->element_size)); // as buffer_alloc_observed's
+    }
+
     array->header.type = type;
     array->header.strong = 1;
     array->header.flags = SABLE_STACK;
@@ -460,10 +465,17 @@ static void region_array_move_out(RegionArray *held) {
 // are made after its encloser's, and those of a block closed before it have
 // left already.
 static void region_arrays_leave(SableRegion *region, int64_t depth) {
+    bool moved = false;
     while (region->arrays != NULL && region->arrays->depth > depth) {
         RegionArray *held = region->arrays;
         region_array_move_out(held);
         region_array_forget(held);
+        moved = true;
+    }
+
+    // Before the region's memory goes.
+    if (__builtin_expect(moved && tracking, 0)) {
+        walks_passed();
     }
 }
 
@@ -488,7 +500,12 @@ static int64_t region_size(int64_t size) {
 
 // Room for 'size' bytes of elements in the region: none for none.
 static char *region_elements(SableRegion *region, int64_t size) {
-    return size == 0 ? NULL : sable_region_alloc(region, region_size(size), NULL);
+    char *elements = size == 0 ? NULL : sable_region_alloc(region, region_size(size), NULL);
+    if (__builtin_expect(tracking && elements != NULL, 0)) {
+        memset(elements, 0, (size_t)size); // as buffer_alloc_observed's
+    }
+
+    return elements;
 }
 
 // An array of the region, empty, with room for 'capacity' elements.
@@ -580,8 +597,14 @@ static char *region_array_grow(SableArray *array, int64_t old, int64_t size) {
         memcpy(grown, array->elements, (size_t)kept);
     }
 
+    char *from = array->elements;
+    array->elements = grown;
+    if (__builtin_expect(tracking, 0)) {
+        walks_passed();
+    }
+
     if (region->checking && old > 0) {
-        memset(array->elements, REGION_POISON, (size_t)old);
+        memset(from, REGION_POISON, (size_t)old);
     }
 
     return grown;
@@ -665,6 +688,13 @@ void sable_array_destroy(void *pointer) {
         }
     }
 
+    // Out of sight of a walk of the heap before they are freed.
+    char *elements = array->elements;
+    if (__builtin_expect(tracking && type->visit != NULL, 0)) {
+        array->count = 0;
+        walks_passed();
+    }
+
     // A frame's elements or a region's are not the heap's to free.
     uint32_t flags = object_flags(&array->header);
     if (__builtin_expect((flags & (SABLE_STACK | SABLE_REGION_ELEMENTS)) != 0, 0)) {
@@ -678,7 +708,7 @@ void sable_array_destroy(void *pointer) {
         }
     }
 
-    buffer_free(array->elements, array->capacity * type->element_size);
+    buffer_free(elements, array->capacity * type->element_size);
 }
 
 int64_t sable_array_count(const SableArray *array) {
@@ -713,10 +743,57 @@ static void share_copy(SableArray *copy, const SableArray *array) {
     }
 }
 
+// The same where objects are tracked and a walk of the heap may be reading
+// the elements (visit_object): the old ones are freed once it sees the new.
+__attribute__((noinline, cold)) static void array_resize_walked(SableArray *array, int64_t capacity, int64_t size) {
+    int64_t old = array->capacity * size, room = elements_size(capacity, size);
+    int64_t kept = old < room ? old : room;
+    char *from = array->elements;
+    bool ours = !elements_in_frame(array);
+    if (in_region(array) || (ours && from != NULL && buffer_class(old) != 0 && buffer_class(old) == buffer_class(room))) {
+        array->elements = resize_elements(array, old, room);
+        if (room > old) {
+            memset(array->elements + old, 0, (size_t)(room - old));
+        }
+    } else {
+        char *grown = buffer_alloc(room);
+        if (kept > 0) {
+            memcpy(grown, from, (size_t)kept);
+        }
+
+        array->elements = grown;
+        walks_passed();
+        if (ours) {
+            buffer_free(from, old);
+        }
+    }
+
+    array->capacity = capacity;
+}
+
 // The array's buffer given room for 'capacity' elements.
 static inline void array_resize(SableArray *array, int64_t capacity, int64_t size) {
+    if (__builtin_expect(tracking && array->header.type->visit != NULL, 0)) {
+        array_resize_walked(array, capacity, size);
+        return;
+    }
+
     array->elements = resize_elements(array, array->capacity * size, elements_size(capacity, size));
     array->capacity = capacity;
+}
+
+// A copy of the array's first 'kept' elements, with room for 'capacity', in
+// its place at '*slot', the other references keeping it.
+static SableArray *replace_by_copy(SableArray **slot, const SableMetadata *type, int64_t kept, int64_t capacity) {
+    SableArray *array = *slot, *copy = array_alloc(type);
+    copy->elements = buffer_alloc(elements_size(capacity, type->element_size));
+    copy->capacity = capacity;
+    elements_copy(type, copy->elements, array->elements, kept);
+    copy->count = kept;
+    share_copy(copy, array);
+    sable_release(array);
+    *slot = copy;
+    return copy;
 }
 
 // The array at '*slot', made the only reference to its buffer, so that it
@@ -727,20 +804,11 @@ static SableArray *unique(SableArray **slot, const SableMetadata *type, int64_t 
         return array;
     }
 
-    SableArray *copy = array_alloc(type);
     if (array != NULL) {
-        int64_t size = type->element_size;
-        copy->elements = buffer_alloc(elements_size(array->count + room, size));
-        copy->capacity = array->count + room;
-        elements_copy(type, copy->elements, array->elements, array->count);
-
-        copy->count = array->count;
-        share_copy(copy, array);
-        sable_release(array);
+        return replace_by_copy(slot, type, array->count, array->count + room);
     }
 
-    *slot = copy;
-    return copy;
+    return *slot = array_alloc(type);
 }
 
 // No longer marked shared, if this is the only reference to the buffer:
@@ -970,7 +1038,9 @@ void sable_array_reserve(SableArray **slot, const SableMetadata *type, int64_t m
 
 // The first 'count' elements kept and the rest destroyed, the buffer and its
 // room kept, so the array can be filled again without growing: what a
-// pooled buffer is emptied with. The array made the only reference to it.
+// pooled buffer is emptied with. The array made the only reference to it: of
+// a shared one the elements kept are copied, with room for no more, or where
+// none is kept with as much room as there was.
 void sable_array_truncate(SableArray **slot, const SableMetadata *type, int64_t count) {
     if (*slot == NULL) {
         if (count != 0) {
@@ -982,7 +1052,12 @@ void sable_array_truncate(SableArray **slot, const SableMetadata *type, int64_t 
         trap_here("array index out of range");
     }
 
-    SableArray *array = unique(slot, type, 0);
+    SableArray *array = *slot;
+    if (!uniquely_held(array)) {
+        replace_by_copy(slot, type, count, count == 0 ? array->capacity : count);
+        return;
+    }
+
     if (type->destroy_element != NULL) {
         for (int64_t i = count; i < array->count; i++) {
             element_destroy(type, array->elements + i * type->element_size);
@@ -1275,6 +1350,15 @@ SableArray *sable_array_of_slice(SableArray *buffer, int64_t start, int64_t coun
     elements_copy(type, copy->elements, buffer->elements + start * size, count);
 
     return copy;
+}
+
+static SableArray *array_of_view(const SableSlice *view, const SableMetadata *type) {
+    SableArray *buffer = view->buffer;
+    if (buffer == NULL || (view->start == 0 && view->count == buffer->count && buffer->header.type == type)) {
+        return buffer;
+    }
+
+    return sable_array_of_slice(buffer, view->start, view->count, type);
 }
 
 void *sable_slice_mutable_element(SableSlice *slice, const SableMetadata *type, int64_t index) {

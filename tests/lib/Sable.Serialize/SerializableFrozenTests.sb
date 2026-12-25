@@ -3,6 +3,7 @@ module SerializableFrozenTests
 // The frozen collections, encoded and decoded (Sable.Serialize).
 
 import Sable.Collections
+import Sable.Serialize
 import Sable.Serialize.Json
 import Sable.Testing
 
@@ -18,4 +19,113 @@ fn dictionariesAreMaps() throws {
     let frozen = FrozenDictionary([("b", 2), ("a", 1)])
     assertEqual(try Json.encode(frozen), "{\"b\":2,\"a\":1}")
     expect(try Json.decode(FrozenDictionary<String, Int>.self, from: Json.encode(frozen)) == frozen)
+}
+
+// How often two Counted were compared: the test runs on one thread, and no
+// other test makes one.
+let compared: Atomic<Int> = Atomic(0)
+
+// A number that counts what it is compared with.
+struct Counted: Hashable, Serializable {
+    let value: Int
+
+    operator == (lhs: Counted, rhs: Counted) -> Bool {
+        compared.add(1)
+        return lhs.value == rhs.value
+    }
+
+    fn hash(into hasher: inout Hasher) {
+        hasher.combine(value)
+    }
+
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        try value.encode(to: encoder)
+    }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Counted {
+        return Counted { value: try .decode(from: decoder) }
+    }
+
+    static fn describe<S: Describer>(to describer: S) {
+        Int.describe(to: describer)
+    }
+}
+
+// Numbers whose hashes under the seed 1, that of a table of trusted keys,
+// all put them into the first of 2,048 slots (#3237).
+fn numbersOfOneSlot(_ count: Int, _ slot: (U64) -> U64) -> Int[] {
+    var found: Int[] = []
+    var i = 0
+    while found.count < count {
+        var hasher = Hasher(seed: 1)
+        hasher.combine(i)
+        if slot((hasher.finalize() unchecked as U64) &* 0x9FB2_1C65_1E98_DF25) == 0 {
+            found.append(i)
+        }
+
+        i += 1
+    }
+
+    return found
+}
+
+// Compared each with all before it, a thousand are half a million
+// comparisons; keys that nobody could choose are compared about once, for
+// each table tried and each lookup.
+@test
+fn keysChosenToShareASlotAreComparedAFewTimesEach() throws {
+    for numbers in [numbersOfOneSlot(1000) { ($0 >> 32) & 2047 }, numbersOfOneSlot(1000) { $0 >> 53 }] {
+        let text = try Json.encode(numbers)
+        compared.store(0)
+        let frozen = try Json.decode(FrozenSet<Counted>.self, from: text)
+        let making = compared.load()
+        expect(making < 5000, "\(making) comparisons to make it")
+        expect(numbers.allSatisfy { frozen.contains(Counted { value: $0 }) } && frozen.count == 1000)
+        expect(compared.load() - making < 5000, "\(compared.load() - making) comparisons to look all up")
+    }
+}
+
+// The numbers of #3237: the first starts them all in one slot of the table
+// that finds repeated ones, the second in one of the table that is kept.
+// These would be twenty billion steps.
+@test(arguments: [0x9FB2_1C65_1E98_DF25, 0xE220_A839_7B1D_CDAF])
+fn chosenNumbersAreDecodedAsAnyOthers(_ multiplier: U64) throws {
+    var inverse: U64 = 1
+    for _ in 0..<6 {
+        inverse = inverse &* (2 &- multiplier &* inverse)
+    }
+
+    let numbers = (1...200_000).map { Int.truncating(U64($0) &* inverse) }
+    var given = numbers
+    given.append(contentsOf: numbers[..<10])
+    let frozen = try Json.decode(FrozenSet<Int>.self, from: Json.encode(given))
+    expect(frozen.count == numbers.count && frozen.toArray() == numbers)
+    expect(numbers.allSatisfy { frozen.contains($0) } && !frozen.contains(0))
+}
+
+// The key of a shape: told apart by eight of its bytes, by those but for a
+// fiftieth of the keys, by no eight of its bytes, or by its length.
+fn shaped(_ shape: Int, _ i: Int) -> String {
+    match shape {
+        case 0  => return "\(i)"
+        case 1  => return i % 50 == 0 ? "aaaaaaaa\(i)aaaaaaaa\(i)bbbbbbbb" : "\(i)"
+        case 2  => return "x".repeated(40) + "\(i / 7)" + "y".repeated(70) + "\(i)" + "z".repeated(80)
+        default => return "é".repeated(i % 300)
+    }
+}
+
+@test(arguments: [0, 1, 2, 3], [3, 300, 3000])
+fn aDecodedDictionaryFindsItsKeysHoweverTheyDiffer(_ shape: Int, _ count: Int) throws {
+    var model: [String: Int] = [:]
+    var text = "{"
+    for i in 0..<count {
+        model[shaped(shape, i)] = i
+        text += "\(i == 0 ? "" : ",")\"\(shaped(shape, i))\":\(i)"
+    }
+
+    let frozen = try Json.decode(FrozenDictionary<String, Int>.self, from: text + "}")
+    expect(frozen.count == model.count && frozen.keys == model.map { $0.0 })
+    for (key, value) in model {
+        expect(frozen[key] == value && frozen[key + "?"] == none)
+    }
 }

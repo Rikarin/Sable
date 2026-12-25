@@ -1,6 +1,8 @@
 module Sable.Crypto.Jose
 
+import Sable.Crypto
 import Sable.Serialize.Json
+import Sable.Text
 
 /// A JWK Set (RFC 7517 §5): the keys an issuer publishes, as its
 /// 'jwks_uri' serves them. A key of a kind the library has not is left out
@@ -22,23 +24,24 @@ public struct JsonWebKeySet: Sendable {
 
     /// The set the JSON object is: its 'keys', those the library reads.
     public static fn parse(_ json: String) throws(JoseError) -> JsonWebKeySet {
-        let value = try Base64Url.parseObject(text: json, "a JWK Set")
-        guard let list = field(value, "keys") else {
-            throw .Malformed(reason: "a JWK Set without 'keys'")
-        }
+        return try zeroing(JsonText.utf8(json)) { (text) throws(JoseError) in
+            guard let list = try JsonText.object(text, "a JWK Set", setAside: ["keys"]).1["keys"] else {
+                throw .Malformed(reason: "a JWK Set without 'keys'")
+            }
 
-        if case .Array(_) = list {
+            guard let items = JsonText.items(list) else {
+                throw .Malformed(reason: "'keys' of a JWK Set is not a list")
+            }
+
             var keys: JsonWebKey[] = []
-            for item in itemsOf(list) {
-                if let key = try? JsonWebKey(item) {
+            for item in items {
+                if let key = try? JsonWebKey(text: item) {
                     keys.append(key)
                 }
             }
 
             return JsonWebKeySet(keys)
         }
-
-        throw .Malformed(reason: "'keys' of a JWK Set is not a list")
     }
 
     /// The first key of that id.
@@ -52,8 +55,31 @@ public struct JsonWebKeySet: Sendable {
         return none
     }
 
-    /// The set as JSON, on one line.
-    public var json: String => "{\"keys\":[" + keys.map({ $0.json }).joined(separator: ",") + "]}"
+    /// The set as JSON, on one line: a secret where one of its keys is
+    /// (`JsonWebKey.json`).
+    public var json: String => zeroing(jsonBytes) { (text) in .fromUtf8Lossy(text) }
+
+    /// The set as JSON, for the caller to zero.
+    var jsonBytes: U8[] {
+        get {
+            var texts = keys.map({ $0.jsonBytes })
+            var all = secretArray(capacity: texts.reduce(11, { $0 + $1.count + 1 }))
+            all.append(utf8: "{\"keys\":[")
+            var i = 0
+            while i < texts.count {
+                if i > 0 {
+                    all.append(0x2C)
+                }
+
+                all.append(contentsOf: texts[i])
+                secureZero(&texts[i])
+                i += 1
+            }
+
+            all.append(utf8: "]}")
+            return all
+        }
+    }
 
     /// The keys that may be the one a header means: those of its 'kid' if
     /// it has one, else all.

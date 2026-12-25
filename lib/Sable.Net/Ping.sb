@@ -1,5 +1,6 @@
 module Sable.Net
 
+import Sable.Concurrency
 import Sable.IO
 import Sable.Time
 
@@ -21,9 +22,17 @@ public struct Ping {
     /// `.TimedOut` when none came, an error's status when a router said
     /// why, `.Success` when the address answered. What could not be sent
     /// at all throws, as Unreachable where the system has no route.
+    /// Cancelling the task ends the wait at once, and throws `.Cancelled`;
+    /// on Windows the system's own wait for the answer, which nothing ends
+    /// early, goes on without it until the timeout, on a thread of the
+    /// blocking pool.
     public static async fn send(to address: IpAddress, timeout: Duration = Duration.seconds(5), options: PingOptions = PingOptions()) throws(IoError) -> PingReply {
         if options.payloadSize < 0 || options.payloadSize > 65000 || options.ttl < 1 || options.ttl > 255 || timeout.totalNanoseconds <= 0 {
             throw .InvalidInput(path: "a ping's options")
+        }
+
+        if Task.isCancelled {
+            throw .Cancelled
         }
 
         var payload: U8[] = []
@@ -150,23 +159,32 @@ public struct Ping {
         let to = SocketAddress(address, port: 0)
         let milliseconds = timeout.totalNanoseconds / 1_000_000 < 1 ? 1 : timeout.totalNanoseconds / 1_000_000
         let start = Instant.now()
-        let results = await Task.blocking {
-            var parts = [0, 0, 0, 0, 0, 0, 0, 0]
-            let sent = payload.withPointer { bytes in
-                return parts.withMutablePointer { into in
-                    unsafe {
-                        return pingBySystem(to.familyNumber, to.highBits, to.lowBits, to.scopeNumber, milliseconds, options.ttl, options.dontFragment,
-                            bytes.address, payload.count, into.address)
+        // The call can be waited for alone, not ended: by a task that is no
+        // child, which this one leaves to it when it is cancelled.
+        let answer = Oneshot<Int[]>()
+        _ = Task.detached(priority: Task.currentPriority) {
+            answer.send(await Task.blocking {
+                var parts = [0, 0, 0, 0, 0, 0, 0, 0]
+                let sent = payload.withPointer { bytes in
+                    return parts.withMutablePointer { into in
+                        unsafe {
+                            return pingBySystem(to.familyNumber, to.highBits, to.lowBits, to.scopeNumber, milliseconds, options.ttl, options.dontFragment,
+                                bytes.address, payload.count, into.address)
+                        }
                     }
                 }
-            }
 
-            if !sent {
-                parts[6] = -1
-                parts[7] = Runtime.socketErrorCode()
-            }
+                if !sent {
+                    parts[6] = -1
+                    parts[7] = Runtime.socketErrorCode()
+                }
 
-            return parts
+                return parts
+            })
+        }
+
+        guard let results = await answer.receive() else {
+            throw .Cancelled
         }
 
         if results[6] == -1 {

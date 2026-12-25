@@ -144,8 +144,11 @@ extension SilInterpreter {
 
     /// The view moved back into the array: its buffer as it is when it
     /// is the whole of it, else a copy of its run, the view let go.
-    fn arrayOfSliceTakeBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[], _ depth: Int) throws(SilTrap) -> AnyValue {
-        let run = try SilInterpreter.elementsOf(operands[0])
+    fn arrayOfSliceTakeBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[], _ depth: Int) throws(SilTrap) -> AnyValue =>
+        try arrayOfTakenSlice(builtin.operands[0].type, operands[0], depth)
+
+    fn arrayOfTakenSlice(_ type: SilType, _ slice: AnyValue, _ depth: Int) throws(SilTrap) -> AnyValue {
+        let run = try SilInterpreter.elementsOf(slice)
         guard let buffer = run.buffer else {
             return none
         }
@@ -164,7 +167,7 @@ extension SilInterpreter {
             copy = made
         }
 
-        try release(builtin.operands[0].type, operands[0], depth)
+        try release(type, slice, depth)
         return SilInterpreter.boxed(copy)
     }
 
@@ -345,11 +348,14 @@ extension SilInterpreter {
             let element = (builtin.operands[1].type as! SliceType).element
             let added = SilInterpreter.range(run.buffer!.elements, run.start, run.count)
             let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
+            try ask(run.count * SilInterpreter.valueRoom)
             array.ensureCapacity(array.elements.count + run.count)
             for value in added {
                 try retain(element, value)
                 array.add(value)
             }
+
+            charge(array)
         }
 
         return none
@@ -369,11 +375,14 @@ extension SilInterpreter {
         if count > 0 {
             let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
             let element = builtin.operands[1].type
+            try ask(count * SilInterpreter.valueRoom)
             array.ensureCapacity(array.elements.count + count)
             for _ in 0..<count {
                 try retain(element, operands[1])
                 array.add(operands[1])
             }
+
+            charge(array)
         }
 
         return none
@@ -391,7 +400,10 @@ extension SilInterpreter {
         }
 
         if count > 0 {
-            (try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))).addRange(AnyValue[](repeating: none, count: count))
+            try ask(count * SilInterpreter.valueRoom)
+            let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
+            array.addRange(AnyValue[](repeating: none, count: count))
+            charge(array)
         }
 
         return none
@@ -441,6 +453,7 @@ extension SilInterpreter {
                     array.add(value)
                 }
 
+                charge(array)
                 if moved {
                     source.elements = []
                 }
@@ -462,6 +475,7 @@ extension SilInterpreter {
         }
 
         if to > from {
+            try ask((to - from) * SilInterpreter.valueRoom)
             let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
             var bytes: AnyValue[] = []
             for i in from..<to {
@@ -469,6 +483,7 @@ extension SilInterpreter {
             }
 
             array.addRange(bytes)
+            charge(array)
         }
 
         return none
@@ -478,7 +493,7 @@ extension SilInterpreter {
     fn arrayTruncateBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[], _ depth: Int) throws(SilTrap) -> AnyValue {
         let count = SilInterpreter.integer(operands[1])
         let address = SilInterpreter.reference(operands[0])
-        if try address.peek() == none {
+        guard let array = try address.peek() as? HeapArray else {
             if count == 0 {
                 return none
             }
@@ -486,9 +501,20 @@ extension SilInterpreter {
             throw SilTrap("array index out of range")
         }
 
-        let array = try unique(builtin.operands[0], address)
         if count < 0 || count > array.elements.count {
             throw SilTrap("array index out of range")
+        }
+
+        // Of a shared one the elements kept are copied; where none is, with
+        // as much room as there was.
+        if (try SilInterpreter.alive(array)).strong != 1 {
+            let room = array.capacity
+            let copy = try replaceByCopy(builtin.operands[0], address, array, count)
+            if count == 0 {
+                copy.capacity = room
+            }
+
+            return none
         }
 
         // The first of them first, as the runtime ends them.

@@ -244,9 +244,18 @@ final class Http2ServerConnection: ServerConnection {
         }
     }
 
+    /// The write lock taken, whether or not the task is cancelled: what is
+    /// written says what the connection's state says already, windows taken
+    /// and streams reset, and a handler's task may be the one that says it.
+    fn lockWrites() async {
+        if !writeLock.tryLock() {
+            await withTaskCancellationShield { try! await writeLock.lock() }
+        }
+    }
+
     /// The frames' bytes written, under the lock.
     fn write(_ bytes: U8[:]) async throws(IoError) {
-        await writeLock.lock()
+        await lockWrites()
         do {
             try await transport.write(bytes)
         } catch {
@@ -707,7 +716,7 @@ final class Http2ServerConnection: ServerConnection {
             }
         }
 
-        guard let request = Http2ServerConnection.requestFields(fields) else {
+        guard let request = Http2ServerConnection.requestFields(fields, secure: info.isSecure, anyScheme: server.options.allowsOtherSchemes) else {
             try await reset(id, .protocolError)
             return
         }
@@ -791,13 +800,16 @@ final class Http2ServerConnection: ServerConnection {
     }
 
     /// A request's pseudo-fields and fields, if they are well formed
-    /// (§8.3): none if they are not, and the stream is reset.
-    static fn requestFields(_ fields: HttpHeaders) -> Http2RequestFields? {
+    /// (§8.3): none if they are not, and the stream is reset. What the
+    /// client says of its scheme is only compared with the connection's,
+    /// whose scheme the request has.
+    static fn requestFields(_ fields: HttpHeaders, secure: Bool, anyScheme: Bool) -> Http2RequestFields? {
         var method: String? = none
         var scheme: String? = none
         var authority: String? = none
         var path: String? = none
         var named: String? = none
+        var host: String? = none
         var regular = HttpHeaders()
         var pseudoDone = false
         for field in fields {
@@ -829,6 +841,14 @@ final class Http2ServerConnection: ServerConnection {
                 return none
             }
 
+            if name == "host" {
+                if host != none {
+                    return none
+                }
+
+                host = field.value
+            }
+
             regular.add(name, field.value)
         }
 
@@ -850,6 +870,27 @@ final class Http2ServerConnection: ServerConnection {
             return none
         }
 
+        // An "https" request is taken over a secured connection alone (RFC
+        // 9110 §7.4), and "http" over one that is not.
+        let own = secure ? "https" : "http"
+        if let given = scheme {
+            if !anyScheme && !HttpHeaders.sameName(given, own) {
+                return none
+            }
+        }
+
+        // The host is named by one of the two, or by both alike (§8.3.1,
+        // RFC 9114 §4.3.1).
+        guard let entity = authority ?? host, verb == "CONNECT" && named == none ? RequestHost.isTunnel(entity) : RequestHost.isAuthority(entity) else {
+            return none
+        }
+
+        if let other = host {
+            if authority != none && !RequestHost.isSame(entity, other, scheme: scheme) {
+                return none
+            }
+        }
+
         // A path begins with '/', or is "*" of OPTIONS (§8.3.1), and is one
         // HTTP/1.1 takes: its absolute form is none here.
         let known = HttpMethod(verb)
@@ -866,8 +907,7 @@ final class Http2ServerConnection: ServerConnection {
             return none
         }
 
-        let host = authority ?? regular["host"] ?? ""
-        return Http2RequestFields(method: known, scheme: scheme ?? "https", authority: host, path: path ?? host, connectProtocol: named, headers: regular, length: length)
+        return Http2RequestFields(method: known, scheme: own, authority: entity, path: path ?? entity, connectProtocol: named, headers: regular, length: length)
     }
 
     /// The request answered on its stream, by a task of its own.
@@ -1114,7 +1154,7 @@ final class Http2ServerConnection: ServerConnection {
     /// client's largest frame. Nothing is sent on a stream reset meanwhile.
     fn sendHeaders(_ id: Int, _ fields: HttpHeaders, end: Bool) async throws(HttpError) {
         let most = state.withLock { $0.peer.maxFrameSize }
-        await writeLock.lock()
+        await lockWrites()
         if state.withLock({ $0.streams[id] == none }) {
             writeLock.unlock()
             return
@@ -1298,7 +1338,7 @@ final class Http2ServerConnection: ServerConnection {
             return all.peer.headerTableSize
         }
 
-        await writeLock.lock()
+        await lockWrites()
         encoder.setMaxTableSize(Http2Settings.leastHeaderTableSize(frame.payload) ?? tableSize)
         encoder.setMaxTableSize(tableSize)
         do {

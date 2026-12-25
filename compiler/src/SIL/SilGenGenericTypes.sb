@@ -30,24 +30,47 @@ extension SilGen {
         }
 
         var made = instanceMetadata(definition)
+        let parameters = definition.typeParameters
         var constraints: (index: Int, constraint: TypeSymbol)[] = []
-        var i = 0
-        for parameter in definition.typeParameters {
+        for (i, parameter) in parameters.enumerated() {
             for given in parameter.constraints {
                 for constraint in CompositionTypeSymbol.partsOf(given) {
-                    var plain = false
-                    if let named = constraint as? NamedTypeSymbol, named.name == "Sendable" || named.name == "PlainData", let declaringModule = named.containingSymbol as? ModuleSymbol,
-                        declaringModule.name == "Sable.Core" {
-                        plain = true
-                    }
-
-                    if !plain {
-                        constraints.append((index: i, constraint: constraint))
-                    }
+                    constraints.append((index: i, constraint: constraint))
                 }
             }
+        }
 
-            i += 1
+        // 'where T: P' of the declaration's clause; of an associated type,
+        // 'where S.Element: P', nothing is asked, so none is made.
+        for requirement in definition.conformanceRequirements {
+            guard let index = parameters.firstIndex(where: { $0 === requirement.subject }) else {
+                made = none
+                continue
+            }
+
+            for constraint in CompositionTypeSymbol.partsOf(requirement.constraint) {
+                constraints.append((index: index, constraint: constraint))
+            }
+        }
+
+        // 'where A == B' and 'where A == Int'; not one of an associated
+        // type, 'where S.Element == Int', either.
+        var same: (left: Int, right: Int)[] = []
+        var pinned: (index: Int, type: SilType)[] = []
+        for requirement in definition.sameTypeRequirements {
+            let left = parameters.firstIndex(where: { $0 === requirement.left })
+            let right = parameters.firstIndex(where: { $0 === requirement.right })
+            if let first = left, let second = right {
+                same.append((left: first, right: second))
+                continue
+            }
+
+            let known = left == none ? requirement.left : requirement.right
+            if let index = left ?? right, !SilGen.mentions(known, parameters), let lowered = lower(known) {
+                pinned.append((index: index, type: metadataType(known, lowered)))
+            } else {
+                made = none
+            }
         }
 
         var asked: (index: Int, type: SilType)[] = []
@@ -57,7 +80,7 @@ extension SilGen {
                 wanted = ExistentialTypeSymbol(protocolType)
             }
 
-            var unaskable = SilGen.mentions(wanted, definition.typeParameters)
+            var unaskable = SilGen.mentions(wanted, parameters)
             if let named = wanted as? NamedTypeSymbol, named.typeKind == .Protocol {
                 unaskable = true
             }
@@ -103,6 +126,20 @@ extension SilGen {
             let met = at.append(BuiltinInst("metadata_is_subtype", .bool, [arguments[index], at.append(MetadataInst(wanted))]))
             let next = function.addBlock()
             _ = at.append(CondBranchInst(met, next, [], refused, []))
+            at = next
+        }
+
+        for (left, right) in same {
+            let equal = at.append(BuiltinInst("metadata_equal", .bool, [arguments[left], arguments[right]]))
+            let next = function.addBlock()
+            _ = at.append(CondBranchInst(equal, next, [], refused, []))
+            at = next
+        }
+
+        for (index, wanted) in pinned {
+            let equal = at.append(BuiltinInst("metadata_equal", .bool, [arguments[index], at.append(MetadataInst(wanted))]))
+            let next = function.addBlock()
+            _ = at.append(CondBranchInst(equal, next, [], refused, []))
             at = next
         }
 

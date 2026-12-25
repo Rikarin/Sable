@@ -75,6 +75,11 @@ struct OidcCorrelation {
     var returnUrl: String
     var expires: Int
     var persistent: Bool
+
+    // What the challenge said of the sign-in to come: until when it holds
+    // (Unix milliseconds), and whether it is renewed; none where it did not.
+    var signInExpires: Int?
+    var signInRenewed: Bool?
 }
 
 /// The scheme of a sign-in at an OpenID Provider by the authorization code
@@ -136,8 +141,10 @@ public final class OpenIdConnectScheme: AuthenticationScheme {
     /// protected below the protector given (one over a key ring of the
     /// process's own unless given), by the clock's time: `Malformed` if
     /// the provider has no authorization or token endpoint, `Unsupported`
-    /// if no algorithm is left to sign its ID tokens. Its keys are fetched
-    /// over https alone unless `requiresHttps` is false.
+    /// if no algorithm is left to sign its ID tokens. Its 'jwks_uri' and
+    /// its endpoints, those there are, must be https URLs, as those of a
+    /// configuration fetched must (`Unsupported`), unless `requiresHttps` is
+    /// false: the client's secret is sent to one of them.
     public init<C: Clock>(
         _ configuration: OpenIdConfiguration, options: OpenIdConnectOptions, client: HttpClient = HttpClient(), requiresHttps: Bool = true,
         protector: DataProtector = DataProtector(purpose: "Sable.Web.Authentication"), name: String = "OpenIdConnect", clock: C
@@ -146,6 +153,7 @@ public final class OpenIdConnectScheme: AuthenticationScheme {
             throw .Malformed(reason: "'\(configuration.issuer)' has no authorization or token endpoint")
         }
 
+        try configuration.checkEndpoints(requiresHttps: requiresHttps)
         self.name = name
         self.options = options
         self.configuration = configuration
@@ -211,12 +219,14 @@ public final class OpenIdConnectScheme: AuthenticationScheme {
     /// A redirect to the provider's authorization endpoint, of a new
     /// state, nonce and PKCE challenge, kept in a cookie for the callback;
     /// the user comes back to the properties' redirect URI, or to the
-    /// request's path.
+    /// request's path. The sign-in after it is persistent, ends and is
+    /// renewed as the properties say.
     public async fn challenge(_ context: RequestContext, _ properties: AuthenticationProperties) throws -> HttpResponse {
         let state = OpenIdConnectScheme.random()
         let correlation = OidcCorrelation(
             state: state, nonce: OpenIdConnectScheme.random(), verifier: OpenIdConnectScheme.random(), returnUrl: properties.redirectUri ?? context.pathAndQuery,
-            expires: clock.now().adding(options.correlationLifetime).unixMilliseconds, persistent: properties.isPersistent)
+            expires: clock.now().adding(options.correlationLifetime).unixMilliseconds, persistent: properties.isPersistent,
+            signInExpires: properties.expiresAt?.unixMilliseconds, signInRenewed: properties.allowsRenewal ? none : false)
         context.setCookie(correlationCookie(state), try protector.protect(try Json.encode(correlation)))
         let query = QueryItem.serialize([
             QueryItem("response_type", "code"), QueryItem("client_id", options.clientId), QueryItem("redirect_uri", redirectUri(context)),
@@ -274,6 +284,11 @@ public final class OpenIdConnectScheme: AuthenticationScheme {
         do {
             read = try await validator.validate(idToken, keys: keys, clock: clock)
         } catch {
+            if keys.isCause(of: error) {
+                logUnavailableKeys(context, name, error)
+                return try ProblemDetails.of(.serviceUnavailable).response(in: context)
+            }
+
             return try refuse(context, "the ID token is not good: \(error.description())")
         }
 
@@ -293,12 +308,15 @@ public final class OpenIdConnectScheme: AuthenticationScheme {
         let identity = options.mapping.identity(from: object(claims.members), scheme: name)!
         var properties = AuthenticationProperties(redirectUri: correlation.returnUrl)
         properties.isPersistent = correlation.persistent
+        properties.expiresAt = correlation.signInExpires.map { UtcDateTime.fromUnixMilliseconds($0) }
+        properties.allowsRenewal = correlation.signInRenewed ?? true
         try await authentication.signIn(Principal(identity), context, scheme: options.signInScheme, properties: properties)
         return TypedResults.localRedirect(correlation.returnUrl)
     }
 
     /// The ID token the token endpoint gives for the code (RFC 6749 §4.1.3,
-    /// RFC 7636 §4.5); none if it gives none.
+    /// RFC 7636 §4.5); none if it gives none. The form holds the client's
+    /// secret and the code, so a redirect to another origin is not followed.
     fn exchange(_ code: String, _ verifier: String, _ redirect: String) async -> String? {
         var form = [QueryItem("grant_type", "authorization_code"), QueryItem("code", code), QueryItem("redirect_uri", redirect), QueryItem("code_verifier", verifier), QueryItem("client_id", options.clientId)]
         if let secret = options.clientSecret {
@@ -307,7 +325,13 @@ public final class OpenIdConnectScheme: AuthenticationScheme {
 
         var headers = HttpHeaders()
         headers.set("Accept", "application/json")
-        guard let response = try? await client.post(configuration.tokenEndpoint!, body: .form(form), headers: headers) else {
+        guard let url = try? client.url(configuration.tokenEndpoint!) else {
+            return none
+        }
+
+        var request = HttpRequest(.post, url, headers: headers, body: .form(form))
+        request.onlySameOriginRedirects = true
+        guard let response = try? await client.send(request) else {
             return none
         }
 

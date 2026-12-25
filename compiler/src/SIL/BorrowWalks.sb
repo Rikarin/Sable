@@ -44,6 +44,10 @@ public final class BorrowWalks: SilFunctionPass {
     }
 
     public fn run(_ function: SilFunction) {
+        run(function, BlockSwitches(function))
+    }
+
+    fn run(_ function: SilFunction, _ switches: BlockSwitches) {
         guard let silModule = function.owningModule, !function.blocks.isEmpty else {
             return
         }
@@ -74,7 +78,7 @@ public final class BorrowWalks: SilFunctionPass {
 
                 let rooted = uses.of(slot).allSatisfy({ u in
                     if let store = u as? StoreInst {
-                        return BorrowWalks.stored(store, slots, uses, function)
+                        return BorrowWalks.stored(store, slots, uses, function, switches)
                     }
 
                     return true
@@ -130,7 +134,7 @@ public final class BorrowWalks: SilFunctionPass {
 
                 if let copy = stored as? CopyValueInst {
                     // The value itself stored, within the borrows it comes from.
-                    BorrowFields.endAfter(BorrowFields.endsBeforeStore(copy.value, store, uses)!, store)
+                    BorrowFields.endAfter(BorrowFields.endsBeforeStore(copy.value, store, uses, switches)!, store)
                     holder.setOperand(0, copy.value)
                     SilEdit.remove(copy.block!, copy)
                 } else if let load = stored as? LoadInst, load.kind == .Copy {
@@ -183,7 +187,7 @@ public final class BorrowWalks: SilFunctionPass {
     /// True when the store puts a rooted value in the slot in a form this
     /// pass can stop owning: the value itself for a slot already unmanaged;
     /// else a copy, or a field's copy, used for nothing else.
-    static fn stored(_ store: StoreInst, _ slots: Set<AllocStackInst>, _ uses: Uses, _ function: SilFunction) -> Bool {
+    static fn stored(_ store: StoreInst, _ slots: Set<AllocStackInst>, _ uses: Uses, _ function: SilFunction, _ switches: BlockSwitches) -> Bool {
         let slot = store.address as! AllocStackInst
         // An empty case holds no object.
         if let empty = store.value as? EnumInst, empty.payload == none {
@@ -191,7 +195,7 @@ public final class BorrowWalks: SilFunctionPass {
         }
 
         if slot.unmanaged {
-            return BorrowWalks.rooted(store.value, slots, function)
+            return BorrowWalks.rooted(store.value, slots, function, switches)
         }
 
         // An optional of a copy, or of a field's copy, made only to be stored.
@@ -205,37 +209,30 @@ public final class BorrowWalks: SilFunctionPass {
         }
 
         if let copy = stored as? CopyValueInst {
-            return uses.of(copy).count == 1 && copy.block! === store.block! && BorrowWalks.rooted(copy.value, slots, function)
-                && BorrowFields.endsBeforeStore(copy.value, store, uses) != none
+            return uses.of(copy).count == 1 && copy.block! === store.block! && BorrowWalks.rooted(copy.value, slots, function, switches)
+                && BorrowFields.endsBeforeStore(copy.value, store, uses, switches) != none
         }
 
         if let load = stored as? LoadInst, load.kind == .Copy, let field = load.address as? RefElementAddrInst {
-            return uses.of(load).count == 1 && load.block! === store.block! && BorrowWalks.rooted(field.reference, slots, function)
+            return uses.of(load).count == 1 && load.block! === store.block! && BorrowWalks.rooted(field.reference, slots, function, switches)
         }
 
         return false
     }
 
     /// A value kept alive, for the whole call, by a chain of fields from a borrowed parameter.
-    static fn rooted(_ value: SilValue, _ slots: Set<AllocStackInst>, _ function: SilFunction) -> Bool {
+    static fn rooted(_ value: SilValue, _ slots: Set<AllocStackInst>, _ function: SilFunction, _ switches: BlockSwitches) -> Bool {
         if let argument = value as? SilArgument, argument.block === function.entry {
             let index = function.entry.arguments.firstIndex(where: { $0 === argument }) ?? -1
             return !function.type.isOwned(index) && !(argument.type is AddressType)
         }
 
-        if let payload = value as? SilArgument, payload.isGuaranteed {
-            if payload.block.arguments.count != 1 {
+        if let payload = value as? SilArgument {
+            guard let switched = switches.from(payload) else {
                 return false
             }
 
-            var switched: SilValue[] = []
-            for b in function.blocks {
-                if let s = b.terminator as? SwitchEnumInst, s.cases.contains(where: { c in c.target === payload.block }) {
-                    switched.append(s.value)
-                }
-            }
-
-            return switched.count == 1 && BorrowWalks.rooted(switched[0], slots, function)
+            return BorrowWalks.rooted(switched.value, slots, function, switches)
         }
 
         if let borrow = value as? LoadBorrowInst {
@@ -244,26 +241,26 @@ public final class BorrowWalks: SilFunctionPass {
             }
 
             if let field = borrow.address as? RefElementAddrInst {
-                return BorrowWalks.rooted(field.reference, slots, function)
+                return BorrowWalks.rooted(field.reference, slots, function, switches)
             }
 
             return false
         }
 
         if let extract = value as? StructExtractInst {
-            return BorrowWalks.rooted(extract.operands[0], slots, function)
+            return BorrowWalks.rooted(extract.operands[0], slots, function, switches)
         }
 
         if let extract = value as? TupleExtractInst {
-            return BorrowWalks.rooted(extract.operands[0], slots, function)
+            return BorrowWalks.rooted(extract.operands[0], slots, function, switches)
         }
 
         if let wrapped = value as? EnumInst, wrapped.borrowed, let payload = wrapped.payload {
-            return BorrowWalks.rooted(payload, slots, function)
+            return BorrowWalks.rooted(payload, slots, function, switches)
         }
 
         if value is UpcastInst || value is UncheckedRefCastInst {
-            return BorrowWalks.rooted((value as! SilInstruction).operands[0], slots, function)
+            return BorrowWalks.rooted((value as! SilInstruction).operands[0], slots, function, switches)
         }
 
         return false

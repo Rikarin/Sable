@@ -476,7 +476,9 @@ The entries are every method, operator, property getter and setter and
 subscript P itself declares, in declaration order, in one calling
 convention — the one unspecialised code calls them in, and a call through
 an existential too: `self` (the address of its storage, for a `mutating`
-one) unless the requirement is static, its parameters, the address a
+one) unless the requirement is static, its parameters (the caller's storage
+for an `inout` or an `out` one, the array of its arguments for a variadic
+one, and a `consuming` one handed over), the address a
 result of `Self` is written to, the address an error of an associated type
 is written to, and `Self`'s metadata last; a value of `Self` or of one of
 its associated types (`next() -> Element?`, `index(after: Index) ->
@@ -492,17 +494,22 @@ compiled once calls one on an existential it holds as other code does,
 opening the existential and passing the metadata it has (#813). Where the
 member cannot be compiled once, the entry traps, and a value of the type
 put in an existential of the protocol is an error at the type's declaration
-(S7005), which shows what in the member's body is the reason. A requirement that convention cannot pass yet (an initialiser,
-async with a value of `Self` or an associated type other than `self`, or
-`Self` inside another type than an optional or a tuple) has an empty entry,
-and a call of it through an existential is not lowered (S7000). Each witness
+(S7005), which shows what in the member's body is the reason. The entry of a
+`rethrows` requirement throws what its closures may, and a caller that gives
+it none that does takes the call to throw nothing; that of an `async get` is
+awaited as an async method's is. A requirement that convention cannot pass yet
+(an initialiser, a `rethrows` one generic over parameters of its own, a
+`consuming` value of `Self` or of a type made of it, async with a value of
+`Self` or an associated type other than `self`, or `Self` inside another type
+than an optional or a tuple) has an empty entry, and a call of it through an
+existential is not lowered (S7000). Each witness
 (`$generic$witness$T$P$i$name`) is the requirement lowered as if its body
-called itself on the conforming type, so it is met as code that knows the
-type meets it: the type's member — through its vtable for a class a
-subclass may override — a default, a builtin. That is the one function per
-requirement: the existential-convention slots, their thunks and the thunks
-bridging the two conventions of before #299 are gone, in specialised builds
-as in unspecialised ones.
+called itself on the conforming type, so it is met as code that knows the type
+meets it: the type's member — through its vtable for a class a subclass may
+override — a default, a builtin. That is the one function per requirement: the
+existential-convention slots, their thunks and the thunks bridging the two
+conventions of before #299 are gone, in specialised builds as in unspecialised
+ones.
 
 A type that conforms to several instances of a generic protocol has a table
 for each, known by the protocol's name and the instance's arguments
@@ -1088,7 +1095,11 @@ A value of a type known there cast to one only its metadata knows,
 a `GenericType` — its name, how many type arguments it takes, and a function
 that makes its metadata from theirs (compiler/src/SIL/SilGenGenericTypes.sb) as
 `Stack<T>.self` does in code compiled once, after asking whether each meets
-its constraints. The type arguments of a type are its metadata's, those of
+its constraints: the protocols by their records, `Sendable` and `PlainData` by
+a flag of the metadata, which has what a type is made of say so, and `A == B`
+by the types themselves. One of an associated type, `S.Element == Int`, no
+record says, so such a generic type makes none. The type arguments of a type
+are its metadata's, those of
 an existential of a generic protocol's instance too. An instance made so has
 its conformances from the generic type's templates, tables of witnesses
 compiled once. Where a witness cannot be (`SABLE_GENERICS_TRACE=1` says which
@@ -1216,7 +1227,8 @@ thunks — is emitted only for `@reflectable` types.
 ## 6.3 Reflection API
 
 ```sable
-// Always available, on any type. Read-only, cheap.
+// Always available, on any type. Read-only. Making one writes the value out
+// twice, each part and the whole: its cost is that of printing the value.
 let m = Mirror(of: value)
 for field in m.fields {
     print("\(field.name): \(field.typeName) = \(field.description)")
@@ -1312,9 +1324,15 @@ describers of all it boxes, and a function that registers them, which the
 build calls only where one of the units may write a value out by its
 describer (docs/05 §5.4). A type of the library that keeps an array with holes
 in it (`Deque`, `SlabPool`, the tree of `SortedDictionary` and `SortedSet`)
-has no parts to tell of: which places hold a value only its own code knows. A
-part of such a type is written as its `debugDescription()` says,
-`Holder(names: Deque(["a"]))`, or by its name where it has none (#2586). Eight
+has no parts to tell of: which places hold a value only its own code knows, so
+one is written by its name where it has no `debugDescription()` (#2586).
+
+A part of any type that is `Debug` is written as its `debugDescription()`
+says, `Login(user: "ann", password: <hidden>)`, wherever it is: a field, an
+element, a case's payload, what an `any P` or an `any Error` holds (#2191). The
+value `Reflect.describe` or `Mirror(of:)` is given is itself taken apart, which
+a `debugDescription()` may ask for of its own `self`. A `String` or a `Char` is
+written as its own says, quoted and escaped (#2192). Eight
 objects inside one another are followed, through existentials as through
 fields, and the ninth is `...`, so that a cycle through existentials ends. It
 is only the description the compiler writes for a class that counts: a tree of
@@ -1694,7 +1712,8 @@ Sable.IO.Archives   ZipArchive (random access by the central directory,
                     limits (below)
 Sable.Net           Url (WHATWG URL parsing, as browsers do: WPT's
                     urltestdata.json passes whole; resolution, setters,
-                    origin, query items), Host (domain, IPv4, IPv6,
+                    origin, query items; a path's file URL and back, by
+                    either PathStyle), Host (domain, IPv4, IPv6,
                     opaque), PercentEncoding with the standard's encode
                     sets, application/x-www-form-urlencoded (QueryItem),
                     Idna (UTS #46 toASCII/toUnicode, tables from
@@ -1720,7 +1739,10 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     TLS, prior knowledge over cleartext; streams side by
                     side, flow control) and HTTP/3 over Sable.Net.Quic (to
                     https origins, asked for or offered by Alt-Svc; QPACK
-                    with the static table alone), follows redirects, decompresses
+                    with the static table alone), follows redirects (a request
+                    with a secret in its body within its origin alone,
+                    HttpRequest.onlySameOriginRedirects; to another origin
+                    without the fields secretHeaders names), decompresses
                     gzip, deflate, Brotli and zstd, keeps cookies
                     (CookieJar) and goes through proxies (HttpProxy, the
                     environment's https_proxy and no_proxy, CONNECT
@@ -1739,7 +1761,8 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     its connection made, TLS over, it sent and its
                     answer begun; below); MultipartBody
                     (multipart/form-data and other subtypes, each part's
-                    body read as it is sent; Sable.Web's MultipartReader
+                    body read as it is sent, and again on a redirect or a
+                    retry where no part is a stream; Sable.Web's MultipartReader
                     reads it); the codecs, for a
                     server too: Http1 and Http1Reader (heads, chunked
                     bodies with trailers), Http2Frame Http2FrameReader
@@ -1771,7 +1794,8 @@ Sable.Net.Grpc      gRPC's client over HTTP/2: GrpcChannel (an address
                     timeout and GrpcRetryPolicy, GrpcRetryThrottling, the
                     load balancing), retries before the server answers
                     (`grpc-previous-rpc-attempts`, pushback); targets
-                    "dns:///host:port", "ipv4:a,b" and "ipv6:", a
+                    "dns:///host:port", "ipv4:a,b" and "ipv6:" (TLS or
+                    not said by GrpcChannelOptions.security), a
                     GrpcResolver (GrpcDnsResolver, GrpcStaticResolver) and
                     GrpcLoadBalancing (PickFirst, RoundRobin); the
                     reflection service's messages (GrpcReflection) and the
@@ -1969,7 +1993,9 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     HTTP client's connections need),
                     Mutex RwLock (each tried, and timed: glibc's
                     pthread_mutex_clocklock, elsewhere a condition the
-                    release wakes, runtime/locks.c)
+                    release wakes, runtime/locks.c; an RwLock's writer goes
+                    before readers that come after it, and the readers that
+                    wait as a write ends before the next writer)
                     Condition Semaphore Barrier (phase
                     action, participants joining and leaving)
                     CountdownLatch (add, reset) ManualResetEvent
@@ -2180,12 +2206,14 @@ Sable.Crypto.Jose   JsonWebKey and JsonWebKeySet (RFC 7517, RFC 7638
                     OpenIdConfiguration (OpenID Connect Discovery 1.0,
                     the issuer checked) and JsonWebKeySetCache (an
                     issuer's JWKS kept for its max-age, fetched again for
-                    a 'kid' it has not, at most once an interval, the last
-                    good set served while a fetch fails; over
+                    a 'kid' it has not, at most once an interval, a stale
+                    set served while a new one is fetched, for an hour at
+                    most (maximumStaleAge); over
                     Sable.Net.Http, core as this is); CoseKey,
                     CoseSign1, CoseSign, CoseMac0, CoseMac, CoseEncrypt0
                     and CoseEncrypt (RFC 9052, RFC 9053, RFC 8230: ECDSA,
-                    EdDSA, RSA, HMAC, AES-MAC, AES-GCM, AES-CCM,
+                    EdDSA, both by RFC 9864's names too, as in JWS, a key
+                    for the old name serving the new; RSA, HMAC, AES-MAC, AES-GCM, AES-CCM,
                     ChaCha20-Poly1305; recipients direct, by AES key wrap
                     or RSA-OAEP; Partial IVs)
 Sable.Crypto.X509   Certificate, CertificateVerifier (RFC 5280 paths, name
@@ -2736,6 +2764,8 @@ The multiplier, or the seed, is the one that moves the fewest keys from their
 own slots, of as many as 64 tried, so that a lookup compares one key. The
 hashes are the same in every run, which lets a table be made while compiling
 and means that its keys, though not what is looked up, must be trusted.
+One that is decoded (`Sable.Serialize`) is the exception: its keys are whoever
+sent them's, so its multipliers and seeds are made of the run's own seed.
 `FrozenDictionary(ignoringAsciiCase:)` folds ASCII's letters eight bytes at a
 time.
 A `Substring` is looked up by its own bytes. Which strategies there can be is
@@ -3435,8 +3465,11 @@ as good as `zstd --train`'s.
   MS-DOS's, as if it were. An entry is stored, or by deflate, bzip2, LZMA, xz
   or Zstandard (`ZipMethod`), read and written, or by Deflate64, read only.
 - **Tar** refuses sparse files, and a header's records of more than a
-  megabyte. What ustar has no room for is written as pax's records, or as GNU
-  tar's, as the format asks. Nothing is said of owners as files are made.
+  megabyte, as it does all that its global headers say. Those give each entry
+  after them the fields it has none of its own for (a time, a user); the rest
+  is the reader's, once (`globalAttributes`). What ustar has no room for is
+  written as pax's records, or as GNU tar's, as the format asks. Nothing is
+  said of owners as files are made.
 - **Zip encryption** is WinZip's AES (128, 192 or 256 bits), read and
   written, and PKWARE's ZipCrypto, read only (`ZipEncryption`). AES's
   authentication code is checked over all of an entry's encrypted bytes, those
@@ -4055,7 +4088,9 @@ place.
   `Null`; `processGroup` in a group (`setpgid`, `CREATE_NEW_PROCESS_GROUP`),
   which `Child.signalGroup` signals (`kill(-group)`; on Windows its job
   ended, `sable_process_signal_group`); `noWindow` with
-  `CREATE_NO_WINDOW`; `userId`, `groupId` (POSIX), `user(_:password:)`
+  `CREATE_NO_WINDOW`; `userId`, `groupId` (POSIX; a user root gives a
+  program without a group brings the one the user database has for it, and
+  one that is not there is refused, `ProcessError.NoUser`), `user(_:password:)`
   (Windows' `CreateProcessWithLogonW`, its UTF-8 and UTF-16 copies of the
   password zeroed once the system has it; POSIX throws `Unsupported`,
   starting a program as another user by privilege, not a password, and
@@ -4476,6 +4511,8 @@ a reference-counted runtime (#244):
   once as the trace takes them. The trace takes the events and the stacks
   as it samples the counters (`trace-take`), so a program that exits during
   it leaves what it gave until then written, and the trace says it exited;
+  one that is itself stopped early leaves a trace that ends as the next
+  begins, or once nothing has been taken for a minute;
   an endpoint busy answering another tool costs a sample, and is said to be
   busy, not missing. The samples of threads blocked in a wait are
   left out of the flame graph unless `--all-threads`, `sable diag heap <pid>` the objects alive by type and their bytes —
@@ -4499,13 +4536,17 @@ a reference-counted runtime (#244):
   the depth-first walk from the root the way to it, field by field. It is
   read with every allocation and free held at the set's lock, but other
   threads' stores go on: right for a program at rest, rough for a busy one.
+  A busy one is safe to look at: where objects are tracked, one is empty as
+  it enters the set, and an array's old elements are freed only once a walk
+  that may be reading them has ended, so the walk reads no memory that is
+  not the objects' (#1897).
 - **Cycles.** `Heap.watch { … }` reports what its body made that outlives it:
   by type, and each reference cycle among those objects, by Tarjan's
   algorithm over the strong references the compiler's visitors give, written
   from the object made first with the field of each step, and the reference
   back to that first object — most often a child's to its parent — suggested
   to be `weak` or `unowned`. The runtime numbers every object as it is made
-  while a watch is open (watches nest), as it already keeps the set of live
+  while a watch is open (they may overlap, and end in any order), as it already keeps the set of live
   objects for `SABLE_CHECK_LEAKS`, whose report at exit is the same analysis
   and suggests the same reference. `Heap.watch(backtraces: true)` and
   `SABLE_CHECK_LEAKS=backtraces` also say where each object of a cycle was
@@ -4785,7 +4826,8 @@ the query layer, `sable-db`, which no driver is part of.
 - **A connection string is redacted by what is harmless.**
   `ConnectionString.redacted()` shows the values of the keys it knows to say
   where, who and how, and hides every other, as a driver may name a secret
-  anything. A configuration's view, whose keys are the program's own, can
+  anything. Printing one gives that text, and only `description()` the
+  whole; an error of parsing one has no value in it. A configuration's view, whose keys are the program's own, can
   only go by a list of what looks secret (`ConfigurationPath.isSecret`, of
   the key and of the sections it is in) for them; of their values it hides
   each that may be a connection string or URL with a secret in it, by the
@@ -5377,7 +5419,10 @@ again when it is stale. A request of HTTP/1.1 that has
 a final status first is the answer, the body not sent and the connection
 not kept. Both ends of a TLS connection export keying material
 (`exportKeyingMaterial`: RFC 8446 §7.5, RFC 5705 for TLS 1.2), the same
-bytes as OpenSSL's; `Dns.hostName(of:)` is reverse DNS.
+bytes as OpenSSL's; `Dns.hostName(of:)` is reverse DNS. An end of TLS 1.3
+renews its key by itself once it has sealed `maxRecordsPerKey` records
+(2^24, within the 2^24.5 RFC 8446 §5.5 lets AES-GCM), and when the program
+calls `updateKeys`, which may ask the other end to renew its own.
 
 What #604 asked for that is not here, and why:
 
@@ -5435,8 +5480,8 @@ primary handler and `handlerLifetime`), and made cheaply where needed
   `BearerTokenHandler` (an `AccessTokenSource`; asked again with the token
   a 401 refused, and the request sent once more where its body can be;
   `RefreshingTokenSource` keeps a token until a little before it expires,
-  and `clientCredentials` fetches one by OAuth's client credentials
-  grant), `BasicAuthHandler`, `HttpLoggingHandler` (`addLogging`: the
+  with one fetch at a time for all who wait, and `clientCredentials`
+  fetches one by OAuth's client credentials grant), `BasicAuthHandler`, `HttpLoggingHandler` (`addLogging`: the
   server's `HttpLoggingOptions`, so fields not listed and credentials are
   "[Redacted]", no query), `TracingHandler` (`traceparent` of
   `Tracing.currentContext`), `HeaderPropagationHandler` (the fields
@@ -5455,8 +5500,8 @@ primary handler and `handlerLifetime`), and made cheaply where needed
   registers the container's factory and a keyed `HttpClient`, the body
   applied first and then the configuration's `HttpClients:<name>`
   (`BaseAddress`, `Timeout`, `HandlerLifetime` — "100s", "none" —,
-  `MaxResponseContentBufferSize`, `DefaultHeaders:<field>`; a value that
-  is not one stops the factory being made); `addTypedClient(T.self,
+  `MaxResponseContentBufferSize`, `DefaultHeaders:<field>`,
+  `SecretHeaders:<n>`; a value that is not one stops the factory being made); `addTypedClient(T.self,
   named:) { client, scope in … }` a typed client; `addHttpClientFactory(clock:)`
   its clock.
 - **Tests.** `FakeHttpHandler` as the primary handler, matching requests
@@ -5557,7 +5602,7 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   for one; what the handler leaves unread is read past before the next
   request. A response of no known length is chunked (with its body's
   trailers), or ends the connection for HTTP/1.0. Heads past their limits
-  are 431; `Host` missing or doubled, a `Transfer-Encoding` beside a
+  are 431; `Host` missing, doubled or no host, a `Transfer-Encoding` beside a
   `Content-Length`, a target of no form RFC 9112 has, a folded field or a
   byte of no field are 400; a coding other than chunked 501; another
   `Expect` 417. An upgrade (`request.upgrade`) hands the connection to
@@ -5584,6 +5629,21 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   are no body of a size, so neither the body's limit nor its rate applies.
   A body of no known length is sent a DATA frame as each read comes, and
   END_STREAM after it; one of a length, its last chunk with END_STREAM.
+- **Hosts.** A request's `authority` is one host, with a port or without
+  (RFC 3986 §3.2.2: no user, no zone, nothing of a path), over any
+  version: `Host`, `:authority`, or an absolute target's own, before what
+  `Host` says (RFC 9112 §3.2.2; `headers["Host"]` is then it too). A
+  request of none, of two, of `:authority` and `host` that differ or of
+  what is no host is 400 over HTTP/1.1, and its stream reset over HTTP/2
+  and HTTP/3. It is empty only where an HTTP/1.1 `Host` is, or HTTP/1.0
+  has none. A CONNECT names a port. Which hosts are the application's is
+  `HostFilteringMiddleware`'s to say.
+- **Schemes.** A request's `scheme` is its connection's, "https" over TLS
+  and QUIC, else "http". One whose `:scheme` says another is malformed, and
+  its stream reset, unless `HttpServerOptions.allowsOtherSchemes`, for a
+  proxy that ends TLS and passes its client's on: `scheme` is then still
+  the connection's, until `ForwardedHeadersMiddleware` reads what a known
+  proxy says.
 - **Paths.** A request's `path` has no dot segments, over any version:
   "." and ".." are removed as RFC 3986 §5.2.4 says, written plainly or as
   "%2E", before the request is routed, as ASP.NET Core's servers do; a
@@ -5639,8 +5699,11 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   sendfile on Linux and macOS, the bytes read and written where the system
   has none (Windows, WASI) and over TLS, HTTP/2 and HTTP/3. An endpoint of a
   descriptor (`ServerEndpoint(descriptor:)`, `systemdSockets()` from
-  `LISTEN_FDS`) adopts a listening socket systemd opened
-  (`TcpListener.adopting`); Windows and WASI hand none down so.
+  `LISTEN_FDS`, or those of a name from `LISTEN_FDNAMES`) adopts a listening
+  socket systemd opened, TCP's or a Unix one (`TcpListener.adopting`,
+  `UnixListener.adopting`; `UdpSocket` and `UnixDatagramSocket` have the same
+  for a service's own). Each leaves a socket of another kind open; Windows
+  and WASI hand none down so.
 - **Conformance.** h2spec and HTTP/1.1 suites are programs of their own that
   are not run here; the tests send their cases frame by frame and byte by
   byte. `benchmarks/library/web-server` is TechEmpower's plaintext and JSON
@@ -5688,7 +5751,11 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   application's (`ControllerOptions.filters`), the controller's, the
   action's (`@filter`) — have the stages of MVC's authorization, action,
   result and exception filters; `@authorize("policy")` names
-  `AuthorizationPolicies` (403), `@allowAnonymous` skips them. The generator
+  `AuthorizationPolicies` (403), `@allowAnonymous` skips them. The versions
+  of one route and method are one endpoint, which middleware sees before the
+  version is chosen: they say the same of it (`ControllerAction.metadata`,
+  its name), or `mapActions` refuses them (`ControllerError`), while policies
+  and `@allowAnonymous` are each version's own. The generator
   reads string literals alone: a constant or an interpolation, an `@authorize`
   that names nothing, an attribute where it says nothing, are errors, never
   left out.
@@ -5727,8 +5794,11 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   `@protobuf(file: "greeter.proto", server: true)` generates, each method at
   "/package.Service/Method", over HTTP/2: a unary method returns its
   response, a stream's reads `GrpcRequests` and writes to a
-  `GrpcResponseWriter`. A `GrpcStatus` thrown is the call's status (any
-  other error is `unknown`); the deadline the client sends, or the client
+  `GrpcResponseWriter`. A `GrpcStatus` thrown is the call's status,
+  its message the client's to read; any other error is `unknown`, of which
+  the client is told no more unless `GrpcServiceOptions.detailedErrors`, and
+  is logged under "Sable.Web.Grpc" with the call's trace, and noted by its
+  span; the deadline the client sends, or the client
   going away, cancels the method's task. A method that runs on after that
   can still use its `GrpcContext`, which is its own: its `request`, the
   route and rates in it, the metadata and the services are there, but what
@@ -5761,21 +5831,21 @@ on another (`HttpServerRequest.replacing`, `context.request`).
 
 | Middleware | ASP.NET Core | Secure defaults |
 |---|---|---|
-| `HostFilteringMiddleware` | `UseHostFiltering` | no host until named; no empty `Host`; the refusal says nothing |
-| `ForwardedHeadersMiddleware` | `UseForwardedHeaders` | `X-Forwarded-For`/`-Proto` believed from loopback alone, one proxy deep; `X-Forwarded-Host` off until hosts are named |
+| `HostFilteringMiddleware` | `UseHostFiltering` | no host until named; no empty `Host`, nor one that is no host with a port or without, whatever is named; the refusal says nothing |
+| `ForwardedHeadersMiddleware` | `UseForwardedHeaders` | `X-Forwarded-For`/`-Proto` believed from loopback alone, one proxy deep; `X-Forwarded-Host` off until hosts are named; a scheme or host that is not valid passed over alone, the same proxy's address taken |
 | `HttpsRedirectionMiddleware`, `HstsMiddleware` | `UseHttpsRedirection`, `UseHsts` | 307 (keeps method and body, not remembered); HSTS 30 days, over HTTPS only, not subdomains, not preloaded, never for loopback |
 | `CorsMiddleware` (`CorsPolicy`) | `UseCors` | no origin, simple methods and fields only (`Content-Type` is named to be allowed), no credentials; any origin with credentials refused (`CorsError`); `Vary: Origin` |
-| `StaticFileMiddleware` | `UseStaticFiles`, `UseDefaultFiles`, `UseDirectoryBrowser` | unknown media types, hidden names (".env", ".git") and paths out of the root are not served; no directory listing; `ETag`, `Last-Modified`, 304/412, one byte range (206/416), `.br`/`.gz` beside a file; a file on disk read as it is sent (`FileSystem.openFile`), and not opened where none of it is |
+| `StaticFileMiddleware` | `UseStaticFiles`, `UseDefaultFiles`, `UseDirectoryBrowser` | unknown media types, hidden names (".env", ".git"), Windows' short names ("PRIVAT~1") and paths out of the root are not served; no directory listing; `ETag`, `Last-Modified`, 304/412, one byte range (206/416), `.br`/`.gz` beside a file; a file on disk read as it is sent (`FileSystem.openFile`), and not opened where none of it is |
 | `StaticAssets` | `MapStaticAssets` | content fingerprints (SHA-256, ten base-36 digits); fingerprinted URLs `immutable` for a year, plain ones `no-cache`; Brotli and gzip made once |
 | `ResponseCompressionMiddleware` | `UseResponseCompression` | br, zstd, gzip; not over HTTPS (BREACH) until enabled; text types only; only bodies of known length, 256 B to 8 MB; a strong `ETag` made weak |
 | `RequestDecompressionMiddleware` | `UseRequestDecompression` | held to the request's limit (else 30 MB) and to 100 times its coded length (413); unknown codings 415 |
-| `RateLimitingMiddleware` (`RateLimiterOptions`, `RateLimitPartition`) | `UseRateLimiter` | 429 with `Retry-After`; a policy named but not there refuses (503) rather than runs unlimited; a lease held while the request is answered |
+| `RateLimitingMiddleware` (`RateLimiterOptions`, `RateLimitPartition`) | `UseRateLimiter` | 429 with `Retry-After`; a policy named but not there refuses (503) rather than runs unlimited; a client's address is its /64 where it is IPv6; a lease held while the request is answered |
 | `RequestTimeoutMiddleware` | `UseRequestTimeouts` | none by default; 504, the handler's task and `context.cancellation` cancelled |
-| `OutputCacheMiddleware` | `UseOutputCache` | only what asks; GET/HEAD and 200 only; never with `Authorization`, a cookie or a principal, nor a response that sets one, is `private`/`no-store`, or has a `Vary` the policy does not vary by, whether the endpoint or a middleware inside set the field; what a middleware outside sets is not kept; tags evicted together, and forgotten with their entries |
+| `OutputCacheMiddleware` | `UseOutputCache` | only what asks; GET/HEAD and 200 only; never with `Authorization`, a cookie or a principal, nor a response that sets one, is `private`/`no-store`, or has a `Vary` the policy does not vary by, whether the endpoint or a middleware inside set the field; what a middleware outside sets is not kept; tags evicted together, and forgotten with their entries; 100 MB in all (`maximumSize`), the oldest going for the new |
 | `HttpLoggingMiddleware` | `UseHttpLogging` | fields not listed logged as "[Redacted]", `Authorization`, `Cookie`, `Set-Cookie` always; no query, no bodies |
 | `HeaderPropagationMiddleware` | `UseHeaderPropagation` | only the fields named go on to the clients a request calls (`HeaderPropagationHandler`) |
 | `ExceptionHandlerMiddleware`, `DeveloperExceptionPageMiddleware`, `StatusCodePagesMiddleware` | `UseExceptionHandler`, `UseDeveloperExceptionPage`, `UseStatusCodePages` | a 500 that says nothing of the error; the developer page (development only) hides `Authorization` and `Cookie`; empty errors get a problem's details |
-| `AntiforgeryMiddleware` (`Antiforgery`) | `UseAntiforgery` | form posts (and `text/plain`, which a cross-site form can send) need the page's token: an `HttpOnly`, `SameSite=Strict` cookie's random token protected by a `DataProtector`, compared in constant time |
+| `AntiforgeryMiddleware` (`Antiforgery`) | `UseAntiforgery` | form posts (and `text/plain`, which a cross-site form can send) need the page's token: an `HttpOnly`, `SameSite=Strict` cookie's random token protected by a `DataProtector` with whose page it is, compared in constant time; another user's token, or one of before the sign-in, is refused |
 | `SessionMiddleware` (`Session`) | `UseSession` | `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS; 20 idle minutes; an unknown identifier never taken up; `renew()` on sign-in; no cookie until something is set; any `DistributedCache` as the store |
 | `mapHealthChecks` (Sable.Hosting's `HealthChecks` and `ClosureHealthCheck`, `DistributedCacheHealthCheck`) | `MapHealthChecks` | text of the status by default (the JSON report, `detailed`, says more than a stranger should know); 503 when unhealthy; `no-store`; each check within its timeout |
 
@@ -5808,7 +5878,8 @@ and `JsonWebKeySetCache`, and Sable.Crypto.DataProtection's `DataProtector`.
   configuration, the keys fetched again when a token names one the set has
   not, at most once each refetch interval), `CookieScheme` (the principal
   in a cookie protected by a `DataProtector` of the scheme's purpose, its
-  lifetime protected with it, sliding), `CertificateScheme` (the client
+  lifetime protected with it, sliding by the span it was issued for unless
+  the sign-in says it is not renewed), `CertificateScheme` (the client
   certificate the server's TLS verified, `ConnectionInfo.clientCertificates`)
   and `OpenIdConnectScheme` (the authorization code flow with PKCE, the state
   and the nonce, signing in by a cookie scheme). Each takes a `Clock` of UTC
@@ -5833,15 +5904,17 @@ The security review the issue asks for, each point a test of
 | Concern | What is done |
 |---|---|
 | Algorithm confusion | A bearer scheme or an OpenID Connect scheme allows the algorithms named and no other, never "none" (a validator allowing it is a programming error), and the provider's asymmetric ones where none is named, never its HMACs; a key is used only by the algorithm of its type, so an RSA or EC public key is never taken as an HMAC secret, even where HS256 is allowed too. |
+| Audience | A token that names whom it is for (`aud`) is refused by a validator without `audiences`, unless `JwtValidator.acceptsAnyAudience` says that any will do; `JwtBearerScheme.discover` asks for the audience it is given, `OpenIdConnectScheme` for its client. |
 | Clock skew | A token's `exp`, `nbf` and `iat` are held to the scheme's clock, a minute of skew allowed (`JwtValidator.clockSkew`); a cookie's and a correlation's lifetimes are protected with them and read by the scheme's clock, with no skew. |
-| Keys | The JWK Set is fetched over https unless told, kept as its `Cache-Control` says (a day at most), fetched again for a key id it has not at most once each five minutes, so a flood of made-up key ids cannot hammer the issuer. A fetch that failed is tried again after ten seconds, the last set that came in use meanwhile. A fetch is no one request's: one given up while it waits ends its own wait, not the fetch. |
+| Keys | The JWK Set is fetched over https unless told, kept as its `Cache-Control` says (a day at most), fetched again for a key id it has not at most once each five minutes, so a flood of made-up key ids cannot hammer the issuer. A set past its age is used for an hour more at most (`maximumStaleAge`) while a new one is fetched, so an issuer that is slow stalls no request, and a key it withdrew is not taken for longer. A fetch that failed is tried again after ten seconds. A fetch is no one request's: one given up while it waits ends its own wait, not the fetch. |
+| The provider's URLs | Its JWK Set's and its endpoints' must be https ones unless told, of a configuration parsed as of one fetched: the code and the client's secret are sent to one of them, which has no redirect to another origin followed. |
 | Tokens elsewhere | A bearer token is read from `Authorization` alone, never from the query; a client certificate from the connection alone, never from a field a proxy could set. |
 | Tampered cookies | A sign-in cookie is AES-256-GCM under a key of the scheme's purposes (`DataProtector`): a changed byte, or a cookie of another scheme or application, is refused. |
 | Cookie flags | `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS, of the browser's session unless persistent; a sign-in cookie over 4096 bytes is refused at sign-in rather than dropped by the browser; the correlation cookie of OpenID Connect is `HttpOnly`, `SameSite=Lax`, of the callback path and of 15 minutes. |
-| CSRF | `SameSite=Lax` keeps the sign-in cookie from a cross-site POST, and `AntiforgeryMiddleware` still refuses an unsafe form request without the page's token, and any unsafe request of an endpoint that `requireAntiforgery()`; OpenID Connect's state is 32 random bytes kept in the correlation cookie and compared in constant time, so a callback started in another browser (login CSRF) is refused, and the cookie is removed whatever the outcome, so a callback is answered once. |
+| CSRF | `SameSite=Lax` keeps the sign-in cookie from a cross-site POST, and `AntiforgeryMiddleware` still refuses an unsafe form request without the page's token, which is the signed-in user's own, and any unsafe request of an endpoint that `requireAntiforgery()`; OpenID Connect's state is 32 random bytes kept in the correlation cookie and compared in constant time, so a callback started in another browser (login CSRF) is refused, and the cookie is removed whatever the outcome, so a callback is answered once. |
 | Replay and injection | The ID token's nonce must be the one sent; the code is exchanged with the PKCE verifier (S256); an ID token of several audiences must name the client as `azp`. |
 | Open redirects | A challenge's return URL is the request's own path; after a sign-in, only a path of this site is followed (`TypedResults.isLocalUrl`: a single leading `/`, no `\`, no control character), else `/`. |
-| What is said | A challenge says `invalid_token` and why the token was refused, nothing of the keys; a 403 says nothing of the policy. A policy named and not in the options is answered 500, never let through. |
+| What is said | A challenge says `invalid_token` and why the token was refused, nothing of the keys. While the issuer's keys cannot be fetched and none came before, a token is not called bad: a challenge, and an OpenID Connect callback, is 503 with nothing of why, which is logged under "Sable.Web.Authentication". A 403 says nothing of the policy. A policy named and not in the options is answered 500, never let through. |
 
 Not here: token acquisition as a client beyond the code flow's one token
 request (#280; refresh tokens, `private_key_jwt`, `client_secret_basic`),
@@ -5927,7 +6000,9 @@ gives is secret), each one's values over those before; `build` loads them
 into a `Configuration`.
 
 - **Keys.** Text by a path of parts parted by ':', compared without regard
-  to case (`ConfigurationPath`). A file's tables and arrays are flattened
+  to case (`ConfigurationPath`), its empty parts left out wherever a key is
+  taken ("Pin::Code" is "Pin:Code"), so that a section's path always leads
+  to it; .NET keeps them. A file's tables and arrays are flattened
   into paths, an array's elements keyed by position, so a later provider
   overrides an array element by element, as .NET's does. Every value is
   text; an empty table or array is "", which binds as an empty one.
@@ -5941,7 +6016,8 @@ into a `Configuration`.
   provider — a cloud secret store — is a conformance of its own.
 - **Binding.** `ConfigurationSection.bind` is `T.decode` from a
   `ConfigurationDecoder`: a field is a key however cased, a number or a Bool
-  is parsed from text, and an error names the key. A field with no key
+  is parsed from text, and an error names the key, and shows the value where
+  the view does ("Seeing it"). A field with no key
   keeps its initial value where it is `@serialize(defaulted)`, as for any
   format. No reflection.
 - **Versions.** The values are an immutable tree, replaced as a whole when
@@ -5963,7 +6039,9 @@ into a `Configuration`.
   provider it came from; a key that looks secret or is in a section that
   does, a value that may hold a secret whatever its key (a connection string
   with a password, a URL with a user), or a provider's that are all secrets,
-  shows "[redacted]".
+  shows "[redacted]". The errors of binding go by the same rule
+  (`ConfigurationNode.isHidden`), as they end in logs; what a type's own
+  `decode` says of such a value is kept only without it.
 
 ### Cryptography
 
@@ -6132,8 +6210,8 @@ table is indexed by a secret anywhere.
 - **What a JWE asks for** (`JsonWebEncryption`) is held to a limit before it
   is done, since whoever sends it need not know the key (RFC 8725 §3.6):
   PBES2's `p2c` is a whole number from 1000 to 1,000,000
-  (`JweAlgorithm.maximumIterations`), and that of all recipients the key may
-  be for 4,000,000 together; an `epk` that is a private key is not read; an
+  (`JweAlgorithm.maximumIterations`), and that of all recipients, each as many
+  times as there are secret keys to try for it, 4,000,000 together; an `epk` that is a private key is not read; an
   RSA key is of 2048 to 16384 bits, whoever gives it; and content compressed
   (`zip`) is decompressed only once its tag is right, to 16 MiB at most
   (`JsonWebEncryption.maximumDecompressedByteCount`).
@@ -6240,7 +6318,9 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   comparisons of names.
 - **Asked of every certificate:** its time, in whole seconds (the caller's
   clock: `at:`), no critical extension that is not known, a key and a
-  signature the library has (RSA of 2048 bits or more, SHA-2). Of one that
+  signature the library has (RSA of 2048 bits or more, SHA-2; RSASSA-PSS with
+  its hashes written, its salt as written or of 20 bytes, and no trailer field
+  or 1, RFC 4055). Of one that
   issued another: basic constraints, the path's length, the key's usage, the
   purpose, where it says one, and the names it permits and excludes, of
   domains, addresses, mailboxes, URIs and directories; a name of another kind
@@ -6254,7 +6334,10 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   what RFC 5280 asks of who issues certificates, and `.WebPki` for the
   CA/Browser Forum's. The public suffix list is in none of them.
 - **Hosts** are matched by RFC 9525: alternative names alone, "*." for one
-  label before two or more. A name is ASCII: Sable.Net's `Idna` makes one.
+  label before two or more. An underscore in a host (`my_service`) is a
+  character like any other, as OpenSSL, Go and rustls take it; under an
+  issuer whose names are constrained, a name with one is refused. A name is
+  ASCII: Sable.Net's `Idna` makes one.
   Sable.Net is not imported, so that what makes connections can use this.
 - **Revocation** is by the lists (`revocationLists`) and OCSP's responses
   (`ocspResponses`) a verifier is given; one that covers a certificate of
@@ -6269,7 +6352,9 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   of its own because Sable.Net.Http imports this one): the responders a
   certificate names, then its lists, through the `HttpClient` that is given,
   once the path is known to be trusted; `verify` also fetches issuers that
-  are missing (AIA), which are trusted no more than what a peer sends. What
+  are missing (AIA), which are trusted no more than what a peer sends: of a
+  bundle, all that issued the certificate and those that issued these, up to
+  sixteen, as an authority that is cross-signed has several. What
   is done where nobody answers is an argument with no default
   (`UnknownRevocation.Refuse` or `.Accept`): both are wrong for someone, and
   neither should be so unseen. That a certificate is revoked is an error
@@ -6281,7 +6366,11 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   the address itself, is refused) unless `allowsPrivateAddresses` is set. A
   nonce is sent, and an answer with another refused; one without is taken
   unless `requiresNonce` is set, as most public responders sign answers
-  beforehand. Lists of some reasons alone, lists of another issuer's and
+  beforehand. Of what the verifier's own responses and lists answer for (a
+  stapled response, kept evidence), nobody is asked: one of them that holds
+  shows that a certificate is good, but for a response where `requiresNonce`
+  is set, and one that has it revoked comes before all. Lists of some reasons
+  alone, lists of another issuer's and
   delta lists do not show that a certificate is good. Nothing is cached: the
   evidence a check returns is what to keep. LDAP is not asked, nor is OCSP
   sent by GET.
@@ -6306,7 +6395,12 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   of roots. Both libraries are loaded when
   asked for (runtime/trust.c), so no program links with them. Elsewhere, and in
   the interpreter, the distribution's bundle is read. SSL_CERT_FILE and
-  SSL_CERT_DIR, where they are set, are read instead on every system.
+  SSL_CERT_DIR, where they are set, are read instead on every system. A
+  certificate of a bundle that cannot be read, its Base64 or its DER, is left
+  out and the rest taken. Where that leaves none, or the file cannot be read,
+  the store says why (`TrustStore.whyEmpty`), and so does what a verifier
+  then throws (`CertificateError.NoRoots`, in a TLS client's error);
+  `TrustStore.parse(contentsOf:)` throws it for a file of one's own.
 - **The system's other stores** (`TrustStore.system(_:)`, read, never
   changed): Personal, Intermediate, Root and Distrusted are Windows' MY, CA,
   ROOT and Disallowed, and on macOS the keychains' identities, every
@@ -6370,7 +6464,12 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   group of 1024 bits. A locked collection is unlocked by the desktop's own
   prompt, whose answer is waited for as long as `unlockTimeout` says and
   believed from the service alone; after that the prompt is dismissed and
-  the call throws, not falling back to a store that forgets. The tests have
+  the call throws, not falling back to a store that forgets. So does one to
+  a service that is slow, does not start or refuses: only where there is no
+  bus, or the bus knows no such service (`ServiceUnknown`), is the kernel's
+  keyring the store. Where several collections have an item of the service and
+  account, `load` takes the default's, which is where `save` puts it. The
+  tests have
   a bus and a service of their own (`SecretServiceTests`).
 - **Keys held in hardware** (the Secure Enclave, a TPM through CNG,
   PKCS #11) are not had. A `PrivateKey` is its numbers, which such keys
@@ -6396,20 +6495,42 @@ purposes over the same `KeyRing`.
   days) of its expiration, active from that expiration, so that every
   process has read it before it protects anything. A key lives 90 days; it
   unprotects for as long as it is in the ring and not revoked. Revocations
-  (`revoke`, `revokeAll(createdBefore:)`) are documents too. The ring reads
-  its repository again after `refreshInterval` (a day) and whenever a
+  (`revoke`, `revokeAll(createdBefore:)`) are documents too; a key names
+  those of all it was made after whose instant is ahead of its maker's clock,
+  which do not revoke it. The ring reads
+  its repository again after `refreshInterval` (a day) and when a
   payload names a key it does not have. Its time is a `Clock`'s, a
   `TestClock` in tests.
+- **What a ring asks again.** Anyone who sends a payload names its key, so
+  unknown ids have the repository read once in a `retryInterval` (5 seconds)
+  at the most, and are `.KeyNotFound` meanwhile; the first is read for at
+  once. A key whose document is as it was is not decrypted again. What fails
+  is tried again after a `retryInterval` too: a read of the repository, a
+  successor that could not be stored, a key whose encryptor failed with
+  another error than `.AuthenticationFailed` (one that is no encryptor's waits
+  for `refreshInterval`). Until then the ring goes on with the keys and
+  revocations it has: the default key protects though its successor is not
+  stored, and what it has unprotects though the repository is away. It sees no
+  revocations meanwhile, so it stops `maximumStaleness` (three days) after its
+  last whole read, and throws `.KeyStorage`, as does a ring that never read
+  its repository or has no active key. Every failure is said to
+  `KeyRingOptions.onFailure`, a closure for the program's log.
 - **Storage** is a `KeyRepository` of named documents (JSON):
-  `DirectoryKeyRepository` writes each to a file of its own under another
-  name and renames it, on disk or in an `InMemoryFileSystem`; on Unix the
+  `DirectoryKeyRepository` puts each in a file of its own by
+  `FileSystem.replaceBytes`, on disk or in an `InMemoryFileSystem`: whole, and
+  on disk synced before it has its name, so that a power failure leaves no
+  empty key or revocation. On Unix the
   files are the program's user's alone (0600), and so is a directory it makes
   (0700). Other stores —
   a database, a vault — are the program's to write; the library has none.
+  A document named or marked as a key's or a revocation's that is damaged is
+  said to `KeyRingOptions.onFailure`; a damaged revocation still revokes the
+  key it is named for.
 - **At rest** a key is stored as it is unless the options give a
   `KeyEncryptor`: `SecretKeyEncryptor` (AES-GCM under a key kept elsewhere)
   or `PasswordKeyEncryptor` (under a key Argon2id derives from a password,
-  its parameters stored). The key's id is the associated data. Old
+  its parameters stored, and read back up to 1 GiB or the encryptor's own
+  memory). The key's id is the associated data. Old
   encryptors go in `keyDecryptors`; a key none decrypts is never a default.
 - `Sable.Web`'s `Antiforgery` protects its request tokens with one.
 
@@ -7007,7 +7128,10 @@ never reads what it was moved from (#3131):
 - An I/O reactor — kqueue, epoll, an I/O completion port, or poll() for
   WASI preview 2's sockets — which the
   parked worker waits in until the earliest timer: a task waiting for a
-  socket, a child's pipe, its end or a signal suspends, and no worker blocks. Work that must block runs on a
+  socket, a child's pipe, its end or a signal suspends, and no worker blocks.
+  While none is parked, every thread that runs tasks (the main thread, with no
+  pool) looks at it after every 64 of them, or as many `Task.yield()`s that
+  found nothing else to run. Work that must block runs on a
   blocking pool (`Task.blocking`); so do the runtime's own jobs, a file's
   read or write for `AsyncFileHandle`, whose task waits for an event the
   job sets once it is done, as for a socket (runtime/io.c; no system has a
@@ -7050,6 +7174,9 @@ never reads what it was moved from (#3131):
   AsyncStream's, which any thread yields to without waiting) misses none
   either. Both are decided as the task suspends, under the lock a wake and
   a cancellation take.
+  So every wait of the library ends with the task's cancellation, an
+  `AsyncSemaphore`'s and an `AsyncMutex`'s too: they throw
+  `CancellationError`, and those that wait behind keep their order.
 - Priorities are inherited by children and order the run queues, by band. A
   lower band waits while a higher one has tasks ready, but not for ever: every
   64 tasks a worker takes (the main thread, with no pool), a lower band that
@@ -7057,8 +7184,10 @@ never reads what it was moved from (#3131):
   lower band in turn. `Task.yield()` lets every task queued of its priority or
   a higher run first.
   A task waiting for a lower-priority one escalates it, what it waits for
-  and its children, so it does not invert; one waiting for an actor
-  escalates the task holding it.
+  and its children, so it does not invert; one waiting for its group's next
+  child, or for the group to end, escalates the group's children, and those
+  it adds to the group afterwards; one waiting for an actor escalates the
+  task holding it.
 
 - **A library's own executor** (runtime/executors.c, Sable.Core's
   `LocalExecutor`) runs the tasks started on it where and when the code that
@@ -7218,7 +7347,13 @@ actor or the task that started them may start or run any.
   processor's id is its group's number times 64 and its own); WASI, and a
   system that says nothing, a core per processor, alike, with no caches.
   The calling thread's `Thread.priority` and `setPriority`, `affinity` and
-  `setAffinity`, each a `Bool` of whether the system did it:
+  `setAffinity`, each a `Bool` of whether the system did it. They are that
+  thread's alone: one it starts, and the pool, begin with the processors the
+  process was started with, those `processorCount` counts, and its priority.
+  Linux, whose threads begin as the one that starts them, is asked for that as
+  each begins, and lets a thread that a slowed one starts be no quicker
+  without `CAP_SYS_NICE` (or a high enough `RLIMIT_NICE`): there the main
+  thread is slowed after the first task, or not at all.
 
   | | priority | affinity |
   |---|---|---|

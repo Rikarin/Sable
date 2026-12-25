@@ -34,6 +34,22 @@ module Sable.Serialize.Xml
 public final class XmlSchemaSet {
     let loader = XsdLoader()
 
+    /// How many bytes of errors `validate` gives of a document, their paths
+    /// and reasons counted, 1 MiB unless given: each has the whole path of
+    /// its element, so a document's could be far more than the document.
+    /// The first is given whatever its length; past the limit the last one
+    /// has no path and says that the rest are left out.
+    ///
+    /// ```sable
+    /// let schemas = XmlSchemaSet()
+    /// try! schemas.add("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'><xs:element name='a'><xs:complexType/></xs:element></xs:schema>")
+    /// schemas.maxErrorBytes = 40
+    /// let errors = try! schemas.validate("<a x='1' y='2' z='3'/>")
+    /// assert(errors.count == 2 && errors[0].path == "/a/@x")
+    /// assert(errors[1].description() == "more than 40 bytes of errors: the rest are left out")
+    /// ```
+    public var maxErrorBytes: Int = 1 << 20
+
     /// No schemas yet.
     public init() { }
 
@@ -64,7 +80,7 @@ public final class XmlSchemaSet {
     /// An error of the schemas themselves is thrown.
     public fn validate(_ document: XmlDocument) throws(XmlSchemaError) -> XmlSchemaError[] {
         try loader.compile()
-        let run = XsdRun(loader)
+        let run = XsdRun(loader, maxErrorBytes)
         try run.document(document.root)
         return run.errors
     }
@@ -97,6 +113,11 @@ struct XsdReference {
 final class XsdRun {
     let loader: XsdLoader
     var errors: XmlSchemaError[] = []
+
+    // The bytes the errors may have, and those they have.
+    let maxErrorBytes: Int
+    var errorBytes: Int = 0
+    var isFull: Bool = false
     var ids: [String: Bool] = [:]
     var references: XsdReference[] = []
     var keys: [String: [String: Bool]] = [:]
@@ -106,16 +127,28 @@ final class XsdRun {
     // is the only one. The document holds the elements while it is checked.
     var places: [ObjectIdentity: Int] = [:]
 
-    init(_ loader: XsdLoader) {
+    init(_ loader: XsdLoader, _ maxErrorBytes: Int) {
         self.loader = loader
+        self.maxErrorBytes = maxErrorBytes
     }
 
     // An error of the element, or of its attribute of that name. The path
-    // is made for an error only.
+    // is made for an error only, and one that is given.
     fn error(_ element: XmlElement, attribute: String? = none, _ reason: String) {
+        if isFull {
+            return
+        }
+
         var path = self.path(element)
         if let attribute = attribute {
             path += "/@" + attribute
+        }
+
+        errorBytes += path.utf8Count + reason.utf8Count
+        if errorBytes > maxErrorBytes && !errors.isEmpty {
+            isFull = true
+            errors.append(XmlSchemaError("more than \(maxErrorBytes) bytes of errors: the rest are left out"))
+            return
         }
 
         errors.append(XmlSchemaError(path: path, reason))

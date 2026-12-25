@@ -32,6 +32,10 @@ public final class ProtoMessage {
     // Each field's value, by its index in the descriptor's fields.
     var slots: ProtoValue?[] = []
 
+    // Where each key of a map field of many entries is among them, by the
+    // field's index: made as entries are read, and let go once it is set.
+    var places: [Int: ProtoKeyPlaces] = [:]
+
     /// The fields read that the descriptor has not, as they were.
     public var unknownFields: U8[] = []
 
@@ -91,6 +95,10 @@ public final class ProtoMessage {
     }
 
     fn set(_ index: Int, _ value: ProtoValue) {
+        if !places.isEmpty {
+            places.remove(index)
+        }
+
         if let oneof = descriptor.fields[index].oneof {
             for i in 0..<descriptor.fields.count {
                 if i != index && descriptor.fields[i].oneof == oneof {
@@ -104,7 +112,9 @@ public final class ProtoMessage {
 
     /// Clears the field.
     public fn clear(_ name: String) {
-        slots[slot(name)] = none
+        let index = slot(name)
+        slots[index] = none
+        places.remove(index)
     }
 
     /// The field of the oneof that is set, by name.
@@ -198,9 +208,17 @@ public final class ProtoMessage {
         if field.isRepeated {
             if field.type.isPackable && tag.wire == .LengthDelimited {
                 var packed = try reader.readMessage()
-                var items = slots[index]?.items ?? []
-                while !packed.isAtEnd {
-                    items.append(try readScalar(field.type, &packed))
+                var items = takeItems(index)
+                do {
+                    while !packed.isAtEnd {
+                        items.append(try readScalar(field.type, &packed))
+                    }
+                } catch {
+                    if !items.isEmpty {
+                        slots[index] = .List(items: items)
+                    }
+
+                    throw error
                 }
 
                 slots[index] = .List(items: items)
@@ -217,8 +235,9 @@ public final class ProtoMessage {
                 return
             }
 
-            var items = slots[index]?.items ?? []
-            items.append(try readValue(field, &reader, none))
+            let value = try readValue(field, &reader, none)
+            var items = takeItems(index)
+            items.append(value)
             slots[index] = .List(items: items)
             return
         }
@@ -229,6 +248,14 @@ public final class ProtoMessage {
         }
 
         set(index, try readValue(field, &reader, slots[index]?.message))
+    }
+
+    // The repeated field's items, taken out of its slot so that one more is
+    // added to them and not to a copy.
+    fn takeItems(_ index: Int) -> ProtoValue[] {
+        let items = slots[index]?.items ?? []
+        slots[index] = none
+        return items
     }
 
     fn keepUnknown(_ start: Int, _ reader: inout ProtoReader) throws(ProtoError) {
@@ -262,20 +289,38 @@ public final class ProtoMessage {
         let key = entry.value(entryType.fields[0].name)
         let value = entry.value(entryType.fields[1].name)
         var entries = slots[index]?.entries ?? []
+        slots[index] = none
         let text = key.keyText
-        var replaced = false
-        for i in 0..<entries.count {
-            if entries[i].key.keyText == text {
-                entries[i].value = value
-                replaced = true
-            }
-        }
-
-        if !replaced {
+        if let place = place(of: text, in: entries, index) {
+            entries[place].value = value
+        } else {
             entries.append(ProtoMapEntry(key: key, value: value))
         }
 
         slots[index] = .Map(entries: entries)
+    }
+
+    // Where the key is among the map field's entries; none if it is new, and
+    // it is to be put after them. A few are looked at, many looked up.
+    fn place(of key: String, in entries: ProtoMapEntry[], _ index: Int) -> Int? {
+        if entries.count < 16 {
+            for i in 0..<entries.count {
+                if entries[i].key.keyText == key {
+                    return i
+                }
+            }
+
+            return none
+        }
+
+        let known = places[index] ?? ProtoKeyPlaces(entries)
+        if let found = known.places[key] {
+            return found
+        }
+
+        known.places[key] = entries.count
+        places[index] = known
+        return none
     }
 
     // ---- Writing -------------------------------------------------------------
@@ -451,5 +496,16 @@ fn protoIsDefault(_ value: ProtoValue, _ field: ProtoField) -> Bool {
         case .Message(_)           => false
         case .List(let items)      => items.isEmpty
         case .Map(let entries)     => entries.isEmpty
+    }
+}
+
+// Where each key of a map's entries is among them.
+final class ProtoKeyPlaces {
+    var places: [String: Int] = [:]
+
+    init(_ entries: ProtoMapEntry[]) {
+        for i in 0..<entries.count {
+            places[entries[i].key.keyText] = i
+        }
     }
 }

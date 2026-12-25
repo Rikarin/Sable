@@ -510,53 +510,43 @@ final class AsyncLowerer {
         // What may suspend: a wait of its own, a call that may — through a
         // value, or to a function that may — until nothing more is found.
         var suspends = Set<String>()
-        var changed = true
-        while changed {
-            changed = false
-            for function in candidateList {
-                if suspends.contains(function.name) {
-                    continue
-                }
-
-                var may = false
-                for block in function.blocks {
-                    for instruction in block.instructions {
-                        if AsyncLowering.isWait(instruction) {
-                            may = true
-                            break
-                        }
-
-                        var callee: SilValue? = none
-                        if let apply = instruction as? ApplyInst {
-                            callee = apply.callee
-                        } else if let tryApply = instruction as? TryApplyInst {
-                            callee = tryApply.callee
-                        }
-
-                        if let called = callee, AsyncLowering.isAsyncCallee(called) {
-                            if let reference = called as? FunctionRefInst {
-                                if candidates[reference.function] == none || escapes.contains(reference.function) || suspends.contains(reference.function) {
-                                    may = true
-                                    break
-                                }
-                            } else {
-                                may = true
-                                break
-                            }
-                        }
-                    }
-
-                    if may {
-                        break
-                    }
-                }
-
-                if may || escapes.contains(function.name) {
-                    if suspends.insert(function.name) {
-                        changed = true
-                    }
-                }
+        FunctionSummaries.settle(candidateList) { n in
+            let function = candidateList[n]
+            if suspends.contains(function.name) {
+                return false
             }
+
+            let may = function.blocks.contains(where: { block in
+                block.instructions.contains(where: { instruction in
+                    if AsyncLowering.isWait(instruction) {
+                        return true
+                    }
+
+                    var callee: SilValue? = none
+                    if let apply = instruction as? ApplyInst {
+                        callee = apply.callee
+                    } else if let tryApply = instruction as? TryApplyInst {
+                        callee = tryApply.callee
+                    }
+
+                    guard let called = callee, AsyncLowering.isAsyncCallee(called) else {
+                        return false
+                    }
+
+                    guard let reference = called as? FunctionRefInst else {
+                        return true
+                    }
+
+                    return candidates[reference.function] == none || escapes.contains(reference.function) || suspends.contains(reference.function)
+                })
+            })
+
+            if may || escapes.contains(function.name) {
+                suspends.insert(function.name)
+                return true
+            }
+
+            return false
         }
 
         var demoted: Dictionary<String, SilFunction> = [:]
@@ -1676,7 +1666,7 @@ final class AsyncLowerer {
     /// the body that made them (#980).
     static fn spill(_ function: SilFunction, _ entry: SilBlock, _ resumes: SilBlock[], _ makeField: (String, SilType) -> SilInstruction, _ makeTail: (String, SilType) -> SilInstruction) -> Dictionary<SilValue, Int> {
         var kept: Dictionary<SilValue, Int> = [:]
-        let live = CoroutineSplit.liveInOrdered(function)
+        let live = CoroutineSplit.liveIn(function).live
         var spilled = Set<SilValue>()
         var order: SilValue[] = []
         for resume in resumes {

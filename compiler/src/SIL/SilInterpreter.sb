@@ -46,6 +46,14 @@ import Sable.Text
 /// A value, as the interpreter holds it: the C#'s 'object?'.
 public alias AnyValue = (any Any)?
 
+/// An access in progress: where, whether it is a change, and whether it is a
+/// loan over a wait of its task (LentValues.waiting).
+struct InterpretedAccess {
+    let storage: AnyValue[]
+    let modify: Bool
+    let waits: Bool
+}
+
 /// A program stopped where the language says it must: overflow, division by
 /// zero, unreachable code. 'message' is why, as the native program says it
 /// after 'fatal error: '. 'located' is false for a trap with no place in the
@@ -127,7 +135,6 @@ public final class SilTrap {
 /// as it is freed traps, and one that leaks leaves 'liveObjects' above zero.
 public final class SilInterpreter {
     let silModule: SilModule
-    let stepLimit: Int
     let depthLimit: Int
     var steps: Int = 0
 
@@ -171,9 +178,21 @@ public final class SilInterpreter {
     /// then (SilInterpreterMetadata.sb): gone with the interpreter.
     let ownedTypes: SilTypeOwner = SilTypeOwner()
 
-    public init(_ silModule: SilModule, _ stepLimit: Int = 10_000_000, _ depthLimit: Int = 2_000) {
+    /// The most its strings, arrays, objects and raw memory may take
+    /// together, in bytes, and what those there are take, about: a string's
+    /// text, and for each element of an array and field of an object the
+    /// interpreter's own room for a value (Counted.room).
+    let memoryLimit: Int
+    var memory: Int = 0
+
+    /// The most steps it takes: what 'init' was given, or none once the memory is
+    /// past its limit, so that a step makes one comparison for both.
+    var stepBound: Int
+
+    public init(_ silModule: SilModule, _ stepLimit: Int = 10_000_000, _ depthLimit: Int = 2_000, memoryLimit: Int = Int.max) {
         self.silModule = silModule
-        self.stepLimit = stepLimit
+        self.memoryLimit = memoryLimit
+        stepBound = stepLimit
         self.depthLimit = depthLimit
 
         // The program's own task is the main actor's.
@@ -491,13 +510,22 @@ public final class SilInterpreter {
     var releaseNesting: Int = 0
     var releaseDeferred: Counted[] = []
 
+    /// How deep they nest outside the deinit that runs, and how many
+    /// objects were put off there (runDeinit).
+    var releaseOuter: Int = 0
+    var releaseBase: Int = 0
+
     /// What is out of its place for a call (HeldStorage.lend), the last lent
     /// last: the slot it is in, or the array itself, and the place.
-    var lentOut: (note: SilValue, value: AnyValue, place: StorageReference)[] = []
+    var lentOut: (note: SilValue, value: AnyValue, place: StorageReference, view: Bool)[] = []
 
-    /// The accesses in progress (docs/02 §2.3): where, and whether each is a
-    /// change.
-    var accesses: (storage: AnyValue[], modify: Bool)[] = []
+    /// The accesses in progress (docs/02 §2.3) of what runs now: a task's
+    /// are its own, and wait with it (step), as a thread's are its own.
+    var accesses: InterpretedAccess[] = []
+
+    /// The loans over a wait among all of them, which every task is held to
+    /// (LentValues.waiting): runtime/exclusivity.c's.
+    var waitingLoans: InterpretedAccess[] = []
 
     /// The panic hook the program set ('trap_hook_set'), or none for the
     /// default report.
@@ -513,10 +541,10 @@ public final class SilInterpreter {
     public var panicsCaught: Int = 0
 
     // SilInterpreterHeap.sb: the number each object made while a watch was
-    // open was made with; the number of the last object made before each
-    // open watch opened, innermost last; and how many have been made.
+    // open was made with; each open watch's own number, and that of the last
+    // object made before it opened; and how many have been made.
     var bornAt: Dictionary<Counted, Int> = [:]
-    var watchStarts: Int[] = []
+    var watchStarts: (number: Int, births: Int)[] = []
     var births: Int = 0
 
     // SilInterpreterMetadata.sb.
@@ -710,7 +738,8 @@ public final class SilInterpreter {
     // directories and lookups are numbered as one); what the last socket
     // call did (0 done, 1 would block, 2 failed) and why the last that
     // failed did; the tasks waiting for a socket, and which way; whether a
-    // socket moved bytes since they were last tried; the address the last
+    // socket moved bytes since they were last tried, and how often they were
+    // looked at in passing; the address the last
     // call that gives one gave; what 'bytes_net_receive_many' received, for
     // 'net_received'; the lookups.
     var sockets: Dictionary<Int, InterpretedSocket> = [:]
@@ -720,6 +749,7 @@ public final class SilInterpreter {
     var netErrorCode: Int = 0
     var ioWaiters: (task: InterpretedTask, socket: InterpretedSocket, writable: Bool)[] = []
     var socketsMoved: Bool = false
+    var socketLooks: Int = 0
     var netAddress: NetAddress? = none
     var netReceived: (count: Int, from: NetAddress)? = none
     var lookups: Dictionary<Int, Int> = [:]
@@ -752,6 +782,12 @@ abstract class Counted: Hashable {
     /// waits to be destroyed.
     var deferred: Bool = false
 
+    /// The bytes 'SilInterpreter.memory' has it for.
+    var charged: Int = 0
+
+    /// The bytes it takes, about.
+    var room: Int => 64
+
     init() {
         serial = Counted.made.add(1, ordering: .Relaxed) + 1
     }
@@ -781,6 +817,8 @@ final class HeapString: Counted {
         self.value = value
         super.init()
     }
+
+    override var room: Int => 64 + value.utf8Count
 
     /// Added to at its end, where it is: its one owner's 'string_append'.
     fn append(_ piece: String) {
@@ -845,6 +883,8 @@ final class HeapObject: Counted {
 
     /// The entry its weak references share, made when the first is.
     var side: WeakEntry? = none
+
+    override var room: Int => 64 + fields.count * SilInterpreter.valueRoom
 
     init(_ type: ClassType) {
         self.type = type
@@ -948,6 +988,8 @@ final class HeapArray: Counted {
     /// The room it has, as the C#'s List.Capacity (HeapArray.grow).
     var capacity: Int
 
+    override var room: Int => 64 + elements.count * SilInterpreter.valueRoom
+
     init(_ type: ArrayType, _ elements: AnyValue[]) {
         self.type = type
         self.elements = elements
@@ -1040,11 +1082,44 @@ extension SilInterpreter {
         return none
     }
 
+    /// The bytes a value held by an array or an object takes, about.
+    static var valueRoom: Int => 32
+
+    /// What 'object' has grown to counted: what it gives up is not, until it
+    /// goes ('gone').
+    fn charge(_ object: Counted) {
+        let room = object.room
+        if room > object.charged {
+            memory += room - object.charged
+            object.charged = room
+            if memory > memoryLimit {
+                stepBound = -1
+            }
+        }
+    }
+
+    /// An object is no more.
+    fn gone(_ object: Counted) {
+        memory -= object.charged
+        object.charged = 0
+        state.live.remove(object)
+    }
+
+    /// Traps where so many bytes more are past the limit: asked before one
+    /// step makes much of little.
+    fn ask(_ bytes: Int) throws(SilTrap) {
+        if bytes > memoryLimit - memory {
+            stepBound = -1
+            throw SilTrap("memory limit reached", located: false)
+        }
+    }
+
     fn allocate<T: Counted>(_ value: T, onStack: Bool = false) -> T {
         // 'let counted: Counted = value' once the bootstrap pin has #1015.
         let object: AnyObject = value
         let counted = object as! Counted
         state.live.insert(counted)
+        charge(counted)
         born(counted)
         counted.onStack = onStack
         if !onStack {
@@ -1228,7 +1303,7 @@ extension SilInterpreter {
             held.unownedCount -= 1
             if held.unownedCount == 0 && held.deinited {
                 held.freed = true
-                state.live.remove(held)
+                gone(held)
             }
 
             return
@@ -1271,7 +1346,7 @@ extension SilInterpreter {
 
                 let place = Slot()
                 place.held = fields
-                _ = try call(function, [place], depth + 1)
+                try runDeinit(function, place, depth)
                 fields = place.held as? AnyValue[] ?? fields
             }
 
@@ -1316,6 +1391,31 @@ extension SilInterpreter {
     /// objects long is let go of without a million frames.
     static var releaseNestingLimit: Int => 64
 
+    /// The releases there may be inside one another in all, those of the
+    /// deinits' own code too, for a deinit's to nest from none again
+    /// (runtime/memory.c's RELEASE_DEPTH).
+    static var releaseDepthLimit: Int => 256
+
+    /// A deinit's code run on a value: what it lets go of is destroyed there,
+    /// however deep the release that runs it is, as natively
+    /// (sable_deinit_begin).
+    fn runDeinit(_ function: SilFunction, _ value: AnyValue, _ depth: Int) throws(SilTrap) {
+        let (nesting, outer, base) = (releaseNesting, releaseOuter, releaseBase)
+        if nesting > 0 && outer + nesting < SilInterpreter.releaseDepthLimit {
+            releaseOuter = outer + nesting
+            releaseNesting = 0
+            releaseBase = releaseDeferred.count
+        }
+
+        defer {
+            releaseNesting = nesting
+            releaseOuter = outer
+            releaseBase = base
+        }
+
+        _ = try call(function, [value], depth + 1)
+    }
+
     fn free(_ counted: Counted, _ depth: Int) throws(SilTrap) {
         // Weak references to one that waits read as none, and unowned ones trap.
         if releaseNesting >= SilInterpreter.releaseNestingLimit && !counted.onStack {
@@ -1336,7 +1436,7 @@ extension SilInterpreter {
 
         try destroy(counted, depth)
         if releaseNesting == 1 {
-            while !releaseDeferred.isEmpty {
+            while releaseDeferred.count > releaseBase {
                 let waiting = releaseDeferred.removeLast()
                 waiting.deferred = false
                 try destroy(waiting, depth)
@@ -1379,7 +1479,7 @@ extension SilInterpreter {
                     throw SilTrap("call to undefined @\(deinitName)")
                 }
 
-                _ = try call(function, [instance], depth + 1)
+                try runDeinit(function, instance, depth)
             }
 
             // A field held without being owned (BorrowCaptures) is not released.
@@ -1423,7 +1523,7 @@ extension SilInterpreter {
         }
 
         counted.freed = true
-        state.live.remove(counted)
+        gone(counted)
     }
 }
 
@@ -1633,7 +1733,7 @@ extension SilInterpreter {
         }
 
         if name.hasPrefix("access_check_") {
-            if !accesses.isEmpty {
+            if !accesses.isEmpty || !waitingLoans.isEmpty {
                 try checkAccess(SilInterpreter.storageOf(address), name != "access_check_read")
             }
 
@@ -1645,7 +1745,7 @@ extension SilInterpreter {
             var i = accesses.count - 1
             while i >= 0 {
                 if SilInterpreter.samePath(accesses[i].storage, storage) {
-                    accesses.remove(at: i)
+                    forgetLoan(accesses.remove(at: i))
                     return
                 }
 
@@ -1657,13 +1757,37 @@ extension SilInterpreter {
         }
 
         let modify = name == "access_begin_modify" || name == LentValues.waitingModify
-        try checkAccess(storage, modify)
-        accesses.append((storage: storage, modify: modify))
+        let waits = LentValues.isWaiting(name)
+        try checkAccess(storage, modify, lending: waits)
+        let begun = InterpretedAccess(storage: storage, modify: modify, waits: waits)
+        accesses.append(begun)
+        if waits {
+            waitingLoans.append(begun)
+        }
+    }
+
+    /// An access that ends, or that nobody is left to end: no task is held
+    /// to it any more.
+    fn forgetLoan(_ ended: InterpretedAccess) {
+        guard ended.waits, let i = waitingLoans.firstIndex(where: { $0.modify == ended.modify && SilInterpreter.samePath($0.storage, ended.storage) }) else {
+            return
+        }
+
+        waitingLoans.remove(at: i)
     }
 
     /// A read or write of shared storage, as it happens: a trap if it
-    /// overlaps an access in progress.
-    fn checkAccess(_ storage: AnyValue[], _ modify: Bool) throws(SilTrap) {
+    /// overlaps an access in progress. A change, and a loan over a wait
+    /// ('lending'), is held to the loans of the other tasks too.
+    fn checkAccess(_ storage: AnyValue[], _ modify: Bool, lending: Bool = false) throws(SilTrap) {
+        if modify || lending {
+            for loan in waitingLoans {
+                if (modify || loan.modify) && SilInterpreter.overlaps(loan.storage, storage) {
+                    throw SilTrap("overlapping accesses to the same storage")
+                }
+            }
+        }
+
         for a in accesses {
             if (modify || a.modify) && SilInterpreter.overlaps(a.storage, storage) {
                 throw SilTrap("overlapping accesses to the same storage")
@@ -2264,8 +2388,8 @@ extension SilInterpreter {
             for instruction in block.instructions {
                 frame.current = instruction
                 steps += 1
-                if steps > stepLimit {
-                    throw SilTrap("step limit reached", located: false)
+                if steps > stepBound {
+                    throw SilTrap(stepBound < 0 ? "memory limit reached" : "step limit reached", located: false)
                 }
 
                 if carries {
@@ -2431,7 +2555,7 @@ extension SilInterpreter {
 
             if load.kind == .Copy {
                 try retain(load.type, loaded)
-            } else if load.kind == .Take {
+            } else if load.kind == .Take && !load.leavesReference {
                 try address.set(none)
             }
 
@@ -2451,6 +2575,9 @@ extension SilInterpreter {
                 // verifier has it, and natively writes over the last
                 // borrow.
                 && !unmanaged
+                // An array back in the place that kept its reference meanwhile
+                // (LoadInst.leavesReference).
+                && !(old is HeapArray && (old as HeapArray) === (frame.get(store.value) as? HeapArray))
                 // An opaque value of a trivial type, written where its
                 // caller left one: bits over bits, as natively.
                 && !(SilType.mentionsOpaque(store.value.type) && (try concrete(store.value.type)).isTrivial) {
@@ -2881,7 +3008,7 @@ extension SilInterpreter {
 
             case "region_alloc" => return try regionAllocBuiltin(builtin, operands)
 
-            case "string_concat" => return allocate(HeapString((try text(operands[0])).value + (try text(operands[1])).value))
+            case "string_concat" => return try stringConcatManyBuiltin(operands)
 
             case "string_concat_many" => return try stringConcatManyBuiltin(operands)
 
@@ -3036,8 +3163,8 @@ extension SilInterpreter {
 
             case "trap_hook_take" => return try trapHookTakeBuiltin(builtin, operands)
 
-            case HeldStorage.kept, HeldStorage.keptWithAddresses => {
-                lentOut.append((note: builtin.operands[0], value: operands[0], place: SilInterpreter.reference(operands[1])))
+            case HeldStorage.kept, HeldStorage.keptWithAddresses, HeldStorage.keptView => {
+                lentOut.append((note: builtin.operands[0], value: operands[0], place: SilInterpreter.reference(operands[1]), view: name == HeldStorage.keptView))
                 return none
             }
 
@@ -3195,7 +3322,9 @@ extension SilInterpreter {
             case "array_get", "array_get_borrowed" => return try arrayGetBuiltin(builtin, name, operands)
 
             case "array_append" => {
-                (try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))).add(operands[1])
+                let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
+                array.add(operands[1])
+                charge(array)
                 return none
             }
 
@@ -4388,7 +4517,14 @@ extension SilInterpreter {
             return array
         }
 
-        let copy = allocate(HeapArray(type, array.elements))
+        return try replaceByCopy(addressValue, address, array, array.elements.count)
+    }
+
+    /// A copy of the array's first 'kept' elements in its place at the
+    /// address, the other references keeping it.
+    fn replaceByCopy(_ addressValue: SilValue, _ address: StorageReference, _ array: HeapArray, _ kept: Int) throws(SilTrap) -> HeapArray {
+        let type = try concrete((addressValue.type as! AddressType).pointee) as! ArrayType
+        let copy = allocate(HeapArray(type, kept == array.elements.count ? array.elements : array.elements[0..<kept].toArray()))
         try refuseMoveOnly(copy.elements.count, type.element)
         for element in copy.elements {
             try retain(type.element, element)

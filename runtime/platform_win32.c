@@ -15,6 +15,7 @@
 #include <tlhelp32.h>
 #include <fcntl.h>
 #include <io.h>
+#include <malloc.h>
 #include <signal.h>
 #include <shellapi.h>
 #include <psapi.h>
@@ -311,6 +312,11 @@ bool sable_debugger_attached(void) {
     return IsDebuggerPresent() != FALSE;
 }
 
+static bool copy_if_mapped(void *to, const void *from, size_t size) {
+    SIZE_T copied = 0;
+    return ReadProcessMemory(GetCurrentProcess(), from, to, size, &copied) && copied == size;
+}
+
 // ---- Every thread's frames ---------------------------------------------------
 
 // The thread is stopped for as long as its stack is walked, by the unwind
@@ -522,6 +528,10 @@ static inline void *alloc_aligned(size_t alignment, size_t size) {
 
 static inline void free_aligned(void *block) {
     _aligned_free(block);
+}
+
+static inline size_t block_size(void *block) {
+    return _msize(block);
 }
 
 // Kernel32's own name for it, which needs no psapi library to link.
@@ -1424,9 +1434,10 @@ static int64_t socket_send_file(PlatformSocket socket, PlatformFile file, int64_
     return socket_fail_as(NET_ERROR_UNSUPPORTED);
 }
 
-// Windows hands no listening socket down by descriptor.
-static PlatformSocket socket_adopt(int64_t descriptor) {
+// Windows hands no socket down by descriptor.
+static PlatformSocket socket_adopt(int descriptor, int kind) {
     (void)descriptor;
+    (void)kind;
     return socket_fail_as(NET_ERROR_UNSUPPORTED);
 }
 
@@ -2393,6 +2404,20 @@ static bool handle_set_length(HANDLE file, int64_t length, bool opening) {
 
 static PlatformFile file_open(const char *name, int flags, int permissions, FileError *error) {
     (void)permissions;
+    if (flags & FILE_DIRECTORY) {
+        // FlushFileBuffers wants a handle that may write.
+        wchar_t *directory = to_wide_path(name);
+        HANDLE opened = CreateFileW(directory, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        free(directory);
+        if (opened == INVALID_HANDLE_VALUE) {
+            file_failed(error);
+            return -1;
+        }
+
+        return (PlatformFile)(intptr_t)opened;
+    }
+
     DWORD access = 0;
     if (flags & FILE_READ) {
         access |= GENERIC_READ;

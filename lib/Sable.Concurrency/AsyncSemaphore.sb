@@ -1,22 +1,31 @@
 module Sable.Concurrency
 
+import Sable.Time
+
 // Waits that suspend a task rather than block its thread: what a task on
 // the shared pool takes instead of Mutex and Semaphore, whose waits block
 // the worker. One count says how many permits are free, or, under 0, how many
 // tasks wait for one, so that a task which need not wait changes it once and
 // takes no lock. A permit released while tasks wait is granted to the one
-// that came first (WaitList.grant), and no task that comes by takes it.
+// that came first (WaitList.grant), and no task that comes by takes it. As
+// many grants are given, or about to be, as tasks wait beyond those the count
+// says: one that is cancelled leaves the count if it is among those, and else
+// takes a grant back and gives the permit to whoever is next.
 
 /// So many permits, each held by one task at a time: .NET's `SemaphoreSlim`
 /// with `WaitAsync`. A task waiting for a permit is suspended, not blocked.
 ///
 /// ```sable
 /// let slots = AsyncSemaphore(permits: 1)
-/// await slots.acquire()
+/// try! await slots.acquire()
 /// assert(!slots.tryAcquire())
 /// slots.release()
 /// assert(slots.availablePermits == 1)
 /// ```
+///
+/// A wait ends with the task's cancellation, and so with a `withTimeout`
+/// around it. One that must not be cut short is written in a
+/// `withTaskCancellationShield`.
 @immutable
 public final class AsyncSemaphore {
     // The permits free, less the tasks that wait for one.
@@ -39,10 +48,96 @@ public final class AsyncSemaphore {
     }
 
     /// Takes a permit, suspending until one is released if none is free.
-    public fn acquire() async {
+    /// Those that wait get one in the order they came. Throws
+    /// `CancellationError` if the task is cancelled before or while it waits:
+    /// it holds no permit then, and those behind it keep their order. A free
+    /// permit is taken without a look at the cancellation.
+    ///
+    /// ```sable
+    /// let slots = AsyncSemaphore(permits: 0)
+    /// let waiting = Task.spawn { (try? await slots.acquire()) != none }
+    /// await Task.settle()
+    /// waiting.cancel()
+    /// assert(!(await waiting.value))
+    /// ```
+    public fn acquire() async throws(CancellationError) {
         if permits.add(-1) <= 0 {
-            await released.parkForGrant()
+            if !(await released.parkForGrantCancellably()) {
+                await leave()
+                throw CancellationError()
+            }
         }
+    }
+
+    /// As `acquire()`, waiting no longer than the duration: whether it took
+    /// a permit. One that is free is taken however short that is.
+    ///
+    /// ```sable
+    /// let slots = AsyncSemaphore(permits: 1)
+    /// assert(try! await slots.acquire(within: .seconds(5)))
+    /// assert(!(try! await slots.acquire(within: .milliseconds(1))))
+    /// ```
+    public fn acquire(within duration: Duration) async throws(CancellationError) -> Bool {
+        if tryAcquire() {
+            return true
+        }
+
+        if duration <= .zero {
+            return false
+        }
+
+        // Given as the time runs out, a permit is kept: 'limited' gives what
+        // the body gives then too.
+        let taken = await Task.limited(nanoseconds: duration.totalNanoseconds) {
+            do {
+                try await acquire()
+                return true
+            } catch {
+                return none
+            }
+        }
+
+        if taken == none {
+            try Task.checkCancellation()
+        }
+
+        return taken ?? false
+    }
+
+    /// What the closure gives, a permit held while it runs and given back
+    /// whether it returns or throws. Waits for the permit, and throws, as
+    /// `acquire()` does.
+    ///
+    /// ```sable
+    /// let slots = AsyncSemaphore(permits: 2)
+    /// assert(try! await slots.withPermit { slots.availablePermits } == 1)
+    /// assert(slots.availablePermits == 2)
+    /// ```
+    public fn withPermit<R>(_ body: async () throws -> R) async throws -> R {
+        try await acquire()
+        defer {
+            release()
+        }
+
+        return try await body()
+    }
+
+    // A task that was to wait, cancelled with no grant, waits no longer.
+    fn leave() async {
+        var free = permits.load()
+        while free < 0 {
+            let (exchanged, now) = permits.compareExchange(expected: free, desired: free + 1)
+            if exchanged {
+                return
+            }
+
+            free = now
+        }
+
+        // A grant is given, or about to be, for each that waits, this one
+        // too: its permit goes to the next to wait, or is free.
+        await released.takeBackGrant()
+        giveBack(1, atMost: .max)
     }
 
     /// Takes a permit if one is free now: whether it did.

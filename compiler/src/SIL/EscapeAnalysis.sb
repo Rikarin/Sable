@@ -118,7 +118,7 @@ public final class PromoteToStack: SilPass {
                         }
                     }
 
-                    let found = PromoteToStack.promotable(alloc, loops.contains(block), uses, summaries, function, &dominators, cold: coldBlocks, rare: rareBlocks)
+                    let found = PromoteToStack.promotable(alloc, loops, uses, summaries, function, &dominators, cold: coldBlocks, rare: rareBlocks)
                     if let entry = found.entry {
                         // Not uncounted: its slot holds the heap's object once it is moved out.
                         alloc.onStack = true
@@ -131,7 +131,7 @@ public final class PromoteToStack: SilPass {
                         }
                     }
                 } else if let made = instruction as? BuiltinInst, made.name == "inline_new" {
-                    let found = PromoteToStack.promotable(made, loops.contains(block), uses, summaries, function, &dominators)
+                    let found = PromoteToStack.promotable(made, loops, uses, summaries, function, &dominators)
                     if found.promotable {
                         made.rename("inline_new_stack")
                         promoted.append((made: made as SilInstruction, holders: found.holders))
@@ -146,7 +146,7 @@ public final class PromoteToStack: SilPass {
                         continue
                     }
 
-                    let found = PromoteToStack.promotable(empty, loops.contains(block), uses, summaries, function, &dominators, followViews: true)
+                    let found = PromoteToStack.promotable(empty, loops, uses, summaries, function, &dominators, followViews: true)
                     if found.promotable && PromoteToStack.countedWhileEmpty(empty, found.holders, uses, function, &dominators) {
                         PromoteToStack.trace(empty, "copied or viewed where it may still be empty")
                     } else if found.promotable {
@@ -161,7 +161,7 @@ public final class PromoteToStack: SilPass {
                     // nowhere, unless it is changed where it is kept: then the
                     // first change copied it to the heap, and the frame holds
                     // it instead.
-                    let found = PromoteToStack.promotable(literal, loops.contains(block), uses, summaries, function, &dominators, followViews: true)
+                    let found = PromoteToStack.promotable(literal, loops, uses, summaries, function, &dominators, followViews: true)
                     if found.promotable {
                         literal.rename("array_literal_stack")
                         promoted.append((made: literal as SilInstruction, holders: found.holders))
@@ -170,7 +170,7 @@ public final class PromoteToStack: SilPass {
                     // A number's text: never longer than the room the frame
                     // gives it (SilBuiltins.textFitsFrame), so written there
                     // where nothing keeps it past the function.
-                    let found = PromoteToStack.promotable(text, loops.contains(block), uses, summaries, function, &dominators)
+                    let found = PromoteToStack.promotable(text, loops, uses, summaries, function, &dominators)
                     if found.promotable {
                         text.rename(SilBuiltins.textInFramePrefix + text.operands[0].type.description)
                         promoted.append((made: text as SilInstruction, holders: found.holders))
@@ -192,7 +192,9 @@ public final class PromoteToStack: SilPass {
     }
 
     /// What the module takes the address of as a number ('object_address',
-    /// ObjectIdentity), made once for this pass: the types it is taken of.
+    /// ObjectIdentity), made once for this pass: the types it is taken of,
+    /// and those a function of another unit it calls is given one of
+    /// ('identifies:', #2061).
     fn addressedOf(_ silModule: SilModule) -> SilType[] {
         for known in addressedCache {
             if known.silModule === silModule {
@@ -208,6 +210,12 @@ public final class PromoteToStack: SilPass {
                         addressed.append(builtin.operands[0].type)
                     }
                 }
+            }
+        }
+
+        if let info = silModule.unit, !info.promised.isEmpty {
+            for (_, type) in PromoteToStack.promisedIdentities(silModule, info) {
+                addressed.append(type)
             }
         }
 
@@ -239,6 +247,114 @@ public final class PromoteToStack: SilPass {
         return false
     }
 
+    /// What the functions of other units the module calls may take the
+    /// address of, by what those units said ('identifies:N'): the type each
+    /// is given it as, once for each parameter.
+    static fn promisedIdentities(_ silModule: SilModule, _ info: SilUnitInfo) -> (name: String, type: SilType)[] {
+        var found: (name: String, type: SilType)[] = []
+        for (name, text) in PromoteToStack.promisedHere(silModule, info) {
+            guard text.contains("identifies:"), let type = info.external[name] else {
+                continue
+            }
+
+            for index in PromoteToStack.indices(text, "identifies") {
+                if index < type.parameters.count {
+                    found.append((name: name, type: type.parameters[index]))
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The parameters the words 'word:N' of a function's summary name.
+    static fn indices(_ text: String, _ word: String) -> Int[] {
+        var found: Int[] = []
+        for each in text.split(separator: ' ') {
+            let parts = each.split(separator: ':')
+            if parts.count == 2 && parts[0] == word, let index = try? Int.parse(parts[1]), index >= 0 {
+                found.append(index)
+            }
+        }
+
+        return found
+    }
+
+    /// For each function that takes the address of an object as a number, or
+    /// calls one that does, the types it is taken of.
+    static fn identities(_ silModule: SilModule) -> Dictionary<String, SilType[]> {
+        var taken: Dictionary<String, SilType[]> = [:]
+        var pending: String[] = []
+        for function in silModule.functions {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let builtin = instruction as? BuiltinInst, builtin.name == "object_address", let object = builtin.operands.first,
+                        !(taken[function.name] ?? []).contains(object.type) {
+                        taken[function.name, default: []].append(object.type)
+                    }
+                }
+            }
+        }
+
+        if let info = silModule.unit, !info.promised.isEmpty {
+            for (name, type) in PromoteToStack.promisedIdentities(silModule, info) {
+                taken[name, default: []].append(type)
+            }
+        }
+
+        if taken.isEmpty {
+            return taken
+        }
+
+        for (name, _) in taken {
+            pending.append(name)
+        }
+
+        var naming: Dictionary<String, Set<String>> = [:]
+        for function in silModule.functions {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let reference = instruction as? FunctionRefInst {
+                        naming[reference.function, default: Set<String>()].insert(function.name)
+                    }
+                }
+            }
+        }
+
+        while let name = pending.popLast() {
+            let types = taken[name] ?? []
+            for caller in naming[name] ?? Set<String>() {
+                var own = taken[caller] ?? []
+                let before = own.count
+                for type in types {
+                    if !own.contains(type) {
+                        own.append(type)
+                    }
+                }
+
+                if own.count != before {
+                    taken[caller] = own
+                    pending.append(caller)
+                }
+            }
+        }
+
+        return taken
+    }
+
+    /// Whether an object given as a parameter of the type may be one whose
+    /// address is taken as one of the others: a class of the same line, or
+    /// what is not known to be a class.
+    static fn mayIdentify(_ parameter: SilType, _ addressed: SilType[]) -> Bool {
+        guard let given = parameter as? ClassType else {
+            return !addressed.isEmpty
+        }
+
+        return PromoteToStack.identified(given, addressed) || addressed.contains(where: { type in
+            (type as? ClassType).map({ $0.isSubclassOf(given) }) ?? true
+        })
+    }
+
     /// The summaries of the module, made once for this pass.
     fn summariesOf(_ silModule: SilModule) -> Dictionary<String, Bool[]> {
         for known in cached {
@@ -257,7 +373,9 @@ public final class PromoteToStack: SilPass {
     /// parameters each of its functions only borrows — 'borrows:N', one that
     /// no reference given in it outlives the call — for the units lowered
     /// after it, whose objects it then lets be made in their frames
-    /// ('promised'). Only of a parameter whose value may be or hold an
+    /// ('promised'); and of those, the ones it may take the address of as a
+    /// number, or give to what does, 'identifies:N', whose objects may not
+    /// be moved out of the frame (#2061). Only of a parameter whose value may be or hold an
     /// object; and not of a function a hot reload may replace, whose next
     /// body may keep it. What the words were is replaced, not added to.
     static fn recordBorrows(_ silModule: SilModule, _ summaries: Dictionary<String, Bool[]>) {
@@ -265,6 +383,7 @@ public final class PromoteToStack: SilPass {
             return
         }
 
+        let addresses = PromoteToStack.identities(silModule)
         let said = info.roots
         for (name, text) in said {
             guard let summary = summaries[name], let function = silModule.find(name), !function.blocks.isEmpty, !silModule.isReplaceable(name) else {
@@ -273,7 +392,7 @@ public final class PromoteToStack: SilPass {
 
             var words: String[] = []
             for word in text.split(separator: ' ') {
-                if !word.isEmpty && !word.hasPrefix("borrows:") {
+                if !word.isEmpty && !word.hasPrefix("borrows:") && !word.hasPrefix("identifies:") {
                     words.append(word)
                 }
             }
@@ -281,6 +400,9 @@ public final class PromoteToStack: SilPass {
             for i in 0..<summary.count.min(other: function.type.parameters.count) {
                 if !summary[i] && PromoteToStack.mayHoldObject(function.type.parameters[i]) {
                     words.append("borrows:\(i)")
+                    if let taken = addresses[name], PromoteToStack.mayIdentify(function.type.parameters[i], taken) {
+                        words.append("identifies:\(i)")
+                    }
                 }
             }
 
@@ -312,14 +434,7 @@ public final class PromoteToStack: SilPass {
         }
 
         for (name, text) in PromoteToStack.promisedHere(silModule, info) {
-            var borrowed: Int[] = []
-            for word in text.split(separator: ' ') {
-                let parts = word.split(separator: ':')
-                if parts.count == 2 && parts[0] == "borrows", let index = try? Int.parse(parts[1]), index >= 0 {
-                    borrowed.append(index)
-                }
-            }
-
+            let borrowed = PromoteToStack.indices(text, "borrows")
             info.relied[name] = text
             guard !borrowed.isEmpty, let type = info.external[name] else {
                 continue
@@ -636,7 +751,7 @@ public final class PromoteToStack: SilPass {
     /// alone, is moved to the heap where the region is entered
     /// (moveOutAtEntry), and the path goes on with the slot holding the
     /// heap's object. The region's entry is given with the answer.
-    static fn promotable(_ made: SilInstruction, _ inLoop: Bool, _ uses: Uses, _ summaries: Dictionary<String, Bool[]>, _ function: SilFunction,
+    static fn promotable(_ made: SilInstruction, _ loops: LoopBlocks, _ uses: Uses, _ summaries: Dictionary<String, Bool[]>, _ function: SilFunction,
         _ dominators: inout DominatorTree?, followViews: Bool = false, cold: Set<SilBlock>? = none, rare: Dictionary<SilBlock, SilBlock>? = none)
         -> (promotable: Bool, holders: Set<SilValue>, moves: EscapeAt[], entry: (block: SilBlock, slot: AllocStackInst)?) {
         var holders = Set<SilValue>()
@@ -687,7 +802,7 @@ public final class PromoteToStack: SilPass {
                 return (promotable: false, holders: holders, moves: [], entry: none)
             }
 
-            if inLoop && !PromoteToStack.goneBeforeItComesRound(made, holders, uses, dominators!) {
+            if loops.contains(made.block!) && !PromoteToStack.goneBeforeItComesRound(made, holders, uses, dominators!, loops) {
                 if PromoteToStack.tracing {
                     PromoteToStack.trace(made, "made in a loop, and may still be held when the loop comes round")
                 }
@@ -724,7 +839,7 @@ public final class PromoteToStack: SilPass {
             holders.subtract(PromoteToStack.handedTo(point.user, uses))
         }
 
-        if !inLoop {
+        if !loops.contains(made.block!) {
             return (promotable: true, holders: holders, moves: moves, entry: none)
         }
 
@@ -732,7 +847,7 @@ public final class PromoteToStack: SilPass {
             dominators = DominatorTree(function)
         }
 
-        let gone = PromoteToStack.goneBeforeItComesRound(made, holders, uses, dominators!)
+        let gone = PromoteToStack.goneBeforeItComesRound(made, holders, uses, dominators!, loops)
         if !gone && PromoteToStack.tracing {
             PromoteToStack.trace(made, "made in a loop, and may still be held when the loop comes round")
         }
@@ -998,7 +1113,15 @@ public final class PromoteToStack: SilPass {
     /// bring the same values; or it is made and gone in one block, as a
     /// slot's borrow often is; or it is read out of a slot at a point the
     /// slot cannot hold the object, and so holds something else.
-    static fn goneBeforeItComesRound(_ made: SilInstruction, _ holders: Set<SilValue>, _ uses: Uses, _ dominators: DominatorTree) -> Bool {
+    ///
+    /// Only blocks that lead back to the allocation's matter, those ranked
+    /// as it is (LoopBlocks): what holds the object after the loop is as
+    /// what holds one made outside a loop. Of those, a block where nothing
+    /// is stored into a slot, nor given one's address, leaves what the slots
+    /// hold as it was, and is passed only while one holds the object: so the
+    /// work for each of a long loop's objects is where it goes, not the
+    /// loop (#2062). 'loops.work' counts the blocks come to.
+    static fn goneBeforeItComesRound(_ made: SilInstruction, _ holders: Set<SilValue>, _ uses: Uses, _ dominators: DominatorTree, _ loops: LoopBlocks) -> Bool {
         let home = made.block!
         var slots = Set<AllocStackInst>()
         for holder in holders {
@@ -1012,10 +1135,23 @@ public final class PromoteToStack: SilPass {
         // Loads of a slot at a point it may hold the object.
         var holdingLoads = Set<SilInstruction>()
 
-        // Which slots may hold it at the end of each block reached from it.
-        var holdingOut: Dictionary<SilBlock, Set<AllocStackInst>> = [:]
-        var holdingBlocks: SilBlock[] = []
+        let rank = loops.rank(home)
+
+        // The blocks that may change which slots hold it.
+        var changing = Set<SilBlock>()
         var pending: SilBlock[] = []
+        for holder in holders {
+            let isSlot = holder is AllocStackInst
+            for user in uses.of(holder) where isSlot || user is StoreInst {
+                let block = user.block!
+                if block !== home && loops.rank(block) == rank && changing.insert(block) {
+                    pending.append(block)
+                }
+            }
+        }
+
+        // Which slots may hold it as each block reached from it is entered.
+        var holdingIn: Dictionary<SilBlock, Set<AllocStackInst>> = [:]
         var head = 0
 
         fn walk(_ block: SilBlock, _ from: Int, _ given: Set<AllocStackInst>) -> Set<AllocStackInst>? {
@@ -1081,51 +1217,44 @@ public final class PromoteToStack: SilPass {
             return holding
         }
 
-        fn leave(_ block: SilBlock, _ holding: Set<AllocStackInst>) {
-            if let known = holdingOut[block] {
-                if holding.isSubset(of: known) {
-                    return
-                }
-
-                holdingOut[block] = known.union(holding)
-            } else {
-                holdingOut[block] = holding
-                holdingBlocks.append(block)
+        // Goes on from a block to those it leads to; false where the
+        // allocation's block is entered with a slot holding the object.
+        fn leave(_ block: SilBlock, _ holding: Set<AllocStackInst>) -> Bool {
+            if holding.isEmpty {
+                return true
             }
 
             for successor in block.successors {
-                pending.append(successor)
-            }
-        }
-
-        guard let afterMade = walk(home, SilEdit.indexOf(home.instructions, made) + 1, Set()) else {
-            return false
-        }
-
-        leave(home, afterMade)
-        while head < pending.count {
-            let block = pending[head]
-            head += 1
-            var holding = Set<AllocStackInst>()
-            for other in holdingBlocks {
-                if other.branchesTo(block) {
-                    holding.formUnion(holdingOut[other]!)
-                }
-            }
-
-            if block === home {
-                if !holding.isEmpty {
+                if successor === home {
                     return false
                 }
 
-                continue
+                if loops.rank(successor) != rank {
+                    continue
+                }
+
+                let known = holdingIn[successor] ?? Set()
+                if !holding.isSubset(of: known) {
+                    holdingIn[successor] = known.union(holding)
+                    pending.append(successor)
+                }
             }
 
-            guard let after = walk(block, 0, holding) else {
+            return true
+        }
+
+        guard let afterMade = walk(home, SilEdit.indexOf(home.instructions, made) + 1, Set()), leave(home, afterMade) else {
+            return false
+        }
+
+        while head < pending.count {
+            let block = pending[head]
+            head += 1
+            loops.work += 1
+            let holding = holdingIn[block] ?? Set()
+            guard let after = changing.contains(block) ? walk(block, 0, holding) : holding, leave(block, after) else {
                 return false
             }
-
-            leave(block, after)
         }
 
         fn readWhenEmpty(_ value: SilInstruction) -> Bool {
@@ -1170,7 +1299,7 @@ public final class PromoteToStack: SilPass {
 
             if let instruction = holder as? SilInstruction {
                 let instructionBlock = instruction.block!
-                if !dominated(instructionBlock) && !readWhenEmpty(instruction) && uses.of(instruction).contains(where: { u in !(u.block! === instructionBlock) }) {
+                if loops.rank(instructionBlock) == rank && !dominated(instructionBlock) && !readWhenEmpty(instruction) && uses.of(instruction).contains(where: { u in !(u.block! === instructionBlock) }) {
                     return false
                 }
             }
@@ -1252,9 +1381,7 @@ public final class PromoteToStack: SilPass {
     }
 
     /// For every function, which of its parameters may escape it: none, at
-    /// first, then each found to, until none is. A function is looked at
-    /// again only when one it names, whose answer its own hangs on, has
-    /// changed.
+    /// first, then each found to, until none is.
     static fn summarise(_ silModule: SilModule) -> Dictionary<String, Bool[]> {
         var summaries: Dictionary<String, Bool[]> = [:]
         var usesOf: Uses[] = []
@@ -1265,47 +1392,26 @@ public final class PromoteToStack: SilPass {
 
         PromoteToStack.promisedBorrows(silModule, into: &summaries)
 
-        // The functions that name each, by their place in the module.
-        var naming: Dictionary<String, Set<Int>> = [:]
-        for n in 0..<silModule.functions.count {
-            for block in silModule.functions[n].blocks {
-                for instruction in block.instructions {
-                    if let reference = instruction as? FunctionRefInst {
-                        naming[reference.function, default: Set<Int>()].insert(n)
-                    }
-                }
+        let functions = silModule.functions
+        FunctionSummaries.settle(functions) { n in
+            let function = functions[n]
+            if function.blocks.isEmpty {
+                return false
             }
-        }
 
-        var waiting = Bool[](repeating: true, count: silModule.functions.count)
-        var changed = true
-        while changed {
-            changed = false
-            var n = 0
-            while n < silModule.functions.count {
-                let function = silModule.functions[n]
-                let uses = usesOf[n]
-                let looked = waiting[n]
-                waiting[n] = false
-                n += 1
-                if function.blocks.isEmpty || !looked {
-                    continue
+            var changed = false
+            var i = 0
+            while i < (summaries[function.name] ?? []).count && i < function.entry.arguments.count {
+                var discarded = Set<SilValue>()
+                if !(summaries[function.name] ?? [])[i] && PromoteToStack.escapes(function.entry.arguments[i], usesOf[n], summaries, &discarded, false, followViews: true) {
+                    summaries[function.name, default: []][i] = true
+                    changed = true
                 }
 
-                var i = 0
-                while i < (summaries[function.name] ?? []).count && i < function.entry.arguments.count {
-                    var discarded = Set<SilValue>()
-                    if !(summaries[function.name] ?? [])[i] && PromoteToStack.escapes(function.entry.arguments[i], uses, summaries, &discarded, false, followViews: true) {
-                        summaries[function.name, default: []][i] = true
-                        changed = true
-                        for other in naming[function.name] ?? Set<Int>() {
-                            waiting[other] = true
-                        }
-                    }
-
-                    i += 1
-                }
+                i += 1
             }
+
+            return changed
         }
 
         return summaries

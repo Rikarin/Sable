@@ -296,6 +296,8 @@ enum {
     SABLE_TYPE_SPARE_TAG = 512,  // an enum whose tag, at its start, has values to spare: an enum of it and
                                  // empty cases takes them, from the first, which the flags hold from bit 32
     SABLE_TYPE_WIDE_TAG = 1024,  // with SABLE_TYPE_SPARE_TAG: the tag is four bytes, not one
+    SABLE_TYPE_SENDABLE = 2048,  // its values may cross an isolation boundary
+    SABLE_TYPE_PLAIN = 4096,     // a value is its bytes and nothing else: PlainData; never said of a generic type laid out here
 };
 
 // The first value a tag with SABLE_TYPE_SPARE_TAG never takes.
@@ -972,6 +974,10 @@ enum {
     // Compiled code's class destroy functions test this bit (1024).
     SABLE_UNMADE = 1u << 10,
 
+    // The same bit on a string, which has no initialiser: a position in it is
+    // remembered (strings.c's cursors), or was, to be forgotten as it goes.
+    SABLE_WALKED = SABLE_UNMADE,
+
     // The unowned count, above the flags: 20 bits of it, and in the last bit
     // that there is more of it in a table (references.c), so that all of them
     // are zero where the object has no unowned reference. An array's buffer
@@ -1028,6 +1034,7 @@ _Noreturn static void trap_here(const char *message);
 static void sable_weak_object_died(SableObject *object);
 
 static void track(SableObject *object, bool born);
+static void walks_passed(void);
 static void object_born(SableObject *object);
 static void object_gone(SableObject *object);
 static inline void object_gone_on(SableThread *thread, SableObject *object);

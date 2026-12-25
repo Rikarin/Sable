@@ -1266,7 +1266,10 @@ threw — because they all end in the runtime's `trap_report`. The hook is a
 closure the runtime holds (`trap_hook_set`), its context shared, since a
 trap can happen on any of the pool's threads; the first thread to trap
 claims the report and any other that traps meanwhile waits for the program
-to end, so the hook runs once. A trap inside the hook falls back to the
+to end, so the hook runs once. A hook may wait for the thread that traps, a
+flush's say, and never end: after five seconds of the hook the waiting thread
+gives the default report of both traps and ends the program (`fatal error:
+another thread trapped while the panic hook ran: …`, status 134). A trap inside the hook falls back to the
 default report, of the trap the hook was given and then its own (`fatal
 error: the panic hook trapped: …`). `Panic.takeHook()` takes it out and
 gives it back, or, with none set, the default report as a hook, so a hook
@@ -1280,7 +1283,9 @@ error: uncaught error: ` and the error's `description()`, the place of the
 rather than an abort's 134. SilGen does it where the error would leave
 main (sync or async: before async lowering), calling Sable.Core's
 `uncaughtError` with the error boxed as `any Error` instead of throwing it
-to the C `main`, which had nothing to do with it and returned 0.
+to the C `main`, which had nothing to do with it and returned 0. `main`'s
+`defer`s run and its values end first, as where any function throws, so that
+the report and the panic hook come after them (#2176).
 
 **`Debugger.isAttached` and `Debugger.break()`** (Sable.Diagnostics): asked
 of the system each time — `sysctl`'s `P_TRACED` on macOS, `TracerPid` in
@@ -1305,7 +1310,12 @@ run out, every task waiting — have no place. Running off the end of a stack
 is a trap too, not a bare SIGSEGV: every thread has a small signal stack
 (`sigaltstack`), and a fault at the low end of the thread's stack prints
 `fatal error: stack overflow: calls nested too deeply`, as the interpreter's
-depth limit does, and exits as a trap does.
+depth limit does, and exits as a trap does. Any other fault goes to the
+handler that was there before the runtime, or ends the program as without
+one: a library is loaded into programs that make an exception of a null
+access that way (.NET, Java, Go). The thread that loads it keeps its own
+signal stack, and in a program with such a handler an overflow of that
+thread's stack is the program's to handle too.
 
 ### 4.2 Reflection
 

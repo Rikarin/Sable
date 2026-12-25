@@ -1181,3 +1181,95 @@ fn force() async throws -> Int { async let a = find(0); return try! await a }
 fn main() async {
     do { print("\(try await force())") } catch { print("escaped: \(error)") }
 }
+
+//=== a-task-woken-by-a-grant-is-parked-no-more
+// #3244: cancelled later, it was taken out of the list a second time, and
+// the task that waited there by then was lost.
+module Test
+@main
+fn main() async {
+    let list = WaitList()
+    let first = Task.spawn {
+        await list.parkCancellably()
+        print("first woken")
+        await Task.settle()
+    }
+    await Task.settle()
+    list.grant()
+    let second = Task.spawn {
+        await list.park()
+        print("second woken")
+    }
+    await Task.settle()
+    first.cancel()
+    list.wakeAll()
+    await second.value
+    await first.value
+    print("done")
+}
+
+//=== a-wait-for-a-grant-ends-with-the-task-s-cancellation
+//@ env: SABLE_WORKERS=0
+// #3255: the one behind keeps its place, and a grant given as its task is
+// cancelled goes on to the next.
+module Test
+@main
+fn main() async {
+    let list = WaitList()
+    let first = Task.spawn { await list.parkForGrantCancellably() }
+    await Task.settle()
+    let second = Task.spawn { await list.parkForGrantCancellably() }
+    await Task.settle()
+    first.cancel()
+    print("first \(await first.value)")
+    list.grant()
+    print("second \(await second.value)")
+    let third = Task.spawn { await list.parkForGrantCancellably() }
+    await Task.settle()
+    let fourth = Task.spawn { await list.parkForGrantCancellably() }
+    await Task.settle()
+    list.grant()
+    third.cancel()
+    print("third \(await third.value)")
+    print("fourth \(await fourth.value)")
+    let late = Task.spawn {
+        while !Task.isCancelled { await Task.yield() }
+        return await list.parkForGrantCancellably()
+    }
+    late.cancel()
+    print("late \(await late.value)")
+    await list.takeBackGrant()
+    list.grant()
+    list.grant()
+    await list.parkForGrant()
+    print("done")
+}
+//=== tasks-raised-together-run-in-the-order-they-were-spawned
+//@ env: SABLE_WORKERS=0
+// #4462: the last ran first, natively. Those of a task that is raised, and of
+// a group that a task of a higher priority waits for.
+module Test
+@main
+fn main() async {
+    let parent = Task.spawn(priority: .background) {
+        for i in 0..<4 {
+            _ = Task.spawn(priority: .background) { print("child \(i)") }
+        }
+
+        await Task.yield()
+    }
+
+    await parent.value
+    await withTaskGroup(of: Int.self) { group in
+        for i in 0..<4 {
+            group.spawn(priority: .low) {
+                print("of the group \(i)")
+                return i
+            }
+        }
+
+        while await group.next() != none { }
+    }
+
+    print("done")
+}

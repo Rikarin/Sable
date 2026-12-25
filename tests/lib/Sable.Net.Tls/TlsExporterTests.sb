@@ -150,3 +150,38 @@ fn opensslsClientExportsWhatTheServerDoes(_ version: String) async throws {
     expect(printed == Hex.encode(theirs!, uppercase: true), output)
     try? directory.remove()
 }
+
+@test(arguments: [(TlsCipherSuite.Aes128GcmSha256, 8160), (.Aes256GcmSha384, 12_240)])
+fn whatTls13CannotExportIsAFailure(_ suite: TlsCipherSuite, _ most: Int) throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    var options = pki.serverOptions()
+    options.cipherSuites = [suite]
+    var client = TlsClientConnection(host: "localhost", options: pki.clientOptions())
+    var server = TlsServerConnection(options: options)
+    try exchange(&client, &server)
+    let long = "a".repeated(249)
+    expect(try client.exportKeyingMaterial(label: long, byteCount: most) == (try server.exportKeyingMaterial(label: long, byteCount: most)))
+    expect(try client.exportKeyingMaterial(label: "x", context: U8[](repeating: 1, count: 70_000), byteCount: 0).isEmpty)
+    let cases = [(long + "a", 32), ("x", most + 1), ("x", -1), ("x", Int.min), ("x", Int.max)]
+    for (label, count) in cases {
+        let atClient = expectThrows(TlsError.self) { _ = try client.exportKeyingMaterial(label: label, byteCount: count) }
+        let atServer = expectThrows(TlsError.self) { _ = try server.exportKeyingMaterial(label: label, byteCount: count) }
+        expect(atClient?.alert == .internalError && atServer?.alert == .internalError, "\(count): \(atClient:?)")
+    }
+
+    // The connection goes on.
+    try client.write([1])
+    try exchange(&client, &server)
+    expect(server.takeReceived() == [1])
+}
+
+@test
+fn tls12ExportsOfAnyLabelAndLengthButANegativeOne() throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let (client, server) = try connected(pki, tls12: true)
+    let long = "a".repeated(300)
+    let mine = try client.exportKeyingMaterial(label: long, byteCount: 20_000)
+    expect(mine.count == 20_000 && mine == (try server.exportKeyingMaterial(label: long, byteCount: 20_000)))
+    let error = expectThrows(TlsError.self) { _ = try client.exportKeyingMaterial(label: "x", byteCount: -1) }
+    expect(error?.alert == .internalError, "\(error:?)")
+}

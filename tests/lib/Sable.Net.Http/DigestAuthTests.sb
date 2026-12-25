@@ -180,3 +180,117 @@ fn aBodyThatCannotBeSentAgainIsNotRetried() async throws {
     let response = try await DigestAuthHandler(fake, user: "u", password: "p").send(request)
     expect(response.status == .unauthorized && fake.requests.count == 1)
 }
+
+/// What a server did with the requests, as "method target" and the count of
+/// the nonce it was sent, "-" for no credentials, "!" for wrong ones.
+fn seen(_ log: Log, _ nonce: String) -> String[] {
+    return log.requests.map { request in
+        let count = request.head.headers.authorization == none ? "-" : answers(request.head, nonce) ? request.head.headers.authorization!.parameter("nc")! : "!"
+        return "\(request.head.method.name) \(request.head.target) \(count) \(String.fromUtf8Lossy(request.body))"
+    }.toArray()
+}
+
+fn redirect(_ status: HttpStatus, _ to: String) -> Reply {
+    var reply = Reply(status)
+    reply.headers.add("Location", to)
+    return reply
+}
+
+// RFC 7616 §3.4: credentials are of the URL they are sent to. A redirect to a
+// protected path is answered there, whether or not the nonce is known, with
+// its method and body, and what came before it is not asked again; as is one
+// from a protected path to the next.
+@test
+fn aRedirectToAProtectedPathIsAuthenticated() async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, log: log) { request in
+            let opened = answers(request.head, "one")
+            return match request.head.target {
+                case "/old"   => redirect(.found, "/new")
+                case "/form"  => redirect(.seeOther, "/new")
+                case "/kept"  => redirect(.temporaryRedirect, "/new")
+                case "/first" => opened ? redirect(.found, "/second") : refused("one")
+                default       => opened ? Reply(.ok, text: request.head.target) : refused("one")
+            }
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(DigestAuthHandler(connections, user: "Mufasa", password: "Circle of Life"))
+    let base = "http://127.0.0.1:\(listener.port)"
+    expect(try await client.getText(base + "/old") == "/new")
+    for path in ["/form", "/kept"] {
+        let request = HttpRequest(.post, try Url.parse(base + path), body: HttpBody(text: "b"))
+        expect(try await client.send(request).body.text() == "/new")
+    }
+
+    expect(try await client.getText(base + "/first") == "/second")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    expect(seen(log, "one") == [
+        "GET /old - ", "GET /new - ", "GET /new 00000001 ",
+        "POST /form 00000002 b", "GET /new - ", "GET /new 00000003 ",
+        "POST /kept 00000004 b", "POST /new - b", "POST /new 00000005 b",
+        "GET /first 00000006 ", "GET /second - ", "GET /second 00000007 ",
+    ])
+}
+
+// To another origin no credentials go: neither those of the first, nor new
+// ones for its challenge. Asked for itself, it is answered, though not before
+// it asks.
+@test
+fn digestCredentialsDoNotFollowARedirectToAnotherOrigin() async throws {
+    let target = listen()
+    let there = Log()
+    let targetServer = Task.spawn {
+        await serve(target, log: there) { request in answers(request.head, "two") ? Reply(.ok, text: "there") : refused("two") }
+    }
+
+    let listener = listen()
+    let port = target.port
+    let server = Task.spawn {
+        await serve(listener) { request in answers(request.head, "one") ? redirect(.found, "http://127.0.0.1:\(port)/x") : refused("one") }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(DigestAuthHandler(connections, user: "Mufasa", password: "Circle of Life"))
+    expect(try await client.get("http://127.0.0.1:\(listener.port)/").status == .unauthorized)
+    expect(try await client.getText("http://127.0.0.1:\(port)/y") == "there")
+    connections.closeConnections()
+    listener.close()
+    target.close()
+    _ = await server.value
+    _ = await targetServer.value
+    expect(seen(there, "two") == ["GET /x - ", "GET /y - ", "GET /y 00000001 "])
+}
+
+// Wrong credentials are refused once at the end of a redirect, too, and a
+// server that sends each URL it opens on to the next is not followed for ever.
+@test
+fn aRedirectIsAnsweredOnceAndNotWithoutEnd() async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, log: log) { request in
+            if request.head.target == "/old" {
+                return redirect(.found, "/new")
+            }
+
+            return request.head.target == "/new" || !answers(request.head, "one") ? refused("one") : redirect(.found, "/on")
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(DigestAuthHandler(connections, user: "Mufasa", password: "Circle of Life"))
+    let base = "http://127.0.0.1:\(listener.port)"
+    expect(try await client.get(base + "/old").status == .unauthorized)
+    expect(log.requests.count == 3)
+    expect(try await client.get(base + "/on").status == .unauthorized)
+    expect(log.requests.count < 40)
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}

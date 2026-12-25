@@ -1219,8 +1219,17 @@ static intptr_t diagnostics_listen(int64_t pid, char *path, size_t size) {
 
 static intptr_t diagnostics_accept(intptr_t listener) {
     HANDLE pipe = (HANDLE)listener;
-    if (!ConnectNamedPipe(pipe, NULL) && GetLastError() != ERROR_PIPE_CONNECTED) {
-        return -1;
+    while (!ConnectNamedPipe(pipe, NULL)) {
+        DWORD error = GetLastError();
+        if (error == ERROR_PIPE_CONNECTED) {
+            break;
+        }
+
+        // The client has come and gone since the last wait (ERROR_NO_DATA),
+        // and no other is let in until the instance is let go of.
+        if (error != ERROR_NO_DATA || !DisconnectNamedPipe(pipe)) {
+            return error == ERROR_INVALID_HANDLE ? DIAGNOSTICS_BROKEN : -1;
+        }
     }
 
     return listener;

@@ -32,6 +32,10 @@ struct Http3State {
     /// GOAWAY.
     var goaway: Int? = none
 
+    /// The streams of the requests not yet answered, which a GOAWAY of
+    /// their ID or one before it ends.
+    var unanswered: QuicStream[] = []
+
     /// The server's settings, once they have come.
     var peer: Http3Settings? = none
 
@@ -157,6 +161,10 @@ final class Http3ClientConnection {
     let maxFieldSectionSize: Int
     let maxPushes: Int
     let state: Mutex<Http3State>
+
+    /// Whether the server sent GOAWAY: what a request that waits for a stream
+    /// asks with QUIC's lock held, so not under the state's.
+    let isGoingAway: Atomic<Bool> = Atomic(false)
 
     init(_ quic: QuicConnection, control: QuicStream, encoder: QuicStream, decoder: QuicStream, maxFieldSectionSize: Int, maxPushes: Int, sendsEarly: Bool) {
         self.quic = quic
@@ -715,11 +723,32 @@ final class Http3ClientConnection {
                     return
                 }
 
-                state.withLock { all in
+                // Those of its ID and after will have no answer, and may go
+                // again (RFC 9114 §5.2): their reads and writes end, and
+                // 'streamError' says why.
+                let refused = state.withLock { all in
                     if all.goaway == none || id < all.goaway! {
                         all.goaway = id
                     }
+
+                    var gone: QuicStream[] = []
+                    for stream in all.unanswered {
+                        if stream.id >= id {
+                            gone.append(stream)
+                        }
+                    }
+
+                    return gone
                 }
+
+                for stream in refused {
+                    giveUp(stream)
+                }
+
+                // Those that wait for a stream go to another connection now,
+                // not once a stream of this one is over.
+                isGoingAway.store(true)
+                quic.recheck()
             }
         }
     }
@@ -750,16 +779,16 @@ final class Http3ClientConnection {
         }
 
         let requestStream = try await openRequestStream(early: early)
-        if let last = state.withLock({ $0.goaway }), requestStream.id >= last {
-            requestStream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
-            throw .Http3(.requestRejected, "the server is ending the connection")
+        try expectAnswer(requestStream)
+        defer {
+            answered(requestStream)
         }
 
         let fields = Http2ClientConnection.requestFields(request)
         var head: U8[] = []
         let id = requestStream.id
         let section = qpack.withLock { all in
-            let section = all.encoder.encode(fields, stream: id)
+            let section = all.encoder.encode(fields, stream: id, secret: request.secretHeaders)
             instruct(encoderStream, all.encoder.takeInstructions())
             return section
         }
@@ -930,13 +959,45 @@ final class Http3ClientConnection {
                 try await quic.waitForHandshake()
             }
 
-            return try await quic.openStream(bidirectional: true)
+            if let stream = try await quic.openStream(bidirectional: true, unless: { isGoingAway.load() }) {
+                return stream
+            }
         } catch {
             if case .Application(let code, _, let byPeer) = error, !byPeer && code != Http3ErrorCode.noError.code {
                 throw .of(error)
             }
 
             throw .Http3(.requestRejected, "the connection ended before the request was sent: \(error.description())")
+        }
+
+        throw .Http3(.requestRejected, "the server is ending the connection")
+    }
+
+    /// The new stream one of a request's that a GOAWAY may end, until it is
+    /// 'answered'. One that came before says so at once.
+    fn expectAnswer(_ stream: QuicStream) throws(HttpError) {
+        let refused = state.withLock { all in
+            if let last = all.goaway, stream.id >= last {
+                return true
+            }
+
+            all.unanswered.append(stream)
+            return false
+        }
+
+        if refused {
+            stream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
+            throw .Http3(.requestRejected, "the server is ending the connection")
+        }
+    }
+
+    /// The response's head came on the stream, or the request is over
+    /// without: what the server answered it did not refuse.
+    fn answered(_ stream: QuicStream) {
+        state.withLock { all in
+            if let index = all.unanswered.firstIndex(where: { $0 === stream }) {
+                all.unanswered.remove(at: index)
+            }
         }
     }
 
@@ -1066,6 +1127,11 @@ final class Http3ClientConnection {
         }
 
         let tunnelStream = try await openRequestStream(early: false)
+        try expectAnswer(tunnelStream)
+        defer {
+            answered(tunnelStream)
+        }
+
         var fields = HttpHeaders()
         fields.add(":method", "CONNECT")
         fields.add(":protocol", name)
@@ -1206,6 +1272,11 @@ final class Http3ClientConnection {
     /// What a failed read or write of a request's stream says: the
     /// server's reset, with its code, or the connection's end.
     fn streamError(_ stream: QuicStream, _ error: IoError) -> HttpError {
+        // Whatever ended it: the server has said it did nothing of it.
+        if let last = state.withLock({ $0.goaway }), stream.isLocal && stream.id >= last {
+            return .Http3(.requestRejected, "the server ended the connection before the request")
+        }
+
         if let quicError = stream.error {
             return .of(quicError)
         }
@@ -1258,6 +1329,9 @@ final class Http3BodyStream: AsyncReader {
     /// Why a read failed: one after it fails too, rather than find the end
     /// of a body that was cut off.
     var broken: IoError? = none
+
+    /// The same as HTTP's error: `HttpBody.failure`.
+    var failure: HttpError? = none
 
     /// The length the response declared, and how much the DATA frames begun
     /// say has come of it.
@@ -1318,7 +1392,8 @@ final class Http3BodyStream: AsyncReader {
             return part
         } catch {
             end()
-            broken = connection.failed(stream, error).asIoError
+            failure = connection.failed(stream, error)
+            broken = failure!.asIoError
             throw broken!
         }
     }
@@ -1339,7 +1414,8 @@ final class Http3BodyStream: AsyncReader {
             return got
         } catch {
             end()
-            broken = connection.failed(stream, error).asIoError
+            failure = connection.failed(stream, error)
+            broken = failure!.asIoError
             throw broken!
         }
     }
@@ -1427,7 +1503,8 @@ final class Http3BodyStream: AsyncReader {
                 return false
             }
 
-            broken = connection.failed(stream, error).asIoError
+            failure = connection.failed(stream, error)
+            broken = failure!.asIoError
             throw broken!
         }
     }

@@ -20,8 +20,13 @@ module Sable.Collections
 // However found, it is one key, or very few, that the one asked for is then
 // compared with. No hash depends on the run, so that a table is the same in
 // every run, and can be made as a program is compiled; keys chosen to
-// collide are therefore possible, and the keys a table is made of should be
-// ones the program trusts. Those looked up need not be.
+// collide are therefore possible, and the keys such a table is made of should
+// be ones the program trusts. Those looked up need not be.
+//
+// A table of keys that were decoded, which whoever sent them chose, is given
+// a secret, the run's own seed: every multiplier and seed tried is then made
+// of it, and so is the key of the hash of whole texts. It is looked up in by
+// the same steps.
 //
 // Which way it is is known by the type where the type is known: '(Key.self as
 // Type) == String.self' is then a constant, and 'key as! String' the key. In
@@ -68,6 +73,10 @@ const fn frozenTrial(_ attempt: Int) -> U64 {
     return word ^ (word >> 31)
 }
 
+/// The run's own seed, which nobody who sends keys knows; never 0, which is
+/// that of keys that are trusted.
+fn frozenSecret() -> U64 => (Hasher().finalize() unchecked as U64) | 1
+
 /// Distinct keys, in the order they were given, and where each is. The slots
 /// hold positions among the keys, or -1; a hashed key is in the first slot
 /// from its own on that was empty.
@@ -78,7 +87,8 @@ struct FrozenTable<Key: Hashable> {
     var foldsCase: Bool = false
 
     // The least of integers, or of lengths; where in a text its bytes are
-    // taken from, from its start or back from its end.
+    // taken from, from its start or back from its end; or the key all of its
+    // bytes are hashed under.
     var base: Int = 0
 
     // Of texts that are hashed: the least length, and how much greater the
@@ -94,19 +104,23 @@ struct FrozenTable<Key: Hashable> {
     /// An empty table.
     const init() { }
 
-    /// A table of the distinct keys of those given, each where it first comes.
-    const init(_ given: Key[:], foldingCase: Bool) {
+    /// A table of the distinct keys of those given, each where it first
+    /// comes; of trusted keys where the secret is 0.
+    const init(_ given: Key[:], foldingCase: Bool, secret: U64 = 0) {
         foldsCase = foldingCase
         keys.reserveCapacity(given.count)
         var size = 16
+        var bits: U64 = 4
         while size < given.count * 2 {
             size *= 2
+            bits += 1
         }
 
         var seen = I32[](repeating: -1, count: size)
         var i = 0
         while i < given.count {
-            var at = (((firstHash(given[i]) &* FrozenText.second()) >> 32) unchecked as Int) & (size - 1)
+            let mixed = secret == 0 ? firstHash(given[i]) &* FrozenText.second() : hash(given[i], secret)
+            var at = (mixed >> (64 - bits)) unchecked as Int
             while seen[at] >= 0 && !isSame(keys[Int(seen[at])], given[i]) {
                 at = (at + 1) & (size - 1)
             }
@@ -119,7 +133,7 @@ struct FrozenTable<Key: Hashable> {
             i += 1
         }
 
-        choose()
+        choose(secret)
     }
 
     // ---- Keys --------------------------------------------------------------
@@ -203,7 +217,7 @@ struct FrozenTable<Key: Hashable> {
         }
 
         if FrozenTable<Key>.kind() == .Text {
-            return FrozenText.hash(key as! String, 0, (key as! String).utf8Count, foldsCase)
+            return FrozenText.hash(key as! String, 0, (key as! String).utf8Count, foldsCase, FrozenText.trustedKey())
         }
 
         return hash(key, 1)
@@ -378,7 +392,7 @@ struct FrozenTable<Key: Hashable> {
             return (first ^ length) &+ last &* FrozenText.second()
         }
 
-        return FrozenText.hash(text, start, end, foldsCase)
+        return FrozenText.hash(text, start, end, foldsCase, base unchecked as U64)
     }
 
     const fn hash(keyAt position: Int) -> U64 {
@@ -396,7 +410,12 @@ struct FrozenTable<Key: Hashable> {
     /// A hash of a member that members equal to it have too.
     fn hashOfMember(_ key: Key) -> Int {
         var hasher = Hasher()
-        hasher.combine(firstHash(key) unchecked as Int)
+        if foldsCase {
+            hasher.combine(firstHash(key) unchecked as Int)
+        } else {
+            hasher.combine(key)
+        }
+
         return hasher.finalize()
     }
 
@@ -426,17 +445,17 @@ struct FrozenTable<Key: Hashable> {
 
     // ---- Making ------------------------------------------------------------
 
-    mutating const fn choose() {
+    mutating const fn choose(_ secret: U64) {
         if FrozenTable<Key>.kind() == .Integer {
-            chooseIntegers()
+            chooseIntegers(secret)
         } else if FrozenTable<Key>.kind() == .Text {
-            chooseTexts()
+            chooseTexts(secret)
         } else {
-            chooseHashed()
+            chooseHashed(secret)
         }
     }
 
-    mutating const fn chooseIntegers() {
+    mutating const fn chooseIntegers(_ secret: U64) {
         var least = 0
         var greatest = 0
         var i = 0
@@ -489,10 +508,10 @@ struct FrozenTable<Key: Hashable> {
             i += 1
         }
 
-        place(hashes)
+        place(hashes, secret)
     }
 
-    mutating const fn chooseTexts() {
+    mutating const fn chooseTexts(_ secret: U64) {
         if keys.count <= frozenFew {
             return
         }
@@ -538,7 +557,7 @@ struct FrozenTable<Key: Hashable> {
         while offset < last && best < keys.count {
             strategy = .FromStart
             base = offset
-            var different = distinctHashes()
+            var different = distinctHashes(secret)
             if different > best {
                 best = different
                 chosen = .FromStart
@@ -548,7 +567,7 @@ struct FrozenTable<Key: Hashable> {
             if best < keys.count {
                 strategy = .FromEnd
                 base = offset + 8
-                different = distinctHashes()
+                different = distinctHashes(secret)
                 if different > best {
                     best = different
                     chosen = .FromEnd
@@ -559,10 +578,12 @@ struct FrozenTable<Key: Hashable> {
             offset += offset < 8 ? 1 : 4
         }
 
-        let enough = keys.count - keys.count / 50
+        // Keys that were sent may all be the few that are not told apart.
+        let missed = secret != 0 && keys.count > 800 ? 16 : keys.count / 50
+        let enough = keys.count - missed
         if best < enough && longest > 8 {
             strategy = .BothEnds
-            let different = distinctHashes()
+            let different = distinctHashes(secret)
             if different > best {
                 best = different
                 chosen = .BothEnds
@@ -571,7 +592,7 @@ struct FrozenTable<Key: Hashable> {
         }
 
         strategy = best < enough ? .WholeText : chosen
-        base = best < enough ? 0 : chosenBase
+        base = best < enough ? (FrozenText.trustedKey() ^ secret) unchecked as Int : chosenBase
         var hashes: U64[] = []
         hashes.reserveCapacity(keys.count)
         i = 0
@@ -580,15 +601,19 @@ struct FrozenTable<Key: Hashable> {
             i += 1
         }
 
-        place(hashes)
+        place(hashes, secret)
     }
 
     /// How many of the keys' hashes, by the strategy being tried, differ.
-    const fn distinctHashes() -> Int {
+    const fn distinctHashes(_ secret: U64) -> Int {
         var size = 16
+        var bits: U64 = 4
         while size < keys.count * 2 {
             size *= 2
+            bits += 1
         }
+
+        let trial = secret == 0 ? FrozenText.second() : FrozenText.second() &* secret
 
         var seen = U64[](repeating: 0, count: size)
         var zeros = 0
@@ -602,7 +627,7 @@ struct FrozenTable<Key: Hashable> {
                 continue
             }
 
-            var at = (((word &* FrozenText.second()) >> 32) unchecked as Int) & (size - 1)
+            var at = ((word &* trial) >> (64 - bits)) unchecked as Int
             while seen[at] != 0 && seen[at] != word {
                 at = (at + 1) & (size - 1)
             }
@@ -616,7 +641,7 @@ struct FrozenTable<Key: Hashable> {
         return different + zeros
     }
 
-    mutating const fn chooseHashed() {
+    mutating const fn chooseHashed(_ secret: U64) {
         if keys.count <= frozenFew {
             return
         }
@@ -629,7 +654,7 @@ struct FrozenTable<Key: Hashable> {
         var best = Int.max
         var attempt = 0
         while attempt < tries && best > 0 {
-            let seed = frozenTrial(attempt)
+            let seed = frozenTrial(attempt) ^ secret
             rehash(&hashes, seed)
             let steps = fill(hashes, 1, best)
             if steps < best {
@@ -668,13 +693,13 @@ struct FrozenTable<Key: Hashable> {
 
     /// Each key put in the first empty slot from its hash's on, under the
     /// multiplier, of those tried, that moves the fewest along.
-    mutating const fn place(_ hashes: U64[]) {
+    mutating const fn place(_ hashes: U64[], _ secret: U64) {
         sizeSlots()
         let tries = keys.count <= 100 ? 64 : keys.count <= 1000 ? 12 : 4
         var best = Int.max
         var attempt = 0
         while attempt < tries && best > 0 {
-            let trial = frozenTrial(attempt) | 1
+            let trial = secret == 0 ? frozenTrial(attempt) | 1 : (frozenTrial(attempt) | 1) &* secret
             let steps = fill(hashes, trial, best)
             if steps < best {
                 best = steps
@@ -722,6 +747,9 @@ struct FrozenText {
 
     static const fn second() -> U64 => 0x9FB2_1C65_1E98_DF25
 
+    /// What all the bytes of keys that are trusted are hashed under.
+    static const fn trustedKey() -> U64 => 0x2545_F491_4F6C_DD1D
+
     /// The eight bytes from an offset, the first the lowest, and zeros past
     /// the end.
     @inline(always)
@@ -749,10 +777,10 @@ struct FrozenText {
         return word | (capital >> 2)
     }
 
-    /// All the bytes' hash.
-    static const fn hash(_ text: String, _ start: Int, _ end: Int, _ foldingCase: Bool) -> U64 {
+    /// All the bytes' hash, under a key where case counts.
+    static const fn hash(_ text: String, _ start: Int, _ end: Int, _ foldingCase: Bool, _ key: U64) -> U64 {
         if !foldingCase {
-            return text.hash(utf8From: start, to: end, key: 0x2545_F491_4F6C_DD1D)
+            return text.hash(utf8From: start, to: end, key: key)
         }
 
         var all = U64(end - start) &* FrozenText.lengthStep()

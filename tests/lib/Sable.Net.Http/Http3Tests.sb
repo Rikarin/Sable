@@ -813,10 +813,11 @@ fn writeReply(_ request: Http3Incoming, _ reply: Reply, hints: Bool, _ qpack: Ht
 }
 
 /// The sizes of the sections of the client's, and of the server's, in
-/// order.
+/// order, and the client's sections themselves.
 @immutable
 final class Http3Sizes {
     let all: Mutex<(Int[], Int[])> = Mutex((Int[](), Int[]()))
+    let sections: Mutex<U8[][]> = Mutex(U8[][]())
 
     init() { }
 }
@@ -860,6 +861,7 @@ final class Http3ServerQpack {
 
     fn decode(_ section: U8[], _ stream: Int) async -> HttpHeaders? {
         sizes.all.withLock { $0.0.append(section.count) }
+        sizes.sections.withLock { $0.append(section) }
         let (fields, reply) = state.withLock { (all: inout (QpackEncoder, QpackDecoder)) in
             let fields = try? all.1.decode(section, stream: stream)
             return (fields, all.1.takeInstructions())
@@ -2410,7 +2412,7 @@ fn framesPassedOverEndForARequestGivenUpOverHttp3(_ what: String) async throws {
     _ = await reached.receive()
     asking.cancel()
     let outcome = await asking.value
-    expect(outcome.contains("Cancelled"), outcome)
+    expect(outcome.lowercased().contains("cancelled"), outcome)
     connections.closeConnections()
     listener.close()
     await server.value
@@ -2928,4 +2930,242 @@ fn aCompressedResponseHasItsTrailers(_ version: HttpVersion) async throws {
     await server.value
     quic.close()
     tcp.close()
+}
+
+// As HPACK's (RFC 9204 §3.2.1): an entry counts the bytes that were sent,
+// however many the text of those that are not UTF-8 has.
+@test
+fn bytesThatAreNotUtf8AreCountedAsTheyWereSentInQpack() throws {
+    // Room for two of 1 + 20 + 32.
+    var decoder = QpackDecoder(maxFieldSectionSize: 107, maxTableCapacity: 106)
+    var instructions: U8[] = [0x3F, 106 - 31]
+    // One by its literal name, another by that name's index, a third a
+    // duplicate of the second, which puts the first out, and no other.
+    instructions.append(contentsOf: [0x41, 0xE9, 20])
+    instructions.append(repeating: 0xE9, count: 20)
+    instructions.append(contentsOf: [0x80, 20])
+    instructions.append(repeating: 0xE8, count: 19)
+    instructions.append(0x61)
+    try decoder.receive(instructions: instructions)
+    expect(decoder.insertCount == 2)
+    // Required Insert Count 2, base 2: both, the oldest first.
+    let both = try decoder.decode([0x03, 0x00, 0x81, 0x80])
+    expect(both.count == 2 && both.fields[1].value.hasSuffix("a"))
+    try decoder.receive(instructions: [0x00])
+    let last = try decoder.decode([0x04, 0x00, 0x81, 0x80])
+    expect(last.count == 2 && last.fields[0].value.hasSuffix("a") && last.fields[1].value.hasSuffix("a"))
+}
+
+/// The server's control stream of the connection, opened with its settings.
+fn opensControl(_ connection: QuicConnection) async throws -> QuicStream {
+    let control = try await connection.openStream(bidirectional: false)
+    try await control.write([0x00])
+    try await control.write(Http3Settings().frame().encoded())
+    return control
+}
+
+// RFC 9114 §5.2: a request under way on the stream a GOAWAY names, or after
+// it, is not processed. It goes again on a new connection, also while its body
+// waits for the server's window, and one whose body cannot be sent again
+// throws at once; the request before it goes on.
+@test(arguments: ["no body", "a large body", "a body read once"], timeout: .seconds(60))
+fn aRequestUnderWayThatAGoawayRefusesIsSentAgain(_ what: String) async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    let first = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let isRepeated = what != "a body read once"
+    let server = Task.spawn {
+        do {
+            let connection = try await listener.accept()
+            let control = try await opensControl(connection)
+            guard let (kept, others) = await nextRequest(connection) else {
+                return
+            }
+
+            first.succeed(true)
+            guard let (refused, more) = await nextRequest(connection) else {
+                return
+            }
+
+            try await control.write(Http3Frame.goaway(id: refused.id).encoded())
+            if isRepeated {
+                let another = try await listener.accept()
+                let itsControl = try await opensControl(another)
+                guard let (again, itsOthers) = await nextRequest(another) else {
+                    return
+                }
+
+                try await again.write(frames([Http3Frame(Http3Frame.headers, payload: statusSection("200")), Http3Frame(Http3Frame.data, payload: "again".utf8Bytes())]))
+                again.finishWriting()
+                again.abortRead(errorCode: Http3ErrorCode.noError.code)
+                while (try? await another.acceptStream()) != none { }
+                _ = itsControl.id + itsOthers.count
+            }
+
+            // Only once the other is over.
+            _ = await gate.value()
+            try await kept.write(frames([Http3Frame(Http3Frame.headers, payload: statusSection("200")), Http3Frame(Http3Frame.data, payload: "first".utf8Bytes())]))
+            kept.finishWriting()
+            while (try? await connection.acceptStream()) != none { }
+            _ = others.count + more.count
+        } catch { }
+    }
+
+    let connections = http3Handler(pki)
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(listener.localAddress.port)/"
+    let before = Task.spawn { (try? await client.send(http3Request(.get, url)).body.text()) ?? "none" }
+    _ = await first.value()
+    let body: HttpBody? = match what {
+        case "no body"      => none
+        case "a large body" => HttpBody(bytes: U8[](repeating: 1, count: 8 << 20))
+        default             => HttpBody(stream: GatedBody(gate))
+    }
+
+    let request = http3Request(body == none ? .get : .post, url, body: body)
+    if isRepeated {
+        expect(try await client.send(request).body.text() == "again")
+        // The new connection's end lets the server answer the first.
+        connections.closeConnections()
+    } else {
+        do {
+            _ = try await client.send(request)
+            expect(false, "it was answered")
+        } catch {
+            if case .Http3(let code, _) = error {
+                expect(code == .requestRejected)
+            } else {
+                expect(false, "\(error)")
+            }
+        }
+    }
+
+    gate.succeed(true)
+    expect(await before.value == "first")
+    connections.closeConnections()
+    await server.value
+    listener.close()
+}
+
+// A server that takes one request at a time holds the first and says that it
+// answers no other: the second, which waits for a stream, goes to a new
+// connection while the first is still held.
+@test(timeout: .seconds(60))
+fn aRequestThatWaitsForAStreamGoesToANewConnectionAtAGoaway() async throws {
+    let pki = TestPki()
+    var options = QuicListenerOptions(tls: pki.serverOptions(["h3"]))
+    options.connection.maxInboundUnidirectionalStreams = 3
+    options.connection.maxInboundBidirectionalStreams = 1
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
+    let first = Promise<Bool, Never>()
+    let leave = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let server = Task.spawn {
+        do {
+            let connection = try await listener.accept()
+            let control = try await opensControl(connection)
+            guard let (kept, others) = await nextRequest(connection) else {
+                return
+            }
+
+            first.succeed(true)
+            _ = await leave.value()
+            try await control.write(Http3Frame.goaway(id: kept.id + 4).encoded())
+            let another = try await listener.accept()
+            let itsControl = try await opensControl(another)
+            guard let (second, itsOthers) = await nextRequest(another) else {
+                return
+            }
+
+            try await second.write(frames([Http3Frame(Http3Frame.headers, payload: statusSection("200")), Http3Frame(Http3Frame.data, payload: "second".utf8Bytes())]))
+            second.finishWriting()
+            _ = await gate.value()
+            try await kept.write(frames([Http3Frame(Http3Frame.headers, payload: statusSection("200")), Http3Frame(Http3Frame.data, payload: "first".utf8Bytes())]))
+            kept.finishWriting()
+            while (try? await connection.acceptStream()) != none { }
+            _ = others.count + itsControl.id + itsOthers.count
+        } catch { }
+    }
+
+    let connections = http3Handler(pki)
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(listener.localAddress.port)/"
+    let before = Task.spawn { (try? await client.send(http3Request(.get, url)).body.text()) ?? "none" }
+    _ = await first.value()
+    let after = Task.spawn { (try? await client.send(http3Request(.get, url)).body.text()) ?? "none" }
+    // Most often it waits by now; one that does not goes to a new connection
+    // all the same.
+    await Task.settle()
+    leave.succeed(true)
+    expect(await after.value == "second")
+    gate.succeed(true)
+    expect(await before.value == "first")
+    connections.closeConnections()
+    await server.value
+    listener.close()
+}
+
+/// The field as a literal line of a literal name, never to be indexed.
+fn neverIndexedLine(_ name: String, _ value: String) -> U8[] {
+    var encoder = QpackEncoder()
+    var line = encoder.encode(fieldsOf([(name, value)]))[2...].toArray()
+    line[0] |= 0x10
+    return line
+}
+
+// A secret put in the connection's table could be guessed by whoever can
+// send requests on it (RFC 9204 §7.1, #4485).
+@test
+fn aFieldNamedAsSecretIsInNoQpackTable() throws {
+    var encoder = QpackEncoder()
+    encoder.useDynamicTable(capacity: 1024, maximum: 4096)
+    _ = encoder.takeInstructions()
+    let fields = fieldsOf([("x-api-key", "s3cret"), (":path", "/")])
+    for stream in 0..<3 {
+        let section = encoder.encode(fields, stream: stream * 4, secret: ["X-Tenant", "X-API-Key"])
+        // No index, N, Huffman, and seven bytes of name.
+        expect(section[..<3] == [0x00, 0x00, 0x3F] && section[2...].starts(with: neverIndexedLine("x-api-key", "s3cret")))
+        expect(encoder.takeInstructions().isEmpty)
+    }
+
+    // Its name by the static table's index, its value never, though the table
+    // has it.
+    expect(encoder.encode(fieldsOf([("accept", "*/*")]), secret: ["accept"])[2] == 0x7F)
+    // Inserted by a request that did not say so, its name alone is used.
+    var decoder = QpackDecoder(maxTableCapacity: 4096)
+    var known = QpackEncoder()
+    known.useDynamicTable(capacity: 1024, maximum: 4096)
+    _ = known.encode(fields)
+    try decoder.receive(instructions: known.takeInstructions())
+    try known.receive(instructions: decoder.takeInstructions())
+    let section = known.encode(fields, stream: 4, secret: ["x-api-key"])
+    expect(section[2] == 0x60)
+    expect(try decoder.decode(section, stream: 4) == fields)
+}
+
+@test
+fn aSecretFieldIsSentNeverIndexedOverHttp3() async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    var script = Http3Script()
+    script.dynamic = true
+    let sizes = script.sizes
+    let scripted = script
+    let server = Task.spawn { await serveHttp3(listener, scripted) { request in Reply(.ok, text: request.fields["x-api-key"] ?? "") } }
+    let connections = http3Handler(pki)
+    let client = HttpClient(connections, secretHeaders: ["X-Api-Key"])
+    for _ in 0..<4 {
+        var request = http3Request(.get, "https://localhost:\(listener.localAddress.port)/")
+        request.headers.add("X-Api-Key", "s3cret")
+        let response = try await client.send(request)
+        expect(try await response.body.text() == "s3cret")
+    }
+
+    connections.closeConnections()
+    expect(await server.value == 4)
+    listener.close()
+    let line = neverIndexedLine("x-api-key", "s3cret")
+    let sections = sizes.sections.withLock { $0 }
+    expect(sections.count == 4 && sections.allSatisfy { $0.firstRange(of: line) != none })
 }

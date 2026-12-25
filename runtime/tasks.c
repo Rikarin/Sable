@@ -160,16 +160,17 @@ typedef struct SableTask {
     void *frame;                     // the root frame, once begun
     struct SableTask *next;          // in the main queue, or in its own executor's
     struct LocalTask *local;         // a LocalExecutor's: its place there (executors.c); else NULL
-    struct SableTask *next_injected; // in an injection queue
+    struct SableTask *next_injected, *previous_injected; // in an injection queue
     struct SableTask *next_mail;     // in an actor's inbox or queue
     struct SableTask *waiters;       // tasks waiting for this one, through 'next_waiter'; WAITERS_DONE once it has finished
+    struct SableWaitList *finish_list; // tasks waiting for this one until they are cancelled; made for the first
     struct SableTask *next_waiter;   // there, or in a wait list, by when it parked
     union {
         struct SableTask *previous_waiter; // in a wait list
         struct SableTask *mail_tail;       // the first of its band in an actor's queue, and so in no list: the last of it there
     };
     struct SableTask *waiting_on;    // the task it waits for, which its escalation reaches
-    struct SableTask *parent;        // NULL for a detached task
+    struct SableTask *parent;        // NULL for a detached task, and for one that has finished, which its parent need not outlive
     struct SableTask *children;      // children, some finished, through 'next_sibling': pushed to without a lock
     struct SableTask *next_sibling;  // changed, once it is in the list, only under tree_lock
     int32_t child_count;             // how many that is, and
@@ -215,6 +216,7 @@ typedef struct SableTask {
     uint16_t made_in;                // its parent's shield it was made in, or 0
     int64_t park_ticket;             // PENDING_PARK: not parked if the list was woken since (-1: no ticket)
     bool park_cancellable;           // PENDING_PARK: not parked if cancelled, and woken by a cancellation
+    bool granted;                    // its last park for a grant ended with one, and not with a cancellation
     uint16_t shield;                 // the outermost shield it is in, or was in last, numbered from 1 and round again: a child
                                      // of one 65 535 shields ago is at worst cancelled as this one ends
     struct SableWaitList *parked_in; // the list it is parked in so that a cancellation wakes it; changed under the list's lock
@@ -230,6 +232,10 @@ struct SableGroup {
     SableTask *waiter;               // under the lock
     SableTask *done_head, *done_tail; // changed under the lock
     int64_t running;
+    // The task's whose group it is, which alone adds to it and waits: the
+    // priority it has raised its children to as it waited, and the least one
+    // of them may have.
+    int64_t raised, least;
 };
 
 // In the place of a list of waiters, and of a group: the task has finished.
@@ -248,11 +254,22 @@ typedef struct SableWaitList {
     int32_t kept; // how many have it beside the WaitList (executors.c)
     SableTask *head, *tail;
     int64_t ticket;
-    int64_t grants; // given while no task was parked to take one; under the lock
+    int64_t grants; // given while no task was parked to take one, less those taken back before they came; under the lock
 } SableWaitList;
 
 // A park's ticket that is none: it ends with a grant, its own.
 enum { PARK_GRANT = -3 };
+
+// The least tickets there are ask for something else (WaitList): a grant; a
+// grant or a cancellation; and, without a park, that a grant the last such
+// park ended with is given on, or that one is taken back. With the last, it
+// is not a list that is given, but a task: until it finishes, or this one is
+// cancelled.
+#define TICKET_GRANT INT64_MIN
+#define TICKET_GRANT_CANCELLABLE (INT64_MIN + 1)
+#define TICKET_GIVE_ON (INT64_MIN + 2)
+#define TICKET_TAKE_BACK (INT64_MIN + 3)
+#define TICKET_FINISH (INT64_MIN + 4)
 
 // Out of a wait list. Under its lock.
 static void waitlist_remove(SableWaitList *list, SableTask *task) {
@@ -1182,25 +1199,13 @@ static void leave_time(void) {
 // Off the injection queue's band it is in. Under inject_lock.
 static void inject_unlink(SableTask *task) {
     int band = task->inject_band;
-    SableTask *previous = NULL;
-    for (SableTask *at = hot.inject_head[band]; at != NULL; previous = at, at = at->next_injected) {
-        if (at != task) {
-            continue;
-        }
-
-        if (previous != NULL) {
-            previous->next_injected = task->next_injected;
-        } else {
-            __atomic_store_n(&hot.inject_head[band], task->next_injected, __ATOMIC_RELAXED);
-        }
-
-        if (hot.inject_tail[band] == task) {
-            hot.inject_tail[band] = previous;
-        }
-
-        break;
+    if (task->previous_injected != NULL) {
+        task->previous_injected->next_injected = task->next_injected;
+    } else {
+        __atomic_store_n(&hot.inject_head[band], task->next_injected, __ATOMIC_RELAXED);
     }
 
+    *(task->next_injected != NULL ? &task->next_injected->previous_injected : &hot.inject_tail[band]) = task->previous_injected;
     hot.inject_count[band]--;
     __atomic_store_n(&hot.injected, hot.injected - 1, __ATOMIC_RELAXED);
     task->inject_band = -1;
@@ -1218,6 +1223,7 @@ static bool inject_push(SableTask *task) {
     }
 
     task->next_injected = NULL;
+    task->previous_injected = hot.inject_tail[band];
     if (hot.inject_tail[band] != NULL) {
         hot.inject_tail[band]->next_injected = task;
     } else {
@@ -1267,9 +1273,7 @@ static SableTask *inject_take(int band, Worker *self) {
         __atomic_store_n(&hot.inject_head[band], rest, __ATOMIC_RELAXED);
         hot.inject_count[band] -= count + 1;
         __atomic_store_n(&hot.injected, hot.injected - count - 1, __ATOMIC_RELAXED);
-        if (rest == NULL) {
-            hot.inject_tail[band] = NULL;
-        }
+        *(rest != NULL ? &rest->previous_injected : &hot.inject_tail[band]) = NULL;
     }
 
     spin_unlock(&hot.inject_lock);
@@ -2163,6 +2167,20 @@ static bool poll_reactor(bool block, const int32_t *done, bool ends) {
     return true;
 }
 
+// A look at the reactor by a thread that goes on running tasks, every so many
+// of them, while a task waits for what the reactor would tell: no thread may
+// be parked in it, and a program whose tasks always have something to do, or
+// yield until something has come, would hear of nothing.
+static void poll_in_passing(uint32_t *polls) {
+    if ((__atomic_load_n(&waits.io_waiting, __ATOMIC_RELAXED) | __atomic_load_n(&waits.background_waiting, __ATOMIC_RELAXED)) != 0
+        && (++*polls & 63) == 0) {
+        poll_reactor(false, NULL, false);
+    }
+}
+
+// How often a thread that is no worker has come to look.
+static _Thread_local uint32_t polls_off_workers;
+
 // 'await Task.waitForIO(handle, writable)': whether the running task must
 // wait for the socket to be ready that way. Not when it is ready already,
 // nor when it is closed — the call made next says so.
@@ -2560,6 +2578,13 @@ static void executor_release(void *actor) {
     schedule(next);
 }
 
+// Whether a task waits for the actor, which the running one holds: in no run
+// queue, as any_queued() asks, but in the actor's own.
+static bool executor_wanted(void *actor) {
+    SableExecutor *executor = executor_of(actor);
+    return executor->queue != NULL || __atomic_load_n(&executor->inbox, __ATOMIC_RELAXED) != EXECUTOR_HELD;
+}
+
 // ---- Task-locals ---------------------------------------------------------------
 
 // What 'TaskLocal.withValue' binds, for as long as it runs: the value in raw
@@ -2676,9 +2701,17 @@ static void task_free(SableTask *task) {
     }
 }
 
+void *sable_waitlist_new(void);
+void sable_waitlist_free(void *pointer);
+void sable_waitlist_wake(void *pointer);
+
 static void free_task(SableTask *task) {
     if (task->local != NULL) {
         local_discard(task);
+    }
+
+    if (task->finish_list != NULL) {
+        sable_waitlist_free(task->finish_list);
     }
 
     AliveList *list = &alive_lists[task->alive_list];
@@ -2827,6 +2860,13 @@ static void complete(SableTask *task) {
             }
         }
 
+        // 'done' is set before this looks, and a waiter looks at it after it
+        // has made the list: one of the two sees the other.
+        SableWaitList *finish_list = __atomic_load_n(&task->finish_list, __ATOMIC_SEQ_CST);
+        if (finish_list != NULL) {
+            sable_waitlist_wake(finish_list);
+        }
+
         SableGroup *group = __atomic_exchange_n(&task->group, GROUP_DONE, __ATOMIC_ACQ_REL);
         if (group != NULL) {
             // Once it has let go of the lock the group may be freed.
@@ -2841,10 +2881,47 @@ static void complete(SableTask *task) {
             }
         }
 
+        // Followed no more: from here on the parent may be freed.
         SableTask *parent = task->parent;
+        __atomic_store_n(&task->parent, NULL, __ATOMIC_RELAXED);
         task_release(task);
         task = parent != NULL && __atomic_sub_fetch(&parent->live, 1, __ATOMIC_ACQ_REL) == 0 ? parent : NULL;
     }
+}
+
+// The list of children from here, the other way about. Under tree_lock, where
+// all go through it; a child pushed meanwhile is before the first, which it
+// names, and is not in it.
+static SableTask *siblings_reversed(SableTask *at) {
+    SableTask *before = NULL;
+    while (at != NULL) {
+        SableTask *next = at->next_sibling;
+        at->next_sibling = before;
+        before = at;
+        at = next;
+    }
+
+    return before;
+}
+
+// The task's children raised, or those of one group (NULL: of any): the one
+// spawned first before the others, as they go to the back of a queue in turn,
+// and the list has the last first. Nothing comes to the same list again
+// meanwhile: the task has the priority itself. Under tree_lock.
+static void escalate_children(SableTask *task, const SableGroup *group, int64_t priority) {
+    SableTask *last = __atomic_load_n(&task->children, __ATOMIC_ACQUIRE);
+    if (last == NULL) {
+        return;
+    }
+
+    SableTask *first = siblings_reversed(last);
+    for (SableTask *child = first; child != NULL; child = child->next_sibling) {
+        if (group == NULL || __atomic_load_n(&child->group, __ATOMIC_ACQUIRE) == group) {
+            escalate(child, priority);
+        }
+    }
+
+    siblings_reversed(first);
 }
 
 // Raised to at least this priority, with what it waits for and its
@@ -2858,10 +2935,7 @@ static void escalate(SableTask *task, int64_t priority) {
             requeue(task);
         }
 
-        for (SableTask *child = __atomic_load_n(&task->children, __ATOMIC_ACQUIRE); child != NULL; child = child->next_sibling) {
-            escalate(child, priority);
-        }
-
+        escalate_children(task, NULL, priority);
         task = task->waiting_on;
     }
 }
@@ -2964,6 +3038,7 @@ static void after_suspend(SableTask *task) {
             spin_lock(&list->lock);
             if (ticket == PARK_GRANT && list->grants > 0) {
                 list->grants--;
+                task->granted = true;
                 spin_unlock(&list->lock);
                 schedule(task);
                 break;
@@ -3315,12 +3390,7 @@ static void worker_main(void *argument) {
             wake_worker_fenced();
         }
 
-        // A worker kept busy looks at the reactor now and then, so
-        // that sockets ready are heard of while no worker parks.
-        if ((++self->polls & 63) == 0 && __atomic_load_n(&waits.io_waiting, __ATOMIC_RELAXED) > 0) {
-            poll_reactor(false, NULL, false);
-        }
-
+        poll_in_passing(&self->polls);
         leave_time();
         run_task(task);
     }
@@ -3502,23 +3572,32 @@ bool sable_task_wait(void *handle) {
 }
 
 // 'await Task.yield()': whether the running task must let others run — if
-// so, it is queued behind every task queued now. With none queued, it goes on.
+// so, it is queued behind every task queued now. With none queued, it goes
+// on, unless another waits for the actor it is on, which it has to let go:
+// having looked, as its worker does between tasks, whether a sleeper is due
+// or, now and then, a socket ready.
 bool sable_task_yield(void) {
+    // Each looked up once: a loop may do nothing else.
+    SableTask *task = current_task;
+    Worker *self = current_worker;
+
     // Until its executor runs what is ready the next time, whatever else is.
-    if (current_task->local != NULL && local_bound(current_task)) {
-        current_task->pending = PENDING_YIELD;
+    if (task->local != NULL && local_bound(task)) {
+        task->pending = PENDING_YIELD;
         return true;
     }
 
     // A worker with a task of its own to run next sees to the sleepers then.
-    if (current_worker == NULL || own_queued(current_worker) == 0) {
+    if (self == NULL || own_queued(self) == 0) {
         wake_sleepers();
-        if (!any_queued() && !(on_main_thread && __atomic_load_n(&hot.main_head, __ATOMIC_SEQ_CST) != NULL)) {
+        poll_in_passing(self != NULL ? &self->polls : &polls_off_workers);
+        if (!any_queued() && !(on_main_thread && __atomic_load_n(&hot.main_head, __ATOMIC_SEQ_CST) != NULL)
+            && !(task->held != NULL && executor_wanted(task->held))) {
             return false;
         }
     }
 
-    current_task->pending = PENDING_YIELD;
+    task->pending = PENDING_YIELD;
     return true;
 }
 
@@ -3540,6 +3619,16 @@ bool sable_task_sleep(int64_t nanoseconds) {
 
     if (nanoseconds <= 0 || cancelled) {
         return sable_task_yield();
+    }
+
+    // One that has been raised, and waits for a child given so long
+    // (Task.limited), which it made last and with the priority it was given:
+    // the child is raised as well.
+    int64_t priority = __atomic_load_n(&current_task->priority, __ATOMIC_RELAXED);
+    if (__builtin_expect(priority > current_task->base_priority && __atomic_load_n(&current_task->timed, __ATOMIC_RELAXED), 0)) {
+        spin_lock(&hot.tree_lock);
+        escalate(__atomic_load_n(&current_task->children, __ATOMIC_ACQUIRE), priority);
+        spin_unlock(&hot.tree_lock);
     }
 
     // A sleep past the clock's end is one that only a cancellation ends.
@@ -3920,6 +4009,8 @@ void *sable_group_new(void) {
         sable_trap("out of memory");
     }
 
+    group->raised = INT64_MIN;
+    group->least = INT64_MAX;
     return group;
 }
 
@@ -3937,7 +4028,29 @@ void sable_group_add(void *group_handle, void *task_handle) {
         group_done(group, task);
         __atomic_fetch_sub(&group->running, 1, __ATOMIC_RELEASE);
         spin_unlock(&group->lock);
+        return;
     }
+
+    // One added to a group that has been waited for is raised as those then
+    // were, so that a wait has all of them to look at only where the task
+    // has a higher priority than at the one before. The handle keeps it.
+    int64_t priority = __atomic_load_n(&task->priority, __ATOMIC_RELAXED);
+    if (__builtin_expect(priority < group->raised, 0)) {
+        spin_lock(&hot.tree_lock);
+        escalate(task, group->raised);
+        spin_unlock(&hot.tree_lock);
+    } else if (priority < group->least) {
+        group->least = priority;
+    }
+}
+
+// The running task is to wait for the group's children, some of a lower
+// priority than its own: they are raised to it, as a task awaited is.
+static SABLE_SLOW void group_raise(SableGroup *group, int64_t priority) {
+    spin_lock(&hot.tree_lock);
+    escalate_children(current_task, group, priority);
+    spin_unlock(&hot.tree_lock);
+    group->raised = group->least = priority;
 }
 
 // 'await group.next()': whether the running task must wait for a child to
@@ -3946,6 +4059,12 @@ bool sable_group_wait(void *group_handle) {
     SableGroup *group = group_handle;
     if (group_ready(group)) {
         return false;
+    }
+
+    // Raised as it waits already, its children are too (escalate).
+    int64_t priority = __atomic_load_n(&current_task->priority, __ATOMIC_RELAXED);
+    if (__builtin_expect(group->least < priority, 0)) {
+        group_raise(group, priority);
     }
 
     current_task->pending = PENDING_GROUP;
@@ -4028,21 +4147,82 @@ int64_t sable_waitlist_ticket(void *pointer) {
     return __atomic_load_n(&list->ticket, __ATOMIC_ACQUIRE);
 }
 
+void sable_waitlist_grant(void *pointer);
+
+// The list of the tasks that wait for 'target' until they are cancelled, for
+// the running task to park in, and its ticket: NULL if it has finished. What
+// it waits for has its priority, as with 'await task.value'.
+static SableWaitList *finish_list_of(SableTask *target, int64_t *ticket) {
+    if (__atomic_load_n(&target->done, __ATOMIC_ACQUIRE)) {
+        return NULL;
+    }
+
+    SableWaitList *list = __atomic_load_n(&target->finish_list, __ATOMIC_ACQUIRE);
+    if (list == NULL) {
+        SableWaitList *made = sable_waitlist_new();
+        if (__atomic_compare_exchange_n(&target->finish_list, &list, made, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            list = made;
+        } else {
+            sable_waitlist_free(made);
+        }
+    }
+
+    // Taken before 'done' is looked at: a wake since is one it has missed.
+    *ticket = __atomic_load_n(&list->ticket, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&target->done, __ATOMIC_SEQ_CST)) {
+        return NULL;
+    }
+
+    int64_t priority = __atomic_load_n(&current_task->priority, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&target->priority, __ATOMIC_RELAXED) < priority) {
+        spin_lock(&hot.tree_lock);
+        escalate(target, priority);
+        spin_unlock(&hot.tree_lock);
+    }
+
+    return list;
+}
+
 // The running task parks in the list until it is woken, or cancelled —
 // unless it is cancelled already, or the list has been woken since the
 // ticket (-1: no ticket). Decided as it suspends, once it is in the list
-// (after_suspend): neither is missed. The least ticket there is asks for a
-// grant (sable_waitlist_grant). Under
-// -1, the ticket is that much under -2, and a cancellation is nothing to it.
+// (after_suspend): neither is missed. Under -1, the ticket is that much
+// under -2, and a cancellation is nothing to it; the least are TICKET_GRANT
+// and those after it.
 bool sable_task_park_cancellable(void *list, int64_t ticket) {
-    bool cancellable = ticket >= -1;
+    if (ticket == TICKET_GIVE_ON) {
+        if (current_task->granted) {
+            current_task->granted = false;
+            sable_waitlist_grant(list);
+        }
+
+        return false;
+    }
+
+    if (ticket == TICKET_TAKE_BACK) {
+        SableWaitList *given = list;
+        spin_lock(&given->lock);
+        given->grants--;
+        spin_unlock(&given->lock);
+        return false;
+    }
+
+    if (ticket == TICKET_FINISH) {
+        list = finish_list_of(list, &ticket);
+        if (list == NULL) {
+            return false;
+        }
+    }
+
+    bool cancellable = ticket >= -1 || ticket == TICKET_GRANT_CANCELLABLE;
+    current_task->granted = false;
     if (cancellable && __atomic_load_n(&current_task->cancelled, __ATOMIC_ACQUIRE)) {
         return false;
     }
 
     current_task->pending = PENDING_PARK;
     current_task->pending_on = list;
-    current_task->park_ticket = cancellable ? ticket : ticket == INT64_MIN ? PARK_GRANT : -2 - ticket;
+    current_task->park_ticket = ticket <= TICKET_GRANT_CANCELLABLE ? PARK_GRANT : cancellable ? ticket : -2 - ticket;
     current_task->park_cancellable = cancellable;
     return true;
 }
@@ -4075,13 +4255,16 @@ void sable_waitlist_wake(void *pointer) {
 }
 
 // A grant, for one task: the one that parked first, or the next to park for
-// one. The tasks parked in a list that is given grants all park for one.
+// one; for none where one was taken back before it came. The tasks parked in
+// a list that is given grants all park for one.
 void sable_waitlist_grant(void *pointer) {
     SableWaitList *list = pointer;
     spin_lock(&list->lock);
-    SableTask *task = list->head;
+    SableTask *task = list->grants < 0 ? NULL : list->head;
     if (task != NULL) {
         waitlist_remove(list, task);
+        __atomic_store_n(&task->parked_in, NULL, __ATOMIC_RELAXED);
+        task->granted = true;
     } else {
         list->grants++;
     }
@@ -4160,6 +4343,11 @@ static void main_loop(SableTask *until, const int32_t *done) {
                 __atomic_store_n(&settle.main_running, 1, __ATOMIC_SEQ_CST);
                 active_done();
                 return;
+            }
+
+            // With no pool it is the one that hears of the sockets.
+            if (pool <= 0) {
+                poll_in_passing(&polls_off_workers);
             }
 
             run_task(task);
@@ -4332,6 +4520,7 @@ static void drop_task(SableTask *task) {
 
     __atomic_store_n(&task->done, true, __ATOMIC_SEQ_CST);
     __atomic_store_n(&task->waiters, WAITERS_DONE, __ATOMIC_SEQ_CST);
+    task->parent = NULL;
     leave_children(task);
     task_release(task);
 }
@@ -4451,64 +4640,136 @@ static void drain(void) {
 // whose count says its size (frames.c), then its resume function and its
 // state (AsyncLowering's frame head) — so
 // they are read from there: the running task's, then its parent's, and so on
-// up to the program's own task. Read as the program stops, while the other
-// threads run on: the frames of a task another thread resumes meanwhile may
-// be seen part-way through a change, which a backtrace can live with.
+// up to the program's own task. Read as the program stops, or is only looked
+// at ('sable diag tasks', the watchdog), while the other threads run on:
+// another may resume the task and give its frames back meanwhile. So they are
+// copied, by what fails where the memory has gone (copy_if_mapped), and looked
+// at again to see that they are still what was copied (task_calls).
 enum { ASYNC_DEPTH = 64 };
 
-// The frames in a slab, the oldest first, at most 'capacity': how many.
-static int slab_frames(const FrameSlab *slab, char *first, void **frames, int capacity) {
-    // Its chunks, the latest first, and where each region of frames ends.
-    FrameChunk *chunks[64];
-    int chunk_count = 0;
-    for (FrameChunk *chunk = slab->chunk; chunk != NULL && chunk_count < 64; chunk = chunk->previous) {
-        chunks[chunk_count++] = chunk;
+// A call: its function's resume function, and the state it is in, which is
+// the await it was last suspended at.
+typedef struct AsyncCall {
+    void *resume;
+    int64_t state;
+} AsyncCall;
+
+// The calls whose frames are in the 'length' bytes at 'from', a chunk's or the
+// task's own, put before the 'count' there are in 'calls', the innermost
+// first: how many there are then, or -1 where the memory has gone.
+static int region_calls(const char *from, size_t length, AsyncCall *calls, int count) {
+    char *copy = length == 0 ? NULL : malloc(length);
+    if (copy == NULL) {
+        return count;
     }
 
-    int count = 0;
-    for (int region = chunk_count; region >= 0 && count < capacity; region--) {
-        char *at = region == chunk_count ? first : chunk_frames(chunks[region]);
-        char *end = region == 0 ? slab->top : chunks[region - 1]->previous_top;
-        while (at < end && count < capacity) {
-            uint32_t size = ((const SableObject *)at)->strong;
-            if (size < sizeof(SableObject) + 3 * sizeof(void *)) {
-                break;
-            }
+    if (!copy_if_mapped(copy, from, length)) {
+        free(copy);
+        return -1;
+    }
 
-            frames[count++] = at;
-            at += frame_round(size);
+    // From the oldest, as each says where the next is: the newest are kept.
+    const size_t least = sizeof(SableObject) + 3 * sizeof(void *);
+    AsyncCall newest[ASYNC_DEPTH];
+    int64_t found = 0;
+    for (size_t at = 0; length - at >= least;) {
+        uint32_t size = ((const SableObject *)(copy + at))->strong;
+        if (size < least || size > length - at) {
+            break;
         }
+
+        AsyncCall *call = &newest[found++ % ASYNC_DEPTH];
+        memcpy(&call->resume, copy + at + sizeof(SableObject), sizeof(void *));
+        memcpy(&call->state, copy + at + sizeof(SableObject) + 2 * sizeof(void *), sizeof(int64_t));
+        at += frame_round(size);
+    }
+
+    free(copy);
+    for (int64_t i = found - 1; i >= 0 && i >= found - ASYNC_DEPTH && count < ASYNC_DEPTH; i--) {
+        calls[count++] = newest[i % ASYNC_DEPTH];
     }
 
     return count;
 }
 
-// A frame's function, by its resume function's name less '$resume'.
-static void name_async_frame(void *frame, char *text, size_t size) {
-    void *resume = *(void **)((char *)frame + sizeof(SableObject));
-    name_frame((char *)resume + 1, text, size);
+// The calls a slab has frames of, the innermost first, at most ASYNC_DEPTH:
+// how many, or -1 where the slab changed meanwhile.
+static int slab_calls(const FrameSlab *slab, const char *first, AsyncCall *calls) {
+    const char *top = __atomic_load_n(&slab->top, __ATOMIC_ACQUIRE), *end = top;
+    FrameChunk *newest = __atomic_load_n(&slab->chunk, __ATOMIC_ACQUIRE);
+    int count = 0;
+    for (FrameChunk *chunk = newest; chunk != NULL && count < ASYNC_DEPTH;) {
+        FrameChunk head;
+        const char *start = chunk_frames(chunk);
+        if (!copy_if_mapped(&head, chunk, sizeof head) || end < start || (size_t)(end - start) > head.size) {
+            return -1;
+        }
+
+        count = region_calls(start, (size_t)(end - start), calls, count);
+        if (count < 0) {
+            return -1;
+        }
+
+        end = head.previous_top;
+        chunk = head.previous;
+    }
+
+    if (count < ASYNC_DEPTH) {
+        if (end < first || end - first > FRAME_FIRST_CHUNK) {
+            // Its chunks were not all followed, or are another task's now.
+            return -1;
+        }
+
+        count = region_calls(first, (size_t)(end - first), calls, count);
+    }
+
+    bool same = __atomic_load_n(&slab->top, __ATOMIC_ACQUIRE) == top && __atomic_load_n(&slab->chunk, __ATOMIC_ACQUIRE) == newest;
+    return same ? count : -1;
+}
+
+// The calls of a task that waits, the innermost first: how many, or -1 where
+// it runs, whose frames change under the reader. One resumed as it is looked
+// at is looked at again. The task is alive.
+static int task_calls(SableTask *task, AsyncCall *calls) {
+    for (int attempt = 0; attempt < 4; attempt++) {
+        int32_t pending = __atomic_load_n(&task->suspended, __ATOMIC_SEQ_CST);
+        if (pending == PENDING_NONE) {
+            return -1;
+        }
+
+        int count = slab_calls(&task->frames, task->first_frames, calls);
+        if (count >= 0 && __atomic_load_n(&task->suspended, __ATOMIC_SEQ_CST) == pending) {
+            return count;
+        }
+    }
+
+    return -1;
+}
+
+// A call's function, by its resume function's name less '$resume'.
+static void name_async_call(const AsyncCall *call, char *text, size_t size) {
+    name_frame((char *)call->resume + 1, text, size);
     char *suffix = strstr(text, "$resume");
     if (suffix != NULL) {
         *suffix = '\0';
+    }
+
+    if (strstr(text, "$task.run") != NULL) {
+        snprintf(text, size, "(the task's body)");
     }
 }
 
 // The calls of a task, the innermost first, numbered from 'index': the next
 // number. A running task's innermost is where it is; the others are at the
 // await they were last suspended at.
-static int print_async_calls(void **frames, int count, int index, bool running) {
-    for (int i = count - 1; i >= 0; i--) {
+static int print_async_calls(const AsyncCall *calls, int count, int index, bool running) {
+    for (int i = 0; i < count; i++) {
         char text[600];
-        name_async_frame(frames[i], text, sizeof text);
-        int64_t state = *(int64_t *)((char *)frames[i] + sizeof(SableObject) + 2 * sizeof(void *));
-        if (strstr(text, "$task.run") != NULL) {
-            snprintf(text, sizeof text, "(the task's body)");
-        }
-
-        if ((running && i == count - 1) || state <= 0) {
+        name_async_call(&calls[i], text, sizeof text);
+        if ((running && i == 0) || calls[i].state <= 0) {
             fprintf(stderr, "  %2d  %s\n", index++, text);
         } else {
-            fprintf(stderr, "  %2d  %s, at await %lld\n", index++, text, (long long)state);
+            fprintf(stderr, "  %2d  %s, at await %lld\n", index++, text, (long long)calls[i].state);
         }
     }
 
@@ -4554,8 +4815,9 @@ static void print_task_backtrace(void) {
     SableTask *task = current_task;
     int index = 0;
     for (int depth = 0; task != NULL && depth < 16; depth++) {
-        void *frames[ASYNC_DEPTH];
-        int count = slab_frames(&task->frames, task->first_frames, frames, ASYNC_DEPTH);
+        // The running task's are this thread's, and its parents are all alive.
+        AsyncCall calls[ASYNC_DEPTH];
+        int count = depth == 0 ? slab_calls(&task->frames, task->first_frames, calls) : task_calls(task, calls);
         if (count > 0 && index == 0) {
             fprintf(stderr, "async backtrace:\n");
         }
@@ -4564,21 +4826,83 @@ static void print_task_backtrace(void) {
             fprintf(stderr, "  in the task that spawned it, waiting:\n");
         }
 
-        index = print_async_calls(frames, count, index, depth == 0);
+        index = print_async_calls(calls, count, index, depth == 0);
         task = task->parent;
     }
 }
 
+// Every task alive but the main one, or as many as there is memory to name,
+// each kept until 'tasks_let_go'. No lock is held once
+// this returns, so what is made of them may take its time.
+static SableTask **tasks_keep(int64_t *kept) {
+    SableTask **found = NULL;
+    int64_t count = 0, capacity = 0;
+    for (int i = 0; i < ALIVE_LISTS; i++) {
+        AliveList *list = &alive_lists[i];
+        spin_lock(&list->lock);
+        for (SableTask *task = list->head; task != NULL; task = task->next_alive) {
+            if (count == capacity) {
+                int64_t more = capacity == 0 ? 64 : capacity * 2;
+                SableTask **grown = realloc(found, (size_t)more * sizeof *found);
+                if (grown == NULL) {
+                    break;
+                }
+
+                found = grown;
+                capacity = more;
+            }
+
+            // But for one being freed now.
+            int32_t references = __atomic_load_n(&task->references, __ATOMIC_ACQUIRE);
+            while (references > 0 && !__atomic_compare_exchange_n(&task->references, &references, references + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            }
+
+            if (references > 0) {
+                found[count++] = task;
+            }
+        }
+
+        spin_unlock(&list->lock);
+    }
+
+    *kept = count;
+    return found;
+}
+
+static void tasks_let_go(SableTask **kept, int64_t count) {
+    for (int64_t i = 0; i < count; i++) {
+        task_release(kept[i]);
+    }
+
+    free(kept);
+}
+
+static int compare_tasks(const void *a, const void *b) {
+    uintptr_t x = (uintptr_t)*(SableTask *const *)a, y = (uintptr_t)*(SableTask *const *)b;
+    return x < y ? -1 : x > y;
+}
+
+// The number a task is shown by: -1 the main one's, -2 for none, or for one
+// that is not among those kept (sorted), which may be freed.
+static int64_t task_number(SableTask *task, SableTask *const *kept, int64_t count) {
+    if (task == NULL || task == &main_task) {
+        return task == NULL ? -2 : -1;
+    }
+
+    return count > 0 && bsearch(&task, kept, (size_t)count, sizeof *kept, compare_tasks) != NULL ? task->serial : -2;
+}
+
 // One task as 'sable diag tasks' shows it (diagnostics.c's "tasks"), a
 // line of tab-separated fields: "task", its number (how many were spawned
-// before it; the main task's is -1), its parent's (-2 for none), what it is
+// before it; the main task's is -1), its parent's (-2 for none, as one that
+// has finished), what it is
 // doing — running, queued, done, or what it is suspended for — the number of the
 // task it waits for (-2 for none), and 1 if it was cancelled; then a line
 // for each of its async calls, the innermost first: "call", its number, the
 // function, and the await it is suspended at (0 where it runs, or where
-// that is not known). Its calls are read only while it waits: a running
-// task's frames change under the reader.
-static void task_write(Buffer *out, SableTask *task) {
+// that is not known). Its calls are read only while it waits (task_calls).
+// 'kept' is every task that may be named.
+static void task_write(Buffer *out, SableTask *task, SableTask *const *kept, int64_t kept_count) {
     static const char *const doing[] = {
         [PENDING_NONE] = "running",
         [PENDING_WAIT] = "waiting for a task",
@@ -4591,59 +4915,62 @@ static void task_write(Buffer *out, SableTask *task) {
         [PENDING_BLOCKING] = "waiting for blocking work",
     };
     int32_t pending = __atomic_load_n(&task->suspended, __ATOMIC_ACQUIRE);
+    // The task waited for lets go of those that wait under the lock.
+    spin_lock(&hot.tree_lock);
+    SableTask *waited = pending == PENDING_WAIT ? task->waiting_on : NULL;
+    int64_t waited_number = waited == NULL ? -2 : waited == &main_task ? -1 : waited->serial;
+    spin_unlock(&hot.tree_lock);
+    int64_t parent = task_number(__atomic_load_n(&task->parent, __ATOMIC_ACQUIRE), kept, kept_count);
     bool done = __atomic_load_n(&task->done, __ATOMIC_ACQUIRE);
+    AsyncCall calls[ASYNC_DEPTH];
+    int count = done || pending == PENDING_NONE ? -1 : task_calls(task, calls);
     bool queued = __atomic_load_n(&task->runnable, __ATOMIC_ACQUIRE) != 0;
     const char *state = done ? "done"
         : queued ? "queued"
+        : count < 0 ? "running"
         : pending >= 0 && pending < (int32_t)(sizeof doing / sizeof doing[0]) && doing[pending] != NULL ? doing[pending]
         : "waiting";
-    SableTask *waited = pending == PENDING_WAIT ? __atomic_load_n(&task->waiting_on, __ATOMIC_ACQUIRE) : NULL;
+    int64_t number = task == &main_task ? -1 : task->serial;
     char line[256];
-    snprintf(line, sizeof line, "task\t%lld\t%lld\t%s\t%lld\t%d\n", (long long)(task == &main_task ? -1 : task->serial),
-        (long long)(task->parent == NULL ? -2 : task->parent == &main_task ? -1 : task->parent->serial), state,
-        (long long)(waited == NULL ? -2 : waited == &main_task ? -1 : waited->serial), asked_to_stop(task) ? 1 : 0);
+    snprintf(line, sizeof line, "task\t%lld\t%lld\t%s\t%lld\t%d\n", (long long)number, (long long)parent, state,
+        (long long)waited_number, asked_to_stop(task) ? 1 : 0);
     buffer_text(out, line);
-    if (done || pending == PENDING_NONE) {
-        return;
-    }
-
-    void *frames[ASYNC_DEPTH];
-    int count = slab_frames(&task->frames, task->first_frames, frames, ASYNC_DEPTH);
-    for (int i = count - 1; i >= 0; i--) {
+    for (int i = 0; i < count; i++) {
         char text[600];
-        name_async_frame(frames[i], text, sizeof text);
-        int64_t at = *(int64_t *)((char *)frames[i] + sizeof(SableObject) + 2 * sizeof(void *));
-        if (strstr(text, "$task.run") != NULL) {
-            snprintf(text, sizeof text, "(the task's body)");
-        }
-
+        name_async_call(&calls[i], text, sizeof text);
         char *tab;
         while ((tab = strchr(text, '\t')) != NULL) {
             *tab = ' ';
         }
 
-        snprintf(line, sizeof line, "call\t%lld\t", (long long)(task == &main_task ? -1 : task->serial));
+        snprintf(line, sizeof line, "call\t%lld\t", (long long)number);
         buffer_text(out, line);
         // A compiled function's symbol, without the prefix every one has.
         buffer_text(out, strncmp(text, "sable.", 6) == 0 ? text + 6 : text);
-        snprintf(line, sizeof line, "\t%lld\n", (long long)(at > 0 ? at : 0));
+        snprintf(line, sizeof line, "\t%lld\n", (long long)(calls[i].state > 0 ? calls[i].state : 0));
         buffer_text(out, line);
     }
 }
 
-// Every task alive, the main one first (task_write).
+// Every task alive, the main one first (task_write), then as the lists of
+// them have them.
 static void tasks_write(Buffer *out) {
-    task_write(out, &main_task);
-    for (int i = 0; i < ALIVE_LISTS; i++) {
-        spin_lock(&alive_lists[i].lock);
-        for (SableTask *task = alive_lists[i].head; task != NULL; task = task->next_alive) {
-            if (task != &main_task) {
-                task_write(out, task);
-            }
-        }
-
-        spin_unlock(&alive_lists[i].lock);
+    int64_t count = 0;
+    SableTask **kept = tasks_keep(&count);
+    SableTask **sorted = malloc((size_t)(count > 0 ? count : 1) * sizeof *sorted);
+    int64_t named = sorted == NULL ? 0 : count;
+    if (named > 0) {
+        memcpy(sorted, kept, (size_t)count * sizeof *sorted);
+        qsort(sorted, (size_t)count, sizeof *sorted, compare_tasks);
     }
+
+    task_write(out, &main_task, sorted, named);
+    for (int64_t i = 0; i < count; i++) {
+        task_write(out, kept[i], sorted, named);
+    }
+
+    free(sorted);
+    tasks_let_go(kept, count);
 }
 
 // The executor's counts (TaskStatistics): 0 tasks spawned, 1 alive now, 2

@@ -11,7 +11,17 @@ import Sable.Text
 /// assert(Idna.toUnicode("xn--bcher-kva.example").text == "bücher.example")
 /// assert(Idna.toAscii("a\u{FFFD}b") == none)
 /// ```
+///
+/// Punycode takes time by the square of a label's length, and no name has
+/// a label of more than 63 bytes: one of more than 1,000 scalars that are
+/// not all ASCII, or of more than 2,000 characters in Punycode, is an error
+/// before any of it is encoded or decoded, whatever the options.
 public struct Idna {
+    // The longest label encoded, in scalars, and the longest decoded, "xn--"
+    // and all: what bounds the time a stranger's host takes.
+    const longestEncoded: Int = 1000
+    const longestDecoded: Int = 2000
+
     /// The domain as ASCII, each label that is not made Punycode; none when
     /// processing found an error.
     public static fn toAscii(_ domain: String, options: IdnaOptions = IdnaOptions()) -> String? {
@@ -31,8 +41,15 @@ public struct Idna {
                 }
             }
 
-            var text = stringOf(label)
-            if !ascii {
+            var text = ""
+            if ascii {
+                text = stringOf(label)
+            } else {
+                // Punycode writes a digit at least for each scalar.
+                if options.verifyDnsLength && label.count > 63 - 4 {
+                    return none
+                }
+
                 guard let encoded = Punycode.encode(label) else {
                     return none
                 }
@@ -129,15 +146,21 @@ public struct Idna {
         for label in labels {
             var codes = label
             var fromPunycode = false
-            if Idna.startsWithAce(label) {
-                var asciiOnly = true
-                for code in label {
-                    if code >= 0x80 {
-                        asciiOnly = false
-                    }
+            var asciiOnly = true
+            for code in label {
+                if code >= 0x80 {
+                    asciiOnly = false
                 }
+            }
 
-                if !asciiOnly {
+            if !asciiOnly && label.count > Idna.longestEncoded {
+                failed = true
+                converted.append(label)
+                continue
+            }
+
+            if Idna.startsWithAce(label) {
+                if !asciiOnly || label.count > Idna.longestDecoded {
                     failed = true
                     converted.append(label)
                     continue
@@ -249,9 +272,7 @@ public struct Idna {
             // 7. CONTEXTJ (RFC 5892 A.1, A.2).
             if options.checkJoiners && (code == 0x200C || code == 0x200D) {
                 let afterVirama = i > 0 && isVirama(label[i - 1])
-                if !afterVirama {
-                    // ZWNJ is allowed also between joining letters, by their
-                    // Joining_Type, which these tables do not have: refused.
+                if !afterVirama && !(code == 0x200C && Idna.breaksJoining(label, i)) {
                     return false
                 }
             }
@@ -260,6 +281,38 @@ public struct Idna {
         }
 
         return true
+    }
+
+    // Whether the ZWNJ at the place keeps two letters apart that would join,
+    // as Persian writes it within a word: the second rule of RFC 5892 A.1,
+    // (L or D) T* ZWNJ T* (R or D) by their Joining_Type. No ZWNJ is
+    // transparent, so a run of marks is read twice at most.
+    static fn breaksJoining(_ label: Int[:], _ at: Int) -> Bool {
+        var before = at - 1
+        while before >= 0 && joiningType(label[before]) == .Transparent {
+            before -= 1
+        }
+
+        if before < 0 {
+            return false
+        }
+
+        let left = joiningType(label[before])
+        if left != .LeftJoining && left != .DualJoining {
+            return false
+        }
+
+        var after = at + 1
+        while after < label.count && joiningType(label[after]) == .Transparent {
+            after += 1
+        }
+
+        if after == label.count {
+            return false
+        }
+
+        let right = joiningType(label[after])
+        return right == .RightJoining || right == .DualJoining
     }
 
     // Whether any label has a right-to-left character (R, AL or AN): only
@@ -412,4 +465,9 @@ fn isMark(_ code: Int) -> Bool {
 /// The code point's Bidi_Class, as Sable.Text has it.
 fn bidiClass(_ code: Int) -> BidiClass {
     return Char.fromCodePoint(code)?.bidiClass ?? .LeftToRight
+}
+
+/// The code point's Joining_Type, as Sable.Text has it.
+fn joiningType(_ code: Int) -> JoiningType {
+    return Char.fromCodePoint(code)?.joiningType ?? .NonJoining
 }

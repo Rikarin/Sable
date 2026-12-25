@@ -1,6 +1,7 @@
 module Sable.Crypto.X509
 
 import Sable.Crypto
+import Sable.IO
 import Sable.Time
 
 /// Certificates that are trusted for what they are, and not for who issued
@@ -17,6 +18,12 @@ public struct TrustStore: Sendable {
     /// limits some of them may have (`lastIssue(of:)`): `adding` keeps them.
     public let certificates: Certificate[]
 
+    /// Why the system's store has no certificate (`system()`): a file that
+    /// cannot be read, or that has none the library can. None where it has
+    /// one, and for a store made of certificates. A `CertificateVerifier`
+    /// with such a store throws it (`CertificateError.NoRoots`).
+    public let whyEmpty: String?
+
     // Where the certificates of a subject are.
     let bySubject: [DistinguishedName: Int[]]
 
@@ -27,7 +34,7 @@ public struct TrustStore: Sendable {
         self.init(certificates, lastIssues: [:])
     }
 
-    init(_ certificates: Certificate[:], lastIssues: [Int: UtcDateTime]) {
+    init(_ certificates: Certificate[:], lastIssues: [Int: UtcDateTime], whyEmpty: String? = none) {
         var bySubject: [DistinguishedName: Int[]] = [:]
         var i = 0
         while i < certificates.count {
@@ -40,6 +47,7 @@ public struct TrustStore: Sendable {
         self.certificates = certificates.toArray()
         self.bySubject = bySubject
         self.lastIssues = lastIssues
+        self.whyEmpty = certificates.isEmpty ? whyEmpty : none
     }
 
     /// The store with more certificates in it, those there keeping their
@@ -54,7 +62,7 @@ public struct TrustStore: Sendable {
     public fn adding(_ more: Certificate[:]) -> TrustStore {
         var all = certificates
         all.append(contentsOf: more)
-        return TrustStore(all, lastIssues: lastIssues)
+        return TrustStore(all, lastIssues: lastIssues, whyEmpty: whyEmpty)
     }
 
     /// The store with a limit to one of its certificates: only what was
@@ -80,7 +88,7 @@ public struct TrustStore: Sendable {
             }
         }
 
-        return TrustStore(certificates, lastIssues: limits)
+        return TrustStore(certificates, lastIssues: limits, whyEmpty: whyEmpty)
     }
 
     /// Until when a certificate must have been issued to count under this
@@ -102,18 +110,61 @@ public struct TrustStore: Sendable {
     }
 
     /// The certificates of a text in PEM, as a bundle has them. One the
-    /// library cannot read is left out.
+    /// library cannot read is left out, whether its Base64 is damaged or what
+    /// that stands for; a block that does not end is `Malformed`, as what is
+    /// after it may be a part of it.
     public static fn parse(bundle: String) throws(CertificateError) -> TrustStore {
         var all: Certificate[] = []
-        for block in try PemText.blocks(bundle) {
-            if block.label == "CERTIFICATE" || block.label == "TRUSTED CERTIFICATE" {
-                if let certificate = try? Certificate.parse(der: block.bytes) {
+        do {
+            try PemBlock.read(bundle, leavingOutDamaged: true) { (label, bytes) in
+                // Taken out, as no secret: what is left here is zeroed, and the
+                // certificate would keep a copy.
+                let der = bytes
+                bytes = []
+                if label == "CERTIFICATE" || label == "TRUSTED CERTIFICATE", let certificate = try? Certificate.parse(der: der) {
                     all.append(certificate)
                 }
             }
+        } catch {
+            throw .Malformed(reason: error.description())
         }
 
         return TrustStore(all)
+    }
+
+    /// The certificates of a file in PEM, as `parse(bundle:)` reads them.
+    /// `NoRoots`, which names the file, where it cannot be read, or has no
+    /// certificate that can be. `system()` reads the file SSL_CERT_FILE names
+    /// so, and keeps the reason (`whyEmpty`) where this throws it.
+    ///
+    /// ```sable
+    /// do {
+    ///     _ = try TrustStore.parse(contentsOf: "no-such-directory/roots.pem")
+    /// } catch {
+    ///     assert(error.description().hasPrefix("no certificate is trusted: 'no-such-directory/roots.pem' cannot be read"))
+    /// }
+    /// ```
+    public static fn parse(contentsOf path: some PathLike) throws(CertificateError) -> TrustStore {
+        let name = path.filePath
+        let text: String
+        do {
+            text = try File.read(path)
+        } catch {
+            throw .NoRoots(reason: "'\(name)' cannot be read: \(error.description())")
+        }
+
+        let store: TrustStore
+        do {
+            store = try .parse(bundle: text)
+        } catch {
+            throw .NoRoots(reason: "'\(name)' cannot be read: \(error.description())")
+        }
+
+        if store.certificates.isEmpty {
+            throw .NoRoots(reason: "'\(name)' has no certificate that can be read")
+        }
+
+        return store
     }
 
     /// Whether the certificate is one of them.

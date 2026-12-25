@@ -403,3 +403,61 @@ fn aTimestampWithoutSignedAttributesIsRefused() throws {
     let token = try TimestampToken.parse(der: try withoutAttributes(info, honest.signedData.contentType, key.sign(info).der, authority))
     expectThrows(CertificateError.Invalid(reason: "a signer without signed attributes, of content that is not plain data")) { _ = try token.verify(message: content) }
 }
+
+/// What the library has no identifier for, or an RSA key of 2048 bits no
+/// room; the first of a curve's key, the others of an RSA one.
+@test(arguments: [
+    SignatureAlgorithm.Ecdsa(.Sha1), .Ecdsa(.Sha3_256), .RsaPkcs1(.Sha1), .RsaPkcs1(.Sha3_256), .RsaPkcs1(.Sha3_512), .RsaPss(.Sha3_256, maskHash: .Sha256, saltByteCount: 32),
+    .RsaPss(.Sha256, maskHash: .Sha1, saltByteCount: 32), .RsaPss(.Sha256, maskHash: .Sha3_256, saltByteCount: 32), .RsaPss(.Sha256, maskHash: .Sha256, saltByteCount: 223),
+    .RsaPss(.Sha256, maskHash: .Sha256, saltByteCount: 256), .RsaPss(.Sha256, maskHash: .Sha256, saltByteCount: -1), .RsaPss(.Sha256, maskHash: .Sha256, saltByteCount: .max),
+    .Unknown(ObjectIdentifier([1, 2, 3])),
+])
+fn whatCannotBeWrittenIsNotSignedWith(_ algorithm: SignatureAlgorithm) throws {
+    let isEcdsa = match algorithm {
+        case .Ecdsa(_) => true
+        default        => false
+    }
+
+    let (key, certificate) = isEcdsa ? (ecKey, ecCertificate) : (rsaKey, rsaCertificate)
+    let why = CertificateError.Unsupported(reason: "a signature of \(algorithm)")
+    let name = DistinguishedName(commonName: "x")
+    let authority = try CertificateBuilder(subject: name, isAuthority: true).selfSigned(with: key)
+    expectThrows(why) { _ = try CertificateBuilder(subject: name).selfSigned(with: key, algorithm: algorithm) }
+    expectThrows(why) { _ = try CertificateBuilder(subject: name).issued(to: key.publicKey, by: certificate, signingKey: key, algorithm: algorithm) }
+    expectThrows(why) { _ = try CertificateRequest.make(subject: name, names: [], key: key, algorithm: algorithm) }
+    expectThrows(why) { _ = try CertificateRevocationListBuilder(number: 1).issued(by: authority, signingKey: key, algorithm: algorithm) }
+    let now = UtcDateTime.fromUnix(1_900_000_000)
+    let answer = OcspAnswer(try OcspCertificateId(certificate, issuer: certificate), .Good, thisUpdate: now, nextUpdate: none)
+    expectThrows(why) { _ = try OcspResponse.issue([answer], by: certificate, signingKey: key, at: now, algorithm: algorithm) }
+    expectThrows(why) { _ = try CmsSignedData.sign(content, key: key, certificate: certificate, algorithm: algorithm) }
+    let request = try TimestampRequest(hashing: content)
+    expectThrows(why) { _ = try TimestampToken.issue(for: request, key: key, certificate: certificate, serialNumber: [1], policy: ObjectIdentifier([1, 2, 3]), algorithm: algorithm) }
+}
+
+@test
+fn theLongestSaltAKeyHasRoomForIsSignedWith() throws {
+    let algorithm = SignatureAlgorithm.RsaPss(.Sha256, maskHash: .Sha256, saltByteCount: 222)
+    let made = try CertificateBuilder(subject: DistinguishedName(commonName: "x")).selfSigned(with: rsaKey, algorithm: algorithm)
+    expect(made.signatureAlgorithm == algorithm && made.isSigned(by: rsaKey.publicKey))
+}
+
+@test(arguments: [
+    RsaEncryptionPadding.Oaep(.Sha3_256), .Oaep(.Sha3_512), .OaepParameters(.Sha256, maskHash: .Sha3_256, label: []), .OaepParameters(.Sha256, maskHash: .Sha1, label: []), .OaepParameters(.Sha256, maskHash: .Sha256, label: [1]),
+])
+fn aPaddingThatCannotBeWrittenIsNotEncryptedBy(_ padding: RsaEncryptionPadding) throws {
+    let error = expectThrows(CertificateError.self) { _ = try CmsEnvelopedData.encrypt([1], to: [rsaCertificate], rsaPadding: padding) }
+    if case .Unsupported(let reason) = error! {
+        expect(reason.hasPrefix("a CMS recipient whose key is encrypted by "), "\(reason)")
+    } else {
+        expect(false, "\(error!)")
+    }
+
+    // A curve's key is not encrypted to by it.
+    _ = try CmsEnvelopedData.encrypt([1], to: [ecCertificate], rsaPadding: padding)
+}
+
+@test(arguments: [HashAlgorithm.Sha1, .Sha256, .Sha384, .Sha512])
+fn oaepOfTheHashesThatAreReadIsDecrypted(_ hash: HashAlgorithm) throws {
+    let message = try CmsEnvelopedData.encrypt(content, to: [rsaCertificate], rsaPadding: .Oaep(hash))
+    assertEqual(try CmsEnvelopedData.parse(der: message.der).decrypt(with: rsaKey, certificate: rsaCertificate), content)
+}

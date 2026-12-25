@@ -121,3 +121,125 @@ fn main() async throws {
     let rest = written[written.firstIndex(of: "\"cat\":\"Tests\"")!...]
     print(rest[..<rest.firstIndex(of: "}}")!])
 }
+
+//=== a-finished-task-is-under-no-parent-in-the-tree-of-tasks
+//@ run: run
+//@ env: SABLE_DIAG_TOOL={sable} SABLE_DIAGNOSTICS=1
+//@ timeout: 600
+// #2003: a finished task its handle keeps may outlive its parent, whose
+// memory went to one of the tasks spawned after: it was shown as that one's.
+module P
+import Sable.IO
+import Sable.Process
+import Sable.Text
+
+fn family() async -> Task<Int> {
+    return await Task.detached { Task.spawn { 1 } }.value
+}
+
+@main
+fn main() async throws {
+    let children = [await family(), await family()]
+    await Task.settle()
+    var later: Task<()>[] = []
+    for _ in 0..<40 {
+        later.append(Task.detached { _ = try? await Task.sleep(nanoseconds: 3_600_000_000_000) })
+    }
+
+    await Task.settle()
+    let tool = Environment.variable("SABLE_DIAG_TOOL")!
+    let shown = try await Command(tool).arguments(["--message-format", "json", "diag", "tasks", "\(Process.id())"]).output()
+    print(shown.succeeded)
+    let finished = shown.output.lines().filter { $0.contains("\"state\":\"done\"") }
+    print(finished.count >= 2 && finished.allSatisfy { $0.contains("\"parent\":null") })
+
+    for task in later {
+        task.cancel()
+    }
+
+    for child in children {
+        print(await child.value)
+    }
+}
+
+//=== a-trace-begins-where-one-was-never-stopped
+//@ run: run
+//@ env: SABLE_DIAGNOSTICS=1
+//@ timeout: 60
+// #1869: a tool stopped early never says "trace-stop", and the next trace
+// once waited for the sampler of its trace without end, with the endpoint.
+module P
+import Sable.IO
+import Sable.IO.Ipc
+import Sable.Net
+import Sable.Process
+import Sable.Text
+
+fn ask(_ command: String) async throws -> String {
+    #if os(windows)
+    let stream = try await LocalStream.connect(name: "sable-diagnostics-\(Process.id())", access: .AnyUser, timeout: .seconds(60))
+    #else
+    let stream = try await UnixStream.connect(Path.join(Environment.variable("TMPDIR") ?? "/tmp", "sable-diagnostics-\(Process.id()).sock"), timeout: .seconds(60))
+    #endif
+    try await stream.write((command + "\n").utf8Bytes())
+    return .fromUtf8Lossy(try await stream.readAll())
+}
+
+@main
+fn main() async throws {
+    print(try await ask("trace-start 1000").trimmed())
+    print(try await ask("trace-start 1000").trimmed())
+    print(try await ask("trace-start").trimmed())
+    _ = try await ask("trace-take")
+    print(try await ask("trace-start 1000").trimmed())
+    print((try await ask("counters")).hasPrefix("memory.allocations "))
+    _ = try await ask("trace-stop")
+}
+
+//=== a-client-that-comes-and-goes-as-the-program-starts-leaves-the-endpoint
+//@ run: run
+//@ env: SABLE_DIAG_TOOL={sable}
+//@ timeout: 600
+// #1884: one that had closed the pipe before the program first waited for a
+// client left it broken on Windows, with the endpoint's thread at it without
+// a pause. Several programs, as which of them it comes to in time is the
+// scheduler's.
+module P
+import Sable.Concurrency
+import Sable.IO
+import Sable.IO.Ipc
+import Sable.Net
+import Sable.Process
+import Sable.Text
+
+fn opens(_ pid: Int) async -> Bool {
+    #if os(windows)
+    return (try? await LocalStream.connect(name: "sable-diagnostics-\(pid)", access: .AnyUser, timeout: .milliseconds(1))) != none
+    #else
+    return (try? await UnixStream.connect(Path.join(Environment.variable("TMPDIR") ?? "/tmp", "sable-diagnostics-\(pid).sock"))) != none
+    #endif
+}
+
+@main
+fn main() async throws {
+    if Environment.arguments() == ["looked-at"] {
+        while try! Console.readLine() != none {}
+        return
+    }
+
+    let tool = Environment.variable("SABLE_DIAG_TOOL")!
+    var answered = 0
+    for _ in 0..<5 {
+        let program = try Command("\(Environment.executablePath!)").argument("looked-at").environment("SABLE_DIAGNOSTICS", "1").stdin(.Piped).spawn()
+        while !(await opens(program.id)) {
+            await Task.yield()
+        }
+
+        let counters = try await Command(tool).arguments(["diag", "counters", "\(program.id)"]).output()
+        answered += counters.succeeded && counters.output.contains("memory.allocations") ? 1 : 0
+        program.stdin!.close()
+        _ = try await program.wait()
+    }
+
+    print(answered)
+}

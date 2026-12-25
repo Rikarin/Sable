@@ -63,8 +63,14 @@ _Static_assert(sizeof(SableDLManagedTensorVersioned) == 80, "DLManagedTensorVers
 
 enum { SABLE_DL_CPU = 1, SABLE_DL_READ_ONLY = 1 };
 
+// As every function C calls, the deleters enter first: the thread they are
+// called on may be one of C's the runtime never saw, whose state is then
+// another's once it ends (foreign.c).
+void sable_foreign_enter(void);
+
 static void dlpack_delete(SableDLManagedTensor *self) {
     if (self != NULL) {
+        sable_foreign_enter();
         sable_release(self->manager_ctx);
         free(self);
     }
@@ -72,6 +78,7 @@ static void dlpack_delete(SableDLManagedTensor *self) {
 
 static void dlpack_delete_versioned(SableDLManagedTensorVersioned *self) {
     if (self != NULL) {
+        sable_foreign_enter();
         sable_release(self->manager_ctx);
         free(self);
     }

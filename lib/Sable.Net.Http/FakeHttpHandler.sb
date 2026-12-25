@@ -9,12 +9,12 @@ import Sable.Time
 union FakeAnswer {
     Respond(HttpStatus, HttpHeaders, U8[])
     Fail(HttpError)
-    Compute(@Sendable (HttpRequest) -> HttpResponse)
+    Compute(@Sendable async (HttpRequest) throws(HttpError) -> HttpResponse)
 }
 
 /// What a request is asked to fit, whichever thread sends it.
 struct FakeTest {
-    let run: @Sendable (HttpRequest) -> Bool
+    let run: @Sendable async (HttpRequest) -> Bool
 }
 
 /// An answer set up, the requests it is for, and whether it is used once.
@@ -25,9 +25,14 @@ struct FakeRoute {
     let once: Bool
     var test: FakeTest? = none
 
-    fn matches(_ request: HttpRequest) -> Bool {
+    /// What tells it from the others: the place it was set up in.
+    var id: Int = 0
+
+    /// Whether the request, its body read, is one it is for.
+    fn matches(_ request: HttpRequest) async -> Bool {
         if let fits = test {
-            if !fits.run(request) {
+            // A body of its own, for the test to read.
+            if !(await fits.run(FakeHttpHandler.replayed(request))) {
                 return false
             }
         }
@@ -45,6 +50,29 @@ struct FakeRoute {
             }
         }
 
+        return true
+    }
+}
+
+/// The answers set up and not used up, in order.
+struct FakeRoutes {
+    var all: FakeRoute[] = []
+    var next: Int = 0
+
+    mutating fn add(_ route: FakeRoute) {
+        var added = route
+        added.id = next
+        next += 1
+        all.append(added)
+    }
+
+    /// Whether the answer was there still, which it is no more.
+    mutating fn take(_ id: Int) -> Bool {
+        guard let at = all.firstIndex(where: { $0.id == id }) else {
+            return false
+        }
+
+        all.remove(at: at)
         return true
     }
 }
@@ -74,7 +102,7 @@ struct FakeRoute {
 /// ```
 @immutable
 public final class FakeHttpHandler: HttpHandler {
-    let routes: Mutex<FakeRoute[]> = Mutex([])
+    let routes: Mutex<FakeRoutes> = Mutex(FakeRoutes())
     let sent: Mutex<HttpRequest[]> = Mutex([])
 
     public init() { }
@@ -95,7 +123,7 @@ public final class FakeHttpHandler: HttpHandler {
     /// query; none fits any. `always` answers every such request.
     public fn respond(_ status: HttpStatus, headers: HttpHeaders = HttpHeaders(), bytes: U8[] = [], to method: HttpMethod? = none, url: String? = none, always: Bool = false) {
         let route = FakeRoute(method: method, url: url, answer: .Respond(status, headers, bytes), once: !always)
-        routes.withLock { $0.append(route) }
+        routes.withLock { $0.add(route) }
     }
 
     /// As `respond(_:headers:bytes:to:url:always:)`, of UTF-8 text, its type
@@ -112,29 +140,32 @@ public final class FakeHttpHandler: HttpHandler {
     /// The error thrown for the next request the method and URL fit.
     public fn fail(with error: HttpError, to method: HttpMethod? = none, url: String? = none, always: Bool = false) {
         let route = FakeRoute(method: method, url: url, answer: .Fail(error), once: !always)
-        routes.withLock { $0.append(route) }
+        routes.withLock { $0.add(route) }
     }
 
     /// The response the closure makes of each request the method and URL
-    /// fit, its body read.
+    /// fit, whose body is all there, to be read. It may wait before it
+    /// answers, and what it throws, the request does.
     ///
     /// ```sable
     /// let fake = FakeHttpHandler()
     /// fake.respond(to: .post, url: "/echo", always: true) { request in
-    ///     HttpResponse(.ok, body: HttpBody(text: "\(request.method) \(request.url.path)"))
+    ///     HttpResponse(.ok, body: HttpBody(text: "\(request.url.path) \(try await request.body!.text())"))
     /// }
     /// let client = HttpClient(fake)
     /// let response = try! await client.post("https://example.com/echo", body: HttpBody(text: "x"))
-    /// assert(try! await response.body.text() == "POST /echo")
+    /// assert(try! await response.body.text() == "/echo x")
     /// ```
-    public fn respond(to method: HttpMethod? = none, url: String? = none, always: Bool = false, _ make: @escaping @Sendable (HttpRequest) -> HttpResponse) {
+    public fn respond(to method: HttpMethod? = none, url: String? = none, always: Bool = false, _ make: @escaping @Sendable async (HttpRequest) throws(HttpError) -> HttpResponse) {
         let route = FakeRoute(method: method, url: url, answer: .Compute(make), once: !always)
-        routes.withLock { $0.append(route) }
+        routes.withLock { $0.add(route) }
     }
 
     /// The response the closure makes of each request the test fits: a
     /// mock's matching of a request by anything of it, its fields, its
-    /// query, its body (read).
+    /// query, its body, which the test may read: the closure has it whole all
+    /// the same. A request sent at the same time may be tested by an answer
+    /// used once that the other then gets.
     ///
     /// ```sable
     /// let fake = FakeHttpHandler()
@@ -143,16 +174,20 @@ public final class FakeHttpHandler: HttpHandler {
     /// let client = HttpClient(fake)
     /// assert(try! await client.get("https://example.com/", headers: HttpHeaders([HttpField("X-Tenant", "a")])).status == .ok)
     /// assert(try! await client.get("https://example.com/").status == .forbidden)
+    ///
+    /// let pens = FakeHttpHandler()
+    /// pens.respond(when: { (try? await $0.body?.text()) == "pen" }, always: true) { _ in HttpResponse(.created) }
+    /// assert(try! await HttpClient(pens).post("https://example.com/", body: HttpBody(text: "pen")).status == .created)
     /// ```
-    public fn respond(when test: @escaping @Sendable (HttpRequest) -> Bool, always: Bool = false, _ make: @escaping @Sendable (HttpRequest) -> HttpResponse) {
+    public fn respond(when test: @escaping @Sendable async (HttpRequest) -> Bool, always: Bool = false, _ make: @escaping @Sendable async (HttpRequest) throws(HttpError) -> HttpResponse) {
         let route = FakeRoute(method: none, url: none, answer: .Compute(make), once: !always, test: FakeTest { run: test })
-        routes.withLock { $0.append(route) }
+        routes.withLock { $0.add(route) }
     }
 
     /// How many answers set up to be used once are not yet used.
     public var pendingCount: Int => routes.withLock { all in
         var count = 0
-        for route in all {
+        for route in all.all {
             if route.once {
                 count += 1
             }
@@ -168,38 +203,7 @@ public final class FakeHttpHandler: HttpHandler {
         }
 
         sent.withLock { $0.append(unsafe { FakeHttpHandler.replayed(kept) }) }
-        let chosen: FakeAnswer? = routes.withLock { all in
-            // Those used once first, in order; then those always used.
-            var at = -1
-            for i in 0..<all.count {
-                if all[i].once && all[i].matches(kept) {
-                    at = i
-                    break
-                }
-            }
-
-            if at < 0 {
-                for i in 0..<all.count {
-                    if !all[i].once && all[i].matches(kept) {
-                        return all[i].answer
-                    }
-                }
-
-                return none
-            }
-
-            let answer = all[at].answer
-            var rest: FakeRoute[] = []
-            for i in 0..<all.count {
-                if i != at {
-                    rest.append(all[i])
-                }
-            }
-
-            all = rest
-            return answer
-        }
-
+        let chosen = await self.answer(to: kept)
         guard let answer = chosen else {
             throw .InvalidRequest("the fake handler has no answer for \(request.method) \(request.url.href)")
         }
@@ -214,7 +218,7 @@ public final class FakeHttpHandler: HttpHandler {
                 throw error
             }
             case .Compute(let make) => {
-                var response = make(FakeHttpHandler.replayed(kept))
+                var response = try await make(FakeHttpHandler.replayed(kept))
                 if response.url == none {
                     response.url = request.url
                 }
@@ -222,6 +226,27 @@ public final class FakeHttpHandler: HttpHandler {
                 return response
             }
         }
+    }
+
+    /// The answer for the request: of those used once first, in order, then
+    /// of those always used. The tests are run with no lock held, as they may
+    /// wait, or ask this handler.
+    fn answer(to request: HttpRequest) async -> FakeAnswer? {
+        let all = routes.withLock { $0.all }
+        for once in [true, false] {
+            for route in all {
+                if route.once != once || !(await route.matches(request)) {
+                    continue
+                }
+
+                // One used once may be another request's by now.
+                if !once || routes.withLock({ $0.take(route.id) }) {
+                    return route.answer
+                }
+            }
+        }
+
+        return none
     }
 
     /// The request with its body readable again.

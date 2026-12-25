@@ -36,12 +36,17 @@ static ObjectSet leak_set, watch_set, birth_set;
 static uint64_t births;
 #define TRACKED_GONE ((SableObject *)1)
 
-// The watches open, innermost last: the number of the last object made
-// before each opened; and how many of them want to know where each object
-// was made.
-enum { WATCHES_MOST = 16 };
-static uint64_t watch_starts[WATCHES_MOST];
-static bool watch_wants_births[WATCHES_MOST];
+// The watches open: what each is asked for by, the number of the last object
+// made before it opened, and whether it wants to know where each object was
+// made; and how many of them do.
+typedef struct HeapWatch {
+    int64_t number;
+    uint64_t start;
+    bool wants_births;
+} HeapWatch;
+
+enum { WATCHES_MOST = 16, WATCH_KINDS = 4 };
+static HeapWatch watches[WATCHES_MOST];
 static int64_t watch_depth, watch_births;
 
 // Where each object was made, when asked (SABLE_CHECK_LEAKS=backtraces, or
@@ -51,19 +56,19 @@ static int64_t watch_depth, watch_births;
 enum { BIRTH_FRAMES = 24 };
 static bool births_checked;
 
-static size_t set_slot(const ObjectSet *set, const SableObject *object) {
-    uint64_t h = (uintptr_t)object;
+static size_t pointer_slot(const void *pointer, size_t capacity) {
+    uint64_t h = (uintptr_t)pointer;
     h ^= h >> 33;
     h *= 0xff51afd7ed558ccdULL;
     h ^= h >> 33;
-    return (size_t)h & (set->capacity - 1);
+    return (size_t)h & (capacity - 1);
 }
 
 enum { SET_LEAST = 1024 };
 
 // An object into the set, which has room for it.
 static void set_place(ObjectSet *set, SableObject *object, uint64_t serial) {
-    size_t i = set_slot(set, object);
+    size_t i = pointer_slot(object, set->capacity);
     while (set->slots[i] != NULL && set->slots[i] != TRACKED_GONE) {
         i = (i + 1) & (set->capacity - 1);
     }
@@ -113,7 +118,7 @@ static uint64_t set_remove(ObjectSet *set, const SableObject *object) {
         return 0;
     }
 
-    for (size_t i = set_slot(set, object); set->slots[i] != NULL; i = (i + 1) & (set->capacity - 1)) {
+    for (size_t i = pointer_slot(object, set->capacity); set->slots[i] != NULL; i = (i + 1) & (set->capacity - 1)) {
         if (set->slots[i] == object) {
             uint64_t serial = set->serials[i];
             set->slots[i] = TRACKED_GONE;
@@ -135,7 +140,7 @@ static uint64_t set_find(const ObjectSet *set, const SableObject *object) {
         return 0;
     }
 
-    for (size_t i = set_slot(set, object); set->slots[i] != NULL; i = (i + 1) & (set->capacity - 1)) {
+    for (size_t i = pointer_slot(object, set->capacity); set->slots[i] != NULL; i = (i + 1) & (set->capacity - 1)) {
         if (set->slots[i] == object) {
             return set->serials[i];
         }
@@ -149,7 +154,7 @@ static bool set_contains(const ObjectSet *set, const SableObject *object) {
         return false;
     }
 
-    for (size_t i = set_slot(set, object); set->slots[i] != NULL; i = (i + 1) & (set->capacity - 1)) {
+    for (size_t i = pointer_slot(object, set->capacity); set->slots[i] != NULL; i = (i + 1) & (set->capacity - 1)) {
         if (set->slots[i] == object) {
             return true;
         }
@@ -224,23 +229,41 @@ __attribute__((noinline)) static void track(SableObject *object, bool born) {
     free(gone);
 }
 
-// A watch opened, or the innermost closed: when the last closes, its set
-// goes, and objects are tracked only as SABLE_CHECK_LEAKS asks.
-// 'how': 0 closes the innermost, 1 opens one, 2 opens one that wants to
-// know where each object was made.
-void sable_heap_watch(int64_t how) {
+// A walk of the heap holds the lock throughout and reads what other threads
+// go on writing. So one that has let go of memory a walk may have come to —
+// an array's elements, put elsewhere or destroyed — calls this before it
+// frees it: a walk begun before has ended, and a later one sees what was
+// written before. Where objects are tracked alone.
+static void walks_passed(void) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     spin_lock(&tracked_lock);
+    spin_unlock(&tracked_lock);
+}
+
+// A watch opened, or closed: 'asked' is the number whoever opens it gives it,
+// which no other open has, times WATCH_KINDS, and 0 to close it, 1 to open it,
+// 2 to open one that wants to know where each object was made. They close in
+// any order, as tasks end in any. When the last closes, the set of what they
+// saw goes, and objects are tracked only as SABLE_CHECK_LEAKS asks.
+void sable_heap_watch(int64_t asked) {
+    int64_t how = asked % WATCH_KINDS, number = asked / WATCH_KINDS;
+    spin_lock(&tracked_lock);
+    int64_t at = 0;
+    while (at < watch_depth && watches[at].number != number) {
+        at++;
+    }
+
     if (how != 0) {
         if (watch_depth == WATCHES_MOST) {
             spin_unlock(&tracked_lock);
             sable_trap("more than 16 heap watches open at once");
         }
 
-        watch_wants_births[watch_depth] = how == 2;
+        watches[watch_depth++] = (HeapWatch){ .number = number, .start = births, .wants_births = how == 2 };
         watch_births += how == 2;
-        watch_starts[watch_depth++] = births;
-    } else if (watch_depth > 0) {
-        watch_births -= watch_wants_births[--watch_depth];
+    } else if (at < watch_depth) {
+        watch_births -= watches[at].wants_births;
+        watches[at] = watches[--watch_depth];
         if (watch_depth == 0) {
             set_clear(&watch_set);
             // Objects are no longer followed to their end: where they were
@@ -443,20 +466,27 @@ static void visit_object(SableObject *object) {
     }
 
     if (type->destroy == sable_array_destroy) {
+        // Another thread may be growing it, or taking elements out, while the
+        // heap is walked: as many as were there both before and after it is
+        // seen where they are, which are there still (walks_passed).
         SableArray *array = (SableArray *)object;
-        for (int64_t i = 0; i < array->count; i++) {
+        int64_t count = __atomic_load_n(&array->count, __ATOMIC_ACQUIRE);
+        char *elements = __atomic_load_n(&array->elements, __ATOMIC_ACQUIRE);
+        int64_t after = __atomic_load_n(&array->count, __ATOMIC_ACQUIRE);
+        count = elements == NULL ? 0 : after < count ? after : count;
+        for (int64_t i = 0; i < count; i++) {
             // An array of a type known only at run time visits by the element's witnesses.
-            element_visit(type, array->elements + i * type->element_size);
+            element_visit(type, elements + i * type->element_size);
         }
     } else {
         type->visit(object);
     }
 }
 
-// How many of each type: the name, and the count.
+// How many of each type, and the bytes they take.
 typedef struct LeakedType {
     const char *name;
-    int64_t count;
+    int64_t count, bytes;
 } LeakedType;
 
 static int compare_leaked_types(const void *a, const void *b) {
@@ -472,19 +502,113 @@ static const char *type_name(const SableObject *object) {
     return object->type != NULL && object->type->name != NULL ? object->type->name : "?";
 }
 
-// The objects of the set made after 'after' to look at, at most 'most' of
-// them: copied out under the lock, and sorted by address.
-static bool heap_gather_locked(const ObjectSet *set, uint64_t after, int64_t most);
+// The bytes an object takes, its header's among them: its class's size; a
+// string's and an array's, by what they hold (an array's elements are a
+// block of their own). Its block may be a little larger.
+static int64_t object_bytes(const SableObject *object) {
+    const SableMetadata *type = object->type;
+    if (type == &sable_string_metadata) {
+        return (int64_t)sizeof(SableString) + ((const SableString *)object)->length;
+    }
 
-static bool heap_gather(const ObjectSet *set, uint64_t after, int64_t most) {
-    spin_lock(&tracked_lock);
-    bool gathered = heap_gather_locked(set, after, most);
-    spin_unlock(&tracked_lock);
-    return gathered;
+    if (type != NULL && type->destroy == sable_array_destroy) {
+        return (int64_t)sizeof(SableArray) + ((const SableArray *)object)->capacity * type->element_size;
+    }
+
+    return type != NULL && type->size > 0 ? type->size : (int64_t)sizeof(SableObject);
 }
 
-// The same, the set's lock held.
-static bool heap_gather_locked(const ObjectSet *set, uint64_t after, int64_t most) {
+// The gathered objects by type, the most first, in memory the caller frees:
+// NULL where there is none. A type is known by where its name is, as every
+// object of it names it by the same metadata, and by the name itself the first
+// time one is met: two images may each have the type's.
+static LeakedType *heap_by_type(int64_t *found) {
+    *found = 0;
+    size_t capacity = 256, used = 0;
+    LeakedType *types = NULL;
+    const char **names = calloc(capacity, sizeof *names); // open addressing, at most half full
+    int64_t *indices = malloc(capacity * sizeof *indices);
+    int64_t count = 0, room = 0;
+    for (int64_t i = 0; i < leaked_count && names != NULL && indices != NULL; i++) {
+        const char *name = type_name(leaked[i]);
+        size_t at = pointer_slot(name, capacity);
+        while (names[at] != NULL && names[at] != name) {
+            at = (at + 1) & (capacity - 1);
+        }
+
+        if (names[at] == NULL) {
+            int64_t t = 0;
+            while (t < count && strcmp(types[t].name, name) != 0) {
+                t++;
+            }
+
+            if (t == room) {
+                room = room == 0 ? 64 : room * 2;
+                LeakedType *grown = realloc(types, (size_t)room * sizeof *types);
+                if (grown == NULL) {
+                    break;
+                }
+
+                types = grown;
+            }
+
+            if (t == count) {
+                types[count++] = (LeakedType){ .name = name };
+            }
+
+            names[at] = name;
+            indices[at] = t;
+            if (++used * 2 > capacity) {
+                const char **wider = calloc(capacity * 2, sizeof *wider);
+                int64_t *moved = malloc(capacity * 2 * sizeof *moved);
+                if (wider == NULL || moved == NULL) {
+                    free(wider);
+                    free(moved);
+                    break;
+                }
+
+                for (size_t from = 0; from < capacity; from++) {
+                    if (names[from] != NULL) {
+                        size_t to = pointer_slot(names[from], capacity * 2);
+                        while (wider[to] != NULL) {
+                            to = (to + 1) & (capacity * 2 - 1);
+                        }
+
+                        wider[to] = names[from];
+                        moved[to] = indices[from];
+                    }
+                }
+
+                free(names);
+                free(indices);
+                names = wider;
+                indices = moved;
+                capacity *= 2;
+            }
+
+            types[t].count++;
+            types[t].bytes += object_bytes(leaked[i]);
+            continue;
+        }
+
+        types[indices[at]].count++;
+        types[indices[at]].bytes += object_bytes(leaked[i]);
+    }
+
+    free(names);
+    free(indices);
+    if (types != NULL) {
+        qsort(types, (size_t)count, sizeof(LeakedType), compare_leaked_types);
+    }
+
+    *found = count;
+    return types;
+}
+
+// The objects of the set made after 'after' to look at, at most 'most' of
+// them, sorted by address. Under the set's lock, which whoever looks at them
+// keeps until it is done: an object leaves the set before its memory goes.
+static bool heap_gather(const ObjectSet *set, uint64_t after, int64_t most) {
     NumberedObject *found = malloc((set->capacity > 0 ? set->capacity : 1) * sizeof(NumberedObject));
     int64_t count = 0;
     for (size_t i = 0; i < set->capacity && found != NULL && count < most; i++) {
@@ -739,14 +863,12 @@ enum { CYCLES_SHOWN = 5, CYCLE_LENGTH_SHOWN = 8 };
 static void write_birth(Buffer *out, const SableObject *object, const char *prefix, const char *suffix, int most) {
     void *frames[BIRTH_FRAMES];
     int count = 0;
-    spin_lock(&tracked_lock);
     void **kept = (void **)(uintptr_t)set_find(&birth_set, object);
     if (kept != NULL) {
         count = (int)(intptr_t)kept[0];
         memcpy(frames, kept + 1, (size_t)count * sizeof(void *));
     }
 
-    spin_unlock(&tracked_lock);
     char names[BIRTH_FRAMES][320];
     int first = count > 2 ? 2 : count;
     for (int i = 0; i < count; i++) {
@@ -849,39 +971,24 @@ static void write_cycle(Buffer *out, const int64_t *path, int64_t length, bool h
     }
 }
 
+// Each type written, "type<TAB>count<TAB>name" to a line, or as a person reads it.
+static void write_types(Buffer *out, const LeakedType *types, int64_t count, bool human) {
+    for (int64_t t = 0; t < count; t++) {
+        buffer_text(out, human ? "  " : "type\t");
+        buffer_number(out, types[t].count);
+        buffer_text(out, human ? " " : "\t");
+        buffer_text(out, types[t].name);
+        buffer_text(out, "\n");
+    }
+}
+
 // What the gathered objects are: each type and how many, then the cycles
-// that keep them, written as write_cycle says.
+// that keep them, written as write_cycle says. Under the set's lock.
 static void heap_write(Buffer *out, bool human, bool cycles) {
-    // By type, the most first.
-    LeakedType *types = calloc((size_t)leaked_count + 1, sizeof(LeakedType));
-    int64_t type_count = 0;
-    for (int64_t i = 0; i < leaked_count && types != NULL; i++) {
-        const char *name = type_name(leaked[i]);
-        int64_t t = 0;
-        while (t < type_count && strcmp(types[t].name, name) != 0) {
-            t++;
-        }
-
-        if (t == type_count) {
-            types[type_count++] = (LeakedType){ name, 0 };
-        }
-
-        types[t].count++;
-    }
-
-    if (types != NULL) {
-        qsort(types, (size_t)type_count, sizeof(LeakedType), compare_leaked_types);
-        for (int64_t t = 0; t < type_count; t++) {
-            buffer_text(out, human ? "  " : "type\t");
-            buffer_number(out, types[t].count);
-            buffer_text(out, human ? " " : "\t");
-            buffer_text(out, types[t].name);
-            buffer_text(out, "\n");
-        }
-
-        free(types);
-    }
-
+    int64_t type_count;
+    LeakedType *types = heap_by_type(&type_count);
+    write_types(out, types, type_count, human);
+    free(types);
     if (!cycles || leaked_count == 0) {
         return;
     }
@@ -991,10 +1098,12 @@ static SpinLock walk_lock;
 static void report_leaks(void) {
     spin_lock(&walk_lock);
     Buffer out = { 0 };
+    spin_lock(&tracked_lock);
     if (heap_gather(&leak_set, 0, live_object_count())) {
         heap_write(&out, true, true);
     }
 
+    spin_unlock(&tracked_lock);
     heap_forget();
     spin_unlock(&walk_lock);
     if (out.length > 0) {
@@ -1007,55 +1116,6 @@ static void report_leaks(void) {
     }
 
     free(out.bytes);
-}
-
-// Every object alive by type, a "type<TAB>count<TAB>name" line each, the
-// most first; "unavailable" when SABLE_CHECK_LEAKS keeps no set of them.
-// Counted under the set's lock, which an object leaves before its memory
-// goes: so any thread may ask, the diagnostics endpoint's among them.
-static void heap_types(Buffer *out) {
-    if (!tracking_all) {
-        buffer_text(out, "unavailable\n");
-        return;
-    }
-
-    spin_lock(&tracked_lock);
-    LeakedType *types = calloc(leak_set.count + 1, sizeof(LeakedType));
-    int64_t type_count = 0;
-    for (size_t i = 0; i < leak_set.capacity && types != NULL; i++) {
-        SableObject *object = leak_set.slots[i];
-        if (object == NULL || object == TRACKED_GONE) {
-            continue;
-        }
-
-        const char *name = type_name(object);
-        int64_t t = 0;
-        while (t < type_count && strcmp(types[t].name, name) != 0) {
-            t++;
-        }
-
-        if (t == type_count) {
-            types[type_count++] = (LeakedType){ name, 0 };
-        }
-
-        types[t].count++;
-    }
-
-    spin_unlock(&tracked_lock);
-    if (types == NULL) {
-        return;
-    }
-
-    qsort(types, (size_t)type_count, sizeof(LeakedType), compare_leaked_types);
-    for (int64_t t = 0; t < type_count; t++) {
-        buffer_text(out, "type\t");
-        buffer_number(out, types[t].count);
-        buffer_text(out, "\t");
-        buffer_text(out, types[t].name);
-        buffer_text(out, "\n");
-    }
-
-    free(types);
 }
 
 enum { RETAINERS_SHOWN = 10 };
@@ -1285,24 +1345,9 @@ done:
     free(way);
 }
 
-// The bytes an object takes, its header's among them: its class's size; a
-// string's and an array's, by what they hold (an array's elements are a
-// block of their own). Its block may be a little larger.
-static int64_t object_bytes(const SableObject *object) {
-    const SableMetadata *type = object->type;
-    if (type == &sable_string_metadata) {
-        return (int64_t)sizeof(SableString) + ((const SableString *)object)->length;
-    }
-
-    if (type != NULL && type->destroy == sable_array_destroy) {
-        return (int64_t)sizeof(SableArray) + ((const SableArray *)object)->capacity * type->element_size;
-    }
-
-    return type != NULL && type->size > 0 ? type->size : (int64_t)sizeof(SableObject);
-}
-
-// Every object alive (SABLE_CHECK_LEAKS's set) as 'heap_types' writes it,
-// then, a line each, "bytes", a type's name and the bytes its objects take;
+// Every object alive by type, a "type<TAB>count<TAB>name" line each, the
+// most first, "unavailable" where SABLE_CHECK_LEAKS keeps no set of them;
+// then in the same order, a line each, "bytes", a type's name and the bytes its objects take;
 // and with 'retained', "retainer", the bytes an object keeps alive (its own
 // and those only it holds: its dominator tree's, from the roots — the
 // objects nothing holds, and the first made of each cycle nothing outside
@@ -1310,16 +1355,19 @@ static int64_t object_bytes(const SableObject *object) {
 // and field as a cycle's are, its own type last with an empty field: the
 // RETAINERS_SHOWN that keep the most. Read with every allocation and free
 // held at the set's lock, but other threads still store to the objects: a
-// program at rest is read right, a busy one roughly.
+// program at rest is read right, a busy one roughly. What is read is memory
+// of the objects' own all the same: an object is empty as it enters the set,
+// a buffer's room as it is made, and neither is freed while the walk holds
+// the lock (track, buffer_alloc_observed, walks_passed).
 static void heap_snapshot(Buffer *out, bool retained) {
-    heap_types(out);
     if (!tracking_all) {
+        buffer_text(out, "unavailable\n");
         return;
     }
 
     spin_lock(&walk_lock);
     spin_lock(&tracked_lock);
-    if (!heap_gather_locked(&leak_set, 0, INT64_MAX) || leaked_count == 0) {
+    if (!heap_gather(&leak_set, 0, INT64_MAX) || leaked_count == 0) {
         spin_unlock(&tracked_lock);
         heap_forget();
         spin_unlock(&walk_lock);
@@ -1338,6 +1386,18 @@ static void heap_snapshot(Buffer *out, bool retained) {
         return;
     }
 
+    int64_t type_count;
+    LeakedType *types = heap_by_type(&type_count);
+    write_types(out, types, type_count, false);
+    for (int64_t t = 0; t < type_count; t++) {
+        buffer_text(out, "bytes\t");
+        buffer_text(out, types[t].name);
+        buffer_text(out, "\t");
+        buffer_number(out, types[t].bytes);
+        buffer_text(out, "\n");
+    }
+
+    free(types);
     for (int64_t i = 0; i < n; i++) {
         bytes[i] = object_bytes(leaked[i]);
         names[i] = type_name(leaked[i]);
@@ -1373,31 +1433,6 @@ static void heap_snapshot(Buffer *out, bool retained) {
 
     spin_unlock(&tracked_lock);
 
-    // By type, the bytes.
-    for (int64_t i = 0; i < n; i++) {
-        bool seen = false;
-        for (int64_t j = 0; j < i && !seen; j++) {
-            seen = names[j] == names[i] || strcmp(names[j], names[i]) == 0;
-        }
-
-        if (seen) {
-            continue;
-        }
-
-        int64_t sum = 0;
-        for (int64_t j = i; j < n; j++) {
-            if (names[j] == names[i] || strcmp(names[j], names[i]) == 0) {
-                sum += bytes[j];
-            }
-        }
-
-        buffer_text(out, "bytes\t");
-        buffer_text(out, names[i]);
-        buffer_text(out, "\t");
-        buffer_number(out, sum);
-        buffer_text(out, "\n");
-    }
-
     if (retained && first_edge != NULL && targets != NULL && fields != NULL && filled != NULL) {
         heap_retainers(out, n, bytes, names, first_edge, targets, fields);
     }
@@ -1414,19 +1449,25 @@ static void heap_snapshot(Buffer *out, bool retained) {
 
 // The heap as Sable.Diagnostics' Heap reads it, a line each, tab-separated:
 // "type", a count and a type's name; "cycle", as write_cycle has it.
-// 0 is what the innermost watch saw made and still alive, with its cycles
-// and, last, "total" and the bytes those objects take (object_bytes);
+// WATCH_KINDS times a watch's number is what it saw made and still alive, with
+// its cycles and, last, "total" and the bytes those objects take (object_bytes);
 // 1 every object alive, by type, with their bytes, and 2 with the objects
-// that keep the most alive too (heap_snapshot). A watch's report, taken while
-// other threads change what is looked at, may be wrong: it is for objects
-// at rest.
+// that keep the most alive too (heap_snapshot). Taken while other threads
+// change what is looked at, a report may be wrong, but it is safe
+// (walks_passed).
 SableString *sable_heap_report(int64_t which) {
     Buffer out = { 0 };
     if (which == 1 || which == 2) {
         heap_snapshot(&out, which == 2);
-    } else if (which == 0 && __atomic_load_n(&watch_depth, __ATOMIC_ACQUIRE) > 0) {
+    } else if (which >= WATCH_KINDS) {
         spin_lock(&walk_lock);
-        if (heap_gather(&watch_set, watch_starts[watch_depth - 1], INT64_MAX)) {
+        spin_lock(&tracked_lock);
+        int64_t at = 0;
+        while (at < watch_depth && watches[at].number != which / WATCH_KINDS) {
+            at++;
+        }
+
+        if (at < watch_depth && heap_gather(&watch_set, watches[at].start, INT64_MAX)) {
             heap_write(&out, false, true);
             int64_t total = 0;
             for (int64_t i = 0; i < leaked_count; i++) {
@@ -1438,6 +1479,7 @@ SableString *sable_heap_report(int64_t which) {
             buffer_text(&out, "\n");
         }
 
+        spin_unlock(&tracked_lock);
         heap_forget();
         spin_unlock(&walk_lock);
     }
@@ -1522,6 +1564,8 @@ static void forget_immortal_reach(void) {
         return;
     }
 
+    // Other threads may still run, as the program ends.
+    spin_lock(&tracked_lock);
     visit_hook = reach_from_immortal;
     for (int64_t i = 0; i < immortal_count; i++) {
         visit_object(immortals[i]);
@@ -1532,4 +1576,5 @@ static void forget_immortal_reach(void) {
     }
 
     visit_hook = NULL;
+    spin_unlock(&tracked_lock);
 }

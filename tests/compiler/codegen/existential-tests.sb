@@ -4494,3 +4494,163 @@ fn main() {
         print("\(asker.area(shape, or: Square(side: 1))) \(asker.area(shape, or: Circle(radius: 1))) \(asker.area(shape, or: Rect(a: 1, b: 1)))")
     }
 }
+//=== a-requirement-that-rethrows-is-variadic-consumes-writes-or-waits-is-called-through-an-existential
+// #2134: 'rethrows', 'Int...', 'consuming', 'out' and 'async get', on the
+// existential and in code compiled once for whatever it is given.
+module Test
+enum Bad: Error { Worse }
+protocol P {
+    fn each(_ f: (Int) throws -> Void) rethrows
+    fn many(_ xs: Int...) -> Int
+    fn tagged(_ tag: String, _ xs: String...) -> String
+    fn keep(_ x: consuming String) -> Int
+    fn out(_ x: out Int)
+    fn both(_ s: out String, _ n: inout Int) throws
+    var v: Int { async get }
+    static var made: Int { async get }
+}
+final class Q: P {
+    var kept: String[] = []
+    fn each(_ f: (Int) throws -> Void) rethrows { try f(1); try f(2) }
+    fn many(_ xs: Int...) -> Int { return xs.count * 100 + xs.reduce(0, { $0 + $1 }) }
+    fn tagged(_ tag: String, _ xs: String...) -> String { return tag + xs.joined(separator: ",") }
+    fn keep(_ x: consuming String) -> Int { kept.append(x); return kept.count }
+    fn out(_ x: out Int) { x = 7 }
+    fn both(_ s: out String, _ n: inout Int) throws {
+        s = "written \(n)"
+        n += 1
+        if n > 2 { throw Bad.Worse }
+    }
+    var v: Int { async get { await Task.yield(); return 5 } }
+    static var made: Int { async get => 6 }
+}
+struct R: P {
+    fn each(_ f: (Int) throws -> Void) { }
+    fn many(_ xs: Int...) -> Int => xs.count
+    fn tagged(_ tag: String, _ xs: String...) -> String => tag
+    fn keep(_ x: consuming String) -> Int => x.count
+    fn out(_ x: out Int) { x = 8 }
+    fn both(_ s: out String, _ n: inout Int) { s = "r" }
+    var v: Int { async get => 9 }
+    static var made: Int { async get => 10 }
+}
+async fn all(_ q: any P) {
+    q.each({ print("each \($0)") })
+    do {
+        try q.each({ n in
+            if n == 2 { throw Bad.Worse }
+            print("before \(n)")
+        })
+        print("nothing thrown")
+    } catch { print("caught \(error)") }
+    print("\(q.many()) \(q.many(4)) \(q.many(1, 2, 3))")
+    print(q.tagged("t:", "a\(1)", "b") + " " + q.tagged("only"))
+    let text = "text \(3)"
+    let kept = q.keep(text)
+    print("\(kept) \(q.keep("made \(4)")) \(text)")
+    var n: Int
+    q.out(&n)
+    print(n)
+    var s: String
+    var i = 1
+    do {
+        try q.both(&s, &i)
+        print("\(s) \(i)")
+        var again = "old"
+        try q.both(&again, &i)
+        print("\(again) \(i)")
+    } catch { print("both \(error) \(i)") }
+    print(await q.v)
+}
+async fn generic<T: P>(_ q: T) {
+    q.each({ print("g \($0)") })
+    print("\(q.many(5, 6)) \(q.keep("g\(1)"))")
+    var n: Int
+    q.out(&n)
+    print("\(n) \(await q.v) \(await T.made)")
+}
+@main
+async fn main() {
+    await all(Q())
+    await all(R())
+    let q: any P = Q()
+    await generic(q)
+    await generic(R())
+}
+//=== an-out-and-a-consuming-parameter-of-an-argument-and-of-a-noncopy-type
+// #2134: each token is let go once.
+module Test
+open class Animal { open fn name() -> String { return "animal" } }
+final class Dog: Animal { override fn name() -> String { return "dog" } }
+protocol Filler<T> { fn fill(_ x: out T)
+    fn take(_ x: consuming T) -> String }
+struct Dogs: Filler<Animal> {
+    fn fill(_ x: out Animal) { x = Dog() }
+    fn take(_ x: consuming Animal) -> String { return x.name() }
+}
+@noncopy
+struct Token {
+    let id: Int
+    deinit { print("closed \(id)") }
+}
+protocol Sink { fn take(_ t: consuming Token) -> Int
+    mutating fn put(_ t: consuming Token) }
+struct Drain: Sink {
+    var last = 0
+    fn take(_ t: consuming Token) -> Int { return t.id }
+    mutating fn put(_ t: consuming Token) { last = t.id; print("put \(last)") }
+}
+@main
+fn main() {
+    let f: any Filler<Animal> = Dogs()
+    var a: Animal
+    f.fill(&a)
+    print(a.name())
+    var b = Animal()
+    f.fill(&b)
+    print(b.name() + " " + f.take(a))
+    var s: any Sink = Drain()
+    print(s.take(Token(id: 1)))
+    let t = Token(id: 2)
+    print(s.take(t))
+    s.put(Token(id: 3))
+    print("end")
+}
+//=== code-compiled-once-calls-a-requirement-that-rethrows-is-variadic-consumes-or-writes
+// #2134: 'deep' calls itself with a larger type each turn.
+module Test
+enum Bad: Error { Worse }
+protocol P {
+    fn each(_ f: (Int) throws -> Void) rethrows
+    fn many(_ xs: Int...) -> Int
+    fn keep(_ x: consuming String) -> Int
+    fn out(_ x: out Int)
+}
+struct G<T>: P {
+    var items: T[]
+    fn each(_ f: (Int) throws -> Void) rethrows { for i in 0..<items.count { try f(i) } }
+    fn many(_ xs: Int...) -> Int { return xs.count + items.count }
+    fn keep(_ x: consuming String) -> Int { return x.count + items.count }
+    fn out(_ x: out Int) { x = items.count }
+}
+struct Forwards: P {
+    let to: any P
+    fn each(_ f: (Int) throws -> Void) rethrows { try to.each(f) }
+    fn many(_ xs: Int...) -> Int { return to.many(xs.count, 1, 2) }
+    fn keep(_ x: consuming String) -> Int { return to.keep(move x) }
+    fn out(_ x: out Int) { to.out(&x) }
+}
+fn deep<T: P>(_ q: T, _ n: Int) {
+    q.each({ print("each \($0)") })
+    do { try q.each({ _ in throw Bad.Worse }) } catch { print("\(error)") }
+    var got: Int
+    q.out(&got)
+    print("\(q.many(1, 2, 3)) \(q.keep("x\(n)")) \(got)")
+    if n > 0 { deep(G(items: [q]), n - 1) }
+}
+@main
+fn main() {
+    deep(G(items: [1, 2]), 2)
+    let forwards: any P = Forwards(to: G(items: ["a", "b", "c"]))
+    deep(forwards, 0)
+}

@@ -34,7 +34,9 @@ public struct CookieSchemeOptions: Sendable {
     public var lifetime: Duration = .days(14)
 
     /// Whether a sign-in used after half its lifetime is issued again, for
-    /// the whole of it.
+    /// the whole of it: the span it was issued for, `lifetime` or what its
+    /// `AuthenticationProperties.expiresAt` left it. One whose properties
+    /// say `allowsRenewal = false` is not.
     public var slidingExpiration: Bool = true
 
     /// Where a challenge sends the browser to sign in, with the path it
@@ -52,7 +54,8 @@ public struct CookieSchemeOptions: Sendable {
 
 /// What a sign-in's cookie holds, protected: the principal, when it was
 /// issued and until when it holds (Unix milliseconds), whether it is
-/// persistent, and the properties' items.
+/// persistent, the properties' items, and whether it is renewed (none
+/// where it is, as most are: a cookie has little room).
 @derive(Serializable)
 struct CookieTicket {
     var principal: Principal
@@ -60,6 +63,7 @@ struct CookieTicket {
     var expires: Int
     var persistent: Bool
     var items: Dictionary<String, String>
+    var renewed: Bool?
 }
 
 /// The scheme of a sign-in kept in a cookie, encrypted and authenticated
@@ -70,7 +74,7 @@ struct CookieTicket {
 ///
 /// The cookie's own expiration is in what is protected, read by the
 /// scheme's clock; with sliding expiration a sign-in used after half its
-/// lifetime is set again. A principal of no authenticated identity is not
+/// lifetime is set again, for as long as it was for. A principal of no authenticated identity is not
 /// signed in. A cookie of more than 4096 bytes, which browsers do not
 /// keep, is refused at sign-in (`SignInFailed`): keep few claims in it.
 ///
@@ -142,9 +146,10 @@ public final class CookieScheme: AuthenticationScheme {
         properties.issuedAt = issued
         properties.expiresAt = expires
         properties.items = ticket.items
-        if options.slidingExpiration && now.durationSince(issued).totalMilliseconds * 2 > expires.durationSince(issued).totalMilliseconds {
+        properties.allowsRenewal = ticket.renewed ?? true
+        if options.slidingExpiration && properties.allowsRenewal && now.durationSince(issued).totalMilliseconds * 2 > expires.durationSince(issued).totalMilliseconds {
             properties.issuedAt = now
-            properties.expiresAt = now.adding(options.lifetime)
+            properties.expiresAt = now.adding(expires.durationSince(issued))
             try write(ticket.principal, properties, context)
         }
 
@@ -175,7 +180,8 @@ public final class CookieScheme: AuthenticationScheme {
     fn write(_ principal: Principal, _ properties: AuthenticationProperties, _ context: RequestContext) throws {
         let issued = properties.issuedAt ?? clock.now()
         let expires = properties.expiresAt ?? issued.adding(options.lifetime)
-        let ticket = CookieTicket(principal: principal, issued: issued.unixMilliseconds, expires: expires.unixMilliseconds, persistent: properties.isPersistent, items: properties.items)
+        let ticket = CookieTicket(principal: principal, issued: issued.unixMilliseconds, expires: expires.unixMilliseconds, persistent: properties.isPersistent, items: properties.items,
+            renewed: properties.allowsRenewal ? none : false)
         let value = try protector.protect(try Json.encode(ticket))
         var cookie = options.cookie
         if properties.isPersistent {

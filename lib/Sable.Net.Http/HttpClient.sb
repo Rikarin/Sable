@@ -17,6 +17,15 @@ import Sable.Time
 /// too, and require a 2xx. The timeout is for all of that, and is measured
 /// on the clock given, so a test passes it a `TestClock`.
 ///
+/// Redirects are followed, by its handler (`HttpConnectionOptions
+/// .allowRedirects`), to other hosts too: a 303, and a 301 or 302 of a POST,
+/// as a GET with no body; a 307 or 308 with the method and the body sent
+/// again, to the host the server named, whoever that is. `Authorization`,
+/// `Cookie` and `Proxy-Authorization` are left behind where the origin is
+/// another, and so are the fields that `secretHeaders`, the client's or the
+/// request's, names; the body and every other field are not. A request that
+/// holds a secret there says `HttpRequest.onlySameOriginRedirects`.
+///
 /// ```sable
 /// let fake = FakeHttpHandler()
 /// fake.respond(.ok, text: "[1, 2, 3]")
@@ -37,6 +46,12 @@ public final class HttpClient {
     /// name.
     public let defaultHeaders: HttpHeaders
 
+    /// The names of the fields that are secret in every request, whether of
+    /// `defaultHeaders` or its own: added to its
+    /// `HttpRequest.secretHeaders`, so that a redirect to another origin is
+    /// followed without them.
+    public let secretHeaders: String[]
+
     /// How long a request may take; none for no limit.
     public let timeout: Duration?
 
@@ -51,11 +66,12 @@ public final class HttpClient {
     /// A client of the handler, its timeout measured on the clock.
     public init<C: Clock>(
         _ pipeline: any HttpHandler = HttpClientHandler(), baseAddress: Url? = none, defaultHeaders: HttpHeaders = HttpHeaders(),
-        timeout: Duration? = Duration.seconds(100), maxResponseContentBufferSize: Int = 2_147_483_647, clock: C
+        secretHeaders: String[] = [], timeout: Duration? = Duration.seconds(100), maxResponseContentBufferSize: Int = 2_147_483_647, clock: C
     ) {
         self.pipeline = pipeline
         self.baseAddress = baseAddress
         self.defaultHeaders = defaultHeaders
+        self.secretHeaders = secretHeaders
         self.timeout = timeout
         self.maxResponseContentBufferSize = maxResponseContentBufferSize
         sleep = { duration in try await clock.sleep(for: duration) }
@@ -64,9 +80,9 @@ public final class HttpClient {
     /// A client of the handler, its timeout on the monotonic clock.
     public convenience init(
         _ pipeline: any HttpHandler = HttpClientHandler(), baseAddress: Url? = none, defaultHeaders: HttpHeaders = HttpHeaders(),
-        timeout: Duration? = Duration.seconds(100), maxResponseContentBufferSize: Int = 2_147_483_647
+        secretHeaders: String[] = [], timeout: Duration? = Duration.seconds(100), maxResponseContentBufferSize: Int = 2_147_483_647
     ) {
-        self.init(pipeline, baseAddress: baseAddress, defaultHeaders: defaultHeaders, timeout: timeout,
+        self.init(pipeline, baseAddress: baseAddress, defaultHeaders: defaultHeaders, secretHeaders: secretHeaders, timeout: timeout,
             maxResponseContentBufferSize: maxResponseContentBufferSize, clock: MonotonicClock())
     }
 
@@ -91,9 +107,13 @@ public final class HttpClient {
     fn sendNow(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
         var outgoing = request
         for field in defaultHeaders {
-            if !outgoing.headers.contains(field.name) {
+            if !request.headers.contains(field.name) {
                 outgoing.headers.add(field.name, field.value)
             }
+        }
+
+        if !secretHeaders.isEmpty {
+            outgoing.secretHeaders.append(contentsOf: secretHeaders)
         }
 
         if Instrumentation.isRecording {

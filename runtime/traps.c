@@ -97,6 +97,12 @@ typedef struct SableHandler SableHandler;
 static _Thread_local SableHandler *handlers_running;
 static void handlers_leave(SableHandler *outer);
 
+// The array a view was made of, or, where the call put another in its place,
+// a copy of that one's run (arrays.c).
+typedef struct SableArray SableArray;
+typedef struct SableSlice SableSlice;
+static SableArray *array_of_view(const SableSlice *view, const SableMetadata *type);
+
 // What is out of its place for a call (HeldStorage.sb's lend and move), in
 // the frame of the function that moved it, the last lent first on each thread.
 // The call returns, and it is put back; or panics, to a place that catches it
@@ -108,31 +114,37 @@ typedef struct SableLent {
     const void *from;
     int64_t size;
     int32_t moves; // it may hold addresses of its own parts
+    const SableMetadata *view; // the array's, where 'from' is a view of the whole of it (keepViews); else null
 } SableLent;
 
 static _Thread_local SableLent *lent_places;
 
 void sable_lent_kept(SableLent *lent, void *place, const void *from, int64_t size, int32_t moves) {
-    *lent = (SableLent){ lent_places, place, from, size, moves };
+    *lent = (SableLent){ lent_places, place, from, size, moves, NULL };
     lent_places = lent;
 }
 
-// One that is not the last lent, which nearly all are as they are put back.
-__attribute__((noinline, cold)) static void lent_back_among(SableLent *lent) {
-    SableLent **at = &lent_places;
-    while (*at != lent) {
-        at = &(*at)->previous;
-    }
-
-    *at = lent->previous;
+void sable_lent_view_kept(SableLent *lent, void *place, const SableSlice *view, const SableMetadata *array) {
+    *lent = (SableLent){ lent_places, place, view, sizeof(SableArray *), 0, array };
+    lent_places = lent;
 }
 
+// The last lent, as nearly all are when they are put back; else, where a call
+// is lent several places, looked for. The search is in the function, so that a
+// caller this is inlined into, a hot loop's as well, has no call here to save
+// registers for.
 void sable_lent_back(SableLent *lent) {
     if (lent_places == lent) {
         lent_places = lent->previous;
-    } else {
-        lent_back_among(lent);
+        return;
     }
+
+    SableLent *at = lent_places;
+    while (at->previous != lent) {
+        at = at->previous;
+    }
+
+    at->previous = lent->previous;
 }
 
 // As a panic is caught, and the frames that hold what was lent since are there
@@ -141,6 +153,11 @@ void sable_lent_back(SableLent *lent) {
 static void lent_put_back(SableLent *outer) {
     for (; lent_places != outer; lent_places = lent_places->previous) {
         SableLent *lent = lent_places;
+        if (lent->view != NULL) {
+            *(SableArray **)lent->place = array_of_view(lent->from, lent->view);
+            continue;
+        }
+
         memcpy(lent->place, lent->from, (size_t)lent->size);
         if (!lent->moves) {
             continue;
@@ -174,7 +191,8 @@ typedef struct PanicCatch {
 #endif
     // What the thread's runtime state was as it was set, to put back.
     int64_t accesses;
-    int32_t release_nesting;
+    int32_t release_nesting, release_outer;
+    int64_t release_base;
     int32_t epoch_depth;
     int32_t images; // images_held, objects.c
     int64_t registering_image;
@@ -251,13 +269,40 @@ __attribute__((noinline)) static void catch_trap(const char *message, int messag
 }
 
 // The first trap ends the program: one on another thread at the same time
-// — a trap can happen on any of the pool's threads — waits for it to. The
+// — a trap can happen on any of the pool's threads — waits for it to, but
+// not without end for a panic hook (trap_second). The
 // thread saying a trap remembers it, so that a trap in the panic hook can
 // still say what the hook was given.
 static int trap_claimed;
 static _Thread_local bool trap_reporting;
 static const char *first_message, *first_site;
 static int first_length;
+
+// While the panic hook runs it may wait for the very thread that traps next,
+// a flush's or a sender's, which would wait for the hook in turn: that one
+// waits so long, and then ends the program itself.
+static int trap_hooked, trap_given_up;
+static const int64_t TRAP_HOOK_WAIT = 5000000000;
+
+// The trap of a second thread, while the first's is said.
+_Noreturn static void trap_second(const char *message, int message_length, const char *site) {
+    const int64_t part = 100000000;
+    for (int64_t waited = 0;; waited += part) {
+        sable_time_sleep(part);
+        if (waited < TRAP_HOOK_WAIT || !__atomic_load_n(&trap_hooked, __ATOMIC_ACQUIRE)
+            || __atomic_exchange_n(&trap_given_up, 1, __ATOMIC_ACQ_REL) != 0) {
+            continue;
+        }
+
+        print_trap(first_message, first_length, first_site);
+        fprintf(stderr, "fatal error: another thread trapped while the panic hook ran: %.*s\n", message_length, message);
+        if (site != NULL) {
+            fprintf(stderr, "  at %s\n", site);
+        }
+
+        stop_with(0);
+    }
+}
 
 // The trap, said and stopped at; 'own' as for print_backtrace, 'status' as
 // for stop_with. The program's panic hook says it, if it set one; a trap
@@ -285,9 +330,7 @@ __attribute__((noinline)) _Noreturn static void trap_report(const char *message,
     }
 
     if (__atomic_exchange_n(&trap_claimed, 1, __ATOMIC_ACQ_REL) != 0) {
-        for (;;) {
-            sable_time_sleep(1000000000);
-        }
+        trap_second(message, message_length, site);
     }
 
     terminal_restore();
@@ -295,7 +338,10 @@ __attribute__((noinline)) _Noreturn static void trap_report(const char *message,
     first_message = message;
     first_length = message_length;
     first_site = site;
-    if (!run_trap_hook(message, message_length, site, own)) {
+    __atomic_store_n(&trap_hooked, 1, __ATOMIC_RELEASE);
+    bool said = run_trap_hook(message, message_length, site, own);
+    __atomic_store_n(&trap_hooked, 0, __ATOMIC_RELEASE);
+    if (!said) {
         print_trap(message, message_length, site);
         print_backtrace(own);
     }

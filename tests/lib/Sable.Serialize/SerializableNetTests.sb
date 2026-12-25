@@ -1,0 +1,60 @@
+module SerializableNetTests
+
+// Sable.Net's Url, IpAddress, SocketAddress and IpNetwork as Serializable
+// (Sable.Serialize): in a settings type that derives it, and what is no
+// address refused at its place.
+
+import Sable.Net
+import Sable.Serialize
+import Sable.Serialize.Json
+import Sable.Serialize.Toml
+import Sable.Testing
+
+@derive(Serializable, Equatable, Debug)
+struct NetSettings {
+    let home: Url
+    let listen: SocketAddress
+    let allow: IpNetwork[]
+    let me: IpAddress
+    let proxy: Url?
+}
+
+fn settings() throws -> NetSettings {
+    return NetSettings {
+        home: try Url.parse("https://example.com/a%20b?q#top"), listen: try SocketAddress.parse("[fe80::1%4]:443"),
+        allow: [try IpNetwork.parse("10.0.0.0/8"), try IpNetwork.parse("2001:db8::/32")], me: try IpAddress.parse("192.0.2.1"), proxy: none,
+    }
+}
+
+@test
+fn aSettingsTypeOfAddressesGoesThroughJsonAndBack() throws {
+    let text = try Json.encode(settings())
+    assertEqual(text, "{\"home\":\"https://example.com/a%20b?q#top\",\"listen\":\"[fe80::1%4]:443\",\"allow\":[\"10.0.0.0/8\",\"2001:db8::/32\"],\"me\":\"192.0.2.1\",\"proxy\":null}")
+    assertEqual(try Json.decode(NetSettings.self, from: text), try settings())
+}
+
+@test
+fn addressesAreStringsInTomlToo() throws {
+    let text = "home = \"http://a/\"\nlisten = \"127.0.0.1:80\"\nallow = [\"::/0\"]\nme = \"::1\"\n"
+    let read = try Toml.decode(NetSettings.self, from: text)
+    expect(read.home.href == "http://a/" && read.listen == SocketAddress(.v4Loopback, port: 80) && read.allow[0].prefixLength == 0 && read.me == .v6Loopback)
+    assertEqual(try Toml.decode(NetSettings.self, from: try Toml.encode(read)), read)
+}
+
+@test(arguments: [
+    ("\"https://example.com/a%20b?q#top\"", "\"/a\"", "$.home: '/a' is not a URL: a relative URL with no base"),
+    ("\"[fe80::1%4]:443\"", "\"127.0.0.1\"", "$.listen: '127.0.0.1' is not an IP address and a port"),
+    ("\"2001:db8::/32\"", "\"10.0.0.1/8\"", "$.allow[1]: '10.0.0.1/8' is not a network's first address, '/' and prefix length"),
+    ("\"192.0.2.1\"", "\"192.0.2.256\"", "$.me: '192.0.2.256' is not an IP address"),
+])
+fn aBadAddressIsAnErrorAtItsPath(_ good: String, _ bad: String, _ message: String) throws {
+    let text = try Json.encode(settings()).replacing(good, with: bad)
+    let error = expectThrows(SerializeError.self) { _ = try Json.decode(NetSettings.self, from: text) }
+    assertEqual(error?.description(), message)
+}
+
+@test
+fn anAddressThatIsNoStringIsRefused() {
+    expectThrows(SerializeError.self) { _ = try Json.decode(IpAddress.self, from: "1") }
+    expectThrows(SerializeError.self) { _ = try Json.decode(Url.self, from: "null") }
+}

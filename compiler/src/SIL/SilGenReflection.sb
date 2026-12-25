@@ -99,18 +99,27 @@ final class Synthesis {
 
     fn int(_ value: Int) -> SilValue => emit(IntegerLiteralInst(.int, value))
 
-    /// Two strings joined; both were owned, and are consumed.
-    fn join(_ owned: SilValue, _ alsoOwned: SilValue) -> SilValue {
-        let joined = emit(BuiltinInst("string_concat", .string, [owned, alsoOwned]))
-        _ = emit(DestroyValueInst(owned))
-        _ = emit(DestroyValueInst(alsoOwned))
+    /// Strings joined end to end in one allocation; all were owned, and are
+    /// consumed.
+    fn join(_ owned: SilValue[]) -> SilValue {
+        if owned.count == 1 {
+            return owned[0]
+        }
+
+        let joined = emit(BuiltinInst("string_concat_many", .string, owned))
+        for piece in owned {
+            _ = emit(DestroyValueInst(piece))
+        }
+
         return joined
     }
 
-    /// A string slot: what is in it, with more on the end.
+    /// A string slot: what is in it, with more on the end, in the slot's own
+    /// buffer, which grows by a factor: what is there already is not copied
+    /// for each piece (#2193).
     fn append(_ slot: SilValue, _ owned: SilValue) {
-        let before = emit(LoadInst(slot, .Take))
-        _ = emit(StoreInst(join(before, owned), slot, .Init))
+        _ = emit(BuiltinInst("string_append", .unit, [slot, owned]))
+        _ = emit(DestroyValueInst(owned))
     }
 
     fn slot(_ type: SilType, _ initial: SilValue) -> SilValue {
@@ -741,13 +750,7 @@ extension SilGen {
         // The error's type, as the program named it: lowering it is what
         // made this SIL type.
         let errorType = error!
-        var type: TypeSymbol? = none
-        for entry in loweredTypesInOrder() {
-            if let loweredType = entry.silType, errorType == loweredType {
-                type = entry.type
-                break
-            }
-        }
+        let type = errorSymbol(errorType)
 
         let held = s.emit(LoadInst(s.emit(RefElementAddrInst(s.emit(UncheckedRefCastInst(selfValue, boxType)), 0))))
         var text: SilValue = held
@@ -941,9 +944,12 @@ extension SilGen {
         return s.emit(BuiltinInst(SilBuiltins.textPrefix + value.type.description, .string, operands))
     }
 
-    /// A part written out, owned: scalars in place, anything else by its own
-    /// describing function.
-    fn describePart(_ s: Synthesis, _ value: SilValue, _ type: TypeSymbol, _ depth: SilValue) -> SilValue {
+    /// A part written out, owned: scalars in place, a value of a type that
+    /// is Debug as its 'debugDescription()' says (#2191), anything else by its
+    /// own describing function. 'whole': the value asked about itself, which
+    /// is taken apart though its type is Debug, as that type's own
+    /// 'debugDescription()' may be what asks.
+    fn describePart(_ s: Synthesis, _ value: SilValue, _ type: TypeSymbol, _ depth: SilValue, whole: Bool = false) -> SilValue {
         let loweredType = value.type
 
         // A reference: what it refers to, as 'print(r)' of one writes
@@ -959,16 +965,29 @@ extension SilGen {
             return text
         }
 
-        if loweredType == .string {
-            return s.join(s.join(s.text("\""), s.emit(CopyValueInst(value))), s.text("\""))
-        }
+        // As a literal is written, what it cannot hold escaped: text from
+        // outside ends no quotes and starts no line (#2192).
+        if loweredType == .string || loweredType == .char {
+            if let itself = selfDescriber(loweredType == .string ? core.string : core.char, loweredType) {
+                return s.emit(ApplyInst(s.emit(FunctionRefInst(itself, FunctionType([loweredType], .string))), .string, [value]))
+            }
 
-        if loweredType == .char {
-            return s.join(s.join(s.text("'"), textOf(s, value)), s.text("'"))
+            // A core library with no 'Debug', a test's.
+            let quote = loweredType == .string ? "\"" : "'"
+            return s.join([s.text(quote), loweredType == .string ? s.emit(CopyValueInst(value)) : textOf(s, value), s.text(quote)])
         }
 
         if loweredType == .unit {
             return s.text("()")
+        }
+
+        // A 'Type' or a 'T.Type': the type's name, as '?' writes one.
+        if loweredType == .metadata {
+            return s.emit(BuiltinInst("metadata_name", .string, [value]))
+        }
+
+        if describesItself(type, loweredType, whole: whole), let itself = selfDescriber(type, loweredType) {
+            return s.emit(ApplyInst(s.emit(FunctionRefInst(itself, FunctionType([loweredType], .string))), .string, [value]))
         }
 
         // A '@flags' enum's value: the names of its cases, not its integer.
@@ -999,10 +1018,6 @@ extension SilGen {
         // The value as it is laid out, which a field of a generic class not
         // specialised need not be as its type alone would be.
         if shapeOf(type, loweredType) == .Opaque {
-            if let itself = selfDescriber(type, loweredType) {
-                return s.emit(ApplyInst(s.emit(FunctionRefInst(itself, FunctionType([loweredType], .string))), .string, [value]))
-            }
-
             return s.text("<\(type.toPlainString())>")
         }
 
@@ -1194,18 +1209,42 @@ extension SilGen {
         _ = s.emit(DeallocStackInst(shown))
     }
 
-    /// The function that writes a value whose places only its own type can
-    /// tell apart (CoreTypes.hasHoles), as its 'debugDescription()' says:
-    /// none of any other, of one with none, or of one not laid out as its
-    /// type alone would be.
+    /// Whether a value of the type is written by the type's own
+    /// 'debugDescription()', if it has one: one of any type a program or the
+    /// library declares, but for a number or a Bool, whose text is written in
+    /// place, and an array, an optional or a dictionary, whose parts are each
+    /// written so. The value asked about itself ('whole') only where its
+    /// places none but its own type can tell apart (CoreTypes.hasHoles).
+    fn describesItself(_ type: TypeSymbol, _ loweredType: SilType, whole: Bool) -> Bool {
+        if whole {
+            return core.hasHoles(type)
+        }
+
+        guard let named = type as? NamedTypeSymbol, named.typeKind != .Protocol, !core.isDictionary(named) else {
+            return false
+        }
+
+        return named.typeKind == .Enum || !SilBuiltins.hasText(loweredType)
+    }
+
+    /// The function that writes a value as its type's 'debugDescription()'
+    /// says: none of a type that is not Debug, of one not laid out as its
+    /// type alone would be, or of an error that writes only what it is made
+    /// of (Error's default).
     fn selfDescriber(_ type: TypeSymbol, _ loweredType: SilType) -> String? {
-        guard core.hasHoles(type), let debug = core.unit.type(named: "Debug"), let describe = FunctionLowering.firstFunction(debug, "debugDescription"),
+        guard let debug = core.unit.type(named: "Debug"), let describe = FunctionLowering.firstFunction(debug, "debugDescription"),
             Conversions.satisfies(type, debug), lower(type) == loweredType else {
             return none
         }
 
         if let known = knownReflector("itself", type, none) {
             return known
+        }
+
+        // The same text, without a function more.
+        if let named = type as? NamedTypeSymbol, named.typeKind == .Struct || named.typeKind == .Union, let said = SilGen.implementation(named, describe),
+            let owner = SilGen.ownerOf(said), owner.originalDefinition.equals(core.error), !(core.formattable.map({ Conversions.satisfies(type, $0) }) ?? false) {
+            return none
         }
 
         let at = compilation.syntaxTrees[0].root
@@ -1332,7 +1371,7 @@ extension SilGen {
         }
 
         if shape == .Scalar || shape == .Opaque {
-            _ = s.emit(ReturnInst(describePart(s, value, type, depth)))
+            _ = s.emit(ReturnInst(describePart(s, value, type, depth, whole: true)))
             return
         }
 
@@ -1367,22 +1406,25 @@ extension SilGen {
             let labelled = shape != .Tuple || arm.parts.contains(where: { !SilGen.isPosition($0.name) })
             let opening = s.text(shape == .Tuple ? "(" : head + "(")
             if arm.caseName == none && arm.parts.count > SilGen.describedAtOnce {
-                var text = opening
+                var pieces = [opening]
                 var from = 0
                 while from < arm.parts.count {
                     let to = (from + SilGen.describedAtOnce).min(other: arm.parts.count)
                     let few = self.partsDescriber(type, value.type, shape, from, labelled: labelled)
                     let callee = s.emit(FunctionRefInst(few, SilGen.reflectorType("describe", value.type, none)))
-                    text = s.join(text, s.emit(ApplyInst(callee, .string, [value, depth])))
+                    pieces.append(s.emit(ApplyInst(callee, .string, [value, depth])))
                     from = to
                 }
 
-                written(s.join(text, s.text(")")))
+                pieces.append(s.text(")"))
+                written(s.join(pieces))
                 return
             }
 
-            let text = self.describeParts(s, opening, arm, 0, arm.parts.count, depth, labelled: labelled)
-            written(s.join(text, s.text(")")))
+            var pieces = [opening]
+            self.describeParts(s, &pieces, arm, 0, arm.parts.count, depth, labelled: labelled)
+            pieces.append(s.text(")"))
+            written(s.join(pieces))
         })
     }
 
@@ -1392,10 +1434,9 @@ extension SilGen {
     /// what is live across them (LlvmCompile.mostWork, #1707).
     static var describedAtOnce: Int => 64
 
-    /// The parts of 'arm' from 'from' up to 'to', labelled, after 'before',
-    /// which is consumed.
-    fn describeParts(_ s: Synthesis, _ before: SilValue, _ arm: ReflectedArm, _ from: Int, _ to: Int, _ depth: SilValue, labelled: Bool) -> SilValue {
-        var text = before
+    /// The parts of 'arm' from 'from' up to 'to', labelled: the pieces of
+    /// their text, each owned, added to 'pieces', to be joined once.
+    fn describeParts(_ s: Synthesis, _ pieces: inout SilValue[], _ arm: ReflectedArm, _ from: Int, _ to: Int, _ depth: SilValue, labelled: Bool) {
         for i in from..<to {
             let part = arm.parts[i]
             var label = i > 0 ? ", " : ""
@@ -1404,13 +1445,11 @@ extension SilGen {
             }
 
             if !label.isEmpty {
-                text = s.join(text, s.text(label))
+                pieces.append(s.text(label))
             }
 
-            text = s.join(text, describePart(s, part, depth))
+            pieces.append(describePart(s, part, depth))
         }
-
-        return text
     }
 
     /// The function that writes out some of the parts of a struct, class or
@@ -1428,7 +1467,9 @@ extension SilGen {
         let depth = s.block.addArgument(.int)
         forEachArm(s, value, type, shape, { arm in
             let few = SilGen.partsFrom(from, arm)
-            _ = s.emit(ReturnInst(self.describeParts(s, s.text(""), arm, few.lowerBound, few.upperBound, depth, labelled: labelled)))
+            var pieces: SilValue[] = []
+            self.describeParts(s, &pieces, arm, few.lowerBound, few.upperBound, depth, labelled: labelled)
+            _ = s.emit(ReturnInst(pieces.isEmpty ? s.text("") : s.join(pieces)))
         })
 
         return function.name

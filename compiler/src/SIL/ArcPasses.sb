@@ -251,6 +251,7 @@ final class UsesOnce {
 final class KeptUses {
     let function: SilFunction
     let uses: Uses
+    let switches: BlockSwitches
 
     /// Each block's place, and its instructions with what each used, as 'uses' has them.
     var position: Dictionary<SilBlock, Int> = [:]
@@ -259,9 +260,20 @@ final class KeptUses {
     /// The blocks the pass may have changed since the last 'refresh'.
     var touched: Set<SilBlock> = Set()
 
+    /// The order of the instructions of each block it was asked of, by the block's place.
+    var orders: Dictionary<Int, BlockOrder> = [:]
+
+    /// The first place changed by 'exchange' and 'takeOut' since the last
+    /// 'refresh', the uses kept already as they left them.
+    var edited: (block: Int, instruction: Int)? = none
+
     /// How many instructions and uses were looked at to keep the uses:
     /// what a test bounds the pass's work by (#1109).
     var work: Int = 0
+
+    /// How many instructions 'window' compared to find what a rewrite
+    /// changed: a whole block's for each that did not keep the uses itself.
+    var compared: Int = 0
 
     /// Whether every block is looked at again after each change, to find one
     /// changed that the pass did not say it touched: in a debug build of the
@@ -271,6 +283,7 @@ final class KeptUses {
     init(_ function: SilFunction) {
         self.function = function
         uses = Uses(function)
+        switches = BlockSwitches(function)
         #if DEBUG
         checked = true
         #else
@@ -317,6 +330,189 @@ final class KeptUses {
         uses.redirect(from, to)
     }
 
+    /// The order of the block's instructions, found when first asked for
+    /// and kept from then on.
+    fn order(_ block: SilBlock) -> BlockOrder {
+        let b = position[block]!
+        if let made = orders[b] {
+            return made
+        }
+
+        work += known[b].count
+        let made = BlockOrder(known[b])
+        orders[b] = made
+        return made
+    }
+
+    /// Where in its block the instruction is, which has not changed since the last 'refresh'.
+    fn index(_ instruction: SilInstruction) -> Int {
+        let block = instruction.block!
+        let order = self.order(block)
+        let b = position[block]!
+        let number = order.of(instruction)
+        var low = 0
+        var high = known[b].count
+        while low < high {
+            work += 1
+            let middle = (low + high) / 2
+            if order.of(known[b][middle].instruction) < number {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low
+    }
+
+    fn edit(_ b: Int, _ i: Int) {
+        if let first = edited, first.block < b || first.block == b && first.instruction <= i {
+            return
+        }
+
+        edited = (block: b, instruction: i)
+    }
+
+    /// Puts an instruction in the place of another that uses the same
+    /// values: what used that uses it. The uses are kept as this is done,
+    /// so that a block of thousands is not gone over to find what changed,
+    /// as 'refresh' does (#2043).
+    fn exchange(_ old: SilInstruction, _ made: SilInstruction) {
+        let block = old.block!
+        let i = index(old)
+        let b = position[block]!
+        edit(b, i)
+        made.block = block
+        block.instructions[i] = made
+        known[b][i] = (instruction: made, operands: made.operandList)
+        order(block).exchange(old, made)
+        for operand in LiveUses.distinctOperands(made) {
+            let users = uses.of(operand)
+            work += users.count
+            uses.uses[operand] = users.map({ $0 === old ? made : $0 })
+        }
+
+        let users = uses.of(old)
+        if users.isEmpty {
+            return
+        }
+
+        redirect(users, old, made)
+        uses.uses[made] = users
+    }
+
+    /// Every use of an instruction's value is one of another, which is no
+    /// address, keeping the uses as 'exchange' does.
+    fn substitute(_ old: SilInstruction, _ value: SilValue) {
+        let users = uses.of(old)
+        if users.isEmpty {
+            return
+        }
+
+        let had = uses.of(value)
+        redirect(users, old, value)
+        work += had.count
+        // Both are in order: so is what they come to, each once.
+        var merged: SilInstruction[] = []
+        merged.reserveCapacity(had.count + users.count)
+        var next = 0
+        for user in had {
+            while next < users.count && (users[next] === user || isBefore(users[next], user)) {
+                if users[next] !== user {
+                    merged.append(users[next])
+                }
+
+                next += 1
+            }
+
+            merged.append(user)
+        }
+
+        merged.append(contentsOf: users[next..<users.count])
+        uses.uses[value] = merged
+    }
+
+    /// Whether an instruction is before another in the order of the blocks.
+    fn isBefore(_ one: SilInstruction, _ other: SilInstruction) -> Bool {
+        if one.block! === other.block! {
+            let order = self.order(one.block!)
+            return order.of(one) < order.of(other)
+        }
+
+        return position[one.block!]! < position[other.block!]!
+    }
+
+    fn redirect(_ users: SilInstruction[], _ old: SilInstruction, _ value: SilValue) {
+        uses.redirect(old, value)
+        uses.uses[old] = none
+        work += users.count
+        for user in users {
+            let at = index(user)
+            let there = position[user.block!]!
+            edit(there, at)
+            known[there][at] = (instruction: user, operands: user.operandList)
+        }
+    }
+
+    /// Takes an instruction nothing uses out of its block, keeping the uses as 'exchange' does.
+    fn takeOut(_ instruction: SilInstruction) {
+        let block = instruction.block!
+        let i = index(instruction)
+        let b = position[block]!
+        edit(b, i)
+        block.instructions.remove(at: i)
+        known[b].remove(at: i)
+        order(block).forget(instruction)
+        for operand in LiveUses.distinctOperands(instruction) {
+            uses.forget(instruction, operand)
+            if uses.of(operand).isEmpty {
+                uses.uses[operand] = none
+            }
+        }
+    }
+
+    /// The instructions given the slot's address, or that of a part of it
+    /// or of an element of an array there, each once.
+    fn given(_ slot: AllocStackInst) -> SilInstruction[] {
+        var seen = Set<SilInstruction>()
+        var found: SilInstruction[] = []
+        var addresses: SilValue[] = [slot]
+        var next = 0
+        while next < addresses.count {
+            let address = addresses[next]
+            next += 1
+            for user in uses.of(address) {
+                work += 1
+                if seen.insert(user) {
+                    found.append(user)
+                    if user.type is AddressType, let whole = ForwardCopies.partOf(user), whole === address {
+                        addresses.append(user)
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The first instruction after the one given, in its block, given an
+    /// address that may be in the slot (ForwardCopies.mayBeIn), or none.
+    fn nextGiven(_ slot: AllocStackInst, after instruction: SilInstruction) -> SilInstruction? {
+        let block = instruction.block!
+        let order = self.order(block)
+        let from = order.of(instruction)
+        var first = order.nextGivenUnknown(after: from)
+        for user in given(slot) where user.block! === block && order.of(user) > from {
+            if let known = first, order.of(known) <= order.of(user) {
+                continue
+            }
+
+            first = user
+        }
+
+        return first
+    }
+
     /// Whether the instruction is the one known there, using what it did.
     static fn same(_ known: (instruction: SilInstruction, operands: SilValue[]), _ instruction: SilInstruction) -> Bool {
         if known.instruction !== instruction || known.operands.count != instruction.operandList.count {
@@ -344,6 +540,7 @@ final class KeptUses {
             first += 1
         }
 
+        compared += first
         if first == was && first == now {
             return none
         }
@@ -353,6 +550,7 @@ final class KeptUses {
             now -= 1
         }
 
+        compared += known[b].count - was
         return (first: first, was: was, now: now)
     }
 
@@ -364,6 +562,19 @@ final class KeptUses {
     /// there are where none has changed, and in it that of the first
     /// instruction changed.
     fn refresh() -> (block: Int, instruction: Int) {
+        if let first = edited {
+            edited = none
+            if checked {
+                for b in 0..<function.blocks.count {
+                    if window(b, function.blocks[b]) != none {
+                        fatalError("forward-copies changed block \(b) of \(function.name) otherwise than it said")
+                    }
+                }
+            }
+
+            return first
+        }
+
         var touchedAt: Int[] = []
         for block in touched {
             touchedAt.append(position[block]!)
@@ -431,6 +642,10 @@ final class KeptUses {
                 }
             }
 
+            if let order = orders[b] {
+                work += order.replace(known[b], first..<was, listed)
+            }
+
             known[b].replaceSubrange(first..<was, with: listed)
         }
 
@@ -494,6 +709,113 @@ final class KeptUses {
         }
 
         return above[b]!.contains(user)
+    }
+}
+
+/// The order of a block's instructions, kept while some are put in, taken
+/// out and exchanged: each has a number, greater than that of the one
+/// before it, with room between for others. With them, those given an
+/// address that may be in any slot, in order.
+final class BlockOrder {
+    var numbers: Dictionary<SilInstruction, Int> = [:]
+    var unknown: SilInstruction[] = []
+
+    static let room: Int = 1 << 20
+
+    init(_ listed: (instruction: SilInstruction, operands: SilValue[])[]) {
+        number(listed)
+    }
+
+    fn number(_ listed: (instruction: SilInstruction, operands: SilValue[])[]) {
+        numbers = [:]
+        numbers.reserveCapacity(listed.count)
+        for i in 0..<listed.count {
+            numbers[listed[i].instruction] = (i + 1) * BlockOrder.room
+        }
+
+        unknown = BlockOrder.givenUnknown(listed)
+    }
+
+    /// Those of the instructions given an address that may be in any slot.
+    static fn givenUnknown(_ listed: (instruction: SilInstruction, operands: SilValue[])[]) -> SilInstruction[] {
+        var found: SilInstruction[] = []
+        for each in listed {
+            if each.operands.contains(where: { $0.type is AddressType && ForwardCopies.mayBeAnywhere(ForwardCopies.wholeOf($0)) }) {
+                found.append(each.instruction)
+            }
+        }
+
+        return found
+    }
+
+    fn of(_ instruction: SilInstruction) -> Int => numbers[instruction]!
+
+    /// The first of 'unknown' numbered above the number.
+    fn above(_ number: Int) -> Int {
+        var low = 0
+        var high = unknown.count
+        while low < high {
+            let middle = (low + high) / 2
+            if of(unknown[middle]) <= number {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low
+    }
+
+    fn nextGivenUnknown(after number: Int) -> SilInstruction? {
+        let at = above(number)
+        return at < unknown.count ? unknown[at] : none
+    }
+
+    /// The instruction made is where the old one, which used the same values, was.
+    fn exchange(_ old: SilInstruction, _ made: SilInstruction) {
+        let number = of(old)
+        let at = above(number - 1)
+        if at < unknown.count && unknown[at] === old {
+            unknown[at] = made
+        }
+
+        numbers.remove(old)
+        numbers[made] = number
+    }
+
+    fn forget(_ instruction: SilInstruction) {
+        let at = above(of(instruction) - 1)
+        if at < unknown.count && unknown[at] === instruction {
+            unknown.remove(at: at)
+        }
+
+        numbers.remove(instruction)
+    }
+
+    /// Those of the block's instructions in the range are now others; how
+    /// many were numbered.
+    fn replace(_ listed: (instruction: SilInstruction, operands: SilValue[])[], _ range: Range<Int>, _ others: (instruction: SilInstruction, operands: SilValue[])[]) -> Int {
+        let low = range.lowerBound == 0 ? 0 : of(listed[range.lowerBound - 1].instruction)
+        let isLast = range.upperBound == listed.count
+        let high = isLast ? low + (others.count + 1) * BlockOrder.room : of(listed[range.upperBound].instruction)
+        let step = (high - low) / (others.count + 1)
+        if step == 0 {
+            var all = listed
+            all.replaceSubrange(range, with: others)
+            number(all)
+            return all.count
+        }
+
+        unknown.replaceSubrange(above(low)..<(isLast ? unknown.count : above(high - 1)), with: BlockOrder.givenUnknown(others))
+        for i in range {
+            numbers.remove(listed[i].instruction)
+        }
+
+        for i in 0..<others.count {
+            numbers[others[i].instruction] = low + (i + 1) * step
+        }
+
+        return others.count
     }
 }
 
@@ -761,6 +1083,10 @@ public final class BorrowLoads: SilFunctionPass {
     public var name: String => "borrow-loads"
 
     public fn run(_ function: SilFunction) {
+        run(function, BlockSwitches(function))
+    }
+
+    fn run(_ function: SilFunction, _ switches: BlockSwitches) {
         let uses = Uses(function)
         var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
         for block in function.blocks {
@@ -779,7 +1105,7 @@ public final class BorrowLoads: SilFunctionPass {
         for block in function.blocks {
             var i = 0
             while i < block.instructions.count {
-                if let copy = block.instructions[i] as? CopyValueInst, BorrowLoads.lastsForCopy(copy, block, i, uses) {
+                if let copy = block.instructions[i] as? CopyValueInst, BorrowLoads.lastsForCopy(copy, block, i, uses, switches) {
                     continue
                 }
 
@@ -830,8 +1156,8 @@ public final class BorrowLoads: SilFunctionPass {
     /// destroy: the borrow lasts to the destroy instead, and the copy goes,
     /// where nothing on the way from the borrow's end may write the storage
     /// or free it. Its retains were of every reference the value holds.
-    static fn lastsForCopy(_ copy: CopyValueInst, _ block: SilBlock, _ index: Int, _ uses: Uses) -> Bool {
-        guard let lent = BorrowLets.borrowOf(copy.value), BorrowLets.lentInto(lent, block), let destroy = ForwardCopies.onlyLookedAt(block, copy, uses) else {
+    static fn lastsForCopy(_ copy: CopyValueInst, _ block: SilBlock, _ index: Int, _ uses: Uses, _ switches: BlockSwitches) -> Bool {
+        guard let lent = BorrowLets.borrowOf(copy.value, switches), BorrowLets.lentInto(lent, block), let destroy = ForwardCopies.onlyLookedAt(block, copy, uses) else {
             return false
         }
 
@@ -1839,8 +2165,12 @@ public final class ForwardCopies: SilFunctionPass {
                 continue
             }
 
-            // A rewrite changes its own block, and says which others it touched.
-            uses.touch(function.blocks[b])
+            // A rewrite changes its own block, and says which others it
+            // touched, unless it kept the uses itself.
+            if uses.edited == none {
+                uses.touch(function.blocks[b])
+            }
+
             changed = true
             let (block, instruction) = uses.refresh()
             if block < b {
@@ -2162,8 +2492,8 @@ public final class ForwardCopies: SilFunctionPass {
             }
 
             let source = copy.value
-            let root = ForwardCopies.root(source)
-            if root == none && !ForwardCopies.isParameterBorrow(source) {
+            let root = ForwardCopies.root(source, uses.switches)
+            if root == none && !ForwardCopies.isParameterBorrow(source, uses.switches) {
                 return false
             }
 
@@ -2261,7 +2591,7 @@ public final class ForwardCopies: SilFunctionPass {
         // what it borrows from may be consumed, or a borrow of it ended —
         // unless that end can wait for the copy's: see sinkable.
         let source = copy.value
-        let root = ForwardCopies.root(source)
+        let root = ForwardCopies.root(source, uses.switches)
         var sunk: SilInstruction? = none
         var k = index + 1
         while k < end {
@@ -2280,7 +2610,7 @@ public final class ForwardCopies: SilFunctionPass {
         }
 
         // A value borrowed from somewhere unknown cannot be trusted to last.
-        if root == none && !ForwardCopies.isParameterBorrow(source) {
+        if root == none && !ForwardCopies.isParameterBorrow(source, uses.switches) {
             return false
         }
 
@@ -2399,8 +2729,8 @@ public final class ForwardCopies: SilFunctionPass {
 
         let end = SilEdit.indexOf(block.instructions, destroy)
         let source = read.operands[0]
-        let root = ForwardCopies.root(source)
-        if root == none && !ForwardCopies.isParameterBorrow(source) {
+        let root = ForwardCopies.root(source, uses.switches)
+        if root == none && !ForwardCopies.isParameterBorrow(source, uses.switches) {
             return false
         }
 
@@ -2535,6 +2865,18 @@ public final class ForwardCopies: SilFunctionPass {
             return false
         }
 
+        // The object whose field the array is in, let go of with all it has:
+        // 'FrameAllocator(framesInFlight: 1).beginFrame()'; or the one that
+        // one is in, and so on out.
+        var within = root as? LoadBorrowInst
+        while let borrow = within, let owner = BorrowLoads.owner(borrow.address) {
+            if !(instruction is EndBorrowInst) && Uses.consumes(instruction, owner) {
+                return true
+            }
+
+            within = owner as? LoadBorrowInst
+        }
+
         if instruction is ApplyInst || instruction is TryApplyInst {
             return true
         }
@@ -2558,8 +2900,8 @@ public final class ForwardCopies: SilFunctionPass {
         }
 
         let source = read.operands[0]
-        let root = ForwardCopies.root(source)
-        if root == none && !ForwardCopies.isParameterBorrow(source) {
+        let root = ForwardCopies.root(source, uses.switches)
+        if root == none && !ForwardCopies.isParameterBorrow(source, uses.switches) {
             return false
         }
 
@@ -2765,14 +3107,13 @@ public final class ForwardCopies: SilFunctionPass {
             destroys.append(destroy)
         }
 
-        let value = store.value
-        uses.replace(load, value)
+        uses.substitute(load, store.value)
         for destroy in destroys {
-            SilEdit.remove(block, destroy)
+            uses.takeOut(destroy)
         }
 
-        SilEdit.remove(block, load)
-        SilEdit.remove(block, store)
+        uses.takeOut(load)
+        uses.takeOut(store)
         return true
     }
 
@@ -2806,55 +3147,48 @@ public final class ForwardCopies: SilFunctionPass {
         // A struct, a list or a closure may hold a reference to it (#1953).
         let referred = ForwardCopies.isReferredTo(slot, uses)
 
-        // Not while the slot, or a part of it, is lent: 'show(p.name,
-        // count(p))' reads the name after 'count' has let go of 'p' (#2041).
-        // Asked last, of the few it would be moved for: it looks at the
-        // whole function.
-        var k = index + 1
-        while k < block.instructions.count {
-            let instruction = block.instructions[k]
-            if let destroy = instruction as? DestroyAddrInst, !destroy.uncounted, destroy.address === slot {
-                if ForwardCopies.borrowedAcross(function, block, index, slot) {
+        // The first after it that may use the slot. Where a value may hold a
+        // reference to it, that is any given such a value too.
+        let next = uses.nextGiven(slot, after: load)
+        if referred {
+            var k = index + 1
+            while k < block.instructions.count && block.instructions[k] !== next {
+                uses.work += 1
+                if block.instructions[k].operandList.contains(where: { !($0.type is AddressType) && RootChecker.holdsReference($0.type) }) {
                     return false
                 }
 
-                let taken = SilEdit.placed(LoadInst(slot, .Take), block, load.location)
-                block.instructions[index] = taken
-                uses.replace(load, taken)
-                SilEdit.remove(block, destroy)
-                return true
+                k += 1
             }
-
-            // Overwritten: what was there is the call's now, and the store
-            // fills the slot it left empty.
-            if let store = instruction as? StoreInst, store.kind == .Assign, store.address === slot {
-                if ForwardCopies.borrowedAcross(function, block, index, slot) {
-                    return false
-                }
-
-                let taken = SilEdit.placed(LoadInst(slot, .Take), block, load.location)
-                block.instructions[index] = taken
-                uses.replace(load, taken)
-                let initial = StoreInst(store.value, store.address, .Init)
-                initial.intoFresh = store.intoFresh
-                block.instructions[k] = SilEdit.placed(initial, block, store.location)
-                return true
-            }
-
-            if instruction.operands.contains(where: { o in
-                if !(o.type is AddressType) {
-                    return referred && RootChecker.holdsReference(o.type)
-                }
-
-                return ForwardCopies.mayBeIn(o, slot)
-            }) {
-                return false
-            }
-
-            k += 1
         }
 
-        return !referred && ForwardCopies.tryMoveLeavingEmpty(function, block, index, load, slot, uses)
+        guard let end = next else {
+            return !referred && ForwardCopies.tryMoveLeavingEmpty(function, block, index, load, slot, uses)
+        }
+
+        // Overwritten: what was there is the call's now, and the store
+        // fills the slot it left empty.
+        let overwrites = (end as? StoreInst).map({ $0.kind == .Assign && $0.address === slot }) ?? false
+        if !overwrites && !((end as? DestroyAddrInst).map({ !$0.uncounted && $0.address === slot }) ?? false) {
+            return false
+        }
+
+        // Not while the slot, or a part of it, is lent: 'show(p.name,
+        // count(p))' reads the name after 'count' has let go of 'p' (#2041).
+        if ForwardCopies.borrowedAcross(block, index, slot, uses) {
+            return false
+        }
+
+        uses.exchange(load, SilEdit.placed(LoadInst(slot, .Take), block, load.location))
+        if let store = end as? StoreInst {
+            let initial = StoreInst(store.value, store.address, .Init)
+            initial.intoFresh = store.intoFresh
+            uses.exchange(store, SilEdit.placed(initial, block, store.location))
+        } else {
+            uses.takeOut(end)
+        }
+
+        return true
     }
 
     /// Whether a reference to the variable, or to a part of it, is put
@@ -2936,7 +3270,7 @@ public final class ForwardCopies: SilFunctionPass {
             }
         }
 
-        if ForwardCopies.borrowedAcross(function, block, index, slot) {
+        if ForwardCopies.borrowedAcross(block, index, slot, uses) {
             return false
         }
 
@@ -3097,26 +3431,44 @@ public final class ForwardCopies: SilFunctionPass {
     /// a part of it, an element of an array there, or a reference whose
     /// place is not known here, as what a call gives back is (#1037).
     static fn mayBeIn(_ address: SilValue, _ slot: AllocStackInst) -> Bool {
-        if let under = ForwardCopies.slotUnder(address) {
-            return under === slot
-        }
+        let whole = ForwardCopies.wholeOf(address)
+        return whole === slot || ForwardCopies.mayBeAnywhere(whole)
+    }
 
+    /// What the address of a part, or of an element of an array, is made
+    /// of: the address of the whole, or the array; none for another value.
+    static fn partOf(_ address: SilValue) -> SilValue? {
         if let element = address as? StructElementAddrInst {
-            return ForwardCopies.mayBeIn(element.address, slot)
+            return element.address
         }
 
         if let element = address as? TupleElementAddrInst {
-            return ForwardCopies.mayBeIn(element.address, slot)
+            return element.address
         }
 
         if let element = address as? EnumPayloadAddrInst {
-            return ForwardCopies.mayBeIn(element.address, slot)
+            return element.address
         }
 
         if let element = address as? BuiltinInst, RootChecker.isElementAddress(element.name) {
-            return ForwardCopies.mayBeIn(element.operands[0], slot)
+            return element.operands[0]
         }
 
+        return none
+    }
+
+    /// The whole that the address is of a part of, or itself.
+    static fn wholeOf(_ address: SilValue) -> SilValue {
+        var whole = address
+        while let next = ForwardCopies.partOf(whole) {
+            whole = next
+        }
+
+        return whole
+    }
+
+    /// Whether the place of a reference, which is no part of another, is not known here.
+    static fn mayBeAnywhere(_ address: SilValue) -> Bool {
         // Another variable that holds a reference is looked at as it is read.
         if let argument = address as? SilArgument {
             return argument.block !== argument.block.function.entry
@@ -3144,16 +3496,14 @@ public final class ForwardCopies: SilFunctionPass {
     /// Whether a borrow of a slot, or of a part of it, is open at an
     /// instruction of the block: begun on a path to it, and not ended on
     /// the way.
-    static fn borrowedAcross(_ function: SilFunction, _ block: SilBlock, _ index: Int, _ slot: AllocStackInst) -> Bool {
-        for other in function.blocks {
-            for (j, instruction) in other.instructions.enumerated() {
-                if let borrow = instruction as? LoadBorrowInst, let under = ForwardCopies.slotUnder(borrow.address), under === slot, ForwardCopies.isOpen(borrow, other, j, at: block, index) {
-                    return true
-                }
+    static fn borrowedAcross(_ block: SilBlock, _ index: Int, _ slot: AllocStackInst, _ uses: KeptUses) -> Bool {
+        return uses.given(slot).contains(where: { user in
+            guard let borrow = user as? LoadBorrowInst, let under = ForwardCopies.slotUnder(borrow.address), under === slot else {
+                return false
             }
-        }
 
-        return false
+            return ForwardCopies.isOpen(borrow, borrow.block!, uses.index(borrow), at: block, index)
+        })
     }
 
     /// Whether a borrow begun at 'start' of its block is open at 'index' of
@@ -3577,7 +3927,7 @@ public final class ForwardCopies: SilFunctionPass {
     /// What keeps a value alive: an owned value itself, the load_borrow a
     /// value is borrowed through, or none for a borrow of a parameter, which
     /// outlives the function.
-    static fn root(_ value: SilValue) -> SilValue? {
+    static fn root(_ value: SilValue, _ switches: BlockSwitches) -> SilValue? {
         if SilVerifier.ownershipOf(value) == .Owned {
             return value
         }
@@ -3586,28 +3936,28 @@ public final class ForwardCopies: SilFunctionPass {
             return value
         }
 
-        if let payload = value as? SilArgument, payload.isGuaranteed, let switched = ForwardCopies.switchedFrom(payload) {
-            return ForwardCopies.root(switched)
+        if let payload = value as? SilArgument, let switched = switches.from(payload)?.value {
+            return ForwardCopies.root(switched, switches)
         }
 
         if let element = value as? BuiltinInst, ForwardCopies.isBorrowedPart(element) {
-            return ForwardCopies.root(element.operands[0])
+            return ForwardCopies.root(element.operands[0], switches)
         }
 
         if let extract = value as? StructExtractInst {
-            return ForwardCopies.root(extract.value)
+            return ForwardCopies.root(extract.value, switches)
         }
 
         if let extract = value as? TupleExtractInst {
-            return ForwardCopies.root(extract.value)
+            return ForwardCopies.root(extract.value, switches)
         }
 
         if let upcast = value as? UpcastInst {
-            return ForwardCopies.root(upcast.value)
+            return ForwardCopies.root(upcast.value, switches)
         }
 
         if let cast = value as? UncheckedRefCastInst {
-            return ForwardCopies.root(cast.value)
+            return ForwardCopies.root(cast.value, switches)
         }
 
         return none
@@ -3616,38 +3966,6 @@ public final class ForwardCopies: SilFunctionPass {
     /// 'array_get_borrowed', 'slice_of_borrowed' or 'array_slice_borrowed': a part borrowed from its first operand.
     static fn isBorrowedPart(_ builtin: BuiltinInst) -> Bool => builtin.name == "array_get_borrowed" || builtin.name == "slice_of_borrowed" || builtin.name == "array_slice_borrowed"
 
-    /// For a case's payload, borrowed: the value the one block that leads to
-    /// it switched on.
-    static fn switchedFrom(_ payload: SilArgument) -> SilValue? {
-        let block = payload.block
-        if block === block.function.entry || block.arguments.count != 1 {
-            return none
-        }
-
-        var switched: SilValue? = none
-        for predecessor in block.function.blocks {
-            if !predecessor.branchesTo(block) {
-                continue
-            }
-
-            if switched != none {
-                return none
-            }
-
-            guard let switchEnum = predecessor.terminator as? SwitchEnumInst else {
-                return none
-            }
-
-            if let fallback = switchEnum.defaultTarget, fallback === block {
-                return none
-            }
-
-            switched = switchEnum.value
-        }
-
-        return switched
-    }
-
     /// True for a parameter, or something borrowed from one through fields
     /// and casts.
     ///
@@ -3655,9 +3973,9 @@ public final class ForwardCopies: SilFunctionPass {
     /// the whole call. An owned one is the function's to destroy, and may be
     /// destroyed before it returns — where a copy of it was forwarded, as
     /// soon as the copy's last use (#463).
-    static fn isParameterBorrow(_ value: SilValue, lent: Bool = false) -> Bool {
-        if let payload = value as? SilArgument, payload.isGuaranteed, let switched = ForwardCopies.switchedFrom(payload) {
-            return ForwardCopies.isParameterBorrow(switched, lent: lent)
+    static fn isParameterBorrow(_ value: SilValue, _ switches: BlockSwitches, lent: Bool = false) -> Bool {
+        if let payload = value as? SilArgument, let switched = switches.from(payload)?.value {
+            return ForwardCopies.isParameterBorrow(switched, switches, lent: lent)
         }
 
         if let argument = value as? SilArgument {
@@ -3665,23 +3983,23 @@ public final class ForwardCopies: SilFunctionPass {
         }
 
         if let element = value as? BuiltinInst, ForwardCopies.isBorrowedPart(element) {
-            return ForwardCopies.isParameterBorrow(element.operands[0], lent: lent)
+            return ForwardCopies.isParameterBorrow(element.operands[0], switches, lent: lent)
         }
 
         if let extract = value as? StructExtractInst {
-            return ForwardCopies.isParameterBorrow(extract.value, lent: lent)
+            return ForwardCopies.isParameterBorrow(extract.value, switches, lent: lent)
         }
 
         if let extract = value as? TupleExtractInst {
-            return ForwardCopies.isParameterBorrow(extract.value, lent: lent)
+            return ForwardCopies.isParameterBorrow(extract.value, switches, lent: lent)
         }
 
         if let upcast = value as? UpcastInst {
-            return ForwardCopies.isParameterBorrow(upcast.value, lent: lent)
+            return ForwardCopies.isParameterBorrow(upcast.value, switches, lent: lent)
         }
 
         if let cast = value as? UncheckedRefCastInst {
-            return ForwardCopies.isParameterBorrow(cast.value, lent: lent)
+            return ForwardCopies.isParameterBorrow(cast.value, switches, lent: lent)
         }
 
         return false

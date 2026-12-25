@@ -485,3 +485,39 @@ fn everyAddressIsListenedOnWithIpv6OrWithoutAndLogged(_ host: String) async thro
     let lines = sink.records.filter { $0.message == "listening" }
     expect(lines.count == 1 && "\(lines[0].field("address") ?? "none")" == at, "\(lines)")
 }
+
+// A form has only so many fields, of either kind (#3809).
+@test(arguments: [
+    ("a&a&a", 3, true), ("a&a&a", 2, false), ("&&a=1&&b=2&&", 2, true), ("a=1&b=2&c", 2, false), ("", 0, true), ("&&&", 0, true), ("=", 0, false),
+])
+fn aFormIsReadUpToItsMostFields(_ text: String, _ most: Int, _ isRead: Bool) async throws {
+    var options = FormOptions()
+    options.maxFields = most
+    let limited = options
+    let app = WebApplication()
+    app.post("/f") { (context: RequestContext) in "\((try await context.form(limited)).fields.count)" }
+    let coded = await app.handle(HttpServerRequest(.post, "/f", headers: HttpHeaders([HttpField("Content-Type", "application/x-www-form-urlencoded")]), body: HttpBody(text: text)))
+    let items = QueryItem.parse(text)
+    expect(coded.status == (isRead ? .ok : .badRequest))
+    if isRead {
+        expect(try await coded.body.text() == "\(items.count)")
+    }
+
+    var parts = ""
+    for item in items {
+        parts += "--b\r\nContent-Disposition: form-data; name=\"\(item.name)\"\r\n\r\n\(item.value)\r\n"
+    }
+
+    let multipart = await app.handle(HttpServerRequest(.post, "/f", headers: HttpHeaders([HttpField("Content-Type", "multipart/form-data; boundary=b")]), body: HttpBody(text: parts + "--b--")))
+    expect(multipart.status == (isRead ? .ok : .badRequest))
+}
+
+@test(arguments: [(1024, HttpStatus.ok), (1025, HttpStatus.badRequest), (1 << 20, HttpStatus.badRequest)])
+fn aFormHas1024FieldsAtMostUnlessTold(_ count: Int, _ status: HttpStatus) async throws {
+    let app = WebApplication()
+    app.post("/f") { (form: FormData) in "\(form.fields.count)" }
+    let response = await app.handle(HttpServerRequest(.post, "/f", headers: HttpHeaders([HttpField("Content-Type", "application/x-www-form-urlencoded")]), body: HttpBody(text: "a&".repeated(count))))
+    expect(response.status == status)
+    let text = try await response.body.text()
+    expect(status == .ok ? text == "1024" : text.contains("more than 1024 fields"))
+}

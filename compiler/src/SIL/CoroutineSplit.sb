@@ -91,71 +91,30 @@ struct CoroutineSplit {
 
     /// For each block, the values it uses that are made before it — in
     /// another block, or as its arguments — on some path to it: what is
-    /// live into it. A value the entry makes is there in every state.
-    static fn liveIn(_ function: SilFunction) -> Dictionary<SilBlock, Set<SilValue>> {
-        var defined: Dictionary<SilBlock, Set<SilValue>> = [:]
-        var used: Dictionary<SilBlock, Set<SilValue>> = [:]
-        for block in function.blocks {
-            var defs = Set<SilValue>()
-            var uses = Set<SilValue>()
-            for instruction in block.instructions {
-                for operand in instruction.operands {
-                    if !defs.contains(operand) && (operand is SilInstruction || operand is SilArgument) {
-                        uses.insert(operand)
-                    }
-                }
+    /// live into it. A value the entry makes is there in every state. In
+    /// the order the C#'s HashSet enumerates them (NetHashSet): what
+    /// AsyncLowering keeps in the frame, and in what order, follows it.
+    ///
+    /// The blocks are gone over from the last to the first until nothing
+    /// is added, but only those one of whose successors has had something
+    /// added since, and of that what was: a value comes to a block once for
+    /// each of its successors, however many turns that takes. An async
+    /// function's blocks are not in an order that takes few: each 'await'
+    /// is a turn (#2051). 'work' is how many values came, what a test
+    /// bounds.
+    static fn liveIn(_ function: SilFunction) -> (live: Dictionary<SilBlock, NetHashSet>, work: Int) {
+        let blocks = function.blocks
+        var position: Dictionary<SilBlock, Int> = [:]
+        position.reserveCapacity(blocks.count)
+        var defined: Set<SilValue>[] = []
+        var live: NetHashSet[] = []
 
-                defs.insert(instruction)
-            }
-
-            // A block's own arguments are made as it is entered: they are
-            // live into it only in that its predecessors send them.
-            for argument in block.arguments {
-                uses.remove(argument)
-                defs.insert(argument)
-            }
-
-            defined[block] = defs
-            used[block] = uses
-        }
-
-        var live: Dictionary<SilBlock, Set<SilValue>> = [:]
-        for block in function.blocks {
-            live[block] = used[block] ?? Set()
-        }
-
-        var changed = true
-        while changed {
-            changed = false
-            var i = function.blocks.count - 1
-            while i >= 0 {
-                let block = function.blocks[i]
-                for successor in block.successors {
-                    for value in live[successor] ?? Set() {
-                        if !(defined[block]?.contains(value) ?? false) {
-                            var mine = live[block] ?? Set()
-                            if mine.insert(value) {
-                                live[block] = mine
-                                changed = true
-                            }
-                        }
-                    }
-                }
-
-                i -= 1
-            }
-        }
-
-        return live
-    }
-
-    /// 'liveIn', each block's values in the order the C#'s HashSet
-    /// enumerates them (NetHashSet): what AsyncLowering keeps in the frame,
-    /// and in what order, follows it.
-    static fn liveInOrdered(_ function: SilFunction) -> Dictionary<SilBlock, NetHashSet> {
-        var defined: Dictionary<SilBlock, Set<SilValue>> = [:]
-        var used: Dictionary<SilBlock, NetHashSet> = [:]
-        for block in function.blocks {
+        // The values of each block in the order they came, and whether that
+        // may not be the order they are in: a value may take the entry of
+        // an argument taken out.
+        var came: SilValue[][] = []
+        var mixed: Bool[] = []
+        for block in blocks {
             var defs = Set<SilValue>()
             let uses = NetHashSet()
             for instruction in block.instructions {
@@ -177,35 +136,73 @@ struct CoroutineSplit {
             }
 
             uses.exceptWith(arguments)
-            defined[block] = defs
-            used[block] = uses
+            let mine = NetHashSet(copying: uses)
+            position[block] = defined.count
+            defined.append(defs)
+            live.append(mine)
+            came.append(mine.values)
+            mixed.append(!mine.freeList.isEmpty)
         }
 
-        var live: Dictionary<SilBlock, NetHashSet> = [:]
-        for block in function.blocks {
-            live[block] = NetHashSet(copying: used[block]!)
+        // How much of what came to each successor the block was given.
+        var given: (successor: Int, came: Int)[][] = []
+        var predecessors = Int[][](repeating: [], count: blocks.count)
+        for i in 0..<blocks.count {
+            var edges: (successor: Int, came: Int)[] = []
+            for successor in blocks[i].successors {
+                let at = position[successor]!
+                edges.append((successor: at, came: 0))
+                predecessors[at].append(i)
+            }
+
+            given.append(edges)
         }
 
+        var behind = Bool[](repeating: true, count: blocks.count)
+        var work = 0
         var changed = true
         while changed {
             changed = false
-            var i = function.blocks.count - 1
-            while i >= 0 {
-                let block = function.blocks[i]
-                let mine = live[block]!
-                for successor in block.successors {
-                    for value in live[successor]!.values {
-                        if !(defined[block]!.contains(value)) && mine.add(value) {
-                            changed = true
+            for i in (0..<blocks.count).reversed() where behind[i] {
+                behind[i] = false
+                let before = came[i].count
+                for k in 0..<given[i].count {
+                    let (successor, known) = given[i][k]
+                    var values: SilValue[] = []
+                    for v in known..<came[successor].count {
+                        values.append(came[successor][v])
+                    }
+
+                    given[i][k].came = came[successor].count
+                    work += values.count
+                    if mixed[successor] {
+                        let index = live[successor].index
+                        values.sort(by: { a, b in index[a]! < index[b]! })
+                    }
+
+                    for value in values {
+                        if !defined[i].contains(value) && live[i].add(value) {
+                            came[i].append(value)
                         }
                     }
                 }
 
-                i -= 1
+                if came[i].count > before {
+                    changed = true
+                    for predecessor in predecessors[i] {
+                        behind[predecessor] = true
+                    }
+                }
             }
         }
 
-        return live
+        var found: Dictionary<SilBlock, NetHashSet> = [:]
+        found.reserveCapacity(blocks.count)
+        for i in 0..<blocks.count {
+            found[blocks[i]] = live[i]
+        }
+
+        return (live: found, work: work)
     }
 
     /// True for a value the entry block makes: one there in every state.

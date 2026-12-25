@@ -1,0 +1,120 @@
+//=== opening-an-archive-costs-what-its-length-does
+//@ steps
+//@ env: SABLE_TEST_STABLE=1
+// Archives whose opening once took time with the square of their length: how
+// often each line of the library ran for them is counted (`--cover`), so
+// nothing is timed. Each has some 3,000 of whatever it was.
+sable test cost.sb --cover lib/Sable.IO.Archives/Archive.sb --cover lib/Sable.IO.Archives/TarRecords.sb --cover lib/Sable.IO.Hashing/Crc32.sb --lcov counts.info | grep ^test result: \w+
+$ {python} -I -X utf8 most.py counts.info
+//--- most.py
+import sys
+
+# A checksum's calls are few, and each of a whole name.
+allowed = {"Crc32.sb": 100}
+most = {}
+for record in open(sys.argv[1], encoding="utf-8"):
+    if record.startswith("SF:"):
+        file = record[3:].strip().replace("\\", "/").rsplit("/", 1)[-1]
+        most[file] = (0, 0)
+    elif record.startswith("DA:"):
+        line, count = record[3:].split(",")[:2]
+        most[file] = max(most[file], (int(count), int(line)))
+for file, (count, line) in sorted(most.items()):
+    limit = allowed.get(file, 500_000)
+    if count == 0:
+        print(f"{file}: nothing of it ran")
+    elif count > limit:
+        print(f"{file}: line {line} ran {count} times")
+    else:
+        print(f"{file}: no line ran more than {limit:,} times")
+//--- cost.sb
+module ArchiveCost
+
+import Sable.IO
+import Sable.IO.Archives
+import Sable.IO.Hashing
+import Sable.Testing
+import Sable.Text
+
+// A name of slashes, each cut off by itself (#3763), and links to a file that
+// is not there, each looked for among all of the entries before it.
+@test
+fn tarNames() throws {
+    let writer = TarWriter(MemoryStream())
+    try writer.add(TarEntry("a" + "/".repeated(400_000), kind: .Directory))
+    for i in 0..<3000 {
+        try writer.add(TarEntry("\(i)"))
+        var link = TarEntry("to\(i)", kind: .HardLink)
+        link.linkTarget = "none"
+        try writer.add(link)
+    }
+
+    try writer.finish()
+    let temp = try Temp.directory()
+    let path = temp.path.appending("a.tar")
+    try File.writeBytes(path, writer.inner.bytes)
+    expect(try Archive.open(path).entries.count == 6001)
+}
+
+// Fields that each say the entry's name in UTF-8, and the CRC of the name it
+// is for, which is not this one's: that was worked out for each.
+@test
+fn zipNames() throws {
+    let writer = ZipWriter(MemoryStream())
+    try writer.add("n".repeated(60_000), [])
+    try writer.finish()
+    let bytes = writer.inner.bytes
+    let end = bytes.count - 22
+    let directory = Int(bytes.readU32(at: end + 16, endian: .Little))
+    let extra = Int(bytes.readU16(at: directory + 30, endian: .Little))
+    var fields: U8[] = []
+    for _ in 0..<3000 {
+        fields.append(contentsOf: [0x75, 0x70, 6, 0, 1, 0, 0, 0, 0, 0x78])
+    }
+
+    let at = directory + 46 + 60_000 + extra
+    var changed = bytes[..<at].toArray()
+    changed.append(contentsOf: fields)
+    changed.append(contentsOf: bytes[at...])
+    changed.writeU16(U16(extra + fields.count), at: directory + 30, endian: .Little)
+    let size = changed.readU32(at: end + fields.count + 12, endian: .Little)
+    changed.writeU32(size + U32(fields.count), at: end + fields.count + 12, endian: .Little)
+    expect(try ZipArchive(changed).entries[0].name.utf8Count == 60_000)
+}
+
+// A global header of 3,000 records, each of which every entry after it was
+// given (#3768), and the time in it, of 30,000 digits, read for each.
+@test
+fn tarGlobalRecords() throws {
+    let writer = TarWriter(MemoryStream())
+    var entry = TarEntry("first")
+    for i in 0..<3000 {
+        entry.attributes["key\(i)"] = "value"
+    }
+
+    entry.attributes["mtime"] = "1." + "5".repeated(30_000)
+    try writer.add(entry)
+    for i in 0..<1000 {
+        try writer.add(TarEntry("\(i)"))
+    }
+
+    try writer.finish()
+    var bytes = writer.inner.bytes
+    expect(bytes[156] == 0x78)
+    // Made a global one, and its checksum, in octal, 17 less.
+    bytes[156] = 0x67
+    var sum = try Int.parse(String.fromUtf8Lossy(bytes[148..<154]), radix: 8) - 17
+    for i in 0..<6 {
+        bytes[153 - i] = 0x30 + U8(sum & 7)
+        sum = sum >> 3
+    }
+
+    var reader = TarReader(MemoryStream(bytes))
+    var count = 0
+    while let next = try reader.next() {
+        expect(next.modified.nanosecond == 555_555_555)
+        count += 1
+    }
+
+    expect(count == 1001)
+}

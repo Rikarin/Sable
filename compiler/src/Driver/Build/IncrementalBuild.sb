@@ -1075,6 +1075,17 @@ struct IncrementalBuild {
         return outcome
     }
 
+    /// Why an executable of the units, its own first, cannot be linked: it
+    /// starts nowhere (#2101). None for what need not start.
+    static fn startless(_ own: BuildUnit[], _ settings: BuildSettings) -> String? {
+        if settings.library != none || settings.plugin || settings.hotPatch || settings.session != none {
+            return none
+        }
+
+        // "bin app/server", or what the unit of a single file is called.
+        return Pipeline.startless(own.flatMap({ $0.trees }), Path.fileName(own[0].name))
+    }
+
     /// The package a unit is of: a single file's is what the unit is called.
     static fn packageOf(_ unit: UnitPlan) -> String => unit.packageUnit?.name ?? unit.files.first?.packageName ?? unit.name
 
@@ -1666,12 +1677,17 @@ struct IncrementalBuild {
             moduleSees[moduleName] = IncrementalBuild.visibleModules(seen, allModules)
         }
 
+        // Whether the program starts in its package's library, for want of a
+        // start in its own file: the unit that has it makes the C 'main',
+        // which it does not for another program of the package (#2100).
+        let startsLater = !Compilation.anyStarts(own[0].trees)
         var used = 0
         for k in 0..<own.count {
             let visible = IncrementalBuild.visibleModules(facts[k], allModules)
+            let starts = k > 0 && startsLater && own[k].trees.contains(where: { Compilation.mayStart(in: $0, first: own[0].trees[0]) }) && Compilation.anyStarts(own[k].trees) ? "\nstarts" : ""
             let seen = IncrementalBuild.dependencyKey(k, dependencies[k], own, facts, faces, unitInterfaces, unitShapes, extensionShapes, declared, placed, visible, moduleSees, &used)
-            own[k].key = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(own[k].contentHash)\n\(k == 0 ? extensions : conformances[k])\n\(standard.contentHash)\n\(seen)\n\(dependencyEntries)\n\(handedTo[k])\(fields)")
-            own[k].around = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(standard.contentHash)\n\(dependencyEntries)\n\(handedTo[k])\(fields)")
+            own[k].key = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(own[k].contentHash)\n\(k == 0 ? extensions : conformances[k])\n\(standard.contentHash)\n\(seen)\n\(dependencyEntries)\n\(handedTo[k])\(fields)\(starts)")
+            own[k].around = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(standard.contentHash)\n\(dependencyEntries)\n\(handedTo[k])\(fields)\(starts)")
             own[k].sees = IncrementalBuild.hash("\(k == 0 ? extensions : conformances[k])\n\(seen)")
             if !own[k].isLibrary {
                 own[k].fields = IncrementalBuild.settingFields(settingsKey)
@@ -2017,6 +2033,10 @@ struct IncrementalBuild {
 
             if !makesLibraries {
                 progress.step()
+            }
+
+            if let problem = IncrementalBuild.startless(own, settings) {
+                return .failed([problem], warnings: warnings)
             }
 
             // What a function or a property of type 'some P' hides is what its
@@ -2430,6 +2450,11 @@ struct IncrementalBuild {
         // The libraries, where nothing of the program was compiled.
         if let failed = made.pool.finish() {
             return .failed(["internal error: compiling unit '\(failed.0)' failed:\n\(failed.1)"])
+        }
+
+        // Where nothing of the program was compiled again.
+        if let problem = IncrementalBuild.startless(own, settings) {
+            return .failed([problem], warnings: warnings)
         }
 
         // The runtime, as an archive of its own.

@@ -1210,7 +1210,9 @@ let manifest = Package {
 - `targets:` are the library and the executables. With none, `src/lib.sb` is
   the library's root, `src/main.sb` an executable with the package's name,
   and each `src/bin/<name>.sb` and `src/bin/<name>/main.sb` one called
-  `<name>`.
+  `<name>`. An executable's name is one file's name on every system: no
+  `/`, `\` or `:`, not `..`, no dot or space at its end, and no device's name
+  (#3082).
 - An executable's program is its entry file and every other `.sb` file of
   the entry's folder and below (#1423): `.executable("app", path:
   "cli/main.sb")` is `cli/**/*.sb`, and `src/bin/app/main.sb` is
@@ -1461,7 +1463,9 @@ surprise later:
   would give a different lock file on each one. Platform-specific choices are
   data that the resolver applies per target: `when: .os(.MacOS)`,
   `when: .target("wasm32-unknown-unknown")`, `when: .feature("metal")`.
-- **Bounded.** A step and memory limit, as the compile-time evaluator has.
+- **Bounded.** 20,000,000 steps, and 64 MB for what its strings, arrays and
+  objects hold together; a manifest past either is an error of the manifest.
+  A build script and a generator are held to 1 GB so.
   A manifest that loops forever stops with an error naming the line it was
   on.
 - **Total.** A trap — an index out of range, a failed `!` — is a manifest
@@ -2839,7 +2843,7 @@ rather than a protocol's default) those writing the name;
 `tests/compiler/packages/front-end-reach-tests.sb` has a case of each.
 
 **#996's summaries in the fingerprint.** What a function does with the
-references it is given (`gives:`, `keeps:`, `fills:`, `borrows:`, `reads:`, docs/02
+references it is given (`gives:`, `keeps:`, `fills:`, `borrows:`, `identifies:`, `reads:`, docs/02
 §2.2) is a result of lowering, not of the source, so it cannot be in the
 `.sbi` or a print worked out before anything is lowered. A unit's record is
 therefore made after the unit is lowered, and a name's fingerprint in it
@@ -4248,6 +4252,10 @@ never the embedded library instead. It is what lets a released compiler
 build `compiler/` against the checkout's library (docs/selfhost.md,
 Bootstrapping).
 
+A file on disk may declare a module `Sable` or `Sable.*` only in the `lib/` of
+that checkout, or of the one a command is run in, or that an editor has open;
+any other is refused (S2012, #2666), whatever its package is.
+
 ### Dependencies by name (#182, stage 9)
 
 Keying a unit by the whole interfaces of the units it depends on compiles
@@ -4730,6 +4738,15 @@ beside whatever else is there. It removes only what it wrote itself, a folder
 with a `.sable-checksum`: a package copied before that no dependency needs any
 more, naming it. A folder of the user's own where a package is to go is an
 error, and is left as it is (#2943).
+
+A build compares the files of each registry package it uses with those the
+archive had when its checksum was checked, whose hashes are kept beside them
+in `.sable-files` (#3107). In `vendor/` a file changed, missing or added is an
+error that names it: `sable vendor` copies the package again, and a path
+dependency is the way to change one. In `$SABLE_HOME/cache` the package is
+fetched again. Lines that git ends as Windows does, in a checkout there, are no
+change. The list guards against an edit nobody noticed, not against someone who
+writes the list too.
 
 `sable install --path <dir>` installs the package in that directory as it is
 there (#1422), whether or not its manifest lets it be published: it is built

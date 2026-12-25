@@ -141,6 +141,15 @@ feature, not an implementation detail — it is why `defer`-free RAII works and
 why file handles close when you expect. Release order within a deinit is
 field-declaration order, reversed.
 
+What an object's fields hold goes with it, and what those hold in turn. Past 64
+objects let go of so inside one another, the rest wait until those are gone,
+the last to wait first: a chain a million long takes no deeper a stack, and is
+destroyed in the same order, but a branch off it that deep goes after its
+siblings. What the code of a `deinit` itself lets go of does not wait, however
+deep the object is, so a guard it takes is given back where it says. Only
+where deinits let go of one another in their code, 256 releases inside one
+another, do those past that wait too.
+
 What holds a reference lets go of it at a place the source shows:
 
 - A **local** holds its value until its scope ends, the last declared first,
@@ -153,7 +162,7 @@ What holds a reference lets go of it at a place the source shows:
   call, the operator or the read of a field it is given to is done, the last
   made first, and before the rest of the statement goes on. One that holds a
   region stays while what is made of it may refer into it, until the statement
-  is done at the latest (§2.1).
+  is done at the latest (§2.1), given to a call or called on alike.
 - What a **field** of an object holds, read for a call, is held until the call
   returns, whoever stores another in the field meanwhile: the call itself, a
   `deinit`, another task over a wait, or another thread that a lock let go of,
@@ -250,7 +259,10 @@ rooted in (`gives:-1`, what a closure it gives back captured); `keeps:N`,
 the closures it keeps past the call (`keeps:-1`, a closure's body that keeps
 what it captured); `fills:N`, the caller's variables it may put what the
 heap holds in; in a build that promotes to the stack, `borrows:N`, the
-parameters no reference given in which outlives the call; and `reads:N:…`,
+parameters no reference given in which outlives the call, with
+`identifies:N` for those of them whose address it, or what it calls, may take
+as a number (`ObjectIdentity`), so that an object given there is never moved
+out of its frame (#2061); and `reads:N:…`,
 the fields and entries, of plain bits all, that are everything it, and what
 it lends them on to, reads of a struct or an inline array it is lent (#1260). A function whose
 words name no parameter gives back none and keeps no closure, but each of

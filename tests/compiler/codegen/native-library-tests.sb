@@ -256,3 +256,124 @@ $ ./host
 //@ requires: os:macos clang
 //@ env: SABLE_HOME={case}/home
 //@ timeout: 600
+//=== a-library-leaves-a-c-programs-fault-handlers-on-linux
+//@ steps: faults-linux.steps
+//@ requires: os:linux clang
+// (#1833) A program with handlers of its own for SIGSEGV and SIGBUS, as
+// .NET, Java and crash reporters have, loads a Sable library: its handlers
+// still hear of each fault, also of an overflow of the stack of the thread
+// that loaded it, on the signal stack that thread had. A program without
+// them is ended by the fault, as without the library.
+//--- quiet.sb
+module Quiet
+
+@export("quiet_add")
+public fn add(_ n: Int) -> Int => n + 1
+//--- host.c
+#define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
+#include <dlfcn.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static sigjmp_buf back;
+static char own_stack[128 * 1024];
+static volatile int on_own_stack;
+
+static void heard(int number, siginfo_t *info, void *context) {
+    char here;
+    (void)info, (void)context;
+    on_own_stack = &here >= own_stack && &here < own_stack + sizeof own_stack;
+    siglongjmp(back, number);
+}
+
+static int fault(void) {
+    int number = sigsetjmp(back, 1);
+    if (number == 0) {
+        *(volatile int *)(uintptr_t)16 = 1;
+    }
+
+    return number;
+}
+
+static __attribute__((noinline)) int deeper(volatile char *before) {
+    volatile char frame[1024];
+    frame[0] = before[0] + 1;
+    return deeper(frame) + frame[0];
+}
+
+static int overflow(void) {
+    volatile char first[1] = { 0 };
+    int number = sigsetjmp(back, 1);
+    return number == 0 ? deeper(first) : number;
+}
+
+static void load(const char *path) {
+    void *library = dlopen(path, RTLD_NOW);
+    if (library == NULL) {
+        printf("%s\n", dlerror());
+        exit(1);
+    }
+
+    int64_t (*add)(int64_t) = (int64_t (*)(int64_t))dlsym(library, "quiet_add");
+    printf("the library adds: %lld\n", (long long)add(1));
+    fflush(stdout);
+}
+
+static int is_fault(int number) {
+    return number == SIGSEGV || number == SIGBUS;
+}
+
+int main(int count, char **arguments) {
+    (void)count;
+    pid_t child = fork();
+    if (child == 0) {
+        load(arguments[1]);
+        *(volatile int *)(uintptr_t)16 = 1;
+        _exit(0);
+    }
+
+    int status = 0;
+    waitpid(child, &status, 0);
+    printf("without a handler, ended by the fault: %d\n", WIFSIGNALED(status) && is_fault(WTERMSIG(status)));
+
+    stack_t alternate = { .ss_sp = own_stack, .ss_size = sizeof own_stack };
+    sigaltstack(&alternate, NULL);
+    struct sigaction action = { 0 };
+    action.sa_sigaction = heard;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigaction(SIGSEGV, &action, NULL);
+    sigaction(SIGBUS, &action, NULL);
+    printf("heard before the load: %d\n", is_fault(fault()));
+    load(arguments[1]);
+    for (int i = 0; i < 2; i++) {
+        int number = fault();
+        printf("heard after it: %d, on its own stack: %d\n", is_fault(number), on_own_stack);
+    }
+
+    int number = sigsetjmp(back, 1);
+    if (number == 0) {
+        raise(SIGBUS);
+    }
+
+    printf("a SIGBUS sent: %d\n", number == SIGBUS);
+    printf("an overflow: %d\n", is_fault(overflow()));
+    return 0;
+}
+//--- faults-linux.steps
+sable build quiet.sb --emit dylib -O2 | -
+$ clang host.c -ldl -o host | -
+$ ./host ./libquiet.so
+//--- faults-macos.steps
+sable build quiet.sb --emit dylib -O2 | -
+$ clang host.c -o host | -
+$ ./host ./libquiet.dylib
+//=== a-library-leaves-a-c-programs-fault-handlers-on-macos
+//@ steps: faults-macos.steps
+//@ source: a-library-leaves-a-c-programs-fault-handlers-on-linux
+//@ requires: os:macos clang

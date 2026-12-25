@@ -5,6 +5,7 @@ module SignalsTests
 //     tools/stdlib-coverage.sh Sable.Process
 
 import Sable.Concurrency
+import Sable.Interop
 import Sable.Process
 import Sable.Testing
 import Sable.Time
@@ -156,4 +157,59 @@ fn waitingForASignalKeepsNoProgramGoing() async {
     try? await Task.sleep(for: .milliseconds(10))
 }
 
+#endif
+
+#if os(windows)
+// #1972: Windows tells a program with user32.dll loaded, as each is, of its
+// session's end by a window alone. The messages are sent here as the system
+// sends them, to this program's own window; no session ends.
+@test
+fn aSessionsEndIsReadAsTerminate() async throws {
+    let signals = try Signals.on([.Interrupt, .Terminate])
+    var iterator = signals.makeAsyncIterator()
+    var window = 0
+    // Made on a thread of its own: looked for, for ten seconds at most.
+    for _ in 0..<1000 {
+        window = unsafe { try endWindow() }
+        if window != 0 {
+            break
+        }
+
+        try await Task.sleep(for: .milliseconds(10))
+    }
+
+    require(window != 0, "no window hears of the session's end")
+    unsafe {
+        let user = try DynamicLibrary.open("user32.dll")
+        let ask: (Int, I32, Int, Int) -> Int = try user.function("SendMessageW")
+        let tell: (Int, I32, Int, Int) -> I32 = try user.function("SendNotifyMessageW")
+        // WM_QUERYENDSESSION, WM_ENDSESSION with a shutdown called off, WM_CLOSE.
+        assertEqual(ask(window, 0x11, 0, 0), 1)
+        assertEqual(ask(window, 0x16, 0, 0), 0)
+        assertEqual(ask(window, 0x10, 0, 0), 0)
+        expect(Signals.raise(.Interrupt))
+        expect(await iterator.next()! == Signal.Interrupt)
+        // WM_ENDSESSION, which is not answered while the program is still there.
+        expect(tell(window, 0x16, 1, 0) != 0)
+    }
+
+    expect(await iterator.next()! == Signal.Terminate)
+}
+
+/// This process's window that hears of its session's end, whose name is the process's id; 0 where there is none yet.
+unsafe fn endWindow() throws -> Int {
+    let user = try DynamicLibrary.open("user32.dll")
+    let find: (RawPtr<U16>, RawPtr<U16>) -> Int = try user.function("FindWindowW")
+    var kind = "SableSessionEnd".utf16.toArray()
+    var name = "\(Process.id())".utf16.toArray()
+    kind.append(0)
+    name.append(0)
+    return kind.withMutablePointer { kind in
+        name.withMutablePointer { name in
+            unsafe {
+                find(kind, name)
+            }
+        }
+    }
+}
 #endif

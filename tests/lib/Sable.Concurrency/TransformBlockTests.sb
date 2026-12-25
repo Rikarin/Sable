@@ -644,3 +644,193 @@ fn aJoinBlockCanBeFaulted() async {
     var iterator = join.makeAsyncIterator()
     await expectThrows(Refused { item: 4 }) { _ = try await iterator.next() }
 }
+
+/// A block that is completed and empty is done, whoever took its last item
+/// and by whichever call (#3264).
+@test(timeout: .seconds(60))
+fn aTransformBlockIsDoneOnceItsLastItemIsTaken() async throws {
+    let empty = TransformBlock<Int, Int> { $0 }
+    empty.complete()
+    try await empty.completion()
+
+    let received = TransformBlock<Int, Int> { $0 * 2 }
+    await received.send(1)
+    await received.send(2)
+    received.complete()
+    assertEqual(try await received.receive(), 2)
+    let done = Task.spawn { (try? await received.completion()) != none }
+    await Task.settle()
+    expect(!done.isFinished)
+    assertEqual(try await received.receive(), 4)
+    expect(await done.value)
+
+    // Its item is there once every task waits.
+    let tried = TransformBlock<Int, Int> { $0 * 2 }
+    await tried.send(3)
+    tried.complete()
+    await Task.settle()
+    assertEqual(tried.tryReceive(), 6)
+    try await tried.completion()
+}
+
+@test(timeout: .seconds(60))
+fn aBufferBlockIsDoneOnceItsLastItemIsTaken() async throws {
+    let empty = BufferBlock<Int>()
+    empty.complete()
+    try await empty.completion()
+
+    let received = BufferBlock<Int>()
+    await received.send(1)
+    received.complete()
+    assertEqual(try await received.receive(), 1)
+    try await received.completion()
+
+    let tried = BufferBlock<Int>()
+    await tried.send(2)
+    tried.complete()
+    assertEqual(tried.tryReceive(), 2)
+    try await tried.completion()
+
+    // Taken before it is completed.
+    let early = BufferBlock<Int>()
+    await early.send(3)
+    assertEqual(early.tryReceive(), 3)
+    early.complete()
+    try await early.completion()
+}
+
+// ---- A fault reaches every link (#3265) ---------------------------------------
+
+/// What a receive of the block throws, if it does.
+fn refusal(_ block: BufferBlock<Int>) async -> Refused? {
+    do {
+        _ = try await block.receive()
+        return none
+    } catch {
+        return error as? Refused
+    }
+}
+
+@test(timeout: .seconds(60))
+fn oneTargetsFaultReachesTheOthers() async throws {
+    let source = BufferBlock<Int>()
+    let first = BufferBlock<Int>()
+    let second = BufferBlock<Int>()
+    let apart = BufferBlock<Int>()
+    source.link(to: first, propagateCompletion: true, where: { $0 == 1 })
+    source.link(to: second, propagateCompletion: true)
+    source.link(to: apart)
+    first.fault(Refused { item: 7 })
+    await source.send(1)
+    await expectThrows(Refused { item: 7 }) { try await source.completion() }
+    assertEqual(await refusal(second), Refused { item: 7 })
+    // One that does not propagate completion hears nothing of it.
+    await Task.settle()
+    expect(apart.failure == none)
+    apart.complete()
+    assertEqual(try await apart.receive(), none)
+}
+
+@test(timeout: .seconds(60))
+fn aSourceFaultedAsItHoldsAnItemNoLinkTakesFaultsItsTargets() async {
+    let source = BufferBlock<Int>()
+    let target = BufferBlock<Int>()
+    source.link(to: target, propagateCompletion: true, where: { $0 % 2 == 0 })
+    await source.send(1)
+    // The links' task has it, and waits for a link that takes it.
+    await Task.settle()
+    source.fault(Refused { item: 1 })
+    assertEqual(await refusal(target), Refused { item: 1 })
+
+    // The same of a block with workers.
+    let worked = TransformBlock<Int, Int> { $0 }
+    let last = BufferBlock<Int>()
+    worked.link(to: last, propagateCompletion: true, where: { $0 % 2 == 0 })
+    await worked.send(3)
+    await Task.settle()
+    worked.fault(Refused { item: 3 })
+    assertEqual(await refusal(last), Refused { item: 3 })
+}
+
+@test(timeout: .seconds(60))
+fn aSourceFaultedAsItsTargetIsFullFaultsIt() async throws {
+    let source = BufferBlock<Int>()
+    let target = BufferBlock<Int>(capacity: 1)
+    source.link(to: target, propagateCompletion: true)
+    await source.send(1)
+    await source.send(2)
+    await Task.settle()
+    source.fault(Refused { item: 2 })
+    await expectThrows(Refused { item: 2 }) { try await target.completion() }
+}
+
+@test(timeout: .seconds(60))
+fn aBroadcastBlocksFaultReachesEveryTarget() async {
+    let source = BroadcastBlock<Int>()
+    let first = BufferBlock<Int>()
+    let second = BufferBlock<Int>()
+    source.link(to: first, propagateCompletion: true)
+    source.link(to: second, propagateCompletion: true, where: { $0 > 1 })
+    first.fault(Refused { item: 5 })
+    await source.send(1)
+    await expectThrows(Refused { item: 5 }) { try await source.completion() }
+    assertEqual(await refusal(second), Refused { item: 5 })
+}
+
+/// A block may be faulted once it was completed, as it still gives its items.
+@test(timeout: .seconds(60))
+fn aBlockFaultedAfterItWasCompletedFaultsItsTargets() async {
+    let source = BufferBlock<Int>()
+    let target = BufferBlock<Int>()
+    source.link(to: target, propagateCompletion: true, where: { $0 % 2 == 0 })
+    await source.send(1)
+    source.complete()
+    await Task.settle()
+    source.fault(Refused { item: 9 })
+    assertEqual(await refusal(target), Refused { item: 9 })
+    await expectThrows(Refused { item: 9 }) { try await source.completion() }
+
+    // And one linked only afterwards.
+    let late = BufferBlock<Int>()
+    source.link(to: late, propagateCompletion: true)
+    assertEqual(await refusal(late), Refused { item: 9 })
+    assertEqual(await refusal(source), Refused { item: 9 })
+}
+
+@test
+fn itemsStayWithABlockWhoseLastLinkHasGone() async throws {
+    let source = BufferBlock<Int>()
+    let target = BufferBlock<Int>()
+    source.link(to: target, maxMessages: 1)
+    source.trySend(1)
+    source.trySend(2)
+    await Task.settle()
+    expect(target.tryReceive() == 1 && source.count == 1)
+    expect(source.tryReceive() == 2)
+
+    // A link that comes later is given what is there and what comes.
+    source.trySend(3)
+    source.link(to: target, propagateCompletion: true, maxMessages: 2)
+    source.trySend(4)
+    source.trySend(5)
+    await Task.settle()
+    expect(target.tryReceive() == 3 && target.tryReceive() == 4 && target.tryReceive() == none)
+
+    // The block completes once its last is received, with no link to say so.
+    source.complete()
+    await Task.settle()
+    expect(try await source.receive() == 5)
+    expect(try await source.receive() == none)
+    try await source.completion()
+}
+
+@test
+fn aBlockWhoseLinkTookTheLastItemCompletes() async throws {
+    let source = BufferBlock<Int>()
+    let target = BufferBlock<Int>()
+    source.link(to: target, maxMessages: 1)
+    source.trySend(1)
+    source.complete()
+    try await source.completion()
+    expect(target.tryReceive() == 1)
+}

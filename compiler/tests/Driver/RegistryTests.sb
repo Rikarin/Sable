@@ -10,9 +10,12 @@ module Main
 //     sable test compiler/src compiler/tests
 
 import Sable.Collections
+import Sable.Concurrency
 import Sable.Crypto
 import Sable.IO
 import Sable.IO.Archives
+import Sable.Net
+import Sable.Net.Http
 import Sable.Testing
 import Sable.Text
 
@@ -283,4 +286,103 @@ fn aRegistryListensAtTheAddressItIsGiven(_ address: String, _ at: String, _ path
 @test(arguments: ["127.0.0.1:8742", "https://127.0.0.1:8742/", "http://registry.example:8742/", "http://[::1:8742/", "http://127.0.0.1:87420/", ""])
 fn anAddressNoRegistryListensAt(_ address: String) {
     expect(RegistryServer.listening(address) == none)
+}
+
+/// A server of one answer on this machine: 'head' and then 'part' again and
+/// again until the client is gone, or once with 'once' and then nothing,
+/// the connection kept open until the client closes it.
+fn answering(_ listener: TcpListener, _ head: String, _ part: U8[], once: Bool) async {
+    guard let tcp = try? await listener.accept() else {
+        return
+    }
+
+    defer {
+        tcp.close()
+    }
+
+    _ = try? await tcp.read(upTo: 65536)
+    guard (try? await tcp.write(head.utf8Bytes())) != none else {
+        return
+    }
+
+    while (try? await tcp.write(part)) != none {
+        if once {
+            _ = try? await tcp.read(upTo: 1)
+            return
+        }
+    }
+}
+
+/// An answer is read up to a limit, whether it says how long it is, says
+/// that falsely or does not end (#3088).
+@test(arguments: ["Transfer-Encoding: chunked", "Connection: close", "Content-Length: 1000000000000"], timeout: .seconds(120))
+fn anAnswerIsReadUpToALimit(_ header: String) async throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let url = "http://127.0.0.1:\(listener.port)/index/a.json"
+    let text = String[](repeating: "a", count: 4096).joined(separator: "")
+    let part = header.contains("chunked") ? "1000\r\n\(text)\r\n" : text
+    let server = Task.spawn { await answering(listener, "HTTP/1.1 200 OK\r\n\(header)\r\n\r\n", part.utf8Bytes(), once: false) }
+    let response = await Task.blocking { HttpRegistry.exchange("GET", url, none, none, limit: 100_000) }
+    expect(response.failure == "the answer is larger than 100,000 bytes, the most that is taken", response.failure ?? "none")
+    await server.value
+}
+
+/// A body that stops coming is given up after a pause, on a clock of the
+/// test's own.
+@test(timeout: .seconds(120))
+fn anAnswerThatStopsComingIsGivenUp() async throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let url = "http://127.0.0.1:\(listener.port)/index/a.json"
+    let server = Task.spawn { await answering(listener, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n", [0x7B], once: true) }
+    let clock = TestClock()
+    let read = Task.spawn {
+        do {
+            let response = try await HttpClient().get(url)
+            return await AnswerBody.read(response.body, limit: 1000, clock: clock)
+        } catch {
+            return .Err("no answer: \(error)")
+        }
+    }
+
+    // The first byte may be read in the first of the waits or not.
+    for _ in 0..<2 {
+        try await clock.waitForSleepers()
+        await clock.advance(by: AnswerBody.pause)
+        if clock.sleeperCount == 0 {
+            break
+        }
+    }
+
+    guard case .Err(let why) = await read.value else {
+        fail("the answer was read")
+        return
+    }
+
+    expect(why.contains("the answer stopped coming after") && why.contains("nothing for 60 seconds"), why)
+    await server.value
+}
+
+/// The time is a pause's: a body that takes longer than that, a little at
+/// a time, is read whole.
+@test(timeout: .seconds(120))
+fn aSlowAnswerIsReadWhole() async throws {
+    let clock = TestClock()
+    let pipe = Pipe()
+    let reader = pipe.reader
+    let read = Task.spawn { await AnswerBody.read(HttpBody(stream: reader), limit: 1000, clock: clock) }
+    for _ in 0..<5 {
+        try await clock.waitForSleepers()
+        await clock.advance(by: .seconds(50))
+        try await pipe.writer.write([1, 2])
+        // The next read has begun, with a time of its own.
+        await clock.advance(by: .seconds(0))
+    }
+
+    await pipe.writer.complete()
+    guard case .Ok(let bytes) = await read.value else {
+        fail("the answer was given up")
+        return
+    }
+
+    expect(bytes.count == 10)
 }

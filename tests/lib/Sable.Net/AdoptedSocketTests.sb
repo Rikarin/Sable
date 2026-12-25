@@ -1,0 +1,166 @@
+module AdoptedSocketTests
+
+// Sockets the process was given open by their descriptors (Sable.Net's
+// `adopting`), made here with the C library as systemd makes them: each kind
+// adopted, and refused by the others, which leave it open.
+
+import NetSupport
+import Sable.Concurrency
+import Sable.Interop
+import Sable.IO
+import Sable.Net
+import Sable.Process
+import Sable.Testing
+
+let handsNoneDown: Bool = Platform.os == "windows" || Platform.os == "wasi"
+
+/// A Unix socket's address as the C library takes it: Linux has two bytes of
+/// family, and macOS one of length and one of family.
+fn unixName(_ path: String) -> U8[] {
+    var name: U8[] = Platform.os == "macos" ? [U8(path.utf8Count + 3), 1] : [1, 0]
+    name.append(utf8: path)
+    name.append(0)
+    return name
+}
+
+/// The IPv4 loopback address, on a port the system chooses.
+fn loopbackName() -> U8[] {
+    var name: U8[] = Platform.os == "macos" ? [16, 2] : [2, 0]
+    name.append(contentsOf: [0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+    return name
+}
+
+/// A socket of the C library's: of a family and a type, with the name, and
+/// listening if asked to.
+fn opened(_ family: Int, _ type: Int, _ name: U8[], listening: Bool) -> Int {
+    unsafe {
+        let socket: (CInt, CInt, CInt) -> CInt = try! DynamicLibrary.program.function("socket")
+        let bind: (CInt, RawPtr<U8>, U32) -> CInt = try! DynamicLibrary.program.function("bind")
+        let listen: (CInt, CInt) -> CInt = try! DynamicLibrary.program.function("listen")
+        let fd = socket(CInt(family), CInt(type), 0)
+        require(fd >= 0)
+        require(name.withPointer { bind(fd, $0, U32(name.count)) } == 0)
+        require(!listening || listen(fd, 16) == 0)
+        return Int(fd)
+    }
+}
+
+fn closeDescriptor(_ descriptor: Int) -> Bool {
+    unsafe {
+        let close: (CInt) -> CInt = try! DynamicLibrary.program.function("close")
+        return close(CInt(descriptor)) == 0
+    }
+}
+
+fn socketPath() -> String {
+    return "/tmp/sable-given-\(Process.id())-\(Int.random(in: 0..<1 << 32))"
+}
+
+/// Whether what adopts it throws InvalidInput.
+fn refuses(_ adopting: () throws(IoError) -> Void) -> Bool {
+    do {
+        try adopting()
+        return false
+    } catch {
+        if case .InvalidInput(_) = error {
+            return true
+        }
+
+        return false
+    }
+}
+
+@test(skip(if: handsNoneDown, "the system hands no socket down by descriptor"))
+fn aUnixListenerIsAdopted() async throws {
+    let path = socketPath()
+    let descriptor = opened(1, 1, unixName(path), listening: true)
+    // The wrong kinds leave it open, for the right one to take.
+    expect(refuses { _ = try TcpListener.adopting(descriptor: descriptor) })
+    expect(refuses { _ = try UdpSocket.adopting(descriptor: descriptor) })
+    expect(refuses { _ = try UnixDatagramSocket.adopting(descriptor: descriptor) })
+    let listener = try UnixListener.adopting(descriptor: descriptor)
+    assertEqual(listener.path, path)
+    let accepted = Task.spawn {
+        let connection = try! await listener.accept()
+        return (try? await connection.readAll()) ?? []
+    }
+
+    let stream = try await UnixStream.connect(path)
+    try await stream.write([1, 2, 3])
+    stream.close()
+    assertEqual(await accepted.value, [1, 2, 3])
+    listener.close()
+    // The file is systemd's to remove.
+    expect(File.exists(path))
+    try File.remove(path)
+}
+
+@test(skip(if: handsNoneDown, "the system hands no socket down by descriptor"))
+fn aUdpSocketIsAdopted() async throws {
+    let descriptor = opened(2, 2, loopbackName(), listening: false)
+    expect(refuses { _ = try UnixDatagramSocket.adopting(descriptor: descriptor) })
+    expect(refuses { _ = try TcpListener.adopting(descriptor: descriptor) })
+    expect(refuses { _ = try UnixListener.adopting(descriptor: descriptor) })
+    let socket = try UdpSocket.adopting(descriptor: descriptor)
+    expect(socket.localAddress.ip == .v4Loopback && socket.localAddress.port != 0)
+    let sender = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    try await sender.send([4, 5], to: socket.localAddress)
+    let datagram = try await socket.receive()
+    assertEqual(datagram.bytes, [4, 5])
+    assertEqual(datagram.source, sender.localAddress)
+}
+
+@test(skip(if: handsNoneDown, "the system hands no socket down by descriptor"))
+fn aUnixDatagramSocketIsAdopted() async throws {
+    let path = socketPath()
+    let descriptor = opened(1, 2, unixName(path), listening: false)
+    expect(refuses { _ = try UdpSocket.adopting(descriptor: descriptor) })
+    expect(refuses { _ = try UnixListener.adopting(descriptor: descriptor) })
+    let socket = try UnixDatagramSocket.adopting(descriptor: descriptor)
+    try await UnixDatagramSocket.unbound().send([6], to: path)
+    assertEqual(try await socket.receive(), [6])
+    try File.remove(path)
+}
+
+@test(skip(if: handsNoneDown, "the system hands no socket down by descriptor"))
+fn aSocketThatDoesNotListenIsRefusedAndLeftOpen() throws {
+    let path = socketPath()
+    // Linux says whether a socket listens; for macOS it has no name here.
+    let descriptor = opened(1, 1, unixName(path), listening: false)
+    if Platform.os != "macos" {
+        expect(refuses { _ = try UnixListener.adopting(descriptor: descriptor) })
+    }
+
+    expect(refuses { _ = try TcpListener.adopting(descriptor: descriptor) })
+    expect(closeDescriptor(descriptor))
+    try File.remove(path)
+
+    let listening = opened(2, 1, loopbackName(), listening: true)
+    expect(refuses { _ = try UnixListener.adopting(descriptor: listening) })
+    expect(refuses { _ = try UdpSocket.adopting(descriptor: listening) })
+    let listener = try TcpListener.adopting(descriptor: listening)
+    expect(listener.localAddress.ip == .v4Loopback && listener.port != 0)
+}
+
+@test(arguments: [-1, 1 << 32, Int.max, Int.min])
+fn aNumberThatIsNoDescriptorIsRefused(_ number: Int) {
+    expect(refuses { _ = try TcpListener.adopting(descriptor: number) })
+    expect(refuses { _ = try UnixListener.adopting(descriptor: number) })
+    expect(refuses { _ = try UdpSocket.adopting(descriptor: number) })
+    expect(refuses { _ = try UnixDatagramSocket.adopting(descriptor: number) })
+}
+
+@test
+fn aFileIsNoSocket() {
+    // Standard input; and where none is handed down, that is said.
+    for error in [
+        expectThrows(IoError.self) { _ = try TcpListener.adopting(descriptor: 0) }, expectThrows(IoError.self) { _ = try UnixListener.adopting(descriptor: 0) },
+        expectThrows(IoError.self) { _ = try UdpSocket.adopting(descriptor: 0) }, expectThrows(IoError.self) { _ = try UnixDatagramSocket.adopting(descriptor: 0) },
+    ] {
+        match error {
+            case .Some(.InvalidInput(_)) => expect(!handsNoneDown)
+            case .Some(.Unsupported(_))  => expect(handsNoneDown)
+            case _                       => fail("\(error:?)")
+        }
+    }
+}

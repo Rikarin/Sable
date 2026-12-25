@@ -287,11 +287,13 @@ typedef struct StartFailure {
 #if defined(__linux__)
 #define child_setgid(id) syscall(SYS_setgid, (long)(id))
 #define child_setuid(id) syscall(SYS_setuid, (long)(id))
-#define child_drop_groups() syscall(SYS_setgroups, 0L, (long)0)
+#define child_only_group(group) ((void)(group), syscall(SYS_setgroups, 0L, (long)0))
 #else
 #define child_setgid(id) setgid(id)
 #define child_setuid(id) setuid(id)
-#define child_drop_groups() setgroups(0, NULL)
+// The first of a process's groups is its effective group on macOS, which
+// none at all would make root's.
+#define child_only_group(group) setgroups(1, &(gid_t){ group })
 #endif
 
 // What the child does, every call safe after a fork of a program with many
@@ -351,13 +353,17 @@ __attribute__((noinline)) _Noreturn static void child_start(const ProcessSpec *s
     (void)processors;
 #endif
 
-    // Its group, then its user: once that is not root, nothing else may be
+    // Its groups, then its user: once that is not root, nothing else may be
     // changed. Root's other groups are not given to another user.
+    if (spec->has_user && geteuid() == 0 && child_only_group(spec->has_user_group ? (gid_t)spec->user_group : getegid()) != 0) {
+        goto stopped;
+    }
+
     if (spec->has_user_group && child_setgid((gid_t)spec->user_group) != 0) {
         goto stopped;
     }
 
-    if (spec->has_user && ((getuid() == 0 && child_drop_groups() != 0) || child_setuid((uid_t)spec->user) != 0)) {
+    if (spec->has_user && child_setuid((uid_t)spec->user) != 0) {
         goto stopped;
     }
 
@@ -623,10 +629,20 @@ static bool open_stream(const ProcessSpec *spec, int which, int *stream, Platfor
     }
 }
 
-static bool process_start(const ProcessSpec *spec, PlatformProcess *process, PlatformPipe pipes[3], ProcessError *error) {
+// The group the user database has for the user; false where it has no such
+// user.
+static bool user_group(uid_t user, gid_t *group) {
+    char *name = user_record(user, false, group);
+    free(name);
+    return name != NULL;
+}
+
+static bool process_start(const ProcessSpec *asked, PlatformProcess *process, PlatformPipe pipes[3], ProcessError *error) {
     error->kind = PROCESS_ERROR_NONE;
     error->code = 0;
     pipes[0] = pipes[1] = pipes[2] = PIPE_NONE;
+    ProcessSpec full = *asked;
+    const ProcessSpec *spec = &full;
     // A user is another's here by privilege (its uid), not by a password.
     if (spec->logon_user != NULL) {
         return process_failed(error, PROCESS_ERROR_UNSUPPORTED, 0);
@@ -653,6 +669,18 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
         return process_failed(error, PROCESS_ERROR_UNSUPPORTED, 0);
     }
 #endif
+
+    // Another user than root, and no word of a group: root's own would be
+    // left to it, so it has the one the user database gives that user.
+    if (spec->has_user && !spec->has_user_group && spec->user != 0 && geteuid() == 0) {
+        gid_t group;
+        if (!user_group((uid_t)spec->user, &group)) {
+            return process_failed(error, PROCESS_ERROR_NO_USER, spec->user);
+        }
+
+        full.has_user_group = true;
+        full.user_group = (int64_t)group;
+    }
 
     char *program = find_program(spec->argv[0]);
     if (program == NULL) {
@@ -956,7 +984,7 @@ static int process_signal_id(int64_t id, int signal) {
 // The name of the user of the identifier, into 'name': NULL where the user
 // database has none.
 static const char *process_user(uid_t user, char *name, size_t size) {
-    char *found = user_record(user, false);
+    char *found = user_record(user, false, NULL);
     if (found == NULL) {
         return NULL;
     }

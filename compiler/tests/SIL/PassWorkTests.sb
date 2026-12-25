@@ -1,0 +1,491 @@
+module Compiler.SIL
+
+// What passes do with a function of many lines alike: work that grows with
+// the function, where it grew by the square of it, or faster. The work is
+// counted, by what each pass keeps for that, not timed.
+
+import Sable.Collections
+import Sable.Testing
+
+/// A function, 'f', of an array's count multiplied by itself 'n' times
+/// over, or added to itself.
+fn chain(_ n: Int, _ operation: String) -> SilModule {
+    var text = "sil @f : $([Int]) -> Int {\nbb0(%0 : $[Int]):\n  %1 = builtin \"array_count\"(%0) : $Int\n"
+    for i in 1...n {
+        text += "  %\(i + 1) = builtin \"\(operation)\"(%\(i), %\(i)) : $Int\n"
+    }
+
+    return passInput(text + "  return %\(n + 1)\n}\n")
+}
+
+// Each line doubled the work: 27 took 21 s (#2082).
+@test(arguments: ["mul_Int", "add_Int"])
+fn aValueMadeOfItselfOverAndOverIsLookedAtOnceForEachLine(_ operation: String) {
+    let function = require(chain(40, operation).find("f"))
+    let (values, work) = ProveNoOverflow.nonNegative(function, [:])
+    expect(values.count > 30, "\(values.count)")
+    expect(work <= 32 * 40, "\(work)")
+}
+
+/// A function, 'f', that makes 'n' slots and goes through as many blocks,
+/// each after the one it goes on to; the last reads every slot, and each
+/// passes on an argument it reads too. As an async function's blocks are,
+/// which are split off in turn.
+fn backwards(_ n: Int) -> SilModule {
+    var text = "sil @f : $(Int) -> Int {\nbb0(%0 : $Int):\n"
+    for i in 1...n {
+        text += "  %\(i) = alloc_stack $Int\n  store %0 to [init] %\(i)\n"
+    }
+
+    text += "  br bb\(n)(%0)\n"
+    var value = n + 1
+    for i in 1...n {
+        text += "bb\(i)(%\(value) : $Int):\n"
+        if i > 1 {
+            text += "  %\(value + 1) = builtin \"add_Int\"(%\(value), %0) : $Int\n  br bb\(i - 1)(%\(value + 1))\n"
+            value += 2
+            continue
+        }
+
+        for k in 1...n {
+            text += "  %\(value + k) = load [trivial] %\(k)\n"
+        }
+
+        for k in 1...n {
+            text += "  dealloc_stack %\(n + 1 - k)\n"
+        }
+
+        text += "  return %\(value)\n"
+        value += n + 1
+    }
+
+    return passInput(text + "}\n")
+}
+
+// Each block took what was live after it anew on every turn, and a turn
+// took it back by one block: 800 awaits took 53 s (#2051).
+@test
+fn whatIsLiveIntoABlockComesThereOnceForEachBlockAfterIt() {
+    var work: Int[] = []
+    for n in [25, 100] {
+        let function = require(backwards(n).find("f"))
+        let (live, looked) = CoroutineSplit.liveIn(function)
+        work.append(looked)
+        for i in 1...n {
+            // The slots and the function's argument, but the last block needs only the slots.
+            let values = live[function.blocks[i]]!.values
+            expect(values.count == (i == 1 ? n : n + 1), "\(i): \(values.count)")
+            expect(!values.contains(where: { v in (v as? SilArgument)?.block === function.blocks[i] }))
+        }
+    }
+
+    // As many values as blocks, live in each: four times both is sixteen
+    // times the answer, and was sixty-four times the work.
+    expect(work[1] < 18 * work[0], "\(work)")
+}
+
+/// A function, 'f', that puts 'n' new objects in an array of their base
+/// class, each copied into it and let go of.
+fn upcasts(_ n: Int) -> SilModule {
+    var text = """
+        sil_class A { v: $Int }
+
+        sil_class B : A { w: $Int }
+
+        sil @f : $(*[A]) -> () {
+        bb0(%0 : $*[A]):
+
+        """
+    for i in 0..<n {
+        let v = 3 * i + 1
+        text += """
+              %\(v) = alloc_ref $B
+              %\(v + 1) = upcast %\(v) : $A
+              %\(v + 2) = copy_value %\(v + 1)
+              builtin "array_append"(%0, %\(v + 2)) : $()
+              destroy_value %\(v)
+
+            """
+    }
+
+    return passInput(text + "  return\n}\n")
+}
+
+// Each change went over the whole function twice (#2084).
+@test
+fn objectsGivenAsTheirBaseClassAreGivenAwayInWorkThatGrowsWithThem() {
+    var work: Int[] = []
+    for n in [50, 200] {
+        let silModule = upcasts(n)
+        let function = require(silModule.find("f"))
+        let uses = OwnUpcasts.own(function)
+        work.append(uses.work)
+        expect(count(function, { $0 is OwnedUpcastInst }) == n)
+        expect(count(function, { $0 is CopyValueInst || $0 is UpcastInst || $0 is DestroyValueInst || $0 is IntegerLiteralInst }) == 0, SilPrinter.print(silModule))
+        expectExact(uses, function)
+        expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+    }
+
+    expect(work[1] < 5 * work[0], "\(work)")
+}
+
+/// A function, 'f', of 'n' integers written into one array of bytes, each
+/// through a view made of the whole of it for that.
+fn writes(_ n: Int) -> SilModule {
+    var text = "sil @f : $(*[U8], U32) -> () {\nbb0(%0 : $*[U8], %1 : $U32):\n"
+    for i in 0..<n {
+        let v = 6 * i + 2
+        text += """
+              %\(v) = integer_literal $Int, \(4 * i)
+              builtin "array_make_unique"(%0) : $()
+              %\(v + 1) = load [take] %0
+              %\(v + 2) = builtin "slice_of_take"(%\(v + 1)) : $[U8:]
+              %\(v + 3) = alloc_stack $[U8:]
+              store %\(v + 2) to [init] %\(v + 3)
+              builtin "bytes_store_U32"(%\(v + 3), %\(v), %1) : $()
+              %\(v + 4) = load [take] %\(v + 3)
+              %\(v + 5) = builtin "array_of_slice_take"(%\(v + 4)) : $[U8]
+              store %\(v + 5) to [init] %0
+              dealloc_stack %\(v + 3)
+
+            """
+    }
+
+    return passInput(text + "  return\n}\n")
+}
+
+// For each view, every use of the array was looked for from the start of
+// its block: 1,600 writes took 24 s (#2069).
+@test
+fn viewsMadeForOneStoreGoInWorkThatGrowsWithThem() {
+    var work: Int[] = []
+    for n in [50, 200] {
+        let silModule = writes(n)
+        let function = require(silModule.find("f"))
+        let places = HoistUniqueness.uniqueViews(function, Uses(function))
+        work.append(places.work)
+        // A place, the store there, and the return.
+        expect(instructions(function).count == 2 * n + 1, SilPrinter.print(silModule))
+        expect(count(function, { ($0 as? BuiltinInst)?.name == "bytes_store_array_U32" }) == n)
+        expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+    }
+
+    expect(work[1] < 5 * work[0], "\(work)")
+}
+
+/// A function, 'f', whose loop makes 'n' objects, each held in a slot until
+/// the block after; 'kept' leaves the last one in its slot.
+fn objects(_ n: Int, kept: Bool = false) -> SilModule {
+    var text = "sil_class T { v: $Int }\n\nsil @f : $(Bool) -> () {\nbb0(%0 : $Bool):\n"
+    for i in 1...n {
+        text += "  %\(i) = alloc_stack $T\n"
+    }
+
+    text += "  br bb1\n"
+    for i in 1...n {
+        text += "bb\(2 * i - 1):\n  %\(n + i) = alloc_ref $T\n  store %\(n + i) to [init] %\(i)\n  br bb\(2 * i)\nbb\(2 * i):\n"
+        if !kept || i < n {
+            text += "  destroy_addr %\(i)\n"
+        }
+
+        text += i < n ? "  br bb\(2 * i + 1)\n" : "  cond_br %0, bb1, bb\(2 * n + 1)\n"
+    }
+
+    text += "bb\(2 * n + 1):\n"
+    for i in 1...n {
+        text += "  dealloc_stack %\(n + 1 - i)\n"
+    }
+
+    return passInput(text + "  return\n}\n")
+}
+
+/// Whether each object the loop of 'objects' makes is gone as it comes round, and the work that took.
+fn gone(_ silModule: SilModule) -> (gone: Bool[], work: Int) {
+    let function = require(silModule.find("f"))
+    let uses = Uses(function)
+    let dominators = DominatorTree(function)
+    let loops = LoopBlocks(function)
+    var gone: Bool[] = []
+    for made in instructions(function) where made is AllocRefInst {
+        var holders: Set<SilValue> = Set([made])
+        holders.insert((uses.of(made)[0] as! StoreInst).address)
+        gone.append(PromoteToStack.goneBeforeItComesRound(made, holders, uses, dominators, loops))
+    }
+
+    return (gone: gone, work: loops.work)
+}
+
+// Each was followed through every block of the loop, and at each of those
+// every block before was asked whether it leads there: 400 took 11 s (#2062).
+@test
+fn theObjectsOfALoopAreFollowedNoFurtherThanTheyAreHeld() {
+    let few = gone(objects(50))
+    let many = gone(objects(200))
+    expect(few.gone == Bool[](repeating: true, count: 50))
+    expect(many.gone == Bool[](repeating: true, count: 200))
+    expect(few.work > 0 && many.work < 5 * few.work, "\(few.work), then \(many.work)")
+}
+
+@test
+fn anObjectStillInItsSlotAsTheLoopComesRoundIsNotGone() {
+    let found = gone(objects(4, kept: true))
+    expect(found.gone == [true, true, true, false], "\(found.gone)")
+}
+
+/// 'n' functions, each handing its object on to the next, and one that
+/// writes its field: the callers first, or the callees.
+fn handing(_ n: Int, callersFirst: Bool) -> SilModule {
+    var functions: String[] = []
+    for i in 0..<n {
+        functions.append("""
+            sil @f\(i) : $(Cell) -> () {
+            bb0(%0 : $Cell):
+              %1 = function_ref @f\(i + 1) : $(Cell) -> ()
+              apply %1(%0) : $()
+              return
+            }
+
+            """)
+    }
+
+    functions.append("""
+        sil @f\(n) : $(Cell) -> () {
+        bb0(%0 : $Cell):
+          %1 = integer_literal $Int, 1
+          %2 = ref_element_addr %0, #value
+          store %1 to [assign] %2
+          return
+        }
+
+        """)
+    if !callersFirst {
+        functions.reverse()
+    }
+
+    // One that writes nothing, which nothing asks again.
+    functions.append("sil @quiet : $() -> () {\nbb0:\n  return\n}\n")
+    return passInput("sil_class Cell { value: $Int }\n\n" + functions.joined(separator: "\n"))
+}
+
+// Every function was looked at again for each step a write went up: 6,000
+// callers before their callees took 28 s (#2049).
+@test(arguments: [true, false])
+fn whatFunctionsWriteIsFoundLookingAtEachTwiceAtMost(_ callersFirst: Bool) {
+    let n = 200
+    let silModule = handing(n, callersFirst: callersFirst)
+    let writes = BorrowFields.summarise(silModule)
+    let returning = BorrowFields.summariseReturning(silModule, writes)
+    let fields = ObjectWrites.summarise(silModule, writes)
+    for looked in [writes.looked, returning.looked, fields.looked] {
+        expect(looked > n && looked <= 2 * silModule.functions.count, "\(looked)")
+    }
+
+    for i in 0...n {
+        expect(writes.valueOrDefault("f\(i)", false) && returning.valueOrDefault("f\(i)", false))
+        expect(fields.fields["f\(i)"]?.count == 1)
+    }
+
+    expect(!writes.valueOrDefault("quiet", true) && !returning.valueOrDefault("quiet", true))
+    expect(fields.fields["quiet"]?.count == 0)
+}
+
+/// A function, 'f', of 'n' 'if let's of an optional it is lent, each
+/// copying what the case holds, to look at it.
+fn payloads(_ n: Int) -> SilModule {
+    var text = """
+        sil_enum Optional$Node { Some($Node), None }
+
+        sil_class Node { next: $Optional$Node }
+
+        sil @look : $(Node) -> () {
+        bb0(%0 : $Node):
+          return
+        }
+
+        sil @f : $(Optional$Node) -> () {
+        bb0(%0 : $Optional$Node):
+          %1 = function_ref @look : $(Node) -> ()
+
+        """
+    for i in 0..<n {
+        text += """
+              switch_enum %0, case #Some: bb\(2 * i + 1), default bb\(2 * i + 2)
+            bb\(2 * i + 1)(%\(2 * i + 2) : @guaranteed $Node):
+              %\(2 * i + 3) = copy_value %\(2 * i + 2)
+              apply %1(%\(2 * i + 3)) : $()
+              destroy_value %\(2 * i + 3)
+              br bb\(2 * i + 2)
+            bb\(2 * i + 2):
+
+            """
+    }
+
+    return passInput(text + "  return\n}\n")
+}
+
+// Which switch a payload is of was looked for in every block, for each
+// payload: 4,000 took 17 s of passes (#2042).
+@test
+fn theSwitchesOfPayloadsAreFoundOnceForAPass() {
+    let silModule = payloads(100)
+    let function = require(silModule.find("f"))
+    let switches = BlockSwitches(function)
+    for block in function.blocks where !block.arguments.isEmpty && block !== function.entry {
+        expect(switches.from(block.arguments[0]) != none)
+        expect(ForwardCopies.isParameterBorrow(block.arguments[0], switches))
+    }
+
+    expect(switches.work == function.blocks.count)
+    let passes: ((BlockSwitches) -> Void)[] = [
+        { BorrowLoads().run(function, $0) }, { BorrowLets().run(function, $0) }, { BorrowLocals().run(function, $0) }, { BorrowWalks().run(function, $0) }, { BorrowFields().run(function, $0) },
+    ]
+    for pass in passes {
+        let asked = BlockSwitches(function)
+        pass(asked)
+        expect(asked.work <= 2 * function.blocks.count, "\(asked.work)")
+    }
+
+    let uses = ForwardCopies.forward(function)
+    expect(uses.switches.work <= function.blocks.count)
+    expect(count(function, { $0 is CopyValueInst }) == 0)
+    expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+}
+
+/// A function, 'f', of 'n' 'if let's of a field of an object it is lent,
+/// each binding kept in a slot, and the field let go of after it.
+fn bindings(_ n: Int) -> SilModule {
+    var text = """
+        sil_enum Optional$Node { Some($Node), None }
+
+        sil_class Node { next: $Optional$Node }
+
+        sil @f : $(Node) -> () {
+        bb0(%0 : $Node):
+          %1 = ref_element_addr %0, #next
+
+        """
+    for i in 0..<n {
+        text += "  %\(i + 2) = alloc_stack $Node\n"
+    }
+
+    for i in 0..<n {
+        let v = n + 2 + 3 * i
+        text += """
+              %\(v) = load_borrow %1
+              switch_enum %\(v), case #Some: bb\(2 * i + 1), default bb\(2 * i + 2)
+            bb\(2 * i + 1)(%\(v + 1) : @guaranteed $Node):
+              %\(v + 2) = copy_value %\(v + 1)
+              store %\(v + 2) to [init] %\(i + 2)
+              destroy_addr %\(i + 2)
+              br bb\(2 * i + 2)
+            bb\(2 * i + 2):
+              end_borrow %\(v)
+
+            """
+    }
+
+    for i in 0..<n {
+        text += "  dealloc_stack %\(n + 1 - i)\n"
+    }
+
+    return passInput(text + "  return\n}\n")
+}
+
+// Whether the end of the field's borrow leads to the store was looked for
+// down to the end of the function, for each (#2042).
+@test
+fn aBorrowsEndIsNotFollowedToWhereItCannotLead() {
+    let n = 100
+    let silModule = bindings(n)
+    let function = require(silModule.find("f"))
+    let switches = BlockSwitches(function)
+    BorrowFields().run(function, switches)
+    expect(count(function, { ($0 as? AllocStackInst)?.unmanaged ?? false }) == n, SilPrinter.print(silModule))
+    expect(count(function, { $0 is CopyValueInst || $0 is DestroyAddrInst }) == 0)
+    expect(switches.work + switches.loops.work <= 2 * function.blocks.count, "\(switches.loops.work)")
+    expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+}
+
+// A block a branch leads to as well is given what the branch passes, and
+// one a switch goes to by default is given nothing.
+@test
+fn aBlockReachedAnotherWayThanByItsSwitchHasNone() {
+    let silModule = passInput("""
+        sil_enum Optional$Int { Some($Int), None }
+
+        sil @f : $(Optional$Int, Bool, Int) -> Int {
+        bb0(%0 : $Optional$Int, %1 : $Bool, %2 : $Int):
+          cond_br %1, bb1, bb2
+        bb1:
+          switch_enum %0, case #Some: bb3, default bb4
+        bb2:
+          br bb3(%2)
+        bb3(%3 : $Int):
+          return %3
+        bb4:
+          return %2
+        }
+        """)
+    let function = require(silModule.find("f"))
+    let switches = BlockSwitches(function)
+    expect(function.blocks.allSatisfy({ switches.of($0) == none }))
+}
+
+/// A function, 'f', of one block, that gives each of 'n' strings to a call
+/// that consumes it, and lets go of the slots they were in as it ends.
+fn consumed(_ n: Int) -> SilModule {
+    var text = """
+        sil @eat : $(@owned String) -> () {
+        bb0(%0 : $String):
+          destroy_value %0
+          return
+        }
+
+        sil @f : $() -> () {
+        bb0:
+          %0 = function_ref @eat : $(@owned String) -> ()
+
+        """
+    for i in 0..<n {
+        let v = 3 * i + 1
+        text += """
+              %\(v) = alloc_stack $String
+              %\(v + 1) = string_literal "text"
+              store %\(v + 1) to [init] %\(v)
+              %\(v + 2) = load [copy] %\(v)
+              apply %0(%\(v + 2)) : $()
+
+            """
+    }
+
+    for i in 0..<n {
+        text += "  destroy_addr %\(3 * (n - 1 - i) + 1)\n"
+    }
+
+    for i in 0..<n {
+        text += "  dealloc_stack %\(3 * (n - 1 - i) + 1)\n"
+    }
+
+    return passInput(text + "  return\n}\n")
+}
+
+// The rest of the block was gone over for each, to where its slot ends, and
+// again to keep the uses: 2,000 took 9 s (#2043).
+@test
+fn localsGivenToConsumingParametersAreMovedInWorkThatGrowsWithThem() {
+    var work: Int[] = []
+    for n in [50, 200] {
+        let silModule = consumed(n)
+        let function = require(silModule.find("f"))
+        let uses = ForwardCopies.forward(function)
+        work.append(uses.work)
+        // Every rewrite here kept the uses itself, unless each is asked to be checked.
+        expect(uses.checked || uses.compared == 0, "\(uses.compared)")
+        expect(count(function, { ($0 as? LoadInst)?.kind == .Copy || $0 is DestroyAddrInst }) == 0, SilPrinter.print(silModule))
+        expectExact({ uses.of($0) }, function)
+        expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+    }
+
+    // The callee is used by every line, and a search takes a step more.
+    expect(work[1] < 6 * work[0], "\(work)")
+}

@@ -3,6 +3,7 @@ module Sable.Web
 import Sable.Concurrency
 import Sable.Crypto
 import Sable.Crypto.Jose
+import Sable.Diagnostics
 import Sable.Net.Http
 import Sable.Security
 import Sable.Serialize.Json
@@ -23,7 +24,11 @@ import Sable.Web.Server
 /// algorithm another than the one its key is for is refused (an RSA public
 /// key is never taken for an HMAC secret); the token is read from the
 /// `Authorization` field alone, never from the query; a challenge says
-/// `invalid_token` and why, nothing of the keys. `discover` takes the
+/// `invalid_token` and why, nothing of the keys. While the issuer's keys
+/// cannot be had, and none came before, a token is neither good nor bad: a
+/// request that must authenticate is answered 503, and why is logged, by
+/// the application's `LoggerFactory` under "Sable.Web.Authentication".
+/// `discover` takes the
 /// issuer, its keys and its algorithms from its OpenID configuration,
 /// over https alone unless told, and the asymmetric algorithms alone of
 /// those it names.
@@ -136,6 +141,9 @@ public final class JwtBearerScheme: AuthenticationScheme {
 
     var errorKey: String => "Sable.Web.BearerError:" + name
 
+    // Set where the request's token could not be checked.
+    var unavailableKey: String => "Sable.Web.BearerKeysUnavailable:" + name
+
     /// The token of an `Authorization` field of the Bearer scheme; none for
     /// another scheme, or an empty token.
     ///
@@ -171,6 +179,12 @@ public final class JwtBearerScheme: AuthenticationScheme {
                 read = try validator.validate(token, clock: clock)
             }
         } catch {
+            if keys?.isCause(of: error) ?? false {
+                logUnavailableKeys(context, name, error)
+                context.setItem(unavailableKey, true)
+                return .Failure(reason: "the issuer's keys could not be fetched")
+            }
+
             let reason = error.description()
             context.setItem(errorKey, reason)
             return .Failure(reason: reason)
@@ -186,8 +200,13 @@ public final class JwtBearerScheme: AuthenticationScheme {
     }
 
     /// 401 with `WWW-Authenticate: Bearer`, and `error="invalid_token"`
-    /// and why where the request's token was not good (RFC 6750 §3).
+    /// and why where the request's token was not good (RFC 6750 §3); 503
+    /// where the issuer's keys could not be fetched to tell.
     public async fn challenge(_ context: RequestContext, _ properties: AuthenticationProperties) throws -> HttpResponse {
+        if context.hasItem(unavailableKey) {
+            return try ProblemDetails.of(.serviceUnavailable).response(in: context)
+        }
+
         var value = "Bearer"
         if let reason = context.item(errorKey, as: String.self) {
             value += " error=\"invalid_token\", error_description=\"" + JwtBearerScheme.quotable(reason) + "\""
@@ -218,4 +237,10 @@ public final class JwtBearerScheme: AuthenticationScheme {
 
         return (try? String.fromUtf8(kept)) ?? ""
     }
+}
+
+/// The scheme could not have its issuer's keys: logged, as the client is not
+/// told why.
+fn logUnavailableKeys(_ context: RequestContext, _ scheme: String, _ error: JoseError) {
+    context.logger("Sable.Web.Authentication").error("the issuer's keys could not be fetched", [field("scheme", scheme), field("error", error.description())])
 }

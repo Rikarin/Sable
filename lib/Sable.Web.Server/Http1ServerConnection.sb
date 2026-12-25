@@ -135,6 +135,11 @@ final class Http1ServerConnection: ServerConnection {
                 break
             }
 
+            if !RequestHost.isNamed(by: head) {
+                await refuse(.badRequest)
+                break
+            }
+
             flags.withLock { $0.answering = true }
             if !(await answer(head, closing: draining)) {
                 break
@@ -150,17 +155,6 @@ final class Http1ServerConnection: ServerConnection {
     static fn check(_ head: Http1RequestHead, _ limits: HttpServerLimits) -> HttpStatus? {
         if head.headers.count > limits.maxRequestHeaderCount {
             return .requestHeaderFieldsTooLarge
-        }
-
-        var hosts = 0
-        for field in head.headers {
-            if HttpHeaders.sameName(field.name, "Host") {
-                hosts += 1
-            }
-        }
-
-        if hosts > 1 || (head.version == .Http11 && hosts == 0) {
-            return .badRequest
         }
 
         if !Http1ServerConnection.isTarget(head.target, head.method) {
@@ -294,8 +288,8 @@ final class Http1ServerConnection: ServerConnection {
     fn answer(_ head: Http1RequestHead, body outer: HttpBody, _ state: BodyState, _ end: BodyEnd, expects: Bool, closing: Bool) async -> Bool {
         let transport = self.transport
         let request = HttpServerRequest(
-            head.method, target: head.target, headers: head.headers, body: outer, bodyState: state, version: head.version,
-            scheme: info.isSecure ? "https" : "http", authority: head.headers["Host"] ?? "", connection: info, aborted: aborted.token)
+            head.method, target: head.target, headers: RequestHost.headers(of: head), body: outer, bodyState: state, version: head.version,
+            scheme: info.isSecure ? "https" : "http", authority: RequestHost.authority(of: head), connection: info, aborted: aborted.token)
         let response = await server.respond(to: request)
         transport.writeRate = state.responseRate
         // The upgrader is let go of here: what it captures (a handler's
@@ -479,7 +473,7 @@ final class Http1ServerConnection: ServerConnection {
         // As many bytes as were promised and no more; a body that ends
         // before them throws, which closes the connection, the only way
         // left to tell the client (RFC 9112 §8).
-        if count <= 65536 && body.isReplayable {
+        if count <= 65536 && body.isReplayable && body.fileRegion == none {
             // Bytes at hand, fewer than promised where some were read.
             let start = bytes.count
             do {

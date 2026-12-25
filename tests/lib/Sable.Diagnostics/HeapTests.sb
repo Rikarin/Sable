@@ -6,6 +6,7 @@ module HeapTests
 // Each test that makes a cycle breaks it before it ends: the tests run with
 // SABLE_CHECK_LEAKS, and a cycle left would be the program's leak.
 
+import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.Testing
 
@@ -433,8 +434,8 @@ fn aWatchCanSayWhereEachObjectOfACycleWasMade() {
 }
 
 // 'sable test' runs without SABLE_CHECK_LEAKS, which a snapshot needs: the
-// two tests of snapshots are run again in a process of their own with it.
-@test(arguments: ["HeapTests.theLiveObjectsAreKeptUnderTheLeakCheck", "HeapTests.theObjectsThatKeepTheMostAreFoundWithTheWayToThem"])
+// tests of snapshots are run again in a process of their own with it.
+@test(arguments: ["HeapTests.theLiveObjectsAreKeptUnderTheLeakCheck", "HeapTests.theObjectsThatKeepTheMostAreFoundWithTheWayToThem", "HeapTests.eachTypesBytesAreInTheOrderOfTheTypes"])
 fn aSnapshotIsTakenUnderTheLeakCheck(_ test: String) {
     let program = Runtime.executablePath()
     let checked = Runtime.environment("SABLE_CHECK_LEAKS")
@@ -452,4 +453,67 @@ fn aSnapshotIsTakenUnderTheLeakCheck(_ test: String) {
     }
 
     expect(Runtime.lastExitStatus() == 0, "\(output)\n\(Runtime.lastErrorOutput())")
+}
+
+final class Late { }
+
+final class Later { }
+
+// Two watches that do not nest: the first to open is the first to end.
+@test
+fn eachOfTwoTasksWatchesReportsItsOwn() async {
+    let late = Mutex<Late[]>([])
+    let opened = Channel<Int>(capacity: 1)
+    let made = Channel<Int>(capacity: 1)
+    let ended = Channel<Int>(capacity: 1)
+    let first = Task.spawn {
+        await Heap.watch {
+            late.withLock { $0.append(Late()) }
+            await opened.send(1)
+            _ = await made.receive()
+        }
+    }
+
+    let second = Task.spawn {
+        _ = await opened.receive()
+        return await Heap.watch {
+            await made.send(1)
+            _ = await ended.receive()
+        }
+    }
+
+    let saw = await first.value
+    await ended.send(1)
+    let sawLater = await second.value
+    expect(saw.types.first { $0.name == "HeapTests.Late" }?.count == 1)
+    expect(!sawLater.types.contains { $0.name == "HeapTests.Late" })
+    expect(late.withLock { $0.count } == 1)
+}
+
+// Made first the one there are fewer of, so that neither the order of their
+// making nor of their addresses is the types'. Many of them (#1896): the time
+// was that of every two of them.
+@test
+fn eachTypesBytesAreInTheOrderOfTheTypes() {
+    var few: Late[] = []
+    var many: Later[] = []
+    for _ in 0..<79_999 {
+        few.append(Late())
+    }
+
+    for _ in 0..<80_001 {
+        many.append(Later())
+    }
+
+    let snapshot = Heap.snapshot()
+    expect((snapshot != none) == Runtime.checksLeaks)
+    if let snapshot {
+        expect(snapshot.types.map { $0.name } == snapshot.bytes.map { $0.name })
+        let own = snapshot.types.filter { $0.name.hasPrefix("HeapTests.Late") }
+        expect(own.map { $0.name } == ["HeapTests.Later", "HeapTests.Late"])
+        expect(own.map { $0.count } == [80_001, 79_999])
+        expect(snapshot.bytes.first { $0.name == "HeapTests.Later" }!.bytes % 80_001 == 0)
+    }
+
+    expect(few.count + many.count == 160_000)
 }

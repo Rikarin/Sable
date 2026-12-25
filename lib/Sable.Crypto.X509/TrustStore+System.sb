@@ -17,6 +17,10 @@ extension TrustStore {
     /// trusted for one host, one application or another such limit only is
     /// not one of the roots.
     ///
+    /// A store that has no certificate says why (`whyEmpty`), as does the
+    /// error a verifier then throws. A certificate that cannot be read is
+    /// left out beside others that can, without a word.
+    ///
     /// The certificates alone are the system's: what is asked of a path, and
     /// the mathematics, are this module's on every system.
     ///
@@ -26,43 +30,58 @@ extension TrustStore {
     /// ```
     public static fn system() -> TrustStore {
         if let file = Environment.variable("SSL_CERT_FILE") {
-            return TrustStore(readFile(file))
+            return readFile(file)
         }
 
         if let directory = Environment.variable("SSL_CERT_DIR") {
-            return TrustStore(readDirectory(directory))
+            return readDirectory(directory)
         }
 
         if let store = native() {
             return store
         }
 
+        var problem: String? = none
         for file in trustFiles {
             let found = readFile(file)
-            if !found.isEmpty {
-                return TrustStore(found)
+            if !found.certificates.isEmpty {
+                return found
+            }
+
+            // One that is there and is no good is the reason, and not that
+            // the other distributions' are not there.
+            if problem == none && File.exists(file) {
+                problem = found.whyEmpty
             }
         }
 
-        return TrustStore(readDirectory("/etc/ssl/certs"))
+        let found = readDirectory("/etc/ssl/certs")
+        return TrustStore(found.certificates, lastIssues: [:], whyEmpty: problem ?? "the system has no bundle of certificates where one is looked for, and \(found.whyEmpty ?? "")")
     }
 
-    static fn readFile(_ path: String) -> Certificate[] {
-        guard let text = try? File.read(path), let store = try? TrustStore.parse(bundle: text) else {
-            return []
+    static fn readFile(_ path: String) -> TrustStore {
+        do {
+            return try .parse(contentsOf: path)
+        } catch {
+            if case .NoRoots(let reason) = error {
+                return TrustStore([], lastIssues: [:], whyEmpty: reason)
+            }
+
+            return TrustStore([], lastIssues: [:], whyEmpty: error.description())
         }
-
-        return store.certificates
     }
 
-    static fn readDirectory(_ path: String) -> Certificate[] {
+    static fn readDirectory(_ path: String) -> TrustStore {
         var all: Certificate[] = []
-        guard let names = try? Directory.list(path) else {
-            return all
+        let names: String[]
+        do {
+            names = try Directory.list(path)
+        } catch {
+            return TrustStore([], lastIssues: [:], whyEmpty: "'\(path)' cannot be read: \(error.description())")
         }
 
         for name in names {
-            for certificate in readFile(path + "/" + name) {
+            for certificate in readFile(path + "/" + name).certificates {
                 // A directory has each by its name and by its hash.
                 if !all.contains(certificate) {
                     all.append(certificate)
@@ -70,7 +89,7 @@ extension TrustStore {
             }
         }
 
-        return all
+        return TrustStore(all, lastIssues: [:], whyEmpty: "no file of '\(path)' has a certificate that can be read")
     }
 
     /// The runtime's, if it has any: what is trusted and not distrusted.
@@ -94,7 +113,7 @@ extension TrustStore {
             }
         }
 
-        return TrustStore(trusted, lastIssues: lastIssues)
+        return TrustStore(trusted, lastIssues: lastIssues, whyEmpty: "the system's store has no certificate that is trusted")
     }
 }
 

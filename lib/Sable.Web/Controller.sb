@@ -88,7 +88,8 @@ public struct ControllerAction: Sendable {
     /// '/' is not.
     public var template: String
 
-    /// The name of its route, for URLs.
+    /// The name of its route, for URLs: the same, or none, for each action
+    /// of one route and methods.
     public var routeName: String? = none
 
     /// The versions it answers; none, any.
@@ -112,7 +113,11 @@ public struct ControllerAction: Sendable {
     /// own.
     public var filters: (any ActionFilter)[] = []
 
-    /// What is said of its endpoint (`Endpoint.metadata`).
+    /// What is said of its endpoint (`Endpoint.metadata`): the same for
+    /// each action of one route and methods, whatever their versions, as
+    /// middleware reads it before the version is chosen. What is one
+    /// version's alone is said by `policies` and `allowsAnonymous`, which
+    /// are asked once it is.
     public var metadata: Dictionary<String, String> = Dictionary()
 
     /// Whether it is answered 400 when its arguments are not valid: not if
@@ -239,10 +244,20 @@ public union ControllerError: Error {
     /// versions: the route.
     Ambiguous(String)
 
+    /// Actions of one route and method, which are one endpoint, do not say
+    /// the same of it: the route, and the metadata's key.
+    ConflictingMetadata(String, String)
+
+    /// Actions of one route and method, which are one endpoint, give it two
+    /// names: the route, and the names.
+    ConflictingNames(String, String, String)
+
     public fn description() -> String {
         return match self {
-            case .UnknownPolicy(let action, let policy) => "the action '\(action)' needs the policy '\(policy)', which is not among the options' policies"
-            case .Ambiguous(let route)                  => "the actions of '\(route)' cannot be told apart: give each its own route, or versions none of the others has"
+            case .UnknownPolicy(let action, let policy)             => "the action '\(action)' needs the policy '\(policy)', which is not among the options' policies"
+            case .Ambiguous(let route)                              => "the actions of '\(route)' cannot be told apart: give each its own route, or versions none of the others has"
+            case .ConflictingMetadata(let route, let key)           => "the actions of '\(route)' are one endpoint, and do not say the same of it as '\(key)': give each the same metadata, or a route of its own"
+            case .ConflictingNames(let route, let one, let another) => "the actions of '\(route)' are one endpoint, which cannot be named both '\(one)' and '\(another)': give each the same name, or a route of its own"
         }
     }
 }
@@ -251,7 +266,10 @@ extension RouteBuilder {
     /// The actions as endpoints, under the builder's prefix: one for each
     /// route and methods, which answers by the version asked for where
     /// there are several. `UnknownPolicy` or `Ambiguous` if they are not
-    /// ones.
+    /// ones; `ConflictingMetadata` or `ConflictingNames` where those of one
+    /// endpoint say or name it differently: middleware sees the endpoint,
+    /// not yet the version, and would hold one version to what was said of
+    /// another.
     ///
     /// ```sable
     /// let app = WebApplication()
@@ -298,16 +316,15 @@ extension RouteBuilder {
         for key in keys {
             let group = groups[key]!
             try ControllerDispatch.check(group)
+            try ControllerDispatch.checkMetadata(group)
+            let name = try ControllerDispatch.routeName(group)
             let endpoint = addEndpoint(group[0].action.methods, group[0].action.pattern, { context in try await ControllerDispatch.run(context, group, options) })
-            for mapped in group {
-                let action = mapped.action
-                if let name = action.routeName {
-                    endpoint.named(name)
-                }
+            if let name = name {
+                endpoint.named(name)
+            }
 
-                for (key, value) in action.metadata {
-                    endpoint.with(key, value)
-                }
+            for (key, value) in group[0].action.metadata {
+                endpoint.with(key, value)
             }
 
             endpoint.with("controller", group[0].action.controller).with("action", group[0].action.name)
@@ -354,6 +371,53 @@ struct ControllerDispatch {
                 seen.append(version)
             }
         }
+    }
+
+    /// `ConflictingMetadata` unless every action says the same of their
+    /// endpoint.
+    static fn checkMetadata(_ group: MappedAction[]) throws(ControllerError) {
+        let first = group[0].action.metadata
+        for mapped in group {
+            let other = mapped.action.metadata
+            if other == first {
+                continue
+            }
+
+            var keys: String[] = []
+            for (key, _) in first {
+                keys.append(key)
+            }
+
+            for (key, _) in other {
+                keys.append(key)
+            }
+
+            keys.sort()
+            for key in keys {
+                if first[key] != other[key] {
+                    throw .ConflictingMetadata(group[0].action.pattern, key)
+                }
+            }
+        }
+    }
+
+    /// The name the actions give their endpoint, none if none does:
+    /// `ConflictingNames` if they give it two.
+    static fn routeName(_ group: MappedAction[]) throws(ControllerError) -> String? {
+        var name: String? = none
+        for mapped in group {
+            guard let given = mapped.action.routeName else {
+                continue
+            }
+
+            if let other = name, other != given {
+                throw .ConflictingNames(mapped.action.pattern, other, given)
+            }
+
+            name = given
+        }
+
+        return name
     }
 
     /// The request answered by the action of the version it asks for,

@@ -1,7 +1,8 @@
 module HappyEyeballsTests
 
 // HappyEyeballs (Sable.Net), over a resolver and a connector of the test's
-// own: nothing is looked up, and nothing connected. Run with
+// own, on a TestClock: nothing is looked up, nothing connected, and no time
+// waited for. Run with
 //     tools/stdlib-coverage.sh Sable.Net
 
 import Sable.Concurrency
@@ -35,9 +36,9 @@ final class Log {
     }
 }
 
-fn sleep(_ milliseconds: Int) async throws(IoError) {
+fn sleep(_ milliseconds: Int, _ clock: TestClock<Instant>) async throws(IoError) {
     do {
-        try await Task.sleep(nanoseconds: milliseconds * 1_000_000)
+        try await clock.sleep(for: .milliseconds(milliseconds))
     } catch {
         throw .Cancelled
     }
@@ -66,8 +67,17 @@ struct Plan {
     var timeout: Int? = none
     var host: String = "host.example"
 
+    /// The outcome, once the clock has gone as far as it takes.
     fn run(_ log: Log) async -> String {
-        var eyeballs = HappyEyeballs()
+        let clock = TestClock()
+        let plan = self
+        let running = Task.spawn { await plan.run(log, clock) }
+        await clock.advance(by: .minutes(2))
+        return await running.value
+    }
+
+    fn run(_ log: Log, _ clock: TestClock<Instant>) async -> String {
+        var eyeballs = HappyEyeballs(clock: clock)
         eyeballs.attemptDelay = .milliseconds(attemptDelay)
         eyeballs.resolutionDelay = .milliseconds(resolutionDelay)
         let plan = self
@@ -77,7 +87,7 @@ struct Plan {
                 port: 80,
                 timeout: timeout.map { Duration.milliseconds($0) },
                 resolve: { (host, family) throws(IoError) in
-                    try await sleep(family == .V6 ? plan.v6After : plan.v4After)
+                    try await sleep(family == .V6 ? plan.v6After : plan.v4After, clock)
                     let names = family == .V6 ? plan.v6 : plan.v4
                     if names.isEmpty {
                         throw .HostNotFound(host: host)
@@ -90,7 +100,7 @@ struct Plan {
                     log.add(which)
                     let takes = plan.answers[which] ?? 10_000
                     do {
-                        try await sleep(takes < 0 ? -takes : takes)
+                        try await sleep(takes < 0 ? -takes : takes, clock)
                     } catch {
                         log.add(which + "-cancelled")
                         throw error
@@ -259,11 +269,10 @@ fn aCancelledConnectStopsEveryAttempt() async {
     plan.timeout = 60_000
     let log = Log()
     let held = plan
-    let task = Task.spawn { await held.run(log) }
-    while !log.all().hasPrefix("6a 4a") {
-        await Task.yield()
-    }
-
+    let clock = TestClock()
+    let task = Task.spawn { await held.run(log, clock) }
+    await clock.advance(by: .milliseconds(5))
+    assertEqual(log.all(), "6a 4a ")
     task.cancel()
     assertEqual(await task.value, "the task was cancelled while it waited")
     expect(log.all().contains("6a-cancelled") && log.all().contains("4a-cancelled"), log.all())

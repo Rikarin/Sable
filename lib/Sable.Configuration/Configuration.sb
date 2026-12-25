@@ -1,7 +1,6 @@
 module Sable.Configuration
 
 import Sable.Concurrency
-import Sable.Data
 import Sable.IO
 import Sable.Serialize
 import Sable.Time
@@ -36,7 +35,7 @@ public final class Configuration: Sendable {
 
     init(_ providers: (any ConfigurationProvider)[], _ loaded: ConfigurationValues[]) {
         self.providers = providers
-        current = Watch(.of(loaded, version: 0))
+        current = Watch(.of(loaded, from: providers, version: 0))
         let empty: ConfigurationListener[] = []
         listeners = Mutex(empty)
         reloading = AsyncMutex()
@@ -90,13 +89,19 @@ public final class Configuration: Sendable {
     /// they gave, it is the new version: its changes are told of, and the
     /// options that follow it bound again (`OptionsMonitor`), before this
     /// returns. What a provider throws, this throws, and the configuration
-    /// stays as it was.
+    /// stays as it was; so it does where the task is cancelled as it waits
+    /// for another reload, which is `Unreadable`.
     public async fn reload() throws(ConfigurationError) {
-        await reloading.lock()
+        do {
+            try await reloading.lock()
+        } catch {
+            throw .Unreadable("the configuration", "the task was cancelled while it waited for another reload")
+        }
+
         do {
             let loaded = try await Configuration.load(providers)
             let before = current.value
-            let after = ConfigurationSnapshot.of(loaded, version: before.version + 1)
+            let after = ConfigurationSnapshot.of(loaded, from: providers, version: before.version + 1)
             if !after.merged.sameValues(before.merged) {
                 current.send(after)
                 await tellListeners()
@@ -268,7 +273,8 @@ public final class Configuration: Sendable {
     /// (`ConfigurationPath.isSecret`), one that may hold a secret whatever
     /// its key, as a connection string with a password does
     /// (`ConnectionString.mayHoldSecret`), and one of a provider whose
-    /// values are all secrets (`isSecret`), is "[redacted]".
+    /// values are all secrets (`isSecret`), is "[redacted]"; and so it is
+    /// in the errors of binding it.
     ///
     /// ```sable
     /// var builder = ConfigurationBuilder()
@@ -277,23 +283,19 @@ public final class Configuration: Sendable {
     /// assert(configuration.debugView() == "Database:Password = [redacted] (memory)\nDatabase:Url = postgres://db (memory)\n")
     /// ```
     public fn debugView() -> String {
-        let snapshot = current.value
         var lines: String[] = []
-        Configuration.describe(snapshot.root, snapshot, providers, &lines)
+        Configuration.describe(current.value.root, &lines)
         return lines.joined()
     }
 
-    static fn describe(_ node: ConfigurationNode, _ snapshot: ConfigurationSnapshot, _ providers: (any ConfigurationProvider)[], _ lines: inout String[]) {
+    static fn describe(_ node: ConfigurationNode, _ lines: inout String[]) {
         if let value = node.value {
-            let source = snapshot.sources[node.path.lowercased()] ?? 0
-            let provider = providers[source]
-            let hidden = provider.isSecret || ConfigurationPath.isSecret(node.path) || ConnectionString.mayHoldSecret(value)
-            let shown = hidden ? "[redacted]" : value
-            lines.append("\(node.path) = \(shown) (\(provider.name))\n")
+            let shown = node.isHidden ? redactedText : value
+            lines.append("\(node.path) = \(shown) (\(node.provider?.name ?? "unknown"))\n")
         }
 
         for child in node.children {
-            Configuration.describe(child, snapshot, providers, &lines)
+            Configuration.describe(child, &lines)
         }
     }
 }
@@ -319,13 +321,12 @@ public struct ConfigurationChanges: AsyncSequence, AsyncIterator {
 struct ConfigurationSnapshot: Sendable {
     let root: ConfigurationNode
     let merged: ConfigurationValues
-
-    // By the key lowercased, the position of the provider its value is from.
-    let sources: [String: Int]
     let version: Int
 
-    static fn of(_ loaded: ConfigurationValues[], version: Int) -> ConfigurationSnapshot {
+    static fn of(_ loaded: ConfigurationValues[], from providers: (any ConfigurationProvider)[], version: Int) -> ConfigurationSnapshot {
         var merged = ConfigurationValues()
+        // By the key as 'merged' has it, where among the providers the one
+        // its value is from is.
         var sources: [String: Int] = [:]
         for (i, values) in loaded.enumerated() {
             for (folded, entry) in values.entries {
@@ -334,7 +335,7 @@ struct ConfigurationSnapshot: Sendable {
             }
         }
 
-        return ConfigurationSnapshot { root: .tree(merged), merged: merged, sources: sources, version: version }
+        return ConfigurationSnapshot { root: .tree(merged, sources, providers), merged: merged, version: version }
     }
 }
 

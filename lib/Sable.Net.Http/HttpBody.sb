@@ -33,9 +33,12 @@ final class TrailerBox {
 /// come as they are read — a response's from its connection. It is read
 /// once, as a reader, or whole by `bytes()`, `text()` or `json(_:)`.
 ///
-/// A body made of bytes knows its length and can be sent again, on a
-/// redirect or a retry; one of a stream knows its length only if it was
-/// told it, and is sent once.
+/// A body made of bytes or of a file, or of parts that all are, knows its
+/// length and can be sent again, on a redirect or a retry; one of a stream knows its length only if
+/// it was told it, and is sent once. A file is read anew each time it is
+/// sent: one changed in between is sent as it is then, up to the length it
+/// had when the body was made, and one that has become shorter than that
+/// fails the request, as it does the first time.
 ///
 /// ```sable
 /// let body = HttpBody(text: "héllo")
@@ -100,6 +103,46 @@ public final class HttpBody: AsyncReader {
         }
     }
 
+    /// Why a read of a response's body threw, where HTTP says more of it
+    /// than the `IoError` can: the code that an HTTP/2 or HTTP/3 stream was
+    /// reset with. None before that, and for a body that no such stream
+    /// carries.
+    ///
+    /// ```sable
+    /// fn wasRefused(_ response: HttpResponse) async -> Bool {
+    ///     do {
+    ///         _ = try await response.body.bytes()
+    ///     } catch {
+    ///         if case .Some(.Protocol(let code, _)) = response.body.failure {
+    ///             return code == .enhanceYourCalm
+    ///         }
+    ///     }
+    ///
+    ///     return false
+    /// }
+    /// ```
+    public var failure: HttpError? {
+        get {
+            guard case .Stream(let reader) = source else {
+                return none
+            }
+
+            if let stream = reader as? Http2BodyStream {
+                return stream.failure
+            }
+
+            if let stream = reader as? Http3BodyStream {
+                return stream.failure
+            }
+
+            if let decoded = reader as? DecodedStream {
+                return decoded.original.body.failure
+            }
+
+            return (reader as? HttpBody)?.failure
+        }
+    }
+
     /// What is called once, as the body is read to its end or is closed.
     var onEnd: (() -> ())? = none
 
@@ -161,11 +204,11 @@ public final class HttpBody: AsyncReader {
     }
 
     /// The file, the offset and the count of the bytes not yet read, of a
-    /// body of a file; none for any other. What sends them by other means
-    /// closes the body after.
+    /// body of a file; none for any other, and for one closed before its
+    /// end. What sends them by other means closes the body after.
     public var fileRegion: (FileHandle, Int, Int)? {
         get {
-            if case .File(let file, let start) = source {
+            if case .File(let file, let start) = source, !cut {
                 return (file, start + position, (length ?? 0) - position)
             }
 
@@ -198,18 +241,39 @@ public final class HttpBody: AsyncReader {
         return HttpBody(text: QueryItem.serialize(items), contentType: "application/x-www-form-urlencoded")
     }
 
-    /// Whether it can be sent again from its start: a body of bytes can.
+    /// Whether it can be sent again from its start: a body of bytes or of a
+    /// file can, read or closed as it may be, and a multipart one whose
+    /// parts all can.
     public var isReplayable: Bool => match source {
-        case .Bytes(_) => true
-        default        => false
+        case .Bytes(_)           => true
+        case .File(_, _)         => true
+        case .Stream(let reader) => (reader as? MultipartStream)?.isReplayable ?? false
+        case .Gone               => false
     }
 
-    /// A body of the same bytes from their start, to send again; none for a
-    /// body of a stream.
+    /// A body of the same bytes from their start, to send again, or of the
+    /// same part of the file, as it is when that is read, or of the parts so;
+    /// none for a body of a stream.
+    ///
+    /// ```sable
+    /// var form = MultipartBody(boundary: "b")
+    /// form.add(name: "q", text: "sable")
+    /// let body = HttpBody.multipart(form)
+    /// let sent = try! await body.text()
+    /// assert(try! await body.replayed()!.text() == sent)
+    /// ```
     public fn replayed() -> HttpBody? {
-        return match source {
-            case .Bytes(let bytes) => HttpBody(source: .Bytes(bytes), length: length, contentType: contentType)
-            default                => none
+        match source {
+            case .Bytes(let bytes)           => return HttpBody(source: .Bytes(bytes), length: length, contentType: contentType)
+            case .File(let file, let offset) => return HttpBody(source: .File(file, offset), length: length, contentType: contentType)
+            case .Stream(let reader) => {
+                guard let parts = (reader as? MultipartStream)?.replayed() else {
+                    return none
+                }
+
+                return HttpBody(source: .Stream(parts), length: length, contentType: contentType)
+            }
+            case .Gone => return none
         }
     }
 
@@ -360,19 +424,32 @@ public final class HttpBody: AsyncReader {
                     }
                 } else if let parts = reader as? MultipartStream {
                     parts.close()
+                    if parts.isReplayable {
+                        // Kept as bytes and files are, giving nothing more.
+                        cut = cut || !isFinished && (length == none || position < length!)
+                        ended()
+                        return
+                    }
                 } else if let inner = reader as? HttpBody {
                     inner.close()
                 }
             }
-            // Its bytes are kept, so that it can still be sent again.
+            // Its bytes, or its file, are kept, so that it can still be
+            // sent again.
             case .Bytes(let bytes) => {
                 cut = cut || position < bytes.count
                 position = bytes.count
                 ended()
                 return
             }
-            case .File(_, _) => { cut = position < (length ?? 0) }
-            case .Gone       => { }
+            case .File(_, _) => {
+                let end = length ?? 0
+                cut = cut || position < end
+                position = end
+                ended()
+                return
+            }
+            case .Gone => { }
         }
 
         if case .Stream(_) = source {

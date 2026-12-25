@@ -535,3 +535,250 @@ fn parent() async -> Int {
 fn main() async {
     print(await parent())
 }
+//=== a-yield-in-an-actors-method-lets-in-a-call-that-waits-for-the-actor
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Concurrency
+// #2046: the call that waits is in no run queue. The turns are bounded by
+// far more than it takes to come to the actor.
+actor Gate {
+    var open: Bool = false
+
+    fn wait(_ inside: Atomic<Bool>) async -> Bool {
+        inside.store(true)
+        var turns = 0
+        while !open && turns < 50_000_000 {
+            await Task.yield()
+            turns += 1
+        }
+        return open
+    }
+
+    fn unlock() {
+        open = true
+    }
+}
+@main
+fn main() async {
+    var opened = 0
+    for _ in 0..<20 {
+        let gate = Gate()
+        let inside = Atomic(false)
+        let waiter = Task.spawn { await gate.wait(inside) }
+        while !inside.load() {
+            await Task.yield()
+        }
+        await gate.unlock()
+        if !(await waiter.value) {
+            break
+        }
+        opened += 1
+    }
+    print("opened \(opened)")
+}
+//=== a-task-that-waits-for-its-group-raises-the-groups-children-1
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=1
+module Test
+import Sable.Concurrency
+import Sable.Time
+
+fn sequence(_ log: Mutex<String[]>) -> String {
+    return log.withLock { list in
+        let all = list.joined(separator: " ")
+        list.removeAll()
+        return all
+    }
+}
+
+fn mediums(_ log: Mutex<String[]>) -> Task<Void>[] {
+    return (0..<3).map { _ in Task.detached { log.withLock { $0.append("medium") } } }
+}
+
+@main
+fn main() async {
+    let log = Mutex<String[]>([])
+
+    // A child given a lower priority, waited for as the group's next.
+    var high = Task.detached(priority: .high) {
+        await withTaskGroup(of: Int.self) { group in
+            group.spawn(priority: .background) { log.withLock { $0.append("child") }; return 1 }
+            _ = await group.next()
+            // One added after the wait goes on as those before it do.
+            group.spawn(priority: .background) { log.withLock { $0.append("second") }; return 2 }
+            await Task.yield()
+            log.withLock { $0.append("body") }
+        }
+        log.withLock { $0.append("high") }
+    }
+    var others = mediums(log)
+    await high.value
+    for other in others { await other.value }
+    print("next: \(sequence(log))")
+
+    // Waited for as the group's scope ends, with what the child waits for.
+    high = Task.detached(priority: .high) {
+        await withTaskGroup(of: Int.self) { group in
+            group.spawn(priority: .background) {
+                await Task.spawn { log.withLock { $0.append("grandchild") } }.value
+                log.withLock { $0.append("child") }
+                return 1
+            }
+        }
+        log.withLock { $0.append("high") }
+    }
+    others = mediums(log)
+    await high.value
+    for other in others { await other.value }
+    print("end: \(sequence(log))")
+
+    // A task raised as it is awaited, which then gives its children the
+    // priority it was given itself.
+    let raised = Task.detached(priority: .background) {
+        log.withLock { $0.append("raised") }
+        await withTaskGroup(of: Int.self) { group in
+            group.spawn { log.withLock { $0.append("child") }; return 1 }
+        }
+        _ = try? await withTimeout(Duration.seconds(3600)) { log.withLock { $0.append("limited") } }
+    }
+    high = Task.detached(priority: .high) {
+        await raised.value
+        log.withLock { $0.append("high") }
+    }
+    others = mediums(log)
+    await high.value
+    for other in others { await other.value }
+    print("raised: \(sequence(log))")
+}
+//=== a-task-that-waits-for-its-group-raises-the-groups-children-2
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=0
+module Test
+import Sable.Concurrency
+import Sable.Time
+
+fn sequence(_ log: Mutex<String[]>) -> String {
+    return log.withLock { list in
+        let all = list.joined(separator: " ")
+        list.removeAll()
+        return all
+    }
+}
+
+fn mediums(_ log: Mutex<String[]>) -> Task<Void>[] {
+    return (0..<3).map { _ in Task.detached { log.withLock { $0.append("medium") } } }
+}
+
+@main
+fn main() async {
+    let log = Mutex<String[]>([])
+
+    // A child given a lower priority, waited for as the group's next.
+    var high = Task.detached(priority: .high) {
+        await withTaskGroup(of: Int.self) { group in
+            group.spawn(priority: .background) { log.withLock { $0.append("child") }; return 1 }
+            _ = await group.next()
+            // One added after the wait goes on as those before it do.
+            group.spawn(priority: .background) { log.withLock { $0.append("second") }; return 2 }
+            await Task.yield()
+            log.withLock { $0.append("body") }
+        }
+        log.withLock { $0.append("high") }
+    }
+    var others = mediums(log)
+    await high.value
+    for other in others { await other.value }
+    print("next: \(sequence(log))")
+
+    // Waited for as the group's scope ends, with what the child waits for.
+    high = Task.detached(priority: .high) {
+        await withTaskGroup(of: Int.self) { group in
+            group.spawn(priority: .background) {
+                await Task.spawn { log.withLock { $0.append("grandchild") } }.value
+                log.withLock { $0.append("child") }
+                return 1
+            }
+        }
+        log.withLock { $0.append("high") }
+    }
+    others = mediums(log)
+    await high.value
+    for other in others { await other.value }
+    print("end: \(sequence(log))")
+
+    // A task raised as it is awaited, which then gives its children the
+    // priority it was given itself.
+    let raised = Task.detached(priority: .background) {
+        log.withLock { $0.append("raised") }
+        await withTaskGroup(of: Int.self) { group in
+            group.spawn { log.withLock { $0.append("child") }; return 1 }
+        }
+        _ = try? await withTimeout(Duration.seconds(3600)) { log.withLock { $0.append("limited") } }
+    }
+    high = Task.detached(priority: .high) {
+        await raised.value
+        log.withLock { $0.append("high") }
+    }
+    others = mediums(log)
+    await high.value
+    for other in others { await other.value }
+    print("raised: \(sequence(log))")
+}
+//=== a-task-awaited-is-raised-with-tens-of-thousands-of-children-queued
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=0
+module Test
+import Sable.Concurrency
+// #1992: each child was looked for from the start of the queue, which took
+// minutes for as many as these.
+@main
+fn main() async {
+    let count = 200_000
+    let begun = Channel<Int>()
+    let parent = Task.spawn(priority: .background) {
+        await withTaskGroup(of: Int.self) { group in
+            for i in 0..<count {
+                group.spawn { i }
+            }
+            await begun.send(1)
+            var sum = 0
+            while let each = await group.next() {
+                sum += each
+            }
+            return sum
+        }
+    }
+    _ = await begun.receive()
+    print(await parent.value == count * (count - 1) / 2)
+}
+//=== what-when-any-and-when-each-wait-for-is-raised-to-the-callers-priority
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=0
+module Test
+import Sable.Concurrency
+
+fn sequence(_ log: Mutex<String[]>) -> String {
+    return log.withLock { list in
+        let all = list.joined(separator: " ")
+        list.removeAll()
+        return all
+    }
+}
+
+@main
+fn main() async {
+    let log = Mutex<String[]>([])
+    for each in [false, true] {
+        let low = Task.detached(priority: .low) { log.withLock { $0.append("low") } }
+        let high = Task.detached(priority: .high) {
+            if each {
+                for await _ in whenEach([low]) { }
+            } else {
+                _ = await whenAny([low])
+            }
+            log.withLock { $0.append("high") }
+        }
+        let others = (0..<3).map { _ in Task.detached { log.withLock { $0.append("medium") } } }
+        await high.value
+        for other in others { await other.value }
+        print("\(each ? "whenEach" : "whenAny"): \(sequence(log))")
+    }
+}

@@ -74,8 +74,12 @@ public struct VorbisDecoder {
     // Floor 0's coefficients, coefficientRoom a channel.
     var coefficients: F32[]
 
-    /// A decoder of the stream the three header packets set up.
-    public init(identification: U8[:], comments commentPacket: U8[:], setup: U8[:]) throws(AudioError) {
+    /// A decoder of the stream the three header packets set up. Its
+    /// codebooks' tables may take `maximumCodebookBytes` in all, 16 MiB
+    /// unless given, past which it is `AudioError.Unsupported`: a few bytes
+    /// of a setup header may say millions of entries, where an encoder's
+    /// books have some ten thousand.
+    public init(identification: U8[:], comments commentPacket: U8[:], setup: U8[:], maximumCodebookBytes: Int = 16 << 20) throws(AudioError) {
         var bits = VorbisBits(identification)
         try VorbisDecoder.header(&bits, type: 1)
         let version = bits.read(32)
@@ -129,13 +133,9 @@ public struct VorbisDecoder {
         try VorbisDecoder.header(&set, type: 5)
         var codebooks: VorbisCodebook[] = []
         let bookCount = set.read(8) + 1
-        // What the books' tables may have in all: a few bytes may code
-        // millions of entries in runs of a length, book after book, where
-        // an encoder's have some ten thousand entries and values.
-        var entriesLeft = 1 << 22
-        var valuesLeft = 1 << 24
+        var bytesLeft = maximumCodebookBytes
         for _ in 0..<bookCount {
-            codebooks.append(try VorbisCodebook(&set, entriesLeft: &entriesLeft, valuesLeft: &valuesLeft))
+            codebooks.append(try VorbisCodebook(&set, bytesLeft: &bytesLeft, of: maximumCodebookBytes))
         }
 
         books = codebooks
@@ -529,9 +529,9 @@ struct VorbisCodebook {
     // The VQ vectors, `dimensions` floats an entry; empty without a lookup.
     var values: F32[]
 
-    // The entries and values the stream's books may still have are lowered
-    // by this one's.
-    init(_ bits: inout VorbisBits, entriesLeft: inout Int, valuesLeft: inout Int) throws(AudioError) {
+    // What of 'maximum' the tables of the stream's books may still take is
+    // lowered by this one's, before they are made.
+    init(_ bits: inout VorbisBits, bytesLeft: inout Int, of maximum: Int) throws(AudioError) {
         if bits.read(24) != 0x564342 {
             throw .Corrupt("a Vorbis codebook without its sync pattern")
         }
@@ -542,9 +542,10 @@ struct VorbisCodebook {
             throw .Truncated
         }
 
-        entriesLeft -= entries
-        if entriesLeft < 0 {
-            throw .Unsupported("Vorbis codebooks of more than \(1 << 22) entries")
+        // The table by 10 bits; and an entry's length, codeword and place.
+        bytesLeft -= 1024 * 8 + entries * 17
+        if bytesLeft < 0 {
+            throw .Unsupported("Vorbis codebooks whose tables take more than \(maximum) bytes")
         }
 
         lengths = U8[](repeating: 0, count: entries)
@@ -595,9 +596,9 @@ struct VorbisCodebook {
                 throw .Truncated
             }
 
-            valuesLeft -= entries * dimensions
-            if valuesLeft < 0 {
-                throw .Unsupported("Vorbis codebooks of more than \(1 << 24) values")
+            bytesLeft -= entries * dimensions * 4
+            if bytesLeft < 0 {
+                throw .Unsupported("Vorbis codebooks whose tables take more than \(maximum) bytes")
             }
 
             var multiplicands = Int[](repeating: 0, count: count)

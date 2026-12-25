@@ -7999,10 +7999,17 @@ fn throughAStruct(_ frames: FrameAllocator) {
 
 fn put(in r: Region) -> Pt& => r.alloc(Pt(x: 1))
 
-// What a call was lent stays with the variable that has what it gave.
+// #3551: so does what a call was lent that gives a reference into it.
 fn throughACall(_ frames: FrameAllocator) {
     let p = put(in: frames.beginFrame())
-    print(p.x)
+    print(p.x)  //! S3061 a region that no variable holds
+}
+
+fn put(maybe r: Region?) -> Pt& => r!.alloc(Pt(x: 1))
+
+fn throughACallOfAnOptional(_ frames: FrameAllocator) {
+    let p = put(maybe: frames.beginFrame())
+    print(p.x)  //! S3061
 }
 
 fn right(_ frames: FrameAllocator) {
@@ -8019,10 +8026,15 @@ struct Pt { var x: Int }
 
 fn put(in r: Region, _ x: Int) -> Pt& => r.alloc(Pt(x: x))
 
-// Let go of as the call returns, before the next frame begins.
-fn kept(_ frames: FrameAllocator) {
-    let p = put(in: frames.beginFrame(), 7)
-    print(p.x)
+fn put(maybe r: Region?, _ x: Int) -> Pt& => r!.alloc(Pt(x: x))
+
+// #3551: let go of as the statement is done, before the next frame begins.
+fn lent(_ frames: FrameAllocator) {
+    print(put(in: frames.beginFrame(), 7).x)
+    print(put(maybe: frames.beginFrame(), 8).x)
+    if put(in: frames.beginFrame(), 9).x == 9 { print(put(in: frames.beginFrame(), 10).x) }
+    let x = frames.frameNumber > 0 ? put(in: frames.beginFrame(), 11).x : put(maybe: frames.beginFrame(), 12).x
+    print("\(x) \((0..<2).map { put(in: frames.beginFrame(), $0).x })")
 }
 
 @main
@@ -8030,6 +8042,7 @@ fn main() {
     let frames = FrameAllocator(framesInFlight: 1)
     print(frames.beginFrame().alloc(Pt(x: 1)).x)
     print(put(in: FrameAllocator(framesInFlight: 1).beginFrame(), 2).x)
+    print(FrameAllocator(framesInFlight: 1).beginFrame().alloc(Pt(x: 2)).x)
     for i in 3..<5 {
         let x = frames.beginFrame().alloc(Pt(x: i)).x
         print("\(x) \(frames.frameNumber)")
@@ -8041,8 +8054,8 @@ fn main() {
     print(i)
     if frames.beginFrame().alloc(Pt(x: i)).x == 6 { _ = frames.beginFrame() }
     guard frames.beginFrame().alloc(Pt(x: i)).x == 6 else { return }
-    kept(frames)
-    kept(frames)
+    lent(frames)
+    lent(frames)
     let all = (0..<3).map { frames.beginFrame().alloc(Pt(x: $0)).x }
     print(all)
     match frames.beginFrame().alloc(Pt(x: i)).x {
@@ -8122,3 +8135,31 @@ fn run(_ start: Int) {
 }
 run(1)
 print("end")
+//=== a-region-given-straight-to-a-call-goes-as-its-statement-is-done
+//@ run: run -O0
+//@ agree: interpret
+module Test
+
+struct Pt { var x: Int }
+
+// #3551: held until 'use' ended, so the third frame trapped.
+fn put(in r: Region, _ x: Int) -> Pt& => r.alloc(Pt(x: x))
+
+fn use(_ frames: FrameAllocator) {
+    let first = put(in: frames.beginFrame(), 1).x
+    let second = put(in: frames.beginFrame(), 2).x
+    let third = put(in: frames.beginFrame(), 3).x
+    print("\(first) \(second) \(third)")
+    for i in 4..<7 {
+        print(put(in: frames.beginFrame(), i).x)
+    }
+}
+
+@main
+fn main() {
+    use(FrameAllocator(framesInFlight: 1))
+}
+//=== a-region-given-straight-to-a-call-goes-as-its-statement-is-done-optimised
+//@ source: a-region-given-straight-to-a-call-goes-as-its-statement-is-done
+//@ run: run -O2
+//@ agree:

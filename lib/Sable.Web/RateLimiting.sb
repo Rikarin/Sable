@@ -25,11 +25,17 @@ public alias RequestRateLimiter = PartitionedRateLimiter<RequestContext, String>
 /// ```
 public struct RateLimitPartition {
     /// A partition for each client address: the connection's, or what a
-    /// trusted proxy said it was (`ForwardedHeadersMiddleware`, before).
+    /// trusted proxy said it was (`ForwardedHeadersMiddleware`, before). An
+    /// IPv4 address is one by itself, one mapped to IPv6 too; IPv6 ones are
+    /// one for each network of the prefix length (0 to 128), 64 unless
+    /// told, as a client commonly has a /64 at least and may send each
+    /// request from another address of it. A provider that gives its
+    /// customers a /56 or a /48 gives each 256 or 65536 of those.
     public static fn byClientAddress<C: Clock>(
-        idleTimeout: Duration = Duration.seconds(10), clock: C, _ limiter: @escaping @Sendable (String) -> (any RateLimiter)
+        ipv6PrefixLength: Int = 64, idleTimeout: Duration = Duration.seconds(10), clock: C, _ limiter: @escaping @Sendable (String) -> (any RateLimiter)
     ) -> RequestRateLimiter {
-        return RequestRateLimiter(partition: { context in RateLimitPartition.clientAddress(context) }, limiter: limiter, idleTimeout: idleTimeout, clock: clock)
+        precondition(ipv6PrefixLength >= 0 && ipv6PrefixLength <= 128, "an IPv6 prefix is of 0 to 128 bits")
+        return RequestRateLimiter(partition: { context in RateLimitPartition.clientNetwork(context, ipv6PrefixLength) }, limiter: limiter, idleTimeout: idleTimeout, clock: clock)
     }
 
     /// A partition for each value of the request's field ("X-Api-Key");
@@ -45,7 +51,19 @@ public struct RateLimitPartition {
         return RequestRateLimiter(partition: { _ in "" }, limiter: { _ in limiter() }, clock: clock)
     }
 
-    /// The client's address, without its port; "" if it has none.
+    /// The client's address, or the network of the prefix length that it is
+    /// in if it is an IPv6 one; "" if it has none.
+    static fn clientNetwork(_ context: RequestContext, _ ipv6PrefixLength: Int) -> String {
+        guard let address = context.request.connection.remoteAddress?.ip.canonical, address.isV6 && ipv6PrefixLength < 128 else {
+            return RateLimitPartition.clientAddress(context)
+        }
+
+        return "\(IpNetwork(containing: address, prefixLength: ipv6PrefixLength))"
+    }
+
+    /// The client's address, without its port; "" if it has none. Whole,
+    /// for IPv6 too, where one client has very many: a limit by it alone is
+    /// none (`byClientAddress` goes by the network).
     public static fn clientAddress(_ context: RequestContext) -> String {
         guard let address = context.request.connection.remoteAddress else {
             return ""

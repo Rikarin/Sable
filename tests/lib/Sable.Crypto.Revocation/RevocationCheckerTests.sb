@@ -403,3 +403,204 @@ fn theSystemsTimeIsTheUsual() async throws {
     let checker = RevocationChecker(client: HttpClient(Network()), whenUnknown: .Accept)
     expect(try await checker.verify(leaf, by: CertificateVerifier(roots: TrustStore([root])), purpose: none) == [leaf, root])
 }
+
+/// Another certificate of the authority's name and key, by another.
+fn crossSigned(_ authority: Authority, by other: Authority, _ change: (inout CertificateBuilder) -> () = { _ in }) throws -> Certificate {
+    var builder = CertificateBuilder(subject: authority.certificate.subject, isAuthority: true)
+    builder.notBefore = now.adding(.days(-1))
+    builder.notAfter = now.adding(.days(90))
+    change(&builder)
+    return try builder.issued(to: authority.key.publicKey, by: other.certificate, signingKey: other.key)
+}
+
+// Which certificate of a cross-signed authority leads to a root that is
+// trusted is not known until it is tried.
+@test
+fn everyCertificateOfABundleThatFitsIsTaken() async throws {
+    let (root, other) = (Authority(), Authority("Other"))
+    let middle = Authority("Middle", of: root)
+    let byOther = try crossSigned(middle, by: other)
+    let place = "http://ca.example/middle.p7c"
+    let leaf = middle.issued(issuers: [place])
+    let verifier = CertificateVerifier(roots: TrustStore([root.certificate]))
+    for list in [[middle.certificate, byOther], [byOther, middle.certificate]] {
+        let network = Network()
+        let bundle = try certificatesOnly(list)
+        network.at(place) { _ in bundle }
+        expect(try await checker(network, .Accept).verify(leaf, by: verifier, purpose: none) == [leaf, middle.certificate, root.certificate])
+        expect(network.uris == [place])
+    }
+
+    // Those further up come with it, in any order.
+    let upper = Authority("Upper", of: root)
+    let lower = Authority("Lower", of: upper)
+    let below = lower.issued(issuers: [place])
+    let network = Network()
+    let bundle = try certificatesOnly([upper.certificate, try crossSigned(lower, by: other), lower.certificate])
+    network.at(place) { _ in bundle }
+    expect(try await checker(network, .Accept).verify(below, by: verifier, purpose: none) == [below, lower.certificate, upper.certificate, root.certificate])
+    expect(network.uris == [place])
+}
+
+// A bundle is no more to be believed for having more in it.
+@test
+fn aBundleOfOthersLeadsNowhere() async throws {
+    let (root, other) = (Authority(), Authority("Other"))
+    let middle = Authority("Middle", of: other)
+    let place = "http://ca.example/middle.p7c"
+    let leaf = middle.issued(issuers: [place])
+    let verifier = CertificateVerifier(roots: TrustStore([root.certificate]))
+    // One of the name that the root did issue, of another key; the root's
+    // own name on another key; and the stranger's root.
+    let namesake = Authority("Middle", of: root)
+    let bundle = try certificatesOnly([namesake.certificate, Authority("Root").certificate, middle.certificate, other.certificate])
+    let network = Network()
+    network.at(place) { _ in bundle }
+    expect(await verifying(checker(network, .Accept), leaf, verifier) == .UnknownIssuer(issuer: "CN=Middle"))
+    expect(network.uris == [place])
+
+    // The authority that is no longer good is not taken for the one that is
+    // not trusted.
+    let expired = try crossSigned(middle, by: root) { $0.notAfter = now.adding(.hours(-1)) }
+    let old = try certificatesOnly([middle.certificate, expired])
+    network.at(place) { _ in old }
+    expect(await verifying(checker(network, .Accept), leaf, verifier) == .Expired(subject: "CN=Middle"))
+}
+
+@test
+fn aBundleAddsNoMoreThanItsLimit() async throws {
+    let (root, other) = (Authority(), Authority("Other"))
+    let middle = Authority("Middle", of: root)
+    let place = "http://ca.example/middle.p7c"
+    let leaf = middle.issued(issuers: [place])
+    let verifier = CertificateVerifier(roots: TrustStore([root.certificate]))
+    var many: Certificate[] = []
+    for _ in 0..<16 {
+        many.append(try crossSigned(middle, by: other))
+    }
+
+    many.append(middle.certificate)
+
+    let network = Network()
+    let within = try certificatesOnly(many[1..<17])
+    network.at(place) { _ in within }
+    expect(await verifying(checker(network, .Accept), leaf, verifier) == none)
+    let beyond = try certificatesOnly(many)
+    network.at(place) { _ in beyond }
+    expect(await verifying(checker(network, .Accept), leaf, verifier) == .UnknownIssuer(issuer: "CN=Middle"))
+}
+
+/// What the authority says of the certificate, before anybody asks.
+fn stapled(_ authority: Authority, _ certificate: Certificate, issuer: Authority, _ status: OcspStatus = .Good, from: UtcDateTime = now) throws -> OcspResponse {
+    let request = try OcspRequest(for: certificate, issuer: issuer.certificate)
+    return try .parse(der: authority.answer(request.der, status, from: from, hasNonce: false))
+}
+
+@test
+fn nobodyIsAskedOfWhatIsAnsweredAlready() async throws {
+    let (root, network) = (Authority(), Network())
+    let leaf = root.issued(ocsp: [responder], lists: [listed])
+    let path = [leaf, root.certificate]
+    var verifier = CertificateVerifier(roots: TrustStore([root.certificate]))
+    verifier.ocspResponses = [try stapled(root, leaf, issuer: root)]
+    expect(try await checker(network).verify(leaf, by: verifier, purpose: none) == path)
+    verifier.ocspResponses = []
+    verifier.revocationLists = [try .parse(der: root.list())]
+    expect(try await checker(network).verify(leaf, by: verifier, purpose: none) == path)
+    expect(network.uris.isEmpty)
+
+    // A check alone is given them, and says where each is from.
+    let found = try await checker(network).check(path, ocspResponses: [try stapled(root, leaf, issuer: root)])
+    if case .Ocsp(_, let from) = found[0] {
+        expect(from == none)
+    } else {
+        expect(false, "a response")
+    }
+
+    let listed = try await checker(network).check(path, revocationLists: verifier.revocationLists)
+    if case .List(_, let from) = listed[0] {
+        expect(from == none)
+    } else {
+        expect(false, "a list")
+    }
+
+    expect(network.uris.isEmpty)
+}
+
+// What is given answers for its own certificate, and the others are asked
+// about.
+@test
+fn onlyWhatIsMissingIsAsked() async throws {
+    let (root, network) = (Authority(), Network())
+    let middle = Authority("Middle", of: root) { $0.crlDistributionPoints = [CrlDistributionPoint(uri: listed)] }
+    let leaf = middle.issued(ocsp: [responder])
+    var verifier = CertificateVerifier(roots: TrustStore([root.certificate]))
+    verifier.ocspResponses = [try stapled(middle, leaf, issuer: middle)]
+    expect(await expectThrows(CertificateError.self) { _ = try await checker(network).verify(leaf, by: verifier, intermediates: [middle.certificate], purpose: none) } != none)
+    expect(network.uris == [listed])
+    network.at(listed) { _ in root.list([middle.certificate]) }
+    expect(await expectThrows(CertificateError.self) { _ = try await checker(network, .Accept).verify(leaf, by: verifier, intermediates: [middle.certificate], purpose: none) } == .Revoked(subject: "CN=Middle"))
+    network.at(listed) { _ in root.list() }
+    expect(try await checker(network).verify(leaf, by: verifier, intermediates: [middle.certificate], purpose: none).count == 3)
+    expect(network.uris == [listed, listed, listed])
+}
+
+// What a stranger staples, what is out of date, what is of another
+// certificate and what is of some reasons alone show nothing.
+@test
+fn whatIsGivenIsNotBelievedUnasked() async throws {
+    let (root, impostor, network) = (Authority(), Authority(), Network())
+    let leaf = root.issued(ocsp: [responder])
+    let path = [leaf, root.certificate]
+    let absent = unknown("\(responder): 'http://ocsp.example/' has no address")
+    let old = now.adding(.days(-3))
+    let responses = [
+        try stapled(impostor, leaf, issuer: root), try stapled(root, leaf, issuer: root, from: old), try stapled(root, leaf, issuer: root, from: now.adding(.hours(1))),
+        try stapled(root, leaf, issuer: root, .Unknown), try stapled(root, root.issued(), issuer: root),
+    ]
+    for response in responses {
+        expect(await expectThrows(CertificateError.self) { _ = try await checker(network).check(path, ocspResponses: [response]) } == absent)
+    }
+
+    let partial = root.list { $0.issuingDistributionPoint = IssuingDistributionPoint(names: [], reasons: .KeyCompromise) }
+    for der in [impostor.list(), root.list(from: old), partial] {
+        let list = try CertificateRevocationList.parse(der: der)
+        expect(await expectThrows(CertificateError.self) { _ = try await checker(network).check(path, revocationLists: [list]) } == absent)
+    }
+
+    // The responder is asked instead, and what it says holds.
+    network.at(responder) { root.answer($0, .Revoked(at: now, reason: .KeyCompromise)) }
+    expect(await expectThrows(CertificateError.self) { _ = try await checker(network, .Accept).check(path, ocspResponses: responses) } == .Revoked(subject: "CN=Leaf"))
+    // A stranger's word that it is revoked is none either.
+    network.at(responder) { root.answer($0) }
+    let lie = try stapled(impostor, leaf, issuer: root, .Revoked(at: now, reason: none))
+    expect(try await checker(network).check(path, ocspResponses: [lie])[0].isKnown)
+
+    // The verifier itself refuses what is no good, as it does alone.
+    var verifier = CertificateVerifier(roots: TrustStore([root.certificate]))
+    verifier.ocspResponses = [responses[0]]
+    expect(await verifying(checker(network, .Accept), leaf, verifier) == .Invalid(reason: "the OCSP response is not signed by CN=Root, nor by a responder of its"))
+    verifier.ocspResponses = [responses[1]]
+    expect(await verifying(checker(network, .Accept), leaf, verifier) == .Invalid(reason: "the OCSP answer for CN=Leaf is out of date"))
+}
+
+@test
+fn aRevocationThatIsGivenComesBeforeAll() async throws {
+    let (root, network) = (Authority(), Network())
+    let leaf = root.issued(ocsp: [responder])
+    let path = [leaf, root.certificate]
+    network.at(responder) { root.answer($0) }
+    let good = try stapled(root, leaf, issuer: root)
+    let bad = try stapled(root, leaf, issuer: root, .Revoked(at: now, reason: .KeyCompromise))
+    expect(await expectThrows(CertificateError.self) { _ = try await checker(network, .Accept).check(path, ocspResponses: [good, bad]) } == .Revoked(subject: "CN=Leaf"))
+    let list = try CertificateRevocationList.parse(der: root.list([leaf]) { $0.issuingDistributionPoint = IssuingDistributionPoint(names: [], reasons: .KeyCompromise) })
+    expect(await expectThrows(CertificateError.self) { _ = try await checker(network, .Accept).check(path, ocspResponses: [good], revocationLists: [list]) } == .Revoked(subject: "CN=Leaf"))
+    expect(network.uris.isEmpty)
+
+    // An answer that must have the request's nonce is asked for.
+    let strict = checker(network) { $0.requiresNonce = true }
+    let found = try await strict.check(path, ocspResponses: [good])
+    expect(found[0].isKnown && network.uris == [responder])
+    expect(await expectThrows(CertificateError.self) { _ = try await strict.check(path, ocspResponses: [bad]) } == .Revoked(subject: "CN=Leaf"))
+    expect(network.uris == [responder])
+}

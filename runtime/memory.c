@@ -257,6 +257,8 @@ static Slab *spare_slabs;
 static int64_t spare_count;
 static _Alignas(128) SpinLock spare_slabs_lock;
 
+static bool spare_let_go(void);
+
 // A slab carving from its start, owned by no thread and on no list: its
 // class's lock held.
 __attribute__((noinline)) static Slab *slab_new(void) {
@@ -269,7 +271,9 @@ __attribute__((noinline)) static Slab *slab_new(void) {
 
     spin_unlock(&spare_slabs_lock);
     if (slab == NULL) {
-        slab = map_slab(SLAB_SIZE);
+        do {
+            slab = map_slab(SLAB_SIZE);
+        } while (slab == NULL && spare_let_go());
         if (slab == NULL) {
             sable_trap("out of memory");
         }
@@ -557,10 +561,13 @@ static void cache_flush(SableThread *thread) {
 // program that builds a large array, drops it and builds another — as a
 // loop over batches does — would otherwise have the system map and zero the
 // same memory afresh each time, which costs more than filling it. A
-// collected heap keeps its memory the same way. Its size is what its last
-// owner asked for: the block may be larger, never smaller.
+// collected heap keeps its memory the same way. Its size is the block's own,
+// not what its last owner asked for, which may have been half as much. One
+// past SPARE_MOST goes back to the system: a program that held one array of
+// a gigabyte does not hold the gigabyte after. An array of ten million words
+// grown by appending is within it (128 MiB, and what malloc rounds that to).
 // Not with AddressSanitizer, which would not see it freed.
-enum { LARGE_BUFFER = SABLE_ASAN ? 0x7fffffff : 1 << 20 };
+enum { LARGE_BUFFER = SABLE_ASAN ? 0x7fffffff : 1 << 20, SPARE_MOST = (128 << 20) + (64 << 10) };
 static void *large_spare;
 static int64_t large_spare_size;
 static _Alignas(128) SpinLock large_spare_lock;
@@ -579,7 +586,13 @@ static void *take_spare(int64_t size) {
 }
 
 // A large buffer let go: kept as the spare if it is the larger, freed otherwise.
-static void keep_spare(void *buffer, int64_t size) {
+static void keep_spare(void *buffer) {
+    int64_t size = (int64_t)block_size(buffer);
+    if (size > SPARE_MOST) {
+        free(buffer);
+        return;
+    }
+
     spin_lock(&large_spare_lock);
     void *freed = buffer;
     if (large_spare == NULL || large_spare_size < size) {
@@ -592,11 +605,50 @@ static void keep_spare(void *buffer, int64_t size) {
     free(freed);
 }
 
+// The spare given back, as the system has no memory left; false where there
+// is none, and nothing to try again for.
+__attribute__((noinline, cold)) static bool spare_let_go(void) {
+    spin_lock(&large_spare_lock);
+    void *spare = large_spare;
+    large_spare = NULL;
+    spin_unlock(&large_spare_lock);
+    free(spare);
+    return spare != NULL;
+}
+
+// The same where allocations are looked at: counted, and all zero where
+// objects are tracked, as a walk of the heap may come to an element before
+// it is stored (visit_object).
+__attribute__((noinline, cold)) static void *buffer_alloc_observed(int64_t size, unsigned class) {
+    if (sable_counting) {
+        count_allocated(class != 0 ? small_sizes[class] : size);
+    }
+
+    void *buffer = class != 0 ? small_alloc(current_thread(), class) : size >= LARGE_BUFFER ? take_spare(size) : NULL;
+    if (buffer != NULL) {
+        if (tracking) {
+            memset(buffer, 0, (size_t)size);
+        }
+
+        return buffer;
+    }
+
+    size_t room = size == 0 ? 1 : (size_t)memory_size(size);
+    do {
+        buffer = tracking ? calloc(1, room) : malloc(room);
+    } while (buffer == NULL && spare_let_go());
+    if (buffer == NULL) {
+        no_memory();
+    }
+
+    return buffer;
+}
+
 // An array's elements: 'size' bytes, uninitialised.
 static void *buffer_alloc(int64_t size) {
     unsigned class = buffer_class(size);
-    if (__builtin_expect(sable_counting, 0)) {
-        count_allocated(class != 0 ? small_sizes[class] : size);
+    if (__builtin_expect(observing, 0)) {
+        return buffer_alloc_observed(size, class);
     }
 
     if (class != 0) {
@@ -604,12 +656,11 @@ static void *buffer_alloc(int64_t size) {
     }
 
     void *buffer = size >= LARGE_BUFFER ? take_spare(size) : NULL;
-    if (buffer == NULL) {
+    while (buffer == NULL) {
         buffer = malloc(size == 0 ? 1 : memory_size(size));
-    }
-
-    if (buffer == NULL) {
-        no_memory();
+        if (buffer == NULL && !spare_let_go()) {
+            no_memory();
+        }
     }
 
     return buffer;
@@ -624,7 +675,7 @@ static void buffer_free(void *buffer, int64_t size) {
     if (class != 0) {
         small_release(current_thread(), buffer, class);
     } else if (size >= LARGE_BUFFER) {
-        keep_spare(buffer, size);
+        keep_spare(buffer);
     } else {
         free(buffer);
     }
@@ -648,7 +699,10 @@ static void *buffer_resize(void *buffer, int64_t old, int64_t size) {
 
         // Never of nothing, which is not to have a buffer: an array of
         // elements of no size has one, and has no need of it.
-        void *grown = realloc(buffer, size == 0 ? 1 : memory_size(size));
+        void *grown;
+        do {
+            grown = realloc(buffer, size == 0 ? 1 : memory_size(size));
+        } while (grown == NULL && spare_let_go());
         if (grown == NULL) {
             no_memory();
         }
@@ -669,12 +723,11 @@ static void *buffer_resize(void *buffer, int64_t old, int64_t size) {
     return grown;
 }
 
-static inline void forget_string(const SableObject *object);
-extern const SableMetadata sable_string_metadata;
+static void forget_string(const SableObject *object);
 
 // An object's memory, given back: to its class, or to malloc.
 static inline void object_free(SableThread *thread, SableObject *object) {
-    if (object->type == &sable_string_metadata) {
+    if (__builtin_expect((object->flags & SABLE_WALKED) != 0, 0)) {
         forget_string(object);
     }
 
@@ -687,9 +740,15 @@ static inline void object_free(SableThread *thread, SableObject *object) {
 }
 
 // What is asked of an allocation but the memory: leaks' list, and the bytes
-// (a large object's counted by its maker, who knows its size).
+// (a large object's counted by its maker, who knows its size). A walk of the
+// heap may come to it from now on, before its maker has written its fields:
+// they are empty (a large object's maker has seen to it).
 __attribute__((noinline)) static void observe_born(SableObject *object, unsigned class) {
     if (tracking) {
+        if (class != 0) {
+            memset(object + 1, 0, (size_t)small_sizes[class] - sizeof(SableObject));
+        }
+
         track(object, true);
     }
 
@@ -713,7 +772,10 @@ static inline void *object_begin(SableThread *thread, SableObject *object, const
 
 // From malloc: an object too large for a class.
 __attribute__((noinline)) static void *large_object(const SableMetadata *type, int64_t size, bool zero) {
-    SableObject *object = zero ? calloc(1, memory_size(size)) : malloc(memory_size(size));
+    SableObject *object;
+    do {
+        object = zero || tracking ? calloc(1, memory_size(size)) : malloc(memory_size(size));
+    } while (object == NULL && spare_let_go());
     if (object == NULL) {
         no_memory();
     }
@@ -980,14 +1042,10 @@ __attribute__((always_inline)) static inline void release_freed(SableObject *obj
     uint32_t flags = __atomic_load_n(&object->flags, __ATOMIC_ACQUIRE);
     unsigned class = (flags & SABLE_CLASS_MASK) >> SABLE_CLASS_SHIFT;
     SableThread *thread = this_thread_get();
-    bool plain = flags < SABLE_UNOWNED_ONE && (flags & (SABLE_HAS_SIDE | SABLE_STACK)) == 0 && class != 0;
+    bool plain = flags < SABLE_UNOWNED_ONE && (flags & (SABLE_HAS_SIDE | SABLE_STACK | SABLE_WALKED)) == 0 && class != 0;
     if (__builtin_expect(!plain || thread == NULL || tracking, 0)) {
         release_rest(object);
         return;
-    }
-
-    if (object->type == &sable_string_metadata) {
-        forget_string(object);
     }
 
     thread_count(&thread->gone_objects, 1);
@@ -1010,7 +1068,14 @@ static inline void release_destroyed(SableObject *object) {
 // along each chain, but a subtree past the limit after its siblings.
 // Weak references to an object on the list already read as none, and an
 // unowned one traps, as its count is zero (sable_unowned_load).
-enum { RELEASE_NESTING = 64 };
+//
+// Only what an object's fields hold is put off so. The code of a deinit
+// counts from none again (sable_deinit_begin), with what it puts off
+// destroyed before the release in it that did: a lock's guard it makes and
+// drops is let go of there, however deep the object is. Deinits that let go
+// of one another in their code nest too, and past RELEASE_DEPTH releases in
+// all theirs are put off as the fields' are.
+enum { RELEASE_NESTING = 64, RELEASE_DEPTH = 256 };
 
 __attribute__((noinline, cold)) static void release_defer(SableThread *thread, SableObject *object) {
     if (thread->release_deferred_count == thread->release_deferred_capacity) {
@@ -1028,13 +1093,47 @@ __attribute__((noinline, cold)) static void release_defer(SableThread *thread, S
 }
 
 __attribute__((noinline, cold)) static void release_deferred_destroy(SableThread *thread) {
-    while (thread->release_deferred_count > 0) {
+    // Those from before the deinit that runs wait for the release outside it.
+    while (thread->release_deferred_count > thread->release_base) {
         release_destroyed(thread->release_deferred[--thread->release_deferred_count]);
+    }
+
+    if (thread->release_deferred_count > 0) {
+        return;
     }
 
     free(thread->release_deferred);
     thread->release_deferred = NULL;
     thread->release_deferred_capacity = 0;
+}
+
+// Around the code of a deinit, by what destroys its object: the releases in
+// it nest from none, and leave those put off outside it. What it was is given
+// back at the end: a word of how deep, how deep outside, and how many were
+// put off; negative where nothing changed.
+enum { SCOPE_BITS = 12 };
+_Static_assert(RELEASE_DEPTH + RELEASE_NESTING < 1 << SCOPE_BITS, "a word holds how deep releases nest");
+
+int64_t sable_deinit_begin(void) {
+    SableThread *thread = this_thread_get();
+    if (thread == NULL || thread->release_nesting == 0 || thread->release_outer + thread->release_nesting >= RELEASE_DEPTH) {
+        return -1;
+    }
+
+    int64_t scope = thread->release_base << (2 * SCOPE_BITS) | (int64_t)thread->release_outer << SCOPE_BITS | thread->release_nesting;
+    thread->release_outer += thread->release_nesting;
+    thread->release_nesting = 0;
+    thread->release_base = thread->release_deferred_count;
+    return scope;
+}
+
+void sable_deinit_end(int64_t scope) {
+    if (scope >= 0) {
+        SableThread *thread = this_thread_get();
+        thread->release_nesting = (int32_t)(scope & ((1 << SCOPE_BITS) - 1));
+        thread->release_outer = (int32_t)(scope >> SCOPE_BITS & ((1 << SCOPE_BITS) - 1));
+        thread->release_base = scope >> (2 * SCOPE_BITS);
+    }
 }
 
 // The last strong reference gone: its count is zero, and it is counted.
@@ -1187,6 +1286,7 @@ void *sable_alloc_reusing(void *token, const SableMetadata *type, int64_t size) 
     object->strong = 1;
     object->flags = small_class(size) << SABLE_CLASS_SHIFT;
     if (__builtin_expect(tracking, 0)) {
+        memset(object + 1, 0, (size_t)size - sizeof(SableObject));
         track(object, true);
     }
 
@@ -1218,7 +1318,10 @@ void *sable_raw_alloc(int64_t size, int64_t alignment) {
 #if SABLE_ASAN
     // Nothing after the room, which ASan would take for part of it.
     size_t whole = memory_size(alignment + size);
-    void *start = alloc_aligned((size_t)alignment, whole);
+    void *start;
+    do {
+        start = alloc_aligned((size_t)alignment, whole);
+    } while (start == NULL && spare_let_go());
     if (start == NULL) {
         sable_trap("out of memory");
     }
@@ -1231,7 +1334,10 @@ void *sable_raw_alloc(int64_t size, int64_t alignment) {
     return place;
 #endif
 
-    char *block = malloc(memory_size(size + alignment + (int64_t)sizeof(void *)));
+    char *block;
+    do {
+        block = malloc(memory_size(size + alignment + (int64_t)sizeof(void *)));
+    } while (block == NULL && spare_let_go());
     if (block == NULL) {
         sable_trap("out of memory");
     }

@@ -15,6 +15,11 @@ import Sable.Web.Server
 /// ```
 @derive(Equatable, Debug)
 public struct FormOptions: Sendable {
+    /// The most fields a form of either kind may have: ASP.NET Core's
+    /// `ValueCountLimit`. A body of a few megabytes would else be millions
+    /// of them, and many times its size in memory.
+    public var maxFields: Int = 1024
+
     /// The most parts (fields and files) a multipart body may have.
     public var maxParts: Int = 100
 
@@ -82,8 +87,28 @@ public struct FormData: Sendable {
         return none
     }
 
+    /// Whether the urlencoded text has more fields than so many, as
+    /// `QueryItem.parse` would make them: counted, before any is made.
+    static fn hasMoreFields(_ text: String, than most: Int) -> Bool {
+        var count = 0
+        var isInField = false
+        for byte in text.utf8 {
+            if byte == 0x26 {
+                isInField = false
+            } else if !isInField {
+                isInField = true
+                count += 1
+                if count > most {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
     /// The request's form, read whole within the limits.
-    static fn read(_ request: HttpServerRequest, _ options: FormOptions) async throws(BindingError) -> FormData {
+    static fn read(_ request: HttpServerRequest, _ options: FormOptions) async throws(BindingError) -> ReadForm {
         let type = request.headers["Content-Type"] ?? ""
         let lower = type.asciiLowercased()
         if lower.hasPrefix("application/x-www-form-urlencoded") {
@@ -94,7 +119,11 @@ public struct FormData: Sendable {
                 throw .Body(error.description())
             }
 
-            return FormData(fields: QueryItem.parse(text), files: [])
+            if FormData.hasMoreFields(text, than: options.maxFields) {
+                throw .Body("more than \(options.maxFields) fields")
+            }
+
+            return ReadForm(FormData(fields: QueryItem.parse(text), files: []), length: text.utf8Count)
         }
 
         guard let boundary = MultipartReader.boundary(of: type) else {
@@ -110,6 +139,10 @@ public struct FormData: Sendable {
                     let bytes = try await part.bytes(limit: options.maxFileSize)
                     files.append(FormFile(name: part.name ?? "", fileName: fileName, contentType: part.contentType ?? "application/octet-stream", bytes: bytes))
                 } else {
+                    if fields.count >= options.maxFields {
+                        throw IoError.InvalidData(what: "more than \(options.maxFields) fields")
+                    }
+
                     let bytes = try await part.bytes(limit: options.maxFieldSize)
                     fields.append(QueryItem(part.name ?? "", .fromUtf8Lossy(bytes)))
                 }
@@ -118,7 +151,60 @@ public struct FormData: Sendable {
             throw .Body(error.description())
         }
 
-        return FormData(fields: fields, files: files)
+        return ReadForm(FormData(fields: fields, files: files), longestHead: reader.longestHead)
+    }
+}
+
+/// A form as it was read, and what of it its fields and files do not say:
+/// what other limits than those it was read within are held to.
+final class ReadForm {
+    let form: FormData
+
+    /// How long the text was of a urlencoded one; none of a multipart one.
+    let length: Int?
+
+    /// The bytes of the longest of its parts' header fields.
+    let longestHead: Int
+
+    init(_ form: FormData, length: Int? = none, longestHead: Int = 0) {
+        self.form = form
+        self.length = length
+        self.longestHead = longestHead
+    }
+
+    /// Throws what reading the request's form within the options would
+    /// have, where it is past one of them.
+    fn check(_ request: HttpServerRequest, _ options: FormOptions) throws(BindingError) {
+        if let count = length {
+            if count > options.maxFieldSize {
+                // Answered as a body past its limit is.
+                request.body.isPastLimit = true
+                throw .Body(HttpError.ContentTooLarge(options.maxFieldSize).description())
+            }
+
+            if form.fields.count > options.maxFields {
+                throw .Body("more than \(options.maxFields) fields")
+            }
+
+            return
+        }
+
+        var why: String? = none
+        if form.fields.count + form.files.count > options.maxParts {
+            why = "more than \(options.maxParts) parts"
+        } else if form.fields.count > options.maxFields {
+            why = "more than \(options.maxFields) fields"
+        } else if longestHead > options.maxPartHeadSize {
+            why = "a part's header fields are longer than \(options.maxPartHeadSize) bytes"
+        } else if form.fields.contains(where: { $0.value.utf8Count > options.maxFieldSize }) {
+            why = "a part longer than \(options.maxFieldSize) bytes"
+        } else if form.files.contains(where: { $0.bytes.count > options.maxFileSize }) {
+            why = "a part longer than \(options.maxFileSize) bytes"
+        }
+
+        if let what = why {
+            throw .Body(IoError.InvalidData(what: what).description())
+        }
     }
 }
 
@@ -214,6 +300,9 @@ public final class MultipartReader {
     var ended: Bool = false
     var finished: Bool = false
     var parts: Int = 0
+
+    /// The bytes of the longest of the parts' header fields so far.
+    var longestHead: Int = 0
 
     /// Whether a part's bytes are being read.
     var inPart: Bool = false
@@ -376,6 +465,14 @@ public final class MultipartReader {
             var i = start
             while i + 3 < buffer.count {
                 if buffer[i] == 13 && buffer[i + 1] == 10 && buffer[i + 2] == 13 && buffer[i + 3] == 10 {
+                    if i - start > options.maxPartHeadSize {
+                        throw .InvalidData(what: "a part's header fields are longer than \(options.maxPartHeadSize) bytes")
+                    }
+
+                    if i - start > longestHead {
+                        longestHead = i - start
+                    }
+
                     let head = String.fromUtf8Lossy(buffer[start..<i])
                     start = i + 4
                     return try MultipartReader.fields(head)

@@ -31,42 +31,39 @@ static bool watchdog_told;
 static SableTask *watchdog_task; // whose limit it is
 static bool watchdog_cancelling;
 
-// Each task that is suspended, by the calls it is in. The program runs on
-// meanwhile, as it does for a trap's backtrace.
+// A task by the calls it is in as it waits, or, one that has begun and does
+// not wait, that it is running: the threads above show where. Whether there
+// was anything to say.
+static bool print_task(SableTask *task, int number) {
+    AsyncCall calls[ASYNC_DEPTH];
+    int count = task_calls(task, calls);
+    if (count < 0) {
+        count = __atomic_load_n(&task->frames.top, __ATOMIC_ACQUIRE) == task->first_frames ? 0 : count;
+    }
+
+    if (count == 0 || number > WATCHDOG_TASKS) {
+        return count != 0;
+    }
+
+    fprintf(stderr, count < 0 ? "task %d: running\n" : "task %d:\n", number);
+    print_async_calls(calls, count, 0, false);
+    return true;
+}
+
+// The tasks not done. The program runs on meanwhile, as it does for a trap's
+// backtrace, and no lock keeps it: standard error may be slow.
 static void print_waiting_tasks(void) {
-    int shown = 0;
     // The program's own is in no list.
-    void *own[ASYNC_DEPTH];
-    int calls = slab_frames(&main_task.frames, main_task.first_frames, own, ASYNC_DEPTH);
-    if (calls > 0) {
-        fprintf(stderr, "task %d:\n", ++shown);
-        print_async_calls(own, calls, 0, false);
-    }
-
-    for (int i = 0; i < ALIVE_LISTS && shown <= WATCHDOG_TASKS; i++) {
-        AliveList *list = &alive_lists[i];
-        spin_lock(&list->lock);
-        for (SableTask *task = list->head; task != NULL && shown <= WATCHDOG_TASKS; task = task->next_alive) {
-            void *frames[ASYNC_DEPTH];
-            if (__atomic_load_n(&task->done, __ATOMIC_ACQUIRE)) {
-                continue;
-            }
-
-            int count = slab_frames(&task->frames, task->first_frames, frames, ASYNC_DEPTH);
-            if (count == 0) {
-                continue;
-            }
-
-            if (++shown > WATCHDOG_TASKS) {
-                fprintf(stderr, "more tasks are not shown\n");
-            } else {
-                fprintf(stderr, "task %d:\n", shown);
-                print_async_calls(frames, count, 0, false);
-            }
+    int shown = print_task(&main_task, 1) ? 1 : 0;
+    int64_t count = 0;
+    SableTask **kept = tasks_keep(&count);
+    for (int64_t i = 0; i < count && shown <= WATCHDOG_TASKS; i++) {
+        if (!__atomic_load_n(&kept[i]->done, __ATOMIC_ACQUIRE) && print_task(kept[i], shown + 1) && ++shown > WATCHDOG_TASKS) {
+            fprintf(stderr, "more tasks are not shown\n");
         }
-
-        spin_unlock(&list->lock);
     }
+
+    tasks_let_go(kept, count);
 }
 
 // A thread's frames, the innermost first, if it is in the program's code: the

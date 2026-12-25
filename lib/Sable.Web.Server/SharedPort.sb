@@ -1,0 +1,63 @@
+module Sable.Web.Server
+
+import Sable.IO
+
+// A port that TCP and UDP both have, the system asked for any: one free for
+// TCP may be another socket's for UDP, or one the system keeps. Windows gives
+// ports one after the other, and keeps ranges of a hundred that differ for the
+// two (Hyper-V, WSL and Docker make many), so the ports it gives may fall in a
+// range of the other's for a long time. A few tries take a port the system
+// gives to one and ask the other for it, in turn; those after take one at
+// random, which leaves any range at once.
+struct SharedPort {
+    // How many tries take a port the system gives, and how many there are.
+    static const given = 4
+    static const attempts = 32
+
+    // The two bound to one port. Each is bound to a port, or to any for 0, and
+    // given with the port it has; the first is closed where the second cannot
+    // be bound. What TCP throws for any port at all is thrown at once.
+    static fn bind<Tcp, Udp, G: RandomNumberGenerator>(
+        tcp: (Int) throws(IoError) -> (listener: Tcp, port: Int),
+        udp: (Int) throws(IoError) -> (listener: Udp, port: Int),
+        closeTcp: (Tcp) -> (),
+        closeUdp: (Udp) -> (),
+        using generator: inout G
+    ) throws(IoError) -> (tcp: Tcp, udp: Udp) {
+        var attempt = 0
+        while true {
+            attempt += 1
+            let isGiven = attempt <= SharedPort.given
+            if isGiven && attempt % 2 == 0 {
+                guard let first = try? udp(0) else {
+                    continue
+                }
+
+                if let second = try? tcp(first.port) {
+                    return (second.listener, first.listener)
+                }
+
+                closeUdp(first.listener)
+                continue
+            }
+
+            // IANA's dynamic ports, which are Windows' too.
+            let port = isGiven ? 0 : .random(in: 49152...65535, using: &generator)
+            do {
+                let first = try tcp(port)
+                do {
+                    return (first.listener, (try udp(first.port)).listener)
+                } catch {
+                    closeTcp(first.listener)
+                    if attempt == SharedPort.attempts {
+                        throw error
+                    }
+                }
+            } catch {
+                if isGiven || attempt == SharedPort.attempts {
+                    throw error
+                }
+            }
+        }
+    }
+}

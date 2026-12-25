@@ -8,7 +8,9 @@ module TelemetryTests
 // listened to as well.
 
 import Sable.Concurrency
+import Sable.DependencyInjection
 import Sable.Diagnostics
+import Sable.IO
 import Sable.Net
 import Sable.Net.Grpc
 import Sable.Net.Http
@@ -206,4 +208,43 @@ fn metadataInSeveralLinesIsReadAsOne() async throws {
     _ = await app.handle(HttpServerRequest(.post, "/traced.Five/Unary", headers: headers, body: body))
     listening.cancel()
     expect(heard.withLock { $0 } == "a b|x=1, y=2")
+}
+
+// An error that is no status is the server's to read, not the client's
+// (#3878): logged with the call's trace, and noted by its span.
+@test(arguments: [(false, false), (false, true), (true, false), (true, true)])
+fn anErrorAMethodThrowsIsLoggedAndNotTold(_ detailed: Bool, _ streams: Bool) async throws {
+    let path = "failing.One/\(detailed ? "Detailed" : "Plain")\(streams ? "Stream" : "")"
+    let error = IoError.InvalidData(what: "C:/app/secrets/db-password.txt")
+    let method: GrpcMethod = streams
+        ? .serverStreaming("/" + path, { (request: GrpcHealthCheckRequest, responses: GrpcResponseWriter<GrpcHealthCheckResponse>, context: GrpcContext) throws in
+            throw error
+        })
+        : .unary("/" + path, { (request: GrpcHealthCheckRequest, context: GrpcContext) throws -> GrpcHealthCheckResponse in
+            throw error
+        })
+
+    let sink = InMemoryLogSink()
+    var services = ServiceCollection()
+    services.addSingleton(LoggerFactory.self, value: LoggerFactory(sinks: [sink]))
+    let app = WebApplication(services: try services.build())
+    var options = GrpcServiceOptions()
+    options.detailedErrors = detailed
+    app.mapGrpcService(Methods(methods: [method]), options: options)
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let headers = HttpHeaders([HttpField("content-type", "application/grpc"), HttpField("te", "trailers")])
+    let body = HttpBody(bytes: GrpcFrame.encode(GrpcHealthCheckRequest().serializedBytes()))
+    let response = await app.handle(HttpServerRequest(.post, "/" + path, headers: headers, body: body))
+    listening.cancel()
+    let told = GrpcStatus(.unknown, detailed ? error.description() : "the method failed").fields()
+    expect(response.headers["grpc-status"] == "2" && response.headers["grpc-message"] == told["grpc-message"])
+    expect(detailed || !response.headers.contains { $0.value.contains("secrets") })
+    let spans = named(exporter.spans, "Sable.Web.Grpc", path)
+    require(spans.count == 1 && sink.records.count == 1)
+    let record = sink.records[0]
+    expect(record.name == "Sable.Web.Grpc" && record.level == .Error)
+    expect(record.field("method") == "/" + path && record.field("error") == error.description())
+    expect(record.fields.contains { $0.value == spans[0].context.traceId.hex })
+    expect(spans[0].events.contains { $0.name == "exception" })
 }

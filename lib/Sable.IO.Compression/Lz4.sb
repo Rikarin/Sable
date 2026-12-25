@@ -34,7 +34,8 @@ public struct Lz4 {
         }
 
         var output = ByteBuffer()
-        // As much room as a first frame says it holds, where that is allowed.
+        // As much room as a first frame says it holds, where that is allowed
+        // and can be so.
         if source.count >= 14 && source[0] == 0x04 && source[1] == 0x22 && source[2] == 0x4D && source[3] == 0x18 && (source[4] & 8) != 0
             && source[11] == 0 && source[12] == 0 && source[13] == 0 {
             var said = 0
@@ -44,7 +45,7 @@ public struct Lz4 {
                 i -= 1
             }
 
-            if said > 0 && said <= limits.maximumLength && said <= 1 << 30 {
+            if said > 0 && Lz4.isCredible(said, source.count, limits) {
                 output.reserveCapacity(said)
             }
         }
@@ -52,6 +53,13 @@ public struct Lz4 {
         var decoder = Lz4Decoder(limits: limits, dictionary: dictionary)
         _ = try decompressWhole(&decoder, source, into: &output)
         return output.takeBytes()
+    }
+
+    /// Whether so many bytes may be what so many decompress to, and room is
+    /// to be made for them at once: a frame may lie, but a byte of a block
+    /// makes no more than 255.
+    static fn isCredible(_ said: Int, _ count: Int, _ limits: DecompressionLimits) -> Bool {
+        return said <= 1 << 30 && said <= 255 * count && limits.allows(written: said, read: count)
     }
 
     /// One frame, the whole of the bytes, that says how long it is, decoded
@@ -70,25 +78,30 @@ public struct Lz4 {
         }
 
         let size = Int(source.readU64(at: 6, endian: .Little) & 0x7FFF_FFFF_FFFF_FFFF)
-        if size > 1 << 30 || !limits.allows(written: size, read: source.count) {
+        if !Lz4.isCredible(size, source.count, limits) {
             return none
         }
 
-        var output = ByteBuffer()
+        // The room is not cleared: every byte of it is written where the
+        // frame is right, and none of it seen where it is not.
+        var bytes: U8[] = []
         var isRight = false
-        output.write(reserving: size + 32) { (bytes: inout U8[], start: Int) in
-            bytes.withMutablePointer { target in
-                source.withPointer { from in
-                    unsafe {
-                        isRight = Lz4.decodeFrame(from.address, source.count, into: target.address &+ start, size, code)
-                    }
+        bytes.reserveCapacity(size + 32)
+        bytes.append(holes: size + 32)
+        bytes.withMutablePointer { target in
+            source.withPointer { from in
+                unsafe {
+                    isRight = Lz4.decodeFrame(from.address, source.count, into: target.address, size, code)
                 }
             }
-
-            return isRight ? size : 0
         }
 
-        return isRight ? output.takeBytes() : none
+        if !isRight {
+            return none
+        }
+
+        bytes.removeLast(32)
+        return bytes
     }
 
     /// The frame at an address, of so many bytes, decoded to 'size' bytes at

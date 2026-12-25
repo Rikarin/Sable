@@ -4,6 +4,7 @@ module AsyncMutexTests
 
 import Sable.Concurrency
 import Sable.Testing
+import Sable.Time
 
 @test
 fn anAsyncMutexIsHeldAcrossSuspensions() async {
@@ -14,7 +15,7 @@ fn anAsyncMutexIsHeldAcrossSuspensions() async {
         var task = 0
         while task < 20 {
             group.spawn {
-                return await gate.withLock {
+                return try! await gate.withLock {
                     if inside.add(1) != 0 {
                         overlapped.store(true)
                     }
@@ -41,4 +42,36 @@ fn anAsyncMutexIsHeldAcrossSuspensions() async {
     expect(gate.tryLock())
     expect(!(gate.tryLock()))
     gate.unlock()
+}
+
+@test
+fn aTimeoutEndsTheWaitForALock() async {
+    let gate = AsyncMutex()
+    expect(gate.tryLock())
+    do {
+        try await withTimeout(.milliseconds(1)) { try await gate.lock() }
+        fail("the lock was taken twice")
+    } catch {
+        expect(error is TimeoutError)
+    }
+
+    expect(!(try! await gate.lock(within: .milliseconds(1))))
+    expect(gate.isLocked)
+    gate.unlock()
+    expect(!gate.isLocked)
+    expect(try! await gate.lock(within: .seconds(3600)))
+}
+
+@test
+fn aCancelledWithLockDoesNotRunItsClosure() async {
+    let gate = AsyncMutex()
+    let ran = Atomic(false)
+    expect(gate.tryLock())
+    let waiting = Task.spawn { (try? await gate.withLock { ran.store(true) }) != none }
+    await Task.settle()
+    waiting.cancel()
+    expect(!(await waiting.value))
+    expect(gate.isLocked)
+    gate.unlock()
+    expect(!gate.isLocked && !ran.load())
 }

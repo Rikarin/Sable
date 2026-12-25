@@ -83,6 +83,15 @@ public final class UserManager: Sendable {
     /// and `DuplicateEmail` say who has an account, once the password is
     /// hashed as for any other: a site that must not say so tells the
     /// address's owner by a message to it, and the page what it tells anyone.
+    /// A name that is another user's address, or an address that is
+    /// another's name, is taken as well: that user signs in by it. A user's
+    /// name may be their own address.
+    ///
+    /// An address is a mailbox alone, as a message's `To:` has it: one '@'
+    /// between two parts, no control character or white space, and none of
+    /// `< > ( ) , ; \` or a quotation mark but in a quoted local part
+    /// (`"a,b"@example.com`), nor a colon before the '@'. `InvalidEmail` for
+    /// another, which could add a header or a recipient to the message.
     ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
@@ -102,14 +111,22 @@ public final class UserManager: Sendable {
             user.passwordHash = hasher.hash(password: password)
         }
 
+        try await checkNames(user)
         try await store.create(user)
         return user
     }
 
     /// The user, its name and address checked, saved over what the store
-    /// has: its claims, roles or phone number changed, say. Throws
-    /// `ConcurrencyFailure` if the store's copy has changed since this one
-    /// was read.
+    /// has: its claims or roles changed, say. Throws `ConcurrencyFailure` if
+    /// the store's copy has changed since this one was read.
+    ///
+    /// An address or phone number that is not the stored user's is saved as
+    /// not confirmed, whatever the copy says: nobody has shown it is
+    /// theirs, as they do by `changeEmail` and `changePhoneNumber`. An
+    /// administrator who knows that it is confirms it by another update.
+    /// Either gives a new security stamp, as do another password hash,
+    /// authenticator key, second factor on or off, and passkey added or
+    /// taken away: tokens sent to the old address are no longer good.
     ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
@@ -117,10 +134,44 @@ public final class UserManager: Sendable {
     /// ada.roles.append("admin")
     /// ada = try! await users.update(ada)
     /// assert(try! await users.findByName("ada")!.isInRole("admin"))
+    ///
+    /// ada.email = "ada@example.com"
+    /// ada.emailConfirmed = true
+    /// ada = try! await users.update(ada)
+    /// assert(!ada.emailConfirmed)
+    /// ada.emailConfirmed = true
+    /// ada = try! await users.update(ada)
+    /// assert(ada.emailConfirmed)
     /// ```
     public fn update(_ user: User) async throws(IdentityError) -> User {
         try validate(user)
-        return try await save(user)
+        // What is new in it is known by the copy it was made from.
+        guard let stored = try await store.findById(user.id) else {
+            throw .ConcurrencyFailure
+        }
+
+        if stored.concurrencyStamp != user.concurrencyStamp {
+            throw .ConcurrencyFailure
+        }
+
+        if namesChanged(user, since: stored) {
+            try await checkNames(user)
+        }
+
+        var changed = user
+        if user.email != stored.email {
+            changed.emailConfirmed = false
+        }
+
+        if user.phoneNumber != stored.phoneNumber {
+            changed.phoneNumberConfirmed = false
+        }
+
+        if credentialsChanged(user, since: stored) {
+            changed.securityStamp = newStamp()
+        }
+
+        return try await save(changed)
     }
 
     /// Takes the user out of the store.
@@ -138,7 +189,9 @@ public final class UserManager: Sendable {
         return try await store.findByName(normalizedName(userName))
     }
 
-    /// The user of the address, in any case.
+    /// The user of the address, in any case. A message to them goes to the
+    /// `email` of the user found, never to the address looked for: that is
+    /// what whoever asks typed.
     public fn findByEmail(_ email: String) async throws(IdentityError) -> User? {
         return try await store.findByEmail(normalizedName(email))
     }
@@ -187,7 +240,9 @@ public final class UserManager: Sendable {
         return try await save(changed)
     }
 
-    /// A token the user resets their password with: sent to their address.
+    /// A token the user resets their password with: sent to their address,
+    /// `user.email`, never to the one typed into a page, though the user was
+    /// found by it.
     /// A page that asks for an address and sends one says the same whether
     /// or not there is such a user, or it says who has an account.
     public fn passwordResetToken(for user: User) -> String {
@@ -216,7 +271,8 @@ public final class UserManager: Sendable {
 
     // ---- Addresses -----------------------------------------------------------------
 
-    /// A token the user confirms their address with: sent to it.
+    /// A token the user confirms their address with: sent to it, to
+    /// `user.email`.
     public fn emailConfirmationToken(for user: User) -> String {
         return token(for: user, purpose: "EmailConfirmation:" + (user.normalizedEmail ?? ""))
     }
@@ -241,8 +297,13 @@ public final class UserManager: Sendable {
     }
 
     /// A token the user changes their address to the new one with: sent
-    /// to the new one.
-    public fn changeEmailToken(for user: User, to email: String) -> String {
+    /// to the new one. Throws `InvalidEmail` for one that is no address, to
+    /// which nothing must be sent.
+    public fn changeEmailToken(for user: User, to email: String) throws(IdentityError) -> String {
+        if !isAddress(email) {
+            throw .InvalidEmail(email: email)
+        }
+
         return token(for: user, purpose: "ChangeEmail:" + normalizedName(email))
     }
 
@@ -252,7 +313,7 @@ public final class UserManager: Sendable {
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
     /// let ada = try! await users.create(userName: "ada", email: "ada@example.com")
-    /// let token = users.changeEmailToken(for: ada, to: "ada@example.org")
+    /// let token = try! users.changeEmailToken(for: ada, to: "ada@example.org")
     /// let moved = try! await users.changeEmail(ada, to: "ada@example.org", token: token)
     /// assert(moved.email == "ada@example.org" && moved.emailConfirmed)
     /// ```
@@ -266,6 +327,10 @@ public final class UserManager: Sendable {
         changed.emailConfirmed = true
         changed.securityStamp = newStamp()
         try validate(changed)
+        if namesChanged(changed, since: user) {
+            try await checkNames(changed)
+        }
+
         return try await save(changed)
     }
 
@@ -427,20 +492,37 @@ public final class UserManager: Sendable {
     }
 
     /// The user, one more failure to sign in counted: locked out at the
-    /// options' most, and the count begun again.
+    /// options' most, and the count begun again. One locked out already is
+    /// as they are. Counted on what the store has: where that is newer than
+    /// the copy given, of failures at the same time, say, the user is read
+    /// again and counted on, so that none of them is lost.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let ada = try! await users.create(userName: "ada")
+    /// _ = try! await users.accessFailed(ada)
+    /// // Of the same copy, no longer the store's.
+    /// assert(try! await users.accessFailed(ada).accessFailedCount == 2)
+    /// ```
     public fn accessFailed(_ user: User) async throws(IdentityError) -> User {
-        if !user.lockoutEnabled {
-            return user
+        var settled = user
+        let counted = try await saving(user) { current in
+            if !current.lockoutEnabled || isLockedOut(current) {
+                settled = current
+                return none
+            }
+
+            var changed = current
+            changed.accessFailedCount += 1
+            if changed.accessFailedCount >= options.lockout.maximumFailedAttempts {
+                changed.lockoutEnd = now.adding(options.lockout.duration)
+                changed.accessFailedCount = 0
+            }
+
+            return changed
         }
 
-        var changed = user
-        changed.accessFailedCount += 1
-        if changed.accessFailedCount >= options.lockout.maximumFailedAttempts {
-            changed.lockoutEnd = now.adding(options.lockout.duration)
-            changed.accessFailedCount = 0
-        }
-
-        return try await save(changed)
+        return counted ?? settled
     }
 
     /// The user with no failures counted.
@@ -472,6 +554,10 @@ public final class UserManager: Sendable {
     /// hasher's, until it is made again). `LockedOut` does say so: a page
     /// that must not shows for it what it shows for `Failed`.
     ///
+    /// Of many sign-ins at once each failure counts, and once they have
+    /// locked the user out, or used up the client's tries, the right
+    /// password among them is answered as a wrong one is.
+    ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000), options: IdentityOptions(lockout: .after(2, for: .minutes(5))))
     /// _ = try! await users.create(userName: "ada", password: "correct horse")
@@ -491,8 +577,10 @@ public final class UserManager: Sendable {
 
         guard let user = found else {
             hashForNothing(password)
+            // Asked again as for a user there is.
+            let refused = throttled(client)
             countFailure(client)
-            return .Failed
+            return refused ?? .Failed
         }
 
         return try await signIn(user, password: password, from: client)
@@ -510,18 +598,24 @@ public final class UserManager: Sendable {
             return .LockedOut(until: user.lockoutEnd!)
         }
 
-        guard let checked = try await verifyPassword(user, password) else {
+        let verified = try await verifyPassword(user, password)
+        // Others of the client may have failed while this was checked. The
+        // answer is then the same whether or not the password was right.
+        let refused = throttled(client)
+        guard let checked = verified else {
             countFailure(client)
-            return try await failed(user)
+            let result = try await failed(user)
+            return refused ?? result
         }
 
-        // Only whoever knows the password is told the address is not
-        // confirmed: it says there is an account.
-        if let refused = refusal(checked) {
+        if let refused = refused {
             return refused
         }
 
-        return try await passwordSucceeded(checked)
+        // Only whoever knows the password is told the address is not
+        // confirmed: it says there is an account. A new security stamp may
+        // be of a role, say: the password is the user's while its hash is.
+        return try await succeeded(checked, asksSecondFactor: true) { $0.passwordHash == checked.passwordHash || $0.securityStamp == checked.securityStamp }
     }
 
     // A client turned away by the options' throttle.
@@ -556,22 +650,54 @@ public final class UserManager: Sendable {
         return none
     }
 
-    // After the password: a second factor asked for, or the user signed in.
-    fn passwordSucceeded(_ user: User) async throws(IdentityError) -> SignInResult {
-        if user.twoFactorEnabled {
-            return .RequiresTwoFactor(challenge: twoFactorChallenge(user))
+    // Whoever showed that they are the user of the copy: signed in,
+    // failures forgotten and a principal made, or asked for a second factor
+    // where what they showed is one alone. The user is read again first, and
+    // refused what the store's copy is: others may have failed meanwhile,
+    // and locked the user out. 'holds' says whether what was shown is still
+    // good of that copy.
+    fn succeeded(_ user: User, asksSecondFactor: Bool, holds: (User) -> Bool) async throws(IdentityError) -> SignInResult {
+        var left = maximumSaves
+        while true {
+            guard let current = try await store.findById(user.id) else {
+                return .Failed
+            }
+
+            if let refused = refusal(current) {
+                return refused
+            }
+
+            if !holds(current) {
+                return .Failed
+            }
+
+            if asksSecondFactor && current.twoFactorEnabled {
+                return .RequiresTwoFactor(challenge: twoFactorChallenge(current))
+            }
+
+            var signedIn = current
+            if current.accessFailedCount != 0 || current.lockoutEnd != none {
+                signedIn.accessFailedCount = 0
+                signedIn.lockoutEnd = none
+                do {
+                    signedIn = try await save(signedIn)
+                } catch {
+                    if error != .ConcurrencyFailure {
+                        throw error
+                    }
+
+                    left -= 1
+                    if left > 0 {
+                        continue
+                    }
+
+                    // To forget the failures is not worth refusing them.
+                    signedIn = current
+                }
+            }
+
+            return .Success(user: signedIn, principal: principal(for: signedIn, roleClaims: try await roleClaims(of: signedIn)))
         }
-
-        return try await succeeded(user)
-    }
-
-    // The user signed in: failures forgotten, a principal made.
-    fn succeeded(_ user: User) async throws(IdentityError) -> SignInResult {
-        var changed = user
-        changed.accessFailedCount = 0
-        changed.lockoutEnd = none
-        let saved = user.accessFailedCount == 0 && user.lockoutEnd == none ? user : try await save(changed)
-        return .Success(user: saved, principal: principal(for: saved, roleClaims: try await roleClaims(of: saved)))
     }
 
     // A failure counted: locked out, if that was the last.
@@ -610,7 +736,15 @@ public final class UserManager: Sendable {
         if verified == .SuccessRehashNeeded {
             var rehashed = user
             rehashed.passwordHash = hasher.hash(password: password)
-            return try await save(rehashed)
+            do {
+                return try await save(rehashed)
+            } catch {
+                // The user was changed meanwhile: it is made again the next
+                // time.
+                if error != .ConcurrencyFailure {
+                    throw error
+                }
+            }
         }
 
         return user
@@ -638,6 +772,60 @@ public final class UserManager: Sendable {
         return saved
     }
 
+    // How many times a change is made of a newer copy. Each time is another
+    // that was saved meanwhile, and the failures among those lock the user
+    // out before this many.
+    var maximumSaves: Int => (options.lockout.maximumFailedAttempts < 100 ? options.lockout.maximumFailedAttempts : 100) + 8
+
+    // The user as the change makes them, saved: made of the copy given, and
+    // where the store has a newer one, of that. None, and nothing saved,
+    // where the change gives none, or the user is gone.
+    fn saving(_ user: User, _ change: (User) throws(IdentityError) -> User?) async throws(IdentityError) -> User? {
+        var current = user
+        var left = maximumSaves
+        while true {
+            guard let changed = try change(current) else {
+                return none
+            }
+
+            do {
+                return try await save(changed)
+            } catch {
+                left -= 1
+                if error != .ConcurrencyFailure || left == 0 {
+                    throw error
+                }
+            }
+
+            guard let stored = try await store.findById(user.id) else {
+                return none
+            }
+
+            current = stored
+        }
+    }
+
+    // Throws if the user's name is another's address, or their address
+    // another's name, which not every store looks for.
+    fn checkNames(_ user: User) async throws(IdentityError) {
+        // Only a name with an '@' can be an address.
+        if user.userName.contains("@") {
+            if let other = try await store.findByEmail(user.normalizedUserName) {
+                if other.id != user.id {
+                    try refuseShadowing(user, other)
+                }
+            }
+        }
+
+        if let email = user.normalizedEmail {
+            if let other = try await store.findByName(email) {
+                if other.id != user.id {
+                    try refuseShadowing(user, other)
+                }
+            }
+        }
+    }
+
     fn validate(_ user: User) throws(IdentityError) {
         if user.userName.isEmpty {
             throw .InvalidUserName(userName: user.userName)
@@ -652,12 +840,87 @@ public final class UserManager: Sendable {
         }
 
         if let email = user.email {
-            let parts = email.split('@')
-            if parts.count != 2 || parts[0].isEmpty || parts[1].isEmpty || email.contains(" ") {
+            if !isAddress(email) {
                 throw .InvalidEmail(email: email)
             }
         }
+
+        if let number = user.phoneNumber {
+            try checkPhoneNumber(number)
+        }
     }
+}
+
+// Whether the text is one mailbox's address and nothing else, wherever it
+// is written: in a message's headers, whose lines and lists it would else
+// add to (RFC 5322 §3.2.3's special characters).
+fn isAddress(_ email: String) -> Bool {
+    for c in email {
+        if c.isControl || c.isWhitespace {
+            return false
+        }
+    }
+
+    let parts = email.split('@')
+    if parts.count != 2 || parts[0].isEmpty || parts[1].isEmpty || hasSpecial(parts[1]) {
+        return false
+    }
+
+    return parts[0].hasPrefix("\"") ? isQuoted(parts[0]) : !hasSpecial(parts[0]) && !parts[0].contains(":")
+}
+
+fn hasSpecial(_ part: String) -> Bool {
+    return part.contains { "<>(),;\\\"".contains($0) }
+}
+
+// Whether the text, which begins with a quotation mark, is one quoted
+// string: its next mark that no backslash is before is its last character.
+fn isQuoted(_ part: String) -> Bool {
+    var escaped = false
+    var closed = false
+    for c in part.dropFirst(1) {
+        if closed {
+            return false
+        }
+
+        if escaped {
+            escaped = false
+        } else if c == '\\' {
+            escaped = true
+        } else {
+            closed = c == '"'
+        }
+    }
+
+    return closed && part.count > 2
+}
+
+// Throws for a number that is none, or could write a line of its own where a
+// message to it is.
+fn checkPhoneNumber(_ number: String) throws(IdentityError) {
+    let broken = number.contains { $0.isControl || $0 == '\u{2028}' || $0 == '\u{2029}' }
+    if broken || number.trimmed().isEmpty {
+        throw .InvalidPhoneNumber(phoneNumber: number)
+    }
+}
+
+// Whether what the user signs in by, or is reached at, is not the copy's:
+// what a security stamp is of.
+fn credentialsChanged(_ user: User, since before: User) -> Bool {
+    if user.email != before.email || user.phoneNumber != before.phoneNumber {
+        return true
+    }
+
+    if user.passwordHash != before.passwordHash || user.authenticatorKey != before.authenticatorKey || user.twoFactorEnabled != before.twoFactorEnabled {
+        return true
+    }
+
+    if user.passkeys.count != before.passkeys.count {
+        return true
+    }
+
+    // Not what the user calls one, or when it was used.
+    return user.passkeys.contains { before.passkey($0.credentialId) == none }
 }
 
 // A clock's reading, kept as an object's so that a manager is Sendable.

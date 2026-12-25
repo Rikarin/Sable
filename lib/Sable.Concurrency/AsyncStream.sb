@@ -323,21 +323,25 @@ final class StreamCore<Element: Sendable, Failure: Error> {
     // handler run, outside the lock, and its consumer woken. A cancelled
     // stream drops what it holds.
     fn end(_ reason: StreamTermination, _ error: Failure?) {
-        let toRun = state.withLock { (state: inout StreamState<Element, Failure>) -> StreamEnding? in
+        // What it held goes once the lock is let go: a deinit may do
+        // anything, and use the stream.
+        let (toRun, _dropped) = state.withLock { (state: inout StreamState<Element, Failure>) -> (StreamEnding?, ValueQueue<Element>) in
+            var dropped = ValueQueue<Element>()
             if state.ended {
-                return none
+                return (none, dropped)
             }
 
             state.ended = true
             state.failure = error
             if reason == .Cancelled {
-                state.queue.removeAll()
+                dropped = state.queue
+                state.queue = ValueQueue()
             }
 
             state.endedBy = reason
             let onEnd = state.onTermination
             state.onTermination = none
-            return onEnd
+            return (onEnd, dropped)
         }
 
         arrived.wakeAll()
@@ -347,13 +351,16 @@ final class StreamCore<Element: Sendable, Failure: Error> {
     }
 
     fn setOnTermination(_ onEnd: @escaping @Sendable (StreamTermination) -> Void) {
-        let late = state.withLock { (state: inout StreamState<Element, Failure>) -> StreamTermination? in
+        // The handler replaced, if one was set, goes with what it captured
+        // once the lock is let go.
+        let (late, _replaced) = state.withLock { (state: inout StreamState<Element, Failure>) -> (StreamTermination?, StreamEnding?) in
             if let reason = state.endedBy {
-                return reason
+                return (reason, none)
             }
 
+            let old = state.onTermination
             state.onTermination = StreamEnding { run: onEnd }
-            return none
+            return (none, old)
         }
 
         if let reason = late {

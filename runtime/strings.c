@@ -260,42 +260,61 @@ static SableString *make_ctext(const char *text) {
 // A String is indexed by scalar, and a UTF-8 scalar is one to four bytes, so
 // the byte offset of scalar i is found by counting. Counting from the start
 // every time makes the usual loop — at(0), at(1), at(2)... over a string
-// that is not ASCII — quadratic. So the runtime remembers where it last
-// was in a few strings, and finds the next position by stepping from the
-// nearest of that, the start and the end. Every thread shares the table, a
-// lock to each entry, since a string may be freed on another thread than
+// that is not ASCII — quadratic. So the runtime remembers where strings were
+// last read, and finds the next position by stepping from the nearest of
+// those, the start and the end. A string's address says which set of
+// CURSOR_WAYS positions its own are in, the one used longest ago giving way:
+// a few strings read in turn, or a few places of one, each keep theirs also
+// where they share a set. Every thread shares the sets, each under its lock
+// and on lines of its own, since a string may be freed on another thread than
 // the one that read it; a string whose memory is given back is forgotten,
 // since the memory may become another string.
 
-enum { CURSORS = 8 };
+enum { CURSOR_BITS = 6, CURSOR_WAYS = 4, CURSOR_NEAR = 64 };
 
-static struct {
-    SpinLock lock;
+typedef struct Cursor {
     const SableString *string;
     int64_t index;
     int64_t offset;
-} cursors[CURSORS];
+} Cursor;
 
-static unsigned cursor_slot(const void *string) {
+typedef struct CursorSet {
+    _Alignas(128) SpinLock lock;
+    uint32_t clock;
+    uint32_t used[CURSOR_WAYS]; // the clock when each was last used
+    Cursor ways[CURSOR_WAYS];
+} CursorSet;
+
+static CursorSet cursor_sets[1 << CURSOR_BITS];
+
+static inline CursorSet *cursor_set(const void *string) {
     // Objects are 8-byte aligned at least: the low bits say nothing.
-    return (unsigned)((((uintptr_t)string >> 3) * 0x9E3779B97F4A7C15ull) >> 61);
+    return &cursor_sets[(((uintptr_t)string >> 3) * 0x9E3779B97F4A7C15ull) >> (64 - CURSOR_BITS)];
 }
 
-// Seldom come to, so kept out of every object's end (release_freed).
-__attribute__((noinline)) static void forget_cursor(const SableObject *object, unsigned slot) {
-    spin_lock(&cursors[slot].lock);
-    if ((const void *)cursors[slot].string == (const void *)object) {
-        cursors[slot].string = NULL;
+// A string some position is remembered of (SABLE_WALKED), before its memory
+// is another's. Seldom come to, so kept out of every object's end
+// (release_freed). An object of a class whose initialiser threw has the same
+// bit, and no position.
+__attribute__((noinline)) static void forget_string(const SableObject *object) {
+    CursorSet *set = cursor_set(object);
+    spin_lock(&set->lock);
+    for (int i = 0; i < CURSOR_WAYS; i++) {
+        if ((const void *)set->ways[i].string == (const void *)object) {
+            set->ways[i].string = NULL;
+            set->used[i] = set->clock - (1u << 30);
+        }
     }
 
-    spin_unlock(&cursors[slot].lock);
+    spin_unlock(&set->lock);
 }
 
-static inline void forget_string(const SableObject *object) {
-    unsigned slot = cursor_slot(object);
-    if (__builtin_expect((const void *)__atomic_load_n(&cursors[slot].string, __ATOMIC_RELAXED) == (const void *)object, 0)) {
-        forget_cursor(object, slot);
-    }
+// The scalars stepped over to find positions no remembered one was near:
+// what a test counts, as reading a string in order makes none.
+static int64_t cursor_steps;
+
+int64_t sable_string_steps(void) {
+    return __atomic_load_n(&cursor_steps, __ATOMIC_RELAXED);
 }
 
 static bool is_continuation(char byte) {
@@ -313,25 +332,48 @@ static int64_t offset_of(const SableString *s, int64_t index) {
         return s->length;
     }
 
-    // The nearest known position: the start, the end, or where this string was last read.
-    int64_t at = 0, offset = 0;
+    // The nearest known position: the start, the end, or one this string was read at.
+    int64_t at = 0, offset = 0, steps = index;
     if (s->count - index < index) {
         at = s->count;
         offset = s->length;
+        steps = s->count - index;
     }
 
-    unsigned slot = cursor_slot(s);
-    spin_lock(&cursors[slot].lock);
-    if (cursors[slot].string == s) {
-        int64_t distance = cursors[slot].index > index ? cursors[slot].index - index : index - cursors[slot].index;
-        int64_t best = at > index ? at - index : index - at;
-        if (distance < best) {
-            at = cursors[slot].index;
-            offset = cursors[slot].offset;
+    CursorSet *set = cursor_set(s);
+    spin_lock(&set->lock);
+    uint32_t clock = ++set->clock;
+    int way = -1, oldest = 0;
+    int64_t nearest = CURSOR_NEAR;
+    for (int i = 0; i < CURSOR_WAYS; i++) {
+        const Cursor *cursor = &set->ways[i];
+        if (cursor->string == s) {
+            int64_t distance = cursor->index > index ? cursor->index - index : index - cursor->index;
+            if (distance < steps) {
+                at = cursor->index;
+                offset = cursor->offset;
+                steps = distance;
+            }
+
+            // The position moves along with a read near it. One further off
+            // stays, as another loop's place in the string may be.
+            if (distance <= nearest) {
+                nearest = distance;
+                way = i;
+            }
+        }
+
+        if (clock - set->used[i] > clock - set->used[oldest]) {
+            oldest = i;
         }
     }
 
-    spin_unlock(&cursors[slot].lock);
+    // A long way is counted without the lock, which others may wait for.
+    bool distant = steps > CURSOR_NEAR;
+    if (__builtin_expect(distant, 0)) {
+        spin_unlock(&set->lock);
+        __atomic_fetch_add(&cursor_steps, steps, __ATOMIC_RELAXED);
+    }
 
     while (at < index) {
         offset++;
@@ -349,11 +391,20 @@ static int64_t offset_of(const SableString *s, int64_t index) {
         at--;
     }
 
-    spin_lock(&cursors[slot].lock);
-    cursors[slot].string = s;
-    cursors[slot].index = index;
-    cursors[slot].offset = offset;
-    spin_unlock(&cursors[slot].lock);
+    // Marked before it is remembered, so that its end forgets it. A literal
+    // has no end, and is in memory that cannot be written.
+    if (__builtin_expect((object_flags(&s->header) & (SABLE_WALKED | SABLE_IMMORTAL)) == 0, 0)) {
+        flags_set((SableObject *)&s->header, SABLE_WALKED);
+    }
+
+    if (__builtin_expect(distant, 0)) {
+        spin_lock(&set->lock);
+    }
+
+    way = way < 0 ? oldest : way;
+    set->used[way] = clock;
+    set->ways[way] = (Cursor){ s, index, offset };
+    spin_unlock(&set->lock);
     return offset;
 }
 
@@ -615,7 +666,10 @@ __attribute__((noinline)) static SableString *string_moved(SableString *string, 
         size = grown_size(size);
         // Where C's memory can, it grows the block without copying it.
         if ((object_flags(&string->header) & SABLE_CLASS_MASK) == 0 && !tracking) {
-            forget_string(&string->header);
+            if (object_flags(&string->header) & SABLE_WALKED) {
+                forget_string(&string->header);
+            }
+
             SableString *larger = realloc(string, memory_size(size));
             if (larger == NULL) {
                 sable_trap("out of memory");

@@ -18,6 +18,7 @@
 // off its end is an out-of-bounds access, which the engine stops.
 
 #include <dirent.h>
+#include <malloc.h>
 #include <sched.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -60,6 +61,12 @@ static void name_frame(void *frame, char *text, size_t size) {
 // debugger traces a process (Debugger.isAttached).
 bool sable_debugger_attached(void) {
     return false;
+}
+
+// One thread, which gives nothing back meanwhile.
+static bool copy_if_mapped(void *to, const void *from, size_t size) {
+    memcpy(to, from, size);
+    return true;
 }
 
 static void each_thread_frames(void (*told)(void **frames, int count)) {
@@ -112,6 +119,10 @@ static inline void *alloc_aligned(size_t alignment, size_t size) {
 
 static inline void free_aligned(void *block) {
     free(block);
+}
+
+static inline size_t block_size(void *block) {
+    return malloc_usable_size(block);
 }
 
 // Linear memory never shrinks: its size now is the most there has been.
@@ -1323,8 +1334,9 @@ static int64_t socket_send_file(PlatformSocket socket, PlatformFile file, int64_
     return socket_unsupported();
 }
 
-static PlatformSocket socket_adopt(int64_t descriptor) {
+static PlatformSocket socket_adopt(int descriptor, int kind) {
     (void)descriptor;
+    (void)kind;
     return socket_unsupported();
 }
 
@@ -2020,7 +2032,7 @@ static intptr_t diagnostics_listen(int64_t pid, char *path, size_t size) {
 
 static intptr_t diagnostics_accept(intptr_t listener) {
     (void)listener;
-    return -1;
+    return DIAGNOSTICS_BROKEN;
 }
 
 static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size) {

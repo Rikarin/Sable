@@ -353,3 +353,36 @@ fn streamsOverTcpResumeASession() async throws {
     expect(seen == [false, true])
     expect(await server.value == [false, true])
 }
+
+// #3430: past the limit of hosts the one used longest ago goes, whatever its
+// sessions' life, and a host with none left is not kept.
+@test
+fn theCacheForgetsTheHostUsedLongestAgo() {
+    let cache = TlsSessionCache(perHost: 2, hosts: 3)
+    let session = TlsSession(ticket: [1], resumptionKey: SymmetricKey(U8[](repeating: 1, count: 32)), cipherSuite: .Aes128GcmSha256, received: .fromUnix(0), lifetime: .seconds(10), ageAdd: 0)
+    let kept = { (hosts: String) in
+        hosts.split(' ').map { cache.count(host: $0.toString()) }.toArray()
+    }
+
+    for host in ["a", "a", "b", "c"] {
+        cache.add(session, host: host)
+    }
+
+    // A use of the oldest leaves 'b' the next to go.
+    expect(cache.take(host: "a", at: UtcDateTime.fromUnix(1)) != none)
+    cache.add(session, host: "d")
+    expect(kept("a b c d") == [1, 0, 1, 1])
+    // Its last taken, 'a' has no place, and 'e' needs no other's.
+    expect(cache.take(host: "a", at: UtcDateTime.fromUnix(1)) != none)
+    cache.add(session, host: "e")
+    expect(kept("a c d e") == [0, 1, 1, 1])
+    // One past its life is taken out as it is asked for.
+    expect(cache.take(host: "c", at: UtcDateTime.fromUnix(100)) == none && cache.count(host: "c") == 0)
+
+    let usual = TlsSessionCache()
+    for i in 0..<1000 {
+        usual.add(session, host: "h\(i)")
+    }
+
+    expect((0..<1000).filter { usual.count(host: "h\($0)") > 0 }.toArray() == (744..<1000).toArray() && usual.hosts == 256)
+}

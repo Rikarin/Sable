@@ -50,11 +50,20 @@ struct CachedToken {
     var expires: Duration?
 }
 
+/// A source's token, and the fetch of the next while it is under way.
+struct TokenState {
+    var token: CachedToken? = none
+    var flight: SharedFlight<String>? = none
+}
+
 /// A token fetched when there is none, when the one there is expires (a
 /// little before: `refreshBefore`), and when the server refuses it: an
 /// OAuth client's, whose fetch asks the token endpoint
-/// (`clientCredentials`). Requests at once while a token is fetched may
-/// fetch it more than once.
+/// (`clientCredentials`). One fetch is under way at a time, in a task of its
+/// own: the requests that find no token meanwhile wait for its token, or for
+/// its error, and who asks after a failure fetches again. One that is
+/// cancelled ends its own wait alone; once all of them are, the fetch is
+/// cancelled too.
 ///
 /// ```sable
 /// let clock = TestClock()
@@ -73,7 +82,7 @@ struct CachedToken {
 public final class RefreshingTokenSource: AccessTokenSource {
     let fetch: @Sendable async () throws -> AccessToken
     let elapsed: @Sendable () -> Duration
-    let cached: Mutex<CachedToken?> = Mutex(none)
+    let state: Mutex<TokenState> = Mutex(TokenState())
 
     /// How long before it expires a token is fetched again.
     public let refreshBefore: Duration
@@ -92,34 +101,78 @@ public final class RefreshingTokenSource: AccessTokenSource {
 
     public fn token(after refused: String?) async throws(HttpError) -> String {
         let now = elapsed()
-        if let kept = cached.withLock({ $0 }) {
-            var fresh = kept.value != refused
-            if let expires = kept.expires {
-                fresh = fresh && now < expires
+        // Who is cancelled already starts no fetch.
+        let mayStart = !Task.isCancelled
+        let (kept, joined, isOwn) = state.withLock { held -> (String?, (SharedFlight<String>, Oneshot<Outcome<String, any Error>>)?, Bool) in
+            if let token = held.token, token.value != refused && (token.expires == none || now < token.expires!) {
+                return (token.value, none, false)
             }
 
-            if fresh {
-                return kept.value
+            if !mayStart {
+                return (none, none, false)
             }
+
+            if let flight = held.flight, let reply = flight.join() {
+                return (none, (flight, reply), false)
+            }
+
+            let flight = SharedFlight<String>()
+            held.flight = flight
+            return (none, (flight, flight.join()!), true)
         }
 
-        var given = AccessToken("")
+        if let token = kept {
+            return token
+        }
+
+        guard let (flight, reply) = joined else {
+            throw .Cancelled
+        }
+
+        if isOwn {
+            flight.start { await self.fly(flight, at: now) }
+        }
+
         do {
-            given = try await fetch()
+            return try await flight.value(reply)
         } catch let error as HttpError {
             throw error
         } catch {
-            throw .Rejected(error)
+            // The wait's own end: the fetch's errors are HttpErrors.
+            throw .Cancelled
+        }
+    }
+
+    /// A token fetched and kept, and those who wait told: the flight's work.
+    fn fly(_ flight: SharedFlight<String>, at now: Duration) async {
+        var outcome: Outcome<String, any Error> = .Err(HttpError.Cancelled)
+        var entry: CachedToken? = none
+        do {
+            let given = try await fetch()
+            var expires: Duration? = none
+            if let lasts = given.expiresIn {
+                expires = now.saturatingAdd(lasts > refreshBefore ? lasts.saturatingSub(refreshBefore) : .zero)
+            }
+
+            entry = CachedToken(value: given.value, expires: expires)
+            outcome = .Ok(given.value)
+        } catch let error as HttpError {
+            outcome = .Err(error)
+        } catch {
+            outcome = .Err(HttpError.Rejected(error))
         }
 
-        var expires: Duration? = none
-        if let lasts = given.expiresIn {
-            expires = now.saturatingAdd(lasts > refreshBefore ? lasts.saturatingSub(refreshBefore) : .zero)
+        // One that all have given up is not the state's any more.
+        state.withLock { held in
+            if held.flight === flight {
+                held.flight = none
+                if let token = entry {
+                    held.token = token
+                }
+            }
         }
 
-        let entry = CachedToken(value: given.value, expires: expires)
-        cached.withLock { $0 = entry }
-        return given.value
+        flight.land(outcome)
     }
 
     /// The seconds of an `expires_in`: some servers say of a token that does
@@ -316,8 +369,7 @@ public struct HttpLoggingOptions: Sendable {
 
     /// Whether the field is logged as it is, of the list.
     public fn shows(_ name: String, in list: String[:]) -> Bool {
-        let lowered = name.asciiLowercased()
-        if lowered == "authorization" || lowered == "cookie" || lowered == "set-cookie" || lowered == "proxy-authorization" {
+        if HttpHeaders.isSecret(name, named: []) {
             return false
         }
 
@@ -331,15 +383,17 @@ public struct HttpLoggingOptions: Sendable {
     }
 
     /// The fields of the headers, each named by the prefix and its name,
-    /// its value or "[Redacted]".
-    public fn fields(of headers: HttpHeaders, named label: String, showing list: String[:]) -> Field[] {
+    /// its value or "[Redacted]", which those named `secret` are whatever the
+    /// list says.
+    public fn fields(of headers: HttpHeaders, named label: String, showing list: String[:], secret: String[] = []) -> Field[] {
         var all: Field[] = []
         if !logHeaders {
             return all
         }
 
         for header in headers {
-            all.append(field("\(label).\(header.name.asciiLowercased())", shows(header.name, in: list) ? shown(header) : "[Redacted]"))
+            let isShown = shows(header.name, in: list) && !HttpHeaders.isSecret(header.name, named: secret)
+            all.append(field("\(label).\(header.name.asciiLowercased())", isShown ? shown(header) : "[Redacted]"))
         }
 
         return all
@@ -379,7 +433,9 @@ public struct HttpLoggingOptions: Sendable {
 
 /// A handler that logs a record of each request once it is answered:
 /// method, URL (its query only if the options say), status, how long it
-/// took, and the fields the options show, others redacted. .NET's
+/// took, and the fields the options show, others redacted, and so are those
+/// the request names as secret (`HttpRequest.secretHeaders`), in the response
+/// too. .NET's
 /// `LoggingHttpMessageHandler` with header redaction. A request that
 /// throws is logged at `Error`, and goes on throwing.
 ///
@@ -425,7 +481,7 @@ public final class HttpLoggingHandler: HttpHandler {
         let url = request.url
         let shown = url.protocolText + "//" + url.hostAndPort + url.path + (options.logQuery ? url.search : "")
         var fields = [field("method", request.method.name), field("url", shown)]
-        fields.append(contentsOf: options.fields(of: request.headers, named: "request", showing: options.requestHeaders))
+        fields.append(contentsOf: options.fields(of: request.headers, named: "request", showing: options.requestHeaders, secret: request.secretHeaders))
         var response = HttpResponse(.internalServerError)
         do {
             response = try await inner.send(request)
@@ -437,7 +493,7 @@ public final class HttpLoggingHandler: HttpHandler {
         }
 
         fields.append(field("status", response.status.code))
-        fields.append(contentsOf: options.fields(of: response.headers, named: "response", showing: options.responseHeaders))
+        fields.append(contentsOf: options.fields(of: response.headers, named: "response", showing: options.responseHeaders, secret: request.secretHeaders))
         fields.append(field("duration", "\((clock.elapsed() - start).inMilliseconds)ms"))
         write(options.level, fields)
         return response
@@ -530,8 +586,8 @@ public final class HeaderPropagationHandler: HttpHandler {
         var sent = request
         for name in names {
             if !sent.headers.contains(name) {
-                if let value = bound[name] {
-                    sent.headers[name] = value
+                for value in bound.values(for: name) {
+                    sent.headers.add(name, value)
                 }
             }
         }

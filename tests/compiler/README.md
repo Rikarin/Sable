@@ -154,6 +154,10 @@ builds is verified at every level, where a user's optimised build is not
 (docs/05 §5.4, "When the SIL is verified"). `env: SABLE_VERIFY_PASSES=` takes
 it away, and `=1` verifies after every pass.
 
+A case that declares a module `Sable.*` sets `env: SABLE_LIBRARY_MODULES=any`:
+the names are the standard library's, and refused in a file outside its `lib/`
+(S2012).
+
 `sable test` runs tests at once and says each as it ends, so a case whose
 output keeps more than one `test ... ok` line sets `env: SABLE_TEST_STABLE=1`
 (each test said in the order listed, with no times) or runs them one after

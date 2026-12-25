@@ -183,7 +183,7 @@ fn oldHeadersAreRead() throws {
     let bare = archive { writer throws(IoError) in try writer.add(TarEntry("x"), [1]) }
     expect((try entries(bare[..<1024].toArray())).count == 1)
     expect((try entries([])).isEmpty && (try entries(U8[](repeating: 0, count: 1024))).isEmpty)
-    // A global record, which is of every entry after it.
+    // A global record, which is of every entry after it, and given once.
     var global = archive { writer throws(IoError) in
         var entry = TarEntry("first")
         entry.attributes = ["comment": "all"]
@@ -192,8 +192,107 @@ fn oldHeadersAreRead() throws {
     }
 
     global[156] = 0x67
-    let both = try entries(summed(global))
-    expect(both[0].0.attributes["comment"] == "all" && both[1].0.attributes["comment"] == "all")
+    var reader = TarReader(MemoryStream(summed(global)))
+    expect(reader.globalAttributes.isEmpty)
+    for name in ["first", "second"] {
+        let read = require(try reader.next())
+        expect(read.name == name && read.attributes.isEmpty && reader.globalAttributes == ["comment": "all"])
+    }
+
+    expect((try reader.next()) == none)
+}
+
+let unsaid: [String: String] = [:]
+
+/// An archive of what is given: a global header of the records, or an entry.
+fn withGlobals(_ parts: (String, [String: String])[]) -> U8[] {
+    var all: U8[] = []
+    for (name, records) in parts {
+        var made = archive { writer throws(IoError) in
+            var entry = TarEntry(name)
+            entry.attributes = records
+            try writer.add(entry)
+        }
+
+        // The header of the records and they, where there are any, come
+        // before the entry's.
+        var before = 0
+        if made[156] == 0x78 {
+            before = 512 + (try! Int.parse(String.fromUtf8Lossy(made[124..<135]), radix: 8) + 511) / 512 * 512
+        }
+
+        if name == "global" {
+            made[156] = 0x67
+            all.append(contentsOf: summed(made)[..<before])
+        } else {
+            all.append(contentsOf: made[..<before + 512])
+        }
+    }
+
+    return all
+}
+
+@test
+fn globalFieldsAreOfEveryEntryThatHasNoneOfItsOwn() async throws {
+    let bytes = withGlobals([
+        ("before", unsaid),
+        ("global", ["mtime": "7.250", "uname": "all", "comment": "one", "uid": "0099"]),
+        ("a", ["uname": "own", "comment": "mine", "atime": "1"]),
+        ("global", ["comment": "two", "uid": "5", "other": "o"]),
+        ("b", unsaid),
+    ])
+    let read = try entries(bytes)
+    expect(read.map({ $0.0.name }) == ["before", "a", "b"])
+    expect(read.map({ $0.0.userName }) == ["", "own", "all"])
+    expect(read.map({ $0.0.userId }) == [0, 99, 5])
+    expect(read[1].0.modified == UtcDateTime { secondsSinceEpoch: 7, nanosecond: 250_000_000 } && read[2].0.modified == read[1].0.modified)
+    expect(read[1].0.attributes == ["comment": "mine", "atime": "1"] && read[2].0.attributes.isEmpty)
+    var reader = TarReader(MemoryStream(bytes))
+    while (try reader.next()) != none { }
+    expect(reader.globalAttributes == ["comment": "two", "other": "o"])
+    let pipe = Pipe()
+    await pipe.writer.complete()
+    expect((AsyncTarReader(pipe.reader)).globalAttributes.isEmpty)
+
+    expectThrows(saying: "the tar archive is corrupt: a number in a pax record is none") { _ = try entries(withGlobals([("global", ["uid": "x"]), ("a", unsaid)])) }
+    expectThrows(saying: "'a sparse file in a tar archive' is not supported here") { _ = try entries(withGlobals([("global", ["GNU.sparse.major": "1"]), ("a", unsaid)])) }
+    expectThrows(saying: "the tar archive is corrupt: every entry's 'path' of more than 64 KiB") { _ = try entries(withGlobals([("global", ["path": "p".repeated(65537)]), ("a", unsaid)])) }
+}
+
+@test
+fn globalRecordsAreKeptOnce() throws {
+    // Each entry had a copy of all of them (#3768).
+    var records = unsaid
+    for i in 0..<3000 {
+        records["key\(i)"] = "value"
+    }
+
+    fn allocations(_ count: Int, _ records: [String: String]) throws -> Int {
+        var parts = [("global", records)]
+        for i in 0..<count {
+            parts.append(("\(i)", unsaid))
+        }
+
+        let bytes = withGlobals(parts)
+        let before = Runtime.allocationCount()
+        expect((try entries(bytes)).count == count)
+        return Runtime.allocationCount() - before
+    }
+
+    let few = ["comment": "c"]
+    let more = (try allocations(200, records)) - (try allocations(1, records))
+    expect(more <= (try allocations(200, few)) - (try allocations(1, few)) + 20)
+    // What they say in all is bounded: not what replaces what was said.
+    let large = "x".repeated(400_000)
+    var same: (String, [String: String])[] = []
+    for _ in 0..<5 {
+        same.append(("global", ["a": large]))
+    }
+
+    same.append(("e", unsaid))
+    expect((try entries(withGlobals(same))).count == 1)
+    let different = withGlobals([("global", ["a": large]), ("global", ["b": large]), ("e", unsaid), ("global", ["c": large]), ("f", unsaid)])
+    expectThrows(saying: "the tar archive is corrupt: every entry's records of more than a megabyte") { _ = try entries(different) }
 }
 
 @test
@@ -685,4 +784,33 @@ fn recordsTogetherAreNoMoreThanAMegabyte() throws {
     expectThrows(saying: "the tar archive is corrupt: every entry's records of more than a megabyte") { _ = try entries(manyRecords(0x67, 3, sameKeyword: false)) }
     expect(try entries(manyRecords(0x78, 2, sameKeyword: false)).count == 1)
     expectThrows(saying: "the tar archive is corrupt: an entry's records of more than a megabyte") { _ = try entries(manyRecords(0x78, 3, sameKeyword: false)) }
+}
+
+// Each name in a link's target is a question to the system, and a path made
+// to ask it of: an entry of a megabyte asked 200,000 times. The questions are
+// counted by what they allocate.
+@test
+fn aLinksTargetLongerThanTheSystemTakesIsNotWalked(temp: TemporaryFiles) throws {
+    fn archived(_ target: String) -> U8[] {
+        return archive(.Pax) { writer throws(IoError) in
+            try writer.add(TarEntry("d", kind: .Directory))
+            var link = TarEntry("link", kind: .Symlink)
+            link.linkTarget = target
+            try writer.add(link)
+        }
+    }
+
+    let long = archived("d/../".repeated(20_000) + "d")
+    var said = ""
+    let made = allocations(during: () => {
+        said = problem { try Tar.extract(reading: MemoryStream(long), to: temp.path.appending("long")) }
+    })
+
+    expect(said == "a link, 'link', leads to a target of 100001 bytes, longer than the system takes", said)
+    expect(made < 5000, "\(made) allocations")
+
+    // One that is not is walked still: no ".." is taken from what is nothing.
+    let short = archived("d/../".repeated(100) + "none/../d")
+    said = problem { try Tar.extract(reading: MemoryStream(short), to: temp.path.appending("short")) }
+    expect(said.hasPrefix("a link, 'link', leads to 'd/../"), said)
 }

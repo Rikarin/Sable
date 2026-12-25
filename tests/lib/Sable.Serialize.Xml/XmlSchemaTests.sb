@@ -645,6 +645,7 @@ fn aLongListIsReadOnce() {
 fn manyChildrenAreCountedOnce() throws {
     let set = schemaOf("<xs:element name='r'><xs:complexType><xs:sequence><xs:element name='v' maxOccurs='unbounded'><xs:complexType><xs:simpleContent><xs:extension base='xs:int'><xs:attribute name='a' type='xs:int'/><xs:attribute name='f' type='xs:IDREF'/></xs:extension></xs:simpleContent></xs:complexType></xs:element></xs:sequence></xs:complexType></xs:element>")
     assertEqual(try set.validate("<r>" + "<v a='1'>1</v>".repeated(200000) + "</r>").count, 0)
+    set.maxErrorBytes = .max
     let errors = try set.validate("<r>" + "<v a='x' f='g'>y</v>".repeated(200000) + "</r>")
     assertEqual(errors.count, 600000)
     assertEqual(errors[0].description(), "/r/v[1]/@a: 'x' is not an int")
@@ -778,4 +779,41 @@ fn aWildcardIsCheckedAsTheTypeSays() {
     let set = schemaOf("<xs:complexType name='b'>" + anyIn("urn:x", "skip") + "</xs:complexType>" + derivedBy("extension", "b", anyIn("urn:y", "strict")) + "<xs:element name='a' type='d'/><xs:element name='b' type='b'/>")
     assertEqual(verdict(set, "<b xmlns:x='urn:x' x:k='1'/>"), "ok")
     assertEqual(verdict(set, "<a xmlns:x='urn:x' x:k='1'/>"), "/a/@x:k: no attribute x:k is declared")
+}
+
+// Each error has its element's whole path: 100 names of 1,000 bytes, each
+// with 20 attributes that are not allowed, gave 100 MB of errors (#3249).
+@test
+fn theErrorsOfADocumentAreBounded() throws {
+    let schemas = XmlSchemaSet()
+    let name = "n".repeated(1000)
+    try schemas.add("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'><xs:element name='\(name)'><xs:complexType><xs:sequence><xs:element ref='\(name)' minOccurs='0'/></xs:sequence></xs:complexType></xs:element></xs:schema>")
+    let attributes = (0..<20).map({ " a\($0)='1'" }).joined()
+    let document = "<\(name)\(attributes)>".repeated(100) + "</\(name)>".repeated(100)
+    fn total(_ errors: XmlSchemaError[]) -> Int {
+        return errors.reduce(0) { $0 + $1.path.utf8Count + $1.reason.utf8Count }
+    }
+
+    let errors = try schemas.validate(document)
+    expect(total(errors) <= (1 << 20) + 100 && errors.count > 100)
+    expect(errors.last?.path == "" && errors.last?.reason == "more than 1048576 bytes of errors: the rest are left out")
+}
+
+@test
+fn theLimitOfErrorsIsExact() throws {
+    let schemas = XmlSchemaSet()
+    try schemas.add("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'><xs:element name='a'><xs:complexType/></xs:element></xs:schema>")
+    let text = "<a x='1' y='2' z='3'/>"
+    let all = try schemas.validate(text)
+    let size = all.reduce(0) { $0 + $1.path.utf8Count + $1.reason.utf8Count }
+    expect(all.count == 3)
+    schemas.maxErrorBytes = size
+    expect(try schemas.validate(text) == all)
+    schemas.maxErrorBytes = size - 1
+    let fewer = try schemas.validate(text)
+    expect(fewer.count == 3 && fewer[1] == all[1] && fewer[2].path == "")
+
+    // A document that is not valid never looks valid.
+    schemas.maxErrorBytes = 0
+    expect(try schemas.validate(text).count == 2 && schemas.validate("<a/>").isEmpty)
 }

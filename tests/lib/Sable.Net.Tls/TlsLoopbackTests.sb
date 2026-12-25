@@ -102,21 +102,16 @@ fn aClientThatDistrustsTheServerFailsBothEnds() async throws {
 
 /// So many messages of the byte written, while what the other end writes
 /// is read: all it wrote, the byte it writes being 'peer'.
-fn writeWhileReading<S: AsyncReader & AsyncWriter>(_ tls: TlsStream<S>, own: U8, peer: U8, messages: Int) async throws -> Bool {
-    // A stream is read from one task and written from another at once,
-    // as its reader and its writer vouch.
-    var writing: Task<Bool>? = none
-    unsafe {
-        writing = Task.spawn {
-            let message = U8[](repeating: own, count: 100)
-            for _ in 0..<messages {
-                if (try? await tls.write(message)) == none {
-                    return false
-                }
+fn writeWhileReading<S: AsyncReader & AsyncWriter & Sendable>(_ tls: TlsStream<S>, own: U8, peer: U8, messages: Int) async throws -> Bool {
+    let writing = Task.spawn {
+        let message = U8[](repeating: own, count: 100)
+        for _ in 0..<messages {
+            if (try? await tls.write(message)) == none {
+                return false
             }
-
-            return true
         }
+
+        return true
     }
 
     var read = 0
@@ -134,7 +129,7 @@ fn writeWhileReading<S: AsyncReader & AsyncWriter>(_ tls: TlsStream<S>, own: U8,
         read += bytes.count
     }
 
-    let wrote = await writing!.value
+    let wrote = await writing.value
     return wrote && whole && read == messages * 100
 }
 
@@ -163,5 +158,72 @@ fn aReadAndAWriteTogetherKeepEachRecordWhole() async throws {
     let tls = try await TlsStream.connect(tcp, host: "localhost", options: pki.clientOptions())
     expect(try await writeWhileReading(tls, own: 1, peer: 2, messages: 2000))
     expect(await server.value)
+    tcp.close()
+}
+
+@test
+fn aStreamRenewsItsKeysAndAsksForTheOthers() async throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    var options = pki.serverOptions()
+    options.maxRecordsPerKey = 2
+    let serving = options
+    let server = Task.spawn { try? await answerOnce(listener, serving) }
+    let tcp = try await TcpStream.connect(host: "127.0.0.1", port: listener.port)
+    let tls = try await TlsStream.connect(tcp, host: "localhost", options: pki.clientOptions())
+    try await tls.updateKeys()
+    try await tls.write([1, 2])
+    try await tls.updateKeys(requestingPeer: true)
+    try await tls.write(U8[](repeating: 3, count: 100_000))
+    try await tls.close()
+    let closed = await expectThrows(TlsError.self) { try await tls.updateKeys() }
+    expect(closed != none)
+    let reply = try await readToEnd(tls)
+    expect(reply.count == 100_002 && reply[0..<3] == [2, 3, 4] && reply[100_001] == 4)
+    _ = await server.value
+    tcp.close()
+}
+
+// #3432: a second read at once is refused, and the first goes on.
+@test
+fn aReadWhileAnotherWaitsIsRefused() async throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let options = pki.serverOptions()
+    let gate = Channel<Bool>()
+    let server = Task.spawn {
+        guard let tcp = try? await listener.accept(), let tls = try? await TlsStream.accept(tcp, options: options) else {
+            return
+        }
+
+        for i in 0..<2 {
+            _ = await gate.receive()
+            try? await tls.write([U8(i)])
+        }
+
+        tcp.close()
+    }
+
+    let tcp = try await TcpStream.connect(host: "127.0.0.1", port: listener.port)
+    let tls = try await TlsStream.connect(tcp, host: "localhost", options: pki.clientOptions())
+    let first = Task.spawn { try? await tls.read(upTo: 16) }
+    await Task.settle()
+    await expectThrows(saying: "'a read of a TLS stream while another waits' is not supported here") { _ = try await tls.read(upTo: 16) }
+    await gate.send(true)
+    expect(await first.value == [0])
+    // One cancelled as it waits leaves the stream to the next.
+    let cancelled = Task.spawn { try? await tls.read(upTo: 16) }
+    await Task.settle()
+    cancelled.cancel()
+    expect(await cancelled.value == none)
+    await gate.send(true)
+    expect(try await tls.read(upTo: 16) == [1])
+    // Nor is one after a read that failed refused for it.
+    for _ in 0..<2 {
+        let error = await expectThrows(IoError.self) { _ = try await tls.read(upTo: 16) }
+        expect(!(error?.description() ?? "").contains("another waits"))
+    }
+
+    await server.value
     tcp.close()
 }

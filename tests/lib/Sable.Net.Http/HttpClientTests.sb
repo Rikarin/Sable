@@ -1275,3 +1275,286 @@ fn aResponseCodedTwiceInTwoLinesIsLeftAsItIs() async throws {
     listener.close()
     _ = await server.value
 }
+
+// A 307 or 308 has the body sent again, to whatever host it names: not of a
+// request that says its redirects are its own origin's alone (#4112).
+@test(arguments: [(307, false), (308, false), (307, true), (308, true), (303, true)])
+fn aBodyIsNotSentToAnotherOriginWhereTheRequestSaysSo(_ code: Int, _ own: Bool) async throws {
+    let target = listen()
+    let log = Log()
+    let targetServer = Task.spawn {
+        await serve(target, log: log) { _ in Reply(.ok, text: "there") }
+    }
+
+    let origin = listen()
+    let seen = Log()
+    let port = target.port
+    let originServer = Task.spawn {
+        await serve(origin, log: seen) { request in
+            var headers = HttpHeaders()
+            headers.add("Location", request.head.target == "/moved" ? "http://127.0.0.1:\(port)/token" : "/moved")
+            return Reply(HttpStatus(code: code), headers: headers)
+        }
+    }
+
+    let connections = directHandler()
+    var request = HttpRequest(.post, try Url.parse(base(origin) + "/token"), body: .form([QueryItem("client_secret", "s3cret")]))
+    request.onlySameOriginRedirects = own
+    let response = try await HttpClient(connections).send(request)
+    let text = try await response.body.text()
+    connections.closeConnections()
+    origin.close()
+    target.close()
+    _ = await originServer.value
+    _ = await targetServer.value
+    // The redirect of the origin's own is followed either way.
+    expect(seen.requests.count == 2)
+    if own {
+        expect(response.status.code == code && log.requests.isEmpty)
+    } else {
+        expect(text == "there" && String.fromUtf8Lossy(log.requests[0].body) == "client_secret=s3cret")
+    }
+}
+
+// A field the request or its client names as secret is left behind where a
+// redirect leaves the origin, as Authorization is, and not before (#4319).
+@test(arguments: [302, 307])
+fn aSecretFieldIsNotSentToAnotherOrigin(_ code: Int) async throws {
+    let target = listen()
+    let log = Log()
+    let targetServer = Task.spawn {
+        await serve(target, log: log) { _ in Reply(.ok, text: "there") }
+    }
+
+    let origin = listen()
+    let seen = Log()
+    let port = target.port
+    let originServer = Task.spawn {
+        await serve(origin, log: seen) { request in
+            var headers = HttpHeaders()
+            headers.add("Location", request.head.target == "/moved" ? "http://127.0.0.1:\(port)/there" : "/moved")
+            return Reply(HttpStatus(code: code), headers: headers)
+        }
+    }
+
+    let connections = directHandler()
+    let defaults = HttpHeaders([HttpField("X-Client-Key", "of-the-client"), HttpField("X-Plain", "default")])
+    let client = HttpClient(connections, defaultHeaders: defaults, secretHeaders: ["x-client-key"])
+    var request = HttpRequest(.get, try Url.parse(base(origin) + "/"), headers: HttpHeaders([HttpField("X-Api-Key", "s3cret"), HttpField("X-Other", "own")]))
+    request.secretHeaders = ["x-api-key"]
+    expect(try await client.send(request).body.text() == "there")
+    connections.closeConnections()
+    origin.close()
+    target.close()
+    _ = await originServer.value
+    _ = await targetServer.value
+    expect(seen.requests.map { $0.head.headers["X-Api-Key"] ?? "" } == ["s3cret", "s3cret"])
+    expect(seen.requests.map { $0.head.headers["X-Client-Key"] ?? "" } == ["of-the-client", "of-the-client"])
+    let there = log.requests[0].head.headers
+    expect(!there.contains("X-Api-Key") && !there.contains("X-Client-Key"))
+    expect(there["X-Plain"] == "default" && there["X-Other"] == "own")
+}
+
+/// A file of so many bytes, each of its place, and the directory it is
+/// removed with.
+fn fileOf(_ count: Int) throws -> (TempDirectory, String, U8[]) {
+    let temp = try Temp.directory()
+    let path = temp.path.appending("upload.bin")
+    let bytes = (0..<count).map { U8.truncating($0 * 7) }.toArray()
+    try File.writeBytes(path, bytes)
+    return (temp, path.string!, bytes)
+}
+
+// #3446: the file is read again.
+@test
+fn anUploadOfAFileFollowsARedirect() async throws {
+    let (temp, path, bytes) = try fileOf(100_000)
+    defer {
+        _ = temp
+    }
+
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, log: log) { request in
+            if request.head.target == "/b" {
+                return Reply(.ok, text: "got \(request.body.count)")
+            }
+
+            return Reply(.temporaryRedirect, headers: HttpHeaders([HttpField("Location", "/b")]))
+        }
+    }
+
+    let connections = directHandler()
+    let response = try await HttpClient(connections).post(base(listener) + "/a", body: try HttpBody.file(path))
+    expect(try await response.body.text() == "got 100000" && response.status == .ok)
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    expect(log.requests.map { $0.body == bytes } == [true, true])
+}
+
+// Of a body cut off in its middle, the whole is sent the second time.
+@test
+fn anUploadOfAFileIsSentAgainWholeAfterAPartOfIt() async throws {
+    let (temp, path, bytes) = try fileOf(4_000_000)
+    defer {
+        _ = temp
+    }
+
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        if let first = try? await listener.accept() {
+            _ = try? await first.read(upTo: 65536)
+            first.close()
+        }
+
+        await serve(listener, log: log) { request in Reply(.ok, text: "got \(request.body.count)") }
+    }
+
+    let connections = directHandler()
+    let retrying = RetryHandler(connections, clock: TestClock(), policy: { _, attempt, _ in attempt == 1 ? .RetryAfter(.zero) : .Stop })
+    let response = try await HttpClient(retrying).post(base(listener) + "/", body: try HttpBody.file(path))
+    expect(try await response.body.text() == "got 4000000")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    expect(log.requests.count == 1 && log.requests[0].body == bytes)
+}
+
+// The credentials' handlers read no more of the file than any other body: it
+// is sent again with a token, and with an answer to a Digest challenge.
+@test
+fn anUploadOfAFileIsRepeatedAfterA401() async throws {
+    let (temp, path, bytes) = try fileOf(1000)
+    defer {
+        _ = temp
+    }
+
+    let count = Atomic(0)
+    let tokens = RefreshingTokenSource(clock: TestClock()) { AccessToken("t\(count.add(1) + 1)") }
+    let challenge = HttpHeaders([HttpField("WWW-Authenticate", "Digest realm=\"api\", qop=\"auth\", nonce=\"n\"")])
+    for digest in [false, true] {
+        let fake = FakeHttpHandler()
+        fake.respond(.unauthorized, headers: challenge)
+        fake.respond(.created)
+        let signing: any HttpHandler = digest ? DigestAuthHandler(fake, user: "u", password: "p") : BearerTokenHandler(fake, tokens: tokens)
+        expect(try await HttpClient(signing).post("https://example.com/up", body: try HttpBody.file(path)).status == .created)
+        for request in fake.requests {
+            expect(try await request.body!.bytes() == bytes)
+        }
+
+        expect(fake.requests.count == 2)
+    }
+}
+
+/// A form of a field and the file, set apart by "b", and what it is sent as.
+fn formOf(_ path: String, _ bytes: U8[]) throws -> (HttpBody, U8[]) {
+    var form = MultipartBody(boundary: "b")
+    form.add(name: "title", text: "notes")
+    form.add(name: "upload", body: try HttpBody.file(path), fileName: "upload.bin")
+    var written = "--b\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nnotes\r\n--b\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"upload.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n".utf8Bytes()
+    written.append(contentsOf: bytes)
+    written.append(contentsOf: "\r\n--b--\r\n".utf8Bytes())
+    return (.multipart(form), written)
+}
+
+// #4487: a form with a file is sent again as the file alone is.
+@test
+fn aFormWithAFileFollowsARedirect() async throws {
+    let (temp, path, bytes) = try fileOf(100_000)
+    defer {
+        _ = temp
+    }
+
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, log: log) { request in
+            if request.head.target == "/b" {
+                return Reply(.ok, text: request.head.headers["Content-Type"] ?? "")
+            }
+
+            return Reply(.temporaryRedirect, headers: HttpHeaders([HttpField("Location", "/b")]))
+        }
+    }
+
+    let connections = directHandler()
+    let (body, written) = try formOf(path, bytes)
+    let response = try await HttpClient(connections).post(base(listener) + "/a", body: body)
+    expect(try await response.body.text() == "multipart/form-data; boundary=b" && response.status == .ok)
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    expect(log.requests.map { $0.body == written } == [true, true])
+}
+
+@test
+fn aFormWithAFileIsSentAgainWholeAfterAPartOfIt() async throws {
+    let (temp, path, bytes) = try fileOf(4_000_000)
+    defer {
+        _ = temp
+    }
+
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        if let first = try? await listener.accept() {
+            _ = try? await first.read(upTo: 65536)
+            first.close()
+        }
+
+        await serve(listener, log: log) { request in Reply(.ok, text: "got") }
+    }
+
+    let connections = directHandler()
+    let retrying = RetryHandler(connections, clock: TestClock(), policy: { _, attempt, _ in attempt == 1 ? .RetryAfter(.zero) : .Stop })
+    let (body, written) = try formOf(path, bytes)
+    expect(try await HttpClient(retrying).post(base(listener) + "/", body: body).body.text() == "got")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    expect(log.requests.count == 1 && log.requests[0].body == written)
+}
+
+@test(arguments: [false, true])
+fn aFormWithAFileIsRepeatedAfterA401(_ digest: Bool) async throws {
+    let (temp, path, bytes) = try fileOf(1000)
+    defer {
+        _ = temp
+    }
+
+    let count = Atomic(0)
+    let tokens = RefreshingTokenSource(clock: TestClock()) { AccessToken("t\(count.add(1) + 1)") }
+    let fake = FakeHttpHandler()
+    fake.respond(.unauthorized, headers: HttpHeaders([HttpField("WWW-Authenticate", "Digest realm=\"api\", qop=\"auth\", nonce=\"n\"")]))
+    fake.respond(.created)
+    let signing: any HttpHandler = digest ? DigestAuthHandler(fake, user: "u", password: "p") : BearerTokenHandler(fake, tokens: tokens)
+    let (body, written) = try formOf(path, bytes)
+    expect(try await HttpClient(signing).post("https://example.com/up", body: body).status == .created)
+    expect(fake.requests.count == 2)
+    for request in fake.requests {
+        expect(try await request.body!.bytes() == written)
+    }
+}
+
+// Kept to be sent again, a form closed is no whole one to who sends it.
+@test
+fn aFormClosedBeforeItIsSentFailsTheRequest() async throws {
+    let listener = listen()
+    let server = Task.spawn { await serve(listener) { _ in Reply(.ok) } }
+    let connections = directHandler()
+    var form = MultipartBody(boundary: "b")
+    form.add(name: "a", text: "1")
+    let body = HttpBody.multipart(form)
+    body.close()
+    let url = base(listener)
+    await expectThrows(saying: "the request cannot be sent: the request's body was closed before its end") {
+        _ = try await HttpClient(connections).post(url + "/", body: body)
+    }
+
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}

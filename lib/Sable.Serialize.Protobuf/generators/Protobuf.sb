@@ -1179,9 +1179,10 @@ fn wireOf(_ field: ProtoFieldSyntax, _ type: String) -> String {
     return field.delimited ? "StartGroup" : "LengthDelimited"
 }
 
-/// The statement that merges the message field just read into `value`.
-fn mergeValue(_ field: ProtoFieldSyntax, _ reader: String) -> String {
-    return field.delimited ? "try value.merge(group: &\(reader))" : "try value.merge(field: &\(reader))"
+/// The statement that merges the message field just read into `value`, or
+/// what is given.
+fn mergeValue(_ field: ProtoFieldSyntax, _ reader: String, into value: String = "value") -> String {
+    return field.delimited ? "try \(value).merge(group: &\(reader))" : "try \(value).merge(field: &\(reader))"
 }
 
 fn writeMerge(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
@@ -1240,12 +1241,31 @@ fn writeMerge(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ ac
                 t.appendLine("\(j)        }")
                 t.appendLine("\(j)    }")
                 t.appendLine()
+                // Out of the message while it is merged into, or each piece
+                // of a field sent in many would copy what those before it
+                // hold; and back when the piece is malformed too, with what
+                // was read of it.
+                t.appendLine("\(j)    \(oneof) = none")
+                t.appendLine("\(j)    defer {")
+                t.appendLine("\(j)        \(oneof) = .\(member)(value)")
+                t.appendLine("\(j)    }")
+                t.appendLine()
                 t.appendLine("\(j)    \(mergeValue(field, "reader"))")
-                t.appendLine("\(j)    \(oneof) = .\(member)(value)")
+            } else if field.boxed {
+                // Merged where it is held, as what is copied out first would
+                // be copied for each piece of a field sent in many.
+                let box = "self." + boxName(field)
+                t.appendLine("\(j)    if \(box).isEmpty {")
+                t.appendLine("\(j)        \(box) = [\(field.sableType)()]")
+                t.appendLine("\(j)    }")
+                t.appendLine()
+                t.appendLine("\(j)    \(mergeValue(field, "reader", into: box + "[0]"))")
             } else {
-                t.appendLine("\(j)    var value = \(name) ?? \(field.sableType)()")
-                t.appendLine("\(j)    \(mergeValue(field, "reader"))")
-                t.appendLine("\(j)    \(name) = value")
+                t.appendLine("\(j)    if \(name) == none {")
+                t.appendLine("\(j)        \(name) = \(field.sableType)()")
+                t.appendLine("\(j)    }")
+                t.appendLine()
+                t.appendLine("\(j)    \(mergeValue(field, "reader", into: name + "!"))")
             }
         } else if field.label == "repeated" {
             let wire = wireOf(field, field.type)
@@ -1437,14 +1457,24 @@ fn jsonReadInto(_ t: TextBuilder, _ field: ProtoFieldSyntax, _ j: String, _ star
     }
 }
 
+/// The variable that has the bits of a message's fields, or oneofs, from
+/// 64 times `word` on.
+fn bitsName(_ name: String, _ word: Int) -> String {
+    return word == 0 ? name : "\(name)\(word)"
+}
+
 fn writeJsonReading(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
     t.appendLine("\(i)\(access)mutating fn mergeJson(from input: inout ProtoJsonIn) throws(ProtoError) {")
     t.appendLine("\(i)    try input.beginObject()")
     // A bit for each field given, and for each oneof one of whose fields
     // is: a field given twice, or two of a oneof, is an error.
-    t.appendLine("\(i)    var seen: U64 = 0")
-    if !message.oneofs.isEmpty {
-        t.appendLine("\(i)    var oneofs: U64 = 0")
+    // Sixty-four to a variable.
+    for word in 0..<((message.fields.count + 63) / 64).max(1) {
+        t.appendLine("\(i)    var \(bitsName("seen", word)): U64 = 0")
+    }
+
+    for word in 0..<(message.oneofs.count + 63) / 64 {
+        t.appendLine("\(i)    var \(bitsName("oneofs", word)): U64 = 0")
     }
 
     t.appendLine("\(i)    while let key = try input.nextKey() {")
@@ -1463,13 +1493,13 @@ fn writeJsonReading(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String
         }
 
         t.appendLine("\(j)\(keyword) \(test) {")
-        if bit < 64 {
-            t.appendLine("\(j)    if (seen & \(1 << bit)) != 0 {")
-            t.appendLine("\(j)        throw input.fault(\"the field is given twice\")")
-            t.appendLine("\(j)    }")
-            t.appendLine()
-            t.appendLine("\(j)    seen |= \(1 << bit)")
-        }
+        let seen = bitsName("seen", bit / 64)
+        let mask = U64(1) << U64(bit % 64)
+        t.appendLine("\(j)    if (\(seen) & \(mask)) != 0 {")
+        t.appendLine("\(j)        throw input.fault(\"the field is given twice\")")
+        t.appendLine("\(j)    }")
+        t.appendLine()
+        t.appendLine("\(j)    \(seen) |= \(mask)")
 
         let keepsNull = field.fullType == "google.protobuf.Value" && field.label != "repeated"
         let nullEnum = field.fullType == "google.protobuf.NullValue" && field.label != "repeated"
@@ -1492,13 +1522,13 @@ fn writeJsonReading(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String
         let m = k + "    "
         if !field.oneof.isEmpty {
             let o = message.oneofs.firstIndex(of: field.oneof)!
-            if o < 64 {
-                t.appendLine("\(m)if (oneofs & \(1 << o)) != 0 {")
-                t.appendLine("\(m)    throw input.fault(\"another field of the oneof '\(field.oneof)' is given\")")
-                t.appendLine("\(m)}")
-                t.appendLine()
-                t.appendLine("\(m)oneofs |= \(1 << o)")
-            }
+            let given = bitsName("oneofs", o / 64)
+            let oneofMask = U64(1) << U64(o % 64)
+            t.appendLine("\(m)if (\(given) & \(oneofMask)) != 0 {")
+            t.appendLine("\(m)    throw input.fault(\"another field of the oneof '\(field.oneof)' is given\")")
+            t.appendLine("\(m)}")
+            t.appendLine()
+            t.appendLine("\(m)\(given) |= \(oneofMask)")
         }
 
         if field.type == "map" {
@@ -1631,12 +1661,15 @@ fn writeExtension(_ t: TextBuilder, _ ext: ProtoExtensionSyntax, _ access: Strin
         t.appendLine("                    if tag.field == \(n) && tag.wire == .\(wire) {")
         if repeated {
             t.appendLine("                        var value = \(field.sableType)()")
+            t.appendLine("                        \(mergeValue(field, "reader"))")
+            t.appendLine("                        found.append(value)")
         } else {
-            t.appendLine("                        var value = found ?? \(field.sableType)()")
+            t.appendLine("                        if found == none {")
+            t.appendLine("                            found = \(field.sableType)()")
+            t.appendLine("                        }")
+            t.appendLine()
+            t.appendLine("                        \(mergeValue(field, "reader", into: "found!"))")
         }
-
-        t.appendLine("                        \(mergeValue(field, "reader"))")
-        t.appendLine(repeated ? "                        found.append(value)" : "                        found = value")
     } else if repeated && wire != "LengthDelimited" {
         t.appendLine("                    if tag.field == \(n) && tag.wire == .LengthDelimited {")
         t.appendLine("                        var packed = try reader.readMessage()")

@@ -130,7 +130,7 @@ extension Binder {
 
         if sourceClass is NamedTypeSymbol && sourceClass.typeKind == .Class && target is NamedTypeSymbol && target.typeKind == .Class {
             let isUpcast = conversions.classify(sourceClass, target, false) != none
-            if !isUpcast && conversions.classify(target, sourceClass, false) == none {
+            if !isUpcast && conversions.classify(target, sourceClass, false) == none && (isPlain || !Binder.mayBeOneLine(sourceClass, target)) {
                 return invalidCast(syntax, operand, Binder.unrelatedClasses(sourceClass, target))
             }
 
@@ -161,8 +161,10 @@ extension Binder {
         }
 
         // What a value is may be known only as the program runs: an
-        // existential, a type parameter, a union of types, an optional.
-        if Binder.isDynamicallyTyped(source) || Binder.isDynamicallyTyped(target) {
+        // existential, a type parameter, a union of types, an optional; or
+        // made of type parameters, 'G<A>' asked whether it is a 'G<B>', which
+        // it is where A is B.
+        if Binder.isDynamicallyTyped(source) || Binder.isDynamicallyTyped(target) || !isPlain && Binder.mayBeOneType(source, target) {
             if !isPlain {
                 if let refused = Binder.noncopyableNeverHeld(source, target) {
                     error(.ERR_CopyOfNoncopyable, syntax.node.span, refused)
@@ -176,6 +178,95 @@ extension Binder {
         }
 
         return invalidCast(syntax, operand, "'\(source.toDisplayString())' cannot be cast to '\(target.toDisplayString())'")
+    }
+
+    /// Whether some choice of the type parameters two types are made of makes
+    /// them one type: 'G<A>' and 'G<B>', '(A, Int)' and '(String, B)'; not
+    /// 'G<Int>' and 'G<String>', nor 'P<A, A>' and 'P<Int, String>'.
+    static fn mayBeOneType(_ first: TypeSymbol, _ second: TypeSymbol) -> Bool {
+        var chosen: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        return Binder.mayBeOne(first, second, &chosen)
+    }
+
+    /// 'mayBeOneType' of a class and another, or of one it inherits from.
+    static fn mayBeOneLine(_ first: TypeSymbol, _ second: TypeSymbol) -> Bool {
+        fn reaches(_ from: TypeSymbol, _ wanted: TypeSymbol) -> Bool {
+            return Binder.mayBeOneType(from, wanted) || Conversions.supertypes(from).contains(where: { $0.typeKind == .Class && Binder.mayBeOneType($0, wanted) })
+        }
+
+        return reaches(first, second) || reaches(second, first)
+    }
+
+    static fn mayBeOne(_ first: TypeSymbol, _ second: TypeSymbol, _ chosen: inout Dictionary<TypeParameterSymbol, TypeSymbol>) -> Bool {
+        let a = TypeSubstitution(chosen).apply(first)
+        let b = TypeSubstitution(chosen).apply(second)
+        if a.equals(b) {
+            return true
+        }
+
+        if let parameter = a as? TypeParameterSymbol {
+            chosen[parameter] = b
+            return !TypeSubstitution.mentions(b, parameter)
+        }
+
+        if let parameter = b as? TypeParameterSymbol {
+            chosen[parameter] = a
+            return !TypeSubstitution.mentions(a, parameter)
+        }
+
+        // What an associated type is, or a 'some P', says no one here.
+        if a is DependentMemberTypeSymbol || b is DependentMemberTypeSymbol || a is OpaqueTypeSymbol || b is OpaqueTypeSymbol {
+            return true
+        }
+
+        if let x = a as? NamedTypeSymbol, let y = b as? NamedTypeSymbol {
+            return x.originalDefinition === y.originalDefinition && Binder.mayBeOne(x.typeArguments, y.typeArguments, &chosen)
+        }
+
+        if let x = a as? ArrayTypeSymbol, let y = b as? ArrayTypeSymbol {
+            let alike = x.arrayKind == y.arrayKind && (x.capacity == y.capacity || x.capacityParameter != none || y.capacityParameter != none)
+            return alike && Binder.mayBeOne(x.elementType, y.elementType, &chosen)
+        }
+
+        if let x = a as? OptionalTypeSymbol, let y = b as? OptionalTypeSymbol {
+            return Binder.mayBeOne(x.underlyingType, y.underlyingType, &chosen)
+        }
+
+        if let x = a as? TupleTypeSymbol, let y = b as? TupleTypeSymbol {
+            return Binder.mayBeOne(x.elementTypes, y.elementTypes, &chosen)
+        }
+
+        if let x = a as? ExistentialTypeSymbol, let y = b as? ExistentialTypeSymbol, (x.metatypeOf == none) == (y.metatypeOf == none) {
+            return Binder.mayBeOne(x.constraint, y.constraint, &chosen)
+        }
+
+        if let x = a as? CompositionTypeSymbol, let y = b as? CompositionTypeSymbol {
+            return Binder.mayBeOne(x.parts, y.parts, &chosen)
+        }
+
+        if let x = a as? MetatypeTypeSymbol, let y = b as? MetatypeTypeSymbol {
+            return Binder.mayBeOne(x.instanceType, y.instanceType, &chosen)
+        }
+
+        if let x = a as? FunctionTypeSymbol, let y = b as? FunctionTypeSymbol {
+            return Binder.mayBeOne(x.parameterTypes, y.parameterTypes, &chosen) && Binder.mayBeOne(x.returnType, y.returnType, &chosen)
+        }
+
+        return false
+    }
+
+    static fn mayBeOne(_ first: TypeSymbol[], _ second: TypeSymbol[], _ chosen: inout Dictionary<TypeParameterSymbol, TypeSymbol>) -> Bool {
+        if first.count != second.count {
+            return false
+        }
+
+        for i in 0..<first.count {
+            if !Binder.mayBeOne(first[i], second[i], &chosen) {
+                return false
+            }
+        }
+
+        return true
     }
 
     /// The heap's array, 'T[]': what 'as' takes as itself.

@@ -145,17 +145,11 @@ struct CborParser {
             throw cborFault("an indefinite length, which is not deterministic,", at)
         }
 
-        var shortest: U8[] = []
-        if head.major == 7 && head.info >= 25 {
-            appendCborFloat(&shortest, cborFloat(head))
-            if head.info == 25 && (head.argument & 0x7C00) == 0x7C00 && (head.argument & 0x3FF) != 0 && head.argument != 0x7E00 {
-                throw cborFault("a NaN, not 0x7E00, which is not deterministic,", at)
-            }
-        } else {
-            appendCborHead(&shortest, U8(head.major), head.argument)
+        if head.major == 7 && isOtherNaN(head) {
+            throw cborFault("a NaN, not 0x7E00, which is not deterministic,", at)
         }
 
-        if shortest.count != head.size {
+        if !isShortest(head) {
             throw cborFault("a head longer than it need be, which is not deterministic,", at)
         }
     }
@@ -169,25 +163,58 @@ struct CborParser {
         }
     }
 
-    // Whether each of the map's keys is there once.
+    // Whether each of the map's keys is there once, however they are written.
     fn checkKeys(_ node: Int) throws(SerializeError) {
-        var keys: Int[] = []
+        let end = afters[node]
+        var ascending = true
+        var preferred = true
+        var before = -1
         var key = node + 1
-        while key < afters[node] {
+        while key < end {
+            let value = afters[key]
+            preferred = preferred && isPreferredKey(bytes, starts[key], starts[value])
+            ascending = ascending && (before < 0 || compareKeys(before, key) < 0)
+            before = key
+            key = afters[value]
+        }
+
+        // Keys in the order of their bytes are there once each.
+        if ascending && preferred {
+            return
+        }
+
+        var keys: Int[] = []
+        key = node + 1
+        while key < end {
             keys.append(key)
             key = afters[afters[key]]
         }
 
-        let compared: (Int, Int) -> Int = { compareBytes(bytes, starts[$0], starts[afters[$0]], starts[$1], starts[afters[$1]]) }
-        keys.sort(by: { compared($0, $1) < 0 })
-        var i = 1
-        while i < keys.count {
-            if compared(keys[i - 1], keys[i]) == 0 {
-                throw cborFault("a map has a key twice", starts[keys[i - 1] > keys[i] ? keys[i - 1] : keys[i]])
+        if !preferred {
+            var ranges: Int[] = []
+            for key in keys {
+                ranges.append(starts[key])
+                ranges.append(starts[afters[key]])
             }
 
-            i += 1
+            if let twice = try repeatedKey(bytes, ranges) {
+                throw cborFault("a map has a key twice", ranges[twice * 2])
+            }
+
+            return
         }
+
+        keys.sort(by: { compareKeys($0, $1) < 0 })
+        for i in 1..<keys.count {
+            if compareKeys(keys[i - 1], keys[i]) == 0 {
+                throw cborFault("a map has a key twice", starts[keys[i - 1].max(keys[i])])
+            }
+        }
+    }
+
+    // The bytes of two keys, compared.
+    fn compareKeys(_ a: Int, _ b: Int) -> Int {
+        return compareBytes(bytes, starts[a], starts[afters[a]], starts[b], starts[afters[b]])
     }
 
     // Whether the map's keys are in order, each once.

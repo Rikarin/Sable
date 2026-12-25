@@ -559,3 +559,108 @@ fn handlersMadeTwiceAtOnceAreThoseMadeFirst() {
     _ = factory.client("api")
     expect(made.load() == 2 && factory.activeHandlerCount == 1 && factory.expiredHandlerCount == 0)
 }
+
+/// So many requests for a token, each a task of its own: the token, or the
+/// error said.
+fn askers(_ count: Int, _ tokens: RefreshingTokenSource) -> Task<String>[] {
+    return (0..<count).map { _ in
+        Task.detached {
+            do {
+                return try await tokens.token(after: none)
+            } catch {
+                return error.description()
+            }
+        }
+    }.toArray()
+}
+
+// Requests at once have one fetch between them, and its error where it
+// fails, which is not kept (#3441).
+@test
+fn requestsAtOnceFetchOneToken() async {
+    let count = Atomic(0)
+    let gate = Channel<Bool>()
+    let tokens = RefreshingTokenSource(clock: TestClock()) {
+        let n = count.add(1) + 1
+        if await gate.receive() != true {
+            throw HttpError.Timeout(.seconds(n))
+        }
+
+        return AccessToken("t\(n)", expiresIn: .hours(1))
+    }
+
+    for opens in [false, true] {
+        let asking = askers(50, tokens)
+        await Task.settle()
+        await gate.send(opens)
+        var got: [String: Int] = [:]
+        for task in asking {
+            got[await task.value, default: 0] += 1
+        }
+
+        expect(got == [opens ? "t2" : HttpError.Timeout(.seconds(1)).description(): 50])
+    }
+
+    expect(count.load() == 2)
+    expect((try? await tokens.token(after: none)) == "t2" && count.load() == 2)
+}
+
+// A caller that is cancelled, the one that began the fetch too, ends its own
+// wait alone; once all are, the fetch ends and the next begins another.
+@test
+fn aCancelledRequestLeavesTheFetchToTheOthers() async {
+    let count = Atomic(0)
+    let ended = Atomic(0)
+    let gate = Channel<Bool>()
+    let tokens = RefreshingTokenSource(clock: TestClock()) {
+        let n = count.add(1) + 1
+        if await gate.receive() != true {
+            ended.add(1)
+            throw CancellationError()
+        }
+
+        return AccessToken("t\(n)", expiresIn: .hours(1))
+    }
+
+    let first = askers(1, tokens)[0]
+    await Task.settle()
+    let others = askers(2, tokens)
+    await Task.settle()
+    first.cancel()
+    expect(await first.value == HttpError.Cancelled.description())
+    expect(count.load() == 1 && ended.load() == 0)
+    await gate.send(true)
+    expect(await others[0].value == "t1" && await others[1].value == "t1")
+
+    // Refused, so fetched again; nobody waits for that to its end.
+    let refused = Task.detached { (try? await tokens.token(after: "t1")) ?? "none" }
+    await Task.settle()
+    refused.cancel()
+    expect(await refused.value == "none")
+    await Task.settle()
+    expect(count.load() == 2 && ended.load() == 1)
+    let next = Task.detached { (try? await tokens.token(after: "t1")) ?? "none" }
+    await gate.send(true)
+    expect(await next.value == "t3")
+}
+
+// A field a request names as secret is one whatever the options show (#4485).
+@test
+fn aFieldNamedAsSecretIsNotLogged() async throws {
+    let log = Logger("http.client", sinks: [])
+    log.keepLines()
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, headers: HttpHeaders([HttpField("X-Api-Key", "s3cret"), HttpField("X-Kind", "b")]))
+    var options = HttpLoggingOptions()
+    options.requestHeaders = ["X-Api-Key", "X-Tenant", "X-Kind"]
+    options.responseHeaders = ["X-Api-Key", "X-Kind"]
+    let client = HttpClient(HttpLoggingHandler(fake, logger: log, options: options, clock: TestClock()), secretHeaders: ["x-tenant"])
+    var request = HttpRequest(.get, try Url.parse("https://example.com/"))
+    request.headers = HttpHeaders([HttpField("x-api-key", "s3cret"), HttpField("X-Tenant", "s3cret"), HttpField("X-Kind", "a")])
+    request.secretHeaders = ["X-API-Key"]
+    _ = try await client.send(request)
+    let line = log.lines()[0]
+    expect(!line.contains("s3cret"), line)
+    expect(line.contains("request.x-api-key=[Redacted]") && line.contains("request.x-tenant=[Redacted]") && line.contains("response.x-api-key=[Redacted]"), line)
+    expect(line.contains("request.x-kind=a") && line.contains("response.x-kind=b"), line)
+}

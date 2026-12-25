@@ -84,6 +84,10 @@ fn everyAlgorithmRoundTrips() throws {
         (.Es512, CoseKey(.Private(EcdsaPrivateKey<P521>.generate().anyKey))),
         (.Es256K, CoseKey(.Private(EcdsaPrivateKey<Secp256k1>.generate().anyKey))),
         (.EdDsa, CoseKey(.Private(Ed25519PrivateKey.generate().anyKey))),
+        (.Esp256, CoseKey(.Private(EcdsaPrivateKey<P256>.generate().anyKey))),
+        (.Esp384, CoseKey(.Private(EcdsaPrivateKey<P384>.generate().anyKey))),
+        (.Esp512, CoseKey(.Private(EcdsaPrivateKey<P521>.generate().anyKey))),
+        (.Ed25519, CoseKey(.Private(Ed25519PrivateKey.generate().anyKey))),
         (.Ps256, rsa), (.Ps384, rsa), (.Ps512, rsa), (.Rs256, rsa), (.Rs384, rsa), (.Rs512, rsa),
     ]
     for (algorithm, key) in signing {
@@ -373,4 +377,45 @@ fn anEc2KeysPointMayBeCompressed() throws {
 ])
 fn malformedKeysAreRefused(_ bytes: String, _ reason: String) {
     expectThrows(saying: reason) { _ = try CoseKey.parse(hex(bytes.replacing(" ", with: ""))) }
+}
+
+@test
+fn aLabelTwiceIsRefusedHoweverItIsWritten() {
+    // The public key, label -2, as 21 and as 38 01.
+    let first = "215820" + "AA".repeated(32)
+    let second = "38015820" + "BB".repeated(32)
+    expect((try? CoseKey.parse(hex("A301012006" + first))) != none)
+    expectThrows(saying: "a COSE_Key is not CBOR") { _ = try CoseKey.parse(hex("A401012006" + first + second)) }
+}
+
+// RFC 9864: ESP256 and the others are the old algorithms by numbers that say
+// the curve.
+@test(arguments: [(CoseAlgorithm.Es256, CoseAlgorithm.Esp256, -9), (.Es384, .Esp384, -51), (.Es512, .Esp512, -52), (.EdDsa, .Ed25519, -19)])
+fn aKeyForEitherNumberServesBoth(_ old: CoseAlgorithm, _ new: CoseAlgorithm, _ number: Int) throws {
+    expect(new.identifier == number && CoseAlgorithm.numbered(number) == new)
+    let own = match old {
+        case .Es256 => EcdsaPrivateKey<P256>.generate().anyKey
+        case .Es384 => EcdsaPrivateKey<P384>.generate().anyKey
+        case .Es512 => EcdsaPrivateKey<P521>.generate().anyKey
+        default     => Ed25519PrivateKey.generate().anyKey
+    }
+
+    for said in [old, new] {
+        let key = try CoseKey.parse(CoseKey(.Private(own), algorithm: said).bytes)
+        assertEqual(key.algorithm, said)
+        for (algorithm, other) in [(old, new), (new, old)] {
+            let read = try CoseSign1.parse((try CoseSign1.sign([1], with: key, algorithm: algorithm)).bytes)
+            assertEqual(read.protectedHeader.algorithm, algorithm)
+            try read.verify(with: key.publicKey!, algorithms: [algorithm])
+            expectThrows(JoseError.AlgorithmNotAllowed(algorithm: "\(algorithm.identifier)")) { try read.verify(with: key.publicKey!, algorithms: [other]) }
+            let several = try CoseSign.parse((try CoseSign.sign([1], with: [(key, algorithm)])).bytes)
+            try several.verify(with: key.publicKey!, algorithms: [algorithm])
+        }
+
+        expectThrows(JoseError.UnsuitableKey(reason: "a key for COSE algorithm \(said.identifier), not -47")) { _ = try CoseSign1.sign([1], with: key, algorithm: .Es256K) }
+    }
+
+    // Each is of its curve alone.
+    let another = CoseKey(.Private(EcdsaPrivateKey<Secp256k1>.generate().anyKey))
+    expectThrows(JoseError.self) { _ = try CoseSign1.sign([1], with: another, algorithm: new) }
 }

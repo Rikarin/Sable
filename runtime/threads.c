@@ -56,8 +56,10 @@ typedef struct SableThread {
     // (memory.c): here rather than a _Thread_local, which on Apple's systems
     // is reached through a call, each last release.
     int32_t release_nesting;
+    int32_t release_outer; // how deep outside the deinit that runs (sable_deinit_begin)
     int64_t release_deferred_count, release_deferred_capacity;
     struct SableObject **release_deferred;
+    int64_t release_base; // how many were put off outside it
 } SableThread;
 
 static SableThread *all_threads;
@@ -302,6 +304,15 @@ __attribute__((noinline)) static SableThread *make_thread(void) {
     spin_unlock(&threads_lock);
     this_thread_set(thread);
     return thread;
+}
+
+// How many states there are, of threads at work and of those that ended,
+// which the next ones are given: what a test counts.
+int64_t sable_thread_states(void) {
+    spin_lock(&threads_lock);
+    int64_t count = all_threads == NULL ? 0 : all_threads->index + 1;
+    spin_unlock(&threads_lock);
+    return count;
 }
 
 // The calling thread's state, made the first time.

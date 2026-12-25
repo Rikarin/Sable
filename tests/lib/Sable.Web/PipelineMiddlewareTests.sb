@@ -808,3 +808,92 @@ fn aBodyCodedTwiceInTwoLinesIsRefused() async {
     let response = await call(decompressing(), .post, "/", [HttpField("Content-Encoding", "gzip"), HttpField("Content-Encoding", "br")], body: coded)
     expect(response.status == .unsupportedMediaType)
 }
+
+// One client has a /64 of IPv6 at least, and may send each request from
+// another address of it (#3797).
+@test(arguments: [
+    (64, ["2001:db8:1:2::1", "2001:db8:1:2:ffff::9", "2001:db8:1:2::1"], 1), (64, ["2001:db8:1:2::1", "2001:db8:1:3::1"], 2),
+    (56, ["2001:db8:1:200::1", "2001:db8:1:2ff::1", "2001:db8:1:300::1"], 2), (128, ["2001:db8:1:2::1", "2001:db8:1:2::2"], 2),
+    (0, ["2001:db8::1", "fe80::1", "192.0.2.1"], 2), (64, ["192.0.2.1", "192.0.2.2", "::ffff:192.0.2.1"], 2),
+])
+fn oneIpv6NetworkIsOneClient(_ prefix: Int, _ addresses: String[], _ clients: Int) throws {
+    let clock = TestClock()
+    let limiter = RateLimitPartition.byClientAddress(ipv6PrefixLength: prefix, clock: clock) { _ in
+        FixedWindowRateLimiter(permitLimit: 1, window: .minutes(1), clock: clock)
+    }
+
+    let usual = RateLimitPartition.byClientAddress(clock: clock) { _ in FixedWindowRateLimiter(permitLimit: 1, window: .minutes(1), clock: clock) }
+    var passed = 0
+    var passedUsually = 0
+    for text in addresses {
+        let connection = ConnectionInfo(id: 1, remoteAddress: SocketAddress(try IpAddress.parse(text), port: 5000))
+        let context = RequestContext(HttpServerRequest(.get, "/").replacing(connection: connection))
+        passed += limiter.tryAcquire(context).isAcquired ? 1 : 0
+        passedUsually += usual.tryAcquire(context).isAcquired ? 1 : 0
+    }
+
+    expect(passed == clients && limiter.partitionCount == clients)
+    if prefix == 64 {
+        expect(passedUsually == clients)
+    }
+}
+
+// Every value of a query is another response to keep (#3798).
+@test
+fn anOutputCacheTakesNoMoreThanItsMostBytes() async throws {
+    let cache = OutputCacheMiddleware(maximumSize: 100_000)
+    let app = WebApplication()
+    app.use(cache)
+    app.get("/big") {
+        var response = TypedResults.text("x".repeated(9000))
+        response.headers.add("X-Long", "y".repeated(900))
+        return response
+    }.cacheOutput()
+
+    app.get("/longer") { () in "x".repeated(100_001) }.cacheOutput()
+    app.get("/headed") {
+        var response = TypedResults.text("x")
+        response.headers.add("X-Long", "y".repeated(100_000))
+        return response
+    }.cacheOutput()
+
+    for i in 0..<100 {
+        _ = await call(app, .get, "/big?x=\(i)")
+        expect(cache.size <= 100_000)
+    }
+
+    // As many of the last as there is room for, each of some 9950 bytes.
+    expect(cache.count == 10 && cache.size > 99_000)
+    expect(await cached(app, "/big?x=99") && await cached(app, "/big?x=90"))
+    // What is longer than all of it is not kept, and nothing goes for it.
+    for target in ["/longer", "/headed"] {
+        let answer = await call(app, .get, target)
+        expect(answer.status == .ok && !(await cached(app, target)), target)
+    }
+
+    expect(cache.count == 10)
+}
+
+@test
+fn whatLeavesAnOutputCacheTakesNoBytesOfIt() async throws {
+    let clock = TestClock()
+    var policy = OutputCachePolicy(duration: .seconds(10))
+    policy.tags = ["all"]
+    let cache = OutputCacheMiddleware(policies: ["default": policy], maximumSize: 3000, clock: clock)
+    let app = WebApplication()
+    app.use(cache)
+    app.get("/") { () in "x".repeated(1000) }.cacheOutput()
+    _ = await call(app, .get, "/")
+    let one = cache.size
+    expect(one > 1000 && one < 1500)
+    await clock.advance(by: .seconds(11))
+    _ = await call(app, .get, "/")
+    expect(cache.size == one && cache.count == 1)
+    for i in 0..<9 {
+        _ = await call(app, .get, "/?\(i)")
+    }
+
+    expect(cache.count == 2 && cache.count(tag: "all") == 2)
+    cache.evict(tag: "all")
+    expect(cache.count == 0 && cache.size == 0)
+}

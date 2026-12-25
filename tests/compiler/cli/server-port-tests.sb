@@ -1,0 +1,99 @@
+//=== a-port-that-both-have-is-found-past-ranges-kept-from-each
+//@ steps
+//@ env: SABLE_TEST_STABLE=1 SABLE_LIBRARY_MODULES=any
+// #4514: the library's own source, in a module of its name so that its
+// internal function is reached, over binds of the test's. The system gives
+// ports one after the other, as Windows does, and keeps a hundred from TCP
+// where UDP's next are, and a hundred from UDP where TCP's are.
+copy {root}/lib/Sable.Web.Server/SharedPort.sb package/SharedPort.sb
+sable test package
+//--- package/SharedPortTests.sb
+module Sable.Web.Server
+
+import Sable.IO
+import Sable.Testing
+
+final class System {
+    var next: [String: Int] = ["TCP": 50_010, "UDP": 50_110]
+    let kept: [String: Range<Int>] = ["TCP": 50_100..<50_200, "UDP": 50_000..<50_100]
+    var open: Int[] = []
+    var tries: Int = 0
+
+    init() { }
+
+    fn bind(_ kind: String, _ port: Int) throws(IoError) -> (listener: Int, port: Int) {
+        tries += 1
+        var at = port
+        if port == 0 {
+            at = next[kind]!
+            next[kind] = at + 1
+        } else if kept[kind]!.contains(port) {
+            throw .PermissionDenied(path: "\(port)")
+        }
+
+        open.append(at)
+        return (at, at)
+    }
+
+    fn close(_ port: Int) {
+        open.remove(at: open.firstIndex(of: port)!)
+    }
+}
+
+@test
+fn aPortIsFoundPastTheRanges() throws {
+    for seed in 0..<50 {
+        let system = System()
+        var generator = SeededRandomNumberGenerator(seed: U64(seed))
+        let both = try SharedPort.bind(
+            tcp: { (port) throws(IoError) in try system.bind("TCP", port) },
+            udp: { (port) throws(IoError) in try system.bind("UDP", port) },
+            closeTcp: { system.close($0) },
+            closeUdp: { system.close($0) },
+            using: &generator
+        )
+        expect(both.tcp == both.udp && !(50_000..<50_200).contains(both.tcp))
+        // What was bound on the way is closed.
+        expect(system.open == [both.tcp, both.udp])
+    }
+}
+
+@test
+fn aPortNoTryFindsIsTheLastOnesError() {
+    var (closed, tries) = (0, 0)
+    var generator = SeededRandomNumberGenerator(seed: 1)
+    expectThrows(IoError.self) {
+        _ = try SharedPort.bind(
+            tcp: { (port) throws(IoError) in (port, port == 0 ? 50_000 : port) },
+            udp: { (port) throws(IoError) -> (listener: Int, port: Int) in
+                tries += 1
+                throw .AddressInUse(address: "\(port)")
+            },
+            closeTcp: { _ in closed += 1 },
+            closeUdp: { _ in },
+            using: &generator
+        )
+    }
+
+    expect(tries == SharedPort.attempts && closed == SharedPort.attempts - SharedPort.given / 2)
+}
+
+@test
+fn whatTcpThrowsForAnyPortIsThrownAtOnce() {
+    var tries = 0
+    var generator = SeededRandomNumberGenerator(seed: 1)
+    expectThrows(IoError.self) {
+        _ = try SharedPort.bind(
+            tcp: { (port) throws(IoError) -> (listener: Int, port: Int) in
+                tries += 1
+                throw .Unreachable(address: "::1")
+            },
+            udp: { (port) throws(IoError) in (port, port) },
+            closeTcp: { _ in },
+            closeUdp: { _ in },
+            using: &generator
+        )
+    }
+
+    expect(tries == 1)
+}

@@ -598,14 +598,16 @@ fn anEndReadsWhatWaitsBeforeItGivesUpAsIdle(_ isClient: Bool) async throws {
         // Closed with nothing between: the client waits for no answer.
         pair.between.close()
         let closing = Task.spawn { await pair.client.close(errorCode: 0) }
-        // What closing waits for goes by at both ends, so that no task stays.
-        for _ in 0..<3 {
-            await pair.clientClock.inner.advance(by: .seconds(31))
-            await pair.serverClock.inner.advance(by: .seconds(31))
-        }
-
         await closing.value
         await writing.value
+        // The client keeps its socket for three probe timeouts after it closes
+        // (RFC 9000 §10.2), as long as its clock says. That is 101 s where an
+        // acknowledgement came with its clock 30 s on, a round trip as long to
+        // it, and next to nothing otherwise: it goes on until that is over, so
+        // that no task stays (#4476).
+        while !(await isFree(pair.clientAddress.port)) {
+            await pair.clientClock.inner.advance(by: .seconds(31))
+        }
     }
 }
 
@@ -670,4 +672,35 @@ fn aListenerGoesOnAfterAnErrorThatPasses() async throws {
     expect(try await listener.accept().remoteAddress == address)
     await client.close(errorCode: 0)
     listener.close()
+}
+
+@test(timeout: .seconds(60))
+fn aCloseIsSentBeforeTheListenerClosesAfterIt() async throws {
+    // `close` returned once the engine had made the datagram, and a listener
+    // closed at once cut it off, about every other time: the client heard
+    // nothing until its idle timeout.
+    let identity = QuicTestIdentity()
+    var clientOptions = identity.clientOptions()
+    clientOptions.connection.idleTimeout = .seconds(2)
+    for _ in 0..<30 {
+        let listener = listen(identity)
+        let client = try await dial(identity, listener, clientOptions)
+        let server = try await listener.accept()
+        await server.close(errorCode: 7)
+        listener.close()
+        let ended = await expectThrows(QuicError.self) { _ = try await client.acceptStream() }
+        try require(same(ended, .Application(7, reason: "", byPeer: true)), "\(ended:?)")
+    }
+}
+
+// #3433: its certificate's key is looked at before any client comes.
+@test
+fn aListenerOfAKeyThatIsNotItsCertificatesIsNotMade() {
+    var options = QuicTestIdentity().serverOptions()
+    options.tls.privateKey = QuicTestIdentity().serverOptions().tls.privateKey
+    let error = expectThrows(QuicError.self) { _ = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options) }
+    guard case .Some(.HandshakeFailed(_)) = error else {
+        expect(false, "\(error:?)")
+        return
+    }
 }

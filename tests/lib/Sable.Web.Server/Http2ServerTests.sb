@@ -237,11 +237,11 @@ fn aFaultOfAStreamResetsIt(_ name: String) async {
         case "a field of a connection"         => await raw.send(raw.headers(1, plus(get, ["connection", "keep-alive"])))
         case "no path"                         => await raw.send(raw.headers(1, [":method", "GET", ":scheme", "http", ":authority", "a"]))
         case "a te of gzip"                    => await raw.send(raw.headers(1, plus(get, ["te", "gzip"])))
-        case "a pseudo-field after the others" => await raw.send(raw.headers(1, ["x-a", "1", ":method", "GET", ":scheme", "http", ":path", "/"]))
+        case "a pseudo-field after the others" => await raw.send(raw.headers(1, ["x-a", "1", ":method", "GET", ":scheme", "http", ":path", "/", ":authority", "a"]))
         case "an unknown pseudo-field"         => await raw.send(raw.headers(1, plus(get, [":other", "1"])))
         case "a status in a request"           => await raw.send(raw.headers(1, plus(get, [":status", "200"])))
         case "a length its body breaks" => {
-            await raw.send(raw.headers(1, [":method", "POST", ":scheme", "http", ":path", "/", "content-length", "2"], end: false))
+            await raw.send(raw.headers(1, [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a", "content-length", "2"], end: false))
             await raw.send(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1, payload: [1, 2, 3]))
         }
         case "a priority on itself" => await raw.send(Http2Frame(.priority, streamId: 1, payload: [0, 0, 0, 1, 16]))
@@ -1049,4 +1049,63 @@ fn handlersOfStreamsResetAreBoundedToo() async {
     raw.close()
     await running.stop()
     expect(handlers.most <= 5)
+}
+
+// RFC 9113 §8.3.1 (#3826): a request names its host by `:authority`, by
+// `host`, or by both alike, or it is malformed.
+@test(arguments: [
+    ([":authority", "a.example", "host", "b.example"], none),
+    ([":authority", "a.example", "host", "a.example:81"], none),
+    (["host", "a.example", "host", "a.example"], none),
+    ([], none),
+    ([":authority", ""], none),
+    (["host", ""], none),
+    ([":authority", "u:p@a b/c"], none),
+    ([":authority", "user@a.example"], none),
+    (["host", "a.example/b"], none),
+    ([":authority", "a.example"], "a.example"),
+    (["host", "a.example:81"], "a.example:81"),
+    ([":authority", "a.example", "host", "A.example:80"], "a.example"),
+    ([":authority", "[::1]:81", "host", "[::1]:81"], "[::1]:81"),
+])
+fn theHostOfARequestOverHttp2IsOneAndIsAHost(_ named: String[], _ seen: String?) async {
+    let running = await start { request in text(request.authority) }
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.headers(1, plus([":method", "GET", ":scheme", "http", ":path", "/"], named)))
+    if let authority = seen {
+        expect((await raw.response(1))?.1 == authority, "\(named)")
+    } else {
+        let reset = await raw.reset()
+        expect(reset?.0 == 1 && reset?.1 == .protocolError, "\(named)")
+    }
+
+    // The connection goes on, but not to a tunnel of no port.
+    await raw.send(raw.headers(3, [":method", "CONNECT", ":authority", "a.example"]))
+    expect((await raw.reset())?.0 == 3)
+    raw.close()
+    await running.stop()
+}
+
+// RFC 9110 §7.4, RFC 9113 §8.3.1 (#3825): over cleartext a request cannot
+// pass for one over https; where a proxy's `:scheme` is let through, the
+// request's is still the connection's.
+@test(arguments: [("https", false), ("javascript", false), ("", false), ("HTTP", false), ("https", true), ("HTTP", true)])
+fn theSchemeOfARequestOverHttp2IsItsConnections(_ scheme: String, _ allowed: Bool) async {
+    var options = HttpServerOptions()
+    options.allowsOtherSchemes = allowed
+    let running = await start(options) { request in text(request.scheme) }
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.headers(1, [":method", "GET", ":scheme", scheme, ":path", "/", ":authority", "a"]))
+    if allowed || scheme == "HTTP" {
+        expect((await raw.response(1))?.1 == "http")
+    } else {
+        let reset = await raw.reset()
+        expect(reset?.0 == 1 && reset?.1 == .protocolError)
+    }
+
+    // A plain CONNECT names none.
+    await raw.send(raw.headers(3, [":method", "CONNECT", ":authority", "a:443"]))
+    expect((await raw.response(3))?.1 == "http")
+    raw.close()
+    await running.stop()
 }

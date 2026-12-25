@@ -392,3 +392,75 @@ fn aPacketThatIsNoProbeMovesTheServer() {
     rogue.send([0x01], from: elsewhere)
     expect(rogue.server.remoteAddress == elsewhere && rogue.server.isPathValidated == none)
 }
+
+/// The server's window after it has sent so many bytes on the path that a
+/// client on 127.0.0.2 moved to, with a round trip of 10 ms; before it, on
+/// one of 600 ms, it sent others, which came or never did. And each end's
+/// round trip time.
+fn windowAfterAMove(before: Int, lost: Bool, _ control: QuicCongestionControl = .Cubic) throws -> (Int, Duration, Duration) {
+    let identity = QuicTestIdentity()
+    var serverOptions = identity.serverOptions()
+    serverOptions.connection.congestionControl = control
+    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: serverOptions)
+    pair.step = .milliseconds(600)
+    pair.exchange()
+    pair.advance(.seconds(3))
+    let id = try require(pair.client.openStream(bidirectional: true))
+    try pair.client.write(id, [1])
+    pair.exchange()
+    let accepted = try require(pair.server.acceptStream())
+    var held: U8[][] = []
+    if before > 0 {
+        try pair.server.write(accepted, pattern(before))
+        while let datagram = pair.server.poll(now: pair.now) {
+            held.append(datagram)
+        }
+
+        expect(held.count > 3)
+    }
+
+    pair.step = .milliseconds(10)
+    pair.clientFrom = SocketAddress(IpAddress(127, 0, 0, 2), port: 50001)
+    expect(pair.client.migrate(now: pair.now))
+    let first = try require(pair.client.poll(now: pair.now))
+    pair.server.receive(first, from: pair.clientFrom, now: pair.now)
+    if !lost {
+        // Those of the old path come after all, and are acknowledged.
+        for datagram in held {
+            pair.client.receive(datagram, from: serverAddress, now: pair.now)
+        }
+    }
+
+    pair.exchange()
+    pair.advance(.seconds(1))
+    try pair.server.write(accepted, pattern(200_000))
+    pair.exchange()
+    var read = 0
+    while true {
+        let got = try pair.client.read(id, upTo: 65536).count
+        if got == 0 {
+            break
+        }
+
+        read += got
+        pair.exchange()
+    }
+
+    // Whatever was lost has been sent again.
+    expect(read == before + 200_000)
+    return (pair.server.congestionWindow, pair.client.smoothedRtt, pair.server.smoothedRtt)
+}
+
+@test(arguments: [QuicCongestionControl.Cubic, .NewReno])
+fn whatIsLostOnTheOldPathCutsNoWindowOfTheNew(_ control: QuicCongestionControl) throws {
+    let (clean, client, server) = try windowAfterAMove(before: 0, lost: false, control)
+    // The round trip time is the new path's, at both ends.
+    expect(client < .milliseconds(50) && server < .milliseconds(50), "\(client), \(server)")
+    for lost in [true, false] {
+        let (window, clientRtt, serverRtt) = try windowAfterAMove(before: 8000, lost: lost, control)
+        // Those sent again take a round trip of the new path: as large, or
+        // larger.
+        expect(window >= clean, "\(lost): \(window), \(clean)")
+        expect(clientRtt < .milliseconds(50) && serverRtt < .milliseconds(50), "\(lost): \(clientRtt), \(serverRtt)")
+    }
+}

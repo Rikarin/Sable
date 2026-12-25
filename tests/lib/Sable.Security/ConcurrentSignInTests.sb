@@ -1,0 +1,333 @@
+module ConcurrentSignInTests
+
+// UserManager's sign-ins at once (Sable.Security), tested with '@test':
+// what is counted, and what is answered, where a store lets other requests
+// in between a user read and saved. No test waits for an order: a gate
+// opens once all have read, or the store does the others' work itself.
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Security
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+let start: UtcDateTime = UtcDateTime.of(year: 2026, month: 12, day: 11, hour: 9, minute: 0, second: 0)!
+
+/// A store as one under load is. Closed by `hold`, it answers whoever looks
+/// for a user only once so many have asked, all of one copy. And it does
+/// what another server's requests would: before each of the next updates it
+/// saves the user itself, a failure counted or not, and before it next
+/// gives a user of an id, it locks them out.
+@immutable
+final class BusyUserStore: UserStore {
+    let inner: MemoryUserStore = MemoryUserStore()
+    let waiting: Atomic<Int> = Atomic(0)
+    let gate: Channel<Int> = Channel()
+
+    // Updates others come before, with a failure to count and with none.
+    let failuresBefore: Atomic<Int> = Atomic(0)
+    let savesBefore: Atomic<Int> = Atomic(0)
+
+    // Until when the user next read by id is locked out first.
+    let lockout: Mutex<UtcDateTime?> = Mutex(none)
+
+    // The next so many are held until all have asked.
+    fn hold(_ count: Int) {
+        waiting.store(count)
+    }
+
+    async fn pass() {
+        if waiting.load() <= 0 {
+            return
+        }
+
+        if waiting.add(-1) == 1 {
+            gate.close()
+        }
+
+        _ = await gate.receive()
+    }
+
+    // The user, changed by someone else.
+    async fn elsewhere(_ id: String, _ change: (inout User) -> Void) throws(IdentityError) {
+        guard let stored = try await inner.findById(id) else {
+            return
+        }
+
+        var changed = stored
+        change(&changed)
+        changed.concurrencyStamp = "\(UUID.random())"
+        try await inner.update(changed, expectedStamp: stored.concurrencyStamp)
+    }
+
+    async fn create(_ user: User) throws(IdentityError) {
+        try await inner.create(user)
+    }
+
+    async fn update(_ user: User, expectedStamp: String) throws(IdentityError) {
+        if failuresBefore.load() > 0 {
+            failuresBefore.add(-1)
+            try await elsewhere(user.id) { $0.accessFailedCount += 1 }
+        } else if savesBefore.load() > 0 {
+            savesBefore.add(-1)
+            try await elsewhere(user.id) { (_) in }
+        }
+
+        try await inner.update(user, expectedStamp: expectedStamp)
+    }
+
+    async fn delete(id: String) throws(IdentityError) {
+        try await inner.delete(id: id)
+    }
+
+    async fn findById(_ id: String) throws(IdentityError) -> User? {
+        let end = lockout.withLock { (end: inout UtcDateTime?) in
+            let taken = end
+            end = none
+            return taken
+        }
+
+        if let end = end {
+            try await elsewhere(id) { $0.lockoutEnd = end }
+        }
+
+        let found = try await inner.findById(id)
+        await pass()
+        return found
+    }
+
+    async fn findByName(_ normalized: String) throws(IdentityError) -> User? {
+        let found = try await inner.findByName(normalized)
+        await pass()
+        return found
+    }
+
+    async fn findByEmail(_ normalized: String) throws(IdentityError) -> User? {
+        return try await inner.findByEmail(normalized)
+    }
+
+    async fn findByPasskey(_ credentialId: U8[]) throws(IdentityError) -> User? {
+        return try await inner.findByPasskey(credentialId)
+    }
+
+    async fn usersInRole(_ normalized: String) throws(IdentityError) -> User[] {
+        return try await inner.usersInRole(normalized)
+    }
+}
+
+fn manager(_ store: any UserStore, lockout: Int = 3, hasher: PasswordHasher = .pbkdf2Sha256(iterations: 100), throttle: (any SignInThrottle)? = none) -> UserManager {
+    return UserManager(store: store, hasher: hasher, options: IdentityOptions(lockout: .after(lockout, for: .minutes(5)), signInThrottle: throttle), clock: TestClock(at: start))
+}
+
+// How a sign-in ended, as text to count.
+fn ending(_ result: SignInResult) -> String {
+    return match result {
+        case .Success(_, _)        => "signed in"
+        case .RequiresTwoFactor(_) => "asked for a second factor"
+        case .LockedOut(_)         => "locked out"
+        case .Failed               => "failed"
+        case _                     => "refused"
+    }
+}
+
+// How so many sign-ins at once ended, sorted.
+fn endings(_ count: Int, _ signIn: @escaping @Sendable async (Int) throws(IdentityError) -> SignInResult) async -> String[] {
+    var ended: String[] = []
+    await withTaskGroup(of: String.self) { group in
+        for i in 0..<count {
+            group.spawn {
+                do {
+                    return ending(try await signIn(i))
+                } catch {
+                    return error.description()
+                }
+            }
+        }
+
+        for await one in group {
+            ended.append(one)
+        }
+    }
+
+    return ended.sorted()
+}
+
+fn ended(failed: Int, lockedOut: Int) -> String[] {
+    var all = String[](repeating: "failed", count: failed)
+    all.append(contentsOf: String[](repeating: "locked out", count: lockedOut))
+    return all
+}
+
+// The challenge of a sign-in that asks for a second factor.
+fn challenge(_ result: SignInResult) -> String {
+    if case .RequiresTwoFactor(let challenge) = result {
+        return challenge
+    }
+
+    fail("no second factor asked for: \(result)")
+    return ""
+}
+
+@test
+async fn wrongPasswordsSentAtOnceAreEachCounted() throws {
+    let store = BusyUserStore()
+    let users = manager(store)
+    let ada = try await users.create(userName: "ada", password: "correct horse")
+    store.hold(12)
+    let results = await endings(12) { try await users.signIn("ada", password: "guess \($0)") }
+    assertEqual(results, ended(failed: 2, lockedOut: 10))
+    let after = try await users.findById(ada.id)!
+    expect(users.isLockedOut(after) && after.accessFailedCount == 0)
+    assertEqual(try await users.signIn("ada", password: "correct horse"), .LockedOut(until: start.adding(.minutes(5))))
+}
+
+@test
+async fn wrongCodesSentAtOnceAreEachCounted() throws {
+    let store = BusyUserStore()
+    let users = manager(store)
+    let ada = try await users.create(userName: "ada", password: "correct horse")
+    let setup = try await users.setUpAuthenticator(ada, issuer: "Example")
+    let enrolled = try await users.enableTwoFactor(setup.user, code: try Totp(secret: setup.secret).code(at: start))
+    let pending = challenge(try await users.signIn("ada", password: "correct horse"))
+    store.hold(12)
+    let results = await endings(12) { try await users.signIn(challenge: pending, code: "guess \($0)", method: $0 % 2 == 0 ? .Authenticator : .RecoveryCode) }
+    assertEqual(results, ended(failed: 2, lockedOut: 10))
+    assertEqual(try await users.signIn(challenge: pending, code: enrolled.codes[0], method: .RecoveryCode), .LockedOut(until: start.adding(.minutes(5))))
+}
+
+@test
+async fn aFailureIsCountedAfterThoseSavedSinceTheUserWasRead() throws {
+    let store = BusyUserStore()
+    let users = manager(store, lockout: 5)
+    let ada = try await users.create(userName: "ada", password: "correct horse")
+    // Two others come between, one after the other: three are counted.
+    store.failuresBefore.store(2)
+    assertEqual(try await users.signIn("ada", password: "wrong"), .Failed)
+    assertEqual(try await users.findById(ada.id)!.accessFailedCount, 3)
+    // And the last of them locks the user out.
+    store.failuresBefore.store(1)
+    assertEqual(try await users.signIn("ada", password: "wrong"), .LockedOut(until: start.adding(.minutes(5))))
+    // A user locked out already is not locked out longer.
+    let locked = try await users.findById(ada.id)!
+    assertEqual(try await users.accessFailed(ada), locked)
+    // A store that never saves is not asked for ever.
+    let other = try await users.create(userName: "bob")
+    store.savesBefore.store(1_000_000)
+    await expectThrows(IdentityError.ConcurrencyFailure) { _ = try await users.accessFailed(other) }
+    // One gone meanwhile has nothing to count.
+    store.savesBefore.store(0)
+    try await users.delete(other)
+    assertEqual(try await users.signIn(other, password: "wrong"), .Failed)
+}
+
+@test
+async fn theRightPasswordIsRefusedOnceTheUserIsLockedOutMeanwhile() throws {
+    let store = BusyUserStore()
+    let users = manager(store)
+    let end = start.adding(.minutes(9))
+    let ada = try await users.create(userName: "ada", password: "correct horse")
+    store.lockout.withLock { $0 = end }
+    assertEqual(try await users.signIn("ada", password: "correct horse"), .LockedOut(until: end))
+    // Nor does it say it was right by asking for the second factor, and the
+    // right code is refused as well.
+    var free = try await users.setLockoutEnd(try await users.findById(ada.id)!, none)
+    let setup = try await users.setUpAuthenticator(free, issuer: "Example")
+    free = try await users.enableTwoFactor(setup.user, code: try Totp(secret: setup.secret).code(at: start)).user
+    store.lockout.withLock { $0 = end }
+    assertEqual(try await users.signIn("ada", password: "correct horse"), .LockedOut(until: end))
+    _ = try await users.setLockoutEnd(try await users.findById(ada.id)!, none)
+    assertEqual(ending(try await users.signIn("ada", password: "correct horse")), "asked for a second factor")
+}
+
+@test
+async fn theRightPasswordIsTakenWhateverIsSavedMeanwhile() throws {
+    let store = BusyUserStore()
+    let users = manager(store)
+    let ada = try await users.create(userName: "ada", password: "correct horse")
+    assertEqual(try await users.signIn("ada", password: "wrong"), .Failed)
+    // The count is reset of the copy there is.
+    store.savesBefore.store(2)
+    expect(try await users.signIn("ada", password: "correct horse").succeeded)
+    assertEqual(try await users.findById(ada.id)!.accessFailedCount, 0)
+    // One that cannot be reset is left: the password was right.
+    assertEqual(try await users.signIn("ada", password: "wrong"), .Failed)
+    store.savesBefore.store(1_000_000)
+    expect(try await users.signIn("ada", password: "correct horse").succeeded)
+    // So is a hash that cannot be made again.
+    let stronger = manager(store, hasher: .pbkdf2Sha256(iterations: 200))
+    expect(try await stronger.signIn("ada", password: "correct horse").succeeded)
+    expect(try await users.findById(ada.id)!.passwordHash!.hasPrefix("$pbkdf2-sha256$i=100,"))
+    store.savesBefore.store(0)
+    expect(try await stronger.signIn("ada", password: "correct horse").succeeded)
+    expect(try await users.findById(ada.id)!.passwordHash!.hasPrefix("$pbkdf2-sha256$i=200,"))
+}
+
+@test
+async fn aPasswordChangedMeanwhileSignsInNoMore() throws {
+    let users = manager(MemoryUserStore())
+    let ada = try await users.create(userName: "ada", password: "correct horse")
+    // A new stamp alone leaves the password good, of a copy read before it.
+    let stamped = try await users.updateSecurityStamp(ada)
+    let result = try await users.signIn(ada, password: "correct horse")
+    assertEqual(result.principal?.first(UserManager.securityStampClaim)?.value, stamped.securityStamp)
+    _ = try await users.changePassword(stamped, from: "correct horse", to: "battery staple")
+    assertEqual(try await users.signIn(ada, password: "correct horse"), .Failed)
+    expect(try await users.signIn("ada", password: "battery staple").succeeded)
+}
+
+@test
+async fn aCodeIsUsedUpOfTheCopyThereIs() throws {
+    let store = BusyUserStore()
+    let users = manager(store)
+    let ada = try await users.create(userName: "ada", password: "correct horse")
+    let issued = try await users.generateRecoveryCodes(ada, count: 3)
+    store.failuresBefore.store(1)
+    let used = try await users.redeemRecoveryCode(issued.user, issued.codes[0])!
+    expect(used.recoveryCodes.count == 2 && used.accessFailedCount == 1)
+    // Of the copy from before, it is not good again.
+    assertEqual(try await users.redeemRecoveryCode(issued.user, issued.codes[0]), none)
+}
+
+/// A throttle that finds a client's failures too many the second time it is
+/// asked: others of the client failed while its password was checked.
+@immutable
+final class LateThrottle: SignInThrottle {
+    let asked: Atomic<Int> = Atomic(0)
+    let failures: Atomic<Int> = Atomic(0)
+
+    fn retryAfter(_ client: String, at now: UtcDateTime) -> UtcDateTime? {
+        return asked.add(1) % 2 == 1 ? now.adding(.minutes(1)) : none
+    }
+
+    fn failed(_ client: String, at now: UtcDateTime) {
+        failures.add(1)
+    }
+}
+
+@test
+async fn aClientThrottledMeanwhileIsNotToldWhetherItWasRight() throws {
+    let throttle = LateThrottle()
+    let users = manager(MemoryUserStore(), throttle: throttle)
+    let ada = try await users.create(userName: "ada", password: "correct horse")
+    let until = start.adding(.minutes(1))
+    for (name, password) in [("ada", "correct horse"), ("ada", "wrong"), ("nobody", "wrong")] {
+        // By name it is asked once more, before the user is looked for.
+        if name == "ada" {
+            assertEqual(try await users.signIn(try await users.findByName(name)!, password: password, from: "a"), .Throttled(until: until), password)
+        } else {
+            assertEqual(try await users.signIn(name, password: password, from: "a"), .Throttled(until: until), name)
+        }
+    }
+
+    assertEqual(throttle.failures.load(), 2)
+    assertEqual(try await users.findById(ada.id)!.accessFailedCount, 1)
+    let issued = try await users.generateRecoveryCodes(try await users.findById(ada.id)!)
+    var enrolled = issued.user
+    enrolled.twoFactorEnabled = true
+    enrolled = try await users.update(enrolled)
+    let pending = challenge(try await users.signIn("ada", password: "correct horse"))
+    for code in ["wrong", issued.codes[0]] {
+        assertEqual(try await users.signIn(challenge: pending, code: code, method: .RecoveryCode, from: "a"), .Throttled(until: until), code)
+    }
+}

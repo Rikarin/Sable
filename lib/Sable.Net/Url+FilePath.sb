@@ -1,0 +1,249 @@
+module Sable.Net
+
+import Sable.IO
+import Sable.Text
+
+extension Url {
+    /// The file URL of an absolute path, by the rules of the path's own
+    /// style: `file:///C:/a%20b` of `C:\a b`, and `file://server/share/x` of
+    /// a share's `\\server\share\x`. What a URL gives a meaning to is
+    /// encoded in each name, `%` too, and bytes that are no UTF-8 as they
+    /// are; a separator at the end stays, as a URL resolved against this one
+    /// tells a directory by it. A URL has no `.` and `..`: they are taken
+    /// out as `FilePath.lexicallyNormalized` does.
+    ///
+    /// InvalidInput for a path that is not absolute (`absolute()` makes it
+    /// so), for one that no file URL names, such as a device's (`\\.\pipe\x`),
+    /// a share's of a server a URL writes otherwise (`localhost`, which it
+    /// leaves out, or a bare number), and a verbatim path's name that means
+    /// another without its `\\?\`.
+    ///
+    /// ```sable
+    /// import Sable.IO
+    ///
+    /// let url = try! Url.file(FilePath("/srv/50% off/a#1.txt", style: .Posix))
+    /// assert(url.href == "file:///srv/50%25%20off/a%231.txt")
+    /// assert(url.filePath(style: .Posix)! == FilePath("/srv/50% off/a#1.txt", style: .Posix))
+    /// let share = try! Url.file(FilePath("\\\\server\\share\\x", style: .Windows))
+    /// assert(share.href == "file://server/share/x")
+    /// ```
+    public static fn file(_ path: some PathLike) throws(IoError) -> Url {
+        let given = path.filePath
+        guard let url = Url.ofFile(given) else {
+            throw .InvalidInput(path: "\(given)")
+        }
+
+        return url
+    }
+
+    static fn ofFile(_ given: FilePath) -> Url? {
+        if !given.isAbsolute || given.bytes.contains(0) {
+            return none
+        }
+
+        let isWindows = given.style == .Windows
+        let path = given.lexicallyNormalized()
+        var url = Url(scheme: "file")
+        url.host = .Empty
+        var written: U8[] = []
+        var verbatim = false
+        if isWindows {
+            guard let kind = path.prefixKind, let first = path.components.first else {
+                return none
+            }
+
+            match kind {
+                case .Disk | .VerbatimDisk => {
+                    // The letter and the ':' the prefix ends with.
+                    verbatim = kind == .VerbatimDisk
+                    written.append(0x2F)
+                    written.append(contentsOf: first.bytes[(first.bytes.count - 2)...])
+                }
+                case .Unc | .VerbatimUnc => {
+                    verbatim = kind == .VerbatimUnc
+                    let start = verbatim ? 8 : 2
+                    var slash = start
+                    while slash < first.bytes.count && first.bytes[slash] != 0x5C && (verbatim || first.bytes[slash] != 0x2F) {
+                        slash += 1
+                    }
+
+                    guard slash < first.bytes.count, let host = Url.hostOfServer(first.bytes[start..<slash]) else {
+                        return none
+                    }
+
+                    url.host = host
+                    let share = first.bytes[(slash + 1)...]
+                    if share.isEmpty || !Url.isFileName(share, .Windows) {
+                        return none
+                    }
+
+                    Url.append(name: share, to: &written)
+                }
+                case _ => return none
+            }
+        }
+
+        var names = 0
+        for part in path.components {
+            match part.kind {
+                case .Prefix | .Root => continue
+                case .Normal         => { }
+                case _               => return none
+            }
+
+            // Without '\\?\' a name's last dots and spaces are dropped.
+            let last = part.bytes[part.bytes.count - 1]
+            if !Url.isFileName(part.bytes, given.style) || verbatim && (last == 0x2E || last == 0x20) {
+                return none
+            }
+
+            Url.append(name: part.bytes, to: &written)
+            names += 1
+        }
+
+        let end = given.bytes[given.bytes.count - 1]
+        if names == 0 || end == 0x2F || isWindows && end == 0x5C {
+            written.append(0x2F)
+        }
+
+        // Written of bytes below 0x80 alone.
+        unsafe {
+            url.hierarchicalPath = .fromUtf8Unchecked(written)
+        }
+
+        return url
+    }
+
+    /// The path a file URL names, by the style's rules, its names decoded;
+    /// its query and its fragment say nothing of it. None for another
+    /// scheme; for a URL with a host on POSIX, where a path names no other
+    /// machine; on Windows for one with neither a host nor a drive's letter
+    /// first (`c%3A`, as some editors write it, is one), or with a host and
+    /// no share; and for one with a name that no file there has, as one with
+    /// an encoded separator (`%2F`, and `%5C` on Windows), which would name
+    /// another file than the URL's own segments say, or with a zero byte.
+    ///
+    /// ```sable
+    /// import Sable.IO
+    ///
+    /// let url = try! Url.parse("file:///C:/Program%20Files/a.txt")
+    /// assert(url.filePath(style: .Windows)!.string! == "C:\\Program Files\\a.txt")
+    /// assert(url.filePath(style: .Posix)!.string! == "/C:/Program Files/a.txt")
+    /// assert((try! Url.parse("file:///srv/..%2Fetc")).filePath(style: .Posix) == none)
+    /// ```
+    public fn filePath(style: PathStyle = .native) -> FilePath? {
+        if scheme != "file" || opaquePath != none || !hierarchicalPath.hasPrefix("/") {
+            return none
+        }
+
+        let isWindows = style == .Windows
+        let separator: U8 = isWindows ? 0x5C : 0x2F
+        var path: U8[] = []
+        let hostName = hostname
+        if !hostName.isEmpty {
+            guard isWindows, Url.namesServer(host!) else {
+                return none
+            }
+
+            path.append(separator)
+            path.append(separator)
+            path.append(utf8: hostName)
+        }
+
+        let bytes = hierarchicalPath.utf8Bytes()
+        var isFirst = true
+        var at = 1
+        while at <= bytes.count {
+            var end = at
+            while end < bytes.count && bytes[end] != 0x2F {
+                end += 1
+            }
+
+            let name = PercentEncoding.decodeBytes(bytes[at..<end])
+            if isWindows && isFirst && hostName.isEmpty {
+                if name.count != 2 || !isAsciiAlpha(Int(name[0])) || name[1] != 0x3A {
+                    return none
+                }
+
+                path.append(contentsOf: name)
+                if end == bytes.count {
+                    path.append(separator)
+                }
+            } else {
+                if !Url.isFileName(name, style) || isWindows && isFirst && name.isEmpty {
+                    return none
+                }
+
+                path.append(separator)
+                path.append(contentsOf: name)
+            }
+
+            isFirst = false
+            at = end + 1
+        }
+
+        return FilePath(bytes: path, style: style)
+    }
+
+    // Whether the bytes are one name in a path of the style, or none at all
+    // between two separators: no separator, no zero, and not '.' or '..',
+    // nor, on Windows, only dots and spaces, which it drops.
+    static fn isFileName(_ name: U8[:], _ style: PathStyle) -> Bool {
+        var dots = 0
+        for byte in name {
+            if byte == 0 || byte == 0x2F || byte == 0x5C && style == .Windows {
+                return false
+            }
+
+            dots += byte == 0x2E || byte == 0x20 && style == .Windows ? 1 : 0
+        }
+
+        return name.isEmpty || dots < name.count || style == .Posix && dots > 2
+    }
+
+    // The '/' and the name, all of it that is not plain in a URL's path
+    // encoded: more than a parser would, as it takes '%', '\' and a drive's
+    // '|' for something else, and RFC 3986 has no '[' and ']' there.
+    static fn append(name: U8[:], to written: inout U8[]) {
+        let encoded = PercentEncodeSet.Path.bytes.with(0x25).with(0x2F).with(0x5B).with(0x5C).with(0x5D).with(0x7C)
+        written.append(0x2F)
+        for byte in name {
+            if encoded.contains(byte) {
+                let word = percentEncoded(byte)
+                written.append(0x25)
+                written.append(.truncating(word >> 8))
+                written.append(.truncating(word >> 16))
+            } else {
+                written.append(byte)
+            }
+        }
+    }
+
+    // The host of a share's server, when the URL written with it names the
+    // same one: not 'localhost', which is no host to a file URL, nor what a
+    // URL reads as another ('1' as 0.0.0.1, '%61' as 'a').
+    static fn hostOfServer(_ name: U8[:]) -> Host? {
+        guard let server = try? String.fromUtf8(name), let host = Host.parse(server, special: true) else {
+            return none
+        }
+
+        let written = host.description()
+        let ascii = name.allSatisfy { $0 < 0x80 }
+        if host == .Domain("localhost") || !Url.namesServer(host) || ascii && written != server.asciiLowercased() {
+            return none
+        }
+
+        return host
+    }
+
+    // Whether Windows has a share's path for the host: not for an IPv6
+    // address, whose ':' no path has, nor for '.', which would make it a
+    // device's, or '..'.
+    static fn namesServer(_ host: Host) -> Bool {
+        return match host {
+            case .Domain(let name) => name != "." && name != ".."
+            case .Ipv4(_)          => true
+            case _                 => false
+        }
+    }
+}

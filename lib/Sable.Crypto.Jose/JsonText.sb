@@ -1,0 +1,121 @@
+module Sable.Crypto.Jose
+
+import Sable.Crypto
+import Sable.Serialize.Json
+import Sable.Text
+
+/// JSON with secrets in it, read where it is: a `JsonValue` of one would be
+/// strings that nothing zeroes.
+struct JsonText {
+    static fn options() -> ParseOptions {
+        var options = strict()
+        options.rejectDuplicateKeys = true
+        return options
+    }
+
+    /// The text's UTF-8 in an array of its own, for the caller to zero.
+    static fn utf8(_ text: String) -> U8[] {
+        var bytes = secretArray(capacity: text.utf8Count)
+        bytes.append(utf8: text)
+        return bytes
+    }
+
+    /// The JSON object the bytes are, UTF-8, with no member twice, but for the
+    /// members of the names set apart, whose values are given as their JSON is
+    /// in the bytes.
+    static fn object(_ json: U8[:], _ what: String, setAside names: String[:]) throws(JoseError) -> (JsonValue, Dictionary<String, U8[:]>) {
+        var members: Member[] = []
+        var aside: Dictionary<String, U8[:]> = [:]
+        var isObject = false
+        do {
+            var reader = JsonReader(json, options: options())
+            isObject = try reader.next() == .BeginObject
+            while isObject {
+                if try reader.next() != .Key {
+                    break
+                }
+
+                let name = try reader.string()
+                let start = reader.bytesRead
+                try reader.skipValue()
+                let value = JsonText.value(json[start..<reader.bytesRead])
+                if names.contains(name) {
+                    aside[name] = value
+                } else {
+                    members.append(member(name, try parseWith(bytes: value, options())))
+                }
+            }
+
+            // To the end, whatever it is.
+            while try reader.next() != none { }
+        } catch {
+            throw .Malformed(reason: "\(what) is not JSON")
+        }
+
+        if !isObject {
+            throw .Malformed(reason: "\(what) is not a JSON object")
+        }
+
+        return (Sable.Serialize.Json.object(members), aside)
+    }
+
+    /// The items of a JSON array that was read, as each is in the bytes; none
+    /// if it is something else.
+    static fn items(_ json: U8[:]) -> (U8[:])[]? {
+        var items: (U8[:])[] = []
+        do {
+            var reader = JsonReader(json, options: options())
+            if try reader.next() != .BeginArray {
+                return none
+            }
+
+            var start = reader.bytesRead
+            while try reader.next() != .EndArray {
+                try reader.skipValue()
+                items.append(JsonText.value(json[start..<reader.bytesRead]))
+                start = reader.bytesRead
+            }
+        } catch {
+            return none
+        }
+
+        return items
+    }
+
+    /// The bytes a JSON string that was read writes in Base64url, in an array
+    /// for the caller to zero.
+    static fn bytes(_ json: U8[:], _ what: String) throws(JoseError) -> U8[] {
+        var text = secretArray(capacity: json.count)
+        defer {
+            secureZero(&text)
+        }
+
+        do {
+            var reader = JsonReader(json, options: options())
+            _ = try reader.next()
+            try reader.appendString(to: &text)
+        } catch {
+            throw .Malformed(reason: "\(what) is not text")
+        }
+
+        var bytes: U8[] = []
+        do {
+            try Base64.append(decoding: text, to: &bytes, alphabet: .UrlSafe, padding: .Forbidden)
+        } catch {
+            secureZero(&bytes)
+            throw .Malformed(reason: "\(what) is not Base64url")
+        }
+
+        return bytes
+    }
+
+    /// A value without the white space, the colon or the comma before it.
+    static fn value(_ json: U8[:]) -> U8[:] {
+        var start = 0
+        while json[start] <= 0x20 || json[start] == 0x3A || json[start] == 0x2C {
+            start += 1
+        }
+
+        return json[start...]
+    }
+}

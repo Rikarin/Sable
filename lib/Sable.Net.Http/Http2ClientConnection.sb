@@ -41,6 +41,10 @@ struct StreamState {
     /// end opens its window again.
     var receiveWindow: Int = Http2ClientConnection.streamWindow
 
+    /// Bytes of padding that came and are not yet credited to its window:
+    /// the reader of its body, who credits the data, does not see them.
+    var padding: Int = 0
+
     /// Whether its final header fields have come: fields after are trailers.
     var hasHeaders: Bool = false
 }
@@ -474,7 +478,7 @@ final class Http2ClientConnection {
             hasBody = body.length != 0
         }
 
-        let (streamId, events) = try await open(Http2ClientConnection.requestFields(request), ending: !hasBody)
+        let (streamId, events) = try await open(Http2ClientConnection.requestFields(request), secret: request.secretHeaders, ending: !hasBody)
         if hasBody && request.body!.length == none {
             // A body of no length is sent as it comes, while the response
             // is read: the two ends talk at once (gRPC's streams).
@@ -572,7 +576,7 @@ final class Http2ClientConnection {
             fields.add(field.name.asciiLowercased(), field.value)
         }
 
-        let (streamId, events) = try await open(fields, ending: false)
+        let (streamId, events) = try await open(fields, secret: [], ending: false)
         var answer: (Int, HttpHeaders, Bool)? = none
         do {
             answer = try await head(streamId, events)
@@ -593,10 +597,10 @@ final class Http2ClientConnection {
         return (HttpStatus(code: status), kept, Http2Tunnel(self, Http2BodyStream(self, streamId, events, ended: false)))
     }
 
-    /// A stream started with the header fields, once the server's settings
+    /// A stream started with the header fields, of which some are secret, once the server's settings
     /// leave room for it, ending it with them where asked: its id, and the
     /// channel of what comes on it.
-    fn open(_ fields: HttpHeaders, ending: Bool) async throws(HttpError) -> (Int, StreamEvents) {
+    fn open(_ fields: HttpHeaders, secret: String[], ending: Bool) async throws(HttpError) -> (Int, StreamEvents) {
         let events = StreamEvents()
         var streamId = 0
         while true {
@@ -646,7 +650,7 @@ final class Http2ClientConnection {
             unlockWrites()
         }
 
-        let block = encoder.encode(fields)
+        let block = encoder.encode(fields, secret: secret)
         let most = state.withLock { $0.peer.maxFrameSize }
         var opening: U8[] = []
         var at = 0
@@ -948,19 +952,29 @@ final class Http2ClientConnection {
         let end = frame.has(Http2Frame.endStream)
         // What the server sends past a window this end gave is not kept: it
         // ends the connection, or the stream (RFC 9113 §6.9).
-        let (stream, overrun) = try state.withLock { (all: inout Http2State) throws(HttpError) -> (StreamState?, Bool) in
+        let padding = frame.payload.count - bytes.count
+        let (stream, overrun, opening) = try state.withLock { (all: inout Http2State) throws(HttpError) -> (StreamState?, Bool, Int) in
             all.receiveWindow -= frame.payload.count
             if all.receiveWindow < 0 {
                 throw .Protocol(.flowControlError, "DATA past the connection's window")
             }
 
             guard var found = all.streams[frame.streamId] else {
-                return (none, false)
+                return (none, false, 0)
             }
 
             found.receiveWindow -= frame.payload.count
             if found.receiveWindow < 0 {
-                return (found, true)
+                return (found, true, 0)
+            }
+
+            // A quarter of the window at a time: with the half the reader
+            // may hold back, a quarter is always open.
+            var opening = 0
+            found.padding += padding
+            if !end && found.padding >= Http2ClientConnection.streamWindow / 4 {
+                opening = found.padding
+                found.padding = 0
             }
 
             if end {
@@ -970,7 +984,7 @@ final class Http2ClientConnection {
                 all.streams[frame.streamId] = found
             }
 
-            return (found, false)
+            return (found, false, opening)
         }
 
         if overrun {
@@ -995,8 +1009,8 @@ final class Http2ClientConnection {
             }
 
             // Padding is credited at once; the data, as it is read.
-            if frame.payload.count > bytes.count {
-                credit(none, streamUsed: 0, frame.payload.count - bytes.count)
+            if padding > 0 {
+                credit(opening > 0 ? frame.streamId : none, streamUsed: opening, padding)
             }
         } else {
             credit(none, streamUsed: 0, frame.payload.count)
@@ -1180,6 +1194,9 @@ final class Http2BodyStream: AsyncReader {
     /// of a body that was cut off.
     var broken: IoError? = none
 
+    /// The same as HTTP's error, where it was one: `HttpBody.failure`.
+    var failure: HttpError? = none
+
     /// Bytes read and not yet credited to the stream's window.
     var used: Int = 0
 
@@ -1250,6 +1267,7 @@ final class Http2BodyStream: AsyncReader {
                 event = try await connection.next(events)
             } catch {
                 ended = true
+                failure = error
                 broken = error.asIoError
                 throw broken!
             }

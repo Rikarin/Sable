@@ -412,3 +412,57 @@ fn pause() {
     let start = Instant.now()
     while start.elapsed < Duration.milliseconds(50) { }
 }
+
+// ---- Whose turn it is ----------------------------------------------------------
+
+// Two writers, one always there as the other goes (#1849): each lets the
+// lock go once the other has come for it. A reader that waits is let in as
+// a write ends, so before a bounded number of them, and here long before one
+// of the writers has written all it may.
+@test
+fn writersThatFollowOneAnotherLetAReaderIn() {
+    let table = RwLock(0)
+    let outside = Atomic(0)
+    let ended = Atomic(false)
+    let read = Atomic(false)
+    let writers = (0..<2).map { _ in
+        Thread.spawn {
+            for _ in 0..<50_000 {
+                if read.load() {
+                    break
+                }
+
+                outside.add(1)
+                table.write { value in
+                    outside.subtract(1)
+                    while outside.load() == 0 && !ended.load() {
+                        Runtime.threadYield()
+                    }
+
+                    // Time for the other to come to the lock, which it was
+                    // about to.
+                    for _ in 0..<4 {
+                        Runtime.threadYield()
+                    }
+
+                    value += 1
+                }
+            }
+
+            ended.store(true)
+        }
+    }
+
+    while outside.load() == 0 { }
+    let writes = table.read { value in
+        read.store(true)
+        return value
+    }
+
+    for writer in writers {
+        writer.join()
+    }
+
+    // Past as many, one of the writers may be done, and leave a gap.
+    expect(writes < 50_000)
+}

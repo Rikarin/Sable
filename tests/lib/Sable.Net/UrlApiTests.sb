@@ -257,3 +257,80 @@ fn hostsAreWrittenAsInAUrl() {
     assertEqual(Host.parse("op aque", special: false), none)
     assertEqual(Host.parse("op%20aque", special: false)!.description(), "op%20aque")
 }
+
+@test(arguments: [
+    ("https://a.example", "x", "https://a.example/x"), ("https://a.example/", "x", "https://a.example/x"), ("https://a.example/p", "x", "https://a.example/p/x"),
+    ("https://a.example/p/", "x", "https://a.example/p/x"), ("https://a.example/p//", "x", "https://a.example/p//x"),
+    ("https://a.example/p?q=1#f", "x", "https://a.example/p/x?q=1#f"), ("https://a.example/p", "", "https://a.example/p/"),
+    ("https://a.example/p/", "", "https://a.example/p/"), ("foo://a.example", "x", "foo://a.example/x"), ("foo:/p", "x", "foo:/p/x"),
+    // What would end the segment, the path or the URL's meaning.
+    ("https://a.example/p", "a/b", "https://a.example/p/a%2Fb"), ("https://a.example/p", "../admin", "https://a.example/p/..%2Fadmin"),
+    ("https://a.example/p", "..\\admin", "https://a.example/p/..%5Cadmin"), ("https://a.example/p", "a?b#c", "https://a.example/p/a%3Fb%23c"),
+    ("https://a.example/p", "50% x", "https://a.example/p/50%25%20x"), ("https://a.example/p", "%2E%2E", "https://a.example/p/%252E%252E"),
+    ("https://a.example/p", "%2e", "https://a.example/p/%252e"), ("https://a.example/p", "...", "https://a.example/p/..."),
+    ("https://a.example/p", "\u{FC}\t", "https://a.example/p/%C3%BC%09"),
+])
+fn aSegmentIsAppendedWhole(_ base: String, _ segment: String, _ href: String) throws {
+    let given = try Url.parse(base)
+    let url = try given.appending(segments: segment)
+    assertEqual(url.href, href)
+    // It reads back as it is, and as the one segment it was.
+    assertEqual(try Url.parse(url.href), url)
+    assertEqual(url.decodedPathSegments!.last, segment)
+}
+
+@test
+fn segmentsAreAppendedInOrder() throws {
+    let url = try Url.parse("foo:/")
+    assertEqual(try url.appending(segments: "a", "b", "").path, "/a/b/")
+    // An empty first one is no host's '//'.
+    let doubled = try url.appending(segments: "", "b")
+    assertEqual(doubled.href, "foo:/.//b")
+    assertEqual(try Url.parse(doubled.href), doubled)
+}
+
+@test
+fn aSegmentOfDotsIsRefusedAndSoIsAnOpaquePath() throws {
+    let url = try Url.parse("https://a.example/p/")
+    for dots in [".", ".."] {
+        assertEqual(expectThrows(UrlError.self) { _ = try url.appending(segments: "x", dots) }, .Invalid(input: dots, reason: "a segment of a path cannot be '.' or '..'"))
+    }
+
+    let mail = try Url.parse("mailto:a@b")
+    expectThrows(UrlError.self) { _ = try mail.appending(segments: "x") }
+    expect(mail.decodedPathSegments == none)
+}
+
+@test
+fn segmentsAreDecodedOneByOne() throws {
+    // An encoded '/' is no separator, and an encoded '%' is decoded once.
+    let url = try Url.parse("https://a.example/a%20b/c%2Fd/%252F/%FF/x%2F..%2Fy/")
+    assertEqual(url.decodedPathSegments!, ["a b", "c/d", "%2F", "\u{FFFD}", "x/../y", ""])
+    assertEqual(try Url.parse("foo://a.example").decodedPathSegments!, [])
+    // Encoded dots are the parser's to take out.
+    assertEqual(try Url.parse("https://a.example/a/%2E%2e/b").decodedPathSegments!, ["b"])
+}
+
+@test
+fn aQuerysValueIsFoundByItsName() throws {
+    let url = try Url.parse("https://a.example/?a=1&b=x+y%26&&a=2&c&=d&%C3%BC=e%3Df&g=h=i")
+    expect(url.queryValue("a") == "1" && url.queryValue("b") == "x y&" && url.queryValue("c") == "" && url.queryValue("") == "d")
+    expect(url.queryValue("\u{FC}") == "e=f" && url.queryValue("g") == "h=i")
+    expect(url.queryValue("A") == none && url.queryValue("x") == none)
+    for item in url.queryItems {
+        expect(url.queryValue(item.name) == url.queryItems.first(where: { $0.name == item.name })!.value)
+    }
+
+    expect(try Url.parse("https://a.example/").queryValue("") == none && Url.parse("https://a.example/?").queryValue("") == none)
+}
+
+@test(arguments: [
+    ("https://a.example/", "https://a.example/?k+1=v%26w"), ("https://a.example/?", "https://a.example/?k+1=v%26w"),
+    ("https://a.example/?a=%20'&b#f", "https://a.example/?a=%20%27&b&k+1=v%26w#f"), ("mailto:a@b", "mailto:a@b?k+1=v%26w"),
+])
+fn aQueryItemIsAppended(_ base: String, _ href: String) throws {
+    let url = try Url.parse(base).appending(queryItem: "k 1", "v&w")
+    assertEqual(url.href, href)
+    assertEqual(try Url.parse(url.href), url)
+    assertEqual(url.queryValue("k 1"), "v&w")
+}

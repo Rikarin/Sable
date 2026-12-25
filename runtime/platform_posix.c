@@ -10,6 +10,11 @@
 #include <unwind.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#else
+#include <malloc.h>
+#endif
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -41,6 +46,7 @@
 #include <linux/membarrier.h>
 #include <linux/perf_event.h>
 #include <netpacket/packet.h>
+#include <sys/auxv.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/prctl.h>
@@ -659,6 +665,44 @@ bool sable_debugger_attached(void) {
 
 // ---- Every thread's frames ---------------------------------------------------
 
+// Through a pipe: the system reads what is written to one, and says EFAULT of
+// memory that is not there, where this thread would be stopped. No more at a
+// time than any pipe holds.
+static bool copy_if_mapped(void *to, const void *from, size_t size) {
+    int ends[2];
+    if (pipe(ends) != 0) {
+        return false;
+    }
+
+    fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+    fcntl(ends[1], F_SETFD, FD_CLOEXEC);
+    size_t copied = 0;
+    while (copied < size) {
+        size_t part = size - copied < 512 ? size - copied : 512;
+        ssize_t written;
+        do {
+            written = write(ends[1], (const char *)from + copied, part);
+        } while (written < 0 && errno == EINTR);
+        if (written <= 0) {
+            break;
+        }
+
+        ssize_t got;
+        do {
+            got = read(ends[0], (char *)to + copied, (size_t)written);
+        } while (got < 0 && errno == EINTR);
+        if (got != written) {
+            break;
+        }
+
+        copied += (size_t)got;
+    }
+
+    close(ends[0]);
+    close(ends[1]);
+    return copied == size;
+}
+
 // Each thread is sent SIGURG, which says what it is in and goes on: a signal
 // that does nothing by default, and which a program does not use (Go asks
 // its threads to stop by it). One at a time, each given a while to answer.
@@ -807,8 +851,20 @@ static char *thread_stack_low(void) {
 #endif
 }
 
+// What was there for SIGSEGV and SIGBUS before the runtime. A library is
+// loaded into a program that may use them itself: .NET and Java make an
+// exception of a null access by them, Go a panic, a crash reporter its report.
+static struct sigaction fault_before[2];
+
+static inline struct sigaction *before_for(int signal_number) {
+    return &fault_before[signal_number == SIGBUS];
+}
+
+static inline bool is_handler(const struct sigaction *action) {
+    return (action->sa_flags & SA_SIGINFO) != 0 || (action->sa_handler != SIG_DFL && action->sa_handler != SIG_IGN);
+}
+
 static void on_fault(int signal_number, siginfo_t *info, void *context) {
-    (void)context;
     char *address = info->si_addr;
     // Sent, by kill or raise, and no fault of an instruction's.
 #if defined(__linux__)
@@ -834,8 +890,25 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
         stop_trapped();
     }
 
-    // Not an overflow: what the signal does without a handler, as the
-    // faulting instruction runs again.
+    // Not an overflow: the handler from before the runtime has it, which may
+    // change the context and go on, or not come back at all.
+    struct sigaction before = *before_for(signal_number);
+    if (is_handler(&before)) {
+        if (before.sa_flags & SA_RESETHAND) {
+            memset(before_for(signal_number), 0, sizeof before);
+        }
+
+        if (before.sa_flags & SA_SIGINFO) {
+            before.sa_sigaction(signal_number, info, context);
+        } else {
+            before.sa_handler(signal_number);
+        }
+
+        return;
+    }
+
+    // None: what the signal does without a handler, as the faulting
+    // instruction runs again.
     terminal_restore();
     signal(signal_number, SIG_DFL);
     // One that was sent comes again as this returns, by itself. So does a
@@ -853,27 +926,66 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
 static _Alignas(16) char main_signal_stack[SIGNAL_STACK];
 
 // Gives the calling thread — the main one, or a worker of the pool as it
-// starts — a stack for the handler, and notes where its own stack ends.
-static void *watch_stack_on(char *memory) {
-    stack_low = thread_stack_low();
+// starts — a stack for the handler, unless it has one already, whose owner
+// counts on it. False if it was not given this one.
+static bool give_signal_stack(char *memory) {
     stack_t alternate = { 0 };
-    alternate.ss_sp = memory;
-    alternate.ss_size = SIGNAL_STACK;
-    if (alternate.ss_sp != NULL) {
-        sigaltstack(&alternate, NULL);
+    if (memory == NULL || (sigaltstack(NULL, &alternate) == 0 && (alternate.ss_flags & SS_DISABLE) == 0)) {
+        return false;
     }
 
-    return alternate.ss_sp;
+    memset(&alternate, 0, sizeof alternate);
+    alternate.ss_sp = memory;
+    alternate.ss_size = SIGNAL_STACK;
+    return sigaltstack(&alternate, NULL) == 0;
 }
 
-static void platform_start(void) {
-    watch_stack_on(main_signal_stack);
-    struct sigaction action = { 0 };
-    action.sa_sigaction = on_fault;
-    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+static const void *image_of(const void *at) {
+    Dl_info info;
+    return dladdr(at, &info) != 0 ? info.dli_fbase : NULL;
+}
+
+// Whether the runtime is in a shared library, not in the program itself.
+static bool in_shared_library(void) {
+#if defined(__APPLE__)
+    const void *program = _dyld_get_image_header(0);
+#else
+    const void *program = (const void *)getauxval(AT_PHDR);
+#endif
+    const void *own = image_of((const void *)(uintptr_t)on_fault);
+    program = program == NULL ? NULL : image_of(program);
+    return own != NULL && program != NULL && own != program;
+}
+
+// The runtime's handler put before the one that is there, with what that one
+// asked of the system for itself.
+static void watch_fault(int signal_number) {
+    struct sigaction action = { 0 }, *before = before_for(signal_number);
     sigemptyset(&action.sa_mask);
-    sigaction(SIGSEGV, &action, NULL);
-    sigaction(SIGBUS, &action, NULL);
+    if (sigaction(signal_number, NULL, before) == 0 && is_handler(before)) {
+        action.sa_mask = before->sa_mask;
+        action.sa_flags = before->sa_flags & (SA_NODEFER | SA_RESTART);
+    }
+
+    action.sa_sigaction = on_fault;
+    action.sa_flags |= SA_SIGINFO | SA_ONSTACK;
+    sigaction(signal_number, &action, NULL);
+}
+
+static void placement_note(void);
+
+static void platform_start(void) {
+    placement_note();
+    watch_fault(SIGSEGV);
+    watch_fault(SIGBUS);
+    // A thread that loads a library is its program's: where that handles
+    // faults, an overflow of the thread's stack is one for it too (Java
+    // throws a StackOverflowError).
+    if (!is_handler(&fault_before[0]) || !in_shared_library()) {
+        stack_low = thread_stack_low();
+    }
+
+    give_signal_stack(main_signal_stack);
 }
 
 // ---- Memory ----------------------------------------------------------------
@@ -910,6 +1022,14 @@ static inline void *alloc_aligned(size_t alignment, size_t size) {
 
 static inline void free_aligned(void *block) {
     free(block);
+}
+
+static inline size_t block_size(void *block) {
+#if defined(__APPLE__)
+    return malloc_size(block);
+#else
+    return malloc_usable_size(block);
+#endif
 }
 
 // The most this program's memory has held. On Linux, getrusage's ru_maxrss
@@ -1152,20 +1272,38 @@ static void condition_destroy(PlatformCondition *condition) {
     pthread_cond_destroy(condition);
 }
 
+// Whether the calling thread was given processors, or a priority, of its own.
+// On Linux a thread it starts would have them too.
+typedef struct Placed {
+    bool bound, ranked;
+} Placed;
+
+static _Thread_local Placed placed_here;
+
+// The calling thread, just started by one so placed, is where the program
+// started, and as urgent: as on every other system.
+static void placement_undo(Placed starter);
+
 typedef struct ThreadStart {
     void (*run)(void *argument);
     void *argument;
+    Placed starter;
 } ThreadStart;
 
 static void *thread_main(void *pointer) {
     ThreadStart start = *(ThreadStart *)pointer;
     free(pointer);
+    placement_undo(start.starter);
     // A stack for the overflow handler, for as long as the thread runs.
     char *memory = malloc(SIGNAL_STACK);
-    watch_stack_on(memory);
+    stack_low = thread_stack_low();
+    bool given = give_signal_stack(memory);
     start.run(start.argument);
-    stack_t none = { .ss_flags = SS_DISABLE, .ss_size = SIGNAL_STACK };
-    sigaltstack(&none, NULL);
+    if (given) {
+        stack_t none = { .ss_flags = SS_DISABLE, .ss_size = SIGNAL_STACK };
+        sigaltstack(&none, NULL);
+    }
+
     free(memory);
     return NULL;
 }
@@ -1186,6 +1324,7 @@ static bool thread_start_sized(void (*run)(void *argument), void *argument, size
 
     start->run = run;
     start->argument = argument;
+    start->starter = placed_here;
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);
     // Whole pages, and room for a handler's frames and the runtime's own.
@@ -1210,6 +1349,12 @@ static bool thread_start(void (*run)(void *argument), void *argument) {
 }
 
 #if defined(__APPLE__)
+static void placement_note(void) { }
+
+static void placement_undo(Placed starter) {
+    (void)starter;
+}
+
 static void thread_set_name(const char *name) {
     // A longer one is refused whole.
     char some[64];
@@ -1389,6 +1534,7 @@ static void thread_set_name(const char *name) {
 // allows the nice value. The real-time policies are not used: they need
 // privilege, and can keep the system itself from running.
 static bool thread_set_priority(int priority) {
+    placed_here.ranked = true;
     static const int nice[] = { 19, 10, 0, -5, -10 };
     struct sched_param parameters = { .sched_priority = 0 };
     int policy = sched_getscheduler(0);
@@ -1444,8 +1590,58 @@ static bool thread_set_affinity(const int32_t *processors, int32_t count) {
     }
 
     bool bound = sched_setaffinity(0, size, set) == 0;
+    placed_here.bound |= bound;
     CPU_FREE(set);
     return bound;
+}
+
+// What the process was given to run on, its policy and its nice value, as
+// the runtime started: before any of the program's code gave its thread
+// others.
+static struct {
+    cpu_set_t *processors; // NULL where the system does not say
+    size_t size;
+    int count;
+    int policy, nice;
+} process_placement;
+
+static void placement_note(void) {
+    process_placement.policy = sched_getscheduler(0);
+    process_placement.nice = getpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid));
+    // As large as the kernel's own sets are, which it refuses less than.
+    for (int size = 1024; size <= 1 << 20; size *= 2) {
+        cpu_set_t *set = CPU_ALLOC((size_t)size);
+        if (set == NULL) {
+            return;
+        }
+
+        size_t bytes = CPU_ALLOC_SIZE((size_t)size);
+        if (sched_getaffinity(0, bytes, set) == 0) {
+            process_placement.processors = set;
+            process_placement.size = bytes;
+            process_placement.count = CPU_COUNT_S(bytes, set);
+            return;
+        }
+
+        CPU_FREE(set);
+    }
+}
+
+// Where the thread may not be as quick again as the process was (without
+// CAP_SYS_NICE), it stays as its starter is.
+static void placement_undo(Placed starter) {
+    if (starter.bound && process_placement.processors != NULL) {
+        sched_setaffinity(0, process_placement.size, process_placement.processors);
+    }
+
+    if (starter.ranked) {
+        struct sched_param parameters = { .sched_priority = 0 };
+        if (sched_getscheduler(0) == SCHED_IDLE && process_placement.policy != SCHED_IDLE) {
+            sched_setscheduler(0, process_placement.policy == SCHED_BATCH ? SCHED_BATCH : SCHED_OTHER, &parameters);
+        }
+
+        setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), process_placement.nice);
+    }
 }
 
 static int32_t thread_affinity(int32_t **processors) {
@@ -1755,22 +1951,7 @@ static int processor_count(void) {
         return count;
     }
 
-    long most = sysconf(_SC_NPROCESSORS_ONLN);
-    for (int size = 1024; size <= 1 << 20; size *= 2) {
-        cpu_set_t *set = CPU_ALLOC((size_t)size);
-        if (set == NULL) {
-            break;
-        }
-
-        int failed = sched_getaffinity(0, CPU_ALLOC_SIZE((size_t)size), set);
-        int bound = failed ? 0 : CPU_COUNT_S(CPU_ALLOC_SIZE((size_t)size), set);
-        CPU_FREE(set);
-        if (bound > 0) {
-            most = bound;
-            break;
-        }
-    }
-
+    long most = process_placement.count > 0 ? process_placement.count : sysconf(_SC_NPROCESSORS_ONLN);
     long limit = group_limit();
     if (limit > 0 && limit < most) {
         most = limit;
@@ -2220,10 +2401,10 @@ static int64_t socket_send_file(PlatformSocket socket, PlatformFile file, int64_
 #endif
 }
 
-// Whether a stream socket listens. macOS does not answer SO_ACCEPTCONN
-// (ENOPROTOOPT): there, one with a port of its own and no peer is taken as
-// listening, which a socket handed down to listen on is.
-static bool socket_listens(int fd) {
+// Whether a stream socket, whose own name is given, listens. macOS does not
+// answer SO_ACCEPTCONN (ENOPROTOOPT): there, one with a name of its own and
+// no peer is taken as listening, which a socket handed down to listen on is.
+static bool socket_listens(int fd, const PlatformAddress *local) {
     int listening = 0;
     socklen_t size = sizeof listening;
     if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &size) == 0) {
@@ -2234,29 +2415,36 @@ static bool socket_listens(int fd) {
         return false;
     }
 
-    struct sockaddr_storage local;
     struct sockaddr_storage peer;
-    socklen_t localSize = sizeof local;
     socklen_t peerSize = sizeof peer;
-    if (getsockname(fd, (struct sockaddr *)&local, &localSize) != 0
-        || getpeername(fd, (struct sockaddr *)&peer, &peerSize) == 0 || errno != ENOTCONN) {
+    if (getpeername(fd, (struct sockaddr *)&peer, &peerSize) == 0 || errno != ENOTCONN) {
         return false;
     }
 
-    if (local.ss_family == AF_INET) {
-        return ((struct sockaddr_in *)&local)->sin_port != 0;
-    }
-
-    return local.ss_family == AF_INET6 && ((struct sockaddr_in6 *)&local)->sin6_port != 0;
+    return local->family == NET_UNIX ? local->path_length > 0 : local->port != 0;
 }
 
-static PlatformSocket socket_adopt(int64_t descriptor) {
-    int fd = (int)descriptor;
+static PlatformSocket socket_adopt(int fd, int kind) {
+    bool datagrams = kind == NET_ADOPT_UDP || kind == NET_ADOPT_UNIX_DATAGRAM;
+    bool local = kind == NET_ADOPT_UNIX || kind == NET_ADOPT_UNIX_DATAGRAM;
     int type = 0;
     socklen_t typeSize = sizeof type;
-    if (fd < 0 || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &typeSize) != 0 || type != SOCK_STREAM || !socket_listens(fd)) {
+    PlatformAddress address;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &typeSize) != 0 || type != (datagrams ? SOCK_DGRAM : SOCK_STREAM)
+        || !socket_name(fd, false, &address) || address.family == NET_NONE || (address.family == NET_UNIX) != local
+        || (!datagrams && !socket_listens(fd, &address))) {
         return socket_fail_as(NET_ERROR_INVALID);
     }
+
+#if defined(SO_PROTOCOL)
+    // A ping's socket is of datagrams too, and not UDP's.
+    int protocol = 0;
+    socklen_t protocolSize = sizeof protocol;
+    if (kind == NET_ADOPT_UDP && getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &protocol, &protocolSize) == 0
+        && (protocol == IPPROTO_ICMP || protocol == IPPROTO_ICMPV6)) {
+        return socket_fail_as(NET_ERROR_INVALID);
+    }
+#endif
 
     if (!socket_prepare(fd)) {
         return socket_fail();
@@ -3613,11 +3801,6 @@ static int64_t session_read(int input, char *bytes, size_t size) {
     } while (got < 0 && errno == EINTR);
 
     return got < 0 ? 0 : (int64_t)got;
-}
-
-static const void *image_of(const void *at) {
-    Dl_info info;
-    return dladdr(at, &info) != 0 ? info.dli_fbase : NULL;
 }
 
 static uintptr_t stack_floor(void) {

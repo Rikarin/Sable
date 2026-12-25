@@ -145,6 +145,11 @@ static inline void platform_jump_ready(PlatformJump place) {
 // what Debugger.break() asks before it stops for one.
 bool sable_debugger_attached(void);
 
+// 'size' bytes at 'from' copied, where that may be memory another thread has
+// given back meanwhile: false, and nothing of use copied, where no memory of
+// the program's is there now.
+static bool copy_if_mapped(void *to, const void *from, size_t size);
+
 // Has 'told' given the return addresses of the calls each thread of the
 // program but the calling one is in, the innermost first, a thread at a time,
 // while the others run on; nothing where a system does not let a thread look
@@ -167,6 +172,9 @@ static void unmap_slab(void *slab, size_t size);
 static inline void *alloc_aligned(size_t alignment, size_t size);
 static inline void free_aligned(void *block);
 
+// How many bytes a block of malloc's holds: what was asked for, or more.
+static inline size_t block_size(void *block);
+
 // The most memory the process has held at once, in bytes, as the system
 // counts it (its peak resident set); 0 where the system does not say.
 static int64_t peak_memory(void);
@@ -180,6 +188,9 @@ static int64_t resident_memory(void);
 // (WASI). Accepted one connection at a time, read and written blocking, and
 // hung up; unlistened as the program ends.
 static intptr_t diagnostics_listen(int64_t pid, char *path, size_t size);
+// The next client's connection; -1 where none can be had now, as while there are
+// no descriptors left, and DIAGNOSTICS_BROKEN where none ever will be.
+enum { DIAGNOSTICS_BROKEN = -2 };
 static intptr_t diagnostics_accept(intptr_t listener);
 static int64_t diagnostics_read(intptr_t connection, char *bytes, size_t size);
 static bool diagnostics_write(intptr_t connection, const char *bytes, size_t size);
@@ -697,6 +708,8 @@ enum {
     FILE_CREATE = 8,
     FILE_CREATE_NEW = 16,
     FILE_TRUNCATE = 32,
+    // A directory, opened for its names to be synced and nothing else.
+    FILE_DIRECTORY = 64,
 };
 
 // Why a file call failed: IoError's cases, by number.
@@ -801,11 +814,13 @@ static bool file_close(PlatformFile file, FileError *error);
 // IO_WOULD_BLOCK, IO_FAILED — NET_ERROR_UNSUPPORTED where the system has
 // no such call, or takes no such file or socket, and the caller copies.
 static int64_t socket_send_file(PlatformSocket socket, PlatformFile file, int64_t offset, int64_t count);
-// A listening stream socket the process was given open (systemd's socket
-// activation, from descriptor 3), nonblocking and closed on exec from now
-// on; IO_FAILED with NET_ERROR_INVALID if it is not one,
-// NET_ERROR_UNSUPPORTED where sockets are not handed down so.
-static PlatformSocket socket_adopt(int64_t descriptor);
+// A socket the process was given open (systemd's socket activation, from
+// descriptor 3), nonblocking and closed on exec from now on: a listener of
+// IP or of a Unix domain socket, or a datagram socket of either. IO_FAILED
+// with NET_ERROR_INVALID if it is not one of the kind, and it is left as it
+// was; NET_ERROR_UNSUPPORTED where sockets are not handed down so.
+enum { NET_ADOPT_TCP = 0, NET_ADOPT_UDP = 1, NET_ADOPT_UNIX = 2, NET_ADOPT_UNIX_DATAGRAM = 3 };
+static PlatformSocket socket_adopt(int descriptor, int kind);
 // A descriptor of the C library's closed, or made another of; -1 for failure.
 static bool descriptor_close(int descriptor, FileError *error);
 static int descriptor_duplicate(int descriptor, FileError *error);
@@ -971,6 +986,7 @@ enum {
     PROCESS_ERROR_NO_APPLICATION = 8, // nothing opens the file, or not by the verb (process_open)
     PROCESS_ERROR_LOGON = 9,          // the user could not be logged on by the password given (Windows)
     PROCESS_ERROR_TERMINAL = 10,      // the terminal it was to be started in is none, or not one it can have
+    PROCESS_ERROR_NO_USER = 11,       // the user database does not know the user, whose group it would have
 };
 
 typedef struct ProcessError {
@@ -991,7 +1007,9 @@ typedef struct ProcessSpec {
     bool no_window;        // Windows: a console program given no window (CREATE_NO_WINDOW)
     int64_t group;         // its process group: 0 this program's, PROCESS_GROUP_OWN one it leads, else that one
     bool has_user, has_user_group;
-    int64_t user, user_group; // POSIX: the user and group it runs as
+    // POSIX: the user and group it runs as. Given a user alone, by root, it
+    // runs in the group the user database has for that user.
+    int64_t user, user_group;
     bool has_priority;
     int priority;             // Sable.Concurrency's ThreadPriority's level, -2 to 2
     const char *processors;   // the processors it may run on, their ids with ',' between; NULL: this program's

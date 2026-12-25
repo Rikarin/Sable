@@ -45,6 +45,10 @@ public struct HeldStorage {
     public static let keptWithAddresses: String = "lent_kept_with_addresses"
     public static let back: String = "lent_back"
 
+    /// The array in a slot as a view of the whole of it, for a member of
+    /// 'Element[:]' or an inout slice (keepViews), and its place.
+    public static let keptView: String = "lent_kept_view"
+
     static let hold: String = "access_hold"
     static let putBack: String = "access_put_back"
     static let holdWhole: String = "access_hold_whole"
@@ -54,7 +58,7 @@ public struct HeldStorage {
 
     static fn isWhole(_ name: String) -> Bool => name == HeldStorage.holdWhole || name == HeldStorage.putBackWhole
 
-    static fn isKept(_ name: String) -> Bool => name == HeldStorage.kept || name == HeldStorage.keptWithAddresses
+    static fn isKept(_ name: String) -> Bool => name == HeldStorage.kept || name == HeldStorage.keptWithAddresses || name == HeldStorage.keptView
 
     /// Whether the builtin is one the thread's list of what is out of its
     /// place is told by: it reads and writes nothing of the program's.
@@ -215,6 +219,121 @@ public struct HeldStorage {
 
             HeldStorage.drop(function)
         }
+    }
+
+    /// An array moved into a view for a call ('slice_of_take': 'xs.sort { … }',
+    /// 'f(&xs)' of an inout slice), which 'array_of_slice_take' puts back
+    /// after it: a panic of the call that is caught puts it back too (#3548).
+    ///
+    /// The view is on the thread's list of what is out of its place, as what
+    /// 'lend' moves is; or, where nothing until it is back can give the view
+    /// another buffer or reach the place, the place keeps the reference,
+    /// which costs nothing: 'xs.swapAt(i, j)', inlined.
+    static fn keepViews(_ silModule: SilModule) {
+        var reach: PlaceWrites? = none
+        for function in silModule.functions {
+            var views: (take: LoadInst, store: StoreInst)[] = []
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let store = instruction as? StoreInst, store.kind == .Init, store.address is AllocStackInst, let view = store.value as? BuiltinInst, view.name == "slice_of_take",
+                        let take = view.operands[0] as? LoadInst, take.kind == .Take, !HeldStorage.isOwn(take.address) {
+                        views.append((take: take, store: store))
+                    }
+                }
+            }
+
+            for (take, store) in views {
+                let writes = reach ?? PlaceWrites(silModule)
+                reach = writes
+                HeldStorage.keepView(take, store, writes)
+            }
+        }
+    }
+
+    static fn keepView(_ take: LoadInst, _ store: StoreInst, _ writes: PlaceWrites) {
+        let place = take.address
+        let slot = store.address
+        guard let (between, ends) = HeldStorage.viewed(store, place), !between.contains(where: { AsyncLowering.isSuspension($0) }) else {
+            return
+        }
+
+        if between.allSatisfy({ HeldStorage.keepsBuffer($0, slot) && !writes.may($0, reach: place, whole: true) }) {
+            take.leavesReference = true
+            return
+        }
+
+        let block = store.block!
+        let next = block.instructions[SilEdit.indexOf(block.instructions, store) + 1]
+        HeldStorage.insert([BuiltinInst(HeldStorage.keptView, .unit, [slot, place])], before: next)
+        for end in ends {
+            HeldStorage.insert([BuiltinInst(HeldStorage.back, .unit, [slot])], before: end)
+        }
+    }
+
+    /// The instructions from where the view is put in its slot until it is
+    /// taken out, on every path, and those that take it out. None where one
+    /// does so for anything but to put the array back in the place.
+    static fn viewed(_ store: StoreInst, _ place: SilValue) -> (between: SilInstruction[], ends: LoadInst[])? {
+        var between: SilInstruction[] = []
+        var ends: LoadInst[] = []
+        var seen = Set<SilBlock>()
+        var pending = [store.block!]
+        var from = SilEdit.indexOf(store.block!.instructions, store) + 1
+        while let block = pending.popLast() {
+            var ended = false
+            for i in from..<block.instructions.count {
+                let instruction = block.instructions[i]
+                if let taken = instruction as? LoadInst, taken.kind == .Take, taken.address === store.address {
+                    if !HeldStorage.putsBack(taken, place) {
+                        return none
+                    }
+
+                    ends.append(taken)
+                    ended = true
+                    break
+                }
+
+                between.append(instruction)
+            }
+
+            from = 0
+            if !ended {
+                for successor in block.successors where seen.insert(successor) {
+                    pending.append(successor)
+                }
+            }
+        }
+
+        return (between: between, ends: ends)
+    }
+
+    /// Whether the view is made the array again, and stored in the place, in
+    /// the block that takes it out.
+    static fn putsBack(_ taken: LoadInst, _ place: SilValue) -> Bool {
+        let block = taken.block!
+        for i in SilEdit.indexOf(block.instructions, taken)..<block.instructions.count {
+            if let store = block.instructions[i] as? StoreInst, let array = store.value as? BuiltinInst, array.name == "array_of_slice_take", array.operands[0] === taken {
+                return HeldStorage.isSame(store.address, place)
+            }
+        }
+
+        return false
+    }
+
+    /// Whether the view in the slot is of the same buffer after the
+    /// instruction: it does not use the slot, or reads it, or changes the
+    /// elements of a buffer known to be the view's alone.
+    static fn keepsBuffer(_ instruction: SilInstruction, _ slot: SilValue) -> Bool {
+        if !instruction.operands.contains(where: { $0 === slot }) || instruction is LoadBorrowInst {
+            return true
+        }
+
+        guard let builtin = instruction as? BuiltinInst else {
+            return false
+        }
+
+        return builtin.name == "array_set_unique" || builtin.name == "array_element_addr_unique" || builtin.name.hasPrefix("bytes_store_unique_")
+            || SharedStorage.writesNothing(builtin.name)
     }
 
     /// Where the array is put back, on every path from where it is held,

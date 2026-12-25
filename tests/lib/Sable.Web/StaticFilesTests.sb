@@ -326,14 +326,18 @@ final class Counted: FileSystem {
     // What is done to the path before it is opened.
     let before: @Sendable (FilePath) -> ()
 
-    init(before: @escaping @Sendable (FilePath) -> () = { _ in }) {
+    // What a path is of, as the short names of a volume's say.
+    let longName: @Sendable (FilePath) -> FilePath
+
+    init(before: @escaping @Sendable (FilePath) -> () = { _ in }, longName: @escaping @Sendable (FilePath) -> FilePath = { $0 }) {
         self.before = before
+        self.longName = longName
     }
 
     fn openFile(_ path: some PathLike) throws(IoError) -> FileHandle? {
         opened.add(1)
         before(path.filePath)
-        return try disk.openFile(path)
+        return try disk.openFile(longName(path.filePath))
     }
 
     fn readBytes(_ path: some PathLike) throws(IoError) -> U8[] {
@@ -350,7 +354,7 @@ final class Counted: FileSystem {
     }
 
     fn metadata(_ path: some PathLike, followLinks: Bool) throws(IoError) -> FileMetadata {
-        return try disk.metadata(path, followLinks: followLinks)
+        return try disk.metadata(longName(path.filePath), followLinks: followLinks)
     }
 
     fn createDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
@@ -423,4 +427,61 @@ fn aFileReplacedMeanwhileIsAnsweredAsItIs() async throws {
     let old = (await get(app, "/a.txt", method: .head)).headers["ETag"]!
     let response = await get(app, "/a.txt")
     expect(response.headers["Content-Length"] == "10" && response.headers["ETag"] != old && try await response.body.text() == "newer text")
+}
+
+// A site with what is not served in it, and names with a '~' of their own.
+fn shortNamedSite() throws -> TempDirectory {
+    let temp = try Temp.directory()
+    for (directory, name) in [(".private", "data.json"), ("My~1 files", "a~2.txt"), ("long directory", "page.txt")] {
+        try Directory.create(temp.path.appending(directory))
+        try File.write(temp.path.appending(directory).appending(name), name)
+    }
+
+    try File.write(temp.path.appending(".keys.txt"), "secret")
+    return temp
+}
+
+// Windows gives a file of a long name a short one too, without the dot a
+// hidden one begins with (#3840). Here the file system is told to.
+@test(arguments: [false, true])
+fn aShortNameIsNotServedAndANameWithATildeIs(_ hidden: Bool) async throws {
+    let temp = try shortNamedSite()
+    let files = Counted(longName: { path in
+        var text = path.string!
+        for (short, long) in [("PRIVAT~1", ".private"), ("LONGDI~1", "long directory"), ("KEYS~1.TXT", ".keys.txt")] {
+            text = text.replacing(short, with: long)
+        }
+
+        return FilePath(text)
+    })
+
+    var options = StaticFileOptions()
+    options.serveHiddenFiles = hidden
+    options.directoryBrowsing = true
+    let app = WebApplication()
+    app.use(StaticFileMiddleware(files, root: temp.path.string!, options: options))
+    for target in ["/PRIVAT~1/data.json", "/PRIVAT~1/", "/PRIVAT~1", "/KEYS~1.TXT", "/LONGDI~1/page.txt", "/%4CONGDI%7E1/page.txt"] {
+        expect((await get(app, target)).status == .notFound, target)
+    }
+
+    expect((await get(app, "/.private/data.json")).status == (hidden ? .ok : .notFound))
+    expect((await get(app, "/long%20directory/page.txt")).status == .ok)
+    expect(try await (await get(app, "/My~1%20files/a~2.txt")).body.text() == "a~2.txt")
+}
+
+@test
+fn aShortNameOfWindowsIsNotServed() async throws {
+    try skip(if: Platform.os != "windows", "only Windows makes short names")
+    let temp = try shortNamedSite()
+    let files = DiskFileSystem()
+    try skip(if: (try? files.metadata(temp.path.appending("PRIVAT~1"))) == none, "the volume of the temporary directory makes no short names")
+    expect(try files.read(temp.path.appending("PRIVAT~1").appending("data.json")) == "data.json")
+    let app = WebApplication()
+    app.use(StaticFileMiddleware(root: temp.path.string!))
+    for target in ["/PRIVAT~1/data.json", "/privat~1/data.json", "/KEYS~1.TXT", "/KEYSTX~1.TXT", "/LONGDI~1/page.txt"] {
+        expect((await get(app, target)).status == .notFound, target)
+    }
+
+    expect(try await (await get(app, "/My~1%20files/a~2.txt")).body.text() == "a~2.txt")
+    expect((await get(app, "/MY~1%20FILES/A~2.TXT")).status == .ok)
 }

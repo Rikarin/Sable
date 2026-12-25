@@ -86,19 +86,11 @@ fn everyLineOfIdnaTestV2() throws {
         }
 
         let source = unescape(columns[0])
-        // A Sable String holds no unpaired surrogate; and ZWNJ's joining
-        // context needs Joining_Type, which Sable.Net's tables leave out.
+        let toUnicode = columns[1].isEmpty ? source : unescape(columns[1])
+        // A Sable String holds no unpaired surrogate.
         var skip = false
         for code in source {
-            if code >= 0xD800 && code <= 0xDFFF || code == 0x200C {
-                skip = true
-            }
-        }
-
-        let toUnicode = columns[1].isEmpty ? source : unescape(columns[1])
-        for code in toUnicode {
-            // A ZWNJ a Punycode label decodes to, as much as one written.
-            if code == 0x200C {
+            if code >= 0xD800 && code <= 0xDFFF {
                 skip = true
             }
         }
@@ -136,7 +128,7 @@ fn everyLineOfIdnaTestV2() throws {
     }
 
     assertEqual(failures.count, 0)
-    expect(checked > 4000)
+    expect(checked > 6000)
 }
 
 @test(arguments: [("bücher", "bcher-kva"), ("ü", "tda"), ("abc", "abc-")])
@@ -155,4 +147,88 @@ fn punycodeRoundTrips() {
 @test(arguments: ["ü", "a-!", "99999999999"])
 fn whatIsNoPunycodeIsNotDecoded(_ text: String) {
     expect(Punycode.decode(text) == none)
+}
+
+/// So many scalars, each another, that IDNA leaves as they are.
+fn ideographs(_ count: Int) -> String {
+    var text = ""
+    for i in 0..<count {
+        // The extension B block, each a letter by itself.
+        text += String.fromChar(Char.fromCodePoint(value: 0x20000 + i % 42000)!)
+    }
+
+    return text
+}
+
+@test
+fn aLabelFarTooLongIsRefusedBeforePunycodeIsMadeOfIt() {
+    // Encoding or decoding takes the square of the length: that these are
+    // refused, though each of their scalars is allowed, is what bounds it.
+    expect(!Url.canParse("http://" + ideographs(100_000) + "/"))
+    expect(Url.canParse("http://" + ideographs(1000) + "/"))
+    expect(!Url.canParse("http://" + ideographs(1001) + "/"))
+    expect(!Url.canParse("http://" + ideographs(1001) + ".com/"))
+    expect(Url.canParse("http://" + ideographs(1000) + "." + ideographs(1000) + "/"))
+    expect(Idna.toUnicode(ideographs(1001)).failed)
+    // A plain label is copied, however long.
+    expect(Idna.toAscii("a".repeated(5000) + ".\u{FC}") != none)
+}
+
+@test
+fn anEncodedLabelFarTooLongIsNotDecoded() {
+    // "xn--" and as many digits, each of which inserts a scalar: "a"s, which
+    // are zeros, insert U+0080, and that is no name's; so what tells is that
+    // the text is given back undecoded.
+    let short = "xn--" + "a".repeated(1996)
+    let long = short + "a"
+    expect(Idna.toUnicode(short).text != short)
+    expect(Idna.toUnicode(long).text == long)
+    expect(Idna.toUnicode(long).failed)
+}
+
+@test
+fn aLabelThatCannotFitIsRefusedByItsScalars() {
+    var options = IdnaOptions()
+    options.verifyDnsLength = true
+    expect(Idna.toAscii(ideographs(60), options: options) == none)
+    // 59 of one letter fit: "xn--", and one digit for each but the first.
+    expect(Idna.toAscii("\u{FC}".repeated(50), options: options) != none)
+}
+
+@test(arguments: [-1, Int.min, 0xD800, 0xDFFF, 0x110000, Int.max])
+fn whatIsNoScalarIsNotEncoded(_ code: Int) {
+    expect(Punycode.encode([code]) == none)
+    expect(Punycode.encode([0x61, code, 0x62]) == none)
+}
+
+@test(arguments: [0, 0x7F, 0x80, 0xD7FF, 0xE000, 0x10FFFF])
+fn everyScalarIsEncodedAndBack(_ code: Int) {
+    let encoded = require(Punycode.encode([0x61, code, code]))
+    expect(Punycode.decode(encoded) == [0x61, code, code])
+}
+
+@test
+fn aZeroWidthNonJoinerInAPersianNameIsAllowed() {
+    let name = "نامه\u{200C}ای.com"
+    expect(Idna.toAscii(name) == "xn--mgba3gch31f060k.com")
+    let unicode = Idna.toUnicode("xn--mgba3gch31f060k.com")
+    expect(!unicode.failed && unicode.text == name)
+    let url = require(try? Url.parse("http://" + name + "/"))
+    expect(url.href == "http://xn--mgba3gch31f060k.com/")
+}
+
+@test(arguments: [
+    // Between two that join, marks beside it or not, and after a virama.
+    ("\u{628}\u{200C}\u{628}", true), ("\u{628}\u{64E}\u{651}\u{200C}\u{64E}\u{627}", true), ("\u{915}\u{94D}\u{200C}\u{937}", true),
+    ("\u{628}\u{200C}\u{628}\u{200C}\u{628}", true),
+    // After alef, which joins what is before it only; first, last, twice,
+    // before a letter that joins nothing, and in Latin.
+    ("\u{627}\u{200C}\u{628}", false), ("\u{200C}\u{628}", false), ("\u{628}\u{200C}", false), ("\u{628}\u{200C}\u{64E}", false),
+    ("\u{628}\u{200C}\u{200C}\u{628}", false), ("\u{628}\u{200C}\u{621}", false), ("a\u{200C}b", false),
+    // U+200D has no such rule.
+    ("\u{628}\u{200D}\u{628}", false), ("\u{915}\u{94D}\u{200D}\u{937}", true),
+])
+fn aJoinerIsAllowedWhereItsContextIs(_ label: String, _ allowed: Bool) {
+    expect((Idna.toAscii(label) != none) == allowed)
+    expect(Idna.toUnicode(label).failed != allowed)
 }

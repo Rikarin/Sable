@@ -374,3 +374,158 @@ fn anEndpointIsRunOnceItsRequirementsAreChecked() async throws {
     expect((await send(app, .get, "/few")).status == .tooManyRequests)
     expect((await send(app, .get, "/soon")).status == .ok)
 }
+
+// A URL made of a text that is not a host is of another host than the
+// pattern saw (#3807).
+@test(arguments: [
+    "attacker.test/.example.com", "attacker.test?.example.com", "attacker.test#.example.com", "x@y.example.com", "attacker.test\\.example.com",
+    "a b.example.com", " a.example.com", "a.example.com ", "a\tb.example.com", "é.example.com", "a%.example.com", "a%2.example.com", "a%2g.example.com", "a<b.example.com",
+    "a.example.com:x", "a.example.com:80x", "a.example.com:80:80", "a.example.com:65536", "a.example.com:99999999999999999999", "a.example.com:-1", "a.example.com:80/x",
+    "[::1]x", "[::1", "[::1]:x", "[127.0.0.1]", "[fe80::1%1]", "[x].example.com", "[]", "::1",
+])
+fn whatIsNotAHostIsAllowedByNoPattern(_ text: String) async throws {
+    let options = HostFilteringOptions(allowedHosts: ["*.example.com", "[::1]", "*"])
+    expect(!options.allows(text))
+    // Nor is it redirected to, where nothing filters it.
+    let redirected = await send(hello(HttpsRedirectionMiddleware()), .get, "/p", [HttpField("Host", text)])
+    expect(redirected.status == .badRequest && redirected.headers["Location"] == none)
+}
+
+@test(arguments: ["a.example.com", "A-1.b.Example.COM:0", "a.example.com:65535", "a.example.com:", "_srv.example.com", "a%2f.example.com", "a!$&'()*+,;=~.example.com", "[::1]", "[::1]:443"])
+fn aHostWithItsPortIsAllowedByItsPattern(_ text: String) {
+    expect(HostFilteringOptions(allowedHosts: ["*.example.com", "[::1]"]).allows(text))
+}
+
+// What the middleware makes of the fields: the scheme, the client, the host.
+fn forwarded(_ options: ForwardedHeadersOptions, _ fields: [String: String]) -> String {
+    var headers = HttpHeaders([HttpField("Host", "internal")])
+    for (name, value) in fields {
+        headers.add("X-Forwarded-" + name, value)
+    }
+
+    let context = RequestContext(HttpServerRequest(.get, "/", headers: headers))
+    ForwardedHeadersMiddleware(options).apply(context)
+    let client = context.request.connection.remoteAddress.map { "\($0.ip)" } ?? "none"
+    return "\(context.request.scheme) \(client) \(context.request.authority) \(context.item("Sable.Web.OriginalScheme", as: String.self) ?? "-")"
+}
+
+// A scheme or a host that is not valid hides nothing else of what the proxy
+// said (#3806).
+@test(arguments: [
+    (["For": "203.0.113.9", "Proto": "x"], "http 203.0.113.9 internal http"),
+    (["For": "203.0.113.9", "Proto": "wss", "Host": "example.com"], "http 203.0.113.9 example.com http"),
+    (["For": "203.0.113.9", "Host": "evil"], "http 203.0.113.9 internal http"),
+    (["For": "203.0.113.9", "Proto": "https", "Host": "evil/example.com"], "https 203.0.113.9 internal http"),
+    (["For": "203.0.113.9", "Proto": "x", "Host": "evil"], "http 203.0.113.9 internal http"),
+    (["Proto": "x", "Host": "evil"], "http none internal -"),
+    (["For": "unknown", "Proto": "https", "Host": "example.com"], "http none internal -"),
+])
+fn aForwardedFieldThatIsNotValidIsPassedOverAlone(_ fields: [String: String], _ expected: String) {
+    var options = ForwardedHeadersOptions()
+    options.forwardHost = true
+    options.allowedHosts = ["example.com"]
+    expect(forwarded(options, fields) == expected)
+}
+
+@test(arguments: [
+    // The further proxy's scheme, or host, is not valid: the nearer one's
+    // stands, and the address is the client's.
+    (["For": "203.0.113.9, 10.0.0.2", "Proto": "x, https"], "https 203.0.113.9 internal http"),
+    (["For": "203.0.113.9, 10.0.0.2", "Host": "evil, example.com"], "http 203.0.113.9 example.com http"),
+    // The nearer one's is not: the further one's is read.
+    (["For": "203.0.113.9, 10.0.0.2", "Proto": "https, x"], "https 203.0.113.9 internal http"),
+    (["For": "203.0.113.9, 10.0.0.2", "Host": "example.com, evil"], "http 203.0.113.9 example.com http"),
+    (["For": "203.0.113.9, 10.0.0.2", "Proto": "x, x", "Host": "evil, evil"], "http 203.0.113.9 internal http"),
+    // An address that is none ends it: no scheme of the same proxy's.
+    (["For": "junk, 10.0.0.2", "Proto": "https, http", "Host": "example.com, evil"], "http 10.0.0.2 internal http"),
+    // Behind the client, nothing is read.
+    (["For": "198.51.100.1, 203.0.113.9, 10.0.0.2", "Proto": "https, x, x"], "http 203.0.113.9 internal http"),
+])
+fn aForwardedFieldThatIsNotValidIsPassedOverAtTwoProxies(_ fields: [String: String], _ expected: String) throws {
+    var options = ForwardedHeadersOptions()
+    options.forwardLimit = none
+    options.knownNetworks = [try IpNetwork.parse("10.0.0.0/8")]
+    options.forwardHost = true
+    options.allowedHosts = ["example.com"]
+    expect(forwarded(options, fields) == expected)
+}
+
+@test
+fn aFormOfMoreFieldsThanUsualIsReadWhereAntiforgeryIsTold() async throws {
+    var limits = FormOptions()
+    limits.maxFields = 2000
+    let form = HttpField("Content-Type", "application/x-www-form-urlencoded")
+    for (antiforgery, status) in [(Antiforgery(), HttpStatus.badRequest), (Antiforgery(formOptions: limits), .ok)] {
+        let app = formApp(antiforgery)
+        let page = await send(app, .get, "/form")
+        let cookie = HttpField("Cookie", page.headers["Set-Cookie"]!.split(';')[0].toString())
+        let body = "a=1&".repeated(1500) + "__RequestVerificationToken=" + (try await page.body.text())
+        expect((await send(app, .post, "/form", [form, cookie], body: body)).status == status)
+    }
+}
+
+// The middleware has read the form for its token, within its own limits: the
+// handler's hold all the same (#4321).
+@test(arguments: [
+    ("fields", "a=1&b=2", HttpStatus.ok), ("fields", "a=1&b=2&c=3", .badRequest), ("bytes", "a=" + "x".repeated(200), .ok),
+    ("bytes", "a=" + "x".repeated(600), .contentTooLarge), ("none", "a=1&b=2&c=3&d=" + "x".repeated(600), .ok),
+])
+fn aFormReadForItsTokenIsHeldToTheHandlersLimits(_ limit: String, _ sent: String, _ status: HttpStatus) async throws {
+    let antiforgery = Antiforgery()
+    let app = WebApplication()
+    app.use(AntiforgeryMiddleware(antiforgery))
+    app.get("/form") { (context: RequestContext) in try antiforgery.tokens(for: context).requestToken }
+    app.post("/form") { (context: RequestContext) in
+        var limits = FormOptions()
+        if limit == "fields" {
+            // The token's is one.
+            limits.maxFields = 3
+        } else if limit == "bytes" {
+            limits.maxFieldSize = 600
+        }
+
+        let form = limit == "none" ? try await context.form() : try await context.form(limits)
+        return "\(form.fields.count)"
+    }
+
+    let page = await send(app, .get, "/form")
+    let cookie = HttpField("Cookie", page.headers["Set-Cookie"]!.split(';')[0].toString())
+    let body = sent + "&__RequestVerificationToken=" + (try await page.body.text())
+    let answer = await send(app, .post, "/form", [HttpField("Content-Type", "application/x-www-form-urlencoded"), cookie], body: body)
+    expect(answer.status == status)
+}
+
+// One read before answers as one read now.
+@test
+fn aMultipartFormIsHeldToEachOfTheLimitsWheneverItIsRead() async throws {
+    let text = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n12345\r\n--b\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n1\r\n"
+        + "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\n1234567\r\n--b--"
+    let kinds: ((inout FormOptions, Int) -> (), Int)[] = [
+        ({ $0.maxParts = $1 }, 3), ({ $0.maxFields = $1 }, 2), ({ $0.maxFieldSize = $1 }, 5), ({ $0.maxFileSize = $1 }, 7),
+        // The delimiter's line end is of a head's bytes.
+        ({ $0.maxPartHeadSize = $1 }, "\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"".utf8Count),
+    ]
+    for (i, (set, most)) in kinds.enumerated() {
+        for limit in [most, most - 1] {
+            var options = FormOptions()
+            set(&options, limit)
+            var failures: String?[] = []
+            for isRead in [false, true] {
+                let headers = HttpHeaders([HttpField("Content-Type", "multipart/form-data; boundary=b")])
+                let context = RequestContext(HttpServerRequest(.post, "/", headers: headers, body: HttpBody(text: text)))
+                if isRead {
+                    _ = try await context.form()
+                }
+
+                do {
+                    _ = try await context.form(options)
+                    failures.append(none)
+                } catch {
+                    failures.append(error.description())
+                }
+            }
+
+            expect(failures[0] == failures[1] && (failures[0] == none) == (limit == most), "\(i) \(limit): \(failures)")
+        }
+    }
+}

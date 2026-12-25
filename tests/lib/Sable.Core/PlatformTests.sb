@@ -4,6 +4,7 @@ module PlatformTests
 // constants and the machine's own sense; and MemoryStatistics.
 // DottedVersionTests has the reading of each system's version text.
 
+import Sable.IO
 import Sable.Testing
 
 @test
@@ -121,3 +122,85 @@ fn theVectorisedBuildIsTheOneThisProcessorIsHeldTo() throws {
         assertEqual(bytes, try Int.parse(wanted))
     }
 }
+
+// #1848: memory a large array let go of, as the process holds it.
+@inline(never)
+fn filled(_ count: Int) -> Int {
+    let bytes = U8[](repeating: 1, count: count)
+    return Int(bytes[count / 2]) + bytes.count
+}
+
+fn skipWhereMemoryIsNotGivenBack() throws {
+    try skip(if: Platform.operatingSystem == .Wasi || Platform.operatingSystem == .Browser, "linear memory never shrinks")
+    try skip(if: Runtime.executablePath().isEmpty, "the interpreter's arrays are its own")
+}
+
+@test
+fn aLargeArrayLetGoOfIsGivenBack() throws {
+    try skipWhereMemoryIsNotGivenBack()
+    let before = MemoryStatistics.current().residentBytes
+    assertEqual(filled(256 << 20), (256 << 20) + 1)
+    let grown = MemoryStatistics.current().residentBytes - before
+    expect(grown < 128 << 20, "\(grown) bytes more are held")
+}
+
+@test
+fn anArrayHoldsNoMuchLargerBlockThanItAskedFor() throws {
+    try skipWhereMemoryIsNotGivenBack()
+    let before = MemoryStatistics.current().residentBytes
+    // Each half the size of the one before, and so in the block it left.
+    var size = 60 << 20
+    while size > 1 << 20 {
+        assertEqual(filled(size), size + 1)
+        size = size / 2 + 1
+    }
+
+    // One of a MiB held, and the largest the runtime keeps let go of beside it.
+    let small = U8[](repeating: 1, count: 1 << 20)
+    assertEqual(filled(60 << 20), (60 << 20) + 1)
+    let grown = MemoryStatistics.current().residentBytes - before
+    expect(grown < 90 << 20, "\(grown) bytes more are held")
+    assertEqual(small.count, 1 << 20)
+}
+
+#if os(Linux)
+// The process's address space, RLIMIT_AS, which takes two words: the limit, and the most it may be.
+@extern("c", "getrlimit")
+unsafe fn getLimit(_ which: I32, _ limits: Int) -> I32
+
+@extern("c", "setrlimit")
+unsafe fn setLimit(_ which: I32, _ limits: Int) -> I32
+
+@test
+fn memoryTheRuntimeKeepsIsGivenBackBeforeTheProgramRunsOut() throws {
+    try skipWhereMemoryIsNotGivenBack()
+    assertEqual(filled(60 << 20), (60 << 20) + 1)
+    let pages = require(try File.read("/proc/self/statm").split(separator: ' ').first?.toString().toInt())
+    var limits = [0, 0]
+    limits.withMutablePointer { at in
+        unsafe {
+            assertEqual(getLimit(9, at.address), 0)
+        }
+    }
+
+    let was = limits[0]
+    // Ten MiB more than it has now: less than what is asked for next, which
+    // is too little for the 60 MiB kept to be given for it.
+    limits[0] = pages * Platform.pageSize + (10 << 20)
+    limits.withMutablePointer { at in
+        unsafe {
+            assertEqual(setLimit(9, at.address), 0)
+        }
+    }
+
+    let count = filled(20 << 20)
+    limits[0] = was
+    limits.withMutablePointer { at in
+        unsafe {
+            assertEqual(setLimit(9, at.address), 0)
+        }
+    }
+
+    assertEqual(count, (20 << 20) + 1)
+}
+#endif

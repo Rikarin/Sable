@@ -945,6 +945,9 @@ struct Authenticator {
     // Whether it counts its signatures; many passkeys' providers' do not.
     var counts: Bool = true
 
+    // Whether it verifies its user, by a PIN say, or only asks for a touch.
+    var verifies: Bool = true
+
     fn coseKey() -> U8[] {
         let point = key.publicKey.bytes
         return WebAuthnTests.coseKey([(1, .integer(2)), (3, .integer(-7)), (-1, .integer(1)), (-2, .Bytes(value: point[1..<33].toArray())), (-3, .Bytes(value: point[33...].toArray()))])
@@ -970,7 +973,7 @@ struct Authenticator {
         }
 
         var data = Sha256.hash(utf8: "example.org").bytes
-        data.append(0x05)
+        data.append(verifies ? 0x05 : 0x01)
         var counter = U8[](repeating: 0, count: 4)
         counter.writeU32(count, at: 0, endian: .Big)
         data.append(contentsOf: counter)
@@ -1293,4 +1296,131 @@ fn theOptionsAreWebAuthnsJson() throws {
     party.requiresAttestation = false
     assertEqual(asked(party), "direct")
     assertEqual(UserVerification.Discouraged.name, "discouraged")
+}
+
+// A passkey of a user only present is one factor, as a password is.
+@test
+async fn aPasskeyOfAUserNotVerifiedAsksForTheSecondFactor() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock)
+    var ada = try await users.create(userName: "ada")
+    var authenticator = Authenticator()
+    authenticator.verifies = false
+    ada = try await users.addPasskey(ada, authenticator.register(users.passkeyCreationOptions(for: ada)))
+    // It is all there is to ask of a user of no second factor.
+    expect(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())).succeeded)
+    let setup = try await users.setUpAuthenticator(try await users.findById(ada.id)!, issuer: "Example")
+    let totp = try Totp(secret: setup.secret)
+    let enrolled = try await users.enableTwoFactor(setup.user, code: totp.code(at: users.now))
+    let captured = authenticator.assert(users.passkeyRequestOptions())
+    guard case .RequiresTwoFactor(let challenge) = try await users.signIn(passkey: captured) else {
+        fail("signed in by one factor")
+        return
+    }
+
+    let after = try await users.findById(ada.id)!
+    expect(!after.passkeys[0].isUserVerified && after.passkeys[0].signCount == 2)
+    // The passkey's own challenge is used up.
+    await expectThrows(IdentityError.ChallengeUsed) { _ = try await users.signIn(passkey: captured) }
+    assertEqual(try await users.signIn(challenge: challenge, code: "not one"), .Failed)
+    expect(try await users.signIn(challenge: challenge, code: enrolled.codes[0], method: .RecoveryCode).succeeded)
+    // The same passkey, its user verified, is two.
+    authenticator.verifies = true
+    expect(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())).succeeded)
+}
+
+/// What someone else does to a user meanwhile.
+enum Meanwhile: Sendable {
+    FailureCounted
+    LockedOut
+    PasskeyUsed
+    PasskeyRemoved
+}
+
+/// A store in which someone else saves the user just before the next
+/// update, changed as told.
+@immutable
+final class MeanwhileStore: UserStore {
+    let inner: MemoryUserStore = MemoryUserStore()
+    let change: Mutex<Meanwhile?> = Mutex(none)
+
+    async fn create(_ user: User) throws(IdentityError) {
+        try await inner.create(user)
+    }
+
+    async fn update(_ user: User, expectedStamp: String) throws(IdentityError) {
+        let first = change.withLock { (change: inout Meanwhile?) in
+            let taken = change
+            change = none
+            return taken
+        }
+
+        if let first = first {
+            let stored = try await inner.findById(user.id)!
+            var changed = stored
+            match first {
+                case .FailureCounted => changed.accessFailedCount = 1
+                case .LockedOut      => changed.lockoutEnd = start.adding(.minutes(1))
+                case .PasskeyUsed    => changed.passkeys[0].signCount = 100
+                case .PasskeyRemoved => changed.passkeys = []
+            }
+
+            changed.concurrencyStamp = "\(UUID.random())"
+            try await inner.update(changed, expectedStamp: stored.concurrencyStamp)
+        }
+
+        try await inner.update(user, expectedStamp: expectedStamp)
+    }
+
+    async fn delete(id: String) throws(IdentityError) {
+        try await inner.delete(id: id)
+    }
+
+    async fn findById(_ id: String) throws(IdentityError) -> User? {
+        return try await inner.findById(id)
+    }
+
+    async fn findByName(_ normalized: String) throws(IdentityError) -> User? {
+        return try await inner.findByName(normalized)
+    }
+
+    async fn findByEmail(_ normalized: String) throws(IdentityError) -> User? {
+        return try await inner.findByEmail(normalized)
+    }
+
+    async fn findByPasskey(_ credentialId: U8[]) throws(IdentityError) -> User? {
+        return try await inner.findByPasskey(credentialId)
+    }
+
+    async fn usersInRole(_ normalized: String) throws(IdentityError) -> User[] {
+        return try await inner.usersInRole(normalized)
+    }
+}
+
+@test
+async fn aPasskeySignsInToTheUserAsSavedMeanwhile() throws {
+    let store = MeanwhileStore()
+    let users = UserManager(store: store, hasher: .pbkdf2Sha256(iterations: 100), options: IdentityOptions(relyingParty: site()), clock: TestClock(at: start))
+    let ada = try await users.create(userName: "ada")
+    var authenticator = Authenticator()
+    _ = try await users.addPasskey(ada, authenticator.register(users.passkeyCreationOptions(for: ada)))
+    // A failure counted meanwhile is no reason to refuse it.
+    store.change.withLock { $0 = .FailureCounted }
+
+    expect(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())).succeeded)
+    let after = try await users.findById(ada.id)!
+    expect(after.passkeys[0].signCount == 1 && after.accessFailedCount == 0)
+    // A lockout is, and so is the passkey used by another with a greater
+    // count, or taken away.
+    store.change.withLock { $0 = .LockedOut }
+
+    assertEqual(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())), .LockedOut(until: start.adding(.minutes(1))))
+    _ = try await users.setLockoutEnd(try await users.findById(ada.id)!, none)
+    store.change.withLock { $0 = .PasskeyUsed }
+
+    assertEqual(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())), .Failed)
+    authenticator.count = 100
+    store.change.withLock { $0 = .PasskeyRemoved }
+
+    assertEqual(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())), .Failed)
 }

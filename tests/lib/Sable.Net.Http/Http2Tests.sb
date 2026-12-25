@@ -1943,3 +1943,183 @@ fn aContentLengthIsTheBodysOverHttp2(_ hasBody: Bool, _ want: String?) async thr
     _ = await server.value
     expect(log.requests[0].head.headers["content-length"] == want)
 }
+
+/// A server that answers with so many DATA frames, each of the bytes of data
+/// and 255 of padding, and keeps to the windows of the stream and of the
+/// connection: whether it sent them all.
+fn padded(_ listener: TcpListener, _ frames: Int, _ data: Int) async -> Bool {
+    guard let tcp = try? await listener.accept() else {
+        return false
+    }
+
+    defer {
+        tcp.close()
+    }
+
+    let reader = Http2FrameReader(tcp)
+    var one: U8[] = [255]
+    one.append(repeating: 7, count: data)
+    one.append(repeating: 0, count: 255)
+    var left = frames
+    var connection = 65535
+    var stream = 65535
+    var asked = false
+    do {
+        _ = try await reader.readPreface()
+        try await tcp.write(Http2Settings().frame().encoded())
+        while let frame = try await reader.next() {
+            if frame.type == .settings && !frame.has(Http2Frame.ack) {
+                var settings = Http2Settings()
+                try settings.apply(frame.payload)
+                stream += settings.initialWindowSize - 65535
+            } else if frame.type == .windowUpdate {
+                if frame.streamId == 0 {
+                    connection += number(frame.payload, 0)
+                } else {
+                    stream += number(frame.payload, 0)
+                }
+            } else if frame.type == .headers {
+                asked = true
+                try await tcp.write(Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: block([":status", "200"])).encoded())
+            }
+
+            var bytes: U8[] = []
+            while asked && left > 0 && connection >= one.count && stream >= one.count {
+                left -= 1
+                connection -= one.count
+                stream -= one.count
+                bytes.append(contentsOf: Http2Frame(.data, flags: Http2Frame.padded | (left == 0 ? Http2Frame.endStream : 0), streamId: 1, payload: one).encoded())
+            }
+
+            if !bytes.isEmpty {
+                try await tcp.write(bytes)
+            }
+        }
+    } catch { }
+
+    return left == 0
+}
+
+// Padding takes from the stream's window as data does (RFC 9113 §6.9.1), and
+// is given back to it: here it alone is more than the window's 4 MiB, beside
+// data and with none.
+@test(arguments: [(20000, 100), (17000, 0), (40000, 16)], timeout: .seconds(60))
+fn thePaddingOfABodyDoesNotShutItsStreamsWindow(_ frames: Int, _ data: Int) async throws {
+    let listener = listen()
+    let server = Task.spawn { await padded(listener, frames, data) }
+    let connections = directHandler()
+    let body = try await HttpClient(connections).send(priorKnowledge(.get, base(listener) + "/")).body
+    var count = 0
+    while true {
+        let bytes = try await body.read(upTo: 65536)
+        if bytes.isEmpty {
+            break
+        }
+
+        count += bytes.count
+    }
+
+    expect(count == frames * data)
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value)
+}
+
+// An entry of the decoder's table is as large as the bytes that were sent
+// (RFC 7541 §4.1), and not as the text they became, where each that is not
+// UTF-8 is U+FFFD: of 1 + 100 + 32 each, 30 fit in 4096, and the oldest is
+// there still. So does the name of one named by its index count.
+@test(arguments: [false, true])
+fn bytesThatAreNotUtf8AreCountedAsTheyWereSent(_ named: Bool) throws {
+    var decoder = HpackDecoder()
+    var value = U8[](repeating: 0x61, count: 100)
+    for i in 0..<10 {
+        value[i] = 0xE9
+    }
+
+    let odd: U8 = named ? 0xE9 : 0x62
+    for i in 0..<30 {
+        value[99] = U8(i)
+        var field: U8[] = i > 0 && named ? [0x40 | 62, 100] : [0x40, 1, odd, 100]
+        field.append(contentsOf: value)
+        _ = try decoder.decode(field)
+        expect(decoder.tableSize == (i + 1) * 133)
+    }
+
+    let oldest = try decoder.decode([0x80 | 91])
+    expect(oldest.count == 1 && oldest.fields[0].value.hasSuffix("a\0"))
+    // One more takes the oldest's place, on both ends.
+    var next: U8[] = [0x40, 1, 0x62, 100]
+    next.append(contentsOf: value)
+    _ = try decoder.decode(next)
+    expect(decoder.tableSize == 30 * 133)
+    // Huffman-coded, too.
+    var huffman = HpackDecoder()
+    let coded = Hpack.huffmanEncode(value)
+    var field = [0x40, 1, 0x62, U8(0x80 | coded.count)]
+    field.append(contentsOf: coded)
+    _ = try huffman.decode(field)
+    expect(huffman.tableSize == 133)
+}
+
+// The length of a list of fields is counted so too, and one within what this
+// end takes is taken.
+@test
+fn aListOfBytesThatAreNotUtf8IsAsLongAsItWasSent() throws {
+    var decoder = HpackDecoder(maxHeaderListSize: 133)
+    var field: U8[] = [0x00, 1, 0x62, 100]
+    field.append(repeating: 0xE9, count: 100)
+    expect(try decoder.decode(field).count == 1)
+}
+
+/// The field as a literal of a literal name, never to be indexed.
+fn neverIndexed(_ name: String, _ value: String) -> U8[] {
+    var encoder = HpackEncoder()
+    var literal = encoder.encode(HttpHeaders([HttpField(name, value)]))
+    literal[0] = 0x10
+    return literal
+}
+
+// A secret put in the connection's table could be guessed by whoever can
+// send requests on it (RFC 7541 §7.1, #4485).
+@test
+fn aFieldNamedAsSecretIsInNoHpackTable() throws {
+    var encoder = HpackEncoder()
+    var decoder = HpackDecoder()
+    let fields = HttpHeaders([HttpField("x-api-key", "s3cret"), HttpField(":path", "/")])
+    for _ in 0..<3 {
+        let block = encoder.encode(fields, secret: ["X-Tenant", "X-API-Key"])
+        expect(block.starts(with: neverIndexed("x-api-key", "s3cret")) && block.last == 0x84)
+        expect(try decoder.decode(block) == fields && decoder.tableSize == 0)
+    }
+
+    // One the static table has whole is a literal too, its name by index; and
+    // so is one a request that did not say so put in the table.
+    expect(encoder.encode(HttpHeaders([HttpField("accept-encoding", "gzip, deflate")]), secret: ["accept-encoding"])[..<2] == [0x1F, 0x01])
+    _ = encoder.encode(fields)
+    let after = encoder.encode(fields, secret: ["x-api-key"])
+    expect(after[..<2] == [0x1F, 0x2F])
+}
+
+@test
+fn aSecretFieldIsSentNeverIndexedOverHttp2() async throws {
+    let listener = listen()
+    let seen = Channel<Http2Frame>()
+    let server = Task.spawn { await telling(listener, Http2Settings(), seen) }
+    let connections = directHandler()
+    let client = HttpClient(connections, secretHeaders: ["X-Tenant"])
+    for _ in 0..<3 {
+        var request = priorKnowledge(.get, base(listener) + "/fast")
+        request.headers.add("X-Api-Key", "s3cret")
+        request.headers.add("X-Tenant", "t-42")
+        request.secretHeaders = ["X-Api-Key"]
+        expect(try await client.send(request).status == .ok)
+        let block = (await next(.headers, seen)).payload
+        expect(block.firstRange(of: neverIndexed("x-api-key", "s3cret")) != none)
+        expect(block.firstRange(of: neverIndexed("x-tenant", "t-42")) != none)
+    }
+
+    connections.closeConnections()
+    listener.close()
+    await server.value
+}

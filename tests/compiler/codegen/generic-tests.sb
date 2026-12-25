@@ -2850,3 +2850,125 @@ fn main() {
     print(Held(name: "b").f())
     print(other())
 }
+//=== a-generator-closure-in-a-default-of-a-generic-declaration
+//@ run: run -O0
+//@ agree: interpret
+module Test
+
+// #3818: the default is of what the call makes 'T'.
+fn listed<T>(_ value: T, _ f: (T) -> T[] = { value in
+    let g = { () -> some Sequence<T> in yield value }
+    return g().toArray()
+}) -> T[] => f(value)
+
+struct Holder<T> {
+    let make: (T) -> T[] = { value in
+        let g = { () -> some Sequence<T> in
+            yield value
+            yield value
+        }
+        return g().toArray()
+    }
+}
+
+class Kept<T> {
+    var make: (T) -> T[] = { value in
+        fn paired<V>(_ v: V) -> some Sequence<(T, V)> { yield (value, v) }
+        return paired(true).map({ $0.0 }).toArray()
+    }
+    init() { }
+}
+
+// Put in a generic function, of that one's parameter.
+fn twice<U>(_ value: U) -> U[][] => [listed(value), listed([value])[0], Holder<U>().make(value), Kept<U>().make(value)]
+
+struct Wrapped<E> {
+    let e: E
+    fn all() -> E[] => listed(e)
+}
+
+@main
+fn main() {
+    print(listed(1))
+    print(listed("a"))
+    print(Holder<Int>().make(3))
+    print(Holder<String>().make("x"))
+    print(Kept<Int>().make(4))
+    print(twice(5))
+    print(twice("b"))
+    print(Wrapped(e: 2.5).all())
+}
+//=== a-generator-closure-in-a-default-of-a-generic-declaration-optimised
+//@ source: a-generator-closure-in-a-default-of-a-generic-declaration
+//@ run: run -O2
+//@ agree:
+//=== a-reference-to-a-function-is-called
+//@ run: run -O0
+//@ agree: interpret
+module Test
+
+enum Failure: Error { Asked }
+
+// #3661
+fn plain(f: ((Int) -> Int)&) -> Int { return f(1) }
+fn throwing(f: ((Int) throws -> Int)&) throws -> Int { return try f(2) }
+fn waiting(f: (async (Int) -> Int)&) async -> Int { return await f(3) }
+fn maybe(f: ((Int) -> Int)?&) -> Int? { return f?(5) }
+fn generic<T>(f: ((T) -> T)&, _ x: T) -> T { return f(f(x)) }
+
+struct Held { var f: (Int) -> Int }
+struct Crossing { let f: @Sendable (Int) -> Int }
+fn first(_ held: Held&) -> ((Int) -> Int)& { return held.f }
+
+@main
+async fn main() {
+    let n = 10
+    let add: (Int) -> Int = { $0 + n }
+    print(plain(f: add))
+    let refuse: (Int) throws -> Int = { x in
+        if x == 2 { throw Failure.Asked }
+        return x
+    }
+    do { print(try throwing(f: refuse)) } catch { print("\(error)") }
+    let wait: async (Int) -> Int = { $0 + n }
+    print(await waiting(f: wait))
+    var optional: ((Int) -> Int)? = add
+    print(maybe(f: optional) ?? 0)
+    optional = none
+    print(maybe(f: optional) ?? 0)
+    print(generic(f: add, 1))
+    let held = Held(f: add)
+    print(first(held)(6))
+    print(plain(f: Crossing(f: { $0 + 20 }).f))
+}
+//=== a-reference-to-a-function-is-called-optimised
+//@ source: a-reference-to-a-function-is-called
+//@ run: run -O2
+//@ agree:
+//=== a-type-in-a-value-is-written-by-its-name
+//@ run: run -O0
+//@ agree: interpret
+module Test
+
+// #3405: a 'Type' in a value was written by a function that called itself.
+struct Named { let type: Type; let of: Int.Type; let other: Type? }
+
+@main
+fn main() {
+    let named = Named(type: String[].self, of: Int.self, other: Bool.self)
+    print("\(named:?)")
+    print("\([named.type, Int.self]:?)")
+    let held: any Any = Named(type: Named.self, of: Int.self, other: none)
+    print("\(held:?)")
+}
+//=== a-type-in-a-value-is-written-by-its-name-optimised
+//@ source: a-type-in-a-value-is-written-by-its-name
+//@ run: run -O2
+//@ agree:
+//=== a-reference-to-a-function-is-not-said-to-be-sendable
+//@ run: check
+//@ agree:
+//@ view: grep ^error
+module Test
+fn refused(f: @Sendable ((Int) -> Int)&) -> Int => 0
+fn taken(f: @Sendable (Int) -> Int) -> Int => f(1)

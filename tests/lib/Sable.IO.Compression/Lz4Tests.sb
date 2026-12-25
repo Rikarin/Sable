@@ -6,6 +6,7 @@ module Lz4Tests
 import CompressionData
 import Sable.IO
 import Sable.IO.Compression
+import Sable.IO.Hashing
 import Sable.Testing
 import Sable.Text
 
@@ -248,4 +249,48 @@ fn theStreamsToo() throws {
     try writer.finish()
     var reader = Lz4Reader(MemoryStream(writer.inner.bytes))
     expect((try reader.readToEnd()) == bytes)
+}
+
+/// A frame of nothing that says it holds so many bytes.
+fn claiming(_ size: Int) -> U8[] {
+    var bytes: U8[] = [0x04, 0x22, 0x4D, 0x18, 0x68, 0x40]
+    for i in 0..<8 {
+        bytes.append(U8(size >> (8 * i) & 0xFF))
+    }
+
+    bytes.append(U8(XxHash32.hash(bytes[4...]) >> 8 & 0xFF))
+    bytes.append(contentsOf: [0, 0, 0, 0])
+    return bytes
+}
+
+/// How many objects it takes to find that it lies.
+fn allocationsOfALie(_ size: Int, _ limits: DecompressionLimits) -> Int {
+    let bytes = claiming(size)
+    let before = Runtime.allocationCount()
+    expectThrows(CompressionError.Corrupt("a frame of another length than it says")) { _ = try Lz4.decompress(bytes, limits: limits) }
+    return Runtime.allocationCount() - before
+}
+
+@test
+fn roomIsMadeOnlyForWhatAFrameCanHold() throws {
+    // 19 bytes make no more than 255 times as many, so one that says 64 MiB,
+    // for which both buffers were made (#3736), has none made for it.
+    let believed = allocationsOfALie(100, DecompressionLimits())
+    expect(allocationsOfALie(19 * 255, DecompressionLimits()) == believed)
+    for size in [19 * 255 + 1, 1 << 26] {
+        expect(allocationsOfALie(size, DecompressionLimits()) == believed - 2)
+        expect(allocationsOfALie(size, DecompressionLimits(maximumRatio: 10)) == believed - 2)
+    }
+
+    // One that grows as much as a frame can is still read.
+    for count in [0, 1, 1000, 5_000_000] {
+        let zeros = U8[](repeating: 0, count: count)
+        expect((try Lz4.decompress(Lz4.compress(zeros, level: 12, blockSize: 4 << 20))) == zeros)
+    }
+}
+
+@test
+fn aBlockMayBeAllowedAnyLength() throws {
+    let bytes = sample(4, 1000)
+    expect((try Lz4Block.decompress(Lz4Block.compress(bytes), maximumLength: .max)) == bytes)
 }

@@ -228,6 +228,11 @@ let manifest = Package {
 }
 ```
 
+An entry names a path inside the package: one that is absolute or leaves it
+with `..` is an error of the manifest, and so, in a package from a registry or
+git, is a link that leads out of it, so that no dependency reads a file of the
+user's (#3073).
+
 Each input is given whole, as its path relative to the package, its `text`,
 line endings and control characters as they are in the file, and its `bytes`.
 A file that is not UTF-8 (an image, a font) is read by its `bytes`: in its

@@ -7,15 +7,19 @@ import Sable.IO
 /// A TLS connection over a stream, of a client (`connect`) or of a
 /// server (`accept`): what is written is sealed before it goes, and what is
 /// read was opened as it came. The stream is any `AsyncReader &
-/// AsyncWriter`, a `TcpStream` most often. Read it from one task at a time,
-/// and write it from one at a time: a read and a write may run together.
+/// AsyncWriter`, a `TcpStream` most often. Read it from one task at a time:
+/// a read while another waits throws `Unsupported`, as neither could know
+/// what of the data is its own. A read and a write may run together, and a
+/// write waits for the one before it. Over a stream that is Sendable, as a
+/// `TcpStream` is, so is this one: a task may read it while another writes.
 ///
 /// The other end is held to what an honest one never reaches: a handshake
 /// message of more than 64 KiB, or a Certificate of more than the options
-/// say, ends the connection, as do more than 32 KeyUpdates, empty records or
-/// other messages after the handshake with no application data between them.
+/// say, ends the connection, as do more than 32 KeyUpdates, empty records,
+/// warnings or other messages after the handshake with no application data between them.
 ///
 /// ```sable
+/// import Sable.Net
 /// import Sable.Text
 ///
 /// fn fetch<S: AsyncReader & AsyncWriter>(over tcp: S) async throws -> U8[] {
@@ -30,30 +34,31 @@ import Sable.IO
 ///     try await tls.write("HTTP/1.0 204 No Content\r\n\r\n".utf8Bytes())
 ///     try await tls.close()
 /// }
+///
+/// // Read in this task, and written in another.
+/// fn both(_ tls: TlsStream<TcpStream>) async throws -> U8[] {
+///     let writing = Task.spawn { try? await tls.write("ping".utf8Bytes()) }
+///     let read = try await tls.read(upTo: 16)
+///     _ = await writing.value
+///     return read
+/// }
 /// ```
+@immutable
 public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWriter {
     let transport: S
-    var client: TlsClientConnection? = none
-    var server: TlsServerConnection? = none
 
-    /// Held while the connection is reached: a read opens records and may
-    /// queue an alert or a KeyUpdate while a write seals records after it.
-    let connection: Mutex<Bool> = Mutex(false)
+    /// The connection and what a read has of it, reached under the lock
+    /// alone: a read opens records and may queue an alert or a KeyUpdate
+    /// while a write seals records after it.
+    let ends: Mutex<TlsEnds>
 
     /// Held while records are sent: a read sends what it queued while a
     /// write may send its own, and records go in the order they were sealed.
     let sending: AsyncMutex = AsyncMutex()
 
-    /// What the transport is read into, made once and grown to a record's
-    /// size if reads fill it.
-    var buffer: U8[] = []
-
-    /// Application data opened and not yet read, from 'pendingAt' on.
-    var pending: U8[] = []
-    var pendingAt = 0
-
-    init(_ transport: S) {
+    init(_ transport: S, _ ends: TlsEnds) {
         self.transport = transport
+        self.ends = Mutex(ends)
     }
 
     /// A connection to the host over the stream, once its handshake is
@@ -66,8 +71,7 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     /// The client connection given over the stream, once its handshake is
     /// over.
     public static fn connect(_ transport: S, connection: TlsClientConnection) async throws(TlsError) -> TlsStream<S> {
-        let stream = TlsStream(transport)
-        stream.client = connection
+        let stream = TlsStream(transport, TlsEnds(client: connection))
         try await stream.handshake()
         return stream
     }
@@ -81,8 +85,7 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     /// The server connection given over the stream, once its handshake is
     /// over.
     public static fn accept(_ transport: S, connection: TlsServerConnection) async throws(TlsError) -> TlsStream<S> {
-        let stream = TlsStream(transport)
-        stream.server = connection
+        let stream = TlsStream(transport, TlsEnds(server: connection))
         try await stream.handshake()
         return stream
     }
@@ -99,121 +102,90 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     }
 
     /// The application protocol chosen; none if none was.
-    public var applicationProtocol: String? => connection.withLock { _ in self.client != none ? self.client!.applicationProtocol : self.server!.applicationProtocol }
+    public var applicationProtocol: String? => ends.withLock { $0.client != none ? $0.client!.applicationProtocol : $0.server!.applicationProtocol }
 
     /// The suite the records are sealed with.
-    public var cipherSuite: TlsCipherSuite => connection.withLock { _ in self.client != none ? self.client!.cipherSuite! : self.server!.cipherSuite! }
+    public var cipherSuite: TlsCipherSuite => ends.withLock { $0.client != none ? $0.client!.cipherSuite! : $0.server!.cipherSuite! }
 
     /// The version of TLS spoken.
-    public var version: TlsVersion => connection.withLock { _ in self.client != none ? self.client!.version! : self.server!.version! }
+    public var version: TlsVersion => ends.withLock { $0.client != none ? $0.client!.version! : $0.server!.version! }
 
     /// The group of the key exchange: X25519MLKEM768 where both ends take
     /// it and the server prefers it.
-    public var group: TlsGroup => connection.withLock { _ in self.client != none ? self.client!.group! : self.server!.group! }
+    public var group: TlsGroup => ends.withLock { $0.client != none ? $0.client!.group! : $0.server!.group! }
 
     /// The name the client asked the server for; on a client's stream, the
     /// host connected to.
-    public var serverName: String? => connection.withLock { _ in self.client != none ? self.client!.host : self.server!.serverName }
+    public var serverName: String? => ends.withLock { $0.client != none ? $0.client!.host : $0.server!.serverName }
 
     /// The other end's certificates as it sent them, its own first: the
     /// server's, on a client's stream, and the client's, if it sent any, on a
     /// server's.
-    public var peerCertificates: Certificate[] => connection.withLock { _ in self.client != none ? self.client!.peerCertificates : self.server!.peerCertificates }
+    public var peerCertificates: Certificate[] => ends.withLock { $0.client != none ? $0.client!.peerCertificates : $0.server!.peerCertificates }
 
     /// Whether the handshake resumed a session of a ticket.
-    public var isResumed: Bool => connection.withLock { _ in self.client != none ? self.client!.isResumed : self.server!.isResumed }
+    public var isResumed: Bool => ends.withLock { $0.client != none ? $0.client!.isResumed : $0.server!.isResumed }
 
     /// Keying material both ends derive alike and no one else can, of the
     /// label and the context (TLS 1.3's exporter, RFC 8446 §7.5, or TLS
     /// 1.2's, RFC 5705): `tls-exporter` channel binding (RFC 9266) is 32
     /// bytes of "EXPORTER-Channel-Binding" and no context.
+    /// A failure, the connection going on, for a negative length, and for
+    /// what the version spoken cannot take: in TLS 1.3 a label of more than
+    /// 249 bytes, or more than 8,160 bytes of a suite of SHA-256 and 12,240
+    /// of one of SHA-384; in TLS 1.2 a context of more than 65,535.
     public fn exportKeyingMaterial(label: String, context: U8[:]? = none, byteCount: Int) throws(TlsError) -> U8[] {
-        let client = connection.withLock { _ in self.client }
-        if let own = client {
-            return try own.exportKeyingMaterial(label: label, context: context, byteCount: byteCount)
-        }
+        return try ends.withLock { all throws(TlsError) in
+            if all.client != none {
+                return try all.client!.exportKeyingMaterial(label: label, context: context, byteCount: byteCount)
+            }
 
-        let server = connection.withLock { _ in self.server! }
-        return try server.exportKeyingMaterial(label: label, context: context, byteCount: byteCount)
+            return try all.server!.exportKeyingMaterial(label: label, context: context, byteCount: byteCount)
+        }
     }
 
-    var isHandshakeComplete: Bool => connection.withLock { _ in self.client != none ? self.client!.isHandshakeComplete : self.server!.isHandshakeComplete }
-
-    var isPeerClosed: Bool => connection.withLock { _ in self.client != none ? self.client!.isPeerClosed : self.server!.isPeerClosed }
+    var isHandshakeComplete: Bool => ends.withLock { $0.client != none ? $0.client!.isHandshakeComplete : $0.server!.isHandshakeComplete }
 
     /// Whether nothing has come that was not read, not even a part of a
     /// record, and the other end has not closed the connection. What waits
     /// in the transport it does not know of.
     package var isQuiet: Bool {
         get {
-            if pendingAt < pending.count || isPeerClosed {
-                return false
-            }
-
-            return connection.withLock { _ in
-                if self.client != none {
-                    return self.client!.records.received.isEmpty && self.client!.records.incoming.isEmpty
+            return ends.withLock { all in
+                if all.hasPending || all.isPeerClosed {
+                    return false
                 }
 
-                return self.server!.records.received.isEmpty && self.server!.records.incoming.isEmpty
+                if all.client != none {
+                    return all.client!.records.received.isEmpty && all.client!.records.incoming.isEmpty
+                }
+
+                return all.server!.records.received.isEmpty && all.server!.records.incoming.isEmpty
             }
         }
-    }
-
-    /// The application data opened taken as the pending, for the room of
-    /// the pending read (emptied by then), which the records are opened
-    /// into next.
-    fn takeReceived() {
-        let room = pending
-        pending = []
-        pending = connection.withLock { _ in
-            if self.client != none {
-                return self.client!.records.takeReceived(reusing: room)
-            }
-
-            return self.server!.records.takeReceived(reusing: room)
-        }
-
-        pendingAt = 0
     }
 
     fn takeOutgoing() -> U8[] {
-        return connection.withLock { _ in
-            if self.client != none {
-                return self.client!.takeOutgoing()
-            }
-
-            return self.server!.takeOutgoing()
-        }
+        return ends.withLock { all in all.client != none ? all.client!.takeOutgoing() : all.server!.takeOutgoing() }
     }
 
     /// The room of the bytes sent, kept for the next to be sealed into.
     fn reuseOutgoing(_ bytes: U8[]) {
-        connection.withLock { _ in
-            if self.client != none {
-                self.client!.records.reuseOutgoing(bytes)
+        ends.withLock { all in
+            if all.client != none {
+                all.client!.records.reuseOutgoing(bytes)
             } else {
-                self.server!.records.reuseOutgoing(bytes)
-            }
-        }
-    }
-
-    fn receive(_ bytes: U8[:]) throws(TlsError) {
-        try connection.withLock { _ throws(TlsError) in
-            if self.client != none {
-                try self.client!.receive(bytes)
-            } else {
-                try self.server!.receive(bytes)
+                all.server!.records.reuseOutgoing(bytes)
             }
         }
     }
 
     fn seal(_ bytes: U8[:]) throws(TlsError) {
-        try connection.withLock { _ throws(TlsError) in
-            if self.client != none {
-                try self.client!.write(bytes)
+        try ends.withLock { all throws(TlsError) in
+            if all.client != none {
+                try all.client!.write(bytes)
             } else {
-                try self.server!.write(bytes)
+                try all.server!.write(bytes)
             }
         }
     }
@@ -222,21 +194,15 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     /// none once the other end has closed the connection. A fault of TLS is
     /// `InvalidData`.
     public fn read(upTo count: Int) async throws(IoError) -> U8[] {
-        if !(try await self.received()) {
-            return []
-        }
+        var waited = false
+        while true {
+            if let taken = try takePending(upTo: count, waited: waited) {
+                return taken
+            }
 
-        // All of it handed over when it fits, and a copy of some when not.
-        if pendingAt == 0 && pending.count <= count {
-            let taken = pending
-            pending = []
-            return taken
+            waited = true
+            try await waitForMore()
         }
-
-        let end = pending.count - pendingAt > count ? pendingAt + count : pending.count
-        let taken = pending[pendingAt..<end].toArray()
-        self.taken(end)
-        return taken
     }
 
     /// Up to as many bytes of application data as the slice has, copied
@@ -246,72 +212,139 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     /// How many. None once the other end has closed the connection,
     /// or when the slice is empty.
     public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
-        if bytes.isEmpty || !(try await self.received()) {
+        if bytes.isEmpty {
             return 0
         }
 
-        let n = pending.count - pendingAt < bytes.count ? pending.count - pendingAt : bytes.count
-        bytes[0..<n] = pending[pendingAt..<pendingAt + n]
-        self.taken(pendingAt + n)
-        return n
-    }
-
-    /// Whether application data is pending, waiting for some to come:
-    /// false once the other end has closed the connection.
-    fn received() async throws(IoError) -> Bool {
+        var waited = false
         while true {
-            if pendingAt == pending.count {
-                takeReceived()
+            if let n = try copyPending(into: &bytes, waited: waited) {
+                return n
             }
 
-            if pendingAt < pending.count {
-                return true
-            }
-
-            if isPeerClosed {
-                return false
-            }
-
-            var more = false
-            do {
-                more = try await pull()
-                try await flush(waiting: false)
-            } catch {
-                throw TlsStream<S>.ioError(error)
-            }
-
-            if !more {
-                throw .UnexpectedEof
-            }
+            waited = true
+            try await waitForMore()
         }
     }
 
-    // The pending data taken to 'end', and emptied once all of it is: its
-    // room is given back for the next records to be opened into.
-    fn taken(_ end: Int) {
-        pendingAt = end
-        if pendingAt == pending.count {
-            pending.removeAll(keepingCapacity: true)
-            pendingAt = 0
+    // What a read does under the lock, in functions that are not async, whose
+    // closures are made with no allocation.
+
+    /// Up to so much of the application data pending; none of it once the
+    /// other end has closed the connection, and no array where the read, now
+    /// the one under way, is to wait for more.
+    fn takePending(upTo count: Int, waited: Bool) throws(IoError) -> U8[]? {
+        return try ends.withLock { all throws(IoError) in
+            if !(try all.beginReading(waited)) {
+                return all.isReading ? none : []
+            }
+
+            // All of it handed over when it fits, and a copy of some when not.
+            if all.pendingAt == 0 && all.pending.count <= count {
+                let taken = all.pending
+                all.pending = []
+                return taken
+            }
+
+            let left = all.pending.count - all.pendingAt
+            let end = left > count ? all.pendingAt + count : all.pending.count
+            let taken = all.pending[all.pendingAt..<end].toArray()
+            all.taken(end)
+            return taken
         }
     }
 
-    /// The bytes sealed and sent.
-    public fn write(_ bytes: U8[:]) async throws(IoError) {
+    /// As `takePending`, copied into the start of the slice: how many bytes.
+    fn copyPending(into bytes: inout U8[:], waited: Bool) throws(IoError) -> Int? {
+        return try ends.withLock { all throws(IoError) in
+            if !(try all.beginReading(waited)) {
+                return all.isReading ? none : 0
+            }
+
+            let left = all.pending.count - all.pendingAt
+            let n = left < bytes.count ? left : bytes.count
+            bytes[0..<n] = all.pending[all.pendingAt..<all.pendingAt + n]
+            all.taken(all.pendingAt + n)
+            return n
+        }
+    }
+
+    /// More come from the stream for the read under way, which is over where
+    /// this throws.
+    fn waitForMore() async throws(IoError) {
+        var more = false
         do {
-            try seal(bytes)
-            try await flush()
+            more = try await pull()
+            try await flush(waiting: false)
+        } catch {
+            endReading()
+            throw TlsStream<S>.ioError(error)
+        }
+
+        if !more {
+            endReading()
+            throw .UnexpectedEof
+        }
+    }
+
+    fn endReading() {
+        ends.withLock { $0.isReading = false }
+    }
+
+    /// The bytes sealed and sent, once no other write is under way, 64 KiB
+    /// at a time, so that a long write takes little room, and a read of the
+    /// connection does not wait for all of it to be sealed. Where the task is
+    /// cancelled as it waits for another write, nothing of them is sealed,
+    /// `Cancelled` is thrown, and the stream goes on. One that fails or is
+    /// cancelled later may have sent a part: only closing the stream is any
+    /// use then.
+    public fn write(_ bytes: U8[:]) async throws(IoError) {
+        var at = 0
+        do {
+            // Had until the last piece is sent, so no other write comes
+            // between two of them.
+            try await lockSending()
+            repeat {
+                let end = bytes.count - at > TlsRecords.sealedAtOnce ? at + TlsRecords.sealedAtOnce : bytes.count
+                do {
+                    try seal(bytes[at..<end])
+                } catch {
+                    // What a read queued meanwhile, it left to this.
+                    let failure = error
+                    try? await sendQueued()
+                    throw failure
+                }
+
+                at = end
+                try await sendQueued(keeping: at < bytes.count)
+            } while at < bytes.count
         } catch {
             throw TlsStream<S>.ioError(error)
         }
     }
 
-    fn queueCloseNotify() {
-        connection.withLock { _ in
-            if self.client != none {
-                self.client!.close()
+    /// This end's key renewed, and the other end asked to renew its own too
+    /// if 'requestingPeer', which it does as this end reads: as the
+    /// connection's own `updateKeys`, the KeyUpdate sent. It is of the
+    /// writing side: not while a write is under way.
+    public fn updateKeys(requestingPeer: Bool = false) async throws(TlsError) {
+        try ends.withLock { all throws(TlsError) in
+            if all.client != none {
+                try all.client!.updateKeys(requestingPeer: requestingPeer)
             } else {
-                self.server!.close()
+                try all.server!.updateKeys(requestingPeer: requestingPeer)
+            }
+        }
+
+        try await flush()
+    }
+
+    fn queueCloseNotify() {
+        ends.withLock { all in
+            if all.client != none {
+                all.client!.close()
+            } else {
+                all.server!.close()
             }
         }
     }
@@ -322,9 +355,10 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     /// close. It waits as a write does, for one under way and for an end
     /// that does not read: closing the stream under it ends the wait.
     public fn close() async throws(IoError) {
-        queueCloseNotify()
         do {
-            try await flush()
+            try await lockSending()
+            queueCloseNotify()
+            try await sendQueued()
         } catch {
             throw TlsStream<S>.ioError(error)
         }
@@ -334,8 +368,7 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     fn pull() async throws(TlsError) -> Bool {
         // The buffer taken out while it is read into, so that it is no
         // other's to copy.
-        var bytes = buffer
-        buffer = []
+        var bytes = takeBuffer()
         if bytes.isEmpty {
             bytes = U8[](repeating: 0, count: TlsStream<S>.firstReadByteCount)
         }
@@ -344,12 +377,12 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
         do {
             got = try await transport.read(into: &bytes)
         } catch {
-            buffer = bytes
+            keepBuffer(bytes)
             throw .Io(error)
         }
 
         if got == 0 {
-            buffer = bytes
+            keepBuffer(bytes)
             return false
         }
 
@@ -357,7 +390,7 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
             try receive(bytes[0..<got])
         } catch {
             let failure = error
-            buffer = bytes
+            keepBuffer(bytes)
             _ = try? await flush(waiting: false)
             throw failure
         }
@@ -366,8 +399,30 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
             bytes = U8[](repeating: 0, count: TlsStream<S>.readByteCount)
         }
 
-        buffer = bytes
+        keepBuffer(bytes)
         return true
+    }
+
+    fn takeBuffer() -> U8[] {
+        return ends.withLock { all in
+            let room = all.buffer
+            all.buffer = []
+            return room
+        }
+    }
+
+    fn keepBuffer(_ bytes: U8[]) {
+        ends.withLock { $0.buffer = bytes }
+    }
+
+    fn receive(_ bytes: U8[:]) throws(TlsError) {
+        try ends.withLock { all throws(TlsError) in
+            if all.client != none {
+                try all.client!.receive(bytes)
+            } else {
+                try all.server!.receive(bytes)
+            }
+        }
     }
 
     /// A read's bytes at first, enough for a ClientHello and a flight of a
@@ -375,21 +430,39 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     static var firstReadByteCount: Int => 1024
     static var readByteCount: Int => 5 + TlsRecordCipher.maximumContentByteCount + 256
 
-    /// The records sealed sent. A write's flush waits for one under way,
-    /// which may have taken its records: they are sent when it returns. A
-    /// read's does not ('waiting' false), as the one under way may wait for
+    /// Waits until no other write is under way, and has the sending.
+    fn lockSending() async throws(TlsError) {
+        do {
+            try await sending.lock()
+        } catch {
+            throw .Io(.Cancelled)
+        }
+    }
+
+    /// The records sealed sent. The handshake's flush waits for one under way.
+    /// A read's does not ('waiting' false), as the one under way may wait for
     /// the other end to read, and so for it: that one sends what the read
     /// queued before it lets go.
     fn flush(waiting: Bool = true) async throws(TlsError) {
         if waiting {
-            await sending.lock()
+            try await lockSending()
         } else if !sending.tryLock() {
             return
         }
 
+        try await sendQueued()
+    }
+
+    /// The records sealed sent by who has the sending, which is let go of,
+    /// unless 'keeping' it for more; where it fails, always.
+    fn sendQueued(keeping: Bool = false) async throws(TlsError) {
         while true {
             var bytes = takeOutgoing()
             if bytes.isEmpty {
+                if keeping {
+                    return
+                }
+
                 sending.unlock()
                 // Records queued by a flush that found the lock held, before
                 // it was let go.
@@ -412,7 +485,7 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
         }
     }
 
-    var hasOutgoing: Bool => connection.withLock { _ in self.client != none ? !self.client!.records.outgoing.isEmpty : !self.server!.records.outgoing.isEmpty }
+    var hasOutgoing: Bool => ends.withLock { $0.client != none ? !$0.client!.records.outgoing.isEmpty : !$0.server!.records.outgoing.isEmpty }
 
     static fn ioError(_ error: TlsError) -> IoError {
         if case .Io(let inner) = error {
@@ -423,11 +496,82 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     }
 }
 
+/// What a stream's lock guards: the connection, a client's or a server's,
+/// and what its reads keep from one to the next.
+struct TlsEnds {
+    var client: TlsClientConnection? = none
+    var server: TlsServerConnection? = none
+
+    /// Whether a read waits for more to come.
+    var isReading: Bool = false
+
+    /// What the transport is read into, made once and grown to a record's
+    /// size if reads fill it.
+    var buffer: U8[] = []
+
+    /// Application data opened and not yet read, from 'pendingAt' on.
+    var pending: U8[] = []
+    var pendingAt: Int = 0
+
+    init(client: TlsClientConnection) {
+        self.client = client
+    }
+
+    init(server: TlsServerConnection) {
+        self.server = server
+    }
+
+    var hasPending: Bool => pendingAt < pending.count
+
+    var isPeerClosed: Bool => client != none ? client!.isPeerClosed : server!.isPeerClosed
+
+    /// Whether there is application data for a read, which has 'waited' if it
+    /// is the one under way. Where there is none, it is over if the other end
+    /// has closed the connection, and else is the one under way, to wait.
+    /// Throws where another is.
+    mutating fn beginReading(_ waited: Bool) throws(IoError) -> Bool {
+        if isReading && !waited {
+            throw .Unsupported(what: "a read of a TLS stream while another waits")
+        }
+
+        takeReceived()
+        isReading = !hasPending && !isPeerClosed
+        return hasPending
+    }
+
+    /// The application data opened taken as the pending, if all of that was
+    /// read, for the room of it (emptied by then), which the records are
+    /// opened into next.
+    mutating fn takeReceived() {
+        if hasPending {
+            return
+        }
+
+        let room = pending
+        pending = []
+        pending = client != none ? client!.records.takeReceived(reusing: room) : server!.records.takeReceived(reusing: room)
+        pendingAt = 0
+    }
+
+    /// The pending data taken to 'end', and emptied once all of it is: its
+    /// room is given back for the next records to be opened into.
+    mutating fn taken(_ end: Int) {
+        pendingAt = end
+        if pendingAt == pending.count {
+            pending.removeAll(keepingCapacity: true)
+            pendingAt = 0
+        }
+    }
+}
+
 extension TlsStream {
     /// The bytes sealed, once nothing else is being sent, to be sent by the
     /// caller: `nextSealed` gives the records until there are none, and lets
     /// others send then. For a caller whose write, cancelled as it waits, is
-    /// finished by another task, as the records after it count on it.
+    /// finished by another task, as the records after it count on it: so
+    /// this wait, for what a read sends, is not cut short. All of the bytes
+    /// are sealed at once: its caller gives a frame of HTTP/2 at a time, of
+    /// 64 KiB of a body at most.
     package fn beginSending(_ bytes: U8[:]) async throws(IoError) {
         do {
             try seal(bytes)
@@ -435,7 +579,9 @@ extension TlsStream {
             throw TlsStream<S>.ioError(error)
         }
 
-        await sending.lock()
+        if !sending.tryLock() {
+            await withTaskCancellationShield { try! await sending.lock() }
+        }
     }
 
     /// The records to be sent next; none, and others may send, once all are

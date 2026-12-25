@@ -1300,7 +1300,8 @@ Outside `@flags` no two cases share a value (S3142).
 
 - `Status.Closed as U8` is the integer a case is; `9 as Status` is the case
   an integer is, and traps when no case is it; `n as? Status` is that case,
-  or `none` when no case is it. Of a `@flags` enum, `n as? Permissions` is
+  or `none` when no case is it. A cast to or from a type parameter makes no
+  case of an integer: it asks whether the value is one. Of a `@flags` enum, `n as? Permissions` is
   the set, or `none` when a bit of `n` is no case's.
 - `"\(direction)"` is the case's name, `East`.
 - A `@flags` enum's value is any set of its cases: `[.Read, .Write]` is the

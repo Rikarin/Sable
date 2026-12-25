@@ -2,8 +2,9 @@
 """Tests of the scripts that run the tests, with no `sable`: what
 tools/library-tests.py leaves out, and how it stops what hangs; and what
 tools/conformance/drawing/run.py makes of a TIFF too large for its reader;
-what tools/affected-tests.py plans and runs; and what
-tools/selfhost/baseline.py --hold compares.
+what tools/affected-tests.py plans and runs; what
+tools/selfhost/baseline.py --hold compares; and how tools/spelling/ respells
+files and a branch's commits.
 
     python -I tools/tools_tests.py
 """
@@ -262,6 +263,11 @@ class TheCompilerHeldToTheCSharp(unittest.TestCase):
     def test_each_module_checked_has_a_row_of_the_csharp(self):
         rows = [line.split("\t") for line in baseline.HISTORY.read_text(encoding="utf-8").splitlines()]
         self.assertLessEqual({f"check-{module}" for module in baseline.MODULES}, {row[4] for row in rows if row[2] == "csharp-r2r"})
+
+
+# What tools/spelling/ makes of words, files and a branch's commits: in a file
+# of their own, which is one of us.py's exceptions.
+USSpelling = load("spelling/us_tests.py").USSpelling
 
 
 if __name__ == "__main__":

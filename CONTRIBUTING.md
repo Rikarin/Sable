@@ -50,6 +50,7 @@ python -I tools/compiler-tests.py --bless <path>        # write a case's expecte
 python -I tools/library-tests.py Sable.Text             # a module's tests and its doc examples
 $SABLE test compiler/fuzz compiler/src compiler/tests   # the compiler's unit tests
 python -I tools/tools_tests.py                          # the tests of these scripts themselves, with no sable
+python -I -X utf8 tools/spelling/us.py --check          # words not in US spelling
 $SABLE run examples/01-hello.sb
 ```
 
@@ -73,6 +74,21 @@ The C# compiler (`src/`, released last as 0.9.3) was deleted once the
 compiler in Sable replaced it; its xUnit tests not yet expressed as
 `tests/compiler` cases are ported from tag v0.9.3, tracked in #695 (#690
 to #694): those that call the compiler's functions to `compiler/tests`.
+
+## Spelling
+
+US spelling, in code and in text (#5039): `initializer`, `color`, `canceled`,
+`optimize`, `behavior`, `center`, `license`; one `l` in `labeled` and
+`signaled`, two in `cancellation`. It holds for names, messages, comments,
+documents, tests and the names of files.
+[tools/spelling/us.py](tools/spelling/us.py) knows the words: `--check` lists
+those that are not, `--write` respells and renames. Names from outside (CSS's
+colors, GitHub Actions' functions, protocols' codes), quoted text and data
+from elsewhere stay as they are: `EXCEPTIONS` in that file is the one list of
+them, each with its reason.
+A branch begun before the repository was respelled goes onto it with
+[tools/spelling/respell.py](tools/spelling/respell.py), which makes its
+commits as they would have been after.
 
 ## Repository layout
 

@@ -191,6 +191,18 @@ final class XsdAutomaton {
                 return made
             }
 
+            // A group that holds nothing but one in it is that one, once:
+            // an `all` may be so.
+            var only = particle
+            while only.group == 1 && only.particles.count == 1 && only.min == 1 && only.max == 1 {
+                only = only.particles[0]
+            }
+
+            if only.group == 3 {
+                made.all = only
+                return made
+            }
+
             made.accept = try made.add(particle, 0)
         }
 
@@ -339,6 +351,17 @@ final class XsdLoader {
     let anyType: XsdComplex
     var compiled: Bool = false
 
+    // The groups' particles, each there before what it holds is made, as an
+    // element in it may have a type that holds the group again.
+    var groups: [String: XsdParticle] = [:]
+
+    // The definitions being made that one of their kind in them may not
+    // lead back to: groups (those outside the element being made not among
+    // them), attribute groups and simple types.
+    var openGroups: String[] = []
+    var openAttributeGroups: String[] = []
+    var openSimples: String[] = []
+
     init() {
         builtins = xsdBuiltins()
         anyType = XsdComplex("anyType", xsdNamespace)
@@ -352,6 +375,11 @@ final class XsdLoader {
         anyType.content = 3
         anyType.particle = content
         anyType.anyAttribute = anything
+        xmlAttributes()
+    }
+
+    // The attributes of the namespace of `xml`, declared by no schema.
+    fn xmlAttributes() {
         for name in ["lang", "space", "base", "id"] {
             let type = name == "lang" ? builtins["language"]! : name == "base" ? builtins["anyURI"]! : name == "id" ? builtins["ID"]! : builtins["NCName"]!
             attributes["{\(xmlNamespaceXml)}\(name)"] = XsdAttribute(name, xmlNamespaceXml, type)
@@ -414,12 +442,39 @@ final class XsdLoader {
         sources[key] = source
     }
 
-    // Every global declaration made, and substitution groups joined.
+    // Every global declaration made, and substitution groups joined. What
+    // was made before an error is let go of: made again, it is the same
+    // error, not a definition half made.
     fn compile() throws(XmlSchemaError) {
         if compiled {
             return
         }
 
+        do {
+            try make()
+        } catch {
+            forget()
+            throw error
+        }
+    }
+
+    fn forget() {
+        elements = [:]
+        simples = [:]
+        complexes = [:]
+        attributes = [:]
+        groups = [:]
+        types = []
+        simpleTypes = []
+        waiting = []
+        heirs = []
+        openGroups = []
+        openAttributeGroups = []
+        openSimples = []
+        xmlAttributes()
+    }
+
+    fn make() throws(XmlSchemaError) {
         for (key, _) in typeSources {
             _ = try type(key)
         }
@@ -439,15 +494,56 @@ final class XsdLoader {
         }
 
         if !waiting.isEmpty {
-            throw fail("the type \(waiting[0].made.name) is derived from itself")
+            throw fail("the type \(circularType()) is derived from itself")
         }
 
+        try checkHeads()
         typeHeirs()
         compiled = true
     }
 
+    // A type that is derived from itself, where some wait for their base
+    // still: each one's base waits too, so they lead into the circle.
+    fn circularType() -> String {
+        var at = waiting[0].made
+        for _ in 0..<waiting.count {
+            for each in waiting {
+                if each.made === at {
+                    at = each.base
+                    break
+                }
+            }
+        }
+
+        return "{\(at.namespace)}\(at.name)"
+    }
+
+    // An error if an element's substitution group is headed by itself,
+    // through others or not.
+    fn checkHeads() throws(XmlSchemaError) {
+        // The elements whose heads were followed, by the turn it was in.
+        var turns: [String: Int] = [:]
+        var turn = 0
+        for (key, _) in elementSources {
+            turn += 1
+            var at = key
+            while turns[at] == none {
+                turns[at] = turn
+                let source = elementSources[at]!
+                guard let head = source.definition.attribute("substitutionGroup") else {
+                    break
+                }
+
+                at = try qname(head, source.definition)
+                if turns[at] == turn {
+                    throw fail("the element \(at) is in a substitution group that leads back to it")
+                }
+            }
+        }
+    }
+
     // Gives the elements with no type that of their group's head, which may
-    // have its own from another's; anyType where the heads go in a circle.
+    // have its own from another's. No heads go in a circle.
     fn typeHeirs() {
         var left = heirs
         heirs = []
@@ -460,10 +556,6 @@ final class XsdLoader {
                     heir.made.simple = heir.head.simple
                     heir.made.complex = heir.head.complex
                 }
-            }
-
-            if untyped.count == left.count {
-                untyped[0].made.complex = anyType
             }
 
             left = untyped
@@ -521,6 +613,10 @@ final class XsdLoader {
         }
 
         if let simple = simples[key] {
+            if openSimples.contains(key) {
+                throw fail("the simple type \(key) is defined by itself")
+            }
+
             return (simple, none)
         }
 
@@ -534,7 +630,10 @@ final class XsdLoader {
 
         let name = source.definition.attribute("name")!
         if source.definition.localName == "simpleType" {
-            return (try simpleType(source.definition, source.document, name), none)
+            openSimples.append(key)
+            let made = try simpleType(source.definition, source.document, name)
+            openSimples.removeLast()
+            return (made, none)
         }
 
         return (none, try complexType(source.definition, source.document, name))
@@ -870,20 +969,8 @@ final class XsdLoader {
             }
 
             let key = try qname(named, definition)
-            guard let source = groupSources[key] else {
-                throw fail("the group \(key) is not declared")
-            }
-
-            guard let inner = try contentParticle(source.definition, source.document) else {
-                throw fail("the group \(key) holds no sequence, choice or all")
-            }
-
-            made.group = inner.group
-            made.particles = inner.particles
-            if inner.min != 1 || inner.max != 1 {
-                made.group = 1
-                made.particles = [inner]
-            }
+            made.group = 1
+            made.particles = [try group(key)]
         } else if kind == "sequence" || kind == "choice" || kind == "all" {
             made.group = kind == "sequence" ? 1 : kind == "choice" ? 2 : 3
             for child in xsChildren(definition) {
@@ -893,6 +980,37 @@ final class XsdLoader {
             throw fail("<xs:\(kind)> where a particle is")
         }
 
+        return made
+    }
+
+    // What the group of the expanded name holds. It is not filled yet where
+    // the group holds an element whose type is being made, which holds the
+    // group.
+    fn group(_ key: String) throws(XmlSchemaError) -> XsdParticle {
+        if openGroups.contains(key) {
+            throw fail("the group \(key) holds itself")
+        }
+
+        if let known = groups[key] {
+            return known
+        }
+
+        guard let source = groupSources[key] else {
+            throw fail("the group \(key) is not declared")
+        }
+
+        let made = XsdParticle()
+        groups[key] = made
+        openGroups.append(key)
+        guard let inner = try contentParticle(source.definition, source.document) else {
+            throw fail("the group \(key) holds no sequence, choice or all")
+        }
+
+        openGroups.removeLast()
+        made.min = inner.min
+        made.max = inner.max
+        made.group = inner.group
+        made.particles = inner.particles
         return made
     }
 
@@ -965,6 +1083,14 @@ final class XsdLoader {
     }
 
     fn fill(_ made: XsdElement, _ definition: XmlElement, _ document: XsdDocument) throws(XmlSchemaError) {
+        // What the element holds may hold the groups it is in.
+        let around = openGroups
+        openGroups = []
+        try fillElement(made, definition, document)
+        openGroups = around
+    }
+
+    fn fillElement(_ made: XsdElement, _ definition: XmlElement, _ document: XsdDocument) throws(XmlSchemaError) {
         made.nillable = definition.attribute("nillable") == "true"
         made.isAbstract = definition.attribute("abstract") == "true"
         made.fixed = definition.attribute("fixed")
@@ -1059,7 +1185,13 @@ final class XsdLoader {
                     throw fail("the attribute group \(key) is not declared")
                 }
 
+                if openAttributeGroups.contains(key) {
+                    throw fail("the attribute group \(key) holds itself")
+                }
+
+                openAttributeGroups.append(key)
                 try addAttributes(type, source.definition, source.document)
+                openAttributeGroups.removeLast()
             } else if kind == "anyAttribute" {
                 type.anyAttribute = wildcard(child, document)
             }

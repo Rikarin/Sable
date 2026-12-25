@@ -5809,8 +5809,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   filters (MVC's resource filters) and URLs see no difference. Its
   parameters are bound by their attributes (`@route`, `@query`, `@header`,
   `@body`, `@service`) or else their types — a `FromRequest` extracts
-  itself, a `Parsable` is the route's value of its name or the query's, any
-  other the body (JSON, or XML where the action reads it) — and the
+  itself, a `Parsable` is the route's value of its name or the query's, an
+  array of such every item of the query of its name (its default, or none for
+  an optional one, where there is none), any other the body (JSON, or XML where the action reads it) — and the
   controller is made for each request, its initialiser given the request's
   services. What is `Validatable`, or an array or a dictionary of such, is
   validated (Sable.Validation), and an

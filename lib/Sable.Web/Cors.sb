@@ -134,7 +134,8 @@ public struct CorsPolicy: Sendable {
 /// The middleware that answers browsers' CORS preflights and marks the
 /// responses another origin may read: ASP.NET Core's `CorsMiddleware`. The
 /// policy is the endpoint's (`requireCors`, metadata "cors"), else the
-/// default; a request of an origin the policy does not allow is answered
+/// default; a preflight's is that of the endpoint which the request it asks
+/// for would come to. A request of an origin the policy does not allow is answered
 /// as it would be, without the fields that let a script read it.
 ///
 /// ```sable
@@ -177,9 +178,23 @@ public final class CorsMiddleware: Middleware {
     /// The metadata key that names an endpoint's policy.
     public static var policyKey: String => "cors"
 
-    /// The policy of the context's endpoint.
+    /// The method a preflight asks for; none for any other request.
+    static fn preflighted(_ request: HttpServerRequest) -> String? {
+        return request.method == .options && request.headers.contains("Origin") ? request.headers["Access-Control-Request-Method"] : none
+    }
+
+    /// The policy of the context's endpoint; of a preflight, that of the
+    /// endpoint which answers the method it asks for at its path, and only
+    /// where none does, its own.
     public fn policy(for context: RequestContext) -> CorsPolicy? {
-        if let name = context.endpointMetadata(CorsMiddleware.policyKey) {
+        var endpoint = context.endpoint
+        if let wanted = CorsMiddleware.preflighted(context.request) {
+            if let found = context.item("Sable.Web.Router", as: Router.self)?.match(HttpMethod(wanted), context.request.path) {
+                endpoint = found.0
+            }
+        }
+
+        if let name = endpoint?.metadata[CorsMiddleware.policyKey] {
             return policies[name]
         }
 
@@ -192,14 +207,12 @@ public final class CorsMiddleware: Middleware {
             return try await next.run(context)
         }
 
-        let wanted = request.headers["Access-Control-Request-Method"]
-        let isPreflight = request.method == .options && wanted != none
         guard let policy = policy(for: context) else {
             return try await next.run(context)
         }
 
-        if isPreflight {
-            return preflight(policy, origin, wanted!, request.headers)
+        if let wanted = CorsMiddleware.preflighted(request) {
+            return preflight(policy, origin, wanted, request.headers)
         }
 
         var response = try await next.run(context)

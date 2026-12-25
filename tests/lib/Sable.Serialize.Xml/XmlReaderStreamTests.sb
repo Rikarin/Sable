@@ -536,3 +536,152 @@ fn aDocumentIsReadFromASource() async throws {
         }
     }
 }
+
+// The element of that name read as its text or as a tree, whole, from a source
+// and from an async one, in pieces of that size.
+fn elementRead(_ text: String, _ name: String, _ size: Int, asText: Bool) async -> String[] {
+    var made: String[] = []
+    let options = XmlOptions()
+    let whole = XmlReader(text, options)
+    do {
+        while let kind = try whole.next() {
+            if kind == .StartElement && whole.name == name {
+                made.append(asText ? try whole.elementText() : try Xml.print(whole.element()))
+                expect(whole.kind == .EndElement && whole.name == name)
+            }
+        }
+    } catch {
+        made.append(error.description())
+    }
+
+    var source = MemoryStream(utf8(text))
+    let streaming = XmlReader.streaming(options)
+    do {
+        while let kind = try streaming.next(from: &source, upTo: size) {
+            if kind == .StartElement && streaming.name == name {
+                made.append(asText ? try streaming.elementText(from: &source, upTo: size) : try! Xml.print(try streaming.element(from: &source, upTo: size)))
+                expect(streaming.kind == .EndElement && streaming.name == name)
+            }
+        }
+    } catch {
+        made.append(error.description())
+    }
+
+    var chunks: U8[][] = [[]]
+    for byte in utf8(text) {
+        if chunks[chunks.count - 1].count == size {
+            chunks.append([])
+        }
+
+        chunks[chunks.count - 1].append(byte)
+    }
+
+    let later = AsyncTrickle(chunks)
+    let suspended = XmlReader.streaming(options)
+    do {
+        while let kind = try await suspended.next(from: later) {
+            if kind == .StartElement && suspended.name == name {
+                made.append(asText ? try await suspended.elementText(from: later) : try! Xml.print(try await suspended.element(from: later)))
+                expect(suspended.kind == .EndElement && suspended.name == name)
+            }
+        }
+    } catch {
+        made.append(error.description())
+    }
+
+    return made
+}
+
+@test(arguments: [
+    ("<r><a>x<!--c-->y<![CDATA[<z>]]><?p?>&amp;</a><b/></r>", "xy<z>&"),
+    ("<r><a/><b/></r>", ""),
+    ("<a> 1 </a>", " 1 "),
+    ("<r><a>x<b/></a></r>", "line 1, column 8: <b> in <a>, whose text is asked for"),
+    ("<!DOCTYPE r SYSTEM 's'><r><a>x&e;</a></r>", "line 1, column 31: the entity e, which is not read, in <a>, whose text is asked for"),
+    ("<r><a>x</b></r>", "line 1, column 8: </b> where </a> is wanted"),
+    ("<r><a>x", "line 1, column 8: the text ends inside <a>"),
+])
+fn anElementsTextIsRead(_ text: String, _ expected: String) async {
+    for size in [1, 4, 1000] {
+        let read = await elementRead(text, "a", size, asText: true)
+        expect(read == [expected, expected, expected], "\(size): \(read)")
+    }
+}
+
+@test
+fn anElementIsReadAsATree() async {
+    let text = "<r xmlns:p='urn:p'><p:a k='1'>x<b><c/><!--c--></b><![CDATA[y]]><?q z?></p:a><d/></r>"
+    let expected = "<p:a xmlns:p=\"urn:p\" k=\"1\">x<b><c/><!--c--></b><![CDATA[y]]><?q z?></p:a>"
+    for size in [1, 4, 1000] {
+        let read = await elementRead(text, "p:a", size, asText: false)
+        expect(read == [expected, expected, expected], "\(size): \(read)")
+    }
+}
+
+@test
+fn onlyAnElementIsReadAsOne() {
+    let reader = XmlReader("<a>x</a>")
+    let reason = "the reader is not at the start of an element"
+    expect(expectThrows(XmlError.self) { _ = try reader.element() }?.reason == reason)
+    _ = try! reader.next()
+    _ = try! reader.next()
+    expect(expectThrows(XmlError.self) { _ = try reader.elementText() }?.reason == reason)
+    var source = MemoryStream([])
+    expect(expectThrows(XmlStreamError.self) { _ = try XmlReader.streaming().elementText(from: &source) }?.description().contains(reason) == true)
+
+    let streaming = XmlReader.streaming()
+    try! streaming.append(utf8("<a>x<b/>")[0..<8])
+    _ = try! streaming.next()
+    expect(expectThrows(XmlError.self) { _ = try streaming.element() }?.reason == "the element is not all there: more bytes are needed")
+}
+
+@test
+fn aPrefixStandsForItsNamespaceWhereTheReaderIs() throws {
+    let reader = XmlReader("<a xmlns:p='1' xmlns='d'><b xmlns:p='2'>x</b><c/></a>")
+    var seen: String[] = []
+    while try reader.next() != none {
+        seen.append(reader.namespace(forPrefix: "p") ?? "none")
+    }
+
+    // At its end an element's own are in scope still.
+    expect(seen == ["1", "2", "2", "2", "1", "1", "1"], "\(seen)")
+    // Past the root's end nothing is.
+    expect(reader.namespace(forPrefix: "") == "" && reader.namespace(forPrefix: "q") == none)
+    expect(reader.namespace(forPrefix: "xml") == "http://www.w3.org/XML/1998/namespace")
+    expect(XmlReader("<a/>").namespace(forPrefix: "") == "")
+}
+
+@test(arguments: [1, 3, 1000])
+fn commentsAndInstructionsAreLeftOut(_ size: Int) throws {
+    let text = "<!--long comment--><?pi before?><a><!---->x<!--c-->y<?p some data?><b/><?q?></a><!--after-->"
+    let kinds = { (options: XmlOptions) throws in
+        var source = MemoryStream(utf8(text))
+        let reader = XmlReader.streaming(options)
+        let whole = XmlReader(text, options)
+        var made: String[] = []
+        while let kind = try reader.next(from: &source, upTo: size) {
+            expect(try whole.next() == kind && whole.value == reader.value && whole.name == reader.name)
+            made.append(kind == .Text ? reader.value : "\(kind)")
+        }
+
+        expect(try whole.next() == none)
+        return made.joined(separator: " ")
+    }
+
+    let both = try kinds(XmlOptions(ignoresComments: true, ignoresProcessingInstructions: true))
+    expect(both == "StartElement x y StartElement EndElement EndElement", both)
+    let comments = try kinds(XmlOptions(ignoresComments: true))
+    expect(comments == "ProcessingInstruction StartElement x y ProcessingInstruction StartElement EndElement ProcessingInstruction EndElement", comments)
+    let instructions = try kinds(XmlOptions(ignoresProcessingInstructions: true))
+    expect(instructions == "Comment StartElement Comment x Comment y StartElement EndElement EndElement Comment", instructions)
+}
+
+@test
+fn aStreamsElementIsReadOnlyAtItsStart() async {
+    let reason = "the reader is not at the start of an element"
+    let from = AsyncTrickle([])
+    var source = MemoryStream([])
+    expect(expectThrows(XmlStreamError.self) { _ = try XmlReader.streaming().element(from: &source) }?.description().contains(reason) == true)
+    expect(await expectThrows(XmlStreamError.self) { _ = try await XmlReader.streaming().element(from: from) }?.description().contains(reason) == true)
+    expect(await expectThrows(XmlStreamError.self) { _ = try await XmlReader.streaming().elementText(from: from) }?.description().contains(reason) == true)
+}

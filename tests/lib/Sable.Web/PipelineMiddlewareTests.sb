@@ -1138,3 +1138,86 @@ fn aHandlerThatWatchesTheTokenAloneIsStoppedAtItsLimit() async throws {
     await clock.advance(by: .milliseconds(1))
     expect(await answer.value == HttpStatus.gatewayTimeout && stopped.withLock { $0 })
 }
+
+// A handler that sets the session and throws, with nothing that answers it
+// but the application, or a middleware outside of the session's or inside.
+@test(arguments: ["none", "outside", "inside"])
+fn aSessionIsSavedWhenItsHandlerThrows(_ place: String) async throws {
+    let clock = TestClock()
+    var options = SessionOptions()
+    options.idleTimeout = .minutes(5)
+    let app = WebApplication()
+    if place == "outside" {
+        app.use(ExceptionHandlerMiddleware(Logger("quiet", sinks: [])))
+    }
+
+    app.use(SessionMiddleware(MemoryDistributedCache(clock: clock), options: options))
+    if place == "inside" {
+        app.use(ExceptionHandlerMiddleware(Logger("quiet", sinks: [])))
+    }
+
+    app.get("/fail/{value}") { (value: RouteValue<String>, context: RequestContext) throws -> String in
+        context.session!["a"] = value.value
+        throw ParseError.Empty
+    }
+
+    app.get("/renew") { (context: RequestContext) throws -> String in
+        context.session!.renew()
+        throw ParseError.Empty
+    }
+
+    app.get("/idle") { () throws -> String in
+        throw ParseError.Empty
+    }
+
+    app.get("/get") { (context: RequestContext) in context.session!["a"] ?? "-" }
+    let failed = await call(app, .get, "/fail/1")
+    expect(failed.status == .internalServerError)
+    let cookie = HttpField("Cookie", require(failed.headers["Set-Cookie"]).split(';')[0].toString())
+    expect(try await (await call(app, .get, "/get", [cookie])).body.text() == "1")
+    _ = await call(app, .get, "/fail/2", [cookie])
+    expect(try await (await call(app, .get, "/get", [cookie])).body.text() == "2")
+    // The idle time is counted from the request that threw.
+    await clock.advance(by: .minutes(4))
+    _ = await call(app, .get, "/idle", [cookie])
+    await clock.advance(by: .minutes(4))
+    expect(try await (await call(app, .get, "/get", [cookie])).body.text() == "2")
+    let renewed = await call(app, .get, "/renew", [cookie])
+    let other = HttpField("Cookie", require(renewed.headers["Set-Cookie"]).split(';')[0].toString())
+    expect(renewed.status == .internalServerError && other.value != cookie.value)
+    expect(try await (await call(app, .get, "/get", [cookie])).body.text() == "-")
+    expect(try await (await call(app, .get, "/get", [other])).body.text() == "2")
+}
+
+// A store that finds nothing and keeps nothing.
+@immutable
+final class BrokenStore: DistributedCache {
+    init() { }
+
+    async fn get(_ key: String) throws -> U8[]? {
+        return none
+    }
+
+    async fn set(_ key: String, _ value: U8[], options: CacheEntryOptions) throws {
+        throw IoError.InvalidData(what: "the store is away")
+    }
+
+    async fn refresh(_ key: String) throws { }
+
+    async fn remove(_ key: String) throws { }
+}
+
+@test
+fn aSessionThatCannotBeSavedHidesNoError() async throws {
+    let sink = InMemoryLogSink()
+    let app = WebApplication(services: try logging(sink))
+    app.use(SessionMiddleware(BrokenStore()))
+    app.get("/{n}") { (context: RequestContext) throws -> String in
+        context.session!["a"] = "1"
+        throw BindingError.Invalid("n", "it is no number")
+    }
+
+    expect((await call(app, .get, "/x")).status == .badRequest)
+    require(sink.records.count == 1)
+    expect(sink.records[0].name == "Sable.Web" && sink.records[0].message == "a session could not be saved" && sink.records[0].field("error")!.contains("away"))
+}

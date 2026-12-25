@@ -1197,9 +1197,10 @@ extension FunctionLowering {
         var receiverOf: (BoundExpression) -> BoundExpression = { $0 }
         while true {
             // An object on the way is where the value is: it is held, and
-            // what it is read from need not be a place (#1033).
+            // what it is read from need not be a place (#1033). So is what a
+            // reference on the way refers to (#2094).
             guard let field = optional as? BoundFieldAccess, let inner = field.receiver, let reached = field.type as? OptionalTypeSymbol, !field.flattensChain,
-                isChainedThrough(inner, field.field, field.syntax), !sub(reached.underlyingType).isReferenceType else {
+                isChainedThrough(inner, field.field, field.syntax), !sub(reached.underlyingType).isReferenceType, !(sub(reached.underlyingType) is ReferenceTypeSymbol) else {
                 break
             }
 
@@ -1234,7 +1235,7 @@ extension FunctionLowering {
         }
 
         if let element = expression as? BoundTupleElementAccess, let optional = sub(element.receiver.type) as? OptionalTypeSymbol,
-            let tuple = optional.underlyingType as? TupleTypeSymbol {
+            let tuple = Binder.reachedThrough(optional) as? TupleTypeSymbol {
             let type = tuple.elementTypes[element.index]
             return (receiver: element.receiver, through: { through in BoundTupleElementAccess(element.syntax, type, through, element.index) }, isOptional: sub(type) is OptionalTypeSymbol)
         }
@@ -1270,7 +1271,7 @@ extension FunctionLowering {
         // of the chain is reached inside the first, while 'h' lends it (#991).
         // So is what 'h?.file?.bump()' changes, which stays in 'h' (#1010).
         let unwrappedType = (sub(receiver.type) as! OptionalTypeSymbol).underlyingType
-        let changesInPlace = changes && !unwrappedType.isReferenceType
+        let changesInPlace = changes && !unwrappedType.isReferenceType && !(unwrappedType is ReferenceTypeSymbol)
         if changesInPlace || isMoveOnly(receiver), evaluated[receiver] == none, let first = chainedPart(receiver) {
             if first.isOptional {
                 return optionalChain(
@@ -1342,7 +1343,8 @@ extension FunctionLowering {
                 destroy(value)
             }
 
-            reachedThrough = BoundLocalAccess(receiver.syntax, temporary, narrowed: unwrappedType)
+            // A reference's members are those of what it refers to.
+            reachedThrough = Binder.dereferenced(BoundLocalAccess(receiver.syntax, temporary, narrowed: unwrappedType))
         }
 
         let moves = heldMoves()
@@ -1397,7 +1399,7 @@ extension FunctionLowering {
         }
 
         let unwrappedType = (sub(root.type) as! OptionalTypeSymbol).underlyingType
-        let writesBack = !unwrappedType.isReferenceType && !reachesObject(assignment.target, root)
+        let writesBack = !unwrappedType.isReferenceType && !(unwrappedType is ReferenceTypeSymbol) && !reachesObject(assignment.target, root)
 
         var borrows: SilValue[] = []
         var place: SilValue? = none
@@ -1441,7 +1443,7 @@ extension FunctionLowering {
             slots[temporary] = newSlot(payload.type, "$chained")
             bindLocal(temporary, payload, assignment.syntax, declaration: true)
             destroy(value)
-            through = BoundLocalAccess(root.syntax, temporary, narrowed: unwrappedType)
+            through = Binder.dereferenced(BoundLocalAccess(root.syntax, temporary, narrowed: unwrappedType))
         }
 
         guard let reached = unchained(assignment.target, root, through) else {
@@ -1527,7 +1529,7 @@ extension FunctionLowering {
                     holder = chained.underlyingType
                 }
 
-                if holder.isReferenceType {
+                if holder.isReferenceType || holder is ReferenceTypeSymbol {
                     return true
                 }
             }
@@ -1556,7 +1558,7 @@ extension FunctionLowering {
         }
 
         if let wrap = place as? BoundConversion, wrap.conversionKind == .OptionalWrap, let index = wrap.operand as? BoundIndexAccess, let inner = Binder.chainedIndexReceiver(index, core.optional) {
-            guard let receiver = unchained(inner, root, through) else {
+            guard let receiver = unchained(inner, root, through).map({ Binder.dereferenced($0) }) else {
                 return none
             }
 
@@ -1569,7 +1571,7 @@ extension FunctionLowering {
 
         if let index = place as? BoundIndexAccess {
             if let inner = Binder.chainedIndexReceiver(index, core.optional) {
-                guard let receiver = unchained(inner, root, through) else {
+                guard let receiver = unchained(inner, root, through).map({ Binder.dereferenced($0) }) else {
                     return none
                 }
 
@@ -1584,7 +1586,7 @@ extension FunctionLowering {
         }
 
         if let field = place as? BoundFieldAccess, let original = field.receiver {
-            guard let receiver = unchained(original, root, through) else {
+            guard let receiver = unchained(original, root, through).map({ Binder.dereferenced($0) }) else {
                 return none
             }
 
@@ -1603,7 +1605,7 @@ extension FunctionLowering {
         }
 
         if let element = place as? BoundTupleElementAccess {
-            guard let receiver = unchained(element.receiver, root, through) else {
+            guard let receiver = unchained(element.receiver, root, through).map({ Binder.dereferenced($0) }) else {
                 return none
             }
 

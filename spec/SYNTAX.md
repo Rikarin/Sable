@@ -474,7 +474,9 @@ says so (S1013).
 `inout` or `out` argument (an `out` one may be written `out x` instead), and
 an error anywhere else (S3209). A `T&` parameter only reads, so it takes a
 plain `x`. Anywhere else, `&expr` makes a reference value:
-`let first = &bag.items[0]` is an `Item&`, root-checked like any other.
+`let first = &bag.items[0]` is an `Item&`, root-checked like any other. A
+member of a reference, `first.name`, is that of what it refers to, through
+`?.` and `?[` too: `h?.item.name`, where `item` is an `Item&`.
 
 ```sable
 var v = Vec3(x: 1, y: 2, z: 3)

@@ -5714,7 +5714,11 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   application's (`ControllerOptions.filters`), the controller's, the
   action's (`@filter`) — have the stages of MVC's authorization, action,
   result and exception filters; `@authorize("policy")` names
-  `AuthorizationPolicies` (403), `@allowAnonymous` skips them. The generator
+  `AuthorizationPolicies` (403), `@allowAnonymous` skips them. The versions
+  of one route and method are one endpoint, which middleware sees before the
+  version is chosen: they say the same of it (`ControllerAction.metadata`,
+  its name), or `mapActions` refuses them (`ControllerError`), while policies
+  and `@allowAnonymous` are each version's own. The generator
   reads string literals alone: a constant or an interpolation, an `@authorize`
   that names nothing, an attribute where it says nothing, are errors, never
   left out.

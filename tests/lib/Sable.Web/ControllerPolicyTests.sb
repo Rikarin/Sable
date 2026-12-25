@@ -7,6 +7,7 @@ module ControllerPolicyTests
 
 import Sable.Concurrency
 import Sable.Net.Http
+import Sable.Security
 import Sable.Testing
 import Sable.Web
 import Sable.Web.Server
@@ -61,4 +62,88 @@ fn everyPolicyNamedIsHeldTo() async throws {
             expect((await app.handle(HttpServerRequest(.get, "/named/\(path)", headers: headers))).status == .forbidden, "\(path) without \(name)")
         }
     }
+}
+
+@controller("versioned")
+final class VersionedController {
+    init() { }
+
+    @get("{id}")
+    @apiVersion("1.0")
+    fn one(id: Int, @query("q") q: String) -> Int {
+        return q.isEmpty ? 0 : id
+    }
+
+    @get("{id}")
+    @apiVersion("2.0")
+    fn two(id: Int, @query("q") q: Int) -> String {
+        return "two \(id + q)"
+    }
+}
+
+fn mapping(_ change: (inout ControllerAction[]) -> Void) throws(ControllerError) -> WebApplication {
+    var authorization = AuthorizationOptions()
+    authorization.fallbackPolicy = .authenticated
+    let app = WebApplication()
+    app.use(AuthorizationMiddleware(authorization))
+    var actions = VersionedController.actions()
+    change(&actions)
+    try app.mapActions(actions)
+    return app
+}
+
+@test(arguments: [("authorization", "anonymous"), ("antiforgery", "disabled"), ("cors", "partners"), ("outputCache", "short"), ("rateLimit", "disabled")])
+fn whatIsSaidOfOneVersionIsNotSaidOfAnother(_ key: String, _ value: String) {
+    // Of the second alone, of the first alone, and of each something else.
+    let second = expectThrows(ControllerError.self) { _ = try mapping { $0[1].metadata[key] = value } }
+    expect(second == .ConflictingMetadata("/versioned/{id}", key))
+    expect(second?.description().contains("'/versioned/{id}'") == true && second?.description().contains("'\(key)'") == true)
+    expect(expectThrows(ControllerError.self) { _ = try mapping { $0[0].metadata[key] = value } } == .ConflictingMetadata("/versioned/{id}", key))
+    let both = expectThrows(ControllerError.self) {
+        _ = try mapping { actions in
+            actions[0].metadata[key] = "other"
+            actions[1].metadata[key] = value
+        }
+    }
+
+    expect(both == .ConflictingMetadata("/versioned/{id}", key))
+}
+
+@test
+fn whatIsSaidOfEveryVersionIsSaidOfTheirEndpoint() async throws {
+    let open = try mapping { actions in
+        for i in 0..<actions.count {
+            actions[i].metadata["authorization"] = "anonymous"
+        }
+    }
+
+    for (target, text) in [("/versioned/1?api-version=1.0&q=a", "1"), ("/versioned/1?api-version=2.0&q=2", "two 3")] {
+        let response = await open.handle(HttpServerRequest(.get, target))
+        expect(response.status == .ok && try await response.body.text() == text, target)
+    }
+
+    let closed = try mapping { _ in }
+    expect((await closed.handle(HttpServerRequest(.get, "/versioned/1?api-version=1.0&q=a"))).status == .unauthorized)
+}
+
+@test
+fn actionsOfOneEndpointGiveItOneName() throws {
+    let two = expectThrows(ControllerError.self) {
+        _ = try mapping { actions in
+            actions[0].routeName = "one"
+            actions[1].routeName = "two"
+        }
+    }
+
+    expect(two == .ConflictingNames("/versioned/{id}", "one", "two"))
+    expect(two?.description() == "the actions of '/versioned/{id}' are one endpoint, which cannot be named both 'one' and 'two': give each the same name, or a route of its own")
+    let first = try mapping { $0[0].routeName = "one" }
+    expect(first.url(name: "one", ["id": "1"]) == "/versioned/1")
+    let same = try mapping { actions in
+        for i in 0..<actions.count {
+            actions[i].routeName = "each"
+        }
+    }
+
+    expect(same.url(name: "each", ["id": "1"]) == "/versioned/1")
 }

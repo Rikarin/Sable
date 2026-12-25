@@ -1354,3 +1354,97 @@ fn aSecretFieldIsNotSentToAnotherOrigin(_ code: Int) async throws {
     expect(!there.contains("X-Api-Key") && !there.contains("X-Client-Key"))
     expect(there["X-Plain"] == "default" && there["X-Other"] == "own")
 }
+
+/// A file of so many bytes, each of its place, and the directory it is
+/// removed with.
+fn fileOf(_ count: Int) throws -> (TempDirectory, String, U8[]) {
+    let temp = try Temp.directory()
+    let path = temp.path.appending("upload.bin")
+    let bytes = (0..<count).map { U8.truncating($0 * 7) }.toArray()
+    try File.writeBytes(path, bytes)
+    return (temp, path.string!, bytes)
+}
+
+// #3446: the file is read again.
+@test
+fn anUploadOfAFileFollowsARedirect() async throws {
+    let (temp, path, bytes) = try fileOf(100_000)
+    defer {
+        _ = temp
+    }
+
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, log: log) { request in
+            if request.head.target == "/b" {
+                return Reply(.ok, text: "got \(request.body.count)")
+            }
+
+            return Reply(.temporaryRedirect, headers: HttpHeaders([HttpField("Location", "/b")]))
+        }
+    }
+
+    let connections = directHandler()
+    let response = try await HttpClient(connections).post(base(listener) + "/a", body: try HttpBody.file(path))
+    expect(try await response.body.text() == "got 100000" && response.status == .ok)
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    expect(log.requests.map { $0.body == bytes } == [true, true])
+}
+
+// Of a body cut off in its middle, the whole is sent the second time.
+@test
+fn anUploadOfAFileIsSentAgainWholeAfterAPartOfIt() async throws {
+    let (temp, path, bytes) = try fileOf(4_000_000)
+    defer {
+        _ = temp
+    }
+
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        if let first = try? await listener.accept() {
+            _ = try? await first.read(upTo: 65536)
+            first.close()
+        }
+
+        await serve(listener, log: log) { request in Reply(.ok, text: "got \(request.body.count)") }
+    }
+
+    let connections = directHandler()
+    let retrying = RetryHandler(connections, clock: TestClock(), policy: { _, attempt, _ in attempt == 1 ? .RetryAfter(.zero) : .Stop })
+    let response = try await HttpClient(retrying).post(base(listener) + "/", body: try HttpBody.file(path))
+    expect(try await response.body.text() == "got 4000000")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    expect(log.requests.count == 1 && log.requests[0].body == bytes)
+}
+
+// The credentials' handlers read no more of the file than any other body: it
+// is sent again with a token, and with an answer to a Digest challenge.
+@test
+fn anUploadOfAFileIsRepeatedAfterA401() async throws {
+    let (temp, path, bytes) = try fileOf(1000)
+    defer {
+        _ = temp
+    }
+
+    let count = Atomic(0)
+    let tokens = RefreshingTokenSource(clock: TestClock()) { AccessToken("t\(count.add(1) + 1)") }
+    let challenge = HttpHeaders([HttpField("WWW-Authenticate", "Digest realm=\"api\", qop=\"auth\", nonce=\"n\"")])
+    for digest in [false, true] {
+        let fake = FakeHttpHandler()
+        fake.respond(.unauthorized, headers: challenge)
+        fake.respond(.created)
+        let signing: any HttpHandler = digest ? DigestAuthHandler(fake, user: "u", password: "p") : BearerTokenHandler(fake, tokens: tokens)
+        expect(try await HttpClient(signing).post("https://example.com/up", body: try HttpBody.file(path)).status == .created)
+        for request in fake.requests {
+            expect(try await request.body!.bytes() == bytes)
+        }
+
+        expect(fake.requests.count == 2)
+    }
+}

@@ -323,3 +323,80 @@ fn aWriteDoesNotComeBetweenThePiecesOfALongOne() async throws {
     expect(read.count == 200_001 && read.last == 2)
     expect(read.firstIndex(of: 2) == 200_000)
 }
+
+/// A replay whose writes, once told to, take half of what they are given and
+/// then wait, as one does whose peer does not read, until they are canceled
+/// or fail.
+final class Stalling: AsyncReader, AsyncWriter {
+    let inner: Replay
+    var stalls = false
+
+    /// Told as a write waits.
+    let waiting: Channel<Int> = Channel()
+
+    /// Ended to have the write that waits fail.
+    let gate: Channel<Int> = Channel()
+
+    init(_ inner: Replay) {
+        self.inner = inner
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        return try await inner.read(upTo: count)
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        if !stalls {
+            try await inner.write(bytes)
+            return
+        }
+
+        try await inner.write(bytes[0..<bytes.count / 2])
+        waiting.trySend(1)
+        _ = await gate.receive()
+        throw Task.isCanceled ? .Canceled : .Disconnected
+    }
+}
+
+/// What the write throws; none if it returned.
+fn failure(_ work: async () throws(IoError) -> ()) async -> String {
+    do {
+        try await work()
+        return "none"
+    } catch {
+        return error.description()
+    }
+}
+
+/// A write canceled, or failed, once a part of its records had gone: no
+/// record can follow, so every later write throws why and sends nothing,
+/// and what the other end sent is read still (#4317).
+@test(arguments: [true, false])
+fn nothingIsWrittenAfterAWriteThatDidNotSendItsRecords(isCanceled: Bool) async throws {
+    let stalling = Stalling(Replay([Rfc8448.serverHelloRecord, Rfc8448.serverFlightRecord, Rfc8448.newSessionTicketRecord, Rfc8448.serverApplicationRecord, Rfc8448.serverAlertRecord]))
+    let stream = try await TlsStream.connect(stalling, connection: traceClient())
+    stalling.stalls = true
+    var first = ""
+    unsafe {
+        let writing = Task.spawn { await failure { () throws(IoError) in try await stream.write([1, 2, 3, 4]) } }
+        _ = await stalling.waiting.receive()
+        if isCanceled {
+            writing.cancel()
+        } else {
+            stalling.gate.close()
+        }
+
+        first = await writing.value
+    }
+
+    expect(first == (isCanceled ? IoError.Canceled : IoError.Disconnected).description())
+    stalling.stalls = false
+    let sent = stalling.inner.written.count
+    let why = isCanceled ? "TLS: an earlier write did not send all of its records (the task was canceled while it waited), and nothing can be sent after them" : IoError.Disconnected.description()
+    expect(await failure { () throws(IoError) in try await stream.write([5]) } == why)
+    expect(await failure { () throws(IoError) in try await stream.close() } == why)
+    await expectThrows(TlsError.self) { try await stream.updateKeys() }
+    assertEqual(try await stream.read(upTo: 1024), Rfc8448.applicationData)
+    assertEqual(try await stream.read(upTo: 1024), [])
+    expect(stalling.inner.written.count == sent)
+}

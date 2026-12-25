@@ -359,3 +359,54 @@ fn suffixOfNothingIsNothing() async {
     let empty: Int[] = []
     expect(await empty.async.suffix(3) == [])
 }
+
+/// Gives its number, throws, and gives none from then on.
+struct Flaky: AsyncSequence {
+    let id: Int
+
+    fn makeAsyncIterator() -> FlakyIterator {
+        return FlakyIterator { id: id, at: 0 }
+    }
+}
+
+struct FlakyIterator: AsyncIterator {
+    let id: Int
+    var at: Int
+
+    mutating fn next() async throws(Broken) -> Int? {
+        at += 1
+        if at == 2 {
+            throw .Down
+        }
+
+        return at == 1 ? id : none
+    }
+}
+
+/// What six calls of 'next()' give.
+fn sixSteps<I: AsyncIterator>(_ start: I) async -> String where I.Element == Int {
+    var iterator = start
+    var steps: String[] = []
+    for _ in 0..<6 {
+        do {
+            let next = try await iterator.next()
+            steps.append(next.map { "\($0)" } ?? "none")
+        } catch {
+            steps.append("threw")
+        }
+    }
+
+    return steps.joined(separator: " ")
+}
+
+// Once it has thrown, an iterator gives none, whatever comes after what threw
+// (#3160).
+@test
+fn nothingComesAfterAnError() async {
+    let ends = "1 threw none none none none"
+    assertEqual(await sixSteps(Flaky { id: 1 }.chained(with: Flaky { id: 2 }).makeAsyncIterator()), ends)
+    assertEqual(await sixSteps(Flaky { id: 1 }.chained(with: [2, 3].async).makeAsyncIterator()), ends)
+    assertEqual(await sixSteps([0].async.chained(with: Flaky { id: 1 }).makeAsyncIterator()), "0 1 threw none none none")
+    assertEqual(await sixSteps([1, 2].async.flatMap { Flaky { id: $0 } }.makeAsyncIterator()), ends)
+    assertEqual(await sixSteps(Flaky { id: 1 }.flatMap { [$0].async }.makeAsyncIterator()), ends)
+}

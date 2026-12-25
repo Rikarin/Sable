@@ -1070,3 +1070,52 @@ fn aRequestWithAFieldThatIsNotOneIsRefusedInEveryVersion() async {
         expect(isInvalidField(await expectThrows(HttpError.self) { _ = try await client.send(typed) }))
     }
 }
+
+/// Everything that comes on the next connection until the client closes
+/// it, with no answer.
+fn everything(_ listener: TcpListener) async -> String {
+    guard let tcp = try? await listener.accept() else {
+        return ""
+    }
+
+    defer {
+        tcp.close()
+    }
+
+    var all: U8[] = []
+    while let bytes = try? await tcp.read(upTo: 65536), !bytes.isEmpty {
+        all.append(contentsOf: bytes)
+    }
+
+    return .fromUtf8Lossy(all)
+}
+
+// The body goes with its head, or, where the request expects a 100 that
+// does not come, by the task that waits for it.
+@test(arguments: [(0, false), (1, false), (2, false), (0, true), (1, true), (2, true)], timeout: .seconds(60))
+fn aBodyNotOfItsLengthFailsAndNothingPastItIsSent(_ which: Int, _ expecting: Bool) async throws {
+    let listener = listen()
+    let server = Task.spawn { await everything(listener) }
+    let connections = directHandler { $0.expect100ContinueTimeout = .milliseconds(1) }
+    let (body, why) = bodiesOfWrongLength()[which]
+    var request = HttpRequest(.post, try Url.parse(base(listener) + "/"), body: body)
+    if expecting {
+        request.headers.add("Expect", "100-continue")
+    }
+
+    await expectThrows(saying: why) { _ = try await HttpClient(connections).send(request) }
+    let sent = await server.value
+    expect(sent.hasSuffix("\r\n\r\n" + ["", "abc", "ab"][which]), sent)
+    expect(connections.idleConnectionCount == 0)
+    connections.closeConnections()
+    listener.close()
+}
+
+@test
+fn aBodySomeOfWhichWasReadIsNotSent() async throws {
+    let body = HttpBody(text: "hello")
+    _ = try await body.read(upTo: 2)
+    await expectThrows(saying: "the request cannot be sent: some of its body was read already") {
+        _ = try await HttpClient(directHandler()).post("http://127.0.0.1:9/", body: body)
+    }
+}

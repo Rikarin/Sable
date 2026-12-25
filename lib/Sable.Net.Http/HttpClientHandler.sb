@@ -196,7 +196,7 @@ public final class HttpClientHandler: HttpHandler {
 
     /// Why the request cannot be sent, in whatever version, thrown: its
     /// method is not a token, or a field of it is one `HttpHeaders.validate`
-    /// refuses. Checked before a connection is taken for it.
+    /// refuses, or its body is no longer as long as it says. Checked before a connection is taken for it.
     static fn validate(_ request: HttpRequest) throws(HttpError) {
         if !Http1.isToken(request.method.name) {
             throw .InvalidRequest("the method is not a token")
@@ -205,6 +205,10 @@ public final class HttpClientHandler: HttpHandler {
         try request.headers.validate()
         if let type = request.body?.contentType, !HttpHeaders.isFieldValue(type) {
             throw .InvalidField("the body's content type has a control character")
+        }
+
+        if let body = request.body, body.length != none && body.position != 0 {
+            throw .InvalidRequest("some of its body was read already")
         }
     }
 
@@ -900,7 +904,7 @@ public final class HttpClientHandler: HttpHandler {
                             return none
                         }
 
-                        return gate.claim() ? await ContinueGate.send(body, isChunked, transport, timing) : none
+                        return gate.claim() ? await gate.sendLate(body, isChunked, transport, timing) : none
                     }
                 }
             } else if let body = toSend {
@@ -950,6 +954,10 @@ public final class HttpClientHandler: HttpHandler {
                 got = try await connection.reader.readResponseHeadIfAny(limit: options.maxResponseHeadersLength)
             } catch {
                 connection.close()
+                if let failed = continuing?.failure {
+                    throw failed
+                }
+
                 if repeats {
                     if case .Io(_) = error {
                         return none
@@ -961,6 +969,10 @@ public final class HttpClientHandler: HttpHandler {
 
             guard let received = got else {
                 connection.close()
+                if let failed = continuing?.failure {
+                    throw failed
+                }
+
                 if repeats {
                     return none
                 }
@@ -1030,6 +1042,7 @@ public final class HttpClientHandler: HttpHandler {
 @immutable
 final class ContinueGate {
     let decided: Mutex<Bool> = Mutex(false)
+    let failed: Mutex<HttpError?> = Mutex(none)
 
     /// Whether this caller is the one: the first to ask.
     fn claim() -> Bool {
@@ -1041,6 +1054,23 @@ final class ContinueGate {
             taken = true
             return true
         }
+    }
+
+    /// What was wrong with the body the timer sent, where that is why the
+    /// connection closed.
+    var failure: HttpError? => failed.withLock { $0 }
+
+    /// The body written by the timer. Where the body itself is at fault,
+    /// the server waits for the rest of it and the request's task for the
+    /// server: the connection is closed, which ends both.
+    fn sendLate(_ body: HttpBody, _ chunked: Bool, _ transport: Transport, _ timing: HttpTimingRun?) async -> HttpError? {
+        let error = await ContinueGate.send(body, chunked, transport, timing)
+        if case .InvalidRequest(_)? = error {
+            failed.withLock { $0 = error }
+            transport.close()
+        }
+
+        return error
     }
 
     /// The body written; the error that stopped it, if one did.

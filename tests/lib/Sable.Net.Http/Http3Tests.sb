@@ -2835,3 +2835,45 @@ fn acknowledgment(_ stream: Int) -> U8[] {
     bytes.append(U8(rest))
     return bytes
 }
+
+// As over HTTP/2 (RFC 9114 §4.1.2).
+@test(arguments: [0, 1, 2], timeout: .seconds(60))
+fn aBodyNotOfItsLengthResetsItsStreamOverHttp3(_ which: Int) async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    let told = Channel<Http3ErrorCode>()
+    let server = Task.spawn {
+        defer {
+            told.close()
+        }
+
+        guard let connection = try? await listener.accept(), let (stream, others) = await nextRequest(connection) else {
+            return
+        }
+
+        do {
+            _ = try await stream.readAll()
+        } catch {
+            if case .StreamAborted(let why)? = stream.error {
+                told.trySend(Http3ErrorCode(code: why))
+            }
+        }
+
+        told.close()
+        // The end of a body, were it taken for one, is answered.
+        try? await stream.write(Http3Frame(Http3Frame.headers, payload: statusSection("200")).encoded())
+        stream.finishWriting()
+        while (try? await connection.acceptStream()) != none { }
+        _ = others.count
+    }
+
+    let connections = http3Handler(pki)
+    let (body, why) = bodiesOfWrongLength()[which]
+    let request = http3Request(.post, "https://localhost:\(listener.localAddress.port)/", body: body)
+    await expectThrows(saying: why) { _ = try await HttpClient(connections).send(request) }
+    // Before the connection's close, which may overtake it.
+    expect(await told.receive() == .requestCancelled)
+    connections.closeConnections()
+    await server.value
+    listener.close()
+}

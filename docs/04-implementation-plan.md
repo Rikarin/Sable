@@ -3611,7 +3611,9 @@ and every type the program has metadata of, is also a member of an unread
 global, `sable.debug.types` (one in each unit), which keeps it past `dsymutil`
 and lets the plugin find a dynamic type by the name in its metadata.
 
-Its member `$global.Demo.Config.shared` is a pointer to that global, and
+The global has two members more. `$unit` is the type of a value of no bytes,
+which no member of a described type can be: a dictionary's `()` values show
+by it (#4240). `$global.Demo.Config.shared` is a pointer to that global, and
 its place in `sable.debug.types` holds the address (on ELF and Mach-O the
 distance from the place, which needs no relocation at run time; on
 WebAssembly there is none). So `p Config.shared` and `p Cache.shared` are

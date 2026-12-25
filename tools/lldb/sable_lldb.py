@@ -611,6 +611,18 @@ def _unprefixed(name):
     return name[len("sable."):] if name.startswith("sable.") else name
 
 
+def _or_unit(valobj, held):
+    """A value, or '()' for one of no bytes, which lldb has no values of: of the type of that name the compiler keeps, with the byte it says it takes."""
+    if held is not None and held.IsValid() and held.GetByteSize() > 0:
+        return held
+    sbtype = _find_type(valobj.GetTarget(), "$unit")
+    if sbtype is None:
+        return held if held is not None else lldb.SBValue()
+    data = lldb.SBData()
+    data.SetData(lldb.SBError(), b"\0", valobj.GetTarget().GetByteOrder(), valobj.GetTarget().GetAddressByteSize())
+    return valobj.CreateValueFromData("value", data, sbtype)
+
+
 def _pointer_value(valobj, name, address, sbtype):
     """A value of a pointer-sized type — a pointer, a class reference — holding the address given."""
     target = valobj.GetTarget()
@@ -2447,7 +2459,7 @@ def _dictionary_pairs(value):
         hash = table.child("[%d]" % (base + i), base + i)
         entry = elements.child("[%d]" % i, i)
         if hash is not None and entry is not None and hash.GetValueAsSigned(0) < 0:
-            pairs.append((entry.GetChildMemberWithName("key"), entry.GetChildMemberWithName("value")))
+            pairs.append(tuple(_or_unit(raw, entry.GetChildMemberWithName(name)) for name in ("key", "value")))
     return pairs, elements.count <= ENTRY_LIMIT
 
 

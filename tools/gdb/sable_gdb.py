@@ -154,6 +154,14 @@ def _at(address, gdbtype):
     return gdb.Value(address).cast(gdbtype.pointer()).dereference()
 
 
+def _or_unit(value):
+    """A value, or '()' for one of no bytes, which a debugger is told nothing of: of the type of that name the compiler keeps."""
+    if value is not None and value.type.sizeof > 0:
+        return value
+    unit = _find_type("$unit")
+    return gdb.Value(b"\0", unit) if unit is not None else value
+
+
 def _of_words(words, gdbtype):
     """A value of a type of words — a reference, a $dynamic — made of them."""
     return gdb.Value(struct.pack("<%dQ" % len(words), *words), gdbtype)
@@ -715,7 +723,7 @@ def _dictionary_entries(value):
         entry = elements.child(i)
         if hash is None or entry is None or _signed(hash) >= 0:
             continue
-        entries.append((entry["key"], entry["value"]))
+        entries.append((_or_unit(_member(entry, "key")), _or_unit(_member(entry, "value"))))
     return entries
 
 

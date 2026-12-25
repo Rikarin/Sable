@@ -446,3 +446,40 @@ fn theIterationsOfEveryKeyTriedAreLimited() throws {
     others.append(secrets[0])
     expect(refusal(try message(1000), others) == .DecryptionFailed)
 }
+
+// Whoever sends a JWE learns nothing of an RSA1_5 padding by its error, also
+// where it names one key for several recipients, as CMS once told (#3536):
+// what the padding holds is no matter, as nothing opens the content by it.
+@test(arguments: [JweEncryption.A128Gcm, .A128CbcHs256])
+fn severalRecipientsOfOneRsaKeyTellNothingOfAPadding(_ encryption: JweEncryption) throws {
+    let rsa = rsaKey()
+    let good = try JsonWebEncryption.encrypt([1, 2, 3], for: rsa, algorithm: .Rsa1_5, encryption: encryption)
+    let right = good.recipients[0].encryptedKey
+    var broken = right
+    broken[200] ^= 1
+    let size = encryption.keyByteCount
+    // No padding; a padded key of no length for it; one of its length that is
+    // not the content's; and one of an encryption's other half.
+    let made = [
+        broken, U8[](repeating: 0, count: 256), try rsaPublic(rsa).encrypt([], padding: .Pkcs1), try rsaPublic(rsa).encrypt(U8[](repeating: 7, count: size - 1), padding: .Pkcs1),
+        try rsaPublic(rsa).encrypt(U8[](repeating: 7, count: size), padding: .Pkcs1), try rsaPublic(rsa).encrypt(U8[](repeating: 7, count: 2 * size), padding: .Pkcs1),
+    ]
+
+    fn decrypted(_ keys: U8[][]) throws -> U8[] {
+        let recipients = keys.map({ "{\"encrypted_key\":\"\(Base64UrlText.bytes($0))\"}" }).joined(separator: ",")
+        let parts = try good.compact().split(separator: '.')
+        let json = "{\"protected\":\"\(parts[0])\",\"recipients\":[\(recipients)],\"iv\":\"\(parts[2])\",\"ciphertext\":\"\(parts[3])\",\"tag\":\"\(parts[4])\"}"
+        return try JsonWebEncryption.parse(json: json).decrypt(with: rsa, algorithms: [.Rsa1_5], encryptions: [encryption])
+    }
+
+    for one in made {
+        expectThrows(JoseError.DecryptionFailed) { _ = try decrypted([one]) }
+        for other in made {
+            expectThrows(JoseError.DecryptionFailed) { _ = try decrypted([one, other]) }
+        }
+
+        // A good one is found whatever is before it or after it.
+        expect(try decrypted([one, right]) == [1, 2, 3])
+        expect(try decrypted([right, one]) == [1, 2, 3])
+    }
+}

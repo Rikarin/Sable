@@ -738,7 +738,8 @@ is made the same way (`sable_array_type`), so that an array of one can be a
 type argument: **polymorphic recursion** — `nest<T>` calling `nest([x])` —
 is one function. A specialised build makes the copies the program's calls
 ask for, until one would ask for a copy that is one of an endless series
-(`SilGen.growsWithoutEnd`): that call goes to the function compiled once,
+(`SilGen.growsWithoutEnd`), its type built from those of three copies it is
+asked for through: that call goes to the function compiled once,
 its `$generic` instance, given the metadata of the type it built, made at
 run time, as a call that opens a `Type` does (#650). So `type(of:)` there
 says `Int[][][]`, and a parameter that holds the type parameter (`T[]`), or

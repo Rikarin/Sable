@@ -366,15 +366,45 @@ struct TestCommand {
         let directory = Path.directory(NativeBuild.fullPath(options.files[0]))
         var trees: SourceFile[] = []
         var own = Set<String>()
+        var testFiles = Set<String>()
         for file in options.files {
             let name = BuildCommand.shown(file)
             let tree = SourceFile(name, .parse(Library.source(file), parseOptions), directory: BuildCommand.directoryOf(file))
             trees.append(tree)
             own.insert(name)
+            if TestCommand.isTestFile(name) || TestCommand.isTestFile(TestCommand.withinPackage(NativeBuild.fullPath(file))) {
+                testFiles.insert(name)
+            }
         }
 
-        return TestCommand.runHarness(options, trees, NativeBuild.fullPath("."), Path.join(directory, "target"), own, [])
+        return TestCommand.runHarness(options, trees, NativeBuild.fullPath("."), Path.join(directory, "target"), own, [], testFiles: testFiles)
     }
+
+    /// Whether a path is of a file under 'tests/' or 'benches/', which
+    /// '--coverage' does not measure.
+    static fn isTestFile(_ path: String) -> Bool {
+        let parts = path.replacing("\\", with: "/").split(separator: '/')
+        return parts.dropLast(1).contains(where: { $0 == "tests" || $0 == "benches" })
+    }
+
+    /// A file's path from its package's directory, the nearest above it
+    /// with a 'package.sb'; "" for a file of none.
+    static fn withinPackage(_ file: String) -> String {
+        var directory = Path.directory(file)
+        while !File.exists(Path.join(directory, "package.sb")) {
+            let above = Path.directory(directory)
+            if above.isEmpty || above == directory {
+                return ""
+            }
+
+            directory = above
+        }
+
+        return TestCommand.within(directory, file)
+    }
+
+    /// A file's path from a directory it is in.
+    static fn within(_ directory: String, _ file: String) -> String => Path.relative(file, to: directory) ?? file
 
     /// The package's library with its 'tests/' and 'benches/' files, its
     /// executables built first; with '--target', all of them for that
@@ -416,9 +446,13 @@ struct TestCommand {
         }
 
         var own = Set<String>()
+        var testFiles = Set<String>()
         for tree in trees {
             if tree.packageName == member.name {
                 own.insert(tree.path)
+                if TestCommand.isTestFile(TestCommand.within(member.directory, Path.join(workspace.root, tree.path))) {
+                    testFiles.insert(tree.path)
+                }
             }
         }
 
@@ -439,7 +473,7 @@ struct TestCommand {
 
         options.linkArguments = graph.linkArguments(member.name, dev: true)
         options.linkInputs = graph.linkInputs(member.name, dev: true)
-        return TestCommand.runHarness(options, program, workspace.root, workspace.targetDirectory, own, executables, cache: Path.join(Path.join(workspace.targetDirectory, "harness"), ResultCache.fileName(member.name)))
+        return TestCommand.runHarness(options, program, workspace.root, workspace.targetDirectory, own, executables, testFiles: testFiles, cache: Path.join(Path.join(workspace.targetDirectory, "harness"), ResultCache.fileName(member.name)))
     }
 
     /// Whether a harness built for the target is run by this command: the
@@ -471,12 +505,13 @@ struct TestCommand {
 
     /// Builds the harness and runs it, then says what the coverage was.
     /// HarnessCommand.Run, Build and TestCommand.Execute.
-    static fn runHarness(_ options: TestOptions, _ trees: SourceFile[], _ directory: String, _ targetDirectory: String, _ own: Set<String>, _ executables: BuiltBinary[], cache: String? = none) -> Int {
-        // What the compiler wrote ('<...>') is no one's to measure.
+    static fn runHarness(_ options: TestOptions, _ trees: SourceFile[], _ directory: String, _ targetDirectory: String, _ own: Set<String>, _ executables: BuiltBinary[], testFiles: Set<String>, cache: String? = none) -> Int {
+        // What the compiler wrote ('<...>') is no one's to measure, nor are
+        // the tests and the benchmarks.
         var coverage: CoverageRequest? = none
         if options.coverage {
             if options.covered.isEmpty {
-                coverage = CoverageRequest(measured: { file in !file.hasPrefix("<") && own.contains(file) }, library: none)
+                coverage = CoverageRequest(measured: { file in !file.hasPrefix("<") && own.contains(file) && !testFiles.contains(file) }, library: none)
             } else {
                 let covered = options.covered
                 coverage = CoverageRequest(measured: { _ in false }, library: { file in

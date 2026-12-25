@@ -584,7 +584,7 @@ function, with their tags and why one is skipped. What a test is
 written with is Sable.Testing's (docs/06 §6.4).
 
 `sable test --coverage` counts what of the package's own code (not
-`tests/`, dependencies or the library) the tests run: each line, and each
+`tests/`, `benches/`, dependencies or the library) the tests run: each line, and each
 outcome of every decision — both ways of an `if`, `guard`, `while` (but a
 literal `while true`, which decides nothing) and `?:`; each arm of a `match` and case of a `switch` (and none, without a
 `default`); the right side of `&&` and `||` run or skipped; an `if let`

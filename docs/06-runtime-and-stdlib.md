@@ -5976,7 +5976,9 @@ gives is secret), each one's values over those before; `build` loads them
 into a `Configuration`.
 
 - **Keys.** Text by a path of parts parted by ':', compared without regard
-  to case (`ConfigurationPath`). A file's tables and arrays are flattened
+  to case (`ConfigurationPath`), its empty parts left out wherever a key is
+  taken ("Pin::Code" is "Pin:Code"), so that a section's path always leads
+  to it; .NET keeps them. A file's tables and arrays are flattened
   into paths, an array's elements keyed by position, so a later provider
   overrides an array element by element, as .NET's does. Every value is
   text; an empty table or array is "", which binds as an empty one.

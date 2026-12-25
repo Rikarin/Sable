@@ -322,16 +322,21 @@ extension TensorPrimitives {
     @vectorised
     public static fn sum<T: SIMDScalar>(_ x: T[:]) -> T => foldOf(x, x, .Sum)
 
-    /// The sum of the elements, added in F32 and rounded once: 0 for none.
+    /// The sum of the elements, added in F64 and rounded once: 0 for none.
+    /// (Generic code's `sum`, `dot`, `sumOfSquares` and `sumOfMagnitudes` of a
+    /// T add in the type, where a long sum of F16 or BF16 stops growing, or is
+    /// infinite on the way.)
     ///
     /// ```sable
     /// let ones = F16[](repeating: 1, count: 40_000)
     /// assert(TensorPrimitives.sum(ones) == 40_000 && TensorPrimitives.mean(ones) == 1)
     /// ```
-    public static fn sum(_ x: F16[:]) -> F16 => F16(strideSum(x, 0, 1, x.count) { F32($0) })
+    @vectorised
+    public static fn sum(_ x: F16[:]) -> F16 => F16(wideFoldOf(x, x, .Sum))
 
-    /// The sum of the elements, added in F32 and rounded once: 0 for none.
-    public static fn sum(_ x: BF16[:]) -> BF16 => BF16(strideSum(x, 0, 1, x.count) { F32($0) })
+    /// The sum of the elements, added in F64 and rounded once: 0 for none.
+    @vectorised
+    public static fn sum(_ x: BF16[:]) -> BF16 => BF16(wideFoldOf(x, x, .Sum))
 
     /// The product of the elements: 1 for none; an integer's traps on
     /// overflow. Multiplied in lanes, then the lanes together: a partial
@@ -356,6 +361,26 @@ extension TensorPrimitives {
         return foldOf(x, y, .Dot)
     }
 
+    /// The dot product, added in F64 and rounded once. Traps unless the two
+    /// are the same length.
+    ///
+    /// ```sable
+    /// assert(TensorPrimitives.dot([300, 300] as F16[:], [300, -299]) == 300)
+    /// ```
+    @vectorised
+    public static fn dot(_ x: F16[:], _ y: F16[:]) -> F16 {
+        checkSameLength(x.count, y.count)
+        return F16(wideFoldOf(x, y, .Dot))
+    }
+
+    /// The dot product, added in F64 and rounded once. Traps unless the two
+    /// are the same length.
+    @vectorised
+    public static fn dot(_ x: BF16[:], _ y: BF16[:]) -> BF16 {
+        checkSameLength(x.count, y.count)
+        return BF16(wideFoldOf(x, y, .Dot))
+    }
+
     /// The sum of the squares of the elements, Σ xᵢ²: 0 for none. An
     /// integer's square or partial sum that overflows traps, added as `sum`
     /// adds.
@@ -365,6 +390,14 @@ extension TensorPrimitives {
     /// ```
     @vectorised
     public static fn sumOfSquares<T: SIMDScalar>(_ x: T[:]) -> T => foldOf(x, x, .Dot)
+
+    /// The sum of the squares of the elements, added in F64 and rounded once.
+    @vectorised
+    public static fn sumOfSquares(_ x: F16[:]) -> F16 => F16(wideFoldOf(x, x, .Dot))
+
+    /// The sum of the squares of the elements, added in F64 and rounded once.
+    @vectorised
+    public static fn sumOfSquares(_ x: BF16[:]) -> BF16 => BF16(wideFoldOf(x, x, .Dot))
 
     /// The sum of the magnitudes of the elements, Σ |xᵢ|: 0 for none; a
     /// signed integer's least value traps, and so does a partial sum that
@@ -379,6 +412,14 @@ extension TensorPrimitives {
         signedOf(x, &magnitudes, .Abs)
         return foldOf(magnitudes, magnitudes, .Sum)
     }
+
+    /// The sum of the magnitudes of the elements, added in F64 and rounded once.
+    @vectorised
+    public static fn sumOfMagnitudes(_ x: F16[:]) -> F16 => F16(wideFoldOf(x, x, .Magnitudes))
+
+    /// The sum of the magnitudes of the elements, added in F64 and rounded once.
+    @vectorised
+    public static fn sumOfMagnitudes(_ x: BF16[:]) -> BF16 => BF16(wideFoldOf(x, x, .Magnitudes))
 
     /// The product of the sums of the elements at each index, Π (xᵢ + yᵢ):
     /// 1 for none. Traps unless the two are the same length.
@@ -461,37 +502,40 @@ extension TensorPrimitives {
     public static fn argmin<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:]) -> Int => floatPlaceOf(x, minimum(x))
 
     /// The mean of the elements, their sum over their count (.NET's
-    /// `Average`). Traps on none. Of integers, Statistics' `mean`, an F64.
+    /// `Average`): of an F16 or a BF16 added in F64 and rounded once. Traps on
+    /// none. Of integers, Statistics' `mean`, an F64.
     ///
     /// ```sable
     /// assert(TensorPrimitives.mean([1.0, 2.0, 6.0] as F64[:]) == 3)
     /// ```
+    @vectorised
     public static fn mean<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:]) -> T {
         checkSome(x.count)
+        if isHalf(T.self) {
+            return T.rounding(wideValue: wideFoldOf(x, x, .Sum) / F64(x.count))
+        }
+
         return foldOf(x, x, .Sum) / T.converting(x.count)
-    }
-
-    /// The mean of the elements, added in F32 and rounded once. Traps on none.
-    public static fn mean(_ x: F16[:]) -> F16 {
-        checkSome(x.count)
-        return F16(strideSum(x, 0, 1, x.count) { F32($0) } / F32(x.count))
-    }
-
-    /// The mean of the elements, added in F32 and rounded once. Traps on none.
-    public static fn mean(_ x: BF16[:]) -> BF16 {
-        checkSome(x.count)
-        return BF16(strideSum(x, 0, 1, x.count) { F32($0) } / F32(x.count))
     }
 
     /// The standard deviation of the elements as a whole population (.NET's
     /// `StdDev`; Statistics' `standardDeviation(_:.Population)`): the root of
-    /// the mean of the squares of each's difference from the mean. Traps on
-    /// none.
+    /// the mean of the squares of each's difference from the mean, added as
+    /// `mean` adds. Traps on none.
     ///
     /// ```sable
     /// assert(TensorPrimitives.standardDeviation([2, 4, 4, 4, 5, 5, 7, 9] as F64[:]) == 2)
+    /// assert(TensorPrimitives.standardDeviation([100, 700] as F16[:]) == 300)
     /// ```
+    @vectorised
     public static fn standardDeviation<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:]) -> T {
+        if isHalf(T.self) {
+            checkSome(x.count)
+            let count = F64(x.count)
+            let average = wideFoldOf(x, x, .Sum) / count
+            return T.rounding(wideValue: (wideFoldOf(x, x, .SquaredDeviation, from: average) / count).squareRoot())
+        }
+
         let average = mean(x)
         var differences = x.toArray()
         pairOf(x, T.zero, x, average, &differences, .NumberSecond, .Subtract)
@@ -702,6 +746,64 @@ fn foldOf<T: SIMDScalar>(_ x: T[:], _ y: T[:], _ op: Fold) -> T {
         case _    => productOfLanes(lanes)
     }
 }
+
+/// What a fold of halves in F64 adds up.
+enum WideFold {
+    Sum
+    Magnitudes
+    Dot
+    SquaredDifference
+    SquaredDeviation
+}
+
+/// A fold of F16 or BF16 elements added in F64, which holds each step of any
+/// so long: an F16's lane of its own type stops growing at 2048 ones, a
+/// BF16's at 256, and the square of an F16 of 256 is infinite. F32 would hold
+/// an F16's squares, but not a BF16's, whose exponents are its own.
+@inline(always)
+fn wideFoldOf<T: SIMDScalar>(_ x: T[:], _ y: T[:], _ op: WideFold, from center: F64 = 0) -> F64 {
+    let count = x.count
+    let centers = SIMD<F64, 16>(repeating: center)
+    var lanes = SIMD<F64, 16>()
+    var i = 0
+    while i < count {
+        // Past the last element, what adds nothing.
+        var a = centers
+        var b = centers
+        if i + 16 <= count {
+            a = wideLanes(SIMD<T, 16>.load(from: x, at: i))
+            b = wideLanes(SIMD<T, 16>.load(from: y, at: i))
+        } else {
+            var (first, second) = (SIMD<T, 16>(), SIMD<T, 16>())
+            for j in i..<count {
+                first[j - i] = x[j]
+                second[j - i] = y[j]
+            }
+
+            a = wideLanes(first)
+            b = wideLanes(second)
+            for j in count - i..<16 {
+                a[j] = center
+            }
+        }
+
+        lanes = match op {
+            case .Sum               => lanes + a
+            case .Magnitudes        => lanes + a.abs()
+            case .Dot               => lanes + a * b
+            case .SquaredDifference => lanes + (a - b) * (a - b)
+            case .SquaredDeviation  => lanes + (a - centers) * (a - centers)
+        }
+
+        i += 16
+    }
+
+    return lanes.reduceAdd()
+}
+
+/// The lanes as F64s, by way of F32, which processors convert halves to.
+@inline(always)
+fn wideLanes<T: SIMDScalar>(_ lanes: SIMD<T, 16>) -> SIMD<F64, 16> => .converting(SIMD<F32, 16>.converting(lanes))
 
 // The lanes added together: a float's pairwise, as `reduceAdd` does. That
 // wraps an integer's, so they are added one at a time too, which traps where a

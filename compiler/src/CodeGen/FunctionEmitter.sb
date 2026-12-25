@@ -128,6 +128,12 @@ public final class FunctionEmitter {
 
     var runtimeMetadata: Dictionary<String, LlvmValue> = [:]
 
+    /// The generic classes, by name without arguments, whose metadata is being
+    /// made at run time, and whether that of a reference back to one of them
+    /// was asked for since the last was begun (classMadeAlready).
+    var classesInMaking: String[] = []
+    var leadsBack: Bool = false
+
     var opaqueStrides: Dictionary<String, LlvmValue> = [:]
 
     var opaqueArrays: Dictionary<String, LlvmValue> = [:]
@@ -967,6 +973,12 @@ extension FunctionEmitter {
             return made
         }
 
+        let ledBack = leadsBack
+        leadsBack = false
+        defer {
+            leadsBack = leadsBack || ledBack
+        }
+
         var parts: LlvmValue[] = []
         if let tuple = type as? TupleType {
             for element in tuple.elements {
@@ -993,12 +1005,33 @@ extension FunctionEmitter {
                 parts.append(partMetadata(argument))
             }
         } else if let classType = type as? ClassType {
+            // Two classes that refer to each other, 'B<T>?' in A<T> and
+            // 'A<T>?' in B<T>, or one of them of ever larger types: the way
+            // back is any reference, laid out as this one is (#4925).
+            let declared = LlvmEmitter.declaredName(classType)
+            if classesInMaking.contains(declared) {
+                leadsBack = true
+                return builder.named(emitter.typeMetadataName(.object))
+            }
+
+            classesInMaking.append(declared)
+            defer {
+                classesInMaking.removeLast()
+            }
+
             for classField in classType.fields {
                 parts.append(fieldMetadata(classField.type))
             }
 
+            // Its arguments are what tells the class from others, its fields'
+            // metadata is not: where one of them leads back, it is any reference too.
+            leadsBack = false
             for argument in classType.typeArguments {
                 parts.append(partMetadata(argument))
+            }
+
+            if leadsBack {
+                return builder.named(emitter.typeMetadataName(.object))
             }
         } else {
             fatalError("no metadata made at run time for \(type.description) in \(function.name)")
@@ -1015,7 +1048,11 @@ extension FunctionEmitter {
             return builder.call(type is ClassType ? "sable_class_type" : "sable_aggregate_type", .pointer, [cache, shape, list])
         }
 
-        runtimeMetadata[key] = made
+        // One with any reference in the place of another's is for this alone.
+        if !leadsBack {
+            runtimeMetadata[key] = made
+        }
+
         return made
     }
 
@@ -2195,7 +2232,12 @@ extension FunctionEmitter {
             return true
         }
 
-        if let nominal = type as? NominalType, !inside.contains(nominal.name) {
+        if let nominal = type as? NominalType {
+            // A class that leads back to itself is made of no more (opaqueMetadata).
+            if inside.contains(nominal.name) {
+                return nominal is ClassType
+            }
+
             var within = inside
             within.insert(nominal.name)
             var parts: SilType[] = []

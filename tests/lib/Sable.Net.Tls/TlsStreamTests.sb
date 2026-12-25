@@ -400,3 +400,33 @@ fn nothingIsWrittenAfterAWriteThatDidNotSendItsRecords(isCanceled: Bool) async t
     assertEqual(try await stream.read(upTo: 1024), [])
     expect(stalling.inner.written.count == sent)
 }
+
+/// Data and what ends the connection in one piece: the data is read first,
+/// and then every read throws the connection's own error (#4315).
+@test(arguments: [true, false])
+fn dataIsReadBeforeTheErrorThatCameWithIt(isAlert: Bool) async throws {
+    for copies in [false, true] {
+        var sealer = TlsRecordCipher(.Aes128GcmSha256, trafficSecret: SymmetricKey(Rfc8448.serverApplicationSecret))
+        let data = try sealer.seal(Rfc8448.applicationData, type: .ApplicationData)
+        // internal_error, or a record that does not open.
+        let end = isAlert ? try sealer.seal([2, 80], type: .Alert) : joined([23, 3, 3, 0, 20], U8[](repeating: 7, count: 20))
+        let server = Replay([Rfc8448.serverHelloRecord, Rfc8448.serverFlightRecord, joined(data, end)])
+        let stream = try await TlsStream.connect(server, connection: traceClient())
+        var buffer = U8[](repeating: 0, count: 1024)
+        if copies {
+            let got = try await stream.read(into: &buffer[0...])
+            assertEqual(buffer[0..<got].toArray(), Rfc8448.applicationData)
+        } else {
+            assertEqual(try await stream.read(upTo: 1024), Rfc8448.applicationData)
+        }
+
+        for _ in 0..<2 {
+            do {
+                let got = copies ? try await stream.read(into: &buffer[0...]) : try await stream.read(upTo: 1024).count
+                fail("a read gave \(got) bytes")
+            } catch {
+                expect("\(error)".contains(isAlert ? "internal_error" : "bad_record_mac"), "\(error)")
+            }
+        }
+    }
+}

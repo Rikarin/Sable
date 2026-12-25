@@ -213,7 +213,8 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
 
     /// Up to 'count' bytes of application data, as soon as any have come;
     /// none once the other end has closed the connection. A fault of TLS is
-    /// `InvalidData`.
+    /// `InvalidData`, thrown once the data that came before it is read, and
+    /// by every read after.
     public fn read(upTo count: Int) async throws(IoError) -> U8[] {
         var waited = false
         while true {
@@ -297,8 +298,15 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
         do {
             more = try await pull()
         } catch {
-            endReading()
-            throw TlsStream<S>.ioError(error)
+            if case .Io(let failure) = error {
+                endReading()
+                throw failure
+            }
+
+            // Thrown by the read once what was opened before it is read.
+            let failure = TlsStream<S>.ioError(error)
+            ends.withLock { $0.failedRead = failure }
+            return
         }
 
         // Where this fails, the next write says so: what came is read still.
@@ -561,6 +569,9 @@ struct TlsEnds {
     var pending: U8[] = []
     var pendingAt: Int = 0
 
+    /// Why nothing more can be read, once what is pending is.
+    var failedRead: IoError? = none
+
     /// Why nothing more can be written.
     var failedWrite: IoError? = none
 
@@ -595,13 +606,18 @@ struct TlsEnds {
     /// Whether there is application data for a read, which has 'waited' if it
     /// is the one under way. Where there is none, it is over if the other end
     /// has closed the connection, and else is the one under way, to wait.
-    /// Throws where another is.
+    /// Throws where another is, and where what came after the data failed.
     mutating fn beginReading(_ waited: Bool) throws(IoError) -> Bool {
         if isReading && !waited {
             throw .Unsupported(what: "a read of a TLS stream while another waits")
         }
 
         takeReceived()
+        if !hasPending, let failure = failedRead {
+            isReading = false
+            throw failure
+        }
+
         isReading = !hasPending && !isPeerClosed
         return hasPending
     }

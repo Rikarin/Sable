@@ -357,12 +357,19 @@ final class XsdDocument {
     let root: XmlElement
 
     let target: String
+
+    // Whether the namespace is the one it was added for, having none of its
+    // own: that is what a name in it with no namespace means (Part 1,
+    // §4.2.1).
+    let isAdopted: Bool
     let qualifiedElements: Bool
     let qualifiedAttributes: Bool
 
-    init(_ root: XmlElement) {
+    init(_ root: XmlElement, _ namespace: String) {
         self.root = root
-        self.target = root.attribute("targetNamespace") ?? ""
+        let own = root.attribute("targetNamespace") ?? ""
+        self.target = own.isEmpty ? namespace : own
+        self.isAdopted = own.isEmpty && !namespace.isEmpty
         self.qualifiedElements = root.attribute("elementFormDefault") == "qualified"
         self.qualifiedAttributes = root.attribute("attributeFormDefault") == "qualified"
     }
@@ -464,14 +471,18 @@ final class XsdLoader {
         return XmlSchemaError(reason)
     }
 
-    fn add(_ root: XmlElement) throws(XmlSchemaError) {
+    fn add(_ root: XmlElement, _ namespace: String) throws(XmlSchemaError) {
         if root.localName != "schema" || root.namespace != xsdNamespace {
             throw fail("<\(root.name)> is not an XML Schema's <xs:schema>")
         }
 
         // All of the document's are read before one is kept, so that one
         // that is not right leaves nothing.
-        let document = XsdDocument(root)
+        let document = XsdDocument(root, namespace)
+        if !namespace.isEmpty && document.target != namespace {
+            throw fail("the schema is of the namespace \(document.target), not \(namespace)")
+        }
+
         var found: (String, String, XsdSource)[] = []
         var seen: Set<String> = Set()
         for child in root.elements {
@@ -565,7 +576,7 @@ final class XsdLoader {
         for (key, source) in elementSources {
             let element = try globalElement(key)
             if let head = source.definition.attribute("substitutionGroup") {
-                let found = try globalElement(try qname(head, source.definition))
+                let found = try globalElement(try qname(head, source.definition, source.document))
                 if !found.substitutes.contains(where: { $0 === element }) {
                     found.substitutes.append(element)
                 }
@@ -632,7 +643,7 @@ final class XsdLoader {
                     break
                 }
 
-                at = try qname(head, source.definition)
+                at = try qname(head, source.definition, source.document)
                 if turns[at] == turn {
                     throw fail("the element \(at) is in a substitution group that leads back to it")
                 }
@@ -665,15 +676,21 @@ final class XsdLoader {
         heirs = []
     }
 
-    // The expanded name ("{namespace}local") a QName is where it is written.
-    fn qname(_ value: String, _ at: XmlElement) throws(XmlSchemaError) -> String {
+    // The expanded name ("{namespace}local") a QName is where it is written,
+    // in the schema document if it is in one.
+    fn qname(_ value: String, _ at: XmlElement, _ document: XsdDocument?) throws(XmlSchemaError) -> String {
         let text = xsdWhiteSpace(value, 2)
         let p = xmlPrefix(text)
         guard let namespace = at.namespace(forPrefix: p) else {
             throw fail("the prefix of \(text) is not bound")
         }
 
-        return "{\(namespace)}\(xmlLocalName(text))"
+        let local = xmlLocalName(text)
+        if namespace.isEmpty, let document = document, document.isAdopted {
+            return "{\(document.target)}\(local)"
+        }
+
+        return "{\(namespace)}\(local)"
     }
 
     fn xsChildren(_ definition: XmlElement) -> XmlElement[] {
@@ -775,7 +792,7 @@ final class XsdLoader {
             made.variety = 1
             made.whiteSpace = 2
             if let item = list.attribute("itemType") {
-                made.item = try simpleOf(try qname(item, list))
+                made.item = try simpleOf(try qname(item, list, document))
             } else if let inline = xsChild(list, "simpleType") {
                 made.item = try simpleType(inline, document, "")
             } else {
@@ -791,7 +808,7 @@ final class XsdLoader {
             made.variety = 2
             if let names = joined.attribute("memberTypes") {
                 for each in xsdItems(xsdWhiteSpace(names, 2)) {
-                    made.members.append(try simpleOf(try qname(each, joined)))
+                    made.members.append(try simpleOf(try qname(each, joined, document)))
                 }
             }
 
@@ -823,7 +840,7 @@ final class XsdLoader {
     // facets in it.
     fn restrict(_ made: XsdSimple, _ restriction: XmlElement, _ document: XsdDocument) throws(XmlSchemaError) {
         if let base = restriction.attribute("base") {
-            made.restrict(try simpleOf(try qname(base, restriction)))
+            made.restrict(try simpleOf(try qname(base, restriction, document)))
         } else if let inline = xsChild(restriction, "simpleType") {
             made.restrict(try simpleType(inline, document, ""))
         } else if made.base == none {
@@ -913,7 +930,7 @@ final class XsdLoader {
         let definition = type.definition
         if let content = xsChild(definition, "simpleContent") ?? xsChild(definition, "complexContent") {
             if let derived = xsChild(content, "extension") ?? xsChild(content, "restriction") {
-                let (_, complex) = try self.type(try qname(derived.attribute("base") ?? "", derived))
+                let (_, complex) = try self.type(try qname(derived.attribute("base") ?? "", derived, type.document))
                 if let base = complex {
                     if !base.isWhole {
                         waiting.modify(ObjectIdentity(base), default: []) { $0.append(type) }
@@ -940,7 +957,7 @@ final class XsdLoader {
         if let content = xsChild(definition, "simpleContent") {
             made.content = 1
             if let extending = xsChild(content, "extension") {
-                let (simple, complex) = try type(try qname(extending.attribute("base") ?? "", extending))
+                let (simple, complex) = try type(try qname(extending.attribute("base") ?? "", extending, document))
                 if let complex = complex {
                     made.base = complex
                     made.simple = complex.simple
@@ -951,7 +968,7 @@ final class XsdLoader {
 
                 made.anyAttribute = .union(try addAttributes(&made.attributes, extending, document), made.base?.anyAttribute)
             } else if let restriction = xsChild(content, "restriction") {
-                let (_, complex) = try type(try qname(restriction.attribute("base") ?? "", restriction))
+                let (_, complex) = try type(try qname(restriction.attribute("base") ?? "", restriction, document))
                 guard let base = complex else {
                     throw fail("a simple content's restriction of a simple type")
                 }
@@ -990,7 +1007,7 @@ final class XsdLoader {
                 throw fail("a complex content with no extension or restriction")
             }
 
-            let (_, complex) = try type(try qname(derived.attribute("base") ?? "", derived))
+            let (_, complex) = try type(try qname(derived.attribute("base") ?? "", derived, document))
             guard let base = complex else {
                 throw fail("a complex content derived from a simple type")
             }
@@ -1080,7 +1097,7 @@ final class XsdLoader {
                 throw fail("a group with no ref where a particle is")
             }
 
-            let key = try qname(named, definition)
+            let key = try qname(named, definition, document)
             made.group = 1
             made.particles = [try group(key)]
         } else if kind == "sequence" || kind == "choice" || kind == "all" {
@@ -1178,7 +1195,7 @@ final class XsdLoader {
         if made.simple == none && made.complex == none {
             if let head = definition.attribute("substitutionGroup") {
                 // Once every element is made.
-                heirs.append(XsdHeir { made: made, head: try qname(head, definition) })
+                heirs.append(XsdHeir { made: made, head: try qname(head, definition, source.document) })
                 return made
             }
         }
@@ -1192,7 +1209,7 @@ final class XsdLoader {
 
     fn localElement(_ definition: XmlElement, _ document: XsdDocument) throws(XmlSchemaError) -> XsdElement {
         if let named = definition.attribute("ref") {
-            return try globalElement(try qname(named, definition))
+            return try globalElement(try qname(named, definition, document))
         }
 
         guard let name = definition.attribute("name") else {
@@ -1215,7 +1232,7 @@ final class XsdLoader {
         made.fixed = definition.attribute("fixed")
         made.defaultValue = definition.attribute("default")
         if let name = definition.attribute("type") {
-            let (simple, complex) = try type(try qname(name, definition))
+            let (simple, complex) = try type(try qname(name, definition, document))
             made.simple = simple
             made.complex = complex
         } else if let inline = xsChild(definition, "simpleType") {
@@ -1267,7 +1284,7 @@ final class XsdLoader {
     fn attribute(_ definition: XmlElement, _ document: XsdDocument, _ namespace: String) throws(XmlSchemaError) -> XsdAttribute {
         var type = builtins["anySimpleType"]!
         if let name = definition.attribute("type") {
-            type = try simpleOf(try qname(name, definition))
+            type = try simpleOf(try qname(name, definition, document))
         } else if let inline = xsChild(definition, "simpleType") {
             type = try simpleType(inline, document, "")
         }
@@ -1289,7 +1306,7 @@ final class XsdLoader {
                 let use = child.attribute("use") ?? "optional"
                 var made: XsdAttribute
                 if let named = child.attribute("ref") {
-                    made = try globalAttribute(try qname(named, child))
+                    made = try globalAttribute(try qname(named, child, document))
                 } else {
                     let form = child.attribute("form") ?? (document.qualifiedAttributes ? "qualified" : "unqualified")
                     made = try attribute(child, document, form == "qualified" ? document.target : "")
@@ -1302,7 +1319,7 @@ final class XsdLoader {
                     throw fail("an attribute group with no ref")
                 }
 
-                let key = try qname(named, child)
+                let key = try qname(named, child, document)
                 let group = try attributeGroup(key)
                 for use in group.uses {
                     xsdAddUse(&uses, use)

@@ -51,9 +51,13 @@ extension SilGen {
     ///
     /// Its slots for Error's requirements are the error type's own, or its
     /// defaults, where the type conforms; one thrown that does not keeps the
-    /// base class's, which describe it by what it is.
-    public fn errorBox(_ error: SilType) -> ClassType {
-        let name = "any$Error$of$\(SilGen.sanitise(error.description))"
+    /// base class's, which describe it by what it is. 'described' is the
+    /// type of the error's metadata ('metadataType'), as an existential's
+    /// box is given it: a '@flags' enum's error is an integer, but no two
+    /// enums share a box (#2119).
+    public fn errorBox(_ described: SilType) -> ClassType {
+        let error = FlagsType.stored(described)
+        let name = "any$Error$of$\(SilGen.sanitise(described.description))"
         if let existing = silModule.findType(name) as? ClassType {
             return existing
         }
@@ -63,13 +67,13 @@ extension SilGen {
         // box's is: what 'type(of: error)' reads (sable_box_value_metadata).
         let made = ClassType(name)
         made.superclass = anyError
-        made.typeArguments = [error]
+        made.typeArguments = [described]
         let box = silModule.addType(made)
         box.fields.append((name: "value", type: error))
-        box.vTable.append((method: SilGen.errorDescribeSlot, function: errorDescriber(anyError, box, error)))
+        box.vTable.append((method: SilGen.errorDescribeSlot, function: errorDescriber(anyError, box, described)))
 
         var concrete: NamedTypeSymbol? = none
-        if let key = types.firstType(loweredTo: error) {
+        if let key = errorSymbol(described) {
             if let named = key as? NamedTypeSymbol {
                 concrete = named
             } else if let optional = key as? OptionalTypeSymbol {
@@ -93,7 +97,7 @@ extension SilGen {
         for j in 0..<slots.count {
             var own: String? = none
             if conforms, let known = concrete {
-                own = errorSlotWitness(anyError, box, known, error, slots[j], inherited[j].function)
+                own = errorSlotWitness(anyError, box, known, described, slots[j], inherited[j].function)
             }
 
             box.vTable.append((method: slots[j].slot, function: own ?? inherited[j].function))
@@ -109,7 +113,33 @@ extension SilGen {
         return box
     }
 
-    /// Whether the error an 'any Error' boxes is a 'wanted', asked in
+    /// The language type of an error, given the type of its metadata: the
+    /// first lowered to it that is described as it is.
+    fn errorSymbol(_ described: SilType) -> TypeSymbol? {
+        let stored = FlagsType.stored(described)
+        // What describing one lowers may add to them.
+        let entries = types.entries
+        for entry in entries {
+            if let found = entry, let loweredType = found.silType, loweredType == stored, metadataType(found.type, loweredType) == described {
+                return found.type
+            }
+        }
+
+        return none
+    }
+
+    /// The types of a union's cases as their metadata has them, in the order
+    /// of its cases.
+    static fn errorCases(_ described: SilType) -> SilType[] {
+        if let joined = described as? FlagsType {
+            return joined.parts
+        }
+
+        return (described as! EnumType).cases.map({ $0.payload! })
+    }
+
+    /// Whether the error an 'any Error' boxes is a 'wanted', the type of
+    /// that error's metadata, asked in
     /// 'block', which ends as the block the answer is in. Its box says which
     /// type it was thrown as, one comparison; that is the answer, but for a
     /// class that others derive from, whose value may be an object of any of
@@ -191,10 +221,11 @@ extension SilGen {
     /// error's own object too, which an existential an 'any Error' was cast
     /// to holds in place of a box (#948).
     fn takesErrors(_ cast: SilFunction, _ target: TypeSymbol) {
-        guard target is NamedTypeSymbol, let wanted = lower(target), !SilType.mentionsOpaque(wanted), Conversions.satisfies(target, core.error) else {
+        guard target is NamedTypeSymbol, let loweredTarget = lower(target), !SilType.mentionsOpaque(loweredTarget), Conversions.satisfies(target, core.error) else {
             return
         }
 
+        let wanted = metadataType(target, loweredTarget)
         let rest = restOf(cast)
         let box = cast.blocks[0].arguments[0]
         var block = cast.blocks[0]
@@ -464,14 +495,14 @@ extension SilGen {
     /// whole program, so it may not depend on which file was compiled first
     /// (#393). Where the table has no such entry after all, the slot does
     /// what the base class's does.
-    fn errorSlotWitness(_ anyError: ClassType, _ box: ClassType, _ concrete: NamedTypeSymbol, _ value: SilType, _ slot: (slot: String, member: Symbol, type: FunctionType), _ inherited: String) -> String? {
-        let name = "$error.\(slot.slot)$\(SilGen.sanitise(value.description))"
+    fn errorSlotWitness(_ anyError: ClassType, _ box: ClassType, _ concrete: NamedTypeSymbol, _ described: SilType, _ slot: (slot: String, member: Symbol, type: FunctionType), _ inherited: String) -> String? {
+        let name = "$error.\(slot.slot)$\(SilGen.sanitise(described.description))"
         if silModule.find(name) != none {
             return name
         }
 
         guard let at = core.error.declarations.first, let protocolType = slot.member.containingSymbol as? NamedTypeSymbol,
-            let table = witnessTable(concrete, value, protocolType, at) else {
+            let table = witnessTable(concrete, FlagsType.stored(described), protocolType, at) else {
             return none
         }
 
@@ -480,9 +511,9 @@ extension SilGen {
             _ = silModule.add(later)
             whenFilled(table, {
                 if let entry = SilGen.errorSlotEntry(table, slot) {
-                    self.errorSlotBody(later, anyError, box, value, slot, entry, forwards: false)
+                    self.errorSlotBody(later, anyError, box, described, slot, entry, forwards: false)
                 } else {
-                    self.errorSlotBody(later, anyError, box, value, slot, (witness: inherited, type: slot.type), forwards: true)
+                    self.errorSlotBody(later, anyError, box, described, slot, (witness: inherited, type: slot.type), forwards: true)
                 }
             })
 
@@ -495,7 +526,7 @@ extension SilGen {
 
         let function = SilFunction(name, slot.type)
         _ = silModule.add(function)
-        errorSlotBody(function, anyError, box, value, slot, entry, forwards: false)
+        errorSlotBody(function, anyError, box, described, slot, entry, forwards: false)
         return name
     }
 
@@ -516,7 +547,7 @@ extension SilGen {
     /// A slot's body: the witness applied to the error where its object
     /// holds it, seen as the witness's Self, and the type's metadata; or,
     /// 'forwards', the base class's slot applied to the object.
-    fn errorSlotBody(_ function: SilFunction, _ anyError: ClassType, _ box: ClassType, _ value: SilType, _ slot: (slot: String, member: Symbol, type: FunctionType), _ entry: (witness: String, type: FunctionType), forwards: Bool) {
+    fn errorSlotBody(_ function: SilFunction, _ anyError: ClassType, _ box: ClassType, _ described: SilType, _ slot: (slot: String, member: Symbol, type: FunctionType), _ entry: (witness: String, type: FunctionType), forwards: Bool) {
         let s = Synthesis(function)
         let selfValue = s.block.addArgument(anyError)
         var arguments: SilValue[] = []
@@ -540,7 +571,7 @@ extension SilGen {
         let witness = s.emit(FunctionRefInst(entry.witness, entry.type))
         var all: SilValue[] = [opened]
         all.append(contentsOf: arguments)
-        all.append(s.emit(MetadataInst(value)))
+        all.append(s.emit(MetadataInst(described)))
         let result = s.emit(ApplyInst(witness, entry.type.result, all))
         _ = s.emit(EndBorrowInst(opened))
         _ = s.emit(ReturnInst(slot.type.result == .unit ? none : result))
@@ -622,10 +653,12 @@ extension SilGen {
     /// should anything else turn up. Each case of a union is converted on its
     /// own. The instructions go into 'block', which ends as the block the
     /// converted error is in; none when there is no conversion between the
-    /// two.
-    public fn convertError(_ function: SilFunction, _ block: inout SilBlock, _ error: SilValue, _ to: SilType) -> SilValue? {
+    /// two. 'given' and 'wanted' are the two types as their metadata has them
+    /// (metadataType), which tell one '@flags' enum from another (#2119).
+    public fn convertError(_ function: SilFunction, _ block: inout SilBlock, _ error: SilValue, from given: SilType, _ wanted: SilType) -> SilValue? {
         let from = error.type
-        if from == to {
+        let to = FlagsType.stored(wanted)
+        if given == wanted || from == to && isUnion(from) {
             return error
         }
 
@@ -633,6 +666,7 @@ extension SilGen {
         if isUnion(from), let unionType = from as? EnumType {
             let joined = function.addBlock()
             let result = joined.addArgument(to)
+            let held = SilGen.errorCases(given)
             var targets: (caseIndex: Int, target: SilBlock)[] = []
             for i in 0..<unionType.cases.count {
                 let target = function.addBlock()
@@ -655,7 +689,7 @@ extension SilGen {
                 }
 
                 var current = target
-                guard let converted = convertError(function, &current, owned, to) else {
+                guard let converted = convertError(function, &current, owned, from: held[i], wanted) else {
                     return none
                 }
 
@@ -669,23 +703,15 @@ extension SilGen {
 
         // Into a union with a case for it.
         if isUnion(to), let into = to as? EnumType {
-            let index = into.cases.firstIndex(where: { c in
-                if let payload = c.payload {
-                    return payload == from
-                }
-
-                return false
-            }) ?? -1
-
-            if index >= 0 {
+            if let index = SilGen.errorCases(wanted).firstIndex(where: { $0 == given }) {
                 return block.append(EnumInst(into, index, error))
             }
 
             // An object as the nearest class it derives from.
             var above = (from as? ClassType)?.superclass
             while let base = above {
-                if into.cases.contains(where: { $0.payload == base as SilType }), let upward = convertError(function, &block, error, base) {
-                    return convertError(function, &block, upward, to)
+                if into.cases.contains(where: { $0.payload == base as SilType }), let upward = convertError(function, &block, error, from: from, base) {
+                    return convertError(function, &block, upward, from: base, wanted)
                 }
 
                 above = base.superclass
@@ -730,7 +756,7 @@ extension SilGen {
                 _ = unlike.append(CondFailInst(unlike.append(IntegerLiteralInst(.bool, 1)), "an error that is no 'any Error'"))
                 _ = unlike.append(UnreachableInst())
             } else {
-                _ = unlike.append(BranchInst(joined, [errorBoxed(unlike, error, anyError)]))
+                _ = unlike.append(BranchInst(joined, [errorBoxed(unlike, error, given, anyError)]))
             }
 
             block = joined
@@ -738,7 +764,7 @@ extension SilGen {
         }
 
         if to == anyError {
-            return errorBoxed(block, error, anyError)
+            return errorBoxed(block, error, given, anyError)
         }
 
         // Out of 'any Error' as an existential: cast, as 'as?' casts it.
@@ -764,8 +790,7 @@ extension SilGen {
             var cases: SilType[] = []
             if isUnion(to) {
                 // A class before one it derives from, which its objects are too.
-                for each in (to as! EnumType).cases {
-                    let payload = each.payload!
+                for payload in SilGen.errorCases(wanted) {
                     let above = cases.firstIndex(where: { c in
                         if let derived = payload as? ClassType, let base = c as? ClassType {
                             return derived.isSubclassOf(base)
@@ -777,21 +802,21 @@ extension SilGen {
                     cases.insert(payload, at: above ?? cases.count)
                 }
             } else {
-                cases.append(to)
+                cases.append(wanted)
             }
 
             let joined = function.addBlock()
             let result = joined.addArgument(to)
-            for wanted in cases {
-                let isA = errorIs(function, &block, error, wanted)
+            for each in cases {
+                let isA = errorIs(function, &block, error, each)
                 let yes = function.addBlock()
                 let no = function.addBlock()
                 _ = block.append(CondBranchInst(isA, yes, [], no, []))
 
-                let unboxed = errorValue(yes, error, wanted)
+                let unboxed = errorValue(yes, error, each)
                 _ = yes.append(DestroyValueInst(error))
                 var current = yes
-                guard let converted = convertError(function, &current, unboxed, to) else {
+                guard let converted = convertError(function, &current, unboxed, from: each, wanted) else {
                     return none
                 }
 
@@ -808,9 +833,10 @@ extension SilGen {
         return none
     }
 
-    /// An owned error in the box of its type, as 'any Error'.
-    fn errorBoxed(_ block: SilBlock, _ error: SilValue, _ anyError: ClassType) -> SilValue {
-        let box = errorBox(error.type)
+    /// An owned error in the box of its type, 'described' as its metadata has
+    /// it, as 'any Error'.
+    fn errorBoxed(_ block: SilBlock, _ error: SilValue, _ described: SilType, _ anyError: ClassType) -> SilValue {
+        let box = errorBox(described)
         let boxed = block.append(AllocRefInst(box))
         _ = block.append(StoreInst(error, block.append(RefElementAddrInst(boxed, 0)), .Init))
         let upcast = block.append(CopyValueInst(block.append(UpcastInst(boxed, anyError))))
@@ -821,9 +847,16 @@ extension SilGen {
     /// A function value as a function type that throws where it does not,
     /// or throws another error, or is async where it is not: code that calls
     /// it, converting what it throws — async, a frame that never suspends.
-    /// Its context is a box holding the function converted.
-    public fn conversionThunk(_ from: ThickFunctionType, _ to: ThickFunctionType) -> (name: String, type: FunctionType)? {
-        let name = "$convert$\(SilGen.sanitise(from.description))$to$\(SilGen.sanitise(to.description))"
+    /// Its context is a box holding the function converted. 'fromThrown' and
+    /// 'toThrown' are the errors' types as their metadata has them.
+    public fn conversionThunk(_ from: ThickFunctionType, _ to: ThickFunctionType, fromThrown: SilType?, toThrown: SilType?) -> (name: String, type: FunctionType)? {
+        var name = "$convert$\(SilGen.sanitise(from.description))$to$\(SilGen.sanitise(to.description))"
+        for each in [fromThrown, toThrown] {
+            if let flags = each as? FlagsType {
+                name += "$of$\(SilGen.sanitise(flags.description))"
+            }
+        }
+
         let code = to.implementation
         if silModule.find(name) != none {
             return (name: name, type: code)
@@ -857,7 +890,7 @@ extension SilGen {
             _ = normal.append(ReturnInst(result))
             _ = failed.append(EndBorrowInst(callee))
             var current = failed
-            guard let converted = convertError(thunk, &current, error, to.signature.thrown!) else {
+            guard let converted = convertError(thunk, &current, error, from: fromThrown ?? thrown, toThrown ?? to.signature.thrown!) else {
                 return none
             }
 

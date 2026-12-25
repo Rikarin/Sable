@@ -1021,15 +1021,27 @@ extension FunctionLowering {
         return made
     }
 
-    /// Sends an error to the innermost handler, running the defers on the
-    /// way.
-    fn routeError(_ error: SilValue, _ at: SyntaxNode) {
-        if handlers.isEmpty && stopsUncaught(error, at) {
+    /// An error's type as its metadata has it, which tells one '@flags' enum
+    /// from another where both are the same integer (#2119): of 'type', if
+    /// the error is one, and not what that was made of it on its way.
+    fn errorKind(_ type: TypeSymbol?, _ loweredType: SilType) -> SilType {
+        if let known = type, let own = lowerType(known), own == loweredType {
+            return generator.metadataType(sub(known), loweredType)
+        }
+
+        return loweredType
+    }
+
+    /// Sends an error, a 'thrown', to the innermost handler, running the
+    /// defers on the way.
+    fn routeError(_ error: SilValue, _ thrown: TypeSymbol?, _ at: SyntaxNode) {
+        let kind = errorKind(thrown, error.type)
+        if handlers.isEmpty && stopsUncaught(error, kind, at) {
             return
         }
 
         var routed = error
-        if writeErrorOut(&routed), let written = functionHandler(routed.type, at) {
+        if writeErrorOut(&routed), let written = functionHandler(at) {
             destroyTemporaries(written.temporaries)
             leave(written.scopes, written.block, routed)
             return
@@ -1037,7 +1049,7 @@ extension FunctionLowering {
 
         var catching: LoweringHandler? = none
         if handlers.isEmpty {
-            catching = functionHandler(routed.type, at)
+            catching = functionHandler(at)
         } else {
             catching = handlers[handlers.count - 1]
         }
@@ -1046,7 +1058,7 @@ extension FunctionLowering {
             return
         }
 
-        guard let converted = convert(owned(routed), target.type, at) else {
+        guard let converted = convert(owned(routed), from: routed === error ? kind : routed.type, target.type, at) else {
             return
         }
 
@@ -1055,9 +1067,9 @@ extension FunctionLowering {
     }
 
     /// An owned error as the type a handler takes: into a union, into or
-    /// out of 'any Error'.
-    fn convert(_ error: SilValue, _ to: SilType, _ at: SyntaxNode) -> SilValue? {
-        if error.type == to {
+    /// out of 'any Error'. Both types as their metadata has them.
+    fn convert(_ error: SilValue, from given: SilType, _ to: SilType, _ at: SyntaxNode) -> SilValue? {
+        if given == to {
             return error
         }
 
@@ -1078,14 +1090,18 @@ extension FunctionLowering {
         }
 
         var block = current!
-        if let converted = generator.convertError(function, &block, error, to) {
+        if let converted = generator.convertError(function, &block, error, from: given, to) {
             current = block
             return converted
         }
 
         // Not a union, nor 'any Error': the handler type's own From.
-        if let from = fromConversion(error, to, at) {
+        if let from = fromConversion(error, given, to, at) {
             return from
+        }
+
+        if error.type == FlagsType.stored(to) {
+            return error
         }
 
         fail(at, "an error of type \(error.type) converted to \(to)")
@@ -1096,10 +1112,9 @@ extension FunctionLowering {
     /// handler type's 'From' conformance (docs/03 §3.6), its static 'from'
     /// called with the error, which is then done with: destroyed here, or
     /// by a 'from' that takes it.
-    fn fromConversion(_ error: SilValue, _ wanted: SilType, _ at: SyntaxNode) -> SilValue? {
-        fn symbolOf(_ type: SilType) -> TypeSymbol? => generator.types.firstType(loweredTo: type)
-
-        guard let target = symbolOf(wanted) as? NamedTypeSymbol, let errorSource = symbolOf(error.type) else {
+    fn fromConversion(_ error: SilValue, _ given: SilType, _ into: SilType, _ at: SyntaxNode) -> SilValue? {
+        let wanted = FlagsType.stored(into)
+        guard let target = generator.errorSymbol(into) as? NamedTypeSymbol, let errorSource = generator.errorSymbol(given) else {
             return none
         }
 
@@ -1155,7 +1170,7 @@ extension FunctionLowering {
     /// to do with it. Boxed as 'any Error' on the way, as any type may be.
     /// False where this is not main, or there is no 'uncaughtError' to call
     /// (a Sable.Core without it), and the error is thrown.
-    fn stopsUncaught(_ error: SilValue, _ at: SyntaxNode) -> Bool {
+    fn stopsUncaught(_ error: SilValue, _ kind: SilType, _ at: SyntaxNode) -> Bool {
         guard let entrySymbol = generator.entrySymbol, entrySymbol === symbol, !SilGen.isGlobalInit(function.name), generatorState == none else {
             return false
         }
@@ -1176,7 +1191,7 @@ extension FunctionLowering {
             return false
         }
 
-        let boxedError = convert(owned(error), generator.anyErrorType(), at)
+        let boxedError = convert(owned(error), from: kind, generator.anyErrorType(), at)
         guard let boxedValue = boxedError, current != none else {
             return true
         }
@@ -1194,7 +1209,7 @@ extension FunctionLowering {
     }
 
     /// The function's own throw, as a handler.
-    fn functionHandler(_ errorType: SilType, _ at: SyntaxNode) -> LoweringHandler? {
+    fn functionHandler(_ at: SyntaxNode) -> LoweringHandler? {
         guard let thrown = function.type.thrown else {
             fail(at, "an error where nothing can handle it")
             return none
@@ -1206,7 +1221,6 @@ extension FunctionLowering {
             throwBlock = made
         }
 
-        _ = errorType
-        return LoweringHandler(block: throwBlock!, type: thrown, scopes: 0, temporaries: 0)
+        return LoweringHandler(block: throwBlock!, type: errorKind(symbol.thrownType, thrown), scopes: 0, temporaries: 0)
     }
 }

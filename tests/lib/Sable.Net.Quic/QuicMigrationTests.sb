@@ -464,3 +464,133 @@ fn whatIsLostOnTheOldPathCutsNoWindowOfTheNew(_ control: QuicCongestionControl) 
         expect(clientRtt < .milliseconds(50) && serverRtt < .milliseconds(50), "\(lost): \(clientRtt), \(serverRtt)")
     }
 }
+
+// ---- A migration that is not waited for -----------------------------------------------
+
+/// A way between a client and a server that takes only what comes from the
+/// first address of the client's: a new one's datagrams are noted, and go
+/// nowhere, so that a migration waits.
+@immutable
+final class OneWay {
+    let front: UdpSocket = try! .bind(SocketAddress(.v4Loopback, port: 0))
+    let back: UdpSocket = try! .bind(SocketAddress(.v4Loopback, port: 0))
+    let server: SocketAddress
+    let first: Mutex<SocketAddress?> = Mutex(none)
+
+    /// The new address, once something came from it.
+    let other: Channel<SocketAddress> = Channel()
+
+    init(to server: SocketAddress) {
+        self.server = server
+    }
+
+    fn carryUp() async {
+        while let got = try? await front.receive() {
+            let known = first.withLock { address in
+                address = address ?? got.source
+                return address!
+            }
+
+            if got.source == known {
+                _ = try? await back.send(got.bytes, to: server)
+            } else {
+                other.trySend(got.source)
+            }
+        }
+    }
+
+    fn carryDown() async {
+        while let got = try? await back.receive() {
+            if let client = first.withLock({ $0 }) {
+                _ = try? await front.send(got.bytes, to: client)
+            }
+        }
+    }
+
+    fn close() {
+        front.close()
+        back.close()
+    }
+}
+
+/// Whether the port is let go of, which its connection's task may do a
+/// moment later.
+fn isFree(_ port: Int) async -> Bool {
+    for _ in 0..<500 {
+        if let socket = try? UdpSocket.bind(SocketAddress(.v4Any, port: port)) {
+            socket.close()
+            return true
+        }
+
+        try? await Task.sleep(for: .milliseconds(20))
+    }
+
+    return false
+}
+
+/// A migration canceled as it waits leaves the connection on the socket it
+/// had; one whose connection ends leaves none open (#3514).
+@test(arguments: ["cancel", "peer closes"], timeout: .seconds(120))
+fn aMigrationThatIsCutShortLeavesNoSocketBehind(_ how: String) async throws {
+    let identity = QuicTestIdentity()
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: identity.serverOptions())
+    let ends = Channel<Int>()
+    // Told as an answer is acknowledged, which it could not be on a way that
+    // carries nothing.
+    let answered = Channel<Int>()
+    let server = Task.spawn {
+        let connection = try! await listener.accept()
+        for i in 0..<(how == "cancel" ? 2 : 1) {
+            let stream = try! await connection.acceptStream()
+            let bytes = try! await stream.readAll()
+            try! await stream.write(bytes)
+            stream.finishWriting()
+            try! await stream.flush()
+            answered.trySend(i)
+        }
+
+        _ = await ends.receive()
+        await connection.close(errorCode: 7)
+    }
+
+    let way = OneWay(to: listener.localAddress)
+    let up = Task.spawn { await way.carryUp() }
+    let down = Task.spawn { await way.carryDown() }
+    let canMove = CanMove()
+    var options = identity.clientOptions()
+    options.connection.qlog = canMove
+    let connection = try await QuicConnection.connect(to: way.front.localAddress, host: "localhost", options: options)
+    let first = try await connection.openStream(bidirectional: true)
+    try await first.write([1])
+    first.finishWriting()
+    expect(try await first.readAll() == [1])
+    _ = await canMove.ready.receive()
+    _ = await answered.receive()
+    let before = connection.localAddress
+    let moving = Task.spawn { (try? await connection.migrate()) == true }
+    let new = require(await way.other.receive())
+    if how == "cancel" {
+        moving.cancel()
+    } else {
+        ends.close()
+    }
+
+    expect(!(await moving.value))
+    expect(await isFree(new.port), "the new socket is open")
+    if how == "cancel" {
+        expect(connection.localAddress == before)
+        let second = try await connection.openStream(bidirectional: true)
+        try await second.write(pattern(30_000))
+        second.finishWriting()
+        expect(try await second.readAll() == pattern(30_000))
+        await connection.close(errorCode: 0)
+        ends.close()
+    }
+
+    await server.value
+    expect(await isFree(before.port), "the old socket is open")
+    way.close()
+    await up.value
+    await down.value
+    listener.close()
+}

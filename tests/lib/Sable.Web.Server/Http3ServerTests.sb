@@ -1686,3 +1686,97 @@ fn anExpectationNotKnownIsA417(_ version: HttpVersion) async throws {
     connections.closeConnections()
     await running.stop()
 }
+
+/// A test's clock that, once armed, has the next one who asks for the time
+/// wait for the test before it is told.
+@immutable
+final class HeldClock: Clock {
+    let clock: TestClock<Instant> = TestClock()
+    let isArmed: Atomic<Bool> = Atomic(false)
+    let held: Gate = Gate()
+    let release: ManualResetEvent = ManualResetEvent()
+
+    fn now() -> Instant {
+        let at = clock.now()
+        if isArmed.exchange(false) {
+            held.arrive()
+            release.wait()
+        }
+
+        return at
+    }
+
+    fn sleep(until deadline: Instant) async throws(CancellationError) {
+        try await clock.sleep(until: deadline)
+    }
+}
+
+// A request that comes as the last one ends has no keep-alive's time to run
+// out while it is answered (#3828): it comes here between the last one's end
+// and the time being set.
+@test(arguments: [HttpVersion.Http2, .Http3], timeout: .seconds(60))
+fn aRequestThatComesAsTheLastEndsIsNotCutOff(_ version: HttpVersion) async throws {
+    let pki = TestPki()
+    let clock = HeldClock()
+    let (first, long) = (Gate(), Gate())
+    let options = version == .Http3 ? http3Options(pki, .http3Only) : HttpServerOptions()
+    let running = await start(options, clock: clock) { request in
+        if request.path == "/first" {
+            // Nothing of its response is written, which would ask the time.
+            await first.pass()
+            return HttpResponse(version == .Http3 ? .switchingProtocols : .noContent)
+        }
+
+        await long.pass()
+        return text("long")
+    }
+
+    if version == .Http2 {
+        let raw = await RawHttp2.connect(running.port)
+        await raw.send(raw.get(1, "/first"))
+        await first.waitedAt()
+        await raw.send(.rstStream(1, .cancel))
+        await raw.send(Http2Frame(.ping, payload: U8[](repeating: 0, count: 8)))
+        expect(await raw.next(.ping) != none)
+        clock.isArmed.store(true)
+        first.open()
+        await clock.held.waitedAt()
+        await raw.send(raw.get(3, "/long"))
+        await long.waitedAt()
+        clock.release.set()
+        for _ in 0..<20 {
+            await clock.clock.advance(by: .seconds(10))
+        }
+
+        long.open()
+        expect((await raw.response(3))?.1 == "long")
+        raw.close()
+    } else {
+        let quic = try await rawHttp3(running.port, pki)
+        let control = try await openControl(quic, Http3Settings().frame().encoded())
+        let one = try await quic.openStream(bidirectional: true)
+        try await one.write(http3Head("GET", "/first"))
+        await first.waitedAt()
+        clock.isArmed.store(true)
+        first.open()
+        await clock.held.waitedAt()
+        let two = try await quic.openStream(bidirectional: true)
+        try await two.write(http3Head("GET", "/long"))
+        two.finishWriting()
+        await long.waitedAt()
+        clock.release.set()
+        for _ in 0..<20 {
+            await clock.clock.advance(by: .seconds(10))
+        }
+
+        long.open()
+        let reader = Http3FrameReader(two)
+        _ = try? await reader.next()
+        let body = try? await reader.next()
+        expect(body?.payload == "long".utf8Bytes())
+        _ = (control.id, one.id)
+        await quic.close(errorCode: 0)
+    }
+
+    await running.stop()
+}

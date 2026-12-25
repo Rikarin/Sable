@@ -2761,6 +2761,8 @@ The multiplier, or the seed, is the one that moves the fewest keys from their
 own slots, of as many as 64 tried, so that a lookup compares one key. The
 hashes are the same in every run, which lets a table be made while compiling
 and means that its keys, though not what is looked up, must be trusted.
+One that is decoded (`Sable.Serialize`) is the exception: its keys are whoever
+sent them's, so its multipliers and seeds are made of the run's own seed.
 `FrozenDictionary(ignoringAsciiCase:)` folds ASCII's letters eight bytes at a
 time.
 A `Substring` is looked up by its own bytes. Which strategies there can be is

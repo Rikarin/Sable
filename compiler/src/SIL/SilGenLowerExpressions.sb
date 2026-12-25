@@ -171,21 +171,8 @@ extension FunctionLowering {
     fn releaseRegions(_ depth: Int) {
         while heldRegions.count > depth {
             let slot = heldRegions.removeLast()
-            let at = scopes.last.flatMap({ cleanups in
-                cleanups.lastIndex(where: { cleanup in
-                    if case .Slot(let other) = cleanup {
-                        return other === slot
-                    }
-
-                    return false
-                })
-            })
-
-            if let found = at {
-                scopes[scopes.count - 1].remove(at: found)
-                if current != none {
-                    _ = emit(DestroyAddrInst(slot))
-                }
+            if leaveScope(slot), current != none {
+                _ = emit(DestroyAddrInst(slot))
             }
         }
     }
@@ -2239,7 +2226,7 @@ extension FunctionLowering {
         if let named = place {
             if isShared(named) {
                 if passesCopy(lowerType(named.type), type, isAnyones(named)) {
-                    return copied(named)
+                    return endedAfter(copied(named), type, &borrows)
                 }
 
                 let referred = referenceTo(named)
@@ -2250,9 +2237,13 @@ extension FunctionLowering {
                 return referred
             }
 
+            copiedSlot = none
             let referred = expression(argument)
             if let place = referred, place.type is AddressType {
                 beginAccess(place, modify: false, &borrows)
+                if place === copiedSlot {
+                    return endedAfter(place, type, &borrows)
+                }
             }
 
             return referred
@@ -2267,7 +2258,7 @@ extension FunctionLowering {
             if passesCopy(address.pointee, type, refersToAnyones) {
                 let slot = newSlot(address.pointee, none)
                 store(emit(LoadInst(reference)), slot)
-                return slot
+                return endedAfter(slot, type, &borrows)
             }
 
             borrows.append(AccessMarker(reference, false))
@@ -2328,7 +2319,50 @@ extension FunctionLowering {
 
         let slot = newSlot(value.type, name)
         store(value, slot)
+        copiedSlot = slot
         return slot
+    }
+
+    /// The slot of a copy that a call of the type is given a reference to:
+    /// emptied as the call returns or throws, where nothing it gives may
+    /// refer into the copy (#2155). Kept till the function returned, it
+    /// shared the array it holds, which the next change then copied whole.
+    /// It is the scope's until then, for what is evaluated before the call
+    /// may leave.
+    fn endedAfter(_ copy: SilValue?, _ type: FunctionType, _ borrows: inout SilValue[]) -> SilValue? {
+        guard let slot = copy as? AllocStackInst, !slot.elementType.isTrivial, !FunctionLowering.keepsReferences(type) else {
+            return copy
+        }
+
+        endsWithScope(slot)
+        borrows.append(WriteBack({
+            self.leaveScope(slot)
+            _ = self.emit(DestroyAddrInst(slot))
+        }))
+
+        return slot
+    }
+
+    /// Takes a slot out of the innermost scope, where it is that one's to
+    /// end: whether it was.
+    @discardable
+    fn leaveScope(_ slot: AllocStackInst) -> Bool {
+        let at = scopes.last.flatMap({ cleanups in
+            cleanups.lastIndex(where: { cleanup in
+                if case .Slot(let other) = cleanup {
+                    return other === slot
+                }
+
+                return false
+            })
+        })
+
+        guard let found = at else {
+            return false
+        }
+
+        scopes[scopes.count - 1].remove(at: found)
+        return true
     }
 
     /// 'move x': a local's value taken out of its slot; anything else is already a value of its own.

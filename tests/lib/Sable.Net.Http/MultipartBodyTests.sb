@@ -250,3 +250,35 @@ fn aPartsFieldStaysOnOneLine() async throws {
     mixed.add(HttpBody(bytes: "x".utf8Bytes()), headers: HttpHeaders([HttpField("X\r\nA", "1\r\nB: 2")]))
     expect(try await HttpBody.multipart(mixed).text() == "--b\r\nX  A: 1  B: 2\r\n\r\nx\r\n--b--\r\n")
 }
+
+/// A pipe that holds little, and the task that writes it more than it holds.
+fn waitingWriter() -> (PipeReader, Task<()>) {
+    let pipe = Pipe(pauseWriterThreshold: 16, resumeWriterThreshold: 8)
+    let writer = pipe.writer
+    return (pipe.reader, Task.spawn { _ = try? await writer.write(U8[](repeating: 1, count: 1000)) })
+}
+
+@test(timeout: .seconds(30))
+fn aMultipartBodyClosedLetsItsPartsWritersGo() async throws {
+    var form = MultipartBody(boundary: "b")
+    let (first, writingFirst) = waitingWriter()
+    let (second, writingSecond) = waitingWriter()
+    form.add(name: "f", body: HttpBody(stream: first), fileName: "x")
+    form.add(name: "g", body: HttpBody(stream: second), fileName: "y")
+    let body = HttpBody.multipart(form)
+    // Into the first part's head: neither part is begun.
+    _ = try await body.read(upTo: 10)
+    body.close()
+    await writingFirst.value
+    await writingSecond.value
+    expect(try await body.read(upTo: 10) == [])
+}
+
+@test(timeout: .seconds(30))
+fn aBodyInsideAnotherIsClosedWithIt() async throws {
+    let (reader, writing) = waitingWriter()
+    let body = HttpBody(stream: HttpBody(stream: reader))
+    _ = try await body.read(upTo: 10)
+    body.close()
+    await writing.value
+}

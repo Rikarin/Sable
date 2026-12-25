@@ -1603,73 +1603,150 @@ public struct SilVerifier {
 
     /// The blocks reachable from the entry in reverse postorder, and each
     /// one's immediate dominator by its position in that order (the entry's
-    /// is itself, 0): what a DominatorTree is made of.
+    /// is itself, 0): what a DominatorTree is made of. And how much that
+    /// looked at, edges and steps up the walk's tree, which a test bounds.
     ///
-    /// By Cooper, Harvey and Kennedy's iteration over the blocks in reverse
-    /// postorder ("A Simple, Fast Dominance Algorithm"), which settles in a
-    /// pass or two. Iterating on a set of each block's dominators, every one
-    /// starting as every block, is quadratic in the blocks on every pass,
-    /// which a large function — and the verifier runs after every pass, on
-    /// every function — makes slow.
-    public static fn immediateDominators(_ function: SilFunction) -> (order: SilBlock[], immediate: Int[]) {
+    /// By Lengauer and Tarjan's method ("A Fast Algorithm for Finding
+    /// Dominators in a Flowgraph"), whose steps up shorten the way they went:
+    /// close to linear in the edges whatever the shape. Walking up the
+    /// dominators found so far for each edge is quadratic where many blocks
+    /// lead to one, as a 'do' with many 'try' calls has it (#2351), and a
+    /// set of each block's dominators is so everywhere; the verifier runs
+    /// after every pass, on every function.
+    public static fn immediateDominators(_ function: SilFunction) -> (order: SilBlock[], immediate: Int[], work: Int) {
         let order = SilVerifier.reversePostorder(function)
+        let n = order.count
         var index: Dictionary<SilBlock, Int> = [:]
-        for i in 0..<order.count {
+        index.reserveCapacity(n)
+        for i in 0..<n {
             index[order[i]] = i
         }
 
-        var predecessors: Int[][] = []
-        for _ in 0..<order.count {
-            predecessors.append([])
-        }
-
-        for i in 0..<order.count {
+        // What leads to each block, by position: those of block i are
+        // 'sources' from starts[i] to starts[i + 1].
+        var successors: Int[][] = []
+        successors.reserveCapacity(n)
+        var starts = Int[](repeating: 0, count: n + 1)
+        for i in 0..<n {
+            var next: Int[] = []
             for successor in order[i].successors {
-                predecessors[index[successor]!].append(i)
+                let to = index[successor]!
+                next.append(to)
+                starts[to + 1] += 1
+            }
+
+            successors.append(next)
+        }
+
+        for i in 0..<n {
+            starts[i + 1] += starts[i]
+        }
+
+        var sources = Int[](repeating: 0, count: starts[n])
+        var free = starts
+        for i in 0..<n {
+            for to in successors[i] {
+                sources[free[to]] = i
+                free[to] += 1
             }
         }
 
-        // By position in reverse postorder: the entry is 0, and a block's
-        // immediate dominator comes before it. -1 is not yet known.
-        var immediate = Int[](repeating: -1, count: order.count)
-        immediate[0] = 0
-        var changed = true
-        while changed {
-            changed = false
-            for i in 1..<order.count {
-                var found = -1
-                for predecessor in predecessors[i] {
-                    if immediate[predecessor] < 0 {
-                        continue
-                    }
+        // A depth-first walk: the blocks as it meets them, each one's number
+        // there, and by number the one it was met from.
+        var met = [0]
+        var number = Int[](repeating: -1, count: n)
+        number[0] = 0
+        var parent = [0]
+        var taken = Int[](repeating: 0, count: n)
+        var path = [0]
+        while let top = path.last {
+            if taken[top] == successors[top].count {
+                path.removeLast()
+                continue
+            }
 
-                    found = found < 0 ? predecessor : SilVerifier.intersect(immediate, predecessor, found)
+            let to = successors[top][taken[top]]
+            taken[top] += 1
+            if number[to] < 0 {
+                number[to] = met.count
+                met.append(to)
+                parent.append(number[top])
+                path.append(to)
+            }
+        }
+
+        // From here on by those numbers. A block's semidominator, itself at
+        // first; the way up from it among those already gone over, -1 where
+        // it ends, and the one of least semidominator on what was gone of it.
+        var semi = (0..<n).toArray()
+        var above = Int[](repeating: -1, count: n)
+        var least = (0..<n).toArray()
+        var work = 0
+        fn evaluate(_ block: Int) -> Int {
+            if above[block] < 0 {
+                return block
+            }
+
+            var steps: Int[] = []
+            var at = block
+            while above[above[at]] >= 0 {
+                steps.append(at)
+                at = above[at]
+            }
+
+            work += steps.count + 1
+            while let below = steps.popLast() {
+                let over = above[below]
+                if semi[least[over]] < semi[least[below]] {
+                    least[below] = least[over]
                 }
 
-                if found != immediate[i] {
-                    immediate[i] = found
-                    changed = true
+                above[below] = above[over]
+            }
+
+            return least[block]
+        }
+
+        // The blocks each one is the semidominator of, a list through 'after'.
+        var first = Int[](repeating: -1, count: n)
+        var after = Int[](repeating: -1, count: n)
+        var dominator = Int[](repeating: 0, count: n)
+        var i = n - 1
+        while i > 0 {
+            let block = met[i]
+            for k in starts[block]..<starts[block + 1] {
+                work += 1
+                let through = evaluate(number[sources[k]])
+                if semi[through] < semi[i] {
+                    semi[i] = semi[through]
                 }
             }
-        }
 
-        return (order: order, immediate: immediate)
-    }
-
-    static fn intersect(_ immediate: Int[], _ from: Int, _ to: Int) -> Int {
-        var a = from
-        var b = to
-        while a != b {
-            while a > b {
-                a = immediate[a]
+            after[i] = first[semi[i]]
+            first[semi[i]] = i
+            let from = parent[i]
+            above[i] = from
+            var held = first[from]
+            first[from] = -1
+            while held >= 0 {
+                let through = evaluate(held)
+                dominator[held] = semi[through] < semi[held] ? through : from
+                held = after[held]
             }
 
-            while b > a {
-                b = immediate[b]
-            }
+            i -= 1
         }
 
-        return a
+        var immediate = Int[](repeating: 0, count: n)
+        for i in 1..<n {
+            if dominator[i] != semi[i] {
+                dominator[i] = dominator[dominator[i]]
+            }
+
+            immediate[met[i]] = met[dominator[i]]
+        }
+
+        return (order: order, immediate: immediate, work: work)
     }
 
     // =======================================================================

@@ -6,6 +6,32 @@ import Sable.Net.Http
 import Sable.Time
 import Sable.Web.Server
 
+/// What a middleware makes the answers after it depend on, for an output
+/// cache on either side of it: the value it found, and the query's item it
+/// looks for it in, if it does.
+struct OutputVariation: Sendable {
+    let value: String
+    let query: String?
+
+    static var itemKey: String => "Sable.Web.OutputVariations"
+}
+
+extension RequestContext {
+    /// What middleware said so far with `variesOutput`.
+    var outputVariations: OutputVariation[] => item(OutputVariation.itemKey, as: OutputVariation[].self) ?? []
+
+    /// The answers of what follows depend on the value, which a middleware
+    /// found in the request: an output cache after it keeps those of each
+    /// value apart. One before it goes by the response's `Vary`, and by the
+    /// query's item of the name, if the value is looked for in one: it
+    /// keeps nothing where its policy does not vary by it.
+    package fn variesOutput(by value: String, query: String? = none) {
+        var all = outputVariations
+        all.append(OutputVariation { value: value, query: query })
+        setItem(OutputVariation.itemKey, all)
+    }
+}
+
 /// How long an endpoint's responses are kept, and what makes two requests
 /// get different ones: ASP.NET Core's output-cache policy.
 ///
@@ -42,9 +68,35 @@ struct CachedResponse: Sendable {
     var body: U8[]
     var contentType: String?
 
+    /// When it was kept, by the middleware's clock.
+    var at: Duration
+
     /// What the index knows it by, and its tags.
     var id: Int = 0
     var tags: String[] = []
+
+    /// The response to a request it is kept for: 304 where the request says
+    /// that the client has it (RFC 9110 §13.1), with the fields of its 200
+    /// but those of a body.
+    fn response(to request: HttpServerRequest, now: Duration) -> HttpResponse {
+        var all = headers
+        // How old it was as it was kept, if that was said, is part of it
+        // (RFC 9111 §5.1).
+        let before = headers["Age"].flatMap { try? Int.parse($0) } ?? 0
+        all.set("Age", "\((now - at).totalSeconds + before)")
+        all.add("X-Cache", "HIT")
+        if FileResponder.isUnchanged(request, etag: headers["ETag"], lastModified: FileResponder.date(headers["Last-Modified"])) {
+            for name in ["Content-Type", "Content-Length", "Content-Encoding", "Content-Language", "Content-Range"] {
+                all.remove(name)
+            }
+
+            return HttpResponse(.notModified, headers: all)
+        }
+
+        // To a HEAD too: the server sends it no body, and says how long the
+        // one of the GET is.
+        return HttpResponse(status, headers: all, body: HttpBody(bytes: body, contentType: contentType))
+    }
 
     /// The bytes it takes under the key: its body's, its header fields' and
     /// the key's.
@@ -166,7 +218,10 @@ final class KeptIndex {
 /// `context.responseHeaders`, nor one whose `Vary` names a field the policy
 /// does not vary by (`varyByHeader`), and nothing kept unless the endpoint
 /// (or `basePolicy`) asks. What a middleware outside this one put in
-/// `context.responseHeaders` is its own request's, and is not kept. Kept
+/// `context.responseHeaders` is its own request's, and is not kept. A kept
+/// response says its `Age`, and is answered 304 where the request's
+/// `If-None-Match` or `If-Modified-Since` is met by its `ETag` or
+/// `Last-Modified`. Kept
 /// responses hold their bodies whole, up to `maximumBodyLength`, and take
 /// no more than `maximumSize` together: anyone can ask for a page by as many
 /// queries as they like.
@@ -202,6 +257,7 @@ public final class OutputCacheMiddleware: Middleware {
     public let maximumSize: Int
     let entries: MemoryCache<String, CachedResponse>
     let index: KeptIndex
+    let clock: WebClock
 
     /// The middleware of the policies, which keeps no more responses than
     /// the capacity, and as many bytes as it is told, by the clock's time.
@@ -213,6 +269,7 @@ public final class OutputCacheMiddleware: Middleware {
         self.basePolicy = basePolicy
         self.maximumBodyLength = maximumBodyLength
         self.maximumSize = maximumSize
+        self.clock = WebClock(clock)
         let index = KeptIndex(maximumSize: maximumSize)
         self.index = index
         entries = MemoryCache(capacity: capacity, clock: clock, name: "output-cache", onEvicted: { _, kept, _ in
@@ -283,7 +340,8 @@ public final class OutputCacheMiddleware: Middleware {
     /// The key of the request under the policy: its scheme, host, path, and
     /// what the policy varies by, each part with its length before it, so
     /// that no two requests that differ in them share a key.
-    static fn key(_ request: HttpServerRequest, _ policy: OutputCachePolicy) -> String {
+    static fn key(_ context: RequestContext, _ policy: OutputCachePolicy) -> String {
+        let request = context.request
         var key = ""
         let add = { (part: String) in key += "\(part.utf8Count):\(part)" }
         add(request.scheme)
@@ -310,6 +368,13 @@ public final class OutputCacheMiddleware: Middleware {
             }
         }
 
+        // What a middleware outside this one found, which the answers of
+        // those inside depend on.
+        for variation in context.outputVariations {
+            key += "v"
+            add(variation.value)
+        }
+
         return key
     }
 
@@ -333,10 +398,13 @@ public final class OutputCacheMiddleware: Middleware {
     }
 
     /// Whether the policy varies by every field the response's `Vary` names.
+    /// A `Cookie` and an `Authorization` need not be said: a request that has
+    /// one is not answered from here.
     static fn covers(_ policy: OutputCachePolicy, _ headers: HttpHeaders) -> Bool {
         for value in headers.values(for: "Vary") {
             for name in HttpHeaders.listElements(value) {
-                if !(policy.varyByHeader.contains { HttpHeaders.sameName($0, name) }) {
+                if !HttpHeaders.sameName(name, "Cookie") && !HttpHeaders.sameName(name, "Authorization")
+                    && !(policy.varyByHeader.contains { HttpHeaders.sameName($0, name) }) {
                     return false
                 }
             }
@@ -351,12 +419,10 @@ public final class OutputCacheMiddleware: Middleware {
         }
 
         let request = context.request
-        let key = OutputCacheMiddleware.key(request, policy)
+        let key = OutputCacheMiddleware.key(context, policy)
+        let known = context.outputVariations.count
         if let kept = entries.get(key) {
-            var headers = kept.headers
-            headers.add("X-Cache", "HIT")
-            let bytes = request.method == .head ? [] : kept.body
-            return HttpResponse(kept.status, headers: headers, body: HttpBody(bytes: bytes, contentType: kept.contentType))
+            return kept.response(to: request, now: clock.now())
         }
 
         // What a middleware outside this one gave the response, which it
@@ -381,6 +447,14 @@ public final class OutputCacheMiddleware: Middleware {
             return response
         }
 
+        // The policy does not tell apart what a middleware inside this one
+        // read of the query.
+        for variation in context.outputVariations[known...] {
+            if let name = variation.query, !policy.varyByQuery.contains("*") && !policy.varyByQuery.contains(name) {
+                return response
+            }
+        }
+
         guard let length = response.body.length else {
             return response
         }
@@ -390,7 +464,7 @@ public final class OutputCacheMiddleware: Middleware {
         }
 
         let bytes = try await response.body.bytes(limit: maximumBodyLength)
-        var kept = CachedResponse(status: response.status, headers: headers, body: bytes, contentType: response.body.contentType)
+        var kept = CachedResponse(status: response.status, headers: headers, body: bytes, contentType: response.body.contentType, at: clock.now())
         let size = kept.size(under: key)
         if size <= maximumSize {
             // Known before it is kept, so that it cannot leave the cache

@@ -1300,7 +1300,8 @@ Outside `@flags` no two cases share a value (S3142).
 
 - `Status.Closed as U8` is the integer a case is; `9 as Status` is the case
   an integer is, and traps when no case is it; `n as? Status` is that case,
-  or `none` when no case is it. Of a `@flags` enum, `n as? Permissions` is
+  or `none` when no case is it. A cast to or from a type parameter makes no
+  case of an integer: it asks whether the value is one. Of a `@flags` enum, `n as? Permissions` is
   the set, or `none` when a bit of `n` is no case's.
 - `"\(direction)"` is the case's name, `East`.
 - A `@flags` enum's value is any set of its cases: `[.Read, .Write]` is the
@@ -1480,7 +1481,8 @@ print(Dot().title())
 ```
 
 A member that is not seen is as good as not declared: it hides no other of its
-name, and no overload is chosen with it. So two files may mean two members by
+name, a type's own `internal` one neither what its protocol's extension gives
+nor its base class's, and no overload is chosen with it. So two files may mean two members by
 one name, each the one it sees.
 
 Two modules may each give a type a member of one name, parameters and labels,
@@ -2453,7 +2455,7 @@ one; the opening argument is evaluated before the others. For each protocol
 `T` must conform to, the conformance registry is asked for the type's
 witness table: a type that does not conform is a **trap**, naming the type
 and the protocol (`'Zoo.Rock' does not conform to 'Zoo.Zero'`), as `as!`
-is. Test it first with `isSubtype(of:)` to choose another way:
+is; so is one that is not `Sendable` or `PlainData` where `T` is to be. Test it first with `isSubtype(of:)` to choose another way:
 
 ```sable
 if t.isSubtype(of: (any Zero).self) {

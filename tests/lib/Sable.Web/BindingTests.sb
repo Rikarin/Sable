@@ -6,6 +6,8 @@ module BindingTests
 //     tools/stdlib-coverage.sh Sable.Web
 
 import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.Diagnostics
 import Sable.Net
 import Sable.Net.Http
 import Sable.Serialize
@@ -29,7 +31,7 @@ fn theContextsAccessorsSayWhatIsMissingOrWrong() async {
     expectThrows(BindingError.Invalid("query item 'bad'", "x")) { _ = try given.query("bad", as: Int.self) }
     expect(given.queryItems.count == 2 && given.queryItems.count == 2)
     expect(given.header("x-h") == "h" && given.cookie("b") == none && given.cookie("c") == none)
-    expectThrows(BindingError.Missing("services")) { _ = try given.service(String.self) }
+    expectThrows(BindingError.NoService("the application has no services")) { _ = try given.service(String.self) }
     expect(given.item("x", as: Int.self) == none)
     given.setItem("x", "text")
     expect(given.item("x", as: Int.self) == none)
@@ -75,7 +77,7 @@ fn extractorsReadTheirParts() async throws {
     let empty = context("/")
     await expectThrows(BindingError.Missing("route value")) { _ = try await RouteValue<Int>.extract(from: empty) }
     await expectThrows(BindingError.Missing("second route value")) { _ = try await RouteValues<Int, Int>.extract(from: empty) }
-    await expectThrows(BindingError.Missing("services")) { _ = try await Service<String>.extract(from: empty) }
+    await expectThrows(BindingError.NoService("the application has no services")) { _ = try await Service<String>.extract(from: empty) }
     expect(RouteValue(3).value == 3 && Query([QueryItem("q", "1")])["q"] == "1")
 }
 
@@ -213,4 +215,114 @@ fn anyParameterWithRulesIsChecked() async throws {
     let bad = await app.handle(HttpServerRequest(.get, "/items?size=500"))
     expect(bad.status == .badRequest)
     expect(try await bad.body.json(ProblemDetails.self).errors["size"] != none)
+}
+
+/// A service nothing provides, one that is made, one whose maker throws, and
+/// one that needs the first.
+final class Absent { }
+
+final class Present { }
+
+final class Broken { }
+
+final class Needy { }
+
+@controller("resolved")
+final class ResolvedController {
+    init(maybe: Absent?) {
+        _ = maybe
+    }
+
+    @get("absent")
+    fn absent(@service store: Absent) -> String {
+        return "\(type(of: store).name)"
+    }
+
+    @get("broken")
+    fn broken(@service store: Broken) -> String {
+        return "\(type(of: store).name)"
+    }
+
+    @get("absent-or-none")
+    fn absentOrNone(@service store: Absent?) -> String {
+        return "\(store == none)"
+    }
+
+    @get("present-or-none")
+    fn presentOrNone(@service store: Present?) -> String {
+        return "\(store == none)"
+    }
+
+    @get("broken-or-none")
+    fn brokenOrNone(@service store: Broken?) -> String {
+        return "\(store == none)"
+    }
+
+    @get("needy-or-none")
+    fn needyOrNone(@service store: Needy?) -> String {
+        return "\(store == none)"
+    }
+}
+
+/// One that cannot be made at all, for want of what it is made of.
+@controller("unmade")
+final class UnmadeController {
+    init(maybe: Broken?) {
+        _ = maybe
+    }
+
+    @get
+    fn get() -> String {
+        return "made"
+    }
+}
+
+@test
+fn aServiceThatCannotBeResolvedIsTheServersFault() async throws {
+    let sink = InMemoryLogSink()
+    var services = ServiceCollection()
+    services.addSingleton(LoggerFactory.self, value: LoggerFactory(sinks: [sink]))
+    services.addScoped(Present.self) { _ in Present() }
+    services.addScoped(Broken.self) { _ in
+        throw ParseError.Empty
+    }
+
+    services.addScoped(Needy.self) { scope in
+        _ = try scope.resolve(Absent.self)
+        return Needy()
+    }
+
+    let app = WebApplication(services: try services.build())
+    app.get("/minimal/absent") { (_: Service<Absent>) in "true" }
+    app.get("/minimal/broken") { (_: Service<Broken>) in "true" }
+    app.get("/minimal/absent-or-none") { (store: Service<Absent>?) in "\(store == none)" }
+    app.get("/minimal/present-or-none") { (store: Service<Present>?) in "\(store == none)" }
+    app.get("/minimal/broken-or-none") { (store: Service<Broken>?) in "\(store == none)" }
+    app.get("/minimal/needy-or-none") { (store: Service<Needy>?) in "\(store == none)" }
+    try app.mapActions(ResolvedController.actions())
+    try app.mapActions(UnmadeController.actions())
+    var paths = ["/unmade"]
+    for base in ["/minimal", "/resolved"] {
+        for (path, text) in [("absent-or-none", "true"), ("present-or-none", "false")] {
+            let response = await app.handle(HttpServerRequest(.get, "\(base)/\(path)"))
+            expect(response.status == .ok && (try await response.body.text()).contains(text), "\(base)/\(path)")
+        }
+
+        for path in ["absent", "broken", "broken-or-none", "needy-or-none"] {
+            paths.append("\(base)/\(path)")
+        }
+    }
+
+    expect(sink.records.isEmpty)
+    for (i, path) in paths.enumerated() {
+        let response = await app.handle(HttpServerRequest(.get, path))
+        let text = try await response.body.text()
+        expect(response.status == .internalServerError, path)
+        expect(text == "{\"title\":\"Internal Server Error\",\"status\":500}", text)
+        // The operator is told which.
+        require(sink.records.count == i + 1, path)
+        expect(sink.records[i].level == .Error && sink.records[i].field("error")!.contains(path.contains("absent") || path.contains("needy") ? "Absent" : "Broken"), path)
+    }
+
+    expect(BindingError.NoService("nothing").status == .internalServerError && BindingError.ServiceFailed("why").description() == "why")
 }

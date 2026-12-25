@@ -1004,6 +1004,17 @@ void sable_opened_copyable(const SableTypeMetadata *type) {
     }
 }
 
+// Code that asks its type to be Sendable or PlainData, the flag that says it:
+// neither has a table a call could ask the registry for.
+void sable_opened_meets(const SableTypeMetadata *type, int64_t flag) {
+    if ((type->flags & flag) == 0) {
+        char message[512];
+        snprintf(message, sizeof message, "'%s' does not conform to 'Sable.Core.%s'", type_name_of(type) == NULL ? "?" : type_name_of(type),
+                 flag == SABLE_TYPE_PLAIN ? "PlainData" : "Sendable");
+        trap_here(message);
+    }
+}
+
 // Where such a call's result of the opened type is written: a buffer the
 // metadata sizes, all zeros, let go by sable_opaque_box or, when the call
 // throws, sable_opaque_free.
@@ -1929,6 +1940,10 @@ static void lay_out_enum(SableAggregateInstance *made) {
     if (size == 0) {
         unit = 1;
     }
+
+    // The area is aligned to 16 at most, whatever a payload is (a
+    // SIMD<F32, 8>'s 32), as the compiler lays it out (TypeLayout.area).
+    unit = unit > 16 ? 16 : unit;
 
     int64_t count = (size + unit - 1) / unit;
     made->payload_offset = round_up(made->tag_bytes, unit);

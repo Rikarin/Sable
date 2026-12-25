@@ -123,13 +123,17 @@ public final class TestServer: HttpHandler {
         }
 
         let request = TestServer.over(url, HttpServerRequest(head.method, head.target, headers: head.headers, body: .empty, version: head.version))
-        let response = await app.handle(request)
+        var response = await app.handle(request)
+        let upgrader = request.takeUpgradeHandler()
         if response.status == .switchingProtocols {
-            if let takeOver = request.upgradeHandler {
-                await takeOver(UpgradedConnection(head, reader, writer, { }))
+            if let takeOver = upgrader {
+                await takeOver(UpgradedConnection(head, reader, writer, headers: response.headers, { }))
                 await writer.complete()
                 return
             }
+
+            // As the server answers an upgrade of nothing.
+            response = HttpResponse(.internalServerError)
         }
 
         var headers = response.headers
@@ -236,18 +240,29 @@ public final class TestApplication {
 
     /// The application's host run, and its server serving a port of
     /// loopback (an application built by `build`; nothing for one of no
-    /// host): the base of its URLs, once it listens.
+    /// host): the base of its URLs, once it listens. Throws why the
+    /// application did not start, two routes alike or a port in use.
     public fn listen() async throws -> String {
         guard let host = app.host else {
             throw HttpError.InvalidRequest("the application has no host to run")
         }
 
+        // Whichever comes first: that it has started, or its end.
+        let started = Promise<Bool, any Error>()
+        _ = host.lifetime.started.register { started.succeed(true) }
         let app = self.app
         unsafe {
-            _ = Task.detached { try? await app.run() }
+            _ = Task.detached {
+                do {
+                    try await app.run()
+                    started.fail(HttpError.InvalidRequest("the application stopped before it had started"))
+                } catch {
+                    started.fail(error)
+                }
+            }
         }
 
-        _ = await host.lifetime.started.cancellationRequested()
+        _ = try await started.value()
         return "http://127.0.0.1:\(app.ports[0])"
     }
 

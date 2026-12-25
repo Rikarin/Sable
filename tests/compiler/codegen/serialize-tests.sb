@@ -653,3 +653,233 @@ struct Twice {
 }
 
 fn main() {}
+//=== what-is-no-optional-is-never-none
+//@ run: check
+module M
+import Sable.Serialize
+
+@derive(Serializable)
+struct S {
+    @serialize(skipNone)
+    var a: Int
+
+    @serialize(skipNone, defaulted)
+    var b: Int? = 3
+
+    @serialize(skipNone)
+    var c: Int?
+}
+
+@main
+fn main() { }
+//=== skip-none-is-for-a-struct
+//@ run: check
+module M
+import Sable.Serialize
+
+@derive(Serializable)
+@serialize(skipNone)
+union U {
+    A(x: Int?)
+}
+
+@derive(Serializable)
+@serialize(sorted)
+struct S {
+    var a: Int?
+}
+
+@main
+fn main() { }
+//=== an-optional-that-is-none-is-left-out-agree
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module M
+import Sable.Serialize
+import Sable.Serialize.Json
+
+@derive(Serializable)
+@serialize(skipNone)
+struct Tree<T: Serializable> {
+    var name: String
+    var value: T? = none
+    var note: String? = none
+
+    @serialize(rename: "of")
+    var parts: Tree<T>[]? = none
+}
+
+@derive(Serializable)
+struct Mixed {
+    @serialize(skipNone)
+    var a: String?
+    var b: String?
+}
+
+fn main() {
+    let tree = Tree<Int> { name: "a", value: 1, parts: [Tree<Int> { name: "b" }, Tree<Int> { name: "c", note: "d" }] }
+    let text = try! Json.encode(tree)
+    print(text)
+    print(try! Json.encode(try! Json.decode(Tree<Int>.self, from: text)))
+    print(try! Json.encode(Mixed { a: none, b: none }))
+    print(try! Json.encode(Mixed { a: "x", b: "y" }))
+}
+//=== a-key-is-what-its-literal-means
+//@ agree: interpret
+// #2730: its escapes are read, and a raw or multi-line one is a literal too.
+module P
+import Sable.Serialize
+import Sable.Serialize.Json
+
+@derive(Serializable, Equatable)
+struct Escaped {
+    @serialize(rename: "a\"b") var quote: Int
+    @serialize(rename: "a\\b") var slash: Int
+    @serialize(rename: "t\tb\u{e9}") var accent: Int
+    @serialize(rename: #"r\n"#) var raw: Int
+}
+
+@derive(Serializable, Equatable)
+@serialize(tag: "a\\b", content: "\u{63}")
+union Tagged {
+    @serialize(rename: "\u{31}") One(Int)
+}
+
+fn main() {
+    do {
+        let value = Escaped { quote: 1, slash: 2, accent: 3, raw: 4 }
+        let text = try Json.encode(value)
+        print(text)
+        print(try Json.decode(Escaped.self, from: text) == value)
+        let tagged = try Json.encode(Tagged.One(5))
+        print(tagged)
+        print(try Json.decode(Tagged.self, from: tagged) == .One(5))
+    } catch { print("! \(error)") }
+}
+//=== a-key-with-something-interpolated-is-refused
+//@ run: check
+module P
+import Sable.Serialize
+
+@derive(Serializable)
+struct Numbered {
+    @serialize(rename: "\(1)") var a: Int  //! S3071 'rename' is a key, written as a string literal, with nothing interpolated
+    @serialize(rename: 'x') var b: Int     //! S3071 'rename' is a key, written as a string literal
+}
+
+@derive(Serializable)
+@serialize(tag: "t\(1)")  //! S3071 'tag' is a key, written as a string literal, with nothing interpolated
+union Tagged { One(a: Int) }
+
+fn main() {}
+//=== a-key-written-twice-is-an-error-at-the-second
+//@ run: check
+// #2630: what is written under one key twice is not read back.
+module P
+import Sable.Collections
+import Sable.Serialize
+
+@derive(Serializable)
+struct Renamed {
+    @serialize(rename: "id") var user: Int
+    @serialize(rename: "id") var group: Int  //! S3071 'group' is written as "id", and so is 'user'
+}
+
+@derive(Serializable)
+@serialize(renameAll: .SnakeCase)
+struct Policy {
+    var fooBar: Int
+    var foo_bar: Int  //! S3071 'foo_bar' is written as "foo_bar", and so is 'fooBar'
+}
+
+@derive(Serializable)
+struct Skipped {
+    var id: Int
+    @serialize(skip) var other: Int = 0
+    @serialize(rename: "other") var third: Int
+}
+
+@derive(Serializable)
+union Case {
+    @serialize(rename: "x") One(Int)
+    @serialize(rename: "x") Two(Int)  //! S3071 'Two' is written as "x", and so is 'One'
+}
+
+@derive(Serializable)
+enum Plain {
+    @serialize(rename: "x") One
+    @serialize(rename: "x") Two  //! S3071 'Two' is written as "x", and so is 'One'
+}
+
+@derive(Serializable)
+@flags enum Bits {
+    @serialize(rename: "x") One
+    @serialize(rename: "x") Two
+}
+
+@derive(Serializable)
+@serialize(tag: "t", content: "t")  //! S3071 'tag:' and 'content:' are both "t"
+union Beside {
+    One(Int)
+}
+
+@derive(Serializable)
+@serialize(tag: "type")
+union Internal {
+    File(type: String, size: Int)  //! S3071 'File' has a 'type', which is written beside the tag
+}
+
+@derive(Serializable)
+@serialize(tag: "type", content: "c")
+union Adjacent {
+    File(type: String, c: Int)
+}
+
+@derive(Serializable)
+@serialize(tag: "kind")
+union Event {
+    Go(a: Int)
+    Stop
+}
+
+@derive(Serializable)
+struct WithEvent {
+    var kind: Int
+    @serialize(flatten) var event: Event  //! S3071 has the key "kind" twice
+}
+
+@derive(Serializable)
+struct WithContent {
+    @serialize(flatten) var file: Adjacent  //! S3071 has the key "c" twice
+    var c: Int
+}
+
+fn main() {}
+//=== a-map-beside-a-flattened-union-has-not-its-tag
+//@ agree: interpret
+// #2630: as it has none of the struct's own keys.
+module P
+import Sable.Collections
+import Sable.Serialize
+import Sable.Serialize.Json
+
+@derive(Serializable, Debug)
+@serialize(tag: "kind", content: "value")
+union Event {
+    Go(Int)
+    Stop
+}
+
+@derive(Serializable, Debug)
+struct Outer {
+    @serialize(flatten) var event: Event
+    @serialize(flatten) var rest: Dictionary<String, Int>
+}
+
+fn main() {
+    do {
+        let text = try Json.encode(Outer { event: .Go(3), rest: ["n": 1] })
+        print(text)
+        print(try Json.encode(try Json.decode(Outer.self, from: text)))
+    } catch { print("! \(error)") }
+}

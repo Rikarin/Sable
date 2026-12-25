@@ -1,0 +1,98 @@
+module Sable.Web
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.Net.Http
+import Sable.Web.Server
+
+/// The scope of a request's services, held by what is still to come of its
+/// response: a body that is read as it is sent, what takes the connection
+/// over. It is disposed as that ends, or as it is let go of without having
+/// begun.
+final class RequestScope {
+    let scope: ServiceScope
+    var isOver = false
+
+    init(_ scope: ServiceScope) {
+        self.scope = scope
+    }
+
+    deinit {
+        end()
+    }
+
+    /// The scope disposed, unless it was.
+    fn end() {
+        if !isOver {
+            isOver = true
+            scope.disposeSoon()
+        }
+    }
+
+    /// The same, waiting for each AsyncDisposable the scope made.
+    async fn endAsync() {
+        if !isOver {
+            isOver = true
+            await scope.disposeAsync()
+        }
+    }
+
+    /// The scope left to what the server does with the response after this,
+    /// and the handler of a WebSocket over HTTP/2 or HTTP/3 run: false where
+    /// nothing is to come, and the scope is to be disposed now.
+    static fn handOn(_ scope: ServiceScope?, _ response: HttpResponse, _ context: RequestContext) -> Bool {
+        let request = context.request
+        if request.method == .connect {
+            if let accepted = context.item(AcceptedWebSocket.itemKey, as: AcceptedWebSocket.self) {
+                context.items[AcceptedWebSocket.itemKey] = none
+                // One a middleware answered otherwise after all has nobody.
+                if response.status != .ok {
+                    return false
+                }
+
+                // The context is the handler's from here on.
+                unsafe {
+                    _ = Task.detached {
+                        await accepted.run()
+                        await scope?.disposeAsync()
+                    }
+                }
+
+                return true
+            }
+        }
+
+        guard let services = scope else {
+            return true
+        }
+
+        if response.status == .switchingProtocols {
+            // Only a connection of HTTP/1.1 is taken over.
+            guard request.version == .Http11, let takeOver = request.upgradeHandler else {
+                return false
+            }
+
+            let held = RequestScope(services)
+            // The server calls it, once, as it would have the handler's own.
+            unsafe {
+                _ = request.upgrade { connection in
+                    await takeOver(connection)
+                    await held.endAsync()
+                }
+            }
+
+            return true
+        }
+
+        if response.body.isInMemory {
+            return false
+        }
+
+        let held = RequestScope(services)
+        unsafe {
+            response.body.whenOver { held.end() }
+        }
+
+        return true
+    }
+}

@@ -42,14 +42,14 @@ public union EndpointAddress: Formattable, Sendable {
 /// ```
 @immutable
 public final class ServerCertificates {
-    let options: Mutex<TlsServerOptions>
+    let state: Mutex<CertificatesState>
 
     public init(_ options: TlsServerOptions) {
-        self.options = Mutex(options)
+        state = Mutex(CertificatesState { options: options })
     }
 
     /// The options a connection made now is answered with.
-    public var current: TlsServerOptions => options.withLock { $0 }
+    public var current: TlsServerOptions => state.withLock { $0.options }
 
     /// The options swapped for these, for connections made from now on.
     /// Throws, and keeps those it has, where they can answer no client: a
@@ -57,8 +57,41 @@ public final class ServerCertificates {
     /// (`TlsServerOptions.validate`).
     public fn reload(_ options: TlsServerOptions) throws(TlsError) {
         try options.validate()
-        self.options.withLock { $0 = options }
+        state.withLock { all in
+            all.options = options
+            for listener in all.listeners {
+                listener.replace(ServerCertificates.http3(options))
+            }
+        }
     }
+
+    /// The listener told of each reload from now on, as TCP's connections
+    /// ask for the options of now: until `forget`.
+    fn keep(_ listener: QuicListener) {
+        state.withLock { all in
+            all.listeners.append(listener)
+            // Reloaded since the listener was bound.
+            listener.replace(ServerCertificates.http3(all.options))
+        }
+    }
+
+    /// The listener is closed.
+    fn forget(_ listener: QuicListener) {
+        state.withLock { $0.listeners.removeAll(where: { $0 === listener }) }
+    }
+
+    /// The options as HTTP/3's connections have them, by its ALPN.
+    static fn http3(_ options: TlsServerOptions) -> TlsServerOptions {
+        var tls = options
+        tls.applicationProtocols = ["h3"]
+        return tls
+    }
+}
+
+/// The options of now, and the listeners of HTTP/3 that are told of others.
+struct CertificatesState {
+    var options: TlsServerOptions
+    var listeners: QuicListener[] = []
 }
 
 /// An address a server listens on, the versions of HTTP it speaks there,
@@ -104,6 +137,11 @@ public struct ServerEndpoint: Sendable {
         self.protocols = protocols
     }
 
+    /// A Unix socket at the path. A file of a socket that no program listens
+    /// by any more, as one that crashed leaves, is replaced; a program that
+    /// still does has the path, and the server does not start: AddressInUse.
+    /// To tell, a connection to it is made and closed. The server removes the
+    /// file as it stops.
     public init(unixPath: String, protocols: HttpProtocols = .http1AndHttp2) {
         self.address = .Unix(unixPath)
         self.protocols = protocols

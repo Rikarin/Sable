@@ -22,9 +22,13 @@ import Sable.Text
 public struct ProtoJsonOut {
     var writer: JsonWriter = JsonWriter()
     public let options: ProtoJsonOptions
+    var types: ProtoJsonTypes
 
-    public init(options: ProtoJsonOptions = ProtoJsonOptions()) {
+    /// An Any's type is looked up in the registry, and in that of the
+    /// message whose `jsonString` it is.
+    public init(options: ProtoJsonOptions = ProtoJsonOptions(), registry: ProtoRegistry? = none) {
         self.options = options
+        types = ProtoJsonTypes(registry)
     }
 
     /// What has been written.
@@ -153,8 +157,12 @@ public struct ProtoJsonIn {
 
     /// A token read and not taken yet.
     var peeked: JsonToken? = none
+    var types: ProtoJsonTypes
 
-    public init(_ text: String, options: ProtoJsonOptions = ProtoJsonOptions()) {
+    /// An Any's type is looked up in the registry, and in that of the
+    /// message whose `parse(json:)` it is.
+    public init(_ text: String, options: ProtoJsonOptions = ProtoJsonOptions(), registry: ProtoRegistry? = none) {
+        types = ProtoJsonTypes(registry)
         reader = JsonReader(text, options: ParseOptions(maxDepth: options.maximumDepth))
         parser = ProtoJsonParser(options: options, registry: ProtoRegistry())
         self.options = options
@@ -248,15 +256,29 @@ public struct ProtoJsonIn {
     }
 
     /// Whether another element follows; false at the array's end, which is
-    /// then gone past. An element is not null.
-    public mutating fn nextElement() throws(ProtoError) -> Bool {
+    /// then gone past. An element is not null, unless its type takes null as
+    /// a value, as a `google.protobuf.Value` and a `NullValue` do.
+    ///
+    /// ```sable
+    /// var input = ProtoJsonIn("[null, 1]")
+    /// try! input.beginArray()
+    /// var values: ProtoStructValue[] = []
+    /// while try! input.nextElement(takesNull: true) {
+    ///     var value = ProtoStructValue()
+    ///     try! input.message(into: &value)
+    ///     values.append(value)
+    /// }
+    ///
+    /// assert(values.count == 2)
+    /// ```
+    public mutating fn nextElement(takesNull: Bool = false) throws(ProtoError) -> Bool {
         let token = try peek()
         if token == .EndArray {
             peeked = none
             return false
         }
 
-        if token == .Null {
+        if token == .Null && !takesNull {
             throw fault("a repeated field's value cannot be null")
         }
 
@@ -273,7 +295,8 @@ public struct ProtoJsonIn {
         _ = try node()
     }
 
-    /// The value of a map's entry next, which is not null.
+    /// The value of a map's entry next, which is not null; not asked where
+    /// the values' type takes null.
     public mutating fn mapValue() throws(ProtoError) {
         if try peek() == .Null {
             throw fault("a map's value cannot be null")
@@ -428,6 +451,10 @@ public struct ProtoJsonIn {
             return .truncating(try parser.integer(.Int32, .fromUtf8Lossy(reader.rawValue), path).int)
         }
 
+        if token == .Null && descriptor.fullName == "google.protobuf.NullValue" {
+            return 0
+        }
+
         throw fault("expected an enum's name or number")
     }
 
@@ -458,12 +485,13 @@ extension ProtoCodable {
     /// descriptor: what a type that does not write its own fields writes.
     public fn writeJson(into json: inout ProtoJsonOut) throws(ProtoError) {
         let message = try ProtoMessage.parse(serializedBytes(), as: Self.protoDescriptor, registry: Self.protoRegistry)
-        var printer = ProtoJsonPrinter(options: json.options)
+        var printer = ProtoJsonPrinter(options: json.options, types: json.types)
         printer.writer = json.writer
         // The printer's writer the only one, so that it is not copied.
         json.writer = JsonWriter()
         try printer.message(message, "$")
         json.writer = printer.writer
+        json.types = printer.types
     }
 
     /// The JSON's value read into the message through its descriptor:
@@ -471,8 +499,9 @@ extension ProtoCodable {
     public mutating fn mergeJson(from input: inout ProtoJsonIn) throws(ProtoError) {
         let node = try input.node()
         let message = ProtoMessage(Self.protoDescriptor, registry: Self.protoRegistry)
-        let reading = ProtoJsonParser(options: input.options, registry: Self.protoRegistry)
+        let reading = ProtoJsonParser(options: input.options, registry: message.registry, types: input.types)
         try reading.merge(message, node, input.path)
+        input.types = reading.types
         var reader = ProtoReader(message.serialize())
         try merge(from: &reader)
     }

@@ -1,6 +1,7 @@
 module Sable.Web.Server
 
 import Sable.Concurrency
+import Sable.Diagnostics
 import Sable.IO
 import Sable.Net.Http
 import Sable.Text
@@ -10,6 +11,13 @@ import Sable.Text
 // (pipelined) wait in the reader's buffer, and are answered in order. A
 // request's body comes as the handler reads it; what it leaves unread is
 // read past before the next request, or the connection closed.
+//
+// Nothing reads the connection while a request that was read whole is
+// answered. For one that takes long, the server's heartbeat has a task do so
+// (watchClient), to find that the client has gone: what comes instead is kept
+// in the reader for the next request. That task has the reader for itself
+// until `unwatch` has ended it. A request answered between two beats costs
+// nothing for this.
 
 struct Http1Flags {
     /// Whether it waits for a request's first byte.
@@ -19,6 +27,12 @@ struct Http1Flags {
     /// Whether a request is being answered, or its response was cut short:
     /// closed now, the connection has not said all it had to.
     var answering: Bool = false
+
+    /// Whether the request being answered has been read to its end, so that
+    /// nothing reads the connection; and the task that does so after all, to
+    /// see the client go.
+    var isRead: Bool = false
+    var watching: Task<()>? = none
 }
 
 /// What is known of a request's body as it is read.
@@ -51,6 +65,10 @@ final class Http1ServerConnection: ServerConnection {
     /// The Alt-Svc its responses offer HTTP/3 by, if its endpoint has it.
     var altSvc: String? = none
 
+    /// Whether the client may still be sending as the connection ends, by
+    /// this end's will, and is waited for (`ServerTransport.linger`).
+    var lingers: Bool = false
+
     /// Why the response being written was cut off, where it is its body's
     /// fault and not the connection's.
     var bodyFault: IoError? = none
@@ -75,6 +93,65 @@ final class Http1ServerConnection: ServerConnection {
 
     fn endSlow(_ streams: Int[]) {
         close()
+    }
+
+    var isUnwatched: Bool => flags.withLock { $0.isRead && $0.watching == none }
+
+    fn watchClient() {
+        let connection = self
+        flags.withLock { all in
+            if all.isRead && all.watching == none {
+                unsafe {
+                    all.watching = Task.detached { await connection.readAhead() }
+                }
+            }
+        }
+    }
+
+    /// The most bytes kept for the requests that follow: past them the client
+    /// is watched no more.
+    static var readAheadByteCount: Int => 65536
+
+    /// What the client sends read and kept, until it ends its side or is
+    /// gone, which cancels `aborted`, or until `unwatch` cancels the task,
+    /// which loses no byte.
+    fn readAhead() async {
+        do {
+            while reader.bufferedCount < Http1ServerConnection.readAheadByteCount {
+                if !(try await reader.readAhead()) {
+                    aborted.cancel()
+                    return
+                }
+            }
+        } catch {
+            if !Task.isCancelled {
+                aborted.cancel()
+            }
+        }
+    }
+
+    /// Whether a task watches the client, which `unwatch` is to end before
+    /// the reader is read again; none begins from here on.
+    fn isWatchedStill() -> Bool {
+        return flags.withLock { all in
+            all.isRead = false
+            return all.watching != none
+        }
+    }
+
+    /// The task that watches the client ended: the reader is the
+    /// connection's own again.
+    fn unwatch() async {
+        let task = flags.withLock { all in
+            let task = all.watching
+            all.watching = none
+            return task
+        }
+
+        if let task {
+            task.cancel()
+            await task.value
+        }
     }
 
     fn drain() {
@@ -148,11 +225,20 @@ final class Http1ServerConnection: ServerConnection {
             }
 
             flags.withLock { $0.answering = true }
-            if !(await answer(head, closing: draining)) {
+            let keep = await answer(head, closing: draining)
+            if isWatchedStill() {
+                await unwatch()
+            }
+
+            if !keep {
                 break
             }
 
             flags.withLock { $0.idle = true }
+        }
+
+        if lingers {
+            await transport.linger()
         }
 
         close()
@@ -248,10 +334,7 @@ final class Http1ServerConnection: ServerConnection {
             try? await transport.write(bytes)
         }
 
-        // Read past what the client still sends, so that closing with it
-        // unread does not reset the connection before the answer is read.
-        timer.expire(after: ServerTransport.lingerTimeout)
-        await transport.readPastBeforeClosing()
+        lingers = true
     }
 
     /// The request answered: whether the connection is kept for another.
@@ -272,12 +355,17 @@ final class Http1ServerConnection: ServerConnection {
 
         if framing == .None {
             // No body: nothing to read it through.
+            flags.withLock { $0.isRead = true }
             return await answer(head, body: .empty, state, bodiless, expects: false, closing: closing)
         }
 
         let end = BodyEnd()
+        let connection = self
         let inner = reader.body(framing, contentType: head.headers["Content-Type"], onEnd: { finished in
             end.finished = finished
+            if finished {
+                connection.flags.withLock { $0.isRead = true }
+            }
         })
 
         let body = RequestBodyReader(inner, state, timer)
@@ -314,18 +402,30 @@ final class Http1ServerConnection: ServerConnection {
         if response.status == .switchingProtocols {
             if let takeOver = upgrader {
                 timer.clear()
-                let upgraded = UpgradedConnection(head, reader, transport, { transport.close() })
+                if isWatchedStill() {
+                    await unwatch()
+                }
+
+                let upgraded = UpgradedConnection(head, reader, transport, headers: response.headers, { transport.close() })
                 await takeOver(upgraded)
                 flags.withLock { $0.answering = false }
                 return false
             }
+
+            // Nothing is to follow it: the client is not told that it does.
+            server.options.logger?.error("a response of 101 upgrades nothing", [field("method", head.method.name), field("path", request.path)])
+            response.body.close()
+            await refuse(.internalServerError)
+            flags.withLock { $0.answering = false }
+            return false
         }
 
         // A body left unread is read past, unless the client was never told
         // to send it, or it ran past its limit.
-        var keep = Http1.keepsAlive(head.version, head.headers) && !closing && !server.isStopping
+        let asked = Http1.keepsAlive(head.version, head.headers)
+        var keep = asked && !closing && !server.isStopping
         let unread = !end.finished
-        if unread && (state.tooLarge || state.malformed || (expects && !end.continueSent)) {
+        if unread && (state.tooLarge || state.malformed || state.isDeclaredTooLarge || (expects && !end.continueSent)) {
             keep = false
         }
 
@@ -350,8 +450,19 @@ final class Http1ServerConnection: ServerConnection {
             do {
                 try await outer.discard()
             } catch {
+                lingers = true
                 return false
             }
+        }
+
+        // A client that would keep the connection may have sent another
+        // request, and one whose body is not read whole sends on.
+        if !keep {
+            if isWatchedStill() {
+                await unwatch()
+            }
+
+            lingers = asked || !end.finished || reader.bufferedCount > 0
         }
 
         return keep

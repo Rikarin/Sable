@@ -26,6 +26,9 @@ public struct OpenApiRequest {
     /// Its path, its parameters' values put in as they are given.
     public var template: String
     public var queryItems: QueryItem[] = []
+
+    /// The query's lists of one item each, encoded.
+    var lists: String[] = []
     public var headers: HttpHeaders = HttpHeaders()
     public var body: HttpBody? = none
 
@@ -55,10 +58,45 @@ public struct OpenApiRequest {
         template = template.replacing("{\(name)}", with: PercentEncoding.encode(value, .Component))
     }
 
+    /// The path's parameter of the name that is a list: its values, each
+    /// percent-encoded, with a comma between. None at all, or one that is
+    /// empty, is no value, as for one that is not a list.
+    ///
+    /// ```sable
+    /// var request = OpenApiRequest(.get, "/users/{ids}")
+    /// request.path("ids", ["1", "a,b"])
+    /// assert(request.target == "/users/1,a%2Cb")
+    /// ```
+    public mutating fn path(_ name: String, _ values: String[]) {
+        let joined = values.map((value) => PercentEncoding.encode(value, .Component)).joined(separator: ",")
+        if !joined.isEmpty {
+            template = template.replacing("{\(name)}", with: joined)
+        }
+    }
+
     /// The query's item of the name, if it has a value.
     public mutating fn query(_ name: String, _ value: String?) {
         if let given = value {
             queryItems.append(QueryItem(name, given))
+        }
+    }
+
+    /// The query's one item of the name that is a list, if it has values:
+    /// each percent-encoded, with the separator between, a comma as it is
+    /// and a space or '|' as `%20` and `%7C`, as OpenAPI has them.
+    ///
+    /// ```sable
+    /// var request = OpenApiRequest(.get, "/pets")
+    /// request.query("tags", ["cat", "a,b"], separator: ",")
+    /// request.query("ids", ["1", "2"], separator: "|")
+    /// request.query("none", [], separator: ",")
+    /// assert(request.target == "/pets?tags=cat,a%2Cb&ids=1%7C2")
+    /// ```
+    public mutating fn query(_ name: String, _ values: String[], separator: String) {
+        if !values.isEmpty {
+            let between = separator == "," ? "," : PercentEncoding.encode(separator, .Component)
+            let joined = values.map((value) => PercentEncoding.encode(value, .Component)).joined(separator: between)
+            lists.append(PercentEncoding.encode(name, .Component) + "=" + joined)
         }
     }
 
@@ -69,13 +107,64 @@ public struct OpenApiRequest {
         }
     }
 
+    /// The cookie of the name, if it has a value, in the one `Cookie` header
+    /// there is, after those there are. What a cookie cannot hold (a space,
+    /// '"', ',', ';', '\\', a control character, or none of ASCII's) is
+    /// percent-encoded; the rest, '%' too, is as it is given. A client that
+    /// keeps cookies sends none of its own with a request that has some.
+    ///
+    /// ```sable
+    /// var request = OpenApiRequest(.get, "/me")
+    /// request.cookie("sid", "a%2Fb==")
+    /// request.cookie("theme", none)
+    /// request.cookie("name", "Ann B")
+    /// assert(request.headers["Cookie"] == "sid=a%2Fb==; name=Ann%20B")
+    /// ```
+    public mutating fn cookie(_ name: String, _ value: String?) {
+        guard let given = value else {
+            return
+        }
+
+        var written = ""
+        for c in given {
+            let isOctet = c > ' ' && c < '\u{7F}' && c != '"' && c != ',' && c != ';' && c != '\\'
+            written += isOctet ? "\(c)" : PercentEncoding.encode("\(c)", .Component)
+        }
+
+        let before = headers["Cookie"].map((there) => there + "; ") ?? ""
+        headers.set("Cookie", "\(before)\(name)=\(written)")
+    }
+
+    /// The body, of the media type unless it says one of its own.
+    ///
+    /// ```sable
+    /// var request = OpenApiRequest(.put, "/photo")
+    /// request.content(HttpBody(bytes: [1, 2]), type: "image/png")
+    /// assert(request.headers["Content-Type"] == "image/png" && request.body?.length == 2)
+    /// ```
+    public mutating fn content(_ content: HttpBody, type: String) {
+        body = content
+        if content.contentType == none {
+            headers.set("Content-Type", type)
+        }
+    }
+
     /// The value as its body, of JSON.
     public mutating fn json<T: Serializable>(_ value: T) throws(HttpError) {
         body = try .json(value)
     }
 
     /// Its path and query, as the client's base address takes them.
-    public var target: String => queryItems.isEmpty ? template : template + "?" + QueryItem.serialize(queryItems)
+    public var target: String {
+        get {
+            if lists.isEmpty {
+                return queryItems.isEmpty ? template : template + "?" + QueryItem.serialize(queryItems)
+            }
+
+            let joined = lists.joined(separator: "&")
+            return template + "?" + (queryItems.isEmpty ? joined : QueryItem.serialize(queryItems) + "&" + joined)
+        }
+    }
 
     /// The response the client gets for it: `HttpError.Status` if its
     /// status is not a success, `HttpError.InvalidRequest` if a segment of

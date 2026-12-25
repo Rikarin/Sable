@@ -63,7 +63,11 @@ public final class HttpServerRequest {
     public let connection: ConnectionInfo
 
     /// Cancelled when the client gives up on the request: its connection
-    /// closed, or its stream reset.
+    /// closed, or its stream reset. Over HTTP/1.1 that is looked for each
+    /// second, once the request's body is read. A client that ends only its
+    /// own side of the connection cannot be told there from one that has
+    /// closed it, so this is cancelled for it too; it is answered all the
+    /// same, where the handler does not give up for this.
     public let aborted: CancellationToken
 
     let bodyState: BodyState
@@ -72,7 +76,13 @@ public final class HttpServerRequest {
     /// "websocket" for a WebSocket over HTTP/2; none for any other request.
     public internal(set) var connectProtocol: String? = none
 
-    /// What takes the connection over once the request upgrades it.
+    /// The request `replacing` made this one of, the server's own: what is
+    /// set of either is set of that one. None for one that is no copy.
+    var original: HttpServerRequest? = none
+
+    /// Its route, and what takes the connection over once it is upgraded: of
+    /// a request that is no copy.
+    var ownRoute: String? = none
     var upgrader: (async (UpgradedConnection) -> ())? = none
 
     /// What pushes a response with it, where its connection can.
@@ -80,8 +90,16 @@ public final class HttpServerRequest {
 
     /// The template of the route that answered it, "/orders/{id}", as a
     /// router sets it: what the server's span is named for, and its
-    /// metrics' 'http.route'. None where no route did.
-    public var route: String? = none
+    /// metrics' 'http.route'. None where no route did. A request and what
+    /// `replacing` made of it have one between them.
+    public var route: String? {
+        get {
+            return if let first = original { first.ownRoute } else { ownRoute }
+        }
+        set {
+            (original ?? self).ownRoute = newValue
+        }
+    }
 
     init(
         _ method: HttpMethod, target: String, headers: HttpHeaders, body: HttpBody, bodyState: BodyState, version: HttpVersion, scheme: String,
@@ -112,7 +130,9 @@ public final class HttpServerRequest {
 
     /// The request with the parts given changed, the rest as they are:
     /// what a middleware hands on when it reads the request otherwise (a
-    /// proxy's forwarded headers, a decompressed body).
+    /// proxy's forwarded headers, a decompressed body). What is set of
+    /// either is set of both: the route, an upgrade, the body's limit and
+    /// rates.
     ///
     /// ```sable
     /// let request = HttpServerRequest(.get, "/a", headers: HttpHeaders([HttpField("Host", "example.com")]))
@@ -125,7 +145,7 @@ public final class HttpServerRequest {
         let made = remade(
             headers: headers ?? self.headers, body: body ?? self.body, bodyState: bodyState, scheme: scheme ?? self.scheme, authority: authority ?? self.authority,
             connection: connection ?? self.connection)
-        made.upgrader = upgrader
+        made.original = original ?? self
         if let other = body {
             bodyState.replacement = other
         }
@@ -133,15 +153,15 @@ public final class HttpServerRequest {
         return made
     }
 
-    /// The request of the parts given and all else of this one, but what
-    /// takes its connection over: the one place that says what goes along.
+    /// The request of the parts given and all else of this one, but its
+    /// route and what takes its connection over: the one place that says
+    /// what goes along.
     fn remade(headers: HttpHeaders, body: HttpBody, bodyState: BodyState, scheme: String, authority: String, connection: ConnectionInfo) -> HttpServerRequest {
         let made = HttpServerRequest(
             method, target: target, headers: headers, body: body, bodyState: bodyState, version: version, scheme: scheme, authority: authority,
             connection: connection, aborted: aborted)
         made.connectProtocol = connectProtocol
         made.pusher = pusher
-        made.route = route
         return made
     }
 
@@ -151,7 +171,9 @@ public final class HttpServerRequest {
     /// request is answered, by when this one is the server's again.
     package fn copied(body: HttpBody) -> HttpServerRequest {
         let own = BodyState(limit: bodyState.limit, rate: bodyState.rate, responseRate: bodyState.responseRate)
-        return remade(headers: headers, body: body, bodyState: own, scheme: scheme, authority: authority, connection: connection)
+        let made = remade(headers: headers, body: body, bodyState: own, scheme: scheme, authority: authority, connection: connection)
+        made.ownRoute = route
+        return made
     }
 
     /// What reading the other's body found of it, known of this one too.
@@ -383,13 +405,14 @@ public final class HttpServerRequest {
 
     /// The response that hands the connection to `body` once it is
     /// returned: the server writes nothing, and `body` writes the 101
-    /// itself — `WebSocket.accept` does — and is given what comes after.
+    /// itself — `WebSocket.accept` does, with the fields of the response
+    /// (`UpgradedConnection.headers`) — and is given what comes after.
     /// The connection is closed once `body` returns.
     ///
     /// ```sable ignore
     /// fn handle(_ request: HttpServerRequest) async -> HttpResponse {
     ///     return request.upgrade { connection in
-    ///         guard let socket = try? await WebSocket.accept(connection.head, reader: connection.reader, writer: connection.writer) else {
+    ///         guard let socket = try? await WebSocket.accept(connection.head, reader: connection.reader, writer: connection.writer, headers: connection.headers) else {
     ///             return
     ///         }
     ///         while let message = try? await socket.receive() { ... }
@@ -397,14 +420,23 @@ public final class HttpServerRequest {
     /// }
     /// ```
     public fn upgrade(_ body: @escaping @Sendable async (UpgradedConnection) -> ()) -> HttpResponse {
-        upgrader = body
+        (original ?? self).upgrader = body
         return HttpResponse(.switchingProtocols)
     }
 
     /// What takes the connection over, once a handler's response to the
     /// request is its `upgrade`: what serves a connection of its own (a
     /// test server's) calls it with the connection.
-    public var upgradeHandler: (async (UpgradedConnection) -> ())? => upgrader
+    public var upgradeHandler: (async (UpgradedConnection) -> ())? => (original ?? self).upgrader
+
+    /// The `upgradeHandler`, let go of here: what it captures (a handler's
+    /// context) holds the request, which would hold it.
+    package fn takeUpgradeHandler() -> (async (UpgradedConnection) -> ())? {
+        let first = original ?? self
+        let taken = first.upgrader
+        first.upgrader = none
+        return taken
+    }
 
     /// Whether reading the body ran past its limit, the server's or the one
     /// a handler gave `HttpBody.bytes`: what reads it answers 413.
@@ -426,15 +458,28 @@ public final class UpgradedConnection {
 
     public let writer: any AsyncWriter
 
+    /// The fields the 101 is to have besides those of the protocol switched
+    /// to: those of the response the server was given, what middleware added
+    /// to it among them, but for `Connection`, `Upgrade` and the fields of a
+    /// body, which are not theirs to say.
+    public let headers: HttpHeaders
+
     let closer: () -> ()
 
     /// The connection of the head, read on by the reader, written by the
-    /// writer, and ended by 'closer'.
-    public init(_ head: Http1RequestHead, _ reader: Http1Reader, _ writer: any AsyncWriter, _ closer: @escaping () -> ()) {
+    /// writer, and ended by 'closer'; the headers are the response's that
+    /// upgrades it.
+    public init(_ head: Http1RequestHead, _ reader: Http1Reader, _ writer: any AsyncWriter, headers: HttpHeaders = HttpHeaders(), _ closer: @escaping () -> ()) {
         self.head = head
         self.reader = reader
         self.writer = writer
         self.closer = closer
+        var given = headers
+        for name in ["Connection", "Upgrade", "Content-Length", "Transfer-Encoding"] {
+            given.remove(name)
+        }
+
+        self.headers = given
     }
 
     /// The connection closed.

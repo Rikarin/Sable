@@ -9,7 +9,9 @@ module Compiler.Symbols
 // ('untagged': the first case whose payload decodes); on a field or a
 // case, 'rename:' its key, and on a field 'skip' (never written, its
 // initial value on reading) or 'defaulted' (its initial value when the key
-// is missing) or 'flatten' (its members are the enclosing struct's).
+// is missing) or 'flatten' (its members are the enclosing struct's) or, for
+// an optional, 'skipNone' (its key is left out where it is none, rather than
+// written with a null), which a struct may ask for all of its optionals.
 
 import Compiler.Syntax
 import Sable.Collections
@@ -17,18 +19,20 @@ import Sable.Syntax
 import Sable.Text
 
 /// The key a field or a case is written under, and whether it is skipped,
-/// defaulted or flattened.
+/// defaulted, flattened or, where it is none, left out.
 struct SerializeMember {
     let key: String
     let skip: Bool
     let defaulted: Bool
     let flatten: Bool
+    let skipNone: Bool
 
-    init(_ key: String, _ skip: Bool, _ defaulted: Bool, _ flatten: Bool) {
+    init(_ key: String, _ skip: Bool, _ defaulted: Bool, _ flatten: Bool, _ skipNone: Bool = false) {
         self.key = key
         self.skip = skip
         self.defaulted = defaulted
         self.flatten = flatten
+        self.skipNone = skipNone
     }
 }
 
@@ -38,12 +42,14 @@ final class SerializeOptions {
     let tag: String?
     let content: String?
     let untagged: Bool
+    let skipNone: Bool
 
-    init(_ renameAll: String?, _ tag: String?, _ content: String?, _ untagged: Bool) {
+    init(_ renameAll: String?, _ tag: String?, _ content: String?, _ untagged: Bool, _ skipNone: Bool) {
         self.renameAll = renameAll
         self.tag = tag
         self.content = content
         self.untagged = untagged
+        self.skipNone = skipNone
     }
 
     static let policies: String[] = ["CamelCase", "PascalCase", "SnakeCase", "ScreamingSnakeCase", "KebabCase"]
@@ -90,18 +96,16 @@ final class SerializeOptions {
         return argument.expression.node.text.trimmed()
     }
 
+    /// The string a key's literal means, its escapes read (#2730); none for
+    /// anything else, an interpolated string among it.
     static fn stringValue(_ argument: ArgumentSyntax) -> String? {
-        var characters: Char[] = []
-        for c in argument.expression.node.text.trimmed() {
-            characters.append(c)
-        }
+        return Compilation.stringLiteral(argument.expression.node)
+    }
 
-        let count = characters.count
-        if count < 2 || characters[0] != '"' || characters[count - 1] != '"' {
-            return none
-        }
-
-        return SymbolAttribute.text(characters, 1, count - 1)
+    /// What is said of a 'rename:', 'tag:' or 'content:' that is no key.
+    static fn notKey(_ label: String, _ argument: ArgumentSyntax) -> String {
+        let interpolated = InterpolatedStringExpressionSyntax.cast(argument.expression.node) != none
+        return "'\(label)' is a key, written as a string literal\(interpolated ? ", with nothing interpolated: it is known as the program is compiled" : "")"
     }
 
     /// The type's options.
@@ -110,6 +114,7 @@ final class SerializeOptions {
         var tag: String? = none
         var content: String? = none
         var untagged = false
+        var skipNone = false
         for argument in SerializeOptions.allArguments(type) {
             let label = SerializeOptions.label(argument)
             if label == "renameAll" {
@@ -120,10 +125,12 @@ final class SerializeOptions {
                 content = SerializeOptions.stringValue(argument)
             } else if label == "" && SerializeOptions.value(argument) == "untagged" {
                 untagged = true
+            } else if label == "" && SerializeOptions.value(argument) == "skipNone" {
+                skipNone = true
             }
         }
 
-        return SerializeOptions(renameAll, tag, content, untagged)
+        return SerializeOptions(renameAll, tag, content, untagged, skipNone)
     }
 
     /// A field's or a case's key, after its own rename or the type's policy.
@@ -132,6 +139,7 @@ final class SerializeOptions {
         var skip = false
         var defaulted = false
         var flatten = false
+        var omits = false
         for argument in SerializeOptions.allArguments(member) {
             let label = SerializeOptions.label(argument)
             let written = argument.expression.node.text.trimmed()
@@ -143,10 +151,18 @@ final class SerializeOptions {
                 defaulted = true
             } else if label == "" && written == "flatten" {
                 flatten = true
+            } else if label == "" && written == "skipNone" {
+                omits = true
             }
         }
 
-        return SerializeMember(rename ?? SerializeOptions.apply(renameAll, name), skip, defaulted, flatten)
+        // A type's 'skipNone' is of its optionals, but for one whose missing
+        // key is read as an initial value.
+        if skipNone, let field = member as? FieldSymbol, field.type is OptionalTypeSymbol {
+            omits = omits || !defaulted
+        }
+
+        return SerializeMember(rename ?? SerializeOptions.apply(renameAll, name), skip, defaulted, flatten, omits)
     }
 
     /// What is asked of a struct's field: a property kept in a field of the
@@ -162,7 +178,8 @@ final class SerializeOptions {
 
     /// The keys a struct's fields are written under, leaving out 'but': a
     /// flattened field's own members' where its type is a struct that
-    /// derives them, which is when they are known.
+    /// derives them, which is when they are known, and what a flattened
+    /// union writes whichever its case is.
     static fn keys(_ type: NamedTypeSymbol, _ substitution: TypeSubstitution, _ but: FieldSymbol? = none) -> String[] {
         var found: String[] = []
         let options = SerializeOptions.of(type.originalDefinition)
@@ -178,12 +195,30 @@ final class SerializeOptions {
 
             if !member.flatten {
                 found.append(member.key)
-            } else if let inner = substitution.apply(field.type) as? NamedTypeSymbol, inner.typeKind == .Struct, SerializeOptions.derives(inner) {
-                found.append(contentsOf: SerializeOptions.keys(inner, .forType(inner)))
+            } else {
+                found.append(contentsOf: SerializeOptions.flattenedKeys(substitution.apply(field.type)))
             }
         }
 
         return found
+    }
+
+    /// The keys a flattened value of the type writes, as far as the type
+    /// says: a derived struct's, and a tagged union's tag and content.
+    static fn flattenedKeys(_ type: TypeSymbol) -> String[] {
+        guard let inner = type as? NamedTypeSymbol, SerializeOptions.derives(inner) else {
+            return []
+        }
+
+        if inner.typeKind == .Struct {
+            return SerializeOptions.keys(inner, .forType(inner))
+        }
+
+        guard inner.typeKind == .Union, let tag = SerializeOptions.of(inner.originalDefinition).tag else {
+            return []
+        }
+
+        return SerializeOptions.of(inner.originalDefinition).content.map({ [tag, $0] }) ?? [tag]
     }
 
     static fn derives(_ type: NamedTypeSymbol) -> Bool {
@@ -248,15 +283,20 @@ final class SerializeOptions {
                     report(span, "'\(label)' says how a union's case is tagged; '\(type.name)' is not a union")
                     ok = false
                 } else if (label == "tag" || label == "content") && SerializeOptions.stringValue(argument) == none {
-                    report(span, "'\(label)' is a key, written as a string literal")
+                    report(span, SerializeOptions.notKey(label, argument))
                     ok = false
                 } else if label.isEmpty && value == "untagged" {
                     if type.typeKind != .Union {
                         report(span, "'untagged' leaves a union's case without a tag; '\(type.name)' is not a union")
                         ok = false
                     }
+                } else if label.isEmpty && value == "skipNone" {
+                    if type.typeKind != .Struct {
+                        report(span, "'skipNone' leaves out a struct's fields that are none; '\(type.name)' is not a struct")
+                        ok = false
+                    }
                 } else if label != "renameAll" && label != "tag" && label != "content" {
-                    report(span, "'@serialize' on a type takes 'renameAll:', and on a union 'tag:', 'content:' and 'untagged'; not '\(argument.node.text)'")
+                    report(span, "'@serialize' on a type takes 'renameAll:', on a struct 'skipNone', and on a union 'tag:', 'content:' and 'untagged'; not '\(argument.node.text)'")
                     ok = false
                 }
             }
@@ -343,9 +383,9 @@ final class SerializeOptions {
                 let value = argument.expression.node.text.trimmed()
                 let isField = member is FieldSymbol
                 let span = argument.node.span
-                let modifier = value == "skip" || value == "defaulted"
+                let modifier = value == "skip" || value == "defaulted" || value == "skipNone"
                 if label == "rename" && SerializeOptions.stringValue(argument) == none {
-                    report(span, "'rename' is a key, written as a string literal")
+                    report(span, SerializeOptions.notKey(label, argument))
                     ok = false
                 } else if label == "rename" && !isField && options.untagged {
                     report(span, "an untagged case's name is never written, so '\(member.name)' has nothing to rename")
@@ -356,9 +396,12 @@ final class SerializeOptions {
                 } else if label.isEmpty && modifier && !isField {
                     report(span, "'\(value)' is for a field; a case is renamed, never skipped")
                     ok = false
+                } else if label.isEmpty && value == "skipNone", let field = member as? FieldSymbol, !(field.type is OptionalTypeSymbol) {
+                    report(span, "'skipNone' leaves a field out where it is none, and '\(field.displayName)' is not an optional")
+                    ok = false
                 } else if !(label == "rename" || label.isEmpty && (modifier || value == "flatten")) {
                     let what = isField ? "field" : "case"
-                    let others = isField ? ", 'skip', 'defaulted' and 'flatten'" : ""
+                    let others = isField ? ", 'skip', 'defaulted', 'flatten' and 'skipNone'" : ""
                     report(span, "'@serialize' on a \(what) takes 'rename:'\(others); not '\(argument.node.text)'")
                     ok = false
                 }
@@ -378,6 +421,15 @@ final class SerializeOptions {
                 }
             }
 
+            // One left out as none would be read back as its initial value.
+            if let field = member as? FieldSymbol {
+                let asked = options.ofField(field)
+                if asked.skipNone && asked.defaulted {
+                    report(SerializeOptions.serializeAttributes(field)[0].node.span, "'\(field.displayName)' is left out where it is none, and 'defaulted' would read that back as its initial value: 'skipNone' does not go with it")
+                    ok = false
+                }
+            }
+
             // A field skipped or defaulted is given its initial value, so it
             // needs one — an optional's is none.
             if let field = member as? FieldSymbol, !field.hasInitializer, !(field.type is OptionalTypeSymbol) {
@@ -393,27 +445,66 @@ final class SerializeOptions {
             }
         }
 
-        // A flattened field's members are beside the struct's own: no key twice.
-        if ok && type.typeKind == .Struct {
-            var flattens: FieldSymbol? = none
-            for field in DerivedConformance.storedFields(type) {
-                if options.ofField(field).flatten {
-                    flattens = field
-                    break
-                }
+        return ok && SerializeOptions.checkKeys(type, options, members, report)
+    }
+
+    /// That no key is written twice, which could not be read back: of two
+    /// fields, or of two cases, the tag's and the content's, or the tag's and
+    /// a label of what is written beside it (#2630).
+    static fn checkKeys(_ type: NamedTypeSymbol, _ options: SerializeOptions, _ members: Symbol[], _ report: (TextSpan, String) -> Void) -> Bool {
+        var ok = true
+        if type.typeKind == .Union, let tag = options.tag {
+            if options.content == tag, let argument = SerializeOptions.allArguments(type).first(where: { SerializeOptions.label($0) == "content" }) {
+                report(argument.node.span, "'tag:' and 'content:' are both \"\(tag)\", so what is written could not be read back; give one another key")
+                ok = false
             }
 
-            if let flattened = flattens {
-                var seen = Set<String>()
-                for key in SerializeOptions.keys(type, .empty) {
-                    if seen.contains(key) {
-                        report(SerializeOptions.serializeAttributes(flattened)[0].node.span, "flattened, '\(type.name)' has the key \"\(key)\" twice; rename one of them")
+            if options.content == none {
+                for member in members {
+                    if let unionCase = member as? UnionCaseSymbol, unionCase.payload.contains(where: { $0.label == tag }) {
+                        report(
+                            SerializeOptions.spanOf(unionCase, type),
+                            "'\(unionCase.name)' has a '\(tag)', which is written beside the tag under the same key, so it could not be read back; give one of them another name"
+                        )
                         ok = false
-                        break
                     }
-
-                    seen.insert(key)
                 }
+            }
+        }
+
+        // An untagged case's name is not written, nor is a '@flags' enum's.
+        if options.untagged || type.isFlags {
+            return ok
+        }
+
+        var seen: Dictionary<String, Symbol> = [:]
+        for member in members {
+            let field = member as? FieldSymbol
+            let written = field.map({ options.ofField($0) }) ?? options.memberOf(member, member.name)
+            if written.skip {
+                continue
+            }
+
+            // A flattened field's members are beside the struct's own.
+            for key in written.flatten ? SerializeOptions.flattenedKeys(field!.type) : [written.key] {
+                guard let other = seen[key] else {
+                    seen[key] = member
+                    continue
+                }
+
+                let otherField = other as? FieldSymbol
+                let flattens = otherField.map({ options.ofField($0).flatten }) ?? false
+                if let flattened = written.flatten ? field : flattens ? otherField : none {
+                    report(SerializeOptions.serializeAttributes(flattened)[0].node.span, "flattened, '\(type.name)' has the key \"\(key)\" twice; rename one of them")
+                    return false
+                }
+
+                let own = SerializeOptions.allArguments(member).first(where: { SerializeOptions.label($0) == "rename" })
+                report(
+                    own?.node.span ?? SerializeOptions.spanOf(member, type),
+                    "'\(field?.displayName ?? member.name)' is written as \"\(key)\", and so is '\(otherField?.displayName ?? other.name)', so what is written could not be read back; rename one of them"
+                )
+                ok = false
             }
         }
 

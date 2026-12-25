@@ -1,0 +1,137 @@
+module Compiler.CodeGen
+
+// -0.0 before 0.0 in a loop's least or greatest float (#4770). LLVM 23's
+// vectorizers know 'llvm.minimumnum' and 'llvm.maximumnum' reductions, and
+// end them, the lanes combined into one, with 'llvm.vector.reduce.fmin' and
+// 'fmax', which leave open which of two zeros they give. AArch64's
+// instruction orders them; x86-64's and WebAssembly's code does not.
+
+import Compiler.SIL
+import Sable.Interop
+
+/// The least or the greatest of two floats.
+enum LlvmExtreme {
+    Least
+    Greatest
+
+    /// The intrinsic of two values, or of two vectors' lanes.
+    var intrinsic: String => self == .Least ? "llvm.minimumnum" : "llvm.maximumnum"
+
+    /// LLVM's reduction of a vector.
+    var reduction: String => self == .Least ? "llvm.vector.reduce.fmin." : "llvm.vector.reduce.fmax."
+}
+
+extension LlvmCompile {
+    /// Keeps the zeros in order, in the module as the pipeline leaves it:
+    /// each reduction the vectorizers made is halved with the intrinsics
+    /// that order them. Before a link that optimizes the program
+    /// ('beforeLink'), whose vectorizers come after, each scalar intrinsic is
+    /// written out as x86-64's instructions compute it, which they do not
+    /// take for a reduction: such a loop is not vectorized, and any other is.
+    static fn orderZeros(_ n: LlvmNative, _ target: NativeTarget, beforeLink: Bool) {
+        if target.arch == "arm64" {
+            return
+        }
+
+        let builder = n.c.createBuilderInContext(n.context)
+        for extreme in [LlvmExtreme.Least, .Greatest] {
+            for (kind, scalar, bits) in [("f16", LlvmType.half, 16), ("f32", .float, 32), ("f64", .double, 64)] {
+                for power in 1...8 {
+                    let count = 1 << power
+                    for call in calls(n, "\(extreme.reduction)v\(count)\(kind)") {
+                        n.c.positionBuilderBefore(builder, call)
+                        replace(n, call, halved(n, builder, extreme, n.c.getOperand(call, 0), count, scalar, kind))
+                    }
+                }
+
+                if beforeLink {
+                    for call in calls(n, "\(extreme.intrinsic).\(kind)") {
+                        n.c.positionBuilderBefore(builder, call)
+                        replace(n, call, writtenOut(n, builder, extreme, n.c.getOperand(call, 0), n.c.getOperand(call, 1), scalar, bits))
+                    }
+                }
+            }
+        }
+
+        n.c.disposeBuilder(builder)
+    }
+
+    /// The calls of an intrinsic, where the module declares it.
+    static fn calls(_ n: LlvmNative, _ name: String) -> LlvmRef[] {
+        let function = name.withCString { n.c.getNamedFunction(n.llvmModule, $0.pointer) }
+        var found: LlvmRef[] = []
+        var use = function.isNull ? .null : n.c.getFirstUse(function)
+        while !use.isNull {
+            found.append(n.c.getUser(use))
+            use = n.c.getNextUse(use)
+        }
+
+        return found
+    }
+
+    static fn replace(_ n: LlvmNative, _ call: LlvmRef, _ value: LlvmRef) {
+        n.c.replaceAllUsesWith(call, value)
+        n.c.instructionEraseFromParent(call)
+    }
+
+    /// The vector's lanes combined into one: lane i with lane i + N/2, and
+    /// so on down.
+    static fn halved(_ n: LlvmNative, _ builder: LlvmRef, _ extreme: LlvmExtreme, _ vector: LlvmRef, _ lanes: Int, _ scalar: LlvmType, _ kind: String) -> LlvmRef {
+        let c = n.c
+        return "".withCString { unnamed in
+            var current = vector
+            var count = lanes
+            while count > 1 {
+                let half = count / 2
+                let poison = c.getPoison(c.typeOf(current))
+                let low = c.constVector(n.list((0..<half).map { c.constInt(n.i32, U64($0), 0) }), CUnsignedInt(half))
+                let first = c.buildShuffleVector(builder, current, poison, low, unnamed.pointer)
+                let high = c.constVector(n.list((half..<count).map { c.constInt(n.i32, U64($0), 0) }), CUnsignedInt(half))
+                let second = c.buildShuffleVector(builder, current, poison, high, unnamed.pointer)
+                let part = LlvmType.vector(half, scalar)
+                let name = "\(extreme.intrinsic).v\(half)\(kind)"
+                let type = n.functionType(part, [part, part])
+                var function = name.withCString { c.getNamedFunction(n.llvmModule, $0.pointer) }
+                if function.isNull {
+                    function = name.withCString { c.addFunction(n.llvmModule, $0.pointer, type) }
+                }
+
+                current = c.buildCall2(builder, type, function, n.list([first, second]), 2, unnamed.pointer)
+                count = half
+            }
+
+            return c.buildExtractElement(builder, current, c.constInt(n.i32, 0, 0), unnamed.pointer)
+        }
+    }
+
+    /// The least or the greatest of two scalars, as LLVM's x86-64 code
+    /// computes it: the comparison gives the second of two zeros, whose sign
+    /// the first's then sets (or, for the greatest, clears); a NaN gives way
+    /// to the other value.
+    static fn writtenOut(_ n: LlvmNative, _ builder: LlvmRef, _ extreme: LlvmExtreme, _ a: LlvmRef, _ b: LlvmRef, _ scalar: LlvmType, _ bits: Int) -> LlvmRef {
+        let c = n.c
+        let float = n.type(scalar)
+        let integer = n.type(.integer(bits))
+        let sign = 1 as U64 << U64(bits - 1)
+        return "".withCString { unnamed in
+            // LLVMRealOLT is 4 and LLVMRealOGT 2; LLVMRealUNO 8.
+            let chosen = c.buildSelect(builder, c.buildFCmp(builder, extreme == .Least ? 4 : 2, a, b, unnamed.pointer), a, b, unnamed.pointer)
+
+            // LLVMBitCast is 41, LLVMAnd 23 and LLVMOr 24.
+            let chosenBits = c.buildCast(builder, 41, chosen, integer, unnamed.pointer)
+            let firstBits = c.buildCast(builder, 41, a, integer, unnamed.pointer)
+            var ordered: LlvmRef
+            if extreme == .Least {
+                let signOf = c.buildBinOp(builder, 23, firstBits, c.constInt(integer, sign, 0), unnamed.pointer)
+                ordered = c.buildBinOp(builder, 24, chosenBits, signOf, unnamed.pointer)
+            } else {
+                let kept = c.buildBinOp(builder, 24, firstBits, c.constInt(integer, sign - 1, 0), unnamed.pointer)
+                ordered = c.buildBinOp(builder, 23, chosenBits, kept, unnamed.pointer)
+            }
+
+            let number = c.buildCast(builder, 41, ordered, float, unnamed.pointer)
+            let withoutFirst = c.buildSelect(builder, c.buildFCmp(builder, 8, a, a, unnamed.pointer), b, number, unnamed.pointer)
+            return c.buildSelect(builder, c.buildFCmp(builder, 8, b, b, unnamed.pointer), a, withoutFirst, unnamed.pointer)
+        }
+    }
+}

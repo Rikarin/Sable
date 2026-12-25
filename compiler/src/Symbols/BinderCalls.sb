@@ -1530,6 +1530,49 @@ extension Binder {
         return made
     }
 
+    /// The closure 'CCallback' or 'withCallback' makes C a function of takes
+    /// the context C hands back, a pointer, last among its parameters or
+    /// first, as 'context:' says (S3228). What the call does not say, a
+    /// place in a variable or a type parameter's function, the library
+    /// looks at as it runs.
+    fn checkCallbackContext(_ call: BoundCall) {
+        let function = call.function
+        let makes = function.functionKind == .Initializer && Binder.initializedType(function)?.name == "CCallback" || function.name == "withCallback"
+        if !makes || diagnosticBag.isSuppressed || Visibility.moduleOf(function)?.name != "Sable.Interop" || call.arguments.count != function.parameters.count {
+            return
+        }
+
+        var given: BoundExpression? = none
+        var place: String? = none
+        for i in 0..<call.arguments.count {
+            if function.parameters[i].name == "closure" {
+                given = call.arguments[i]
+            } else if function.parameters[i].name == "position", let literal = call.arguments[i] as? BoundLiteral, case .Token(.Text(let name))? = literal.value {
+                place = name
+            }
+        }
+
+        guard let closure = given, let type = closure.type as? FunctionTypeSymbol, !type.parameterTypes.contains(where: { $0.isError }) else {
+            return
+        }
+
+        let first = type.parameterTypes.first.map { Compilation.isCPointer($0) } ?? false
+        let last = type.parameterTypes.last.map { Compilation.isCPointer($0) } ?? false
+        let takesIt = place == "First" ? first : place == "Last" ? last : first || last
+        if takesIt {
+            return
+        }
+
+        let wanted = place == "First" ? "first" : place == "Last" ? "last" : "first or last"
+        let other = place == "First" && last ? ", or leave out 'context: .First', as its last is a pointer" : place == "Last" && first ? ", or say 'context: .First', as its first is a pointer" : ""
+        error(
+            .ERR_CallbackWithoutContext,
+            closure.syntax.span,
+            "C hands a callback its context back, and '\(type.toDisplayString())' has no 'RawPtr<Opaque>' \(wanted) among its parameters to take it: "
+            + "add 'context: RawPtr<Opaque>' there\(other)"
+        )
+    }
+
     /// Whether the code being bound is in the declaration a type parameter
     /// is of.
     fn isInScope(_ parameter: TypeParameterSymbol) -> Bool {

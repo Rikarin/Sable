@@ -85,12 +85,12 @@ extension RequestContext {
 
         let failure = ResponseFailure(self)
         if request.method != .connect {
-            return request.upgrade { connection in
+            var response = request.upgrade { connection in
                 var socket: WebSocket? = none
                 do {
                     socket = try await .accept(
                         connection.head, reader: connection.reader, writer: connection.writer, subprotocols: options.subprotocols,
-                        compression: options.compression, maxMessageSize: options.maxMessageSize, headers: options.headers, ending: {
+                        compression: options.compression, maxMessageSize: options.maxMessageSize, headers: connection.headers, ending: {
                             // The WebSocket's alone by then, which is done with it.
                             unsafe {
                                 connection.close()
@@ -106,6 +106,10 @@ extension RequestContext {
 
                 await runWebSocket(socket!, options, clock, failure, handle)
             }
+
+            // Middleware adds its own to them, as over HTTP/2.
+            response.headers = options.headers
+            return response
         }
 
         var bad = HttpHeaders()
@@ -123,14 +127,26 @@ extension RequestContext {
             }
         })
 
-        unsafe {
-            _ = Task.detached { await runWebSocket(socket, options, clock, failure, handle) }
-        }
+        // Run by the application once its middleware are done: the handler may
+        // use the context, which is theirs until then.
+        setItem(AcceptedWebSocket.itemKey, AcceptedWebSocket({ await runWebSocket(socket, options, clock, failure, handle) }))
 
         var headers = agreed.headers
         headers.append(contentsOf: options.headers)
         return HttpResponse(.ok, headers: headers, body: HttpBody(stream: pipe.reader))
     }
+}
+
+/// The WebSocket a request was accepted for over HTTP/2 or HTTP/3, whose
+/// handler is not run yet.
+struct AcceptedWebSocket: Sendable {
+    let run: @Sendable async () -> ()
+
+    init(_ run: @escaping @Sendable async () -> ()) {
+        self.run = run
+    }
+
+    static var itemKey: String => "Sable.Web.AcceptedWebSocket"
 }
 
 /// The handler run over the WebSocket, with its keep-alive beside it, and

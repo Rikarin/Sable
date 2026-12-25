@@ -1,10 +1,13 @@
 module Sable.Serialize.Xml
 
+import Sable.Collections
+import Sable.Text
+
 // Writing a transformation's result tree (§16): the xml, html and text
 // output methods, with the namespace declarations an element's names need;
 // and the numbers of xsl:number (§7.7.1) and format-number() (§12.3).
 
-fn xsltSerialize(_ document: XmlDocument, _ output: XsltOutputSettings) -> String {
+fn xsltSerialize(_ document: XmlDocument, _ output: XsltOutputSettings) -> U8[] {
     var method = output.method ?? ""
     if method.isEmpty {
         method = "xml"
@@ -34,11 +37,8 @@ fn xsltSerialize(_ document: XmlDocument, _ output: XsltOutputSettings) -> Strin
 
     let writer = XsltWriter(output, method)
     if method == "text" {
-        for child in document.children {
-            writer.text(child)
-        }
-
-        return xmlString(writer.bytes)
+        writer.text(document.children)
+        return writer.bytes
     }
 
     if method == "xml" && !output.omitXmlDeclaration {
@@ -53,6 +53,9 @@ fn xsltSerialize(_ document: XmlDocument, _ output: XsltOutputSettings) -> Strin
         }
     }
 
+    // Beside text at the top, as in an element, nothing is put on a line of
+    // its own.
+    let place = (output.indent ?? false) && !xsltHasText(document.children) ? 0 : -1
     var typed = false
     for child in document.children {
         if !typed {
@@ -62,16 +65,112 @@ fn xsltSerialize(_ document: XmlDocument, _ output: XsltOutputSettings) -> Strin
             }
         }
 
-        writer.node(child, xsltXmlScope, 0)
+        writer.node(child, xsltXmlScope, place)
     }
 
-    return xmlString(writer.bytes)
+    return writer.bytes
+}
+
+// ---- Encodings ------------------------------------------------------------
+
+@derive(Equatable)
+union XsltEncoding {
+    Utf8
+    Utf16
+    Utf16LittleEndian
+    Utf16BigEndian
+    Ascii
+    Latin1
+    Page(CodePage)
+    Unknown
+}
+
+fn xsltEncoding(_ name: String) -> XsltEncoding {
+    match name.asciiLowercased() {
+        case "utf-8", "utf8"                      => return .Utf8
+        case "utf-16"                             => return .Utf16
+        case "utf-16le"                           => return .Utf16LittleEndian
+        case "utf-16be"                           => return .Utf16BigEndian
+        case "us-ascii", "ascii"                  => return .Ascii
+        case "iso-8859-1", "iso_8859-1", "latin1" => return .Latin1
+        default => {
+            guard let page = CodePage.named(name) else {
+                return .Unknown
+            }
+
+            return .Page(page)
+        }
+    }
+}
+
+// The UTF-8 text in the encoding; an error for a character it has not.
+fn xsltEncoded(_ bytes: U8[], _ encoding: XsltEncoding, _ name: String) throws(XsltError) -> U8[] {
+    if encoding == .Utf8 {
+        return bytes
+    }
+
+    let text = xmlString(bytes)
+    var made: U8[]? = none
+    match encoding {
+        case .Ascii          => made = text.asciiBytes()
+        case .Latin1         => made = text.latin1Bytes()
+        case .Page(let page) => made = text.codePageBytes(page)
+        default => {
+            let isBig = encoding == .Utf16BigEndian
+            var all: U8[] = []
+            all.reserveCapacity(bytes.count * 2 + 2)
+            if encoding == .Utf16 {
+                all.append(0xFF)
+                all.append(0xFE)
+            }
+
+            for unit in text.utf16Units() {
+                let (low, high) = (U8(unit & 0xFF), U8(unit >> 8))
+                all.append(isBig ? high : low)
+                all.append(isBig ? low : high)
+            }
+
+            return all
+        }
+    }
+
+    guard let written = made else {
+        throw XsltError("xsl:output: a character that \(name) has not, where none can be written as a reference")
+    }
+
+    return written
+}
+
+// Whether text, that is not nothing, is among the nodes.
+fn xsltHasText(_ nodes: XmlNode[]) -> Bool {
+    for node in nodes {
+        match node {
+            case .Text(let text), .CData(let text) => {
+                if !text.isEmpty {
+                    return true
+                }
+            }
+            case .EntityReference(_) => return true
+            default                  => { }
+        }
+    }
+
+    return false
 }
 
 // The HTML elements with no end tag, and the attributes written as their
 // name alone.
 let xsltEmptyHtml: String[] = ["area", "base", "basefont", "br", "col", "frame", "hr", "img", "input", "isindex", "link", "meta", "param"]
 let xsltBooleanHtml: String[] = ["checked", "compact", "declare", "defer", "disabled", "ismap", "multiple", "nohref", "noresize", "noshade", "nowrap", "readonly", "selected"]
+
+// The HTML elements beside which, and in which, white space shows nowhere, if
+// none but them are there: a line of its own is safe for these alone.
+let xsltBlockHtml = Set<String>([
+    "address", "article", "aside", "base", "blockquote", "body", "caption", "center", "col", "colgroup", "dd", "details", "dialog", "dir", "div",
+    "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header",
+    "hgroup", "hr", "html", "isindex", "legend", "li", "link", "main", "menu", "meta", "nav", "noframes", "ol", "optgroup", "option", "p", "section",
+    "summary", "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "ul",
+])
 
 // What is in scope where nothing is declared: `xml`, which is never declared.
 let xsltXmlScope: [String: String] = ["xml": xmlNamespaceXml]
@@ -110,17 +209,21 @@ final class XsltWriter {
         }
     }
 
-    // The text of the node and what it holds: the text output method.
-    fn text(_ node: XmlNode) {
-        match node {
-            case .Text(let text)  => raw(text)
-            case .CData(let text) => raw(text)
-            case .Element(let element) => {
-                for child in element.children {
-                    self.text(child)
-                }
+    // The text of the nodes and what they hold: the text output method.
+    fn text(_ nodes: XmlNode[]) {
+        var open = [(nodes, 0)]
+        while let (all, index) = open.last {
+            if index == all.count {
+                open.removeLast()
+                continue
             }
-            default => { }
+
+            open[open.count - 1].1 = index + 1
+            match all[index] {
+                case .Text(let text), .CData(let text) => raw(text)
+                case .Element(let element)             => open.append((element.children, 0))
+                default                                => { }
+            }
         }
     }
 
@@ -168,7 +271,51 @@ final class XsltWriter {
         }
     }
 
-    fn node(_ node: XmlNode, _ scope: [String: String], _ level: Int) {
+    // Writes the node and what it holds. Its place is how deep it is, where
+    // elements are put on lines of their own, and -1 where none is, here and
+    // below. The elements open are kept in an array, so that a tree of any
+    // depth takes no stack.
+    fn node(_ node: XmlNode, _ scope: [String: String], _ place: Int) {
+        guard let element = node.element else {
+            leaf(node)
+            return
+        }
+
+        guard let top = start(element, scope, place) else {
+            return
+        }
+
+        var open = [top]
+        while true {
+            let last = open.count - 1
+            if last < 0 {
+                break
+            }
+
+            let index = open[last].index
+            if index == open[last].element.children.count {
+                end(open[last])
+                open.removeLast()
+                continue
+            }
+
+            open[last].index = index + 1
+            let child = open[last].element.children[index]
+            if let inner = child.element {
+                if let made = start(inner, open[last].scope, open[last].place) {
+                    open.append(made)
+                }
+            } else if case .Text(let text) = child, open[last].isRaw {
+                raw(text)
+            } else if case .Text(let text) = child, open[last].isCData {
+                cdata(text)
+            } else {
+                leaf(child)
+            }
+        }
+    }
+
+    fn leaf(_ node: XmlNode) {
         match node {
             case .Text(let text)            => escaped(text, false)
             case .CData(let text)           => raw(text)
@@ -178,11 +325,81 @@ final class XsltWriter {
                 raw(data.isEmpty ? "<?\(target)" : "<?\(target) \(data)")
                 raw(method == "html" ? ">" : "?>")
             }
-            case .Element(let element) => self.element(element, scope, level)
+            case .Element(_) => { }
         }
     }
 
-    fn element(_ element: XmlElement, _ inherited: [String: String], _ level: Int) {
+    // The text as CDATA, but for the characters the encoding has not, which
+    // are references between two sections.
+    fn cdata(_ text: String) {
+        raw("<![CDATA[")
+        let safe = xsltCData(text)
+        if ascii && !safe.isAscii {
+            var i = 0
+            let copy = safe.utf8Bytes()
+            while i < copy.count {
+                if copy[i] < 0x80 {
+                    bytes.append(copy[i])
+                    i += 1
+                    continue
+                }
+
+                raw("]]>")
+                while i < copy.count && copy[i] >= 0x80 {
+                    raw("&#\(xmlCode(copy, i));")
+                    i += xmlWidth(copy[i])
+                }
+
+                raw("<![CDATA[")
+            }
+        } else {
+            raw(safe)
+        }
+
+        raw("]]>")
+    }
+
+    fn line(_ place: Int) {
+        raw("\n")
+        for _ in 0..<place {
+            raw("  ")
+        }
+    }
+
+    // The end tag, on a line of its own if an element in it is.
+    fn end(_ open: XsltOpenElement) {
+        if open.place > 0 && !open.element.elements.isEmpty {
+            line(open.place - 1)
+        }
+
+        raw("</\(open.name)>")
+    }
+
+    // The place of what is in the element: none of its own beside text, where
+    // white space is kept, or where it would show in HTML.
+    fn inside(_ element: XmlElement, _ place: Int, _ isHtml: Bool) -> Int {
+        if place < 0 || xsltHasText(element.children) || element.attribute("space", namespace: xmlNamespaceXml) == "preserve" {
+            return -1
+        }
+
+        if method == "html" {
+            if !isHtml || !xsltBlockHtml.contains(element.localName.lowercased()) {
+                return -1
+            }
+
+            for child in element.elements {
+                if !child.namespace.isEmpty || !xsltBlockHtml.contains(child.localName.lowercased()) {
+                    return -1
+                }
+            }
+        }
+
+        return place + 1
+    }
+
+    // Writes the start tag; what is open then, or none for an element that
+    // is written whole.
+    fn start(_ element: XmlElement, _ inherited: [String: String], _ place: Int) -> XsltOpenElement? {
         var scope = inherited
         var declared: (String, String)[] = []
         var name = element.name
@@ -267,11 +484,8 @@ final class XsltWriter {
             written.append(("\(p):\(attribute.localName)", attribute.value))
         }
 
-        if (output.indent ?? false) && level > 0 && method != "text" {
-            raw("\n")
-            for _ in 0..<level {
-                raw("  ")
-            }
+        if place > 0 {
+            line(place)
         }
 
         raw("<\(name)")
@@ -300,65 +514,38 @@ final class XsltWriter {
             }
 
             if xsltEmptyHtml.contains(lower) {
-                return
+                return none
             }
         } else if element.children.isEmpty {
             raw(method == "html" ? "></\(name)>" : "/>")
-            return
+            return none
         } else {
             raw(">")
         }
 
         let expanded = element.namespace.isEmpty ? element.localName : "{\(element.namespace)}\(element.localName)"
-        let cdata = method == "xml" && output.cdataSectionElements.contains(expanded)
-        var mixed = false
-        for child in element.children {
-            match child {
-                case .Text(_)  => mixed = true
-                case .CData(_) => mixed = true
-                default        => { }
-            }
+        return XsltOpenElement {
+            element: element,
+            name: name,
+            scope: scope,
+            place: inside(element, place, isHtml),
+            isCData: method == "xml" && output.cdataSectionElements.contains(expanded),
+            isRaw: isHtml && (lower == "script" || lower == "style"),
+            index: 0,
         }
-
-        for child in element.children {
-            if cdata {
-                match child {
-                    case .Text(let text) => {
-                        raw("<![CDATA[")
-                        raw(xsltCData(text))
-                        raw("]]>")
-                        continue
-                    }
-                    default => { }
-                }
-            }
-
-            if isHtml && (lower == "script" || lower == "style") {
-                match child {
-                    case .Text(let text) => {
-                        raw(text)
-                        continue
-                    }
-                    default => { }
-                }
-            }
-
-            if mixed {
-                node(child, scope, 0)
-            } else {
-                node(child, scope, level + 1)
-            }
-        }
-
-        if (output.indent ?? false) && !mixed && method != "text" {
-            raw("\n")
-            for _ in 0..<level {
-                raw("  ")
-            }
-        }
-
-        raw("</\(name)>")
     }
+}
+
+// An element whose start tag is written: what is in scope in it, the place of
+// what it holds, how its text is written, and the child that is next.
+struct XsltOpenElement {
+    let element: XmlElement
+    let name: String
+    let scope: [String: String]
+    let place: Int
+    let isCData: Bool
+    let isRaw: Bool
+    var index: Int
 }
 
 // The text as CDATA's content: a `]]>` in it split across two sections.

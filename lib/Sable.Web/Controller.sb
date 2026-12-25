@@ -232,8 +232,30 @@ final class ActionBody {
 final class MappedAction {
     let action: ControllerAction
 
-    init(_ action: ControllerAction) {
+    /// Its pattern's segments, where they are others than its endpoint's: the
+    /// parameters have other names, or defaults, than those of the action the
+    /// endpoint has its pattern of.
+    let segments: RouteSegment[]?
+
+    init(_ action: ControllerAction, segments: RouteSegment[]? = none) {
         self.action = action
+        self.segments = segments
+    }
+
+    /// Whether it answers the method, as its endpoint would alone.
+    fn answers(_ method: HttpMethod) -> Bool => Endpoint.answers(method, action.methods)
+
+    /// The request's route values under the action's own names.
+    fn bindRoute(_ context: RequestContext) {
+        guard let own = segments, let endpoint = context.endpoint else {
+            return
+        }
+
+        // What the builder's prefix has comes first, and is every action's.
+        let all = endpoint.template.segments
+        var segments = all[0..<all.count - own.count].toArray()
+        segments.append(contentsOf: own)
+        context.routeValues = Router.values(segments, Router.segments(context.request.path))
     }
 }
 
@@ -274,6 +296,8 @@ final class VersionedActions: Sendable {
             return none
         }
 
+        // The policies' requirements see the values as the action does.
+        found.bindRoute(context)
         return found.action
     }
 }
@@ -305,7 +329,9 @@ public union ControllerError: Error {
 extension RouteBuilder {
     /// The actions as endpoints, under the builder's prefix: one for each
     /// route and methods, which answers by the version asked for where
-    /// there are several, held to that version's policies. `Ambiguous` if
+    /// there are several, held to that version's policies. The versions of
+    /// one route may name its parameters otherwise, each bound by its own
+    /// names, and answer other methods beside those they share. `Ambiguous` if
     /// versions do not tell them apart; `ConflictingMetadata` or `ConflictingNames` where those of one
     /// endpoint say or name it differently: middleware sees the endpoint,
     /// not yet the version, and would hold one version to what was said of
@@ -324,8 +350,7 @@ extension RouteBuilder {
     @discardable
     public fn mapActions(_ actions: ControllerAction[:], _ options: ControllerOptions = ControllerOptions()) throws(ControllerError) -> Endpoint[] {
         // By route and methods, in the order first seen.
-        var keys: String[] = []
-        var groups = Dictionary<String, MappedAction[]>()
+        var groups: ActionGroup[] = []
         for each in actions {
             var action = each
             var filters = options.filters
@@ -337,22 +362,16 @@ extension RouteBuilder {
 
             action.writing = ActionContext.writing(action, options.formats)
             action.reading = ActionContext.reading(action, options.formats)
-            let key = ControllerDispatch.key(action)
-            if !groups.contains(key) {
-                keys.append(key)
-                groups[key] = []
-            }
-
-            groups[key]!.append(MappedAction(action))
+            ActionGroup.add(action, to: &groups)
         }
 
         var endpoints: Endpoint[] = []
-        for key in keys {
-            let group = groups[key]!
+        for each in groups {
+            let group = each.mapped()
             try ControllerDispatch.check(group)
             try ControllerDispatch.checkMetadata(group)
             let name = try ControllerDispatch.routeName(group)
-            let endpoint = addEndpoint(group[0].action.methods, group[0].action.pattern, { context in try await ControllerDispatch.run(context, group, options) })
+            let endpoint = addEndpoint(each.methods, each.leader.pattern, { context in try await ControllerDispatch.run(context, group, options) })
             if let name = name {
                 endpoint.named(name)
             }
@@ -371,39 +390,92 @@ extension RouteBuilder {
     }
 }
 
-/// What runs the actions of one endpoint.
-struct ControllerDispatch {
-    /// The route and methods, as one key: the same whatever their case.
-    static fn key(_ action: ControllerAction) -> String {
-        var methods: String[] = []
-        for method in action.methods {
-            methods.append(method.name)
+/// The actions of one endpoint: those whose patterns match the same paths,
+/// each sharing a method with another, as the router tells endpoints apart.
+struct ActionGroup {
+    /// What the patterns match, as `RouteTemplate.shape` has it: the pattern
+    /// itself of one that cannot be read, which the router says.
+    let shape: String
+    var actions: ControllerAction[]
+
+    /// The action put in the group it belongs to, which others become one
+    /// with where it does so to them too, or in one of its own.
+    static fn add(_ action: ControllerAction, to groups: inout ActionGroup[]) {
+        let shape = (try? RouteTemplate.parse(action.pattern))?.shape ?? action.pattern
+        var first: Int? = none
+        var i = 0
+        while i < groups.count {
+            if groups[i].shape != shape || !groups[i].actions.contains(where: { Router.overlap($0.methods, action.methods) }) {
+                i += 1
+            } else if let found = first {
+                groups[found].actions.append(contentsOf: groups.remove(at: i).actions)
+            } else {
+                first = i
+                i += 1
+            }
         }
 
-        methods.sort()
-        return "\(action.pattern.asciiLowercased()) \(methods.joined(separator: ","))"
+        if let found = first {
+            groups[found].actions.append(action)
+        } else {
+            groups.append(ActionGroup { shape: shape, actions: [action] })
+        }
     }
 
-    /// `Ambiguous` unless the actions are one, or each of versions no other
-    /// has.
-    static fn check(_ group: MappedAction[]) throws(ControllerError) {
-        if group.count == 1 {
-            return
-        }
+    /// The action whose pattern is the endpoint's: the first that names the
+    /// endpoint, whose URLs are then made of its names, or the first.
+    var leader: ControllerAction => actions.first(where: { $0.routeName != none }) ?? actions[0]
 
-        var seen: ApiVersion[] = []
-        for mapped in group {
-            let action = mapped.action
-            if action.versions.isEmpty {
-                throw .Ambiguous(action.pattern)
-            }
-
-            for version in action.versions {
-                if seen.contains(version) {
-                    throw .Ambiguous(action.pattern)
+    /// The methods any of them answers; none, which is every one, where one
+    /// answers every one.
+    var methods: HttpMethod[] {
+        get {
+            var all: HttpMethod[] = []
+            for action in actions {
+                if action.methods.isEmpty {
+                    return []
                 }
 
-                seen.append(version)
+                for method in action.methods {
+                    if !all.contains(method) {
+                        all.append(method)
+                    }
+                }
+            }
+
+            return all
+        }
+    }
+
+    /// The actions as requests share them.
+    fn mapped() -> MappedAction[] {
+        let ofEndpoint = (try? RouteTemplate.parse(leader.pattern))?.segments
+        var all: MappedAction[] = []
+        for action in actions {
+            let own = (try? RouteTemplate.parse(action.pattern))?.segments
+            all.append(MappedAction(action, segments: own == ofEndpoint ? none : own))
+        }
+
+        return all
+    }
+}
+
+/// What runs the actions of one endpoint.
+struct ControllerDispatch {
+    /// `Ambiguous` unless each two of the actions that share a method are of
+    /// versions, and of none that both have.
+    static fn check(_ group: MappedAction[]) throws(ControllerError) {
+        for i in 0..<group.count {
+            let action = group[i].action
+            for mapped in group[0..<i] {
+                let other = mapped.action
+                if !Router.overlap(action.methods, other.methods) {
+                    continue
+                }
+
+                if action.versions.isEmpty || other.versions.isEmpty || action.versions.contains(where: { other.versions.contains($0) }) {
+                    throw .Ambiguous(action.pattern)
+                }
             }
         }
     }
@@ -461,7 +533,10 @@ struct ControllerDispatch {
     static fn authorize(_ endpoint: Endpoint, _ group: MappedAction[], _ versioning: ApiVersioning) {
         let first = group[0].action
         for mapped in group {
-            if mapped.action.allowsAnonymous != first.allowsAnonymous || mapped.action.policies != first.policies {
+            // The values a policy sees are under the action's own names, so
+            // that which action it is is known first where they differ.
+            let isOther = mapped.segments != none && !mapped.action.policies.isEmpty
+            if isOther || mapped.action.allowsAnonymous != first.allowsAnonymous || mapped.action.policies != first.policies {
                 let versions = VersionedActions(group, versioning)
                 endpoint.settings.withLock { $0.authorization.append(.Versioned(actions: versions)) }
                 return
@@ -482,7 +557,8 @@ struct ControllerDispatch {
 
     /// The action of the version the request asks for, or what is wrong with
     /// what it asks for.
-    static fn choose(_ context: RequestContext, _ group: MappedAction[], _ versioning: ApiVersioning) -> ActionChoice {
+    static fn choose(_ context: RequestContext, _ all: MappedAction[], _ versioning: ApiVersioning) -> ActionChoice {
+        let group = ControllerDispatch.answering(context, all)
         var asked = versioning.defaultVersion
         for reader in versioning.readers {
             if let text = reader.read(context) {
@@ -506,6 +582,12 @@ struct ControllerDispatch {
         return .Chosen(action: found, version: wanted)
     }
 
+    /// The actions that answer the request's method.
+    static fn answering(_ context: RequestContext, _ group: MappedAction[]) -> MappedAction[] {
+        let method = context.request.method
+        return group.contains(where: { !$0.answers(method) }) ? group.filter({ $0.answers(method) }) : group
+    }
+
     /// The versions the actions answer, in order.
     static fn supported(_ group: MappedAction[]) -> ApiVersion[] {
         var all: ApiVersion[] = []
@@ -525,7 +607,7 @@ struct ControllerDispatch {
         if !chosen.action.versions.isEmpty {
             if options.versioning.reportsVersions {
                 var texts: String[] = []
-                for each in ControllerDispatch.supported(group) {
+                for each in ControllerDispatch.supported(ControllerDispatch.answering(context, group)) {
                     texts.append("\(each)")
                 }
 
@@ -537,6 +619,7 @@ struct ControllerDispatch {
                 case .Chosen(let found, let wanted) => {
                     chosen = found
                     version = wanted
+                    chosen.bindRoute(context)
                 }
             }
         }
@@ -575,12 +658,12 @@ struct ControllerDispatch {
         let first = group[0].action
         let id = "\(first.controller)_\(first.name)"
         let tag = first.controller
-        var collected: OpenApiStep[] = []
+        var collected: (OpenApiStep[], Dictionary<String, String>)[] = []
         for mapped in group {
-            collected.append(contentsOf: mapped.action.invoke.openApi.withLock { $0 })
+            collected.append((mapped.action.invoke.openApi.withLock { $0 }, ControllerDispatch.names(mapped, endpoint.template.segments)))
         }
 
-        let steps = collected
+        let actions = collected
         endpoint.withOpenApi { operation in
             if operation.operationId == none {
                 operation.operationId = id
@@ -590,9 +673,59 @@ struct ControllerDispatch {
                 operation.tags = [tag]
             }
 
-            for step in steps {
-                step.body(&operation)
+            for (steps, names) in actions {
+                if names.isEmpty {
+                    for step in steps {
+                        step.body(&operation)
+                    }
+                } else {
+                    ControllerDispatch.describe(&operation, steps, names)
+                }
             }
+        }
+    }
+
+    /// The endpoint's names of the parameters the action names otherwise, by
+    /// the action's.
+    static fn names(_ mapped: MappedAction, _ segments: RouteSegment[]) -> Dictionary<String, String> {
+        var names = Dictionary<String, String>()
+        guard let own = mapped.segments else {
+            return names
+        }
+
+        for (i, segment) in own.enumerated() {
+            match (segment, segments[segments.count - own.count + i]) {
+                case (.Parameter(let mine), .Parameter(let its)) => {
+                    names[mine.name] = its.name
+                }
+                case (.CatchAll(let mine), .CatchAll(let its)) => {
+                    names[mine] = its
+                }
+                default => { }
+            }
+        }
+
+        return names
+    }
+
+    /// What the steps say of the operation, a path's parameters under the
+    /// endpoint's names, which are those of the document's path.
+    static fn describe(_ operation: inout OpenApiOperation, _ steps: OpenApiStep[], _ names: Dictionary<String, String>) {
+        let before = operation.parameters
+        operation.parameters = before.filter({ $0.location != .Path })
+        for step in steps {
+            step.body(&operation)
+        }
+
+        let said = operation.parameters
+        operation.parameters = before.filter({ $0.location == .Path })
+        for parameter in said {
+            var renamed = parameter
+            if parameter.location == .Path {
+                renamed.name = names[parameter.name] ?? parameter.name
+            }
+
+            operation.add(renamed)
         }
     }
 

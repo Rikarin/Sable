@@ -336,3 +336,209 @@ fn aFileDescriptorNamesWhatItHoldsAndExtends() {
     let cut = ProtoFileDescriptor([0x0A, 0x01, 0x61, 0x12, 0x05])
     expect(cut.name == "a" && cut.packageName.isEmpty)
 }
+
+// ---- Options of others, and names with dots ------------------------------------------
+
+@protobuf(source: """
+    edition = "2023";
+    package _under.names;
+
+    import "google/protobuf/go_features.proto";
+    import "google/protobuf/cpp_features.proto";
+    import "google/protobuf/java_features.proto";
+    import "google/protobuf/descriptor.proto";
+
+    option features.(pb.go).api_level = API_OPAQUE;
+    option features.(pb.go) = { api_level: API_OPAQUE };
+    option (.vendor.file).rules.(vendor.more).x = -1.5;
+
+    message Rules {
+      option features.(pb.java).nest_in_file_class = YES;
+      int32 x = 1 [(rules).string.(ext).x = 1, features.(pb.cpp).string_type = VIEW];
+      ._under.names.Rules.Inner inner = 2;
+      _under . names . Rules . Inner spaced = 3;
+      map<string, ._under.names.Rules.Inner> all = 4;
+      message Inner { int32 a = 1; }
+    }
+
+    enum Map { option features.(pb.go).strip_enum_prefix = STRIP_ENUM_PREFIX_STRIP; A = 0; }
+    message map { map._local x = 1; message _local { } }
+    message UsesMap { map x = 1; }
+    """)
+enum Dots { }
+
+@test
+fn aLanguagesOwnOptionsArePassedOverAndNamesHaveDots() throws {
+    var rules = Dots.Rules()
+    rules.x = 0
+    var inner = Dots.Rules.Inner()
+    inner.a = 1
+    rules.inner = inner
+    rules.spaced = inner
+    rules.all["k"] = inner
+    expect(try Dots.Rules.parse(rules.serializedBytes()) == rules)
+    expect(hex(rules.serializedBytes()).hasPrefix("0800"))
+    // The files passed over are none of the file's own.
+    expect(Dots.protoFiles()[0].dependencies == ["google/protobuf/descriptor.proto"])
+    expect(Dots.protoFiles()[0].packageName == "_under.names")
+}
+
+@protobuf(source: """
+    syntax = "proto2";
+    package test.lists;
+
+    enum Tagged {
+      ZERO = 0 [(meta) = { tags: ["a", "]"] nested < l: [1, 2] > }, deprecated = true];
+      ONE = 1 [(meta).tags = "b"];
+    }
+
+    message Ranged {
+      extensions 4 to 1000 [declaration = { number: 4, full_name: ".a.x", type: "int32" }, (x) = { l: [1, 2] }];
+      optional Tagged tagged = 1 [(meta) = { tags: ["a"] }];
+    }
+    """)
+enum Lists { }
+
+@test
+fn aListInAnOptionOfAValueOrARangeIsPassedOver() {
+    var ranged = Lists.Ranged()
+    ranged.tagged = .one
+    expect(ranged.serializedBytes() == [0x08, 0x01])
+    expect(Lists.Tagged.zero.name == "ZERO")
+}
+
+// ---- Features given as one value -----------------------------------------------------
+
+@protobuf(source: """
+    edition = "2023";
+    package test.sets;
+
+    option features = {
+      field_presence: IMPLICIT, message_encoding: LENGTH_PREFIXED;
+      [pb.go]: { api_level: API_OPAQUE, l: [1, 2] } [pb.java] < x: 1 >
+      utf8_validation: NONE
+    };
+
+    message Plain {
+      int32 x = 1;
+      repeated int32 r = 2 [features = { repeated_field_encoding: EXPANDED }];
+      repeated int32 p = 3;
+      Plain group = 4 [features = { message_encoding: DELIMITED }, deprecated = true];
+    }
+
+    message Kept {
+      message Inner { int32 x = 1; }
+      int32 x = 1;
+      option features = { field_presence: EXPLICIT };
+      int32 option = 2;
+    }
+    """)
+enum Sets { }
+
+@test
+fn featuresGivenAsOneValueAreSet() {
+    // Of the file, and of a field.
+    var plain = Sets.Plain()
+    plain.x = 0
+    plain.r = [1, 2]
+    plain.p = [1, 2]
+    expect(hex(plain.serializedBytes()) == "10011002" + "1a020102")
+    var outer = Sets.Plain()
+    outer.group = plain
+    expect(hex(outer.serializedBytes()) == "23" + "10011002" + "1a020102" + "24")
+    // Of a message, after some of its fields, and those it holds.
+    var kept = Sets.Kept()
+    kept.x = 0
+    expect(hex(kept.serializedBytes()) == "0800")
+    kept.option = 0
+    expect(hex(kept.serializedBytes()) == "08001000")
+    var inner = Sets.Kept.Inner()
+    inner.x = 0
+    expect(hex(inner.serializedBytes()) == "0800")
+}
+
+@protobuf(source: """
+    edition = "2023";
+    package test.late;
+
+    message Before { int32 x = 1; repeated int32 r = 2; Before own = 3; extensions 9; }
+    extend Before { repeated int32 more = 9; }
+    option features.field_presence = IMPLICIT;
+    option features = { message_encoding: DELIMITED };
+    message After { int32 x = 1; repeated int32 r = 2; }
+    option features.repeated_field_encoding = EXPANDED;
+    """)
+enum Late { }
+
+@test
+fn aFilesFeaturesHoldForTheMessagesBeforeThemToo() {
+    var before = Late.Before()
+    before.x = 0
+    before.r = [1, 2]
+    expect(hex(before.serializedBytes()) == "10011002")
+    var outer = Late.Before()
+    outer.own = before
+    outer.more = [3, 4]
+    expect(hex(outer.serializedBytes()) == "1b100110021c" + "48034804")
+    var after = Late.After()
+    after.x = 0
+    after.r = [1, 2]
+    expect(hex(after.serializedBytes()) == "10011002")
+}
+
+// ---- What a declaration may be given -------------------------------------------------
+
+@protobuf(source: """
+    syntax = "proto2";
+    package test.kept;
+
+    message Kept {
+      reserved 1, 5 to 9, 0x10, 1000 to max;
+      reserved "old", 'older';
+      optional int32 now = 2;
+      required int32 ten = 012;
+      map<string, int32> counts = 11;
+      oneof pick { int32 a = 3; int32 b = 4; }
+      extensions 100 to 199;
+      enum Closed { ONE = 1; reserved -5 to 0, 9 to max; reserved "TWO"; UNO = 1; option allow_alias = true; MINUS = -0x6; }
+      message Closed2 { enum Closed { ONE = 1; } }
+      optional Closed closed = 12;
+    }
+    """)
+enum Reserved { }
+
+@protobuf(source: """
+    edition = "2023";
+    package test.closed;
+
+    option features.enum_type = CLOSED;
+    enum One { UNO = 1; }
+    message M {
+      reserved old, older;
+      reserved 3;
+      int32 Capital = 1;
+      int32 _under = 2;
+      enum Two { option features.enum_type = OPEN; NIL = 0; }
+    }
+    """)
+enum Closed { }
+
+@test
+fn whatProtocTakesIsTaken() throws {
+    var kept = Reserved.Kept()
+    kept.ten = 7
+    expect(kept.serializedBytes() == [0x50, 0x07])
+    expect(Reserved.Kept.Closed() == .one && Reserved.Kept.Closed.uno == .one && Reserved.Kept.Closed.minus.rawValue == -6)
+    expect(Closed.One().rawValue == 1 && Closed.M.Two().rawValue == 0)
+}
+
+@test
+fn aFieldsJsonNameIsProtocs() throws {
+    var m = Closed.M()
+    m.capital = 1
+    m.under = 2
+    expect(try m.jsonString() == "{\"Capital\":1,\"Under\":2}")
+    let dynamic = try ProtoMessage.parse(m.serializedBytes(), as: Closed.M.protoDescriptor, registry: Closed.protoRegistry())
+    expect(try ProtoJson.write(dynamic) == m.jsonString())
+    expect(try Closed.M.parse(json: "{\"Capital\":1,\"_under\":2}") == m)
+}

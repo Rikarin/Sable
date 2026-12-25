@@ -817,3 +817,904 @@ fn theLimitOfErrorsIsExact() throws {
     schemas.maxErrorBytes = 0
     expect(try schemas.validate(text).count == 2 && schemas.validate("<a/>").isEmpty)
 }
+
+// ---- Definitions that refer to many others (#3627) -----------------------------
+
+// A named group is made once, and what holds it shares its particles.
+@test
+fn aGroupIsMadeOnce() throws {
+    let block = "<xs:group name='block'><xs:choice><xs:element name='div'><xs:complexType><xs:group ref='block' minOccurs='0'/></xs:complexType></xs:element></xs:choice></xs:group>"
+    let set = schemaOf(block + "<xs:element name='doc'><xs:complexType><xs:group ref='block'/></xs:complexType></xs:element>")
+    assertEqual(verdict(set, "<doc><div><div/></div></doc>"), "ok")
+    expect(verdict(set, "<doc><div><p/></div></doc>") != "ok")
+
+    // Made for each reference, the last of these would be made 2^40 times.
+    var body = "<xs:group name='g0'><xs:sequence><xs:element name='x'/></xs:sequence></xs:group><xs:attributeGroup name='a0'><xs:attribute name='k'/><xs:anyAttribute namespace='urn:a' processContents='skip'/></xs:attributeGroup>"
+    for i in 1...40 {
+        body += "<xs:group name='g\(i)'><xs:sequence><xs:group ref='g\(i - 1)'/><xs:group ref='g\(i - 1)'/></xs:sequence></xs:group>"
+        body += "<xs:attributeGroup name='a\(i)'><xs:attributeGroup ref='a\(i - 1)'/><xs:attributeGroup ref='a\(i - 1)'/></xs:attributeGroup>"
+    }
+
+    let twice = schemaOf(body + "<xs:element name='doc'><xs:complexType><xs:group ref='g40'/></xs:complexType></xs:element><xs:element name='few'><xs:complexType><xs:group ref='g3'/><xs:attributeGroup ref='a40'/></xs:complexType></xs:element>")
+    try twice.compile()
+    assertEqual(verdict(twice, "<few xmlns:a='urn:a' a:b='1' k='2'>" + "<x/>".repeated(8) + "</few>"), "ok")
+    assertEqual(verdict(twice, "<few z='1'>" + "<x/>".repeated(8) + "</few>"), "/few/@z: the attribute z is not allowed")
+    assertEqual(verdict(twice, "<doc/>"), "error a content model of more states than 100000")
+}
+
+// Definitions that each refer to the one after, so many of them, the
+// first that of the element 'doc'.
+fn chained(_ kind: String, _ count: Int, reversed: Bool = false) -> String {
+    var all = ["<xs:element name='doc' type='t0'/>"]
+    let isGroup = kind == "group" || kind == "attributeGroup"
+    if isGroup {
+        all[0] = "<xs:element name='doc'><xs:complexType><xs:\(kind) ref='t0'/></xs:complexType></xs:element>"
+    }
+
+    for i in 0..<count {
+        let next = "t\(i + 1)"
+        all.append(match kind {
+            case "group"          => "<xs:group name='t\(i)'><xs:sequence><xs:group ref='\(next)'/></xs:sequence></xs:group><xs:complexType name='c\(i)'><xs:group ref='t\(i)'/></xs:complexType>"
+            case "attributeGroup" => "<xs:attributeGroup name='t\(i)'><xs:attributeGroup ref='\(next)'/></xs:attributeGroup><xs:complexType name='c\(i)'><xs:attributeGroup ref='t\(i)'/></xs:complexType>"
+            case "union"          => "<xs:simpleType name='t\(i)'><xs:union memberTypes='\(next)'/></xs:simpleType>"
+            case "extension"      => "<xs:complexType name='t\(i)'><xs:complexContent><xs:extension base='\(next)'><xs:sequence/></xs:extension></xs:complexContent></xs:complexType>"
+            case "head"           => "<xs:element name='t\(i)' substitutionGroup='\(next)'/>"
+            default               => "<xs:complexType name='t\(i)'><xs:sequence><xs:element name='e' type='\(next)' minOccurs='0'/></xs:sequence></xs:complexType>"
+        })
+    }
+
+    let end = "t\(count)"
+    all.append(match kind {
+        case "group"          => "<xs:group name='\(end)'><xs:sequence/></xs:group>"
+        case "attributeGroup" => "<xs:attributeGroup name='\(end)'/>"
+        case "union"          => "<xs:simpleType name='\(end)'><xs:restriction base='xs:token'/></xs:simpleType>"
+        case "head"           => "<xs:element name='\(end)' type='xs:token'/>"
+        default               => "<xs:complexType name='\(end)'/>"
+    })
+
+    if kind == "head" {
+        all[0] = "<xs:element name='doc'><xs:complexType><xs:sequence><xs:element ref='\(end)' minOccurs='0'/></xs:sequence></xs:complexType></xs:element>"
+    }
+
+    if reversed {
+        all.reverse()
+    }
+
+    return all.joined(separator: "")
+}
+
+// However many there are, in either order, it is an answer or an error: a
+// stack overflow ended the program.
+@test(arguments: [
+    ("group", "nested deeper than 2000", "is reached through more than 500 others"),
+    ("attributeGroup", "ok", "is reached through more than 500 others"),
+    ("union", "nested deeper than 500", "is reached through more than 500 others"),
+    ("extension", "derives from more than 500 others", "derives from more than 500 others"),
+    ("element", "ok", "ok"),
+    ("head", "ok", "ok"),
+])
+fn aLongChainOfDefinitionsEndsNoProgram(_ kind: String, _ reversed: String, _ forward: String) {
+    assertEqual(verdict(schemaOf(chained(kind, 450)), "<doc/>"), "ok")
+    let backwards = verdict(schemaOf(chained(kind, 12000, reversed: true)), "<doc/>")
+    expect(backwards.contains(reversed), backwards)
+    let forwards = verdict(schemaOf(chained(kind, 12000)), "<doc/>")
+    expect(forwards.contains(forward), forwards)
+}
+
+@test
+fn anElementMayHaveTheTypeOfADistantHead() {
+    let set = schemaOf(chained("head", 3000))
+    assertEqual(verdict(set, "<doc><t0>x</t0></doc>"), "ok")
+    assertEqual(verdict(set, "<doc><t0><e/></t0></doc>"), "/doc/t0: <t0> may hold only text")
+}
+
+// Nothing, two billion times, is nothing.
+@test
+fn anEmptyGroupMayBeThereAnyNumberOfTimes() {
+    let set = schemaOf("<xs:element name='doc'><xs:complexType><xs:sequence minOccurs='1000000000' maxOccurs='2000000000'/></xs:complexType></xs:element>")
+    assertEqual(verdict(set, "<doc/>"), "ok")
+    expect(verdict(set, "<doc><x/></doc>") != "ok")
+}
+
+// ---- What an `all` holds (#3633) ------------------------------------------------
+
+fn allOf(_ content: String, _ occurs: String = "") -> String {
+    return "<xs:group name='g'><xs:all><xs:element name='x'/><xs:element name='y'/></xs:all></xs:group><xs:element name='a'><xs:complexType><xs:all \(occurs)>\(content)</xs:all></xs:complexType></xs:element>"
+}
+
+@test(arguments: [
+    (allOf("<xs:any/>"), "error <xs:any> in an <xs:all>, which holds only elements"),
+    (allOf("<xs:element name='x'/><xs:sequence/>"), "error <xs:sequence> in an <xs:all>, which holds only elements"),
+    (allOf("<xs:group ref='g'/>"), "error <xs:group> in an <xs:all>, which holds only elements"),
+    (allOf("<xs:element name='x' maxOccurs='2'/>"), "error the element x of an <xs:all> may be there once at most"),
+    (allOf("<xs:element name='x' maxOccurs='unbounded'/>"), "error the element x of an <xs:all> may be there once at most"),
+    (allOf("<xs:element name='x'/>", "maxOccurs='2'"), "error an <xs:all> may be there once at most"),
+    (allOf("<xs:element name='x'/>", "maxOccurs='unbounded'"), "error an <xs:all> may be there once at most"),
+    (allOf("<xs:element name='x' minOccurs='0' maxOccurs='0'/>"), "/a: <x> is not expected here"),
+    (allOf("<xs:element name='x'/>", "minOccurs='0' maxOccurs='0'"), "/a: <x> where nothing more is expected"),
+    (allOf("<xs:element name='x'/>"), "ok"),
+])
+fn anAllHoldsElementsOnceEach(_ body: String, _ expected: String) {
+    assertEqual(verdict(schemaOf(body), "<a><x/></a>"), expected)
+}
+
+// An `all` that is a group's content may be left out where the group is
+// referred to, and its elements still come in any order.
+@test
+fn aGroupOfAnAllMayBeOptional() {
+    let group = "<xs:group name='g'><xs:all><xs:element name='x'/><xs:element name='y'/></xs:all></xs:group>"
+    let optional = schemaOf(group + "<xs:element name='a'><xs:complexType><xs:group ref='g' minOccurs='0'/></xs:complexType></xs:element>")
+    assertEqual(verdict(optional, "<a><y/><x/></a>"), "ok")
+    assertEqual(verdict(optional, "<a/>"), "ok")
+    assertEqual(verdict(optional, "<a><y/></a>"), "/a: <x> is missing")
+    let wanted = schemaOf(group + "<xs:element name='a'><xs:complexType><xs:group ref='g'/></xs:complexType></xs:element>")
+    assertEqual(verdict(wanted, "<a/>"), "/a: <x> is missing")
+}
+
+// ---- After an error (#3631) -----------------------------------------------------
+
+// A `compile` that throws leaves nothing made, whatever kind is missing.
+@test(arguments: [
+    ("<xs:element name='a' type='T'/>", "<xs:simpleType name='T'><xs:restriction base='xs:int'/></xs:simpleType>", "the type {}T is not declared"),
+    ("<xs:complexType name='c'><xs:attribute ref='T' use='required'/></xs:complexType><xs:element name='a' type='c'/>", "<xs:attribute name='T' type='xs:int'/>", "the attribute {}T is not declared"),
+    ("<xs:element name='a'><xs:complexType><xs:attributeGroup ref='T'/></xs:complexType></xs:element>", "<xs:attributeGroup name='T'><xs:attribute name='x' use='required'/></xs:attributeGroup>", "the attribute group {}T is not declared"),
+    ("<xs:element name='a'><xs:complexType><xs:group ref='T'/></xs:complexType></xs:element>", "<xs:group name='T'><xs:sequence><xs:element name='x'/></xs:sequence></xs:group>", "the group {}T is not declared"),
+    ("<xs:element name='a' substitutionGroup='T'/>", "<xs:element name='T' type='xs:int'/>", "the element {}T is not declared"),
+])
+fn aFailedCompileLeavesNothingMade(_ first: String, _ missing: String, _ why: String) throws {
+    let set = schemaUncompiled(first)
+    for _ in 0..<3 {
+        do {
+            try set.compile()
+            fail("compiled")
+        } catch {
+            assertEqual(error.description(), why)
+        }
+    }
+
+    try set.add("<xs:schema \(xs)>\(missing)</xs:schema>")
+    try set.compile()
+    let errors = try set.validate("<a>not an int</a>")
+    expect(!errors.isEmpty)
+}
+
+// An `add` that throws leaves the set as it was: what it declared before the
+// error may be declared again, and what was compiled still is.
+@test(arguments: [
+    ("<xs:element type='xs:int'/>", "a global <xs:element> with no name"),
+    ("<xs:redefine schemaLocation='x'/>", "xs:redefine is not supported"),
+    ("<xs:wrong name='w'/>", "<xs:wrong> where a schema's declarations are"),
+    ("<xs:element name='a' type='xs:int'/>", "the element {}a is declared twice"),
+    ("<xs:element name='known'/>", "the element {}known is declared twice"),
+])
+fn aFailedAddLeavesTheSetAsItWas(_ wrong: String, _ why: String) throws {
+    let set = schemaUncompiled("<xs:element name='known' type='xs:int'/>")
+    let right = "<xs:element name='a' type='xs:int'/><xs:simpleType name='t'><xs:restriction base='xs:int'/></xs:simpleType><xs:attribute name='t'/><xs:group name='t'><xs:sequence/></xs:group><xs:attributeGroup name='t'/>"
+    for _ in 0..<2 {
+        do {
+            try set.add("<xs:schema \(xs)>\(right)\(wrong)</xs:schema>")
+            fail("added")
+        } catch {
+            assertEqual(error.description(), why)
+        }
+
+        assertEqual(verdict(set, "<a>1</a>"), "/a: no element <a> is declared")
+        assertEqual(verdict(set, "<known>1</known>"), "ok")
+    }
+
+    try set.add("<xs:schema \(xs)>\(right)</xs:schema>")
+    assertEqual(verdict(set, "<a>1</a>"), "ok")
+}
+
+// ---- A schema with no namespace, added for one (#3634) --------------------------
+
+let shared: String = """
+    <xs:schema \(xs) elementFormDefault='qualified'>
+      <xs:simpleType name='T'><xs:restriction base='xs:int'/></xs:simpleType>
+      <xs:simpleType name='L'><xs:list itemType='T'/></xs:simpleType>
+      <xs:simpleType name='U'><xs:union memberTypes='T L'/></xs:simpleType>
+      <xs:attribute name='k' type='T'/>
+      <xs:attributeGroup name='ag'><xs:attribute ref='k'/></xs:attributeGroup>
+      <xs:group name='g'><xs:sequence><xs:element ref='head'/><xs:element name='u' type='U' minOccurs='0'/></xs:sequence></xs:group>
+      <xs:element name='head' type='T'/>
+      <xs:element name='member' substitutionGroup='head'/>
+      <xs:complexType name='B'><xs:group ref='g'/><xs:attributeGroup ref='ag'/></xs:complexType>
+      <xs:complexType name='D'><xs:complexContent><xs:extension base='B'><xs:sequence><xs:any namespace='##targetNamespace' minOccurs='0'/></xs:sequence></xs:extension></xs:complexContent></xs:complexType>
+      <xs:complexType name='S'><xs:simpleContent><xs:extension base='T'/></xs:simpleContent></xs:complexType>
+    </xs:schema>
+    """
+
+fn includer(_ namespace: String) -> String {
+    return "<xs:schema \(xs) targetNamespace='\(namespace)' xmlns='\(namespace)'><xs:include schemaLocation='types.xsd'/><xs:element name='a' type='D'/><xs:element name='s' type='S'/></xs:schema>"
+}
+
+@test
+fn aSchemaOfNoNamespaceIsAddedForOne() throws {
+    let set = XmlSchemaSet()
+    let document = try Xml.parse(shared)
+    // The same document for two, and for none.
+    try set.add(document, targetNamespace: "urn:a")
+    try set.add(shared, targetNamespace: "urn:b")
+    try set.add(document)
+    try set.add(includer("urn:a"))
+    try set.add(includer("urn:b"), targetNamespace: "urn:b")
+    for namespace in ["urn:a", "urn:b"] {
+        let bound = "xmlns='\(namespace)' xmlns:n='\(namespace)'"
+        assertEqual(verdict(set, "<a \(bound) n:k='1'><member>2</member><u>3 4</u><s>5</s></a>"), "ok")
+        assertEqual(verdict(set, "<a \(bound) n:k='x'><head>2</head></a>"), "/a/@n:k: 'x' is not a T")
+        assertEqual(verdict(set, "<a \(bound)><member>x</member></a>"), "/a/member: 'x' is not a T")
+        expect(verdict(set, "<a \(bound)><head xmlns=''>1</head></a>") != "ok")
+    }
+
+    assertEqual(verdict(set, "<head>1</head>"), "ok")
+}
+
+@test(arguments: [
+    (includer("urn:a"), "urn:b", "the schema is of the namespace urn:a, not urn:b"),
+    (shared, "urn:b", "the type {urn:b}T is declared twice"),
+])
+fn aNamespaceThatIsNotTheSchemasIsAnError(_ schema: String, _ namespace: String, _ why: String) throws {
+    let set = XmlSchemaSet()
+    try set.add(shared, targetNamespace: "urn:b")
+    do {
+        try set.add(schema, targetNamespace: namespace)
+        fail("added")
+    } catch {
+        assertEqual(error.description(), why)
+    }
+}
+
+// A name with a prefix, or with a default namespace, is what it says.
+@test
+fn aNameWithANamespaceIsNotTheAdopters() throws {
+    let set = XmlSchemaSet()
+    try set.add("<xs:schema \(xs) targetNamespace='urn:o'><xs:simpleType name='T'><xs:restriction base='xs:int'/></xs:simpleType></xs:schema>")
+    try set.add("<xs:schema \(xs) xmlns:o='urn:o'><xs:element name='a' type='o:T'/><xs:element name='b' xmlns='urn:o' type='T'/></xs:schema>", targetNamespace: "urn:a")
+    assertEqual(verdict(set, "<a xmlns='urn:a'>1</a>"), "ok")
+    assertEqual(verdict(set, "<b xmlns='urn:a'>x</b>"), "/b: 'x' is not a T")
+}
+
+// ---- Which keys a keyref finds (#3632) --------------------------------------------
+
+// Shops of products and an order of one, the key and keyref where they are
+// put.
+fn shopsOf(_ inShop: String, _ inRoot: String) -> XmlSchemaSet {
+    let id = "<xs:complexType><xs:attribute name='id' type='xs:string'/></xs:complexType>"
+    return schemaOf("<xs:element name='r'><xs:complexType><xs:sequence><xs:element name='p' minOccurs='0'>\(id)</xs:element><xs:element name='shop' maxOccurs='unbounded'><xs:complexType><xs:sequence><xs:element name='p' minOccurs='0' maxOccurs='unbounded'>\(id)</xs:element><xs:element name='o' minOccurs='0'>\(id)</xs:element></xs:sequence></xs:complexType>\(inShop)</xs:element></xs:sequence></xs:complexType>\(inRoot)</xs:element>")
+}
+
+let shopKey = "<xs:key name='k'><xs:selector xpath='p'/><xs:field xpath='@id'/></xs:key>"
+
+fn shopRef(_ path: String) -> String {
+    return "<xs:keyref name='f' refer='k'><xs:selector xpath='\(path)'/><xs:field xpath='@id'/></xs:keyref>"
+}
+
+@test(arguments: [
+    ("<r><shop><p id='1'/></shop><shop><o id='1'/></shop></r>", "/r/shop[2]/o: no k is '1', as f refers to"),
+    ("<r><shop><o id='1'/></shop><shop><p id='1'/></shop></r>", "/r/shop[1]/o: no k is '1', as f refers to"),
+    ("<r><shop><p id='1'/><o id='1'/></shop><shop><p id='1'/><o id='1'/></shop></r>", "ok"),
+])
+fn aKeyrefFindsTheKeysOfItsElement(_ document: String, _ expected: String) {
+    assertEqual(verdict(shopsOf(shopKey + shopRef("o"), ""), document), expected)
+}
+
+// One of the root finds the keys of the shops, but none that two have; the
+// root's own are before theirs.
+@test(arguments: [
+    ("<r><shop><p id='1'/></shop><shop><p id='2'/><o id='1'/></shop><shop><o id='2'/></shop></r>", "ok"),
+    ("<r><shop><p id='1'/><p id='2'/></shop><shop><p id='1'/><o id='2'/></shop></r>", "ok"),
+    ("<r><shop><p id='1'/><p id='2'/></shop><shop><p id='1'/><o id='1'/></shop></r>", "/r/shop[2]/o: no k is '1', as f refers to"),
+    ("<r><shop><p id='1'/></shop><shop><p id='1'/></shop><shop><p id='1'/><o id='1'/></shop></r>", "/r/shop[3]/o: no k is '1', as f refers to"),
+    ("<r><shop><p id='1'/></shop><shop><o id='3'/></shop></r>", "/r/shop[2]/o: no k is '3', as f refers to"),
+])
+fn aKeyrefFindsTheKeysOfTheElementsInIts(_ document: String, _ expected: String) {
+    assertEqual(verdict(shopsOf(shopKey, shopRef("shop/o")), document), expected)
+}
+
+// An element that holds itself: the keys of the one before the others'.
+@test
+fn anElementsOwnKeysAreBeforeThoseInIt() {
+    let set = schemaOf("<xs:element name='n'><xs:complexType><xs:sequence><xs:element name='p' type='xs:string' minOccurs='0' maxOccurs='unbounded'/><xs:element ref='n' minOccurs='0' maxOccurs='unbounded'/><xs:element name='o' type='xs:string' minOccurs='0'/></xs:sequence></xs:complexType><xs:unique name='k'><xs:selector xpath='p'/><xs:field xpath='.'/></xs:unique><xs:keyref name='f' refer='k'><xs:selector xpath='o'/><xs:field xpath='.'/></xs:keyref></xs:element>")
+    let twice = "<n><p>1</p></n><n><p>1</p><p>2</p></n>"
+    assertEqual(verdict(set, "<n>\(twice)<o>1</o></n>"), "/n/o: no k is '1', as f refers to")
+    assertEqual(verdict(set, "<n><p>1</p>\(twice)<o>1</o></n>"), "ok")
+    assertEqual(verdict(set, "<n><p>1</p><p>3</p><p>4</p><p>5</p>\(twice)<o>2</o></n>"), "ok")
+    assertEqual(verdict(set, "<n><n>\(twice)<o>2</o></n><n><p>1</p><n><n><p>4</p></n></n></n><o>1</o></n>"), "ok")
+    assertEqual(verdict(set, "<n><n>\(twice)</n><n><n><p>4</p></n></n><o>4</o></n>"), "ok")
+}
+
+// Those of elements that no schema declares are their parent's too.
+@test
+fn keysAreFoundInElementsOfNoDeclaration() {
+    let set = schemaOf("<xs:element name='r'><xs:complexType><xs:sequence><xs:any processContents='lax' maxOccurs='unbounded'/></xs:sequence><xs:attribute name='o'/></xs:complexType><xs:keyref name='f' refer='k'><xs:selector xpath='.'/><xs:field xpath='@o'/></xs:keyref></xs:element><xs:element name='s'><xs:complexType><xs:attribute name='id'/></xs:complexType><xs:key name='k'><xs:selector xpath='.'/><xs:field xpath='@id'/></xs:key></xs:element>")
+    assertEqual(verdict(set, "<r o='1'><x><s id='1'/><s id='2'/></x></r>"), "ok")
+    assertEqual(verdict(set, "<r o='1'><x><s id='1'/><s id='1'/></x><s id='1'/></r>"), "ok")
+    assertEqual(verdict(set, "<r o='1'><x><s id='1'/></x><s id='1'/></r>"), "/r: no k is '1', as f refers to")
+}
+
+@test(arguments: [
+    (shopKey + shopRef("o").replacing("refer='k'", with: "refer='other'"), "the key {}other that the keyref f refers to is not declared"),
+    (shopKey + shopRef("o").replacing("refer='k'", with: "refer='f'"), "the keyref f refers to {}f, which is a keyref itself"),
+    (shopKey + shopRef("o").replacing(" refer='k'", with: ""), "the keyref f has no refer"),
+    (shopKey + shopRef("o").replacing("</xs:keyref>", with: "<xs:field xpath='@id'/></xs:keyref>"), "the keyref f has 2 fields, and {}k, which it refers to, 1"),
+    (shopKey + shopKey, "the constraint {}k is declared twice"),
+    (shopKey.replacing(" name='k'", with: ""), "a key with no name"),
+])
+fn aConstraintThatIsWrongIsAnError(_ constraints: String, _ why: String) {
+    assertEqual(verdict(shopsOf(constraints, ""), "<r><shop/></r>"), "error " + why)
+}
+
+// Two of one local name in two namespaces are two.
+@test
+fn aConstraintIsKnownByItsNamespaceToo() throws {
+    let set = XmlSchemaSet()
+    let key = "<xs:key name='k'><xs:selector xpath='.'/><xs:field xpath='@id'/></xs:key>"
+    let id = "<xs:complexType><xs:attribute name='id'/></xs:complexType>"
+    try set.add("<xs:schema \(xs) targetNamespace='urn:a'><xs:element name='p'>\(id)\(key)</xs:element></xs:schema>")
+    try set.add("<xs:schema \(xs) targetNamespace='urn:b'><xs:element name='p'>\(id)\(key)</xs:element></xs:schema>")
+    try set.add("<xs:schema \(xs) xmlns:a='urn:a' xmlns:b='urn:b'><xs:element name='r'><xs:complexType><xs:sequence><xs:element ref='a:p'/><xs:element ref='b:p'/></xs:sequence><xs:attribute name='o'/></xs:complexType><xs:keyref name='f' refer='b:k'><xs:selector xpath='.'/><xs:field xpath='@o'/></xs:keyref></xs:element></xs:schema>")
+    let children = "<p xmlns='urn:a' id='1'/><p xmlns='urn:b' id='2'/>"
+    assertEqual(verdict(set, "<r o='2'>\(children)</r>"), "ok")
+    assertEqual(verdict(set, "<r o='1'>\(children)</r>"), "/r: no k is '1', as f refers to")
+}
+
+// The keys of each of many shops are moved once, not once for each shop
+// after it: these would be twenty billion steps.
+@test
+fn theKeysOfManyElementsAreJoinedOnce() throws {
+    let set = shopsOf(shopKey, shopRef("shop/o"))
+    let document = "<r>" + (0..<100000).map({ "<shop><p id='\($0)'/><o id='\(99999 - $0)'/></shop>" }).joined(separator: "") + "</r>"
+    assertEqual(try set.validate(document).count, 0)
+}
+
+// ---- What has no order (#3653) ----------------------------------------------------
+
+// The set whose element 'v' is of the base restricted by the facets.
+fn restricted(_ base: String, _ facets: String) -> XmlSchemaSet {
+    return schemaOf("<xs:element name='v'><xs:simpleType><xs:restriction base='xs:\(base)'>\(facets)</xs:restriction></xs:simpleType></xs:element>")
+}
+
+@test(arguments: [
+    ("double", "maxInclusive", "4", "NaN"),
+    ("double", "maxExclusive", "4", "NaN"),
+    ("double", "minInclusive", "4", "NaN"),
+    ("float", "minExclusive", "4", "NaN"),
+    ("double", "minInclusive", "NaN", "4"),
+    ("duration", "minInclusive", "P30D", "P1M"),
+    ("duration", "maxInclusive", "P1M", "P28D"),
+    ("duration", "minExclusive", "P365D", "P1Y"),
+    ("duration", "minInclusive", "P146097D", "P400Y"),
+    ("dateTime", "minInclusive", "2024-01-01T00:00:00Z", "2024-01-01T01:00:00"),
+    ("dateTime", "maxInclusive", "2024-01-01T00:00:00", "2023-12-31T10:00:00Z"),
+    ("date", "maxInclusive", "2024-01-01Z", "2024-01-01"),
+    ("time", "minInclusive", "12:00:00Z", "13:00:00"),
+])
+fn aValueWithNoOrderToTheBoundIsAnError(_ base: String, _ facet: String, _ bound: String, _ value: String) {
+    assertEqual(verdict(restricted(base, "<xs:\(facet) value='\(bound)'/>"), "<v>\(value)</v>"), "/v: '\(value)' cannot be compared with \(bound)")
+}
+
+@test(arguments: [
+    ("double", "NaN", "NaN", true),
+    ("double", "NaN", "1", false),
+    ("duration", "P1M", "P30DT10H29M6S", false),
+    ("duration", "P1Y", "P12M", true),
+    ("duration", "P1DT0.1S", "PT24H0.10S", true),
+    ("duration", "-P1M", "P1M", false),
+    ("duration", "P400Y", "P146097D", false),
+    ("dateTime", "2024-01-01T00:00:00Z", "2024-01-01T00:00:00", false),
+    ("dateTime", "2024-01-01T00:00:00", "2024-01-01T00:00:00.0", true),
+    ("dateTime", "2024-01-01T00:00:00Z", "2024-01-01T01:00:00+01:00", true),
+])
+fn anEnumerationIsOfTheSameValue(_ base: String, _ listed: String, _ value: String, _ isSame: Bool) {
+    assertEqual(verdict(restricted(base, "<xs:enumeration value='\(listed)'/>"), "<v>\(value)</v>"), isSame ? "ok" : "/v: '\(value)' is not one of '\(listed)'")
+}
+
+// What is the same wherever it starts has an order.
+@test(arguments: [
+    ("duration", "P27D", "P1M"),
+    ("duration", "P1M", "P32D"),
+    ("duration", "P1M", "P1M1D"),
+    ("duration", "P364D", "P1Y"),
+    ("duration", "P11M", "P1Y"),
+    ("duration", "-P1M", "-P27D"),
+    ("duration", "-P1Y", "PT0S"),
+    ("duration", "PT59.9S", "PT1M"),
+    ("duration", "P9999999999999998Y", "P9999999999999999Y"),
+    ("duration", "-P9999999999999999Y9999999999999999M", "P9999999999999999Y9999999999999999M"),
+    ("dateTime", "2024-01-01T00:00:00Z", "2024-01-01T14:00:01"),
+    ("dateTime", "2023-12-31T09:59:59", "2024-01-01T00:00:00Z"),
+    ("dateTime", "-9999999999999999-01-01T00:00:00", "9999999999999999-01-01T00:00:00Z"),
+])
+fn whatHasAnOrderIsCompared(_ base: String, _ less: String, _ more: String) {
+    let atLeast = restricted(base, "<xs:minExclusive value='\(less)'/>")
+    assertEqual(verdict(atLeast, "<v>\(more)</v>"), "ok")
+    assertEqual(verdict(atLeast, "<v>\(less)</v>"), "/v: '\(less)' is not more than \(less)")
+    assertEqual(verdict(restricted(base, "<xs:minInclusive value='\(more)'/>"), "<v>\(less)</v>"), "/v: '\(less)' is less than \(more)")
+}
+
+@test(arguments: [
+    ("P1Y2M3DT4H5M6.7S", true),
+    ("-PT0S", true),
+    ("P0001Y", true),
+    ("P00000000000000000001Y", true),
+    ("P99999999999999999Y", false),
+    ("P1.5Y", false),
+    ("PT1.S", false),
+    ("PT.5S", false),
+    ("P1M1Y", false),
+    ("P1YT", false),
+    ("P", false),
+    ("PT1.2.3S", false),
+    ("1Y", false),
+])
+fn aDurationsForm(_ text: String, _ isOne: Bool) {
+    let set = schemaOf("<xs:element name='v' type='xs:duration'/>")
+    assertEqual(verdict(set, "<v>\(text)</v>"), isOne ? "ok" : "/v: '\(text)' is not a duration")
+}
+
+// ---- Bounds that are values of their type (#3657) ----------------------------------
+
+fn bound(_ facet: String, _ value: String) -> String {
+    return "<xs:\(facet) value='\(value)'/>"
+}
+
+@test(arguments: [
+    ("date", bound("maxInclusive", "31.12.2024"), "the facet maxInclusive of '31.12.2024', which is not a date"),
+    ("double", bound("maxInclusive", "abc"), "the facet maxInclusive of 'abc', which is not a double"),
+    ("int", bound("maxInclusive", "abc"), "the facet maxInclusive of 'abc', which is not an int"),
+    ("int", bound("minExclusive", "1.5"), "the facet minExclusive of '1.5', which is not an int"),
+    ("int", bound("minInclusive", ""), "the facet minInclusive of '', which is not an int"),
+    ("string", bound("maxInclusive", "a"), "the facet maxInclusive of a string, whose values have no order"),
+    ("boolean", bound("minInclusive", "0"), "the facet minInclusive of a boolean, whose values have no order"),
+    ("hexBinary", bound("minInclusive", "00"), "the facet minInclusive of a hexBinary, whose values have no order"),
+    ("NMTOKENS", bound("minExclusive", "a"), "the facet minExclusive of an NMTOKENS, whose values have no order"),
+    ("byte", bound("maxInclusive", "128"), "the facet maxInclusive of '128', which is outside the maxInclusive 127 of a byte"),
+    ("byte", bound("minExclusive", "-129"), "the facet minExclusive of '-129', which is outside the minInclusive -128 of a byte"),
+    ("byte", bound("maxInclusive", "-129"), "the facet maxInclusive of '-129', which is outside the minInclusive -128 of a byte"),
+    ("decimal", bound("minInclusive", "3") + bound("maxInclusive", "2"), "the facet maxInclusive of '2', which is outside the minInclusive 3 of a decimal"),
+    ("decimal", bound("minInclusive", "3") + bound("minExclusive", "3"), "two facets of a decimal for its least value: minExclusive is one too many"),
+    ("decimal", bound("maxInclusive", "3") + bound("maxInclusive", "2"), "two facets of a decimal for its greatest value: maxInclusive is one too many"),
+])
+fn aBoundThatIsNotAValueOfTheBaseIsAnError(_ base: String, _ facets: String, _ why: String) {
+    assertEqual(verdict(restricted(base, facets), "<v>1</v>"), "error " + why)
+}
+
+@test(arguments: [
+    ("date", " 2024-12-31 ", "2024-12-31", "2030-01-01"),
+    ("double", " 4 ", "4", "5"),
+    ("int", "\n +04\t", "4", "5"),
+])
+fn aBoundsWhiteSpaceIsItsTypes(_ base: String, _ most: String, _ within: String, _ beyond: String) {
+    let set = restricted(base, bound("maxInclusive", most))
+    assertEqual(verdict(set, "<v>\(within)</v>"), "ok")
+    expect(verdict(set, "<v>\(beyond)</v>").contains("is more than"))
+}
+
+// The type 'b' restricts decimal by the first facet, the element's type it
+// by the second.
+fn narrowed(_ first: String, _ second: String, _ base: String = "decimal") -> XmlSchemaSet {
+    return schemaOf("<xs:simpleType name='b'><xs:restriction base='xs:\(base)'>\(first)</xs:restriction></xs:simpleType><xs:element name='v'><xs:simpleType><xs:restriction base='b'>\(second)</xs:restriction></xs:simpleType></xs:element>")
+}
+
+@test(arguments: [
+    (bound("maxInclusive", "10"), bound("maxInclusive", "100"), "the facet maxInclusive of '100', which is outside the maxInclusive 10 of a b"),
+    (bound("maxInclusive", "10"), bound("maxExclusive", "11"), "the facet maxExclusive of '11', which is outside the maxInclusive 10 of a b"),
+    (bound("maxExclusive", "10"), bound("maxInclusive", "10"), "the facet maxInclusive of '10', which is outside the maxExclusive 10 of a b"),
+    (bound("minInclusive", "10"), bound("minInclusive", "9"), "the facet minInclusive of '9', which is outside the minInclusive 10 of a b"),
+    (bound("minExclusive", "10"), bound("minInclusive", "10"), "the facet minInclusive of '10', which is outside the minExclusive 10 of a b"),
+])
+fn aBoundLooserThanTheBasesIsAnError(_ first: String, _ second: String, _ why: String) {
+    assertEqual(verdict(narrowed(first, second), "<v>1</v>"), "error " + why)
+}
+
+@test
+fn aBoundNarrowsTheBases() {
+    let both = narrowed(bound("maxInclusive", "10") + bound("minInclusive", "1"), bound("maxExclusive", "10") + bound("minInclusive", "1"))
+    assertEqual(verdict(both, "<v>9.99</v>"), "ok")
+    assertEqual(verdict(both, "<v>10</v>"), "/v: '10' is not less than 10")
+    assertEqual(verdict(both, "<v>0</v>"), "/v: '0' is less than 1")
+
+    // Neither is the narrower, so both hold.
+    let durations = narrowed(bound("maxInclusive", "P1M"), bound("maxInclusive", "P30D"), "duration")
+    assertEqual(verdict(durations, "<v>P27D</v>"), "ok")
+    assertEqual(verdict(durations, "<v>P30D</v>"), "/v: 'P30D' cannot be compared with P1M")
+    assertEqual(verdict(durations, "<v>P32D</v>"), "/v: 'P32D' is more than P1M")
+}
+
+// ---- Values, not texts (#3655) -----------------------------------------------------
+
+let valueTypes: String = "<xs:simpleType name='ints'><xs:list itemType='xs:int'/></xs:simpleType><xs:simpleType name='either'><xs:union memberTypes='xs:int xs:token'/></xs:simpleType>"
+    + "<xs:simpleType name='some'><xs:list itemType='either'/></xs:simpleType><xs:simpleType name='deep'><xs:union memberTypes='ints either'/></xs:simpleType>"
+
+// Of the type, a value in the schema and one in a document, and whether
+// they are the same.
+@test(arguments: [
+    ("xs:hexBinary", "0A", "0a", true),
+    ("xs:hexBinary", "0A", "0B", false),
+    ("xs:base64Binary", "AAEC", "AA EC", true),
+    ("xs:base64Binary", "AAEC", "AAED", false),
+    ("ints", "1 2", "01 2", true),
+    ("ints", "1 2", "1 2 3", false),
+    ("ints", "1 2", "2 1", false),
+    ("either", "1", "01", true),
+    ("either", "1", " 1 ", true),
+    ("either", "a", " a ", true),
+    ("either", "1", "1x", false),
+    ("some", "1 a", "+1  a", true),
+    ("some", "1 a", "1 b", false),
+    ("deep", "1 2", "01 2", true),
+    ("deep", "x", " x", true),
+    ("xs:QName", "p:n", "q:n", true),
+    ("xs:QName", "p:n", "p:m", false),
+    ("xs:QName", "p:n", "other:n", false),
+    ("xs:decimal", "1.0", "1", true),
+    ("xs:boolean", "true", "1", true),
+    ("xs:string", "a", " a", false),
+])
+fn anEnumerationAndAFixedValueAreValues(_ type: String, _ listed: String, _ value: String, _ isSame: Bool) throws {
+    let set = XmlSchemaSet()
+    try set.add("<xs:schema \(xs) xmlns:p='urn:p'>\(valueTypes)<xs:simpleType name='t'><xs:restriction base='\(type)'><xs:enumeration value='\(listed)'/></xs:restriction></xs:simpleType><xs:element name='e' type='t'/><xs:element name='f' type='\(type)' fixed='\(listed)'/><xs:element name='a'><xs:complexType><xs:attribute name='x' type='\(type)' fixed='\(listed)'/></xs:complexType></xs:element><xs:element name='c'><xs:complexType><xs:simpleContent><xs:restriction base='any'><xs:simpleType><xs:restriction base='\(type)'/></xs:simpleType><xs:enumeration value='\(listed)'/></xs:restriction></xs:simpleContent></xs:complexType></xs:element><xs:complexType name='any' mixed='true'><xs:sequence/></xs:complexType></xs:schema>")
+    let bound = "xmlns:p='urn:p' xmlns:q='urn:p' xmlns:other='urn:o'"
+    let shown = type == "xs:string" ? value : value.trimmed()
+    assertEqual(verdict(set, "<e \(bound)>\(value)</e>"), isSame ? "ok" : "/e: '\(shown)' is not one of '\(listed)'")
+    assertEqual(verdict(set, "<c \(bound)>\(value)</c>"), isSame ? "ok" : "/c: '\(shown)' is not one of '\(listed)'")
+    assertEqual(verdict(set, "<f \(bound)>\(value)</f>"), isSame ? "ok" : "/f: '\(value)' is not the fixed value '\(listed)'")
+    assertEqual(verdict(set, "<a \(bound) x='\(value)'/>"), isSame ? "ok" : "/a/@x: '\(value)' is not the fixed value '\(listed)'")
+
+    // An element with no text has the schema's, by the schema's prefixes.
+    assertEqual(verdict(set, "<f/>"), "ok")
+}
+
+// A name with no prefix is in the default namespace.
+@test
+fn aQNameWithNoPrefixIsInTheDefaultNamespace() throws {
+    let set = XmlSchemaSet()
+    try set.add("<xs:schema \(xs) targetNamespace='urn:p' xmlns:p='urn:p'><xs:element name='e'><xs:simpleType><xs:restriction base='xs:QName'><xs:enumeration value='p:n'/></xs:restriction></xs:simpleType></xs:element></xs:schema>")
+    assertEqual(verdict(set, "<e xmlns='urn:p'>n</e>"), "ok")
+    assertEqual(verdict(set, "<x:e xmlns:x='urn:p'>n</x:e>"), "/x:e: 'n' is not one of 'p:n'")
+}
+
+@test(arguments: [
+    ("int", "x", "the enumeration 'x' is no value of its base: 'x' is not an int"),
+    ("QName", "q:n", "the enumeration 'q:n' is no value of its base: 'q:n' is not a QName"),
+])
+fn anEnumerationThatIsNoValueOfTheBaseIsAnError(_ base: String, _ value: String, _ why: String) {
+    assertEqual(verdict(restricted(base, "<xs:enumeration value='\(value)'/>"), "<v>1</v>"), "error " + why)
+    let narrower = narrowed("<xs:enumeration value='1'/>", "<xs:enumeration value='1'/><xs:enumeration value='2'/>")
+    assertEqual(verdict(narrower, "<v>1</v>"), "error the enumeration '2' is no value of its base: '2' is not one of '1'")
+}
+
+// Each union in another reads the text once: read twice by each, these
+// would be 2^200 times.
+@test
+fn unionsInUnionsReadATextOnce() {
+    var body = "<xs:simpleType name='u0'><xs:restriction base='xs:int'><xs:enumeration value='1'/></xs:restriction></xs:simpleType>"
+    for i in 1...200 {
+        body += "<xs:simpleType name='m\(i)'><xs:union memberTypes='u\(i - 1)'/></xs:simpleType><xs:simpleType name='u\(i)'><xs:restriction base='m\(i)'><xs:enumeration value='01'/></xs:restriction></xs:simpleType>"
+    }
+
+    let set = schemaOf(body + "<xs:element name='v' type='u200' fixed='+1'/>")
+    assertEqual(verdict(set, "<v>1</v>"), "ok")
+    assertEqual(verdict(set, "<v>2</v>"), "/v: '2' is not an u200")
+}
+
+// ---- The regular expressions of XML Schema (#3656) -----------------------------------
+
+@test(arguments: [
+    ("\\w", "_", false),
+    ("\\w", "+", true),
+    ("\\w", "é", true),
+    ("\\W", "_", true),
+    ("[\\w]", "-", false),
+    ("[\\W]", "-", true),
+    ("a\\sb", "a\u{A0}b", false),
+    ("a\\sb", "a b", true),
+    ("a\\Sb", "a\u{A0}b", true),
+    ("[\\S]", "x", true),
+    ("[\\Sx]", " ", false),
+    ("[a-c&&b]+", "a&", true),
+    ("[a~~b]+", "a~", true),
+    ("[^a-z-[1]]+", "1", false),
+    ("[^a-z-[1]]+", "2A", true),
+    ("[^a-z-[1]]+", "a", false),
+    ("[a-z-[aeiou-[e]]]", "e", true),
+    ("[a-z-[aeiou-[e]]]", "a", false),
+    ("[a-z-[^a-c]]", "b", true),
+    ("[a-z-[^a-c]]", "d", false),
+    ("[-a]+", "-a", true),
+    ("[a-]+", "-a", true),
+    ("[^-]", "-", false),
+    ("[a^]", "^", true),
+    ("[a\\-z]", "b", false),
+    ("[\\[\\]\\\\]+", "[]\\", true),
+    ("[+\\--/]+", "+./", true),
+    ("[#:alpha:]+", "alph:", true),
+    ("^a$", "^a$", true),
+    ("^a$", "a", false),
+    ("a#b", "a#b", true),
+    ("a.b", "a\u{2028}b", true),
+    ("a|b|", "b", true),
+    ("(a|bc){2,3}", "abca", true),
+    ("(a|bc){2,}", "a", false),
+    ("a{0}b", "b", true),
+    ("()a", "a", true),
+    ("\\(\\)\\{\\}\\.\\?\\*\\+\\|\\^", "(){}.?*+|^", true),
+    ("\\i\\c*", "a·1.-", true),
+    ("\\i", "1", false),
+    ("[\\i-[:]][\\c-[:]]*", "a:b", false),
+    ("[\\i-[:]][\\c-[:]]*", "a-b", true),
+    ("\\I\\C", "1a", false),
+    ("\\I\\C", "1+", true),
+    ("\\d+", "1٣", true),
+    ("\\D", "1", false),
+    ("\\p{Lu}\\P{Lu}", "Aa", true),
+    ("[\\p{Lu}\\P{L}]+", "A1", true),
+    ("[\\P{Lu}]", "A", false),
+    ("\\p{IsBasicLatin}+", "a~", true),
+    ("\\p{IsBasicLatin}", "é", false),
+    ("\\P{IsBasicLatin}", "é", true),
+    ("[\\p{IsGreek}\\p{IsLatin-1Supplement}]+", "éλ", true),
+    ("\\p{IsPrivateUse}", "a", false),
+
+    // What schemas write that the grammar has not (#5145).
+    ("\\/\\$\\@\\'\\:\\_\\%\\#\\!\\=\\~", "/$@':_%#!=~", true),
+    ("[\\/\\$]+", "$/", true),
+    ("[\\w-.]+", "a-.", true),
+    ("[\\w-.]+", ",", false),
+    ("[\\w\\.-_]+", "a.", true),
+    ("[\\d-\\s]+", "1 -", true),
+    ("[a-c-e]+", "b-e", true),
+    ("[a-c-e]", "d", false),
+    ("[a-\\d]+", "a-1", true),
+    ("[a-\\d]", "b", false),
+    ("[+--]+", "+,-", true),
+    ("[--/]+", "-./", true),
+    ("[--]", "-", true),
+    ("[\\w--[a]]", "-", true),
+    ("[\\w--[a]]", "a", false),
+])
+fn aPatternIsReadAsXmlSchemasIs(_ pattern: String, _ value: String, _ matches: Bool) {
+    let set = restricted("string", "<xs:pattern value='\(pattern.replacing("&", with: "&amp;").replacing("'", with: "&apos;"))'/>")
+    let text = value.replacing("&", with: "&amp;")
+    assertEqual(verdict(set, "<v>\(text)</v>"), matches ? "ok" : "/v: '\(value)' does not match the pattern of string")
+}
+
+@test(arguments: [
+    ("a\\b", "a '\\' before what has no escape, at byte 1"),
+    ("a\\", "a '\\' before what has no escape, at byte 1"),
+    ("\\y", "a '\\' before what has no escape, at byte 0"),
+    ("[\\w-\\Q]", "a '\\' before what has no escape, at byte 4"),
+    ("\\é", "a '\\' before what has no escape, at byte 0"),
+    ("\\ ", "a '\\' before what has no escape, at byte 0"),
+    ("\\1", "a '\\' before what has no escape, at byte 0"),
+    ("(?:a)", "nothing that '?' could repeat, at byte 1"),
+    ("(?i)a", "nothing that '?' could repeat, at byte 1"),
+    ("a*?", "nothing that '?' could repeat, at byte 2"),
+    ("a{2}{3}", "nothing that '{' could repeat, at byte 4"),
+    ("a|*", "nothing that '*' could repeat, at byte 2"),
+    ("a{,3}", "a '{' that is no count: {n}, {n,} or {n,m}, at byte 1"),
+    ("a{2", "a '{' that is no count: {n}, {n,} or {n,m}, at byte 1"),
+    ("a{x}", "a '{' that is no count: {n}, {n,} or {n,m}, at byte 1"),
+    ("a}", "a '}' that is not written with a '\\', at byte 1"),
+    ("a]", "a ']' that is not written with a '\\', at byte 1"),
+    ("a)", "a ')' that closes nothing, at byte 1"),
+    ("(a", "a '(' that is not closed, at byte 2"),
+    ("[]", "a ']' in a class that is not written with a '\\', at byte 1"),
+    ("[a", "a '[' that is not closed, at byte 0"),
+    ("[a-", "a '[' that is not closed, at byte 0"),
+    ("[[:alpha:]]", "a '[' in a class that is not written with a '\\', at byte 1"),
+    ("[-[a]]", "a '[' in a class that is not written with a '\\', at byte 2"),
+    ("[z-a]", "a range that ends before it starts, at byte 1"),
+    ("[a-z-[b]c]", "more in a class after what is taken from it, at byte 8"),
+    ("\\pL", "a '\\p' with no {name}, at byte 0"),
+    ("\\p{L", "a '\\p' with no {name}, at byte 0"),
+    ("\\p{Letter}", "no category of characters is named Letter, at byte 0"),
+    ("\\p{^L}", "no category of characters is named ^L, at byte 0"),
+    ("\\p{IsNowhere}", "no block of characters is named Nowhere, at byte 0"),
+])
+fn whatIsNoPatternOfXmlSchemasIsAnError(_ pattern: String, _ why: String) {
+    assertEqual(verdict(restricted("string", "<xs:pattern value='\(pattern)'/>"), "<v>a</v>"), "error the pattern \(pattern) is not one this reads: " + why)
+}
+
+// However deep, a pattern is an error, not the end of the program.
+@test
+fn aPatternNestedDeeplyIsAnError() {
+    for pattern in ["(".repeated(100000) + ")".repeated(100000), "[a-".repeated(100000) + "[a]" + "]".repeated(100000)] {
+        expect(verdict(restricted("string", "<xs:pattern value='\(pattern)'/>"), "<v>a</v>").hasPrefix("error the pattern "))
+    }
+}
+
+// Unions so many levels deep, each of the two of the level before: a union
+// and one of its own of them, or two lists of them.
+fn doubled(_ levels: Int, lists: Bool) -> String {
+    var body = "<xs:simpleType name='a0'><xs:restriction base='xs:int'/></xs:simpleType><xs:simpleType name='b0'><xs:restriction base='xs:date'/></xs:simpleType>"
+    for i in 1...levels {
+        for name in ["a", "b"] {
+            if lists {
+                body += "<xs:simpleType name='l\(name)\(i)'><xs:list itemType='\(name)\(i - 1)'/></xs:simpleType>"
+                body += "<xs:simpleType name='\(name)\(i)'><xs:union memberTypes='la\(i) lb\(i)'/></xs:simpleType>"
+            } else {
+                body += "<xs:simpleType name='\(name)\(i)'><xs:union memberTypes='a\(i - 1) b\(i - 1)'/></xs:simpleType>"
+            }
+        }
+    }
+
+    return body + "<xs:element name='v' type='a\(levels)'/>"
+}
+
+// Each type is asked once whether it takes a text (#5141): each says no with
+// a text of its own, so what is allocated counts them. Asked by each that has
+// it, the types of 60 levels would be asked 2^60 times.
+@test(arguments: [(false, "x"), (true, "x"), (true, " x "), (true, "x y")])
+fn aMemberOfUnionsInUnionsIsAskedOnce(_ lists: Bool, _ text: String) throws {
+    var made: Int[] = []
+    for levels in [15, 30, 60] {
+        let set = schemaOf(doubled(levels, lists: lists))
+        try set.compile()
+        let document = try Xml.parse("<v>\(text)</v>")
+        let before = Runtime.allocationCount()
+        assertEqual(try set.validate(document).count, 1)
+        made.append(Runtime.allocationCount() - before)
+    }
+
+    expect(made[1] < 3 * made[0] && made[2] < 3 * made[1], "\(made)")
+    let set = schemaOf(doubled(60, lists: lists))
+    assertEqual(verdict(set, "<v> 7 </v>"), "ok")
+    assertEqual(verdict(set, "<v> 2024-01-01 </v>"), "ok")
+}
+
+// A member that did not take the text as it is may take an item of it, or
+// it with other white space.
+@test
+fn aMemberIsAskedOfEachText() {
+    let set = schemaOf("<xs:simpleType name='p'><xs:restriction base='xs:string'><xs:pattern value='\\d'/></xs:restriction></xs:simpleType><xs:simpleType name='u'><xs:union memberTypes='p'/></xs:simpleType><xs:simpleType name='l'><xs:list itemType='u'/></xs:simpleType><xs:simpleType name='w'><xs:union memberTypes='u l'/></xs:simpleType><xs:element name='v' type='w'/>")
+    for text in ["1", " 1 ", "1 2", " 1  2 3 "] {
+        assertEqual(verdict(set, "<v>\(text)</v>"), "ok")
+    }
+
+    expect(verdict(set, "<v>1 x 2</v>") != "ok")
+}
+
+// ---- What is refused, or told apart (#5143) -------------------------------------------
+
+let pairGroup = "<xs:group name='g'><xs:all><xs:element name='x'/><xs:element name='y'/></xs:all></xs:group>"
+
+fn extended(_ base: String, _ added: String) -> String {
+    return pairGroup + "<xs:complexType name='b'>\(base)</xs:complexType><xs:element name='a'><xs:complexType><xs:complexContent><xs:extension base='b'>\(added)</xs:extension></xs:complexContent></xs:complexType></xs:element>"
+}
+
+@test(arguments: [
+    ("<xs:element name='a'><xs:complexType><xs:sequence><xs:all><xs:element name='x'/></xs:all><xs:element name='z'/></xs:sequence></xs:complexType></xs:element>", "error an <xs:all> in an <xs:sequence>: it must be all that a type's content is"),
+    ("<xs:element name='a'><xs:complexType><xs:choice><xs:all/></xs:choice></xs:complexType></xs:element>", "error an <xs:all> in an <xs:choice>: it must be all that a type's content is"),
+    (pairGroup + "<xs:element name='a'><xs:complexType><xs:sequence><xs:group ref='g'/></xs:sequence></xs:complexType></xs:element>", "error an <xs:all> in an <xs:sequence>: it must be all that a type's content is"),
+    (pairGroup + "<xs:element name='a'><xs:complexType><xs:group ref='g' maxOccurs='2'/></xs:complexType></xs:element>", "error the group g of an <xs:all> may be there once at most"),
+    (extended("<xs:group ref='g'/>", "<xs:sequence><xs:element name='z'/></xs:sequence>"), "error the type  adds to its base's content where one of them is an <xs:all>, which must be all of it"),
+    (extended("<xs:sequence><xs:element name='z'/></xs:sequence>", "<xs:group ref='g'/>"), "error the type  adds to its base's content where one of them is an <xs:all>, which must be all of it"),
+    (extended("<xs:group ref='g'/>", ""), "ok"),
+    (extended("<xs:group ref='g'/>", "<xs:sequence/>"), "ok"),
+    (extended("<xs:sequence/>", "<xs:group ref='g'/>"), "ok"),
+    (extended("", "<xs:group ref='g'/>"), "ok"),
+])
+fn anAllIsAllOfATypesContent(_ body: String, _ expected: String) {
+    assertEqual(verdict(schemaOf(body), "<a><y/><x/></a>"), expected)
+}
+
+// Of the type, two texts, and whether they are one key.
+@test(arguments: [
+    ("xs:int", "1", "01", true),
+    ("xs:decimal", "-0.0", "0", true),
+    ("xs:decimal", "1.50", "+1.5", true),
+    ("xs:decimal", "1", "-1", false),
+    ("xs:double", "1e2", "100", true),
+    ("xs:double", "-0", "0", true),
+    ("xs:double", "NaN", "NaN", true),
+    ("xs:boolean", "true", "1", true),
+    ("xs:hexBinary", "0a", "0A", true),
+    ("xs:dateTime", "2024-01-01T00:00:00Z", "2024-01-01T01:00:00+01:00", true),
+    ("xs:dateTime", "2024-01-01T00:00:00Z", "2024-01-01T00:00:00", false),
+    ("xs:duration", "P1Y", "P12M", true),
+    ("xs:duration", "P1M", "P30D", false),
+    ("xs:string", "a", " a", false),
+    ("xs:token", "a", " a", true),
+    ("ints", "1 2", "01 2", true),
+    ("ints", "1 2", "12", false),
+    ("either", "1", "01", true),
+    ("xs:QName", "p:n", "q:n", true),
+])
+fn aKeyIsAValue(_ type: String, _ first: String, _ second: String, _ isSame: Bool) {
+    // As an attribute, as an element's text, and by a reference.
+    let field = "<xs:selector xpath='*'/>"
+    let set = schemaOf(valueTypes + "<xs:element name='r'><xs:complexType><xs:choice maxOccurs='unbounded'><xs:element name='a'><xs:complexType><xs:attribute name='k' type='\(type)'/></xs:complexType></xs:element><xs:element name='e' type='\(type)'/></xs:choice></xs:complexType><xs:unique name='ua'>\(field)<xs:field xpath='@k'/></xs:unique><xs:unique name='ue'><xs:selector xpath='e'/><xs:field xpath='.'/></xs:unique></xs:element>"
+        + "<xs:element name='s'><xs:complexType><xs:sequence><xs:element name='a'><xs:complexType><xs:attribute name='k' type='\(type)'/></xs:complexType></xs:element><xs:element name='e' type='\(type)'/></xs:sequence></xs:complexType><xs:key name='k'><xs:selector xpath='a'/><xs:field xpath='@k'/></xs:key><xs:keyref name='f' refer='k'><xs:selector xpath='e'/><xs:field xpath='.'/></xs:keyref></xs:element>")
+    let bound = "xmlns:p='urn:p' xmlns:q='urn:p'"
+    let shown = second.trimmed()
+    assertEqual(verdict(set, "<r \(bound)><a k='\(first)'/><a k='\(second)'/></r>"), isSame ? "/r/a[2]: '\(shown)' is not unique in ua" : "ok")
+    assertEqual(verdict(set, "<r \(bound)><e>\(first)</e><e>\(second)</e></r>"), isSame ? "/r/e[2]: '\(shown)' is not unique in ue" : "ok")
+    assertEqual(verdict(set, "<s \(bound)><a k='\(first)'/><e>\(second)</e></s>"), isSame ? "ok" : "/s/e: no k is '\(shown)', as f refers to")
+}
+
+// The type is the one the document says, or that of what a wildcard let in.
+@test
+fn aKeysTypeIsTheOneItWasCheckedBy() {
+    let set = schemaOf("<xs:attribute name='k' type='xs:int'/><xs:element name='r'><xs:complexType><xs:sequence><xs:any processContents='lax' maxOccurs='unbounded'/></xs:sequence></xs:complexType><xs:unique name='u'><xs:selector xpath='*'/><xs:field xpath='@k'/></xs:unique></xs:element><xs:element name='v'><xs:complexType><xs:sequence><xs:element name='e' type='xs:anySimpleType' maxOccurs='unbounded'/></xs:sequence></xs:complexType><xs:unique name='w'><xs:selector xpath='e'/><xs:field xpath='.'/></xs:unique></xs:element>")
+    assertEqual(verdict(set, "<r><n k='1'/><m k='01'/></r>"), "/r/m: '01' is not unique in u")
+    let typed = "xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance' \(xs)"
+    assertEqual(verdict(set, "<v \(typed)><e>1</e><e>01</e></v>"), "ok")
+    assertEqual(verdict(set, "<v \(typed)><e xsi:type='xs:int'>1</e><e xsi:type='xs:int'>01</e></v>"), "/v/e[2]: '01' is not unique in w")
+    assertEqual(verdict(set, "<v \(typed)><e xsi:type='xs:int'>1</e><e xsi:type='xs:string'>1</e></v>"), "ok")
+}
+
+@test
+fn aKeyOfSeveralFieldsIsEachOfThem() {
+    let set = schemaOf("<xs:element name='r'><xs:complexType><xs:sequence><xs:element name='p' maxOccurs='unbounded'><xs:complexType><xs:attribute name='a' type='xs:string'/><xs:attribute name='b' type='xs:string'/></xs:complexType></xs:element></xs:sequence></xs:complexType><xs:unique name='u'><xs:selector xpath='p'/><xs:field xpath='@a'/><xs:field xpath='@b'/></xs:unique></xs:element>")
+    assertEqual(verdict(set, "<r><p a=\"1', '2\" b='3'/><p a='1' b=\"2', '3\"/></r>"), "ok")
+    assertEqual(verdict(set, "<r><p a='1' b='2'/><p a='1' b='2'/></r>"), "/r/p[2]: '1', '2' is not unique in u")
+}
+
+@test(arguments: [
+    ("<a>x</a>", "ok"),
+    ("<a/>", "ok"),
+    ("<a><!--c--></a>", "ok"),
+    ("<a>x<!--c--></a>", "ok"),
+    ("<a>y</a>", "/a: 'y' is not the fixed value 'x'"),
+    ("<a> x</a>", "/a: ' x' is not the fixed value 'x'"),
+    ("<a>x<b/></a>", "/a: <a> has a fixed value and may hold only text"),
+])
+fn mixedContentMayBeFixed(_ document: String, _ expected: String) {
+    let mixed = schemaOf("<xs:element name='a' fixed='x'><xs:complexType mixed='true'><xs:sequence><xs:element name='b' minOccurs='0'/></xs:sequence></xs:complexType></xs:element>")
+    assertEqual(verdict(mixed, document), expected)
+    let untyped = schemaOf("<xs:element name='a' fixed='x'/>")
+    assertEqual(verdict(untyped, document), expected)
+}
+
+@test(arguments: [
+    (bound("maxLength", "-1"), "", "the facet maxLength of '-1', which is less than 0"),
+    (bound("minLength", "-1"), "", "the facet minLength of '-1', which is less than 0"),
+    (bound("length", "-1"), "", "the facet length of '-1', which is less than 0"),
+    (bound("maxLength", "3"), bound("maxLength", "4"), "the facet maxLength of '4', which is outside the 3 of a b"),
+    (bound("minLength", "3"), bound("minLength", "2"), "the facet minLength of '2', which is outside the 3 of a b"),
+    (bound("length", "3"), bound("length", "2"), "the facet length of '2', which is outside the 3 of a b"),
+    (bound("minLength", "3"), bound("maxLength", "2"), "the facet minLength of '3', which is more than the maxLength 2"),
+    (bound("length", "3"), bound("maxLength", "2"), "the facet length of '3', which is outside the maxLength 2"),
+    (bound("length", "3"), bound("minLength", "4"), "the facet length of '3', which is outside the minLength 4"),
+    (bound("minLength", "1") + bound("maxLength", "9"), bound("minLength", "2") + bound("maxLength", "8"), ""),
+    (bound("maxLength", "3"), bound("length", "3"), ""),
+])
+fn aCountIsNoLooserThanTheBases(_ first: String, _ second: String, _ why: String) {
+    assertEqual(verdict(narrowed(first, second, "string"), "<v>abc</v>"), why.isEmpty ? "ok" : "error " + why)
+}
+
+@test(arguments: [
+    ("decimal", bound("totalDigits", "0"), "", "the facet totalDigits of '0', which is less than 1"),
+    ("decimal", bound("fractionDigits", "-1"), "", "the facet fractionDigits of '-1', which is less than 0"),
+    ("decimal", bound("totalDigits", "3"), bound("totalDigits", "4"), "the facet totalDigits of '4', which is outside the 3 of a b"),
+    ("integer", bound("fractionDigits", "1"), "", "the facet fractionDigits of '1', which is outside the 0 of a b"),
+    ("decimal", bound("totalDigits", "3"), bound("fractionDigits", "4"), "the facet fractionDigits of '4', which is more than the totalDigits 3"),
+    ("decimal", bound("totalDigits", "3") + bound("fractionDigits", "2"), bound("fractionDigits", "0"), ""),
+    ("NMTOKENS", bound("minLength", "0"), "", "the facet minLength of '0', which is outside the 1 of a b"),
+])
+fn aCountOfDigitsIsNoLooserThanTheBases(_ base: String, _ first: String, _ second: String, _ why: String) {
+    assertEqual(verdict(narrowed(first, second, base), "<v>7</v>"), why.isEmpty ? "ok" : "error " + why)
+}
+
+// A chain of definitions, each reached through so many others inside it.
+fn chainedDeep(_ kind: String, _ count: Int, _ inside: Int) -> String {
+    let isGroup = kind == "group"
+    let open = isGroup ? "<xs:sequence>" : kind == "union" ? "<xs:union><xs:simpleType>" : "<xs:restriction><xs:simpleType>"
+    let close = isGroup ? "</xs:sequence>" : kind == "union" ? "</xs:simpleType></xs:union>" : "</xs:simpleType></xs:restriction>"
+    var all = [isGroup ? "<xs:element name='doc'><xs:complexType><xs:group ref='t0'/></xs:complexType></xs:element><xs:group name='t\(count)'><xs:sequence/></xs:group>" : "<xs:element name='doc' type='t0'/><xs:simpleType name='t\(count)'><xs:restriction base='xs:token'/></xs:simpleType>"]
+    for i in 0..<count {
+        let next = isGroup ? "<xs:sequence><xs:group ref='t\(i + 1)'/></xs:sequence>" : "<xs:restriction base='t\(i + 1)'/>"
+        let body = open.repeated(inside) + next + close.repeated(inside)
+        all.append(isGroup ? "<xs:group name='t\(i)'>\(body)</xs:group>" : "<xs:simpleType name='t\(i)'>\(body)</xs:simpleType>")
+    }
+
+    return all.joined(separator: "")
+}
+
+@test(arguments: ["group", "union", "restriction"])
+fn whatIsInsideEachOfAChainCounts(_ kind: String) {
+    assertEqual(verdict(schemaOf(chainedDeep(kind, 5, 10)), "<doc/>"), "ok")
+    let answer = verdict(schemaOf(chainedDeep(kind, 400, 60)), "<doc/>")
+    expect(answer.contains("nested deeper than") || answer.contains("reached through more than"), answer)
+}

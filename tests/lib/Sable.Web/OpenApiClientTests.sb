@@ -1,0 +1,623 @@
+module OpenApiClientTests
+
+// What '@openApiClient' writes of a document: its types, and what its
+// methods send and read, against a handler that keeps each request. The
+// module imports what a program that uses a client does, and no more: what
+// the generated file names, it imports itself.
+
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Web
+
+/// A client whose requests the handler keeps, and answers with the text.
+fn answered(_ text: String, type: String = "application/json") -> (FakeHttpHandler, HttpClient) {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, headers: HttpHeaders([HttpField("Content-Type", type)]), text: text, always: true)
+    return (fake, HttpClient(fake, baseAddress: try! Url.parse("http://localhost/")))
+}
+
+/// The text of the body of the request sent at the index.
+fn sentBody(_ fake: FakeHttpHandler, _ index: Int = 0) async throws -> String {
+    return try await fake.requests[index].body?.text() ?? "nothing"
+}
+
+// ---- A schema without a type ------------------------------------------------------
+
+@openApiClient(source: """
+    {
+      "openapi": "3.1.0",
+      "paths": {
+        "/event": {
+          "put": {
+            "operationId": "send",
+            "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Event" } } } },
+            "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Event" } } } } }
+          }
+        }
+      },
+      "components": {
+        "schemas": {
+          "Event": { "type": "object", "required": ["id", "data"], "properties": { "id": { "type": "integer" }, "data": {} } }
+        }
+      }
+    }
+    """)
+enum UntypedApi { }
+
+@test
+fn aSchemaWithoutATypeNeedsNoImportOfTheProgram() async throws {
+    let (fake, http) = answered(#"{"id":1,"data":{"a":[true]}}"#)
+    let api = UntypedApi.Client(http)
+    let event = try await api.send(body: UntypedApi.Event(id: 2, data: .Null))
+    expect(event.id == 1)
+    _ = try await api.send(body: event)
+    expect(try await sentBody(fake) == #"{"id":2,"data":null}"#)
+    expect(try await sentBody(fake, 1) == #"{"id":1,"data":{"a":[true]}}"#)
+}
+
+// ---- Null of OpenAPI 3.0 ----------------------------------------------------------
+
+@openApiClient(source: """
+    {
+      "openapi": "3.0.3",
+      "paths": {
+        "/person": { "get": { "operationId": "person", "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Person" } } } } } } },
+        "/count": { "get": { "operationId": "count", "responses": { "200": { "content": { "application/json": { "schema": { "type": "integer", "nullable": true } } } } } } },
+        "/level": { "get": { "operationId": "level", "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Level" } } } } } } }
+      },
+      "components": {
+        "schemas": {
+          "Person": {
+            "type": "object",
+            "required": ["name", "nick", "tags", "address", "level", "code"],
+            "properties": {
+              "name": { "type": "string" },
+              "nick": { "type": "string", "nullable": true },
+              "tags": { "type": "array", "items": { "type": "integer", "nullable": true } },
+              "address": { "$ref": "#/components/schemas/Address" },
+              "level": { "$ref": "#/components/schemas/Level" },
+              "code": { "$ref": "#/components/schemas/Code" }
+            }
+          },
+          "Address": { "type": "object", "nullable": true, "required": ["city"], "properties": { "city": { "type": "string" } } },
+          "Level": { "type": "string", "nullable": true, "enum": ["low", "high", null] },
+          "Code": { "type": "integer", "nullable": true }
+        }
+      }
+    }
+    """)
+enum NullableApi { }
+
+@test
+fn aNullableSchemaIsAnOptional() async throws {
+    let (_, nulls) = answered(#"{"name":"Ann","nick":null,"tags":[1,null],"address":null,"level":null,"code":null}"#)
+    let person = try await NullableApi.Client(nulls).person()
+    expect(person.name == "Ann" && person.nick == none && person.tags == [1, none])
+    expect(person.address == none && person.level == none && person.code == none)
+    let (_, values) = answered(#"{"name":"Ann","nick":"A","tags":[],"address":{"city":"Brno"},"level":"high","code":7}"#)
+    let other = try await NullableApi.Client(values).person()
+    expect(other.nick == "A" && other.address?.city == "Brno" && other.level == .high && other.code == 7)
+}
+
+@test
+fn aNullableResponseIsAnOptional() async throws {
+    let (_, http) = answered("null")
+    expect(try await NullableApi.Client(http).count() == none)
+    expect(try await NullableApi.Client(http).level() == none)
+}
+
+// ---- Maps -------------------------------------------------------------------------
+
+@openApiClient(source: """
+    {
+      "openapi": "3.1.0",
+      "paths": {
+        "/stock": { "get": { "operationId": "stock", "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Stock" } } } } } } },
+        "/any": { "get": { "operationId": "anything", "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Anything" } } } } } } },
+        "/labels": {
+          "put": {
+            "operationId": "label",
+            "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Labels" } } } },
+            "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Labels" } } } } }
+          }
+        },
+        "/open": {
+          "put": {
+            "operationId": "open",
+            "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Open" } } } },
+            "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Open" } } } } }
+          }
+        }
+      },
+      "components": {
+        "schemas": {
+          "Stock": { "type": "object", "additionalProperties": { "type": "integer" } },
+          "Anything": { "type": "object" },
+          "Nothing": { "type": "object", "additionalProperties": false },
+          "Labels": { "type": "object", "required": ["id"], "properties": { "id": { "type": "integer" } }, "additionalProperties": { "type": "string" } },
+          "Open": { "type": "object", "required": ["id"], "properties": { "id": { "type": "integer" } }, "additionalProperties": true }
+        }
+      }
+    }
+    """)
+public enum MapsApi { }
+
+@test
+fn aSchemaThatIsAMapIsADictionary() async throws {
+    let (_, http) = answered(#"{"apples":3,"pears":4}"#)
+    let api = MapsApi.Client(http)
+    let stock = try await api.stock()
+    expect(stock.count == 2 && stock["apples"] == 3 && stock["pears"] == 4)
+    if case .Object(let members) = try await api.anything() {
+        expect(members.map((m) => m.key) == ["apples", "pears"])
+    } else {
+        expect(false, "an object of any kind is not one")
+    }
+
+    _ = MapsApi.Nothing()
+}
+
+@test
+fn anObjectOfPropertiesAndOthersKeepsTheOthers() async throws {
+    let (fake, http) = answered(#"{"id":1,"a":"x","b":"y"}"#)
+    let api = MapsApi.Client(http)
+    let labels = try await api.label(body: MapsApi.Labels(id: 2))
+    expect(labels.id == 1 && labels.additionalProperties == ["a": "x", "b": "y"])
+    _ = try await api.label(body: MapsApi.Labels(id: 3, additionalProperties: ["c": "z"]))
+    _ = try await api.open(body: try await api.open(body: MapsApi.Open(id: 4)))
+    expect(try await sentBody(fake) == #"{"id":2}"#)
+    expect(try await sentBody(fake, 1) == #"{"id":3,"c":"z"}"#)
+    expect(try await sentBody(fake, 3) == #"{"id":1,"a":"x","b":"y"}"#)
+}
+
+// ---- References -------------------------------------------------------------------
+
+@openApiClient(source: """
+    {
+      "openapi": "3.1.0",
+      "paths": {
+        "/ref/{id}": {
+          "post": {
+            "operationId": "refBoth",
+            "parameters": [{ "$ref": "#/components/parameters/Id" }],
+            "requestBody": { "$ref": "#/components/requestBodies/B" },
+            "responses": { "200": { "$ref": "#/components/responses/Again" } }
+          }
+        },
+        "/item": { "$ref": "#/components/pathItems/Item" },
+        "/same": { "get": { "operationId": "same", "responses": { "200": { "$ref": "#/paths/~1ref~1%7Bid%7D/post/responses/200" } } } }
+      },
+      "components": {
+        "parameters": { "Id": { "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } } },
+        "requestBodies": { "B": { "required": true, "content": { "application/json": { "schema": { "type": "integer" } } } } },
+        "responses": {
+          "Again": { "$ref": "#/components/responses/R" },
+          "R": { "description": "ok", "content": { "application/json": { "schema": { "type": "integer" } } } }
+        },
+        "pathItems": { "Item": { "get": { "operationId": "item", "responses": { "200": { "$ref": "#/components/responses/R" } } } } }
+      }
+    }
+    """)
+enum ReferencesApi { }
+
+@test
+fn aReferenceToABodyAResponseAPathOrAParameterIsFollowed() async throws {
+    let (fake, http) = answered("7")
+    let api = ReferencesApi.Client(http)
+    expect(try await api.refBoth(id: 3, body: 5) == 7)
+    expect(try await api.item() == 7)
+    expect(try await api.same() == 7)
+    expect(fake.requests[0].url.path == "/ref/3")
+    expect(try await sentBody(fake) == "5")
+}
+
+// ---- Which response is a success's ------------------------------------------------
+
+@openApiClient(source: """
+    {
+      "openapi": "3.1.0",
+      "paths": {
+        "/range": { "get": { "operationId": "range", "responses": { "2XX": { "content": { "application/json": { "schema": { "type": "integer" } } } } } } },
+        "/exact": {
+          "get": {
+            "operationId": "exact",
+            "responses": {
+              "default": { "content": { "application/json": { "schema": { "type": "boolean" } } } },
+              "2XX": { "content": { "application/json": { "schema": { "type": "boolean" } } } },
+              "300": { "content": { "application/json": { "schema": { "type": "boolean" } } } },
+              "201": { "content": { "application/json": { "schema": { "type": "integer" } } } }
+            }
+          }
+        },
+        "/default": {
+          "get": {
+            "operationId": "other",
+            "responses": {
+              "404": { "content": { "application/json": { "schema": { "type": "boolean" } } } },
+              "default": { "content": { "application/json": { "schema": { "type": "integer" } } } }
+            }
+          }
+        }
+      }
+    }
+    """)
+enum RangesApi { }
+
+@test
+fn aSuccessIsReadUnderItsCodeElseItsRangeElseTheDefault() async throws {
+    let (_, http) = answered("5")
+    let api = RangesApi.Client(http)
+    expect(try await api.range() == 5)
+    expect(try await api.exact() == 5)
+    expect(try await api.other() == 5)
+}
+
+// ---- Lists among the parameters ---------------------------------------------------
+
+@openApiClient(source: """
+    {
+      "openapi": "3.1.0",
+      "paths": {
+        "/many/{ids}": {
+          "get": {
+            "operationId": "many",
+            "parameters": [
+              { "name": "ids", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Ids" } },
+              { "name": "tags", "in": "query", "explode": false, "schema": { "type": "array", "items": { "type": "string" } } },
+              { "name": "each", "in": "query", "schema": { "type": "array", "items": { "type": "boolean" } } },
+              { "name": "spaced", "in": "query", "style": "spaceDelimited", "schema": { "$ref": "#/components/schemas/Ids" } },
+              { "name": "piped", "in": "query", "style": "pipeDelimited", "schema": { "$ref": "#/components/schemas/Ids" } },
+              { "name": "filter", "in": "query", "style": "deepObject", "schema": { "type": "object" } },
+              { "name": "more", "in": "query", "schema": { "type": "object", "properties": { "a": { "type": "string" } } } }
+            ]
+          }
+        },
+        "/names/{names}": {
+          "get": {
+            "operationId": "named",
+            "parameters": [{ "name": "names", "in": "path", "required": true, "schema": { "type": "array", "items": { "type": "string" } } }]
+          }
+        }
+      },
+      "components": { "schemas": { "Ids": { "type": "array", "items": { "type": "integer" } } } }
+    }
+    """)
+enum ListsApi { }
+
+@test
+fn aListIsSentAsItsStyleSays() async throws {
+    let (fake, http) = answered("")
+    let api = ListsApi.Client(http)
+    try await api.many(ids: [1, 2], tags: ["a", "b,c d"], each: [true, false], spaced: [3, 4], piped: [5, 6], filter: ["x": "1"], more: ["a": "2"])
+    try await api.many(ids: [3])
+    try await api.named(names: ["a/b", "c,d", "é"])
+    expect(fake.requests[0].target == "/many/1,2?each=true&each=false&filter%5Bx%5D=1&a=2&tags=a,b%2Cc%20d&spaced=3%204&piped=5%7C6")
+    expect(fake.requests[1].target == "/many/3")
+    expect(fake.requests[2].target == "/names/a%2Fb,c%2Cd,%C3%A9")
+}
+
+@test
+fn anEmptyListOfThePathMakesNoRequest() async throws {
+    let (fake, http) = answered("")
+    await expectThrows(HttpError.self) { try await ListsApi.Client(http).many(ids: []) }
+    expect(fake.requests.isEmpty)
+}
+
+// ---- Forms, files and cookies -----------------------------------------------------
+
+@openApiClient(source: """
+    {
+      "openapi": "3.0.3",
+      "paths": {
+        "/form": {
+          "post": {
+            "operationId": "form",
+            "requestBody": {
+              "required": true,
+              "content": {
+                "application/x-www-form-urlencoded": {
+                  "schema": {
+                    "type": "object",
+                    "required": ["a"],
+                    "properties": {
+                      "a": { "type": "string" },
+                      "n": { "type": "integer" },
+                      "tags": { "type": "array", "items": { "type": "string" } },
+                      "ids": { "type": "array", "items": { "type": "integer" } },
+                      "at": { "$ref": "#/components/schemas/Point" }
+                    }
+                  },
+                  "encoding": { "ids": { "explode": false } }
+                }
+              }
+            }
+          }
+        },
+        "/free": { "post": { "operationId": "free", "requestBody": { "content": { "application/x-www-form-urlencoded": { "schema": { "type": "object", "additionalProperties": true } } } } } },
+        "/upload": {
+          "post": {
+            "operationId": "upload",
+            "requestBody": {
+              "required": true,
+              "content": {
+                "multipart/form-data": {
+                  "schema": {
+                    "type": "object",
+                    "required": ["title", "photo"],
+                    "properties": {
+                      "title": { "type": "string" },
+                      "photo": { "type": "string", "format": "binary" },
+                      "more": { "type": "array", "items": { "type": "string", "format": "binary" } },
+                      "at": { "$ref": "#/components/schemas/Point" },
+                      "count": { "type": "integer" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "/parts": { "post": { "operationId": "parts", "requestBody": { "content": { "multipart/form-data": {} } } } },
+        "/photo": {
+          "get": {
+            "operationId": "photo",
+            "parameters": [
+              { "name": "sid", "in": "cookie", "required": true, "schema": { "type": "string" } },
+              { "name": "size", "in": "cookie", "schema": { "type": "integer" } }
+            ],
+            "responses": { "200": { "content": { "image/png": { "schema": { "type": "string", "format": "binary" } } } } }
+          },
+          "put": { "operationId": "setPhoto", "requestBody": { "required": true, "content": { "image/png": {} } } }
+        }
+      },
+      "components": { "schemas": { "Point": { "type": "object", "required": ["x"], "properties": { "x": { "type": "integer" } } } } }
+    }
+    """)
+enum FormsApi { }
+
+@test
+fn aFormIsAnArgumentForEachOfItsFields() async throws {
+    let (fake, http) = answered("")
+    let api = FormsApi.Client(http)
+    try await api.form(a: "x y", n: 2, tags: ["p", "q"], ids: [1, 2], at: FormsApi.Point(x: 3))
+    try await api.form(a: "z")
+    try await api.free(body: [QueryItem("k", "v")])
+    try await api.free()
+    expect(fake.requests[0].body?.contentType == "application/x-www-form-urlencoded")
+    expect(try await sentBody(fake) == "a=x+y&n=2&tags=p&tags=q&ids=1%2C2&at=%7B%22x%22%3A3%7D")
+    expect(try await sentBody(fake, 1) == "a=z")
+    expect(try await sentBody(fake, 2) == "k=v")
+    expect(fake.requests[3].body == none)
+}
+
+@test
+fn aFormOfPartsIsReadByAServer() async throws {
+    let app = WebApplication()
+    app.post("/upload") { (context: RequestContext) async in
+        let form = try await context.form()
+        let files = form.files.map((f) => "\(f.name) \(f.fileName) \(f.contentType) \(f.bytes)")
+        return form.fields.map((f) => "\(f.name)=\(f.value)").joined(separator: " ") + " | " + files.joined(separator: ", ")
+    }
+
+    let (fake, http) = answered("")
+    let photo = HttpBody(bytes: [1, 2], contentType: "image/png")
+    let sent = FormsApi.Client(http)
+    try await sent.upload(title: "me", photo: photo, more: [HttpBody(bytes: [3])], at: FormsApi.Point(x: 4), count: 5)
+    let read = try await TestServer(app).send(fake.requests[0]).body.text()
+    expect(read == #"title=me at={"x":4} count=5 | photo photo image/png [1, 2], more more application/octet-stream [3]"#)
+
+    var parts = MultipartBody(boundary: "b")
+    parts.add(name: "a", text: "1")
+    try await sent.parts(body: parts)
+    expect(fake.requests[1].body?.contentType == "multipart/form-data; boundary=b")
+}
+
+@test
+fn anyOtherBodyIsAnHttpBodyBothWays() async throws {
+    let (fake, http) = answered("PNG", type: "image/png")
+    let api = FormsApi.Client(http)
+    let photo = try await api.photo(sid: "a b", size: 3)
+    expect(photo.contentType == "image/png")
+    expect(try await photo.bytes() == [0x50, 0x4E, 0x47])
+    expect(fake.requests[0].headers.values(for: "Cookie") == ["sid=a%20b; size=3"])
+    try await api.setPhoto(body: HttpBody(bytes: [1]))
+    try await api.setPhoto(body: HttpBody(bytes: [2], contentType: "image/gif"))
+    expect(fake.requests[1].headers["Content-Type"] == "image/png")
+    expect(fake.requests[2].body?.contentType == "image/gif" && fake.requests[2].headers["Content-Type"] == none)
+}
+
+// ---- Names ------------------------------------------------------------------------
+
+@openApiClient(source: """
+    {
+      "openapi": "3.1.0",
+      "paths": {
+        "/names/{in}": {
+          "post": {
+            "operationId": "http",
+            "parameters": [
+              { "name": "in", "in": "path", "required": true, "schema": { "type": "string" } },
+              { "name": "in", "in": "query", "schema": { "type": "string" } },
+              { "name": "request", "in": "query", "schema": { "type": "string" } },
+              { "name": "http", "in": "query", "schema": { "type": "string" } },
+              { "name": "body", "in": "query", "schema": { "type": "string" } },
+              { "name": "item", "in": "query", "schema": { "type": "array", "items": { "type": "string" } } },
+              { "name": "given", "in": "query", "schema": { "type": "integer" } }
+            ],
+            "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Client" } } } },
+            "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Client" } } } } }
+          }
+        },
+        "/form": {
+          "post": {
+            "operationId": "form",
+            "requestBody": {
+              "required": true,
+              "content": { "application/x-www-form-urlencoded": { "schema": { "type": "object", "required": ["form"], "properties": { "form": { "type": "string" }, "request": { "type": "string" } } } } }
+            }
+          }
+        }
+      },
+      "components": {
+        "schemas": {
+          "order_item": { "type": "object", "required": ["id"], "properties": { "id": { "type": "integer" } } },
+          "OrderItem": { "type": "object", "required": ["id"], "properties": { "id": { "type": "string" } } },
+          "String": { "type": "object", "required": ["text"], "properties": { "text": { "type": "string" } } },
+          "NamesApi": { "type": "integer" },
+          "F": { "type": "string", "enum": ["encode", "other"] },
+          "Client": {
+            "type": "object",
+            "required": ["a-b", "aB", "encode", "名", "前", "string", "f", "first", "second", "own"],
+            "properties": {
+              "a-b": { "type": "integer" },
+              "aB": { "type": "integer" },
+              "encode": { "type": "integer" },
+              "名": { "type": "integer" },
+              "前": { "type": "integer" },
+              "string": { "$ref": "#/components/schemas/String" },
+              "f": { "$ref": "#/components/schemas/F" },
+              "first": { "$ref": "#/components/schemas/order_item" },
+              "second": { "$ref": "#/components/schemas/OrderItem" },
+              "own": { "$ref": "#/components/schemas/NamesApi" }
+            }
+          }
+        }
+      }
+    }
+    """)
+public enum NamesApi { }
+
+@test
+fn namesThatMeetAreNumberedAndTheirKeysKept() async throws {
+    let text = #"{"a-b":1,"aB":2,"encode":3,"名":4,"前":5,"string":{"text":"t"},"f":"encode","first":{"id":6},"second":{"id":"s"},"own":7}"#
+    let (fake, http) = answered(text)
+    let api = NamesApi.Client(http)
+    let own = NamesApi.Client2(
+        aB2: 1, aB: 2, encode2: 3, unnamed: 4, unnamed2: 5, string: NamesApi.String2(text: "t"), f: .encode2, first: NamesApi.OrderItem2(id: 6),
+        second: NamesApi.OrderItem(id: "s"), own: 7
+    )
+    let read = try await api.http2(`in`: "p", in2: "q", request: "r", http: "h", body2: "b", item: ["i", "j"], given: 1, body: own)
+    expect(read.aB2 == 1 && read.aB == 2 && read.encode2 == 3 && read.unnamed2 == 5 && read.f == .encode2 && read.second.id == "s" && read.own == 7)
+    expect(fake.requests[0].target == "/names/p?in=q&request=r&http=h&body=b&item=i&item=j&given=1")
+    expect(try await sentBody(fake) == text)
+    try await api.form(form: "f", request: "r")
+    expect(try await sentBody(fake, 1) == "form=f&request=r")
+}
+
+// ---- Schemas that hold themselves -------------------------------------------------
+
+@openApiClient(source: """
+    {
+      "openapi": "3.1.0",
+      "paths": {
+        "/node": {
+          "put": {
+            "operationId": "node",
+            "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Node" } } } },
+            "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Node" } } } } }
+          }
+        },
+        "/order": { "get": { "operationId": "order", "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Order" } } } } } } },
+        "/tree": { "get": { "operationId": "tree", "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Tree" } } } } } } }
+      },
+      "components": {
+        "schemas": {
+          "Node": {
+            "type": "object",
+            "required": ["name", "parent"],
+            "properties": {
+              "name": { "type": "string" },
+              "next": { "$ref": "#/components/schemas/Node" },
+              "parent": { "anyOf": [{ "$ref": "#/components/schemas/Up" }, { "type": "null" }] },
+              "children": { "$ref": "#/components/schemas/Nodes" }
+            }
+          },
+          "Up": { "$ref": "#/components/schemas/Node" },
+          "Nodes": { "type": "array", "items": { "$ref": "#/components/schemas/Node" } },
+          "Order": { "type": "object", "required": ["id"], "properties": { "id": { "type": "integer" }, "customer": { "$ref": "#/components/schemas/Customer" } } },
+          "Customer": { "type": "object", "required": ["name"], "properties": { "name": { "type": "string" }, "last": { "$ref": "#/components/schemas/Order" }, "first": { "$ref": "#/components/schemas/Node" } } },
+          "Tree": { "type": "object", "additionalProperties": { "$ref": "#/components/schemas/Tree" } }
+        }
+      }
+    }
+    """)
+enum RingsApi { }
+
+@test
+fn aSchemaThatHoldsItselfIsAStruct() async throws {
+    let text = #"{"name":"a","next":{"name":"b","parent":null},"parent":{"name":"c","parent":null},"children":[]}"#
+    let (fake, http) = answered(text)
+    let api = RingsApi.Client(http)
+    var node = RingsApi.Node(name: "a", next: RingsApi.Node(name: "b", parent: none), parent: RingsApi.Node(name: "c", parent: none), children: [])
+    let read = try await api.node(body: node)
+    expect(read.next?.name == "b" && read.next?.next?.name == none && read.parent?.name == "c" && read.children?.count == 0)
+    expect(try await sentBody(fake) == text)
+    let copy = node
+    node.next?.name = "d"
+    node.parent = none
+    expect(node.next?.name == "d" && node.parent?.name == none)
+    expect(copy.next?.name == "b" && copy.parent?.name == "c")
+}
+
+@test
+fn twoSchemasThatHoldEachOtherAreStructs() async throws {
+    let (_, http) = answered(#"{"id":1,"customer":{"name":"Ann","last":{"id":2}}}"#)
+    let order = try await RingsApi.Client(http).order()
+    expect(order.customer?.name == "Ann" && order.customer?.last?.id == 2 && order.customer?.last?.customer?.name == none)
+}
+
+@test
+fn aMapOfItselfIsAnyValue() async throws {
+    let (_, http) = answered(#"{"a":{"b":{}}}"#)
+    if case .Object(let members) = try await RingsApi.Client(http).tree() {
+        expect(members.count == 1)
+    } else {
+        expect(false, "a map of itself is no object")
+    }
+}
+
+// ---- Properties left out ----------------------------------------------------------
+
+@openApiClient(source: """
+    {
+      "openapi": "3.0.3",
+      "paths": {
+        "/person": {
+          "patch": {
+            "operationId": "savePerson",
+            "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Person" } } } },
+            "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Person" } } } } }
+          }
+        }
+      },
+      "components": {
+        "schemas": {
+          "Person": {
+            "type": "object",
+            "required": ["name", "title"],
+            "properties": {
+              "name": { "type": "string" },
+              "title": { "type": "string", "nullable": true },
+              "nick": { "type": "string" },
+              "e-mail": { "type": "string" },
+              "born": { "type": "integer", "nullable": true },
+              "extra": {}
+            }
+          }
+        }
+      }
+    }
+    """)
+enum PatchApi { }
+
+@test
+fn anOptionalPropertyLeftOutIsNotSentAsNull() async throws {
+    let (fake, http) = answered(#"{"name":"Bo","title":null,"nick":"b"}"#)
+    let api = PatchApi.Client(http)
+    let read = try await api.savePerson(body: PatchApi.Person(name: "Ann", title: none))
+    _ = try await api.savePerson(body: PatchApi.Person(name: "Ann", title: "Dr", nick: "A", eMail: "a@b", born: 1, extra: .Null))
+    expect(read.nick == "b" && read.eMail == none)
+    expect(try await sentBody(fake) == #"{"name":"Ann","title":null,"born":null}"#)
+    expect(try await sentBody(fake, 1) == #"{"name":"Ann","title":"Dr","nick":"A","e-mail":"a@b","born":1,"extra":null}"#)
+}

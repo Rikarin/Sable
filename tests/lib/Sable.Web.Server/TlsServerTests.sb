@@ -14,6 +14,7 @@ import Sable.Hosting
 import Sable.IO
 import Sable.Net
 import Sable.Net.Http
+import Sable.Net.Quic
 import Sable.Net.Tls
 import Sable.Process
 import Sable.Testing
@@ -116,13 +117,30 @@ fn aClientIsSentTheCertificateOfTheNameItAsksFor() async {
 fn reloadedCertificatesAreSentToNewConnections() async throws {
     let pki = TestPki()
     let certificates = ServerCertificates(pki.serverOptions())
-    let endpoint = ServerEndpoint.loopback(port: 0).tls(certificates)
+    var endpoint = ServerEndpoint.loopback(port: 0).tls(certificates)
+    endpoint.protocols = .all
     let running = await start(HttpServerOptions(endpoints: [endpoint])) { request in text("ok") }
     expect(await certificateFor("localhost", running.port, pki) == pki.leaf)
+    expect(await http3CertificateFor("localhost", running.port, pki) == pki.leaf)
     let renewed = pki.certificate(for: "localhost")
     try certificates.reload(TlsServerOptions(certificateChain: [renewed], privateKey: pki.key))
     expect(await certificateFor("localhost", running.port, pki) == renewed)
+    expect(await http3CertificateFor("localhost", running.port, pki) == renewed)
     await running.stop()
+    // The server's listener is let go of with it.
+    try certificates.reload(pki.serverOptions())
+}
+
+/// The certificate the server sends a client of HTTP/3.
+fn http3CertificateFor(_ name: String, _ port: Int, _ pki: TestPki) async -> Certificate? {
+    let options = QuicClientOptions(tls: pki.clientOptions(["h3"]))
+    guard let quic = try? await QuicConnection.connect(to: SocketAddress(.v4Loopback, port: port), host: name, options: options) else {
+        return none
+    }
+
+    let sent = quic.peerCertificates[0]
+    await quic.close(errorCode: Http3ErrorCode.noError.code)
+    return sent
 }
 
 @test
@@ -207,14 +225,19 @@ fn http3WithoutCertificatesIsNotServed() async {
     expect((try? await server.start(cancellation: CancellationToken.never)) == none)
 }
 
-@test
-fn aUnixSocketEndpointIsServed() async throws {
+/// A path for a Unix socket, short enough for every system.
+fn unixPath() -> String {
     let name = "sable-web-\(Int.random(in: 0..<1 << 32))"
     #if os(windows)
-    let path = "\(Environment.temporaryDirectory.appending(name))"
+    return "\(Environment.temporaryDirectory.appending(name))"
     #else
-    let path = "/tmp/\(name)"
+    return "/tmp/\(name)"
     #endif
+}
+
+@test
+fn aUnixSocketEndpointIsServed() async throws {
+    let path = unixPath()
     let running = await start(HttpServerOptions(endpoints: [ServerEndpoint(unixPath: path)])) { request in text("over \(request.path)") }
     expect("\(running.server.addresses[0])" == "unix:\(path)")
     let stream = try await UnixStream.connect(path)
@@ -224,7 +247,6 @@ fn aUnixSocketEndpointIsServed() async throws {
     expect(try await reader.body(try Http1.responseFraming(head, method: .get)).text() == "over /unix")
     stream.close()
     await running.stop()
-    _ = try? File.remove(path)
 }
 
 @test
@@ -342,9 +364,10 @@ fn anHttp2ConnectionShutDownSaysSoOverTls() async throws {
     try await tls.write(hello)
     // The server's SETTINGS: it serves the connection.
     expect(!(try await tls.read(upTo: 9)).isEmpty)
-    await running.stop()
+    let stopping = Task.spawn { await running.stop() }
     expect(try await readToEnd(tls) > 0)
     tcp.close()
+    await stopping.value
 }
 
 /// A response cut short must not look whole: no close_notify after it. The
@@ -435,4 +458,46 @@ fn aReloadOfAKeyThatIsNotTheCertificatesKeepsTheOldOne() async throws {
     expectThrows { try certificates.reload(TlsServerOptions(certificateChain: [], privateKey: pki.key)) }
     expect(await certificateFor("localhost", running.port, pki) == pki.leaf)
     await running.stop()
+}
+
+/// A server at a Unix socket's path has it until it stops, and then leaves
+/// nothing there; the file of one that ended without that is replaced.
+@test
+fn aUnixPathIsTheServersThatListensByItUntilItStops() async throws {
+    let path = unixPath()
+    let options = HttpServerOptions(endpoints: [ServerEndpoint(unixPath: path)])
+    // A stale file: its listener closed, and the file left.
+    try UnixListener.bind(path).close()
+    expect(try File.metadata(path, followLinks: false).inode != none)
+    let running = await start(options) { _ in text("first") }
+    let other = HttpServer(options: options) { _ in text("second") }
+    let refused = await expectThrows(IoError.self) { try await other.start(cancellation: .never) }
+    if case .AddressInUse(_)? = refused { } else {
+        fail("\(refused:?)")
+    }
+
+    await other.shutdown()
+    let stream = try await UnixStream.connect(path)
+    try await stream.write("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".utf8Bytes())
+    expect(String.fromUtf8Lossy(try await stream.readAll()).hasSuffix("first"))
+    stream.close()
+    await running.stop()
+    expect((try? File.metadata(path, followLinks: false)) == none)
+}
+
+@test
+fn aFileAnotherProgramPutAtAServersPathIsLeft() async throws {
+    let path = unixPath()
+    let running = await start(HttpServerOptions(endpoints: [ServerEndpoint(unixPath: path)])) { _ in text("first") }
+    let other = try UnixListener.bind(path, replacing: true)
+    await running.stop()
+    expect((try? File.metadata(path, followLinks: false)) != none)
+    other.close()
+    // No socket's file, which nothing removes.
+    try File.remove(path)
+    try File.write(path, "mine")
+    let server = HttpServer(options: HttpServerOptions(endpoints: [ServerEndpoint(unixPath: path)])) { _ in text("never") }
+    await expectThrows { try await server.start(cancellation: .never) }
+    expect(try File.read(path) == "mine")
+    try File.remove(path)
 }

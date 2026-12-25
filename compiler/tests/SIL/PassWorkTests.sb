@@ -621,3 +621,290 @@ fn theReferencesOfAFunctionAreCheckedInWorkThatGrowsWithIt(_ line: String, _ loo
     expect(line == "a variable" ? many.work == 0 : few.work > 50, "\(few), then \(many)")
     expect(many.work < 5 * few.work + 1, "\(few), then \(many)")
 }
+
+/// A function, 'f', of 'n' lines alike, each a value put in a variable of its
+/// own and taken out again: 'xs.bump(1)' of a slice's member, on an inline
+/// array, is lowered so. In one block, in two of its own each, as a call that
+/// may throw has it, or in those in a 'while'.
+fn lent(_ n: Int, _ shape: String) -> SilModule {
+    var text = "sil @f : $(Bool) -> () {\nbb0(%0 : $Bool):\n"
+    for i in 1...n {
+        text += "  %\(i) = alloc_stack $String, var \"$slice\"\n"
+    }
+
+    text += shape == "a block" ? "" : "  br bb1\n"
+    var next = n + 1
+    for i in 1...n {
+        text += shape == "a block" ? "" : "bb\(2 * i - 1):\n"
+        text += "  %\(next) = string_literal \"text\"\n  store %\(next) to [init] %\(i)\n"
+        text += shape == "a block" ? "" : "  cond_br %0, bb\(2 * i), bb\(2 * n + 2)\nbb\(2 * i):\n"
+        text += "  %\(next + 1) = load [take] %\(i)\n  destroy_value %\(next + 1)\n"
+        text += shape == "a block" ? "" : i < n ? "  br bb\(2 * i + 1)\n" : "  br bb\(2 * n + 1)\n"
+        next += 2
+    }
+
+    if shape != "a block" {
+        text += "bb\(2 * n + 1):\n"
+        text += shape == "a loop" ? "  cond_br %0, bb1, bb\(2 * n + 2)\n" : "  br bb\(2 * n + 2)\n"
+        text += "bb\(2 * n + 2):\n"
+    }
+
+    for i in 1...n {
+        text += "  dealloc_stack %\(n + 1 - i)\n"
+    }
+
+    return passInput(text + "  return\n}\n")
+}
+
+/// How much following what the variables of 'f' hold looks at, and how many are used after it was moved out.
+fn followed(_ silModule: SilModule) -> (variables: Int, work: Int, errors: Int) {
+    let flow = MoveFlow(require(silModule.find("f")))
+    var errors = 0
+    for variable in flow.followed {
+        for path in variable.parts {
+            errors += flow.useAfterMove(variable, path) == none ? 0 : 1
+        }
+    }
+
+    return (variables: flow.followed.count, work: flow.work, errors: errors)
+}
+
+// The whole function was gone over for each: 2,000 took 4.7 s (#2080).
+@test(arguments: ["a block", "blocks", "a loop"])
+fn variablesTakenFromAreFollowedInWorkThatGrowsWithThem(_ shape: String) {
+    let few = followed(lent(50, shape))
+    let many = followed(lent(200, shape))
+    expect(few.variables == 50 && many.variables == 200 && few.errors == 0 && many.errors == 0, "\(few), then \(many)")
+    expect(few.work > 50 && many.work < 5 * few.work, "\(few), then \(many)")
+}
+
+// Round a loop, by way of blocks that do nothing to it, and on one path of two.
+@test
+fn aValueTakenBeforeALoopComesRoundIsUsedAfterItWasMoved() {
+    let silModule = passInput("""
+        sil @f : $(Bool) -> () {
+        bb0(%0 : $Bool):
+          %1 = alloc_stack $String, var "s"
+          %2 = alloc_stack $String, var "t"
+          %3 = string_literal "text"
+          store %3 to [init] %1
+          %4 = string_literal "text"
+          store %4 to [init] %2
+          br bb1
+        bb1:
+          cond_br %0, bb2, bb3
+        bb2:
+          %5 = load [take] %1
+          destroy_value %5
+          br bb4
+        bb3:
+          %6 = load [take] %2
+          destroy_value %6
+          %7 = string_literal "text"
+          store %7 to [init] %2
+          br bb4
+        bb4:
+          cond_br %0, bb1, bb5
+        bb5:
+          dealloc_stack %2
+          dealloc_stack %1
+          return
+        }
+        """)
+    let flow = MoveFlow(require(silModule.find("f")))
+    require(flow.followed.count == 2)
+    let found = require(flow.useAfterMove(flow.followed[0], []))
+    expect(found.use === found.moved && (found.use as? LoadInst)?.address === flow.followed[0].slot)
+    expect(flow.useAfterMove(flow.followed[1], []) == none)
+}
+
+/// A function, 'f', that makes 'n' objects, each kept in a variable of its
+/// own and put in an array, and lets go of them as it ends.
+fn givenAway(_ n: Int) -> SilModule {
+    var text = "sil_class B { v: $Int }\n\nsil @f : $(*[B], Int) -> () {\nbb0(%0 : $*[B], %1 : $Int):\n"
+    for i in 0..<n {
+        text += "  %\(i + 2) = alloc_stack $B, var \"b\"\n"
+    }
+
+    for i in 0..<n {
+        let v = n + 2 + 3 * i
+        text += """
+              %\(v) = alloc_ref $B
+              %\(v + 1) = ref_element_addr %\(v), #v
+              store %1 to [init] %\(v + 1)
+              store %\(v) to [assign] %\(i + 2)
+              %\(v + 2) = load [copy] %\(i + 2)
+              builtin "array_append"(%0, %\(v + 2)) : $()
+
+            """
+    }
+
+    for i in 0..<n {
+        text += "  destroy_addr %\(n + 1 - i)\n"
+    }
+
+    for i in 0..<n {
+        text += "  dealloc_stack %\(n + 1 - i)\n"
+    }
+
+    return passInput(text + "  return\n}\n")
+}
+
+// Each was looked for in its block from the start, and what it releases back
+// to where that was made: 2,000 took 4 s (#4451).
+@test
+fn objectsMadeAndGivenAwayInARowArePairedInWorkThatGrowsWithThem() {
+    var work: Int[] = []
+    for n in [400, 1600] {
+        let silModule = givenAway(n)
+        let function = require(silModule.find("f"))
+        work.append(ReuseMemory.pairAll(function))
+        expect(SilVerifier.verify(silModule).isEmpty)
+    }
+
+    expect(work[0] > 400 && work[1] < 5 * work[0], "\(work)")
+}
+
+/// A function, 'f', of a loop around 'n' loops over an array, each making a
+/// running total by 'operation'.
+fn sums(_ n: Int, _ operation: String) -> SilModule {
+    var text = """
+        sil @f : $([Int], Int) -> Int {
+        bb0(%0 : $[Int], %1 : $Int):
+          %2 = integer_literal $Int, 0
+          %3 = integer_literal $Int, 1
+          br bb1(%2, %2)
+        bb1(%4 : $Int, %5 : $Int):
+          %6 = builtin "cmp_lt_Int"(%4, %1) : $Bool
+          cond_br %6, bb3, bb2
+        bb2:
+          return %5
+
+        """
+    var total = 5
+    var next = 7
+    for i in 0..<n {
+        let b = 3 * i + 3
+        text += """
+            bb\(b):
+              br bb\(b + 1)(%2, %\(total))
+            bb\(b + 1)(%\(next) : $Int, %\(next + 1) : $Int):
+              %\(next + 2) = builtin "array_count"(%0) : $Int
+              %\(next + 3) = builtin "cmp_lt_Int"(%\(next), %\(next + 2)) : $Bool
+              cond_br %\(next + 3), bb\(b + 2), bb\(b + 3)
+            bb\(b + 2):
+              %\(next + 4) = builtin "array_get"(%0, %\(next)) : $Int
+              %\(next + 5) = builtin "\(operation)"(%\(next + 1), %\(next + 4)) : $Int
+              %\(next + 6) = builtin "add_Int"(%\(next), %3) : $Int
+              br bb\(b + 1)(%\(next + 6), %\(next + 5))
+
+            """
+        total = next + 1
+        next += 7
+    }
+
+    return passInput(text + "bb\(3 * n + 3):\n  %\(next) = builtin \"add_Int\"(%4, %3) : $Int\n  br bb1(%\(next), %\(total))\n}\n")
+}
+
+// All the loops were found again after each that got its copy: 400 took 6 s (#4453).
+@test(arguments: ["xor_Int", "add_Int"])
+fn theLoopsInOneLoopAreVersionedInWorkThatGrowsWithThem(_ operation: String) {
+    var work: Int[] = []
+    for n in [50, 200] {
+        let silModule = sums(n, operation)
+        let function = require(silModule.find("f"))
+        let pass = VersionLoops()
+        pass.prepare(silModule)
+        work.append(pass.versionLoops(function))
+        expect(count(function, { ($0 as? BuiltinInst)?.name == "array_get" && ($0 as! BuiltinInst).inBounds }) == n)
+        expect(count(function, { ($0 as? BuiltinInst)?.name == "array_get" }) == 2 * n)
+        expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+    }
+
+    expect(work[1] < 5 * work[0], "\(work)")
+}
+
+// A loop with one in it: once the inner one has its copy, what is kept of the
+// function is what finding it all again finds.
+@test
+fn whatIsKeptOfTheLoopsIsAsTheyAreOnceOneInThemHasItsCopy() {
+    let silModule = passInput("""
+        sil @f : $([Int], [Int]) -> Int {
+        bb0(%0 : $[Int], %1 : $[Int]):
+          %2 = integer_literal $Int, 0
+          %3 = integer_literal $Int, 1
+          br bb1(%2, %2)
+        bb1(%4 : $Int, %5 : $Int):
+          %6 = builtin "array_count"(%0) : $Int
+          %7 = builtin "cmp_lt_Int"(%4, %6) : $Bool
+          cond_br %7, bb3, bb2
+        bb2:
+          return %5
+        bb3:
+          %8 = builtin "array_get"(%0, %4) : $Int
+          br bb4(%2, %5)
+        bb4(%9 : $Int, %10 : $Int):
+          %11 = builtin "array_count"(%1) : $Int
+          %12 = builtin "cmp_lt_Int"(%9, %11) : $Bool
+          cond_br %12, bb5, bb6
+        bb5:
+          %13 = builtin "array_get"(%1, %9) : $Int
+          %14 = builtin "xor_Int"(%10, %13) : $Int
+          %15 = builtin "add_Int"(%9, %3) : $Int
+          br bb4(%15, %14)
+        bb6:
+          %16 = builtin "xor_Int"(%10, %8) : $Int
+          %17 = builtin "add_Int"(%4, %3) : $Int
+          br bb1(%17, %16)
+        }
+        """)
+    let function = require(silModule.find("f"))
+    let nest = LoopNest(function)
+    let inner = require(VersionLoops.find(nest, { _ in false }, strict: false))
+    expect(inner.body.count == 2)
+    _ = VersionLoops.version(nest, inner)
+    expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+
+    let fresh = LoopNest(function)
+    expect(fresh.loops.count == 3 && nest.loops.count == 3)
+    for block in function.blocks {
+        expect(nest.leading(block).elementsEqual(fresh.leading(block)) && nest.reaches(block) && fresh.reaches(block))
+        expect(nest.isHeader(block) == fresh.isHeader(block))
+        for value in block.instructions where value.hasResult {
+            let kept = Set(nest.uses.get().of(value).map({ $0.block! }))
+            let found = Set(fresh.uses.get().of(value).map({ $0.block! }))
+            expect(kept == found)
+        }
+    }
+
+    let outer = function.blocks[1]
+    let kept = require(nest.loops[outer])
+    let found = require(fresh.loops[outer])
+    expect(found.body.count == 8 && kept.body.set == found.body.set && kept.latches.elementsEqual(found.latches))
+}
+
+/// A function, 'f', of 'n' blocks one after another, each of which leads to
+/// the last too, as the 'try's of a 'do' lead to its 'catch'.
+fn tries(_ n: Int) -> SilModule {
+    var text = "sil @f : $(Bool) -> () {\nbb0(%0 : $Bool):\n"
+    for i in 1...n {
+        text += "  cond_br %0, bb\(i), bb\(n + 1)\nbb\(i):\n"
+    }
+
+    return passInput(text + "  br bb\(n + 1)\nbb\(n + 1):\n  return\n}\n")
+}
+
+// The way up was walked for each block that leads there: 16,000 took 0.3 s a tree (#2351).
+@test
+fn theDominatorsOfABlockManyLeadToAreFoundInWorkThatGrowsWithThem() {
+    var work: Int[] = []
+    for n in [100, 400] {
+        let silModule = tries(n)
+        let found = SilVerifier.immediateDominators(require(silModule.find("f")))
+        let last = require(found.order.firstIndex(where: { $0.terminator is ReturnInst }))
+        expect(found.immediate[last] == 0 && found.immediate.filter({ $0 == 0 }).count == 3)
+        work.append(found.work)
+    }
+
+    expect(work[1] < 5 * work[0] && work[1] < 8 * 400, "\(work)")
+}

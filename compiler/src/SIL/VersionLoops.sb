@@ -202,9 +202,14 @@ public final class VersionLoops: SilFunctionPass {
     }
 
     public fn run(_ function: SilFunction) {
+        _ = versionLoops(function)
+    }
+
+    /// Versions the function's loops. How many blocks and instructions that looked at, which a test bounds.
+    fn versionLoops(_ function: SilFunction) -> Int {
         // A function that goes round nowhere has nothing for this pass, not even its arguments to tidy.
         if function.blocks.isEmpty || !LoopBlocks(function).any {
-            return
+            return 0
         }
 
         // Whether a loop's body may write an object's field: the summaries of what each function may write, made once a module.
@@ -221,13 +226,15 @@ public final class VersionLoops: SilFunctionPass {
             return BorrowFields.mayWrite(silModule, instructions, self.summaryOf(silModule), ignoring: none)
         }
 
-        // One loop at a time, the analysis made again after each, as each copy changes the function.
-        var done = Set<SilBlock>()
+        // One loop at a time, what is known of the others kept as each copy changes the function.
         var versioned = Set<SilBlock>()
-        while let loop = VersionLoops.find(function, &done, mayWrite, strict: false) {
+        let nest = LoopNest(function)
+        while let loop = VersionLoops.find(nest, mayWrite, strict: false) {
             versioned.insert(loop.header)
-            versioned.insert(VersionLoops.version(function, loop))
+            versioned.insert(VersionLoops.version(nest, loop))
         }
+
+        var work = nest.work
 
         // A value an inlined loop only hands round (the caller's, passed in and back unchanged) is that value; with
         // such values gone, the code after a loop may no longer seem to use what the loop works out. Those loops are
@@ -239,10 +246,15 @@ public final class VersionLoops: SilFunctionPass {
         }
 
         if simplified {
-            while let loop = VersionLoops.find(function, &versioned, mayWrite, strict: true) {
-                versioned.insert(VersionLoops.version(function, loop))
+            let again = LoopNest(function, without: versioned)
+            while let loop = VersionLoops.find(again, mayWrite, strict: true) {
+                again.leave(VersionLoops.version(again, loop))
             }
+
+            work += again.work
         }
+
+        return work
     }
 
     /// The accesses that check their index unless they are '[in_bounds]'.
@@ -277,64 +289,10 @@ public final class VersionLoops: SilFunctionPass {
         return CondBranchInst(test.condition, test.whenTrue, test.trueArguments, exit, arguments)
     }
 
-    static fn find(_ function: SilFunction, _ done: inout Set<SilBlock>, _ mayWrite: @escaping (Body) -> Bool, strict: Bool) -> Loop? {
-        let dominators = DominatorTree(function)
-        var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
-        for block in function.blocks {
-            predecessors[block] = []
-        }
-
-        for block in function.blocks {
-            for successor in block.successors {
-                if predecessors.contains(successor) {
-                    predecessors[successor, default: []].append(block)
-                }
-            }
-        }
-
-        // Natural loops, innermost (smallest) first: a header, and every
-        // block that reaches a back edge into it without passing it.
-        var loops: (header: SilBlock, body: Body)[] = []
-        var loopOf: Dictionary<SilBlock, Int> = [:]
-        for block in function.blocks {
-            for header in block.successors {
-                guard dominators.dominates(header, block) else {
-                    continue
-                }
-
-                var body: Body
-                if let at = loopOf[header] {
-                    body = loops[at].body
-                } else {
-                    body = Body()
-                    _ = body.insert(header)
-                    loopOf[header] = loops.count
-                    loops.append((header: header, body: body))
-                }
-
-                var pending = [block]
-                while !pending.isEmpty {
-                    let next = pending.removeLast()
-                    if body.insert(next) {
-                        for predecessor in predecessors[next]! {
-                            pending.append(predecessor)
-                        }
-                    }
-                }
-            }
-        }
-
-        // By size, those of a size in the order found: the C#'s OrderBy, a stable sort.
-        let ordered = (0..<loops.count).sorted(by: { a, b in
-            let first = loops[a].body.count
-            let second = loops[b].body.count
-            return first < second || first == second && a < b
-        })
-
-        let uses = UsesOnce(function)
-        for at in ordered {
-            let loop = loops[at]
-            if done.insert(loop.header), let counted = VersionLoops.counted(loop.header, loop.body, predecessors, dominators, uses, mayWrite, strict) {
+    /// The next loop to version, innermost (smallest) first; none when each left was looked at.
+    static fn find(_ nest: LoopNest, _ mayWrite: @escaping (Body) -> Bool, strict: Bool) -> Loop? {
+        while let next = nest.next() {
+            if let counted = VersionLoops.counted(next, nest, mayWrite, strict) {
                 return counted
             }
         }
@@ -349,28 +307,32 @@ public final class VersionLoops: SilFunctionPass {
     /// leaves it no access that checks: else its copy saves a comparison a
     /// time round, which a short loop pays for with the check before it.
     static fn counted(
-        _ header: SilBlock,
-        _ body: Body,
-        _ predecessors: Dictionary<SilBlock, SilBlock[]>,
-        _ dominators: DominatorTree,
-        _ uses: UsesOnce,
+        _ natural: NestedLoop,
+        _ nest: LoopNest,
         _ mayWrite: @escaping (Body) -> Bool,
         _ foundLate: Bool
     ) -> Loop? {
+        let header = natural.header
+        let body = natural.body
+        let uses = nest.uses
+
         // A body whose branches meet again costs more each turn than the comparison its copy saves.
-        let strict = foundLate || body.blocks.contains(where: { b in b !== header && predecessors[b]!.count > 1 })
+        let strict = foundLate || body.blocks.contains(where: { b in b !== header && nest.leading(b).count > 1 })
         var size = 0
         for b in body.blocks {
             size += b.instructions.count
         }
 
+        nest.work += body.count
         if size > VersionLoops.limit {
             return none
         }
 
+        nest.work += size
+
         // One way in, a plain branch from outside.
         var outside: SilBlock[] = []
-        for p in predecessors[header]! {
+        for p in nest.leading(header) {
             if !body.contains(p) {
                 outside.append(p)
             }
@@ -385,7 +347,8 @@ public final class VersionLoops: SilFunctionPass {
         // The header tests 'i < n' and goes in when it holds, or, counting
         // down, tests 'i < lo' and leaves; what it leads into is reached
         // from it alone, and leads to all the rest. Other ways out (a
-        // search's 'return' when it finds) only stop the loop sooner.
+        // search's 'return' when it finds) only stop the loop sooner. No
+        // block that nothing reaches leads into it.
         guard let test = header.terminator as? CondBranchInst, let less = test.condition as? BuiltinInst, less.name == "cmp_lt_Int", less.block === header,
             let index = less.operands[0] as? SilArgument, index.block === header else {
             return none
@@ -396,8 +359,7 @@ public final class VersionLoops: SilFunctionPass {
         let leave = VersionLoops.left(test, descending)
         let enterArguments = descending ? test.falseArguments.count : test.trueArgumentCount
         if !body.contains(enter) || body.contains(leave) || enterArguments != 0
-            || predecessors[enter]!.count != 1
-            || body.blocks.contains(where: { b in b !== header && !dominators.dominates(enter, b) }) {
+            || nest.leading(enter).count != 1 || body.blocks.contains(where: { !nest.reaches($0) }) {
             return none
         }
 
@@ -439,7 +401,7 @@ public final class VersionLoops: SilFunctionPass {
         // The induction variable: one more every way round, or one less, checked or not, counting down.
         let position = CanonicalLoops.argumentIndex(header.arguments, index)
         var indexSteps: BuiltinInst[] = []
-        for latch in predecessors[header]! {
+        for latch in nest.leading(header) {
             if !body.contains(latch) {
                 continue
             }
@@ -466,7 +428,7 @@ public final class VersionLoops: SilFunctionPass {
 
             let at = CanonicalLoops.argumentIndex(header.arguments, argument)
             var steps: BuiltinInst[] = []
-            for latch in predecessors[header]! {
+            for latch in nest.leading(header) {
                 if !body.contains(latch) {
                     continue
                 }
@@ -589,7 +551,7 @@ public final class VersionLoops: SilFunctionPass {
         // more for the check before than it saves, and a call costs more than a comparison.
         // Of such a loop, one whose overflow would be checked after it is versioned all the same, as its copy can
         // vectorise; and one that divides by what it does not change, as its copy checks the divisor once.
-        let (appends, appended) = VersionLoops.appendsOf(header, body, dominators)
+        let (appends, appended) = VersionLoops.appendsOf(natural, nest)
         if accesses.isEmpty && appends.isEmpty {
             return none
         }
@@ -673,15 +635,12 @@ public final class VersionLoops: SilFunctionPass {
     /// 3.7 cycles each). Where the room is there for every turn left, its
     /// buffer the array's alone (array_append_room), the copy appends with
     /// no check and no call, and the count stays in a register.
-    static fn appendsOf(_ header: SilBlock, _ body: Body, _ dominators: DominatorTree) -> (appends: BuiltinInst[], appended: (slot: AllocStackInst, perTurn: Int)[]) {
+    static fn appendsOf(_ loop: NestedLoop, _ nest: LoopNest) -> (appends: BuiltinInst[], appended: (slot: AllocStackInst, perTurn: Int)[]) {
         var appends: BuiltinInst[] = []
         var appended: (slot: AllocStackInst, perTurn: Int)[] = []
-        for block in body.blocks {
-            for successor in block.successors {
-                if successor !== header && body.contains(successor) && dominators.dominates(successor, block) {
-                    return (appends: [], appended: [])
-                }
-            }
+        let body = loop.body
+        if body.blocks.contains(where: { $0 !== loop.header && nest.isHeader($0) }) {
+            return (appends: [], appended: [])
         }
 
         for block in body.blocks {
@@ -1584,7 +1543,9 @@ public final class VersionLoops: SilFunctionPass {
     static fn bits(_ type: SilType) -> Int => SilType.integerInfo(type)!.bits
 
     /// The copy's header.
-    static fn version(_ function: SilFunction, _ loop: Loop) -> SilBlock {
+    static fn version(_ nest: LoopNest, _ loop: Loop) -> SilBlock {
+        let function = nest.function
+        let known = function.blocks.count
         let header = loop.header
         let body = loop.body
         let preheader = loop.preheader
@@ -1599,12 +1560,7 @@ public final class VersionLoops: SilFunctionPass {
         var blocks: Dictionary<SilBlock, SilBlock> = [:]
         var copies = Set<SilBlock>()
         var values: Dictionary<SilValue, SilValue> = [:]
-        var originals: SilBlock[] = []
-        for b in function.blocks {
-            if body.contains(b) {
-                originals.append(b)
-            }
-        }
+        let originals = nest.inOrder(body.blocks)
 
         for original in originals {
             let copy = function.addBlock()
@@ -1687,18 +1643,8 @@ public final class VersionLoops: SilFunctionPass {
             onward.location = test.location
             _ = join.append(onward)
 
-            for b in function.blocks {
-                if body.contains(b) || copies.contains(b) || b === join {
-                    continue
-                }
-
-                for user in b.instructions {
-                    for i in 0..<user.operands.count {
-                        if let which = liveOut.firstIndex(where: { $0 === user.operands[i] }) {
-                            user.setOperand(i, results[which])
-                        }
-                    }
-                }
+            for which in 0..<liveOut.count {
+                nest.handOut(liveOut[which], results[which], outside: body)
             }
 
             for which in 0..<2 {
@@ -1887,6 +1833,269 @@ public final class VersionLoops: SilFunctionPass {
         var copyArguments = entry.operands
         copyArguments.append(contentsOf: deferred)
         preheader.instructions[preheader.instructions.count - 1] = SilEdit.placed(CondBranchInst(ok, blocks[header]!, copyArguments, header, entry.operands), preheader, at)
+        nest.versioned(loop, blocks, checks, from: known)
         return blocks[header]!
+    }
+}
+
+/// A natural loop: a header, and every block that reaches a back edge into it without passing it.
+final class NestedLoop {
+    let header: SilBlock
+
+    /// The blocks that go round to the header, in the order of the function.
+    var latches: SilBlock[]
+    var body: VersionLoops.Body = VersionLoops.Body()
+
+    /// Whether it was looked at, or is not to be.
+    var done = false
+
+    /// How often the body was found: a place in the queue from before is none.
+    var found = 0
+
+    init(_ header: SilBlock, _ latches: SilBlock[]) {
+        self.header = header
+        self.latches = latches
+    }
+}
+
+/// The loops of a function small enough to be versioned, the smallest given
+/// out first, kept as they are while one after another gets its copy: what a
+/// copy changes is in the loops around it alone. Found again after each,
+/// they took time by the square of how many there are (#4453).
+final class LoopNest {
+    /// A loop's place in the queue: by how many blocks it has, and by where
+    /// going through the function meets the first edge back into it.
+    struct Turn: Comparable {
+        let loop: NestedLoop
+        let found: Int
+        let size: Int
+        let place: Int
+        let edge: Int
+
+        operator < (lhs: Turn, rhs: Turn) -> Bool {
+            if lhs.size != rhs.size {
+                return lhs.size < rhs.size
+            }
+
+            return lhs.place < rhs.place || lhs.place == rhs.place && lhs.edge < rhs.edge
+        }
+
+        operator == (lhs: Turn, rhs: Turn) -> Bool => lhs.size == rhs.size && lhs.place == rhs.place && lhs.edge == rhs.edge
+    }
+
+    let function: SilFunction
+    let uses: UsesOnce
+
+    /// The blocks that lead to each, one that does twice twice, in the order of the function.
+    var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
+
+    /// Each block's place in the function: a copy comes after all there were.
+    var place: Dictionary<SilBlock, Int> = [:]
+
+    /// The blocks there were at first that the entry does not reach.
+    var unreached: Set<SilBlock> = Set()
+
+    var loops: Dictionary<SilBlock, NestedLoop> = [:]
+
+    /// The loops each header is in the body of, its own among them, but for those too big.
+    var around: Dictionary<SilBlock, NestedLoop[]> = [:]
+
+    /// The loops still to look at, by how many blocks they have; those of as many in the order they are met going through the function.
+    let waiting: PriorityQueue<Turn> = PriorityQueue()
+
+    /// How many blocks finding the bodies looked at, and what looking at the loops did.
+    var work: Int = 0
+
+    /// 'without': the headers of loops that are not to be looked at.
+    init(_ function: SilFunction, without: Set<SilBlock> = Set()) {
+        self.function = function
+        uses = UsesOnce(function)
+        let dominators = DominatorTree(function)
+        place.reserveCapacity(function.blocks.count)
+        for (i, block) in function.blocks.enumerated() {
+            place[block] = i
+            if !dominators.reaches(block) {
+                unreached.insert(block)
+            }
+
+            for successor in block.successors {
+                predecessors[successor, default: []].append(block)
+            }
+        }
+
+        var made: NestedLoop[] = []
+        for block in function.blocks {
+            for header in block.successors {
+                guard dominators.dominates(header, block) else {
+                    continue
+                }
+
+                if let loop = loops[header] {
+                    loop.latches.append(block)
+                } else {
+                    let loop = NestedLoop(header, [block])
+                    loop.done = without.contains(header)
+                    loops[header] = loop
+                    made.append(loop)
+                }
+            }
+        }
+
+        for loop in made {
+            look(loop)
+        }
+    }
+
+    fn leading(_ block: SilBlock) -> SilBlock[] => predecessors[block] ?? []
+
+    fn reaches(_ block: SilBlock) -> Bool => !unreached.contains(block)
+
+    fn isHeader(_ block: SilBlock) -> Bool => loops[block] != none
+
+    /// The blocks in the order of the function.
+    fn inOrder(_ blocks: SilBlock[]) -> SilBlock[] => blocks.sorted(by: { place[$0]! < place[$1]! })
+
+    /// The next loop, which is then done; none when none is left.
+    fn next() -> NestedLoop? {
+        while let turn = waiting.pop() {
+            if !turn.loop.done && turn.loop.found == turn.found {
+                turn.loop.done = true
+                return turn.loop
+            }
+        }
+
+        return none
+    }
+
+    /// The loop of the header is not looked at.
+    fn leave(_ header: SilBlock) {
+        loops[header]?.done = true
+    }
+
+    /// Finds the loop's body, and puts it where its turn is. One of more
+    /// blocks than a loop to be copied may have instructions is left out:
+    /// it only gets bigger.
+    fn look(_ loop: NestedLoop) {
+        let before = loop.body
+        let body = VersionLoops.Body()
+        _ = body.insert(loop.header)
+        loop.body = body
+        loop.found += 1
+        for latch in loop.latches {
+            var pending = [latch]
+            while let next = pending.popLast() {
+                work += 1
+                if !body.insert(next) {
+                    continue
+                }
+
+                if body.count > VersionLoops.limit {
+                    loop.done = true
+                    return
+                }
+
+                pending.append(contentsOf: leading(next))
+            }
+        }
+
+        for block in body.blocks where isHeader(block) && !before.contains(block) {
+            around[block, default: []].append(loop)
+        }
+
+        if !loop.done, let first = loop.latches.first {
+            let edge = first.successors.firstIndex(where: { $0 === loop.header }) ?? 0
+            waiting.push(Turn(loop: loop, found: loop.found, size: body.count, place: place[first]!, edge: edge))
+        }
+    }
+
+    /// Every use of the value outside the loop becomes one of 'result'.
+    fn handOut(_ value: SilValue, _ result: SilValue, outside body: VersionLoops.Body) {
+        let known = uses.get()
+        var inside: SilInstruction[] = []
+        for user in known.of(value) {
+            work += 1
+            if body.contains(user.block!) {
+                inside.append(user)
+                continue
+            }
+
+            for i in 0..<user.operandList.count {
+                if user.operandList[i] === value {
+                    user.setOperand(i, result)
+                }
+            }
+
+            known.add(user, result)
+        }
+
+        known.uses[value] = inside
+    }
+
+    /// The loop has got its copy: each of its blocks' in 'blocks', and
+    /// after them, from the place 'from' on, the blocks the two leave by;
+    /// 'checks' are before it.
+    fn versioned(_ loop: VersionLoops.Loop, _ blocks: Dictionary<SilBlock, SilBlock>, _ checks: SilInstruction[], from: Int) {
+        // What leads where: the loop's own way out may be through a block of the new ones.
+        let exit = loop.header.successors.first(where: { !loop.body.contains($0) })!
+        let left = VersionLoops.left(loop.test, loop.descending)
+        if exit !== left {
+            predecessors[left]!.removeAll(where: { $0 === loop.header })
+        }
+
+        predecessors[blocks[loop.header]!] = [loop.preheader]
+        let added = function.blocks[from..<function.blocks.count]
+        for (i, block) in added.enumerated() {
+            work += 1
+            place[block] = from + i
+            for successor in block.successors {
+                predecessors[successor, default: []].append(block)
+            }
+        }
+
+        if exit !== left {
+            // Made after the copies, the way out both take is before theirs alone.
+            predecessors[exit]!.append(loop.header)
+            predecessors[exit] = inOrder(predecessors[exit]!)
+        }
+
+        // What uses what, where that was found: what was there before, and is no more, used no other values.
+        if uses.found != none {
+            var instructions = checks
+            instructions.append(loop.preheader.terminator!)
+            instructions.append(loop.header.terminator!)
+            for block in added {
+                instructions.append(contentsOf: block.instructions)
+            }
+
+            let known = uses.get()
+            for instruction in instructions {
+                work += 1
+                for operand in instruction.operandList {
+                    known.add(instruction, operand)
+                }
+            }
+        }
+
+        // The loops of the copy: its own, and those inside it.
+        var copied: NestedLoop[] = []
+        for block in inOrder(loop.body.blocks) {
+            if let inner = loops[block] {
+                let copy = NestedLoop(blocks[block]!, [])
+                copy.latches = inOrder(inner.latches.map({ blocks[$0]! }))
+                loops[copy.header] = copy
+                copied.append(copy)
+            }
+        }
+
+        for copy in copied {
+            look(copy)
+        }
+
+        // Those around it have the new blocks too, and may be gone round by some.
+        for outer in around[loop.header] ?? [] where outer.header !== loop.header && !outer.done {
+            let latches = Set(outer.latches)
+            outer.latches = leading(outer.header).filter({ latches.contains($0) || place[$0]! >= from })
+            look(outer)
+        }
     }
 }

@@ -472,3 +472,313 @@ fn anEventSequenceThatThrowsIsLoggedOnceOverAConnection() async throws {
     require(sink.records.count == 1)
     expect(sink.records[0].name == "Sable.Web")
 }
+
+/// The head of the answer to a WebSocket's handshake at the path, with the
+/// fields given, sent over a socket; and the socket, read up to its end.
+fn handshake(_ port: Int, _ path: String, _ fields: String = "") async throws -> (String, TcpStream) {
+    let stream = try await TcpStream.connect(SocketAddress(.v4Loopback, port: port))
+    let key = "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+    try await stream.write("GET \(path) HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\(key)\(fields)\r\n".utf8Bytes())
+    var head: U8[] = []
+    while !String.fromUtf8Lossy(head).hasSuffix("\r\n\r\n") {
+        let next = try await stream.read(upTo: 1)
+        if next.isEmpty {
+            break
+        }
+
+        head.append(contentsOf: next)
+    }
+
+    return (.fromUtf8Lossy(head), stream)
+}
+
+@test(timeout: .seconds(60))
+fn aWebSocketBehindATrustedProxyIsUpgraded() async throws {
+    let app = WebApplication()
+    app.use(ForwardedHeadersMiddleware())
+    app.use { context, next in
+        context.request = context.request.replacing(scheme: "https")
+        return try await next.run(context)
+    }
+
+    app.webSocket("/chat") { socket, context in
+        try await socket.send(text: "\(context.request.scheme) \(context.request.connection.remoteAddress!)")
+    }
+
+    let served = await serve(app)
+    let (head, stream) = try await handshake(served.port, "/chat", "X-Forwarded-For: 203.0.113.9\r\n")
+    stream.close()
+    expect(head.hasPrefix("HTTP/1.1 101") && head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), head)
+    for version in [HttpVersion.Http11, .Http2] {
+        var options = direct()
+        options.version = version
+        options.headers.add("X-Forwarded-For", "203.0.113.9")
+        let socket = try await WebSocket.connect(served.url("ws", "/chat"), options: options)
+        expect(try await socket.receive() == .Text("https 203.0.113.9:0"))
+        try await socket.close()
+    }
+
+    var options = WebSocketOptions()
+    options.headers.add("X-Forwarded-For", "203.0.113.9")
+    let inMemory = try await TestServer(app).webSocket("/chat", options: options)
+    expect(try await inMemory.receive() == .Text("https 203.0.113.9:0"))
+    try await inMemory.close()
+    await served.stop()
+}
+
+@test(timeout: .seconds(60))
+fn aResponseThatUpgradesNothingIsAnswered500() async throws {
+    let app = WebApplication()
+    app.get("/chat") { () in HttpResponse(.switchingProtocols) }
+    let served = await serve(app)
+    let (head, stream) = try await handshake(served.port, "/chat")
+    expect(head.hasPrefix("HTTP/1.1 500"), head)
+    stream.close()
+    await expectThrows(saying: "the response was 500 Internal Server Error") { _ = try await TestServer(app).webSocket("/chat") }
+    await served.stop()
+}
+
+@test(timeout: .seconds(60))
+fn aWebSocketsAnswerHasTheFieldsOfTheMiddleware() async throws {
+    var options = WebSocketOptions()
+    options.headers.add("X-Served-By", "options")
+    let app = WebApplication()
+    app.use { context, next in
+        context.responseHeaders.add("Set-Cookie", "id=1")
+        var response = try await next.run(context)
+        response.headers.add("X-Request-Id", "42")
+        response.headers.set("X-Served-By", "middleware")
+        // Not for a middleware to say.
+        response.headers.add("Connection", "close")
+        response.headers.add("Content-Length", "0")
+        if let name = context.header("X-Agree") {
+            response.headers.add("Sec-WebSocket-Protocol", name)
+        }
+
+        return response
+    }
+
+    app.webSocket("/ws", options: options) { socket, _ in
+        try await socket.send(text: "hi")
+        while try await socket.receive() != none { }
+    }
+
+    let served = await serve(app)
+    let (head, stream) = try await handshake(served.port, "/ws")
+    stream.close()
+    expect(head.hasPrefix("HTTP/1.1 101") && head.contains("\r\nSet-Cookie: id=1\r\n") && head.contains("\r\nX-Request-Id: 42\r\n"), head)
+    expect(head.contains("\r\nX-Served-By: middleware\r\n") && !head.contains("options") && !head.contains("close") && !head.contains("Content-Length"), head)
+    let raw = try await RawH2.connect(served.port)
+    try await raw.connectWebSocket(1, "/ws")
+    let (_, fields) = (try await raw.next(1))!
+    expect(fields[":status"] == "200" && fields["set-cookie"] == "id=1" && fields["x-request-id"] == "42" && fields["x-served-by"] == "middleware")
+    raw.stream.close()
+    // A client takes the subprotocol from the answer's field.
+    var client = WebSocketOptions()
+    client.subprotocols = ["chat"]
+    client.headers.add("X-Agree", "chat")
+    let inMemory = try await TestServer(app).webSocket("/ws", options: client)
+    expect(inMemory.subprotocol == "chat" && try await inMemory.receive() == .Text("hi"))
+    try await inMemory.close()
+    await served.stop()
+}
+
+/// A service of a request's scope that says when it is disposed.
+final class Db: Disposable {
+    var isOpen = true
+    let log: Mutex<String[]>
+    let over: Oneshot<Bool>
+
+    init(_ log: Mutex<String[]>, _ over: Oneshot<Bool>) {
+        self.log = log
+        self.over = over
+    }
+
+    fn dispose() {
+        isOpen = false
+        log.withLock { $0.append("disposed") }
+        over.send(true)
+    }
+}
+
+/// One whose end is waited for.
+final class WaitingDb: AsyncDisposable {
+    let over: Oneshot<Bool>
+
+    init(_ over: Oneshot<Bool>) {
+        self.over = over
+    }
+
+    async fn disposeAsync() {
+        await Task.yield()
+        over.send(true)
+    }
+}
+
+/// An application whose requests' scopes have the services, which tell the
+/// log and the gate of their end.
+fn scoped(_ log: Mutex<String[]>, _ over: Oneshot<Bool>) throws -> WebApplication {
+    var services = ServiceCollection()
+    services.addScoped(Db.self) { _ in Db(log, over) }
+    services.addScoped(WaitingDb.self) { _ in WaitingDb(over) }
+    let app = WebApplication(services: try services.build())
+    app.webSocket("/ws") { socket, context in
+        defer {
+            log.withLock { $0.append("done") }
+        }
+
+        try await socket.send(text: "\(try context.service(Db.self).isOpen)")
+        while let message = try await socket.receive() {
+            try await socket.send(text: "\(message) \(try context.service(Db.self).isOpen)")
+        }
+    }
+
+    return app
+}
+
+@test(timeout: .seconds(60), arguments: [(HttpVersion.Http11, true), (.Http11, false), (.Http2, true), (.Http2, false)])
+fn aWebSocketsHandlerHasItsServicesToItsEnd(_ version: HttpVersion, _ closes: Bool) async throws {
+    let log = Mutex<String[]>([])
+    let over = Oneshot<Bool>()
+    let served = await serve(try scoped(log, over))
+    if closes {
+        var options = direct()
+        options.version = version
+        let socket = try await WebSocket.connect(served.url("ws", "/ws"), options: options)
+        expect(try await socket.receive() == .Text("true"))
+        try await socket.send(text: "a")
+        expect(try await socket.receive() == .Text("WebSocketMessage.Text(\"a\") true"))
+        expect(log.withLock { $0.isEmpty })
+        try await socket.close()
+    } else if version == .Http11 {
+        // The client goes, and says nothing.
+        let (head, stream) = try await handshake(served.port, "/ws")
+        expect(head.hasPrefix("HTTP/1.1 101") && try await stream.read(upTo: 64) == unmasked("true"))
+        expect(log.withLock { $0.isEmpty })
+        stream.close()
+    } else {
+        let raw = try await RawH2.connect(served.port)
+        try await raw.connectWebSocket(1, "/ws")
+        let (_, fields) = (try await raw.next(1))!
+        expect(fields[":status"] == "200" && try await raw.data(1, 6) == unmasked("true"))
+        expect(log.withLock { $0.isEmpty })
+        raw.stream.close()
+    }
+
+    expect(await over.receive() == true)
+    expect(log.withLock { $0 } == ["done", "disposed"])
+    await served.stop()
+}
+
+@test(timeout: .seconds(60))
+fn anUpgradeThatIsNotMadeLetsItsServicesGo() async throws {
+    let log = Mutex<String[]>([])
+    let over = Oneshot<Bool>()
+    let app = try scoped(log, over)
+    app.use { context, next in
+        _ = try context.service(Db.self)
+        var response = try await next.run(context)
+        // Nothing can be sent with this, so the server answers 500.
+        response.headers.add("X-Bad", "a\r\nb")
+        return response
+    }
+
+    let served = await serve(app)
+    let (head, stream) = try await handshake(served.port, "/ws")
+    expect(head.hasPrefix("HTTP/1.1 500"), head)
+    expect(await over.receive() == true && log.withLock { $0 } == ["disposed"])
+    stream.close()
+    await served.stop()
+}
+
+@test(timeout: .seconds(60), arguments: ["read", "closed", "dropped", "gone"])
+fn aStreamOfEventsHasItsServicesToItsEnd(_ how: String) async throws {
+    let log = Mutex<String[]>([])
+    let over = Oneshot<Bool>()
+    let app = try scoped(log, over)
+    let (events, feed) = AsyncStream<ServerSentEvent>.make()
+    app.get("/events") { (context: RequestContext) in
+        let db = try context.service(Db.self)
+        return TypedResults.serverSentEvents(events.map { ServerSentEvent("\($0.data) \(db.isOpen)") })
+    }
+
+    app.get("/plain") { (db: Service<Db>) in "\(db.value.isOpen)" }
+    if how == "gone" {
+        let served = await serve(app)
+        let stream = try await TcpStream.connect(SocketAddress(.v4Loopback, port: served.port))
+        try await stream.write("GET /events HTTP/1.1\r\nHost: a\r\n\r\n".utf8Bytes())
+        expect(try await stream.read(upTo: 5) == "HTTP/".utf8Bytes())
+        expect(log.withLock { $0.isEmpty })
+        stream.close()
+        // The server finds that nobody reads as it writes.
+        while log.withLock({ $0.isEmpty }) {
+            feed.yield(ServerSentEvent("more"))
+            await Task.yield()
+        }
+
+        await served.stop()
+        return
+    }
+
+    var response: HttpResponse? = await app.handle(HttpServerRequest(.get, "/events"))
+    feed.yield(ServerSentEvent("first"))
+    let first = try await response!.body.read(upTo: 64)
+    expect(String.fromUtf8Lossy(first).contains("first true") && log.withLock { $0.isEmpty })
+    match how {
+        case "read" => {
+            feed.yield(ServerSentEvent("last"))
+            feed.finish()
+            expect((try await response!.body.text()).contains("last true"))
+        }
+        case "closed" => response!.body.close()
+        default       => response = none
+    }
+
+    expect(log.withLock { $0 } == ["disposed"])
+    // One whose bytes are at hand has nothing to wait for.
+    let plain = await app.handle(HttpServerRequest(.get, "/plain"))
+    expect(log.withLock { $0.count } == 2 && try await plain.body.text() == "true")
+}
+
+@test(timeout: .seconds(60), arguments: ["read", "closed", "dropped"])
+fn whatIsWaitedForIsDisposedOnceItsStreamIsOver(_ how: String) async throws {
+    let over = Oneshot<Bool>()
+    let app = try scoped(Mutex([]), over)
+    let pipe = Pipe()
+    let reader = pipe.reader
+    app.get("/stream") { (db: Service<WaitingDb>) in TypedResults.stream(reader) }
+    var response: HttpResponse? = await app.handle(HttpServerRequest(.get, "/stream"))
+    match how {
+        case "read" => {
+            await pipe.writer.complete()
+            expect(try await response!.body.bytes().isEmpty)
+        }
+        case "closed" => response!.body.close()
+        default       => response = none
+    }
+
+    expect(await over.receive() == true)
+}
+
+// The length a HEAD says is the GET's, kept or not (RFC 9110 §8.6).
+@test(timeout: .seconds(60), arguments: [HttpVersion.Http11, .Http2])
+fn aKeptPagesHeadSaysItsLength(_ version: HttpVersion) async throws {
+    let app = WebApplication()
+    app.use(OutputCacheMiddleware())
+    app.get("/page") { () in "0123456789" }.cacheOutput()
+    let served = await serve(app)
+    let client = HttpClient(HttpClientHandler(options: direct().connection))
+    var seen: String[] = []
+    for method in [HttpMethod.head, .get, .head, .get] {
+        var request = try HttpRequest(method, Url.parse(served.url("http", "/page")))
+        request.version = version
+        request.versionPolicy = .Exact
+        let response = try await client.send(request)
+        let text = try await response.body.text()
+        seen.append("\(response.headers["Content-Length"] ?? "none") \(text) \(response.headers["X-Cache"] ?? "none")")
+        expect(response.version == version)
+    }
+
+    expect(seen == ["10  none", "10 0123456789 none", "10  HIT", "10 0123456789 HIT"])
+    await served.stop()
+}

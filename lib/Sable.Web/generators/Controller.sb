@@ -582,7 +582,7 @@ fn making(_ declaration: Declaration, _ output: inout Output) -> String? {
         if parameter.resolved.conforms(to: "FromRequest") {
             arguments.append("\(label)try await \(grouped(parameter.type)).extract(from: actionContext.context)")
         } else if parameter.resolved.kind == "optional" {
-            arguments.append("\(label)try? actionContext.service(\(grouped(unwrapped(parameter.type))).self)")
+            arguments.append("\(label)try actionContext.findService(\(grouped(unwrapped(parameter.type))).self)")
         } else {
             arguments.append("\(label)try actionContext.service(\(grouped(parameter.type)).self)")
         }
@@ -653,7 +653,8 @@ fn source(of parameter: Parameter, _ routeNames: String[], _ output: inout Outpu
     }
 
     let type = parameter.resolved
-    let inner = type.kind == "optional" || type.kind == "array" ? type.arguments[0] : type
+    let value = type.kind == "optional" ? type.arguments[0] : type
+    let inner = value.kind == "array" ? value.arguments[0] : value
     if type.conforms(to: "FromRequest") {
         return (.Extract, parameter.name)
     }
@@ -667,7 +668,7 @@ fn source(of parameter: Parameter, _ routeNames: String[], _ output: inout Outpu
     }
 
     if inner.conforms(to: "Parsable") {
-        return (routeNames.contains(parameter.name) && type.kind != "array" ? .Route : .Query, parameter.name)
+        return (routeNames.contains(parameter.name) && value.kind != "array" ? .Route : .Query, parameter.name)
     }
 
     return (.Body, parameter.name)
@@ -705,6 +706,7 @@ fn invocation(_ declaration: Declaration, _ method: Member, _ routeNames: String
         }
 
         var value = ""
+        var annotation = ""
         match source {
             case .Extract => {
                 value = "try await \(grouped(parameter.type)).extract(from: actionContext.context)"
@@ -714,7 +716,7 @@ fn invocation(_ declaration: Declaration, _ method: Member, _ routeNames: String
                 value = "actionContext"
             }
             case .Service => {
-                value = isOptional ? "try? actionContext.service(\(grouped(inner)).self)" : "try actionContext.service(\(grouped(inner)).self)"
+                value = isOptional ? "try actionContext.findService(\(grouped(inner)).self)" : "try actionContext.service(\(grouped(inner)).self)"
             }
             case .Body => {
                 bodies += 1
@@ -727,18 +729,27 @@ fn invocation(_ declaration: Declaration, _ method: Member, _ routeNames: String
                 value = optionalValue("actionContext.header(\(quoted(named)), as: \(grouped(inner)).self)", parameter, "header '\(named)'")
             }
             case .Query => {
-                if type.kind == "array" {
-                    let element = parameter.type.trimmingSuffix(type.suffix).trimmingSuffix("[]")
+                let whole = isOptional ? type.arguments[0] : type
+                if whole.kind == "array" {
+                    let element = inner.trimmingSuffix(whole.suffix).trimmingSuffix("[]")
                     value = "try actionContext.queryValues(\(quoted(named)), as: \(grouped(element)).self)"
+                    // None of the name are no array of none, where the
+                    // parameter says what they are.
+                    if isOptional || parameter.hasDefault {
+                        body.appendLine("            let \(local)Items = \(value)")
+                        let otherwise = parameter.hasDefault ? parameter.defaultText : "none"
+                        value = "\(local)Items.isEmpty ? \(otherwise) : \(local)Items"
+                        annotation = ": \(element)[]\(isOptional ? "?" : "")"
+                    }
                 } else {
                     value = optionalValue("actionContext.query(\(quoted(named)), as: \(grouped(inner)).self)", parameter, "query item '\(named)'")
                 }
             }
         }
 
-        body.appendLine("            let \(local) = \(value)")
+        body.appendLine("            let \(local)\(annotation) = \(value)")
         let checked = isOptional ? type.arguments[0] : type
-        if checked.conforms(to: "Validatable") {
+        if isValidatable(checked) {
             validations.append(isOptional ? "if let checked = \(local) { await actionContext.validate(checked) }" : "await actionContext.validate(\(local))")
         }
     }
@@ -837,6 +848,20 @@ fn isSerializable(_ type: TypeRef) -> Bool {
     return type.kind == "dictionary" && type.arguments.count == 2 && isSerializable(type.arguments[1])
 }
 
+// Whether the type's values are validated: it is `Validatable`, or an array
+// or a dictionary of such, which is then too (Sable.Validation).
+fn isValidatable(_ type: TypeRef) -> Bool {
+    if type.conforms(to: "Validatable") {
+        return true
+    }
+
+    if type.kind == "array" && type.arguments.count == 1 {
+        return isValidatable(type.arguments[0])
+    }
+
+    return type.kind == "dictionary" && type.arguments.count == 2 && isValidatable(type.arguments[1])
+}
+
 // What the action says of its operation in OpenAPI documents: each
 // parameter bound from the route, the query or a header, of its type's
 // schema; its body; what the types it extracts read; the responses of what
@@ -886,7 +911,7 @@ fn describe(_ method: Member, _ routeNames: String[], _ takesValidation: Bool, _
             }
         }
 
-        if inner.conforms(to: "Validatable") {
+        if isValidatable(inner) {
             validated = true
         }
     }

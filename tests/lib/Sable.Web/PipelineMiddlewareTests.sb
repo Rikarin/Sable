@@ -21,6 +21,7 @@ import Sable.Security
 import Sable.Testing
 import Sable.Text
 import Sable.Time
+import Sable.Validation
 import Sable.Web
 import Sable.Web.Server
 
@@ -287,7 +288,7 @@ fn theOutputCacheKeepsResponsesForTheirPolicy() async throws {
     expect(try await hit.body.text() == first && hit.headers["X-Cache"] == "HIT")
     expect(try await (await call(app, .get, "/products?page=2")).body.text() != first)
     expect(try await (await call(app, .get, "/products?page=1", [HttpField("Accept-Language", "cs")])).body.text() != first)
-    expect(try await (await app.handle(HttpServerRequest(.head, "/products?page=1"))).body.bytes().isEmpty)
+    expect((await call(app, .head, "/products?page=1")).headers["X-Cache"] == "HIT")
     expect(try await (await call(app, .get, "/products?page=1", [HttpField("Authorization", "Bearer x")])).body.text() != first)
     expect(cache.count == 3)
     cache.evict(tag: "products")
@@ -1314,4 +1315,107 @@ fn aLeaseIsHeldWhileAWebSocketsHandlerRuns() async throws {
     }
 
     expect(status == .ok)
+}
+
+@test
+fn aKeptPageIsAnswered304ToWhoHasIt() async throws {
+    let clock = TestClock()
+    let app = WebApplication()
+    app.use(OutputCacheMiddleware(clock: clock))
+    app.get("/page") { () in
+        var response = TypedResults.text("0123456789")
+        for (name, value) in [
+            ("ETag", "\"v1\""), ("Last-Modified", "Wed, 01 Jan 2020 00:00:00 GMT"), ("Cache-Control", "public, max-age=60"), ("Content-Language", "en"), ("X-Own", "a"),
+        ] {
+            response.headers.add(name, value)
+        }
+
+        return response
+    }.cacheOutput()
+
+    // Neither validator, and an age of its own.
+    app.get("/plain") { () in
+        var response = TypedResults.text("plain")
+        response.headers.add("Age", "100")
+        return response
+    }.cacheOutput()
+
+    for target in ["/page", "/plain"] {
+        expect((await call(app, .get, target)).headers["X-Cache"] == none)
+    }
+
+    await clock.advance(by: .milliseconds(7900))
+    for (name, value, status) in [
+        ("If-None-Match", "\"v1\"", 304), ("If-None-Match", "\"v0\", W/\"v1\"", 304), ("If-None-Match", "*", 304), ("If-None-Match", "\"v2\"", 200),
+        ("If-Modified-Since", "Wed, 01 Jan 2020 00:00:00 GMT", 304), ("If-Modified-Since", "Tue, 31 Dec 2019 23:59:59 GMT", 200), ("If-Modified-Since", "x", 200),
+        ("X-Other", "\"v1\"", 200),
+    ] {
+        for method in [HttpMethod.get, .head] {
+            let hit = await call(app, method, "/page", [HttpField(name, value)])
+            expect(hit.status.code == status && hit.headers["X-Cache"] == "HIT", "\(name): \(value)")
+            expect(hit.headers.values(for: "Age") == ["7"] && hit.headers["ETag"] == "\"v1\"" && hit.headers["Cache-Control"] == "public, max-age=60")
+            expect(hit.headers["X-Own"] == "a" && (hit.headers["Content-Type"] == none) == (status == 304))
+            expect(hit.headers["Content-Language"] == (status == 304 ? none : "en"))
+            expect(try await hit.body.text() == (status == 304 ? "" : "0123456789"))
+        }
+    }
+
+    // The tag is asked for before the date.
+    let both = [HttpField("If-None-Match", "\"v2\""), HttpField("If-Modified-Since", "Wed, 01 Jan 2020 00:00:00 GMT")]
+    expect((await call(app, .get, "/page", both)).status == .ok)
+    let plain = await call(app, .get, "/plain", [HttpField("If-None-Match", "\"v1\""), HttpField("If-Modified-Since", "Wed, 01 Jan 2020 00:00:00 GMT")])
+    expect(plain.status == .ok && plain.headers.values(for: "Age") == ["107"])
+}
+
+@controller("many")
+final class ManyController {
+    init() { }
+
+    @post("list")
+    fn list(@body all: Amount[]) -> Int {
+        return all.count
+    }
+
+    @post("list-or-none")
+    fn listOrNone(@body all: Amount[]?) -> Int {
+        return all?.count ?? -1
+    }
+
+    @post("map")
+    fn map(@body all: Dictionary<String, Amount>) -> Int {
+        return all.count
+    }
+
+    @post("found")
+    fn found(@body _all: Amount[], found: ValidationResult) -> String {
+        return found.failures.map(\.path).joined(separator: ",")
+    }
+}
+
+@test
+fn eachOfABodysValuesIsValidated() async throws {
+    let app = WebApplication()
+    app.post("/minimal/list") { (all: JsonBody<Amount[]>) in "\(all.value.count)" }
+    app.post("/minimal/list-or-none") { (all: JsonBody<Amount[]?>) in "\(all.value?.count ?? -1)" }
+    app.post("/minimal/map") { (all: JsonBody<Dictionary<String, Amount>>) in "\(all.value.count)" }
+    app.post("/plain") { (all: JsonBody<Int[]>) in "\(all.value.count)" }
+    try app.mapActions(ManyController.actions())
+    let json = [HttpField("Content-Type", "application/json")]
+    for base in ["/minimal", "/many"] {
+        for (path, valid, invalid, at) in [
+            ("list", "[{\"quantity\":1},{\"quantity\":2}]", "[{\"quantity\":1},{\"quantity\":0}]", "[1].quantity"),
+            ("list-or-none", "[{\"quantity\":1},{\"quantity\":2}]", "[{\"quantity\":0}]", "[0].quantity"),
+            ("map", "{\"a\":{\"quantity\":1},\"b\":{\"quantity\":2}}", "{\"a\":{\"quantity\":1},\"b\":{\"quantity\":0}}", "[b].quantity"),
+        ] {
+            let taken = await call(app, .post, "\(base)/\(path)", json, body: HttpBody(text: valid))
+            expect(taken.status == .ok && try await taken.body.text() == "2", "\(base)/\(path)")
+            let refused = await call(app, .post, "\(base)/\(path)", json, body: HttpBody(text: invalid))
+            let text = try await refused.body.text()
+            expect(refused.status == .badRequest && text.contains("\"\(at)\""), text)
+        }
+    }
+
+    expect((await call(app, .post, "/plain", json, body: HttpBody(text: "[0]"))).status == .ok)
+    let found = await call(app, .post, "/many/found", json, body: HttpBody(text: "[{\"quantity\":0},{\"quantity\":0}]"))
+    expect((try await found.body.text()).contains("[0].quantity,[1].quantity"))
 }

@@ -60,6 +60,10 @@ struct QuicRoutes {
 public final class QuicListener {
     let socket: UdpSocket
     let options: QuicListenerOptions
+
+    /// TLS's options of the connections made from now on: the options' own
+    /// until `reload`.
+    let tls: Mutex<TlsServerOptions>
     let routes: Mutex<QuicRoutes> = Mutex(QuicRoutes())
 
     /// Held while a socket is read and what came is handed over.
@@ -97,6 +101,7 @@ public final class QuicListener {
         var given = options
         given.preferredAddress = preferredAddress
         self.options = given
+        tls = Mutex(options.tls)
     }
 
     /// A listener on the address, reading at once; and on the preferred
@@ -155,6 +160,43 @@ public final class QuicListener {
         }
 
         return listener
+    }
+
+    /// TLS's options swapped for these, for connections made from now on:
+    /// a certificate renewed. Those made, or whose handshake is under way,
+    /// keep theirs. Throws `HandshakeFailed`, and keeps the options it has,
+    /// where these can answer no client, as `bind` does.
+    ///
+    /// ```sable
+    /// let key = EcdsaPrivateKey<P256>.generate().anyKey
+    /// let first = try! CertificateBuilder(subject: DistinguishedName([]), host: "localhost").selfSigned(with: key)
+    /// let second = try! CertificateBuilder(subject: DistinguishedName([]), host: "localhost").selfSigned(with: key)
+    /// var tls = TlsServerOptions(certificateChain: [first], privateKey: key)
+    /// tls.applicationProtocols = ["hq-interop"]
+    /// let listener = try! QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: QuicListenerOptions(tls: tls))
+    /// tls.certificateChain = [second]
+    /// try! listener.reload(tls)
+    ///
+    /// var options = QuicClientOptions(tls: TlsClientOptions(trust: .Pinned([first, second])))
+    /// options.tls.applicationProtocols = ["hq-interop"]
+    /// let connection = try! await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: options)
+    /// assert(connection.peerCertificates[0] == second)
+    /// await connection.close(errorCode: 0)
+    /// listener.close()
+    /// ```
+    public fn reload(_ tls: TlsServerOptions) throws(QuicError) {
+        do {
+            try tls.validate()
+        } catch {
+            throw .HandshakeFailed(error)
+        }
+
+        replace(tls)
+    }
+
+    /// As `reload`, for options that were found good.
+    package fn replace(_ tls: TlsServerOptions) {
+        self.tls.withLock { $0 = tls }
     }
 
     /// The next connection a client made, once its handshake is done.
@@ -424,7 +466,9 @@ public final class QuicListener {
             }
         }
 
-        guard let engine = QuicEngine.accepting(bytes, from: source, options: options, now: options.connection.now, originalDestination: originalDestination, retrySource: retrySource, resetKey: key, addressValidated: validated, ecn: ecn) else {
+        var current = options
+        current.tls = tls.withLock { $0 }
+        guard let engine = QuicEngine.accepting(bytes, from: source, options: current, now: options.connection.now, originalDestination: originalDestination, retrySource: retrySource, resetKey: key, addressValidated: validated, ecn: ecn) else {
             return
         }
 

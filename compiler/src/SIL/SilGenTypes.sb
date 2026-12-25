@@ -1867,31 +1867,24 @@ extension SilGen {
     /// The protocols a type declares it conforms to — where it is declared
     /// and in its extensions that hold for every instance, or with
     /// 'conditional' in its constrained ones too — with those they refine,
-    /// by qualified name: 'M.Named'.
+    /// by qualified name: 'M.Named'. A class declares again what its base
+    /// classes do where a witness is of the very class (witnessesOwnClass):
+    /// theirs would make a value of theirs for it (#4780).
     public static fn declaredProtocols(_ type: NamedTypeSymbol, conditional: Bool = false) -> String[] {
-        // Its base types have each extension's conformances too: a
-        // constrained one's are left out.
-        var constrained: TypeSymbol[] = []
-        if !conditional {
-            for extended in type.extensions {
-                if extended.isConstrained {
-                    constrained.append(contentsOf: extended.conformances)
-                }
-            }
-        }
-
         let pending = Deque<TypeSymbol>()
-        for base in type.baseTypes {
-            if !constrained.contains(where: { $0 === base }) {
-                pending.append(base)
-            }
-        }
-
-        for extended in type.extensions {
-            if !extended.isConstrained {
-                for conformance in extended.conformances {
-                    pending.append(conformance)
+        SilGen.conformancesWritten(type, conditional, pending)
+        if type.typeKind == .Class {
+            var above = SilGen.superclassOf(type)?.originalDefinition
+            while let base = above {
+                let inherited = Deque<TypeSymbol>()
+                SilGen.conformancesWritten(base, conditional, inherited)
+                while let next = inherited.removeFirst() {
+                    if let protocolType = next as? NamedTypeSymbol, protocolType.typeKind == .Protocol, SilGen.witnessesOwnClass(protocolType) {
+                        pending.append(protocolType)
+                    }
                 }
+
+                above = SilGen.superclassOf(base)?.originalDefinition
             }
         }
 
@@ -1927,6 +1920,53 @@ extension SilGen {
         }
 
         return found
+    }
+
+    /// Whether a protocol, or one it refines, has a requirement whose witness
+    /// is of the class it is made for, and of none that derives from it: a
+    /// static one or an initializer, whose 'Self' no object says, or one that
+    /// gives a 'Self'. The others are met by any class of the hierarchy, as
+    /// the object's vtable says which it is.
+    static fn witnessesOwnClass(_ protocolType: NamedTypeSymbol) -> Bool {
+        return SilGen.protocolClosure([protocolType.originalDefinition]).contains(where: { each in
+            each.members.contains(where: { member in
+                if let function = member as? FunctionSymbol {
+                    return function.functionKind == .Initializer
+                        || function.functionKind == .Ordinary && (function.isStatic || SilGen.mentions(function.returnType, where: { $0 === each.selfTypeParameter }))
+                }
+
+                return (member as? FieldSymbol)?.isStatic ?? false
+            })
+        })
+    }
+
+    /// Adds the base types a type is written with, and its extensions'
+    /// conformances: a constrained one's only with 'conditional'.
+    static fn conformancesWritten(_ type: NamedTypeSymbol, _ conditional: Bool, _ pending: Deque<TypeSymbol>) {
+        // Its base types have each extension's conformances too: a
+        // constrained one's are left out.
+        var constrained: TypeSymbol[] = []
+        if !conditional {
+            for extended in type.extensions {
+                if extended.isConstrained {
+                    constrained.append(contentsOf: extended.conformances)
+                }
+            }
+        }
+
+        for base in type.baseTypes {
+            if !constrained.contains(where: { $0 === base }) {
+                pending.append(base)
+            }
+        }
+
+        for extended in type.extensions {
+            if !extended.isConstrained {
+                for conformance in extended.conformances {
+                    pending.append(conformance)
+                }
+            }
+        }
     }
 
     /// Adds to the conformances of a type whose arguments are known those no

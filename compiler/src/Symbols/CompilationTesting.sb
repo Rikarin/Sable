@@ -249,10 +249,15 @@ public struct TestFixture {
     /// How one is made.
     public let making: TestMaking
 
-    public init(_ label: String?, _ written: String, _ making: TestMaking) {
+    /// The module 'written' names it through, where the parameter is a base
+    /// class's initialiser's, which another file may declare.
+    public let through: String?
+
+    public init(_ label: String?, _ written: String, _ making: TestMaking, through: String? = none) {
         self.label = label
         self.written = written
         self.making = making
+        self.through = through
     }
 }
 
@@ -1021,6 +1026,19 @@ extension Compilation {
         return TestFixture(label, written, making)
     }
 
+    /// The fixtures of an initialiser a class inherits (#2670), whose
+    /// parameters are written in the base's file: each named from the
+    /// class's own module instead.
+    fn inheritedFixtures(_ initializer: FunctionSymbol, _ home: ModuleSymbol, _ within: inout NamedTypeSymbol[], _ problem: inout String?) -> TestFixture[] {
+        let types = initializer.parameters.map { $0.type.toDisplayString() }
+        let given = fixturesOf(initializer.parameters, types, &within, &problem)
+        return given.map { fixture in
+            fixture.making.moduleName == home.name
+                ? TestFixture(fixture.label, fixture.making.path, fixture.making)
+                : TestFixture(fixture.label, fixture.making.qualifiedName, fixture.making, through: fixture.making.moduleName)
+        }
+    }
+
     /// How the harness makes one of the type; none, with why not.
     fn makingOf(_ type: NamedTypeSymbol, _ within: inout NamedTypeSymbol[], _ problem: inout String?) -> TestMaking? {
         problem = none
@@ -1046,13 +1064,39 @@ extension Compilation {
 
         var made: TestMaking[] = []
         var initializers: FunctionSymbol[] = []
+        var hasAny = false
         for member in type.members(named: "init") {
-            if let initializer = member as? FunctionSymbol, initializer.declarations.count == 1, InitDeclarationSyntax.cast(initializer.declarations[0]) != none {
+            guard let initializer = member as? FunctionSymbol else {
+                continue
+            }
+
+            hasAny = true
+            if inheritedInitializers[initializer] != none || initializer.declarations.count == 1 && InitDeclarationSyntax.cast(initializer.declarations[0]) != none {
                 initializers.append(initializer)
             }
         }
 
+        // Its base's are private to that, and it writes none.
+        if !hasAny && type.typeKind == .Class && Compilation.ownFieldsStartWithAValue(type) {
+            problem = "'\(type.name)' has no initialiser, and inherits none"
+            return none
+        }
+
         for initializer in initializers {
+            if inheritedInitializers[initializer] != none {
+                var why: String? = none
+                let parameters = inheritedFixtures(initializer, home, &within, &why)
+                if problem == none {
+                    problem = why
+                }
+
+                if why == none {
+                    made.append(TestMaking(type, home.name, path, scope.tree, parameters, initializer.isAsync, initializer.thrownType != none))
+                }
+
+                continue
+            }
+
             let syntax = InitDeclarationSyntax.cast(initializer.declarations[0])!
             var types: String[] = []
             for parameter in syntax.parameters.parameters {

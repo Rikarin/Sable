@@ -324,7 +324,9 @@ accessors.
   declared, in an extension that holds for every instance, and every
   protocol those refine — by a protocol descriptor, `@"sable.protocol.M.P"`,
   which each unit makes and the linker keeps one of. A superclass's
-  conformances are in the superclass's records.
+  conformances are in the superclass's records; a class has its own too of
+  those to a protocol with a static requirement or an initializer, or one that
+  gives a `Self`, whose witnesses are of the class they are made for.
 - **The registry** is the records themselves, found from a value's
   metadata, with nothing built as the program starts (but the tables of a program built in units, below):
   `sable_type_conformance(type, protocol)` returns the record of the type's
@@ -1928,7 +1930,9 @@ Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
                     merged, packed or not, unknown fields kept) and written
                     canonically; ProtoJson, the JSON mapping with the
                     well-known types (Any, Timestamp, Duration, FieldMask,
-                    Struct, Value, ListValue, the wrappers, Empty);
+                    Struct, Value, ListValue, the wrappers, Empty; an Any's
+                    type from the registry given, or the outermost
+                    message's own);
                     ProtoCodable, a message type's own code, which
                     `@protobuf(file:)` (or `source:`) generates from a
                     `.proto` file, proto2, proto3 or editions 2023 and
@@ -1946,7 +1950,16 @@ Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
                     well-known types are the library's (ProtoTimestamp,
                     ProtoDuration, ProtoAny, ProtoStruct and
                     ProtoStructValue, the wrappers…), which an import of
-                    their file names; custom options are passed over
+                    their file names; custom options are passed over, and
+                    what protoc refuses is refused with the file's line. A
+                    name that is taken in its scope, or is the generated
+                    code's own, has a `_` after it (`name_` of an enum's
+                    SORT_BY_NAME, `tag_` of an extension beside a field
+                    `tag`), types before fields and oneofs before what is
+                    made up; the union of a oneof `kind` is KindOneof where
+                    a type is Kind; one that begins with a digit has a `_`
+                    before it; a message may be String or have the enum's
+                    own name
 Sable.Serialize.Asn1 ASN.1 (X.690): AsnReader and AsnWriter by BER, CER
                     and DER, as .NET's, for every universal type (REAL, the
                     ISO 8601 times, RELATIVE-OID and the IRIs too), tagged
@@ -5259,7 +5272,10 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   renamed or turned off in its options), asks `RequestLocalization`, and
   leaves the locale and the localizer in the request's context
   (`context.locale`, `context.localize(key)`); the response says the locale
-  in `Content-Language` unless it says one of its own.
+  in `Content-Language` unless it says one of its own, and in `Vary` the
+  fields it may be read from (`Accept-Language`, `Cookie`). An
+  `OutputCacheMiddleware` after it keeps each locale's answers apart; one
+  before it keeps only those its policy varies by.
 - **What is not here**: Fluent's isolation marks around placeables, and
   `DATETIME`.
 
@@ -5706,10 +5722,26 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   sent only if the socket takes it at once: a client that does not read
   holds nothing. A connection closed in the middle of a response sends
   none, so that what was cut short does not look whole.
+- **Closing on a client that still sends.** A socket closed with bytes
+  unread is reset, and the client may lose the response it has not read yet:
+  the 413 of a body past its limit, or the last one as the server stops.
+  Where the client may still be sending, the server ends its own side only,
+  over HTTP/1.1 and HTTP/2 alike, reads past what comes until the client
+  closes, and closes then: after 5 s without a byte, or 30 s or 64 MiB in
+  all, at the latest.
+- **A client that goes.** `request.aborted` is cancelled as an HTTP/2 or
+  HTTP/3 stream is reset or its connection ends. Over HTTP/1.1 nothing reads
+  the connection while a handler works on a request it has read, so the
+  heartbeat has a task do so for one that is still not answered; what comes
+  is kept for the requests that follow, up to 64 KiB. TCP does not tell a
+  client that has closed from one that has ended only its own side: both
+  cancel `aborted`, and the response is written either way.
 - **Shutdown.** As its host stops, the server stops listening, closes idle
   connections, lets those answering a request finish it (HTTP/1.1 with
   `Connection: close`, HTTP/2 after GOAWAY), and closes what is left once
-  `shutdownTimeout` has passed.
+  `shutdownTimeout` has passed, the tasks of its handlers cancelled. A
+  handler has a second more to end; one that does not is waited for no
+  longer. The server removes the file of a Unix socket it made.
 - **HTTP/3.** A protocol is a way of reading requests off a connection and
   writing their responses; each hands its requests to
   `HttpServer.respond(to:)`. HTTP/3 reads them off QUIC's streams
@@ -5756,7 +5788,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   `WebApplication`: a handler that threw, a response cut off as its body's
   stream threw (in the request's trace), a connection not accepted
   (`Warning`), a TLS handshake that failed (`Debug`).
-  Each request has a scope of the application's services.
+  Each request has a scope of the application's services, which lives until
+  its response is over: a body that is a file or a stream read to its end or
+  given up, a WebSocket's handler returned.
 - **Tests.** A `TestServer` is an `HttpHandler`: `HttpClient` sends through
   it, and each request goes to the application's pipeline as the server's
   would, with no socket, its fields (Host, the body's length and type) as
@@ -5777,10 +5811,12 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   filters (MVC's resource filters) and URLs see no difference. Its
   parameters are bound by their attributes (`@route`, `@query`, `@header`,
   `@body`, `@service`) or else their types — a `FromRequest` extracts
-  itself, a `Parsable` is the route's value of its name or the query's, any
-  other the body (JSON, or XML where the action reads it) — and the
+  itself, a `Parsable` is the route's value of its name or the query's, an
+  array of such every item of the query of its name (its default, or none for
+  an optional one, where there is none), any other the body (JSON, or XML where the action reads it) — and the
   controller is made for each request, its initialiser given the request's
-  services. What is `Validatable` is validated (Sable.Validation), and an
+  services. What is `Validatable`, or an array or a dictionary of such, is
+  validated (Sable.Validation), and an
   action of invalid arguments is answered 400 with the fields' messages
   unless it takes the `ValidationResult`. `ActionFilter`s — the
   application's (`ControllerOptions.filters`), the controller's, the
@@ -5801,7 +5837,7 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   `Accept` takes, or as `@produces` says, else 406; `@consumes` is 415.
   Asp.Versioning's API versions: a controller's `versions:` and an
   action's `@apiVersion`; the actions of one route and methods are one
-  endpoint, which answers by the version the request asks for in its query,
+  endpoint, whatever each names the route's parameters, which answers by the version the request asks for in its query,
   a header or its route (`ApiVersioning`), and says `api-supported-versions`.
   `ControllerConvention`s change actions before they are mapped. The
   `web-controllers` benchmark holds a controller's action to the minimal
@@ -5878,7 +5914,7 @@ on another (`HttpServerRequest.replacing`, `context.request`).
 | `RequestDecompressionMiddleware` | `UseRequestDecompression` | held to the request's limit (else 30 MB) and to 100 times its coded length (413); unknown codings 415 |
 | `RateLimitingMiddleware` (`RateLimiterOptions`, `RateLimitPartition`) | `UseRateLimiter` | 429 with `Retry-After`; a policy named but not there refuses (503) rather than runs unlimited; a client's address is its /64 where it is IPv6; a lease held while the request is answered, to the end of a body that is a file or a stream, and of a WebSocket's handler |
 | `RequestTimeoutMiddleware` | `UseRequestTimeouts` | none by default; the handler's task and `context.cancellation` cancelled as the time runs out, and 504 once it has stopped: one that watches neither is waited for |
-| `OutputCacheMiddleware` | `UseOutputCache` | only what asks; GET/HEAD and 200 only; never with `Authorization`, a cookie or a principal, nor a response that sets one, is `private`/`no-store`, or has a `Vary` the policy does not vary by, whether the endpoint or a middleware inside set the field; what a middleware outside sets is not kept; tags evicted together, and forgotten with their entries; 100 MB in all (`maximumSize`), the oldest going for the new |
+| `OutputCacheMiddleware` | `UseOutputCache` | only what asks; GET/HEAD and 200 only; never with `Authorization`, a cookie or a principal, nor a response that sets one, is `private`/`no-store`, or has a `Vary` the policy does not vary by, whether the endpoint or a middleware inside set the field; what a middleware outside sets is not kept; a hit says its `Age`, and is a 304 to a request whose `If-None-Match` or `If-Modified-Since` it meets; tags evicted together, and forgotten with their entries; 100 MB in all (`maximumSize`), the oldest going for the new |
 | `HttpLoggingMiddleware` | `UseHttpLogging` | fields not listed logged as "[Redacted]", `Authorization`, `Cookie`, `Set-Cookie` always; no query, no bodies |
 | `HeaderPropagationMiddleware` | `UseHeaderPropagation` | only the fields named go on to the clients a request calls (`HeaderPropagationHandler`) |
 | `ExceptionHandlerMiddleware`, `DeveloperExceptionPageMiddleware`, `StatusCodePagesMiddleware` | `UseExceptionHandler`, `UseDeveloperExceptionPage`, `UseStatusCodePages` | a 500 that says nothing of the error, which is logged; `no-store`, without the `Cache-Control`, `ETag` and the like that the handler had set, but with its `Set-Cookie` and other fields; a request that is not valid is none, and stays 400, 413 or 415; the developer page (development only) hides `Authorization` and `Cookie`; empty errors get a problem's details |
@@ -6698,7 +6734,9 @@ What holds it together:
   a message, and runs nothing. `withCallback` lends one for a call, with
   anything captured, to this thread alone, which is checked; `CCallback` holds
   one whose captures are Sendable (S3236), callable from any thread until it
-  goes. A call in progress as it goes keeps the closure until it returns.
+  goes. A call in progress as it goes keeps the closure until it returns. The
+  closure's type has the context's `RawPtr<Opaque>` last, or first; one that
+  has none there is refused as it is compiled (S3228).
 - **A thread the runtime did not make** is taken up the first time it enters
   Sable, by an exported function or a callback: it gets an allocator's state
   and a task of its own (so that it is not the main task's, and what it spawns
@@ -7015,6 +7053,8 @@ struct Account {
     var session: String = ""
     @serialize(defaulted)           // its initial value when the key is missing
     var retries: Int = 3
+    @serialize(skipNone)            // no key where it is none, rather than a null
+    var nickname: String?
     @serialize(flatten)             // its members among this struct's own
     var contact: Contact
     @serialize(flatten)             // a map: whatever keys are left over
@@ -7044,6 +7084,12 @@ its value is made when it is first asked for, which a value being written
 cannot do, so it is neither written nor read, and one read back makes it anew;
 `@serialize` on one says nothing but `skip` (S3071).
 
+A field that is none is written as a null. One that is `skipNone` is left out
+instead, as is every optional of a struct that is `@serialize(skipNone)`
+itself, but one that is `defaulted`: read back, that would be its initial
+value, so asking for both on one field is an error (S3071), as `skipNone` on a
+field that is no optional is.
+
 A missing optional reads as none; unknown keys are ignored, unless decoding is
 asked to refuse them: `rejectUnknownMembers` — JSON's `ParseOptions`, YAML's
 `YamlOptions`, and an argument of `Toml.decode`, `Cbor.decode` and
@@ -7053,7 +7099,8 @@ no such option. What is
 flattened is anything written as a struct or a map — a derived struct, an
 internally or adjacently tagged union, a dictionary, a type parameter's value,
 which is asked as it is encoded — and a field of another type, or one that
-would write a key twice, is an error where it is declared (S3071). A key that
+would write a key twice, is an error where it is declared (S3071), as are two
+fields or two cases of one key. A key that
 only the value tells — a dictionary's, or a type parameter's field — that the
 struct around it has too is `InvalidValue` as it is encoded, in every format:
 a map of keys from outside cannot replace the struct's own fields.

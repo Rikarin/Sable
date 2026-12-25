@@ -1032,3 +1032,233 @@ fn main() {
 //@ run: dump ir -O2 --after-llvm --function Test.mask
 //@ agree:
 //@ view: grep -o alloca|call .*@sable_\w+
+//=== a-literal-of-wide-lanes-is-read-where-it-is
+//@ run: run -O0
+//@ agree: interpret
+// Lanes of more than 16 bytes are 16-aligned in memory, and the array a
+// literal in the frame is has them 48 bytes in, where the runtime reads
+// them (#4789).
+module Test
+
+alias Wide = SIMD<F32, 8>
+
+struct Pair {
+    var n: U8
+    var v: Wide
+}
+
+fn chosen(_ a: Wide, _ b: Wide, _ first: Bool) -> F32 {
+    let values = first ? [a, b, a, b] : [b, a]
+    var t: F32 = 0
+    for v in values { t = t * 10 + v[0] }
+    return t
+}
+
+fn stored(_ a: Wide, _ b: Wide, _ n: Int) -> F32 {
+    var values = [a, b, a]
+    var t: F32 = 0
+    for i in 0..<n {
+        for v in values { t = t * 10 + v[0] }
+        values = [b, a, b]
+    }
+    return t
+}
+
+fn pairs(_ a: Wide, _ b: Wide, _ first: Bool) -> F32 {
+    let values = first ? [Pair(n: 1, v: a), Pair(n: 2, v: b)] : [Pair(n: 3, v: b)]
+    var t: F32 = 0
+    for p in values { t = t * 100 + F32(p.n) * p.v[0] }
+    return t
+}
+
+fn wider(_ a: SIMD<F64, 8>, _ first: Bool) -> F64 {
+    let values = first ? [a, a + a] : [a]
+    var t: F64 = 0
+    for v in values { t = t * 100 + v[0] + v[7] }
+    return t
+}
+
+@inline(never)
+fn offset(_ a: Wide, _ b: Wide, _ first: Bool) -> Int {
+    let values = first ? [a, b, a, b] : [b, a]
+    return values.withPointer { $0.address % 16 }
+}
+
+@main
+fn main() {
+    let a = Wide([1, 2, 3, 4, 5, 6, 7, 8])
+    let b = Wide([11, 12, 13, 14, 15, 16, 17, 18])
+    for flag in [true, false] {
+        print(chosen(a, b, flag))
+        print(pairs(a, b, flag))
+        print(wider(SIMD<F64, 8>([1, 2, 3, 4, 5, 6, 7, 8]), flag))
+    }
+    print(stored(a, b, 2))
+    print("\(MemoryLayout<Wide?>.size) \(MemoryLayout<Wide?>.stride) \(MemoryLayout<Wide?>.alignment)")
+    print("\(MemoryLayout<Wide>.stride) \(MemoryLayout<Pair>.stride) \(MemoryLayout<Pair?>.stride) \(MemoryLayout<SIMD<F64, 8>?>.stride)")
+    print("\(offset(a, b, true)) \(offset(a, b, false))")
+}
+//=== a-literal-of-wide-lanes-is-read-where-it-is-optimized
+//@ source: a-literal-of-wide-lanes-is-read-where-it-is
+//@ run: run -O2
+//=== a-literal-of-wide-lanes-is-laid-out-with-no-gap-arm64-macos
+//@ source: a-literal-of-wide-lanes-is-read-where-it-is
+//@ run: dump ir -O0 --target aarch64-apple-macos --function Test.chosen
+//@ agree:
+//@ view: grep -o alloca .*48 x i8.*
+//=== a-literal-of-wide-lanes-is-laid-out-with-no-gap-x86_64-linux
+//@ source: a-literal-of-wide-lanes-is-read-where-it-is
+//@ run: dump ir -O0 --target x86_64-unknown-linux-gnu --function Test.chosen
+//@ agree:
+//@ view: grep -o alloca .*48 x i8.*
+//=== wide-lanes-are-kept-in-every-kind-of-storage
+//@ run: run -O0
+//@ agree: interpret
+// Arrays of each kind, objects, closures, boxes, tasks and tables (#4789).
+module Test
+
+alias Wide = SIMD<F32, 8>
+alias Wider = SIMD<F64, 8>
+
+struct Held {
+    var tag: U8
+    var lanes: Wide
+    var last: U8
+}
+
+union Either {
+    Lanes(v: Wide)
+    Both(n: U8, v: Wide)
+    Nothing
+}
+
+fn wide(_ at: F32) -> Wide => Wide([at, at + 1, at + 2, at + 3, at + 4, at + 5, at + 6, at + 7])
+
+fn wider(_ at: F64) -> Wider => Wider([at, at + 1, at + 2, at + 3, at + 4, at + 5, at + 6, at + 7])
+
+fn sum(_ v: Wide) -> F32 => v[0] * 100 + v[7]
+
+fn sum(_ v: Wide?) -> F32 {
+    if let v {
+        return sum(v)
+    }
+    return -1
+}
+
+fn sum(_ e: Either) -> F32 => match e {
+    case .Lanes(let v) => sum(v)
+    case .Both(let n, let v) => sum(v) + F32(n) * 1000
+    case .Nothing => 0
+}
+
+@inline(never)
+fn each<T>(_ values: T[], _ show: (T) -> F32) -> String {
+    var text = ""
+    for v in values {
+        text += "\(show(v)) "
+    }
+    return text
+}
+
+@inline(never)
+fn kept<T>(_ values: T[]) -> Bool => values.withPointer { $0.address % 16 == 0 }
+
+class Object {
+    var small: U8 = 1
+    var lanes: Wide
+    var may: Wide?
+    var choice: Either
+    init(_ v: Wide) { lanes = v; may = v; choice = .Both(3, v) }
+    fn text() -> String => "\(small) \(sum(lanes)) \(sum(may)) \(sum(choice))"
+}
+
+protocol Summed { fn total() -> F32 }
+extension Held: Summed { fn total() -> F32 => sum(lanes) + F32(tag) + F32(last) }
+extension Wide: Summed { fn total() -> F32 => sum(self) }
+
+@inline(never)
+fn totals(_ values: (any Summed)[]) -> String {
+    var text = ""
+    for v in values { text += "\(v.total()) " }
+    return text
+}
+
+@inline(never)
+fn call(_ f: () -> F32) -> F32 => f()
+
+fn keep(_ f: @escaping () -> F32) -> (() -> F32) => f
+
+fn arrays(_ n: Int) {
+    let a = wide(1); let b = wide(11)
+    for i in 0..<n {
+        for v in [a, b, a, b] { print(sum(v)) }
+        for (k, v) in [a, b, a].enumerated() { print("\(k) \(sum(v))") }
+        print(each([a, b, a, b]) { sum($0) })
+        print(kept([a, b]))
+        print(each([a, none, b] as Wide?[]) { sum($0) })
+        for v in [a, none, b] as Wide?[] { print(sum(v)) }
+        print(each([.Lanes(a), .Both(2, b), .Nothing] as Either[]) { sum($0) })
+        for v in [.Lanes(a), .Both(2, b), .Nothing] as Either[] { print(sum(v)) }
+        print(each([Held(tag: 1, lanes: a, last: 2), Held(tag: 3, lanes: b, last: 4)]) { $0.total() })
+        for v in [Held(tag: 1, lanes: a, last: 2), Held(tag: 3, lanes: b, last: 4)] { print(v.total()) }
+        print(each([(1 as U8, a), (2, b)]) { F32($0.0) + sum($0.1) })
+        for v in [(1 as U8, a), (2, b)] { print(F32(v.0) + sum(v.1)) }
+        print(each([wider(1), wider(21)]) { F32($0[0] * 100 + $0[7]) })
+        for v in [wider(1), wider(21)] { print("\(v[0]) \(v[7])") }
+        var grown = [a, b]
+        grown.append(a)
+        for _ in 0..<i * 9 { grown.append(b) }
+        let g = each(grown) { sum($0) }
+        print("\(grown.count) \(g)")
+        var more = [a, b, a]
+        more.append(contentsOf: [b, a])
+        print(each(more) { sum($0) })
+        print(each(more[1...2].toArray()) { sum($0) })
+        let nested: Wide[][] = [[a, b], [b], []]
+        for one in nested { print(each(one) { sum($0) }) }
+        print(totals([a, Held(tag: 5, lanes: b, last: 6)]))
+    }
+}
+
+async fn others() {
+    let a = wide(1); let b = wide(11)
+    let o = Object(a)
+    print(o.text())
+    let c = Object(b)
+    c.small = 9
+    print("\(c.text()) \(o.text())")
+    var held = b
+    let f = keep { held += Wide(repeating: 1); return sum(held) }
+    print("\(f()) \(f()) \(sum(held))")
+    let small: U8 = 7
+    print(call { F32(small) + sum(a) })
+    var d: [Int: Wide] = [:]
+    var e: [String: Held] = [:]
+    for i in 0..<20 { d[i] = wide(F32(i)); e["\(i)"] = Held(tag: 1, lanes: wide(F32(i)), last: 2) }
+    var t: F32 = 0; var u: F32 = 0
+    for i in 0..<20 { t += sum(d[i]); u += e["\(i)"]!.total() }
+    print("\(t) \(u)")
+    async let task = later(a, small)
+    print(await task + sum(b))
+    let boxed: any Summed = Held(tag: 1, lanes: b, last: 2)
+    if let h = boxed as? Held { print(h.total()) }
+    let may: any Summed = b
+    print(may.total())
+    var fixed: Wide[3] = [a, b, a]
+    fixed[1] = wide(31)
+    for v in fixed { print(sum(v)) }
+}
+
+async fn later(_ v: Wide, _ n: U8) -> F32 {
+    await Task.yield()
+    return sum(v) + F32(n)
+}
+
+@main
+async fn main() {
+    arrays(2)
+    await others()
+}
+//=== wide-lanes-are-kept-in-every-kind-of-storage-optimized
+//@ source: wide-lanes-are-kept-in-every-kind-of-storage
+//@ run: run -O2

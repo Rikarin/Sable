@@ -40,8 +40,8 @@ public struct Glob {
         self.pattern = pattern
         self.caseSensitive = caseSensitive
         var read: GlobAlternative[] = []
-        for text in try expandBraces(pattern) {
-            read.append(try GlobAlternative(text, of: pattern))
+        for chars in try expandBraces(pattern) {
+            read.append(try GlobAlternative(chars, of: pattern))
         }
 
         alternatives = read
@@ -98,94 +98,137 @@ public struct Glob {
     }
 }
 
-// The pattern once for every way through its braces.
-fn expandBraces(_ pattern: String) throws(IoError) -> String[] {
-    var done: String[] = []
-    var left = [pattern]
-    while !left.isEmpty {
-        let text = left.removeLast()
-        let chars = text.toArray()
-        if let (first, commas, last) = try outerBraces(chars, pattern) {
-            var starts = [first]
-            starts.append(contentsOf: commas)
-            var ends = commas
-            ends.append(last)
-            let before = globText(chars[..<first])
-            let after = globText(chars[(last + 1)...])
-            // Last first, so that the first is taken next.
-            var i = starts.count - 1
-            while i >= 0 {
-                left.append(before + globText(chars[(starts[i] + 1)..<ends[i]]) + after)
-                i -= 1
-            }
-
-            if left.count + done.count > 1000 {
-                throw .InvalidInput(path: pattern)
-            }
-        } else {
-            done.append(text)
-        }
+// The pattern once for every way through its braces, the first choices first.
+// The braces are read once, and each way is then as long as it is written.
+fn expandBraces(_ pattern: String) throws(IoError) -> Char[][] {
+    let chars = pattern.toArray()
+    if !chars.contains('{') {
+        return [chars]
     }
 
-    return done
-}
-
-fn globText(_ chars: Char[:]) -> String {
-    var text = ""
-    for c in chars {
-        text += "\(c)"
-    }
-
-    return text
-}
-
-// Where the text's first '{' is, the commas that part what is in it, and
-// its '}'.
-fn outerBraces(_ chars: Char[], _ pattern: String) throws(IoError) -> (Int, Int[], Int)? {
-    var first = -1
-    var depth = 0
-    var commas: Int[] = []
-    var i = 0
-    while i < chars.count {
-        match chars[i] {
-            case '\\' => {
-                i += 1
-            }
-            case '[' => {
-                i = try classEnd(chars, i, pattern)
-            }
-            case '{' => {
-                if depth == 0 {
-                    first = i
-                }
-
-                depth += 1
-            }
-            case ',' => {
-                if depth == 1 {
-                    commas.append(i)
-                }
-            }
-            case '}' => {
-                if depth == 1 {
-                    return (first, commas, i)
-                }
-
-                if depth > 0 {
-                    depth -= 1
-                }
-            }
-            case _ => { }
-        }
-
-        i += 1
-    }
-
-    if depth > 0 {
+    let braces = try GlobBraces(chars, of: pattern)
+    if braces.ways > GlobBraces.mostWays {
         throw .InvalidInput(path: pattern)
     }
 
-    return none
+    var done: Char[][] = []
+    // Of each group on the way, the '{' or ',' before the choice taken.
+    var taken: Int[] = []
+    while true {
+        done.append(braces.way(chars, &taken))
+        // The last group with a choice left takes its next one, and those
+        // after it start again.
+        while let last = taken.last, chars[braces.next[last]] == '}' {
+            taken.removeLast()
+        }
+
+        guard let last = taken.last else {
+            return done
+        }
+
+        taken[taken.count - 1] = braces.next[last]
+    }
+}
+
+// Where the choices of a pattern's braces are. What an escape or a class
+// has, and a ',' or '}' outside of braces, is as any other character.
+struct GlobBraces {
+    static let mostWays = 1000
+
+    // At a '{' or ',' that starts a choice, where the ',' or '}' after that
+    // choice is; 0 elsewhere.
+    let next: Int[]
+
+    // At a ',' or '}' that ends a choice, where the group's '}' is; 0
+    // elsewhere.
+    let end: Int[]
+
+    // How many ways there are, or one more than the most there may be.
+    let ways: Int
+
+    init(_ chars: Char[], of pattern: String) throws(IoError) {
+        var next = Int[](repeating: 0, count: chars.count)
+        var end = Int[](repeating: 0, count: chars.count)
+        // The groups not closed yet: the '{', the last '{' or ',', the ways
+        // through the choices before that, and those before the group.
+        var open: (start: Int, last: Int, ways: Int, before: Int)[] = []
+        // The ways through the choice read, or through what is outside.
+        var ways = 1
+        var i = 0
+        while i < chars.count {
+            match chars[i] {
+                case '\\' => {
+                    i += 1
+                }
+                case '[' => {
+                    i = try classEnd(chars, i, pattern)
+                }
+                case '{' => {
+                    open.append((start: i, last: i, ways: 0, before: ways))
+                    ways = 1
+                }
+                case ',' => {
+                    if let group = open.last {
+                        next[group.last] = i
+                        open[open.count - 1] = (start: group.start, last: i, ways: GlobBraces.capped(group.ways + ways), before: group.before)
+                        ways = 1
+                    }
+                }
+                case '}' => {
+                    if let group = open.last {
+                        open.removeLast()
+                        next[group.last] = i
+                        ways = GlobBraces.capped((group.ways + ways) * group.before)
+                        var at = next[group.start]
+                        while at < i {
+                            end[at] = i
+                            at = next[at]
+                        }
+
+                        end[i] = i
+                    }
+                }
+                case _ => { }
+            }
+
+            i += 1
+        }
+
+        if !open.isEmpty {
+            throw .InvalidInput(path: pattern)
+        }
+
+        self.next = next
+        self.end = end
+        self.ways = ways
+    }
+
+    static fn capped(_ ways: Int) -> Int => ways > mostWays ? mostWays + 1 : ways
+
+    // The way with the choices taken, and with the first one of each group
+    // after them, which it adds.
+    fn way(_ chars: Char[], _ taken: inout Int[]) -> Char[] {
+        var text: Char[] = []
+        var met = 0
+        var i = 0
+        while i < chars.count {
+            if end[i] > 0 {
+                i = end[i] + 1
+            } else if next[i] > 0 {
+                if met == taken.count {
+                    taken.append(i)
+                }
+
+                i = taken[met] + 1
+                met += 1
+            } else {
+                text.append(chars[i])
+                i += 1
+            }
+        }
+
+        return text
+    }
 }
 
 // The ']' that closes the class: one that comes first is in it.
@@ -215,8 +258,7 @@ struct GlobAlternative {
     let rooted: Bool
     let parts: GlobPart[]
 
-    init(_ text: String, of pattern: String) throws(IoError) {
-        let chars = text.toArray()
+    init(_ chars: Char[], of pattern: String) throws(IoError) {
         rooted = !chars.isEmpty && chars[0] == '/'
         var read: GlobPart[] = []
         var from = 0

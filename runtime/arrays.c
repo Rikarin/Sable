@@ -319,10 +319,9 @@ static bool is_foreign(const SableArray *array) {
 static void foreign_take_over(SableArray *array) {
     ForeignArray *foreign = (ForeignArray *)array;
     int64_t size = foreign->metadata.element_size;
-    char *own = buffer_alloc(elements_size(array->count, size));
+    char *own = buffer_alloc(elements_size(array->capacity, size));
     memcpy(own, array->elements, (size_t)(array->count * size));
     array->elements = own;
-    array->capacity = array->count;
     if (foreign->release != NULL) {
         foreign->release(foreign->context);
     }
@@ -750,9 +749,14 @@ static SableArray *unique(SableArray **slot, const SableMetadata *type, int64_t 
 // reach. A count of one, read with an acquire, is every other thread's
 // releases seen. What the buffer holds stays shared, as a buffer that is
 // not may hold; stored anywhere another thread reaches, it is shared again.
+// A foreign array's elements are shared with who made them, whom no count
+// knows: they are moved to the runtime's own memory, C's let go of.
 void sable_array_unshare(SableArray *array) {
     if (array != NULL && strong_count(&array->header) == 1) {
         flags_clear(&array->header, SABLE_SHARED);
+        if (is_foreign(array) && !((ForeignArray *)array)->owned) {
+            foreign_take_over(array);
+        }
     }
 }
 

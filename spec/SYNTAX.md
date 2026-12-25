@@ -995,12 +995,15 @@ public open class Document: Serializable, Equatable {
   is not its own.
 - `override` is mandatory when overriding, of a method, a property and a
   subscript alike (S3042), and a call through a base class runs the override.
-  A class in another module overrides only what is `open` (S3044). A property
-  has the name of a base's that the class sees only to override it: one of the
-  two that is stored needs another name. What cannot be dispatched is not overridden: a method with
-  type parameters of its own (S3043), a stored property, which overrides
-  nothing either (S3116; a computed, observed or `lazy` one does both), and a
-  member of an extension that has no part in the class's vtable (S3116, §11).
+  A class in another module overrides only what is `open` (S3044). A member the
+  class does not see, `private` or internal to another module, is not there to
+  override: one of its name is another member, which the base class's code does
+  not call. A property has the name of a base's that the class sees only to
+  override it: one of the two that is stored needs another name. What cannot be
+  dispatched is not overridden: a method with type parameters of its own
+  (S3043), a stored property, which overrides nothing either (S3116; a computed,
+  observed or `lazy` one does both), and a member of an extension that has no
+  part in the class's vtable (S3116, §11).
 - `final` seals a single member.
 
 ### Explicit protocol implementation

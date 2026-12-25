@@ -1347,7 +1347,7 @@ public final class Compilation {
         // Whether it repeats an earlier overload is known once every
         // parameter type is: after all the signatures are bound.
         let tree = currentScope?.tree
-        typeBinder.deferLate(about: function, [unowned self] { self.checkRedeclaration(function, declaration, container, tree) })
+        typeBinder.deferLate(about: function, [unowned self] { self.checkRedeclaration(function, declaration.identifier, container, tree) })
     }
 
     /// The type parameters of the generic type a type declared in
@@ -1414,12 +1414,15 @@ public final class Compilation {
     /// whatever its result type, since a result alone cannot choose between
     /// them.
     ///
-    /// Generic functions, and functions in a constrained extension, may
-    /// differ in their constraints, which this does not compare; they are
-    /// left alone. So are a protocol's requirement and the default an
-    /// extension of it gives, which are meant to match.
-    fn checkRedeclaration(_ function: FunctionSymbol, _ declaration: FunctionDeclarationSyntax, _ container: Symbol, _ tree: SourceFile?) {
-        if !function.typeParameters.isEmpty || Compilation.isConstrained(container) {
+    /// So too an initializer, a subscript and an operator, and any 'deinit'
+    /// after the first (#2583). 'at' is what the declaration is named by.
+    ///
+    /// Generic functions may differ in their constraints too. Functions in a
+    /// constrained extension may differ in its, which this does not compare;
+    /// they are left alone. So are a protocol's requirement and the default
+    /// an extension of it gives, which are meant to match.
+    fn checkRedeclaration(_ function: FunctionSymbol, _ at: SyntaxToken, _ container: Symbol, _ tree: SourceFile?) {
+        if Compilation.isConstrained(container) {
             return
         }
 
@@ -1437,11 +1440,7 @@ public final class Compilation {
                 return
             }
 
-            guard let earlier = member as? FunctionSymbol, earlier.functionKind == .Ordinary && earlier.typeParameters.isEmpty else {
-                continue
-            }
-
-            if earlier.declaringSyntax.isEmpty || FunctionDeclarationSyntax.cast(earlier.declaringSyntax[0]) == none {
+            guard let earlier = member as? FunctionSymbol, earlier.functionKind == function.functionKind, let written = earlier.declaringSyntax.first, Compilation.declaresFunction(written) else {
                 continue
             }
 
@@ -1461,33 +1460,56 @@ public final class Compilation {
                 continue
             }
 
-            let labels = TextBuilder()
-            for parameter in function.parameters {
-                labels.append((parameter.label ?? parameter.name) + ":")
-            }
+            if function.functionKind == .Deinitializer {
+                var second = SableDiagnostic.error(.ERR_DuplicateDeclaration, at.span, "'\(container.name)' has a 'deinit' already, and a type has one: put what both do in it")
+                if let related = earlier.declaredHere("declared first here") {
+                    second.related.append(related)
+                }
 
-            if reportSeenByEarlier(earlier, function.name + "(\(labels.build()))", declaration.identifier, container, " with the same parameters") {
+                reportDeclaration(second, tree)
                 return
             }
 
+            let labels = TextBuilder()
+            if function.functionKind != .Operator {
+                labels.append("(")
+                for parameter in function.parameters {
+                    labels.append((parameter.label ?? parameter.name) + ":")
+                }
+
+                labels.append(")")
+            }
+
+            let shown = function.name + labels.build()
+            if reportSeenByEarlier(earlier, shown, at, container, " with the same parameters") {
+                return
+            }
+
+            let labeled = function.functionKind == .Operator ? "types" : "types or labels"
             var diagnostic = SableDiagnostic.error(
                 .ERR_DuplicateDeclaration,
-                declaration.identifier.span,
-                "'\(function.name)(\(labels.build()))' is already declared in this scope with the same parameters; "
-                + "overloads differ in their parameter types or labels, not in their result type alone"
+                at.span,
+                "'\(shown)' is already declared in this scope with the same parameters; "
+                + "overloads differ in their parameter \(labeled), not in their result type alone"
             )
             if let related = earlier.declaredHere("declared first here") {
                 diagnostic.related.append(related)
             }
 
             if let library = Compilation.libraryOf(earlier, tree) {
-                diagnostic = .error(.ERR_DuplicateDeclaration, declaration.identifier.span, "'\(function.name)(\(labels.build()))' is already declared by '\(library)', whose type this extends, with the same parameters")
+                diagnostic = .error(.ERR_DuplicateDeclaration, at.span, "'\(shown)' is already declared by '\(library)', whose type this extends, with the same parameters")
             }
 
             reportDeclaration(diagnostic, tree)
             return
         }
     }
+
+    /// Whether a function is written where its declaration is, and not made
+    /// for the type or the attribute there.
+    static fn declaresFunction(_ written: SyntaxNode) -> Bool =>
+        FunctionDeclarationSyntax.cast(written) != none || InitDeclarationSyntax.cast(written) != none || DeinitDeclarationSyntax.cast(written) != none
+        || SubscriptDeclarationSyntax.cast(written) != none || OperatorDeclarationSyntax.cast(written) != none
 
     static fn protocolOf(_ container: Symbol) -> NamedTypeSymbol? {
         var type: NamedTypeSymbol? = container as? NamedTypeSymbol
@@ -1518,9 +1540,24 @@ public final class Compilation {
 
     /// True when two functions take the same thing the same way: as both
     /// static or both not, the same parameters under the same labels,
-    /// passed alike, and implementing the same protocol, if either names one.
+    /// passed alike, implementing the same protocol, if either names one,
+    /// and asking the same of as many type parameters. An operator's
+    /// parameters have no labels, and its fixity tells it apart. A
+    /// subscript's index may be labeled by its name, 't[row: 1]', which
+    /// tells 'subscript(row: Int)' from 'subscript(column: Int)'.
     static fn sameSignature(_ a: FunctionSymbol, _ b: FunctionSymbol) -> Bool {
-        if a.isStatic != b.isStatic || a.parameters.count != b.parameters.count {
+        if a.isStatic != b.isStatic || a.parameters.count != b.parameters.count || a.fixity != b.fixity || a.typeParameters.count != b.typeParameters.count {
+            return false
+        }
+
+        // 'b', read with the names of 'a'.
+        var names: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for (mine, theirs) in zip(a.typeParameters, b.typeParameters) {
+            names[theirs] = mine
+        }
+
+        let renamed = TypeSubstitution(names)
+        if !Compilation.asksSame(a, b, renamed) {
             return false
         }
 
@@ -1532,12 +1569,12 @@ public final class Compilation {
         while i < a.parameters.count {
             let x = a.parameters[i]
             let y = b.parameters[i]
-            if (x.label ?? x.name) != (y.label ?? y.name)
+            if a.functionKind != .Operator && (x.label ?? x.name) != (y.label ?? y.name)
                 || x.modifier != y.modifier
                 || x.isVariadic != y.isVariadic
                 || x.type.isError
                 || y.type.isError
-                || !x.type.equals(y.type) {
+                || !x.type.equals(renamed.apply(y.type)) {
                 return false
             }
 
@@ -1545,6 +1582,49 @@ public final class Compilation {
         }
 
         return true
+    }
+
+    /// Whether two functions ask the same of their type parameters and of
+    /// the types around them: '<T: P>' and 'where T: P' do.
+    static fn asksSame(_ a: FunctionSymbol, _ b: FunctionSymbol, _ renamed: TypeSubstitution) -> Bool {
+        for (mine, theirs) in zip(a.typeParameters, b.typeParameters) {
+            if mine.allowsNoncopyable != theirs.allowsNoncopyable || TypeBinder.isValueParameter(mine) != TypeBinder.isValueParameter(theirs) {
+                return false
+            }
+        }
+
+        let asked = Compilation.asked(of: a, .empty)
+        let other = Compilation.asked(of: b, renamed)
+        fn holds(_ all: (TypeSymbol, TypeSymbol, Bool)[], _ one: (TypeSymbol, TypeSymbol, Bool)) -> Bool {
+            return all.contains(where: { $0.2 == one.2 && ($0.0.equals(one.0) && $0.1.equals(one.1) || one.2 && $0.0.equals(one.1) && $0.1.equals(one.0)) })
+        }
+
+        return asked.allSatisfy({ holds(other, $0) }) && other.allSatisfy({ holds(asked, $0) })
+    }
+
+    /// What a function asks: each type and what it conforms to, or, where
+    /// the last is true, is the same as.
+    static fn asked(of function: FunctionSymbol, _ renamed: TypeSubstitution) -> (TypeSymbol, TypeSymbol, Bool)[] {
+        var found: (TypeSymbol, TypeSymbol, Bool)[] = []
+        for parameter in function.typeParameters {
+            for constraint in parameter.constraints {
+                for part in CompositionTypeSymbol.partsOf(constraint) {
+                    found.append((renamed.apply(parameter), renamed.apply(part), false))
+                }
+            }
+        }
+
+        for requirement in function.conformanceRequirements {
+            for part in CompositionTypeSymbol.partsOf(requirement.constraint) {
+                found.append((renamed.apply(requirement.subject), renamed.apply(part), false))
+            }
+        }
+
+        for requirement in function.sameTypeRequirements {
+            found.append((renamed.apply(requirement.left), renamed.apply(requirement.right), true))
+        }
+
+        return found
     }
 
     /// Declares a type or alias written inside a function body, owned by
@@ -2400,6 +2480,8 @@ public final class Compilation {
 
         recordDeclaration(declaration.node, function)
         Compilation.addTo(container, function)
+        let tree = currentScope?.tree
+        typeBinder.deferLate(about: function, [unowned self] { self.checkRedeclaration(function, declaration.initKeyword, container, tree) })
     }
 
     fn declareOperator(_ declaration: OperatorDeclarationSyntax, _ container: Symbol) {
@@ -2469,6 +2551,7 @@ public final class Compilation {
 
         recordDeclaration(declaration.node, function)
         Compilation.addTo(container, function)
+        typeBinder.deferLate(about: function, [unowned self] { self.checkRedeclaration(function, declaration.operatorToken, container, scope?.tree) })
     }
 
     /// Whether a protocol's operator is written with a type other than
@@ -2543,6 +2626,7 @@ public final class Compilation {
         function.isAbstract = isAbstract
         recordDeclaration(declaration.node, function)
         Compilation.addTo(container, function)
+        typeBinder.deferLate(about: function, [unowned self] { self.checkRedeclaration(function, declaration.subscriptKeyword, container, scope?.tree) })
     }
 
     /// Reports a 'deinit' in a type that never runs one, or, of a struct that
@@ -2575,6 +2659,8 @@ public final class Compilation {
         function.returnTypeResolver = [unowned self] { self.core.void }
         recordDeclaration(declaration.node, function)
         type.addMember(function)
+        let tree = currentScope?.tree
+        typeBinder.deferLate(about: function, [unowned self] { self.checkRedeclaration(function, declaration.deinitKeyword, type, tree) })
     }
 
     /// Declares an 'associatedtype': a type the conformer supplies.

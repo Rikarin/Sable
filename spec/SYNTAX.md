@@ -765,12 +765,15 @@ copies share it.
 ### Overloading
 
 Overloading on parameter types, counts and labels is allowed. Overloading on
-return type alone is not. Functions of one name of several modules a file imports
-overload one another as if one module had them, in whatever order they are
-imported; those of the file's own module are found before any (§1). Resolution order: exact match → label match →
-implicit widening → protocol conformance → generic. A label left out of a call
-is a worse match than no label: `find(x)` is `find(_ x: Int)` rather than
-`find(x: Int)`.
+return type alone is not. Two functions, methods, initializers, subscripts or
+operators of one scope that take the same, of generic ones under the same
+constraints, are one declared twice (S2000), and a type has one `deinit`.
+Functions of one name of several modules a file imports overload one another as
+if one module had them, in whatever order they are imported; those of the
+file's own module are found before any (§1). Resolution order: exact match →
+label match → implicit widening → protocol conformance → generic. A label left
+out of a call is a worse match than no label: `find(x)` is `find(_ x: Int)`
+rather than `find(x: Int)`.
 
 An argument of the parameter's own type is an exact match, and any implicit
 conversion a worse one: `g(1)` is `g(_ x: Int)` rather than `g(_ x: Int?)`.

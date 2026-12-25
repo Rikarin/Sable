@@ -2001,23 +2001,7 @@ public struct ConformanceChecker {
                 return
             }
 
-            // A witness has to be visible wherever the conformance is, or the
-            // protocol's promise is one the caller cannot collect on. That is
-            // where both the type and the protocol are: every array is
-            // everywhere, so an array's conformance is as visible as the
-            // protocol it names, and a public type's to an internal protocol
-            // is internal.
-            let conformedWhere = ConformanceChecker.conformedWhere(type, proto)
-            if Int(candidate.declaredAccessibility as U8) < Int(conformedWhere as U8) {
-                ConformanceChecker.report(
-                    diagnostics,
-                    .ERR_DoesNotConform,
-                    candidate,
-                    "'\(site.name).\(candidate.name)' is "
-                    + "\(ConformanceChecker.lowercased(candidate.declaredAccessibility)), but "
-                    + "'\(site.name)' conforms to '\(proto.name)' "
-                    + "\(ConformanceChecker.lowercased(conformedWhere))ly"
-                )
+            if !ConformanceChecker.isSeen(type, proto, site, candidate, candidate.declaredAccessibility, diagnostics) {
                 return
             }
 
@@ -2089,6 +2073,37 @@ public struct ConformanceChecker {
     static fn isDefault(_ member: Symbol) -> Bool {
         let owner = (member.containingSymbol as? ExtensionSymbol)?.extendedType ?? member.containingSymbol as? NamedTypeSymbol
         return owner?.typeKind == .Protocol
+    }
+
+    /// Whether a witness, or its setter, is visible wherever the conformance
+    /// is: else the protocol's promise is one the caller cannot collect on,
+    /// or a way round what the type keeps to itself (#2640). That is where
+    /// both the type and the protocol are: every array is everywhere, so an
+    /// array's conformance is as visible as the protocol it names, and a
+    /// public type's to an internal protocol is internal. Reported where it
+    /// is not.
+    static fn isSeen(
+        _ type: NamedTypeSymbol,
+        _ proto: NamedTypeSymbol,
+        _ site: ConformanceSite,
+        _ witness: Symbol,
+        _ accessibility: Accessibility,
+        _ diagnostics: Compiler.Syntax.DiagnosticBag,
+        setter: Bool = false
+    ) -> Bool {
+        let conformedWhere = ConformanceChecker.conformedWhere(type, proto)
+        if Int(accessibility as U8) >= Int(conformedWhere as U8) {
+            return true
+        }
+
+        ConformanceChecker.report(
+            diagnostics,
+            .ERR_DoesNotConform,
+            witness,
+            "\(setter ? "the setter of " : "")'\(site.name).\(witness.name)' is \(ConformanceChecker.lowercased(accessibility)), but '\(site.name)' conforms to '\(proto.name)' \(ConformanceChecker.lowercased(conformedWhere))ly"
+            + (setter ? ", which requires one that writes it" : "")
+        )
+        return false
     }
 
     /// Where a type's conformance to a protocol is seen, as far as a witness
@@ -2179,6 +2194,14 @@ public struct ConformanceChecker {
             return
         }
 
+        if !ConformanceChecker.isSeen(type, proto, site, candidate, candidate.declaredAccessibility, diagnostics) {
+            return
+        }
+
+        if ConformanceChecker.requiresSetter(requirement), let setter = candidate.setterAccessibility, !ConformanceChecker.isSeen(type, proto, site, candidate, setter, diagnostics, setter: true) {
+            return
+        }
+
         if !ConformanceChecker.givesSelf(type, proto, site, requirement, requirement.type, candidate, candidate.type, diagnostics, requiredHere) {
             return
         }
@@ -2187,6 +2210,9 @@ public struct ConformanceChecker {
             ConformanceChecker.reportIsolatedWitness(type, proto, requirement, candidate, diagnostics, requiredHere)
         }
     }
+
+    /// Whether a property's requirement is '{ get set }'.
+    static fn requiresSetter(_ requirement: FieldSymbol) -> Bool => requirement.isComputed ? requirement.hasSetter : requirement.isMutable
 
     /// Why a property does not meet a requirement, said of it; none where it
     /// does.
@@ -2204,7 +2230,7 @@ public struct ConformanceChecker {
         }
 
         // A '{ get set }' requirement is not met by a read-only member.
-        let requiresSetter = requirement.isComputed ? requirement.hasSetter : requirement.isMutable
+        let requiresSetter = ConformanceChecker.requiresSetter(requirement)
         let hasSetter = candidate.isComputed ? candidate.hasSetter : candidate.isMutable
         if requiresSetter && !hasSetter {
             return "cannot be written, but '\(proto.name)' requires '\(requirement.name)' to have a setter"

@@ -1828,7 +1828,8 @@ Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     aborted with a code, by priority) and unreliable
                     datagrams (RFC 9221); the handshake is Sable.Net.Tls's,
                     carried in CRYPTO frames; flow control, loss recovery,
-                    NewReno or CUBIC; Retry, stateless reset, Version
+                    NewReno or CUBIC, what the window lets go spread over
+                    the round trip; Retry, stateless reset, Version
                     Negotiation, key update, NEW_TOKEN (QuicTokenCache), a
                     client that moves to another address of its own and a
                     peer that moves followed once its path answers, a

@@ -110,6 +110,31 @@ fn aWindowThatIsNotUsedStaysAsItIs(control: QuicCongestionControl, afterALoss: B
     expect(pair.client.congestionWindow > window)
 }
 
+/// All the window lets go in a round trip of so many milliseconds, and then
+/// its acknowledgment: how many bytes went.
+fn roundTrip(_ pair: inout QuicPair, _ milliseconds: Int) -> Int {
+    var datagrams: U8[][] = []
+    var sent = 0
+    for _ in 0..<milliseconds {
+        while let datagram = pair.client.poll(now: pair.now) {
+            datagrams.append(datagram)
+            sent += datagram.count
+        }
+
+        pair.now = pair.now + Duration.milliseconds(1)
+    }
+
+    for datagram in datagrams {
+        pair.server.receive(datagram, from: clientAddress, now: pair.now)
+    }
+
+    while let datagram = pair.server.poll(now: pair.now) {
+        pair.client.receive(datagram, from: serverAddress, now: pair.now)
+    }
+
+    return sent
+}
+
 @test
 fn aWindowUsedInFullDoublesEachRoundTripBeforeALoss() throws {
     // RFC 9002 §7.3.1: slow start, in which every byte acknowledged grows
@@ -121,24 +146,117 @@ fn aWindowUsedInFullDoublesEachRoundTripBeforeALoss() throws {
     try pair.client.write(id, pattern(1_000_000))
     var sent = 0
     for round in 0..<4 {
-        // All the window lets go, and its acknowledgment.
-        var datagrams: U8[][] = []
-        while let datagram = pair.client.poll(now: pair.now) {
-            datagrams.append(datagram)
-            sent += datagram.count
-        }
-
-        pair.now = pair.now + Duration.milliseconds(50)
-        for datagram in datagrams {
-            pair.server.receive(datagram, from: clientAddress, now: pair.now)
-        }
-
-        while let datagram = pair.server.poll(now: pair.now) {
-            pair.client.receive(datagram, from: serverAddress, now: pair.now)
-        }
-
+        sent += roundTrip(&pair, 50)
         expect(pair.client.congestionWindow > (window << (round + 1)) * 8 / 10, "round \(round): \(pair.client.congestionWindow)")
     }
 
     expect(pair.client.congestionWindow <= window + sent)
+}
+
+// ---- Pacing (RFC 9002 §7.7, #3516) ---------------------------------------------------
+
+/// A client of a round trip of 20 ms whose window is large, idle since.
+fn idleWithALargeWindow() throws -> QuicPair {
+    var pair = QuicPair(QuicTestIdentity())
+    pair.advance(.seconds(1))
+    let id = try require(pair.client.openStream(bidirectional: false))
+    // Each datagram comes 20 ms after it went, its acknowledgment at once.
+    var way: (Instant, U8[])[] = []
+    var (written, read) = (0, 0)
+    for _ in 0..<2000 where pair.client.congestionWindow <= 600_000 || read < written {
+        while !way.isEmpty && !(pair.now < way[0].0) {
+            pair.server.receive(way.remove(at: 0).1, from: clientAddress, now: pair.now)
+        }
+
+        read += try pair.server.read(id, upTo: 2_000_000).count
+        pair.server.handleTimeout(now: pair.now)
+        while let datagram = pair.server.poll(now: pair.now) {
+            pair.client.receive(datagram, from: serverAddress, now: pair.now)
+        }
+
+        if pair.client.congestionWindow <= 600_000 && written - read < 1_000_000 {
+            try pair.client.write(id, pattern(200_000))
+            written += 200_000
+        }
+
+        pair.client.handleTimeout(now: pair.now)
+        while let datagram = pair.client.poll(now: pair.now) {
+            way.append((pair.now + Duration.milliseconds(20), datagram))
+        }
+
+        pair.now = pair.now + Duration.milliseconds(1)
+    }
+
+    pair.now = pair.now + Duration.seconds(10)
+    expect(pair.client.congestionWindow > 600_000, "\(pair.client.congestionWindow)")
+    expect(pair.client.smoothedRtt >= Duration.milliseconds(15), "\(pair.client.smoothedRtt)")
+    pair.advance(.seconds(10))
+    return pair
+}
+
+/// What the client gives to send now: how many datagrams, and their bytes.
+fn burst(_ pair: inout QuicPair) -> (Int, Int) {
+    var (count, bytes) = (0, 0)
+    while let datagram = pair.client.poll(now: pair.now) {
+        count += 1
+        bytes += datagram.count
+    }
+
+    return (count, bytes)
+}
+
+@test
+fn aWindowOpenAfterAnIdleTimeIsSpentOverTheRoundTrip() throws {
+    var pair = try idleWithALargeWindow()
+    let window = pair.client.congestionWindow
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, pattern(500_000))
+    // Twice the window a round trip, before a loss, for two milliseconds.
+    let most = 4 * window / pair.client.smoothedRtt.totalMilliseconds + 1500
+    let start = pair.now
+    var (sent, instants) = (0, 0)
+    while sent < 500_000 {
+        let (_, bytes) = burst(&pair)
+        expect(bytes <= most && bytes > 0, "\(bytes) at once, of \(most)")
+        sent += bytes
+        instants += 1
+        if sent < 500_000 {
+            let next = require(pair.client.nextTimeout)
+            require(pair.now < next)
+            pair.now = next
+            pair.client.handleTimeout(now: next)
+        }
+    }
+
+    expect(instants > 3 && pair.now - start <= Duration.milliseconds(20), "\(instants) in \(pair.now - start)")
+}
+
+/// An ACK is not data: it goes though data waits.
+@test
+fn anAckGoesWhilePacedDataWaits() throws {
+    var pair = try idleWithALargeWindow()
+    let id = try require(pair.client.openStream(bidirectional: true))
+    try pair.client.write(id, pattern(500_000))
+    _ = burst(&pair)
+    let other = try require(pair.server.openStream(bidirectional: false))
+    try pair.server.write(other, pattern(4000))
+    while let datagram = pair.server.poll(now: pair.now) {
+        pair.client.receive(datagram, from: serverAddress, now: pair.now)
+    }
+
+    let (count, bytes) = burst(&pair)
+    expect(count == 1 && bytes < 100, "\(count) datagrams of \(bytes) bytes")
+}
+
+/// A timer of the system's may be many milliseconds late: what was due by
+/// then goes at once, and nothing is slower for it.
+@test
+fn whatWasDueSinceGoesWhereTheTimerIsLate() throws {
+    var pair = try idleWithALargeWindow()
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, pattern(500_000))
+    let (_, first) = burst(&pair)
+    pair.now = pair.now + Duration.milliseconds(15)
+    let (_, second) = burst(&pair)
+    expect(first + second > 500_000, "\(first), then \(second)")
 }

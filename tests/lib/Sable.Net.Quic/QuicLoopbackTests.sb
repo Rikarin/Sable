@@ -567,8 +567,12 @@ fn relayed() async throws -> Relayed {
     serving.connection = QuicConnectionOptions(clock: serverClock)
     var dialing = identity.clientOptions()
     dialing.connection = QuicConnectionOptions(clock: clientClock)
-    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: serving)
+    // With room for a window at once, of which none is to be lost.
+    let own = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    try own.setReceiveBufferSize(4 << 20)
+    let listener = try QuicListener.over(own, options: serving)
     let between = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    try between.setReceiveBufferSize(4 << 20)
     let holds = Atomic(false)
     let held: Channel<(Bool, U8[])> = Channel()
     let found: Oneshot<SocketAddress> = Oneshot()
@@ -795,4 +799,91 @@ fn reloadedTlsOptionsAreForTheConnectionsMadeAfterThem() async throws {
     }
 
     listener.close()
+}
+
+// ---- Pacing (#3516) ----------------------------------------------------------
+
+/// What the relay holds sent on, the client's datagrams 20 ms after they came
+/// on the client's clock, and counted; the server's at once.
+fn slowly(_ pair: Relayed, _ counted: Atomic<Int>) async {
+    // One after another, in their order.
+    let way = Channel<(Instant, U8[])>()
+    let carrying = Task.spawn {
+        while let (due, bytes) = await way.receive() {
+            try? await pair.clientClock.inner.sleep(until: due)
+            _ = try? await pair.between.send(bytes, to: pair.listener.localAddress)
+        }
+    }
+
+    while let (fromServer, bytes) = await pair.held.receive() {
+        if fromServer {
+            _ = try? await pair.between.send(bytes, to: pair.clientAddress)
+        } else {
+            counted.add(bytes.count)
+            way.trySend((pair.clientClock.inner.now() + Duration.milliseconds(20), bytes))
+        }
+    }
+
+    way.close()
+    await carrying.value
+}
+
+// The connection's task waits, by its clock, for what the engine paces: a
+// window that is open after an idle time does not go at one instant, and does
+// go as the time does.
+@test(timeout: .seconds(60))
+fn aConnectionSpendsItsWindowOverTheRoundTrip() async throws {
+    let pair = try await relayed()
+    let read = Atomic(0)
+    let reading = Task.spawn {
+        let stream = try! await pair.server.acceptStream()
+        while let bytes = try? await stream.read(upTo: 65536), !bytes.isEmpty {
+            read.add(bytes.count)
+        }
+    }
+
+    await Task.settle()
+    pair.holds.store(true)
+    let counted = Atomic(0)
+    let carrying = Task.spawn { await slowly(pair, counted) }
+    let stream = try await pair.client.openStream(bidirectional: false)
+    // The window is no larger than all that was sent.
+    let (first, second) = (1_000_000, 800_000)
+    for count in [first, second] {
+        let before = read.load()
+        counted.store(0)
+        let writing = Task.spawn { try! await stream.write(pattern(count)) }
+        await writing.value
+        await Task.settle()
+        if count == second {
+            expect(pair.client.smoothedRtt >= Duration.milliseconds(15), "\(pair.client.smoothedRtt)")
+            let burst = counted.load()
+            expect(burst > 0 && burst < 280_000, "\(burst) bytes at one instant")
+        }
+
+        for _ in 0..<20_000 where read.load() < before + count {
+            await pair.clientClock.inner.advance(by: .milliseconds(1))
+            await pair.serverClock.inner.advance(by: .milliseconds(1))
+        }
+
+        require(read.load() == before + count, "\(read.load() - before) of \(count) bytes came")
+        // Idle, but not for too long.
+        await pair.clientClock.inner.advance(by: .seconds(5))
+        await pair.serverClock.inner.advance(by: .seconds(5))
+    }
+
+    stream.finishWriting()
+    pair.held.close()
+    pair.listener.close()
+    pair.between.close()
+    let closing = Task.spawn { await pair.client.close(errorCode: 0) }
+    await closing.value
+    while !(await isFree(pair.clientAddress.port)) {
+        await pair.clientClock.inner.advance(by: .seconds(31))
+    }
+
+    await reading.value
+    while !carrying.isFinished {
+        await pair.clientClock.inner.advance(by: .milliseconds(20))
+    }
 }

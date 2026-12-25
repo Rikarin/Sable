@@ -1,0 +1,52 @@
+module InputFileTests
+
+// What a generator reads of a file its package lists: the text, and the
+// bytes, which a file that is not UTF-8 has beside its text.
+
+import Sable.Generators
+import Sable.Process
+import Sable.Testing
+
+@test(arguments: [
+    ("", []),
+    ("é\r\n", [0xC3, 0xA9, 0x0D, 0x0A]),
+    ("a\u{0}", [0x61, 0x00]),
+])
+fn theBytesOfATextAreItsUtf8(_ text: String, _ bytes: U8[]) {
+    expect(InputFile { path: "ui/name.txt", text: text }.bytes == bytes)
+}
+
+// Only a request gives a file bytes of its own, and it is read from standard
+// input: the test is run again with one, as the compiler writes it, there.
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
+fn aFileThatIsNotUtf8HasTheBytesItHolds() async throws {
+    if Runtime.environment("SABLE_TEST_INPUTS") == "1" {
+        for input in readGeneratorRequest()!.pkg.inputs {
+            Runtime.writeError(text: "\(input.path): \(input.text.utf8.count) of text, \(input.bytes)\n")
+        }
+
+        return
+    }
+
+    let child = try Command(Runtime.executablePath())
+        .arguments(["--run-test", "InputFileTests.aFileThatIsNotUtf8HasTheBytesItHolds"])
+        .environment("SABLE_TEST_INPUTS", "1")
+        .stdin(.Piped)
+        .stdout(.Null)
+        .stderr(.Piped)
+        .spawn()
+    let requests = [
+        ["R", "bytes", "0", "p", "app"],
+        ["N", "ui/x.bin", "\u{FFFD}A", "ff41"],
+        ["N", "ui/y.txt", "é"],
+        ["Z"],
+    ]
+    for fields in requests {
+        try await child.stdin!.write(fields.joined(separator: "\u{1f}") + "\n")
+    }
+
+    child.stdin!.close()
+    let said = try await child.stderr!.readText()
+    expect((try await child.wait()).success)
+    expect(said == "ui/x.bin: 4 of text, [255, 65]\nui/y.txt: 2 of text, [195, 169]\n")
+}

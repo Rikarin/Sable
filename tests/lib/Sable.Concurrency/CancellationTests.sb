@@ -597,3 +597,62 @@ fn aTasksEndReachesEveryWhenAny() async {
     gate.trySend(8)
     assertEqual(await whenAll(waiting), [8, 8, 8, 8, 8])
 }
+
+struct Left: Error { }
+
+/// How many a loop over a task that does not finish is given until its own
+/// is cancelled.
+fn givenBeforeCancelled(_ long: Task<Int>) async -> Int {
+    let waiting = Task.detached {
+        var given = 0
+        for await _ in whenEach([long, long]) {
+            given += 1
+        }
+
+        return given
+    }
+
+    await Task.settle()
+    waiting.cancel()
+    return await waiting.value
+}
+
+/// `whenEach` leaves nothing on the tasks not finished as its loop is left
+/// (#4121): by `break`, by an error and by its task's cancellation.
+@test(timeout: .seconds(60))
+fn whenEachLeavesNothingOnTheTasksStillRunning() async {
+    let gate = Channel<Int>()
+    let long = Task.spawn { await gate.receive() ?? 0 }
+    await Task.settle()
+    let before = TaskStatistics.current().alive
+    // In a task of its own, whose children go with it.
+    await Task.detached {
+        for i in 0..<100 {
+            for await done in whenEach([long, Task.spawn { i }]) {
+                precondition(done.index == 1 && done.value == i, "the long one finished")
+                break
+            }
+        }
+
+        for _ in 0..<100 {
+            do {
+                for await _ in whenEach([long, Task.spawn { 0 }]) {
+                    throw Left()
+                }
+            } catch { }
+        }
+    }.value
+
+    await Task.settle()
+    assertEqual(TaskStatistics.current().alive, before)
+    assertEqual(await givenBeforeCancelled(long), 0)
+    await Task.settle()
+    assertEqual(TaskStatistics.current().alive, before)
+    gate.trySend(5)
+    var values: Int[] = []
+    for await done in whenEach([long, long]) {
+        values.append(done.value)
+    }
+
+    assertEqual(values, [5, 5])
+}

@@ -235,28 +235,57 @@ public fn whenAny<T: Sendable>(_ tasks: Task<T>[]) async -> Finished<T> {
 /// }
 /// assert(order == [2, 1])
 /// ```
-public fn whenEach<T: Sendable>(_ tasks: Task<T>[]) -> Channel<Finished<T>> {
-    let finished = Channel<Finished<T>>()
-    let remaining = Atomic(tasks.count)
-    if tasks.isEmpty {
-        _ = Task.detached { finished.close() }
-        return finished
-    }
+///
+/// The tasks are not the loop's children: left early, by `break`, an error
+/// or its task's cancellation, it leaves them running, with nothing of its
+/// own left on them.
+public fn whenEach<T: Sendable>(_ tasks: Task<T>[]) -> FinishedTasks<T> {
+    return FinishedTasks<T> { tasks: tasks }
+}
 
-    var i = 0
-    for task in tasks {
-        let index = i
-        _ = Task.detached {
-            let value = await task.value
-            await finished.send(Finished<T> { index: index, value: value })
-            let before = remaining.update { $0 - 1 }
-            if before == 1 {
-                finished.close()
-            }
+/// What 'whenEach(_:)' makes: the tasks given, as they finish.
+public struct FinishedTasks<T: Sendable>: AsyncSequence {
+    let tasks: Task<T>[]
+
+    /// An iterator of all of them, whenever they finish: a wait for each is
+    /// started, and those not over are ended with the iterator.
+    public fn makeAsyncIterator() -> FinishedTasksIterator<T> {
+        let finished = Channel<Finished<T>>()
+        let remaining = Atomic(tasks.count)
+        var waits: Task<Void>[] = []
+        var i = 0
+        for task in tasks {
+            let index = i
+            waits.append(Task.detached {
+                if await task.waitUntilFinished() {
+                    finished.trySend(Finished<T> { index: index, value: await task.value })
+                    if remaining.update({ $0 - 1 }) == 1 {
+                        finished.close()
+                    }
+                }
+            })
+
+            i += 1
         }
 
-        i += 1
-    }
+        if tasks.isEmpty {
+            finished.close()
+        }
 
-    return finished
+        return FinishedTasksIterator<T> { finished: finished.makeAsyncIterator(), waits: TaskCanceller(waits) }
+    }
+}
+
+/// Gives the tasks of a 'whenEach(_:)' as they finish.
+public struct FinishedTasksIterator<T: Sendable>: AsyncIterator {
+    public alias Element = Finished<T>
+
+    var finished: ChannelIterator<Finished<T>, Never>
+    let waits: TaskCanceller
+
+    /// The next task to finish; none once each has been given, or if the
+    /// running task is cancelled while it waits.
+    public mutating fn next() async -> Finished<T>? {
+        return await finished.next()
+    }
 }

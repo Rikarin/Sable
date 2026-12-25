@@ -589,11 +589,12 @@ fn relayed() async throws -> Relayed {
 // A machine that was slow for a moment, or slept, finds the idle time up
 // before it has read what had come meanwhile: the peer is there, and the
 // connection goes on, also where a call of its own has woken it meanwhile
-// (#5937): its last read was left out for that. The datagram is sent as the
+// (#5937): its last read was left out for that; and what came where the
+// client was, as it moves to another socket (#5998). The datagram is sent as the
 // connection's task has woken for the idle time: another may still read it
 // first, seldom, so it is done a few times over.
-@test(arguments: [true, false], [false, true], timeout: .seconds(10))
-fn anEndReadsWhatWaitsBeforeItGivesUpAsIdle(_ isClient: Bool, isWoken: Bool) async throws {
+@test(arguments: [true, false], ["", "woken", "moving"], timeout: .seconds(10))
+fn anEndReadsWhatWaitsBeforeItGivesUpAsIdle(_ isClient: Bool, _ how: String) async throws {
     try skip(if: Platform.processorCount < 2, "one processor runs one task at a time")
     for _ in 0..<5 {
         let pair = try await relayed()
@@ -609,6 +610,18 @@ fn anEndReadsWhatWaitsBeforeItGivesUpAsIdle(_ isClient: Bool, isWoken: Bool) asy
         }
 
         let clock = isClient ? pair.clientClock : pair.serverClock
+        var moving: Task<Bool>? = none
+        var own: QuicStream? = none
+        if isClient && how == "moving" {
+            // What is on the way is what the time counts from, not the move.
+            own = try await idle.openStream(bidirectional: false)
+            try await own!.write([1])
+            await clock.inner.advance(by: .seconds(29))
+            moving = Task.spawn { (try? await idle.migrate()) == true }
+            await Task.settle()
+            require(idle.localAddress.port != pair.clientAddress.port, "it does not move")
+        }
+
         let to = isClient ? pair.clientAddress : pair.listener.localAddress
         clock.step.store(1)
         let datagram = waiting
@@ -623,7 +636,7 @@ fn anEndReadsWhatWaitsBeforeItGivesUpAsIdle(_ isClient: Bool, isWoken: Bool) asy
                 _ = try? await pair.between.send([1], to: marker.address)
             }
 
-            if isWoken {
+            if how == "woken" {
                 idle.beginUse()
                 idle.endUse()
             }
@@ -641,6 +654,9 @@ fn anEndReadsWhatWaitsBeforeItGivesUpAsIdle(_ isClient: Bool, isWoken: Bool) asy
         await Task.settle()
         require(idle.error == none, "\(idle.error:?)")
         writing.cancel()
+        moving?.cancel()
+        _ = await moving?.value
+        own = none
         pair.listener.close()
         // Closed with nothing between: the client waits for no answer.
         pair.between.close()

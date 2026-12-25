@@ -80,6 +80,10 @@ struct QuicShared {
     /// has, the connection holds a place among its handshakes.
     var isAnnounced: Bool = false
 
+    /// The socket `migrate` moves the connection from, while it does: what
+    /// the peer sent before it heard of the move comes there.
+    var movingFrom: UdpSocket? = none
+
     /// The ids a listener routes the connection's datagrams by.
     var routed: U8[][] = []
 
@@ -529,7 +533,11 @@ public final class QuicConnection {
         }
 
         defer {
-            shared.withLock { $0.engine.isMigrating = false }
+            shared.withLock { state in
+                state.engine.isMigrating = false
+                state.movingFrom = none
+            }
+
             kick()
         }
 
@@ -543,6 +551,7 @@ public final class QuicConnection {
 
         let moved = fresh!
         _ = try? moved.setDontFragment(true)
+        shared.withLock { $0.movingFrom = old }
         use(moved)
         let started = shared.withLock { state in state.engine.migrate(now: now) }
         if !started {
@@ -819,8 +828,8 @@ public final class QuicConnection {
         return deliver(QuicConnection.handed(bytes), count: got.count, from: got.source, ecn: got.ecn, segmentSize: got.segmentSize)
     }
 
-    /// What waits unread in the socket handed to the inbox, as the idle time
-    /// is up: on a machine slow for a moment, or that slept, the timer's
+    /// What waits unread in the socket, and in the one the connection moves
+    /// from, handed to the inbox, as the idle time is up: on a machine slow for a moment, or that slept, the timer's
     /// task may run before the one that reads the socket, and the peer is
     /// not gone if something of its has come.
     fn receiveWaiting() async {
@@ -839,10 +848,16 @@ public final class QuicConnection {
             return
         }
 
-        var left = most
-        while left > 0, let got = socket.receiveAtOnce(into: &buffer) {
-            _ = handOver(buffer[0..<got.count], got)
-            left -= 1
+        var from: UdpSocket? = socket
+        while let current = from {
+            var left = most
+            while left > 0, let got = current.receiveAtOnce(into: &buffer) {
+                _ = handOver(buffer[0..<got.count], got)
+                left -= 1
+            }
+
+            let old = shared.withLock { $0.movingFrom }
+            from = current === old ? none : old
         }
 
         reading.unlock()

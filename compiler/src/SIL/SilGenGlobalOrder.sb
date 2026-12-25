@@ -13,7 +13,8 @@ import Sable.Text
 
 /// A global an initial value reads: through which functions, the first way
 /// found, and whether only a call that may go elsewhere reads it, or a
-/// closure made that the initial value is not seen to call.
+/// closure made, or a function named, that the initial value is not seen to
+/// call.
 struct GlobalNeed {
     let global: FieldSymbol
     let through: FunctionSymbol[]
@@ -28,12 +29,13 @@ struct GlobalNeed {
     }
 }
 
-/// The globals some code names, and the functions it calls or names, in the
-/// order written; the members a call of a requirement, or of a method
+/// The globals some code names, and the functions it calls, in the order
+/// written; the members a call of a requirement, or of a method
 /// subclasses override, may run in its place; the closure literals it runs,
 /// called where they are held by a global 'let', or given to a parameter not
 /// '@escaping'; those it makes but is not seen to call, whose bodies run
-/// only if what they are handed to calls them, maybe later; and whether it
+/// only if what they are handed to calls them, maybe later; the functions it
+/// names but is not seen to call, which are the same; and whether it
 /// calls a function value that is not known, which may be one of those.
 struct GlobalReferences {
     var globals: FieldSymbol[] = []
@@ -41,6 +43,7 @@ struct GlobalReferences {
     var maybe: FunctionSymbol[] = []
     var called: BoundClosure[] = []
     var closures: BoundClosure[] = []
+    var named: FunctionSymbol[] = []
     var callsUnknown: Bool = false
 
     /// The functions it makes a value of, which something may call.
@@ -58,7 +61,7 @@ struct GlobalReferences {
 /// says.
 union CalledValue {
     Literal(BoundClosure)
-    Function(FunctionSymbol)
+    Function(BoundFunctionReference)
     Given
     Unknown
 }
@@ -379,23 +382,30 @@ extension SilGen {
         var seenClosures = Set<BoundNode>()
         var maybe: (function: FunctionSymbol, through: FunctionSymbol[])[] = []
         var later: (closure: BoundClosure, through: FunctionSymbol[])[] = []
+        var laterNamed: (function: FunctionSymbol, through: FunctionSymbol[])[] = []
         let direct: FunctionSymbol[] = []
         pending.append((references: referencesOf([initial]), through: direct))
         var certain = true
         var inClosure = false
-        while head < pending.count || !maybe.isEmpty || !later.isEmpty {
-            // What may be called, once all that is has been followed; and the
-            // closures only made, once all that may be has.
-            for entry in maybe {
+        let follow = { (entries: (function: FunctionSymbol, through: FunctionSymbol[])[]) in
+            for entry in entries {
                 if seenFunctions.insert(entry.function) {
                     var through = entry.through
                     through.append(entry.function)
-                    pending.append((references: referencesOf(entry.function), through: through))
+                    pending.append((references: self.referencesOf(entry.function), through: through))
                 }
             }
+        }
 
+        while head < pending.count || !maybe.isEmpty || !later.isEmpty || !laterNamed.isEmpty {
+            // What may be called, once all that is has been followed; and the
+            // closures only made and the functions only named, once all that
+            // may be has.
+            follow(maybe)
             if pending.count == head {
-                inClosure = inClosure || !later.isEmpty
+                inClosure = inClosure || !later.isEmpty || !laterNamed.isEmpty
+                follow(laterNamed)
+                laterNamed = []
                 for entry in later {
                     if seenClosures.insert(entry.closure) {
                         pending.append((references: referencesOf([entry.closure.body]), through: entry.through))
@@ -425,6 +435,10 @@ extension SilGen {
 
                 for closure in next.references.closures {
                     later.append((closure: closure, through: next.through))
+                }
+
+                for named in next.references.named {
+                    laterNamed.append((function: named, through: next.through))
                 }
 
                 for global in next.references.globals {
@@ -771,7 +785,7 @@ extension SilGen {
         }
 
         if let reference = expression as? BoundFunctionReference {
-            return .Function(reference.function)
+            return .Function(reference)
         }
 
         if let access = expression as? BoundParameterAccess, access.parameter.type is FunctionTypeSymbol, !access.parameter.isEscaping {
@@ -893,8 +907,13 @@ extension SilGen {
                     writes(place: call.arguments[i], &found)
                 }
             } else if let reference = node as? BoundFunctionReference {
+                // Named, as a closure that calls it is made: what calls it is
+                // seen where it is called, or given to be (#2129).
                 found.values.append(reference.function)
-                calls(reference.function, reference.substitution, reference.receiver, [], reference.function.returnType, &found)
+                var called = GlobalReferences()
+                runs(.Function(reference), &called)
+                found.named.append(contentsOf: called.functions)
+                found.named.append(contentsOf: called.maybe)
             } else if let binary = node as? BoundBinaryOperator {
                 if let method = binary.method {
                     calls(method, binary.owners, none, [binary.left, binary.right], binary.type, &found)
@@ -941,10 +960,10 @@ extension SilGen {
     /// Adds what a call of a function value runs.
     fn runs(_ value: CalledValue, _ found: inout GlobalReferences) {
         match value {
-            case .Literal(let closure)   => { found.called.append(closure) }
-            case .Function(let function) => { found.functions.append(function) }
-            case .Given                  => { }
-            case .Unknown                => { found.callsUnknown = true }
+            case .Literal(let closure) => { found.called.append(closure) }
+            case .Function(let named)  => { calls(named.function, named.substitution, named.receiver, [], named.function.returnType, &found) }
+            case .Given                => { }
+            case .Unknown              => { found.callsUnknown = true }
         }
     }
 

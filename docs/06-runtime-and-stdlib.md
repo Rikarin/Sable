@@ -6337,7 +6337,9 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   critical, as OpenSSL asks too, and that the ESS signing certificate
   attribute, of RFC 2634 or RFC 5816, name it; trusting the certificate is
   the caller's, by `CertificateVerifier` at the token's time. `issue` makes
-  tokens as an authority, with an ESS attribute of SHA-256. Nothing is sent
+  tokens as an authority, with an ESS attribute of SHA-256, and none for a
+  request with an extension the caller does not say it understood; `verify`
+  refuses a token with a critical extension. Nothing is sent
   over HTTP here: that is Sable.Net's, which this module does not import.
 - **Interop** is tested both ways: tools/conformance/pkcs12/make.py has
   OpenSSL make the files of tests/lib, which the library reads, and the

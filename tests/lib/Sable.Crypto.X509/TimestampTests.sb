@@ -302,3 +302,52 @@ fn anAccuracyOutOfItsBoundsIsRefused() {
         expect(reason.contains("an accuracy of "), reason)
     }
 }
+
+// An authority answers no request it does not wholly understand, and a token
+// with a critical extension that is not known is not verified (#3543).
+@test(arguments: [true, false])
+fn extensionsAreReadAndNotPassedOver(_ isCritical: Bool) throws {
+    let asked = CertificateExtension(ObjectIdentifier([1, 2, 3, 4]), isCritical: isCritical, value: [0x05, 0x00])
+    let request = try TimestampRequest(hashing: content, extensions: [asked])
+    let read = try TimestampRequest.parse(der: request.der)
+    expect(read == request && read.extensions == [asked] && read.der == request.der)
+    expect(try read != TimestampRequest(digest: request.digest, hash: .Sha256, nonce: request.nonce))
+    let policy = ObjectIdentifier([1, 2, 3, 4, 1])
+    for understood in [ObjectIdentifier[](), [ObjectIdentifier([1, 2, 3])]] {
+        expectThrows(CertificateError.Unsupported(reason: "a timestamp request with an extension that is not understood: 1.2.3.4")) {
+            _ = try TimestampToken.issue(for: read, key: authorityKey, certificate: authority, serialNumber: [1], policy: policy, understood: understood)
+        }
+    }
+
+    let plain = try TimestampToken.issue(for: read, key: authorityKey, certificate: authority, serialNumber: [1], policy: policy, understood: [asked.identifier])
+    expect(try plain.extensions.isEmpty && plain.verify(request) == authority)
+    let said = CertificateExtension(ObjectIdentifier([1, 2, 3, 5]), isCritical: isCritical, value: [1])
+    let issued = try TimestampToken.issue(for: read, key: authorityKey, certificate: authority, serialNumber: [1], policy: policy, understood: [asked.identifier], extensions: [said])
+    let token = try TimestampToken.parse(response: issued.response)
+    expect(token.extensions == [said])
+    if isCritical {
+        let refusal = CertificateError.Unsupported(reason: "a timestamp with a critical extension the library does not know: 1.2.3.5")
+        expectThrows(refusal) { _ = try token.verify(request) }
+        expectThrows(refusal) { _ = try token.verify(message: content) }
+    } else {
+        expect(try token.verify(request) == authority)
+        expect(try token.verify(message: content) == authority)
+    }
+
+    expectThrows(CertificateError.Invalid(reason: "the extension 1.2.3.4 twice")) { _ = try TimestampRequest(hashing: content, extensions: [asked, said, asked]) }
+}
+
+// OpenSSL's request with an extension put at its end: [0] IMPLICIT
+// Extensions (RFC 3161 §2.4.1).
+@test
+fn aRequestsExtensionIsWrittenAsItWasRead() throws {
+    var der = bytes("request.tsq")
+    let added: U8[] = [0xA0, 0x0D, 0x30, 0x0B, 0x06, 0x03, 0x2A, 0x03, 0x04, 0x01, 0x01, 0xFF, 0x04, 0x01, 0x00]
+    require(der[0] == 0x30 && Int(der[1]) == der.count - 2 && Int(der[1]) + added.count < 0x80)
+    der[1] += U8(added.count)
+    der.append(contentsOf: added)
+    let request = try TimestampRequest.parse(der: der)
+    expect(request.der == der)
+    expect(try request != TimestampRequest.parse(der: bytes("request.tsq")))
+    expectThrows { _ = try TimestampToken.issue(for: request, key: authorityKey, certificate: authority, serialNumber: [1], policy: ObjectIdentifier([1, 2])) }
+}

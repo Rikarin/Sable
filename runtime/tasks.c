@@ -4084,6 +4084,7 @@ void sable_waitlist_grant(void *pointer) {
     SableTask *task = list->head;
     if (task != NULL) {
         waitlist_remove(list, task);
+        __atomic_store_n(&task->parked_in, NULL, __ATOMIC_RELAXED);
     } else {
         list->grants++;
     }

@@ -30,9 +30,11 @@ import Sable.Text
 /// ```
 public struct CsvReader {
     // The bytes there are, read or not; and, of a streaming reader, the
-    // array they are in, which they are a view of.
+    // array they are in, which they are a view of: its first 'filled'. What
+    // is after them is room for more, kept as it is from read to read.
     var bytes: U8[:]
     var buffer: U8[] = []
+    var filled: Int = 0
     let dialect: CsvDialect
 
     // The dialect's bytes, -1 for none.
@@ -132,8 +134,29 @@ public struct CsvReader {
     /// read is let go.
     public mutating fn append(_ chunk: U8[:]) {
         letGo()
-        buffer.append(contentsOf: chunk)
-        bytes = buffer
+        let fits = chunk.count.min(buffer.count - filled)
+        buffer[filled..<filled + fits].copy(from: chunk[..<fits])
+        buffer.append(contentsOf: chunk[fits...])
+        filled += chunk.count
+        bytes = buffer[..<filled]
+    }
+
+    // Room for so many bytes more after those there are.
+    mutating fn makeRoom(_ count: Int) {
+        let missing = filled + count - buffer.count
+        if missing > 0 {
+            buffer.append(repeating: 0, count: missing)
+        }
+    }
+
+    // The first so many bytes gone, the rest moved to the buffer's start.
+    // The view of them must have been let go of.
+    mutating fn drop(_ count: Int) {
+        for i in count..<filled {
+            buffer[i - count] = buffer[i]
+        }
+
+        filled -= count
     }
 
     // What was read let go and the rest moved to the buffer's start, with
@@ -146,12 +169,10 @@ public struct CsvReader {
 
         // The view let go, so that the array is this reader's own to change.
         bytes = []
-        if at == buffer.count {
-            buffer.removeAll(keepingCapacity: true)
+        if at == filled {
+            filled = 0
         } else if at > 0 {
-            var rest: U8[] = []
-            rest.append(contentsOf: buffer[at..<buffer.count])
-            buffer = rest
+            drop(at)
             held.move(by: at)
         }
 
@@ -351,11 +372,12 @@ public struct CsvReader {
 
         isBegun = true
         if let found = TextEncoding.detect(byteOrderMark: bytes), found.encoding == .Utf8 {
-            if buffer.isEmpty {
+            if filled == 0 {
                 bytes = bytes[found.length...]
             } else {
-                buffer = buffer[found.length...].toArray()
-                bytes = buffer
+                bytes = []
+                drop(found.length)
+                bytes = buffer[..<filled]
             }
         }
 

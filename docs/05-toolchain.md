@@ -1210,7 +1210,9 @@ let manifest = Package {
 - `targets:` are the library and the executables. With none, `src/lib.sb` is
   the library's root, `src/main.sb` an executable with the package's name,
   and each `src/bin/<name>.sb` and `src/bin/<name>/main.sb` one called
-  `<name>`.
+  `<name>`. An executable's name is one file's name on every system: no
+  `/`, `\` or `:`, not `..`, no dot or space at its end, and no device's name
+  (#3082).
 - An executable's program is its entry file and every other `.sb` file of
   the entry's folder and below (#1423): `.executable("app", path:
   "cli/main.sb")` is `cli/**/*.sb`, and `src/bin/app/main.sb` is

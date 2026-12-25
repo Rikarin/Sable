@@ -232,6 +232,10 @@ struct SableGroup {
     SableTask *waiter;               // under the lock
     SableTask *done_head, *done_tail; // changed under the lock
     int64_t running;
+    // The task's whose group it is, which alone adds to it and waits: the
+    // priority it has raised its children to as it waited, and the least one
+    // of them may have.
+    int64_t raised, least;
 };
 
 // In the place of a list of waiters, and of a group: the task has finished.
@@ -3585,6 +3589,16 @@ bool sable_task_sleep(int64_t nanoseconds) {
         return sable_task_yield();
     }
 
+    // One that has been raised, and waits for a child given so long
+    // (Task.limited), which it made last and with the priority it was given:
+    // the child is raised as well.
+    int64_t priority = __atomic_load_n(&current_task->priority, __ATOMIC_RELAXED);
+    if (__builtin_expect(priority > current_task->base_priority && __atomic_load_n(&current_task->timed, __ATOMIC_RELAXED), 0)) {
+        spin_lock(&hot.tree_lock);
+        escalate(__atomic_load_n(&current_task->children, __ATOMIC_ACQUIRE), priority);
+        spin_unlock(&hot.tree_lock);
+    }
+
     // A sleep past the clock's end is one that only a cancellation ends.
     if (__builtin_add_overflow(sable_time_monotonic(), nanoseconds, &current_task->deadline)) {
         current_task->deadline = INT64_MAX;
@@ -3963,6 +3977,8 @@ void *sable_group_new(void) {
         sable_trap("out of memory");
     }
 
+    group->raised = INT64_MIN;
+    group->least = INT64_MAX;
     return group;
 }
 
@@ -3980,7 +3996,34 @@ void sable_group_add(void *group_handle, void *task_handle) {
         group_done(group, task);
         __atomic_fetch_sub(&group->running, 1, __ATOMIC_RELEASE);
         spin_unlock(&group->lock);
+        return;
     }
+
+    // One added to a group that has been waited for is raised as those then
+    // were, so that a wait has all of them to look at only where the task
+    // has a higher priority than at the one before. The handle keeps it.
+    int64_t priority = __atomic_load_n(&task->priority, __ATOMIC_RELAXED);
+    if (__builtin_expect(priority < group->raised, 0)) {
+        spin_lock(&hot.tree_lock);
+        escalate(task, group->raised);
+        spin_unlock(&hot.tree_lock);
+    } else if (priority < group->least) {
+        group->least = priority;
+    }
+}
+
+// The running task is to wait for the group's children, some of a lower
+// priority than its own: they are raised to it, as a task awaited is.
+static SABLE_SLOW void group_raise(SableGroup *group, int64_t priority) {
+    spin_lock(&hot.tree_lock);
+    for (SableTask *child = __atomic_load_n(&current_task->children, __ATOMIC_ACQUIRE); child != NULL; child = child->next_sibling) {
+        if (__atomic_load_n(&child->group, __ATOMIC_ACQUIRE) == group) {
+            escalate(child, priority);
+        }
+    }
+
+    spin_unlock(&hot.tree_lock);
+    group->raised = group->least = priority;
 }
 
 // 'await group.next()': whether the running task must wait for a child to
@@ -3989,6 +4032,12 @@ bool sable_group_wait(void *group_handle) {
     SableGroup *group = group_handle;
     if (group_ready(group)) {
         return false;
+    }
+
+    // Raised as it waits already, its children are too (escalate).
+    int64_t priority = __atomic_load_n(&current_task->priority, __ATOMIC_RELAXED);
+    if (__builtin_expect(group->least < priority, 0)) {
+        group_raise(group, priority);
     }
 
     current_task->pending = PENDING_GROUP;

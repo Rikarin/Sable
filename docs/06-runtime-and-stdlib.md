@@ -7101,8 +7101,10 @@ never reads what it was moved from (#3131):
   lower band in turn. `Task.yield()` lets every task queued of its priority or
   a higher run first.
   A task waiting for a lower-priority one escalates it, what it waits for
-  and its children, so it does not invert; one waiting for an actor
-  escalates the task holding it.
+  and its children, so it does not invert; one waiting for its group's next
+  child, or for the group to end, escalates the group's children, and those
+  it adds to the group afterwards; one waiting for an actor escalates the
+  task holding it.
 
 - **A library's own executor** (runtime/executors.c, Sable.Core's
   `LocalExecutor`) runs the tasks started on it where and when the code that

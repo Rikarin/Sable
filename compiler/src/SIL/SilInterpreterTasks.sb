@@ -147,6 +147,11 @@ final class InterpretedGroup {
     var running: Int = 0
     var waiter: InterpretedTask? = none
 
+    /// The priority its children were raised to as a task waited for them,
+    /// and the least that one of them may have.
+    var raised: Int = .min
+    var least: Int = .max
+
     init() { }
 }
 
@@ -932,6 +937,12 @@ extension SilInterpreter {
                     return false
                 }
 
+                // The child it gives so long was made with the priority this
+                // one was given: raised since, it raises that too.
+                if sleeping.timed && sleeping.escalated > sleeping.priority {
+                    escalate(sleeping.children.last, sleeping.escalated)
+                }
+
                 let now = SilInterpreter.monotonic()
                 sleeping.deadline = nanoseconds > Int.max - now ? .max : now + nanoseconds
                 sleeping.sleeping = true
@@ -1057,8 +1068,15 @@ extension SilInterpreter {
 
             case "task_group_add" => {
                 let group = groups[SilInterpreter.integer(operands[0])]!
-                tasks[SilInterpreter.integer(operands[1])]!.group = group
+                let child = tasks[SilInterpreter.integer(operands[1])]!
+                child.group = group
                 group.running += 1
+                if child.escalated < group.raised {
+                    escalate(child, group.raised)
+                } else {
+                    group.least = SilInterpreter.least(group.least, child.escalated)
+                }
+
                 return none
             }
 
@@ -1068,6 +1086,20 @@ extension SilInterpreter {
                 let group = groups[SilInterpreter.integer(operands[0])]!
                 if !group.done.isEmpty || group.running == 0 {
                     return false
+                }
+
+                // The children are raised to the priority of the task that
+                // waits for them, as a task awaited is.
+                let priority = current.escalated
+                if group.least < priority {
+                    for child in current.children {
+                        if let its = child.group, its === group {
+                            escalate(child, priority)
+                        }
+                    }
+
+                    group.raised = priority
+                    group.least = priority
                 }
 
                 group.waiter = current

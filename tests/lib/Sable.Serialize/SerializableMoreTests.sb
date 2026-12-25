@@ -1,0 +1,298 @@
+module SerializableMoreTests
+
+// The library's collections beside the arrays, Set and Dictionary; keys that
+// are no Strings; wide and small numbers; ranges; Sable.Time's other types.
+// Each through JSON and the binary formats, and through the text ones.
+
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Net
+import Sable.Serialize
+import Sable.Serialize.Cbor
+import Sable.Serialize.Json
+import Sable.Serialize.MessagePack
+import Sable.Serialize.Toml
+import Sable.Serialize.Xml
+import Sable.Serialize.Yaml
+import Sable.Testing
+import Sable.Time
+
+@derive(Serializable)
+struct Held<T: Serializable> {
+    var value: T
+}
+
+// The value's JSON, the same after a trip through each format, in a struct.
+fn everywhere<T: Serializable>(_ value: T) throws -> String {
+    let json = try Json.encode(value)
+    let held = Held(value: value)
+    assertEqual(try Json.encode(try Json.decode(T.self, from: json)), json)
+    assertEqual(try Json.encode(try Cbor.decode(Held<T>.self, from: try Cbor.encode(held)).value), json, "CBOR")
+    assertEqual(try Json.encode(try MessagePack.decode(Held<T>.self, from: try MessagePack.encode(held)).value), json, "MessagePack")
+    assertEqual(try Json.encode(try Toml.decode(Held<T>.self, from: try Toml.encode(held)).value), json, "TOML")
+    assertEqual(try Json.encode(try Yaml.decode(Held<T>.self, from: try Yaml.encode(held)).value), json, "YAML")
+    assertEqual(try Json.encode(try Xml.decode(Held<T>.self, from: try Xml.encode(held)).value), json, "XML")
+    return json
+}
+
+fn schema<T: Serializable>(_ type: T.Type) -> String {
+    return JsonSchema.of(T.self).schema.text().replacing("\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",", with: "")
+}
+
+@test
+fn theOtherCollectionsAreSequences() throws {
+    assertEqual(try everywhere(Deque([3, 1, 3])), "[3,1,3]")
+    assertEqual(try everywhere(OrderedSet(["b", "a"])), "[\"b\",\"a\"]")
+    assertEqual(try everywhere(SortedSet([3, 1, 2])), "[1,2,3]")
+    var small = SmallVec<Int, 2>()
+    for i in 0..<5 {
+        small.append(i)
+        assertEqual(try everywhere(small).utf8Count, 2 * i + 3)
+    }
+
+    assertEqual(try Json.encode(try Json.decode(OrderedSet<Int>.self, from: "[2,1,2]")), "[2,1]")
+    assertEqual(schema(SortedSet<Int>.self), "{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"uniqueItems\":true}")
+    assertEqual(schema(Deque<Bool>.self), "{\"type\":\"array\",\"items\":{\"type\":\"boolean\"}}")
+    assertEqual(schema(SmallVec<Bool, 4>.self), schema(Deque<Bool>.self))
+}
+
+@derive(Serializable, Hashable, Comparable)
+enum Color: SerializableKey {
+    Red
+
+    @serialize(rename: "deep blue")
+    Blue
+}
+
+@test
+fn aKeyIsItsText() throws {
+    assertEqual(try everywhere([7: "a"]), "{\"7\":\"a\"}")
+    assertEqual(try everywhere([-7 as I8: 1]), "{\"-7\":1}")
+    assertEqual(try everywhere([U64.max: 1]), "{\"18446744073709551615\":1}")
+    assertEqual(try everywhere([I128.min: 1]), "{\"-170141183460469231731687303715884105728\":1}")
+    assertEqual(try everywhere([Color.Blue: 1]), "{\"deep blue\":1}")
+    assertEqual(try everywhere([true: 1]), "{\"true\":1}")
+    assertEqual(try everywhere(['é': 1]), "{\"é\":1}")
+    let id = "01890a5d-ac96-774b-bcce-b302099a8057"
+    assertEqual(try everywhere([try UUID.parse(id): 1]), "{\"\(id)\":1}")
+    assertEqual(try everywhere([Date.of(year: 2026, month: 11, day: 17)!: 1]), "{\"2026-11-17\":1}")
+    assertEqual(try everywhere([Weekday.Friday: Month.May]), "{\"Friday\":\"May\"}")
+    assertEqual(try everywhere([try IpAddress.parse("127.0.0.1"): 1]), "{\"127.0.0.1\":1}")
+    assertEqual(schema([Int: Bool].self), schema([String: Bool].self))
+}
+
+@test
+fn theOtherDictionariesAreMaps() throws {
+    let ordered = OrderedDictionary([(2, "b"), (1, "a")])
+    assertEqual(try everywhere(ordered), "{\"2\":\"b\",\"1\":\"a\"}")
+    assertEqual(try everywhere(SortedDictionary([("b", 1), ("a", 2)])), "{\"a\":2,\"b\":1}")
+    assertEqual(try everywhere(SortedDictionary([(10, 1), (9, 2)])), "{\"9\":2,\"10\":1}")
+    assertEqual(try everywhere(FrozenDictionary([(5, 1)])), "{\"5\":1}")
+    assertEqual(schema(OrderedDictionary<Color, Int>.self), schema([String: Int].self))
+}
+
+// A map of integer keys, as another program writes one.
+@test
+fn aBinaryMapOfIntegerKeysIsRead() throws {
+    let cbor: U8[] = [0xA2, 0x01, 0x61, 0x61, 0x20, 0x61, 0x62]
+    assertEqual(try Cbor.decode([Int: String].self, from: cbor), [1: "a", -1: "b"])
+    let pack: U8[] = [0x82, 0x01, 0xA1, 0x61, 0xFF, 0xA1, 0x62]
+    assertEqual(try MessagePack.decode([Int: String].self, from: pack), [1: "a", -1: "b"])
+}
+
+// A union's case that carries something is no text.
+@derive(Serializable, Hashable)
+union Place: SerializableKey {
+    Home
+    At(Int)
+}
+
+@test
+fn aKeyThatIsNoneSaysSo() throws {
+    let refused = "'x' is not a key of the map's type"
+    expectThrows(SerializeError.InvalidValue(path: "$.x", reason: refused)) { _ = try Json.decode([Int: Int].self, from: "{\"x\":1}") }
+    expectThrows(SerializeError.InvalidValue(path: "$.a.x", reason: refused)) {
+        _ = try Json.decode([String: [Color: Int]].self, from: "{\"a\":{\"x\":1}}")
+    }
+    expectThrows(SerializeError.InvalidValue(path: "$.x", reason: refused)) { _ = try Json.decode([UUID: Int].self, from: "{\"x\":1}") }
+    expectThrows(SerializeError.InvalidValue(path: "$.256", reason: "'256' is not a key of the map's type")) {
+        _ = try Json.decode([U8: Int].self, from: "{\"256\":1}")
+    }
+    assertEqual(try everywhere([Place.Home: 1]), "{\"Home\":1}")
+    expectThrows(SerializeError.InvalidValue(path: "$", reason: "a key that is not written as one text")) { _ = try Json.encode([Place.At(1): 1]) }
+    expect((try? Json.decode([Place: Int].self, from: "{\"At\":1}")) == none)
+}
+
+@test
+fn wideNumbersKeepEveryDigit() throws {
+    for text in ["0", "-1", "170141183460469231731687303715884105727", "-170141183460469231731687303715884105728"] {
+        assertEqual(try everywhere(try I128.parse(text)), text)
+    }
+
+    assertEqual(try everywhere(U128.max), "340282366920938463463374607431768211455")
+    expectThrows(SerializeError.InvalidValue(path: "$", reason: "-1 is not a U128")) { _ = try Json.decode(U128.self, from: "-1") }
+    expectThrows(SerializeError.InvalidValue(path: "$", reason: "1.5 is not an I128")) { _ = try Json.decode(I128.self, from: "1.5") }
+    assertEqual(schema(I128.self), "{\"type\":\"integer\"}")
+    assertEqual(schema(U128.self), "{\"type\":\"integer\",\"minimum\":0}")
+}
+
+@test
+fn smallAndFixedNumbersAreNumbers() throws {
+    for value in [0.5 as F16, -65504, 0.1, 5.9604645e-8] {
+        let text = try everywhere(value)
+        expect(try Json.decode(F16.self, from: text) == value, text)
+    }
+
+    expectThrows(SerializeError.InvalidValue(path: "$", reason: "70000.0 is out of range")) { _ = try Json.decode(F16.self, from: "70000") }
+    assertEqual(try everywhere(try Fixed64.parse("-2.75")), "-2.75")
+    let least = Fixed64(bits: 1)
+    expect(try Json.decode(Fixed64.self, from: try everywhere(least)) == least)
+    assertEqual(try everywhere(try Fixed32.parse("1.5")), "1.5")
+    expectThrows(SerializeError.InvalidValue(path: "$", reason: "40000 is not a Fixed32")) { _ = try Json.decode(Fixed32.self, from: "40000") }
+    assertEqual(schema(Fixed64.self), "{\"type\":\"number\"}")
+}
+
+@test
+fn rangesAreTheirBounds() throws {
+    assertEqual(try everywhere(1..<5), "{\"lowerBound\":1,\"upperBound\":5}")
+    assertEqual(try everywhere("a"..."b"), "{\"lowerBound\":\"a\",\"upperBound\":\"b\"}")
+    // One the wrong way round is empty, and ends nothing.
+    expect(try Json.decode(ClosedRange<Int>.self, from: "{\"lowerBound\":2,\"upperBound\":1}").isEmpty)
+    expect(try Json.decode(Range<F64>.self, from: "{\"lowerBound\":2,\"upperBound\":1}").isEmpty)
+    expectThrows(SerializeError.MissingField(path: "$.upperBound")) { _ = try Json.decode(Range<Int>.self, from: "{\"lowerBound\":2}") }
+    let described = schema(Range<Int>.self)
+    expect(described.contains("\"required\":[\"lowerBound\",\"upperBound\"]"), described)
+    assertEqual(try everywhere("a word".split(separator: ' ')[1]), "\"word\"")
+}
+
+@test
+fn theOtherTimesAreTheirText() throws {
+    let moment = try OffsetDateTime.parse("2026-11-17T09:05:03.25+01:00")
+    assertEqual(try everywhere(moment), "\"2026-11-17T09:05:03.25+01:00\"")
+    assertEqual(try everywhere(try ZonedDateTime.parse("2026-07-01T10:00:00+05:30[+05:30]")), "\"2026-07-01T10:00:00+05:30[+05:30]\"")
+    assertEqual(try everywhere(Period.of(years: 1, months: -2, days: 3)), "\"\(Period.of(years: 1, months: -2, days: 3).toString())\"")
+    assertEqual(try everywhere(UtcOffset.of(hours: 5, minutes: 30)!), "\"+05:30\"")
+    for number in 1...7 {
+        let day = Weekday.of(number)!
+        expect(try Json.decode(Weekday.self, from: try everywhere(day)) == day)
+    }
+
+    for number in 1...12 {
+        let month = Month.of(number)!
+        expect(try Json.decode(Month.self, from: try everywhere(month)) == month)
+    }
+
+    assertEqual(try Json.encode(Month.January), "\"January\"")
+    expectThrows(SerializeError.UnknownCase(path: "$", name: "Mon")) { _ = try Json.decode(Weekday.self, from: "\"Mon\"") }
+    expectThrows(SerializeError.InvalidValue(path: "$", reason: "'x' is not an ISO 8601 period")) { _ = try Json.decode(Period.self, from: "\"x\"") }
+    expectThrows(SerializeError.InvalidValue(path: "$", reason: "'x' is not an offset from UTC")) { _ = try Json.decode(UtcOffset.self, from: "\"x\"") }
+    expect((try? Json.decode(OffsetDateTime.self, from: "\"2026-11-17\"")) == none && (try? Json.decode(ZonedDateTime.self, from: "\"x\"")) == none)
+    assertEqual(schema(OffsetDateTime.self), "{\"type\":\"string\",\"format\":\"date-time\"}")
+    let described = schema(Weekday.self)
+    expect(described.contains("\"Sunday\""), described)
+    let far = OffsetDateTime.of(year: 10000, month: 1, day: 1, offset: .hours(0))!
+    expectThrows(SerializeError.InvalidValue(path: "$", reason: "ISO 8601 has no year 10000")) { _ = try Json.encode(far) }
+}
+
+@test
+fn aViewportIsItsFields() throws {
+    let view = Viewport(x: 1, y: 2, width: 640, height: 480, minDepth: 0.25)
+    let text = try everywhere(view)
+    assertEqual(text, "{\"x\":1.0,\"y\":2.0,\"width\":640.0,\"height\":480.0,\"minDepth\":0.25,\"maxDepth\":1.0}")
+    expect(try Json.decode(Viewport.self, from: text) == view)
+}
+
+// A key that writes what it is told to.
+@derive(Hashable)
+struct Odd: Serializable, SerializableKey {
+    var form: Int
+
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        match form {
+            case 0  => try encoder.encodeF32(1.5)
+            case 1  => try encoder.encodeFloat(0.25)
+            case 2  => try encoder.encodeNumber(text: "12")
+            case 3  => try encoder.encodeBool(false)
+            case 4  => try encoder.encodeNull()
+            case 5  => try encoder.encodeBytes([1])
+            case 6  => try encoder.beginSequence(count: 0)
+            case 7  => try encoder.beginMap(count: 0)
+            case 8  => try encoder.beginStruct("Odd", count: 0)
+            case 9  => try encoder.flattenNext()
+            default => try encoder.beginCase("Odd", of: "Odd")
+        }
+    }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Odd {
+        match try decoder.decodeString() {
+            case "float"    => return Odd(form: Int(try decoder.decodeFloat()))
+            case "bytes"    => return Odd(form: try decoder.decodeBytes().count)
+            case "sequence" => return Odd(form: try decoder.decodeSequence().count)
+            case "map"      => return Odd(form: try decoder.decodeMap().count)
+            case "struct"   => try decoder.beginStruct("Odd")
+            case "element"  => return try .decode(from: decoder.element(0))
+            case "payload"  => return try .decode(from: decoder.casePayload())
+            case "field"    => return Odd(form: try decoder.excluding(["a"]).field("b").decodeInt())
+            case "invalid"  => throw decoder.invalid("no")
+            default         => return Odd(form: decoder.hasField("a") || decoder.isNull ? 1 : 0)
+        }
+
+        return Odd(form: 0)
+    }
+}
+
+@test
+fn aKeyIsOneScalar() throws {
+    let texts = try (0..<4).map({ form in try Json.encode([Odd(form: form): 1]) })
+    assertEqual(texts, ["{\"1.5\":1}", "{\"0.25\":1}", "{\"12\":1}", "{\"false\":1}"])
+    for form in 4...10 {
+        expectThrows(SerializeError.InvalidValue(path: "$", reason: "a key that is not written as one text")) { _ = try Json.encode([Odd(form: form): 1]) }
+    }
+
+    expect(Odd.fromSerializedKey("text") == Odd(form: 0))
+    for text in ["float", "bytes", "sequence", "map", "struct", "element", "payload", "field", "invalid"] {
+        expect(Odd.fromSerializedKey(text) == none, text)
+    }
+}
+
+@derive(Serializable)
+struct Two<T: Serializable> {
+    var one: T
+    var other: T
+}
+
+// A type named twice in a schema is described once, and referred to.
+fn describedOnce<T: Serializable>(_ type: T.Type, _ name: String) {
+    let text = schema(Two<T>.self)
+    expect(text.split("#/$defs/\(name)\"").count == 3, text)
+}
+
+@test
+fn aTypeOfTheLibraryIsDescribedOnce() {
+    describedOnce(Vector2.self, "Vector2")
+    describedOnce(Vector3.self, "Vector3")
+    describedOnce(Vector4.self, "Vector4")
+    describedOnce(Vector3D.self, "Vector3D")
+    describedOnce(Int2.self, "Int2")
+    describedOnce(Int3.self, "Int3")
+    describedOnce(Int4.self, "Int4")
+    describedOnce(Quaternion.self, "Quaternion")
+    describedOnce(Matrix3x2.self, "Matrix3x2")
+    describedOnce(Matrix3x3.self, "Matrix3x3")
+    describedOnce(Matrix4x4.self, "Matrix4x4")
+    describedOnce(Plane.self, "Plane")
+    describedOnce(Transform.self, "Transform")
+    describedOnce(Ray.self, "Ray")
+    describedOnce(BoundingBox.self, "BoundingBox")
+    describedOnce(BoundingSphere.self, "BoundingSphere")
+    describedOnce(BoundingFrustum.self, "BoundingFrustum")
+    describedOnce(Viewport.self, "Viewport")
+}
+
+@test
+fn aRangeIsDescribed() {
+    for text in [schema(Two<Range<Int>>.self), schema(Two<ClosedRange<Int>>.self)] {
+        expect(text.split("\"lowerBound\":").count >= 2, text)
+    }
+}

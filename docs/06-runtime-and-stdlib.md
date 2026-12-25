@@ -1858,9 +1858,20 @@ Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     same key (tokenKey). QuicEngine is the same with no
                     I/O, driven by hand with a clock of its own
 Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
-                    the primitives, UUID, optionals, arrays, Set, String-keyed
-                    dictionaries, Duration, UtcDateTime, Date, TimeOfDay,
-                    LocalDateTime and Decimal;
+                    the primitives (I128, U128 and F16 too), String and
+                    Substring, UUID, Version, optionals, arrays (a U8[] as
+                    bytes), Range and ClosedRange; Set, OrderedSet,
+                    SortedSet, FrozenSet, Deque and SmallVec; Dictionary,
+                    OrderedDictionary, SortedDictionary and FrozenDictionary
+                    of any key that is a SerializableKey; Decimal, Fixed64
+                    and Fixed32; Sable.Time's types; Url and the addresses
+                    of Sable.Net; and Sable.Math.Geometry's, Viewport too.
+                    Not, on purpose: a slice, which borrows its elements
+                    (write its array); a BitSet, whose members and whose
+                    bits are both a form of it (write `set.toArray()`, or its
+                    words); a range open at an end; and a tuple, whose parts
+                    have no names to read them by, and which conforms to
+                    nothing (§6.2): a struct is written instead;
                     @derive(Serializable) with @serialize (§6.5), written
                     against Encoder and Decoder, protocols on serde's data
                     model (null, Bool, integers, floats, strings, bytes,
@@ -7224,6 +7235,16 @@ TOML, CSV and XML base64; a schema says the same (`describeBytes`). A sequence
 of numbers is read as one too. An array of any other type is a sequence, and a
 `Set<U8>` is one: `encodeArray` and `decodeArray` of `Serializable`, which `U8`
 has of its own, are what an array asks its elements' type.
+
+A map's keys are text in every format, those of a `[Int: V]` too: a
+`SerializableKey` says what a value's text is (`serializedKey`) and what a text
+is (`fromSerializedKey`). The integers, `Bool`, `Char`, `String`, `UUID`,
+`Version`, `Url`, `IpAddress` and Sable.Time's dates and times are, and an enum
+that is `Serializable` is one for saying so, `enum Color: SerializableKey`: its
+key is the text of the one scalar it writes, so its case's name as renamed. A
+map of integer keys in CBOR or MessagePack, which other programs write, is read
+by the same rule. A key that is none of the type's is `InvalidValue` at the
+entry.
 
 `Validatable` (Sable.Validation) is made from a struct's attributes: each
 attribute of a field that is none of the language's, nor a source

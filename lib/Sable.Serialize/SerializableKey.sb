@@ -1,0 +1,272 @@
+module Sable.Serialize
+
+import Sable.Net
+import Sable.Serialize.Json
+import Sable.Time
+
+/// A type whose values may be the keys of a dictionary that is written: a key
+/// is text in every format, so this says how a value is its text and back. A
+/// `[Int: V]` is `{"1": …}` in JSON as in CBOR, and a map of integer keys that
+/// another program wrote in CBOR or MessagePack is read as one too.
+///
+/// A type that is Serializable and writes one scalar, as an enum does, has it
+/// for the asking: the key is the text of that scalar.
+///
+/// ```sable
+/// import Sable.Serialize.Json
+///
+/// @derive(Serializable, Hashable)
+/// enum Color: SerializableKey {
+///     Red
+///     Blue
+/// }
+/// assert(try! Json.encode([Color.Red: 1]) == "{\"Red\":1}")
+/// assert(try! Json.decode([Color: Int].self, from: "{\"Blue\":2}")[.Blue] == 2)
+/// assert((try? Json.decode([Color: Int].self, from: "{\"Green\":2}")) == none)
+/// assert(try! Json.encode([7: "seven"]) == "{\"7\":\"seven\"}")
+/// ```
+public protocol SerializableKey {
+    /// The key's text; none for a value that has none, which cannot be
+    /// written.
+    var serializedKey: String? { get }
+
+    /// The key the text is, or none.
+    static fn fromSerializedKey(_ text: String) -> Self?
+}
+
+extension SerializableKey where Self: Serializable {
+    /// The text of the one scalar the value writes; none if it writes
+    /// anything else.
+    public var serializedKey: String? {
+        get {
+            let encoder = KeyEncoder()
+            do {
+                try encode(to: encoder)
+            } catch {
+                return none
+            }
+
+            return encoder.text
+        }
+    }
+
+    /// What the type reads from a scalar of that text.
+    public static fn fromSerializedKey(_ text: String) -> Self? {
+        return try? decode(from: KeyDecoder(text))
+    }
+}
+
+extension String: SerializableKey {
+    public var serializedKey: String? => self
+
+    @inline(always)
+    public static fn fromSerializedKey(_ text: String) -> String? {
+        return text
+    }
+}
+
+extension Int: SerializableKey {
+    public var serializedKey: String? => "\(self)"
+
+    public static fn fromSerializedKey(_ text: String) -> Int? {
+        return try? Int.parse(text)
+    }
+}
+
+extension I8: SerializableKey { }
+
+extension I16: SerializableKey { }
+
+extension I32: SerializableKey { }
+
+extension I64: SerializableKey { }
+
+extension I128: SerializableKey { }
+
+extension U8: SerializableKey { }
+
+extension U16: SerializableKey { }
+
+extension U32: SerializableKey { }
+
+extension U64: SerializableKey { }
+
+extension U128: SerializableKey { }
+
+extension UInt: SerializableKey { }
+
+extension Bool: SerializableKey { }
+
+extension Char: SerializableKey { }
+
+extension UUID: SerializableKey { }
+
+extension Version: SerializableKey { }
+
+extension Date: SerializableKey { }
+
+extension TimeOfDay: SerializableKey { }
+
+extension LocalDateTime: SerializableKey { }
+
+extension UtcDateTime: SerializableKey { }
+
+extension OffsetDateTime: SerializableKey { }
+
+extension Weekday: SerializableKey { }
+
+extension Month: SerializableKey { }
+
+extension Url: SerializableKey { }
+
+extension IpAddress: SerializableKey { }
+
+/// The entry's key, written where it is; an error if it has no text.
+@inline(always)
+fn encodeKey<K: SerializableKey, E: Encoder>(_ key: K, to encoder: E) throws(SerializeError) {
+    guard let text = key.serializedKey else {
+        throw encoder.invalid("a key that is not written as one text")
+    }
+
+    try encoder.encodeKey(text)
+}
+
+/// The entry's key, read; an error at the entry if the text is none of the
+/// type's.
+@inline(always)
+fn decodeKey<K: SerializableKey, D: Decoder>(_ type: K.Type, _ member: DecodedMember<D>) throws(SerializeError) -> K {
+    guard let key = K.fromSerializedKey(member.key) else {
+        throw member.value.invalid("'\(member.key)' is not a key of the map's type")
+    }
+
+    return key
+}
+
+// The encoder of a key: it holds the text of one scalar, and refuses the rest.
+final class KeyEncoder: Encoder {
+    var text: String? = none
+
+    init() { }
+
+    fn refused() -> SerializeError {
+        return invalid("a key that is not written as one text")
+    }
+
+    fn encodeNull() throws(SerializeError) { throw refused() }
+
+    fn encodeBool(_ value: Bool) throws(SerializeError) { text = "\(value)" }
+
+    fn encodeInt(_ value: Int) throws(SerializeError) { text = "\(value)" }
+
+    fn encodeUInt(_ value: U64) throws(SerializeError) { text = "\(value)" }
+
+    fn encodeFloat(_ value: F64) throws(SerializeError) { text = "\(value)" }
+
+    fn encodeF32(_ value: F32) throws(SerializeError) { text = "\(value)" }
+
+    fn encodeNumber(text: String) throws(SerializeError) { self.text = text }
+
+    fn encodeString(_ value: String) throws(SerializeError) { text = value }
+
+    fn encodeBytes(_ value: U8[]) throws(SerializeError) { throw refused() }
+
+    fn beginSequence(count: Int?) throws(SerializeError) { throw refused() }
+
+    fn endSequence() throws(SerializeError) { }
+
+    fn beginMap(count: Int?) throws(SerializeError) { throw refused() }
+
+    fn encodeKey(_ key: String) throws(SerializeError) { }
+
+    fn endMap() throws(SerializeError) { }
+
+    fn beginStruct(_ name: String, count: Int?) throws(SerializeError) { throw refused() }
+
+    fn encodeField(_ key: String) throws(SerializeError) { }
+
+    fn endStruct() throws(SerializeError) { }
+
+    fn flattenNext() throws(SerializeError) { throw refused() }
+
+    fn encodeUnitCase(_ name: String, of type: String) throws(SerializeError) { text = name }
+
+    fn beginCase(_ name: String, of type: String) throws(SerializeError) { throw refused() }
+
+    fn endCase() throws(SerializeError) { }
+}
+
+// The decoder of a key: its text, as any scalar that is asked for.
+struct KeyDecoder: Decoder {
+    let text: String
+
+    // A part of it, of which it has none.
+    let isMissing: Bool
+
+    init(_ text: String, isMissing: Bool = false) {
+        self.text = text
+        self.isMissing = isMissing
+    }
+
+    var missing: KeyDecoder => KeyDecoder("", isMissing: true)
+    var path: String => "$"
+    var isNull: Bool => false
+    var kind: DecodedKind => isMissing ? .Missing : .String
+
+    fn parsed<T: Parsable>(_ type: T.Type, _ expected: String) throws(SerializeError) -> T {
+        guard !isMissing, let value = try? T.parse(text) else {
+            throw mismatch(expected)
+        }
+
+        return value
+    }
+
+    fn decodeBool() throws(SerializeError) -> Bool { return try parsed(Bool.self, "true or false") }
+
+    fn decodeInt() throws(SerializeError) -> Int { return try parsed(Int.self, "an integer") }
+
+    fn decodeUInt() throws(SerializeError) -> U64 { return try parsed(U64.self, "an unsigned integer") }
+
+    fn decodeFloat() throws(SerializeError) -> F64 { return try parsed(F64.self, "a number") }
+
+    fn decodeNumberText() throws(SerializeError) -> String { return try decodeString() }
+
+    fn decodeString() throws(SerializeError) -> String {
+        if isMissing {
+            throw mismatch("a string")
+        }
+
+        return text
+    }
+
+    fn decodeBytes() throws(SerializeError) -> U8[] { throw mismatch("bytes") }
+
+    fn decodeSequence() throws(SerializeError) -> KeyDecoder[] { throw mismatch("a sequence") }
+
+    fn element(_ index: Int) -> KeyDecoder { return missing }
+
+    fn decodeMap() throws(SerializeError) -> DecodedMember<KeyDecoder>[] { throw mismatch("a map") }
+
+    fn beginStruct(_ name: String) throws(SerializeError) { throw mismatch("a map (\(name))") }
+
+    fn field(_ key: String) -> KeyDecoder { return missing }
+
+    fn hasField(_ key: String) -> Bool { return false }
+
+    fn excluding(_ keys: String[]) -> KeyDecoder { return self }
+
+    fn caseName() throws(SerializeError) -> String { return text }
+
+    fn casePayload() -> KeyDecoder { return missing }
+
+    fn mismatch(_ expected: String) -> SerializeError {
+        return .TypeMismatch(path: path, expected: expected, found: "a key")
+    }
+
+    fn invalid(_ reason: String) -> SerializeError {
+        return .InvalidValue(path: path, reason: reason)
+    }
+
+    fn unknownCase(_ name: String) -> SerializeError {
+        return .UnknownCase(path: path, name: name)
+    }
+}

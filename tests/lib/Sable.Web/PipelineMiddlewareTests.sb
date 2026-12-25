@@ -1221,3 +1221,97 @@ fn aSessionThatCannotBeSavedHidesNoError() async throws {
     require(sink.records.count == 1)
     expect(sink.records[0].name == "Sable.Web" && sink.records[0].message == "a session could not be saved" && sink.records[0].field("error")!.contains("away"))
 }
+
+// An application of one request at once, whose downloads come from the pipe.
+fn oneAtOnce(_ pipe: Pipe, isGlobal: Bool = false) -> WebApplication {
+    let clock = TestClock()
+    var options = RateLimiterOptions()
+    let one = RateLimitPartition.shared(clock: clock) { ConcurrencyLimiter(permitLimit: 1) }
+    if isGlobal {
+        options.global = one
+    } else {
+        options.policies["one"] = one
+    }
+
+    let app = WebApplication()
+    app.use(RateLimitingMiddleware(options))
+    let reader = pipe.reader
+    let stream = app.get("/stream") { () in TypedResults.stream(reader) }
+    let text = app.get("/text") { () in "text" }
+    if !isGlobal {
+        stream.requireRateLimiting("one")
+        text.requireRateLimiting("one")
+    }
+
+    return app
+}
+
+@test(arguments: [("read", false), ("read", true), ("closed", false), ("dropped", false)])
+fn aLeaseIsHeldUntilTheBodyIsOver(_ how: String, _ isGlobal: Bool) async throws {
+    let pipe = Pipe()
+    let app = oneAtOnce(pipe, isGlobal: isGlobal)
+    // One whose body is at hand holds nothing.
+    let text = await call(app, .get, "/text")
+    expect(text.status == .ok)
+    var first: HttpResponse? = await call(app, .get, "/stream")
+    expect(first!.status == .ok)
+    expect((await call(app, .get, "/text")).status == .tooManyRequests)
+    try await pipe.writer.write([1, 2])
+    expect(try await first!.body.read(upTo: 8) == [1, 2])
+    expect((await call(app, .get, "/text")).status == .tooManyRequests)
+    match how {
+        case "read" => {
+            await pipe.writer.complete()
+            expect(try await first!.body.read(upTo: 8).isEmpty)
+        }
+        case "closed" => first!.body.close()
+        default       => first = none
+    }
+
+    expect((await call(app, .get, "/text")).status == .ok)
+    expect(try await text.body.text() == "text")
+}
+
+struct FailingReader: AsyncReader {
+    async fn read(upTo count: Int) throws(IoError) -> U8[] {
+        throw .InvalidData(what: "the disk")
+    }
+}
+
+@test
+fn aLeaseIsReleasedWhenReadingTheBodyFails() async throws {
+    let app = oneAtOnce(Pipe())
+    app.get("/fails") { () in TypedResults.stream(FailingReader()) }.requireRateLimiting("one")
+    for _ in 0..<2 {
+        let response = await call(app, .get, "/fails")
+        expect((await call(app, .get, "/text")).status == .tooManyRequests)
+        await expectThrows { _ = try await response.body.bytes() }
+        expect((await call(app, .get, "/text")).status == .ok)
+        // The response is held until here.
+        expect(response.status == .ok)
+    }
+}
+
+@test(timeout: .seconds(60))
+fn aLeaseIsHeldWhileAWebSocketsHandlerRuns() async throws {
+    let app = oneAtOnce(Pipe())
+    app.webSocket("/chat") { socket, _ in
+        while try await socket.receive() != none { }
+    }.requireRateLimiting("one")
+
+    let socket = try await TestServer(app).webSocket("/chat")
+    expect((await call(app, .get, "/text")).status == .tooManyRequests)
+    try await socket.close()
+    // The handler ends once it has read the close.
+    var status = HttpStatus.tooManyRequests
+    for _ in 0..<1000 {
+        status = (await call(app, .get, "/text")).status
+        if status == .ok {
+            break
+        }
+
+        await Task.settle()
+    }
+
+    expect(status == .ok)
+}

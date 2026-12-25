@@ -98,7 +98,10 @@ public struct RateLimiterOptions: Sendable {
 /// The middleware that holds requests to their limits, waiting in a
 /// limiter's queue where it has one: ASP.NET Core's `RateLimitingMiddleware`
 /// (`UseRateLimiter`), over Sable.RateLimiting. A lease is held while the
-/// request is answered, so a concurrency limiter counts requests under way.
+/// request is answered, so a concurrency limiter counts requests under way:
+/// that of a response whose body is a file or a stream, until the server has
+/// read the body to its end, or gives it up; a WebSocket's, until its
+/// handler has returned.
 ///
 /// ```sable
 /// let clock = TestClock()
@@ -135,9 +138,11 @@ public final class RateLimitingMiddleware: Middleware {
         }
 
         var leases: RateLimitLease[] = []
+        // Whether what answers after this has them.
+        var areHandedOn = false
         defer {
-            for lease in leases {
-                lease.release()
+            if !areHandedOn {
+                RateLimitingMiddleware.release(leases)
             }
         }
 
@@ -164,7 +169,45 @@ public final class RateLimitingMiddleware: Middleware {
             context.setItem(RateLimitingMiddleware.itemKey, true)
         }
 
-        return try await next.run(context)
+        let response = try await next.run(context)
+        if !leases.isEmpty {
+            areHandedOn = RateLimitingMiddleware.handOn(leases, response, context.request)
+        }
+
+        return response
+    }
+
+    /// The leases left to what the server does with the response after this:
+    /// false where that is nothing that lasts.
+    static fn handOn(_ leases: RateLimitLease[], _ response: HttpResponse, _ request: HttpServerRequest) -> Bool {
+        if response.status == .switchingProtocols {
+            guard let takeOver = request.upgradeHandler else {
+                return false
+            }
+
+            // The server calls it, once, as it would have the handler's own.
+            unsafe {
+                _ = request.upgrade { connection in
+                    await takeOver(connection)
+                    RateLimitingMiddleware.release(leases)
+                }
+            }
+
+            return true
+        }
+
+        if response.body.isInMemory {
+            return false
+        }
+
+        response.body.whenOver { RateLimitingMiddleware.release(leases) }
+        return true
+    }
+
+    static fn release(_ leases: RateLimitLease[]) {
+        for lease in leases {
+            lease.release()
+        }
     }
 
     fn refuse(_ context: RequestContext, _ lease: RateLimitLease) throws -> HttpResponse {

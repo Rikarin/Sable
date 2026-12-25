@@ -498,7 +498,9 @@ about.
 An access covers a path: a variable, then the fields, tuple elements and
 optionals inside it, an array's elements being one. `two(&t.0, &t.1)` is two
 places; `grow(&t.0, &t.0)`, `take(&t, &t.0)` and `o?.absorb(&o!.xs)` are
-refused (S3062), generic code given an `any P` as any other.
+refused (S3062), generic code given an `any P` as any other. The checks at run
+time are of the same paths: `o.p.y` is read while `o.p.x` is lent, and all of
+`o.p` is not.
 
 What a closure given to a call reads and changes counts with what the call
 itself is given, by the same paths, whether through `self` or a captured

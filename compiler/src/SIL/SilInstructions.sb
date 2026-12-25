@@ -1484,8 +1484,12 @@ public struct SharedStorage {
     /// which is the access in progress and must not be checked against
     /// itself. A build without the checks drops them, with the markers,
     /// before its passes run (dropChecks).
+    ///
+    /// A struct or a tuple read for some of its parts is checked for those
+    /// alone: another may be lent meanwhile (#2391).
     public static fn insertChecks(_ silModule: SilModule) {
         for function in silModule.functions {
+            let parts = PartsRead(function)
             for block in function.blocks {
                 var i = 0
                 while i < block.instructions.count {
@@ -1499,11 +1503,35 @@ public struct SharedStorage {
                         continue
                     }
 
-                    let check = BuiltinInst(access.modify ? "access_check_modify" : "access_check_read", .unit, [access.address])
-                    check.block = block
-                    check.location = block.instructions[i].location
-                    block.instructions.insert(check, at: i)
-                    i += 2
+                    // Where each part checked is, each step an instruction.
+                    let read = block.instructions[i]
+                    var checked = [access.address]
+                    var before: SilInstruction[] = []
+                    if !access.modify, let paths = parts.of(read) {
+                        checked = []
+                        for path in paths {
+                            var at = access.address
+                            for step in path {
+                                let inside: SilInstruction = (at.type as! AddressType).pointee is TupleType ? TupleElementAddrInst(at, step) : StructElementAddrInst(at, step)
+                                before.append(inside)
+                                at = inside
+                            }
+
+                            checked.append(at)
+                        }
+                    }
+
+                    for address in checked {
+                        before.append(BuiltinInst(access.modify ? "access_check_modify" : "access_check_read", .unit, [address]))
+                    }
+
+                    for (offset, each) in before.enumerated() {
+                        each.block = block
+                        each.location = read.location
+                        block.instructions.insert(each, at: i + offset)
+                    }
+
+                    i += before.count + 1
                 }
             }
         }
@@ -1541,6 +1569,84 @@ public struct SharedStorage {
             case "access_begin_read", "access_begin_modify", "access_end", "access_check_read", "access_check_modify" => return true
             default                                                                                                   => return HeldStorage.isMarker(name) || LentValues.isMarker(name)
         }
+    }
+}
+
+/// Which parts of the structs and tuples a function reads whole it goes on
+/// to use, where it takes nothing but parts out of them.
+struct PartsRead {
+    /// What uses each value read, and each part taken out of one.
+    var users: Dictionary<SilValue, SilInstruction[]> = [:]
+
+    init(_ function: SilFunction) {
+        for block in function.blocks {
+            for instruction in block.instructions where PartsRead.hasParts(instruction) {
+                users[instruction] = []
+            }
+        }
+
+        if users.isEmpty {
+            return
+        }
+
+        for block in function.blocks {
+            for instruction in block.instructions {
+                for operand in instruction.operandList where users[operand] != none {
+                    users[operand]!.append(instruction)
+                }
+            }
+        }
+    }
+
+    /// Whether a value read, or taken out of one, is made of parts.
+    static fn hasParts(_ instruction: SilInstruction) -> Bool {
+        if instruction is LoadInst || instruction is LoadBorrowInst || instruction is StructExtractInst || instruction is TupleExtractInst {
+            return instruction.type is StructType || instruction.type is TupleType
+        }
+
+        return false
+    }
+
+    /// The way to each part of what an instruction reads that is used, by
+    /// the index of each field and element; none where the whole is.
+    fn of(_ read: SilInstruction) -> Int[][]? {
+        var paths: Int[][] = []
+        return collect(read, [], &paths) && !paths.isEmpty ? paths : none
+    }
+
+    /// Adds the way to each part used of a value 'path' leads to; false
+    /// where it is used whole, as it is where every part of it is.
+    fn collect(_ value: SilInstruction, _ path: Int[], _ paths: inout Int[][]) -> Bool {
+        guard let uses = users[value] else {
+            return false
+        }
+
+        let before = paths.count
+        var whole: Int[] = []
+        for use in uses {
+            // The end of a read lent, or of a copy, which the passes make one.
+            if use is EndBorrowInst || use is DestroyValueInst {
+                continue
+            }
+
+            guard let index = (use as? StructExtractInst)?.fieldIndex ?? (use as? TupleExtractInst)?.element else {
+                return false
+            }
+
+            var inside = path
+            inside.append(index)
+            if !collect(use, inside, &paths) && !whole.contains(index) {
+                paths.append(inside)
+                whole.append(index)
+            }
+        }
+
+        if whole.count == ((value.type as? StructType)?.fields.count ?? (value.type as? TupleType)?.elements.count ?? 0) {
+            paths.removeLast(paths.count - before)
+            return false
+        }
+
+        return !uses.isEmpty
     }
 }
 

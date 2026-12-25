@@ -6093,7 +6093,14 @@ table is indexed by a secret anywhere.
   division, and those of `multiplyBase`, `power`, `invert` and the ladder are
   on loop counters, limb counts, allocations and reference counts. It is to be
   looked at again when the barrier or the fields change: `objdump -d` on a
-  program that signs shows it.
+  program that signs shows it. ML-KEM and ML-DSA were read too, for x86-64
+  (and ML-KEM's encryption for arm64), at `-O2`, `-O3` and `-Os`: what they
+  do to coefficients, to the message's bits and to the hints of a signature
+  not yet given out has no conditional move, no bit test and no branch. The
+  masks there are `Native.maskIfNegative`'s, which hides the number as well as
+  its mask: of `x >> 31` alone, or `0 - bit`, LLVM made a choice. What does
+  branch is sampling by rejection, as FIPS 203 and 204 have it, on what is
+  thrown away, and writing the hints of a signature that is given out.
 - **ECDSA's nonces** are RFC 6979's with 32 random bytes added (§3.6): neither
   a bad random source nor a glitch in the hashing gives the key away.
   `deterministic: true` is the RFC's.

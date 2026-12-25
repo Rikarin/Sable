@@ -1146,13 +1146,25 @@ public final class SilModule {
     /// 'Object' may hold anything.
     ///
     /// The answer is the same whichever types were asked about before, on
-    /// whichever thread: a type that holds itself is taken to run none while
-    /// it is worked out, so that the question ends, and an answer that leaned
-    /// on that is kept only once the type it leaned on is worked out — one
-    /// worked out inside another's question is otherwise asked again.
+    /// whichever thread. A question goes to each type once and ends at the
+    /// first that runs one; where it finds none, none of the types it went
+    /// to runs any, and that is kept of them all (#2330).
     public fn mayRunDeinit(_ type: SilType) -> Bool {
         var asking = DeinitQuestion()
-        return mayRunDeinit(type, &asking)
+        return mayRunDeinit(type, asking: &asking)
+    }
+
+    fn mayRunDeinit(_ type: SilType, asking: inout DeinitQuestion) -> Bool {
+        let runs = mayRunDeinit(type, &asking)
+        if !runs && !asking.seen.isEmpty {
+            deinits.withLock({ known in
+                for key in asking.seen {
+                    known[key] = false
+                }
+            })
+        }
+
+        return runs
     }
 
     fn mayRunDeinit(_ type: SilType, _ asking: inout DeinitQuestion) -> Bool {
@@ -1162,27 +1174,14 @@ public final class SilModule {
             return known
         }
 
-        if let at = asking.working.firstIndex(of: key) {
-            if at < asking.lowest {
-                asking.lowest = at
-            }
-
+        // One gone to before, or being gone to: what it runs, the question finds there.
+        if !asking.seen.insert(key) {
             return false
         }
 
-        let depth = asking.working.count
-        let outer = asking.lowest
-        asking.lowest = .max
-        asking.working.append(key)
         let runs = mayRunDeinitCore(type, &asking)
-        asking.working.removeLast()
-        // Running one holds whatever was assumed; running none, only when
-        // nothing further out was taken to run none.
-        if runs || asking.lowest >= depth {
-            deinits.withLock({ $0[key] = runs })
-            asking.lowest = outer
-        } else if outer < asking.lowest {
-            asking.lowest = outer
+        if runs {
+            deinits.withLock({ $0[key] = true })
         }
 
         return runs
@@ -1286,10 +1285,7 @@ public final class SilModule {
     public var description: String => SilPrinter.print(self)
 }
 
-/// A question of 'SilModule.mayRunDeinit' under way: the types being worked
-/// out, by their text, outermost first, and the outermost of them an answer so far was
-/// taken to run none for ('Int.max' when none was).
+/// A question of 'SilModule.mayRunDeinit' under way: the types it went to, by their text.
 struct DeinitQuestion {
-    var working: String[] = []
-    var lowest: Int = .max
+    var seen: Set<String> = Set()
 }

@@ -83,6 +83,9 @@ public final class UserManager: Sendable {
     /// and `DuplicateEmail` say who has an account, once the password is
     /// hashed as for any other: a site that must not say so tells the
     /// address's owner by a message to it, and the page what it tells anyone.
+    /// A name that is another user's address, or an address that is
+    /// another's name, is taken as well: that user signs in by it. A user's
+    /// name may be their own address.
     ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
@@ -102,6 +105,7 @@ public final class UserManager: Sendable {
             user.passwordHash = hasher.hash(password: password)
         }
 
+        try await checkNames(user)
         try await store.create(user)
         return user
     }
@@ -120,6 +124,19 @@ public final class UserManager: Sendable {
     /// ```
     public fn update(_ user: User) async throws(IdentityError) -> User {
         try validate(user)
+        // What is new in it is known by the copy it was made from.
+        guard let stored = try await store.findById(user.id) else {
+            throw .ConcurrencyFailure
+        }
+
+        if stored.concurrencyStamp != user.concurrencyStamp {
+            throw .ConcurrencyFailure
+        }
+
+        if namesChanged(user, since: stored) {
+            try await checkNames(user)
+        }
+
         return try await save(user)
     }
 
@@ -266,6 +283,10 @@ public final class UserManager: Sendable {
         changed.emailConfirmed = true
         changed.securityStamp = newStamp()
         try validate(changed)
+        if namesChanged(changed, since: user) {
+            try await checkNames(changed)
+        }
+
         return try await save(changed)
     }
 
@@ -737,6 +758,27 @@ public final class UserManager: Sendable {
             }
 
             current = stored
+        }
+    }
+
+    // Throws if the user's name is another's address, or their address
+    // another's name, which not every store looks for.
+    fn checkNames(_ user: User) async throws(IdentityError) {
+        // Only a name with an '@' can be an address.
+        if user.userName.contains("@") {
+            if let other = try await store.findByEmail(user.normalizedUserName) {
+                if other.id != user.id {
+                    try refuseShadowing(user, other)
+                }
+            }
+        }
+
+        if let email = user.normalizedEmail {
+            if let other = try await store.findByName(email) {
+                if other.id != user.id {
+                    try refuseShadowing(user, other)
+                }
+            }
         }
     }
 

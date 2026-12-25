@@ -24,6 +24,14 @@ import Sable.Concurrency
 ///   manager reads the user so after `ConcurrencyFailure`, and once a
 ///   password or a code was right.
 ///
+/// A user signs in by name or by address, so one's name must not be
+/// another's address, or the other cannot sign in by it. The manager looks
+/// for that before it saves a new name or address; a store that can hold
+/// to it, as `MemoryUserStore` does, refuses what two requests at once
+/// would still make. It must refuse it of a new name or address alone, and
+/// save any other change of users that have such names already: a failure
+/// to sign in would else not be counted.
+///
 /// ```sable
 /// let store: any UserStore = MemoryUserStore()
 /// try! await store.create(User(id: "u1", userName: "ada"))
@@ -32,7 +40,8 @@ import Sable.Concurrency
 /// ```
 public protocol UserStore: Sendable {
     /// Adds the user. Throws if a user of its id, name, or address where
-    /// addresses are unique, is there.
+    /// addresses are unique, is there, or one whose address is its name or
+    /// whose name its address.
     async fn create(_ user: User) throws(IdentityError)
 
     /// Saves the user over the one of its id, if that one's concurrency
@@ -97,7 +106,7 @@ public final class MemoryUserStore: UserStore {
                 }
             }
 
-            try check(user, among: all)
+            try check(user, among: all, was: none)
             all.append(user)
         }
     }
@@ -115,7 +124,7 @@ public final class MemoryUserStore: UserStore {
                 throw .ConcurrencyFailure
             }
 
-            try check(user, among: all)
+            try check(user, among: all, was: all[at])
             all[at] = user
         }
     }
@@ -163,8 +172,10 @@ public final class MemoryUserStore: UserStore {
         }
     }
 
-    // Throws if another user has the user's name, address, or a passkey.
-    fn check(_ user: User, among all: User[:]) throws(IdentityError) {
+    // Throws if another user has the user's name, address, or a passkey, or
+    // if a name or address the user did not have is another's address or name.
+    fn check(_ user: User, among all: User[:], was before: User?) throws(IdentityError) {
+        let names = namesChanged(user, since: before)
         for other in all {
             if other.id != user.id {
                 if other.normalizedUserName == user.normalizedUserName {
@@ -182,7 +193,42 @@ public final class MemoryUserStore: UserStore {
                         throw .DuplicateEmail(email: email)
                     }
                 }
+
+                if names {
+                    try refuseShadowing(user, other)
+                }
             }
+        }
+    }
+}
+
+// Whether the user has a name or address the copy did not have.
+fn namesChanged(_ user: User, since before: User?) -> Bool {
+    guard let before = before else {
+        return true
+    }
+
+    return user.normalizedUserName != before.normalizedUserName || user.normalizedEmail != before.normalizedEmail
+}
+
+// Throws if the user's name is the other's address, or their address the
+// other's name: signing in by it finds whoever has it as a name. A name
+// that is its user's own address keeps no one from it who shares the address
+// later, where a store lets them.
+fn refuseShadowing(_ user: User, _ other: User) throws(IdentityError) {
+    if other.normalizedEmail == user.normalizedUserName {
+        if let email = user.email {
+            if user.normalizedEmail == user.normalizedUserName {
+                throw .DuplicateEmail(email: email)
+            }
+        }
+
+        throw .DuplicateUserName(userName: user.userName)
+    }
+
+    if let email = user.email {
+        if other.normalizedUserName == user.normalizedEmail && other.normalizedEmail != user.normalizedEmail {
+            throw .DuplicateEmail(email: email)
         }
     }
 }

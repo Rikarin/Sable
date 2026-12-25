@@ -496,3 +496,126 @@ fn aUserIsAValueOfItsOwnIdOrANewOne() {
     // As role names are looked up: in any case.
     expect(ada.isInRole("admin") && ada.isInRole("ADMIN") && !ada.isInRole("editor"))
 }
+
+// ---- Names and addresses -------------------------------------------------------------------
+
+/// A store that holds users to nothing but the protocol's stamp: names and
+/// addresses are the manager's to look at.
+@immutable
+final class PlainUserStore: UserStore {
+    let users: Mutex<User[]> = Mutex([])
+
+    async fn create(_ user: User) throws(IdentityError) {
+        users.withLock { $0.append(user) }
+    }
+
+    async fn update(_ user: User, expectedStamp: String) throws(IdentityError) {
+        let saved = users.withLock { (all: inout User[]) in
+            for i in 0..<all.count {
+                if all[i].id == user.id && all[i].concurrencyStamp == expectedStamp {
+                    all[i] = user
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        if !saved {
+            throw .ConcurrencyFailure
+        }
+    }
+
+    async fn delete(id: String) throws(IdentityError) {
+        users.withLock { (all: inout User[]) in
+            all = all.filter { $0.id != id }
+        }
+    }
+
+    async fn findById(_ id: String) throws(IdentityError) -> User? {
+        return users.withLock { (all: inout User[]) in
+            all.first { $0.id == id }
+        }
+    }
+
+    async fn findByName(_ normalized: String) throws(IdentityError) -> User? {
+        return users.withLock { (all: inout User[]) in
+            all.first { $0.normalizedUserName == normalized }
+        }
+    }
+
+    async fn findByEmail(_ normalized: String) throws(IdentityError) -> User? {
+        return users.withLock { (all: inout User[]) in
+            all.first { $0.normalizedEmail == normalized }
+        }
+    }
+
+    async fn findByPasskey(_ credentialId: U8[]) throws(IdentityError) -> User? {
+        return none
+    }
+
+    async fn usersInRole(_ normalized: String) throws(IdentityError) -> User[] {
+        return []
+    }
+}
+
+@test(arguments: [true, false])
+async fn aNameIsNotAnothersAddressNorAnAddressAnothersName(_ plain: Bool) throws {
+    let store: any UserStore = plain ? PlainUserStore() : MemoryUserStore()
+    let users = UserManager(store: store, hasher: cheap(), clock: TestClock(at: start))
+    _ = try await users.create(userName: "victim", email: "victim@example.com", password: "correct horse")
+    let mark = IdentityError.DuplicateUserName(userName: "Victim@example.com")
+    await expectThrows(mark) { _ = try await users.create(userName: "Victim@example.com", password: "attackers own") }
+    await expectThrows(mark) { _ = try await users.create(userName: "Victim@example.com", email: "eve@example.com") }
+    await expectThrows(IdentityError.DuplicateEmail(email: "victim@example.com")) { _ = try await users.create(userName: "victim@example.com", email: "victim@example.com") }
+    var eve = try await users.create(userName: "eve", email: "eve@example.com")
+    eve.userName = "Victim@example.com"
+    await expectThrows(mark) { _ = try await users.update(eve) }
+    expect(try await users.signIn("victim@example.com", password: "correct horse").succeeded)
+    // The other way: whose name is an address, and of no address.
+    _ = try await users.create(userName: "bob@example.com", password: "battery staple")
+    let taken = IdentityError.DuplicateEmail(email: "bob@example.com")
+    await expectThrows(taken) { _ = try await users.create(userName: "bobs", email: "bob@example.com") }
+    eve = try await users.findByName("eve")!
+    await expectThrows(taken) { _ = try await users.changeEmail(eve, to: "bob@example.com", token: users.changeEmailToken(for: eve, to: "bob@example.com")) }
+    eve.email = "bob@example.com"
+    await expectThrows(taken) { _ = try await users.update(eve) }
+}
+
+@test
+async fn aNameMayBeItsUsersOwnAddress() throws {
+    let users = manager(TestClock(at: start))
+    var ada = try await users.create(userName: "ada@example.com", email: "Ada@example.com", password: "correct horse")
+    expect(try await users.signIn("ada@example.com", password: "correct horse").succeeded)
+    ada = try await users.changeEmail(ada, to: "ada@example.org", token: users.changeEmailToken(for: ada, to: "ada@example.org"))
+    ada.userName = "ada@example.org"
+    ada = try await users.update(ada)
+    expect(try await users.signIn("ada@example.org", password: "correct horse").succeeded)
+    // One address shared: whoever has it as a name keeps it, and others may
+    // share it still, but none takes it as a name after them.
+    let shared = manager(TestClock(at: start), store: MemoryUserStore(uniqueEmails: false))
+    var first = try await shared.create(userName: "shared@example.com", email: "shared@example.com")
+    _ = try await shared.create(userName: "bob", email: "shared@example.com")
+    first.roles = ["admin"]
+    expect(try await shared.update(first).isInRole("admin"))
+    _ = try await shared.create(userName: "carl", email: "carl@example.com")
+    _ = try await shared.create(userName: "dora", email: "carl@example.com")
+    await expectThrows(IdentityError.DuplicateEmail(email: "carl@example.com")) { _ = try await shared.create(userName: "carl@example.com", email: "carl@example.com") }
+}
+
+// Two made before such names were refused: every other change of them is
+// saved, and failures to sign in are counted.
+@test
+async fn usersOfSuchNamesAlreadyAreSavedStill() throws {
+    let store = PlainUserStore()
+    try await store.create(User(id: "u1", userName: "victim", email: "victim@example.com"))
+    try await store.create(User(id: "u2", userName: "victim@example.com"))
+    let users = UserManager(store: store, hasher: cheap(), clock: TestClock(at: start))
+    for id in ["u1", "u2"] {
+        var user = try await users.findById(id)!
+        user.roles = ["reader"]
+        user = try await users.update(user)
+        assertEqual(try await users.signIn(user, password: "wrong"), .Failed)
+        assertEqual(try await users.findById(id)!.accessFailedCount, 1)
+    }
+}

@@ -389,14 +389,14 @@ async fn theAccountsTokensExpireAndEndWithANewStamp() throws {
     // Made now, used an hour and a second later.
     let reset = users.passwordResetToken(for: ada)
     let confirm = users.emailConfirmationToken(for: ada)
-    let change = users.changeEmailToken(for: ada, to: "ada@example.org")
+    let change = try users.changeEmailToken(for: ada, to: "ada@example.org")
     await clock.advance(by: .hours(1))
     await clock.advance(by: .seconds(1))
     await expectThrows(IdentityError.InvalidToken) { _ = try await users.resetPassword(ada, token: reset, to: "a new one") }
     await expectThrows(IdentityError.InvalidToken) { _ = try await users.confirmEmail(ada, token: confirm) }
     await expectThrows(IdentityError.InvalidToken) { _ = try await users.changeEmail(ada, to: "ada@example.org", token: change) }
     // Made again, and ended by a new stamp before they expire.
-    let fresh = (users.passwordResetToken(for: ada), users.emailConfirmationToken(for: ada), users.changeEmailToken(for: ada, to: "ada@example.org"))
+    let fresh = (users.passwordResetToken(for: ada), users.emailConfirmationToken(for: ada), try users.changeEmailToken(for: ada, to: "ada@example.org"))
     let stamped = try await users.updateSecurityStamp(ada)
     await expectThrows(IdentityError.InvalidToken) { _ = try await users.resetPassword(stamped, token: fresh.0, to: "a new one") }
     await expectThrows(IdentityError.InvalidToken) { _ = try await users.confirmEmail(stamped, token: fresh.1) }
@@ -436,12 +436,12 @@ async fn anAddressIsConfirmedAndChangedByTokens() throws {
     let confirmed = try await users.confirmEmail(ada, token: users.emailConfirmationToken(for: ada))
     expect(confirmed.emailConfirmed)
     // A token of the old address does not confirm a new one.
-    let token = users.changeEmailToken(for: confirmed, to: "ada@example.org")
+    let token = try users.changeEmailToken(for: confirmed, to: "ada@example.org")
     await expectThrows(IdentityError.InvalidToken) { _ = try await users.changeEmail(confirmed, to: "eve@example.org", token: token) }
     let moved = try await users.changeEmail(confirmed, to: "ada@example.org", token: token)
     expect(moved.email == "ada@example.org" && moved.emailConfirmed && moved.securityStamp != confirmed.securityStamp)
     // Nor is the address of another user taken.
-    let taken = users.changeEmailToken(for: moved, to: "bob@example.com")
+    let taken = try users.changeEmailToken(for: moved, to: "bob@example.com")
     await expectThrows(IdentityError.DuplicateEmail(email: "bob@example.com")) { _ = try await users.changeEmail(moved, to: "bob@example.com", token: taken) }
     // A user of no address confirms none.
     let carl = try await users.create(userName: "carl")
@@ -454,7 +454,7 @@ fn theErrorsSayWhatIsWrong() {
         .InvalidUserName(userName: "a b"), .DuplicateUserName(userName: "ada"), .InvalidEmail(email: "x"),
         .DuplicateEmail(email: "a@b"), .PasswordTooShort(minimum: 8), .PasswordTooLong(maximum: 9),
         .PasswordRejected(reason: "breached"), .PasswordMismatch, .UserAlreadyHasPassword, .InvalidToken,
-        .InvalidCode, .TooManyTries, .ConcurrencyFailure, .UserNotFound(id: "u1"), .DuplicatePasskey, .PasskeyRejected(reason: "no"),
+        .InvalidCode, .TooManyTries, .InvalidPhoneNumber(phoneNumber: ""), .ConcurrencyFailure, .UserNotFound(id: "u1"), .DuplicatePasskey, .PasskeyRejected(reason: "no"),
         .InvalidMetadata(reason: "unsigned"), .InvalidRoleName(name: ""), .DuplicateRoleName(name: "Admin"),
         .RoleNotFound(name: "Admin"), .UserAlreadyInRole(role: "Admin"), .UserNotInRole(role: "Admin"), .CannotSend(channel: "sms"),
     ]
@@ -642,7 +642,7 @@ async fn anAddressIsAnothersOnlyInCaseAndForm(_ typed: String, _ own: String, _ 
     assertEqual(try await users.findByEmail(typed) != none, same)
     assertEqual(try await users.findByName(typed) != none, same)
     // Nor is a token of the one good for the other.
-    let token = users.changeEmailToken(for: user, to: own)
+    let token = try users.changeEmailToken(for: user, to: own)
     assertEqual((try? await users.changeEmail(user, to: typed, token: token)) != none, same)
     // Roles are named so, too.
     var member = user
@@ -712,4 +712,44 @@ async fn aCredentialSetByAnUpdateGivesANewStamp() throws {
     ada.roles = ["reader"]
     ada.lockoutEnabled = false
     expect(!(try await stamps(ada)))
+}
+
+@test(arguments: [
+    "ada@example.com\r\nBcc:eve", "ada@example.com\r\nBcc: eve@example.com", "ada\n@example.com", "a\tb@c", "\u{0}@x", "ada@example.com\u{7F}", "ada@example.com\u{85}",
+    "a\u{A0}b@c", "a\u{2028}b@c", "a\u{3000}b@c", "<a@b>", "a>@b", "a,b@c", "a;b@c", "a@b,c", "a@b;c", "a@b>", "(a)b@c", "group:a@c",
+    "a\"b@c", "\"a@c", "\"@c", "\"\"@c", "\"a\"b\"@c", "\"a\\\"@c", "a\\b@c", "\"a\nb\"@c", "\"a\"@\"b\"", " a@b", "a@b ",
+])
+async fn anAddressThatCouldAddToAMessageIsRefused(_ address: String) throws {
+    let users = manager(TestClock(at: start))
+    let invalid = IdentityError.InvalidEmail(email: address)
+    await expectThrows(invalid) { _ = try await users.create(userName: "u", email: address) }
+    var ada = try await users.create(userName: "ada")
+    // Nor is a token made to send to it.
+    expectThrows(invalid) { _ = try users.changeEmailToken(for: ada, to: address) }
+    ada.email = address
+    await expectThrows(invalid) { _ = try await users.update(ada) }
+}
+
+@test(arguments: ["ada@example.com", "ada+tag@example.com", "o'brien@example.com", "\"a,b\"@example.com", "\"a\\\"<b>\"@example.com", "ada@[192.0.2.1]", "ada@[IPv6:2001:db8::1]", "j\u{F6}rg@b\u{FC}cher.example", "a@b"])
+async fn anAddressOfOneMailboxIsTaken(_ address: String) throws {
+    let users = manager(TestClock(at: start))
+    let ada = try await users.create(userName: "ada", email: address)
+    expect(try await users.confirmEmail(ada, token: users.emailConfirmationToken(for: ada)).emailConfirmed)
+}
+
+@test(arguments: ["", " ", "+15555550100\r\nBcc:eve", "+1555\u{0}", "+1555\u{2028}1"])
+async fn aPhoneNumberThatCouldAddToAMessageIsRefused(_ number: String) throws {
+    let outbox = MemoryCodeSender()
+    var options = IdentityOptions()
+    options.smsSender = outbox
+    let users = manager(TestClock(at: start), options: options)
+    var ada = try await users.create(userName: "ada")
+    let invalid = IdentityError.InvalidPhoneNumber(phoneNumber: number)
+    await expectThrows(invalid) { try await users.sendChangePhoneNumberCode(ada, to: number) }
+    assertEqual(outbox.sent.count, 0)
+    await expectThrows(invalid) { _ = try await users.changePhoneNumber(ada, to: number, code: "123456") }
+    ada.phoneNumber = number
+    await expectThrows(invalid) { _ = try await users.update(ada) }
+    ada.phoneNumber = "+1 (555) 555-0100"
+    assertEqual(try await users.update(ada).phoneNumber, "+1 (555) 555-0100")
 }

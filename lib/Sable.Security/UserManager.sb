@@ -87,6 +87,12 @@ public final class UserManager: Sendable {
     /// another's name, is taken as well: that user signs in by it. A user's
     /// name may be their own address.
     ///
+    /// An address is a mailbox alone, as a message's `To:` has it: one '@'
+    /// between two parts, no control character or white space, and none of
+    /// `< > ( ) , ; \` or a quotation mark but in a quoted local part
+    /// (`"a,b"@example.com`), nor a colon before the '@'. `InvalidEmail` for
+    /// another, which could add a header or a recipient to the message.
+    ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
     /// _ = try! await users.create(userName: "ada")
@@ -291,8 +297,13 @@ public final class UserManager: Sendable {
     }
 
     /// A token the user changes their address to the new one with: sent
-    /// to the new one.
-    public fn changeEmailToken(for user: User, to email: String) -> String {
+    /// to the new one. Throws `InvalidEmail` for one that is no address, to
+    /// which nothing must be sent.
+    public fn changeEmailToken(for user: User, to email: String) throws(IdentityError) -> String {
+        if !isAddress(email) {
+            throw .InvalidEmail(email: email)
+        }
+
         return token(for: user, purpose: "ChangeEmail:" + normalizedName(email))
     }
 
@@ -302,7 +313,7 @@ public final class UserManager: Sendable {
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
     /// let ada = try! await users.create(userName: "ada", email: "ada@example.com")
-    /// let token = users.changeEmailToken(for: ada, to: "ada@example.org")
+    /// let token = try! users.changeEmailToken(for: ada, to: "ada@example.org")
     /// let moved = try! await users.changeEmail(ada, to: "ada@example.org", token: token)
     /// assert(moved.email == "ada@example.org" && moved.emailConfirmed)
     /// ```
@@ -829,11 +840,67 @@ public final class UserManager: Sendable {
         }
 
         if let email = user.email {
-            let parts = email.split('@')
-            if parts.count != 2 || parts[0].isEmpty || parts[1].isEmpty || email.contains(" ") {
+            if !isAddress(email) {
                 throw .InvalidEmail(email: email)
             }
         }
+
+        if let number = user.phoneNumber {
+            try checkPhoneNumber(number)
+        }
+    }
+}
+
+// Whether the text is one mailbox's address and nothing else, wherever it
+// is written: in a message's headers, whose lines and lists it would else
+// add to (RFC 5322 §3.2.3's special characters).
+fn isAddress(_ email: String) -> Bool {
+    for c in email {
+        if c.isControl || c.isWhitespace {
+            return false
+        }
+    }
+
+    let parts = email.split('@')
+    if parts.count != 2 || parts[0].isEmpty || parts[1].isEmpty || hasSpecial(parts[1]) {
+        return false
+    }
+
+    return parts[0].hasPrefix("\"") ? isQuoted(parts[0]) : !hasSpecial(parts[0]) && !parts[0].contains(":")
+}
+
+fn hasSpecial(_ part: String) -> Bool {
+    return part.contains { "<>(),;\\\"".contains($0) }
+}
+
+// Whether the text, which begins with a quotation mark, is one quoted
+// string: its next mark that no backslash is before is its last character.
+fn isQuoted(_ part: String) -> Bool {
+    var escaped = false
+    var closed = false
+    for c in part.dropFirst(1) {
+        if closed {
+            return false
+        }
+
+        if escaped {
+            escaped = false
+        } else if c == '\\' {
+            escaped = true
+        } else {
+            closed = c == '"'
+        }
+    }
+
+    return closed && part.count > 2
+}
+
+// Throws for a number that is none, or could write a line of its own where a
+// message to it is.
+fn checkPhoneNumber(_ number: String) throws(IdentityError) {
+    let broken = number.contains { $0.isControl || $0 == '\u{2028}' || $0 == '\u{2029}' }
+    if broken || number.trimmed().isEmpty {
+        throw .InvalidPhoneNumber(phoneNumber: number)
     }
 }
 

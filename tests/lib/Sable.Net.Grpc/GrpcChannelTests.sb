@@ -227,6 +227,9 @@ final class Pieces: AsyncReader {
     let size: Int
     var at: Int = 0
 
+    /// The most objects the program had alive when it was read.
+    var mostAlive: Int = 0
+
     init(_ bytes: U8[], _ size: Int) {
         self.bytes = bytes
         self.size = size
@@ -235,6 +238,8 @@ final class Pieces: AsyncReader {
     fn read(upTo count: Int) async throws(IoError) -> U8[] {
         let stop = at + size < bytes.count ? at + size : bytes.count
         let piece = bytes[at..<stop].toArray()
+        let alive = MemoryStatistics.current().liveObjects
+        mostAlive = alive > mostAlive ? alive : mostAlive
         at = stop
         return piece
     }
@@ -262,6 +267,21 @@ fn framesSplitAcrossChunksAtEveryByteReadAsInOne() async throws {
         var frames = GrpcFrameReader(Pieces(bytes[0..<cut].toArray(), 2))
         await expectThrows(GrpcStatus.self) { _ = try await frames.next() }
     }
+}
+
+@test(arguments: [1, 100, 5000])
+fn aMessageIsKeptInFewArraysHoweverItIsCut(size: Int) async throws {
+    // The peer chooses how the message is cut (its HTTP/2 DATA frames). Each
+    // piece was kept as an array of its own, and all of them moved for each
+    // one taken: 400,000 pieces of a byte took minutes. Counted here by the
+    // objects alive as the pieces are asked for.
+    let message = U8[](repeating: 7, count: 100_000)
+    let source = Pieces(GrpcFrame.encode(message), size)
+    var frames = GrpcFrameReader(source)
+    let before = MemoryStatistics.current().liveObjects
+    expect(try await frames.next()! == message)
+    expect(source.mostAlive - before < 2000, "\(source.mostAlive - before) objects")
+    expect(try await frames.next() == none)
 }
 
 // ---- Name resolution and load balancing ---------------------------------------------

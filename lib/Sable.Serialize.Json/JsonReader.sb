@@ -94,12 +94,16 @@ public struct JsonReader {
     var isWhole: Bool = true
     var markEnd: Int = 0
 
+    // How many bytes a token may be, of a reader given them as they come.
+    let longest: Int
+
     // A reader of bytes, perhaps known to be UTF-8, or of none yet.
     init(_ bytes: U8[:], _ options: ParseOptions, isFinal: Bool, isText: Bool) {
         self.bytes = bytes
         self.options = options
         self.isFinal = isFinal
         self.isText = isText
+        self.longest = isFinal ? .max : options.maxTokenBytes ?? .max
     }
 
     /// A reader of a document's bytes, read where they are.
@@ -115,7 +119,9 @@ public struct JsonReader {
     }
 
     /// A reader with no bytes yet: `append` gives it some, and `finish`
-    /// says they were the last.
+    /// says they were the last. A token is held until its end comes, however
+    /// long it is: `ParseOptions.maxTokenBytes` sets a limit, which bytes
+    /// from a source that is not trusted need.
     ///
     /// ```sable
     /// var reader = JsonReader.streaming()
@@ -232,6 +238,30 @@ public struct JsonReader {
     /// The next token. None at the end of the document; or, of a streaming
     /// reader, when the bytes it has are the beginning of one.
     public mutating fn next() throws(JsonError) -> JsonToken? {
+        if longest == .max {
+            return try read()
+        }
+
+        let token = try read()
+        if token == .Key || token == .String {
+            try checkLength(tokenStart, valueEnd + 1)
+        } else if token == .Number {
+            try checkLength(valueStart, valueEnd)
+        } else if token == none && !isFinal {
+            // What there is of one that has not ended.
+            try checkLength(at, bytes.count)
+        }
+
+        return token
+    }
+
+    fn checkLength(_ start: Int, _ end: Int) throws(JsonError) {
+        if end - start > longest {
+            throw .TooLong(at: position(start), limit: longest)
+        }
+    }
+
+    mutating fn read() throws(JsonError) -> JsonToken? {
         while true {
             var i = at
             if i < bytes.count && bytes[i] <= 0x20 {
@@ -774,6 +804,7 @@ public struct JsonReader {
             throw .UnexpectedCharacter(at: position(start), found: scalar(start), expected: "a comment")
         }
 
+        try checkLength(start, at)
         try checkUtf8(start + 2, end)
         scanned = 0
         valueStart = start + 2

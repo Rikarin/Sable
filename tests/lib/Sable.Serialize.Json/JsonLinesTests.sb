@@ -323,3 +323,106 @@ fn noByteOrderMarkIsWritten() throws {
     assertEqual(try Json.encodeBytes(1), [0x31])
     assertEqual(try JsonLines.encode([1]), "1\n")
 }
+
+// Bytes that begin so and go on with one alike for ever: given in pieces, and
+// counted. More than a test needs ends the program, not the memory.
+final class Endless: AsyncReader {
+    var given = 0
+    let first: U8[]
+    let byte: U8
+
+    init(_ first: String, then byte: U8) {
+        self.first = utf8(first)
+        self.byte = byte
+    }
+
+    fn piece(_ count: Int) -> U8[] {
+        precondition(given < 1 << 24, "read on past the limit")
+        var bytes = given == 0 ? first : []
+        bytes.append(repeating: byte, count: count - bytes.count)
+        given += count
+        return bytes
+    }
+
+    async fn read(upTo count: Int) throws(IoError) -> U8[] {
+        return piece(count)
+    }
+}
+
+let bounded = ParseOptions(maxTokenBytes: 100_000, allowComments: true)
+
+@test
+fn aLineThatNeverEndsIsAnError() async {
+    let source = Endless("1\n2\n", then: 0x78)
+    let error = await expectThrows(JsonStreamError.self) { _ = try await total(JsonLines.values(of: Int.self, reading: source, options: bounded)) }
+    assertEqual(error?.description(), "line 3: longer than 100000 bytes")
+    expect(source.given <= 200_000)
+}
+
+@test(arguments: [("[1,\"", 0x78, 1), ("[[", 0x20, 0), ("[1", 0x20, 0)])
+fn anElementThatNeverEndsIsAnError(first: String, byte: U8, index: Int) async {
+    let source = Endless(first, then: byte)
+    let error = await expectThrows(JsonStreamError.self) { _ = try await total(Json.elements(of: Int.self, reading: source, options: bounded)) }
+    assertEqual(error?.description(), "$[\(index)]: longer than 100000 bytes")
+    expect(source.given <= 200_000)
+}
+
+@test(arguments: [("[1,\n \"", 0x78), ("[1,\n 2", 0x33), ("[1,\n //", 0x78), ("[1,\n /*", 0x0A), ("[{},\n{\"", 0x78)])
+fn aTokenThatNeverEndsIsAnError(first: String, byte: U8) async {
+    let source = Endless(first, then: byte)
+    let error = await expectThrows(JsonStreamError.self) {
+        var reader = JsonReader.streaming(bounded)
+        while try await reader.next(from: source) != none { }
+    }
+
+    assertEqual(error?.description(), "line 2, column 2: longer than 100000 bytes")
+    expect(source.given <= 200_000)
+    let skipped = Endless(first, then: byte)
+    await expectThrows(JsonStreamError.self) {
+        var reader = JsonReader.streaming(bounded)
+        _ = try await reader.next(from: skipped)
+        try await reader.skipValue(from: skipped)
+    }
+
+    expect(skipped.given <= 200_000)
+}
+
+/// What is as long as may be is read, and what is a byte longer is not,
+/// however the bytes come.
+@test(arguments: [1, 3, 7, 1000])
+fn theLimitIsTheSameHoweverTheBytesCome(size: Int) async throws {
+    let options = ParseOptions(maxTokenBytes: 6, allowComments: true)
+    let lines = try await total(JsonLines.values(of: Int.self, reading: Pieces("123456\n\n     1\n100000", size: size), options: options))
+    assertEqual(lines, 223_457)
+    for text in ["1\n1234567\n", "1\n1234567", "1\n      1\n"] {
+        let error = await expectThrows(JsonStreamError.self) { _ = try await total(JsonLines.values(of: Int.self, reading: Pieces(text, size: size), options: options)) }
+        assertEqual(error?.description(), "line 2: longer than 6 bytes")
+    }
+
+    assertEqual(try await total(Json.elements(of: Int.self, reading: Pieces("[123456,          1    \n,100000]", size: size), options: options)), 223_457)
+    for text in ["[1,1234567]", "[1,1234567,1]", "[1, 1      ]"] {
+        let error = await expectThrows(JsonStreamError.self) { _ = try await total(Json.elements(of: Int.self, reading: Pieces(text, size: size), options: options)) }
+        assertEqual(error?.description(), "$[1]: longer than 6 bytes")
+    }
+
+    var reader = JsonReader.streaming(options)
+    let whole = Pieces("  [  \"abcd\"  , 123456 , /*ab*/ { \"efgh\" : true } ] ", size: size)
+    var count = 0
+    while try await reader.next(from: whole) != none {
+        count += 1
+    }
+
+    assertEqual(count, 8)
+    for text in ["[\"abcde\"]", "[1234567]", "[/*abc*/]", "[{\"abcde\":1}]", "1234567", "//abcde\n1"] {
+        let error = await expectThrows(JsonStreamError.self) {
+            var bad = JsonReader.streaming(options)
+            let source = Pieces(text, size: size)
+            while try await bad.next(from: source) != none { }
+        }
+
+        expect(error?.description().hasSuffix(": longer than 6 bytes") == true, text)
+        // All there already, it takes no more.
+        var held = JsonReader(text, options: options)
+        while try held.next() != none { }
+    }
+}

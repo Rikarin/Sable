@@ -211,10 +211,20 @@ public final class YamlEmitter {
         putComment(lines, level.column)
     }
 
-    /// A comment on the line of the node whose event is next, after it: a
-    /// scalar or an alias of a block collection, or an empty one. It is one
-    /// line: a line break in it, which would end it, is an error, as is a
-    /// character YAML does not allow.
+    /// A comment on the line of the node whose event is next, after it: of a
+    /// flow collection, after its closing bracket; of a block collection,
+    /// after the indicator it is the value of, its entries on the lines
+    /// below. In a flow collection, after a key, and after a block collection
+    /// that is a document's value, it is left out. It is one line: a line
+    /// break in it, which would end it, is an error, as is a character YAML
+    /// does not allow.
+    ///
+    /// ```sable
+    /// let ports = YamlNode.sequence([.int(80), .int(443)], style: .Flow)
+    /// ports.trailingComment = "both"
+    /// let node = YamlNode.mapping([YamlEntry(.string("ports"), ports)])
+    /// assert(try! Yaml.print(node) == "ports: [80, 443] # both\n")
+    /// ```
     public fn trailingComment(_ text: String) throws(YamlError) {
         if try yamlCommentLines(text).count != 1 {
             throw YamlError { kind: .Character, offset: 0, line: 0, column: 0, reason: "a trailing comment has a line break" }
@@ -241,15 +251,23 @@ public final class YamlEmitter {
         written.append(0x0A)
     }
 
+    // Whether a comment may go after the node on its line: not in a flow
+    // collection, nor after a key.
+    var takesTrailing: Bool {
+        get {
+            if levels.isEmpty {
+                return true
+            }
+
+            let level = levels[levels.count - 1]
+            return !level.isFlow && (!level.isMap || level.onValue)
+        }
+    }
+
     fn putTrailing() {
         if let text = trailing {
             trailing = none
-            var flow = false
-            if !levels.isEmpty {
-                flow = levels[levels.count - 1].isFlow || levels[levels.count - 1].isMap && !levels[levels.count - 1].onValue
-            }
-
-            if !flow {
+            if takesTrailing {
                 needsSpace = true
                 put(text.hasPrefix("#") ? text : "# " + text)
             }
@@ -429,14 +447,15 @@ public final class YamlEmitter {
             flow = true
         }
 
-        let comment = pendingTrailing
+        let comment = takesTrailing ? pendingTrailing : none
         pendingTrailing = none
         try place(flow ? .Flow : .Block, event)
         if flow {
             put(event.kind == .SequenceStart ? "[" : "{")
         } else if let comment = comment {
-            // Not after a collection that starts on its line.
-            if !childCompact && !levels.isEmpty {
+            if !levels.isEmpty {
+                // The entries start on the next line, were they to on this.
+                childCompact = false
                 let next = trailing
                 trailing = comment
                 putTrailing()
@@ -444,7 +463,9 @@ public final class YamlEmitter {
             }
         }
 
-        levels.append(YamlLevel(isMap: event.kind == .MappingStart, isFlow: flow, column: childColumn, compact: childCompact && !flow))
+        var level = YamlLevel(isMap: event.kind == .MappingStart, isFlow: flow, column: childColumn, compact: childCompact && !flow)
+        level.trailing = flow ? comment : none
+        levels.append(level)
     }
 
     fn end(_ event: YamlEvent) throws(YamlError) {
@@ -460,6 +481,8 @@ public final class YamlEmitter {
         if level.isFlow {
             needsSpace = false
             put(level.isMap ? "}" : "]")
+            trailing = level.trailing
+            putTrailing()
         }
 
         done(spaced: false)
@@ -616,6 +639,9 @@ struct YamlLevel {
     var onValue: Bool = false
     var explicitKey: Bool = false
     var spaced: Bool = false
+
+    // The comment that goes after a flow collection's end.
+    var trailing: String? = none
 
     init(isMap: Bool, isFlow: Bool, column: Int, compact: Bool) {
         self.isMap = isMap

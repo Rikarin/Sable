@@ -257,7 +257,8 @@ public final class Simplify: SilFunctionPass {
     /// the class of — one it made, of a type known here — is the box's
     /// field: what a witness called directly and inlined reads it from.
     static fn foldBoxProjections(_ function: SilFunction) -> Bool {
-        var changed = false
+        // Replaced once, after the walk: no box or projection is one of them.
+        var replaced: Dictionary<SilValue, SilValue> = [:]
         for block in function.blocks {
             var i = 0
             while i < block.instructions.count {
@@ -285,14 +286,13 @@ public final class Simplify: SilFunctionPass {
                 let element = SilEdit.placed(RefElementAddrInst(cast, 0), block, address.location)
                 block.instructions[i] = element
                 block.instructions.insert(cast, at: i)
-                Uses.replace(function, address, element)
-                i += 1
-                changed = true
-                i += 1
+                replaced[address] = element
+                i += 2
             }
         }
 
-        return changed
+        Simplify.replaceAll(function, replaced)
+        return !replaced.isEmpty
     }
 
     /// The closure with no context a value is, when the function made it: directly, as a field of a struct it made, or through a slot stored once before 'at'.
@@ -485,7 +485,9 @@ public final class Simplify: SilFunctionPass {
 
     // ---- Branches -------------------------------------------------------------
 
-    static fn foldBranches(_ function: SilFunction) -> Bool {
+    static fn foldBranches(_ function: SilFunction) -> Bool => Simplify.foldBranches(function, EnumUses(function))
+
+    static fn foldBranches(_ function: SilFunction, _ uses: EnumUses) -> Bool {
         var changed = false
         for block in function.blocks {
             var replacement: BranchInst? = none
@@ -498,9 +500,10 @@ public final class Simplify: SilFunctionPass {
                     replacement = BranchInst(conditional.whenTrue, conditional.trueArguments)
                 }
             } else if let switchEnum = block.terminator as? SwitchEnumInst, let made = switchEnum.value as? EnumInst {
-                replacement = Simplify.decided(switchEnum, made) ?? Simplify.lent(function, switchEnum, made)
-            } else if let forward = block.terminator as? BranchInst, let through = Simplify.switchedThrough(function, forward), let direct = Simplify.decided(through.switchEnum, through.made) {
+                replacement = Simplify.decided(switchEnum, made) ?? Simplify.lent(uses, switchEnum, made)
+            } else if let forward = block.terminator as? BranchInst, let through = Simplify.switchedThrough(uses, forward), let direct = Simplify.decided(through.switchEnum, through.made) {
                 SilEdit.remove(block, through.made)
+                uses.leave(through.made)
                 // The borrows the switch's block ends first end here, on this way.
                 for instruction in through.target.instructions {
                     if let end = instruction as? EndBorrowInst {
@@ -517,18 +520,18 @@ public final class Simplify: SilFunctionPass {
 
             // A switch that took the enum it was given passes the payload on, owned: the enum is never made.
             if let switchEnum = block.terminator as? SwitchEnumInst, switchEnum.takes, let taken = switchEnum.value as? EnumInst {
-                let terminator = block.terminator
-                if function.blocks.contains(where: { b in
-                    b.instructions.contains(where: { i in i !== terminator && SilEdit.holds(i.operands, taken) })
-                }) {
+                if !uses.only(switchEnum, taken) {
                     continue
                 }
 
                 SilEdit.remove(taken.block!, taken)
+                uses.leave(taken)
             }
 
             branch.location = block.terminator!.location
             branch.block = block
+            uses.leave(block.terminator!)
+            uses.enter(branch)
             block.instructions[block.instructions.count - 1] = branch
             changed = true
         }
@@ -543,7 +546,7 @@ public final class Simplify: SilFunctionPass {
     /// itself, passing the payload (#1158). The block may first end borrows
     /// — of the dictionary an inlined 'd[k]' read (#1165) — which the
     /// branch then ends itself.
-    static fn switchedThrough(_ function: SilFunction, _ forward: BranchInst) -> (switchEnum: SwitchEnumInst, made: EnumInst, target: SilBlock)? {
+    static fn switchedThrough(_ uses: EnumUses, _ forward: BranchInst) -> (switchEnum: SwitchEnumInst, made: EnumInst, target: SilBlock)? {
         let target = forward.target
         guard forward.operands.count == 1, target.arguments.count == 1, let switchEnum = target.terminator as? SwitchEnumInst, switchEnum.takes,
             switchEnum.value === target.arguments[0], let made = forward.operands[0] as? EnumInst, SilEdit.same(made.block, forward.block),
@@ -555,15 +558,7 @@ public final class Simplify: SilFunctionPass {
             return none
         }
 
-        for block in function.blocks {
-            for instruction in block.instructions {
-                if instruction !== forward && SilEdit.holds(instruction.operands, made) {
-                    return none
-                }
-            }
-        }
-
-        return (switchEnum: switchEnum, made: made, target: target)
+        return uses.only(forward, made) ? (switchEnum: switchEnum, made: made, target: target) : none
     }
 
     /// A switch on an enum the function made, as a branch to its case.
@@ -602,7 +597,7 @@ public final class Simplify: SilFunctionPass {
     /// itself: the enum is never made, and what destroyed it destroys the
     /// payload. A copy of the payload for the binding is then a copy of a
     /// value destroyed after it, which the ARC passes forward or borrow.
-    static fn lent(_ function: SilFunction, _ switchEnum: SwitchEnumInst, _ made: EnumInst) -> BranchInst? {
+    static fn lent(_ uses: EnumUses, _ switchEnum: SwitchEnumInst, _ made: EnumInst) -> BranchInst? {
         guard !switchEnum.takes, let payload = made.payload, !payload.type.isTrivial else {
             return none
         }
@@ -620,25 +615,26 @@ public final class Simplify: SilFunctionPass {
         }
 
         var destroys: DestroyValueInst[] = []
-        for block in function.blocks {
-            for instruction in block.instructions {
-                if instruction === switchEnum || !SilEdit.holds(instruction.operands, made) {
-                    continue
-                }
-
-                guard let destroy = instruction as? DestroyValueInst, !destroy.uncounted && !destroy.reuse else {
-                    return none
-                }
-
-                destroys.append(destroy)
+        for user in uses.of(made) {
+            if user === switchEnum {
+                continue
             }
+
+            guard let destroy = user as? DestroyValueInst, !destroy.uncounted && !destroy.reuse else {
+                return none
+            }
+
+            destroys.append(destroy)
         }
 
         for destroy in destroys {
+            uses.leave(destroy)
             destroy.setOperand(0, payload)
+            uses.enter(destroy)
         }
 
         SilEdit.remove(made.block!, made)
+        uses.leave(made)
         return BranchInst(target, [payload])
     }
 
@@ -1619,6 +1615,66 @@ struct ComputedKey: Hashable {
         hasher.combine(operands.count)
         for operand in operands {
             hasher.combine(operand)
+        }
+    }
+}
+
+/// The instructions that use each enum a function makes, found when one is
+/// first asked for and kept as branches are folded: a function of thousands
+/// of optionals, each switched on, would otherwise be read whole for each
+/// (#2324).
+final class EnumUses {
+    let function: SilFunction
+    var users: Dictionary<SilValue, Set<SilInstruction>> = [:]
+    var found: Bool = false
+
+    /// How many instructions were looked at: what a test bounds the work by.
+    var work: Int = 0
+
+    init(_ function: SilFunction) {
+        self.function = function
+    }
+
+    /// The instructions that use the enum, in no order.
+    fn of(_ made: EnumInst) -> Set<SilInstruction> {
+        if !found {
+            found = true
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    enter(instruction)
+                }
+            }
+        }
+
+        let these = users[made] ?? Set()
+        work += these.count
+        return these
+    }
+
+    /// Whether nothing but the instruction uses the enum.
+    fn only(_ user: SilInstruction, _ made: EnumInst) -> Bool => of(made).allSatisfy({ $0 === user })
+
+    /// The instruction has come into the function, or uses other values now.
+    fn enter(_ instruction: SilInstruction) {
+        if !found {
+            return
+        }
+
+        work += 1
+        for operand in instruction.operandList where operand is EnumInst {
+            users.modify(operand, default: Set()) { $0.insert(instruction) }
+        }
+    }
+
+    /// The instruction leaves the function, or is about to use other values.
+    fn leave(_ instruction: SilInstruction) {
+        if !found {
+            return
+        }
+
+        work += 1
+        for operand in instruction.operandList where operand is EnumInst {
+            users.modify(operand, default: Set()) { $0.remove(instruction) }
         }
     }
 }

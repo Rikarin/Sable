@@ -952,3 +952,77 @@ fn structsGivenToALiteralAreLeftAloneInWorkThatGrowsWithThem() {
 
     expect(work[0] > 200 && work[1] < 5 * work[0], "\(work)")
 }
+
+/// A function, 'f', that passes an optional it makes to a block that switches on it, 'n' times over.
+fn switchedOn(_ n: Int) -> SilModule {
+    var text = "sil_class C { v: $Int }\n\nsil_enum Optional$C { Some($C), None }\n\nsil @f : $(@owned C, Bool) -> () {\nbb0(%0 : $C, %1 : $Bool):\n"
+    var next = 2
+    for i in 0..<n {
+        let b = 4 * i + 1
+        text += """
+              %\(next) = copy_value %0
+              %\(next + 1) = enum $Optional$C, #Some, %\(next)
+              br bb\(b)(%\(next + 1))
+            bb\(b)(%\(next + 2) : $Optional$C):
+              switch_enum [take] %\(next + 2), case #Some: bb\(b + 1), default bb\(b + 2)
+            bb\(b + 1)(%\(next + 3) : $C):
+              destroy_value %\(next + 3)
+              br bb\(b + 3)
+            bb\(b + 2):
+              br bb\(b + 3)
+            bb\(b + 3):
+
+            """
+        next += 4
+    }
+
+    return passInput(text + "  destroy_value %0\n  return\n}\n")
+}
+
+// The function was read whole for each: 2,000 took 15 s (#2324).
+@test
+fn optionalsPassedToASwitchAreFoldedInWorkThatGrowsWithThem() {
+    var work: Int[] = []
+    for n in [50, 200] {
+        let silModule = switchedOn(n)
+        let function = require(silModule.find("f"))
+        let uses = EnumUses(function)
+        expect(Simplify.foldBranches(function, uses))
+        expect(count(function, { $0 is EnumInst }) == 0)
+        function.removeUnreachableBlocks()
+        expect(count(function, { $0 is SwitchEnumInst }) == 0)
+        expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+        work.append(uses.work)
+    }
+
+    expect(work[0] > 50 && work[1] < 5 * work[0], "\(work)")
+}
+
+// One used by another too stays, and so does the switch it is passed to.
+@test
+fn anOptionalSomethingElseUsesIsNotFoldedAway() {
+    let silModule = passInput("""
+        sil_class C { v: $Int }
+
+        sil_enum Optional$C { Some($C), None }
+
+        sil @f : $(@owned C) -> Optional$C {
+        bb0(%0 : $C):
+          %1 = enum $Optional$C, #Some, %0
+          %2 = copy_value %1
+          br bb1(%1)
+        bb1(%3 : $Optional$C):
+          switch_enum [take] %3, case #Some: bb2, default bb3
+        bb2(%4 : $C):
+          destroy_value %4
+          br bb4
+        bb3:
+          br bb4
+        bb4:
+          return %2
+        }
+        """)
+    let function = require(silModule.find("f"))
+    expect(!Simplify.foldBranches(function))
+    expect(count(function, { $0 is EnumInst }) == 1 && count(function, { $0 is SwitchEnumInst }) == 1)
+}

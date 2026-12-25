@@ -745,3 +745,62 @@ fn aBalancedChannelReachesItsAddressesWhateverProxyTheEnvironmentNames() async t
     await a.stop()
     await b.stop()
 }
+
+/// A resolver that gives each of its lists in turn, the last again and
+/// again: how often it was asked is `count`.
+@immutable
+final class Listing: GrpcResolver {
+    let lists: SocketAddress[][]
+    let asked: Mutex<Int> = Mutex(0)
+
+    init(_ lists: SocketAddress[][]) {
+        self.lists = lists
+    }
+
+    var count: Int => asked.withLock { $0 }
+
+    fn resolve(host: String, port: Int) async throws(GrpcStatus) -> SocketAddress[] {
+        let at = asked.withLock { all in
+            all += 1
+            return all - 1
+        }
+
+        return lists[at < lists.count ? at : lists.count - 1]
+    }
+}
+
+/// Resolves nothing, as its registry says.
+struct Unlisted: GrpcResolver {
+    fn resolve(host: String, port: Int) async throws(GrpcStatus) -> SocketAddress[] {
+        throw GrpcStatus(.permissionDenied, "'\(host)' is not yours")
+    }
+}
+
+fn address(_ served: Served) -> SocketAddress {
+    return SocketAddress(.v4Loopback, port: served.server.ports[0])
+}
+
+/// A resolver that gives no address fails the call, not the program, and is
+/// asked again by the next (#3525).
+@test(arguments: [GrpcLoadBalancing.RoundRobin, .PickFirst])
+fn aResolverWithNoAddressFailsTheCall(_ policy: GrpcLoadBalancing) async throws {
+    let a = await serve(named: "a")
+    let resolver = Listing([[], [address(a)]])
+    var options = GrpcChannelOptions()
+    options.loadBalancing = policy
+    options.resolver = resolver
+    let channel = try GrpcChannel("http://orders:1", options: options)
+    await expectThrows(GrpcStatus(.unavailable, "'orders' has no address")) { _ = try await who(channel) }
+    expect(try await who(channel) == "a" && resolver.count == 2)
+    channel.close()
+    await a.stop()
+}
+
+@test
+fn whatAResolverThrowsIsTheCallsStatus() async throws {
+    var options = GrpcChannelOptions()
+    options.resolver = Unlisted()
+    let channel = try GrpcChannel("http://orders:1", options: options)
+    await expectThrows(GrpcStatus(.permissionDenied, "'orders' is not yours")) { _ = try await who(channel) }
+    channel.close()
+}

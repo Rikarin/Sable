@@ -48,6 +48,9 @@ struct TlsRecords: Sendable {
     var idleCount = 0
     var isAnswerQueued = false
 
+    /// How many records one key seals in TLS 1.3 before it is renewed.
+    var recordsPerKey: Int = TlsRecords.maxRecordsPerKey
+
     /// The longest Certificate taken, once the hellos have been exchanged:
     /// the options' of an end that takes any.
     var maxCertificateSize: Int = TlsRecords.maxMessageSize
@@ -62,6 +65,10 @@ struct TlsRecords: Sendable {
     /// ticket: a record's.
     static var maxMessageSize: Int => 65536
     static var maxLateMessageSize: Int => TlsRecordCipher.maximumContentByteCount
+
+    /// The most records AES-GCM may seal under one key, 2^24.5 (RFC 8446
+    /// §5.5), rounded down.
+    static var maxRecordsPerKey: Int => 1 << 24
 
     /// How many records and messages that bring nothing are taken in a row,
     /// as BoringSSL takes of KeyUpdates and of empty records (Go's crypto/tls
@@ -459,9 +466,38 @@ struct TlsRecords: Sendable {
         usePeerKey(TlsKeySchedule.nextTrafficSecret(suite!, peerSecret!))
         if requested == 1 && !isAnswerQueued {
             isAnswerQueued = true
-            try writer!.seal(handshakeMessage(24, [0]), type: .Handshake, appendingTo: &outgoing)
-            useOwnKey(TlsKeySchedule.nextTrafficSecret(suite!, ownSecret!))
+            try renewKey()
         }
+    }
+
+    /// The records a key seals before it is renewed, as the options say.
+    mutating fn limitKey(to count: Int) {
+        let most = TlsRecords.maxRecordsPerKey
+        recordsPerKey = count < 1 ? 1 : (count < most ? count : most)
+    }
+
+    /// A KeyUpdate queued, and what is written after it sealed under the
+    /// next secret's key.
+    mutating fn renewKey(requestingPeer: Bool = false) throws(TlsError) {
+        try writer!.seal(handshakeMessage(24, [requestingPeer ? 1 : 0]), type: .Handshake, appendingTo: &outgoing)
+        useOwnKey(TlsKeySchedule.nextTrafficSecret(suite!, ownSecret!))
+    }
+
+    /// The program's own KeyUpdate.
+    mutating fn updateKeys(requestingPeer: Bool) throws(TlsError) {
+        if !isConnected || isClosedForWriting || isFailed {
+            throw .Closed
+        }
+
+        if isTls12 {
+            throw .Failed(.internalError, reason: "TLS 1.2 cannot renew a connection's keys")
+        }
+
+        if quic != none {
+            throw .Failed(.internalError, reason: "QUIC renews its keys itself, with no message of TLS")
+        }
+
+        try renewKey(requestingPeer: requestingPeer)
     }
 
     /// A handshake message sent: sealed if there are keys, plain if not, in
@@ -485,7 +521,8 @@ struct TlsRecords: Sendable {
         }
     }
 
-    /// Application data sealed into records to send.
+    /// Application data sealed into records to send, under a new key each
+    /// time one has sealed as many as it may.
     mutating fn write(_ bytes: U8[:]) throws(TlsError) {
         if !isConnected || isClosedForWriting || isFailed || quic != none {
             throw .Closed
@@ -493,6 +530,10 @@ struct TlsRecords: Sendable {
 
         var at = 0
         while at < bytes.count {
+            if !isTls12 && writer!.sequenceNumber >= recordsPerKey {
+                try renewKey()
+            }
+
             let end = bytes.count - at > TlsRecordCipher.maximumContentByteCount ? at + TlsRecordCipher.maximumContentByteCount : bytes.count
             try writer!.seal(bytes[at..<end], type: .ApplicationData, appendingTo: &outgoing)
             at = end

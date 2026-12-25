@@ -444,3 +444,124 @@ fn whatComesAfterACloseIsNotRead(_ version: TlsVersion) throws {
         expect(b.isPeerClosed && b.takeReceived() == "last".utf8Bytes(), "\(how)")
     }
 }
+
+@test(arguments: [TlsCipherSuite.Aes128GcmSha256, .Aes256GcmSha384, .ChaCha20Poly1305Sha256])
+fn aKeyIsRenewedBeforeItHasSealedTooMuch(_ suite: TlsCipherSuite) throws {
+    let pki = testPki()
+    let secrets = Secrets()
+    var clientOptions = pki.clientOptions()
+    clientOptions.maxRecordsPerKey = 4
+    var serverOptions = pki.serverOptions()
+    serverOptions.maxRecordsPerKey = 3
+    serverOptions.ticketKey = none
+    serverOptions.cipherSuites = [suite]
+    serverOptions.keyLog = TlsKeyLog(secrets)
+    var client = TlsClientConnection(host: "localhost", options: clientOptions)
+    var server = TlsServerConnection(options: serverOptions)
+    try exchange(&client, &server)
+    // Ten records of data in one write: four, a KeyUpdate that asks for none
+    // back, four, another, and two.
+    let bytes = U8[](repeating: 7, count: 9 * 16384 + 1)
+    try client.write(bytes)
+    let sent = client.takeOutgoing()
+    try server.receive(sent)
+    expect(server.takeReceived() == bytes && server.takeOutgoing().isEmpty)
+    var secret = secrets.secret("CLIENT_TRAFFIC_SECRET_0")
+    var reader = TlsRecordCipher(suite, trafficSecret: secret)
+    var at = 0
+    var seen: String[] = []
+    while at < sent.count {
+        let end = at + 5 + (Int(sent[at + 3]) << 8 | Int(sent[at + 4]))
+        let (type, content) = try reader.open(sent[at..<end])
+        at = end
+        if type == .Handshake {
+            expect(content == [24, 0, 0, 1, 0])
+            secret = TlsKeySchedule.nextTrafficSecret(suite, secret)
+            reader = TlsRecordCipher(suite, trafficSecret: secret)
+        }
+
+        seen.append(type == .Handshake ? "K" : "d")
+    }
+
+    expect(seen.joined(separator: "") == "ddddKddddKdd")
+    // A record at a time, and the server's own as well.
+    for i in 0..<20 {
+        try client.write([U8(i)])
+        try server.write([U8(i), 1])
+        try exchange(&client, &server)
+        expect(server.takeReceived() == [U8(i)] && client.takeReceived() == [U8(i), 1])
+    }
+}
+
+@test
+fn aProgramRenewsTheKeys() throws {
+    var ends = try Connected()
+    let suite = TlsCipherSuite.Aes128GcmSha256
+    var own = TlsRecordCipher(suite, trafficSecret: ends.clientSecret)
+    try ends.client.updateKeys()
+    try ends.client.write([1])
+    var sent = ends.client.takeOutgoing()
+    expect(try own.open(sent[0..<27]) == (.Handshake, [24, 0, 0, 1, 0]))
+    var next = TlsRecordCipher(suite, trafficSecret: TlsKeySchedule.nextTrafficSecret(suite, ends.clientSecret))
+    expect(try next.open(sent[27..<sent.count]) == (.ApplicationData, [1]))
+    try ends.server.receive(sent)
+    expect(ends.server.takeReceived() == [1] && ends.server.takeOutgoing().isEmpty)
+
+    // Asked to, the other end renews its own.
+    try ends.client.updateKeys(requestingPeer: true)
+    sent = ends.client.takeOutgoing()
+    expect(try next.open(sent) == (.Handshake, [24, 0, 0, 1, 1]))
+    try ends.server.receive(sent)
+    try ends.server.write([2])
+    let answer = ends.server.takeOutgoing()
+    var theirs = TlsRecordCipher(suite, trafficSecret: ends.serverSecret)
+    expect(try theirs.open(answer[0..<27]) == (.Handshake, [24, 0, 0, 1, 0]))
+    try ends.client.receive(answer)
+    expect(ends.client.takeReceived() == [2])
+    // Both at once.
+    try ends.client.updateKeys(requestingPeer: true)
+    try ends.server.updateKeys(requestingPeer: true)
+    try exchange(&ends.client, &ends.server)
+    try ends.client.write([3])
+    try ends.server.write([4])
+    try exchange(&ends.client, &ends.server)
+    expect(ends.server.takeReceived() == [3] && ends.client.takeReceived() == [4])
+}
+
+/// Whether what was thrown is that the connection is closed.
+fn isClosed(_ error: TlsError?) -> Bool {
+    if case .Some(.Closed) = error {
+        return true
+    }
+
+    return false
+}
+
+@test
+fn keysAreRenewedOnlyWhereTheyCanBe() throws {
+    let pki = testPki()
+    var client = TlsClientConnection(host: "localhost", options: pki.clientOptions())
+    var server = TlsServerConnection(options: pki.serverOptions())
+    expect(isClosed(catching { () throws(TlsError) in try client.updateKeys() }))
+    expect(isClosed(catching { () throws(TlsError) in try server.updateKeys() }))
+    try exchange(&client, &server)
+    client.close()
+    expect(isClosed(catching { () throws(TlsError) in try client.updateKeys() }))
+    try server.updateKeys()
+
+    // TLS 1.2 cannot, and goes on; nor is its key renewed for it.
+    var options = pki.clientOptions()
+    options.maximumVersion = .Tls12
+    options.maxRecordsPerKey = 2
+    client = TlsClientConnection(host: "localhost", options: options)
+    server = TlsServerConnection(options: pki.serverOptions())
+    try exchange(&client, &server)
+    let error = catching { () throws(TlsError) in try client.updateKeys() }
+    expect(error?.description().contains("TLS 1.2 cannot renew") ?? false, "\(error:?)")
+    for i in 0..<5 {
+        try client.write([U8(i)])
+    }
+
+    try exchange(&client, &server)
+    expect(server.takeReceived() == [0, 1, 2, 3, 4])
+}

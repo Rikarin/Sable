@@ -165,3 +165,26 @@ fn aReadAndAWriteTogetherKeepEachRecordWhole() async throws {
     expect(await server.value)
     tcp.close()
 }
+
+@test
+fn aStreamRenewsItsKeysAndAsksForTheOthers() async throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    var options = pki.serverOptions()
+    options.maxRecordsPerKey = 2
+    let serving = options
+    let server = Task.spawn { try? await answerOnce(listener, serving) }
+    let tcp = try await TcpStream.connect(host: "127.0.0.1", port: listener.port)
+    let tls = try await TlsStream.connect(tcp, host: "localhost", options: pki.clientOptions())
+    try await tls.updateKeys()
+    try await tls.write([1, 2])
+    try await tls.updateKeys(requestingPeer: true)
+    try await tls.write(U8[](repeating: 3, count: 100_000))
+    try await tls.close()
+    let closed = await expectThrows(TlsError.self) { try await tls.updateKeys() }
+    expect(closed != none)
+    let reply = try await readToEnd(tls)
+    expect(reply.count == 100_002 && reply[0..<3] == [2, 3, 4] && reply[100_001] == 4)
+    _ = await server.value
+    tcp.close()
+}

@@ -5395,7 +5395,10 @@ again when it is stale. A request of HTTP/1.1 that has
 a final status first is the answer, the body not sent and the connection
 not kept. Both ends of a TLS connection export keying material
 (`exportKeyingMaterial`: RFC 8446 §7.5, RFC 5705 for TLS 1.2), the same
-bytes as OpenSSL's; `Dns.hostName(of:)` is reverse DNS.
+bytes as OpenSSL's; `Dns.hostName(of:)` is reverse DNS. An end of TLS 1.3
+renews its key by itself once it has sealed `maxRecordsPerKey` records
+(2^24, within the 2^24.5 RFC 8446 §5.5 lets AES-GCM), and when the program
+calls `updateKeys`, which may ask the other end to renew its own.
 
 What #604 asked for that is not here, and why:
 

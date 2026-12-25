@@ -6,9 +6,13 @@ import Sable.Text
 // '@openApiClient(file: "openapi.json")' on an empty enum, or
 // '@openApiClient(source: """{...}""")': an OpenAPI 3.x document (JSON) as
 // Sable, spec first, as Swift's swift-openapi-generator makes it. In the
-// enum: each schema of the document's components a type — an object a
-// struct that is `Serializable`, its properties fields (those not required
-// optional), a string's enum an enum, anything else a `JsonValue` — and a
+// enum: each schema of the document's components a type — an object of
+// properties a struct that is `Serializable`, its properties fields (those
+// not required, or that may be null, optional) and, where the schema says
+// 'additionalProperties', a dictionary of the other keys (where it does
+// not, they are dropped); an object without properties a dictionary, or a
+// `JsonValue` if it does not say of what; a string's enum an enum, anything
+// else a `JsonValue` — and a
 // `Client` over an `HttpClient`, whose methods are the operations, named by
 // their `operationId` (else their method and path): the path's parameters
 // first, then the query's and the headers' (those not required optional),
@@ -152,6 +156,14 @@ fn apiItems(_ value: ApiJson?) -> ApiJson[] {
 fn isNull(_ value: ApiJson) -> Bool {
     if case .Null = value {
         return true
+    }
+
+    return false
+}
+
+fn apiFalse(_ value: ApiJson?) -> Bool {
+    if let found = value, case .Flag(let flag) = found {
+        return !flag
     }
 
     return false
@@ -668,6 +680,30 @@ struct ApiWriter {
         return made != "JsonValue" && !made.hasSuffix("?") && isNullable(given) ? made + "?" : made
     }
 
+    // Whether a schema is written as a struct: an object of properties, or
+    // one that has none and allows no other either.
+    fn isStruct(_ schema: ApiJson) -> Bool {
+        if !apiMembers(apiField(schema, "properties")).isEmpty {
+            return true
+        }
+
+        return kind(schema) == "object" && apiFalse(apiField(schema, "additionalProperties"))
+    }
+
+    // What an object holds beside its properties, if it says so: a map of
+    // `JsonValue`s, or of the type 'additionalProperties' says.
+    fn mapType(_ schema: ApiJson) -> String? {
+        guard let values = apiField(schema, "additionalProperties") else {
+            return none
+        }
+
+        if case .Object(_) = values {
+            return "[String: \(type(of: values))]"
+        }
+
+        return apiTrue(values) ? "[String: JsonValue]" : none
+    }
+
     // The type of a schema's values that are not null. A component's name is
     // that of this one, whether or not it allows null.
     fn valueType(of given: ApiJson) -> String {
@@ -700,11 +736,7 @@ struct ApiWriter {
         } else if kind == "array" {
             made = "\(type(of: apiField(given, "items")))[]"
         } else if kind == "object" && apiMembers(apiField(given, "properties")).isEmpty {
-            if let values = apiField(given, "additionalProperties") {
-                if case .Object(_) = values {
-                    made = "[String: \(type(of: values))]"
-                }
-            }
+            made = mapType(given) ?? made
         }
 
         return made
@@ -717,7 +749,7 @@ struct ApiWriter {
         let cases = apiItems(apiField(schema, "enum")).filter({ !isNull($0) })
         let kind = self.kind(schema)
         text.appendLine()
-        if kind == "object" || !properties.isEmpty {
+        if isStruct(schema) {
             var needed: String[] = []
             for item in apiItems(apiField(schema, "required")) {
                 if let key = apiString(item) {
@@ -747,12 +779,20 @@ struct ApiWriter {
                 fields.append("\(apiEscaped(field)): \(type)\(initial)")
             }
 
+            var names = properties.map((p) => apiEscaped(isIdentifier(p.key) ? p.key : camel(p.key, upper: false)))
+            if let others = mapType(schema) {
+                text.appendLine("        /// What the object holds beside these.")
+                text.appendLine("        @serialize(flatten)")
+                text.appendLine("        \(access)var additionalProperties: \(others) = [:]")
+                fields.append("additionalProperties: \(others) = [:]")
+                names.append("additionalProperties")
+            }
+
             if !access.isEmpty {
                 // A public struct's memberwise initialiser is not public.
                 text.appendLine()
                 text.appendLine("        \(access)init(\(fields.joined(separator: ", "))) {")
-                for property in properties {
-                    let field = apiEscaped(isIdentifier(property.key) ? property.key : camel(property.key, upper: false))
+                for field in names {
                     text.appendLine("            self.\(field) = \(field)")
                 }
 

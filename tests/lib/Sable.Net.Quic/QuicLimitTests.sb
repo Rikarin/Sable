@@ -472,3 +472,170 @@ fn aStreamCutAnyHowIsRead() throws {
         expect(read == bytes && rogue.server.isFinished(0) && rogue.server.error == none, "\(rogue.server.error:?)")
     }
 }
+
+// ---- Numbers QUIC has no room for (#3500) ---------------------------------------
+
+/// A client's end and a listener, connected.
+fn connected(_ options: QuicConnectionOptions) async throws(QuicError) -> (QuicListener, QuicConnection, QuicConnection) {
+    let identity = QuicTestIdentity()
+    var (clientOptions, serverOptions) = (identity.clientOptions(), identity.serverOptions())
+    clientOptions.connection = options
+    serverOptions.connection = options
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: serverOptions)
+    let accepting = Task.spawn { try! await listener.accept() }
+    let client = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: clientOptions)
+    return (listener, client, await accepting.value)
+}
+
+/// The code out of its range ends the program in the call that gave it, and
+/// says what the range is.
+@test(arguments: [-1, .min, QuicVarint.max + 1, .max])
+fn anErrorCodeOutOfItsRangeIsRefusedInItsCall(_ code: Int) {
+    let range = "a QUIC error code is from 0 to 2^62 - 1, and \(code) is not"
+    var pair = QuicPair(QuicTestIdentity())
+    pair.advance(.milliseconds(100))
+    expect(try! pair.client.openStream(bidirectional: true) == 0)
+    // One there is not, too: no code of it would be sent.
+    for id in [0, 400] {
+        expectPanic(range) { pair.client.abortWrite(id, errorCode: code) }
+        expectPanic(range) { pair.client.abortRead(id, errorCode: code) }
+        expectPanic(range) { pair.client.release(id, errorCode: code) }
+    }
+
+    expectPanic(range) { pair.client.close(errorCode: code, now: pair.now) }
+}
+
+@test(arguments: ["write", "read", "close"], timeout: .seconds(60))
+fn aConnectionsCallsRefuseACodeOutOfItsRange(_ which: String) async {
+    await expectPanic("a QUIC error code is from 0 to 2^62 - 1, and -1 is not") {
+        let (_, client, _) = try! await connected(QuicConnectionOptions())
+        let stream = try! await client.openStream(bidirectional: true)
+        match which {
+            case "write" => stream.abortWrite(errorCode: -1)
+            case "read"  => stream.abortRead(errorCode: -1)
+            default      => await client.close(errorCode: -1)
+        }
+    }
+}
+
+/// The largest code comes as it is.
+@test(timeout: .seconds(60))
+fn theLargestErrorCodeComesWhole() async throws {
+    let (listener, client, server) = try await connected(QuicConnectionOptions())
+    let stream = try await client.openStream(bidirectional: true)
+    try await stream.write([1])
+    let other = try await server.acceptStream()
+    expect(try await other.read(upTo: 1) == [1])
+    stream.abortWrite(errorCode: QuicVarint.max)
+    expect((try? await other.readAll()) == none)
+    expect(other.error?.code == QuicVarint.max)
+    stream.abortRead(errorCode: QuicVarint.max)
+    while (try? await other.write(pattern(1000))) != none { }
+    expect(other.error?.code == QuicVarint.max)
+    await client.close(errorCode: QuicVarint.max)
+    expect((try? await server.acceptStream()) == none)
+    expect(server.error?.code == QuicVarint.max)
+    listener.close()
+}
+
+/// The options with one of them given.
+fn options(_ name: String, _ value: Int) -> QuicConnectionOptions {
+    var options = QuicConnectionOptions()
+    match name {
+        case "maxInboundBidirectionalStreams"  => options.maxInboundBidirectionalStreams = value
+        case "maxInboundUnidirectionalStreams" => options.maxInboundUnidirectionalStreams = value
+        case "idleTimeout"                     => options.idleTimeout = .nanoseconds(value)
+        case "streamReceiveWindow"             => options.streamReceiveWindow = value
+        case "connectionReceiveWindow"         => options.connectionReceiveWindow = value
+        case "streamSendBuffer"                => options.streamSendBuffer = value
+        case "maxDatagramFrameSize"            => options.maxDatagramFrameSize = value
+        default                                => options.defaultStreamErrorCode = value
+    }
+
+    return options
+}
+
+let limited: String[] = [
+    "maxInboundBidirectionalStreams", "maxInboundUnidirectionalStreams", "idleTimeout", "streamReceiveWindow", "connectionReceiveWindow",
+    "streamSendBuffer", "maxDatagramFrameSize",
+]
+
+let coded: String[] = [
+    "maxInboundBidirectionalStreams", "maxInboundUnidirectionalStreams", "idleTimeout", "streamReceiveWindow", "connectionReceiveWindow",
+    "streamSendBuffer", "maxDatagramFrameSize", "defaultStreamErrorCode",
+]
+
+/// Nothing is sent for them: the client's socket is closed, and the
+/// listener's.
+@test(arguments: coded)
+fn aNegativeOptionIsRefusedByConnectAndBind(_ name: String) async throws {
+    let identity = QuicTestIdentity()
+    var (clientOptions, serverOptions) = (identity.clientOptions(), identity.serverOptions())
+    clientOptions.connection = options(name, -1)
+    serverOptions.connection = options(name, -1)
+    let silent = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let given = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let (own, port) = (given.localAddress, silent.localAddress.port)
+    var failures: String[] = []
+    do {
+        _ = try await QuicConnection.connect(to: silent.localAddress, host: "localhost", options: clientOptions, over: given)
+    } catch {
+        failures.append("\(error:?)")
+    }
+
+    do {
+        _ = try await QuicConnection.connect(host: "127.0.0.1", port: port, options: clientOptions)
+    } catch {
+        failures.append("\(error:?)")
+    }
+
+    // Its port is free again.
+    let again = try UdpSocket.bind(own)
+    do {
+        _ = try QuicListener.over(again, options: serverOptions)
+    } catch {
+        failures.append("\(error:?)")
+    }
+
+    try UdpSocket.bind(own).close()
+    silent.close()
+    expect(failures.count == 3 && failures.allSatisfy { $0.contains("'QuicConnectionOptions.\(name)'") }, "\(failures)")
+}
+
+/// A limit over the most there is is that most: the other end takes it, and
+/// streams go over the connection.
+@test(arguments: limited, [1 << 60, QuicVarint.max, .max], timeout: .seconds(60))
+fn aLimitOverTheMostIsTheMost(_ name: String, _ value: Int) async throws {
+    let (listener, client, server) = try await connected(options(name, value))
+    for bidirectional in [true, false, true] {
+        let stream = try await client.openStream(bidirectional: bidirectional)
+        try await stream.write(pattern(20_000))
+        stream.finishWriting()
+        let other = try await server.acceptStream()
+        expect(try await other.readAll() == pattern(20_000))
+        try await stream.flush()
+        if bidirectional {
+            other.finishWriting()
+            expect(try await stream.readAll() == [])
+        }
+    }
+
+    await client.close(errorCode: 0)
+    listener.close()
+}
+
+/// What the parameters say of a limit, and that they say none that is
+/// negative.
+@test
+fn parametersOverTheMostAreEncodedAsTheMost() throws {
+    var parameters = QuicTransportParameters()
+    parameters.initialMaxStreamsBidi = .max
+    parameters.initialMaxStreamsUni = (1 << 60) + 1
+    parameters.initialMaxData = .max
+    parameters.maxIdleTimeout = QuicVarint.max + 5
+    let read = try QuicTransportParameters.parse(parameters.encoded(), fromServer: false)
+    expect(read.initialMaxStreamsBidi == 1 << 60 && read.initialMaxStreamsUni == 1 << 60)
+    expect(read.initialMaxData == QuicVarint.max && read.maxIdleTimeout == QuicVarint.max)
+    parameters.initialMaxData = -1
+    expectPanic("a QUIC integer is from 0 to 2^62 - 1, and -1 is not") { _ = parameters.encoded() }
+}

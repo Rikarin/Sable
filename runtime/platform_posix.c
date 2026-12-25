@@ -972,7 +972,10 @@ static void watch_fault(int signal_number) {
     sigaction(signal_number, &action, NULL);
 }
 
+static void placement_note(void);
+
 static void platform_start(void) {
+    placement_note();
     watch_fault(SIGSEGV);
     watch_fault(SIGBUS);
     // A thread that loads a library is its program's: where that handles
@@ -1269,14 +1272,28 @@ static void condition_destroy(PlatformCondition *condition) {
     pthread_cond_destroy(condition);
 }
 
+// Whether the calling thread was given processors, or a priority, of its own.
+// On Linux a thread it starts would have them too.
+typedef struct Placed {
+    bool bound, ranked;
+} Placed;
+
+static _Thread_local Placed placed_here;
+
+// The calling thread, just started by one so placed, is where the program
+// started, and as urgent: as on every other system.
+static void placement_undo(Placed starter);
+
 typedef struct ThreadStart {
     void (*run)(void *argument);
     void *argument;
+    Placed starter;
 } ThreadStart;
 
 static void *thread_main(void *pointer) {
     ThreadStart start = *(ThreadStart *)pointer;
     free(pointer);
+    placement_undo(start.starter);
     // A stack for the overflow handler, for as long as the thread runs.
     char *memory = malloc(SIGNAL_STACK);
     stack_low = thread_stack_low();
@@ -1307,6 +1324,7 @@ static bool thread_start_sized(void (*run)(void *argument), void *argument, size
 
     start->run = run;
     start->argument = argument;
+    start->starter = placed_here;
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);
     // Whole pages, and room for a handler's frames and the runtime's own.
@@ -1331,6 +1349,12 @@ static bool thread_start(void (*run)(void *argument), void *argument) {
 }
 
 #if defined(__APPLE__)
+static void placement_note(void) { }
+
+static void placement_undo(Placed starter) {
+    (void)starter;
+}
+
 static void thread_set_name(const char *name) {
     // A longer one is refused whole.
     char some[64];
@@ -1510,6 +1534,7 @@ static void thread_set_name(const char *name) {
 // allows the nice value. The real-time policies are not used: they need
 // privilege, and can keep the system itself from running.
 static bool thread_set_priority(int priority) {
+    placed_here.ranked = true;
     static const int nice[] = { 19, 10, 0, -5, -10 };
     struct sched_param parameters = { .sched_priority = 0 };
     int policy = sched_getscheduler(0);
@@ -1565,8 +1590,58 @@ static bool thread_set_affinity(const int32_t *processors, int32_t count) {
     }
 
     bool bound = sched_setaffinity(0, size, set) == 0;
+    placed_here.bound |= bound;
     CPU_FREE(set);
     return bound;
+}
+
+// What the process was given to run on, its policy and its nice value, as
+// the runtime started: before any of the program's code gave its thread
+// others.
+static struct {
+    cpu_set_t *processors; // NULL where the system does not say
+    size_t size;
+    int count;
+    int policy, nice;
+} process_placement;
+
+static void placement_note(void) {
+    process_placement.policy = sched_getscheduler(0);
+    process_placement.nice = getpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid));
+    // As large as the kernel's own sets are, which it refuses less than.
+    for (int size = 1024; size <= 1 << 20; size *= 2) {
+        cpu_set_t *set = CPU_ALLOC((size_t)size);
+        if (set == NULL) {
+            return;
+        }
+
+        size_t bytes = CPU_ALLOC_SIZE((size_t)size);
+        if (sched_getaffinity(0, bytes, set) == 0) {
+            process_placement.processors = set;
+            process_placement.size = bytes;
+            process_placement.count = CPU_COUNT_S(bytes, set);
+            return;
+        }
+
+        CPU_FREE(set);
+    }
+}
+
+// Where the thread may not be as quick again as the process was (without
+// CAP_SYS_NICE), it stays as its starter is.
+static void placement_undo(Placed starter) {
+    if (starter.bound && process_placement.processors != NULL) {
+        sched_setaffinity(0, process_placement.size, process_placement.processors);
+    }
+
+    if (starter.ranked) {
+        struct sched_param parameters = { .sched_priority = 0 };
+        if (sched_getscheduler(0) == SCHED_IDLE && process_placement.policy != SCHED_IDLE) {
+            sched_setscheduler(0, process_placement.policy == SCHED_BATCH ? SCHED_BATCH : SCHED_OTHER, &parameters);
+        }
+
+        setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), process_placement.nice);
+    }
 }
 
 static int32_t thread_affinity(int32_t **processors) {
@@ -1876,22 +1951,7 @@ static int processor_count(void) {
         return count;
     }
 
-    long most = sysconf(_SC_NPROCESSORS_ONLN);
-    for (int size = 1024; size <= 1 << 20; size *= 2) {
-        cpu_set_t *set = CPU_ALLOC((size_t)size);
-        if (set == NULL) {
-            break;
-        }
-
-        int failed = sched_getaffinity(0, CPU_ALLOC_SIZE((size_t)size), set);
-        int bound = failed ? 0 : CPU_COUNT_S(CPU_ALLOC_SIZE((size_t)size), set);
-        CPU_FREE(set);
-        if (bound > 0) {
-            most = bound;
-            break;
-        }
-    }
-
+    long most = process_placement.count > 0 ? process_placement.count : sysconf(_SC_NPROCESSORS_ONLN);
     long limit = group_limit();
     if (limit > 0 && limit < most) {
         most = limit;

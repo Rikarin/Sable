@@ -7259,7 +7259,13 @@ actor or the task that started them may start or run any.
   processor's id is its group's number times 64 and its own); WASI, and a
   system that says nothing, a core per processor, alike, with no caches.
   The calling thread's `Thread.priority` and `setPriority`, `affinity` and
-  `setAffinity`, each a `Bool` of whether the system did it:
+  `setAffinity`, each a `Bool` of whether the system did it. They are that
+  thread's alone: one it starts, and the pool, begin with the processors the
+  process was started with, those `processorCount` counts, and its priority.
+  Linux, whose threads begin as the one that starts them, is asked for that as
+  each begins, and lets a thread that a slowed one starts be no quicker
+  without `CAP_SYS_NICE` (or a high enough `RLIMIT_NICE`): there the main
+  thread is slowed after the first task, or not at all.
 
   | | priority | affinity |
   |---|---|---|

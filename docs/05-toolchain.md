@@ -967,7 +967,8 @@ one of no qualifier or `_Null_unspecified`, which Swift unwraps implicitly
 pointer to one, `NSError **`) is a `RawPtr`, null or not whatever it says. A
 generic class's type parameter (`NSArray`'s `ObjectType`) is what it stands
 for: `id` where it has no bound, its bound's class where it has one. A `#define` is a constant: of an
-integer literal, of a string, of another constant's name, or of what clang
+integer literal (an `Int`, or of its C type where that is unsigned:
+`0xFFFFFFFF` is a `CUnsignedInt`), of a string, of another constant's name, or of what clang
 works out of an expression (`SDL_UINT64_C(0x20)`, `(1 << 4)`); a cast is of
 the type cast to (`EGL_CAST(EGLDisplay, 0)` a null `RawPtr<Opaque>`), a
 limit of a type Sable's own (`UINT32_MAX` is `U32.max`, `SIZE_MAX`

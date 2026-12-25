@@ -121,8 +121,10 @@ final class DataflowLink<T: Sendable> {
 struct OutletLinks<T: Sendable> {
     var links: DataflowLink<T>[] = []
 
-    // Whether a task gives items to the links, and the task, once it is known.
+    // Whether a task gives items to the links, which it does while there are
+    // any, how many such tasks there were, and the task, once it is known.
     var dispatching: Bool = false
+    var dispatches: Int = 0
     var dispatcher: Task<Void>? = none
 
     // What the block faulted with: the buffer may have been closed before.
@@ -223,22 +225,23 @@ final class BlockOutlet<T: Sendable> {
         return item
     }
 
-    // A link added; the task that gives items to the links started with
-    // the first. 'fault' faults the block, when a target that propagates
+    // A link added; the task that gives items to the links started where
+    // there was none. 'fault' faults the block, when a target that propagates
     // completion has faulted.
     fn link(_ link: DataflowLink<T>, fault: @escaping @Sendable (any Error) -> Void) {
         let start = links.withLock { (state: inout OutletLinks<T>) in
             state.links.append(link)
             if state.dispatching {
-                return false
+                return none as Int?
             }
 
             state.dispatching = true
-            return true
+            state.dispatches += 1
+            return state.dispatches
         }
 
         linked.wakeAll()
-        if start {
+        if let number = start {
             let outlet = self
             let task = Task.detached {
                 await outlet.dispatch(fault)
@@ -246,7 +249,7 @@ final class BlockOutlet<T: Sendable> {
 
             // Kept to be cancelled if the block faults, unless it has.
             let hasFailed = links.withLock { (state: inout OutletLinks<T>) in
-                if state.dispatching {
+                if state.dispatching && state.dispatches == number {
                     state.dispatcher = task
                 }
 
@@ -278,9 +281,15 @@ final class BlockOutlet<T: Sendable> {
 
     // Each item to the links, until the buffer ends: then the links that
     // propagate completion are completed, or faulted if the block has. A
-    // fault cancels the task, which then waits for nothing.
+    // fault cancels the task, which then waits for nothing. With the last
+    // link gone it takes no item more, and ends: they are 'receive's.
     fn dispatch(_ fault: (any Error) -> Void) async {
         while true {
+            if isUnlinked() {
+                tookLast()
+                return
+            }
+
             var item: T? = none
             do {
                 item = try await buffer.receive()
@@ -323,6 +332,19 @@ final class BlockOutlet<T: Sendable> {
         }
 
         drained.succeed(true)
+    }
+
+    // Whether no link is left, and so the task that gives items to them ends.
+    fn isUnlinked() -> Bool {
+        return links.withLock { (state: inout OutletLinks<T>) in
+            if !state.links.isEmpty {
+                return false
+            }
+
+            state.dispatching = false
+            state.dispatcher = none
+            return true
+        }
     }
 
     // The item given to the first link that takes it and has room, or else

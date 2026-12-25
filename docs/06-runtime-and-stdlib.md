@@ -6372,7 +6372,9 @@ purposes over the same `KeyRing`.
   `TestClock` in tests.
 - **Storage** is a `KeyRepository` of named documents (JSON):
   `DirectoryKeyRepository` writes each to a file of its own under another
-  name and renames it, on disk or in an `InMemoryFileSystem`. Other stores —
+  name and renames it, on disk or in an `InMemoryFileSystem`; on Unix the
+  files are the program's user's alone (0600), and so is a directory it makes
+  (0700). Other stores —
   a database, a vault — are the program's to write; the library has none.
 - **At rest** a key is stored as it is unless the options give a
   `KeyEncryptor`: `SecretKeyEncryptor` (AES-GCM under a key kept elsewhere)

@@ -2,7 +2,7 @@ module ConcurrentDictionaryTests
 
 // ConcurrentDictionary (Sable.Concurrency): against a Dictionary one
 // operation at a time, and under many tasks at once: each operation on a
-// key atomic, getOrInsert's closure run once per key, and iteration during
+// key atomic, getOrInsert's value one for all who ask, and iteration during
 // writes giving each entry that is there throughout exactly once.
 
 import ConcurrencySupport
@@ -105,6 +105,7 @@ fn randomOperationsAgreeWithADictionary() {
 @test
 fn manyTasksUpdatingAtOnceLoseNoUpdate() async {
     let counts = ConcurrentDictionary<Int, Int>()
+    let once = ConcurrentDictionary<Int, Lazy<Int>>()
     let made = Atomic(0)
     await withTaskGroup(of: Int.self) { group in
         var task = 0
@@ -113,12 +114,16 @@ fn manyTasksUpdatingAtOnceLoseNoUpdate() async {
                 var i = 0
                 while i < 20000 {
                     counts.update(i % 64, default: 0) { $0 += 1 }
-                    let value = counts.getOrInsert(1000 + i % 32, with: {
-                        made.add(1)
-                        return i % 32
+                    assertEqual(counts.getOrInsert(1000 + i % 32, with: { i % 32 }), i % 32)
+                    let key = i % 32
+                    let lazy = once.getOrInsert(key, with: {
+                        Lazy {
+                            made.add(1)
+                            return key
+                        }
                     })
 
-                    assertEqual(value, i % 32)
+                    assertEqual(lazy.value, key)
                     i += 1
                 }
 
@@ -254,4 +259,34 @@ fn aValueOrAKeyRemovedMayUseTheDictionaryAsItGoes() {
     assertEqual(left.load(), 304)
     dictionary.removeAll()
     assertEqual(left.load(), 504)
+}
+
+@immutable
+final class Memo {
+    let known = ConcurrentDictionary<Int, Int>()
+
+    // Asks for every smaller number inside the closure for its own.
+    fn steps(_ n: Int) -> Int {
+        return n == 0 ? 0 : known.getOrInsert(n, with: { steps(n - 1) + 1 })
+    }
+}
+
+@test(timeout: .seconds(60))
+fn aClosureThatMakesAValueMayUseTheDictionary() {
+    let memo = Memo()
+    assertEqual(memo.steps(200), 200)
+    assertEqual(memo.known.count, 200)
+}
+
+@test(timeout: .seconds(60))
+fn theValueKeptFirstIsGivenToAll() {
+    let dictionary = ConcurrentDictionary<String, Int>(shards: 1)
+    let got = dictionary.getOrInsert("a", with: {
+        // As another thread would, while this one makes its value.
+        dictionary.insert(1, forKey: "a")
+        return 2
+    })
+
+    assertEqual(got, 1)
+    assertEqual(dictionary["a"], 1)
 }

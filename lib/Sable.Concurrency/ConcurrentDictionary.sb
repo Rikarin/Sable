@@ -9,8 +9,9 @@ module Sable.Concurrency
 // release it, and every thread counting the same objects up and down would
 // pass their cache lines from core to core on every operation. Each operation on one key is
 // atomic: it holds that key's shard for its whole length, the closure of
-// getOrInsert and update included. What spans shards (count, iteration) sees
-// each shard as it is when it gets to it, not all of them at one moment.
+// update included; that of getOrInsert runs with none held, so that it may
+// use the dictionary. What spans shards (count, iteration) sees each shard as
+// it is when it gets to it, not all of them at one moment.
 
 /// A dictionary for many threads at once, each operation on a key atomic:
 /// .NET's `ConcurrentDictionary`. Its keys and values cross from thread to
@@ -185,14 +186,44 @@ public final class ConcurrentDictionary<Key: Hashable & Sendable, Value: Sendabl
     }
 
     /// The key's value, made by the closure and kept if it has none (.NET's
-    /// GetOrAdd). The closure runs at most once, holding the key's shard:
-    /// two threads that ask for the same key at once get the one value.
+    /// GetOrAdd). The closure runs with no lock held, so it may take its time
+    /// and use the dictionary, the same key included. Two threads that ask
+    /// for the same new key at once may each run theirs: the value kept first
+    /// is given to both, and the other dropped.
+    ///
+    /// ```sable
+    /// @immutable
+    /// final class Steps {
+    ///     let known = ConcurrentDictionary<Int, Int>()
+    ///
+    ///     fn to(_ n: Int) -> Int {
+    ///         return n == 0 ? 0 : known.getOrInsert(n, with: { to(n - 1) + 1 })
+    ///     }
+    /// }
+    /// assert(Steps().to(200) == 200)
+    /// ```
+    ///
+    /// A value that must be made at most once is kept as a `Lazy`, which is
+    /// made when the one kept is first asked for:
+    ///
+    /// ```sable
+    /// let made = Atomic(0)
+    /// let tables = ConcurrentDictionary<Int, Lazy<Int>>()
+    /// let table = tables.getOrInsert(7, with: { Lazy { made.add(1) + 1 } })
+    /// assert(table.value == 1 && tables[7]!.value == 1)
+    /// ```
     public fn getOrInsert(_ key: Key, with make: () -> Value) -> Value {
+        if let value = self[key] {
+            return value
+        }
+
+        let value = make()
         Runtime.share(key)
+        Runtime.share(value)
         let lock = acquire(key)
         unsafe {
             var entries = shard(lock).move()
-            let result = entries.orInsertWith(key, make)
+            let result = entries.orInsert(key, value)
             Runtime.share(entries)
             shard(lock).initialize(to: move entries)
             Runtime.lockRelease(lock)
@@ -201,7 +232,10 @@ public final class ConcurrentDictionary<Key: Hashable & Sendable, Value: Sendabl
     }
 
     /// Changes the key's value in place, holding its shard: whether it had
-    /// one to change.
+    /// one to change. The closure must not use the dictionary, nor the
+    /// `deinit` of what it replaces in the value: whatever is in the same
+    /// shard would wait for this call for ever. It is best short, as other
+    /// threads wait meanwhile, for other keys of the shard too.
     public fn update(_ key: Key, _ change: (inout Value) -> Void) -> Bool {
         let lock = acquire(key)
         unsafe {
@@ -215,7 +249,8 @@ public final class ConcurrentDictionary<Key: Hashable & Sendable, Value: Sendabl
     }
 
     /// Changes the key's value in place, starting from the default when it
-    /// has none, holding its shard (.NET's AddOrUpdate).
+    /// has none, holding its shard (.NET's AddOrUpdate). The closure must not
+    /// use the dictionary, as that of `update(_:_:)` must not.
     public fn update(_ key: Key, default fallback: Value, _ change: (inout Value) -> Void) {
         Runtime.share(key)
         Runtime.share(fallback)

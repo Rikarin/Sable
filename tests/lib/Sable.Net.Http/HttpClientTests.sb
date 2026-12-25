@@ -1119,3 +1119,31 @@ fn aBodySomeOfWhichWasReadIsNotSent() async throws {
         _ = try await HttpClient(directHandler()).post("http://127.0.0.1:9/", body: body)
     }
 }
+
+// RFC 9112 §6.2: the fields that frame a body are the client's own, whatever
+// the request's headers have of them.
+@test(arguments: [
+    ("POST", "Transfer-Encoding", "chunked", "abc", true, "Content-Length: 3"),
+    ("POST", "Content-Length", "9", "abc", true, "Content-Length: 3"),
+    ("POST", "Content-Length", "9", "abc", false, "Transfer-Encoding: chunked"),
+    ("POST", "Transfer-Encoding", "gzip", "", true, "Content-Length: 0"),
+    ("GET", "Content-Length", "5", "", true, ""),
+    ("GET", "Transfer-Encoding", "chunked", "", true, ""),
+])
+fn aBodysFramingIsTheClientsToSay(_ method: String, _ name: String, _ value: String, _ text: String, _ isLengthKnown: Bool, _ want: String) async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn { await serve(listener, log: log) { _ in Reply(.ok, text: "ok") } }
+    let connections = directHandler()
+    let body = isLengthKnown ? HttpBody(text: text) : HttpBody(stream: HttpBody(text: text))
+    var request = HttpRequest(method == "GET" ? .get : .post, try Url.parse(base(listener) + "/"), body: text.isEmpty ? none : body)
+    request.headers.add(name, value)
+    expect(try await HttpClient(connections).send(request).body.text() == "ok")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    let got = log.requests[0]
+    let framing = got.head.headers.fields.filter { $0.name == "Content-Length" || $0.name == "Transfer-Encoding" }.map { $0.name + ": " + $0.value }
+    expect(framing == (want.isEmpty ? [] : [want]))
+    expect(got.body == text.utf8Bytes())
+}

@@ -48,6 +48,18 @@ struct StreamState {
 
     /// Whether its final header fields have come: fields after are trailers.
     var hasHeaders: Bool = false
+
+    /// Whether this end has ended it, and whether the server has: it is over,
+    /// and counts no longer against the server's limit, once both have, or
+    /// either reset it (RFC 9113 §5.1.2).
+    var isSent: Bool = false
+    var isAnswered: Bool = false
+
+    init(events: StreamEvents, sendWindow: Int, isSent: Bool) {
+        self.events = events
+        self.sendWindow = sendWindow
+        self.isSent = isSent
+    }
 }
 
 /// What the connection's tasks share.
@@ -121,6 +133,21 @@ struct Http2State {
         }
 
         waiters = []
+    }
+
+    /// The stream as the server's END_STREAM leaves it: over, where this end
+    /// has ended it too. Nothing more comes on it.
+    mutating fn endReceiving(_ streamId: Int, _ stream: StreamState, _ now: @Sendable () -> Duration) {
+        if stream.isSent {
+            forget(streamId, now)
+            return
+        }
+
+        var half = stream
+        half.isAnswered = true
+        streams[streamId] = half
+        // What sends its body gives it up.
+        wake()
     }
 
     /// The stream over, and room for another.
@@ -247,7 +274,10 @@ final class Http2ClientConnection {
         }
 
         for (_, stream) in streams {
-            stream.events.channel.close(error: error)
+            // One the server had ended has all that came of it.
+            if !stream.isAnswered {
+                stream.events.channel.close(error: error)
+            }
         }
 
         transport.close()
@@ -349,6 +379,61 @@ final class Http2ClientConnection {
         next?.send(true)
     }
 
+    /// This end's END_STREAM written, unless the stream is over: noted before
+    /// it goes, as the server may end the stream once it has it. False where
+    /// the connection takes no more, as of `sendData`.
+    fn finishSending(_ streamId: Int) async throws(HttpError) -> Bool {
+        do {
+            try await lockWrites()
+            let isOpen = state.withLock { all in
+                var isOver = false
+                let isOpen = all.streams.modify(streamId) { stream in
+                    stream.isSent = true
+                    isOver = stream.isAnswered
+                }
+
+                if isOver {
+                    all.forget(streamId, now)
+                }
+
+                return isOpen
+            }
+
+            if !isOpen {
+                unlockWrites()
+                return true
+            }
+
+            try await writeHeld(Http2Frame(.data, flags: Http2Frame.endStream, streamId: streamId).encoded())
+        } catch {
+            if case .Io(_) = error {
+                return false
+            }
+
+            throw error
+        }
+
+        closeIfSpent()
+        return true
+    }
+
+    /// The connection closed, where it is ending and its last stream is over.
+    fn closeIfSpent() {
+        if state.withLock({ $0.isSpent }) {
+            close()
+        }
+    }
+
+    /// The body of a request not sent any further, as its response has ended:
+    /// the server told by a task of the connection's, for the response is
+    /// there to be read meanwhile.
+    fn stopSending(_ streamId: Int) {
+        let connection = self
+        unsafe {
+            _ = Task.detached { await connection.reset(streamId, .cancel) }
+        }
+    }
+
     /// The stream reset: the server is told, and the stream forgotten. For a
     /// fault of the server's, by the task that queues, what its response
     /// fails with, after a head that came before it.
@@ -363,11 +448,13 @@ final class Http2ClientConnection {
         }
 
         if let stream = live {
-            discard(stream.events, error)
-            try? await write(Http2Frame.rstStream(streamId, code).encoded())
-            if state.withLock({ $0.retired && $0.streams.isEmpty }) {
-                close()
+            // A response that had ended may be read yet.
+            if !stream.isAnswered {
+                discard(stream.events, error)
             }
+
+            try? await write(Http2Frame.rstStream(streamId, code).encoded())
+            closeIfSpent()
         }
     }
 
@@ -528,25 +615,24 @@ final class Http2ClientConnection {
         }
 
         let (streamId, events) = try await open(Http2ClientConnection.requestFields(request), secret: request.secretHeaders, ending: !hasBody)
+        var sending: HttpBodySending? = none
         if hasBody && request.body!.length == none {
             // A body of no length is sent as it comes, while the response
             // is read: the two ends talk at once (gRPC's streams).
-            sendAside(streamId, request.body!, [], request.timing)
+            sending = sendAside(streamId, request.body!, [], request.timing)
         }
 
         var answer: (Int, HttpHeaders, Bool)? = none
         do {
-            var isAside = hasBody && request.body!.length == none
-            if hasBody && !isAside {
+            if hasBody && sending == none {
                 // A server may answer before it has the body, and want its
                 // answer read before it takes more.
                 if let rest = try await sendBody(streamId, request.body!, unlessAnswered: true) {
-                    isAside = true
-                    sendAside(streamId, request.body!, rest, request.timing)
+                    sending = sendAside(streamId, request.body!, rest, request.timing)
                 }
             }
 
-            if !isAside {
+            if sending == none {
                 request.timing?.sent()
             }
 
@@ -559,15 +645,27 @@ final class Http2ClientConnection {
         }
 
         let (status, kept, end) = answer!
-        // Checked as the fields were.
-        let length = try kept.declaredLength()
         let bodiless = request.method == .head || status == 204 || status == 304
-        if end && !bodiless && (length ?? 0) != 0 {
-            throw .InvalidResponse("a response ended before its Content-Length")
+        var length: Int? = none
+        do {
+            // Checked as the fields were.
+            length = try kept.declaredLength()
+            if end && !bodiless && (length ?? 0) != 0 {
+                throw .InvalidResponse("a response ended before its Content-Length")
+            }
+        } catch {
+            _ = sending?.cut()
+            giveUp(streamId, events)
+            throw error
         }
 
         let stream = Http2BodyStream(self, streamId, events, ended: end)
         stream.declared = bodiless ? none : length
+        stream.sending = sending
+        if end {
+            stream.stopSending()
+        }
+
         let responseBody = HttpBody(source: .Stream(stream), length: end ? 0 : length, contentType: kept["content-type"], trailerBox: stream.trailers)
         let connection = self
         responseBody.onEnd = {
@@ -636,10 +734,7 @@ final class Http2ClientConnection {
 
         let (status, kept, end) = answer!
         if status < 200 || status >= 300 || end {
-            if !end {
-                await reset(streamId, .cancel)
-            }
-
+            await reset(streamId, .cancel)
             return (HttpStatus(code: status), kept, none)
         }
 
@@ -684,7 +779,7 @@ final class Http2ClientConnection {
 
                     let id = all.nextStreamId
                     all.nextStreamId += 2
-                    all.streams[id] = StreamState(events: events, sendWindow: all.peer.initialWindowSize)
+                    all.streams[id] = StreamState(events: events, sendWindow: all.peer.initialWindowSize, isSent: ending)
                     return id
                 }
             } catch {
@@ -769,7 +864,7 @@ final class Http2ClientConnection {
     /// The body, from what was read of it and not sent, sent by a task of
     /// its own while the response is read. What fails of it resets the
     /// stream.
-    fn sendAside(_ streamId: Int, _ body: HttpBody, _ rest: U8[], _ timing: HttpTimingRun?) {
+    fn sendAside(_ streamId: Int, _ body: HttpBody, _ rest: U8[], _ timing: HttpTimingRun?) -> HttpBodySending {
         let connection = self
         unsafe {
             let aside = body.sendAside(reset: {
@@ -786,6 +881,8 @@ final class Http2ClientConnection {
 
                 aside.end()
             }
+
+            return aside
         }
     }
 
@@ -803,7 +900,7 @@ final class Http2ClientConnection {
             }
 
             if chunk.isEmpty {
-                _ = try await sendData(Http2Frame(.data, flags: Http2Frame.endStream, streamId: streamId).encoded())
+                _ = try await finishSending(streamId)
                 return none
             }
 
@@ -823,6 +920,11 @@ final class Http2ClientConnection {
 
                 if granted == 0 || !(try await sendData(frame)) {
                     body.letGo()
+                    if granted == 0 {
+                        // The server is told, unless it reset the stream.
+                        stopSending(streamId)
+                    }
+
                     return none
                 }
 
@@ -850,14 +952,14 @@ final class Http2ClientConnection {
     }
 
     /// Up to so many bytes of window taken from the stream's and the
-    /// connection's, waiting while either is shut; none if the stream is
-    /// gone, or the connection. -1 where asked not to wait once the
+    /// connection's, waiting while either is shut; none if the server ended
+    /// the stream, or the connection is gone. -1 where asked not to wait once the
     /// stream's response has begun.
     fn reserve(_ streamId: Int, _ wanted: Int, unlessAnswered: Bool = false) async throws(HttpError) -> Int {
         while true {
             let waiter = Oneshot<Bool>()
             let granted = state.withLock { (all: inout Http2State) -> Int? in
-                guard var stream = all.streams[streamId] else {
+                guard var stream = all.streams[streamId], !stream.isAnswered else {
                     return 0
                 }
 
@@ -950,7 +1052,9 @@ final class Http2ClientConnection {
                             return found
                         }
 
-                        if let reset = stream {
+                        // After a whole response, it says that no more of the
+                        // request is wanted (RFC 9113 §8.1).
+                        if let reset = stream, !reset.isAnswered {
                             discard(reset.events, .Protocol(code, "the server reset the stream"))
                         }
                     }
@@ -1007,7 +1111,7 @@ final class Http2ClientConnection {
                 throw .Protocol(.flowControlError, "DATA past the connection's window")
             }
 
-            guard var found = all.streams[frame.streamId] else {
+            guard var found = all.streams[frame.streamId], !found.isAnswered else {
                 return (none, false, 0)
             }
 
@@ -1026,7 +1130,7 @@ final class Http2ClientConnection {
             }
 
             if end {
-                all.forget(frame.streamId, now)
+                all.endReceiving(frame.streamId, found, now)
             } else {
                 all.streams[frame.streamId] = found
             }
@@ -1079,7 +1183,7 @@ final class Http2ClientConnection {
         let status = (try? Int.parse(fields[":status"] ?? "")) ?? 0
         var fault: String? = none
         let stream: StreamState? = state.withLock { all in
-            guard var found = all.streams[streamId] else {
+            guard var found = all.streams[streamId], !found.isAnswered else {
                 return none
             }
 
@@ -1104,7 +1208,7 @@ final class Http2ClientConnection {
 
             found.hasHeaders = true
             if end {
-                all.forget(streamId, now)
+                all.endReceiving(streamId, found, now)
             } else {
                 all.streams[streamId] = found
                 // A body that waits for a window leaves it to a task aside.
@@ -1176,7 +1280,10 @@ final class Http2ClientConnection {
             var gone: StreamState[] = []
             for (id, stream) in all.streams {
                 if id > last {
-                    gone.append(stream)
+                    if !stream.isAnswered {
+                        gone.append(stream)
+                    }
+
                     all.streams[id] = none
                 }
             }
@@ -1250,6 +1357,9 @@ final class Http2BodyStream: AsyncReader {
     var declared: Int? = none
     var received: Int = 0
 
+    /// The request's body, where it is sent while this is read.
+    var sending: HttpBodySending? = none
+
     init(_ connection: Http2ClientConnection, _ streamId: Int, _ events: StreamEvents, ended: Bool) {
         self.connection = connection
         self.streamId = streamId
@@ -1262,6 +1372,15 @@ final class Http2BodyStream: AsyncReader {
     deinit {
         if !ended {
             connection.giveUp(streamId, events)
+        }
+    }
+
+    /// The rest of the request's body not sent, and what sends it let go where
+    /// it waits for more: its response has ended.
+    fn stopSending() {
+        if let aside = sending {
+            sending = none
+            _ = aside.cut()
         }
     }
 
@@ -1346,6 +1465,10 @@ final class Http2BodyStream: AsyncReader {
                     used += bytes.count
                     let opening = !end && used >= Http2ClientConnection.streamWindow / 2
                     connection.credit(opening ? streamId : none, streamUsed: opening ? used : 0, bytes.count)
+                    if end {
+                        stopSending()
+                    }
+
                     if opening {
                         used = 0
                     }
@@ -1354,6 +1477,7 @@ final class Http2BodyStream: AsyncReader {
                     try checkLength(true)
                     trailers.headers = fields
                     ended = true
+                    stopSending()
                 }
             }
         }
@@ -1442,7 +1566,7 @@ final class Http2Tunnel: AsyncReader, AsyncWriter {
                     await connection.reset(id, .cancel)
                     connection.discard(events)
                 } else {
-                    try? await connection.write(Http2Frame(.data, flags: Http2Frame.endStream, streamId: id).encoded())
+                    _ = try? await connection.finishSending(id)
                 }
             }
         }

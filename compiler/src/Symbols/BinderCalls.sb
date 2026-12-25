@@ -1024,7 +1024,6 @@ extension Binder {
         // literal does, where the literal converts to it: of 'check(x, 1.0,
         // { $0.abs() })', x of F32s, R is F32, as in Swift (#911).
         if arguments.contains(where: { $0 is BoundUnboundClosure }) {
-            let settled = substitution
             let saved = openTypeParameters
             var strong = Binder.combine(outer, infer(resolved, arguments, labels, outer, expectedType: expectedType, literals: false))
             var pending: Int[] = []
@@ -1100,35 +1099,8 @@ extension Binder {
             openTypeParameters = saved
 
             // A closure's return type can settle a type parameter nothing
-            // else mentions, so inference runs again with them bound. What a
-            // closure alone settled is held to its constraints here: the
-            // overload was chosen before it was known (score).
+            // else mentions, so inference runs again with them bound.
             substitution = Binder.combine(outer, infer(resolved, arguments, labels, outer, expectedType: expectedType))
-            for typeParameter in resolved.typeParameters {
-                // What a call from the function's own body settles names its
-                // own parameters, 'T[]', and is held to them all the same.
-                guard settled.lookup(typeParameter) == none, let became = substitution.lookup(typeParameter), !TypeSubstitution.containsError(became),
-                    !Binder.mentionsUnsettled(became, resolved.typeParameters, substitution) else {
-                    continue
-                }
-
-                for written in typeParameter.constraints {
-                    let constraint = substitution.apply(written)
-
-                    // What a closure throws, 'A | B', is an error as each of them is.
-                    if constraint.equals(core.error), let thrown = became as? StructuralUnionTypeSymbol, thrown.cases.allSatisfy({ Conversions.satisfies($0, constraint, conversions.equivalence) }) {
-                        continue
-                    }
-
-                    if !Binder.mentionsUnsettled(constraint, resolved.typeParameters, substitution) && !Conversions.conforms(became, constraint, conversions.equivalence) {
-                        error(
-                            .ERR_NoMatchingOverload,
-                            syntax.span,
-                            "'\(resolved.name)' cannot be called with these arguments: '\(typeParameter.name)' would be '\(became.toDisplayString())', which is not '\(constraint.toDisplayString())'\(Conversions.because(became, constraint, conversions.equivalence))"
-                        )
-                    }
-                }
-            }
         }
 
         var converted: BoundExpression[] = []
@@ -1332,6 +1304,13 @@ extension Binder {
             error(.ERR_DoesNotConform, syntax.span, "'\(resolved.containingSymbol?.name ?? "")' has \(what) only where \(unmet)")
         }
 
+        // The overload was chosen by what its arguments said alone: what a
+        // closure or the type wanted settled is held to all it asks here.
+        let isKnown = !uninferred && resolved.typeParameters.allSatisfy({ substitution.lookup($0).map({ !TypeSubstitution.containsError($0) }) ?? true })
+        if isKnown, let unmet = unmetRequirement(resolved, substitution) {
+            error(.ERR_NoMatchingOverload, syntax.span, "'\(Binder.calledName(resolved))' cannot be called with these arguments: \(unmet)")
+        }
+
         // A type parameter is Copyable unless it says '~Copyable': a
         // move-only argument is refused here, at the call, not later inside
         // the body that copies it. An initialiser's are its type's.
@@ -1450,7 +1429,7 @@ extension Binder {
 
         // What an uninferred parameter would have made the result is
         // unknown, and saying so once is enough.
-        if uninferred && Binder.containsUninferred(result, resolved) {
+        if uninferred && Binder.mentionsUnsettled(result, resolved.typeParameters, substitution) {
             result = ErrorTypeSymbol.instance
         }
 

@@ -2573,6 +2573,13 @@ static void executor_release(void *actor) {
     schedule(next);
 }
 
+// Whether a task waits for the actor, which the running one holds: in no run
+// queue, as any_queued() asks, but in the actor's own.
+static bool executor_wanted(void *actor) {
+    SableExecutor *executor = executor_of(actor);
+    return executor->queue != NULL || __atomic_load_n(&executor->inbox, __ATOMIC_RELAXED) != EXECUTOR_HELD;
+}
+
 // ---- Task-locals ---------------------------------------------------------------
 
 // What 'TaskLocal.withValue' binds, for as long as it runs: the value in raw
@@ -3533,7 +3540,8 @@ bool sable_task_wait(void *handle) {
 }
 
 // 'await Task.yield()': whether the running task must let others run — if
-// so, it is queued behind every task queued now. With none queued, it goes on.
+// so, it is queued behind every task queued now. With none queued, it goes
+// on, unless another waits for the actor it is on, which it has to let go.
 bool sable_task_yield(void) {
     // Until its executor runs what is ready the next time, whatever else is.
     if (current_task->local != NULL && local_bound(current_task)) {
@@ -3544,7 +3552,8 @@ bool sable_task_yield(void) {
     // A worker with a task of its own to run next sees to the sleepers then.
     if (current_worker == NULL || own_queued(current_worker) == 0) {
         wake_sleepers();
-        if (!any_queued() && !(on_main_thread && __atomic_load_n(&hot.main_head, __ATOMIC_SEQ_CST) != NULL)) {
+        if (!any_queued() && !(on_main_thread && __atomic_load_n(&hot.main_head, __ATOMIC_SEQ_CST) != NULL)
+            && !(current_task->held != NULL && executor_wanted(current_task->held))) {
             return false;
         }
     }

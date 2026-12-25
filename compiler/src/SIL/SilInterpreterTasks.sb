@@ -106,6 +106,9 @@ final class InterpretedTask {
     /// calls begin and end.
     var frames: HeapObject[] = []
 
+    /// Its accesses in progress, while it does not run.
+    var accesses: InterpretedAccess[] = []
+
     init(_ start: String? = none, _ resume: String? = none, _ drop: String? = none, _ context: AnyValue = none) {
         self.start = start
         self.resume = resume
@@ -406,10 +409,31 @@ extension SilInterpreter {
         currentTask = task
         var finished = false
         panicBarrier += 1
+
+        // Its accesses are those in progress while it runs. Run by its
+        // LocalExecutor it is run in the middle of other code, whose own
+        // stay in progress, before its.
+        let within = task.local?.here ?? false
+        let around = within ? [] : accesses
+        let outside = accesses.count
+        if within {
+            accesses.append(contentsOf: task.accesses)
+        } else {
+            accesses = task.accesses
+        }
+
         do {
             defer {
                 panicBarrier -= 1
                 currentTask = previous
+                if within {
+                    let kept = SilInterpreter.least(outside, accesses.count)
+                    task.accesses = accesses[kept...].toArray()
+                    accesses.removeLast(accesses.count - kept)
+                } else {
+                    task.accesses = accesses
+                    accesses = around
+                }
             }
 
             if task.frame == none {
@@ -583,6 +607,12 @@ extension SilInterpreter {
             try popFrame(task, frame)
             task.frame = none
         }
+
+        for access in task.accesses {
+            forgetLoan(access)
+        }
+
+        task.accesses = []
 
         // Its cancellation handlers still installed, let go of and not run.
         while let installed = task.handlers.popLast() {

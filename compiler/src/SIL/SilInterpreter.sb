@@ -46,6 +46,14 @@ import Sable.Text
 /// A value, as the interpreter holds it: the C#'s 'object?'.
 public alias AnyValue = (any Any)?
 
+/// An access in progress: where, whether it is a change, and whether it is a
+/// loan over a wait of its task (LentValues.waiting).
+struct InterpretedAccess {
+    let storage: AnyValue[]
+    let modify: Bool
+    let waits: Bool
+}
+
 /// A program stopped where the language says it must: overflow, division by
 /// zero, unreachable code. 'message' is why, as the native program says it
 /// after 'fatal error: '. 'located' is false for a trap with no place in the
@@ -495,9 +503,13 @@ public final class SilInterpreter {
     /// last: the slot it is in, or the array itself, and the place.
     var lentOut: (note: SilValue, value: AnyValue, place: StorageReference)[] = []
 
-    /// The accesses in progress (docs/02 §2.3): where, and whether each is a
-    /// change.
-    var accesses: (storage: AnyValue[], modify: Bool)[] = []
+    /// The accesses in progress (docs/02 §2.3) of what runs now: a task's
+    /// are its own, and wait with it (step), as a thread's are its own.
+    var accesses: InterpretedAccess[] = []
+
+    /// The loans over a wait among all of them, which every task is held to
+    /// (LentValues.waiting): runtime/exclusivity.c's.
+    var waitingLoans: InterpretedAccess[] = []
 
     /// The panic hook the program set ('trap_hook_set'), or none for the
     /// default report.
@@ -1633,7 +1645,7 @@ extension SilInterpreter {
         }
 
         if name.hasPrefix("access_check_") {
-            if !accesses.isEmpty {
+            if !accesses.isEmpty || !waitingLoans.isEmpty {
                 try checkAccess(SilInterpreter.storageOf(address), name != "access_check_read")
             }
 
@@ -1645,7 +1657,7 @@ extension SilInterpreter {
             var i = accesses.count - 1
             while i >= 0 {
                 if SilInterpreter.samePath(accesses[i].storage, storage) {
-                    accesses.remove(at: i)
+                    forgetLoan(accesses.remove(at: i))
                     return
                 }
 
@@ -1657,13 +1669,37 @@ extension SilInterpreter {
         }
 
         let modify = name == "access_begin_modify" || name == LentValues.waitingModify
-        try checkAccess(storage, modify)
-        accesses.append((storage: storage, modify: modify))
+        let waits = LentValues.isWaiting(name)
+        try checkAccess(storage, modify, lending: waits)
+        let begun = InterpretedAccess(storage: storage, modify: modify, waits: waits)
+        accesses.append(begun)
+        if waits {
+            waitingLoans.append(begun)
+        }
+    }
+
+    /// An access that ends, or that nobody is left to end: no task is held
+    /// to it any more.
+    fn forgetLoan(_ ended: InterpretedAccess) {
+        guard ended.waits, let i = waitingLoans.firstIndex(where: { $0.modify == ended.modify && SilInterpreter.samePath($0.storage, ended.storage) }) else {
+            return
+        }
+
+        waitingLoans.remove(at: i)
     }
 
     /// A read or write of shared storage, as it happens: a trap if it
-    /// overlaps an access in progress.
-    fn checkAccess(_ storage: AnyValue[], _ modify: Bool) throws(SilTrap) {
+    /// overlaps an access in progress. A change, and a loan over a wait
+    /// ('lending'), is held to the loans of the other tasks too.
+    fn checkAccess(_ storage: AnyValue[], _ modify: Bool, lending: Bool = false) throws(SilTrap) {
+        if modify || lending {
+            for loan in waitingLoans {
+                if (modify || loan.modify) && SilInterpreter.overlaps(loan.storage, storage) {
+                    throw SilTrap("overlapping accesses to the same storage")
+                }
+            }
+        }
+
         for a in accesses {
             if (modify || a.modify) && SilInterpreter.overlaps(a.storage, storage) {
                 throw SilTrap("overlapping accesses to the same storage")

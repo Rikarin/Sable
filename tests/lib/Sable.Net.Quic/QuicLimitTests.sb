@@ -9,6 +9,7 @@ module QuicLimitTests
 
 import QuicRogue
 import QuicSupport
+import Sable.Concurrency
 import Sable.Net
 import Sable.Net.Quic
 import Sable.Testing
@@ -336,4 +337,45 @@ fn aPeerWhoseLargestDatagramFrameHoldsNothingTakesNone(size: Int) {
     require(peer.server.isEstablished)
     expect(peer.server.maxDatagramPayload == none)
     expect(same(expectThrows(QuicError.self) { try peer.server.sendDatagram([]) }, .Closed))
+}
+
+/// A qlog's records, those of packets received alone.
+@immutable
+final class PacketsReceived: QuicQlogSink {
+    let records: Mutex<String[]> = Mutex([])
+
+    fn write(_ record: String, connection id: String) {
+        if record.contains("transport:packet_received") {
+            records.withLock { $0.append(record) }
+        }
+    }
+}
+
+@test
+fn anAckOfManyRangesIsReadInOrder() {
+    // The ranges come the highest first. Each was put before all the others,
+    // so that a datagram of 32,000 of them cost 137 ms, before any handshake.
+    let identity = QuicTestIdentity()
+    let kept = PacketsReceived()
+    var options = identity.serverOptions()
+    options.connection.qlog = kept
+    var rogue = RogueClient(identity, serverOptions: options)
+    let count = 32_000
+    var frame = varints([0x02], [1_000_000, 0, count - 1, 0])
+    var ranges = [(1_000_000, 1_000_000)]
+    var low = 1_000_000
+    for i in 1..<count {
+        let (gap, length) = (i % 3, i % 2)
+        QuicVarint.append(gap, to: &frame)
+        QuicVarint.append(length, to: &frame)
+        let high = low - gap - 2
+        low = high - length
+        ranges.append((low, high))
+    }
+
+    rogue.send(frame)
+    // None of them was sent.
+    expect(rogue.server.error?.code == QuicTransportError.protocolViolation.code, "\(rogue.server.error:?)")
+    let read = ranges.reversed().map { "[\($0.0),\($0.1)]" }.joined(separator: ",")
+    expect(kept.records.withLock { $0.last?.contains("\"acked_ranges\":[\(read)]") ?? false })
 }

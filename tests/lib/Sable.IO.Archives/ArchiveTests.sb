@@ -315,3 +315,55 @@ fn whatATarArchivesGlobalRecordsAddToEachEntryIsLimited() throws {
     limits.maximumHeader -= 1
     expectThrows(saying: "the archive has more than 50449 bytes of names and records") { _ = try Archive.open(path, limits: limits) }
 }
+
+/// What opening a tar archive of the entries lists, and how many objects that
+/// takes.
+fn listed(_ entries: TarEntry[]) throws(IoError) -> (ArchiveEntry[], Int) {
+    let writer = TarWriter(MemoryStream())
+    for entry in entries {
+        try writer.add(entry)
+    }
+
+    try writer.finish()
+    let temp = try Temp.directory()
+    let path = temp.path.appending("a.tar")
+    try File.writeBytes(path, writer.inner.bytes)
+    let before = Runtime.allocationCount()
+    let archive = try Archive.open(path)
+    return (archive.entries, Runtime.allocationCount() - before)
+}
+
+@test
+fn slashesAtANamesEndAreCutAtOnce() throws {
+    // A million of them made a string each, of the rest (#3763).
+    let (few, least) = try listed([TarEntry("a" + "/".repeated(1000), kind: .Directory)])
+    let (many, all) = try listed([TarEntry("a" + "/".repeated(1_000_000), kind: .Directory)])
+    expect(few[0].name == "a" && many[0].name == "a")
+    expect(all <= least + 10)
+    for (name, expected) in [("/", "/"), ("///", "/"), ("a/b//", "a/b"), ("\u{E9}/", "\u{E9}"), ("//a/", "//a")] {
+        expect((try listed([TarEntry(name, kind: .Directory)])).0[0].name == expected, name)
+    }
+}
+
+@test
+fn aHardLinkIsAsLongAsTheLastFileOfItsNameBeforeIt() throws {
+    var entries: TarEntry[] = []
+    for (name, link) in [("early", "a"), ("a", ""), ("first", "a"), ("a", ""), ("second", "a"), ("none", "b"), ("b", "")] {
+        var entry = TarEntry(name, kind: link.isEmpty ? .File : .HardLink)
+        entry.linkTarget = link
+        entries.append(entry)
+    }
+
+    let writer = TarWriter(MemoryStream())
+    var size = 0
+    for entry in entries {
+        size += 1
+        try writer.add(entry, entry.kind == .File ? U8[](repeating: 1, count: size) : [])
+    }
+
+    try writer.finish()
+    let temp = try Temp.directory()
+    let path = temp.path.appending("a.tar")
+    try File.writeBytes(path, writer.inner.bytes)
+    expect((try Archive.open(path)).entries.map({ $0.size }) == [0, 2, 2, 4, 4, 0, 7])
+}

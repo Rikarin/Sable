@@ -14,6 +14,34 @@ import Sable.Syntax
 
 extension Binder {
     fn bindElementAccess(_ syntax: ElementAccessExpressionSyntax) -> BoundExpression {
+        let access = bindElementAccessArguments(syntax)
+
+        // One left as a question by an access that never chose a subscript
+        // is bound for real now, so its diagnostics are had.
+        for argument in syntax.argumentList.arguments where removeSpeculated(argument.expression) {
+            _ = bindExpression(argument.expression)
+        }
+
+        return access
+    }
+
+    /// Whether a value of the type is indexed by what may take one of its
+    /// indices as an '@autoclosure'.
+    fn mayTakeAutoclosure(indexing type: TypeSymbol) -> Bool {
+        guard compilation.mayTakeAutoclosure("subscript") || compilation.mayTakeAutoclosure("[]") else {
+            return false
+        }
+
+        let indexed = (type as? OptionalTypeSymbol)?.underlyingType ?? type
+        let declared = lookupMember(indexed, "subscript")?.members ?? []
+        return Binder.takesAutoclosure(declared.compactMap({ $0 as? FunctionSymbol })) || Binder.takesAutoclosure(callOperators(indexed, "[]"))
+    }
+
+    static fn takesAutoclosure(_ candidates: FunctionSymbol[]) -> Bool {
+        return candidates.contains(where: { $0.parameters.contains(where: { $0.isAutoclosure }) })
+    }
+
+    fn bindElementAccessArguments(_ syntax: ElementAccessExpressionSyntax) -> BoundExpression {
         let node = syntax.node
         var receiver = bindExpression(syntax.expression)
 
@@ -25,12 +53,14 @@ extension Binder {
 
         // '[]' and 'none' are no particular type until the subscript chosen
         // says which: 'groups[key, default: []]'. They are bound once it is.
+        // And where one may be an '@autoclosure''s, as a question first.
+        let isQuestion = !receiver.hasError && mayTakeAutoclosure(indexing: receiver.type)
         var indices: BoundExpression[] = []
         for argument in syntax.argumentList.arguments {
             if Binder.isClosure(argument.expression) && !(receiver.type is ArrayTypeSymbol) {
                 indices.append(BoundUnboundClosure(argument.expression.node))
             } else {
-                indices.append(bindExpression(argument.expression))
+                indices.append(isQuestion ? speculate(argument.expression) : bindExpression(argument.expression))
             }
         }
 
@@ -103,6 +133,8 @@ extension Binder {
             indices = checkIndices(indices, core.int, node)
             return BoundIndexAccess(node, array.elementType, receiver, indices)
         }
+
+        let syntaxes = syntax.argumentList.arguments.map({ $0.expression })
 
         // A type may declare its own indexing with 'subscript'.
         if let found = lookupMember(receiver.type, "subscript", ofKind) {
@@ -178,37 +210,7 @@ extension Binder {
                     diagnosticBag.suppress()
                 }
 
-                // Each index goes to the parameter it was aligned with, as a
-                // call's arguments do, and a parameter left out takes its
-                // default (#1395).
-                let slots = Binder.align(resolved, labels, indices.count)
-                var converted: BoundExpression[] = []
-                var leftOut: Int[] = []
-                var at = 0
-                for p in 0..<resolved.parameters.count {
-                    let wanted = substitution.apply(resolved.parameters[p].type)
-                    if resolved.parameters[p].isVariadic, let variadic = wanted as? ArrayTypeSymbol {
-                        // A variadic parameter's indices, each one of its
-                        // elements, as a call's arguments are (#349).
-                        var elements: BoundExpression[] = []
-                        while at < indices.count && slots[at] == p {
-                            elements.append(convertIndex(indices[at], variadic.elementType, isSendable: resolved.parameters[p].isSendable))
-                            at += 1
-                        }
-
-                        // Gathered here, as the setter has 'newValue' after them.
-                        let pack = BoundArray(!elements.isEmpty ? elements[0].syntax : node, wanted, elements)
-                        pack.isVariadicPack = true
-                        converted.append(pack)
-                    } else if at < indices.count && slots[at] == p {
-                        converted.append(convertIndex(indices[at], wanted, isSendable: resolved.parameters[p].isSendable))
-                        at += 1
-                    } else if let value = defaultArgument(node, resolved.parameters[p], substitution) {
-                        leftOut.append(converted.count)
-                        converted.append(value)
-                    }
-                }
-
+                let (converted, leftOut) = convertIndices(node, resolved, indices, labels, syntaxes.map({ $0 as ExpressionSyntax? }), substitution)
                 if guessing {
                     diagnosticBag.unsuppress()
                 }
@@ -241,11 +243,6 @@ extension Binder {
         }
 
         // Or with 'operator []', the alternative form (SYNTAX.md §13).
-        var syntaxes: ExpressionSyntax[] = []
-        for argument in syntax.argumentList.arguments {
-            syntaxes.append(argument.expression)
-        }
-
         if !onType || ofSuper == none, let indexed = bindOperatorCall(node, "[]", receiver, indices, syntax.argumentList.arguments.map({ $0.nameToken?.name }), syntaxes) {
             return indexed
         }
@@ -278,12 +275,53 @@ extension Binder {
         return areOwn ? bare.typeParameters : []
     }
 
-    /// An index converted to what its subscript's parameter wants, bound
-    /// now if it waited for that type.
-    fn convertIndex(_ given: BoundExpression, _ wanted: TypeSymbol, isSendable: Bool = false) -> BoundExpression {
+    /// The indices of a subscript, or what an 'operator []' or an 'operator
+    /// ()' is used with after its value: each goes to the parameter it was
+    /// aligned with, as a call's arguments do, and a parameter left out takes
+    /// its default (#1395), whose place is given.
+    fn convertIndices(_ node: SyntaxNode, _ resolved: FunctionSymbol, _ indices: BoundExpression[], _ labels: String?[], _ syntaxes: ExpressionSyntax?[], _ substitution: TypeSubstitution) -> (converted: BoundExpression[], leftOut: Int[]) {
+        let slots = Binder.align(resolved, labels, indices.count)
+        var converted: BoundExpression[] = []
+        var leftOut: Int[] = []
+        var at = 0
+        for (p, parameter) in resolved.parameters.enumerated() {
+            let wanted = substitution.apply(parameter.type)
+            if parameter.isVariadic, let variadic = wanted as? ArrayTypeSymbol {
+                // A variadic parameter's indices, each one of its
+                // elements, as a call's arguments are (#349).
+                var elements: BoundExpression[] = []
+                while at < indices.count && slots[at] == p {
+                    elements.append(convertIndex(indices[at], syntaxes[at], parameter, variadic.elementType))
+                    at += 1
+                }
+
+                // Gathered here, as the setter has 'newValue' after them.
+                let pack = BoundArray(!elements.isEmpty ? elements[0].syntax : node, wanted, elements)
+                pack.isVariadicPack = true
+                converted.append(pack)
+            } else if at < indices.count && slots[at] == p {
+                converted.append(convertIndex(indices[at], syntaxes[at], parameter, wanted))
+                at += 1
+            } else if let value = defaultArgument(node, parameter, substitution) {
+                leftOut.append(converted.count)
+                converted.append(value)
+            }
+        }
+
+        return (converted: converted, leftOut: leftOut)
+    }
+
+    /// An index converted to what its parameter wants, bound now if it
+    /// waited for that type or was bound as a question: an '@autoclosure'
+    /// one's as the body of the closure passed, as a call's is (#2511).
+    fn convertIndex(_ given: BoundExpression, _ syntax: ExpressionSyntax?, _ parameter: ParameterSymbol, _ wanted: TypeSymbol) -> BoundExpression {
         var index = given
-        if given is BoundUnboundClosure {
-            index = bindGiven(ExpressionSyntax.cast(given.syntax)!, wanted, isSendable: isSendable)
+        if let written = syntax, removeSpeculated(written) || given is BoundUnboundClosure {
+            if parameter.isAutoclosure, let deferred = wanted as? FunctionTypeSymbol, deferred.parameterTypes.isEmpty {
+                index = asTaskBody(written.node, parameter.isSendable, { self.bindAutoclosure(written, deferred) })
+            } else {
+                index = bindGiven(written, given is BoundUnboundClosure || takesParameterType(written) ? wanted : none, isSendable: parameter.isSendable)
+            }
         }
 
         return convert(index, wanted, index.syntax)
@@ -446,34 +484,27 @@ extension Binder {
         return all
     }
 
+    /// Each 'operator []' or 'operator ()' a type declares.
+    fn callOperators(_ type: TypeSymbol, _ symbol: String) -> FunctionSymbol[] {
+        let members = (type as? NamedTypeSymbol)?.originalDefinition.members ?? []
+        return members.compactMap({ $0 as? FunctionSymbol }).filter({ $0.functionKind == .Operator && $0.name == symbol && !$0.parameters.isEmpty && self.reaches($0) })
+    }
+
     /// 'm["x"]' and 'm(3)' on a type that declares 'operator []' or
     /// 'operator ()': a call to it, with the value first, as a binary
     /// operator's left operand is. None when the type declares no such
     /// operator.
     fn bindOperatorCall(_ syntax: SyntaxNode, _ symbol: String, _ receiver: BoundExpression, _ arguments: BoundExpression[], _ labels: String?[], _ syntaxes: ExpressionSyntax[]) -> BoundExpression? {
-        guard let named = receiver.type as? NamedTypeSymbol else {
-            return none
-        }
-
-        var candidates: FunctionSymbol[] = []
-        for member in named.originalDefinition.members {
-            if let function = member as? FunctionSymbol, function.functionKind == .Operator, function.name == symbol, !function.parameters.isEmpty, reaches(function) {
-                candidates.append(function)
-            }
-        }
-
-        if candidates.isEmpty {
+        let candidates = callOperators(receiver.type, symbol)
+        guard let named = receiver.type as? NamedTypeSymbol, !candidates.isEmpty else {
             return none
         }
 
         let substitution = TypeSubstitution.forType(named)
         var all = [receiver]
         all.append(contentsOf: arguments)
-        var allLabels: String?[] = []
-        if !labels.isEmpty {
-            allLabels.append(none)
-            allLabels.append(contentsOf: labels)
-        }
+        var allLabels: String?[] = [none]
+        allLabels.append(contentsOf: labels)
 
         // One with type parameters of its own is called as a generic function is.
         if candidates.contains(where: { $0.isGenericOperator }) {
@@ -503,17 +534,15 @@ extension Binder {
             diagnosticBag.suppress()
         }
 
-        var converted: BoundExpression[] = []
-        var i = 0
-        while i < all.count && i < resolved.parameters.count {
-            let wanted = substitution.apply(resolved.parameters[i].type)
-            var argument = all[i]
-            if all[i] is BoundUnboundClosure {
-                argument = bindExpression(syntaxes[i - 1], expectedType: wanted)
-            }
+        // The value has been bound: there is nothing to bind it again from.
+        var written: ExpressionSyntax?[] = [none]
+        written.append(contentsOf: syntaxes.map({ $0 as ExpressionSyntax? }))
+        var (converted, leftOut) = convertIndices(syntax, resolved, all, allLabels, written, substitution)
 
-            converted.append(convert(argument, wanted, argument.syntax))
-            i += 1
+        // A call gathers what the last parameter takes, if it is variadic.
+        if let pack = converted.last as? BoundArray, pack.isVariadicPack {
+            converted.removeLast()
+            converted.append(contentsOf: pack.elements)
         }
 
         if guessing {
@@ -524,6 +553,7 @@ extension Binder {
         checkOperatorUse(resolved, converted, result, syntax)
         let call = BoundCall(syntax, none, resolved, converted, type: result)
         call.substitution = substitution
+        call.leftOut = leftOut
         return call
     }
 

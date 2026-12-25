@@ -650,7 +650,10 @@ value is wrapped as an argument is (`= ""` above). What the expression
 throws is the closure's, so the parameter says it may: `() throws -> T`
 lets it, and `try` is written inside the argument. The parameter is a
 `() -> T` taking nothing, neither `async`, variadic, `inout`, `out` nor
-`consuming` (S3515). Inside the callee it is an ordinary closure, called
+`consuming` (S3515). A subscript's index may be one, `ages["Ada", default:
+ask()]`, for its `get`, its `set` and its `modify`, and so may what an
+`operator []` or an `operator ()` is used with; an operand of any other
+operator may not. Inside the callee it is an ordinary closure, called
 with `c()`; passed on to another `@autoclosure` parameter it is called there,
 `assert(c())`, which makes a new closure that calls it only when asked
 (writing `assert(c)` is S3516).

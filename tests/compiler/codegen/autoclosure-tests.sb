@@ -417,3 +417,79 @@ fn main() {
 //@ source: a-guard-else-trap-builds-its-message-out-of-line
 //@ run: dump sil -O2 --function Test.named --function Test.main
 //@ view: grep -o sil @[\w.$]+|function_ref @(Test\.\w+(\.\w+)?\$cold\d|Sable\.Core\.fatalError|Sable\.Core\.checkFailed|Test\.describe)(?= )
+//=== a-subscripts-index-is-worked-out-only-when-asked-for
+//@ run: run -O0
+//@ agree: interpret
+// By 'get', 'set' and 'modify', an 'operator []' and an 'operator ()', with
+// what the index names captured (#2511).
+module Test
+
+class Log {
+    var said: String[] = []
+    init() { }
+    fn say(_ n: Int) -> Int {
+        said.append("\(n)")
+        return n
+    }
+}
+
+struct Table {
+    var kept: Dictionary<String, Int> = [:]
+    var spare = 0
+
+    subscript(key: String, or fallback: @autoclosure () -> Int) -> Int {
+        get => kept[key] ?? fallback()
+        set => kept[key] = newValue < 0 ? fallback() : newValue
+    }
+
+    subscript(changed key: Int, or fallback: @autoclosure () -> Int) -> Int {
+        get => key
+        set => spare = newValue + fallback()
+        modify {
+            if key == 0 {
+                spare = fallback()
+            }
+            return &spare
+        }
+    }
+}
+
+struct Call {
+    let on: Bool
+    operator [](c: Call, value: @autoclosure () -> Int) -> Int => c.on ? value() : -1
+    operator ()(c: Call, _ value: @autoclosure () -> Int, plus more: Int = 1) -> Int => c.on ? value() + more : -1
+}
+
+struct Words {
+    subscript<T>(_ i: Int, or other: @autoclosure () throws -> T) -> String => (try? other()).map({ "\(i)\($0)" }) ?? "threw"
+}
+
+enum Bad: Error { Bad }
+
+fn failing(_ fails: Bool) throws -> Int {
+    if fails { throw Bad.Bad }
+    return 5
+}
+
+@main
+fn main() throws {
+    let log = Log()
+    var t = Table()
+    t["a", or: log.say(1)] = 7
+    print("\(t["a", or: log.say(2)]) \(t["b", or: log.say(3)]) \(log.said)")
+    t["a", or: log.say(4)] = -1
+    t["a", or: log.say(5)] += 1
+    print("\(t["a", or: 0]) \(log.said)")
+    t[changed: 1, or: log.say(6)] += 1
+    print("\(t.spare) \(log.said)")
+    t[changed: 0, or: log.say(7)] += 1
+    print("\(t.spare) \(log.said)")
+    let nested = t["c", or: t["d", or: log.say(8) + log.say(9)]]
+    print("\(nested) \(log.said)")
+    let maybe: Table? = t
+    print(maybe?["z", or: log.say(10)] ?? 0)
+    log.said = []
+    print("\(Call(on: false)[log.say(1)]) \(Call(on: true)[log.say(2)]) \(Call(on: false)(log.say(3))) \(Call(on: true)(log.say(4), plus: 2)) \(Call(on: true)(6)) \(log.said)")
+    let w = Words()
+    print("\(w[1, or: "x"]) \(w[2, or: try failing(true)]) \(w[3, or: try failing(false)])")
+}

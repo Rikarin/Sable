@@ -1266,7 +1266,10 @@ threw — because they all end in the runtime's `trap_report`. The hook is a
 closure the runtime holds (`trap_hook_set`), its context shared, since a
 trap can happen on any of the pool's threads; the first thread to trap
 claims the report and any other that traps meanwhile waits for the program
-to end, so the hook runs once. A trap inside the hook falls back to the
+to end, so the hook runs once. A hook may wait for the thread that traps, a
+flush's say, and never end: after five seconds of the hook the waiting thread
+gives the default report of both traps and ends the program (`fatal error:
+another thread trapped while the panic hook ran: …`, status 134). A trap inside the hook falls back to the
 default report, of the trap the hook was given and then its own (`fatal
 error: the panic hook trapped: …`). `Panic.takeHook()` takes it out and
 gives it back, or, with none set, the default report as a hook, so a hook

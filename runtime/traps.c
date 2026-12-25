@@ -251,13 +251,40 @@ __attribute__((noinline)) static void catch_trap(const char *message, int messag
 }
 
 // The first trap ends the program: one on another thread at the same time
-// — a trap can happen on any of the pool's threads — waits for it to. The
+// — a trap can happen on any of the pool's threads — waits for it to, but
+// not without end for a panic hook (trap_second). The
 // thread saying a trap remembers it, so that a trap in the panic hook can
 // still say what the hook was given.
 static int trap_claimed;
 static _Thread_local bool trap_reporting;
 static const char *first_message, *first_site;
 static int first_length;
+
+// While the panic hook runs it may wait for the very thread that traps next,
+// a flush's or a sender's, which would wait for the hook in turn: that one
+// waits so long, and then ends the program itself.
+static int trap_hooked, trap_given_up;
+static const int64_t TRAP_HOOK_WAIT = 5000000000;
+
+// The trap of a second thread, while the first's is said.
+_Noreturn static void trap_second(const char *message, int message_length, const char *site) {
+    const int64_t part = 100000000;
+    for (int64_t waited = 0;; waited += part) {
+        sable_time_sleep(part);
+        if (waited < TRAP_HOOK_WAIT || !__atomic_load_n(&trap_hooked, __ATOMIC_ACQUIRE)
+            || __atomic_exchange_n(&trap_given_up, 1, __ATOMIC_ACQ_REL) != 0) {
+            continue;
+        }
+
+        print_trap(first_message, first_length, first_site);
+        fprintf(stderr, "fatal error: another thread trapped while the panic hook ran: %.*s\n", message_length, message);
+        if (site != NULL) {
+            fprintf(stderr, "  at %s\n", site);
+        }
+
+        stop_with(0);
+    }
+}
 
 // The trap, said and stopped at; 'own' as for print_backtrace, 'status' as
 // for stop_with. The program's panic hook says it, if it set one; a trap
@@ -285,9 +312,7 @@ __attribute__((noinline)) _Noreturn static void trap_report(const char *message,
     }
 
     if (__atomic_exchange_n(&trap_claimed, 1, __ATOMIC_ACQ_REL) != 0) {
-        for (;;) {
-            sable_time_sleep(1000000000);
-        }
+        trap_second(message, message_length, site);
     }
 
     terminal_restore();
@@ -295,7 +320,10 @@ __attribute__((noinline)) _Noreturn static void trap_report(const char *message,
     first_message = message;
     first_length = message_length;
     first_site = site;
-    if (!run_trap_hook(message, message_length, site, own)) {
+    __atomic_store_n(&trap_hooked, 1, __ATOMIC_RELEASE);
+    bool said = run_trap_hook(message, message_length, site, own);
+    __atomic_store_n(&trap_hooked, 0, __ATOMIC_RELEASE);
+    if (!said) {
         print_trap(message, message_length, site);
         print_backtrace(own);
     }

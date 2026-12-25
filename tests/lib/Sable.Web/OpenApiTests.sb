@@ -1148,3 +1148,75 @@ struct Zeros: AsyncReader {
         return U8[](repeating: 0, count: count)
     }
 }
+
+// ---- A body's media type -------------------------------------------------------------
+
+@openApiClient(source: """
+    {
+      "openapi": "3.0.3",
+      "paths": {
+        "/person": {
+          "patch": {
+            "operationId": "mergePerson",
+            "requestBody": { "required": true, "content": { "application/merge-patch+json": { "schema": { "$ref": "#/components/schemas/Person" } } } },
+            "responses": { "204": { "description": "Saved" } }
+          },
+          "put": {
+            "operationId": "savePerson",
+            "requestBody": { "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Person" } }, "application/json": { "schema": { "$ref": "#/components/schemas/Person" } } } },
+            "responses": { "204": { "description": "Saved" } }
+          },
+          "post": {
+            "operationId": "anyPerson",
+            "requestBody": { "content": { "application/*+json": { "schema": { "$ref": "#/components/schemas/Person" } } } },
+            "responses": { "204": { "description": "Saved" } }
+          }
+        },
+        "/form": {
+          "post": {
+            "operationId": "sendForm",
+            "requestBody": { "required": true, "content": { "multipart/form-data": {
+              "schema": { "type": "object", "required": ["person"], "properties": { "person": { "$ref": "#/components/schemas/Person" } } },
+              "encoding": { "person": { "contentType": "application/ld+json" } }
+            } } },
+            "responses": { "204": { "description": "Saved" } }
+          }
+        }
+      },
+      "components": { "schemas": { "Person": { "type": "object", "properties": { "name": { "type": "string" } } } } }
+    }
+    """)
+enum MediaApi { }
+
+/// The media type of a body is the document's on the wire, as a server that
+/// tells them apart reads it.
+@test(timeout: .seconds(60))
+fn aJsonBodyIsSentInTheDocumentsMediaType() async throws {
+    let seen = Mutex<String[]>([])
+    let served = try await TestApplication.build(routes: { app in
+        app.map([.patch, .put, .post], "/person") { (context: RequestContext) in
+            let body = try await context.request.body.text()
+            seen.withLock { $0.append("\(context.request.headers["Content-Type"] ?? "none") \(body)") }
+            return HttpResponse(.noContent)
+        }
+
+        app.post("/form") { (context: RequestContext) in
+            let body = try await context.request.body.text()
+            seen.withLock { $0.append(body.contains("Content-Type: application/ld+json\r\n") ? "a part of ld+json" : body) }
+            return HttpResponse(.noContent)
+        }
+    })
+
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    let connections = HttpClientHandler(options: options)
+    let api = MediaApi.Client(HttpClient(connections, baseAddress: try Url.parse(try await served.listen())))
+    let person = MediaApi.Person(name: "Ann")
+    try await api.mergePerson(body: person)
+    try await api.savePerson(body: person)
+    try await api.anyPerson(body: person)
+    try await api.sendForm(person: person)
+    connections.closeConnections()
+    served.stop()
+    assertEqual(seen.withLock { $0 }, [#"application/merge-patch+json {"name":"Ann"}"#, #"application/json {"name":"Ann"}"#, #"application/json {"name":"Ann"}"#, "a part of ld+json"])
+}

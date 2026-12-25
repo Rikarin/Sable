@@ -36,11 +36,11 @@ import Sable.Text
 // nothing but lists or maps of itself is a `JsonValue`.
 //
 // The body is one argument, `body`, of what JSON it is of, where it may be
-// JSON; an argument for each property of a form, a file of
-// 'multipart/form-data' an `HttpBody`, sent with the property's name for the
-// file's, and an object as JSON; the form whole, as `QueryItem`s or a
-// `MultipartBody`, where its schema does not name all its fields; and an
-// `HttpBody` for any other type.
+// JSON, sent in the media type the document says; an argument for each
+// property of a form, a file of 'multipart/form-data' an `HttpBody`, sent with
+// the property's name for the file's, and an object as JSON; the form whole,
+// as `QueryItem`s or a `MultipartBody`, where its schema does not name all its
+// fields; and an `HttpBody` for any other type.
 //
 // Names are the document's, as Sable writes them. One that is another's in
 // the same place, or one the code written needs for itself, is numbered from
@@ -798,6 +798,9 @@ struct ApiParameter {
     /// rather than each an item of its own name.
     var isDeep: Bool = false
 
+    /// The media type of a form's part that is JSON.
+    var media: String = "application/json"
+
     var isList: Bool => type.hasSuffix("[]")
     var isMap: Bool => location == "query" && type.hasPrefix("[")
 
@@ -1437,7 +1440,7 @@ struct ApiWriter {
     fn body(_ given: ApiJson) -> ApiBody {
         let isRequired = apiTrue(apiField(given, "required"))
         let contents = apiMembers(apiField(given, "content"))
-        if let json = contents.first(where: { isJson($0.key) }) {
+        if let json = contents.first(where: { mediaBase($0.key) == "application/json" }) ?? contents.first(where: { isJson($0.key) }) {
             return ApiBody(kind: "json", media: json.key, type: type(of: apiField(json.value, "schema")), isRequired: isRequired)
         }
 
@@ -1483,6 +1486,7 @@ struct ApiWriter {
                 field.type = isList ? "HttpBody[]" : "HttpBody"
             } else if isJson(media) || !["string", "integer", "number", "boolean"].contains(element.flatMap({ kind($0) }) ?? "") {
                 field.location = "json"
+                field.media = isJson(media) && !media.contains("*") ? media : field.media
                 field.type = named.map((e) => valueType(of: e)) ?? "JsonValue"
                 field.type += isList ? "[]" : ""
             } else {
@@ -1507,7 +1511,9 @@ struct ApiWriter {
     mutating fn writeBody(_ body: ApiBody, _ request: String, _ form: String) {
         if !body.type.isEmpty {
             let given = body.isRequired ? "body" : "given"
-            var line = "try \(request).json(\(given))"
+            // A range of types is no body's.
+            let isPlain = body.media == "application/json" || body.media.contains("*")
+            var line = isPlain ? "try \(request).json(\(given))" : "try \(request).json(\(given), type: \(apiLiteral(body.media)))"
             if body.kind == "form" || body.kind == "multipart" {
                 line = "\(request).body = .\(body.kind)(\(given))"
             } else if body.kind == "other" {
@@ -1543,7 +1549,7 @@ struct ApiWriter {
             if p.location == "file" {
                 line = "\(form).add(name: \(name), body: \(value), fileName: \(name))"
             } else if p.location == "json" {
-                line = isMultipart ? "\(form).add(name: \(name), body: try HttpBody.json(\(value)))" : "\(form).append(QueryItem(\(name), try await HttpBody.json(\(value)).text()))"
+                line = isMultipart ? "\(form).add(name: \(name), body: try HttpBody.json(\(value)\(p.media == "application/json" ? "" : ", contentType: \(apiLiteral(p.media))")))" : "\(form).append(QueryItem(\(name), try await HttpBody.json(\(value)).text()))"
             } else {
                 let written = p.type == "String" || p.type == "String[]" ? value : "\"\\(\(value))\""
                 line = isMultipart ? "\(form).add(name: \(name), text: \(written))" : "\(form).append(QueryItem(\(name), \(written)))"

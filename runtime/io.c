@@ -569,14 +569,45 @@ static bool is_standard(PlatformFile file, int which) {
     return file == file_standard(which);
 }
 
+// The room made at once for a read of up to so many bytes: a mebibyte at
+// most, or what is left of the file where that is known, as "up to" may be
+// any count at all.
+enum { FILE_READ_STEP = 1 << 20, FILE_READ_LEAST = 1 << 16, FILE_READ_MOST = 1 << 30 };
+
+static int64_t file_read_room(PlatformFile file, int64_t most, int64_t offset) {
+    if (most <= FILE_READ_STEP) {
+        return most;
+    }
+
+    // What has no size or position (a pipe, a terminal) is read by the step;
+    // so is a file that says it is empty and may not be (Linux's /proc).
+    FileError ignored = { 0 };
+    FileMetadata metadata;
+    int64_t room = FILE_READ_STEP;
+    if (file_metadata(file, &metadata, &ignored) && metadata.size > 0) {
+        int64_t at = offset >= 0 ? offset : file_seek(file, 0, 1, &ignored);
+        if (at >= 0) {
+            room = metadata.size - at;
+            room = room > FILE_READ_LEAST ? room : FILE_READ_LEAST;
+        }
+    }
+
+    room = room < FILE_READ_MOST ? room : FILE_READ_MOST;
+    // Nearly as much as was asked for is as much: what is read again and
+    // again keeps to one size of buffer (memory.c's spare).
+    return room < most / 2 ? room : most < FILE_READ_MOST ? most : FILE_READ_MOST;
+}
+
 // Up to 'most' bytes, read from the position (offset < 0) or the offset, as
-// a new array: NULL at the end, or on failure.
+// a new array, with no more than 4 KiB of room, or what was read again, to
+// spare: NULL at the end, or on failure.
 SableArray *sable_file_read(int64_t file, int64_t most, int64_t offset, const SableMetadata *type) {
     FileError *error = file_error_cleared();
     if (most <= 0) {
         return NULL;
     }
 
+    most = file_read_room(file, most, offset);
     char *buffer = buffer_alloc(most);
     int64_t got;
     if (offset < 0 && is_standard(file, 0)) {
@@ -588,6 +619,11 @@ SableArray *sable_file_read(int64_t file, int64_t most, int64_t offset, const Sa
     if (got <= 0) {
         buffer_free(buffer, most);
         return NULL;
+    }
+
+    if (most - got > 4096 && most - got > got) {
+        buffer = buffer_resize(buffer, most, got);
+        most = got;
     }
 
     SableArray *bytes = array_alloc(type);

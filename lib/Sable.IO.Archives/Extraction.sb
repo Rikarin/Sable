@@ -1,6 +1,7 @@
 module Sable.IO.Archives
 
 import Sable.IO
+import Sable.Text
 import Sable.Time
 
 /// A directory that an archive is extracted to: what keeps it in there. Each
@@ -155,7 +156,12 @@ final class Extraction {
     /// same.)
     fn staysInside(_ parts: String[], target: String) -> Bool {
         // The way to where the link is made is of directories alone (place).
-        var at = parts.dropLast(1)
+        // The paths of the directories on the way, the last where it is now.
+        var way = [root]
+        for name in parts.dropLast(1) {
+            way.append(way.last!.appending(name))
+        }
+
         var isDirectory = true
         for part in target.split(where: { $0 == '/' || PathStyle.native == .Windows && $0 == '\\' }) {
             if part.isEmpty || part == "." {
@@ -163,21 +169,14 @@ final class Extraction {
             }
 
             if part == ".." {
-                if !isDirectory || at.isEmpty {
+                if !isDirectory || way.count == 1 {
                     return false
                 }
 
-                at.removeLast()
-                continue
-            }
-
-            at.append(String(part))
-            if isDirectory {
-                var path = root
-                for name in at {
-                    path = path.appending(name)
-                }
-
+                way.removeLast()
+            } else if isDirectory {
+                let path = way.last!.appending(String(part))
+                way.append(path)
                 isDirectory = Extraction.kind(path) == .Directory
             }
         }
@@ -185,9 +184,33 @@ final class Extraction {
         return true
     }
 
+    /// The most a link's target may have: bytes, or on Windows UTF-16 code
+    /// units. The system takes no longer one.
+    #if os(windows)
+    static var longestTarget: Int => 32767
+    #elseif os(macos) || os(ios)
+    static var longestTarget: Int => 1023
+    #else
+    static var longestTarget: Int => 4095
+    #endif
+
+    static fn isTooLong(_ target: String) -> Bool {
+        #if os(windows)
+        // No more units than bytes, which are counted at once.
+        return target.utf8Count > longestTarget && target.utf16Count > longestTarget
+        #else
+        return target.utf8Count > longestTarget
+        #endif
+    }
+
     fn link(_ name: String, to target: String) throws(IoError) {
         if options.links == .Skipped {
             return
+        }
+
+        // Before it is walked, which asks the system about each of its parts.
+        if Extraction.isTooLong(target) {
+            throw .InvalidData(what: "a link, '\(name)', leads to a target of \(target.utf8Count) bytes, longer than the system takes")
         }
 
         let parts = try ArchiveNames.parts(name, portable: options.portableNames)

@@ -250,7 +250,7 @@ fn theIterationsOfAllRecipientsAreLimited() throws {
     let recipient = #"{"header":{"alg":"PBES2-HS256+A128KW","p2s":"AAAAAAAAAAA","p2c":1000000},"encrypted_key":"AAAA"}"#
     let many = String[](repeating: recipient, count: 1000).joined(separator: ",")
     let jwe = try JsonWebEncryption.parse(json: "{\"unprotected\":{\"enc\":\"A128GCM\"},\"recipients\":[\(many)],\"iv\":\"AA\",\"ciphertext\":\"AA\",\"tag\":\"AA\"}")
-    expectThrows(JoseError.Unsupported(reason: "a JWE whose recipients ask for more than 4000000 PBES2 iterations together")) {
+    expectThrows(JoseError.Unsupported(reason: "a JWE that asks for more than 4000000 PBES2 iterations, of all its recipients and the keys to try for each")) {
         _ = try jwe.decrypt(with: password, algorithms: [.Pbes2Hs256A128Kw], encryptions: [.A128Gcm])
     }
 }
@@ -416,4 +416,33 @@ fn aRecipientSharesNoNameWithTheOtherHeaders(_ count: Int) throws {
     if count > 0 {
         expectThrows(JoseError.Malformed(reason: "a JWE has 'x39' in both its headers")) { _ = try JsonWebEncryption.parse(json: message("\"alg\":\"dir\",\"x39\":1")) }
     }
+}
+
+// A recipient without a 'kid' is tried with every secret key of the set, each
+// a derivation of its own; only one of them was counted (#3573).
+@test
+fn theIterationsOfEveryKeyTriedAreLimited() throws {
+    fn message(_ count: Int, _ more: String = "", recipients: Int = 1) throws -> JsonWebEncryption {
+        let one = "{\"header\":{\"alg\":\"PBES2-HS256+A128KW\",\"p2s\":\"AAAAAAAAAAA\",\"p2c\":\(count)\(more)},\"encrypted_key\":\"AAAA\"}"
+        let all = String[](repeating: one, count: recipients).joined(separator: ",")
+        return try .parse(json: "{\"unprotected\":{\"enc\":\"A128GCM\"},\"recipients\":[\(all)],\"iv\":\"AA\",\"ciphertext\":\"AA\",\"tag\":\"AA\"}")
+    }
+
+    fn refusal(_ jwe: JsonWebEncryption, _ keys: JsonWebKey[]) -> JoseError? {
+        return expectThrows(JoseError.self) { _ = try jwe.decrypt(with: JsonWebKeySet(keys), algorithms: [.Pbes2Hs256A128Kw], encryptions: [.A128Gcm]) }
+    }
+
+    let tooMany = JoseError.Unsupported(reason: "a JWE that asks for more than 4000000 PBES2 iterations, of all its recipients and the keys to try for each")
+    let secrets = (0..<20).map({ JsonWebKey(.random(byteCount: 32), keyId: "k\($0)") })
+    expect(refusal(try message(1000000), secrets) == tooMany)
+    // Twenty keys for each of three recipients: 60 of 66,667.
+    expect(refusal(try message(66667, recipients: 3), secrets) == tooMany)
+    // The one a 'kid' names is one, and what derives nothing is none: a key
+    // of another kind, for another algorithm, or for signing.
+    expect(refusal(try message(1000, ",\"kid\":\"k7\""), secrets) == .DecryptionFailed)
+    var others = String[](repeating: "", count: 4001).map({ (_) in JsonWebKey(.random(byteCount: 32), algorithm: "A256KW") })
+    others.append(contentsOf: String[](repeating: "", count: 4001).map({ (_) in JsonWebKey(.random(byteCount: 32), use: "sig") }))
+    others.append(JsonWebKey(Ed25519PrivateKey.generate().anyKey))
+    others.append(secrets[0])
+    expect(refusal(try message(1000), others) == .DecryptionFailed)
 }

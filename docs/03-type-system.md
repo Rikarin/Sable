@@ -550,7 +550,10 @@ parameter: it stands for a number rather than a type, is given one as
 that number in the body, and sizes an array as `T[N]`. Each instance is a
 type of its own. A type's `where` predicates over its value parameters — whole numbers,
 `true`, `false` and operators — are evaluated for the numbers each
-instance written with them is given, and a false one is S3421.
+instance written with them is given, and a false one is S3421. A number the
+parameter's type does not hold, `Small<256>` of a `Small<N: U8>`, is S3420,
+written, given by a constant or inferred, and so is a value parameter of a type
+that holds others passed on to it.
 
 A value parameter may also be given a constant by name, `SIMD<F32, lanes>`
 or `Buf<Int, Platform.vectorBytes>`, whose value the compiler works out as it

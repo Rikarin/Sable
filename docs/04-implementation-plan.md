@@ -1283,7 +1283,9 @@ error: uncaught error: ` and the error's `description()`, the place of the
 rather than an abort's 134. SilGen does it where the error would leave
 main (sync or async: before async lowering), calling Sable.Core's
 `uncaughtError` with the error boxed as `any Error` instead of throwing it
-to the C `main`, which had nothing to do with it and returned 0.
+to the C `main`, which had nothing to do with it and returned 0. `main`'s
+`defer`s run and its values end first, as where any function throws, so that
+the report and the panic hook come after them (#2176).
 
 **`Debugger.isAttached` and `Debugger.break()`** (Sable.Diagnostics): asked
 of the system each time — `sysctl`'s `P_TRACED` on macOS, `TracerPid` in

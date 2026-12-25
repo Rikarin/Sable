@@ -1124,3 +1124,27 @@ fn fieldsAServiceConfigDoesNotKnowArePassedOver() throws {
     expect(config.loadBalancing == .RoundRobin)
     expect(config.method("/a.B/D")!.timeout == .seconds(1) && config.method("/c.D/E") == none)
 }
+
+/// The method's timeout is a client's stream's too, and the shorter of the
+/// two is a call's (#3529).
+@test
+fn aMethodsTimeoutLimitsCallsOfEveryKind() async throws {
+    let fake = FakeHttpHandler()
+    for _ in 0..<4 {
+        fake.respond(.ok, headers: grpcFields(0))
+    }
+
+    let channel = retrying(fake, timeout: "\"timeout\": \"20s\", ")
+    for timeout in [none, Duration.hours(1), .seconds(5)] {
+        let call = try await Health.start(channel, method, options: GrpcCallOptions(timeout: timeout))
+        await call.complete()
+        _ = try await call.receive()
+    }
+
+    _ = try await Health.serverStreaming(channel, method, GrpcHealthCheckRequest(), options: GrpcCallOptions(timeout: .hours(1))).receive()
+    let sent = fake.requests.map { GrpcCallOptions.parseTimeout($0.headers["grpc-timeout"] ?? "") ?? .max }
+    require(sent.count == 4)
+    for i in 0..<4 {
+        expect(sent[i] > .zero && sent[i] <= .seconds(i == 2 ? 5 : 20), "\(sent[i])")
+    }
+}

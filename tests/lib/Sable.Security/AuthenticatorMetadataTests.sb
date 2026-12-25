@@ -206,7 +206,7 @@ fn aBlobIsBelievedOnlyIfSignedByACertificateOfTheRootUnrevoked() {
     assertEqual(check(blob("{\"no\":\"2\",\"nextUpdate\":\"2026-12-20\",\"entries\":[]}", signerKey, [x5c(signer)]), trusted, lists), "the BLOB has no serial number")
     assertEqual(check(blob("{\"no\":2,\"entries\":[]}", signerKey, [x5c(signer)]), trusted, lists), "the BLOB does not say when the next is due")
     assertEqual(check(blob("{\"no\":2,\"nextUpdate\":\"soon\",\"entries\":[]}", signerKey, [x5c(signer)]), trusted, lists), "the BLOB does not say when the next is due")
-    assertEqual(check(blob("{\(later),\"entries\":[{\"metadataStatement\":[]}]}", signerKey, [x5c(signer)]), trusted, lists), "the metadata statement is not an object")
+    assertEqual(check(blob("{\(later),\"entries\":{}}", signerKey, [x5c(signer)]), trusted, lists), "the BLOB has no entries")
     assertEqual(check("a.b", trusted, lists), "the BLOB is not a JWS: a JWS in compact form has three parts, not 2")
     // None of those took the place of the first.
     expect(metadata.statements.count == 1 && metadata.blob?.number == 1)
@@ -217,9 +217,10 @@ struct MetadataService {
     let root: Issuer = authority("MDS Root")
     let key: EcdsaPrivateKey<P256> = .generate()
 
-    // The BLOB of the number, of one entry of the status, taken at the time.
-    fn add(_ number: Int, status: String = "FIDO_CERTIFIED", nextUpdate: String = "2026-12-20", to metadata: inout AuthenticatorMetadata, at time: UtcDateTime = start) throws(IdentityError) -> MetadataBlob {
-        let payload = "{\"no\":\(number),\"nextUpdate\":\"\(nextUpdate)\",\"entries\":[\(blobEntry.replacing("FIDO_CERTIFIED", with: status))]}"
+    // The BLOB of the number, of one entry unless told, of the status, taken
+    // at the time.
+    fn add(_ number: Int, status: String = "FIDO_CERTIFIED", entries: String = blobEntry, nextUpdate: String = "2026-12-20", to metadata: inout AuthenticatorMetadata, at time: UtcDateTime = start) throws(IdentityError) -> MetadataBlob {
+        let payload = "{\"no\":\(number),\"nextUpdate\":\"\(nextUpdate)\",\"entries\":[\(entries.replacing("FIDO_CERTIFIED", with: status))]}"
         let text = blob(payload, key, [x5c(issued("MDS Signer", key, by: root, host: "mds.fidoalliance.org"))])
         return try metadata.add(blob: text, roots: TrustStore([root.certificate]), revocationLists: [revocationList(root)], at: time)
     }
@@ -471,4 +472,70 @@ fn aBlobIsSignedByTheServicesNameAlone() throws {
     // Another service's name, or any.
     assertEqual(try metadata.add(blob: text(2, site), roots: roots, signer: "www.attacker.example", revocationLists: lists, at: start).number, 2)
     assertEqual(try metadata.add(blob: text(3, named), roots: roots, signer: none, revocationLists: lists, at: start).signer, named)
+}
+
+// ---- Entries that cannot be read -----------------------------------------------------------------
+
+@test
+fn anEntryThatCannotBeReadIsLeftOutAlone() throws {
+    let service = MetadataService()
+    // Each of a model of its own, but the last, which names none.
+    let entries = [
+        "{\"metadataStatement\":{\"description\":\"Odd\",\"aaguid\":\"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\",\"attestationTypes\":[],\"attestationRootCertificates\":[\"AAAA\"]}}",
+        blobEntry,
+        "{\"aaguid\":\"cccccccc-cccc-cccc-cccc-cccccccccccc\",\"metadataStatement\":{\"description\":\"Revoked\",\"aaguid\":\"c\"},\"statusReports\":[{\"status\":\"FIDO_CERTIFIED\"},{\"status\":\"REVOKED\"}]}",
+        "{\"attestationCertificateKeyIdentifiers\":[\"ABCDEF\"],\"statusReports\":[{\"status\":\"ATTESTATION_KEY_COMPROMISE\"}]}",
+        "7",
+    ]
+    var metadata = AuthenticatorMetadata()
+    let taken = try service.add(1, entries: entries.joined(separator: ","), to: &metadata)
+    assertEqual(taken.statements.map { $0.description }, ["Blob Key"])
+    assertEqual(taken.skipped, [
+        SkippedMetadata(description: "Odd", reason: "an attestation root of the metadata statement is not a certificate", aaguid: U8[](repeating: 0xBB, count: 16)),
+        SkippedMetadata(description: "Revoked", reason: "the metadata statement's AAGUID 'c' is not one", aaguid: U8[](repeating: 0xCC, count: 16), statusReports: ["FIDO_CERTIFIED", "REVOKED"]),
+        SkippedMetadata(description: "", reason: "the entry has no metadata statement", attestationCertificateKeyIdentifiers: ["abcdef"], statusReports: ["ATTESTATION_KEY_COMPROMISE"]),
+        SkippedMetadata(description: "", reason: "the entry has no metadata statement"),
+    ])
+    assertEqual(metadata.skipped(aaguid: U8[](repeating: 0xBB, count: 16))?.untrustedStatus, none)
+    assertEqual(metadata.skipped(aaguid: U8[](repeating: 0xCC, count: 16))?.untrustedStatus, "REVOKED")
+    assertEqual(metadata.skipped(keyIdentifier: "ABCDEF")?.untrustedStatus, "ATTESTATION_KEY_COMPROMISE")
+    expect(metadata.skipped(aaguid: metadataAaguid) == none && metadata.skipped(aaguid: U8[](repeating: 0, count: 16)) == none && metadata.skipped(keyIdentifier: "00") == none)
+    // What is said by hand of a model is said in the BLOB's stead.
+    metadata.add(MetadataStatement(description: "By hand", aaguid: U8[](repeating: 0xCC, count: 16), attestationTypes: [], attestationRoots: []))
+    metadata.add(MetadataStatement(description: "By hand", attestationCertificateKeyIdentifiers: ["abcdef"], attestationTypes: [], attestationRoots: []))
+    expect(metadata.skipped(aaguid: U8[](repeating: 0xCC, count: 16)) == none && metadata.skipped(keyIdentifier: "abcdef") == none)
+}
+
+// An authenticator of a model whose statement could not be read: it is
+// unknown, and one revoked is said to be, attested or not.
+@test
+fn anAuthenticatorOfAnEntryLeftOutIsRefused() throws {
+    let service = MetadataService()
+    let credential = EcdsaPrivateKey<P256>.generate()
+    let data = attestedData(p256Key(credential))
+    let own = [algorithm(-7), signature(credential.sign(signedData(data)).der)]
+    let unattested = PasskeyRegistration(clientDataJson: clientData("webauthn.create", [7]), attestationObject: attestationObject("none", data))
+    for (status, attested, bare) in [
+        ("FIDO_CERTIFIED", "no metadata statement names the authenticator", "accepted"),
+        ("REVOKED", "the authenticator's metadata reports REVOKED", "the authenticator's metadata reports REVOKED"),
+    ] {
+        var metadata = AuthenticatorMetadata()
+        _ = try service.add(1, status: status, entries: blobEntry.replacing("\"attestationTypes\":", with: "\"attestationRootCertificates\":[1],\"attestationTypes\":"), to: &metadata)
+        expect(metadata.statements.isEmpty && metadata.blob?.skipped.count == 1)
+        assertEqual(heldTo(metadata, "packed", data, own), attested)
+        var party = site()
+        party.metadata = metadata
+        party.requiresAttestation = false
+        assertEqual(rejection { _ = try party.verifyRegistration(unattested, challenge: [7], at: start) }, bare)
+    }
+}
+
+@test
+fn whiteSpaceInARootsBase64IsTaken() throws {
+    let root = authority("Root").certificate
+    let encoded = Base64.encode(root.der)
+    let half = encoded.utf8Count / 2
+    let broken = " " + encoded.slice(from: 0, to: half) + "\\r\\n\\t" + encoded.slice(from: half, to: encoded.count) + "\\n"
+    let statement = try MetadataStatement.parse(json: "{\"attestationRootCertificates\":[\"\(broken)\"]}")
+    assertEqual(statement.attestationRoots, [root])
 }

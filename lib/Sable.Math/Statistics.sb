@@ -12,8 +12,11 @@ module Sable.Math
 // rounding; a variance takes its deviations from a mean computed first and
 // corrects for that mean's own error (the corrected two-pass algorithm),
 // which keeps its accuracy where summing the squares does not — values far
-// from zero, close together. RunningStatistics does the same a value at a
-// time.
+// from zero, close together. An integer's deviations are of its distance from
+// the first one, taken as an integer: its nearest F64 has lost the low digits
+// above 2^53, a time in nanoseconds the last 256. RunningStatistics keeps
+// the accuracy of the first a value at a time, but takes an integer as its
+// nearest F64.
 //
 // A NaN in, a NaN out: an empty run's mean, median and the rest are NaN,
 // as NumPy's are, and so are those of a run with a NaN in it. A sum of
@@ -21,12 +24,23 @@ module Sable.Math
 
 // ---- The work, in F64 --------------------------------------------------------
 
-// The compensated sum of the values' measures.
-fn wideSum<T: Measurable>(_ values: T[:]) -> F64 {
+// The value's measure, or, of an integer, that from the first one, whose own is
+// none for a float: a float's measure is exact, and its distance need not be.
+@inline(always)
+fn measured<T: Measurable>(_ value: T, _ origin: T?) -> F64 {
+    if let origin = origin {
+        return value.measure(from: origin)
+    }
+
+    return value.measure
+}
+
+// The compensated sum of the values' measures, from the origin if given one.
+fn wideSum<T: Measurable>(_ values: T[:], from origin: T? = none) -> F64 {
     var total = 0.0
     var lost = 0.0
     for value in values {
-        let x = value.measure
+        let x = measured(value, origin)
         let next = total + x
         // What the addition rounded away, from whichever was smaller.
         if total.abs() >= x.abs() {
@@ -42,12 +56,12 @@ fn wideSum<T: Measurable>(_ values: T[:]) -> F64 {
     return total.isFinite ? total + lost : total
 }
 
-fn wideMean<T: Measurable>(_ values: T[:]) -> F64 {
+fn wideMean<T: Measurable>(_ values: T[:], from origin: T? = none) -> F64 {
     if values.isEmpty {
         return .nan
     }
 
-    let total = wideSum(values)
+    let total = wideSum(values, from: origin)
     if total.isFinite || total.isNaN {
         return total / F64(values.count)
     }
@@ -64,27 +78,27 @@ fn wideMean<T: Measurable>(_ values: T[:]) -> F64 {
     var scaled: F64[] = []
     scaled.reserveCapacity(values.count)
     for value in values {
-        scaled.append(value.measure * scale)
+        scaled.append(measured(value, origin) * scale)
     }
 
     return wideSum(scaled) / (F64(values.count) * scale)
 }
 
-fn wideCovariance<T: Measurable>(_ xs: T[:], _ ys: T[:], _ kind: VarianceKind) -> F64 {
+fn wideCovariance<T: Measurable>(_ xs: T[:], _ ys: T[:], _ kind: VarianceKind, from x0: T? = none, _ y0: T? = none) -> F64 {
     let n = kind == .Sample ? xs.count - 1 : xs.count
     if xs.count != ys.count || n <= 0 {
         return .nan
     }
 
-    let mx = wideMean(xs)
-    let my = wideMean(ys)
+    let mx = wideMean(xs, from: x0)
+    let my = wideMean(ys, from: y0)
     var products = 0.0
     var dxs = 0.0
     var dys = 0.0
     var i = 0
     while i < xs.count {
-        let dx = xs[i].measure - mx
-        let dy = ys[i].measure - my
+        let dx = measured(xs[i], x0) - mx
+        let dy = measured(ys[i], y0) - my
         products = products + dx * dy
         dxs = dxs + dx
         dys = dys + dy
@@ -95,37 +109,37 @@ fn wideCovariance<T: Measurable>(_ xs: T[:], _ ys: T[:], _ kind: VarianceKind) -
     return (products - dxs * dys / F64(xs.count)) / F64(n)
 }
 
-fn wideVariance<T: Measurable>(_ values: T[:], _ kind: VarianceKind) -> F64 {
-    return wideCovariance(values, values, kind)
+fn wideVariance<T: Measurable>(_ values: T[:], _ kind: VarianceKind, from origin: T? = none) -> F64 {
+    return wideCovariance(values, values, kind, from: origin, origin)
 }
 
-fn wideCorrelation<T: Measurable>(_ xs: T[:], _ ys: T[:]) -> F64 {
+fn wideCorrelation<T: Measurable>(_ xs: T[:], _ ys: T[:], from x0: T? = none, _ y0: T? = none) -> F64 {
     if xs.count != ys.count || xs.isEmpty {
         return .nan
     }
 
-    let vx = wideVariance(xs, .Population)
-    let vy = wideVariance(ys, .Population)
+    let vx = wideVariance(xs, .Population, from: x0)
+    let vy = wideVariance(ys, .Population, from: y0)
     if !isOrdinary(vx) || !isOrdinary(vy) || !isOrdinary(vx * vy) {
         // Squares of deviations below about 1e-140, or above 1e140, or the
         // product of two variances, may leave what an F64 holds. A list
         // scaled by a power of two correlates as it did.
-        guard let left = scaledToOne(xs), let right = scaledToOne(ys) else {
+        guard let left = scaledToOne(xs, from: x0), let right = scaledToOne(ys, from: y0) else {
             return .nan
         }
 
         return correlationOf(wideCovariance(left, right, .Population), wideVariance(left, .Population), wideVariance(right, .Population))
     }
 
-    return correlationOf(wideCovariance(xs, ys, .Population), vx, vy)
+    return correlationOf(wideCovariance(xs, ys, .Population, from: x0, y0), vx, vy)
 }
 
 // The root of the variance. Where the variance leaves what an F64 holds
 // though its root does not (deviations above about 1e150 or below about
 // 1e-140), the values are scaled by a power of two to about 1, whose
 // variance is ordinary, and the root scaled back.
-fn wideStandardDeviation<T: Measurable>(_ values: T[:], _ kind: VarianceKind) -> F64 {
-    let v = wideVariance(values, kind)
+fn wideStandardDeviation<T: Measurable>(_ values: T[:], _ kind: VarianceKind, from origin: T? = none) -> F64 {
+    let v = wideVariance(values, kind, from: origin)
     if isOrdinary(v) {
         return v.squareRoot()
     }
@@ -133,11 +147,11 @@ fn wideStandardDeviation<T: Measurable>(_ values: T[:], _ kind: VarianceKind) ->
     // Too few values, a NaN or an infinity among them, or none that
     // differ: the variance's root is the answer. (Squares that overflow
     // may also have made it NaN.)
-    guard let power = powerToOne(values) else {
+    guard let power = powerToOne(values, from: origin) else {
         return v.squareRoot()
     }
 
-    let scaled = values.map({ $0.measure.scaled(byPowerOfTwo: power) })
+    let scaled = values.map({ measured($0, origin).scaled(byPowerOfTwo: power) })
     return wideVariance(scaled, kind).squareRoot().scaled(byPowerOfTwo: 0 - power)
 }
 
@@ -148,21 +162,21 @@ fn isOrdinary(_ spread: F64) -> Bool => spread >= 1e-280 && spread <= 1e300
 // The values' measures, the greatest of them made about 1 by a power of
 // two, which loses nothing; none where they do not vary, or one is
 // infinite or NaN.
-fn scaledToOne<T: Measurable>(_ values: T[:]) -> F64[]? {
-    guard let power = powerToOne(values) else {
+fn scaledToOne<T: Measurable>(_ values: T[:], from origin: T?) -> F64[]? {
+    guard let power = powerToOne(values, from: origin) else {
         return none
     }
 
-    return values.map({ $0.measure.scaled(byPowerOfTwo: power) })
+    return values.map({ measured($0, origin).scaled(byPowerOfTwo: power) })
 }
 
 // The power of two that makes the greatest of the values' measures about
 // 1; none where they do not vary, or one is infinite or NaN.
-fn powerToOne<T: Measurable>(_ values: T[:]) -> Int? {
+fn powerToOne<T: Measurable>(_ values: T[:], from origin: T?) -> Int? {
     var greatest = 0.0
     var varies = false
     for value in values {
-        let x = value.measure
+        let x = measured(value, origin)
         if !x.isFinite {
             return none
         }
@@ -427,9 +441,16 @@ public fn mean<T>(_ values: T[:]) -> F64 where T: BinaryInteger, T: Measurable {
     return wideMean(values)
 }
 
-/// The integers' variance, of a sample or of the population, as an F64.
+/// The integers' variance, of a sample or of the population, as an F64: of
+/// their distances from the first, so that it is the same however large the
+/// integers are.
+///
+/// ```sable
+/// let start = 1_700_000_000_000_000_000
+/// assert(variance([start + 100, start + 200, start + 300]) == 10_000)
+/// ```
 public fn variance<T>(_ values: T[:], _ kind: VarianceKind = .Sample) -> F64 where T: BinaryInteger, T: Measurable {
-    return wideVariance(values, kind)
+    return wideVariance(values, kind, from: values.first)
 }
 
 /// The square root of the integers' variance.
@@ -439,7 +460,7 @@ public fn variance<T>(_ values: T[:], _ kind: VarianceKind = .Sample) -> F64 whe
 /// assert(standardDeviation(xs) == (2.0).squareRoot())
 /// ```
 public fn standardDeviation<T>(_ values: T[:], _ kind: VarianceKind = .Sample) -> F64 where T: BinaryInteger, T: Measurable {
-    return wideStandardDeviation(values, kind)
+    return wideStandardDeviation(values, kind, from: values.first)
 }
 
 /// The least integer; none with none.
@@ -497,12 +518,12 @@ public fn percentile<T>(_ values: T[:], _ percent: F64) -> F64 where T: BinaryIn
 
 /// The paired integers' covariance, as an F64.
 public fn covariance<T>(_ xs: T[:], _ ys: T[:], _ kind: VarianceKind = .Sample) -> F64 where T: BinaryInteger, T: Measurable {
-    return wideCovariance(xs, ys, kind)
+    return wideCovariance(xs, ys, kind, from: xs.first, ys.first)
 }
 
 /// The paired integers' Pearson correlation, as an F64.
 public fn correlation<T>(_ xs: T[:], _ ys: T[:]) -> F64 where T: BinaryInteger, T: Measurable {
-    return wideCorrelation(xs, ys)
+    return wideCorrelation(xs, ys, from: xs.first, ys.first)
 }
 
 // ---- Any number --------------------------------------------------------------

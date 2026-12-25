@@ -311,6 +311,19 @@ final class KeptUses {
     /// The instructions that use the value, in the order they appear.
     fn of(_ value: SilValue) -> SilInstruction[] => uses.of(value)
 
+    /// Whether an instruction that uses the value consumes it. A literal
+    /// takes all it is given: which of thousands the value is need not be
+    /// looked for (#5124).
+    fn consumes(_ user: SilInstruction, _ value: SilValue) -> Bool {
+        if let literal = user as? BuiltinInst, literal.name == "array_literal" || literal.name == "array_literal_stack" {
+            work += 1
+            return true
+        }
+
+        work += user.operandList.count
+        return Uses.consumes(user, value)
+    }
+
     /// The block is, or may be, about to be changed.
     fn touch(_ block: SilBlock?) {
         if let changed = block {
@@ -2263,7 +2276,7 @@ public final class ForwardCopies: SilFunctionPass {
                 continue
             }
 
-            if user.isTerminator || Uses.consumes(user, read) {
+            if user.isTerminator || uses.consumes(user, read) {
                 return false
             }
         }
@@ -2452,10 +2465,11 @@ public final class ForwardCopies: SilFunctionPass {
         }
 
         // Lent in the block, then destroyed once, after every other use.
-        let madeAt = SilEdit.indexOf(block.instructions, made)
+        // Where they are is asked last: most are given away, and thousands
+        // in one block, as a literal's elements (#5124).
         var destroy: DestroyValueInst? = none
         for user in uses.of(made) {
-            if !SilEdit.same(user.block, block) || SilEdit.indexOf(block.instructions, user) < madeAt {
+            if !SilEdit.same(user.block, block) {
                 return false
             }
 
@@ -2464,7 +2478,7 @@ public final class ForwardCopies: SilFunctionPass {
                 continue
             }
 
-            if user.isTerminator || Uses.consumes(user, made) {
+            if user.isTerminator || uses.consumes(user, made) {
                 return false
             }
         }
@@ -2473,8 +2487,8 @@ public final class ForwardCopies: SilFunctionPass {
             return false
         }
 
-        let end = SilEdit.indexOf(block.instructions, ending)
-        if uses.of(made).contains(where: { u in SilEdit.indexOf(block.instructions, u) > end }) {
+        let end = uses.index(ending)
+        if uses.of(made).contains(where: { u in uses.isBefore(ending, u) }) {
             return false
         }
 
@@ -2497,7 +2511,7 @@ public final class ForwardCopies: SilFunctionPass {
                 return false
             }
 
-            var k = SilEdit.indexOf(block.instructions, copy) + 1
+            var k = uses.index(copy) + 1
             while k < end {
                 let instruction = block.instructions[k]
                 if let kept = root, Uses.consumes(instruction, kept) || ForwardCopies.endsBorrowOf(instruction, kept) {
@@ -2573,7 +2587,7 @@ public final class ForwardCopies: SilFunctionPass {
                 continue
             }
 
-            if user.isTerminator || Uses.consumes(user, copy) {
+            if user.isTerminator || uses.consumes(user, copy) {
                 return false
             }
         }
@@ -2923,7 +2937,7 @@ public final class ForwardCopies: SilFunctionPass {
                 continue
             }
 
-            if !(user.block! === block) || user.isTerminator || Uses.consumes(user, read) {
+            if !(user.block! === block) || user.isTerminator || uses.consumes(user, read) {
                 return false
             }
         }
@@ -3555,7 +3569,7 @@ public final class ForwardCopies: SilFunctionPass {
             return false
         }
 
-        let consumers = uses.of(source).filter({ u in Uses.consumes(u, source) })
+        let consumers = uses.of(source).filter({ u in uses.consumes(u, source) })
         if consumers.count != 1 {
             return false
         }
@@ -3630,7 +3644,7 @@ public final class ForwardCopies: SilFunctionPass {
             return false
         }
 
-        let consumers = uses.of(owner).filter({ u in Uses.consumes(u, owner) })
+        let consumers = uses.of(owner).filter({ u in uses.consumes(u, owner) })
         if consumers.count != 1 {
             return false
         }
@@ -3656,7 +3670,7 @@ public final class ForwardCopies: SilFunctionPass {
                 continue
             }
 
-            if user.isTerminator || Uses.consumes(user, copy) {
+            if user.isTerminator || uses.consumes(user, copy) {
                 return false
             }
         }
@@ -3723,7 +3737,7 @@ public final class ForwardCopies: SilFunctionPass {
         if let silModule = copyBlock.function.owningModule, silModule.mayRunDeinit(copy.type) {
             var ends: DestroyValueInst[] = []
             var outlives = false
-            for user in uses.of(copy) where Uses.consumes(user, copy) {
+            for user in uses.of(copy) where uses.consumes(user, copy) {
                 if !ForwardCopies.comesBefore(user, destroys) {
                     outlives = true
                 } else if let end = user as? DestroyValueInst {

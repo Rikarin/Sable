@@ -82,7 +82,7 @@ public final class HoistUniqueness: SilFunctionPass {
         }
 
         var uses = Uses(function)
-        HoistUniqueness.uniqueViews(function, uses)
+        _ = HoistUniqueness.uniqueViews(function, uses)
         uses = Uses(function)
 
         // Outermost first: a whole nest made unique once, before all of it.
@@ -382,8 +382,10 @@ public final class HoistUniqueness: SilFunctionPass {
     /// the member inlined: the array was made the only reference to its
     /// buffer and moved into the view, so while the view is only read and
     /// written in place — never copied, nor handed to a call — every write
-    /// through it stores in place, with no check.
-    static fn uniqueViews(_ function: SilFunction, _ uses: Uses) {
+    /// through it stores in place, with no check. The places it kept,
+    /// which count the work that took.
+    static fn uniqueViews(_ function: SilFunction, _ uses: Uses) -> ViewPlaces {
+        let places = ViewPlaces()
         var slots: AllocStackInst[] = []
         for block in function.blocks {
             for instruction in block.instructions {
@@ -394,11 +396,11 @@ public final class HoistUniqueness: SilFunctionPass {
         }
 
         for slot in slots {
-            if !(slot.elementType is SliceType) || !HoistUniqueness.isUniqueView(slot, uses) {
+            if !(slot.elementType is SliceType) || !HoistUniqueness.isUniqueView(slot, uses, places) {
                 continue
             }
 
-            if HoistUniqueness.storedInPlace(slot, uses) {
+            if HoistUniqueness.storedInPlace(slot, uses, places) {
                 continue
             }
 
@@ -408,13 +410,16 @@ public final class HoistUniqueness: SilFunctionPass {
                 }
             }
         }
+
+        places.takeOut()
+        return places
     }
 
     /// A view made for one store of an integer's bytes — what
     /// 'bytes.writeU32(…)' comes to — is not made: the store is of the array
     /// in its place, which a loop of them can then make unique once, where a
     /// view in each step moves the array out and back.
-    static fn storedInPlace(_ slot: AllocStackInst, _ uses: Uses) -> Bool {
+    static fn storedInPlace(_ slot: AllocStackInst, _ uses: Uses, _ places: ViewPlaces) -> Bool {
         var made: StoreInst? = none
         var written: BuiltinInst? = none
         var taken: LoadInst? = none
@@ -455,62 +460,33 @@ public final class HoistUniqueness: SilFunctionPass {
         }
 
         let block = array.block!
-        let instructions = block.instructions
-        let first = SilEdit.indexOf(instructions, array) - 1
-        let last = SilEdit.indexOf(instructions, put)
-        if !(write.block! === block) || last < first {
+        guard write.block! === block, put.block! === block, let unique = places.before(array) else {
             return false
         }
 
-        if uses.of(place).contains(where: { u in
-            if !SilEdit.same(u.block, block) || ((u as? BuiltinInst).map({ SharedStorage.isMarker($0.name) }) ?? false) {
-                return false
-            }
-
-            let at = SilEdit.indexOf(instructions, u)
-            return at > first + 1 && at < last
-        }) {
+        if places.of(put) < places.of(array) || places.between(array, put, use: place) {
             return false
         }
 
         write.rename("bytes_store_array_" + write.name.slice(from: 12, to: write.name.count))
         write.setOperand(0, place)
-        var gone = Set<SilInstruction>()
-        for instruction in [instructions[first], array as SilInstruction, view, store, take, back, put, slot] {
-            gone.insert(instruction)
+        for instruction in [unique, array as SilInstruction, view, store, take, back, put, slot] {
+            places.gone.insert(instruction)
         }
 
         for user in uses.of(slot) {
             if user is DestroyAddrInst || user is DeallocStackInst {
-                gone.insert(user)
+                places.gone.insert(user)
             }
-        }
-
-        var holders: SilBlock[] = []
-        for instruction in gone {
-            if let holder = instruction.block, !holders.contains(where: { h in h === holder }) {
-                holders.append(holder)
-            }
-        }
-
-        for holder in holders {
-            var kept: SilInstruction[] = []
-            for instruction in holder.instructions {
-                if !gone.contains(instruction) {
-                    kept.append(instruction)
-                }
-            }
-
-            holder.instructions = kept
         }
 
         return true
     }
 
-    static fn isUniqueView(_ slot: AllocStackInst, _ uses: Uses) -> Bool {
+    static fn isUniqueView(_ slot: AllocStackInst, _ uses: Uses, _ places: ViewPlaces) -> Bool {
         var made = false
         for user in uses.of(slot) {
-            if let store = user as? StoreInst, !made, HoistUniqueness.makesView(store, slot) {
+            if let store = user as? StoreInst, !made, HoistUniqueness.makesView(store, slot, places) {
                 made = true
                 continue
             }
@@ -549,13 +525,13 @@ public final class HoistUniqueness: SilFunctionPass {
     }
 
     /// The store that makes the view: of the array taken from its place right after it was made unique, into the slot.
-    static fn makesView(_ store: StoreInst, _ slot: AllocStackInst) -> Bool {
+    static fn makesView(_ store: StoreInst, _ slot: AllocStackInst, _ places: ViewPlaces) -> Bool {
         guard store.kind == .Init, store.address === slot, let view = store.value as? BuiltinInst, view.name == "slice_of_take", view.operands.count == 1,
             let taken = view.operands[0] as? LoadInst, taken.kind == .Take else {
             return false
         }
 
-        return HoistUniqueness.madeUniqueJustBefore(taken)
+        return HoistUniqueness.madeUniqueJustBefore(taken, places)
     }
 
     /// A write a unique view may take: an element, or bytes, stored in place.
@@ -567,14 +543,8 @@ public final class HoistUniqueness: SilFunctionPass {
     }
 
     /// The array was taken from its place right after it was made the only reference to its buffer.
-    static fn madeUniqueJustBefore(_ taken: LoadInst) -> Bool {
-        let instructions = taken.block!.instructions
-        let at = SilEdit.indexOf(instructions, taken)
-        if at <= 0 {
-            return false
-        }
-
-        if let unique = instructions[at - 1] as? BuiltinInst, unique.name == "array_make_unique" {
+    static fn madeUniqueJustBefore(_ taken: LoadInst, _ places: ViewPlaces) -> Bool {
+        if let unique = places.before(taken) as? BuiltinInst, unique.name == "array_make_unique" {
             return unique.operands[0] === taken.address
         }
 
@@ -611,6 +581,78 @@ public final class HoistUniqueness: SilFunctionPass {
         }
 
         return true
+    }
+}
+
+/// Where the instructions of a function's blocks are, while views made for
+/// one store are found not to be needed: what is of those is taken out of
+/// the blocks once all are found, so that no place changes before. A header
+/// written an integer at a time is one block of thousands of such views,
+/// each a few instructions next to each other (#2069).
+final class ViewPlaces {
+    /// Each instruction's place in its block, for the blocks asked about.
+    var places: Dictionary<SilInstruction, Int> = [:]
+    var numbered: Set<SilBlock> = Set()
+
+    /// The instructions to take out, which count as taken out already.
+    var gone: Set<SilInstruction> = Set()
+
+    /// How many instructions were looked at: what a test bounds the work by.
+    var work: Int = 0
+
+    /// The instruction's place in its block.
+    fn of(_ instruction: SilInstruction) -> Int {
+        let block = instruction.block!
+        if numbered.insert(block) {
+            work += block.instructions.count
+            for i in 0..<block.instructions.count {
+                places[block.instructions[i]] = i
+            }
+        }
+
+        return places[instruction]!
+    }
+
+    /// The instruction before it in its block, or none.
+    fn before(_ instruction: SilInstruction) -> SilInstruction? {
+        let block = instruction.block!
+        var at = of(instruction) - 1
+        while at >= 0 {
+            work += 1
+            if !gone.contains(block.instructions[at]) {
+                return block.instructions[at]
+            }
+
+            at -= 1
+        }
+
+        return none
+    }
+
+    /// Whether an instruction between the two, of one block, uses the value,
+    /// but to mark it.
+    fn between(_ first: SilInstruction, _ last: SilInstruction, use value: SilValue) -> Bool {
+        let block = first.block!
+        for i in of(first) + 1..<of(last) {
+            work += 1
+            let user = block.instructions[i]
+            if SilEdit.holds(user.operandList, value) && !gone.contains(user) && !((user as? BuiltinInst).map({ SharedStorage.isMarker($0.name) }) ?? false) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Takes the instructions gone out of their blocks.
+    fn takeOut() {
+        var holders = Set<SilBlock>()
+        for instruction in gone {
+            if let holder = instruction.block, holders.insert(holder) {
+                work += holder.instructions.count
+                holder.instructions = holder.instructions.filter({ !gone.contains($0) })
+            }
+        }
     }
 }
 

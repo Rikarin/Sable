@@ -968,22 +968,18 @@ public final class QuicConnection {
             }
 
             let later = self.now
-            if item == none && inbox.isEmpty && shared.withLock({ $0.engine.isIdleOver(at: later) }) {
-                await receiveWaiting()
-            }
-
-            shared.withLock { state in
+            // Idle for too long by all that was handed over, what waits
+            // unread is looked at too, whatever woke this: a call of this
+            // end's says nothing of the peer.
+            if shared.withLock({ state in
                 if let first = item {
                     QuicConnection.take(first, &state.engine, later, &spent)
                 }
 
-                while let more = inbox.tryReceive() {
-                    QuicConnection.take(more, &state.engine, later, &spent)
-                }
-
-                if let at = state.engine.nextTimeout, !(later < at) {
-                    state.engine.handleTimeout(now: later)
-                }
+                return takeAll(&state.engine, later, &spent, last: false)
+            }) {
+                await receiveWaiting()
+                _ = shared.withLock { state in takeAll(&state.engine, later, &spent, last: true) }
             }
 
             item = none
@@ -991,6 +987,25 @@ public final class QuicConnection {
                 QuicConnection.handedBuffers.trySend(spent.removeLast())
             }
         }
+    }
+
+    /// What was handed over taken by the engine, and its timer seen to if
+    /// that is up: but not, unless this is the last look, where the
+    /// connection would end as idle, which is given as true.
+    fn takeAll(_ engine: inout QuicEngine, _ now: Instant, _ spent: inout U8[][], last: Bool) -> Bool {
+        while let more = inbox.tryReceive() {
+            QuicConnection.take(more, &engine, now, &spent)
+        }
+
+        if let at = engine.nextTimeout, !(now < at) {
+            if !last && engine.isIdleOver(at: now) {
+                return true
+            }
+
+            engine.handleTimeout(now: now)
+        }
+
+        return false
     }
 
     /// The most datagrams polled and sent at a time: two of sendmmsg's

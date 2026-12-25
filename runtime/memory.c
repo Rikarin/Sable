@@ -858,6 +858,11 @@ static void *array_alloc(const SableMetadata *type) {
 
 // A new object, its count one, for compiled code that clears the rest itself:
 // its fields' initial stores, which follow, are then the only ones made.
+void *sable_alloc_uninitialized(const SableMetadata *type, int64_t size) {
+    return alloc_object(type, size, false);
+}
+
+// The name code of the pinned release calls it by (#5039): gone with the next.
 void *sable_alloc_uninitialised(const SableMetadata *type, int64_t size) {
     return alloc_object(type, size, false);
 }

@@ -3456,8 +3456,13 @@ static void pool_start(void) {
 // child, cancelled before any thread can run it.
 static _Thread_local bool spawn_cancelled;
 
-void sable_task_spawn_cancelled(void) {
+void sable_task_spawn_canceled(void) {
     spawn_cancelled = true;
+}
+
+// The name code of the pinned release calls it by (#5039): gone with the next.
+void sable_task_spawn_cancelled(void) {
+    sable_task_spawn_canceled();
 }
 
 // How many were spawned before a task, for the order those left are dropped
@@ -3943,15 +3948,25 @@ bool sable_task_handle_finished(int64_t handle) {
     return task == NULL || __atomic_load_n(&task->done, __ATOMIC_ACQUIRE);
 }
 
-bool sable_task_handle_cancelled(int64_t handle) {
+bool sable_task_handle_canceled(int64_t handle) {
     SableTask *task = (SableTask *)(intptr_t)handle;
     return task != NULL && asked_to_stop(task);
 }
 
+// The name code of the pinned release calls it by (#5039): gone with the next.
+bool sable_task_handle_cancelled(int64_t handle) {
+    return sable_task_handle_canceled(handle);
+}
+
 // 'Task.isCancelled': whether the running task has been cancelled, as it
 // sees it: not in a shield.
-bool sable_task_is_cancelled(void) {
+bool sable_task_is_canceled(void) {
     return __atomic_load_n(&current_task->cancelled, __ATOMIC_ACQUIRE);
+}
+
+// The name code of the pinned release calls it by (#5039): gone with the next.
+bool sable_task_is_cancelled(void) {
+    return sable_task_is_canceled();
 }
 
 // 'Task.currentPriority': the running task's, as it was given.

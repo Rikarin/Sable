@@ -14,6 +14,11 @@ import Sable.Text
 /// `auth`, or none from a server of RFC 2069. .NET's `CredentialCache`
 /// with "Digest".
 ///
+/// Each request has credentials of its own URL: one that a redirect led to is
+/// answered itself, and not the request that was redirected. They are sent to
+/// the origin of the request alone, none to another that a redirect leads to;
+/// and to an origin that has not asked for them, only once it has.
+///
 /// A request that has its own `Authorization` is sent as it is, and one
 /// whose body cannot be sent again is not sent again.
 ///
@@ -33,9 +38,12 @@ public final class DigestAuthHandler: HttpHandler {
     let user: String
     let password: String
 
-    /// The challenge answered last, and how many requests its nonce has
-    /// been sent with.
-    let last: Mutex<DigestChallenge?> = Mutex(none)
+    /// The challenge answered last, of which origin, and how many requests
+    /// its nonce has been sent with.
+    let last: Mutex<(String, DigestChallenge)?> = Mutex(none)
+
+    /// How many redirects to a URL that asks for credentials are followed.
+    static var mostRedirects: Int => 10
 
     public init(_ inner: any HttpHandler, user: String, password: String) {
         self.inner = inner
@@ -48,50 +56,82 @@ public final class DigestAuthHandler: HttpHandler {
             return try await inner.send(request)
         }
 
-        var replay: HttpBody? = none
-        var canResend = true
-        if let body = request.body {
-            replay = body.replayed()
-            canResend = replay != none
-        }
-
-        var first = request
-        let kept = last.withLock { state in
-            if var counted = state {
-                counted.count += 1
-                state = counted
+        let origin = request.url.origin
+        var current = request
+        var sent = last.withLock { state -> DigestChallenge? in
+            guard var (of, counted) = state else {
+                return none
             }
 
-            return state
+            if of != origin {
+                return none
+            }
+
+            counted.count += 1
+            state = (of, counted)
+            return counted
         }
 
-        if let challenge = kept {
-            first.headers["Authorization"] = authorization(challenge, request)
-        }
+        // Whether the credentials sent answer a challenge of this very URL.
+        var isAnswer = false
+        var redirects = 0
+        while true {
+            var outgoing = current
+            if let challenge = sent {
+                outgoing.headers["Authorization"] = authorization(challenge, current)
+            }
 
-        let response = try await inner.send(first)
-        if response.status != .unauthorized || !canResend {
-            return response
-        }
+            let response = try await inner.send(outgoing)
+            if response.status != .unauthorized {
+                return response
+            }
 
-        guard var challenge = DigestChallenge.best(response.headers.wwwAuthenticate) else {
-            return response
-        }
+            if let further = response.redirected {
+                // To another origin, which is not to have them; or from one
+                // URL that asks for them to the next, without end.
+                redirects += 1
+                if further.request.url.origin != origin || redirects > DigestAuthHandler.mostRedirects {
+                    return response
+                }
 
-        // The same nonce refused again, not for being stale: the
-        // credentials are wrong, and sending them again will not help.
-        if let before = kept, before.nonce == challenge.nonce && !challenge.isStale {
-            return response
-        }
+                current = further.request
+                sent = none
+                isAnswer = false
+            }
 
-        challenge.count = 1
-        let answered = challenge
-        last.withLock { $0 = answered }
-        response.body.close()
-        var second = request
-        second.body = replay
-        second.headers["Authorization"] = authorization(answered, request)
-        return try await inner.send(second)
+            guard let challenge = DigestChallenge.best(response.headers.wwwAuthenticate), !isAnswer else {
+                return response
+            }
+
+            // The same nonce refused again, not for being stale: the
+            // credentials are wrong, and sending them again will not help.
+            if let before = sent, before.nonce == challenge.nonce && !challenge.isStale {
+                return response
+            }
+
+            if let body = current.body {
+                guard let replay = body.replayed() else {
+                    return response
+                }
+
+                current.body = replay
+            }
+
+            sent = last.withLock { state in
+                var answered = challenge
+                // A nonce sent before goes on being counted.
+                answered.count = 1
+                if let (of, before) = state, of == origin && before.nonce == challenge.nonce {
+                    answered.count = before.count + 1
+                }
+
+                state = (origin, answered)
+                return answered
+            }
+
+            isAnswer = true
+            response.body.close()
+        }
     }
 
     /// The `Authorization` of the request answering the challenge, of a

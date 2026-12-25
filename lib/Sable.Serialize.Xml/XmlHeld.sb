@@ -1,0 +1,178 @@
+module Sable.Serialize.Xml
+
+// How many bytes a node not all there may have past where it is read again
+// from, for that to be done with each piece that comes.
+let xmlHeldFew = 256
+
+// What a streaming XmlReader read of a node that is not all there: a text's,
+// a comment's, a CDATA section's or a processing instruction's content is
+// gone on from where it came to, its text so far in the reader's buffer; a
+// tag or a DOCTYPE is read again from its start, once it may be whole.
+// Places are from the node's start, but for `safe` and `start`, which the
+// reader notes as it reads.
+struct XmlHeld {
+    // What is being read: 1 text, 2 a comment, 3 a CDATA section, 4 a
+    // processing instruction of that name; 0 for anything else.
+    var kind: Int = 0
+    var name: String = ""
+
+    // Where the content may be gone on from (-1 if nowhere), with so much
+    // of the buffer, so much read of entities, and whether it is all white
+    // space: nothing before it was read by what might still come after.
+    var safe: Int = -1
+    var count: Int = 0
+    var expanded: Int = 0
+    var white: Bool = true
+
+    // Where the node, or white space before it, starts, and what was read
+    // of entities there.
+    var start: Int = 0
+    var startExpanded: Int = 0
+
+    // Whether a node is held, and where to go on in its content, or -1.
+    var isHeld: Bool = false
+    var resume: Int = -1
+
+    // How much there was to read again when it was last tried, how far the
+    // bytes were looked at for its end since, and whether that was found.
+    var tried: Int = 0
+    var scanned: Int = 0
+    var found: Bool = false
+
+    // In what a tag's or DOCTYPE's bytes looked at end: a quote, 0x2D a
+    // comment or 0x3F a processing instruction that starts there, or 0;
+    // and whether in the DOCTYPE's internal subset.
+    var inside: U8 = 0
+    var insideFrom: Int = 0
+    var inSubset: Bool = false
+
+    // Where what is read again starts.
+    var again: Int => resume < 0 ? 0 : resume
+}
+
+extension XmlReader {
+    // Notes that what was read of the content so far does not depend on
+    // what comes after the bytes there are.
+    fn holdHere(_ white: Bool) {
+        held.safe = at
+        held.count = buffer.count
+        held.expanded = expanded
+        held.white = white
+    }
+
+    // Goes back to where the node that is not all there is read from when
+    // more came. The document's bytes are those being read: an entity's
+    // text that ends inside a node is an error.
+    fn hold(from before: Int) {
+        if held.kind != 0 && held.safe >= 0 {
+            at = nodeStart
+            held.resume = held.safe - nodeStart
+            expanded = held.expanded
+        } else {
+            at = held.start
+            held.resume = -1
+            expanded = held.startExpanded
+        }
+
+        if !held.isHeld || at != before {
+            held.isHeld = true
+            held.scanned = 0
+            held.found = false
+            held.inside = 0
+            held.inSubset = false
+        }
+
+        held.tried = bytes.count - at - held.again
+    }
+
+    // Whether to read the node held again: with few bytes, or with twice
+    // those there were, or if its end may be among those that came. So the
+    // bytes read again are not many times those there are, however small
+    // the pieces.
+    fn mayBeWhole() -> Bool {
+        let left = bytes.count - at - held.again
+        if held.found || left <= xmlHeldFew || left >= held.tried * 2 {
+            return true
+        }
+
+        let kind = bytes[at + 1]
+        if held.resume >= 0 || kind == 0x3F {
+            // A long name or number: up to what is in neither.
+            var i = at + held.scanned.max(other: held.again + 2)
+            while i < bytes.count && (bytes[i] >= 0x80 || xmlIsAsciiNameChar(bytes[i])) {
+                i += 1
+            }
+
+            held.scanned = i - at
+            held.found = i < bytes.count
+        } else {
+            scanTag(kind == 0x21)
+        }
+
+        return held.found
+    }
+
+    // Looks for the '>' that ends the tag or the DOCTYPE, past those in
+    // quotes, and of a DOCTYPE those in its internal subset.
+    fn scanTag(_ isDocumentType: Bool) {
+        var i = at + held.scanned.max(other: 2)
+        while i < bytes.count && !held.found {
+            let b = bytes[i]
+            if held.inside == 0x2D || held.inside == 0x3F {
+                let dashes = held.inside == 0x2D ? 2 : 1
+                if b == 0x3E && i - at >= held.insideFrom + dashes && bytes[i - 1] == held.inside && bytes[i - dashes] == held.inside {
+                    held.inside = 0
+                }
+            } else if held.inside != 0 {
+                if b == held.inside {
+                    held.inside = 0
+                }
+            } else if b == 0x22 || b == 0x27 {
+                held.inside = b
+            } else if b == 0x3E {
+                held.found = !held.inSubset
+            } else if isDocumentType {
+                if b == 0x5B {
+                    held.inSubset = true
+                } else if b == 0x5D {
+                    held.inSubset = false
+                } else if b == 0x3F && bytes[i - 1] == 0x3C || b == 0x2D && bytes[i - 1] == 0x2D && bytes[i - 2] == 0x21 {
+                    held.inside = b
+                    held.insideFrom = i - at + 1
+                }
+            }
+
+            i += 1
+        }
+
+        held.scanned = i - at
+    }
+
+    // Goes on with the content of the node held; whether it is a node (or
+    // not all there still), not white space that is left out.
+    fn resumeNode() throws(XmlError) -> Bool {
+        nodeStart = at
+        at += held.resume
+        held.resume = -1
+        held.safe = at
+        buffer.removeLast(buffer.count - held.count)
+        match held.kind {
+            case 1 => return try text(resuming: true)
+            case 2 => {
+                try comment(resuming: true)
+                markBuffered(.Comment)
+            }
+            case 3 => {
+                try until(false, "a CDATA section", resuming: true)
+                markBuffered(.CData)
+            }
+            default => {
+                try until(true, "a processing instruction", resuming: true)
+                markBuffered(.ProcessingInstruction)
+                name = held.name
+            }
+        }
+
+        return true
+    }
+}

@@ -114,6 +114,7 @@ public final class XmlReader {
     var dropped: Int = 0
     var isFinal: Bool = true
     var wantsMore: Bool = false
+    var held: XmlHeld = XmlHeld()
     var input: XmlInput = XmlInput()
     var tookEncoding: Bool = false
 
@@ -377,6 +378,12 @@ public final class XmlReader {
         let text = document
         while placeOffset < offset && placeOffset < text.count {
             let b = text[placeOffset]
+            if b == 0x0D && placeOffset + 1 >= text.count && !isFinal {
+                // Whether a line feed follows, of the same line's end, is
+                // not known yet.
+                return
+            }
+
             if b == 0x0A || b == 0x0D && (placeOffset + 1 >= text.count || text[placeOffset + 1] != 0x0A) {
                 placeLine += 1
                 placeColumn = 1
@@ -572,26 +579,20 @@ public final class XmlReader {
             return try step()
         }
 
-        if frames.isEmpty && at >= 4096 && at * 2 >= bytes.count {
+        if held.isHeld && !mayBeWhole() {
+            wantsMore = true
+            return none
+        }
+
+        if frames.isEmpty && at >= 4096 && at * 2 >= bytes.count && bytes[at - 1] != 0x0D {
             drop()
         }
 
-        // What a node that is not all there is read again from.
-        let start = at
-        let total = expanded
-        let inside = !frames.isEmpty
-        var savedFrames: XmlFrame[] = []
-        var savedBytes: U8[] = []
-        var savedExpanding: String[] = []
-        if inside {
-            savedFrames = frames
-            savedBytes = bytes
-            savedExpanding = expanding
-        }
-
+        let before = at
         do {
             let kind = try step()
             if !wantsMore {
+                held.isHeld = false
                 return kind
             }
         } catch {
@@ -602,14 +603,7 @@ public final class XmlReader {
             wantsMore = true
         }
 
-        at = start
-        expanded = total
-        if inside {
-            frames = savedFrames
-            bytes = savedBytes
-            expanding = savedExpanding
-        }
-
+        hold(from: before)
         return none
     }
 
@@ -636,7 +630,19 @@ public final class XmlReader {
             return kind
         }
 
+        if held.resume >= 0 {
+            if try resumeNode() {
+                return kind
+            }
+        }
+
         while true {
+            if !isFinal && frames.isEmpty {
+                held.kind = 0
+                held.start = at
+                held.startExpanded = expanded
+            }
+
             if at >= bytes.count {
                 if !frames.isEmpty {
                     try popFrame()
@@ -870,9 +876,16 @@ public final class XmlReader {
 
     // The text up to the terminator, '?>' or ']]>', which is gone past, in
     // the buffer.
-    fn until(_ question: Bool, _ what: String) throws(XmlError) {
-        buffer.removeAll(keepingCapacity: true)
+    fn until(_ question: Bool, _ what: String, resuming: Bool = false) throws(XmlError) {
+        if !resuming {
+            buffer.removeAll(keepingCapacity: true)
+        }
+
         while true {
+            if !isFinal && at + 2 <= bytes.count {
+                holdHere(false)
+            }
+
             if at >= bytes.count {
                 throw fail("the text ends inside \(what)")
             }
@@ -989,10 +1002,20 @@ public final class XmlReader {
     // ---- Character data --------------------------------------------------
 
     // Text up to markup, or an entity's reference the reader does not read.
-    fn text() throws(XmlError) -> Bool {
-        buffer.removeAll(keepingCapacity: true)
-        var white = true
+    fn text(resuming: Bool = false) throws(XmlError) -> Bool {
+        var white = !resuming || held.white
+        if !resuming {
+            buffer.removeAll(keepingCapacity: true)
+            held.kind = 1
+            held.safe = -1
+        }
+
         while true {
+            // What came last may be the start of ']]>', or of a line's end.
+            if !isFinal && frames.isEmpty && (at + 2 <= bytes.count || at <= nodeStart || bytes[at - 1] != 0x5D && bytes[at - 1] != 0x0D) {
+                holdHere(white)
+            }
+
             if at >= bytes.count {
                 if frames.isEmpty {
                     if !isFinal {
@@ -1149,6 +1172,8 @@ public final class XmlReader {
 
         if c == 0x21 {
             if starts("<!--") {
+                held.kind = 2
+                held.safe = -1
                 try comment()
                 markBuffered(.Comment)
                 return true
@@ -1160,6 +1185,8 @@ public final class XmlReader {
                 }
 
                 at += 9
+                held.kind = 3
+                held.safe = -1
                 try until(false, "a CDATA section")
                 markBuffered(.CData)
                 return true
@@ -1178,10 +1205,17 @@ public final class XmlReader {
     }
 
     // A comment, its content in the buffer.
-    fn comment() throws(XmlError) {
-        at += 4
-        buffer.removeAll(keepingCapacity: true)
+    fn comment(resuming: Bool = false) throws(XmlError) {
+        if !resuming {
+            at += 4
+            buffer.removeAll(keepingCapacity: true)
+        }
+
         while true {
+            if !isFinal && at + 2 <= bytes.count {
+                holdHere(false)
+            }
+
             if at >= bytes.count {
                 throw fail("the text ends inside a comment")
             }
@@ -1221,6 +1255,9 @@ public final class XmlReader {
             buffer.removeAll(keepingCapacity: true)
         } else {
             try requireSpace("after the target")
+            held.kind = 4
+            held.safe = -1
+            held.name = target
             try until(true, "a processing instruction")
         }
 
@@ -1798,6 +1835,8 @@ public final class XmlReader {
         do {
             try readDocumentType()
         } catch {
+            // It is read again whole, not a comment or an instruction in it.
+            held.kind = 0
             sawDocumentType = false
             hasExternalSubset = false
             skippedDeclarations = false

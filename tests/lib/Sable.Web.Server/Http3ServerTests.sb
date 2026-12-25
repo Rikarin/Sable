@@ -1780,3 +1780,35 @@ fn aRequestThatComesAsTheLastEndsIsNotCutOff(_ version: HttpVersion) async throw
 
     await running.stop()
 }
+
+// A body of no known length is sent as it comes, its head before any of it
+// (#3829): the client has each event while the stream is open.
+@test(arguments: [HttpVersion.Http11, .Http2, .Http3], timeout: .seconds(60))
+fn anEventIsSentAsItComes(_ version: HttpVersion) async throws {
+    let pki = TestPki()
+    let pipe = Pipe()
+    let (writer, reader) = (pipe.writer, pipe.reader)
+    let running = await start(http3Options(pki, protocols(of: version))) { _ in
+        HttpResponse(.ok, headers: HttpHeaders([HttpField("Content-Type", "text/event-stream")]), body: HttpBody(stream: reader))
+    }
+
+    let connections = pki.trustingHandler()
+    let response = try await HttpClient(connections).send(versioned(version, .get, "https://localhost:\(running.port)/"))
+    expect(response.version == version && response.headers["content-type"] == "text/event-stream")
+    for text in ["data: 1\n\n", "data: 2\n\n"] {
+        try await writer.write(text.utf8Bytes())
+        var got: U8[] = []
+        while got.count < text.utf8Count {
+            let more = try await response.body.read(upTo: 100)
+            require(!more.isEmpty)
+            got.append(contentsOf: more)
+        }
+
+        expect(got == text.utf8Bytes())
+    }
+
+    await writer.complete()
+    expect(try await response.body.read(upTo: 100).isEmpty)
+    connections.closeConnections()
+    await running.stop()
+}

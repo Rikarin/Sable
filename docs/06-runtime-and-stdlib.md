@@ -332,7 +332,7 @@ accessors.
   from an object's metadata; `sable_conforms(object, protocol)` answers
   `x is P`. A protocol is matched by its descriptor's address or, across
   images (a Sable shared library and the program), by its name. Compiled
-  code asks it for `animal is Named` (and `is A & B`, each part) on any
+  code asks it for `animal is Named` (and `is (A & B)`, each part) on any
   object: the builtin `class_conforms:M.Named`, a call of `sable_conforms`
   with the descriptor.
 - **`--deny-reflection`** (`sable build`/`run`/`check`, for a file or a package; or

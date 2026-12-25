@@ -2260,6 +2260,12 @@ switch exitCode {                  // an Int?
  17  a = b   a += b   (and all compound assignments)   — right associative
 ```
 
+A cast and an `is` take a type and stop at an operator: `y as Int & mask` is
+`(y as Int) & mask`, and so with `|`, and with `<` and a conditional's `?` that
+have a space before them. A union is in parentheses there, `u as? (Dog | Int)`,
+and so is a composition, `x is (A & B)`, unless it follows its `any`,
+`x as any A & B`; a reference's `&` touches its type, `x as Int&`.
+
 `try` covers the whole expression after it, short of an assignment: one `try`
 is enough for `try f() + g()`, for `try f() == 0 ? a : b` and for
 `try f() ?? d`, and a `catch` after it takes an error from any call it covers.

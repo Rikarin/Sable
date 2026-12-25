@@ -46,6 +46,9 @@ struct OpenParen {
 extension Parser {
     // ---- Types ------------------------------------------------------------
 
+    /// With 'inExpression', the type of a cast or an 'is', which an operator
+    /// may follow: 'y as Int & 1' (isOperatorAfterType).
+    ///
     /// With 'beforeMember', a type written where an expression goes, a
     /// member after it: a '.' after anything but a name is the member's,
     /// 'Int[].make()', not a nested type's.
@@ -60,7 +63,7 @@ extension Parser {
         }
 
         var left = parseIntersectionType(inExpression, beforeMember: beforeMember)
-        while at(.PipeToken) {
+        while at(.PipeToken) && !isOperatorAfterType(inExpression) {
             let pipe = eatToken()
             left = UnionTypeSyntax.make(left: left, pipeToken: pipe, right: parseIntersectionType(inExpression, beforeMember: beforeMember))
         }
@@ -78,6 +81,21 @@ extension Parser {
         }
     }
 
+    /// Whether a '&' or a '|' after a type is the expression's operator and
+    /// not the type's. A '|' is: a union is in parentheses there. So is a '&',
+    /// but one that touches its type alone, 'y as Int&', and not what an
+    /// operand begins with too, 'y as Int&mask'.
+    fn isOperatorAfterType(_ inExpression: Bool) -> Bool {
+        return inExpression && (at(.PipeToken) || hasSpaceBeforeCurrent || !hasSpaceAfterCurrent && peekKind(1) != .DotToken && Parser.canStartExpression(peekKind(1)))
+    }
+
+    /// Whether a '<' after a type's name opens its type arguments: in an
+    /// expression, one with a space before it may compare, 'y as Int < 5'.
+    fn opensTypeArguments(_ inExpression: Bool) -> Bool => at(.LessToken) && (!inExpression || !hasSpaceBeforeCurrent || tryScanTypeArgumentList())
+
+    /// Whether trivia separates the current token from the next.
+    var hasSpaceAfterCurrent: Bool => current.trailingTriviaWidth > 0 || peek(1).leadingTriviaWidth > 0
+
     /// Whether trivia separates the current token from the one before.
     var hasSpaceBeforeCurrent: Bool => current.leadingTriviaWidth > 0 || (index > 0 && lexedTokenAt(index - 1).trailingTriviaWidth > 0)
 
@@ -90,7 +108,7 @@ extension Parser {
 
     fn parseIntersectionType(_ inExpression: Bool = false, beforeMember: Bool = false) -> GreenNode {
         var left = parsePostfixType(inExpression, beforeMember: beforeMember)
-        while at(.AmpersandToken) && Parser.canFollowCompositionAmpersand(peekKind(1)) && !atReferenceEndingLine {
+        while at(.AmpersandToken) && !isOperatorAfterType(inExpression) && Parser.canFollowCompositionAmpersand(peekKind(1)) && !atReferenceEndingLine {
             let ampersand = eatToken()
             left = CompositionTypeSyntax.make(left: left, ampersandToken: ampersand, right: parsePostfixType(inExpression, beforeMember: beforeMember))
         }
@@ -99,7 +117,7 @@ extension Parser {
     }
 
     fn parsePostfixType(_ inExpression: Bool = false, beforeMember: Bool = false) -> GreenNode {
-        var type = parsePrimaryType()
+        var type = parsePrimaryType(inExpression)
         while true {
             let kind = currentKind
             if kind == .QuestionToken && isOptionalSuffix(inExpression) {
@@ -112,7 +130,7 @@ extension Parser {
                 type = OptionalTypeSyntax.make(elementType: type, questionToken: splitLeadingCharacter(.QuestionToken, .DotToken))
             } else if kind == .BangToken && !atStatementStart {
                 type = ImplicitlyUnwrappedTypeSyntax.make(elementType: type, bangToken: eatToken())
-            } else if kind == .AmpersandToken && (!Parser.canFollowCompositionAmpersand(peekKind(1)) || atReferenceEndingLine) {
+            } else if kind == .AmpersandToken && !isOperatorAfterType(inExpression) && (!Parser.canFollowCompositionAmpersand(peekKind(1)) || atReferenceEndingLine) {
                 // The lexer takes '&' for an operator, which cannot end a
                 // statement; a type's '&' at the end of its line can:
                 // 'let s: Int&' above the next statement.
@@ -128,7 +146,7 @@ extension Parser {
                 type = parseArraySuffix(type)
             } else if kind == .DotToken && peekKind(1) != .SelfKeyword && (!beforeMember || Parser.isNamedType(type) || (peekKind(1) == .IdentifierToken && peek(1).text == "Type")) {
                 let dot = eatToken()
-                type = QualifiedNameSyntax.make(left: type, dotToken: dot, right: parseSimpleNameType())
+                type = QualifiedNameSyntax.make(left: type, dotToken: dot, right: parseSimpleNameType(inExpression))
             } else {
                 return type
             }
@@ -175,7 +193,7 @@ extension Parser {
         return FixedSizeArrayTypeSyntax.make(elementType: element, openBracketToken: openToken, size: size, closeBracketToken: eatToken(.CloseBracketToken))
     }
 
-    fn parsePrimaryType() -> GreenNode {
+    fn parsePrimaryType(_ inExpression: Bool = false) -> GreenNode {
         if tooDeep() {
             return SimpleNameTypeSyntax.make(identifier: Tokens.missing(.IdentifierToken), typeArgumentList: none)
         }
@@ -185,10 +203,10 @@ extension Parser {
             nesting -= 1
         }
 
-        return parsePrimaryTypeCore()
+        return parsePrimaryTypeCore(inExpression)
     }
 
-    fn parsePrimaryTypeCore() -> GreenNode {
+    fn parsePrimaryTypeCore(_ inExpression: Bool) -> GreenNode {
         match currentKind {
             case .CapitalSelfKeyword => return SelfTypeSyntax.make(selfKeyword: eatToken())
             case .SomeKeyword => {
@@ -210,9 +228,9 @@ extension Parser {
             case .RegionKeyword => return SimpleNameTypeSyntax.make(identifier: eatToken(), typeArgumentList: none)
             case .AsyncKeyword => {
                 let asyncKeyword = eatToken()
-                return parseFunctionTypeTail(asyncKeyword)
+                return parseFunctionTypeTail(asyncKeyword, inExpression)
             }
-            case .OpenParenToken   => return parseParenthesizedOrTupleOrFunctionType(none)
+            case .OpenParenToken   => return parseParenthesizedOrTupleOrFunctionType(none, inExpression)
             case .OpenBracketToken => return parseDictionaryType()
             default => {
                 if !at(.IdentifierToken) && !SyntaxFacts.isKeyword(currentKind) {
@@ -220,19 +238,19 @@ extension Parser {
                     return SimpleNameTypeSyntax.make(identifier: Tokens.missing(.IdentifierToken), typeArgumentList: none)
                 }
 
-                return parseSimpleNameType()
+                return parseSimpleNameType(inExpression)
             }
         }
     }
 
-    fn parseFunctionTypeTail(_ asyncKeyword: GreenNode?) -> GreenNode {
+    fn parseFunctionTypeTail(_ asyncKeyword: GreenNode?, _ inExpression: Bool) -> GreenNode {
         let group = parseParenGroupType()
         let throwsSpec = parseThrowsSpecOrNone()
         let arrow = eatToken(.ArrowToken)
-        return FunctionTypeSyntax.make(asyncKeyword: asyncKeyword, parameters: group.asTuple(), throwsSpec: throwsSpec, arrowToken: arrow, returnType: parseType())
+        return FunctionTypeSyntax.make(asyncKeyword: asyncKeyword, parameters: group.asTuple(), throwsSpec: throwsSpec, arrowToken: arrow, returnType: parseType(inExpression))
     }
 
-    fn parseParenthesizedOrTupleOrFunctionType(_ written: GreenNode?) -> GreenNode {
+    fn parseParenthesizedOrTupleOrFunctionType(_ written: GreenNode?, _ inExpression: Bool) -> GreenNode {
         let start = currentSpan.start
         let group = parseParenGroupType()
         var asyncKeyword = written
@@ -247,7 +265,7 @@ extension Parser {
         if at(.ArrowToken) || at(.ThrowsKeyword) || at(.RethrowsKeyword) {
             let throwsSpec = parseThrowsSpecOrNone()
             let arrow = eatToken(.ArrowToken)
-            let result = parseType()
+            let result = parseType(inExpression)
             if let misplaced = late {
                 let rest = Parser.textOf(arrow) + " " + Parser.textOf(result)
                 let throwing = throwsSpec.map({ Parser.textOf($0) + " " }) ?? ""
@@ -358,9 +376,9 @@ extension Parser {
         return DictionaryTypeSyntax.make(openBracketToken: openToken, keyType: key, colonToken: colon, valueType: value, closeBracketToken: close)
     }
 
-    fn parseSimpleNameType() -> GreenNode {
+    fn parseSimpleNameType(_ inExpression: Bool = false) -> GreenNode {
         let identifier = eatIdentifier()
-        let arguments = at(.LessToken) ? parseTypeArgumentList() : none
+        let arguments = opensTypeArguments(inExpression) ? parseTypeArgumentList() : none
         return SimpleNameTypeSyntax.make(identifier: identifier, typeArgumentList: arguments)
     }
 

@@ -922,7 +922,7 @@ int64_t sable_bus_user(void) {
 }
 
 // A descriptor connected to the socket of the path, or of the abstract name;
-// -1 for none there.
+// -1 for none there, -2 for one that has as many waiting for it as it takes.
 int64_t sable_bus_connect(int64_t name, int64_t length, bool abstract) {
     struct sockaddr_un address = { .sun_family = AF_UNIX };
     size_t start = abstract ? 1 : 0;
@@ -934,8 +934,9 @@ int64_t sable_bus_connect(int64_t name, int64_t length, bool abstract) {
     int bus = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     socklen_t size = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + (size_t)length + 1);
     if (bus >= 0 && connect(bus, (const struct sockaddr *)&address, size) != 0) {
+        bool busy = errno == EAGAIN;
         close(bus);
-        return -1;
+        return busy ? -2 : -1;
     }
 
     return bus;

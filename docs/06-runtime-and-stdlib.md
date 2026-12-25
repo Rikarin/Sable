@@ -6412,7 +6412,10 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   group of 1024 bits. A locked collection is unlocked by the desktop's own
   prompt, whose answer is waited for as long as `unlockTimeout` says and
   believed from the service alone; after that the prompt is dismissed and
-  the call throws, not falling back to a store that forgets. The tests have
+  the call throws, not falling back to a store that forgets. So does one to
+  a service that is slow, does not start or refuses: only where there is no
+  bus, or the bus knows no such service (`ServiceUnknown`), is the kernel's
+  keyring the store. The tests have
   a bus and a service of their own (`SecretServiceTests`).
 - **Keys held in hardware** (the Secure Enclave, a TPM through CNG,
   PKCS #11) are not had. A `PrivateKey` is its numbers, which such keys

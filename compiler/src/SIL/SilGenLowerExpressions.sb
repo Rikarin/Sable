@@ -1732,7 +1732,7 @@ extension FunctionLowering {
             }
 
             if let holder = member.receiver, sub(holder.type) is ExistentialTypeSymbol {
-                return isRequirementOf(holder, SilGen.setterSlot(member.field))
+                return isRequirementOf(holder, SilGen.setterSlot(member.field)) || setsByExtension(holder, member.field)
             }
 
             if member.field.isComputed {
@@ -1891,8 +1891,10 @@ extension FunctionLowering {
         }
 
         // 'shape.size = v' through 'any Sized': the setter's slot, given
-        // the box where the existential keeps it.
-        if let throughExistential = assigning.target as? BoundFieldAccess, let existentialHolder = throughExistential.receiver, sub(existentialHolder.type) is ExistentialTypeSymbol {
+        // the box where the existential keeps it. One an extension of the
+        // protocol adds has no slot, and is called as any setter is, below.
+        if let throughExistential = assigning.target as? BoundFieldAccess, let existentialHolder = throughExistential.receiver, sub(existentialHolder.type) is ExistentialTypeSymbol,
+            !setsByExtension(existentialHolder, throughExistential.field) {
             if existentialCall(existentialHolder, SilGen.setterSlot(throughExistential.field), [assigning.value], assigning) == none {
                 return none
             }
@@ -1902,7 +1904,7 @@ extension FunctionLowering {
 
         // 't.fahrenheit = v': a call to the property's setter, which takes
         // the receiver where it is, as a subscript's does.
-        if let property = assigning.target as? BoundFieldAccess, property.field.isComputed, property.receiver == none || !(sub(property.receiver!.type) is ExistentialTypeSymbol) {
+        if let property = assigning.target as? BoundFieldAccess, property.field.isComputed {
             guard let setter = generator.setterOf(property.field) else {
                 return missing(assigning, "storing to the property '\(property.field.name)'")
             }
@@ -2877,6 +2879,13 @@ extension FunctionLowering {
         return evaluate()
     }
 
+    /// Whether a property of an existential's value is set by a setter that
+    /// an extension of the protocol gives it, and is no requirement: 'call'
+    /// opens the existential for it, as for a mutating method (#4697).
+    fn setsByExtension(_ holder: BoundExpression, _ field: FieldSymbol) -> Bool {
+        return field.isComputed && !isRequirementOf(holder, SilGen.setterSlot(field)) && generator.setterOf(field) != none
+    }
+
     /// A call to a property's setter, on its receiver — 'self' when it is written bare.
     fn setterCall(_ property: BoundFieldAccess, _ setter: FunctionSymbol, _ value: BoundExpression, _ syntax: SyntaxNode) -> BoundCall {
         var receiver = property.receiver
@@ -2994,7 +3003,7 @@ extension FunctionLowering {
 
         // Part of a computed or observed property: 'h.c.n = 7',
         // 'h.c.bump()', '&h.c', '&T.count'.
-        if let computed = target as? BoundFieldAccess, computed.field.isComputed, computed.receiver == none || !(sub(computed.receiver!.type) is ExistentialTypeSymbol),
+        if let computed = target as? BoundFieldAccess, computed.field.isComputed,
             let setter = generator.setterOf(computed.field) {
             return readForWriteBack(computed, setter, &borrows)
         }

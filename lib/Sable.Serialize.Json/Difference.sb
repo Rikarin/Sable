@@ -95,6 +95,93 @@ public fn same(_ a: JsonValue, _ b: JsonValue) -> Bool {
     }
 }
 
+// Feeds the value to the hasher so that values that are the 'same' feed it
+// alike: an object's members whatever their order, as the sum of a hash of
+// each. The seed is the run's, so that a sender cannot choose values of one
+// hash.
+fn hashJson(_ value: JsonValue, into hasher: inout Hasher) {
+    match value {
+        case .Null        => hasher.write(0)
+        case .Bool(let x) => hasher.write(x ? 2 : 1)
+        case .Number(let x) => {
+            hasher.write(3)
+            hasher.combine(x)
+        }
+        case .BigNumber(let x) => {
+            hasher.write(4)
+            hasher.combine(x)
+        }
+        case .Text(let x) => {
+            hasher.write(5)
+            hasher.combine(x)
+        }
+        case .Array(let items) => {
+            hasher.write(6)
+            hasher.combine(items.count)
+            for item in items {
+                hashJson(item, into: &hasher)
+            }
+        }
+        case .Object(let members) => {
+            var sum = 0
+            for member in members {
+                var own = Hasher()
+                own.combine(member.key)
+                hashJson(member.value, into: &own)
+                sum = sum &+ own.finalize()
+            }
+
+            hasher.write(7)
+            hasher.combine(members.count)
+            hasher.combine(sum)
+        }
+    }
+}
+
+// The first two of the values that are the 'same': the first that has
+// another after it, and the first of those; none where all differ. Of more
+// than a few, only values of one hash are compared.
+fn firstTheSame(_ items: JsonValue[]) -> (Int, Int)? {
+    let count = items.count
+    if count <= 8 {
+        for i in 0..<count {
+            for j in (i + 1)..<count {
+                if same(items[i], items[j]) {
+                    return (i, j)
+                }
+            }
+        }
+
+        return none
+    }
+
+    // The last value of each hash that is not the same as one before it, and
+    // for each value the one of its hash before it, or -1.
+    var lasts: [Int: Int] = [:]
+    lasts.reserveCapacity(count)
+    var before = Int[](repeating: -1, count: count)
+    var found: (Int, Int)? = none
+    for j in 0..<count {
+        var hasher = Hasher()
+        hashJson(items[j], into: &hasher)
+        let hash = hasher.finalize()
+        let last = lasts[hash] ?? -1
+        var i = last
+        while i >= 0 && !same(items[i], items[j]) {
+            i = before[i]
+        }
+
+        if i < 0 {
+            before[j] = last
+            lasts[hash] = j
+        } else if found == none || i < found!.0 {
+            found = (i, j)
+        }
+    }
+
+    return found
+}
+
 // The value of the member of 'ys' that the member of 'xs' at 'i' is paired
 // with: the one with its key that has as many before it with that key, or
 // none. With the counts equal, it pairs every member of each with one of the

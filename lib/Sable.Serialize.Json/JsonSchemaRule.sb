@@ -1,0 +1,175 @@
+module Sable.Serialize.Json
+
+import Sable.Text
+
+// A schema compiled, so that a document is checked with nothing looked up in
+// the schema's tree: each schema object is a node, its keywords rules in
+// their order, and a subschema or what a '$ref' names the index of its node.
+// By index, as a schema may refer to itself.
+
+// The schemas of a JsonSchema, the root first.
+struct SchemaProgram {
+    var nodes: SchemaNode[] = []
+
+    // For each '$dynamicRef' that names a '$dynamicAnchor': the node with the
+    // anchor by the resource it is in.
+    var dynamicTargets: [Int: Int][] = []
+}
+
+struct SchemaNode {
+    // The value `false`, which nothing is valid against.
+    var isFalse = false
+
+    // The resource it is in, by '$id': what a '$dynamicRef' looks through.
+    var resource = 0
+
+    // What to check, 'unevaluatedItems' and 'unevaluatedProperties' last.
+    var rules: SchemaRule[] = []
+
+    // Whether it has either of those: what its other rules evaluated is then
+    // to be known.
+    var tracks = false
+}
+
+// A class, so that going through a schema's rules counts one reference each.
+@immutable
+final class SchemaRule {
+    // The keyword, and its value as a violation shows it.
+    let keyword: String
+    let value: JsonValue
+    let check: SchemaCheck
+
+    init(_ keyword: String, _ value: JsonValue, _ check: SchemaCheck) {
+        self.keyword = keyword
+        self.value = value
+        self.check = check
+    }
+
+    // The name of an entry of the object that is the value.
+    fn entryName(_ at: Int) -> String {
+        return match check {
+            case .DependentSchemas(let schemas)       => schemas.names[at]
+            case .Properties(let schemas)             => schemas.names[at]
+            case .PatternProperties(let patterns)     => patterns[at].pattern
+            case .DependentRequired(let dependencies) => dependencies[at].name
+            default                                   => ""
+        }
+    }
+}
+
+union SchemaCheck {
+    Reference(node: Int)
+    DynamicReference(initial: Int, targets: Int)
+    AllOf(nodes: Int[])
+    AnyOf(nodes: Int[])
+    OneOf(nodes: Int[])
+    Not(node: Int)
+    If(condition: Int, then: Int?, otherwise: Int?)
+    DependentSchemas(of: SchemaMembers)
+
+    // The types allowed, a bit each ('schemaTypeBit').
+    Type(bits: Int)
+    Enum(values: JsonValue[])
+    Const
+    Minimum
+    Maximum
+    ExclusiveMinimum
+    ExclusiveMaximum
+    MultipleOf
+    MinLength(limit: F64)
+    MaxLength(limit: F64)
+    Pattern(regex: Regex)
+    MinItems(limit: F64)
+    MaxItems(limit: F64)
+    UniqueItems
+    PrefixItems(nodes: Int[])
+    Items(node: Int, start: Int)
+    Contains(node: Int, least: F64, most: F64?)
+    MinProperties(limit: F64)
+    MaxProperties(limit: F64)
+    Required(names: String[])
+    DependentRequired(of: SchemaDependency[])
+    Properties(of: SchemaMembers)
+    PatternProperties(of: SchemaPattern[])
+    AdditionalProperties(node: Int, declared: SchemaMembers, patterns: SchemaPattern[])
+    PropertyNames(node: Int)
+    UnevaluatedItems(node: Int)
+    UnevaluatedProperties(node: Int)
+}
+
+struct SchemaDependency {
+    let name: String
+    let needed: String[]
+}
+
+struct SchemaPattern {
+    let pattern: String
+    let regex: Regex
+    let node: Int
+}
+
+// A schema for each of some names.
+@immutable
+final class SchemaMembers {
+    let names: String[]
+    let nodes: Int[]
+
+    // Where each name is, where comparing with each takes longer.
+    let index: [String: Int]
+
+    init(_ names: String[], _ nodes: Int[]) {
+        self.names = names
+        self.nodes = nodes
+        var index: [String: Int] = [:]
+        if names.count > 8 {
+            for (i, name) in names.enumerated() {
+                index[name] = i
+            }
+        }
+
+        self.index = index
+    }
+
+    // Where the name is.
+    fn find(_ name: String) -> Int? {
+        if names.count > 8 {
+            return index[name]
+        }
+
+        for i in 0..<names.count {
+            if names[i] == name {
+                return i
+            }
+        }
+
+        return none
+    }
+}
+
+// The bit of a type of JSON Schema's; none for a name that is none of them.
+fn schemaTypeBit(_ name: String) -> Int? {
+    return match name {
+        case "null"    => 1
+        case "boolean" => 2
+        case "number"  => 4
+        case "integer" => 8
+        case "string"  => 16
+        case "array"   => 32
+        case "object"  => 64
+        default        => none
+    }
+}
+
+// Whether the value is of one of the types: an integer is a number with no
+// fraction.
+fn isOfType(_ value: JsonValue, _ bits: Int) -> Bool {
+    return match value {
+        case .Null         => (bits & 1) != 0
+        case .Bool(_)      => (bits & 2) != 0
+        case .Number(_)    => (bits & 4) != 0 || (bits & 8) != 0 && isWhole(value)
+        case .BigNumber(_) => (bits & 4) != 0 || (bits & 8) != 0 && isWhole(value)
+        case .Text(_)      => (bits & 16) != 0
+        case .Array(_)     => (bits & 32) != 0
+        case .Object(_)    => (bits & 64) != 0
+    }
+}

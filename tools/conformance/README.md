@@ -816,9 +816,11 @@ https://github.com/json-schema-org/JSON-Schema-Test-Suite, the release
 `tests/draft2020-12` and `remotes` of it, the remotes given to the schema as
 the documents of `http://localhost:1234/`. All 1,189 of the required tests
 pass; the 21 that refer to the draft's own meta-schema, which the suite does
-not have, are skipped. With `--optional` the optional tests run too: 1,572 of
+not have, are skipped. With `--optional` the optional tests run too: 1,548 of
 1,800 pass, most of the rest asserting `format`s, which the draft leaves an
-annotation by default and `JsonSchema` does not check.
+annotation by default and `JsonSchema` does not check; the 36 of
+`dependencies` and the one that refers to a schema of draft 2019-09 are
+schemas it refuses, as another draft's.
 
 ## net: IANA's registries
 

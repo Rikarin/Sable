@@ -1,0 +1,793 @@
+module Sable.Serialize.Json
+
+import Sable.Math
+import Sable.Serialize
+import Sable.Text
+
+// What a schema found of the instance besides whether it is valid: which
+// of an object's members and an array's elements its keywords evaluated,
+// for unevaluatedProperties and unevaluatedItems. They are told only where
+// one of these is to read them.
+struct SchemaOutcome {
+    var valid = true
+    var members: Bool[] = []
+    var items: Bool[] = []
+}
+
+fn mergeEvaluated(_ into: inout Bool[], _ from: Bool[]) {
+    while into.count < from.count {
+        into.append(false)
+    }
+
+    for i in 0..<from.count {
+        if from[i] {
+            into[i] = true
+        }
+    }
+}
+
+fn markEvaluated(_ into: inout Bool[], _ index: Int) {
+    while into.count <= index {
+        into.append(false)
+    }
+
+    into[index] = true
+}
+
+fn wasEvaluated(_ evaluated: Bool[], _ index: Int) -> Bool {
+    return index < evaluated.count && evaluated[index]
+}
+
+// A step down the schema, kept to say where a violation is: by number, so
+// that keeping it costs nothing until there is one. A keyword is the rule of
+// a node; what is in the keyword's value, or is a keyword beside it, has a
+// negative number for the node.
+struct SchemaStep {
+    let node: Int
+    let at: Int
+
+    // An entry of the object that is the keyword's value, by its place.
+    static fn entry(_ at: Int) -> SchemaStep => SchemaStep { node: -1, at: at }
+
+    // An element of the array that is the keyword's value.
+    static fn index(_ at: Int) -> SchemaStep => SchemaStep { node: -2, at: at }
+
+    // One of 'besideKeywords', in the place of the one entered.
+    static fn beside(_ at: Int) -> SchemaStep => SchemaStep { node: -3, at: at }
+}
+
+const besideThen = 0
+const besideElse = 1
+const besideMaxContains = 2
+let besideKeywords = ["then", "else", "maxContains"]
+
+// One document checked against a program.
+struct SchemaEvaluator {
+    let program: SchemaProgram
+
+    // Whether each violation is kept, or only whether there is one asked.
+    let collect: Bool
+    var violations: JsonSchemaViolation[] = []
+
+    // Where the document and the schema are, while violations are kept: which
+    // element or member of each value down from the root, and which keywords.
+    let root: JsonValue
+    var instancePath: Int[] = []
+    var keywordPath: SchemaStep[] = []
+
+    // While above 0, a subschema is tried, and what it finds is not reported.
+    var quiet = 0
+    var depth = 0
+
+    // The resources entered, outermost first, where a '$dynamicRef' looks.
+    var scope: Int[] = []
+
+    // Whether a pattern could not be tried to its end, so that the document
+    // is not valid, whatever a 'not' or an 'anyOf' around it makes of that.
+    var undecided = false
+
+    init(_ program: SchemaProgram, _ root: JsonValue, collect: Bool) {
+        self.program = program
+        self.root = root
+        self.collect = collect
+    }
+
+    var reporting: Bool => collect && quiet == 0
+
+    // Whether evaluation may stop at the first failure.
+    var stopsEarly: Bool => !reporting
+
+    // Where the instance is, as a JSON pointer.
+    fn instanceLocation() -> String {
+        var pointer = ""
+        var value = root
+        for i in instancePath {
+            match value {
+                case .Object(let members) => {
+                    pointer += "/" + escapePointerToken(members[i].key)
+                    value = members[i].value
+                }
+                default => {
+                    pointer += "/\(i)"
+                    value = element(value, i) ?? .Null
+                }
+            }
+        }
+
+        return pointer
+    }
+
+    // Where the keyword is, as a JSON pointer.
+    fn keywordLocation() -> String {
+        var pointer = ""
+        var entered: SchemaRule? = none
+        for step in keywordPath {
+            pointer += "/"
+            if step.node == -1 {
+                pointer += escapePointerToken(entered?.entryName(step.at) ?? "")
+            } else if step.node == -2 {
+                pointer += "\(step.at)"
+            } else if step.node == -3 {
+                pointer += besideKeywords[step.at]
+            } else {
+                entered = program.nodes[step.node].rules[step.at]
+                pointer += entered?.keyword ?? ""
+            }
+        }
+
+        return pointer
+    }
+
+    mutating fn fail(_ outcome: inout SchemaOutcome, _ message: @autoclosure () -> String) {
+        outcome.valid = false
+        if reporting {
+            violations.append(JsonSchemaViolation(instanceLocation: instanceLocation(), keywordLocation: keywordLocation(), message: message()))
+        }
+    }
+
+    mutating fn enter(_ step: SchemaStep) {
+        if collect {
+            keywordPath.append(step)
+        }
+    }
+
+    mutating fn leave() {
+        if collect {
+            keywordPath.removeLast()
+        }
+    }
+
+    // The schema applied to the same instance; at a step from the keyword,
+    // where one is given.
+    mutating fn apply(_ index: Int, _ instance: JsonValue, tracking: Bool, at step: SchemaStep? = none) -> SchemaOutcome {
+        if let named = step {
+            enter(named)
+            let outcome = evaluate(index, instance, tracking: tracking)
+            leave()
+            return outcome
+        }
+
+        return evaluate(index, instance, tracking: tracking)
+    }
+
+    // The same, quietly: whether it holds, and what it evaluated.
+    mutating fn attempt(_ index: Int, _ instance: JsonValue, tracking: Bool, at step: SchemaStep? = none) -> SchemaOutcome {
+        quiet += 1
+        let outcome = apply(index, instance, tracking: tracking, at: step)
+        quiet -= 1
+        return outcome
+    }
+
+    // Whether what is a step down in the instance is valid against the schema.
+    mutating fn holds(_ index: Int, _ part: JsonValue, at step: Int) -> Bool {
+        if collect {
+            instancePath.append(step)
+        }
+
+        let valid = evaluate(index, part, tracking: false).valid
+        if collect {
+            instancePath.removeLast()
+        }
+
+        return valid
+    }
+
+    mutating fn evaluate(_ index: Int, _ instance: JsonValue, tracking: Bool) -> SchemaOutcome {
+        var outcome = SchemaOutcome()
+        let node = program.nodes[index]
+        if node.isFalse {
+            fail(&outcome, "no value is valid here")
+            return outcome
+        }
+
+        if depth > 256 {
+            fail(&outcome, "the schema refers to itself without end")
+            return outcome
+        }
+
+        let dynamic = !program.dynamicTargets.isEmpty
+        if dynamic {
+            scope.append(node.resource)
+        }
+
+        depth += 1
+        let tracks = tracking || node.tracks
+        for i in 0..<node.rules.count {
+            if collect {
+                keywordPath.append(SchemaStep { node: index, at: i })
+            }
+
+            check(node.rules[i], instance, tracks, &outcome)
+            if collect {
+                keywordPath.removeLast()
+            }
+
+            if !outcome.valid && stopsEarly {
+                break
+            }
+        }
+
+        depth -= 1
+        if dynamic {
+            scope.removeLast()
+        }
+
+        if !outcome.valid || !tracking {
+            return SchemaOutcome(valid: outcome.valid)
+        }
+
+        return outcome
+    }
+
+    // A subschema's outcome taken into this schema's: its failure, and what it evaluated.
+    fn absorb(_ outcome: inout SchemaOutcome, _ sub: SchemaOutcome) {
+        if !sub.valid {
+            outcome.valid = false
+            return
+        }
+
+        mergeEvaluated(&outcome.members, sub.members)
+        mergeEvaluated(&outcome.items, sub.items)
+    }
+
+    mutating fn check(_ rule: SchemaRule, _ instance: JsonValue, _ tracks: Bool, _ outcome: inout SchemaOutcome) {
+        match rule.check {
+            case .Reference(let node) => {
+                let sub = evaluate(node, instance, tracking: tracks)
+                absorb(&outcome, sub)
+            }
+            case .DynamicReference(let initial, let targets) => {
+                let sub = evaluate(outermost(targets) ?? initial, instance, tracking: tracks)
+                absorb(&outcome, sub)
+            }
+            case .Type(let bits) => {
+                if !isOfType(instance, bits) {
+                    fail(&outcome, "\(kindOf(instance)) is not of the type \(render(rule.value))")
+                }
+            }
+            case .Enum(let values) => {
+                if !values.contains(where: { (value) in same(value, instance) }) {
+                    fail(&outcome, "\(shown(instance)) is not one of \(render(rule.value))")
+                }
+            }
+            case .Const => {
+                if !same(rule.value, instance) {
+                    fail(&outcome, "\(shown(instance)) is not \(render(rule.value))")
+                }
+            }
+            case .AllOf(_), .AnyOf(_), .OneOf(_), .Not(_), .If(_, _, _), .DependentSchemas(_) => {
+                combine(rule, instance, tracks, &outcome)
+            }
+            case .Minimum, .Maximum, .ExclusiveMinimum, .ExclusiveMaximum, .MultipleOf => {
+                checkNumber(rule, instance, &outcome)
+            }
+            case .MinLength(_), .MaxLength(_), .Pattern(_) => {
+                if case .Text(let text) = instance {
+                    checkText(rule, text, instance, &outcome)
+                }
+            }
+            case .MinItems(_), .MaxItems(_), .UniqueItems, .PrefixItems(_), .Items(_, _), .Contains(_, _, _), .UnevaluatedItems(_) => {
+                if case .Array(let items) = instance {
+                    checkArray(rule, items, tracks, &outcome)
+                }
+            }
+            case .MinProperties(_), .MaxProperties(_), .Required(_), .DependentRequired(_), .Properties(_), .PatternProperties(_), .AdditionalProperties(_, _, _), .PropertyNames(_), .UnevaluatedProperties(_) => {
+                if case .Object(let members) = instance {
+                    checkObject(rule, instance, members, tracks, &outcome)
+                }
+            }
+        }
+    }
+
+    // The node of the outermost resource entered that has the anchor.
+    fn outermost(_ targets: Int) -> Int? {
+        for resource in scope {
+            if let node = program.dynamicTargets[targets][resource] {
+                return node
+            }
+        }
+
+        return none
+    }
+
+    // The keywords that apply schemas to the same instance.
+    mutating fn combine(_ rule: SchemaRule, _ instance: JsonValue, _ tracks: Bool, _ outcome: inout SchemaOutcome) {
+        match rule.check {
+            case .AllOf(let nodes) => {
+                for i in 0..<nodes.count {
+                    let sub = apply(nodes[i], instance, tracking: tracks, at: .index(i))
+                    absorb(&outcome, sub)
+                    if !outcome.valid && stopsEarly {
+                        return
+                    }
+                }
+            }
+            case .AnyOf(let nodes) => {
+                var matched = false
+                for i in 0..<nodes.count {
+                    let sub = attempt(nodes[i], instance, tracking: tracks, at: .index(i))
+                    if sub.valid {
+                        matched = true
+                        absorb(&outcome, sub)
+                        if !tracks {
+                            return
+                        }
+                    }
+                }
+
+                if !matched {
+                    fail(&outcome, "matches none of the schemas")
+                }
+            }
+            case .OneOf(let nodes) => {
+                var first: Int? = none
+                for i in 0..<nodes.count {
+                    let sub = attempt(nodes[i], instance, tracking: tracks, at: .index(i))
+                    if !sub.valid {
+                        continue
+                    }
+
+                    if let other = first {
+                        fail(&outcome, "matches more than one schema: \(other) and \(i)")
+                        return
+                    }
+
+                    first = i
+                    absorb(&outcome, sub)
+                }
+
+                if first == none {
+                    fail(&outcome, "matches none of the schemas")
+                }
+            }
+            case .Not(let node) => {
+                if attempt(node, instance, tracking: false).valid {
+                    fail(&outcome, "matches the schema it must not")
+                }
+            }
+            case .If(let condition, let then, let otherwise) => {
+                let tried = attempt(condition, instance, tracking: tracks)
+                if tried.valid {
+                    absorb(&outcome, tried)
+                }
+
+                guard let chosen = tried.valid ? then : otherwise else {
+                    return
+                }
+
+                // 'then' and 'else' are beside the 'if', not in it.
+                leave()
+                enter(.beside(tried.valid ? besideThen : besideElse))
+                let sub = evaluate(chosen, instance, tracking: tracks)
+                absorb(&outcome, sub)
+            }
+            case .DependentSchemas(let schemas) => {
+                if !isObject(instance) {
+                    return
+                }
+
+                for i in 0..<schemas.names.count {
+                    if field(instance, schemas.names[i]) != none {
+                        let sub = apply(schemas.nodes[i], instance, tracking: tracks, at: .entry(i))
+                        absorb(&outcome, sub)
+                    }
+                }
+            }
+            default => { }
+        }
+    }
+
+    mutating fn checkNumber(_ rule: SchemaRule, _ instance: JsonValue, _ outcome: inout SchemaOutcome) {
+        // Exactly, whatever digits either has: an F64 would take a number past
+        // 2^53 for its neighbor, and has none for one past its range.
+        guard let order = numberOrder(instance, rule.value) else {
+            return
+        }
+
+        match rule.check {
+            case .Minimum => {
+                if order < 0 {
+                    fail(&outcome, "\(numberShown(instance)) is less than the minimum, \(numberShown(rule.value))")
+                }
+            }
+            case .Maximum => {
+                if order > 0 {
+                    fail(&outcome, "\(numberShown(instance)) is more than the maximum, \(numberShown(rule.value))")
+                }
+            }
+            case .ExclusiveMinimum => {
+                if order <= 0 {
+                    fail(&outcome, "\(numberShown(instance)) is not more than \(numberShown(rule.value))")
+                }
+            }
+            case .ExclusiveMaximum => {
+                if order >= 0 {
+                    fail(&outcome, "\(numberShown(instance)) is not less than \(numberShown(rule.value))")
+                }
+            }
+            default => {
+                if !isMultiple(instance, of: rule.value) {
+                    fail(&outcome, "\(numberShown(instance)) is not a multiple of \(numberShown(rule.value))")
+                }
+            }
+        }
+    }
+
+    mutating fn checkText(_ rule: SchemaRule, _ text: String, _ instance: JsonValue, _ outcome: inout SchemaOutcome) {
+        match rule.check {
+            case .MinLength(let limit) => {
+                if (text.count as F64) < limit {
+                    fail(&outcome, "\(shown(instance)) is shorter than \(formatNumber(limit))")
+                }
+            }
+            case .MaxLength(let limit) => {
+                if (text.count as F64) > limit {
+                    fail(&outcome, "\(shown(instance)) is longer than \(formatNumber(limit))")
+                }
+            }
+            case .Pattern(let regex) => {
+                let pattern = asText(rule.value) ?? ""
+                if !matches(regex, pattern, text) {
+                    fail(&outcome, "\(shown(instance)) does not match '\(pattern)'")
+                }
+            }
+            default => { }
+        }
+    }
+
+    // Whether the pattern matches in the text: false, with the document not
+    // valid, where that takes more steps than it may.
+    mutating fn matches(_ regex: Regex, _ pattern: String, _ text: String) -> Bool {
+        if regex.isMatch(text) {
+            return true
+        }
+
+        if regex.exceededStepLimit {
+            undecide("the pattern '\(pattern)' takes too long to match")
+        }
+
+        return false
+    }
+
+    mutating fn undecide(_ message: String) {
+        undecided = true
+        if collect {
+            let place = instanceLocation()
+            if !violations.contains(where: { $0.instanceLocation == place && $0.message == message }) {
+                violations.append(JsonSchemaViolation(instanceLocation: place, keywordLocation: keywordLocation(), message: message))
+            }
+        }
+    }
+
+    mutating fn checkArray(_ rule: SchemaRule, _ items: JsonValue[], _ tracks: Bool, _ outcome: inout SchemaOutcome) {
+        let count = items.count
+        match rule.check {
+            case .MinItems(let limit) => {
+                if (count as F64) < limit {
+                    fail(&outcome, "has \(count) items, fewer than \(formatNumber(limit))")
+                }
+            }
+            case .MaxItems(let limit) => {
+                if (count as F64) > limit {
+                    fail(&outcome, "has \(count) items, more than \(formatNumber(limit))")
+                }
+            }
+            case .UniqueItems => {
+                if let (i, j) = firstTheSame(items) {
+                    fail(&outcome, "items \(i) and \(j) are the same")
+                }
+            }
+            case .PrefixItems(let nodes) => {
+                for i in 0..<count.min(nodes.count) {
+                    enter(.index(i))
+                    let valid = holds(nodes[i], items[i], at: i)
+                    leave()
+                    if !note(valid, item: i, tracks, &outcome) {
+                        return
+                    }
+                }
+            }
+            case .Items(let node, let start) => {
+                var i = start
+                while i < count {
+                    let valid = holds(node, items[i], at: i)
+                    if !note(valid, item: i, tracks, &outcome) {
+                        return
+                    }
+
+                    i += 1
+                }
+            }
+            case .UnevaluatedItems(let node) => {
+                for i in 0..<count {
+                    if wasEvaluated(outcome.items, i) {
+                        continue
+                    }
+
+                    let valid = holds(node, items[i], at: i)
+                    if !note(valid, item: i, tracks, &outcome) {
+                        return
+                    }
+                }
+            }
+            case .Contains(let node, let least, let most) => {
+                var matches = 0
+                quiet += 1
+                for i in 0..<count {
+                    if holds(node, items[i], at: i) {
+                        matches += 1
+                        if tracks {
+                            markEvaluated(&outcome.items, i)
+                        }
+                    }
+                }
+
+                quiet -= 1
+                if (matches as F64) < least {
+                    fail(&outcome, matches == 0 ? "has no item that matches" : "has \(matches) items that match, fewer than \(formatNumber(least))")
+                } else if let limit = most, (matches as F64) > limit {
+                    leave()
+                    enter(.beside(besideMaxContains))
+                    fail(&outcome, "has \(matches) items that match, more than \(formatNumber(limit))")
+                }
+            }
+            default => { }
+        }
+    }
+
+    // What came of an element: false where the rest need not be looked at.
+    // Called with the outcome at hand: as an argument, evaluating it would
+    // find the evaluator held by the call, and copy its paths.
+    fn note(_ valid: Bool, item: Int, _ tracks: Bool, _ outcome: inout SchemaOutcome) -> Bool {
+        if !valid {
+            outcome.valid = false
+            if stopsEarly {
+                return false
+            }
+        }
+
+        if tracks {
+            markEvaluated(&outcome.items, item)
+        }
+
+        return true
+    }
+
+    // The same of a member.
+    fn note(_ valid: Bool, member: Int, _ tracks: Bool, _ outcome: inout SchemaOutcome) -> Bool {
+        if !valid {
+            outcome.valid = false
+            if stopsEarly {
+                return false
+            }
+        }
+
+        if tracks {
+            markEvaluated(&outcome.members, member)
+        }
+
+        return true
+    }
+
+    mutating fn checkObject(_ rule: SchemaRule, _ instance: JsonValue, _ members: Member[], _ tracks: Bool, _ outcome: inout SchemaOutcome) {
+        let count = members.count
+        match rule.check {
+            case .MinProperties(let limit) => {
+                if (count as F64) < limit {
+                    fail(&outcome, "has \(count) members, fewer than \(formatNumber(limit))")
+                }
+            }
+            case .MaxProperties(let limit) => {
+                if (count as F64) > limit {
+                    fail(&outcome, "has \(count) members, more than \(formatNumber(limit))")
+                }
+            }
+            case .Required(let names) => {
+                for name in names {
+                    if lastMember(members, name) == none {
+                        fail(&outcome, "'\(name)' is required")
+                        if stopsEarly {
+                            return
+                        }
+                    }
+                }
+            }
+            case .DependentRequired(let dependencies) => {
+                for (i, dependency) in dependencies.enumerated() {
+                    if lastMember(members, dependency.name) == none {
+                        continue
+                    }
+
+                    enter(.entry(i))
+                    for name in dependency.needed {
+                        if lastMember(members, name) == none {
+                            fail(&outcome, "'\(name)' is required when '\(dependency.name)' is there")
+                        }
+                    }
+
+                    leave()
+                }
+            }
+            case .Properties(let schemas) => {
+                for i in 0..<count {
+                    guard let at = schemas.find(members[i].key) else {
+                        continue
+                    }
+
+                    enter(.entry(at))
+                    let valid = holds(schemas.nodes[at], members[i].value, at: i)
+                    leave()
+                    if !note(valid, member: i, tracks, &outcome) {
+                        return
+                    }
+                }
+            }
+            case .PatternProperties(let patterns) => {
+                for (at, pattern) in patterns.enumerated() {
+                    enter(.entry(at))
+                    for i in 0..<count {
+                        if !matches(pattern.regex, pattern.pattern, members[i].key) {
+                            continue
+                        }
+
+                        let valid = holds(pattern.node, members[i].value, at: i)
+                        if !note(valid, member: i, tracks, &outcome) {
+                            break
+                        }
+                    }
+
+                    leave()
+                    if !outcome.valid && stopsEarly {
+                        return
+                    }
+                }
+            }
+            case .AdditionalProperties(let node, let declared, let patterns) => {
+                for i in 0..<count {
+                    let name = members[i].key
+                    if declared.find(name) != none {
+                        continue
+                    }
+
+                    var matched = false
+                    for pattern in patterns {
+                        matched = matched || matches(pattern.regex, pattern.pattern, name)
+                    }
+
+                    if matched {
+                        continue
+                    }
+
+                    let valid = holds(node, members[i].value, at: i)
+                    if !note(valid, member: i, tracks, &outcome) {
+                        return
+                    }
+                }
+            }
+            case .PropertyNames(let node) => {
+                for m in members {
+                    if !evaluate(node, .Text(value: m.key), tracking: false).valid {
+                        outcome.valid = false
+                        if stopsEarly {
+                            return
+                        }
+                    }
+                }
+            }
+            case .UnevaluatedProperties(let node) => {
+                for i in 0..<count {
+                    if wasEvaluated(outcome.members, i) {
+                        continue
+                    }
+
+                    let valid = holds(node, members[i].value, at: i)
+                    if !note(valid, member: i, tracks, &outcome) {
+                        return
+                    }
+                }
+            }
+            default => { }
+        }
+    }
+}
+
+fn isObject(_ value: JsonValue) -> Bool {
+    return match value {
+        case .Object(_) => true
+        default         => false
+    }
+}
+
+fn isArray(_ value: JsonValue) -> Bool {
+    return match value {
+        case .Array(_) => true
+        default        => false
+    }
+}
+
+// Whether the number has no fraction.
+fn isWhole(_ number: JsonValue) -> Bool {
+    if case .Number(let n) = number {
+        return n.isFinite && n == n.rounded(.TowardZero)
+    }
+
+    // No digit after the point.
+    return numberDecimal(number)?.isWhole ?? false
+}
+
+// The number as a violation shows it: its own digits.
+fn numberShown(_ value: JsonValue) -> String {
+    if case .Number(let n) = value {
+        return formatNumber(n)
+    }
+
+    return render(value)
+}
+
+// Whether the number is a whole multiple of the other, exactly, by their
+// decimal digits: 0.0075 is one of 0.0001. Any is of one that is not above 0,
+// which a schema may not have.
+fn isMultiple(_ value: JsonValue, of divisor: JsonValue) -> Bool {
+    if case .Number(let n) = value, case .Number(let d) = divisor {
+        let limit = 9007199254740992.0
+        if n.abs() <= limit && d >= 1.0 && d <= limit && n == n.rounded(.TowardZero) && d == d.rounded(.TowardZero) {
+            return (n as Int) % (d as Int) == 0
+        }
+
+        // Of four places at most, as prices are: a decimal of 15 digits has an
+        // F64 of its own, so one that is the nearest to a whole number of ten
+        // thousandths is that number.
+        let (places, units) = ((n * 10000.0).rounded(.ToNearestOrEven), (d * 10000.0).rounded(.ToNearestOrEven))
+        if places.abs() < 1e15 && units >= 1.0 && units < 1e15 && places / 10000.0 == n && units / 10000.0 == d {
+            return (places as Int) % (units as Int) == 0
+        }
+    }
+
+    guard let n = numberDecimal(value), let d = numberDecimal(divisor), !d.negative && !d.digits.isEmpty else {
+        return true
+    }
+
+    if n.digits.isEmpty {
+        return true
+    }
+
+    // Each is its digits, an integer that does not end in 0, times a power of
+    // ten. With the lesser power, the number has places the other has not.
+    let power = (n.exponent - n.digits.count) - (d.exponent - d.digits.count)
+    if power < 0 || n.isHuge || d.isHuge {
+        return false
+    }
+
+    guard let digits = try? BigInt.parse(String.fromUtf8Lossy(n.digits)), let modulus = try? BigInt.parse(String.fromUtf8Lossy(d.digits)) else {
+        return false
+    }
+
+    let ten = BigInt(10).powMod(BigInt(power), modulus)
+    return digits % modulus * ten % modulus == BigInt(0)
+}
+
+// The value as a violation shows it: in full when short.
+fn shown(_ value: JsonValue) -> String {
+    let text = render(value)
+    return text.count > 40 ? kindOf(value) : text
+}

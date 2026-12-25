@@ -1,0 +1,758 @@
+module Sable.Serialize.Json
+
+import Sable.Serialize
+import Sable.Text
+
+// The URI of a schema given without an '$id'.
+const schemaRootUri = "sable:/schema.json"
+
+// A schema, the base URI its own '$id' is resolved against — its parent's, or
+// the URI it was given under — and where it is, as an error says it: a pointer
+// from the root, after the document's URI and '#' where it is another's.
+struct SchemaTarget {
+    let schema: JsonValue
+    let base: String
+    let place: String
+}
+
+// Each resource by its URI, with its anchors, made from the schemas given.
+struct SchemaRegistry {
+    var resources: [String: SchemaTarget] = [:]
+    var anchors: [String: SchemaTarget] = [:]
+    var dynamicAnchors: [String: Bool] = [:]
+
+    // The document added, under its URI and its own '$id'.
+    mutating fn add(_ document: JsonValue, uri: String, place: String) {
+        let base = withoutFragment(resolveUri(uri, field(document, "$id").flatMap(asText) ?? ""))
+        let target = SchemaTarget { schema: document, base: uri, place: place }
+        resources[base] = target
+        if base != uri {
+            resources[withoutFragment(uri)] = target
+        }
+
+        scan(target)
+    }
+
+    // The schema's resources and anchors, and its subschemas', by the keywords that hold subschemas.
+    mutating fn scan(_ target: SchemaTarget) {
+        if !isObject(target.schema) {
+            return
+        }
+
+        var base = target.base
+        if let id = field(target.schema, "$id").flatMap(asText) {
+            base = withoutFragment(resolveUri(base, id))
+            if resources[base] == none {
+                resources[base] = target
+            }
+        }
+
+        if let anchor = field(target.schema, "$anchor").flatMap(asText) {
+            anchors[base + "#" + anchor] = target
+        }
+
+        if let anchor = field(target.schema, "$dynamicAnchor").flatMap(asText) {
+            anchors[base + "#" + anchor] = target
+            dynamicAnchors[base + "#" + anchor] = true
+        }
+
+        for m in withoutRepeated(membersOf(target.schema)) {
+            let at = target.place + "/" + m.key
+            if isSubschemaKeyword(m.key) {
+                scan(SchemaTarget { schema: m.value, base: base, place: at })
+            } else if isSubschemaArrayKeyword(m.key) {
+                for (i, item) in itemsOf(m.value).enumerated() {
+                    scan(SchemaTarget { schema: item, base: base, place: at + "/\(i)" })
+                }
+            } else if isSubschemaMapKeyword(m.key) {
+                for entry in withoutRepeated(membersOf(m.value)) {
+                    scan(SchemaTarget { schema: entry.value, base: base, place: at + "/" + escapePointerToken(entry.key) })
+                }
+            }
+        }
+    }
+
+    // The schema a reference names, resolved against the base.
+    fn find(_ reference: String, _ base: String) -> SchemaTarget? {
+        let (resource, fragment) = splitFragment(resolveUri(base, reference))
+        if !fragment.isEmpty && fragment.at(0) != '/' {
+            return anchors[resource + "#" + fragment]
+        }
+
+        guard let found = resources[resource] else {
+            return none
+        }
+
+        guard let tokens = try? pointerTokens(percentDecoded(fragment)) else {
+            return none
+        }
+
+        // Down the pointer, the base changing at each '$id' passed.
+        var at = found
+        for token in tokens {
+            guard let next = step(at.schema, token) else {
+                return none
+            }
+
+            var inner = at.base
+            if let id = field(at.schema, "$id").flatMap(asText) {
+                inner = withoutFragment(resolveUri(inner, id))
+            }
+
+            at = SchemaTarget { schema: next, base: inner, place: at.place + "/" + escapePointerToken(token) }
+        }
+
+        return at
+    }
+}
+
+// The members, of each key the last only, which is the one that counts.
+fn withoutRepeated(_ members: Member[]) -> Member[] {
+    var last: [String: Int] = [:]
+    for (i, m) in members.enumerated() {
+        last[m.key] = i
+    }
+
+    return last.count == members.count ? members : members.enumerated().filter { (i, m) in last[m.key] == i }.map { (_, m) in m }
+}
+
+fn isSubschemaKeyword(_ key: String) -> Bool {
+    return key == "additionalProperties" || key == "propertyNames" || key == "items" || key == "contains" || key == "not"
+        || key == "if" || key == "then" || key == "else" || key == "unevaluatedItems" || key == "unevaluatedProperties"
+}
+
+fn isSubschemaArrayKeyword(_ key: String) -> Bool {
+    return key == "allOf" || key == "anyOf" || key == "oneOf" || key == "prefixItems"
+}
+
+fn isSubschemaMapKeyword(_ key: String) -> Bool {
+    return key == "$defs" || key == "properties" || key == "patternProperties" || key == "dependentSchemas"
+}
+
+// The dialect every schema is read in, and its vocabularies.
+const schemaDialect = "json-schema.org/draft/2020-12/"
+
+// Compiles a schema and what its references name into a SchemaProgram, and
+// refuses what cannot be applied: a keyword whose value is not of the type
+// the draft's meta-schema gives it, a reference to nothing, a pattern that is
+// no regular expression, another draft's schema.
+struct SchemaCompiler {
+    var registry = SchemaRegistry()
+    var program = SchemaProgram()
+
+    // Whether the validation vocabulary is in use: unless the meta-schema the
+    // schema names has a '$vocabulary' without it.
+    var validates = true
+
+    // The node of the schema at each place, and those whose rules are still
+    // to be made.
+    var nodes: [String: Int] = [:]
+    var pending: (Int, SchemaTarget)[] = []
+
+    // The number of each resource entered, by its URI.
+    var resources: [String: Int] = [:]
+
+    // The regular expressions, by their patterns.
+    var regexes: [String: Regex] = [:]
+
+    // The name of the anchor each of 'program.dynamicTargets' is for.
+    var dynamicNames: String[] = []
+
+    mutating fn compile(_ schema: JsonValue, _ documents: [String: JsonValue]) throws(JsonSchemaError) {
+        let root = SchemaTarget { schema: schema, base: schemaRootUri, place: "" }
+        _ = try node(root)
+        registry.add(schema, uri: schemaRootUri, place: "")
+        for (uri, document) in documents {
+            registry.add(document, uri: uri, place: uri + "#")
+        }
+
+        if let meta = field(schema, "$schema").flatMap(asText) {
+            if let vocabularies = registry.find(meta, schemaRootUri).flatMap((m) => field(m.schema, "$vocabulary")) {
+                try readVocabularies(vocabularies)
+            }
+        }
+
+        repeat {
+            while let (index, target) = pending.popLast() {
+                try fill(index, target)
+            }
+
+            try findDynamicTargets()
+        } while !pending.isEmpty
+    }
+
+    // A vocabulary a schema needs and this is none of the draft's cannot be
+    // applied (§8.1.2).
+    mutating fn readVocabularies(_ vocabularies: JsonValue) throws(JsonSchemaError) {
+        validates = false
+        for m in membersOf(vocabularies) {
+            let name = m.key.trimmingPrefix("https://").trimmingPrefix(schemaDialect + "vocab/").toString()
+            if name == "validation" {
+                validates = true
+            } else if asBool(m.value) == true && !["core", "applicator", "unevaluated", "meta-data", "format-annotation", "content"].contains(name) {
+                throw JsonSchemaError(location: "/$schema", reason: "the vocabulary '\(m.key)', which it requires, is not known")
+            }
+        }
+    }
+
+    // The node of the schema, made where it is met the first time.
+    mutating fn node(_ target: SchemaTarget) throws(JsonSchemaError) -> Int {
+        if let made = nodes[target.place] {
+            return made
+        }
+
+        var node = SchemaNode()
+        match target.schema {
+            case .Object(_) => { }
+            case .Bool(let holds) => {
+                node.isFalse = !holds
+            }
+            default => {
+                throw JsonSchemaError(location: target.place, reason: "a schema is an object or a boolean, not \(kindOf(target.schema))")
+            }
+        }
+
+        let index = program.nodes.count
+        program.nodes.append(node)
+        nodes[target.place] = index
+        if isObject(target.schema) {
+            pending.append((index, target))
+        }
+
+        return index
+    }
+
+    // Each '$dynamicRef' may name an anchor of any resource entered before it.
+    mutating fn findDynamicTargets() throws(JsonSchemaError) {
+        for (i, name) in dynamicNames.enumerated() {
+            for (uri, resource) in resources {
+                if program.dynamicTargets[i][resource] == none && registry.dynamicAnchors[uri + "#" + name] != none, let target = registry.anchors[uri + "#" + name] {
+                    program.dynamicTargets[i][resource] = try node(target)
+                }
+            }
+        }
+    }
+
+    mutating fn fill(_ index: Int, _ target: SchemaTarget) throws(JsonSchemaError) {
+        var base = target.base
+        if let id = field(target.schema, "$id").flatMap(asText) {
+            base = withoutFragment(resolveUri(base, id))
+        }
+
+        var rules: SchemaRule[] = []
+        var items: SchemaRule? = none
+        var properties: SchemaRule? = none
+        for m in withoutRepeated(membersOf(target.schema)) {
+            let place = SchemaKeywordPlace { key: m.key, value: m.value, schema: target.schema, base: base, at: target.place + "/" + escapePointerToken(m.key), of: target.place }
+            guard let check = try check(place) else {
+                continue
+            }
+
+            let rule = SchemaRule(m.key, m.value, check)
+            if m.key == "unevaluatedItems" {
+                items = rule
+            } else if m.key == "unevaluatedProperties" {
+                properties = rule
+            } else {
+                rules.append(rule)
+            }
+        }
+
+        program.nodes[index].tracks = items != none || properties != none
+        if let last = items {
+            rules.append(last)
+        }
+
+        if let last = properties {
+            rules.append(last)
+        }
+
+        program.nodes[index].rules = rules
+        if let known = resources[base] {
+            program.nodes[index].resource = known
+        } else {
+            program.nodes[index].resource = resources.count
+            resources[base] = resources.count
+        }
+    }
+
+    // What the keyword checks; none where it checks nothing: an annotation, or
+    // one that another keyword reads.
+    mutating fn check(_ k: SchemaKeywordPlace) throws(JsonSchemaError) -> SchemaCheck? {
+        match k.key {
+            case "$schema" => {
+                try checkDialect(k, try k.string())
+                return none
+            }
+            case "$id", "$comment", "title", "description", "format", "contentEncoding", "contentMediaType" => {
+                _ = try k.string()
+                return none
+            }
+            case "$anchor", "$dynamicAnchor" => {
+                let name = try k.string()
+                if !isAnchorName(name) {
+                    throw k.error("'\(name)' is no name of an anchor")
+                }
+
+                return none
+            }
+            case "deprecated", "readOnly", "writeOnly" => {
+                _ = try k.boolean()
+                return none
+            }
+            case "$ref" => {
+                return .Reference(node: try node(try referred(k)))
+            }
+            case "$dynamicRef" => {
+                return try dynamicReference(k)
+            }
+            case "$defs" => {
+                _ = try schemas(k)
+                return none
+            }
+            case "then", "else" => {
+                _ = try node(k.target)
+                return none
+            }
+            case "dependencies" => {
+                throw k.error("is an older draft's: 'dependentRequired' and 'dependentSchemas' are what draft 2020-12 has")
+            }
+            case "$recursiveRef" => {
+                throw k.error("is an older draft's: '$dynamicRef' is what draft 2020-12 has")
+            }
+            case "allOf" => {
+                return .AllOf(nodes: try schemaList(k))
+            }
+            case "anyOf" => {
+                return .AnyOf(nodes: try schemaList(k))
+            }
+            case "oneOf" => {
+                return .OneOf(nodes: try schemaList(k))
+            }
+            case "not" => {
+                return .Not(node: try node(k.target))
+            }
+            case "if" => {
+                return .If(condition: try node(k.target), then: try sibling(k, "then"), otherwise: try sibling(k, "else"))
+            }
+            case "dependentSchemas" => {
+                return .DependentSchemas(of: try schemas(k))
+            }
+            case "prefixItems" => {
+                return .PrefixItems(nodes: try schemaList(k))
+            }
+            case "items" => {
+                if isArray(k.value) {
+                    throw k.error("must be a schema, not array: 'prefixItems' is what draft 2020-12 has for one for each element")
+                }
+
+                return .Items(node: try node(k.target), start: itemsOf(field(k.schema, "prefixItems") ?? JsonValue.Null).count)
+            }
+            case "contains" => {
+                return try contains(k)
+            }
+            case "properties" => {
+                return .Properties(of: try schemas(k))
+            }
+            case "patternProperties" => {
+                return .PatternProperties(of: try patterns(k))
+            }
+            case "additionalProperties" => {
+                var declared = SchemaMembers([], [])
+                if let properties = k.sibling("properties") {
+                    declared = try schemas(properties)
+                }
+
+                var matched: SchemaPattern[] = []
+                if let properties = k.sibling("patternProperties") {
+                    matched = try patterns(properties)
+                }
+
+                return .AdditionalProperties(node: try node(k.target), declared: declared, patterns: matched)
+            }
+            case "propertyNames" => {
+                return .PropertyNames(node: try node(k.target))
+            }
+            case "unevaluatedItems" => {
+                return .UnevaluatedItems(node: try node(k.target))
+            }
+            case "unevaluatedProperties" => {
+                return .UnevaluatedProperties(node: try node(k.target))
+            }
+            default => {
+                return validates ? try validation(k) : none
+            }
+        }
+    }
+
+    // What a keyword of the validation vocabulary checks.
+    mutating fn validation(_ k: SchemaKeywordPlace) throws(JsonSchemaError) -> SchemaCheck? {
+        match k.key {
+            case "type" => {
+                return .Type(bits: try typeBits(k))
+            }
+            case "enum" => {
+                return .Enum(values: try k.list())
+            }
+            case "const" => {
+                return .Const
+            }
+            case "minimum" => {
+                try k.requireNumber()
+                return .Minimum
+            }
+            case "maximum" => {
+                try k.requireNumber()
+                return .Maximum
+            }
+            case "exclusiveMinimum" => {
+                try k.requireNumber()
+                return .ExclusiveMinimum
+            }
+            case "exclusiveMaximum" => {
+                try k.requireNumber()
+                return .ExclusiveMaximum
+            }
+            case "multipleOf" => {
+                try k.requireNumber()
+                if (numberOrder(k.value, .Number(value: 0.0)) ?? 0) <= 0 {
+                    throw k.error("must be more than 0, not \(numberShown(k.value))")
+                }
+
+                return .MultipleOf
+            }
+            case "minLength" => {
+                return .MinLength(limit: try k.count())
+            }
+            case "maxLength" => {
+                return .MaxLength(limit: try k.count())
+            }
+            case "pattern" => {
+                return .Pattern(regex: try regex(try k.string(), k.at))
+            }
+            case "minItems" => {
+                return .MinItems(limit: try k.count())
+            }
+            case "maxItems" => {
+                return .MaxItems(limit: try k.count())
+            }
+            case "uniqueItems" => {
+                return try k.boolean() ? .UniqueItems : none
+            }
+            case "minContains", "maxContains" => {
+                _ = try k.count()
+                return none
+            }
+            case "minProperties" => {
+                return .MinProperties(limit: try k.count())
+            }
+            case "maxProperties" => {
+                return .MaxProperties(limit: try k.count())
+            }
+            case "required" => {
+                return .Required(names: try k.strings(k.value, k.at))
+            }
+            case "dependentRequired" => {
+                var all: SchemaDependency[] = []
+                for m in try k.entries() {
+                    all.append(SchemaDependency { name: m.key, needed: try k.strings(m.value, k.at + "/" + escapePointerToken(m.key)) })
+                }
+
+                return .DependentRequired(of: all)
+            }
+            default => {
+                return none
+            }
+        }
+    }
+
+    // A schema of the site's own meta-schemas is another draft's, but 2020-12's.
+    fn checkDialect(_ k: SchemaKeywordPlace, _ uri: String) throws(JsonSchemaError) {
+        let name = uri.trimmingPrefix("https://").trimmingPrefix("http://")
+        if name.hasPrefix("json-schema.org/") && !name.hasPrefix(schemaDialect) {
+            throw k.error("'\(uri)' is another draft: a schema is read as draft 2020-12, 'https://\(schemaDialect)schema'")
+        }
+    }
+
+    fn referred(_ k: SchemaKeywordPlace) throws(JsonSchemaError) -> SchemaTarget {
+        let reference = try k.string()
+        guard let target = registry.find(reference, k.base) else {
+            throw k.error("'\(reference)' refers to no schema")
+        }
+
+        return target
+    }
+
+    // A '$dynamicRef' is a '$ref', unless it names a '$dynamicAnchor': then the
+    // outermost resource entered that has an anchor of the name is meant.
+    mutating fn dynamicReference(_ k: SchemaKeywordPlace) throws(JsonSchemaError) -> SchemaCheck {
+        let target = try referred(k)
+        let initial = try node(target)
+        let (resource, name) = splitFragment(resolveUri(k.base, try k.string()))
+        if registry.dynamicAnchors[resource + "#" + name] == none {
+            return .Reference(node: initial)
+        }
+
+        if let known = dynamicNames.firstIndex(of: name) {
+            return .DynamicReference(initial: initial, targets: known)
+        }
+
+        dynamicNames.append(name)
+        program.dynamicTargets.append([:])
+        return .DynamicReference(initial: initial, targets: dynamicNames.count - 1)
+    }
+
+    mutating fn contains(_ k: SchemaKeywordPlace) throws(JsonSchemaError) -> SchemaCheck {
+        var least = 1.0
+        var most: F64? = none
+        if validates {
+            least = try k.sibling("minContains")?.count() ?? least
+            most = try k.sibling("maxContains")?.count()
+        }
+
+        return .Contains(node: try node(k.target), least: least, most: most)
+    }
+
+    mutating fn sibling(_ k: SchemaKeywordPlace, _ key: String) throws(JsonSchemaError) -> Int? {
+        if let other = k.sibling(key) {
+            return try node(other.target)
+        }
+
+        return none
+    }
+
+    // The nodes of an array of schemas, which has one at least.
+    mutating fn schemaList(_ k: SchemaKeywordPlace) throws(JsonSchemaError) -> Int[] {
+        var all: Int[] = []
+        for (i, item) in try k.list().enumerated() {
+            all.append(try node(SchemaTarget { schema: item, base: k.base, place: k.at + "/\(i)" }))
+        }
+
+        if all.isEmpty {
+            throw k.error("must have a schema")
+        }
+
+        return all
+    }
+
+    // The nodes of an object of schemas.
+    mutating fn schemas(_ k: SchemaKeywordPlace) throws(JsonSchemaError) -> SchemaMembers {
+        var names: String[] = []
+        var all: Int[] = []
+        for m in try k.entries() {
+            names.append(m.key)
+            all.append(try node(SchemaTarget { schema: m.value, base: k.base, place: k.at + "/" + escapePointerToken(m.key) }))
+        }
+
+        return SchemaMembers(names, all)
+    }
+
+    mutating fn patterns(_ k: SchemaKeywordPlace) throws(JsonSchemaError) -> SchemaPattern[] {
+        var all: SchemaPattern[] = []
+        for m in try k.entries() {
+            let place = k.at + "/" + escapePointerToken(m.key)
+            all.append(SchemaPattern { pattern: m.key, regex: try regex(m.key, place), node: try node(SchemaTarget { schema: m.value, base: k.base, place: place }) })
+        }
+
+        return all
+    }
+
+    // The pattern compiled: by the automaton where that can match it, in time
+    // linear in the text, and otherwise by the backtracker, held to a number of
+    // steps.
+    mutating fn regex(_ pattern: String, _ place: String) throws(JsonSchemaError) -> Regex {
+        if let made = regexes[pattern] {
+            return made
+        }
+
+        do {
+            let made = try schemaRegex(pattern)
+            regexes[pattern] = made
+            return made
+        } catch {
+            throw JsonSchemaError(location: place, reason: "the pattern '\(pattern)' is no regular expression: \(error.description())")
+        }
+    }
+
+    fn typeBits(_ k: SchemaKeywordPlace) throws(JsonSchemaError) -> Int {
+        let names = asText(k.value).map { [$0] } ?? (try k.strings(k.value, k.at))
+        var bits = 0
+        for name in names {
+            guard let bit = schemaTypeBit(name) else {
+                throw k.error("'\(name)' is no type")
+            }
+
+            bits |= bit
+        }
+
+        if bits == 0 {
+            throw k.error("must have a type")
+        }
+
+        return bits
+    }
+}
+
+// Whether the text is a letter or '_', then these, digits, '-' and '.' (§8.2.2).
+fn isAnchorName(_ text: String) -> Bool {
+    for (i, c) in text.enumerated() {
+        let starts = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
+        if !starts && (i == 0 || !(c >= '0' && c <= '9' || c == '-' || c == '.')) {
+            return false
+        }
+    }
+
+    return !text.isEmpty
+}
+
+fn schemaRegex(_ pattern: String) throws(RegexError) -> Regex {
+    do {
+        return try Regex(pattern)
+    } catch {
+        if error.kind != .NeedsBacktracking {
+            throw error
+        }
+    }
+
+    return try Regex(pattern, options: .Backtracking, stepLimit: 1_000_000)
+}
+
+// A keyword of a schema being compiled: its value, the schema it is in and
+// where both are; what its value must be, and the error where it is not.
+struct SchemaKeywordPlace {
+    let key: String
+    let value: JsonValue
+    let schema: JsonValue
+    let base: String
+    let at: String
+    let of: String
+
+    // The value as a schema.
+    var target: SchemaTarget => SchemaTarget { schema: value, base: base, place: at }
+
+    // The keyword beside it, where the schema has it.
+    fn sibling(_ key: String) -> SchemaKeywordPlace? {
+        guard let other = field(schema, key) else {
+            return none
+        }
+
+        return SchemaKeywordPlace { key: key, value: other, schema: schema, base: base, at: of + "/" + key, of: of }
+    }
+
+    fn error(_ reason: String) -> JsonSchemaError {
+        return JsonSchemaError(location: at, reason: reason)
+    }
+
+    fn mismatch(_ wanted: String) -> JsonSchemaError {
+        return error("must be \(wanted), not \(kindOf(value))")
+    }
+
+    fn string() throws(JsonSchemaError) -> String {
+        guard let text = asText(value) else {
+            throw mismatch("a string")
+        }
+
+        return text
+    }
+
+    fn boolean() throws(JsonSchemaError) -> Bool {
+        guard let holds = asBool(value) else {
+            throw mismatch("a boolean")
+        }
+
+        return holds
+    }
+
+    fn requireNumber() throws(JsonSchemaError) {
+        if kindOf(value) != "number" {
+            throw mismatch("a number")
+        }
+    }
+
+    // A whole number not below 0; one past an F64's range as infinity, as no
+    // document has that many of anything.
+    fn count() throws(JsonSchemaError) -> F64 {
+        try requireNumber()
+        if !isWhole(value) || (numberOrder(value, .Number(value: 0.0)) ?? 0) < 0 {
+            throw error("must be a whole number, 0 or more, not \(numberShown(value))")
+        }
+
+        return asNumber(value) ?? F64.infinity
+    }
+
+    fn list() throws(JsonSchemaError) -> JsonValue[] {
+        if !isArray(value) {
+            throw mismatch("an array")
+        }
+
+        return itemsOf(value)
+    }
+
+    fn entries() throws(JsonSchemaError) -> Member[] {
+        if !isObject(value) {
+            throw mismatch("an object")
+        }
+
+        return withoutRepeated(membersOf(value))
+    }
+
+    // An array of strings, the value or in it.
+    fn strings(_ value: JsonValue, _ place: String) throws(JsonSchemaError) -> String[] {
+        if !isArray(value) {
+            throw JsonSchemaError(location: place, reason: "must be an array of strings, not \(kindOf(value))")
+        }
+
+        var all: String[] = []
+        for item in itemsOf(value) {
+            guard let text = asText(item) else {
+                throw JsonSchemaError(location: place, reason: "must be an array of strings, not with \(kindOf(item))")
+            }
+
+            all.append(text)
+        }
+
+        return all
+    }
+}
+
+// ---- URIs ------------------------------------------------------------------------
+
+// The URI without its fragment.
+fn withoutFragment(_ uri: String) -> String {
+    return splitFragment(uri).0
+}
+
+fn splitFragment(_ uri: String) -> (String, String) {
+    guard let hash = uri.indexOf('#') else {
+        return (uri, "")
+    }
+
+    return (uri.slice(from: 0, to: hash), uri.slice(from: hash + 1, to: uri.count))
+}
+
+// %XX in a fragment as the byte it stands for.
+fn percentDecoded(_ text: String) -> String {
+    if !text.contains('%') {
+        return text
+    }
+
+    var bytes: U8[] = []
+    let utf8 = text.utf8
+    var i = 0
+    while i < utf8.count {
+        if utf8[i] == 0x25 && i + 2 < utf8.count {
+            let high = hexValue(Char.fromCodePoint(Int(utf8[i + 1]))!)
+            let low = hexValue(Char.fromCodePoint(Int(utf8[i + 2]))!)
+            if let h = high, let l = low {
+                bytes.append(U8(h * 16 + l))
+                i += 3
+                continue
+            }
+        }
+
+        bytes.append(utf8[i])
+        i += 1
+    }
+
+    return bytes.toString()
+}

@@ -79,7 +79,9 @@ public final class RevocationChecker {
     /// The path from the certificate to one the verifier trusts, none of it
     /// revoked. As `CertificateVerifier.verify`, whose errors it throws; an
     /// issuer that is not among the intermediates is fetched from where the
-    /// certificate it issued says; and then `check` is asked of the path.
+    /// certificate it issued says; and then `check` is asked of the path,
+    /// given the verifier's `ocspResponses` and `revocationLists`: of what
+    /// a stapled response answers for, nobody is asked.
     ///
     /// ```sable
     /// import Sable.Crypto
@@ -102,7 +104,7 @@ public final class RevocationChecker {
             var failure: CertificateError? = none
             do {
                 let path = try verifier.verify(certificate, intermediates: known, host: host, purpose: purpose, at: now())
-                _ = try await self.check(path, budget)
+                _ = try await self.check(path, budget, verifier.ocspResponses, verifier.revocationLists)
                 return path
             } catch {
                 guard case .UnknownIssuer(_) = error else {
@@ -123,20 +125,37 @@ public final class RevocationChecker {
     /// and not asked about. How it is known of each of the others, in their
     /// order.
     ///
+    /// What is given is asked first: a response, or a list of every reason,
+    /// that covers a certificate and that `OcspResponse.check` or
+    /// `CertificateRevocationList.check` takes at the time, is its evidence,
+    /// and nobody is asked about it. One that they do not take is passed
+    /// over.
+    ///
     /// `Revoked` if one is, whatever `whenUnknown` is. An answer that is not
     /// its issuer's, does not hold at the time or cannot be read is none.
     /// `RevocationUnknown` where there is none, under
     /// `UnknownRevocation.Refuse`, and where the task was cancelled, under
     /// either.
-    public fn check(_ path: Certificate[:]) async throws(CertificateError) -> RevocationEvidence[] {
-        return try await self.check(path.toArray(), self.budget())
+    ///
+    /// ```sable
+    /// import Sable.Crypto
+    /// let key = Ed25519PrivateKey.generate().anyKey
+    /// let root = try! CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: key)
+    /// let leaf = try! CertificateBuilder(subject: DistinguishedName(commonName: "Leaf")).issued(to: key.publicKey, by: root, signingKey: key)
+    /// let kept = try! CertificateRevocationListBuilder(number: 1).issued(by: root, signingKey: key)
+    /// let checker = RevocationChecker(client: HttpClient(FakeHttpHandler()), whenUnknown: .Refuse)
+    /// assert((try! await checker.check([leaf, root], revocationLists: [kept]))[0].isKnown)
+    /// ```
+    public fn check(_ path: Certificate[:], ocspResponses: OcspResponse[] = [], revocationLists: CertificateRevocationList[] = []) async throws(CertificateError) -> RevocationEvidence[] {
+        return try await self.check(path.toArray(), self.budget(), ocspResponses, revocationLists)
     }
 
-    fn check(_ path: Certificate[], _ budget: FetchBudget) async throws(CertificateError) -> RevocationEvidence[] {
+    fn check(_ path: Certificate[], _ budget: FetchBudget, _ responses: OcspResponse[], _ lists: CertificateRevocationList[]) async throws(CertificateError) -> RevocationEvidence[] {
         var found: RevocationEvidence[] = []
         var i = 0
         while i + 1 < path.count {
-            let evidence = try await self.evidence(path[i], path[i + 1], budget)
+            let held = try self.held(path[i], path[i + 1], responses, lists)
+            let evidence = held != none ? held! : try await self.evidence(path[i], path[i + 1], budget)
             if case .Unknown(let reason) = evidence {
                 if whenUnknown == .Refuse {
                     throw .RevocationUnknown(reason: reason)
@@ -152,6 +171,52 @@ public final class RevocationChecker {
 
     fn budget() -> FetchBudget {
         return FetchBudget(left: options.maximumFetches, until: now().adding(options.totalTimeout))
+    }
+
+    /// What was given that shows that the certificate is good, if something
+    /// does. All of it is asked whether the certificate is revoked, before
+    /// any is taken for its word that it is not.
+    fn held(_ certificate: Certificate, _ issuer: Certificate, _ responses: OcspResponse[], _ lists: CertificateRevocationList[]) throws(CertificateError) -> RevocationEvidence? {
+        var found: RevocationEvidence? = none
+        for response in responses {
+            if !response.covers(certificate, issuer: issuer) {
+                continue
+            }
+
+            do {
+                _ = try response.check(certificate, issuer, now(), none, lists: lists)
+                if found == none && !options.requiresNonce {
+                    found = .Ocsp(response, from: none)
+                }
+            } catch {
+                try RevocationChecker.passUnlessRevoked(error, certificate)
+            }
+        }
+
+        for list in lists {
+            if !list.covers(certificate) {
+                continue
+            }
+
+            do {
+                try list.check(certificate, issuer: issuer, at: now())
+                if found == none && list.issuingDistributionPoint?.reasons == none {
+                    found = .List(list, from: none)
+                }
+            } catch {
+                try RevocationChecker.passUnlessRevoked(error, certificate)
+            }
+        }
+
+        return found
+    }
+
+    /// Throws the error if it is that the certificate is revoked, and not
+    /// that its responder's is.
+    static fn passUnlessRevoked(_ error: CertificateError, _ certificate: Certificate) throws(CertificateError) {
+        if error == .Revoked(subject: "\(certificate.subject)") {
+            throw error
+        }
     }
 
     /// What the certificate's responders say, or else its lists.

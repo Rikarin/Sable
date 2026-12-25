@@ -6359,7 +6359,11 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   the address itself, is refused) unless `allowsPrivateAddresses` is set. A
   nonce is sent, and an answer with another refused; one without is taken
   unless `requiresNonce` is set, as most public responders sign answers
-  beforehand. Lists of some reasons alone, lists of another issuer's and
+  beforehand. Of what the verifier's own responses and lists answer for (a
+  stapled response, kept evidence), nobody is asked: one of them that holds
+  shows that a certificate is good, but for a response where `requiresNonce`
+  is set, and one that has it revoked comes before all. Lists of some reasons
+  alone, lists of another issuer's and
   delta lists do not show that a certificate is good. Nothing is cached: the
   evidence a check returns is what to keep. LDAP is not asked, nor is OCSP
   sent by GET.

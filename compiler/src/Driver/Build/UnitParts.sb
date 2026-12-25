@@ -113,9 +113,12 @@ struct UnitParts {
     /// parts have debug information, with which no object is made without
     /// its header, so none depends on what its callees read of one, and
     /// each is keyed by its file's text. 'groups': the parts of an optimized
-    /// unit instead ('groups').
-    static fn plan(_ silModule: SilModule, _ context: UnitPartsContext, _ facts: ModuleFacts, described: Bool, jobs: Int, groups: UnitGroup[] = []) -> UnitPart[] {
-        var (byFile, files) = groups.isEmpty ? UnitParts.byFile(silModule) : (Dictionary<String, SilFunction[]>(), String[]())
+    /// unit instead ('groups'). 'reached': of a unit lowered where a change
+    /// reached it (KeptParts.emit), the parts of those files alone, the
+    /// module having no more than what they need: keyed apart from the whole
+    /// unit's, whose module says more of itself.
+    static fn plan(_ silModule: SilModule, _ context: UnitPartsContext, _ facts: ModuleFacts, described: Bool, jobs: Int, groups: UnitGroup[] = [], reached: Set<String>? = none) -> UnitPart[] {
+        var (byFile, files) = groups.isEmpty ? UnitParts.byFile(silModule, reached) : (Dictionary<String, SilFunction[]>(), String[]())
         for group in groups {
             byFile[group.file] = group.functions
             files.append(group.file)
@@ -133,7 +136,7 @@ struct UnitParts {
         }
 
         let types = ModuleTypes(silModule)
-        let shared = "\(UnitParts.version)\n\(context.salt)\n\(UnitParts.context(silModule, types))"
+        let shared = "\(UnitParts.version)\n\(context.salt)\n\(reached == none ? "" : "reached\n")\(UnitParts.context(silModule, types))"
         let common = CacheKey.checksum(shared)
         var parts: UnitPart[] = []
         for file in files {
@@ -285,11 +288,16 @@ struct UnitParts {
     static var optimizedMost: Int => 8
 
     /// The unit's functions by the part they are in ('plan'), and the parts'
-    /// files, the shared part's ("") first.
-    static fn byFile(_ silModule: SilModule) -> (Dictionary<String, SilFunction[]>, String[]) {
+    /// files, the shared part's ("") first. With 'reached', those parts
+    /// alone, of the functions there is code of.
+    static fn byFile(_ silModule: SilModule, _ reached: Set<String>? = none) -> (Dictionary<String, SilFunction[]>, String[]) {
         var byFile: Dictionary<String, SilFunction[]> = [:]
         for function in silModule.functions {
-            let file = function.name.hasPrefix(SilGen.globalInitPrefix) || function.name == SilGen.globalsInit || function.vectorized ? "" : function.sourceFile ?? ""
+            let file = KeptParts.partOf(function)
+            if let wanted = reached, function.blocks.isEmpty || !wanted.contains(file) {
+                continue
+            }
+
             byFile[file, default: []].append(function)
         }
 
@@ -301,7 +309,12 @@ struct UnitParts {
         }
 
         files.sort()
-        files.insert("", at: 0)
+        // The shared part has the program's start, with no function of its
+        // own too.
+        if reached?.contains("") ?? true {
+            files.insert("", at: 0)
+        }
+
         return (byFile, files)
     }
 

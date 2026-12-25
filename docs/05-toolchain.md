@@ -2957,7 +2957,8 @@ declarations (0.2 s of a 5 s rebuild of compiler/'s largest unit, 0.45 s
 of a 6.5 s one of SableLang/Den's). What lowering says of the unit is the last build's for
 what was kept, with what it says now over it; but nothing of the layout of a
 type declared otherwise since, which no code kept has. Only the parts reached are
-emitted, each keyed by the hash of its IR; the others' objects are linked
+emitted, each keyed by its SIL as a part of the whole unit is (`UnitParts.plan`,
+apart from those) and so written once (#3067); the others' objects are linked
 as they were. In a dev build the functions of a part are emitted by
 name, so that a part's IR is the same whichever of its bodies were kept.
 

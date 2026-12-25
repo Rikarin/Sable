@@ -1209,3 +1209,1194 @@ fn main() {
         print("odd")
     }
 }
+//=== a-local-function-that-captures-has-consuming-inout-and-out-parameters
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// Its type says each as a function's own does (#2156, #2762).
+module Test
+
+import Sable.Concurrency
+
+@noncopy
+struct File {
+    let n: Int
+
+    deinit {
+        print("closed \(n)")
+    }
+}
+
+final class Note {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+
+    deinit {
+        print("gone \(text)")
+    }
+}
+
+enum Bad: Error {
+    Value
+}
+
+fn outs() {
+    var calls = 0
+    fn split(_ n: Int, _ rest: out Int, _ text: out String) -> Int {
+        calls += 1
+        rest = n % 10
+        text = "\(n) in two"
+        return n / 10
+    }
+
+    var rest = 0
+    var text = "what was there before the call, on the heap"
+    let tens = split(57, &rest, &text)
+    print("\(tens) \(rest) \(text) \(calls)")
+}
+
+fn consumes() {
+    let q = 5
+    var last: Note? = none
+    fn eat(_ f: consuming File) -> Int {
+        let own = move f
+        return own.n + q
+    }
+
+    fn keep(_ note: consuming Note, _ n: inout Int) {
+        last = move note
+        n += q
+    }
+
+    fn leave(_ f: consuming File) => print("left \(q)")
+
+    print(eat(File(n: 1)))
+    let named = File(n: 2)
+    print(eat(move named))
+    leave(File(n: 3))
+    var n = 1
+    let note = Note("a note long enough to be on the heap")
+    keep(note, &n)
+    keep(Note("another note long enough to be on the heap"), &n)
+    print("\(n) \(note.text) \(last?.text ?? "none")")
+}
+
+fn recursive() -> Int {
+    var turns = 0
+    fn down(_ n: Int, _ note: consuming Note, _ at: out Int) {
+        turns += 1
+        at = n
+        if n > 0 {
+            down(n - 1, move note, &at)
+        }
+    }
+
+    var at = 9
+    down(3, Note("passed down"), &at)
+    return turns * 10 + at
+}
+
+fn throwing(_ fail: Bool) {
+    let q = 5
+    fn take(_ f: consuming File, _ into: inout Int) throws(Bad) {
+        if fail {
+            throw .Value
+        }
+
+        into = f.n + q
+    }
+
+    var n = 0
+    do {
+        try take(File(n: 4), &n)
+        print(n)
+    } catch {
+        print("failed \(n)")
+    }
+}
+
+fn waits() async {
+    let q = 5
+    fn take(_ f: consuming File, _ note: consuming Note) async -> Int {
+        await Task.yield()
+        return f.n + q + note.text.count
+    }
+
+    print(await take(File(n: 6), Note("seven")))
+}
+
+fn asValue() {
+    var kept: Note[] = []
+    fn keep(_ note: consuming Note) {
+        kept.append(note)
+    }
+
+    let f: (Note) -> Void = keep
+    f(Note("given to a value"))
+    [Note("mapped")].forEach(keep)
+    print(kept.count)
+}
+
+@main
+fn main() async {
+    outs()
+    consumes()
+    print(recursive())
+    throwing(false)
+    throwing(true)
+    await waits()
+    asValue()
+}
+//=== a-local-function-that-captures-has-consuming-inout-and-out-parameters-optimised
+//@ source: a-local-function-that-captures-has-consuming-inout-and-out-parameters
+//@ run: run -O2
+//=== a-variable-changed-by-closures-that-do-not-outlive-the-call-allocates-nothing
+//@ run: run -O0
+//@ env: SABLE_STATS=1 SABLE_CHECK_SHARED=1
+//@ stderr: none
+// #1785: the variable was in a box on the heap, made at every call. Of a
+// hundred calls: what each allocates, retains and releases. "throwing" makes
+// its error, and "both" gives a closure back. An optimised build inlines the
+// functions into closures that hold what they change, whose box each retains.
+module Test
+
+fn each(_ count: Int, _ body: (Int) -> Void) {
+    for index in 0..<count {
+        body(index)
+    }
+}
+
+fn on(_ count: Int, _ body: (Int) -> Void) {
+    each(count, body)
+}
+
+fn trying(_ count: Int, _ body: (Int) throws -> Void) rethrows {
+    for index in 0..<count {
+        try body(index)
+    }
+}
+
+protocol Walks {
+    fn walk(_ body: (Int) -> Void)
+}
+
+struct Three: Walks {
+    let n: Int
+    fn walk(_ body: (Int) -> Void) {
+        for i in 0..<n {
+            body(i)
+        }
+    }
+}
+
+struct Bag<T> {
+    var items: T[]
+    fn forEach(_ body: (T) -> Void) {
+        for item in items {
+            body(item)
+        }
+    }
+}
+
+struct Pair {
+    var name: String
+    var tags: String[]
+    var n: Int
+}
+
+struct Failed: Error { }
+
+struct Counter {
+    var total: Int
+    var log: String[]
+    mutating fn count(_ n: Int) {
+        each(n) {
+            total += $0
+            log.append("x")
+        }
+    }
+}
+
+fn sum(_ count: Int, _ total: inout Int) {
+    each(count) { total += $0 }
+}
+
+fn never(_ count: Int, _ total: inout Int) {
+    if count < 0 {
+        each(count) { total += $0 }
+    }
+}
+
+fn local(_ count: Int) -> Int {
+    var total = 0
+    each(count) { total += $0 }
+    return total
+}
+
+fn passedOn(_ count: Int) -> Int {
+    var total = 0
+    on(count) { total += $0 }
+    return total
+}
+
+fn named(_ count: Int) -> Int {
+    var total = 0
+    let add = { (i: Int) in total += i }
+    add(1)
+    on(count, add)
+    each(count) { add($0) }
+    return total
+}
+
+fn function(_ count: Int) -> Int {
+    var total = 0
+    fn add(_ i: Int) {
+        total += i
+    }
+    add(1)
+    on(count, add)
+    return total
+}
+
+fn nested(_ count: Int) -> Int {
+    var total = 0
+    each(count) { i in
+        var inner = 0
+        each(count) { j in
+            total += i * j
+            inner += 1
+        }
+        total += inner
+    }
+    return total
+}
+
+fn generic(_ bag: Bag<Int>) -> Int {
+    var total = 0
+    bag.forEach { total += $0 }
+    return total
+}
+
+fn requirement(_ walks: any Walks) -> Int {
+    var total = 0
+    walks.walk { total += $0 }
+    return total
+}
+
+fn bounded<W: Walks>(_ walks: W) -> Int {
+    var total = 0
+    walks.walk { total += $0 }
+    return total
+}
+
+fn texts(_ count: Int, _ text: inout String) {
+    each(count) { _ in text = "abc" }
+}
+
+fn array(_ xs: inout Int[]) {
+    each(3) { xs[$0] += $0 }
+}
+
+fn pair(_ p: inout Pair) {
+    each(3) {
+        p.n += $0
+        p.tags[$0] = p.name
+    }
+}
+
+fn throwing(_ count: Int, _ total: inout Int) {
+    do {
+        try trying(count) { i throws in
+            total += i
+            if i == 2 {
+                throw Failed()
+            }
+        }
+    } catch {
+        total += 100
+    }
+}
+
+fn looped(_ count: Int) -> Int {
+    var all = 0
+    for i in 0..<count {
+        var total = i
+        each(3) { total += $0 }
+        all += total
+        if all > 20 {
+            break
+        }
+    }
+    return all
+}
+
+fn both(_ count: Int) -> () -> Int {
+    var total = 0
+    each(count) { total += $0 }
+    return { total }
+}
+
+fn measure(_ name: String, _ body: () -> Void) {
+    body()
+    let before = MemoryStatistics.current()
+    for _ in 0..<100 {
+        body()
+    }
+    let after = MemoryStatistics.current()
+    print("\(name): \(after.allocations - before.allocations) \(after.retains - before.retains) \(after.releases - before.releases)")
+}
+
+fn main() {
+    var t = 0
+    measure("inout") { sum(3, &t) }
+    measure("never") { never(3, &t) }
+    measure("local") { t += local(3) }
+    measure("passedOn") { t += passedOn(3) }
+    measure("named") { t += named(3) }
+    measure("function") { t += function(3) }
+    measure("nested") { t += nested(3) }
+    let bag = Bag(items: [1, 2, 3])
+    measure("generic") { t += generic(bag) }
+    let walks: any Walks = Three(n: 3)
+    measure("requirement") { t += requirement(walks) }
+    measure("bounded") { t += bounded(Three(n: 3)) }
+    var text = "x"
+    measure("text") { texts(3, &text) }
+    var xs = [1, 2, 3]
+    measure("array") { array(&xs) }
+    var p = Pair(name: "n", tags: ["a", "b", "c"], n: 1)
+    measure("pair") { pair(&p) }
+    measure("throwing") { throwing(4, &t) }
+    measure("looped") { t += looped(9) }
+    var c = Counter(total: 0, log: [])
+    measure("self") { c.count(1) }
+    measure("both") { t += both(3)() }
+    print("\(t) \(text) \(xs) \(p.n) \(p.tags) \(c.total) \(c.log.count)")
+}
+//=== a-variable-changed-by-closures-that-do-not-outlive-the-call-allocates-nothing-optimised
+//@ source: a-variable-changed-by-closures-that-do-not-outlive-the-call-allocates-nothing
+//@ run: run -O2
+//@ env: SABLE_STATS=1 SABLE_CHECK_SHARED=1
+//@ stderr: none
+//=== a-variable-of-closures-that-may-outlive-the-call-is-kept-for-them
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_SHARED=1
+// #1785: whichever way a closure leaves the call, by its name, through
+// another that uses it or in an array, its variable leaves with it; the
+// variables of the others end where their scope does.
+module Test
+
+import Sable.Concurrency
+
+final class Noisy {
+    let name: String
+    init(_ name: String) {
+        self.name = name
+    }
+    deinit {
+        print("end of \(name)")
+    }
+}
+
+fn each(_ count: Int, _ body: (Int) -> Void) {
+    for index in 0..<count {
+        body(index)
+    }
+}
+
+fn keep(_ body: @escaping () -> Int) -> () -> Int => body
+
+/// One closure changes it and is gone, one is given back.
+fn both(_ name: String) -> () -> Int {
+    var noisy = [Noisy(name)]
+    each(2) { noisy.append(Noisy("\(name) \($0)")) }
+    return { noisy.count }
+}
+
+/// Named, and captured by one that leaves.
+fn listed() -> () -> Int {
+    var log: String[] = ["a"]
+    let add = { () -> Int in
+        log.append("b")
+        return log.count
+    }
+    _ = add()
+    return [add] { add() }
+}
+
+fn through() -> () -> Int {
+    var log: String[] = ["a"]
+    let add = { () -> Int in
+        log.append("c")
+        return log.count
+    }
+    let again = { add() + 100 }
+    _ = again()
+    return keep(again)
+}
+
+fn renamed() -> () -> Int {
+    var log: String[] = ["a"]
+    let add = { () -> Int in
+        log.append("d")
+        return log.count
+    }
+    let other = add
+    return other
+}
+
+fn chosen(_ c: Bool) -> () -> Int {
+    var log: String[] = ["a"]
+    let add = { () -> Int in
+        log.append("e")
+        return log.count
+    }
+    let nothing = { () -> Int in 0 }
+    return c ? add : nothing
+}
+
+fn arrays() -> (() -> Int)[] {
+    var log: String[] = ["a"]
+    let add = { () -> Int in
+        log.append("f")
+        return log.count
+    }
+    return [add, add]
+}
+
+fn functions() -> () -> Int {
+    var log: String[] = ["a"]
+    fn add() -> Int {
+        log.append("g")
+        return log.count
+    }
+    let use = { add() }
+    _ = use()
+    return use
+}
+
+fn kept() -> Int {
+    var log: String[] = ["a"]
+    let add = { (s: String) in log.append(s) }
+    let twice = { (s: String) in
+        add(s)
+        add(s)
+    }
+    fn all() {
+        twice("x")
+        each(2) { twice("\($0)") }
+    }
+    all()
+    print("\(log)")
+    return log.count
+}
+
+fn order() {
+    for i in 0..<4 {
+        var n = Noisy("turn \(i)")
+        let set = { (s: String) in n = Noisy(s) }
+        if i == 1 {
+            continue
+        }
+        set("set \(i)")
+        each(1) { _ in n = Noisy("again \(i)") }
+        if i == 2 {
+            break
+        }
+    }
+    print("after")
+}
+
+fn waits() async -> Int {
+    var log: String[] = []
+    each(2) { log.append("n\($0)") }
+    await Task.yield()
+    each(2) { log.append("m\($0)") }
+    let add = { (s: String) async in
+        await Task.yield()
+        log.append(s)
+    }
+    await add("late")
+    print("\(log)")
+    return log.count
+}
+
+fn main() async {
+    let b = both("n")
+    print(b())
+    for f in [listed(), through(), renamed(), chosen(true), functions()] {
+        _ = f()
+        print(f())
+    }
+    for f in arrays() {
+        print(f())
+    }
+    print(kept())
+    order()
+    print(await waits())
+}
+//=== a-variable-of-closures-that-may-outlive-the-call-is-kept-for-them-unoptimised
+//@ source: a-variable-of-closures-that-may-outlive-the-call-is-kept-for-them
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_SHARED=1
+//=== a-variable-of-a-closure-the-runtime-keeps-is-kept-for-it
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_SHARED=1
+// #1785: the runtime keeps the closure of a thread, and of a thread's end,
+// though no parameter on the way says `@escaping`, in `unsafe` too.
+module Test
+
+import Sable.Concurrency
+
+final class Scratch: Resettable {
+    var uses: Int = 0
+    fn reset() {
+        uses = 0
+    }
+}
+
+/// The pool's place on this thread, whose end the runtime keeps a closure
+/// for.
+fn pooled() -> Int {
+    let pool = ObjectPool<Scratch>(capacity: 2, create: { Scratch() })
+    var sum = 0
+    for _ in 0..<3 {
+        sum += pool.with { scratch -> Int in
+            scratch.uses += 1
+            return scratch.uses
+        }
+    }
+    return sum + pool.idleCount
+}
+
+/// The thread waits at the gate until this has returned.
+fn started(_ gate: ManualResetEvent) -> JoinHandle<Int, Never> {
+    var log: String[] = ["a", "b"]
+    return unsafe {
+        Thread.spawn {
+            gate.wait()
+            log.append("c")
+            return log.count
+        }
+    }
+}
+
+fn clobber(_ n: Int) -> Int {
+    var held = [n, n + 1, n + 2]
+    held.append(n)
+    return n == 0 ? held.count : clobber(n - 1) + held[0]
+}
+
+fn main() {
+    print(pooled())
+    print(Thread.spawn { pooled() }.join())
+    let gate = ManualResetEvent()
+    let thread = started(gate)
+    print(clobber(100))
+    gate.set()
+    print(thread.join())
+}
+//=== a-variable-of-a-closure-the-runtime-keeps-is-kept-for-it-optimised
+//@ source: a-variable-of-a-closure-the-runtime-keeps-is-kept-for-it
+//@ run: run -O3
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_SHARED=1
+//=== what-a-closure-gives-back-of-a-variable-outlives-its-frame
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_SHARED=1
+// #1785: a variable in the frame says nothing of the array, the object or the
+// text in it, which closures of each kind give to one that keeps it.
+module Test
+
+final class Node {
+    let name: String
+    init(_ name: String) {
+        self.name = name
+    }
+}
+
+struct Pair {
+    var names: String[]
+    var node: Node
+}
+
+union Held {
+    Many(items: String[])
+    One(node: Node)
+}
+
+struct Failed: Error { }
+
+/// What was given last, past the frame it was made in.
+final class Store<T> {
+    var kept: T[] = []
+    init() { }
+    fn keep(_ value: T) {
+        kept.append(value)
+    }
+    @inline(always)
+    fn auto(_ value: @autoclosure () -> T) {
+        if kept.count < 1000 {
+            keep(value())
+        }
+    }
+    @inline(never)
+    fn autoFar(_ value: @autoclosure () -> T) {
+        keep(value())
+    }
+    @inlinable
+    fn once(_ body: () -> T) {
+        keep(body())
+    }
+    fn trying(_ body: () throws -> T) rethrows {
+        keep(try body())
+    }
+    fn waiting(_ body: async () -> T) async {
+        keep(await body())
+    }
+    fn waitingLong(_ body: async () -> T) async {
+        await Task.yield()
+        keep(await body())
+        await Task.yield()
+    }
+    fn change(_ value: inout T, _ body: (inout T) -> T) {
+        keep(body(&value))
+    }
+}
+
+@inline(never)
+fn clobber(_ n: Int) -> Int {
+    var held = [n, n * 3, n * 5, n * 7, n * 11, n * 13]
+    held.append(n)
+    return n == 0 ? held.count : clobber(n - 1) + held[2] - held[2]
+}
+
+/// Each kind of closure, over a changed variable of any type; what it gives
+/// back is read once more after.
+fn each<T>(_ store: Store<T>, _ make: () -> T, _ change: (inout T) -> Void) -> T {
+    var value = make()
+    change(&value)
+    store.auto(value)
+    store.autoFar(value)
+    store.once { value }
+    change(&value)
+    store.once { value }
+    store.trying { value }
+    return value
+}
+
+fn texts(_ store: Store<String[]>, _ n: Int, _ more: Bool) {
+    var value = ["a\(n)", "b\(n)"]
+    if more {
+        value.append("c\(n)")
+    }
+    store.auto(value)
+}
+
+fn textsRead(_ store: Store<String[]>, _ n: Int, _ more: Bool) -> Int {
+    var value = ["d\(n)", "e\(n)"]
+    if more {
+        value.append("f\(n)")
+    }
+    store.autoFar(value)
+    value.append("g\(n)")
+    return value.count
+}
+
+fn textsBack(_ store: Store<String[]>, _ n: Int) -> String[] {
+    var value = ["h\(n)"]
+    store.once {
+        value.append("i\(n)")
+        return value
+    }
+    return value
+}
+
+fn textsMoved(_ store: Store<String[]>, _ n: Int) {
+    var value = ["j\(n)"]
+    let look = { value.count }
+    value.append("k\(look())")
+    store.keep(look() > 5 ? [] : value)
+}
+
+fn textsNamed(_ store: Store<String[]>, _ n: Int) {
+    var value = ["l\(n)"]
+    let more = { () -> String[] in
+        value.append("m\(n)")
+        return value
+    }
+    store.once(more)
+    store.keep(more())
+}
+
+fn textsLocal(_ store: Store<String[]>, _ n: Int) {
+    var value = ["n\(n)"]
+    fn more() -> String[] {
+        value.append("o\(n)")
+        return value
+    }
+    store.once(more)
+    store.keep(more())
+}
+
+fn textsNested(_ store: Store<String[]>, _ n: Int) {
+    var value = ["p\(n)"]
+    store.once {
+        store.once {
+            value.append("q")
+            return value
+        }
+        value.append("r")
+        return value
+    }
+}
+
+fn swapped(_ store: Store<String[]>, _ n: Int) {
+    var value = ["s\(n)"]
+    var other: String[] = []
+    store.once {
+        other = value
+        value = ["t\(n)"]
+        return other
+    }
+    store.keep(value)
+    store.keep(other)
+}
+
+fn thrown(_ store: Store<String[]>, _ n: Int) {
+    var value = ["u\(n)"]
+    do {
+        try store.trying {
+            value.append("v")
+            store.keep(value)
+            throw Failed()
+        }
+    } catch {
+        store.keep(value)
+    }
+}
+
+fn deferred(_ store: Store<String[]>, _ n: Int) {
+    var value = ["w\(n)"]
+    defer {
+        store.once { value }
+    }
+    store.once {
+        value.append("x")
+        return value
+    }
+}
+
+fn filled(_ store: Store<Int[]>, _ n: Int) {
+    var value: Int[] = []
+    for i in 0..<n {
+        value.append(i)
+    }
+    store.auto(value)
+    var fixed = [n, n + 1, n + 2]
+    fixed[0] = 9
+    store.auto(fixed)
+    var empty: Int[] = []
+    store.once {
+        empty.append(1)
+        return empty
+    }
+}
+
+fn nodes(_ store: Store<Node>, _ n: Int) {
+    var node = Node("n\(n)")
+    if n == 2 {
+        node = Node("two")
+    }
+    store.auto(node)
+    store.once {
+        let old = node
+        node = Node("next\(n)")
+        return old
+    }
+    store.keep(node)
+}
+
+fn optionals(_ store: Store<Node?>, _ n: Int) {
+    var node: Node? = Node("o\(n)")
+    store.once { node }
+    store.once {
+        let old = node
+        node = none
+        return old
+    }
+    store.keep(node)
+}
+
+fn pairs(_ store: Store<Pair>, _ n: Int) {
+    var pair = Pair { names: ["p\(n)"], node: Node("q\(n)") }
+    pair.names.append("more")
+    store.auto(pair)
+    store.once {
+        pair.names = ["new"]
+        return pair
+    }
+}
+
+fn enums(_ store: Store<Held>, _ n: Int) {
+    var held = Held.Many(["m\(n)"])
+    store.auto(held)
+    store.once {
+        held = .One(Node("e\(n)"))
+        return held
+    }
+    store.keep(held)
+}
+
+fn numbers(_ store: Store<String>, _ n: Int) {
+    var text = "\(n * 1234567)"
+    store.auto(text)
+    store.once {
+        text = "\(n + 1)"
+        return text
+    }
+    store.keep(text)
+}
+
+fn slices(_ store: Store<Int[:]>, _ n: Int) {
+    var all = [n, n + 1, n + 2, n + 3]
+    store.once {
+        all.append(5)
+        return all[1..<3]
+    }
+}
+
+fn functions(_ store: Store<() -> String>, _ n: Int) {
+    let node = Node("f\(n)")
+    var name = { () -> String in node.name }
+    store.auto(name)
+    store.once {
+        let old = name
+        name = { "g" }
+        return old
+    }
+}
+
+fn changing(_ value: inout String[], _ store: Store<String[]>, _ n: Int) {
+    value = ["y\(n)"]
+    store.auto(value)
+    store.once {
+        value.append("z")
+        return value
+    }
+    store.change(&value) { inner in
+        inner.append("zz")
+        return inner
+    }
+}
+
+struct Changed {
+    var names: String[]
+    lazy var first: String[] = names.map { $0 + "!" }
+
+    mutating fn change(_ store: Store<String[]>, _ n: Int) {
+        names = ["self\(n)"]
+        store.auto(names)
+        store.once {
+            names.append("changed")
+            return names
+        }
+    }
+}
+
+fn waits(_ store: Store<String[]>, _ n: Int) async {
+    var value = ["async\(n)"]
+    await store.waiting {
+        value.append("one")
+        return value
+    }
+    store.auto(value)
+    await store.waitingLong {
+        value.append("two")
+        return value
+    }
+    await store.waiting {
+        await Task.yield()
+        value.append("three")
+        return value
+    }
+    store.keep(value)
+}
+
+fn waitsShort(_ store: Store<String[]>, _ n: Int) async {
+    await Task.yield()
+    var value = ["short\(n)"]
+    if n > 1 {
+        value.append("more")
+    }
+    store.auto(value)
+}
+
+@main
+async fn main() {
+    let texts1 = Store<String[]>()
+    let ints = Store<Int[]>()
+    let kept = Store<Node>()
+    let maybe = Store<Node?>()
+    let both = Store<Pair>()
+    let either = Store<Held>()
+    let strings = Store<String>()
+    let parts = Store<Int[:]>()
+    let calls = Store<() -> String>()
+    var sum = 0
+    for n in 1..<4 {
+        texts(texts1, n, n > 1)
+        sum += textsRead(texts1, n, n > 1)
+        texts1.keep(textsBack(texts1, n))
+        textsMoved(texts1, n)
+        textsNamed(texts1, n)
+        textsLocal(texts1, n)
+        textsNested(texts1, n)
+        swapped(texts1, n)
+        thrown(texts1, n)
+        deferred(texts1, n)
+        texts1.keep(each(texts1, { ["g\(n)"] }, { $0.append("+") }))
+        kept.keep(each(kept, { Node("each\(n)") }, { $0 = Node($0.name + "+") }))
+        ints.keep(each(ints, { [n, n] }, { $0.append(7) }))
+        strings.keep(each(strings, { "\(n * 99)" }, { $0 += "+" }))
+        filled(ints, n)
+        nodes(kept, n)
+        optionals(maybe, n)
+        pairs(both, n)
+        enums(either, n)
+        numbers(strings, n)
+        slices(parts, n)
+        functions(calls, n)
+        var given: String[] = []
+        changing(&given, texts1, n)
+        texts1.keep(given)
+        var changed = Changed(names: [])
+        changed.change(texts1, n)
+        texts1.keep(changed.first)
+        await waits(texts1, n)
+        await waitsShort(texts1, n)
+        sum += clobber(50)
+    }
+    print(sum)
+    for t in texts1.kept {
+        print(t)
+    }
+    print(ints.kept)
+    print(kept.kept.map { $0.name })
+    print(maybe.kept.map { $0?.name ?? "none" })
+    print(both.kept.map { "\($0.names) \($0.node.name)" })
+    print(either.kept.map { held in
+        return match held {
+            case .Many(let names) => "\(names)"
+            case .One(let node) => node.name
+        }
+    })
+    print(strings.kept)
+    print(parts.kept.map { $0.sum() })
+    print(calls.kept.map { $0() })
+}
+//=== what-a-closure-gives-back-of-a-variable-outlives-its-frame-o0
+//@ source: what-a-closure-gives-back-of-a-variable-outlives-its-frame
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_SHARED=1
+//=== what-a-closure-gives-back-of-a-variable-outlives-its-frame-o2
+//@ source: what-a-closure-gives-back-of-a-variable-outlives-its-frame
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_SHARED=1
+//=== a-variable-in-the-frame-is-what-one-on-the-heap-was
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_SHARED=1
+// #1785: of a `@noncopy` type, left by a throw, in a generator, with a
+// deferred use, in code compiled once, beside tasks, in recursion.
+module Test
+
+import Sable.Concurrency
+
+@noncopy
+struct File {
+    var name: String
+    deinit {
+        print("closed \(name)")
+    }
+}
+
+struct Failed: Error { }
+
+fn each(_ count: Int, _ body: (Int) -> Void) {
+    for index in 0..<count {
+        body(index)
+    }
+}
+
+fn trying(_ count: Int, _ body: (Int) throws -> Void) rethrows {
+    for index in 0..<count {
+        try body(index)
+    }
+}
+
+fn files() {
+    var file = File(name: "a")
+    each(2) { file.name += "\($0)" }
+    print(file.name)
+    each(1) { _ in file = File(name: "b") }
+    print(file.name)
+}
+
+fn lentFile(_ file: inout File) {
+    each(2) { file.name += "\($0)" }
+}
+
+fn thrown(_ text: inout String) throws {
+    var log: String[] = []
+    try trying(3) { i throws in
+        log.append("\(i)")
+        text += log.joined(separator: ",")
+        if i == 1 {
+            throw Failed()
+        }
+    }
+}
+
+fn numbers(_ n: Int) -> some Sequence<Int> {
+    var total = 0
+    for i in 0..<n {
+        var text: String[] = []
+        each(i) { j in
+            total += j
+            text.append("t")
+        }
+        yield total * 100 + text.count
+    }
+}
+
+fn converted() -> Int {
+    var log: String[] = []
+    let add = { (i: Int) in log.append("\(i)") }
+    trying(3, add)
+    return log.count
+}
+
+@polymorphic
+fn hold<T>(_ value: T, _ n: Int) -> Int {
+    var all: T[] = []
+    var last = value
+    each(n) { _ in
+        all.append(last)
+        last = value
+    }
+    return all.count
+}
+
+struct Built {
+    var parts: String[]
+    var n: Int
+    init(_ count: Int) {
+        var made: String[] = []
+        each(count) { made.append("p\($0)") }
+        parts = made
+        var sum = 0
+        each(count) { sum += $0 }
+        n = sum
+    }
+    mutating fn add(_ text: String) throws {
+        try trying(2) { i throws in
+            parts.append("\(text)\(i)")
+            if i == 1 {
+                throw Failed()
+            }
+        }
+    }
+}
+
+fn groups() async -> Int {
+    var total = 0
+    await withTaskGroup(of: Int.self) { group in
+        for i in 0..<4 {
+            group.spawn { i * 2 }
+        }
+        for await v in group {
+            total += v
+        }
+    }
+    return total
+}
+
+fn lets() async -> String {
+    var text = "s"
+    let more = { (s: String) in text += s }
+    async let other = groups()
+    more("1")
+    let got = await other
+    more("\(got)")
+    return text
+}
+
+fn deferred() -> Int {
+    var log: String[] = []
+    let add = { (s: String) in log.append(s) }
+    defer { add("late") }
+    each(2) { add("\($0)") }
+    return log.count
+}
+
+fn swaps(_ a: inout String, _ b: inout String) {
+    each(3) { _ in let t = a; a = b; b = t }
+}
+
+fn unread(_ n: Int) {
+    var last = "none"
+    each(n) { last = "\($0)" }
+}
+
+fn recursive(_ n: Int, _ log: inout String[]) {
+    if n == 0 {
+        return
+    }
+    each(1) { _ in
+        log.append("\(n)")
+        recursive(n - 1, &log)
+        log.append("-\(n)")
+    }
+}
+
+fn sorted(_ xs: Int[]) -> Int {
+    var compared = 0
+    _ = xs.sorted(by: { a, b in
+        compared += 1
+        return a < b
+    })
+    return compared > 0 ? 1 : 0
+}
+
+fn main() async {
+    files()
+    var f = File(name: "lent")
+    lentFile(&f)
+    print(f.name)
+    var text = "x"
+    do {
+        try thrown(&text)
+    } catch {
+        print("thrown \(text)")
+    }
+    print("\(numbers(4).toArray())")
+    print(converted())
+    print("\(hold("v", 3)) \(hold(4, 2))")
+    var b = Built(3)
+    try? b.add("q")
+    print("\(b.parts) \(b.n)")
+    print(await groups())
+    print(await lets())
+    print(deferred())
+    var other = "y"
+    swaps(&text, &other)
+    print("\(text) \(other)")
+    unread(3)
+    var log: String[] = []
+    recursive(3, &log)
+    print("\(log)")
+    print(sorted([3, 1, 2]))
+}
+//=== a-variable-in-the-frame-is-what-one-on-the-heap-was-unoptimised
+//@ source: a-variable-in-the-frame-is-what-one-on-the-heap-was
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_SHARED=1

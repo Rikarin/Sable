@@ -12,15 +12,18 @@ import Sable.Transactions
 // prepared. Rolled back, it is the connection's ROLLBACK.
 @immutable
 final class ConnectionEnlistment: TransactionResource {
-    // The transaction, which only the one task that ends the ambient
-    // transaction touches, held so as to be handed across tasks.
+    // The transaction, which the one task that ends the ambient transaction
+    // touches only in the connection's turn, held so as to be handed across
+    // tasks.
     let held: Mutex<DataTransaction>
+    let turn: ConnectionTurn
     let id: String
 
-    init(_ transaction: DataTransaction, _ id: String) {
+    init(_ transaction: DataTransaction, _ turn: ConnectionTurn, _ id: String) {
         // The connection has it too, and leaves it to the ambient transaction
         // from here on.
         held = Mutex(unsafe { transaction })
+        self.turn = turn
         self.id = id
     }
 
@@ -31,19 +34,42 @@ final class ConnectionEnlistment: TransactionResource {
     }
 
     fn prepare() async throws -> PrepareVote {
+        await turn.take()
+        defer {
+            turn.give()
+        }
+
         try await transaction.prepareTwoPhase(id)
         return .Prepared
     }
 
     fn commit() async {
+        await turn.take()
+        defer {
+            turn.give()
+        }
+
         await transaction.commitEnlisted()
     }
 
+    // A statement still running, in the task that has the connection, is
+    // asked to stop, and has ended before the ROLLBACK goes.
     fn rollback() async {
+        let transaction = self.transaction
+        await turn.take(stopping: transaction.connection.link)
+        defer {
+            turn.give()
+        }
+
         await transaction.rollBackEnlisted()
     }
 
     fn commitSinglePhase() async throws {
+        await turn.take()
+        defer {
+            turn.give()
+        }
+
         let transaction = self.transaction
         do {
             try await transaction.commit()

@@ -26,7 +26,9 @@ import Sable.Time
 /// `MetricReader`, and a log sink for a `LoggerFactory`: each export only
 /// encodes and queues, and the queue is sent on a task of the exporter's
 /// own. It never waits: what finds the queue full is dropped, and counted
-/// (`dropped`). `forceFlush` waits for what is queued to be sent, and
+/// (`dropped`). Log records are held until there are `maxLogBatchSize` of
+/// them, or for so long at most with `exportPeriodically`, which
+/// `OpenTelemetry` calls and an exporter used alone needs. `forceFlush` waits for what is queued to be sent, and
 /// `shutdown` for that and the task's end, each for so long at most.
 ///
 /// ```sable
@@ -156,11 +158,15 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
                     }
 
                     match delivery {
-                        case .Send(let url, let body, let items) => {
-                            await OtlpExporter.deliver(client, url, body, items, headers, compression, exportProtocol, counts)
+                        case .Send(let url, let body, let items, let answer) => {
+                            let came = await OtlpExporter.deliver(client, url, body, items, headers, compression, exportProtocol)
+                            counts.add(came, items)
+                            answer?.send(came)
                         }
-                        case .Call(let signal, let body, let items) => {
-                            await calls.deliver(signal, body, items, counts)
+                        case .Call(let signal, let body, let items, let answer) => {
+                            let came = await calls.deliver(signal, body, items)
+                            counts.add(came, items)
+                            answer?.send(came)
                         }
                         case .Flush(let done) => {
                             done.send(true)
@@ -349,6 +355,39 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         }
     }
 
+    /// The log records `write` holds sent every so often, on a task of its
+    /// own, until the task is cancelled or the exporter shut down; and once
+    /// more then. An interval under a millisecond is taken as one.
+    ///
+    /// ```sable
+    /// let collector = FakeHttpHandler()
+    /// collector.respond(.ok, always: true)
+    /// let exporter = OtlpExporter(pipeline: collector)
+    /// let clock = TestClock()
+    /// let sending = exporter.exportPeriodically(every: .seconds(1), clock: clock)
+    /// LoggerFactory(sinks: [exporter]).logger("orders").info("placed")
+    /// try! await clock.waitForSleepers()
+    /// await clock.advance(by: .seconds(1))
+    /// sending.cancel()
+    /// await exporter.shutdown()
+    /// assert(collector.requests.count == 1)
+    /// ```
+    public fn exportPeriodically(every interval: Duration) -> Task<Void> {
+        return exportPeriodically(every: interval, clock: MonotonicClock())
+    }
+
+    /// The same, the interval passing on the clock.
+    public fn exportPeriodically<C: Clock>(every interval: Duration, clock: C) -> Task<Void> {
+        let least = Duration.milliseconds(1)
+        let pause = interval < least ? least : interval
+        return Task.detached {
+            while !self.queue.isClosed && !Task.isCancelled {
+                try? await clock.sleep(for: pause)
+                self.flush()
+            }
+        }
+    }
+
     public fn write(_ record: LogRecord) {
         let batch: LogRecord[] = pendingLogs.withLock { pending in
             pending.append(record)
@@ -388,6 +427,45 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
 
         return await flushedWithin(limit)
     }
+
+    /// Sends the log records, apart from those `write` holds, and gives what
+    /// came of them once it is known: for one who keeps what the collector did
+    /// not take, as the counts are everyone's. A full queue is waited for, so
+    /// none is dropped; no more than `maxLogBatchSize` go in a request, each
+    /// sent again as any other is.
+    ///
+    /// ```sable
+    /// let collector = FakeHttpHandler()
+    /// collector.respond(.badRequest, always: true)
+    /// let exporter = OtlpExporter(pipeline: collector)
+    /// let sent = await exporter.send([LogRecord(.Info, "", "started", [])])
+    /// assert(sent.refused == 1 && sent.unsent.isEmpty && sent.reason!.hasPrefix("400"))
+    /// ```
+    public fn send(_ records: LogRecord[]) async -> OtlpSendResult {
+        var result = OtlpSendResult()
+        var waiting: (first: Int, count: Int, answer: Oneshot<OtlpAnswer>)[] = []
+        var first = 0
+        while first < records.count {
+            let count = records.count - first < maxLogBatchSize ? records.count - first : maxLogBatchSize
+            let batch = records[first..<(first + count)].toArray()
+            let answer = Oneshot<OtlpAnswer>()
+            let body = Otlp.logs(batch, resource: resource, observed: Runtime.wallClockNanoseconds(), limits: logLimits)
+            if await queue.send(delivery(2, body, count, answer)) != .Sent {
+                answer.send(.Unsent(OtlpExporter.isShutDown))
+            }
+
+            waiting.append((first: first, count: count, answer: answer))
+            first += count
+        }
+
+        for (first, count, answer) in waiting {
+            result.add((await answer.receive()) ?? .Unsent(OtlpExporter.isShutDown), first, count)
+        }
+
+        return result
+    }
+
+    static let isShutDown: String = "the OTLP exporter is shut down"
 
     // Whether all that is queued now was sent, or given up on. A full queue
     // is waited for, so that what is queued is never taken for sent.
@@ -439,28 +517,32 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
 
     // A signal's request (0 traces, 1 metrics, 2 logs) queued to be sent.
     fn enqueue(_ signal: Int, _ body: U8[], _ items: Int) {
-        var delivery = OtlpDelivery.Call(signal: signal, body: body, items: items)
-        if exportProtocol != .Grpc {
-            let url = signal == 0 ? tracesEndpoint : (signal == 1 ? metricsEndpoint : logsEndpoint)
-            let message = signal == 0 ? "ExportTraceServiceRequest" : (signal == 1 ? "ExportMetricsServiceRequest" : "ExportLogsServiceRequest")
-            let encoded = exportProtocol == .HttpJson ? OtlpJson.transcode(body, message).utf8.toArray() : body
-            delivery = .Send(url: url, body: encoded, items: items)
-        }
-
-        if queue.trySend(delivery) != .Sent {
+        if queue.trySend(delivery(signal, body, items, none)) != .Sent {
             counts.dropped.add(items)
         }
+    }
+
+    // A signal's request, and who is told what came of it.
+    fn delivery(_ signal: Int, _ body: U8[], _ items: Int, _ answer: Oneshot<OtlpAnswer>?) -> OtlpDelivery {
+        if exportProtocol == .Grpc {
+            return .Call(signal: signal, body: body, items: items, answer: answer)
+        }
+
+        let url = signal == 0 ? tracesEndpoint : (signal == 1 ? metricsEndpoint : logsEndpoint)
+        let message = signal == 0 ? "ExportTraceServiceRequest" : (signal == 1 ? "ExportMetricsServiceRequest" : "ExportLogsServiceRequest")
+        let encoded = exportProtocol == .HttpJson ? OtlpJson.transcode(body, message).utf8.toArray() : body
+        return .Send(url: url, body: encoded, items: items, answer: answer)
     }
 
     static fn trimmed(_ endpoint: String) -> String {
         return endpoint.hasSuffix("/") ? endpoint.slice(from: 0, to: endpoint.count - 1) : endpoint
     }
 
-    // The request sent, and what came of it counted.
+    // The request sent, and what came of it.
     static fn deliver(
         _ client: HttpClient, _ url: String, _ body: U8[], _ items: Int, _ headers: HttpHeaders, _ compression: OtlpCompression,
-        _ exportProtocol: OtlpProtocol, _ counts: OtlpCounts
-    ) async {
+        _ exportProtocol: OtlpProtocol
+    ) async -> OtlpAnswer {
         var fields = headers
         var bytes = body
         if compression == .Gzip {
@@ -472,13 +554,15 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
             let response = try await client.post(url, body: HttpBody(bytes: bytes, contentType: exportProtocol.contentType), headers: fields)
             let reply = (try? await response.body.bytes(limit: 1 << 20)) ?? []
             if !response.isSuccess {
-                counts.failed.add(items)
-                return
+                // What is wrong with the records themselves stays wrong; the
+                // rest is the collector's, or the way to it.
+                let code = response.status.code
+                return code == 400 || code == 413 || code == 422 ? .Refused(items, "\(code) from \(url)") : .Unsent("\(code) from \(url)")
             }
 
-            counts.answered(items, rejected: OtlpExporter.rejected(reply, as: exportProtocol))
+            return .answered(items, rejected: OtlpExporter.rejected(reply, as: exportProtocol))
         } catch {
-            counts.failed.add(items)
+            return .Unsent("\(url): \(error)")
         }
     }
 
@@ -559,16 +643,70 @@ extension OtlpExporter {
 // and how many items it holds; a gRPC call of a signal's service with the
 // request's bytes; or a flush, told once what came before has been sent.
 union OtlpDelivery: Sendable {
-    Send(url: String, body: U8[], items: Int)
-    Call(signal: Int, body: U8[], items: Int)
+    Send(url: String, body: U8[], items: Int, answer: Oneshot<OtlpAnswer>?)
+    Call(signal: Int, body: U8[], items: Int, answer: Oneshot<OtlpAnswer>?)
     Flush(Oneshot<Bool>)
 
     // Not sent: its items failed, a flush told so.
     fn giveUp(_ counts: OtlpCounts) {
         match self {
-            case .Send(_, _, let items) => counts.failed.add(items)
-            case .Call(_, _, let items) => counts.failed.add(items)
-            case .Flush(let done)       => done.close()
+            case .Send(_, _, let items, let answer) => {
+                counts.failed.add(items)
+                answer?.send(.Unsent(OtlpExporter.isShutDown))
+            }
+            case .Call(_, _, let items, let answer) => {
+                counts.failed.add(items)
+                answer?.send(.Unsent(OtlpExporter.isShutDown))
+            }
+            case .Flush(let done) => done.close()
+        }
+    }
+}
+
+// What came of a request: so many of its items refused for good, and the
+// rest taken; or none of them taken, which may be later.
+union OtlpAnswer: Sendable {
+    Refused(Int, String)
+    Unsent(String)
+
+    // The collector's count of those rejected is at most all of them.
+    static fn answered(_ items: Int, rejected: Int) -> OtlpAnswer =>
+        .Refused(rejected < 0 ? 0 : (rejected > items ? items : rejected), "the collector rejected them")
+}
+
+/// What came of the log records `OtlpExporter.send` was given. Those neither
+/// refused nor unsent the collector took.
+@derive(Equatable, Debug)
+public struct OtlpSendResult: Sendable {
+    /// How many the collector will never take: it said so, or that what it
+    /// was sent is wrong (400, 413, 422; gRPC's `invalidArgument`).
+    public var refused: Int = 0
+
+    /// The places of those it did not take, but may when given them again:
+    /// it could not be reached, was busy or did not answer in time, did not
+    /// know the sender, or the exporter was shut down.
+    public var unsent: Int[] = []
+
+    /// Why, of the first that were not taken; none where all were.
+    public var reason: String? = none
+
+    init() { }
+
+    mutating fn add(_ answer: OtlpAnswer, _ first: Int, _ count: Int) {
+        match answer {
+            case .Refused(let items, let why) => {
+                refused += items
+                if items > 0 {
+                    reason = reason ?? why
+                }
+            }
+            case .Unsent(let why) => {
+                for i in first..<(first + count) {
+                    unsent.append(i)
+                }
+
+                reason = reason ?? why
+            }
         }
     }
 }
@@ -609,13 +747,12 @@ final class OtlpGrpcCalls: Sendable {
 
     // The signal's service called with the request, again while the policy
     // says to and the timeout, which is all the calls', leaves time for it,
-    // and what came of it counted. The request's bytes are Otlp's,
+    // and what came of it. The request's bytes are Otlp's,
     // carried as the generated message's fields (unknownFields, which are
     // written as they are), not read and written again.
-    fn deliver(_ signal: Int, _ body: U8[], _ items: Int, _ counts: OtlpCounts) async {
+    fn deliver(_ signal: Int, _ body: U8[], _ items: Int) async -> OtlpAnswer {
         if channels.count != 3 {
-            counts.failed.add(items)
-            return
+            return .Unsent("an endpoint is no address")
         }
 
         let start = elapsed()
@@ -623,34 +760,27 @@ final class OtlpGrpcCalls: Sendable {
         var attempt = 1
         while true {
             do {
-                counts.answered(items, rejected: try await call(signal, body, within: left))
-                return
+                return .answered(items, rejected: try await call(signal, body, within: left))
             } catch {
                 match retry(attempt, error) {
                     case .RetryAfter(let delay) => {
                         // One past the end is not waited for: it has failed.
                         left = timeout - (elapsed() - start)
                         if delay >= left {
-                            counts.failed.add(items)
-                            return
+                            return .Unsent("\(error)")
                         }
 
-                        do {
-                            try await sleep(delay)
-                        } catch {
-                            counts.failed.add(items)
-                            return
+                        if (try? await sleep(delay)) == none {
+                            return .Unsent("\(error)")
                         }
 
                         left = timeout - (elapsed() - start)
                         if left <= .zero {
-                            counts.failed.add(items)
-                            return
+                            return .Unsent("\(error)")
                         }
                     }
                     default => {
-                        counts.failed.add(items)
-                        return
+                        return error.code == .invalidArgument ? .Refused(items, "\(error)") : .Unsent("\(error)")
                     }
                 }
             }
@@ -690,11 +820,14 @@ final class OtlpCounts: Sendable {
     let dropped: Atomic<Int> = Atomic(0)
     let failed: Atomic<Int> = Atomic(0)
 
-    // A request of so many items answered: the collector's count of those
-    // rejected is at most all of them.
-    fn answered(_ items: Int, rejected: Int) {
-        let refused = rejected < 0 ? 0 : (rejected > items ? items : rejected)
-        failed.add(refused)
-        exported.add(items - refused)
+    // What came of a request of so many items.
+    fn add(_ answer: OtlpAnswer, _ items: Int) {
+        match answer {
+            case .Refused(let refused, _) => {
+                failed.add(refused)
+                exported.add(items - refused)
+            }
+            case .Unsent(_) => failed.add(items)
+        }
     }
 }

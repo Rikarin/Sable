@@ -388,9 +388,9 @@ extension SilGen {
                 return .Dictionary
             }
 
-            // Its values are an array with holes, which nothing but the pool
-            // may read.
-            if loweredType is StructType && core.isSlabPool(named) {
+            // Its values are an array with holes, which nothing but the type
+            // may read (#2586).
+            if core.hasHoles(named) {
                 return .Opaque
             }
 
@@ -489,7 +489,7 @@ extension SilGen {
     fn storedParts(_ named: NamedTypeSymbol) -> (fieldSymbol: FieldSymbol, type: TypeSymbol)[] {
         var parts: (fieldSymbol: FieldSymbol, type: TypeSymbol)[] = []
         let members = TypeSubstitution.forType(named)
-        if named.typeKind == .Class || named.typeKind == .Actor, let superclass = SilGen.superclassOf(named.originalDefinition),
+        if named.typeKind == .Class, let superclass = SilGen.superclassOf(named.originalDefinition),
             let superType = members.apply(superclass) as? NamedTypeSymbol {
             parts.append(contentsOf: storedParts(superType))
         }
@@ -999,6 +999,10 @@ extension SilGen {
         // The value as it is laid out, which a field of a generic class not
         // specialised need not be as its type alone would be.
         if shapeOf(type, loweredType) == .Opaque {
+            if let itself = selfDescriber(type, loweredType) {
+                return s.emit(ApplyInst(s.emit(FunctionRefInst(itself, FunctionType([loweredType], .string))), .string, [value]))
+            }
+
             return s.text("<\(type.toPlainString())>")
         }
 
@@ -1188,6 +1192,36 @@ extension SilGen {
         })
 
         _ = s.emit(DeallocStackInst(shown))
+    }
+
+    /// The function that writes a value whose places only its own type can
+    /// tell apart (CoreTypes.hasHoles), as its 'debugDescription()' says:
+    /// none of any other, of one with none, or of one not laid out as its
+    /// type alone would be.
+    fn selfDescriber(_ type: TypeSymbol, _ loweredType: SilType) -> String? {
+        guard core.hasHoles(type), let debug = core.unit.type(named: "Debug"), let describe = FunctionLowering.firstFunction(debug, "debugDescription"),
+            Conversions.satisfies(type, debug), lower(type) == loweredType else {
+            return none
+        }
+
+        if let known = knownReflector("itself", type, none) {
+            return known
+        }
+
+        let at = compilation.syntaxTrees[0].root
+        let symbol = FunctionSymbol.synthesizedClosure(core.unit, "value", type, .None, core.string)
+        guard let signature = signatureOf(symbol, at, .empty) else {
+            return none
+        }
+
+        let name = reflectorName("itself", type, none)
+        let function = SilFunction(name, signature)
+        rememberReflector("itself", type, none, name)
+        let said = BoundCall(at, BoundParameterAccess(at, symbol.parameters[0]), describe, [], type: core.string)
+        FunctionLowering(self, symbol, function, SourceLines(""), .empty).lower(BoundBlock(at, [], [BoundReturn(at, said)]))
+        function.removeUnreachableBlocks()
+        _ = silModule.add(function)
+        return name
     }
 
     /// A part read, written out, and let go.

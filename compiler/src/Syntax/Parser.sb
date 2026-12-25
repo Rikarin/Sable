@@ -192,6 +192,12 @@ public final class Parser {
     /// as a name: a word first on its line is one nowhere else.
     var nameAt: Int = -1
 
+    /// How many of the diagnostics are warnings, which take no error's place.
+    var warned: Int = 0
+
+    /// Where the expression that is a statement of its own starts, last.
+    var statementAt: Int = -1
+
     /// The old members an incremental parse may drop in.
     let reuse: IncrementalReuse?
 
@@ -725,8 +731,24 @@ public final class Parser {
     fn parseBinary(_ level: BinaryLevel) -> GreenNode {
         let around = chained
         chained = 0
+        let start = index
         var left = parseOperand(level)
         while Parser.levelOf(currentKind) == level && !atStatementStart {
+            if level == .Additive && isPostfixStep() {
+                let sign = current.text
+                let span = TextSpan(start: currentSpan.start, length: 2)
+                let from = tokenPosition - left.width + left.leadingWidth
+                skipCurrentToken()
+                skipCurrentToken()
+                reportStep(sign, span, left, isStatement: start == statementAt, from: from, to: span.end)
+                // A sign ends no line, so the next was read as going on.
+                if hasNewLineBeforeCurrent {
+                    break
+                }
+
+                continue
+            }
+
             let before = chained
             if before >= Parser.maxChain {
                 skipLongChain()
@@ -823,12 +845,64 @@ public final class Parser {
             return parsePostfix(IdentifierNameSyntax.make(identifier: eatToken()))
         }
 
+        // '++i' is no '+(+i)' that anyone means.
+        if isPrefixStep() {
+            let isStatement = index == statementAt
+            let span = TextSpan(start: currentSpan.start, length: 2)
+            let first = eatToken()
+            let second = eatToken()
+            let operand = parseUnary()
+            reportStep(first.text, span, operand, isStatement: isStatement, from: span.start, to: tokenPosition - operand.trailingWidth)
+            return PrefixUnaryExpressionSyntax.make(operatorToken: first, operand: PrefixUnaryExpressionSyntax.make(operatorToken: second, operand: operand))
+        }
+
         if Parser.isPrefixOperator(currentKind) {
             let op = eatToken()
             return PrefixUnaryExpressionSyntax.make(operatorToken: op, operand: parseUnary())
         }
 
         return parsePostfix(parsePrimary())
+    }
+
+    /// At C's '++' or '--': two '+' or two '-' written against each other.
+    fn isStep() -> Bool {
+        return (at(.PlusToken) || at(.MinusToken)) && peekKind(1) == currentKind && current.trailingTriviaWidth == 0 && peek(1).leadingTriviaWidth == 0
+    }
+
+    /// At one before what it would step: not of a number, '--1', nor of a
+    /// longer run of the sign, which are the signs they were written as.
+    fn isPrefixStep() -> Bool {
+        if !isStep() || (index > 0 && !hasSpaceBeforeCurrent && tokenAt(index - 1).syntaxKind == currentKind) {
+            return false
+        }
+
+        let next = peekKind(2)
+        return next != currentKind && next != .IntegerLiteralToken && next != .FloatLiteralToken
+    }
+
+    /// At one after a value, 'i++': with nothing after it that it could be
+    /// the sign of.
+    fn isPostfixStep() -> Bool {
+        if !isStep() || hasSpaceBeforeCurrent {
+            return false
+        }
+
+        let next = peek(2)
+        return !Parser.canStartExpression(next.syntaxKind) || GreenNode.hasNewLine(peek(1).trailingTrivia) || GreenNode.hasNewLine(next.leadingTrivia)
+    }
+
+    /// Says what '++i' or 'i++' is written as; where it is a statement of its
+    /// own, 'from' and 'to' its ends with what is before it, the fix writes that.
+    fn reportStep(_ sign: String, _ at: TextSpan, _ operand: GreenNode, isStatement: Bool, from: Int, to: Int) {
+        let text = Parser.textOf(operand)
+        let canChange = !operand.isKind(.LiteralExpression) && !text.isEmpty
+        let meant = canChange && !text.contains("\n") ? "\(text) \(sign)= 1" : "i \(sign)= 1"
+        var diagnostic = SableDiagnostic.error(.ERR_NoIncrementOperator, at, "Sable has no '\(sign)\(sign)': write '\(meant)', a statement of its own")
+        if isStatement && canChange && (atStatementStart || hasNewLineBeforeCurrent || self.at(.SemicolonToken) || self.at(.CloseBraceToken) || self.at(.EndOfFile)) {
+            diagnostic.fixes = [DiagnosticFix("Write '\(meant)'", [TextChange(TextSpan(from: from, to: to), "\(text) \(sign)= 1")])]
+        }
+
+        diagnostics.add(diagnostic)
     }
 
     /// At a 'move' written against a '(' (#511).
@@ -1090,6 +1164,20 @@ public final class Parser {
         }
 
         return expression
+    }
+
+    /// The name a declaration or a binding gives, warned of where it may
+    /// become a keyword: a use after a '.' or as a label stays one then.
+    fn eatDeclaredName() -> GreenNode {
+        if at(.IdentifierToken) && SyntaxFacts.isFutureReserved(current.text) {
+            if !diagnostics.isSuppressed {
+                warned += 1
+            }
+
+            diagnostics.add(.warning(.WRN_ReservedForFutureUse, currentSpan, "'\(current.text)' is reserved for future use and may become a keyword"))
+        }
+
+        return eatIdentifier()
     }
 
     fn eatIdentifier() -> GreenNode {

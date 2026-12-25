@@ -72,3 +72,677 @@ fn main() {
     let last = Noisy("last")
     print("end of main")
 }
+//=== a-field-read-before-a-drop-outlives-a-deinit-the-type-only-inherits-or-is-generic-in
+// What dropping an object may do is asked of the classes above its own too
+// (#2331), and of a class only a 'Type' says the type of (#2332).
+module Main
+
+final class Holder {
+    var name: String
+
+    init(_ name: String) {
+        self.name = name
+    }
+}
+
+class Loud {
+    let h: Holder
+
+    init(_ h: Holder) {
+        self.h = h
+    }
+
+    deinit {
+        h.name = "another name, set by the deinit"
+    }
+}
+
+class Louder: Loud { }
+
+final class Loudest: Louder {
+    var n: Int = 0
+}
+
+final class Typed<T> {
+    let h: Holder
+
+    init(_ h: Holder) {
+        self.h = h
+    }
+
+    deinit {
+        h.name = "another name, set by the deinit"
+    }
+}
+
+@inline(never)
+fn drop(_ p: consuming Loudest) { }
+
+@inline(never)
+fn consumed(_ h: Holder) -> String {
+    let last = Loudest(h)
+    let name = h.name
+    drop(last)
+    return "[\(name)]"
+}
+
+@inline(never)
+fn unset(_ h: Holder) -> String {
+    var last: Loudest? = Loudest(h)
+    let name = h.name
+    last = none
+    return "[\(name)] \(last == none)"
+}
+
+@inline(never)
+fn typed<T>(_ t: T.Type, _ h: Holder) -> String {
+    var last: Typed<T>? = Typed<T>(h)
+    let name = h.name
+    last = none
+    return "[\(name)] \(last == none)"
+}
+
+fn main() {
+    let t: Type = Int.self
+    print(consumed(Holder("the first name \([1, 2, 3])")))
+    print(unset(Holder("the second name \([1, 2, 3])")))
+    print(typed(t, Holder("the third name \([1, 2, 3])")))
+    print(typed(Int.self, Holder("the fourth name \([1, 2, 3])")))
+}
+//=== a-field-read-before-a-drop-outlives-a-deinit-optimised
+//@ source: a-field-read-before-a-drop-outlives-a-deinit-the-type-only-inherits-or-is-generic-in
+//@ run: run -O2
+//=== a-field-read-before-a-drop-outlives-a-deinit-unoptimised
+//@ source: a-field-read-before-a-drop-outlives-a-deinit-the-type-only-inherits-or-is-generic-in
+//@ run: run -O0
+//=== a-value-goes-where-its-scope-ends-at-every-level
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #3068: docs/02 §2.2. What a deinit prints comes at the same place
+// whatever the optimiser does with the copies.
+class Guard { let n: String
+ init(_ n: String) { self.n = n }
+ deinit { print("  end \(n)") } }
+struct S { let g: Guard }
+struct S2 { let g: Guard
+  let h: Guard }
+union U { a(Guard)
+ b(Int) }
+class Keep { var g: Guard? = none }
+var log: Int = 0
+fn use(_ g: Guard) { print("  use \(g.n)") }
+fn eat(_ g: consuming Guard) { print("  eat \(g.n)") }
+fn opt(_ g_: Guard?) { if let g = g_ { print("  hold \(g.n)") }
+ print("  work") }
+fn sum(_ s: Guard | Int) { if let g = s as? Guard { print("  hold \(g.n)") }
+ print("  work") }
+fn uni(_ s: U) { match s { case .a(let g) => print("  hold \(g.n)")
+ case .b(let i) => print(i) }
+ print("  work") }
+fn str(_ s: S) { do { let y = s.g
+ print("  hold \(y.n)") }
+ print("  work") }
+fn str2(_ s: S2) { do { let y = s.g
+ print("  hold \(y.n)") }
+ print("  work") }
+fn tup(_ s: (Guard, Int)) { do { let (y, _) = s
+ print("  hold \(y.n)") }
+ print("  work") }
+fn arr(_ s: Guard[]) { for y in s { print("  hold \(y.n)") }
+ print("  work") }
+fn arr0(_ s: Guard[]) { do { let y = s[0]
+ print("  hold \(y.n)") }
+ print("  work") }
+fn any_(_ s: AnyObject) { if let g = s as? Guard { print("  hold \(g.n)") }
+ print("  work") }
+fn con(_ g: consuming Guard) { do { let y = g
+ print("  hold \(y.n)") }
+ print("  work") }
+fn con2(_ g: consuming Guard) { print("  hold \(g.n)")
+ print("  work") }
+fn conOpt(_ g_: consuming Guard?) { if let g = g_ { print("  hold \(g.n)") }
+ print("  work") }
+fn keep(_ g: consuming Guard, _ k: Keep) { k.g = g
+ k.g = none
+ print("  work") }
+fn local() { let a = Guard("l1")
+ let b = Guard("l2")
+ do { let c = a
+  print("  hold \(c.n)") }
+ print("  work \(b.n)")
+ print("  more") }
+fn localOpt() { let a: Guard? = Guard("lo")
+ if let c = a { print("  hold \(c.n)") }
+ print("  work") }
+fn localEat() { let a = Guard("le")
+ eat(a)
+ print("  work") }
+fn localUnused() { let a = Guard("lu")
+ print("  work") }
+fn varSet() { var a = Guard("v1")
+ use(a)
+ a = Guard("v2")
+ print("  set")
+ use(a)
+ print("  work") }
+fn make(_ n: String) -> Guard => Guard(n)
+fn dual(_ a: Guard, _ b: Guard) { print("  dual \(a.n) \(b.n)") }
+fn retLocal() -> Guard { let a = Guard("r1")
+ let b = Guard("r2")
+ print("  \(b.n)")
+ return a }
+fn closure() { let a = Guard("cl")
+ let f = { print("  in \(a.n)") }
+ f()
+ print("  work") }
+fn loop() { for i in 0..<2 { let a = Guard("loop\(i)")
+  if i == 0 { continue }
+  print("  body \(a.n)") }
+ print("  work") }
+fn wrap() { let a = Guard("w")
+ do { let o: Guard? = a
+  if let x = o { print("  \(x.n)") } }
+ print("  work") }
+fn ternary(_ c: Bool) { let a = Guard("ta")
+ let b = Guard("tb")
+ do { let o = c ? a : b
+  print("  \(o.n)") }
+ print("  work") }
+print("opt"); opt(Guard("a"))
+print("sum"); sum(Guard("a"))
+print("uni"); uni(.a(Guard("a")))
+print("str"); str(S(g: Guard("a")))
+print("str2"); str2(S2(g: Guard("a"), h: Guard("b")))
+print("tup"); tup((Guard("a"), 1))
+print("arr"); arr([Guard("a"), Guard("b")])
+print("arr0"); arr0([Guard("a"), Guard("b")])
+print("any"); any_(Guard("a"))
+print("con"); con(Guard("a"))
+print("con2"); con2(Guard("a"))
+print("conOpt"); conOpt(Guard("a"))
+print("keep"); keep(Guard("a"), Keep())
+print("local"); local()
+print("localOpt"); localOpt()
+print("localEat"); localEat()
+print("localUnused"); localUnused()
+print("varSet"); varSet()
+print("retLocal"); _ = retLocal()
+print("closure"); closure()
+print("loop"); loop()
+print("wrap"); wrap()
+print("ternary"); ternary(true)
+print("temp"); print("  \(Guard("t").n)"); print("  after")
+print("temp2"); let n = Guard("t").n + make("u").n; print("  after \(n)")
+print("dual"); dual(Guard("d1"), make("d2")); print("  after")
+print("dualret"); let c = [Guard("x").n, make("y").n].count; print("  after \(c)")
+print("discard"); _ = Guard("z"); print("  after")
+print("cond"); if Guard("i").n == "i" { print("  then") }
+print("done")
+//=== a-value-goes-where-its-scope-ends-at-every-level-optimised
+//@ source: a-value-goes-where-its-scope-ends-at-every-level
+//@ run: run -O2
+//=== a-value-goes-where-its-scope-ends-at-every-level-made-small
+//@ source: a-value-goes-where-its-scope-ends-at-every-level
+//@ run: run -Os
+//=== what-a-parameter-holds-stays-until-the-call-returns
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #3068: also where it is given on, or its call inlined.
+class Guard { let n: String
+ init(_ n: String) { self.n = n }
+ deinit { print("  end \(n)") } }
+class Keep { var g: Guard? = none
+ var h: Guard
+ var all: Guard[] = []
+ var u: Guard | Int = 0
+ init() { h = Guard("h") } }
+struct S { let g: Guard
+ let i: Int }
+struct T2 { let s: S
+ let o: Guard? }
+@inline(never)
+fn make(_ n: String) -> Guard => Guard(n)
+@inline(never)
+fn mkO(_ n: String) -> Guard? => Guard(n)
+@inline(never)
+fn mkS(_ n: String) -> S => S(g: Guard(n), i: 1)
+@inline(never)
+fn useN(_ g: Guard) { print("  use \(g.n)") }
+@inline(never)
+fn eatN(_ g: consuming Guard) { print("  eat \(g.n)") }
+fn p1(_ g: Guard, _ k: Keep) { k.g = g
+ k.g = none
+ print("  work") }
+fn p2(_ g: Guard, _ k: Keep) { k.all.append(g)
+ k.all.removeAll()
+ print("  work") }
+fn p3(_ g: Guard) { eatN(g)
+ print("  work") }
+fn p4(_ g: Guard?, _ k: Keep) { k.g = g
+ k.g = none
+ print("  work") }
+fn p5(_ g: Guard?) { if let x = g { eatN(x) }
+ print("  work") }
+fn p6(_ s: S, _ k: Keep) { k.g = s.g
+ k.g = none
+ print("  work") }
+fn p7(_ s: S) { eatN(s.g)
+ print("  work") }
+fn p8(_ g: Guard, _ k: Keep) { k.u = g
+ k.u = 3
+ print("  work") }
+fn p9(_ s: T2) { do { let a = s.s.g
+  useN(a) }
+ do { if let b = s.o { useN(b) } }
+ print("  work") }
+fn q1(_ s: T2) { let a = s.s
+ do { let b = a.g
+  useN(b) }
+ print("  work") }
+fn q2(_ g: Guard?) -> Int { guard let x = g else { return 0 }
+ useN(x)
+ print("  work")
+ return 1 }
+fn q3(_ g: Guard?) { while let x = g { useN(x)
+  break }
+ print("  work") }
+fn q4(_ g: Guard, _ f: (Guard) -> Void) { f(g)
+ print("  work") }
+fn q5(_ g: Guard) { do { let xs = [g]
+  for x in xs { useN(x) } }
+ print("  work") }
+fn q6(_ g: Guard) { do { let t = (g, 1)
+  useN(t.0) }
+ print("  work") }
+fn q7(_ g: Guard?) { do { let y = g ?? make("other")
+  useN(y) }
+ print("  work") }
+fn q8(_ g: Guard?) { do { let y = g!
+  useN(y) }
+ print("  work") }
+fn q9(_ g: Guard?) { print("  \(g?.n ?? "")")
+ print("  work") }
+fn r1(_ x: Guard | Int | String) { match x { case let g as Guard => useN(g)
+  case let i as Int => print(i)
+  case let s as String => print(s) }
+ print("  work") }
+fn gen<T>(_ x: T, _ f: (T) -> Void) { do { let y = x
+  f(y) }
+ print("  work") }
+fn genO<T>(_ x: T?, _ f: (T) -> Void) { if let y = x { f(y) }
+ print("  work") }
+struct M { let g: Guard?
+ fn go() { if let x = g { useN(x) }
+  print("  work") } }
+fn nest(_ g: Guard?) { inner(g)
+ print("  outer") }
+fn inner(_ g: Guard?) { if let x = g { useN(x) }
+ print("  inner") }
+fn thrower(_ g: Guard?, _ c: Bool) throws { if let x = g { useN(x) }
+ print("  work")
+ if c { throw Bad.x }
+ print("  never") }
+enum Bad: Error { x }
+print("p1"); p1(make("a"), Keep())
+print("p2"); p2(make("a"), Keep())
+print("p3"); p3(make("a"))
+print("p4"); p4(mkO("a"), Keep())
+print("p5"); p5(mkO("a"))
+print("p5b"); p5(make("a"))
+print("p6"); p6(mkS("a"), Keep())
+print("p7"); p7(mkS("a"))
+print("p8"); p8(make("a"), Keep())
+print("p9"); p9(T2(s: mkS("a"), o: make("b")))
+print("q1"); q1(T2(s: mkS("a"), o: make("b")))
+print("q2"); print(q2(make("a")))
+print("q3"); q3(make("a"))
+print("q4"); q4(make("a")) { eatN($0) }
+print("q4b"); q4(make("a")) { g in do { let h = g
+  useN(h) }
+  print("  in") }
+print("q5"); q5(make("a"))
+print("q6"); q6(make("a"))
+print("q7"); q7(make("a"))
+print("q7b"); q7(none)
+print("q8"); q8(make("a"))
+print("q9"); q9(make("a"))
+print("r1"); r1(make("a"))
+print("gen"); gen(make("a")) { useN($0) }
+print("genO"); genO(make("a")) { useN($0) }
+print("M"); M(g: make("a")).go()
+print("nest"); nest(make("a"))
+print("thr"); do { try thrower(make("a"), true) } catch { print("  caught") }
+print("done")
+//=== what-a-parameter-holds-stays-until-the-call-returns-optimised
+//@ source: what-a-parameter-holds-stays-until-the-call-returns
+//@ run: run -O2
+//=== what-a-parameter-holds-stays-until-the-call-returns-made-small
+//@ source: what-a-parameter-holds-stays-until-the-call-returns
+//@ run: run -Os
+//=== what-is-cast-stays-until-the-call-returns
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+class Guard { let n: String
+ init(_ n: String) { self.n = n }
+ deinit { print("  end \(n)") } }
+class Keep { var g: Guard? = none
+ var all: Guard[] = []
+ init() { } }
+struct S { let g: Guard }
+@inline(never)
+fn eatN(_ g: consuming Guard) { print("  eat \(g.n)") }
+@inline(never)
+fn useN(_ g: Guard) { print("  use \(g.n)") }
+@inline(never)
+fn id(_ g: Guard) -> Guard => g
+fn eat(_ g: consuming Guard) { print("  eat \(g.n)") }
+fn k1(_ k: Keep) { let a = Guard("k1")
+ k.g = a
+ k.g = none
+ print("  work") }
+fn k2(_ k: Keep) { let a = Guard("k2")
+ k.all.append(a)
+ k.all.removeAll()
+ print("  work") }
+fn e1() { let a = Guard("e1")
+ eatN(a)
+ print("  work") }
+fn e2() { let a = Guard("e2")
+ if a.n == "e2" { eat(a) }
+ print("  work") }
+fn s1() { let a = Guard("s1")
+ do { let s = S(g: a)
+  print("  \(s.g.n)") }
+ print("  work") }
+fn a1() { let a = Guard("a1")
+ do { let s = [a, a]
+  print("  \(s[0].n)") }
+ print("  work") }
+fn c1() { let a = Guard("c1")
+ do { let f = { print("  in \(a.n)") }
+  f() }
+ print("  work") }
+fn i1() { let a = id(Guard("i1"))
+ let b = id(a)
+ useN(b)
+ print("  work") }
+fn sh() { let a = Guard("sh")
+ let b = a
+ do { let c = b
+  useN(c) }
+ print("  work") }
+fn br(_ c: Bool, _ k: Keep) { let a = Guard("br")
+ if c { k.g = a } else { let d = a
+  useN(d) }
+ print("  mid")
+ k.g = none
+ print("  work") }
+fn lp() { let a = Guard("lp")
+ for i in 0..<2 { let b = a
+  print("  \(b.n) \(i)") }
+ print("  work") }
+fn vr() { var a: Guard? = Guard("vr")
+ if let b = a { useN(b) }
+ a = none
+ print("  work") }
+fn rt() -> Guard { let a = Guard("rt")
+ print("  before")
+ defer { print("  defer") }
+ return a }
+fn cp(_ g: consuming Guard) { useN(g)
+ print("  work") }
+fn ex(_ e: any Sayer) { if let g = e as? P1 { print("  \(g.say())") }
+ print("  work") }
+protocol Sayer { fn say() -> String }
+final class P1: Sayer { init() { }
+ fn say() -> String => "p1"
+ deinit { print("  end p1") } }
+fn cl(_ f: () -> Void) { do { let g = f
+  g() }
+ print("  work") }
+fn mk() -> () -> Void { let a = Guard("mk")
+ return { print("  in \(a.n)") } }
+fn thr(_ c: Bool) throws { let a = Guard("thr")
+ if c { throw Bad.x }
+ print(a.n) }
+enum Bad: Error { x }
+struct Res { let k: Keep
+ let g: Guard }
+fn part() { let r = Res(k: Keep(), g: Guard("part"))
+ let g = r.g
+ useN(g)
+ print("  work") }
+fn part2(_ r: Res) { let g = r.g
+ let k = r.k
+ do { let z = g
+  print("  \(z.n) \(k.all.count)") }
+ print("  work") }
+fn popped() { var xs = [Guard("p1"), Guard("p2")]
+ if let x = xs.popLast() { print("  \(x.n)") }
+ print("  work \(xs.count)") }
+fn mapd() { let xs = [1, 2].map { Guard("m\($0)") }
+ for x in xs { print("  \(x.n)") }
+ print("  work") }
+print("k1"); k1(Keep())
+print("k2"); k2(Keep())
+print("e1"); e1()
+print("e2"); e2()
+print("s1"); s1()
+print("a1"); a1()
+print("c1"); c1()
+print("i1"); i1()
+print("sh"); sh()
+print("br"); br(true, Keep()); br(false, Keep())
+print("lp"); lp()
+print("vr"); vr()
+print("rt"); print("  got \(rt().n)")
+print("cp"); cp(Guard("cp"))
+print("ex"); ex(P1())
+print("cl"); cl(mk())
+print("thr"); do { try thr(true) } catch { print("  caught") }
+print("part"); part()
+print("part2"); part2(Res(k: Keep(), g: Guard("part2")))
+print("popped"); popped()
+print("mapd"); mapd()
+print("done")
+//=== what-is-cast-stays-until-the-call-returns-optimised
+//@ source: what-is-cast-stays-until-the-call-returns
+//@ run: run -O2
+//=== what-is-cast-stays-until-the-call-returns-made-small
+//@ source: what-is-cast-stays-until-the-call-returns
+//@ run: run -Os
+//=== a-deinit-as-the-program-ends-reads-a-global-made-after
+//@ run: run -O0
+//@ stderr: none
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #2953: docs/02 §2.2, the order globals are destroyed in.
+module Test
+
+@immutable
+final class Worker {
+    deinit {
+        print("worker ends")
+        print(name)
+    }
+}
+
+let worker: Worker = Worker()
+let name: String = "a name that is long enough for the heap".uppercased()
+
+@main
+fn main() {
+    print(name)
+    print("\(worker === worker)")
+}
+//=== a-deinit-as-the-program-ends-reads-a-global-made-after-optimised
+//@ source: a-deinit-as-the-program-ends-reads-a-global-made-after
+//@ run: run -O2
+//@ stderr: none
+//=== a-deinit-as-the-program-ends-writes-to-a-log-made-after
+//@ run: run -O0
+//@ stderr: none
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+import Sable.Concurrency
+
+// #2953: a log declared after what logs to it as it goes.
+@immutable
+final class Worker {
+    let id: Int
+    init(_ id: Int) { self.id = id }
+    deinit {
+        log.withLock { $0.append("worker \(id) ended") }
+        print("\(name) \(id) \(log.withLock { $0.count }) \(Names.short)")
+    }
+}
+
+let worker: Worker = Worker(1)
+let workers: Worker[] = [Worker(2), Worker(3)]
+let perhaps: Worker? = Worker(4)
+let name: String = "a name that is long enough for the heap".uppercased()
+let log: Mutex<String[]> = Mutex([])
+
+enum Names {
+    static let short: String = "short".uppercased()
+    static let made: Worker = Worker(5)
+}
+
+@main
+fn main() {
+    print(name)
+    print("\(worker === worker) \(Names.made.id)")
+}
+//=== a-deinit-as-the-program-ends-writes-to-a-log-made-after-optimised
+//@ source: a-deinit-as-the-program-ends-writes-to-a-log-made-after
+//@ run: run -O2
+//@ stderr: none
+//=== globals-whose-deinits-read-each-other-stay
+//@ run: run -O0
+//@ stderr: none
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+// Each reads the other: there is no order, and neither goes.
+@immutable
+final class A {
+    let text: String = "a".uppercased()
+    deinit { print("never \(b.text)") }
+}
+
+@immutable
+final class B {
+    let text: String = "b".uppercased()
+    deinit { print("never \(a.text)") }
+}
+
+// Reads itself.
+@immutable
+final class Own {
+    let text: String = "own".uppercased()
+    deinit { print("never \(own.text)") }
+}
+
+// Reads one that stays, and goes.
+@immutable
+final class Last {
+    deinit { print("last \(a.text) \(c.text)") }
+}
+
+// Read by one that goes before it.
+@immutable
+final class Quiet {
+    let text: String = "quiet".uppercased()
+    deinit { print("quiet") }
+}
+
+let a: A = A()
+let b: B = B()
+let own: Own = Own()
+let last: Last = Last()
+let c: Quiet = Quiet()
+
+@main
+fn main() {
+    print("\(a.text) \(b.text) \(own.text)")
+}
+//=== globals-whose-deinits-read-each-other-stay-optimised
+//@ source: globals-whose-deinits-read-each-other-stay
+//@ run: run -O2
+//@ stderr: none
+//=== a-deinit-as-the-program-ends-reads-the-librarys-globals
+//@ run: run -O0
+//@ stderr: none
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+import Sable.Diagnostics
+
+@immutable
+final class Inner: SpanListener {
+    fn ended(_ span: SpanRecord) { }
+}
+
+@immutable
+final class Outer: SpanListener {
+    let inner: ListenerRegistration = Tracing.addListener(Inner())
+    deinit {
+        inner.cancel()
+        print("outer")
+    }
+    fn ended(_ span: SpanRecord) { }
+}
+
+fn use() {
+    let listening = Tracing.addListener(Outer())
+    listening.cancel()
+}
+
+@main
+fn main() {
+    use()
+    print("used")
+}
+//=== a-deinit-as-the-program-ends-reads-the-librarys-globals-optimised
+//@ source: a-deinit-as-the-program-ends-reads-the-librarys-globals
+//@ run: run -O2
+//@ stderr: none
+//=== a-closure-a-deinit-calls-as-the-program-ends-reads-a-global
+//@ run: run -O0
+//@ stderr: none
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+// What runs is a closure's, which may read any global.
+@immutable
+final class Cleanup {
+    let run: @Sendable () -> Void
+    init(_ run: @escaping @Sendable () -> Void) { self.run = run }
+    deinit { run() }
+}
+
+let cleanup: Cleanup = Cleanup { print("cleanup \(name)") }
+let name: String = "a name that is long enough for the heap".uppercased()
+
+@immutable
+final class Plain {
+    deinit { print("plain \(name)") }
+}
+let plain: Plain = Plain()
+
+@main
+fn main() {
+    print(name)
+}
+//=== a-closure-a-deinit-calls-as-the-program-ends-reads-a-global-optimised
+//@ source: a-closure-a-deinit-calls-as-the-program-ends-reads-a-global
+//@ run: run -O2
+//@ stderr: none

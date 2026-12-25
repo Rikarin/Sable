@@ -62,6 +62,64 @@ struct FePrimitive {
 struct FeFilter {
     var rect: RectF
     var primitives: FePrimitive[]
+
+    /// Of each primitive, the last whose input its result is: itself where
+    /// it is none's, and one past the last for the last, which is drawn.
+    fn lastUses() -> Int[] {
+        var last = (0..<primitives.count).toArray()
+        for (k, p) in primitives.enumerated() {
+            for i in p.inputs {
+                if i >= 0 {
+                    last[i] = k
+                }
+            }
+        }
+
+        last[last.count - 1] = primitives.count
+        return last
+    }
+
+    /// The most results held at one time, each let go after its last use.
+    fn imagesAtOnce() -> Int {
+        // How many are let go after each primitive.
+        var ended = Int[](repeating: 0, count: primitives.count + 1)
+        for k in lastUses() {
+            ended[k] += 1
+        }
+
+        var held = 0
+        var most = 0
+        for k in 0..<primitives.count {
+            held += 1
+            most = most.max(held)
+            held -= ended[k]
+        }
+
+        return most
+    }
+
+    /// How many times over the pixels of the layer, of `w` by `h`, are gone
+    /// through: once for the layer, for each primitive and for each input,
+    /// and for a primitive that reads many pixels to make one as many times
+    /// as take about as long.
+    fn passes(_ layer: Matrix3x2, _ w: Int, _ h: Int) -> Int {
+        let (sx, sy) = feScale(layer)
+        var passes = 1
+        for p in primitives {
+            passes += 1 + p.inputs.count
+            match p.name {
+                case "feConvolveMatrix" => { passes += p.matrix.count }
+                case "feTurbulence"     => { passes += 4 * p.ints[0] }
+                case "feMorphology" => {
+                    passes += feInt(p.numbers[0] * sx).clamped(to: 0...w) / 4
+                    passes += feInt(p.numbers[1] * sy).clamped(to: 0...h) / 4
+                }
+                case _ => { }
+            }
+        }
+
+        return passes
+    }
 }
 
 /// An item of a `filter` list: `url` and the id, or a filter function and
@@ -401,6 +459,10 @@ extension SvgRender {
     /// drawn, 2 where it is not to be drawn (a filter that is not there or
     /// not valid, a region of no area).
     mutating fn filtered<S: DrawingSink>(_ sink: inout S, _ index: Int, _ style: SvgStyle, _ value: String, _ bbox: RectF?) -> Int {
+        if filterPixels > options.maxFilterPixels {
+            return 2
+        }
+
         guard let filters = filterList(index, value, style, bbox) else { return 2 }
         if filters.isEmpty {
             return 0
@@ -413,6 +475,12 @@ extension SvgRender {
         var zone = filters[0].rect
         for f in filters {
             zone = zone.union(f.rect)
+        }
+
+        // How many images one of the filters needs at a time, at most.
+        var live = 1
+        for f in filters {
+            live = f.imagesAtOnce().max(live)
         }
 
         // The layer's space: the sink's, its rotation and skew taken out.
@@ -435,21 +503,45 @@ extension SvgRender {
         var limit = unrest.transform(RectF(x: bounds.x - 2 * bounds.width, y: bounds.y - 2 * bounds.height, width: 5 * bounds.width, height: 5 * bounds.height))
         let fw = lb.width.minimum(limit.width)
         let fh = lb.height.minimum(limit.height)
-        if fw > maxW || fh > maxH {
-            let k = (maxW / fw).minimum(maxH / fh)
-            rs *= k
-            device = ctm * Matrix3x2(scale: Vector2(rs, rs))
-            layer = device * unrest
-            lb = layer.transform(zone)
-            limit = RectF(x: limit.x * k, y: limit.y * k, width: limit.width * k, height: limit.height * k)
+        var k = fw > maxW || fh > maxH ? (maxW / fw).minimum(maxH / fh) : 1
+        var ibox = Rect.zero
+        var tries = 0
+        while true {
+            if k != 1 {
+                rs *= k
+                device = ctm * Matrix3x2(scale: Vector2(rs, rs))
+                layer = device * unrest
+                lb = layer.transform(zone)
+                limit = RectF(x: limit.x * k, y: limit.y * k, width: limit.width * k, height: limit.height * k)
+            }
+
+            let maxBox = Rect(x: feInt(limit.x.floor()), y: feInt(limit.y.floor()), width: feInt(limit.width.ceiling().maximum(1)), height: feInt(limit.height.ceiling().maximum(1)))
+            let own = Rect(x: feInt(lb.x.floor()), y: feInt(lb.y.floor()), width: feInt(lb.width.ceiling().maximum(1)), height: feInt(lb.height.ceiling().maximum(1)))
+            guard let fit = feFit(own, maxBox) else { return 2 }
+            ibox = fit
+            // The images it needs at one time: smaller ones where there are
+            // many.
+            let bytes = fit.width * fit.height * 4
+            if live == 1 || tries == 4 || bytes / 2 * live <= options.imageLimits.maximumBytes {
+                break
+            }
+
+            k = (F32(options.imageLimits.maximumBytes) / (F32(bytes / 2) * F32(live))).squareRoot() * 0.98
+            tries += 1
         }
 
-        let maxBox = Rect(x: feInt(limit.x.floor()), y: feInt(limit.y.floor()), width: feInt(limit.width.ceiling().maximum(1)), height: feInt(limit.height.ceiling().maximum(1)))
-        let own = Rect(x: feInt(lb.x.floor()), y: feInt(lb.y.floor()), width: feInt(lb.width.ceiling().maximum(1)), height: feInt(lb.height.ceiling().maximum(1)))
-        guard let ibox = feFit(own, maxBox) else { return 2 }
         let w = ibox.width
         let h = ibox.height
-        if w * h * 4 > options.imageLimits.maximumBytes || F32(w) > maxW + 1 || F32(h) > maxH + 1 {
+        let area = w * h * 4
+        if area > options.imageLimits.maximumBytes || live > 1 && area / 2 * live > options.imageLimits.maximumBytes || F32(w) > maxW + 1 || F32(h) > maxH + 1 {
+            return 2
+        }
+
+        for f in filters {
+            filterPixels += w * h * f.passes(layer, w, h)
+        }
+
+        if filterPixels > options.maxFilterPixels {
             return 2
         }
 
@@ -1032,7 +1124,9 @@ extension SvgRender {
                 }
 
                 p.numbers = [fx, fy]
-                p.ints = [feInt(octaves.rounded()), feInt(feNumber(prop(index, "seed")) ?? 0)]
+                // An octave after 24 is a 2^24th of the first: nothing in
+                // 8 bits.
+                p.ints = [feInt(octaves.rounded()).min(24), feInt(feNumber(prop(index, "seed")) ?? 0)]
                 p.flag = (prop(index, "stitchTiles") ?? "").trimmed() == "stitch"
                 p.op = (prop(index, "type") ?? "").trimmed() == "fractalNoise" ? "fractalNoise" : "turbulence"
             }
@@ -1181,7 +1275,8 @@ extension SvgRender {
         let local = ts * Matrix3x2(translation: Vector2(F32(-zone.x), F32(-zone.y)))
         let whole = Rect(x: 0, y: 0, width: zone.width, height: zone.height)
         var results: FeResult[] = []
-        for p in filter.primitives {
+        let lastUses = filter.lastUses()
+        for (k, p) in filter.primitives.enumerated() {
             var sub = feIntRect(local.transform(p.rect))
             if p.name == "feOffset" && p.inputs[0] >= 0 {
                 sub = results[p.inputs[0]].zone
@@ -1201,6 +1296,17 @@ extension SvgRender {
             }
 
             results.append(result)
+            // The images nothing after it uses are let go, its own too; a
+            // result's zone is kept.
+            if lastUses[k] == k {
+                results[k].image = feBlank(0, 0, Rgba8(r: 0, g: 0, b: 0, a: 0))
+            }
+
+            for i in p.inputs {
+                if i >= 0 && lastUses[i] == k {
+                    results[i].image = feBlank(0, 0, Rgba8(r: 0, g: 0, b: 0, a: 0))
+                }
+            }
         }
 
         let last = feInSpace(results[results.count - 1], false).image

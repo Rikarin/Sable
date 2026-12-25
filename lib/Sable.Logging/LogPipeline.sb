@@ -2,6 +2,7 @@ module Sable.Logging
 
 import Sable.Concurrency
 import Sable.Diagnostics
+import Sable.IO
 import Sable.Serialize
 import Sable.Time
 
@@ -36,8 +37,11 @@ public final class LoggerConfiguration {
     var enrichers: (any LogEnricher)[] = []
     var filters: LogFilter[] = []
     var destinations: LogDestinationSpec[] = []
-    var policy: DestructuringPolicy = DestructuringPolicy()
+    var policy: DestructuringPolicy? = none
     var sleep: any LogSleeper = ClockSleeper(MonotonicClock())
+
+    // The directories of the buffers settings gave its sinks, one each.
+    var bufferPaths: FilePath[] = []
 
     public init() { }
 
@@ -111,7 +115,7 @@ public final class LoggerConfiguration {
         return self
     }
 
-    /// How `{@Name}` destructures values.
+    /// How `{@Name}` destructures values, and which properties are masked.
     @discardable
     public fn destructure(_ policy: DestructuringPolicy) -> LoggerConfiguration {
         self.policy = policy
@@ -139,7 +143,9 @@ public final class LoggerConfiguration {
 
     /// A pipeline of its own below this one: it is given every event this
     /// one keeps, enriched, and has its own minimum level, filters,
-    /// enrichers and sinks (Serilog's `WriteTo.Logger`).
+    /// enrichers and sinks (Serilog's `WriteTo.Logger`). What this one masks
+    /// it masks too, besides what its own policy says; without one it has
+    /// this one's.
     @discardable
     public fn writeTo(subLogger configure: (LoggerConfiguration) -> LoggerConfiguration) -> LoggerConfiguration {
         let inner = LoggerConfiguration()
@@ -151,6 +157,18 @@ public final class LoggerConfiguration {
 
     /// The pipeline, whose sinks' tasks start now.
     public fn create() -> LogPipeline {
+        return create(under: none)
+    }
+
+    // The pipeline, below one of the policy.
+    fn create(under above: DestructuringPolicy?) -> LogPipeline {
+        var policy = self.policy ?? above ?? DestructuringPolicy()
+        for name in above?.masked ?? [] {
+            if !policy.masked.contains(name) {
+                policy.masked.append(name)
+            }
+        }
+
         var made: LogDestination[] = []
         for each in destinations {
             match each {
@@ -158,7 +176,7 @@ public final class LoggerConfiguration {
                     made.append(.Delivery(LogDelivery(sink, batching, level, durable, sleep)))
                 }
                 case .Sub(let inner) => {
-                    made.append(.Sub(inner.create().core))
+                    made.append(.Sub(inner.create(under: policy).core))
                 }
             }
         }
@@ -202,6 +220,9 @@ final class LogPipelineCore: Sendable {
     let destinations: LogDestination[]
     let policy: DestructuringPolicy
 
+    // Whether the policy changes anything in an event as it is dispatched.
+    let revises: Bool
+
     init(
         root: LevelSwitch, overrides: LevelOverride[], enrichers: (any LogEnricher)[], filters: LogFilter[], destinations: LogDestination[],
         policy: DestructuringPolicy
@@ -212,6 +233,7 @@ final class LogPipelineCore: Sendable {
         self.filters = filters
         self.destinations = destinations
         self.policy = policy
+        revises = !policy.masked.isEmpty || policy.limits
     }
 
     // The switch of the source's minimum level.
@@ -240,12 +262,24 @@ final class LogPipelineCore: Sendable {
         }
     }
 
-    // Enriched, filtered and given to the sinks: what is done once an
-    // event passes the minimum level.
+    // Enriched, masked, filtered and given to the sinks: what is done once an
+    // event passes the minimum level. The masks are the last to see the
+    // properties, which come to an event in many ways; what the enrichers
+    // added was made without the policy, and is brought within its limits.
     fn dispatch(_ event: LogEvent) {
         var enriched = event
         for i in 0..<enrichers.count {
             enrichers[i].enrich(&enriched)
+        }
+
+        if revises {
+            let own = event.properties.count
+            for i in 0..<enriched.properties.count {
+                let property = enriched.properties[i]
+                if let value = policy.revised(property.name, property.value, limiting: i >= own) {
+                    enriched.properties[i] = LogProperty(property.name, value)
+                }
+            }
         }
 
         for i in 0..<filters.count {

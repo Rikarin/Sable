@@ -114,6 +114,7 @@ typedef struct SableRegion {
     SableRegionMark *marks;
     int64_t mark_count, mark_capacity;
     bool checking;
+    int emptying; // how many of region_destroy_from are running
     SableRegionGuard *guards;
     int64_t guard_count, guard_capacity;
     // The newest of the arrays whose elements are in its memory (arrays.c's
@@ -187,12 +188,22 @@ static void region_check_guards(SableRegion *region, int64_t count) {
     region->guard_count = count;
 }
 
-static void sable_region_destroy(void *pointer) {
-    SableRegion *region = pointer;
-    for (int64_t i = region->cleanup_count - 1; i >= 0; i--) {
-        region->cleanups[i].destroy(region->cleanups[i].value);
+// Destroys what was allocated since cleanup 'count', last first. Each is
+// taken off the list before its destroy is called: a 'deinit' that runs may
+// allocate in the region too, which is destroyed next, and none runs twice.
+static void region_destroy_from(SableRegion *region, int64_t count) {
+    region->emptying++;
+    while (region->cleanup_count > count) {
+        SableCleanup last = region->cleanups[--region->cleanup_count];
+        last.destroy(last.value);
     }
 
+    region->emptying--;
+}
+
+static void sable_region_destroy(void *pointer) {
+    SableRegion *region = pointer;
+    region_destroy_from(region, 0);
     region_arrays_leave(region, -1);
     if (region->checking) {
         region_check_guards(region, 0);
@@ -280,11 +291,7 @@ void *sable_region_alloc(void *pointer, int64_t size, void (*destroy)(void *valu
 // Checking, the guards put since 'guards' are looked at first, and what is
 // given back is poisoned rather than zeroed.
 static void region_back_to(SableRegion *region, SableChunk *chunk, size_t used, int64_t count, int64_t guards, int64_t depth) {
-    for (int64_t i = region->cleanup_count - 1; i >= count; i--) {
-        region->cleanups[i].destroy(region->cleanups[i].value);
-    }
-
-    region->cleanup_count = count;
+    region_destroy_from(region, count);
     region_arrays_leave(region, depth);
     if (region->checking) {
         region_check_guards(region, guards);
@@ -306,6 +313,12 @@ static void region_back_to(SableRegion *region, SableChunk *chunk, size_t used, 
 // for what comes next — a frame's worth of churn in one store.
 void sable_region_reset(void *pointer) {
     SableRegion *region = pointer;
+    if (region->emptying > 0) {
+        sable_trap("a region is reset by a 'deinit' of what is in it, run as that is destroyed");
+    }
+
+    // First, as a 'deinit' may allocate, and begin a chunk.
+    region_destroy_from(region, 0);
     SableChunk *newest = region->chunk;
     region_back_to(region, newest, 0, 0, 0, -1);
     if (newest != NULL) {

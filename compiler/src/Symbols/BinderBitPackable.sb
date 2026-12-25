@@ -137,8 +137,61 @@ extension Binder {
             return BoundError(bits.node)
         }
 
+        // The members' calls have the stream and the baseline as well, which
+        // the program did not write: what is wrong is said of what it did.
+        if let wrong = Binder.bitsProblem(list, candidates, hidden: trailing.count) {
+            error(.ERR_NoMatchingOverload, bits.node.span, "'@bits' of '\(type.toDisplayString())' \(wrong)")
+            return BoundError(bits.node)
+        }
+
         let group = BoundFunctionGroup(bits.node, receiver, candidates)
         group.substitution = lookup.substitution
-        return bindCallToGroup(bits.node, group, arguments, labels, syntaxes, none)
+        let before = diagnosticBag.items.count
+        let result = bindCallToGroup(bits.node, group, arguments, labels, syntaxes, none)
+        for k in 0..<diagnosticBag.items.count where k >= before && diagnosticBag.items[k].code == .ERR_NoMatchingOverload {
+            let said = diagnosticBag.items[k]
+            let message = said.message.replacing("'\(name)' cannot be called", with: "'@bits' cannot be written").replacing("overload of '\(name)'", with: "precision of '@bits'")
+            diagnosticBag.items[k] = SableDiagnostic.error(said.code, said.span, message).anchoredAt(diagnosticBag.anchor)
+        }
+
+        return result
+    }
+
+    /// What is wrong with how many arguments a '@bits' has, or with their
+    /// labels, where no member that takes a precision has such ones; none
+    /// where one has. 'hidden' are the arguments the call adds.
+    static fn bitsProblem(_ list: ArgumentListSyntax, _ candidates: FunctionSymbol[], hidden: Int) -> String? {
+        let written = list.arguments.toArray()
+        var wrong: String? = none
+        for candidate in candidates {
+            let taken = candidate.parameters.prefix(candidate.parameters.count - hidden).toArray()
+            if taken.contains(where: { $0.isVariadic || $0.hasDefaultValue }) {
+                return none
+            }
+
+            if taken.count != written.count {
+                wrong = wrong ?? "takes \(Binder.plural(taken.count, "argument")), and this passes \(written.count)"
+                continue
+            }
+
+            var misnamed: String? = none
+            for i in 0..<taken.count {
+                let label = written[i].nameToken?.name
+                let wanted = taken[i].label ?? taken[i].name
+                if let given = label, given != wanted {
+                    misnamed = misnamed ?? "takes no label '\(given):' on argument \(i + 1): \(wanted == "_" ? "leave it out" : "it is '\(wanted):'")"
+                } else if label == none, let required = taken[i].label, required != "_" {
+                    misnamed = misnamed ?? "needs the label '\(required):' on argument \(i + 1)"
+                }
+            }
+
+            if misnamed == none {
+                return none
+            }
+
+            wrong = misnamed
+        }
+
+        return wrong
     }
 }

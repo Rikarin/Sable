@@ -15,12 +15,10 @@ import Sable.Concurrency
 import Sable.Math
 import Sable.Text
 
-/// Writes a SIL module as LLVM IR text (docs/04 §2.3).
+/// Writes a SIL module as LLVM IR (docs/04 §2.3).
 ///
-/// The plan's backend emits object files through LLVM's C API; text is
-/// where it starts, because it needs nothing but a 'clang' to turn into a
-/// binary and it is what '--emit=llvm-ir' shows anyway. Moving to LLVMSharp
-/// later changes how the module is built, not what is in it.
+/// The module is built through LLVM's C API, in process ('LlvmBuilder',
+/// 'LlvmModule'; docs/05 §5.8); '--emit llvm-ir' prints it.
 ///
 /// The mapping: 'Int' is 'i64', 'Bool' 'i1', 'F64' 'double', 'Char' 'i32';
 /// a string, an object and an array are each a 'ptr' to a counted object
@@ -483,7 +481,7 @@ extension LlvmEmitter {
         let numbers = LlvmBuilder(llvm)
         for (globalName, globalType) in silModule.globals {
             let exported = isExportedGlobal(globalName)
-            let linkage = silModule.unit != none ? exported ? .Once : kept(.HiddenOnce) : exported ? .Local : .Internal
+            let linkage = silModule.unit != none ? exported ? .Once : kept(.HiddenOnce) : exported ? .External : .Internal
             let apart = StaticObjects.definedApart(silModule, globalName)
             let name = globalStorageName(globalName)
             let type = LlvmEmitter.llvmType(globalType)
@@ -580,6 +578,25 @@ extension LlvmEmitter {
         return names
     }
 
+    /// Where 'check' is, what traps for a count already zero (an object
+    /// whose deinit has run), the count read as 'strong', then goes on.
+    static fn dead(_ body: LlvmBuilder, _ check: Bool, _ object: LlvmValue, _ strong: LlvmValue, _ operation: Int, _ stem: String) {
+        if !check {
+            return
+        }
+
+        let isDead = body.compare(.Equal, strong, body.integer(.i32, 0), as: .Given(stem == "" ? "dead" : stem + "Dead"))
+        let deinited = body.block(named: stem == "" ? "deinited" : stem + "Deinited")
+        let plain = body.block(named: stem == "" ? "plain" : stem + "Live")
+        body.branch(if: isDead, deinited, plain, facts: [.Weights(1, 1000)])
+        body.start(deinited)
+        body.call("sable_arc_dead", .void, [object, body.integer(.i32, operation)])
+        body.unreachable()
+        body.start(plain)
+    }
+
+    /// The counting functions, and what they use of the runtime's.
+    ///
     /// Retain and release, inline: the runtime's 'sable_retain' and
     /// 'sable_release', which only a link-time optimised build could
     /// otherwise inline — a call for every count, on Linux and Windows
@@ -599,25 +616,6 @@ extension LlvmEmitter {
     ///
     /// Type-based alias information (docs/04 §3.8) is made with them, which
     /// every module has as it is first used (LlvmNative.storageTag).
-
-    /// Where 'check' is, what traps for a count already zero (an object
-    /// whose deinit has run), the count read as 'strong', then goes on.
-    static fn dead(_ body: LlvmBuilder, _ check: Bool, _ object: LlvmValue, _ strong: LlvmValue, _ operation: Int, _ stem: String) {
-        if !check {
-            return
-        }
-
-        let isDead = body.compare(.Equal, strong, body.integer(.i32, 0), as: .Given(stem == "" ? "dead" : stem + "Dead"))
-        let deinited = body.block(named: stem == "" ? "deinited" : stem + "Deinited")
-        let plain = body.block(named: stem == "" ? "plain" : stem + "Live")
-        body.branch(if: isDead, deinited, plain, facts: [.Weights(1, 1000)])
-        body.start(deinited)
-        body.call("sable_arc_dead", .void, [object, body.integer(.i32, operation)])
-        body.unreachable()
-        body.start(plain)
-    }
-
-    /// The counting functions, and what they use of the runtime's.
     static fn buildCounting(_ llvm: LlvmModule, _ check: Bool) {
         let header = LlvmType.structure([.pointer, .i32, .i32])
         for name in ["sable_retains", "sable_releases"] {
@@ -904,6 +902,8 @@ extension LlvmEmitter {
         llvm.declare("sable_make_immortal", .void, [.pointer])
         llvm.declare("sable_global_once", .void, [.pointer, .pointer])
         llvm.declare("sable_global_at_exit", .void, [.pointer])
+        llvm.declare("sable_global_used_at_exit", .void, [.pointer, .pointer])
+        llvm.declare("sable_globals_end_used", .void, [])
         llvm.declare("sable_array_destroy", .void, [.pointer])
         llvm.declare("sable_unowned_retain", .void, [.pointer])
         llvm.declare("sable_unowned_release", .void, [.pointer])
@@ -1243,9 +1243,14 @@ extension LlvmEmitter {
         llvm.declare("sable_array_make_unique", .void, [.pointer, .pointer], attributes: LlvmAttributes(function: [.Cold], parameters: [[.NoCapture]]))
         llvm.declare("sable_array_refuse_copy", .void, [.pointer, .pointer], attributes: LlvmAttributes(function: [.Cold]))
         llvm.constant("sable_empty_array_count", RuntimeRecord.arrayHeader, linkage: .Internal).zero()
+        llvm.declare("sable_lent_kept", .void, [.pointer, .pointer, .pointer, .i64, .i32])
+        llvm.declare("sable_lent_back", .void, [.pointer])
         llvm.declare("sable_access_begin", .void, [.pointer, .pointer, .i64, .i32, .pointer])
         llvm.declare("sable_access_check", .void, [.pointer, .pointer, .i64, .i32, .pointer])
         llvm.declare("sable_access_end", .void, [.pointer, .pointer])
+        llvm.declare("sable_loan_begin", .void, [.pointer, .pointer, .i64, .i32, .pointer])
+        llvm.declare("sable_loans_check", .void, [.pointer, .i64, .pointer])
+        llvm.declare("sable_loan_end", .void, [.pointer, .pointer])
         llvm.declare("sable_inline_new_stack", .pointer, [.pointer, .pointer, .i64])
         llvm.declareConstant("sable_frame_block_metadata", .array(80, .i8))
         llvm.declare("sable_inline_unique", .pointer, [.pointer])

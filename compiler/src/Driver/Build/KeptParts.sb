@@ -43,8 +43,8 @@ import Sable.Text
 import Sable.Time
 
 /// A body of a unit's file as the last build lowered it (BodyPrint's key):
-/// the hash of its text as written and of what is written around it
-/// (BodySurroundings), the line and column it starts at and
+/// the hash of its text as written, of what it embeds and of what is
+/// written around it (BodySurroundings), the line and column it starts at and
 /// the line it ends at, and whether checking it said something.
 struct KeptBody {
     let key: String
@@ -67,12 +67,15 @@ struct KeptInstance {
 /// What a unit compiled in parts left for the next build to keep of it,
 /// 'cache/fronts/<unit>.kept', under the unit's name.
 final class KeptUnit {
-    static let header = "sable-kept 10"
+    static let header = "sable-kept 11"
 
     /// What the unit was compiled with: its key but for its own files and
     /// the declarations of other units it sees; and the hash of those.
     var around: String = ""
     var sees: String = ""
+
+    /// The '.front' written with it (FrontRecord.mark).
+    var front: String = ""
 
     /// The unit's key, where its '.abi', '.asks', '.roots' and '.relied'
     /// are.
@@ -226,6 +229,9 @@ final class KeptUnit {
             written.append("calls\t\(file)\t\(calls[file]!.joined(separator: " "))\n")
         }
 
+        // Last, so that one cut short names none.
+        written.append("front\t\(front)\n")
+
         return written.build()
     }
 
@@ -263,6 +269,8 @@ final class KeptUnit {
                 kept.sees = fields[1]
             } else if word == "key" && fields.count == 2 {
                 kept.key = fields[1]
+            } else if word == "front" && fields.count == 2 {
+                kept.front = fields[1]
             } else if word == "file" && fields.count == 4 {
                 kept.texts[fields[1]] = fields[2]
                 kept.imports[fields[1]] = fields[3]
@@ -667,11 +675,6 @@ struct KeptParts {
     /// The record of a unit, by its name.
     static fn path(_ fronts: String, _ unit: String) -> String => Path.join(fronts, IncrementalBuild.sanitise(unit) + ".kept")
 
-    /// The unit's last '.relied', or the one set aside when what it relied
-    /// on no longer held (#1057): what its kept functions took of other
-    /// units' is what those say now, so the names alone are read of it.
-    static fn reliedOf(_ base: String) -> String => File.exists(base + ".relied") ? base + ".relied" : base + ".relied.stale"
-
     /// Whether lowering a unit in parts kept is checked against lowering it
     /// whole (SABLE_CHECK_FRONT=1): every file is checked and lowered as
     /// well, and what the parts kept would write compared with what it
@@ -729,6 +732,7 @@ struct KeptParts {
             text.append("\n")
         }
 
+        text.append(FingerprintWriter.embedded(nodes, in: tree))
         var key = "\(tree.path): \(shown)"
         let count = (seen[key] ?? 0) + 1
         seen[key] = count
@@ -2967,6 +2971,12 @@ extension IncrementalBuild {
             return (plan: none, why: "the settings or the standard library changed")
         }
 
+        // One of the two left by a build stopped between them, or written
+        // without the other.
+        if let kept = record, let front = last, kept.front != front.mark {
+            return (plan: none, why: "what was kept and what it was checked against are of two builds")
+        }
+
         var byPath: Dictionary<String, String> = [:]
         for i in 0..<names.count {
             byPath[names[i]] = hashes[i]
@@ -2981,7 +2991,7 @@ extension IncrementalBuild {
         var roots: Dictionary<String, String> = [:]
         var relied: Dictionary<String, String> = [:]
         IncrementalBuild.readRoots(base + ".roots", into: &roots)
-        IncrementalBuild.readRoots(KeptParts.reliedOf(base), into: &relied)
+        IncrementalBuild.readRoots(base + ".relied", into: &relied)
         let summaries = FrontRecords.summaries(KeptParts.sortedOf(roots), KeptParts.sortedOf(relied))
         let fingerprints = fronts.namesNow()
         let (plan, why) = KeptParts.plan(record, around: unit.around, sees: unit.sees, key: unit.key, entry: entry, files: files, last: last, members: KeptUnit.sorted(fingerprints.within), declared: { name in fingerprints.of(name, summaries) }, layout: { name in fingerprints.of(name, [:]) })
@@ -3019,7 +3029,7 @@ extension IncrementalBuild {
         return (plan: made, why: "")
     }
 
-    /// Writes what the next build keeps of a unit just compiled in parts
+    /// Gives 'fronts' what the next build keeps of a unit just compiled in parts
     /// (KeptUnit): 'plan' where only the files a change reached were
     /// lowered, 'warnings' its files' warnings, 'types' the names of the
     /// types the program declares.
@@ -3141,8 +3151,7 @@ extension IncrementalBuild {
             }
         }
 
-        _ = try? Directory.create(Path.directory(path), recursive: true)
-        _ = try? File.write(path, record.text())
+        fronts.keep(unit.name, path, record)
     }
 
     /// A unit's warnings, its files' in the order of its files.

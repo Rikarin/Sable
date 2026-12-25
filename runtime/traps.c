@@ -97,6 +97,57 @@ typedef struct SableHandler SableHandler;
 static _Thread_local SableHandler *handlers_running;
 static void handlers_leave(SableHandler *outer);
 
+// What is out of its place for a call (HeldStorage.sb's lend and move), in
+// the frame of the function that moved it, the last lent first on each thread.
+// The call returns, and it is put back; or panics, to a place that catches it
+// (lent_put_back). Not of what is lent over a wait of its task, which no
+// catching call is around.
+typedef struct SableLent {
+    struct SableLent *previous;
+    void *place;
+    const void *from;
+    int64_t size;
+    int32_t moves; // it may hold addresses of its own parts
+} SableLent;
+
+static _Thread_local SableLent *lent_places;
+
+void sable_lent_kept(SableLent *lent, void *place, const void *from, int64_t size, int32_t moves) {
+    *lent = (SableLent){ lent_places, place, from, size, moves };
+    lent_places = lent;
+}
+
+// The last, but where a call is lent several places, put back in any order.
+void sable_lent_back(SableLent *lent) {
+    SableLent **at = &lent_places;
+    while (*at != lent) {
+        at = &(*at)->previous;
+    }
+
+    *at = lent->previous;
+}
+
+// As a panic is caught, and the frames that hold what was lent since are there
+// still: each back in its place, as the calls had it. What was stored in the
+// place meanwhile is leaked, as what the frames held is.
+static void lent_put_back(SableLent *outer) {
+    for (; lent_places != outer; lent_places = lent_places->previous) {
+        SableLent *lent = lent_places;
+        memcpy(lent->place, lent->from, (size_t)lent->size);
+        if (!lent->moves) {
+            continue;
+        }
+
+        uintptr_t *words = lent->place;
+        uintptr_t from = (uintptr_t)lent->from;
+        for (size_t i = 0; i < (size_t)lent->size / sizeof *words; i++) {
+            if (words[i] - from < (uintptr_t)lent->size) {
+                words[i] += (uintptr_t)lent->place - from;
+            }
+        }
+    }
+}
+
 // Where a trap goes back to: Task.catchingPanic's call (io.c's
 // sable_panic_catch), innermost first, on each thread. A trap with a place in
 // the source — the compiled code's, or one the program asks for
@@ -122,6 +173,7 @@ typedef struct PanicCatch {
     int64_t describing, described_once; // metadata.c's
     GlobalMaking *globals; // globals_making, threads.c
     SableHandler *handlers; // handlers_running
+    SableLent *lent; // lent_places
     const char *trap_site;
     // The trap, once caught: its message and place copied (they may be in
     // the frames dropped), and the frames of the calls that led to it.
@@ -183,6 +235,7 @@ __attribute__((noinline)) static void catch_trap(const char *message, int messag
     // While the frames that say what the thread was in are there still.
     globals_unmake(point->globals);
     handlers_leave(point->handlers);
+    lent_put_back(point->lent);
     platform_jump_back(point->place);
 #else
     (void)message, (void)message_length, (void)site, (void)own;

@@ -871,3 +871,59 @@ fn aDamagedVariableFontReadsWithoutFailing() {
 
     expect(read > 0)
 }
+
+/// The font with a glyf table of its own: glyphs 1 to 8 are each `count`
+/// times the next one, and glyph 9 is empty.
+fn nestedComposites(_ count: Int) -> Font {
+    var bytes = fontBytes()
+    while bytes.count % 4 != 0 {
+        bytes.append(0)
+    }
+
+    let glyphs = testFont().glyphCount
+    let glyf = bytes.count
+    var offsets = [0, 0]
+    for child in 2...9 {
+        // -1 contours, and a box of nothing.
+        bytes.append(contentsOf: [0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0])
+        for k in 1...count {
+            // Arguments of bytes, which are an offset, and whether more come.
+            bytes.append(contentsOf: [0, k < count ? 0x22 : 0x02, 0, U8(child), 0, 0])
+        }
+
+        offsets.append(bytes.count - glyf)
+    }
+
+    let loca = bytes.count
+    for g in 0...glyphs {
+        bytes.append(contentsOf: [0, 0, 0, 0])
+        bytes.writeU32(U32(g < offsets.count ? offsets[g] : offsets.last!), at: loca + 4 * g, endian: .Big)
+    }
+
+    let tables = Int(bytes.readU16(at: 4, endian: .Big))
+    for k in 0..<tables {
+        let at = 12 + 16 * k
+        let tag = bytes[at..<at + 4].toArray()
+        if tag == "glyf".utf8.toArray() {
+            bytes.writeU32(U32(glyf), at: at + 8, endian: .Big)
+            bytes.writeU32(U32(loca - glyf), at: at + 12, endian: .Big)
+        } else if tag == "loca".utf8.toArray() {
+            bytes.writeU32(U32(loca), at: at + 8, endian: .Big)
+            bytes.writeU32(U32(4 * (glyphs + 1)), at: at + 12, endian: .Big)
+        } else if tag == "head".utf8.toArray() {
+            bytes.writeU16(1, at: Int(bytes.readU32(at: at + 8, endian: .Big)) + 50, endian: .Big)
+        }
+    }
+
+    return try! Font(bytes)
+}
+
+@test
+fn compositesOfManyEmptyCompositesEnd() {
+    let font = nestedComposites(20)
+    expectThrows(FontError.Corrupt("a glyph of more than 4096 components")) { _ = try font.outline(of: GlyphID(1)) }
+    expect(font.path(of: [ShapedGlyph(glyph: GlyphID(1), cluster: 0, xAdvance: 300)], at: PointF(x: 0, y: 0), size: 20) == Path2D())
+    // Each is written once, however often it is used.
+    expect((try! font.subset([GlyphID(1)])).data.count < 10000)
+    expect(try! nestedComposites(2).outline(of: GlyphID(1)) == Path2D())
+}

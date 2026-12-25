@@ -122,8 +122,19 @@ struct BuildScripts {
             librariesText.append("\(library.path)\n\(library.text)\n")
         }
 
+        // The variables its allowEnv names, which it may do as they say: with
+        // other values it runs again.
+        var allowedVariables: Dictionary<String, String> = [:]
+        var variableKeys: String[] = []
+        for allowed in spec.allowEnv {
+            let value = Environment.variable(allowed)
+            allowedVariables[allowed] = value
+            variableKeys.append(value.map { "\(allowed)=\(CacheKey.checksum($0))" } ?? allowed)
+        }
+
         let key = CacheKey.checksum([
             CacheKey.checksum(librariesText.build()),
+            variableKeys.joined(separator: "\n"),
             toolKeys.joined(separator: "\n"),
             "\(target.os)/\(target.arch)",
             CompilerIdentity.version,
@@ -151,7 +162,7 @@ struct BuildScripts {
             }
         }
 
-        let variables = [
+        var variables = [
             "OUT_DIR": outDirectory,
             "SABLE_PACKAGE_DIR": directory,
             "SABLE_PACKAGE_NAME": pkg.name,
@@ -161,6 +172,12 @@ struct BuildScripts {
             "SABLE_TARGET_OS": target.os,
             "SABLE_TARGET_ARCH": target.arch,
         ]
+        for (allowed, value) in allowedVariables {
+            if variables[allowed] == none {
+                variables[allowed] = value
+            }
+        }
+
         let sandbox = BuildSandbox(name, directory, outDirectory, spec, variables, tools: tools, withheld: withheld)
         let printed = try BuildScripts.interpret(script, tree, libraries, sandbox, pkg.name)
 
@@ -522,7 +539,9 @@ struct BuildScripts {
 /// read under allowRead and allowWrite and its own '$OUT_DIR', write under
 /// allowWrite and '$OUT_DIR', run the programs allowExec names; paths taken
 /// from the package's directory, links followed, so a link cannot lead
-/// out. It sees only the variables the build gives it.
+/// out. It sees only the variables the build gives it and those allowEnv
+/// names, and the programs it runs those, what it sets, and the few that a
+/// program needs to run at all.
 final class BuildSandbox: SilSandbox {
     let script: String
     let packageDirectory: String
@@ -576,7 +595,31 @@ final class BuildSandbox: SilSandbox {
         }
     }
 
-    public override var programEnvironment: Dictionary<String, String> => variables
+    /// The build's own variables a program needs to run at all: to be found
+    /// and loaded, for its temporary files, to know its user's directories and
+    /// the language and time zone it speaks in. None of them is a secret.
+    static var needed: String[] {
+        get {
+            #if os(windows)
+            return ["PATH", "PATHEXT", "SystemRoot", "windir", "SystemDrive", "ComSpec", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramData", "ProgramFiles", "ProgramFiles(x86)"]
+            #else
+            return ["PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "TMPDIR", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ"]
+            #endif
+        }
+    }
+
+    public override var programEnvironment: Dictionary<String, String> {
+        get {
+            var given: Dictionary<String, String> = [:]
+            for name in BuildSandbox.needed {
+                if let value = Environment.variable(name) {
+                    given[name] = value
+                }
+            }
+
+            return given
+        }
+    }
 
     public override fn environment(_ name: String) -> String? => variables[name]
 
@@ -647,6 +690,21 @@ final class BuildSandbox: SilSandbox {
         }
 
         return started
+    }
+
+    /// What decides which file a name of 'allowExec' runs, there and in
+    /// what that program starts, and which libraries the system loads into
+    /// it, is as the build began with it: else a script has its own file run
+    /// for the one it was allowed (#3034).
+    public override fn checkVariable(_ name: String, _ value: String) throws(SilTrap) {
+        #if os(windows)
+        let refused = ["PATH", "PATHEXT"].contains(name.uppercased())
+        #else
+        let refused = name == "PATH" || name.hasPrefix("LD_") || name.hasPrefix("DYLD_")
+        #endif
+        if refused && Environment.variable(name) != value {
+            throw SilTrap("\(script) may not set '\(name)': the programs it runs are found, and loaded, as the build began (docs/05 §5.6)")
+        }
     }
 
     /// 'path' with every link in it followed: where it really is, so that

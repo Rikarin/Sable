@@ -20,6 +20,9 @@ public final class ArrayChunk<Element: Sendable> {
     var length: Int = 0
     var step: Int = 1
 
+    // While `modifyEach` has an element out of the array.
+    var isLent: Bool = false
+
     init(_ array: RawPtr<Element>) {
         self.array = array
     }
@@ -66,10 +69,37 @@ public final class ArrayChunk<Element: Sendable> {
         }
     }
 
-    /// Changes each element where it is, in order.
+    /// Changes each element where it is, in order. The chunk is empty until
+    /// the last has been, or the body has thrown: the body has the element
+    /// given to it, and cannot reach it, or another, through the chunk.
+    ///
+    /// ```sable
+    /// var rows = [[1], [2]]
+    /// rows.parallelModifyChunks(of: 2) { chunk in
+    ///     chunk.modifyEach { row in
+    ///         assert(chunk.count == 0)
+    ///         row.append(0)
+    ///     }
+    ///     assert(chunk.count == 2)
+    /// }
+    /// assert(rows == [[1, 0], [2, 0]])
+    /// ```
     public fn modifyEach<E: Error>(_ body: (inout Element) throws(E) -> Void) throws(E) {
-        let end = first + length * step
+        // One called in the body of another has no element to change.
+        if length == 0 {
+            return
+        }
+
+        let held = length
+        let end = first + held * step
         var i = first
+        length = 0
+        isLent = true
+        defer {
+            length = held
+            isLent = false
+        }
+
         while i < end {
             unsafe {
                 var element = array.move(at: i)
@@ -153,34 +183,9 @@ public final class ArrayChunk<Element: Sendable> {
         return try body(chunk)
     }
 
-    // Whether an element of the array is in both pieces: a run or a column
-    // of each.
-    static fn overlap(_ x: (first: Int, count: Int, step: Int), _ y: (first: Int, count: Int, step: Int)) -> Bool {
-        if x.count == 0 || y.count == 0 {
-            return false
-        }
-
-        let xEnd = x.first + (x.count - 1) * x.step
-        let yEnd = y.first + (y.count - 1) * y.step
-        if xEnd < y.first || yEnd < x.first {
-            return false
-        }
-
-        if x.step == 1 && y.step == 1 {
-            return true
-        }
-
-        var k = 0
-        while k < x.count {
-            let at = x.first + k * x.step
-            if at >= y.first && at <= yEnd && (at - y.first) % y.step == 0 {
-                return true
-            }
-
-            k += 1
-        }
-
-        return false
+    // The chunk given, if its elements are of this type.
+    static fn given<Chunk>(_ chunk: Chunk) -> ArrayChunk<Element>? {
+        return chunk as? ArrayChunk<Element>
     }
 
     fn check(_ index: Int) {
@@ -190,6 +195,7 @@ public final class ArrayChunk<Element: Sendable> {
     // The piece of the layout that starts at `piece`, and goes on to `after`;
     // none of it where the array is not there (empty, of several).
     fn cover(_ layout: ChunkLayout, _ piece: Int, _ after: Int, _ present: Bool) {
+        precondition(!isLent, "the array's chunk is lent to its modifyEach")
         if layout.width > 0 {
             first = piece
             step = layout.width
@@ -280,9 +286,10 @@ fn shareElements<Element>(_ start: RawPtr<Element>, _ count: Int) {
 /// — the order of its items at `i`, the slots of its nodes at `j` — from
 /// two tasks, without copying. Either may split its halves again.
 ///
-/// The chunks may be of one array only where no half of one overlaps the
-/// other's half in the other task: with `SABLE_CHECK_SHARED` set, as `sable
-/// test` sets it, halves that do stop the program.
+/// One chunk may be given as both, split at one place: each closure is then
+/// given its half as both. Split at two, the left half of one would overlap
+/// the right half of the other, which two tasks would write at once: that
+/// always stops the program.
 ///
 /// ```sable
 /// // A value written in its half of each array, uneven halves.
@@ -302,14 +309,22 @@ public fn parallelSplit<A: Sendable, B: Sendable, L: Sendable, R: Sendable, E: E
     precondition(j >= 0 && j <= b.length, "a split at \(j) of a chunk of \(b.length)")
     let pa = a.array
     let pb = b.array
+    // Two chunks one thread has never share an element, unless they are one
+    // chunk: a chunk is empty while its halves are lent, and a loop lends a
+    // thread one of each array.
+    if pa.address == pb.address, let same = ArrayChunk<B>.given(a), same === b {
+        precondition(i == j, "the halves overlap: two threads would write the same elements")
+        return try a.parallelSplit(at: i, { (half) throws(E) in
+            return try left(half, ArrayChunk<B>.given(half)!)
+        }, { (half) throws(E) in
+            return try right(half, ArrayChunk<B>.given(half)!)
+        })
+    }
+
     let lowA = (first: a.first, count: i, step: a.step)
     let highA = (first: a.first + i * a.step, count: a.length - i, step: a.step)
     let lowB = (first: b.first, count: j, step: b.step)
     let highB = (first: b.first + j * b.step, count: b.length - j, step: b.step)
-    if pa.address == pb.address && Runtime.checksShared {
-        precondition(!ArrayChunk<A>.overlap(lowA, highB) && !ArrayChunk<A>.overlap(highA, lowB), "the halves overlap: two threads would write the same elements")
-    }
-
     let heldA = a.length
     let heldB = b.length
     a.length = 0

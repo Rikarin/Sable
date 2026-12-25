@@ -74,9 +74,17 @@ public final class Transaction: Sendable {
     /// Where it is: active until it commits, rolls back, or ends in doubt.
     public var status: TransactionStatus => state.withLock { $0.status }
 
-    // Throws where it has rolled back, with what made it, or has ended or is
-    // ending.
-    fn checkActive() throws(TransactionError) {
+    /// Throws `TransactionError.Aborted` where it has rolled back, with what
+    /// made it, and `InvalidOperation` where it has ended or is ending: what
+    /// a resource asks before it does more work in it.
+    ///
+    /// ```sable
+    /// let transaction = Transaction()
+    /// try! transaction.checkActive()
+    /// await transaction.rollback()
+    /// assert((try? transaction.checkActive()) == none)
+    /// ```
+    public fn checkActive() throws(TransactionError) {
         try state.withLock { (s: inout TransactionState) throws(TransactionError) in try s.checkActive() }
     }
 
@@ -112,7 +120,7 @@ public final class Transaction: Sendable {
     /// Rolls the transaction back now, every resource enlisted told so,
     /// unless it has ended or is committing: .NET's `Transaction.Rollback`.
     /// The scope that made it then throws `TransactionError.Aborted` with
-    /// the cause.
+    /// the cause, once the resources have been told.
     ///
     /// ```sable
     /// let rolledBack = try? await Transaction.scope {
@@ -131,13 +139,45 @@ public final class Transaction: Sendable {
             s.cause = cause
             let enlisted = s.enlistments
             s.enlistments = []
+            s.telling = true
             return enlisted
         }
 
-        if let enlisted = taken {
-            for enlistment in enlisted {
-                await enlistment.resource.rollback()
+        guard let enlisted = taken else {
+            return
+        }
+
+        for enlistment in enlisted {
+            await enlistment.rollback()
+        }
+
+        let waiting = state.withLock { (s: inout TransactionState) in
+            let all = s.waiting
+            s.telling = false
+            s.waiting = []
+            return all
+        }
+
+        for gate in waiting {
+            gate.succeed(true)
+        }
+    }
+
+    // Returns once the resources have been told of a rollback another task
+    // (a scope's timeout, a `rollback()`) is making, if one is.
+    fn settled() async {
+        let gate = state.withLock { (s: inout TransactionState) -> Promise<Bool, Never>? in
+            if !s.telling {
+                return none
             }
+
+            let gate = Promise<Bool, Never>()
+            s.waiting.append(gate)
+            return gate
+        }
+
+        if let gate = gate {
+            _ = await gate.value()
         }
     }
 
@@ -174,9 +214,14 @@ public final class Transaction: Sendable {
         }
 
         let transaction = Transaction(isolation ?? .ReadCommitted, committable: false)
-        let result = try await transaction.within(timer, body)
-        try await transaction.complete()
-        return result
+        do {
+            let result = try await transaction.within(timer, body)
+            try await transaction.complete()
+            return result
+        } catch {
+            await transaction.settled()
+            throw error
+        }
     }
 
     // The work run in a transaction that goes on after it: rolled back if
@@ -271,11 +316,11 @@ public final class Transaction: Sendable {
 
         // The durable ones first, then those that keep what they hold.
         for at in preparedVolatiles..<votes.prepared.count {
-            await votes.prepared[at].resource.commit()
+            await votes.prepared[at].commit()
         }
 
         for at in 0..<preparedVolatiles {
-            await votes.prepared[at].resource.commit()
+            await votes.prepared[at].commit()
         }
 
         return Outcome(.Committed, none)
@@ -290,7 +335,7 @@ public final class Transaction: Sendable {
             if let failure = error as? TransactionError {
                 if case .InDoubt(let cause) = failure {
                     for enlistment in prepared {
-                        await enlistment.resource.inDoubt()
+                        await enlistment.inDoubt()
                     }
 
                     return Outcome(.InDoubt, cause)
@@ -298,14 +343,14 @@ public final class Transaction: Sendable {
             }
 
             for enlistment in prepared {
-                await enlistment.resource.rollback()
+                await enlistment.rollback()
             }
 
             return Outcome(.Aborted, error)
         }
 
         for enlistment in prepared {
-            await enlistment.resource.commit()
+            await enlistment.commit()
         }
 
         return Outcome(.Committed, none)
@@ -358,7 +403,8 @@ extension Transaction {
     }
 }
 
-// A resource enlisted.
+// A resource enlisted. It is told the outcome shielded from the cancellation
+// of the task that ends the transaction, which is often what rolls it back.
 @immutable
 final class Enlistment: Sendable {
     let resource: any TransactionResource
@@ -367,6 +413,18 @@ final class Enlistment: Sendable {
     init(_ resource: any TransactionResource, _ durability: ResourceDurability) {
         self.resource = resource
         self.durability = durability
+    }
+
+    fn commit() async {
+        await withTaskCancellationShield { await resource.commit() }
+    }
+
+    fn rollback() async {
+        await withTaskCancellationShield { await resource.rollback() }
+    }
+
+    fn inDoubt() async {
+        await withTaskCancellationShield { await resource.inDoubt() }
     }
 }
 
@@ -382,6 +440,10 @@ struct TransactionState {
     var status: TransactionStatus = .Active
     var cause: (any Error)? = none
     var enlistments: Enlistment[] = []
+
+    // While its resources are told of a rollback, and who waits for that.
+    var telling: Bool = false
+    var waiting: Promise<Bool, Never>[] = []
 
     fn checkActive() throws(TransactionError) {
         if phase == .Running {
@@ -430,7 +492,7 @@ struct Votes {
             }
 
             if !done {
-                await enlistment.resource.rollback()
+                await enlistment.rollback()
             }
         }
     }

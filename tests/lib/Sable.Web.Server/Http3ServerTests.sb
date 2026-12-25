@@ -1323,3 +1323,44 @@ fn aServerKeepsAConnectionWhoseClientDoesNot() async throws {
     await time.value(Task.spawn { await running.stop() })
     await time.end()
 }
+
+/// Requests given up make room for others at once, whose handlers run on
+/// all the same if they take no notice (rapid reset, CVE-2023-44487).
+@test(timeout: .seconds(60))
+fn handlersOfRequestsGivenUpAreBoundedOverHttp3() async throws {
+    let pki = TestPki()
+    var options = http3Options(pki, .http3Only)
+    options.limits.maxRapidResets = 3
+    // One at a time: a stream opens once the server is done with the last.
+    var transport = QuicConnectionOptions()
+    transport.maxInboundBidirectionalStreams = 1
+    options.endpoints[0].quic = transport
+    let gate = Gate()
+    let begun = Channel<Bool>()
+    let running = await start(options) { request in
+        if request.path == "/last" {
+            return text("last")
+        }
+
+        _ = try? await request.body.bytes()
+        try? await begun.send(true)
+        await gate.pass()
+        return text("ok")
+    }
+
+    let quic = try await rawHttp3(running.port, pki)
+    let control = try await openControl(quic, Http3Settings().frame().encoded())
+    for _ in 0..<4 {
+        let stream = try await quic.openStream(bidirectional: true)
+        try await stream.write(http3Head("POST", "/"))
+        stream.finishWriting()
+        _ = try await begun.receive()
+        stream.abortRead(errorCode: Http3ErrorCode.requestCancelled.code)
+    }
+
+    expect(await isReset(quic, http3Head("GET", "/last"), .requestRejected))
+    gate.open()
+    _ = control.id
+    await quic.close(errorCode: 0)
+    await running.stop()
+}

@@ -136,7 +136,7 @@ struct PackageOperations {
             element = SableManifestEditor.element(name, requirement!.text, none)
         }
 
-        let original = Library.source(member.manifestPath)
+        let original = try Scaffold.original(member.manifestPath)
         let edited = try SableManifestEditor.set(original, member.manifestPath, SableManifestEditor.fieldFor(dev), name, element)
         try PackageOperations.saveSable(member.manifestPath, original, edited)
 
@@ -160,7 +160,7 @@ struct PackageOperations {
     /// 'sable remove <pkg>': takes the dependency out of the manifest and
     /// the lock file.
     static fn remove(_ member: LocalPackage, _ name: String) throws(PackageError) {
-        let original = Library.source(member.manifestPath)
+        let original = try Scaffold.original(member.manifestPath)
         guard let edited = try SableManifestEditor.remove(original, member.manifestPath, name) else {
             throw PackageError("\(member.name) has no dependency called '\(name)'")
         }
@@ -438,7 +438,7 @@ struct PackageOperations {
     static fn published(_ directory: String) throws(PackageError) -> Dictionary<String, U8[]> {
         let manifest = try ManifestFiles.load(directory)
         if manifest.inheritsFromWorkspace {
-            throw PackageError("\(ManifestFiles.pathIn(directory)) takes settings from its workspace ('workspace = true'), which a published package cannot: write them out in it before publishing")
+            throw PackageError("\(ManifestFiles.pathIn(directory)) takes settings from its workspace, which a published package cannot: write them out in it before publishing")
         }
 
         // The manifest is always published, and the readme it names; the
@@ -717,7 +717,9 @@ struct PackageOperations {
 
     /// 'sable vendor': copies every registry package the lock file holds
     /// into 'vendor/', where builds find them before the cache or the
-    /// registry.
+    /// registry. A directory there that it wrote before, and no package of
+    /// the lock file's is in any more, is removed; every other is the
+    /// user's own and stays (#2943).
     static fn vendor(_ workspace: Workspace) throws(PackageError) -> String[] {
         _ = try workspace.everyMember()
         let graph = try PackageGraph.resolve(workspace, ResolveOptions(features: FeatureRequest(features: [], noDefaultFeatures: false, allFeatures: true)))
@@ -732,14 +734,32 @@ struct PackageOperations {
             let target = Path.join(workspace.vendorDirectory, Path.fileName(source))
             keep.insert(Path.fileName(target))
             if NativeBuild.fullPath(source) != NativeBuild.fullPath(target) {
+                if PackageOperations.exists(target) && !PackageOperations.isVendored(target) {
+                    throw PackageError("\(target) is there already, and 'sable vendor' did not write it: it has no \(SourceStore.checksumFile); move it away to vendor \(locked.name)")
+                }
+
+                // Beside it, then renamed: one cut short has not the name
+                // of the package a build would take it for. Its checksum
+                // first, so that the next 'sable vendor' knows it as its
+                // own and removes it.
+                let temporary = AtomicDirectory.temporaryFor(target)
+                defer {
+                    _ = try? Directory.remove(temporary, recursive: true)
+                }
+
                 do {
+                    try Directory.create(temporary, recursive: true)
+                    try File.copy(from: Path.join(source, SourceStore.checksumFile), to: Path.join(temporary, SourceStore.checksumFile), overwrite: false)
+                    try PackageOperations.copy(source, temporary)
                     if Directory.exists(target) {
                         try Directory.remove(target, recursive: true)
                     }
-
-                    try PackageOperations.copy(source, target)
                 } catch {
                     throw PackageError("\(target): \(error)")
+                }
+
+                if let reason = AtomicDirectory.publish(temporary, target) {
+                    throw PackageError("\(target): \(reason)")
                 }
             }
 
@@ -751,9 +771,12 @@ struct PackageOperations {
             do {
                 for name in try Directory.list(workspace.vendorDirectory) {
                     let stale = Path.join(workspace.vendorDirectory, name)
-                    if Directory.exists(stale) && !keep.contains(name) {
-                        try Directory.remove(stale, recursive: true)
+                    if keep.contains(name) || !PackageOperations.isVendored(stale) {
+                        continue
                     }
+
+                    GlobalOptions.status("    Removing \(workspace.relative(stale)), which no dependency needs any more")
+                    try Directory.remove(stale, recursive: true)
                 }
             } catch {
                 throw PackageError("\(workspace.vendorDirectory): \(error)")
@@ -761,6 +784,23 @@ struct PackageOperations {
         }
 
         return vendored
+    }
+
+    /// Whether something is at 'path', a link to nothing too.
+    static fn exists(_ path: String) -> Bool => File.exists(path) || Directory.exists(path) || (try? File.metadata(path, followLinks: false)) != none
+
+    /// Whether 'sable vendor' wrote the directory: it has the checksum of
+    /// the package in it, and is no link to one elsewhere.
+    static fn isVendored(_ directory: String) -> Bool {
+        if !File.exists(Path.join(directory, SourceStore.checksumFile)) {
+            return false
+        }
+
+        guard let metadata = try? File.metadata(directory, followLinks: false) else {
+            return false
+        }
+
+        return metadata.kind == .Directory
     }
 
     static fn copy(_ source: String, _ target: String) throws(IoError) {

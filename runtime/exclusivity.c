@@ -105,7 +105,7 @@ _Noreturn void sable_trap_at(const char *message, const char *site); // traps.c
 // 'site' is where in the source the access is, for the trap.
 static inline void access_check(const SableAccesses *state, void *storage, int64_t size, int32_t modify, const char *site) {
     for (int64_t i = 0; i < state->count; i++) {
-        if ((modify || state->list[i].modify) && overlaps(&state->list[i], storage, size)) {
+        if ((modify || (state->list[i].modify & 1) != 0) && overlaps(&state->list[i], storage, size)) {
             sable_trap_at("overlapping accesses to the same storage", site);
         }
     }
@@ -135,6 +135,144 @@ void sable_access_end(SableAccesses *state, void *storage) {
         if (state->list[i].storage == storage) {
             state->list[i] = state->list[--state->count];
             return;
+        }
+    }
+}
+
+// ---- Loans over a wait -------------------------------------------------------
+
+// A value that cannot be copied is lent where it is (docs/02 §2.3), and what
+// would put another there meanwhile traps. While the task that is lent it
+// waits, that may be another task, on any thread, whose own accesses say
+// nothing of it: so a loan over a wait is noted for all of them, too, by the
+// blocks of 64 bytes it is in. A place that may hold such a value is looked
+// up before it is changed, no other; and with no such loan in the program,
+// as mostly, that is one load.
+#define LOAN_BLOCK 6
+#define LOAN_BUCKETS 1024
+
+// Beside 'modify' in the task's own list: noted here as well.
+#define ACCESS_LOAN 2
+
+typedef struct SableLoan {
+    struct SableLoan *next;
+    char *storage;
+    int64_t size;
+    int32_t modify;
+} SableLoan;
+
+typedef struct SableLoans {
+    SpinLock lock;
+    SableLoan *first;
+    SableLoan *spare; // done with, for the next: as many as there were at once
+} SableLoans;
+
+static SableLoans loans[LOAN_BUCKETS];
+static int64_t loans_open;
+
+static inline SableLoans *loans_of(uintptr_t block) {
+    return &loans[(block ^ (block >> 10)) % LOAN_BUCKETS];
+}
+
+static inline uintptr_t loan_first(const char *storage) {
+    return (uintptr_t)storage >> LOAN_BLOCK;
+}
+
+static inline uintptr_t loan_last(const char *storage, int64_t size) {
+    return ((uintptr_t)storage + (uintptr_t)(size > 0 ? size - 1 : 0)) >> LOAN_BLOCK;
+}
+
+static void loans_look(const char *storage, int64_t size, int32_t modify, const char *site) {
+    if (__atomic_load_n(&loans_open, __ATOMIC_ACQUIRE) == 0) {
+        return;
+    }
+
+    uintptr_t last = loan_last(storage, size);
+    for (uintptr_t block = loan_first(storage); block <= last; block++) {
+        SableLoans *bucket = loans_of(block);
+        bool found = false;
+        spin_lock(&bucket->lock);
+        for (SableLoan *loan = bucket->first; loan != NULL && !found; loan = loan->next) {
+            SableAccess lent = { loan->storage, loan->size, loan->modify };
+            found = (modify || loan->modify) && overlaps(&lent, storage, size);
+        }
+
+        spin_unlock(&bucket->lock);
+        if (found) {
+            sable_trap_at("overlapping accesses to the same storage", site);
+        }
+    }
+}
+
+// Before a change of a place that may hold a value that cannot be copied.
+void sable_loans_check(void *storage, int64_t size, const char *site) {
+    loans_look(storage, size, 1, site);
+}
+
+void sable_loan_begin(SableAccesses *state, void *storage, int64_t size, int32_t modify, const char *site) {
+    loans_look(storage, size, modify, site);
+    sable_access_begin(state, storage, size, modify, site);
+    state->list[state->count - 1].modify |= ACCESS_LOAN;
+    uintptr_t last = loan_last(storage, size);
+    for (uintptr_t block = loan_first(storage); block <= last; block++) {
+        SableLoans *bucket = loans_of(block);
+        spin_lock(&bucket->lock);
+        SableLoan *loan = bucket->spare;
+        if (loan != NULL) {
+            bucket->spare = loan->next;
+        } else {
+            loan = malloc(sizeof(SableLoan));
+            if (loan == NULL) {
+                sable_trap("out of memory");
+            }
+        }
+
+        *loan = (SableLoan){ bucket->first, storage, size, modify };
+        bucket->first = loan;
+        spin_unlock(&bucket->lock);
+    }
+
+    __atomic_add_fetch(&loans_open, 1, __ATOMIC_RELEASE);
+}
+
+static void loan_forget(const SableAccess *access) {
+    uintptr_t last = loan_last(access->storage, access->size);
+    for (uintptr_t block = loan_first(access->storage); block <= last; block++) {
+        SableLoans *bucket = loans_of(block);
+        spin_lock(&bucket->lock);
+        for (SableLoan **at = &bucket->first; *at != NULL; at = &(*at)->next) {
+            SableLoan *loan = *at;
+            if (loan->storage == access->storage && loan->size == access->size && loan->modify == (access->modify & 1)) {
+                *at = loan->next;
+                loan->next = bucket->spare;
+                bucket->spare = loan;
+                break;
+            }
+        }
+
+        spin_unlock(&bucket->lock);
+    }
+
+    __atomic_sub_fetch(&loans_open, 1, __ATOMIC_RELEASE);
+}
+
+void sable_loan_end(SableAccesses *state, void *storage) {
+    for (int64_t i = state->count - 1; i >= 0; i--) {
+        if (state->list[i].storage == storage && (state->list[i].modify & ACCESS_LOAN) != 0) {
+            loan_forget(&state->list[i]);
+            state->list[i] = state->list[--state->count];
+            return;
+        }
+    }
+}
+
+// The loans after the first 'kept' of the accesses, which go with no one to
+// end them: those a caught panic dropped (io.c), and those of a task that
+// is gone (tasks.c).
+static void loans_drop(const SableAccesses *state, int64_t kept) {
+    for (int64_t i = kept; i < state->count; i++) {
+        if ((state->list[i].modify & ACCESS_LOAN) != 0) {
+            loan_forget(&state->list[i]);
         }
     }
 }

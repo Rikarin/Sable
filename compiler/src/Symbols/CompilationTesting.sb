@@ -56,6 +56,9 @@ public final class TestFunction {
     /// its type's path and its name for a static method ('Suite.checks').
     public let callPath: String
 
+    /// Its type's path as code writes it; none for a function of the module's.
+    public let writtenType: String?
+
     /// Whether it is declared to throw: an error it throws fails the test.
     public let isThrowing: Bool
 
@@ -99,13 +102,14 @@ public final class TestFunction {
     /// its bytes; none for those.
     public var mutator: String? = none
 
-    public init(_ symbol: FunctionSymbol, _ syntax: FunctionDeclarationSyntax, _ tree: SourceFile, _ kind: TestKind, _ moduleName: String, _ callPath: String, _ isThrowing: Bool, _ takesBencher: Bool) {
+    public init(_ symbol: FunctionSymbol, _ syntax: FunctionDeclarationSyntax, _ tree: SourceFile, _ kind: TestKind, _ moduleName: String, _ callPath: String, _ writtenType: String?, _ isThrowing: Bool, _ takesBencher: Bool) {
         self.symbol = symbol
         self.syntax = syntax
         self.tree = tree
         self.kind = kind
         self.moduleName = moduleName
         self.callPath = callPath
+        self.writtenType = writtenType
         self.isThrowing = isThrowing
         self.takesBencher = takesBencher
     }
@@ -174,41 +178,34 @@ public final class TestFunction {
         }
     }
 
+    /// Its type's path in its module; empty for a function of the module's.
+    /// What 'callPath' has before the function's name, which may have any
+    /// character itself, a '.' too.
+    var typePath: String => callPath.utf8Count > symbol.name.utf8Count ? callPath.slice(from: 0, to: callPath.count - symbol.name.count - 1) : ""
+
     /// The suite's name: its type's path in its module, or the module alone.
     public var suiteName: String {
         get {
-            var dot = -1
-            var at = 0
-            for c in callPath {
-                if c == '.' {
-                    dot = at
-                }
-
-                at += 1
-            }
-
-            if dot < 0 {
+            if typePath.isEmpty {
                 return moduleName
             }
 
-            let path = TextBuilder()
-            at = 0
-            for c in callPath {
-                if at == dot {
-                    break
-                }
-
-                path.append(c)
-                at += 1
-            }
-
-            return moduleName.isEmpty ? path.build() : "\(moduleName).\(path.build())"
+            return moduleName.isEmpty ? typePath : "\(moduleName).\(typePath)"
         }
     }
 
     /// 'callPath' as code writes it, a keyword in backticks: a test may be
-    /// called 'none'.
-    public var writtenPath: String => callPath.split(separator: '.').map({ SyntaxFacts.written(String($0)) }).joined(separator: ".")
+    /// called 'none', or 'adds 1.5 (slowly)'.
+    public var writtenPath: String {
+        get {
+            let name = SyntaxFacts.written(symbol.name)
+            if let type = writtenType {
+                return "\(type).\(name)"
+            }
+
+            return name
+        }
+    }
 
     /// As the harness lists and filters it: 'Module.function', or
     /// 'Module.Type.function'.
@@ -864,6 +861,7 @@ extension Compilation {
         // Where it is: a module's function, or a static method of a type the
         // harness can name.
         var callPath = ""
+        var writtenType: String? = none
         let container = function.containingSymbol
         if container is ModuleSymbol {
             callPath = function.name
@@ -911,6 +909,7 @@ extension Compilation {
             }
 
             callPath = "\(path).\(function.name)"
+            writtenType = Compilation.typePath(owner, written: true)
         } else {
             report.report(.ERR_TestNotReachable, declaration.identifier.span, "\(marker) marks a function the harness cannot reach")
             return none
@@ -924,7 +923,7 @@ extension Compilation {
             return none
         }
 
-        let test = TestFunction(function, declaration, tree, kind, getFileScope(tree).moduleSymbol.name, callPath, function.thrownType != none, takesBencher)
+        let test = TestFunction(function, declaration, tree, kind, getFileScope(tree).moduleSymbol.name, callPath, writtenType, function.thrownType != none, takesBencher)
         test.expectedTrap = options.trap
         test.expectedLeak = options.leaks
         var tags: String[] = []
@@ -1030,7 +1029,7 @@ extension Compilation {
             return none
         }
 
-        guard let path = Compilation.typePath(type), type.typeKind == .Class || type.typeKind == .Struct, let home = type.containingModule else {
+        guard let path = Compilation.typePath(type, written: true), type.typeKind == .Class || type.typeKind == .Struct, let home = type.containingModule else {
             problem = "'\(type.name)' is not a struct or a class that is not generic"
             return none
         }
@@ -1161,8 +1160,8 @@ extension Compilation {
     }
 
     /// The type's name from inside its module, through the types it is
-    /// nested in; none for a generic one.
-    static fn typePath(_ type: NamedTypeSymbol) -> String? {
+    /// nested in, as code writes it where told; none for a generic one.
+    static fn typePath(_ type: NamedTypeSymbol, written: Bool = false) -> String? {
         var parts: String[] = []
         var here: Symbol? = type
         while let named = here as? NamedTypeSymbol {
@@ -1170,7 +1169,7 @@ extension Compilation {
                 return none
             }
 
-            parts.insert(named.name, at: 0)
+            parts.insert(written ? SyntaxFacts.written(named.name) : named.name, at: 0)
             here = named.containingSymbol
         }
 

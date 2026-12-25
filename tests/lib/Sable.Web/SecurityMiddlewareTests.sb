@@ -5,11 +5,15 @@ module SecurityMiddlewareTests
 // with '@test': run with
 //     tools/stdlib-coverage.sh Sable.Web
 
+import Sable.Concurrency
 import Sable.Crypto.DataProtection
 import Sable.Net
 import Sable.Net.Http
+import Sable.RateLimiting
+import Sable.Security
 import Sable.Testing
 import Sable.Time
+import Sable.Validation
 import Sable.Web
 import Sable.Web.Server
 
@@ -295,4 +299,78 @@ fn antiforgeryCookiesAreSecureOverHttps() async throws {
         HttpField("Cookie", ".Sable.Antiforgery=\(context.item("Sable.Web.AntiforgeryCookie", as: String.self)!)"), HttpField("Content-Type", "multipart/form-data"),
     ]), body: HttpBody(text: "not multipart")))
     expect((try? await antiforgery.isValid(broken)) != true)
+}
+
+// An application whose endpoints each require what one middleware checks,
+// in a group and alone, and count their runs.
+fn requiring(_ middleware: any Middleware...) -> WebApplication {
+    let app = WebApplication()
+    for each in middleware {
+        app.use(each)
+    }
+
+    app.get("/admin") { () in "ran" }.requireAuthorization(.role("admin"))
+    app.get("/named") { () in "ran" }.requireAuthorization("admins")
+    let closed = app.group("/closed").requireAuthorization()
+    closed.get("/in") { () in "ran" }
+    closed.get("/open") { () in "ran" }.allowAnonymous()
+    closed.group("/health").allowAnonymous().get("/up") { () in "ran" }
+    app.get("/token") { () in "ran" }.requireAntiforgery()
+    app.post("/token") { () in "ran" }.requireAntiforgery()
+    app.get("/few") { () in "ran" }.requireRateLimiting("one")
+    app.group("/few").requireRateLimiting("one").get("/any") { () in "ran" }.disableRateLimiting()
+    app.get("/soon") { () in "ran" }.withRequestTimeout(.seconds(5))
+    app.group("/soon").withRequestTimeout(.seconds(5)).get("/late") { () in "ran" }.disableRequestTimeout()
+    app.get("/shared") { () in "ran" }.requireCors("partners").cacheOutput()
+    return app
+}
+
+@test(arguments: [
+    (.get, "/admin", "AuthorizationMiddleware"), (.get, "/named", "AuthorizationMiddleware"), (.get, "/closed/in", "AuthorizationMiddleware"),
+    (.get, "/token", "AntiforgeryMiddleware"), (.post, "/token", "AntiforgeryMiddleware"), (.get, "/few", "RateLimitingMiddleware"),
+    (.get, "/soon", "RequestTimeoutMiddleware"),
+])
+fn anEndpointWhoseRequirementNothingCheckedIsNotRun(_ method: HttpMethod, _ path: String, _ middleware: String) async throws {
+    let refused = await send(requiring(), method, path)
+    expect(refused.status == .internalServerError)
+    let problem = try await refused.body.json(ProblemDetails.self)
+    expect(problem.detail?.contains("'\(middleware)'") == true, problem.detail ?? "no detail")
+}
+
+@test
+fn oneMiddlewareIsNoOthers() async throws {
+    // Authentication says who asks, not whether they may.
+    let app = requiring(AuthenticationMiddleware(Authentication([CookieScheme()])), AntiforgeryMiddleware(Antiforgery()))
+    expect((await send(app, .get, "/admin")).status == .internalServerError)
+    expect((await send(app, .get, "/token")).status == .ok)
+    expect((await send(app, .post, "/token")).status == .badRequest)
+    // One that is there but was passed by did not check.
+    let passing = WebApplication()
+    let checking = AuthorizationMiddleware()
+    passing.use { context, next in
+        return context.header("X-Skip") == none ? try await checking.handle(context, next: next) : try await next.run(context)
+    }
+
+    passing.get("/admin") { () in "ran" }.requireAuthorization(.not(.role("banned")))
+    expect((await send(passing, .get, "/admin")).status == .ok)
+    expect((await send(passing, .get, "/admin", [HttpField("X-Skip", "1")])).status == .internalServerError)
+}
+
+@test
+fn anEndpointThatRequiresNothingNeedsNoMiddleware() async throws {
+    let app = requiring()
+    for path in ["/closed/open", "/closed/health/up", "/few/any", "/soon/late", "/shared"] {
+        expect((await send(app, .get, path)).status == .ok, path)
+    }
+}
+
+@test
+fn anEndpointIsRunOnceItsRequirementsAreChecked() async throws {
+    var limits = RateLimiterOptions()
+    let clock = TestClock()
+    limits.policies["one"] = RateLimitPartition.shared(clock: clock) { FixedWindowRateLimiter(permitLimit: 1, window: .minutes(1), clock: clock) }
+    let app = requiring(RateLimitingMiddleware(limits), RequestTimeoutMiddleware(RequestTimeoutOptions()))
+    expect((await send(app, .get, "/few")).status == .ok)
+    expect((await send(app, .get, "/few")).status == .tooManyRequests)
+    expect((await send(app, .get, "/soon")).status == .ok)
 }

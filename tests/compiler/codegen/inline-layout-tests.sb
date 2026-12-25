@@ -1145,3 +1145,157 @@ fn right(_ o: inout Order, _ b: Order, _ xs: U16[]) {
     let made = Order { id: 1, name: name, codes: b.codes, lines: b.lines }
     print(made.id)
 }
+//=== one-made-by-a-call-is-made-as-braces-make-it
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #3055: the bytes built from the arguments and the defaults, as of a literal.
+module Test
+fn next() -> U32 { print("made"); return 6 }
+@inline_layout
+struct Line { let sku: U8[..8]; var qty: U16 = 1 }
+@inline_layout
+struct Inner { var a: U8 = 3; var b: U16[] = [1, 2] }
+@inline_layout
+struct Order {
+    let id: Int
+    var at: I32[]
+    var lines: Line[] = []
+    let name: U8[..16] = "none"
+    var inner: Inner = Inner(a: 9)
+    var made: U32 = next()
+    var after: Order&<u32>? = none
+}
+@inline_layout
+struct Pair<T> { let first: T; var rest: T[] = []; var more: U8 = 8 }
+@inline_layout
+struct Plain { var a: Int = 4; let b: U8 = 5 }
+struct Outer { let order: Order; let text: String }
+
+fn show(_ o: Order) {
+    var text = "\(o.id) \(o.name.toString()) \(o.made) \(o.inner.a) \(o.inner.b.count) at"
+    for each in o.at { text += " \(each)" }
+    for line in o.lines { text += " \(line.sku.toString())x\(line.qty)" }
+    print(text)
+}
+fn pair<T>(_ a: T, _ b: T) -> Pair<T> => Pair(first: a, rest: [a, b, a])
+fn made<P: Default>(_ type: P.Type) -> P => P()
+protocol Default { init() }
+extension Plain: Default { }
+
+@main
+fn main() {
+    show(Order(id: 5, at: []))
+    let a = Order(id: 6, at: [1, 2, 3], lines: [Line(sku: "ab"), Line(sku: "cde", qty: 7)], name: "Ann", inner: Inner(b: [4]), made: 2)
+    show(a)
+    // Of another's arrays, which are copied out.
+    var b = Order(id: a.id + 1, at: a.at, lines: a.lines, name: a.name, inner: a.inner, made: a.made)
+    b.at.append(4)
+    show(b)
+    show(a)
+    let c = Outer(order: Order(id: 8, at: b.at, made: 0), text: "t")
+    show(c.order)
+    print(c.text)
+    let p = pair(U16(3), U16(4))
+    print("\(p.first) \(p.rest.count) \(p.rest[1]) \(p.more)")
+    let q: Pair<U32> = .init(first: 1)
+    print("\(q.first) \(q.rest.count) \(q.more)")
+    print("\(Plain().a) \(Plain(a: 1).b) \(Plain(b: 7).a) \(made(Plain.self).b)")
+    let all = [1, 2].map { Order(id: $0, at: [I32($0)], made: 1) }
+    for each in all { show(each) }
+    match Order.fromBytes(Bytes.of(a)) {
+        case .Ok(let read) => show(read)
+        case .Invalid(let why) => print(why)
+    }
+}
+//=== one-made-by-a-call-is-made-as-braces-make-it-optimised
+//@ source: one-made-by-a-call-is-made-as-braces-make-it
+//@ run: run -O2
+//=== an-initialiser-of-its-own-makes-one
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+@inline_layout
+struct Plain { var a: Int = 4; let b: U8 }
+
+@inline_layout
+struct Own {
+    var a: Int
+    var xs: U16[]
+
+    init(_ n: Int) {
+        self.a = n
+        self.xs = [1, 2]
+        xs.append(U16(n))
+    }
+}
+
+@inline_layout
+struct Given { var a: Int; var b: Int }
+
+extension Given {
+    init(_ n: Int) { self.init(a: n, b: n + 1) }
+}
+
+@main
+fn main() {
+    let own = Own(3)
+    print("\(own.a) \(own.xs.count) \(own.xs[2])")
+    print(Given(3).b)
+    let make: (Int, U8) -> Plain = Plain.init
+    print("\(make(1, 2).a) \(make(1, 2).b)")
+}
+//=== an-initialiser-of-its-own-makes-one-optimised
+//@ source: an-initialiser-of-its-own-makes-one
+//@ run: run -O2
+//=== one-of-another-package-is-made-by-a-call
+//@ steps
+//@ env: SABLE_HOME={case}/home
+sable build -q
+$ target/dev/app
+sable build -q --release
+$ target/release/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("orders", "orders")],
+}
+//--- src/main.sb
+module App
+
+import Orders
+
+fn main() {
+    let order = Order(id: 5, codes: [1, 2])
+    print("\(order.id) \(order.codes.count) \(order.codes[1]) \(order.kind)")
+    print(Order(9).kind)
+}
+//--- orders/package.sb
+import Sable.Build
+
+let manifest = Package { name: "orders", version: "1.0.0" }
+//--- orders/src/lib.sb
+module Orders
+
+@inline_layout
+public struct Order {
+    public let id: Int
+    public var codes: U16[] = []
+    public var kind: U8 = 3
+
+    public init(id: Int, codes: U16[]) {
+        self.id = id
+        self.codes = codes
+    }
+
+    public init(_ id: Int) {
+        self.id = id
+        self.codes = []
+        self.kind = 4
+    }
+}

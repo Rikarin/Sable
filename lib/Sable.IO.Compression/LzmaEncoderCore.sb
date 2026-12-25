@@ -211,6 +211,22 @@ final class LzmaEncoderCore {
     var foundCount: Int
     var hashed: Int
 
+    /// The first place left out of the tree for having fewer than 'nice'
+    /// bytes after it when it was reached, more of which may come, or -1:
+    /// it and those after it are put in once they have them (`putLeftOut`).
+    ///
+    /// The tree is of places in the order of their first 'nice' bytes, and a
+    /// search trusts that order: it takes bytes as matched that it did not
+    /// compare. A place put in by the bytes there are would take the place
+    /// of another the same as far as they go, and what comes after them may
+    /// put it elsewhere: then a match is found that is none. Where no more
+    /// can come (`isEnding`) the bytes there are decide, since no later
+    /// place has more.
+    var leftOut: Int
+
+    /// Whether the bytes given are all there will be.
+    var isEnding: Bool
+
     /// The matches found at a place, and those found ahead of it.
     let matches: Block
     let ahead: Block
@@ -281,6 +297,8 @@ final class LzmaEncoderCore {
         foundAt = -1
         foundCount = 0
         hashed = 0
+        leftOut = -1
+        isEnding = false
         matches = Block(count: 8 * 280)
         ahead = Block(count: 8 * 280)
         aheadCount = 0
@@ -446,7 +464,8 @@ final class LzmaEncoderCore {
         let at = hashed
         hashed = at &+ 1
         let avail = filled &- at < lzmaMaxMatch ? filled &- at : lzmaMaxMatch
-        if avail < 4 || filled &- at < 4 {
+        let isLeftOut = isTree && self.leaves(at, avail)
+        if avail < 4 {
             return 0
         }
 
@@ -458,9 +477,12 @@ final class LzmaEncoderCore {
         let candidate3 = load32(slot3) unchecked as Int
         var candidate = load32(slot4) unchecked as Int
         store32(here, slot3)
-        store32(here, slot4)
+        if !isLeftOut {
+            store32(here, slot4)
+        }
+
         if isTree {
-            let count = self.tree(at, candidate, candidate3, avail, list, isFinding: true)
+            let count = isLeftOut ? self.look(at, candidate, candidate3, avail, list) : self.tree(at, candidate, candidate3, avail, list, isFinding: true)
             foundAt = at
             foundCount = count
             copyBytes(from: list, to: ahead.address, 8 &* count)
@@ -469,6 +491,100 @@ final class LzmaEncoderCore {
 
         store32(candidate unchecked as U32, chain.address &+ 4 &* (at & chainMask))
         return self.search(at, candidate, candidate3, avail, list)
+    }
+
+    /// Whether a place of so many bytes is left out of the tree for now.
+    @inline(always)
+    unsafe fn leaves(_ at: Int, _ avail: Int) -> Bool {
+        if avail >= nice || isEnding {
+            return false
+        }
+
+        if leftOut < 0 {
+            leftOut = at
+        }
+
+        return true
+    }
+
+    /// The places left out put in the tree, if the first has the bytes for
+    /// it now: up to the next to encode, those after it as they are found.
+    unsafe fn putLeftOut() {
+        if leftOut < 0 || filled &- leftOut < nice && !isEnding {
+            return
+        }
+
+        hashed = leftOut
+        leftOut = -1
+        foundAt = -1
+        if hashed < position {
+            self.skip(position &- hashed)
+        }
+    }
+
+    /// The match of the last place with the same 3 bytes, into 'list': its
+    /// length, or 0 if there is none.
+    @inline(always)
+    unsafe fn last3(_ at: Int, _ candidate3: Int, _ avail: Int, _ lowest: Int, _ list: Int) -> Int {
+        let c = candidate3 &- 1 &+ origin
+        if candidate3 > 0 && c >= lowest && c < at {
+            let p = buffer.address &- origin &+ at
+            let distance = at &- c
+            let length = matchLength(p, p &- distance, from: 0, most: avail)
+            if length >= 3 {
+                store32(length unchecked as U32, list)
+                store32((distance &- 1) unchecked as U32, list &+ 4)
+                return length
+            }
+        }
+
+        return 0
+    }
+
+    /// The matches at a place of fewer than 'nice' bytes by the tree, into
+    /// 'list', the tree left as it is.
+    unsafe fn look(_ at: Int, _ first: Int, _ candidate3: Int, _ avail: Int, _ list: Int) -> Int {
+        let base = buffer.address &- origin
+        let p = base &+ at
+        let reach = dictionary < chainMask ? dictionary : chainMask
+        let lowest = at &- reach > start ? at &- reach : start
+        var best = self.last3(at, candidate3, avail, lowest, list)
+        var count = best > 0 ? 1 : 0
+        var smallerLength = 0
+        var largerLength = 0
+        var candidate = first
+        var steps = depth
+        while candidate != 0 && steps > 0 {
+            let c = candidate &- 1 &+ origin
+            if c < lowest || c >= at {
+                break
+            }
+
+            steps = steps &- 1
+            let pair = chain.address &+ 8 &* (c & chainMask)
+            let q = base &+ c
+            let length = matchLength(p, q, from: smallerLength < largerLength ? smallerLength : largerLength, most: avail)
+            if length > best && length > 2 {
+                store32(length unchecked as U32, list &+ 8 &* count)
+                store32((at &- c &- 1) unchecked as U32, list &+ 8 &* count &+ 4)
+                count = count &+ 1
+                best = length
+            }
+
+            if length >= avail {
+                break
+            }
+
+            if load8(q &+ length) < load8(p &+ length) {
+                candidate = load32(pair &+ 4) unchecked as Int
+                smallerLength = length
+            } else {
+                candidate = load32(pair) unchecked as Int
+                largerLength = length
+            }
+        }
+
+        return count
     }
 
     /// The matches at a place by the tree, into 'list', the place put in
@@ -484,16 +600,11 @@ final class LzmaEncoderCore {
         let lowest = at &- reach > start ? at &- reach : start
         var count = 0
         var best = 2
-        if isFinding && candidate3 > 0 {
-            let c = candidate3 &- 1 &+ origin
-            if c >= lowest && c < at {
-                let length = matchLength(p, base &+ c, from: 0, most: avail)
-                if length >= 3 {
-                    store32(length unchecked as U32, list)
-                    store32((at &- c &- 1) unchecked as U32, list &+ 4)
-                    count = 1
-                    best = length
-                }
+        if isFinding {
+            let length = self.last3(at, candidate3, avail, lowest, list)
+            if length > 0 {
+                count = 1
+                best = length
             }
         }
 
@@ -591,19 +702,10 @@ final class LzmaEncoderCore {
         var candidate = first
         let reach = dictionary < chainMask ? dictionary : chainMask
         let lowest = at &- reach > start ? at &- reach : start
-        var count = 0
-        var best = 2
-        if candidate3 > 0 {
-            let c = candidate3 &- 1 &+ origin
-            if c >= lowest && c < at {
-                let length = matchLength(p, base &+ c, from: 0, most: avail)
-                if length >= 3 {
-                    store32(length unchecked as U32, list)
-                    store32((at &- c &- 1) unchecked as U32, list &+ 4)
-                    count = 1
-                    best = length
-                }
-            }
+        var best = self.last3(at, candidate3, avail, lowest, list)
+        var count = best > 0 ? 1 : 0
+        if best == 0 {
+            best = 2
         }
 
         var steps = depth
@@ -646,14 +748,18 @@ final class LzmaEncoderCore {
         while i < count {
             let at = hashed
             hashed = at &+ 1
-            if filled &- at >= 4 {
+            let avail = filled &- at < lzmaMaxMatch ? filled &- at : lzmaMaxMatch
+            if isTree && self.leaves(at, avail) {
+                if avail >= 4 {
+                    store32((at &- origin &+ 1) unchecked as U32, head3.address &+ 4 &* self.hash3(base &+ at))
+                }
+            } else if avail >= 4 {
                 let p = base &+ at
                 let here = (at &- origin &+ 1) unchecked as U32
                 let slot3 = head3.address &+ 4 &* self.hash3(p)
                 let slot4 = head4.address &+ 4 &* self.hash4(p)
                 if isTree {
                     let candidate = load32(slot4) unchecked as Int
-                    let avail = filled &- at < lzmaMaxMatch ? filled &- at : lzmaMaxMatch
                     _ = self.tree(at, candidate, 0, avail, matches.address, isFinding: false)
                 } else {
                     store32(load32(slot4), chain.address &+ 4 &* (at & chainMask))

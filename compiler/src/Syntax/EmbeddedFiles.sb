@@ -5,12 +5,53 @@ module Compiler.Syntax
 // a directory a pattern matches, read as the program is compiled. A path
 // is relative to the directory of the file that embeds it, written with
 // '/'. The C#'s glob, a regular expression there, is matched by hand.
-//
-// Fingerprint's regular expression for an '#embed' is matched by hand.
 
 import Sable.Crypto
 import Sable.IO
+import Sable.Syntax
 import Sable.Text
+
+/// What an '#embed' names, in every form there is: a file, or a directory
+/// and which of its files, and whether their bytes are wanted.
+public struct EmbedArguments {
+    public let path: String
+    public let isDirectory: Bool
+    public let matching: String?
+    public let isBytes: Bool
+
+    /// The arguments read, or what is wrong and with which node of them.
+    public static fn read(_ list: ArgumentListSyntax) -> (arguments: EmbedArguments?, at: SyntaxNode, problem: String) {
+        var labels: String?[] = []
+        var values: String[] = []
+        var isBytes = false
+        for (i, argument) in list.arguments.enumerated() {
+            let value = LiteralExpressionSyntax.cast(argument.expression.node).flatMap { $0.token.green.value }
+            if argument.nameToken?.name == "bytes" && i == list.arguments.count - 1 && i > 0 {
+                guard case .Boolean(let given)? = value else {
+                    return (none, argument.node, "'bytes:' of '#embed' is 'true' or 'false'")
+                }
+
+                isBytes = given
+                continue
+            }
+
+            guard case .Text(let named)? = value else {
+                return (none, argument.node, "what '#embed' embeds is named by a string literal")
+            }
+
+            labels.append(argument.nameToken?.name)
+            values.append(named)
+        }
+
+        let isFile = labels.count == 1 && labels[0] == none
+        let isDirectory = !labels.isEmpty && labels.count <= 2 && labels[0] == "directory" && (labels.count == 1 || labels[1] == "matching")
+        if !isFile && !isDirectory {
+            return (none, list.node, "'#embed' takes a file, '#embed(\"file\")', or a directory and what of it, '#embed(directory: \"dir\", matching: \"*.txt\")', and 'bytes: true' for their bytes")
+        }
+
+        return (EmbedArguments(path: values[0], isDirectory: isDirectory, matching: values.count > 1 ? values[1] : none, isBytes: isBytes), list.node, "")
+    }
+}
 
 public struct EmbeddedFiles {
     /// A file's text; or why it cannot be read, or is not UTF-8.
@@ -113,26 +154,24 @@ public struct EmbeddedFiles {
         return (files, none)
     }
 
-    /// A hash of everything a file's 'text' embeds, found by its '#embed's
-    /// whose arguments are string literals — the only ones there are — for
-    /// a build cache to key the file by, why one is not there or cannot be
-    /// read with it; empty when it embeds nothing (or
-    /// when it is not on disk: no 'directory').
-    public static fn fingerprint(_ directory: String?, _ text: String) -> String {
-        guard let base = directory, text.contains("#embed") else {
+    /// A hash of everything a file's '#embed's read, for a build cache to key
+    /// the file by, why one is not there or cannot be read with it; empty when
+    /// it embeds nothing (or when it is not on disk: no 'directory'). They are
+    /// those of the parsed file, so that each is found however it is written.
+    /// 'options' are what the build parses it with: a branch it does not take
+    /// embeds nothing.
+    public static fn fingerprint(_ directory: String?, _ text: String, _ options: ParseOptions) -> String {
+        guard let base = directory, text.contains("embed") && EmbeddedFiles.mayEmbed(text.utf8Bytes()) else {
             return ""
         }
 
         let hashed = TextBuilder()
-        let bytes = text.utf8Bytes()
-        var at = 0
-        while at < bytes.count {
-            guard let found = EmbeddedFiles.embedAt(bytes, at) else {
-                at += 1
+        for node in SyntaxTree(text, ParsedFile.parse(text, options).root, path: "").root.descendantNodesAndSelf() {
+            guard let builtin = BuiltinExpressionSyntax.cast(node), builtin.nameToken.text == "embed", let list = builtin.argumentList, let found = EmbedArguments.read(list).arguments else {
                 continue
             }
 
-            hashed.append(String.fromUtf8Lossy(bytes[at..<found.end]) + "\n")
+            hashed.append("\(found.isDirectory) \(found.isBytes)\n\(found.path)\n\(found.matching ?? "")\n")
             if found.isBytes {
                 // Bytes are hashed as they are: they need be no text.
                 if found.isDirectory {
@@ -161,11 +200,28 @@ public struct EmbeddedFiles {
                     hashed.append("\(EmbeddedFiles.utf16Count(read))\n\(read)\n")
                 }
             }
-
-            at = found.end
         }
 
-        return "\(HashAlgorithm.Sha256.digest(of: hashed.build().utf8Bytes()))"
+        let written = hashed.build()
+        return written.isEmpty ? "" : "\(HashAlgorithm.Sha256.digest(of: written.utf8Bytes()))"
+    }
+
+    /// Whether the text has the word 'embed', without which it has no
+    /// '#embed' and need not be parsed to say so. What stands between the '#'
+    /// and the word, or that it is in a comment, only the parsed file says.
+    static fn mayEmbed(_ bytes: U8[]) -> Bool {
+        let isWord = { (b: U8) in b >= 0x80 || b == 0x5F || (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) }
+        var at = 0
+        while at + 5 <= bytes.count {
+            if bytes[at] == 0x65 && bytes[at + 1] == 0x6D && bytes[at + 2] == 0x62 && bytes[at + 3] == 0x65 && bytes[at + 4] == 0x64
+                && (at == 0 || !isWord(bytes[at - 1])) && (at + 5 == bytes.count || !isWord(bytes[at + 5])) {
+                return true
+            }
+
+            at += 1
+        }
+
+        return false
     }
 
     /// A string's length as .NET counts it, in UTF-16 units.
@@ -176,116 +232,6 @@ public struct EmbeddedFiles {
         }
 
         return count
-    }
-
-    /// The '#embed' at byte 'at', as the C#'s pattern
-    /// '#embed\(\s*(?:(?<directory>directory:)\s*)?"(?<path>[^"\\]*)"(?:\s*,\s*matching:\s*"(?<matching>[^"\\]*)")?(?:\s*,\s*bytes:\s*(?<bytes>true|false))?\s*\)'
-    /// matches it: where it ends, and its parts; none where it does not.
-    static fn embedAt(_ bytes: U8[], _ start: Int) -> (end: Int, isDirectory: Bool, path: String, matching: String?, isBytes: Bool)? {
-        var at = start
-        if !EmbeddedFiles.literal(bytes, &at, "#embed(") {
-            return none
-        }
-
-        EmbeddedFiles.skipSpace(bytes, &at)
-        var isDirectory = false
-        var afterLabel = at
-        if EmbeddedFiles.literal(bytes, &afterLabel, "directory:") {
-            isDirectory = true
-            at = afterLabel
-            EmbeddedFiles.skipSpace(bytes, &at)
-        }
-
-        guard let path = EmbeddedFiles.quoted(bytes, &at) else {
-            return none
-        }
-
-        // The optional ', matching: "…"', taken only where it is whole.
-        var matching: String? = none
-        var tried = at
-        EmbeddedFiles.skipSpace(bytes, &tried)
-        if EmbeddedFiles.literal(bytes, &tried, ",") {
-            EmbeddedFiles.skipSpace(bytes, &tried)
-            if EmbeddedFiles.literal(bytes, &tried, "matching:") {
-                EmbeddedFiles.skipSpace(bytes, &tried)
-                if let pattern = EmbeddedFiles.quoted(bytes, &tried) {
-                    matching = pattern
-                    at = tried
-                }
-            }
-        }
-
-        // The optional ', bytes: true' (or false).
-        var isBytes = false
-        tried = at
-        EmbeddedFiles.skipSpace(bytes, &tried)
-        if EmbeddedFiles.literal(bytes, &tried, ",") {
-            EmbeddedFiles.skipSpace(bytes, &tried)
-            if EmbeddedFiles.literal(bytes, &tried, "bytes:") {
-                EmbeddedFiles.skipSpace(bytes, &tried)
-                var taken = tried
-                if EmbeddedFiles.literal(bytes, &taken, "true") {
-                    isBytes = true
-                    at = taken
-                } else if EmbeddedFiles.literal(bytes, &tried, "false") {
-                    at = tried
-                }
-            }
-        }
-
-        EmbeddedFiles.skipSpace(bytes, &at)
-        if !EmbeddedFiles.literal(bytes, &at, ")") {
-            return none
-        }
-
-        return (end: at, isDirectory: isDirectory, path: path, matching: matching, isBytes: isBytes)
-    }
-
-    static fn literal(_ bytes: U8[], _ at: inout Int, _ text: String) -> Bool {
-        let expected = text.utf8Bytes()
-        if at + expected.count > bytes.count {
-            return false
-        }
-
-        for k in 0..<expected.count {
-            if bytes[at + k] != expected[k] {
-                return false
-            }
-        }
-
-        at += expected.count
-        return true
-    }
-
-    /// '\s*', of ASCII white space.
-    static fn skipSpace(_ bytes: U8[], _ at: inout Int) {
-        while at < bytes.count && (bytes[at] == 0x20 || bytes[at] >= 0x09 && bytes[at] <= 0x0D) {
-            at += 1
-        }
-    }
-
-    /// '"[^"\\]*"': the text between the quotes.
-    static fn quoted(_ bytes: U8[], _ at: inout Int) -> String? {
-        if at >= bytes.count || bytes[at] != 0x22 {
-            return none
-        }
-
-        var end = at + 1
-        while end < bytes.count && bytes[end] != 0x22 {
-            if bytes[end] == 0x5C {
-                return none
-            }
-
-            end += 1
-        }
-
-        if end >= bytes.count {
-            return none
-        }
-
-        let text = String.fromUtf8Lossy(bytes[(at + 1)..<end])
-        at = end + 1
-        return text
     }
 
     /// Whether 'a' sorts before 'b' as .NET's ordinal comparison has it: by

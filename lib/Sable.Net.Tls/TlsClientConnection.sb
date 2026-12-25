@@ -53,6 +53,10 @@ public struct TlsClientConnection: Sendable {
     /// The session offered, if any.
     var offeredSession: TlsSession?
 
+    /// Whether the options' trust takes the server of the session offered:
+    /// one from the cache, and not yet one the caller gave.
+    var isSessionTrusted = false
+
     /// The secret tickets' keys are derived from, once the handshake is
     /// over.
     var resumptionSecret: SymmetricKey? = none
@@ -97,13 +101,13 @@ public struct TlsClientConnection: Sendable {
     /// The application protocol the server chose; none if it chose none.
     public private(set) var applicationProtocol: String? = none
 
-    /// The server's certificates as it sent them, its own first; none if
-    /// a session was resumed.
+    /// The server's certificates as it sent them, its own first: where a
+    /// session was resumed, in the handshake it began with.
     public private(set) var peerCertificates: Certificate[] = []
 
     /// Whether the server took the session offered: the handshake was a
-    /// resumption, and the server's certificate was trusted when the session
-    /// was made.
+    /// resumption. The certificates the server sent when the session was
+    /// made are trusted by these options too.
     public private(set) var isResumed = false
 
     /// Whether early data is offered (RFC 8446 §4.2.10): the options ask
@@ -168,7 +172,7 @@ public struct TlsClientConnection: Sendable {
     init(host: String, options: TlsClientOptions, quic: TlsQuic?) {
         let shares = TlsClientConnection.firstShares(options, quic: quic != none)
         let time = options.time ?? UtcDateTime.now()
-        let session = TlsClientConnection.offers(.Tls13, options, quic: quic != none) ? options.sessionCache?.take(host: host, at: time) : none
+        let session = TlsClientConnection.offers(.Tls13, options, quic: quic != none) ? options.sessionCache?.take(host: host, at: time, for: options) : none
         var early = false
         if let offered = session, quic != none && options.earlyData && offered.maxEarlyData > 0, let name = offered.applicationProtocol {
             early = options.applicationProtocols.contains(name)
@@ -176,6 +180,7 @@ public struct TlsClientConnection: Sendable {
 
         let hello = TlsClientConnection.clientHello(host: host, options: options, keyShares: shares, session: session, at: time, quicParameters: quic?.localParameters, earlyData: early)
         self.init(host: host, options: options, clientHello: hello, keyShares: shares, session: session, quic: quic)
+        isSessionTrusted = true
         if early {
             // The client_early_traffic_secret, of the ClientHello alone.
             let suite = session!.cipherSuite
@@ -372,7 +377,7 @@ public struct TlsClientConnection: Sendable {
 
                 peerCertificates = certificates
                 addToTranscript(message)
-                try checkTrust()
+                try options.checkTrust(peerCertificates, host: host, at: options.time ?? UtcDateTime.now())
                 state = .WaitCertificateVerify
             }
             case .WaitCertificateVerify => {
@@ -546,7 +551,12 @@ public struct TlsClientConnection: Sendable {
                 throw .Failed(.illegalParameter, reason: "a session resumed with a suite of another hash")
             }
 
+            if !isSessionTrusted {
+                try options.checkTrust(session.peerCertificates, host: host, at: time)
+            }
+
             preSharedKey = session.resumptionKey
+            peerCertificates = session.peerCertificates
             isResumed = true
         }
 
@@ -677,7 +687,7 @@ public struct TlsClientConnection: Sendable {
 
         let suite = cipherSuite!
         let key = TlsKeySchedule.expandLabel(suite, resumptionSecret!, "resumption", context: nonce, byteCount: suite.hashAlgorithm.digestByteCount)
-        let session = TlsSession(ticket: ticket, resumptionKey: key, cipherSuite: suite, received: time, lifetime: .seconds(lifetime), ageAdd: ageAdd, maxEarlyData: maxEarlyData, applicationProtocol: applicationProtocol, quicTransportParameters: records.quic?.peerParameters)
+        let session = TlsSession(ticket: ticket, resumptionKey: key, cipherSuite: suite, received: time, lifetime: .seconds(lifetime), ageAdd: ageAdd, maxEarlyData: maxEarlyData, applicationProtocol: applicationProtocol, quicTransportParameters: records.quic?.peerParameters, peerCertificates: peerCertificates, clientCertificates: options.certificateChain)
         cache.add(session, host: host)
     }
 
@@ -814,38 +824,6 @@ public struct TlsClientConnection: Sendable {
             let message = handshakeMessage(15, verify)
             try records.send(message)
             transcript.append(contentsOf: message)
-        }
-    }
-
-    fn checkTrust() throws(TlsError) {
-        let leaf = peerCertificates[0]
-        match options.trust {
-            case .Verified(let verifier) => {
-                do {
-                    _ = try verifier.verify(leaf, intermediates: peerCertificates[1..<peerCertificates.count], host: host, at: options.time ?? UtcDateTime.now())
-                } catch {
-                    throw .UntrustedCertificate(error)
-                }
-            }
-            case .Pinned(let pinned) => {
-                if !pinned.contains(leaf) {
-                    throw .UntrustedCertificate(.UnknownIssuer(issuer: "\(leaf.issuer)"))
-                }
-            }
-            case .Validated(let verifier, let check) => {
-                var found: CertificateError? = none
-                do {
-                    _ = try verifier.verify(leaf, intermediates: peerCertificates[1..<peerCertificates.count], host: host, at: options.time ?? UtcDateTime.now())
-                } catch {
-                    found = error
-                }
-
-                do {
-                    try check(TlsCertificateCheck(host: host, certificates: peerCertificates, error: found))
-                } catch {
-                    throw .UntrustedCertificate(error)
-                }
-            }
         }
     }
 

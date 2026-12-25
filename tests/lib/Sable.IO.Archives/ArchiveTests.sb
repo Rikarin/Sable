@@ -254,3 +254,64 @@ fn aLinkThroughAnotherDoesNotLeadOut(_ kind: String) throws {
         expect(try File.readBytes(temp.path.appending("good").appending(name)) == [1], name)
     }
 }
+
+// ---- What opening one may take ---------------------------------------------------
+
+@test(arguments: ["a.tar", "a.tar.gz", "a.zip"])
+fn anArchiveOpensWithNoMoreEntriesThanAllowed(_ name: String) throws {
+    let temp = try Temp.directory()
+    let root = temp.path.appending("in")
+    try Directory.create(root)
+    for i in 0..<3 {
+        try File.write(root.appending("\(i).txt"), "x")
+    }
+
+    let path = temp.path.appending(name)
+    if name.hasSuffix(".zip") {
+        try Zip.create(path, from: root)
+    } else {
+        try Tar.create(path, from: root)
+    }
+
+    var limits = ArchiveLimits()
+    limits.maximumEntries = 3
+    expect(try Archive.open(path, limits: limits).entries.count == 3)
+    limits.maximumEntries = 2
+    expectThrows(saying: "the archive has more than 2 entries") { _ = try Archive.open(path, limits: limits) }
+}
+
+@test
+fn whatATarArchivesGlobalRecordsAddToEachEntryIsLimited() throws {
+    // The first entry's record, of 1000 bytes, made a global one, which each
+    // of the 50 entries has.
+    let writer = TarWriter(MemoryStream())
+    for i in 0..<50 {
+        var entry = TarEntry("\(10 + i)")
+        if i == 0 {
+            entry.attributes["comment"] = "c".repeated(1000)
+        }
+
+        try writer.add(entry)
+    }
+
+    try writer.finish()
+    var bytes = writer.inner.bytes
+    expect(bytes[156] == 0x78)
+    bytes[156] = 0x67
+    // Its checksum put right: "x" is 17 more than "g", and the last digits
+    // are octal.
+    var digits = try Int.parse(String.fromUtf8Lossy(bytes[148..<154]), radix: 8) - 17
+    for i in 0..<6 {
+        bytes[153 - i] = 0x30 + U8(digits & 7)
+        digits = digits >> 3
+    }
+
+    let temp = try Temp.directory()
+    let path = temp.path.appending("a.tar")
+    try File.writeBytes(path, bytes)
+    var limits = ArchiveLimits()
+    limits.maximumHeader = 50 * 1009
+    expect(try Archive.open(path, limits: limits).entries.count == 50)
+    limits.maximumHeader -= 1
+    expectThrows(saying: "the archive has more than 50449 bytes of names and records") { _ = try Archive.open(path, limits: limits) }
+}

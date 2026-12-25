@@ -126,7 +126,7 @@ extension Bindgen {
 
         var asked: String[] = []
         for m in macros {
-            if m.isUtf8 && (Bindgen.integerLiteral(m.body) == none || Bindgen.isUnsignedLiteral(m.body)) && Bindgen.stringLiterals(m.body) == none && Bindgen.mayBeExpression(m.body) {
+            if m.isUtf8 && Bindgen.signedLiteral(m.body) == none && !Bindgen.isNoNumber(m.body) && Bindgen.stringLiterals(m.body) == none && Bindgen.mayBeExpression(m.body) {
                 asked.append(m.name)
             }
         }
@@ -216,7 +216,7 @@ extension Bindgen {
             var anyTakesIt = false
             for f in fields {
                 let t = Bindgen.strip(Bindgen.qualType(f))
-                if !(t.hasSuffix("*") || t.contains("(*")) || Bindgen.isBitfield(f) {
+                if !(t.hasSuffix("*") || t.contains("(*")) || Bindgen.arrayType(t) != none || Bindgen.isBitfield(f) {
                     allPointers = false
                 }
 
@@ -554,7 +554,12 @@ extension Bindgen {
                 var value = next
                 if let text = Bindgen.firstValue(constant) {
                     // One past Int's, of an enum of an unsigned 64-bit integer, is its bits.
-                    value = (try? Int.parse(text)) ?? (try? U64.parse(text)).map { $0 unchecked as Int } ?? 0
+                    guard let read = (try? Int.parse(text)) ?? (try? U64.parse(text)).map({ $0 unchecked as Int }) else {
+                        skipped.append("let \(Bindgen.nameOf(constant)): its value, \(text), is past 64 bits")
+                        continue
+                    }
+
+                    value = read
                 }
 
                 next = value &+ 1
@@ -921,7 +926,7 @@ extension Bindgen {
 
         // The constants: those of anonymous enums, then the header's #defines: a literal integer, a
         // string, a limit of a type, and what clang works out of the others ('SDL_UINT64_C(0x20)',
-        // and an unsigned literal, '0x20u', whose type is clang's).
+        // and a literal that is unsigned, '0x20u', or may be, '0xFFFFFFFF', whose type is clang's).
         var notUtf8 = Set<String>()
         for macro in macros {
             if bound.contains(macro.name) {
@@ -936,14 +941,13 @@ extension Bindgen {
                 continue
             }
 
-            if !Bindgen.isUnsignedLiteral(macro.body), let text = Bindgen.integerLiteral(macro.body) {
-                let negative = text.hasPrefix("-")
-                let digits = negative ? Lexer.slice(text, 1, text.utf8Count) : text
-                let parsed = digits.hasPrefix("0x") || digits.hasPrefix("0X") ? Bindgen.parseHex(Lexer.slice(digits, 2, digits.utf8Count)) : (try? Int.parse(digits))
-                if let value = parsed, bound.insert(macro.name) {
-                    constants.append("public let \(Bindgen.identifier(macro.name)): Int = \(negative ? 0 &- value : value)\n")
-                    constantTypes[macro.name] = "Int"
-                }
+            if let value = Bindgen.signedLiteral(macro.body) {
+                bound.insert(macro.name)
+                constants.append("public let \(Bindgen.identifier(macro.name)): Int = \(value)\n")
+                constantTypes[macro.name] = "Int"
+            } else if Bindgen.isNoNumber(macro.body) {
+                bound.insert(macro.name)
+                skipped.append("macro \(macro.name): C reads no number in '\(macro.body)'")
             } else if let text = Bindgen.sableString(macro.body) {
                 bound.insert(macro.name)
                 constants.append("public let \(Bindgen.identifier(macro.name)): String = \(text)\n")
@@ -966,6 +970,9 @@ extension Bindgen {
                 } else if let why = reason {
                     skipped.append("macro \(macro.name): \(why)")
                 }
+            } else if Bindgen.integerLiteral(macro.body) != none {
+                bound.insert(macro.name)
+                skipped.append("macro \(macro.name): clang works no value out of '\(macro.body)'")
             }
         }
 
@@ -1122,25 +1129,6 @@ extension Bindgen {
         }
 
         into.append(record)
-    }
-
-    /// Hexadecimal digits as .NET's long.TryParse(HexNumber) reads them:
-    /// sixteen digits at most, the last bit the sign.
-    static fn parseHex(_ digits: String) -> Int? {
-        var significant = digits
-        while significant.utf8Count > 1 && significant.hasPrefix("0") {
-            significant = Lexer.slice(significant, 1, significant.utf8Count)
-        }
-
-        if significant.isEmpty || significant.utf8Count > 16 {
-            return none
-        }
-
-        guard let value = try? U64.parse(significant, radix: 16) else {
-            return none
-        }
-
-        return value unchecked as Int
     }
 
     /// Whether a type is the header's flags integer, '^\w*Flags\d*$': 'VkFlags64', 'WGPUFlags'.

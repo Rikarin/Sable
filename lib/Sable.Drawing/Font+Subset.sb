@@ -15,7 +15,8 @@ extension Font {
     /// A font program of the glyphs (glyph 0, and the components of a
     /// composite, are kept too; a glyph past `glyphCount` is not, having
     /// no outline), as `options` says: each kept glyph's outline, advance
-    /// and side bearing are the font's. A TrueType font gives TrueType; a
+    /// and side bearing are the font's, those of the design of a `varied`
+    /// one in whole units. A TrueType font gives TrueType; a
     /// CFF font a CID-keyed CFF, bare or in an OpenType font, a name-keyed
     /// one converted (its CIDs its glyph ids, of the registry "Adobe" and
     /// ordering "Identity"), its subroutines inlined into the charstrings
@@ -110,20 +111,33 @@ extension Font {
             fontPut32(&maxp, 0x5000)
             fontPut16(&maxp, order.count)
             writer.add("maxp", maxp)
-            try addCommonTables(&writer, order, newIds, options)
+            try addCommonTables(&writer, order, newIds, [], options)
             return FontSubset(data: writer.finish(0x4F54544F), format: .OpenTypeCff, glyphMap: glyphMap)
+        }
+
+        var written = options
+        if !coordinates.isEmpty && table("cvar") != none {
+            written.keepHinting = false
         }
 
         var writer = SfntWriter()
         var glyf: U8[] = []
         var offsets = [0]
+        // How far the left edge of each glyph of a varied font moved.
+        var moved: Int[] = []
+        var points = GlyphPoints()
         for g in order {
             if g >= 0 {
                 let (start, end) = glyphRange(g)
                 var data = U8[](bytes[start..<end])
+                if !coordinates.isEmpty {
+                    data = try variedGlyph(g, &points)
+                    moved.append(data.isEmpty ? 0 : fontI16(data, 2) - fontI16(bytes, start + 2))
+                }
+
                 if !data.isEmpty && fontI16(data, 0) < 0 {
-                    try rewriteComposite(&data, g, newIds, options)
-                } else if !data.isEmpty && !options.keepHinting {
+                    try rewriteComposite(&data, g, newIds, written)
+                } else if !data.isEmpty && !written.keepHinting {
                     data = try withoutInstructions(data, g)
                 }
 
@@ -131,6 +145,8 @@ extension Font {
                 if glyf.count % 2 != 0 {
                     glyf.append(0)
                 }
+            } else if !coordinates.isEmpty {
+                moved.append(0)
             }
 
             offsets.append(glyf.count)
@@ -151,7 +167,7 @@ extension Font {
         var maxp = U8[](table("maxp")!)
         maxp.writeU16(U16(order.count), at: 4, endian: .Big)
         writer.add("maxp", maxp)
-        if options.keepHinting {
+        if written.keepHinting {
             for tag in ["cvt ", "fpgm", "prep", "gasp"] {
                 if let t = table(tag) {
                     writer.add(tag, U8[](t))
@@ -159,7 +175,7 @@ extension Font {
             }
         }
 
-        try addCommonTables(&writer, order, newIds, options)
+        try addCommonTables(&writer, order, newIds, moved, options)
         writer.setLocaFormat(long)
         return FontSubset(data: writer.finish(0x00010000), format: .TrueType, glyphMap: glyphMap)
     }
@@ -215,6 +231,122 @@ extension Font {
         }
     }
 
+    /// The glyph's data at the font's coordinates: a simple glyph's points
+    /// as gvar moves them, a composite's components' offsets, both rounded
+    /// to whole units, and the box of either.
+    fn variedGlyph(_ g: Int, _ points: inout GlyphPoints) throws(FontError) -> U8[] {
+        let (start, end) = glyphRange(g)
+        points.clear()
+        try collect(g, 0, &points)
+        if start == end {
+            return []
+        }
+
+        let contours = fontI16(bytes, start)
+        var box = points.xs.isEmpty ? (0, 0, 0, 0) : (.max, .max, .min, .min)
+        for i in 0..<points.count {
+            let x = try glyphUnit(points.xs[i], g)
+            let y = try glyphUnit(points.ys[i], g)
+            box = (box.0.min(x), box.1.min(y), box.2.max(x), box.3.max(y))
+        }
+
+        var data: U8[] = []
+        fontPut16(&data, contours)
+        fontPut16(&data, box.0)
+        fontPut16(&data, box.1)
+        fontPut16(&data, box.2)
+        fontPut16(&data, box.3)
+        if contours < 0 {
+            try appendVariedComponents(&data, g, start, end)
+            return data
+        }
+
+        // The contours' ends and the instructions as they are.
+        let ends = start + 10 + 2 * contours
+        let instructions = ends + 2 + fontU16(bytes, ends)
+        if instructions > end {
+            throw .Corrupt("glyph \(g)'s instructions past its end")
+        }
+
+        data.append(contentsOf: bytes[(start + 10)..<instructions])
+        var flags: U8[] = []
+        var xs: U8[] = []
+        var ys: U8[] = []
+        var x = 0
+        var y = 0
+        for i in 0..<points.count {
+            let nextX = try glyphUnit(points.xs[i], g)
+            let nextY = try glyphUnit(points.ys[i], g)
+            // On the curve, and the first point's mark of contours that
+            // overlap.
+            var flag = Int(points.flags[i] & 0x41)
+            flag |= try appendCoordinate(&xs, nextX - x, short: 2, same: 16, g)
+            flag |= try appendCoordinate(&ys, nextY - y, short: 4, same: 32, g)
+            flags.append(U8(flag))
+            x = nextX
+            y = nextY
+        }
+
+        var i = 0
+        while i < flags.count {
+            var run = 1
+            while run < 256 && i + run < flags.count && flags[i + run] == flags[i] {
+                run += 1
+            }
+
+            if run > 2 {
+                data.append(flags[i] | 8)
+                data.append(U8(run - 1))
+            } else {
+                run = 1
+                data.append(flags[i])
+            }
+
+            i += run
+        }
+
+        data.append(contentsOf: xs)
+        data.append(contentsOf: ys)
+        return data
+    }
+
+    /// Appends the composite's components, their offsets as gvar moves
+    /// them, and its instructions.
+    fn appendVariedComponents(_ data: inout U8[], _ g: Int, _ start: Int, _ end: Int) throws(FontError) {
+        let moves = componentDeltas(g, start, end)
+        var at = start + 10
+        var component = 0
+        while true {
+            let (flags, next) = try componentEnd(bytes, at, end)
+            let words = (flags & 1) != 0
+            var arguments = at + 4 + (words ? 4 : 2)
+            var moved = false
+            if let (mx, my) = moves {
+                if (flags & 2) != 0 && component < mx.count {
+                    let x = words ? fontI16(bytes, at + 4) : Int(bytes[at + 4] unchecked as I8)
+                    let y = words ? fontI16(bytes, at + 6) : Int(bytes[at + 5] unchecked as I8)
+                    fontPut16(&data, flags | 1)
+                    fontPut16(&data, fontU16(bytes, at + 2))
+                    fontPut16(&data, try glyphUnit(F32(x) + mx[component], g))
+                    fontPut16(&data, try glyphUnit(F32(y) + my[component], g))
+                    moved = true
+                }
+            }
+
+            if !moved {
+                arguments = at
+            }
+
+            data.append(contentsOf: bytes[arguments..<next])
+            component += 1
+            at = next
+            if (flags & 0x20) == 0 {
+                data.append(contentsOf: bytes[at..<end])
+                return
+            }
+        }
+    }
+
     /// A composite's bytes with each component's glyph its new id (where
     /// ids are not retained), and its instructions taken out where hinting
     /// is not kept.
@@ -261,14 +393,14 @@ extension Font {
 
     /// What a subset has of either outlines: hmtx and hhea of the glyphs'
     /// metrics, head, post (version 3, no names), OS/2, name, and cmap where
-    /// asked for.
-    fn addCommonTables(_ writer: inout SfntWriter, _ order: Int[:], _ newIds: Int[:], _ options: FontSubsetOptions) throws(FontError) {
+    /// asked for. `moved` is added to the side bearings; empty for none.
+    fn addCommonTables(_ writer: inout SfntWriter, _ order: Int[:], _ newIds: Int[:], _ moved: Int[:], _ options: FontSubsetOptions) throws(FontError) {
         // The advances, the trailing run of equal ones written once.
         var advances: Int[] = []
         var bearings: Int[] = []
-        for g in order {
+        for (k, g) in order.enumerated() {
             advances.append(g >= 0 ? advance(of: GlyphID(U16(g))) : 0)
-            bearings.append(g >= 0 ? leftSideBearing(of: GlyphID(U16(g))) : 0)
+            bearings.append((g >= 0 ? leftSideBearing(of: GlyphID(U16(g))) : 0) + (moved.isEmpty ? 0 : moved[k]))
         }
 
         var metrics = advances.count
@@ -490,6 +622,36 @@ fn subsetCmap(_ pairs: (Int, Int)[:]) -> U8[] {
     }
 
     return table
+}
+
+/// A varied coordinate in whole units, as `glyf` has them.
+fn glyphUnit(_ v: F32, _ g: Int) throws(FontError) -> Int {
+    let r = v.rounded()
+    if !(r >= -32768 && r <= 32767) {
+        throw .Corrupt("a point of glyph \(g) varied out of range")
+    }
+
+    return Int(r)
+}
+
+/// Appends a coordinate's step from the point before, and gives its flags:
+/// `short` where it is one byte, `same` its sign then, or that it is none.
+fn appendCoordinate(_ data: inout U8[], _ step: Int, short: Int, same: Int, _ g: Int) throws(FontError) -> Int {
+    if step == 0 {
+        return same
+    }
+
+    if step.abs() < 256 {
+        data.append(U8(step.abs()))
+        return step > 0 ? short | same : short
+    }
+
+    if step < -32768 || step > 32767 {
+        throw .Corrupt("a point of glyph \(g) varied out of range")
+    }
+
+    fontPut16(&data, step)
+    return 0
 }
 
 /// An sfnt's tables, written (`finish`) sorted by tag after the table

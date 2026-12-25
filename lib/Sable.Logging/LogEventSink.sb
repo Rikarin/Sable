@@ -145,8 +145,8 @@ final class LogDeliveryCounts: Sendable {
 }
 
 /// A sink and the task that gives it its batches: what each `writeTo`
-/// makes. Its counts are of the events emitted, dropped (the queue full)
-/// and failed (every try of their batch failed, and no buffer kept them, or
+/// makes. Its counts are of the events emitted, dropped (the queue full, or
+/// the buffer) and failed (every try of their batch failed, and no buffer kept them, or
 /// the sink's server refused them).
 @immutable
 public final class LogDelivery: Sendable {
@@ -341,7 +341,10 @@ public final class LogDelivery: Sendable {
             return
         }
 
-        if !buffer.store(batch) {
+        var dropped = 0
+        let isKept = buffer.keep(batch, &dropped)
+        counts.dropped.add(dropped)
+        if !isKept {
             // Where the buffer cannot keep it, it is sent as it would be
             // with none.
             if let left = await LogDelivery.send(batch, sink, batching, counts, sleep) {
@@ -455,10 +458,22 @@ public final class LogDelivery: Sendable {
 
 /// A directory where a sink's batches are kept until it has them, so that
 /// none is lost while it is down, nor when the program ends before it is
-/// up again: a file a batch, of CLEF lines, numbered in order. The next
+/// up again: a file a batch, of CLEF lines, numbered in order. A directory
+/// is one sink's. Two buffers may be of it at once, as two processes of one
+/// program are while one takes over from the other: each names its files
+/// apart, and sends what it finds, so none is lost and one may be sent
+/// twice. Two sinks that send to different places must each have a directory
+/// of their own, or one is sent what the other was to have; settings that
+/// give two one `bufferPath` are refused. The next
 /// pipeline given the directory sends what is left first. A file that
 /// cannot be read for now stays, and is tried again with the next batch or
-/// at the next period.
+/// at the next period. A batch the sink refuses for good (`LogSinkError`'s
+/// `refused`) is taken out, and does not hold up those after it.
+///
+/// It holds so many bytes at most, 1 GiB unless told: past that its oldest
+/// batches are dropped, said to `SelfLog` and counted by the delivery
+/// (`dropped`). A batch that is more than all of it is not kept, but sent as
+/// with no buffer.
 ///
 /// ```sable
 /// let files = InMemoryFileSystem()
@@ -471,12 +486,25 @@ public final class LogDelivery: Sendable {
 @immutable
 public final class DurableLogBuffer: Sendable {
     public let directory: String
+
+    /// The most bytes it holds; none for no limit.
+    public let sizeLimit: Int?
     let files: any FileSystem
     let next: Atomic<Int>
 
-    public init(_ directory: String, files: any FileSystem = DiskFileSystem()) {
+    // What its files' names have beside their number, unlike any other
+    // buffer's of the directory.
+    let mark: String
+
+    // The bytes held, were nothing taken out since they were counted: what
+    // says when to count them again. Not counted yet, -1.
+    let held: Atomic<Int> = Atomic(-1)
+
+    public init(_ directory: String, files: any FileSystem = DiskFileSystem(), sizeLimit: Int? = 1_073_741_824) {
         self.directory = directory
         self.files = files
+        self.sizeLimit = sizeLimit
+        mark = UUID.random().toString().slice(from: 0, to: 8)
         var last = 0
         if let names = try? files.list(directory) {
             for name in names {
@@ -489,13 +517,15 @@ public final class DurableLogBuffer: Sendable {
         next = Atomic(last + 1)
     }
 
-    // A file's number; none for a file not the buffer's.
+    // A file's number, "000000000012-1b4e28ba.clef" having 12; none for a
+    // file not a buffer's.
     static fn number(_ name: String) -> Int? {
         if !name.hasSuffix(".clef") {
             return none
         }
 
-        return try? Int.parse(name.slice(from: 0, to: name.count - 5))
+        let stem = name.slice(from: 0, to: name.count - 5)
+        return try? Int.parse(stem.splitOnce("-")?.0 ?? stem)
     }
 
     /// The batches kept, oldest first, by their files' paths.
@@ -504,40 +534,101 @@ public final class DurableLogBuffer: Sendable {
             return []
         }
 
-        var numbered: Int[] = []
+        var numbered: (Int, String)[] = []
         for name in names {
             if let n = DurableLogBuffer.number(name) {
-                numbered.append(n)
+                numbered.append((n, name))
             }
         }
 
-        numbered.sort()
-        return numbered.map { self.path($0) }
+        numbered.sort { a, b in a.0 == b.0 ? a.1 < b.1 : a.0 < b.0 }
+        return numbered.map { self.path($0.1) }
     }
 
-    fn path(_ n: Int) -> String {
+    fn path(_ name: String) -> String {
+        return FilePath(directory).appending(name).string ?? ""
+    }
+
+    // A file's name for a batch of this buffer's.
+    fn name(_ n: Int) -> String {
         var digits = "\(n)"
         while digits.count < 12 {
             digits = "0" + digits
         }
 
-        return FilePath(directory).appending(digits + ".clef").string ?? ""
+        return "\(digits)-\(mark).clef"
     }
 
-    /// Keeps the batch: whether it could.
+    /// Keeps the batch, the oldest ones dropped where there is no room:
+    /// whether it could.
     @discardable
     public fn store(_ batch: LogEvent[]) -> Bool {
+        var dropped = 0
+        return keep(batch, &dropped)
+    }
+
+    // `store`, and how many events were dropped to make room added.
+    fn keep(_ batch: LogEvent[], _ dropped: inout Int) -> Bool {
         do {
             if !files.directoryExists(directory) {
                 try files.createDirectory(directory, recursive: true)
             }
 
-            try files.writeBytes(path(next.add(1)), DurableLogBuffer.lines(batch))
+            let bytes = DurableLogBuffer.lines(batch)
+            if !makeRoom(bytes.count, &dropped) {
+                SelfLog.write("the buffer at \(directory) cannot keep a batch: its \(bytes.count) bytes are more than all it holds, \(sizeLimit ?? 0)")
+                return false
+            }
+
+            try put(path(name(next.add(1))), bytes)
             return true
         } catch {
             SelfLog.write("the buffer at \(directory) cannot keep a batch: \(error.description())")
             return false
         }
+    }
+
+    // The file written beside its place and put there whole, so that nobody
+    // who reads it, or a program ending here, has a part of it.
+    fn put(_ file: String, _ bytes: U8[]) throws(IoError) {
+        let made = "\(file).\(mark)"
+        try files.writeBytes(made, bytes)
+        try files.rename(from: made, to: file)
+    }
+
+    // The oldest batches dropped until so many bytes more are within the
+    // limit; false where they never are. The files are counted only once
+    // what was written since might be past it.
+    fn makeRoom(_ count: Int, _ dropped: inout Int) -> Bool {
+        guard let limit = sizeLimit else {
+            return true
+        }
+
+        if count > limit {
+            return false
+        }
+
+        let before = held.load()
+        if before >= 0 && before + count <= limit {
+            held.store(before + count)
+            return true
+        }
+
+        let kept = pending()
+        let sizes = kept.map { (try? files.metadata($0).size) ?? 0 }
+        var total = sizes.reduce(0) { $0 + $1 }
+        var at = 0
+        while total + count > limit && at < kept.count {
+            let events = (try? read(kept[at]).count) ?? 0
+            SelfLog.write("the buffer at \(directory) is full (\(limit) bytes): its oldest \(events) events are dropped")
+            remove(kept[at])
+            dropped += events
+            total -= sizes[at]
+            at += 1
+        }
+
+        held.store(total + count)
+        return true
     }
 
     // The batch as a file has it.
@@ -551,13 +642,11 @@ public final class DurableLogBuffer: Sendable {
         return text.build().utf8.toArray()
     }
 
-    // The file's batch cut to these events, the sink having the others: put
-    // in its place whole, so that a program ending here leaves one or the
-    // other. Where it cannot be, the whole batch is sent again.
+    // The file's batch cut to these events, the sink having the others. Where
+    // it cannot be, the whole batch is sent again.
     fn replace(_ file: String, _ batch: LogEvent[]) {
         do {
-            try files.writeBytes(file + ".new", DurableLogBuffer.lines(batch))
-            try files.rename(from: file + ".new", to: file)
+            try put(file, DurableLogBuffer.lines(batch))
         } catch {
             SelfLog.write("the buffer's \(file) cannot be cut to the events left: \(error.description())")
         }

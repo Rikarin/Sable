@@ -6,6 +6,7 @@ module HttpClientTests
 
 import HttpSupport
 import Sable.Concurrency
+import Sable.Crypto.X509
 import Sable.IO
 import Sable.IO.Compression
 import Sable.Net
@@ -677,6 +678,132 @@ fn anHttpRequestGoesToTheProxyWhole() async throws {
     expect(head.target == "http://example.invalid:8080/path?q=1")
     expect(head.headers["Host"] == "example.invalid:8080")
     expect(head.headers["Proxy-Authorization"] == "Basic dXNlcjpwYSBzcw==")
+}
+
+// A proxy of an https URL is spoken to over TLS: what is asked for, and the
+// proxy's user and password, are read by it alone.
+@test
+fn anHttpRequestGoesToAnHttpsProxyOverTls() async throws {
+    let pki = TestPki()
+    let proxy = listen()
+    let log = Log()
+    let server = Task.spawn { await serve(proxy, log: log, tls: pki.serverOptions(["http/1.1"])) { _ in Reply(.ok, text: "proxied") } }
+    let connections = directHandler {
+        $0.proxy = HttpProxy(try! Url.parse("https://user:s3cret@localhost:\(proxy.port)"))
+        $0.tls = pki.clientOptions()
+    }
+
+    let client = HttpClient(connections)
+    for _ in 0..<2 {
+        expect(try await client.getText("http://example.invalid/path") == "proxied")
+    }
+
+    connections.closeConnections()
+    proxy.close()
+    _ = await server.value
+    let head = log.requests[0].head
+    expect(head.target == "http://example.invalid/path")
+    expect(head.headers["Proxy-Authorization"] == "Basic dXNlcjpzM2NyZXQ=")
+}
+
+@test(arguments: ["http/1.1", "h2"])
+fn anHttpsRequestGoesThroughTheTunnelOfAnHttpsProxy(_ spoken: String) async throws {
+    let (pki, proxyPki) = (TestPki(host: "secure.test"), TestPki())
+    let proxy = listen()
+    let log = Log()
+    let options = pki.serverOptions([spoken])
+    var proxyOptions = proxyPki.serverOptions(["http/1.1"])
+    // Sent the server's certificate it would not take it.
+    proxyOptions.clientAuthentication = .Requested(CertificateVerifier(roots: TrustStore([proxyPki.root])))
+    let taking = proxyOptions
+    let long = U8[](repeating: 7, count: 300_000)
+    let server = Task.spawn {
+        guard let tcp = try? await proxy.accept(), let tunnel = try? await acceptTunnel(tcp, taking, log) else {
+            return false
+        }
+
+        guard let secured = try? await TlsStream.accept(tunnel, options: options) else {
+            return false
+        }
+
+        let answer = { (request: Received) in Reply(.ok, text: "\(request.body.count)") }
+        unsafe {
+            _ = await (spoken == "h2" ? serveHttp2(secured, secured, 0, log, 1, answer, { }) : serveConnection(secured, secured, 0, log, answer, { }))
+        }
+
+        // The tunnel ends in order, as the connection in it did.
+        let rest = try? await tunnel.read(upTo: 1)
+        tcp.close()
+        return rest?.isEmpty == true
+    }
+
+    let connections = directHandler {
+        $0.proxy = HttpProxy(try! Url.parse("https://user:s3cret@localhost:\(proxy.port)"))
+        $0.tls = pki.clientOptions()
+        $0.tls.certificateChain = [pki.leaf]
+        $0.tls.privateKey = pki.key
+        $0.proxyTls = proxyPki.clientOptions()
+    }
+
+    let client = HttpClient(connections)
+    let response = try await client.post("https://secure.test:4443/x", body: HttpBody(long))
+    expect(try await response.body.text() == "300000")
+    expect(response.version == (spoken == "h2" ? .Http2 : .Http11))
+    connections.closeConnections()
+    expect(await server.value)
+    proxy.close()
+    let requests = log.requests
+    expect(requests[0].head.method == .connect && requests[0].head.target == "secure.test:4443")
+    expect(requests[0].head.headers["Proxy-Authorization"] == "Basic dXNlcjpzM2NyZXQ=")
+    expect(requests[1].head.headers["Proxy-Authorization"] == none)
+}
+
+@test(arguments: ["http", "https"])
+fn anHttpsProxyIsSentNothingBeforeItIsTrusted(_ scheme: String) async throws {
+    let pki = TestPki(host: "another.test")
+    let proxy = listen()
+    let server = Task.spawn { () -> U8[] in
+        guard let tcp = try? await proxy.accept() else {
+            return []
+        }
+
+        let first = (try? await tcp.read(upTo: 4096)) ?? []
+        tcp.close()
+        return first
+    }
+
+    let connections = directHandler {
+        $0.proxy = HttpProxy(try! Url.parse("https://user:s3cret@localhost:\(proxy.port)"))
+        $0.tls = pki.clientOptions()
+    }
+
+    let error = await expectThrows(HttpError.self) { _ = try await HttpClient(connections).get(scheme + "://example.invalid/") }
+    if case .Proxy(_)? = error { } else {
+        expect(false, "\(error:?)")
+    }
+
+    // A record of TLS's handshake.
+    let first = await server.value
+    expect(first.first == 0x16 && !String.fromUtf8Lossy(first).contains("CONNECT"))
+
+    // Of another name than its URL's: it is asked nothing either.
+    let log = Log()
+    let again = Task.spawn { await serve(proxy, log: log, tls: pki.serverOptions(["http/1.1"])) { _ in Reply(.ok, text: "proxied") } }
+    await expectThrows(HttpError.self) { _ = try await HttpClient(connections).get(scheme + "://example.invalid/") }
+    _ = await again.value
+    expect(log.requests.isEmpty)
+    proxy.close()
+}
+
+@test(arguments: ["ftp", "htps", "socks", "socks6"])
+fn aProxyOfAnotherSchemeIsRefused(_ scheme: String) async throws {
+    let proxy = listen()
+    let connections = directHandler { $0.proxy = HttpProxy(try! Url.parse("\(scheme)://user:s3cret@127.0.0.1:\(proxy.port)")) }
+    for url in ["http://example.invalid/", "https://example.invalid/"] {
+        await expectThrows(saying: "the proxy failed: '\(scheme)' is not a scheme of a proxy") { _ = try await HttpClient(connections).get(url) }
+    }
+
+    proxy.close()
 }
 
 @test

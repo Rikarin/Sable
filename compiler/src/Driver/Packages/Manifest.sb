@@ -355,6 +355,10 @@ struct BuildSpec {
     let allowExec: String[]
     let allowRead: String[]
     let allowWrite: String[]
+
+    /// The variables of the build's environment that the script, and the
+    /// programs it runs, are given beside its own.
+    let allowEnv: String[]
 }
 
 /// '[package]'.
@@ -513,7 +517,7 @@ final class Manifest {
 
         own.sort()
         names.append(contentsOf: own)
-        throw PackageError("there is no profile '\(name)': \(file) has \(names.joined(separator: ", ")) (a profile of its own is [profile.\(name)] with inherits = \"dev\" or \"release\")")
+        throw PackageError("there is no profile '\(name)': \(file) has \(names.joined(separator: ", ")) (a profile of its own is .named(\"\(name)\", inherits: .release) or .dev, in the package.sb\'s profiles:)")
     }
 
     /// This manifest, read from the canonical TOML a 'package.sb' evaluated
@@ -581,6 +585,19 @@ final class Manifest {
         }
 
         return none
+    }
+
+    /// Why a tool's 'executables' cannot name 'name'; none when it can. A
+    /// name is letters, digits, '-', '_' and '.' alone: 'sable completions'
+    /// writes it into a script that a shell runs (#2935).
+    static fn executableNameProblem(_ name: String) -> String? {
+        for c in name {
+            if !(c.isAsciiLetter || c.isAsciiDigit || c == '-' || c == '_' || c == '.') {
+                return "'\(name)' is not an executable's name: letters, digits, '-', '_' and '.'"
+            }
+        }
+
+        return name.isEmpty ? "an executable's name is empty: letters, digits, '-', '_' and '.'" : none
     }
 
     /// Whether Windows keeps the name, in any case, for a device.
@@ -703,9 +720,9 @@ final class ManifestReader {
 
             if key == "target" {
                 // Cargo's [target.'cfg(...)'.dependencies]: ignoring it would build without them.
-                error(root, key, key, "there are no platform-specific dependency tables: give the dependency `when = \"os(linux)\"` (or `when: .os(.linux)` in package.sb)")
+                error(root, key, key, "there are no platform-specific dependency tables: give the dependency `when: .os(.linux)`")
             } else if key == "reflect" {
-                error(root, key, key, "there is no [reflect] table: a type is made reflectable in code, with @reflectable or `extension T: Reflectable {}`, which works for another package's type too (docs/06 §6.3)")
+                error(root, key, key, "there is no 'reflect' setting: a type is made reflectable in code, with @reflectable or `extension T: Reflectable {}`, which works for another package's type too (docs/06 §6.3)")
             } else {
                 warn(root, key, key, "unknown manifest key, ignored")
             }
@@ -805,14 +822,14 @@ final class ManifestReader {
         var bins: BinTarget[] = []
         if let binValue = root.get("bin") {
             if !(binValue.isArray && binValue.isArrayOfTables) {
-                errorAt(binValue, "bin", "must be an array of tables: [[bin]]")
+                errorAt(binValue, "bin", "must be a list of executables: targets: [.executable(\"name\", path: ...)]")
             } else {
                 for element in binValue.items {
                     let name = string(element, "name", "bin.name")
                     let path = string(element, "path", "bin.path")
                     guard let binName = name else {
                         if element.get("name") == none {
-                            errorAt(element, "bin", "a [[bin]] needs a name")
+                            errorAt(element, "bin", "an executable needs a name: .executable(\"name\", path: ...)")
                         }
 
                         continue
@@ -968,7 +985,7 @@ final class ManifestReader {
             if let from = inheritance, let shared = from.workspace.pkg?.get(key) {
                 resolved.add(key, shared, table.keyPosition(key))
             } else if let from = inheritance {
-                error(table, key, "package.\(key)", "takes its value from the workspace, and \(from.file) has no '\(key)' under [workspace.package]")
+                error(table, key, "package.\(key)", "takes its value from the workspace, and \(from.file) has no '\(key)' for its members")
             } else {
                 error(table, key, "package.\(key)", "takes its value from the workspace, but no workspace above lists this package as a member")
             }
@@ -985,13 +1002,13 @@ final class ManifestReader {
         settings.programs = patterns(testTable, "programs", "tests.programs")
         if let reaches = testTable.get("reaches") {
             if !(reaches.isArray && reaches.isArrayOfTables) {
-                errorAt(reaches, "tests.reaches", "must be an array of tables: [[tests.reaches]]")
+                errorAt(reaches, "tests.reaches", "must be a list: reaches: [TestReach { code: [...], tests: [...] }]")
             } else {
                 for element in reaches.items {
                     warnUnknown(element, "tests.reaches", ["code", "tests"])
                     let code = patterns(element, "code", "tests.reaches.code")
                     if code.isEmpty {
-                        errorAt(element, "tests.reaches", "a [[tests.reaches]] needs the code whose change selects its tests")
+                        errorAt(element, "tests.reaches", "a TestReach needs the code whose change selects its tests")
                         continue
                     }
 
@@ -1239,7 +1256,7 @@ final class ManifestReader {
         }
 
         if !(value.isArray && value.isArrayOfTables) {
-            errorAt(value, section, "must be an array of tables: [[\(section)]]")
+            errorAt(value, section, "must be a list: linkedLibraries: [.library(\"name\", paths: [...])]")
             return []
         }
 
@@ -1258,7 +1275,7 @@ final class ManifestReader {
 
             guard let name = string(element, "name", "\(section).name") else {
                 if element.get("name") == none {
-                    errorAt(element, section, "a [[\(section)]] needs a name")
+                    errorAt(element, section, "a LinkedLibrary needs a name")
                 }
 
                 continue
@@ -1331,9 +1348,9 @@ final class ManifestReader {
                     // package, so a second name for it would mean nothing.
                     message = "a dependency cannot be renamed: code imports its modules, not its name, so the key must be the package's name"
                 } else if key == "registry" {
-                    message = "every dependency comes from the workspace's registry ([registry] path, else $SABLE_REGISTRY); naming another one is not supported"
+                    message = "every dependency comes from the workspace's registry (package.sb's registry:, else $SABLE_REGISTRY); naming another one is not supported"
                 } else if key == "workspace" {
-                    message = fullName == "workspace.dependencies" ? "a workspace's own dependency cannot take itself from the workspace" : "takes the dependency from the workspace only as 'workspace = true'"
+                    message = fullName == "workspace.dependencies" ? "a workspace's own dependency cannot take itself from the workspace" : "whether the workspace says where the dependency is from is true, or not said"
                 }
 
                 error(detail, key, "\(path).\(key)", message)
@@ -1385,6 +1402,14 @@ final class ManifestReader {
             let defaultFeatures = bool(detail, "default-features", "\(path).default-features") ?? true
             let features = strings(detail, "features", "\(path).features") ?? []
             let executables = tools ? strings(detail, "executables", "\(path).executables") ?? [] : none
+            if tools, let written = detail.get("executables"), written.isArray {
+                for named in written.items {
+                    if named.isString, let problem = Manifest.executableNameProblem(named.text) {
+                        errorAt(named, "\(path).executables", problem)
+                    }
+                }
+            }
+
             result.append(DependencySpec(name: name, version: version, path: dependencyPath, git: git, optional: optional, defaultFeatures: defaultFeatures, features: features, line: at.line, column: at.column, when: when, reference: reference, executables: executables))
         }
 
@@ -1408,7 +1433,7 @@ final class ManifestReader {
         }
 
         guard let shared = from.workspace.dependencies.first(where: { $0.name == name }) else {
-            error(table, name, path, "takes the dependency from the workspace, and \(from.file) has no '\(name)' under [workspace.dependencies]")
+            error(table, name, path, "takes the dependency from the workspace, and \(from.file) has no '\(name)' among its dependencies")
             return none
         }
 
@@ -1484,7 +1509,7 @@ final class ManifestReader {
                 if value.hasPrefix("dep:") {
                     let named = String(value.dropFirst(4))
                     if !optional.contains(named) {
-                        error(featureTable, name, path, all.contains(named) ? "'\(value)' names a dependency that is not optional: mark it 'optional = true'" : "'\(value)' names no dependency")
+                        error(featureTable, name, path, all.contains(named) ? "'\(value)' names a dependency that is not optional: mark it 'optional: true'" : "'\(value)' names no dependency")
                     }
                 } else if let asked = Manifest.dependencyFeature(value) {
                     if !all.contains(asked.dependency) {
@@ -1555,10 +1580,10 @@ final class ManifestReader {
                 basis = release
             } else if written == none {
                 if profileTable.get("inherits") == none {
-                    errorAt(profileTable, "profile.\(name)", "a profile of the package's own says which it starts from: inherits = \"dev\" or \"release\"")
+                    errorAt(profileTable, "profile.\(name)", "a profile of the package's own says which it starts from: inherits: .dev or .release")
                 }
             } else {
-                errorAt(profileTable.get("inherits")!, "profile.\(name).inherits", "a profile inherits \"dev\" or \"release\", not \"\(written)\"")
+                errorAt(profileTable.get("inherits")!, "profile.\(name).inherits", "a profile inherits .dev or .release, not \"\(written)\"")
             }
 
             if var start = basis {
@@ -1729,16 +1754,16 @@ final class ManifestReader {
     }
 
     fn readBuild(_ table: TomlValue) -> BuildSpec? {
-        warnUnknown(table, "build", ["script", "allow-net", "allow-exec", "allow-read", "allow-write"])
+        warnUnknown(table, "build", ["script", "allow-net", "allow-exec", "allow-read", "allow-write", "allow-env"])
         guard let script = string(table, "script", "build.script") else {
             if table.get("script") == none {
-                error(table, "build", "build.script", "[build] needs a script")
+                error(table, "build", "build.script", "a build script needs its path: .script(\"...\")")
             }
 
             return none
         }
 
-        return BuildSpec(script: script, allowNet: bool(table, "allow-net", "build.allow-net") ?? false, allowExec: strings(table, "allow-exec", "build.allow-exec") ?? [], allowRead: strings(table, "allow-read", "build.allow-read") ?? [], allowWrite: strings(table, "allow-write", "build.allow-write") ?? [])
+        return BuildSpec(script: script, allowNet: bool(table, "allow-net", "build.allow-net") ?? false, allowExec: strings(table, "allow-exec", "build.allow-exec") ?? [], allowRead: strings(table, "allow-read", "build.allow-read") ?? [], allowWrite: strings(table, "allow-write", "build.allow-write") ?? [], allowEnv: strings(table, "allow-env", "build.allow-env") ?? [])
     }
 }
 

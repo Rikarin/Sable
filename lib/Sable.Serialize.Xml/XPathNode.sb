@@ -17,6 +17,25 @@ let xpathAttributeSlot: Int = -(1 << 30)
 /// assert(nodes[1].value == "xy" && nodes[0].name == "id")
 /// assert(nodes[0].parent!.element!.name == "a")
 /// ```
+///
+/// A node is what it was when it was made, whatever is done to the tree
+/// after: an attribute keeps its name and value, and a text, a comment and a
+/// processing instruction theirs. An element (`element`) is the tree's own,
+/// as it is now. Moving on from a node goes from where it was in the tree to
+/// what is there now: an attribute's or a child's `parent` is the element it
+/// was in, though it is in it no more, and the siblings before and after a
+/// node are those before and after the place it had.
+///
+/// ```sable
+/// let document = try! Xml.parse("<a x='1' y='2'><b/><!--one--></a>")
+/// let comment = try! document.select("//comment()")[0]
+/// document.root.remove(at: 0)
+/// assert(comment.value == "one")
+/// for node in try! document.select("//@*") {
+///     _ = node.parent!.element!.removeAttribute(node.name)
+/// }
+/// assert(document.root.attributes.isEmpty)
+/// ```
 public struct XPathNode {
     public let kind: XPathNodeKind
 
@@ -32,18 +51,31 @@ public struct XPathNode {
     // xpathNamespaceSlot or xpathAttributeSlot plus the index.
     let path: Int[]
 
-    // A namespace's prefix and namespace.
-    let prefixName: String
-    let uri: String
+    // What the node is, but for an element and the document: an attribute's
+    // name, a namespace's prefix or a processing instruction's target; the
+    // value; and the namespace of an attribute's name.
+    let title: String
+    let content: String
+    let space: String
 
-    init(_ kind: XPathNodeKind, _ holder: XmlElement?, _ document: XmlDocument?, _ top: XmlElement?, _ path: Int[], _ prefixName: String = "", _ uri: String = "") {
+    init(
+        _ kind: XPathNodeKind,
+        _ holder: XmlElement?,
+        _ document: XmlDocument?,
+        _ top: XmlElement?,
+        _ path: Int[],
+        _ title: String = "",
+        _ content: String = "",
+        _ space: String = ""
+    ) {
         self.kind = kind
         self.holder = holder
         self.document = document
         self.top = top
         self.path = path
-        self.prefixName = prefixName
-        self.uri = uri
+        self.title = title
+        self.content = content
+        self.space = space
     }
 
     /// The document as a node.
@@ -73,8 +105,8 @@ public struct XPathNode {
     }
 
     // The node of the tree's at that path.
-    fn at(_ kind: XPathNodeKind, _ holder: XmlElement?, _ path: Int[], _ prefixName: String = "", _ uri: String = "") -> XPathNode {
-        return XPathNode(kind, holder, document, top, path, prefixName, uri)
+    fn at(_ kind: XPathNodeKind, _ holder: XmlElement?, _ path: Int[], _ title: String = "", _ content: String = "", _ space: String = "") -> XPathNode {
+        return XPathNode(kind, holder, document, top, path, title, content, space)
     }
 
     /// The element, if the node is one.
@@ -83,35 +115,18 @@ public struct XPathNode {
     /// The document, if the node is one.
     public var rootDocument: XmlDocument? => kind == .Root ? document : none
 
-    // The attribute, if the node is one.
-    var attribute: XmlAttribute? => kind == .Attribute ? holder!.attributes[path[path.count - 1] - xpathAttributeSlot] : none
-
-    // The child of its holder (or document) the node is, if it is one.
+    // The child of its holder (or document) where the node was, if it is one
+    // and there is one there still.
     var childNode: XmlNode? {
         get {
             if kind != .Text && kind != .Comment && kind != .ProcessingInstruction {
                 return none
             }
 
-            return siblings()[path[path.count - 1]]
+            let siblings = holder?.children ?? document!.children
+            let place = path[path.count - 1]
+            return place < siblings.count ? siblings[place] : none
         }
-    }
-
-    // The children of the node's parent, if it is a child.
-    fn siblings() -> XmlNode[] {
-        if let holder = holder {
-            if kind == .Element {
-                if let parent = holder.parent {
-                    return parent.children
-                }
-
-                return document == none ? [.Element(holder)] : document!.children
-            }
-
-            return holder.children
-        }
-
-        return document!.children
     }
 
     // ---- Names and values ------------------------------------------------
@@ -120,16 +135,7 @@ public struct XPathNode {
     /// prefix, a processing instruction's target; "" for the others.
     public var name: String {
         get {
-            return match kind {
-                case .Element   => holder!.name
-                case .Attribute => attribute!.name
-                case .Namespace => prefixName
-                case .ProcessingInstruction => match childNode! {
-                    case .ProcessingInstruction(let target, _) => target
-                    default                                    => ""
-                }
-                default => ""
-            }
+            return kind == .Element ? holder!.name : title
         }
     }
 
@@ -139,11 +145,7 @@ public struct XPathNode {
     /// The namespace of an element's or an attribute's name; "" for none.
     public var namespace: String {
         get {
-            return match kind {
-                case .Element   => holder!.namespace
-                case .Attribute => attribute!.namespace
-                default         => ""
-            }
+            return kind == .Element ? holder!.namespace : space
         }
     }
 
@@ -180,33 +182,8 @@ public struct XPathNode {
 
                     return top!.text
                 }
-                case .Element   => return holder!.text
-                case .Attribute => return attribute!.value
-                case .Namespace => return uri
-                case .Text => {
-                    var made: U8[] = []
-                    let all = siblings()
-                    var i = path[path.count - 1]
-                    while i < all.count {
-                        match all[i] {
-                            case .Text(let text)     => made.append(utf8: text)
-                            case .CData(let text)    => made.append(utf8: text)
-                            case .EntityReference(_) => { }
-                            default                  => break
-                        }
-
-                        i += 1
-                    }
-
-                    return xmlString(made)
-                }
-                default => {
-                    return match childNode! {
-                        case .Comment(let text)                  => text
-                        case .ProcessingInstruction(_, let data) => data
-                        default                                  => ""
-                    }
-                }
+                case .Element => return holder!.text
+                default       => return content
             }
         }
     }
@@ -225,7 +202,8 @@ public struct XPathNode {
             up.removeLast()
             if kind == .Element {
                 if let parent = holder!.parent {
-                    return at(.Element, parent, up)
+                    // Deeper in its tree than it was: where that is now.
+                    return up.isEmpty ? XPathNode(parent) : at(.Element, parent, up)
                 }
 
                 return at(.Root, document == none ? top : none, up)
@@ -276,23 +254,23 @@ public struct XPathNode {
                 }
                 case .Text(let text) => {
                     if !inText && texts && !xpathRunIsEmpty(nodes, i) {
-                        all.append(at(.Text, parent, path))
+                        all.append(at(.Text, parent, path, "", xpathRun(nodes, i, text)))
                         inText = true
                     }
                 }
-                case .CData(_) => {
+                case .CData(let text) => {
                     if !inText && texts && !xpathRunIsEmpty(nodes, i) {
-                        all.append(at(.Text, parent, path))
+                        all.append(at(.Text, parent, path, "", xpathRun(nodes, i, text)))
                         inText = true
                     }
                 }
                 case .EntityReference(_) => { }
-                case .Comment(_) => {
-                    all.append(at(.Comment, parent, path))
+                case .Comment(let text) => {
+                    all.append(at(.Comment, parent, path, "", text))
                     inText = false
                 }
-                case .ProcessingInstruction(_, _) => {
-                    all.append(at(.ProcessingInstruction, parent, path))
+                case .ProcessingInstruction(let target, let data) => {
+                    all.append(at(.ProcessingInstruction, parent, path, target, data))
                     inText = false
                 }
             }
@@ -311,7 +289,7 @@ public struct XPathNode {
                     if !attribute.isNamespaceDeclaration {
                         var path = self.path
                         path.append(xpathAttributeSlot + i)
-                        all.append(at(.Attribute, holder, path))
+                        all.append(at(.Attribute, holder, path, attribute.name, attribute.value, attribute.namespace))
                     }
 
                     i += 1
@@ -400,6 +378,37 @@ public struct XPathNode {
 
         return path.count < other.path.count
     }
+}
+
+// The text of the run from there, whose first piece is given: that one's own
+// where it is alone.
+fn xpathRun(_ nodes: XmlNode[], _ from: Int, _ first: String) -> String {
+    var made: U8[] = []
+    var i = from + 1
+    while i < nodes.count {
+        match nodes[i] {
+            case .Text(let text) => {
+                if made.isEmpty {
+                    made.append(utf8: first)
+                }
+
+                made.append(utf8: text)
+            }
+            case .CData(let text) => {
+                if made.isEmpty {
+                    made.append(utf8: first)
+                }
+
+                made.append(utf8: text)
+            }
+            case .EntityReference(_) => { }
+            default                  => break
+        }
+
+        i += 1
+    }
+
+    return made.isEmpty ? first : xmlString(made)
 }
 
 // Whether the run of text from there holds no character.

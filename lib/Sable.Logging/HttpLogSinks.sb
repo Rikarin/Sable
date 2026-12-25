@@ -10,28 +10,36 @@ import Sable.Text
 // OpenSearch, Grafana Loki, Splunk's HTTP Event Collector, and an OTLP
 // collector. Each is given its HttpClient — one of an HttpClientFactory's,
 // with its handlers, or one of its own — and treats a status that is not a
-// success as a failure, which its pipeline tries again.
+// success as a failure. What is wrong with the batch itself stays wrong: one
+// answered 400, 413, 415 or 422 is refused, as `OtlpExporter` has it, so that
+// it does not stay first in a `DurableLogBuffer` for ever. Any other failure
+// is the server's, or the way to it, and would be the next batch's too: 429,
+// a 5xx, no answer, and 401, 403 or 404, as a key or an address may be put
+// right. Its pipeline tries that again.
 
-// A batch posted, and the text of a success's reply: "" where it cannot be
-// read, or is longer than the limit in bytes.
+// A batch of so many events posted, and the text of a success's reply: ""
+// where it cannot be read, or is longer than the limit in bytes.
 @discardable
 fn posted(
-    _ client: HttpClient, _ url: String, _ body: U8[], _ contentType: String, _ headers: HttpHeaders, limit: Int = 65536
+    _ client: HttpClient, _ url: String, _ body: U8[], of count: Int, _ contentType: String, _ headers: HttpHeaders, limit: Int = 65536
 ) async throws(LogSinkError) -> String {
+    var isRefused = false
     var failure: String? = none
     var answer = ""
     do {
         let response = try await client.post(url, body: HttpBody(bytes: body, contentType: contentType), headers: headers)
         answer = (try? await response.body.text(limit: limit)) ?? ""
         if !response.isSuccess {
-            failure = "\(response.status.code) \(answer)"
+            let code = response.status.code
+            isRefused = code == 400 || code == 413 || code == 415 || code == 422
+            failure = "\(code) \(answer)"
         }
     } catch {
         failure = "\(error)"
     }
 
     if let reason = failure {
-        throw LogSinkError("\(url): \(reason)")
+        throw isRefused ? LogSinkError("\(url): \(reason)", again: [], refused: count) : LogSinkError("\(url): \(reason)")
     }
 
     return answer
@@ -73,7 +81,7 @@ public final class SeqSink: LogEventSink {
             headers.set("X-Seq-ApiKey", key)
         }
 
-        try await posted(client, serverUrl + "/ingest/clef", text.build().utf8.toArray(), "application/vnd.serilog.clef", headers)
+        try await posted(client, serverUrl + "/ingest/clef", text.build().utf8.toArray(), of: batch.count, "application/vnd.serilog.clef", headers)
     }
 }
 
@@ -106,7 +114,7 @@ public final class ElasticsearchSink: LogEventSink {
     public fn emit(_ batch: LogEvent[]) async throws(LogSinkError) {
         // An item of the reply is some hundred bytes, or an error's reason.
         let reply = try await posted(
-            client, url + "/_bulk", ElasticsearchSink.body(batch, index: index).utf8.toArray(), "application/x-ndjson", headers,
+            client, url + "/_bulk", ElasticsearchSink.body(batch, index: index).utf8.toArray(), of: batch.count, "application/x-ndjson", headers,
             limit: 65536 + batch.count * 4096
         )
         if let error = ElasticsearchSink.refusals(reply, of: batch.count) {
@@ -235,7 +243,7 @@ public final class LokiSink: LogEventSink {
     }
 
     public fn emit(_ batch: LogEvent[]) async throws(LogSinkError) {
-        try await posted(client, url + "/loki/api/v1/push", LokiSink.body(batch, labels: labels).utf8.toArray(), "application/json", headers)
+        try await posted(client, url + "/loki/api/v1/push", LokiSink.body(batch, labels: labels).utf8.toArray(), of: batch.count, "application/json", headers)
     }
 
     /// The push request's body.
@@ -318,7 +326,7 @@ public final class SplunkSink: LogEventSink {
     public fn emit(_ batch: LogEvent[]) async throws(LogSinkError) {
         var headers = HttpHeaders()
         headers.set("Authorization", "Splunk " + token)
-        try await posted(client, url + "/services/collector/event", SplunkSink.body(batch, sourceType: sourceType, host: Platform.hostName).utf8.toArray(), "application/json", headers)
+        try await posted(client, url + "/services/collector/event", SplunkSink.body(batch, sourceType: sourceType, host: Platform.hostName).utf8.toArray(), of: batch.count, "application/json", headers)
     }
 
     /// The collector's body: its events' objects, one after another.
@@ -346,7 +354,10 @@ public final class SplunkSink: LogEventSink {
 
 /// A sink that gives its events to an OTLP exporter (Sable.Diagnostics.
 /// OpenTelemetry's `OtlpExporter`) as log records: the rendered message
-/// the body, the properties its attributes, the span its context.
+/// the body, the properties its attributes, the span its context. What the
+/// collector did not take, the exporter having tried again by its own policy,
+/// is given it again as any sink's events are; what it refuses for good
+/// (`OtlpSendResult.refused`) is not.
 @immutable
 public final class OtlpEventSink: LogEventSink {
     public let exporter: OtlpExporter
@@ -356,14 +367,9 @@ public final class OtlpEventSink: LogEventSink {
     }
 
     public fn emit(_ batch: LogEvent[]) async throws(LogSinkError) {
-        for event in batch {
-            exporter.write(LogRecordSink.record(event))
-        }
-
-        // The batch sent before the next is taken: the exporter's own
-        // retries are its, and end by its timeout.
-        if !(await exporter.forceFlush(timeout: none)) {
-            throw LogSinkError("the OTLP exporter is shut down")
+        let sent = await exporter.send(batch.map { LogRecordSink.record($0) })
+        if let reason = sent.reason {
+            throw LogSinkError(reason, again: sent.unsent, refused: sent.refused)
         }
     }
 }

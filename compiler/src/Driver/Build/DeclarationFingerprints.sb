@@ -68,9 +68,14 @@ struct FrontReach {
 /// settings and the standard library's source), another of which reaches
 /// every body.
 final class FrontRecord {
-    static let header = "sable-front 2"
+    static let header = "sable-front 3"
 
     let salt: String
+
+    /// A hash of the record's text, which the '.kept' written with it names
+    /// (KeptUnit.front): the two are of one build, or are not used together
+    /// (#2940).
+    var mark: String = ""
     var bodies: BodyPrint[] = []
     var names: Dictionary<String, String> = [:]
 
@@ -78,10 +83,11 @@ final class FrontRecord {
         self.salt = salt
     }
 
-    /// Lines: the header, the salt, each name's fingerprint, then each body.
+    /// Lines: the header, the mark, the salt, each name's fingerprint, then
+    /// each body.
     fn text() -> String {
         let written = TextBuilder()
-        written.append("\(FrontRecord.header)\n\(salt)\n")
+        written.append("\(salt)\n")
         var keys: String[] = []
         for (name, _) in names {
             keys.append(name)
@@ -96,18 +102,27 @@ final class FrontRecord {
             written.append("b\t\(body.key)\t\(body.shown)\t\(body.print)\t\(body.names.joined(separator: " "))\n")
         }
 
-        return written.build()
+        let said = written.build()
+        mark = CacheKey.checksum(said)
+        return "\(FrontRecord.header)\n\(mark)\n\(said)"
     }
 
-    /// The record at 'path'; none for one missing, of another format or
-    /// broken.
+    /// The record at 'path'; none for one missing, of another format,
+    /// broken, or cut short: a body it does not say would be kept.
     static fn read(_ path: String) -> FrontRecord? {
-        guard File.exists(path), let lines = try? File.readLines(path), lines.count >= 2, lines[0] == FrontRecord.header else {
+        guard File.exists(path), let text = try? File.read(path) else {
             return none
         }
 
-        let record = FrontRecord(lines[1])
-        for at in 2..<lines.count {
+        let start = "\(FrontRecord.header)\n"
+        guard text.hasPrefix(start), let (mark, said) = String(text.dropFirst(start.count)).splitOnce("\n"), CacheKey.checksum(said) == mark, !said.isEmpty else {
+            return none
+        }
+
+        let lines = said.split(separator: '\n').filter({ !$0.isEmpty })
+        let record = FrontRecord(lines.first ?? "")
+        record.mark = mark
+        for at in 1..<lines.count {
             let fields = lines[at].split(separator: '\t')
             if fields.count == 3 && fields[0] == "n" {
                 record.names[fields[1]] = fields[2]
@@ -902,6 +917,7 @@ struct DeclarationFingerprints {
             }
         }
 
+        text.append(FingerprintWriter.embedded(nodes, in: tree))
         if let made = bound {
             var types = Set<Int>()
             DeclarationFingerprints.typeNames(made, &names, &types)
@@ -1046,6 +1062,10 @@ final class FrontRecords {
     var names: NameFingerprints? = none
     var pending: (path: String, record: FrontRecord)[] = []
 
+    /// What the next build keeps of each of those compiled in parts, by its
+    /// record's path: written with it.
+    var keeping: Dictionary<String, (path: String, kept: KeptUnit)> = [:]
+
     init(_ directory: String, _ salt: String, _ faces: FileInterface[][]) {
         self.directory = directory
         self.salt = salt
@@ -1170,7 +1190,14 @@ final class FrontRecords {
         return summaries
     }
 
-    /// Writes the records of the units compiled, once their objects are.
+    /// Takes what the next build keeps of a unit recorded.
+    fn keep(_ unit: String, _ path: String, _ kept: KeptUnit) {
+        keeping[pathOf(unit)] = (path: path, kept: kept)
+    }
+
+    /// Writes the records of the units compiled, once their objects are: of
+    /// a build that fails, none, so that both a unit has are the last one's
+    /// that did not.
     fn write() {
         if pending.isEmpty {
             return
@@ -1179,8 +1206,13 @@ final class FrontRecords {
         _ = try? Directory.create(directory, recursive: true)
         for (path, record) in pending {
             _ = try? File.write(path, record.text())
+            if let (kept, said) = keeping[path] {
+                said.front = record.mark
+                _ = try? File.write(kept, said.text())
+            }
         }
 
         pending = []
+        keeping = [:]
     }
 }

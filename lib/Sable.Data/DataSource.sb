@@ -21,9 +21,10 @@ import Sable.Transactions
 /// lent enlists in it as it runs a statement. Coming back with that
 /// transaction open, it leaves the pool, and `withConnection` lends it
 /// again in that transaction until it ends, after which it is closed: one
-/// connection, committed in one phase. A lease from `open()` held through
-/// another is a second connection, enlisted too, and the two commit in two
-/// phases, where their driver can.
+/// connection, committed in one phase. It is lent to one closure at a time,
+/// as any is: a second one meanwhile (another task's, or one within the
+/// first, or while a lease from `open()` is held) has a second connection,
+/// enlisted too, and the two commit in two phases, where their driver can.
 ///
 /// What the pool puts right before it lends a connection again is what was
 /// done through the library: rows let go of are closed, a transaction let
@@ -79,7 +80,8 @@ public final class DataSource {
     let observed: Atomic<Bool> = Atomic(false)
 
     // The connections lent in an ambient transaction's scope that came back
-    // enlisted in it, by its id: lent again in it, until it ends.
+    // enlisted in it, by its id: each taken out as it is lent again in it,
+    // and let go of as it ends.
     let enlisted: Mutex<EnlistedConnection[]>
 
     /// A data source of the driver's connections, opened as the
@@ -134,19 +136,24 @@ public final class DataSource {
 
     /// What the closure makes of a connection lent for it, which comes back
     /// as the closure returns or throws. In an ambient transaction's scope,
-    /// the connection a closure before it was lent in that transaction, if
-    /// one was: one connection, one phase.
+    /// the connection a closure before it was lent in that transaction and
+    /// has given back, if one was: one connection, one phase.
     ///
     /// The connection is the closure's only while it runs: what the closure
     /// gives, or stores outside itself, is Sendable, or made in it of
     /// nothing of the connection's (S3207).
     public fn withConnection<R>(_ body: async (Connection) throws -> R) async throws -> R {
         if let current = Transaction.current {
-            if let kept = keptFor(current.id) {
-                return try await body(kept)
+            if let kept = takeKept(current.id) {
+                do {
+                    let result = try await body(kept)
+                    await keep(kept, enlisted)
+                    return result
+                } catch {
+                    await keep(kept, enlisted)
+                    throw error
+                }
             }
-        } else {
-            _ = keptFor(0)
         }
 
         observe()
@@ -156,34 +163,26 @@ public final class DataSource {
                 // What the caller's closure makes goes back to the caller,
                 // on the one task that has the connection.
                 let result = unsafe { try await body(connection) }
-                keep(connection, enlisted)
+                await keep(connection, enlisted)
                 return result
             } catch {
-                keep(connection, enlisted)
+                await keep(connection, enlisted)
                 throw error
             }
         }
     }
 
-    // The connection kept for the transaction, if one is; those whose
-    // transaction has ended let go of.
-    fn keptFor(_ id: Int) -> Connection? {
+    // A connection kept for the transaction, if one is, taken out: the
+    // caller's alone until it is kept again. Its fields are not looked at, as
+    // the task that ends the transaction may be changing them.
+    fn takeKept(_ id: Int) -> Connection? {
         return enlisted.withLock { (all: inout EnlistedConnection[]) in
-            var found: Connection? = none
-            var live: EnlistedConnection[] = []
-            for entry in all {
-                if entry.connection.enlistedIn == entry.id && entry.connection.isOpen {
-                    live.append(entry)
-                    if entry.id == id {
-                        found = entry.connection
-                    }
-                }
+            guard let at = all.firstIndex(where: { $0.id == id }) else {
+                return none
             }
 
-            all = live
-            // What a transaction's scope runs has its connection in turn, as
-            // what is lent one has.
-            return unsafe { found }
+            // The one the list had, which has it no more.
+            return unsafe { all.remove(at: at).connection }
         }
     }
 
@@ -237,7 +236,6 @@ public final class DataSource {
 
     /// The idle connections closed: .NET's `ClearPool`, after a failover.
     public fn clear() {
-        _ = keptFor(0)
         pool.trim()
     }
 
@@ -261,6 +259,11 @@ extension Connection {
     // begun by SQL is refused though the connection works. Cancelling the
     // borrower stops the reset, and what it leaves half done is dropped.
     fn lendable(ping: Bool) async -> Bool {
+        await enter()
+        defer {
+            leave()
+        }
+
         await settle()
         if !isReusable {
             return false
@@ -279,7 +282,7 @@ extension Connection {
         }
 
         if ping {
-            return await self.ping()
+            return await answers()
         }
 
         return true
@@ -292,9 +295,16 @@ struct EnlistedConnection {
     let connection: Connection
 }
 
-// The connection kept, if it came back enlisted.
-fn keep(_ connection: Connection, _ enlisted: Mutex<EnlistedConnection[]>) {
-    if connection.enlistedIn != 0 {
+// The connection kept, if it came back enlisted: out of the pool for good,
+// even if the transaction ends before the pool has looked at it.
+fn keep(_ connection: Connection, _ enlisted: Mutex<EnlistedConnection[]>) async {
+    await connection.enter()
+    defer {
+        connection.leave()
+    }
+
+    if connection.enlistedIn != 0 && connection.isOpen {
+        connection.isKept = true
         connection.keeper = enlisted
         // Back from the closure it was lent to, it is the transaction's.
         enlisted.withLock { $0.append(unsafe { EnlistedConnection { id: connection.enlistedIn, connection: connection } }) }

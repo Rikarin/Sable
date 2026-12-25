@@ -63,27 +63,37 @@ public final class Connection {
     // opened, or since the driver last reset it.
     var used: Bool = false
 
-    // The transaction open, by its serial, or 0; and whether it was let go
-    // of while open, to roll back before the next statement.
+    // The transaction open, by its serial, or 0.
     var transactionSerial: Int = 0
-    var transactionAbandoned: Bool = false
 
     // The ambient transaction its transaction is enlisted in, by its id, or 0.
     var enlistedIn: Int = 0
+
+    // Whose it is while it is enlisted, as another task may end that
+    // transaction: every field here is changed by whoever has the turn. None
+    // where only the one task that has the connection uses it.
+    var turn: ConnectionTurn? = none
 
     // The data source's list that keeps it for that transaction, if one
     // does.
     var keeper: Mutex<EnlistedConnection[]>? = none
 
-    // The rows being read, by their serial, or 0; and rows let go of before
-    // their end, to close before the next statement.
-    var streamSerial: Int = 0
-    var abandonedResults: (any DriverResult)[] = []
+    // Whether a data source has kept it so, which takes it out of its pool.
+    var isKept: Bool = false
 
-    // Prepared statements closed while rows were being read, or let go of,
-    // to free before the next statement.
-    var closedStatements: (any DriverStatement)[] = []
+    // The rows being read, by their serial, or 0, and the driver's; and rows
+    // whose closing threw, to close before the next statement.
+    var streamSerial: Int = 0
+    var openResult: (any DriverResult)? = none
+    var abandonedResults: (any DriverResult)[] = []
     var serials: Int = 0
+
+    // What was let go of while open, noted here by a deinit, which cannot
+    // wait for the turn, and settled before the next statement: rows and a
+    // transaction by their serials, and prepared statements to free.
+    let droppedStream: Atomic<Int> = Atomic(0)
+    let droppedTransaction: Atomic<Int> = Atomic(0)
+    let closedStatements: Mutex<(any DriverStatement)[]> = Mutex([])
 
     /// A connection over the driver's: what a driver's own tests, and a
     /// pool, make.
@@ -119,7 +129,7 @@ public final class Connection {
     public var inTransaction: Bool => transactionSerial != 0
 
     /// Whether rows of a statement are being read from it.
-    public var isReading: Bool => streamSerial != 0
+    public var isReading: Bool => streamSerial != 0 && streamSerial != droppedStream.load()
 
     /// The database's version, as it gives it.
     public var serverVersion: String => link.serverVersion
@@ -135,12 +145,14 @@ public final class Connection {
 
     /// Runs the statement: how many rows it changed.
     public fn execute(_ statement: Statement) async throws -> Int {
-        try await ready()
-        if Instrumentation.isRecording {
-            return try await DataOperation(self, statement.sql).whole { try await run(statement) }
-        }
+        return try await inTurn {
+            try await ready()
+            if Instrumentation.isRecording {
+                return try await DataOperation(self, statement.sql).whole { try await run(statement) }
+            }
 
-        return try await run(statement)
+            return try await run(statement)
+        }
     }
 
     fn run(_ statement: Statement) async throws -> Int {
@@ -175,21 +187,24 @@ public final class Connection {
 
     /// Runs the statement: its rows as they come.
     public fn query(_ statement: Statement) async throws -> RowStream {
-        try await ready()
-        let link = self.link
-        if Instrumentation.isRecording {
-            let operation = DataOperation(self, statement.sql)
-            let result = try await operation.begun { try await call(cancellable: true) { try await link.execute(statement) } }
-            return rows(result, operation)
-        }
+        return try await inTurn {
+            try await ready()
+            let link = self.link
+            if Instrumentation.isRecording {
+                let operation = DataOperation(self, statement.sql)
+                let result = try await operation.begun { try await call(cancellable: true) { try await link.execute(statement) } }
+                return rows(result, operation)
+            }
 
-        return rows(try await call(cancellable: true) { try await link.execute(statement) }, none)
+            return rows(try await call(cancellable: true) { try await link.execute(statement) }, none)
+        }
     }
 
     // The rows of the result, which are the connection's to read first.
     fn rows(_ result: any DriverResult, _ operation: DataOperation?) -> RowStream {
         serials += 1
         streamSerial = serials
+        openResult = result
         return RowStream(self, result, serials, operation)
     }
 
@@ -258,24 +273,28 @@ public final class Connection {
     /// assert(counts == [2, 0])
     /// ```
     public fn executeBatch(_ statements: Statement[]) async throws -> Int[] {
-        try await ready()
-        let link = self.link
-        if Instrumentation.isRecording {
-            return try await DataOperation(self, batch: statements).whole {
-                return try await call(cancellable: true) { try await link.executeBatch(statements) }
+        return try await inTurn {
+            try await ready()
+            let link = self.link
+            if Instrumentation.isRecording {
+                return try await DataOperation(self, batch: statements).whole {
+                    return try await call(cancellable: true) { try await link.executeBatch(statements) }
+                }
             }
-        }
 
-        return try await call(cancellable: true) { try await link.executeBatch(statements) }
+            return try await call(cancellable: true) { try await link.executeBatch(statements) }
+        }
     }
 
     /// The SQL prepared, to run again with other values: ADO.NET's
     /// `DbCommand.Prepare`.
     public fn prepare(_ sql: String) async throws -> PreparedStatement {
-        try await ready()
-        let link = self.link
-        let handle = try await call(cancellable: true) { try await link.prepare(sql) }
-        return PreparedStatement(self, sql, handle)
+        return try await inTurn {
+            try await ready()
+            let link = self.link
+            let handle = try await call(cancellable: true) { try await link.prepare(sql) }
+            return PreparedStatement(self, sql, handle)
+        }
     }
 
     // ---- Transactions --------------------------------------------------------
@@ -294,16 +313,18 @@ public final class Connection {
     /// assert(driver.log == ["connect", "begin serializable", "INSERT INTO log VALUES (1)", "commit"])
     /// ```
     public fn begin(_ options: TransactionOptions = TransactionOptions()) async throws -> DataTransaction {
-        try await ready()
-        if enlistedIn != 0 {
-            throw DataError(.Usage, "the connection is enlisted in the ambient transaction: nest a savepoint, or a scope, in it")
-        }
+        return try await inTurn {
+            try await ready()
+            if enlistedIn != 0 {
+                throw DataError(.Usage, "the connection is enlisted in the ambient transaction: nest a savepoint, or a scope, in it")
+            }
 
-        if transactionSerial != 0 {
-            throw DataError(.Usage, "a transaction is open on the connection: nest a savepoint in it")
-        }
+            if transactionSerial != 0 {
+                throw DataError(.Usage, "a transaction is open on the connection: nest a savepoint in it")
+            }
 
-        return try await start(options)
+            return try await start(options)
+        }
     }
 
     fn start(_ options: TransactionOptions) async throws -> DataTransaction {
@@ -358,11 +379,21 @@ public final class Connection {
     /// False once closed or broken; true, without asking, while its rows are
     /// being read.
     public fn ping() async -> Bool {
+        await enter()
+        defer {
+            leave()
+        }
+
+        return await answers()
+    }
+
+    // `ping`, for whoever has the turn.
+    fn answers() async -> Bool {
         if !isOpen {
             return false
         }
 
-        if streamSerial != 0 {
+        if isReading {
             return true
         }
 
@@ -382,6 +413,11 @@ public final class Connection {
     /// Closes it: rows still open are closed, and a transaction still
     /// open is rolled back by the database. Closing it again does nothing.
     public fn close() async {
+        await enter()
+        defer {
+            leave()
+        }
+
         if closed {
             return
         }
@@ -391,9 +427,52 @@ public final class Connection {
         enlistedIn = 0
         forget()
         streamSerial = 0
+        openResult = none
         abandonedResults = []
-        closedStatements = []
+        closedStatements.withLock { $0 = [] }
         await link.close()
+    }
+
+    // ---- Whose turn it is -----------------------------------------------------
+
+    // What the operation gives, made in the connection's turn. One stopped
+    // for the ambient transaction to be rolled back throws what a statement
+    // after it does: that it was, and why.
+    fn inTurn<R>(_ operation: async () throws -> R) async throws -> R {
+        await enter()
+        defer {
+            leave()
+        }
+
+        do {
+            return try await operation()
+        } catch {
+            if let turn = turn {
+                if turn.isStopping {
+                    try Transaction.current?.checkActive()
+                }
+            }
+
+            throw error
+        }
+    }
+
+    // The turn taken, where the connection is enlisted; and done without,
+    // once the transaction it was for has ended, as no other task knows the
+    // connection then.
+    fn enter() async {
+        guard let turn = turn else {
+            return
+        }
+
+        await turn.take()
+        if enlistedIn == 0 {
+            self.turn = none
+        }
+    }
+
+    fn leave() {
+        turn?.give()
     }
 
     // ---- What the other types ask of it ---------------------------------------
@@ -404,7 +483,7 @@ public final class Connection {
     // ambient transaction.
     fn ready(enlisting: Bool = true) async throws {
         try usable()
-        if streamSerial != 0 {
+        if isReading {
             throw DataError(.Usage, "rows of a statement are being read: read them to the end, or close them, first")
         }
 
@@ -425,7 +504,7 @@ public final class Connection {
         let ambient = Transaction.current
         if enlistedIn != 0 {
             if let current = ambient {
-                if current.id == enlistedIn {
+                if current.id == enlistedIn && transactionSerial != 0 {
                     return
                 }
             }
@@ -441,15 +520,18 @@ public final class Connection {
             return
         }
 
+        try current.checkActive()
         let transaction = try await start(TransactionOptions(isolation: current.isolationLevel))
+        let turn = ConnectionTurn()
+        self.turn = turn
+        enlistedIn = current.id
         do {
-            try current.enlist(ConnectionEnlistment(transaction, "sable-" + UUID.random().toString()), durability: .Durable)
+            try current.enlist(ConnectionEnlistment(transaction, turn, "sable-" + UUID.random().toString()), durability: .Durable)
         } catch {
             await transaction.rollBackQuietly()
+            self.turn = none
             throw error
         }
-
-        enlistedIn = current.id
     }
 
     /// Whether the connection's transaction is enlisted in an ambient
@@ -472,6 +554,10 @@ public final class Connection {
     // and prepared statements closed meanwhile freed: all to their end,
     // cancelled or not.
     fn settle() async {
+        if streamSerial != 0 && streamSerial == droppedStream.load() {
+            dropRows()
+        }
+
         while !abandonedResults.isEmpty {
             let result = abandonedResults.removeLast()
             do {
@@ -481,8 +567,7 @@ public final class Connection {
             }
         }
 
-        if transactionAbandoned {
-            transactionAbandoned = false
+        if transactionSerial != 0 && transactionSerial == droppedTransaction.load() {
             transactionSerial = 0
             do {
                 try await withTaskCancellationShield { try await link.rollback() }
@@ -491,8 +576,10 @@ public final class Connection {
             }
         }
 
-        while !closedStatements.isEmpty {
-            let statement = closedStatements.removeLast()
+        // Taken out and freed on the task that has the connection's turn.
+        while let statement = unsafe {
+            closedStatements.withLock { $0.popLast() }
+        } {
             if !broken {
                 await withTaskCancellationShield { await statement.close() }
             }
@@ -540,6 +627,11 @@ public final class Connection {
                 return try await withTaskCancellationShield(operation)
             }
 
+            // Asked before the driver was: its cancel() found nothing to stop.
+            if turn?.isStopping == true {
+                throw DataError(.Cancelled, "the transaction is being rolled back")
+            }
+
             let link = self.link
             return try await withTaskCancellationHandler(operation: operation, onCancel: {
                 // The one member of a driver that another task calls while a
@@ -569,34 +661,49 @@ public final class Connection {
     fn finished(_ serial: Int) {
         if streamSerial == serial {
             streamSerial = 0
+            openResult = none
         }
     }
 
-    // The rows of the serial let go of before their end.
-    fn abandon(_ serial: Int, _ result: any DriverResult) {
-        if streamSerial == serial {
-            streamSerial = 0
+    // The rows being read, whose reading or closing threw, or which are in
+    // the way of a rollback: closed as `settle()` next runs.
+    fn dropRows() {
+        if let result = openResult {
             abandonedResults.append(result)
         }
+
+        streamSerial = 0
+        openResult = none
+    }
+
+    // The rows of the serial let go of before their end, by a deinit.
+    fn letGo(stream serial: Int) {
+        if serial > droppedStream.load() {
+            droppedStream.store(serial)
+        }
+    }
+
+    // The prepared statement closed, or let go of, by a deinit too.
+    fn letGo(statement: any DriverStatement) {
+        // Only the connection's turn takes it out again.
+        closedStatements.withLock { $0.append(unsafe { statement }) }
     }
 
     // The transaction of the serial ended.
     fn ended(_ serial: Int) {
         if transactionSerial == serial {
             transactionSerial = 0
-            enlistedIn = 0
-            forget()
+            unlist()
         }
     }
 
-    // The transaction of the serial let go of while open.
-    fn abandonTransaction(_ serial: Int) {
-        if transactionSerial == serial {
-            transactionAbandoned = true
-        }
+    // No longer the ambient transaction's.
+    fn unlist() {
+        enlistedIn = 0
+        forget()
     }
 
     // Whether a pool may lend it again as it is: open, with no transaction
-    // or rows open.
-    var isReusable: Bool => isOpen && transactionSerial == 0 && streamSerial == 0
+    // or rows open, and not kept for a transaction.
+    var isReusable: Bool => isOpen && !isKept && transactionSerial == 0 && enlistedIn == 0 && !isReading
 }

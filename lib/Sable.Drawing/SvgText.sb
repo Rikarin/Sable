@@ -691,11 +691,12 @@ extension SvgRender {
 
         offsets.sort { $0.0 < $1.0 }
 
-        // kurbo's accuracy, finer where the text is scaled up.
+        // kurbo's accuracy, finer where the text is scaled up: in F64, in
+        // which no scale of an F32 is infinite.
         let m = ctm
-        let sx = (m.m11 * m.m11 + m.m21 * m.m21).squareRoot()
-        let sy = (m.m12 * m.m12 + m.m22 * m.m22).squareRoot()
-        let accuracy = 0.5 / F64((sx * sy).squareRoot().maximum(1))
+        let sx = F64.hypot(F64(m.m11), F64(m.m21))
+        let sy = F64.hypot(F64(m.m12), F64(m.m22))
+        let accuracy = 0.5 / (sx * sy).squareRoot().maximum(1)
         var length: F64 = 0
         var k = 0
         for curve in pathCubics(path) {
@@ -966,8 +967,10 @@ fn arclenCore(_ coeffs: F64[], _ mx: F64, _ my: F64, _ m1x: F64, _ m1y: F64, _ m
 
 /// The curve's length within the accuracy, as kurbo finds it: a
 /// quadrature of eight, sixteen or twenty-four points as its error
-/// estimate allows, else the halves'.
-fn cubicLength(_ c: SvgCubic, _ accuracy: F64, _ depth: Int = 0) -> F64 {
+/// estimate allows, else the halves'. An accuracy finer than an F64 has of
+/// the length, or of the coordinates it is the difference of, is taken as
+/// that: halving would never reach it.
+fn cubicLength(_ c: SvgCubic, _ wanted: F64, _ depth: Int = 0) -> F64 {
     let d03 = F64.hypot(c.x[3] - c.x[0], c.y[3] - c.y[0])
     let d01x = c.x[1] - c.x[0]
     let d01y = c.y[1] - c.y[0]
@@ -975,7 +978,14 @@ fn cubicLength(_ c: SvgCubic, _ accuracy: F64, _ depth: Int = 0) -> F64 {
     let d12y = c.y[2] - c.y[1]
     let d23x = c.x[3] - c.x[2]
     let d23y = c.y[3] - c.y[2]
-    let lpLc = F64.hypot(d01x, d01y) + F64.hypot(d12x, d12y) + F64.hypot(d23x, d23y) - d03
+    let polygon = F64.hypot(d01x, d01y) + F64.hypot(d12x, d12y) + F64.hypot(d23x, d23y)
+    let lpLc = polygon - d03
+    var furthest: F64 = 0
+    for k in 0..<4 {
+        furthest = furthest.maximum(c.x[k].abs()).maximum(c.y[k].abs())
+    }
+
+    let accuracy = wanted.maximum(polygon * 5e-14).maximum(furthest * 1e-14)
     let dd1x = d12x - d01x
     let dd1y = d12y - d01y
     let dd2x = d23x - d12x
@@ -997,6 +1007,11 @@ fn cubicLength(_ c: SvgCubic, _ accuracy: F64, _ depth: Int = 0) -> F64 {
         let ddy = m1y + m2y * (2 * xi)
         est += w * ((ddx * ddx + ddy * ddy) / (dx * dx + dy * dy))
         k += 2
+    }
+
+    if est.isNaN {
+        // A curve that stands still, all its points one: nothing to halve.
+        est = .infinity
     }
 
     let est3 = est * est * est
@@ -1032,6 +1047,9 @@ fn cubicAtLength(_ c: SvgCubic, _ length: F64, _ accuracy: F64) -> F64 {
 
     var tLast: F64 = 0
     var lengthLast: F64 = 0
+
+    // The longest `lengthLast` was since it was measured from the start.
+    var longest: F64 = 0
     let epsilon = accuracy / total
     let n = 1 - F64.log2(epsilon).ceiling().minimum(0)
     let inner = accuracy / n
@@ -1040,11 +1058,16 @@ fn cubicAtLength(_ c: SvgCubic, _ length: F64, _ accuracy: F64) -> F64 {
     var ya = -length
     var yb = total - length
     let n12 = (F64.log2((b - a) / epsilon).ceiling() - 1).maximum(0)
-    var scaled = epsilon * F64(1 << (1 + Int(n12)))
+    var scaled = epsilon * F64.pow(2, 1 + n12)
     var rounds = 0
     while b - a > 2 * epsilon && rounds < 200 {
         rounds += 1
         let half = 0.5 * (a + b)
+        if half == a || half == b {
+            // No number is between them, and epsilon is finer than that.
+            break
+        }
+
         let r = scaled - 0.5 * (b - a)
         let xf = (yb * a - ya * b) / (yb - ya)
         let sigma = half - xf
@@ -1054,8 +1077,14 @@ fn cubicAtLength(_ c: SvgCubic, _ length: F64, _ accuracy: F64) -> F64 {
         // f(x): the length to x, measured from the last t.
         if x > tLast {
             lengthLast += cubicLength(cubicPart(c, tLast, x), inner)
+            longest = longest.maximum(lengthLast)
         } else {
             lengthLast -= cubicLength(cubicPart(c, x, tLast), inner)
+            if !(lengthLast > longest * 1e-6) {
+                // What is left of a far greater length has lost its digits.
+                lengthLast = cubicLength(cubicPart(c, 0, x), inner)
+                longest = lengthLast
+            }
         }
 
         tLast = x

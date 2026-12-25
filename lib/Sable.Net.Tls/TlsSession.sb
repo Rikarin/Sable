@@ -2,6 +2,7 @@ module Sable.Net.Tls
 
 import Sable.Concurrency
 import Sable.Crypto
+import Sable.Crypto.X509
 import Sable.Time
 
 /// A session a client may resume (RFC 8446 §4.6.1): the ticket a server
@@ -50,7 +51,17 @@ public struct TlsSession: Sendable {
     /// 9000 §7.4.1).
     public let quicTransportParameters: U8[]?
 
-    public init(ticket: U8[:], resumptionKey: SymmetricKey, cipherSuite: TlsCipherSuite, received: UtcDateTime, lifetime: Duration, ageAdd: Int, maxEarlyData: Int = 0, applicationProtocol: String? = none, quicTransportParameters: U8[]? = none) {
+    /// The server's certificates in the handshake the session began with,
+    /// its own first: a client resumes only a session whose server it would
+    /// trust now. Kept with the session, and shared by those of one
+    /// connection.
+    public let peerCertificates: Certificate[]
+
+    /// The certificates the client had for a server that asks: the server
+    /// knows the session's client by them.
+    public let clientCertificates: Certificate[]
+
+    public init(ticket: U8[:], resumptionKey: SymmetricKey, cipherSuite: TlsCipherSuite, received: UtcDateTime, lifetime: Duration, ageAdd: Int, maxEarlyData: Int = 0, applicationProtocol: String? = none, quicTransportParameters: U8[]? = none, peerCertificates: Certificate[] = [], clientCertificates: Certificate[] = []) {
         self.ticket = ticket.toArray()
         self.resumptionKey = resumptionKey
         self.cipherSuite = cipherSuite
@@ -60,6 +71,8 @@ public struct TlsSession: Sendable {
         self.maxEarlyData = maxEarlyData
         self.applicationProtocol = applicationProtocol
         self.quicTransportParameters = quicTransportParameters
+        self.peerCertificates = peerCertificates
+        self.clientCertificates = clientCertificates
     }
 
     /// Whether the server still takes it at the time.
@@ -78,7 +91,9 @@ public struct TlsSession: Sendable {
 /// The sessions a client has had of each host, to resume the next
 /// connection to it with: a ticket is offered once, as RFC 8446 §C.4 says,
 /// and the newest are kept, a few for each host. One cache may be shared by
-/// every client, of any task.
+/// every client, of any task and any options: a client passes over the
+/// sessions of a server its own trust refuses, and of a client certificate
+/// it does not have, which stay for the others.
 ///
 /// ```sable
 /// let cache = TlsSessionCache()
@@ -135,6 +150,34 @@ public final class TlsSessionCache: Sendable {
             all[host] = kept
             return found
         }
+    }
+
+    /// The newest session of the host still good at the time that a client
+    /// of the options may resume, taken from the cache. The others are left:
+    /// they are another client's.
+    fn take(host: String, at time: UtcDateTime, for options: TlsClientOptions) -> TlsSession? {
+        var passed: TlsSession[] = []
+        var refused: Certificate[]? = none
+        var found: TlsSession? = none
+        // The check may be the client's own, so no lock is held for it.
+        while found == none, let session = take(host: host, at: time) {
+            if session.clientCertificates == options.certificateChain && session.peerCertificates != refused {
+                if (try? options.checkTrust(session.peerCertificates, host: host, at: time)) != none {
+                    found = session
+                    continue
+                }
+
+                refused = session.peerCertificates
+            }
+
+            passed.append(session)
+        }
+
+        for i in 0..<passed.count {
+            add(passed[passed.count - 1 - i], host: host)
+        }
+
+        return found
     }
 
     /// How many sessions of the host are kept.

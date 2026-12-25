@@ -116,3 +116,65 @@ fn anAllocatorNeedsAFrame() {
         _ = FrameAllocator(framesInFlight: 0)
     }
 }
+
+// What a frame holds whose deinit does something with the allocator.
+class Ending {
+    let work: () -> Void
+
+    init(_ work: @escaping () -> Void) {
+        self.work = work
+    }
+
+    deinit {
+        work()
+    }
+}
+
+struct Entry {
+    var list: Int[]
+    var ending: Ending
+}
+
+fn endsWith(framesInFlight count: Int, _ work: @escaping (FrameAllocator) -> Void) {
+    let frames = FrameAllocator(framesInFlight: count)
+    do {
+        let frame = frames.beginFrame()
+        _ = frame.alloc(Entry { list: [1, 2, 3].map { $0 + 1 }, ending: Ending { work(frames) } })
+    }
+
+    for _ in 0..<count {
+        _ = frames.beginFrame()
+    }
+}
+
+// #3129: the region is being reset, and is reset again under it.
+@test(arguments: [1, 2])
+fn aDeinitThatBeginsAFrameWhileItsOwnIsResetIsCaught(_ count: Int) {
+    expectPanic("a 'deinit' of what a frame held began or reset a frame, as that frame's region was being reset") {
+        endsWith(framesInFlight: count) { _ = $0.beginFrame() }
+    }
+}
+
+@test(arguments: [1, 2])
+fn aDeinitThatResetsTheFramesWhileItsOwnIsResetIsCaught(_ count: Int) {
+    expectPanic("a 'deinit' of what a frame held began or reset a frame, as that frame's region was being reset") {
+        endsWith(framesInFlight: count) { $0.reset() }
+    }
+}
+
+@test
+fn aDeinitReadsTheAllocatorAsItsFrameIsReset() {
+    let log = Log()
+    endsWith(framesInFlight: 2) { log.lines.append("frame \($0.frameNumber)") }
+    expect(log.lines == ["frame 2"])
+}
+
+// #2975: a frame no variable holds is the statement's.
+@test
+fn aFrameNoVariableHoldsIsUsedInItsStatement() {
+    let frames = FrameAllocator(framesInFlight: 1)
+    expect(frames.beginFrame().alloc(Particle { x: 4, label: "four" }).x == 4)
+    expect(simulate(in: frames.beginFrame(), 2) == 7)
+    let both = "\(frames.beginFrame().alloc(Particle { x: 5, label: "five" }).label)"
+    expect(both == "five" && frames.frameNumber == 3)
+}

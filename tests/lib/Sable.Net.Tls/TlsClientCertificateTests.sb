@@ -103,21 +103,6 @@ fn aSignatureByAnotherKeyIsRefused() throws {
 }
 
 @test
-fn aResumedSessionAsksForNoCertificate() throws {
-    let pki = TestPki(key: .Ed25519(.generate()))
-    var options = identified(pki, .Ed25519(.generate()))
-    options.sessionCache = TlsSessionCache()
-    let serverOptions = pki.verifyingServerOptions()
-    var first = TlsClientConnection(host: "localhost", options: options)
-    var firstServer = TlsServerConnection(options: serverOptions)
-    try exchange(&first, &firstServer)
-    var client = TlsClientConnection(host: "localhost", options: options)
-    var server = TlsServerConnection(options: serverOptions)
-    try exchange(&client, &server)
-    expect(client.isResumed && server.isResumed && server.peerCertificates.isEmpty)
-}
-
-@test
 fn theClientsCertificateCrossesTcp() async throws {
     let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
     let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
@@ -209,4 +194,119 @@ fn aTrustsVerifierIsTheOneItVerifiesBy() {
     let validated = TlsServerTrust.Validated(verifier: verifier) { _ in }
     expect(validated.verifier!.roots.certificates == [pki.root])
     expect(TlsServerTrust.system().verifier != none)
+}
+
+/// Two connections of the client, one to each server, with one cache of
+/// sessions: what the second server has at the end.
+fn returning(_ options: TlsClientOptions, first: TlsServerOptions, then second: TlsServerOptions) throws(TlsError) -> TlsServerConnection {
+    var keeping = options
+    keeping.sessionCache = TlsSessionCache()
+    var client = TlsClientConnection(host: "localhost", options: keeping)
+    var server = TlsServerConnection(options: first)
+    try exchange(&client, &server)
+    client = TlsClientConnection(host: "localhost", options: keeping)
+    server = TlsServerConnection(options: second)
+    try exchange(&client, &server)
+    return server
+}
+
+@test
+fn aResumedSessionNamesItsClientAndAsksForNoCertificate() throws {
+    let pki = TestPki(key: .Ed25519(.generate()))
+    var options = identified(pki, .Ed25519(.generate()))
+    options.sessionCache = TlsSessionCache()
+    let serverOptions = pki.verifyingServerOptions()
+    // The third is of the ticket the second, itself resumed, was sent.
+    for turn in 0..<3 {
+        var client = TlsClientConnection(host: "localhost", options: options)
+        var server = TlsServerConnection(options: serverOptions)
+        try exchange(&client, &server)
+        expect(client.isResumed == (turn > 0) && server.isResumed == (turn > 0))
+        expect(server.peerCertificates == options.certificateChain, "connection \(turn)")
+    }
+}
+
+@test
+fn aSessionOfAServerThatAsksForNoCertificateIsNotResumedWhereOneIsRequired() throws {
+    let pki = TestPki(key: .Ed25519(.generate()))
+    let strict = pki.verifyingServerOptions()
+    var open = strict
+    open.clientAuthentication = .NotAsked
+    let error = expectThrows(TlsError.self) { _ = try returning(pki.clientOptions(), first: open, then: strict) }
+    expect(error?.alert == .certificateRequired, "\(error:?)")
+    // Nor is one of a server that asked and was given none.
+    let asking = pki.verifyingServerOptions(demanding: false)
+    var sameKey = strict
+    sameKey.ticketKey = asking.ticketKey
+    let second = expectThrows(TlsError.self) { _ = try returning(pki.clientOptions(), first: asking, then: sameKey) }
+    expect(second?.alert == .certificateRequired, "\(second:?)")
+    // A client that has a certificate is asked for it.
+    let known = identified(pki, .Ed25519(.generate()))
+    let server = try returning(known, first: open, then: strict)
+    expect(server.isHandshakeComplete && !server.isResumed && server.peerCertificates == known.certificateChain)
+}
+
+@test
+fn aSessionWithNoCertificateIsResumedWhereNoneIsNeeded() throws {
+    let pki = TestPki(key: .Ed25519(.generate()))
+    let asking = pki.verifyingServerOptions(demanding: false)
+    let server = try returning(pki.clientOptions(), first: asking, then: asking)
+    expect(server.isResumed && server.peerCertificates.isEmpty)
+}
+
+@test
+fn aSessionsCertificateIsNotTakenByAServerThatAsksForNone() throws {
+    let pki = TestPki(key: .Ed25519(.generate()))
+    let strict = pki.verifyingServerOptions()
+    var open = strict
+    open.clientAuthentication = .NotAsked
+    let server = try returning(identified(pki, .Ed25519(.generate())), first: strict, then: open)
+    expect(server.isHandshakeComplete && !server.isResumed && server.peerCertificates.isEmpty)
+}
+
+@test
+fn aSessionOfACertificateExpiredSinceIsNotResumed() throws {
+    let pki = TestPki(key: .Ed25519(.generate()))
+    let key = PrivateKey.Ed25519(.generate())
+    let strict = pki.verifyingServerOptions()
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: "brief"))
+    builder.notBefore = strict.time!.adding(.seconds(-60))
+    builder.notAfter = strict.time!.adding(.seconds(60))
+    builder.purposes = [.clientAuth]
+    var options = pki.clientOptions()
+    options.certificateChain = [try! builder.issued(to: key.publicKey, by: pki.root, signingKey: pki.rootKey)]
+    options.privateKey = key
+    expect(try returning(options, first: strict, then: strict).isResumed)
+    var later = strict
+    later.time = strict.time!.adding(.seconds(120))
+    let error = expectThrows(TlsError.self) { _ = try returning(options, first: strict, then: later) }
+    guard case .UntrustedCertificate(_)? = error else {
+        expect(false, "\(error:?)")
+        return
+    }
+}
+
+@test
+fn aSessionOfACertificateTheVerifierNoLongerTakesIsNotResumed() throws {
+    let pki = TestPki(key: .Ed25519(.generate()))
+    let other = TestPki(key: .Ed25519(.generate()), root: "Another Root")
+    let strict = pki.verifyingServerOptions()
+    var changed = strict
+    changed.clientAuthentication = .Required(CertificateVerifier(roots: TrustStore([other.root])))
+    let error = expectThrows(TlsError.self) { _ = try returning(identified(pki, .Ed25519(.generate())), first: strict, then: changed) }
+    expect(error?.alert == .unknownCa, "\(error:?)")
+}
+
+@test
+fn aClientOfCertificatesTooLongForATicketMakesAFullHandshakeEachTime() throws {
+    let pki = TestPki(key: .Ed25519(.generate()))
+    var options = identified(pki, .Ed25519(.generate()))
+    let more = pki.leaf
+    while options.certificateChain.count * more.der.count < 20000 {
+        options.certificateChain.append(more)
+    }
+
+    let strict = pki.verifyingServerOptions()
+    let server = try returning(options, first: strict, then: strict)
+    expect(server.isHandshakeComplete && !server.isResumed && server.peerCertificates == options.certificateChain)
 }

@@ -76,7 +76,8 @@ public struct TlsServerConnection: Sendable {
     public private(set) var isResumed = false
 
     /// The client's certificates as it sent them, its own first; none if
-    /// none was asked for, or it sent none.
+    /// none was asked for, or it sent none. Of a session resumed they are
+    /// those the client was verified by as it began, verified again now.
     public private(set) var peerCertificates: Certificate[] = []
 
     /// The suite chosen; none before the client's ClientHello.
@@ -419,6 +420,7 @@ public struct TlsServerConnection: Sendable {
         made.earlyData = early
         made.applicationProtocol = applicationProtocol ?? ""
         made.context = records.quic?.earlyDataContext ?? []
+        made.clientCertificates = peerCertificates
         guard let ticket = made.sealed(with: key) else {
             return
         }
@@ -441,8 +443,10 @@ public struct TlsServerConnection: Sendable {
     /// The pre-shared key of the first ticket offered that the server
     /// sealed, of the suite's hash and not yet expired, and its place among
     /// those offered: its binder checked (RFC 8446 §4.2.11.2), over the
-    /// transcript before the hello and the hello up to the binders. None if
-    /// no ticket is taken.
+    /// transcript before the hello and the hello up to the binders. A
+    /// resumed client is asked for no certificate, so a ticket is passed
+    /// over where `clientAuthentication` would not take the client it is
+    /// of now. None if no ticket is taken.
     fn resumption(_ hello: ClientHello, _ message: U8[:], _ earlier: U8[:], suite: TlsCipherSuite) throws(TlsError) -> (SessionTicket, Int)? {
         guard let key = options.ticketKey else {
             return none
@@ -462,6 +466,10 @@ public struct TlsServerConnection: Sendable {
                 continue
             }
 
+            if case .Required(_) = options.clientAuthentication, ticket.clientCertificates.isEmpty {
+                continue
+            }
+
             var partial = earlier.toArray()
             partial.append(contentsOf: message[0..<message.count - hello.bindersByteCount])
             let wanted = TlsClientConnection.binder(suite, ticket.preSharedKey, partial)
@@ -469,10 +477,30 @@ public struct TlsServerConnection: Sendable {
                 throw .Failed(.decryptError, reason: "a ticket's binder that is not the hello's")
             }
 
+            if !stillTakes(ticket.clientCertificates) {
+                continue
+            }
+
             return (ticket, i)
         }
 
         return none
+    }
+
+    /// Whether a session's certificates of the client are taken now, at
+    /// this time and by the options' verifier: none always are here, and
+    /// any are not where no certificate is asked for, as nothing there says
+    /// whose are believed.
+    fn stillTakes(_ certificates: Certificate[]) -> Bool {
+        if certificates.isEmpty {
+            return true
+        }
+
+        guard let verifier = options.clientAuthentication.verifier else {
+            return false
+        }
+
+        return (try? verifier.verify(certificates[0], intermediates: certificates[1..<certificates.count], purpose: .clientAuth, at: time)) != none
     }
 
     /// Whether the early data the hello offers is taken (RFC 8446 §4.2.10,
@@ -640,6 +668,10 @@ public struct TlsServerConnection: Sendable {
         self.group = group
         let resumed = try resumption(hello, message, earlier, suite: suite)
         isResumed = resumed != none
+        if let (ticket, _) = resumed {
+            peerCertificates = ticket.clientCertificates
+        }
+
         cipherSuite = suite
         records.suite = suite
         if let (ticket, index) = resumed, takesEarlyData(hello, ticket, index, suite: suite) {
@@ -1101,8 +1133,9 @@ struct ClientHello {
 
 /// What a ticket of the server seals: the session's suite, when it was
 /// issued and for how long, in seconds, and its pre-shared key; the age_add
-/// it was sent with, whether it said early data is taken, and the
-/// application protocol and QUIC limits early data is held to.
+/// it was sent with, whether it said early data is taken, the application
+/// protocol and QUIC limits early data is held to, and the certificates the
+/// client was verified by.
 struct SessionTicket {
     let suite: TlsCipherSuite
     let issued: Int
@@ -1113,6 +1146,15 @@ struct SessionTicket {
     var applicationProtocol: String = ""
     var context: U8[] = []
 
+    /// The client's certificates, its own first; empty for a client that
+    /// showed none.
+    var clientCertificates: Certificate[] = []
+
+    /// The most bytes a ticket has: a client sends it back in its hello,
+    /// where every length is of two bytes, and a server takes no hello
+    /// without end.
+    static let maximumByteCount = 16384
+
     init(suite: TlsCipherSuite, issued: Int, lifetime: Int, preSharedKey: SymmetricKey) {
         self.suite = suite
         self.issued = issued
@@ -1121,7 +1163,8 @@ struct SessionTicket {
     }
 
     /// The ticket sealed with AES-GCM under the key; none for a key AES
-    /// takes not.
+    /// takes not, and for certificates too long for a ticket, whose client
+    /// makes a full handshake each time.
     fn sealed(with key: SymmetricKey) -> U8[]? {
         var plain: U8[] = []
         appendNumber(&plain, suite.code, 2)
@@ -1132,8 +1175,19 @@ struct SessionTicket {
         plain.append(earlyData ? 1 : 0)
         appendVector(&plain, applicationProtocol.utf8Bytes(), 1)
         appendVector(&plain, context, 2)
+        let certificates = beginVector(&plain, 3)
+        for certificate in clientCertificates {
+            appendVector(&plain, certificate.der, 3)
+        }
+
+        endVector(&plain, certificates, 3)
         defer {
             secureZero(&plain)
+        }
+
+        // AES-GCM's nonce and tag are 28 bytes.
+        if plain.count > SessionTicket.maximumByteCount - 28 {
+            return none
         }
 
         guard let cipher = try? AesGcm(key: key), let box = try? cipher.seal(plain) else {
@@ -1159,7 +1213,7 @@ struct SessionTicket {
             return none
         }
 
-        guard let ageAdd = try? reader.number(4), let early = try? reader.number(1), let name = try? reader.vector(1), let context = try? reader.vector(2) else {
+        guard let ageAdd = try? reader.number(4), let early = try? reader.number(1), let name = try? reader.vector(1), let context = try? reader.vector(2), var certificates = try? reader.reader(3, "a ticket's certificates") else {
             return none
         }
 
@@ -1168,6 +1222,14 @@ struct SessionTicket {
         ticket.earlyData = early == 1
         ticket.applicationProtocol = Runtime.decodeUtf8(bytes: name) ?? ""
         ticket.context = context
+        while !certificates.isAtEnd {
+            guard let der = try? certificates.vector(3), let certificate = try? Certificate.parse(der: der) else {
+                return none
+            }
+
+            ticket.clientCertificates.append(certificate)
+        }
+
         return ticket
     }
 }

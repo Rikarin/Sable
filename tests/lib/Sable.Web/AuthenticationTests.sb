@@ -18,6 +18,7 @@ import Sable.Crypto.Jose
 import Sable.Crypto.X509
 import Sable.Net
 import Sable.Net.Http
+import Sable.Net.Tls
 import Sable.Security
 import Sable.Serialize.Json
 import Sable.Testing
@@ -532,6 +533,23 @@ fn groupsAndEndpointsRequirePoliciesByNameOrValue() async throws {
 }
 
 @test
+fn anEndpointOfAnEmptyListOfRolesIsClosedInItsGroupToo() async throws {
+    let roles: String[] = []
+    let editors = Policy.any(roles.map { Policy.role($0) })
+    let app = WebApplication()
+    app.use { context, next in
+        context.principal = .authenticated("ada", roles: ["admin"])
+        return try await next.run(context)
+    }
+
+    app.use(AuthorizationMiddleware())
+    app.group("/admin").requireAuthorization().get("/x") { () in "secret" }.requireAuthorization(editors)
+    app.get("/y") { () in "secret" }.requireAuthorization(editors)
+    expect((await app.handle(HttpServerRequest(.get, "/admin/x"))).status == .forbidden)
+    expect((await app.handle(HttpServerRequest(.get, "/y"))).status == .forbidden)
+}
+
+@test
 fn aFallbackPolicyClosesWhatSaysNothing() async throws {
     var options = AuthorizationOptions()
     options.fallbackPolicy = .authenticated
@@ -738,6 +756,64 @@ fn aClientCertificateAuthenticatesItsSubject() async throws {
     // Authenticated, not in the role: refused by the scheme's default.
     app.get("/admin") { () in "admin" }.requireAuthorization(.role("admin"))
     expect((await app.handle(overTls([pinned], "/admin"))).status == .forbidden)
+}
+
+/// One GET of the path over TLS on a connection of its own, and whether
+/// its session was resumed.
+fn getOverTls(_ port: Int, _ options: TlsClientOptions, _ path: String) async throws -> (String, Bool) {
+    let tcp = try await TcpStream.connect(SocketAddress(.v4Loopback, port: port))
+    let tls = try await TlsStream.connect(tcp, host: "localhost", options: options)
+    try await tls.write("GET \(path) HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".utf8Bytes())
+    var answer: U8[] = []
+    var part = try await tls.read(upTo: 4096)
+    while !part.isEmpty {
+        answer.append(contentsOf: part)
+        part = try await tls.read(upTo: 4096)
+    }
+
+    tcp.close()
+    return (Runtime.decodeUtf8(bytes: answer) ?? "", tls.isResumed)
+}
+
+@test
+fn aResumedTlsConnectionStillAuthenticatesItsClient() async throws {
+    let key = Ed25519PrivateKey.generate().anyKey
+    let clock = TestClock(at: UtcDateTime.fromUnix(1700000000))
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: "localhost"), host: "localhost")
+    builder.notBefore = .fromUnix(0)
+    builder.notAfter = .fromUnix(4000000000)
+    builder.purposes = [.serverAuth, .clientAuth]
+    let own = try! builder.selfSigned(with: key)
+    let app = WebApplication()
+    app.use(AuthenticationMiddleware(Authentication([CertificateScheme(clock: clock)])))
+    app.use(AuthorizationMiddleware())
+    app.get("/device") { (principal: Principal) in "I am \(principal.name ?? "")" }.requireAuthorization()
+
+    var tls = TlsServerOptions(certificateChain: [own], privateKey: key)
+    tls.clientAuthentication = .Required(CertificateVerifier(roots: TrustStore([own])))
+    tls.time = clock.now()
+    var options = HttpServerOptions()
+    options.endpoints = [ServerEndpoint.loopback(port: 0).tls(tls)]
+    let server = HttpServer(options: options, app: ClosureHandler({ request in await app.handle(request) }), clock: MonotonicClock())
+    try await server.start(cancellation: .never)
+    let source = CancellationTokenSource()
+    let token = source.token
+    let running = Task.spawn { try! await server.run(cancellation: token) }
+
+    var client = TlsClientOptions(trust: .Pinned([own]))
+    client.time = clock.now()
+    client.sessionCache = TlsSessionCache()
+    client.certificateChain = [own]
+    client.privateKey = key
+    let port = server.ports[0]
+    for turn in 0..<2 {
+        let (answer, resumed) = try await getOverTls(port, client, "/device")
+        expect(resumed == (turn == 1))
+        expect(answer.hasPrefix("HTTP/1.1 200") && answer.contains("I am localhost"), "connection \(turn): \(answer)")
+    }
+
+    source.cancel()
+    await running.value
 }
 
 // OpenID Connect.

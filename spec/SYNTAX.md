@@ -164,7 +164,23 @@ keyword is not a name, except after `.` and as a function's name or a
 parameter's label.
 
 Definite-assignment analysis is enforced: reading `total` before assignment is
-an error, not a zero.
+an error, not a zero. The analysis goes by what may run. A call that throws has
+assigned none of its `out` arguments, so after a `try` that failed, in its
+`catch` or past a `try?`, only what came before the throw is assigned, and a
+call of a function that `throws -> Never` leads to the `catch` and nowhere else.
+What comes after a `?.` or a `?[`, its arguments and the right side of an
+assignment through it included, runs only where there is a value:
+
+```sable
+var name: String
+p?.read(out name)          // assigned only if there is a p
+if let n = p?.read(out name) { print(name) }        // and here there was
+if p?.read(out name) ?? false { print(name) }       // here too
+```
+
+It is known to have run where a value it gave is bound or matched (`if let`,
+`guard let`, `case x?`), compared with `none` or with a value, unwrapped with
+`!`, or, with `?? false`, found true.
 
 A `let` declared with a type and no value is given its value later, by a plain
 `=` in the body that declares it, exactly once on every path before it is
@@ -356,7 +372,10 @@ fn render(v: Int | String | Vec3) -> String {
 }
 ```
 
-Narrowing is flow-sensitive: `is`, `match`, `if let`, and `!= None` all narrow.
+Narrowing is flow-sensitive: `is`, `== none` and `!= none` narrow the variable
+tested, and in a `match` an arm has what the arms before it leave (after
+`case none`, the value). `case is T` does not change the type of the value
+matched, and `if let` and `case let` give a new name instead.
 What a test said of a `var` holds until it may have been written, by its name or
 by a closure that changes it, wherever that may be called from (docs/03 §3.5);
 `if n != none { n += 1 }` changes what `n` holds.
@@ -556,16 +575,15 @@ A range of an array's elements is a place of type `T[:]`, by any range of
 integers or one counted from the end, of every kind of array and of a slice:
 `sortAll(&xs[1..<4])`, `sortAll(&xs[^3...])`, `sortAll(&model.items[..<2])`,
 `sortAll(&xs[1..<5][1..<3])`, and the receiver of a `mutating` member of
-`T[:]`, `xs[2...].sort()`. No slice is stored in the array to change where it
-is, so the range is read out and written back, as a property with accessors
-is: the callee is given a view of the range sharing the array's buffer, its
-first write copies the run (the array still holds the buffer), and when the
-call returns the slice's elements are stored over the range, writing the
-array's own buffer in place — and nothing is stored if the callee wrote
-nothing. The array is accessed for the length of the call, so
-`swapRuns(&xs[0..<2], &xs[1..<3])` is an error (S3062), as two elements of
-one array passed inout are, and through two references to one object it
-traps.
+`T[:]`, `xs[2...].sort()`. The range is lent in place: the callee is given a
+view of it in the array's own buffer, which is made unshared first (an array
+that shares its buffer with another value is copied), so what the callee writes
+is written to the array, with nothing copied back. Only a slice the callee puts
+in the parameter's place (`s = other`) is stored over the range, element by
+element, when the call returns. An inline array lends the range as it lends
+itself (docs/02 §2.5). The array is accessed for the length of the call, so
+`swapRuns(&xs[0..<2], &xs[1..<3])` is an error (S3062), as two elements of one
+array passed inout are, and through two references to one object it traps.
 
 The whole of an array passes as an `inout T[:]` too, `sortAll(&xs)`, with
 nothing copied: the callee's slice is the array's buffer, as it is for a
@@ -697,8 +715,9 @@ extension Sequence {                     // for every sequence, each its own
 - **Lazy.** Calling it runs nothing: it captures its arguments (and `self`)
   by value; a closure and a local function capture what is around them as
   any other does. The body runs a step at a time, as `next()` asks for each
-  element; each `makeIterator()` starts it afresh. An `inout` or `out`
-  parameter is an error (S3483) — the call has returned before the body runs.
+  element; each `makeIterator()` starts it afresh. An `inout`, `out`
+  or `T&` parameter is an error (S3483) — the call has returned before the body
+  runs. Take the value.
   So is a parameter of a `@noncopy` type, or a method of such a type (S3058):
   each iterator has a copy of what the generator was given. Give it what it
   reads of the value.
@@ -1834,7 +1853,7 @@ left, adds the key, or removes it.
 
 ```sable
 subscript(key: Key) -> Value? {
-    get { value(at: place(key)) }
+    get { return value(at: place(key)) }
     set { store(newValue, for: key) }
     modify {
         let found = place(key)
@@ -2217,7 +2236,7 @@ switch exitCode {                  // an Int?
 
 ```
   1  a.b   a?.b   a!   a[i]   f(x)   a as T   a is T
-  2  prefix:  -a  !a  ~a  &a  ^a  await a  try a  move a
+  2  prefix:  -a  !a  ~a  &a  ^a  await a  move a
   3  a * b   a / b   a % b   a &* b
   4  a + b   a - b   a &+ b   a &- b
   5  a << b  a >> b
@@ -2231,8 +2250,15 @@ switch exitCode {                  // an Int?
  13  a || b
  14  a ?? b
  15  a ? b : c
- 16  a = b   a += b   (and all compound assignments)   — right associative
+ 16  try a   try? a   try! a
+ 17  a = b   a += b   (and all compound assignments)   — right associative
 ```
+
+`try` covers the whole expression after it, short of an assignment: one `try`
+is enough for `try f() + g()`, for `try f() == 0 ? a : b` and for
+`try f() ?? d`, and a `catch` after it takes an error from any call it covers.
+`await` binds tighter: in `await f() + g()`, an `async` `g` needs an `await` of
+its own (S3034).
 
 `&&`, `||` and `??` short-circuit. `===` is reference identity (Tier 2 only); either side may be an optional reference, and `none` is identical only to `none`.
 
@@ -2695,6 +2721,9 @@ true      false
 multi-line, leading indentation stripped to the closing delimiter
 """
 #"raw \n string, no escapes"#
+#"""
+raw \n multi-line, its indentation stripped in the same way
+"""#
 [1, 2, 3]                  // array
 [:]                        // empty dictionary
 ["a": 1, "b": 2]           // dictionary
@@ -2871,9 +2900,10 @@ withLock(mutex) {
     counter += 1
 }
 
-// What a closure throws is what its body throws, unless it says: 'throws(E)'
-// as a function's, or bare 'throws' for 'throws(any Error)'. Never
-// 'rethrows': a closure's type says what it throws.
+// A closure throws where it says so, 'throws(E)' as a function's or bare
+// 'throws' for 'throws(any Error)', or where a function that throws is wanted
+// of it: it is not inferred from the body, and elsewhere a 'try' in one is
+// S3033. Never 'rethrows': a closure's type says what it throws.
 let parse = { (s: String) throws(ParseError) -> Int in try Int.parse(s) }
 let check = (s: String) throws(ParseError) => try validate(s)
 
@@ -3021,6 +3051,7 @@ fn read(_ path: String) throws(IoError) -> String { }
 fn caller() throws(AppError) {
     let text = try read("a.txt")                       // propagates, converted
     let maybe = try? read("b.txt")                     // -> String?
+    let both = try read("e.txt") + read("f.txt")       // one 'try' covers both
     let text2 = try read("c.txt") catch { "" }         // inline default
 
     do {
@@ -3267,6 +3298,9 @@ awaited as the scope ends.
   at once; a handler around it runs at once, one installed in it does not. A
   task's handle (`isCancellationRequested`) says it was cancelled all the
   same.
+- An actor has no superclass: its base list names protocols only (S3024). What a
+  class declares is isolated to no actor, and code that has the object as the
+  class would know of none. Keep an object of the class in a field instead.
 - An actor runs one call at a time. A call into it from outside, or a
   read of its state, awaits its turn; a call it makes to itself, or to a
   `nonisolated` member, does not. Actors are reentrant where they wait: a
@@ -3791,8 +3825,11 @@ declared (S3211), and is read and written only where an `unsafe fn` may be
 called (S3470). Nothing else can be `unsafe` (S3471).
 
 `sable build --deny-unsafe` fails the build on any `unsafe` block, `unsafe
-fn` or `unsafe var` in the program's own code (S3472); the standard library and the
-package's dependencies may use them behind safe APIs. An allow-list of the
+fn`, `unsafe init` or `unsafe var` in the program's own code, and on any
+`unowned(unsafe)` property, which is read in no `unsafe` block though nothing
+checks that its object is still there (S3472); the standard library and the
+package's dependencies may use them behind safe APIs. `sable check
+--deny-unsafe` says the same without building. An allow-list of the
 packages that may is not built yet.
 
 ---
@@ -3905,6 +3942,14 @@ public fn add(_ a: Int, _ b: Int) throws(MathError) -> Int { }
 ```
 
 Doc comments are Markdown. `sable doc` emits HTML and a JSON symbol graph.
+Its pages show, as an editor's hover does: paragraphs; headings (`#` to
+`######`); code, between ` ``` ` fences or indented by four spaces; lists, with
+`-`, `*`, `+`, `1.` or `1)`, whose items may hold any of these; tables, with
+their columns' alignment; and in text `` `code` `` (between more backquotes
+where the code holds one), `*emphasis*`, `**strong**`, `[text](url)`, and `\`
+before a sign that is meant as it is. A link leads to an `http`, `https` or
+`mailto` URL or a place beside the page; one that leads elsewhere, HTML, and
+whatever else Markdown has are shown as they are typed.
 Fenced `sable` blocks inside doc comments are extracted, compiled and executed
 as tests. The info string after `sable` may say what an example needs, as a
 test's `@test` does: `os(macos, linux)` compiles it only for those systems and

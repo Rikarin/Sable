@@ -382,7 +382,22 @@ extension FunctionEmitter {
             }
 
             // A global set up on first use: its deinit, run as the program ends.
-            case let atExit where atExit == SilBuiltins.globalAtExit => callRuntime(builtin, "sable_global_at_exit", [given(0)])
+            case let atExit where atExit == SilBuiltins.globalAtExit => {
+                if builtin.operands.count == 2 {
+                    callRuntime(builtin, "sable_global_used_at_exit", [given(0), given(1)])
+                } else {
+                    callRuntime(builtin, "sable_global_at_exit", [given(0)])
+                }
+            }
+
+            // Its storage empty, as the program starts with it, and then its token.
+            case let gone where gone == SilBuiltins.globalGone => {
+                let global = builtin.operands[0] as! GlobalAddrInst
+                builder.clear(given(0), LlvmEmitter.llvmType(global.valueType))
+                builder.store(builder.integer(.i64, 0), builder.named(emitter.globalTokenName(global.global)), align: 8, ordering: .Release)
+            }
+
+            case let endUsed where endUsed == SilBuiltins.globalEndUsed => callRuntime(builtin, "sable_globals_end_used", [])
             case let test where test.hasPrefix("class_is:") => {
                 let target = function.owningModule!.findType(test.slice(from: "class_is:".count, to: test.count))! as! ClassType
                 let metadata = builder.load(.pointer, given(0), facts: LoadFacts.headerWord)
@@ -393,6 +408,9 @@ extension FunctionEmitter {
                 // speculatively devirtualised call is guarded by.
                 define(builtin, emitter.isLeaf(target) ? builder.compare(.Equal, metadata, wanted) : callRuntime("sable_class_is", .i1, [metadata, wanted]))
             }
+
+            case HeldStorage.kept, HeldStorage.keptWithAddresses => keepLent(builtin, given(0), given(1))
+            case HeldStorage.back                                => builder.call("sable_lent_back", .void, [lentRecord(builtin.operands[0])])
 
             // Exclusivity markers: kept in checked builds, gone in the others.
             case let marker where marker.hasPrefix("access_") => {
@@ -408,12 +426,23 @@ extension FunctionEmitter {
                     return
                 }
 
-                if marker.hasPrefix("access_check_") {
+                if LentValues.isWaiting(marker) {
+                    beginLoan(builtin.operands[0], given(0), marker == LentValues.waitingModify)
+                } else if marker == LentValues.waitingEnd {
+                    builder.call("sable_loan_end", .void, [accessState(), given(0)])
+                } else if marker.hasPrefix("access_check_") {
                     checkAccess(builtin.operands[0], marker != "access_check_read")
+                    if marker != "access_check_read" {
+                        checkLoans(builtin.operands[0], given(0))
+                    }
                 } else if marker == "access_end" || marker == "access_lend_end" {
                     endAccess(given(0))
                 } else {
-                    beginAccess(builtin.operands[0], given(0), marker == "access_begin_modify")
+                    let modify = marker == "access_begin_modify"
+                    beginAccess(builtin.operands[0], given(0), modify)
+                    if modify {
+                        checkLoans(builtin.operands[0], given(0))
+                    }
                 }
             }
 

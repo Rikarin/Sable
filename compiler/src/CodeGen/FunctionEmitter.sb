@@ -95,6 +95,9 @@ public final class FunctionEmitter {
 
     var frameArraysMade: HeaderlessArrays? = none
 
+    /// The records of what is out of its place for a call (keepLent).
+    var lentRecords: Dictionary<SilValue, LlvmValue> = [:]
+
     /// The frame's block of each headerless array that grows, made where it
     /// is first asked for: its growth and its destroy, which may come first
     /// in the function's text, tell it from the heap's array it may become.
@@ -116,6 +119,10 @@ public final class FunctionEmitter {
     var opaqueMetadataFound: Dictionary<String, LlvmValue> = [:]
 
     var opaqueSizes: Dictionary<String, LlvmValue> = [:]
+
+    /// Whether a value of a type may hold a reference, by the type's text,
+    /// once asked (holdsReference).
+    var referenceHolders: Dictionary<String, Bool> = [:]
 
     var hiddenFields: Dictionary<String, LlvmValue> = [:]
 
@@ -2074,7 +2081,7 @@ extension FunctionEmitter {
             return false
         }
 
-        return function.name != SilGen.globalInitPrefix + global.global && function.name != SilGen.globalDeinitPrefix + global.global
+        return !SilGen.isGlobalsOwn(function.name, global.global)
     }
 
     /// Sets up a global on first use, unless it is: its token read, and
@@ -2632,6 +2639,41 @@ extension FunctionEmitter {
     /// The size of what an address holds, in bytes, as LLVM lays it out.
     fn storageSize(_ address: SilValue) -> LlvmValue => builder.sizeOf(LlvmEmitter.llvmType((address.type as! AddressType).pointee))
 
+    /// Whether an address is in what the function was lent.
+    static fn isLent(_ address: SilValue) -> Bool {
+        var at = address
+        while let inner = HeldStorage.around(at) {
+            at = inner
+        }
+
+        return at is SilArgument
+    }
+
+    /// What is out of its place for a call, put on the thread's list of those
+    /// (runtime/traps.c's SableLent), whose record is in the frame.
+    fn keepLent(_ builtin: BuiltinInst, _ lent: LlvmValue, _ place: LlvmValue) {
+        let held = builtin.operands[0]
+        var from = lent
+        if !(held.type is AddressType) {
+            from = builder.slot(LlvmEmitter.llvmType(held.type))
+            builder.store(lent, from)
+        }
+
+        let moves = builder.integer(.i32, builtin.name == HeldStorage.keptWithAddresses ? 1 : 0)
+        builder.call("sable_lent_kept", .void, [lentRecord(held), place, from, storageSize(builtin.operands[1]), moves])
+    }
+
+    /// The record of what is out of its place, by the slot or the array it is in.
+    fn lentRecord(_ held: SilValue) -> LlvmValue {
+        if let made = lentRecords[held] {
+            return made
+        }
+
+        let made = builder.slot(RuntimeRecord.lent)
+        lentRecords[held] = made
+        return made
+    }
+
     /// An access begun (runtime/exclusivity.c's list, the running thread's):
     /// inline where none is in progress and the list has room, as nearly
     /// always — nothing to check it against, and one record to write — else
@@ -2664,6 +2706,21 @@ extension FunctionEmitter {
         builder.call("sable_access_begin", .void, [state, storage, size, modifies, site])
         builder.branch(done)
         builder.start(done)
+    }
+
+    /// A value that cannot be copied lent over a wait of the task: an
+    /// access of its own, and one that every other task's changes are
+    /// checked against (LentValues.waiting).
+    fn beginLoan(_ address: SilValue, _ storage: LlvmValue, _ modify: Bool) {
+        builder.call("sable_loan_begin", .void, [accessState(), storage, storageSize(address), builder.integer(.i32, modify ? 1 : 0), site])
+    }
+
+    /// Before a change of a place that may end such a value: a trap where a
+    /// task that waits is lent it. No other place is asked about.
+    fn checkLoans(_ address: SilValue, _ storage: LlvmValue) {
+        if LentValues.mayEnd(address) {
+            builder.call("sable_loans_check", .void, [storage, storageSize(address), site])
+        }
     }
 
     /// An access ended: inline where it is the latest, as accesses nest; else in the runtime, which finds it.

@@ -13,8 +13,44 @@ struct TarRecords {
     var longName: String? = none
     var longLink: String? = none
 
-    /// The most bytes there may be of one's records.
+    /// How many bytes they were read from, or for all's may be less: what
+    /// replaced another is not counted once there would be too many.
+    var ownBytes = 0
+    var allBytes = 0
+
+    /// The most bytes there may be of one's records, and of all's.
     static var most: Int => 1 << 20
+
+    /// What a header of records, or of a long name, says kept: of its kind,
+    /// the header's flag.
+    mutating fn read(_ bytes: U8[], _ flag: U8) throws(IoError) {
+        match flag {
+            case 0x78 => {
+                ownBytes += bytes.count
+                if ownBytes > TarRecords.most {
+                    throw TarHeader.corrupt("an entry's records of more than a megabyte")
+                }
+
+                try TarRecords.parse(bytes, into: &own)
+            }
+            case 0x67 => {
+                try TarRecords.parse(bytes, into: &all)
+                allBytes += bytes.count
+                if allBytes > TarRecords.most {
+                    allBytes = 0
+                    for (key, value) in all {
+                        allBytes += key.utf8Count + value.utf8Count
+                    }
+
+                    if allBytes > TarRecords.most {
+                        throw TarHeader.corrupt("every entry's records of more than a megabyte")
+                    }
+                }
+            }
+            case 0x4C => { longName = TarRecords.long(bytes) }
+            case _    => { longLink = TarRecords.long(bytes) }
+        }
+    }
 
     /// The records in a pax header: each its length in decimal, a space, a
     /// keyword, "=", a value, and a line's end.
@@ -97,6 +133,11 @@ struct TarRecords {
 
         let seconds = try TarRecords.decimal(whole)
         let isNegative = whole.hasPrefix("-") && nanoseconds > 0
+        if isNegative && seconds == .min {
+            // Before the first second there is.
+            throw TarHeader.corrupt("a number in a pax record is none")
+        }
+
         return UtcDateTime { secondsSinceEpoch: isNegative ? seconds - 1 : seconds, nanosecond: isNegative ? 1_000_000_000 - nanoseconds : nanoseconds }
     }
 
@@ -108,6 +149,7 @@ struct TarRecords {
         }
 
         own = [:]
+        ownBytes = 0
         if let name = longName {
             entry.name = name
             longName = none

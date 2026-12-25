@@ -1003,9 +1003,11 @@ fn answer(_ id: Int) -> U8[] {
 // A request given up while its write waits for the server to read is reset,
 // and the others of its connection go on: a task of the connection's sends
 // what is left of the frame. One that waits to write is given up as well.
-@test(arguments: [false, true], timeout: .seconds(60))
-fn aRequestCancelledInAWriteSparesTheOthersOfItsConnection(_ secure: Bool) async throws {
-    let pki = TestPki()
+@test(arguments: ["cleartext", "TLS", "TLS in an https proxy's"], timeout: .seconds(60))
+fn aRequestCancelledInAWriteSparesTheOthersOfItsConnection(_ over: String) async throws {
+    let secure = over != "cleartext"
+    let proxied = over == "TLS in an https proxy's"
+    let (pki, proxyPki) = (TestPki(host: proxied ? "secure.test" : "localhost"), TestPki())
     let listener = listen()
     let asked = Promise<Bool, Never>()
     let gate = Promise<Bool, Never>()
@@ -1015,7 +1017,11 @@ fn aRequestCancelledInAWriteSparesTheOthersOfItsConnection(_ secure: Bool) async
         while let tcp = try? await listener.accept() {
             accepted.add(1)
             do {
-                if secure {
+                if proxied {
+                    let tunnel = try await acceptTunnel(tcp, proxyPki.serverOptions(["http/1.1"]), Log())
+                    let tls = try await TlsStream.accept(tunnel, options: pki.serverOptions(["h2"]))
+                    try await stalled(tls, tls, asked, gate, code)
+                } else if secure {
                     let tls = try await TlsStream.accept(tcp, options: pki.serverOptions(["h2"]))
                     try await stalled(tls, tls, asked, gate, code)
                 } else {
@@ -1027,9 +1033,16 @@ fn aRequestCancelledInAWriteSparesTheOthersOfItsConnection(_ secure: Bool) async
         }
     }
 
-    let connections = directHandler { options in options.tls = pki.clientOptions() }
+    let connections = directHandler { options in
+        options.tls = pki.clientOptions()
+        if proxied {
+            options.proxy = HttpProxy(try! Url.parse("https://localhost:\(listener.port)"))
+            options.proxyTls = proxyPki.clientOptions()
+        }
+    }
+
     let client = HttpClient(connections)
-    let url = secure ? "https://localhost:\(listener.localAddress.port)/" : base(listener) + "/"
+    let url = proxied ? "https://secure.test/" : secure ? "https://localhost:\(listener.localAddress.port)/" : base(listener) + "/"
     let ask = { (body: HttpBody?) in
         var request = HttpRequest(body == none ? .get : .post, try! Url.parse(url), body: body)
         request.version = .Http2

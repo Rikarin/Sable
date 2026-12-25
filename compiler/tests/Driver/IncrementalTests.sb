@@ -99,21 +99,6 @@ fn aUnitsLoweringDoesNotDependOnItsDependents() {
 
 // ---- Interface fingerprints -------------------------------------------------
 
-/// A name a unit's extension extends is looked for in the standard
-/// library's text as a word, not inside another (#479).
-@test(arguments: [
-    ("public struct Point {}", true),
-    ("extension Point: Debug {}", true),
-    ("fn f(_ p: Point) {}", true),
-    ("Point", true),
-    ("public struct CodePoint {}", false),
-    ("protocol FloatingPoint {}", false),
-    ("let Point_s = 1; let Points = 2", false),
-])
-fn anExtendedNameIsFoundAsAWord(_ text: String, _ found: Bool) {
-    expect(InterfaceFingerprint.mentionsWord(text, "Point") == found)
-}
-
 @test
 fn everyKindOfTypeAProgramDeclaresIsNamed() {
     let tree = parsedFile("f.sb", """
@@ -306,6 +291,108 @@ fn aLineMovesThePlacesOfWhatFollowsNotTheShape() {
     // A token changed is a change of shape.
     let renamed = parsedFile("f.sb", placedSource.replacing("public var line: Int = 1", with: "public var line: Int = 2"))
     expect(InterfaceFingerprint.of(renamed, InterfaceFingerprint.concreteTypeNames([renamed])).shape != face.shape)
+}
+
+/// An extension is of its own module's type where that has one of the name
+/// (#2932): the standard library's files are read for no other's.
+@test
+fn aNameIsAnotherModulesUnlessItsOwnDeclaresIt() {
+    let one = parsedFile("a.sb", """
+        module A
+
+        struct Point { }
+        struct Box { }
+        private struct Hidden { }
+        extension Point { }
+        extension Other.Box { }
+        extension Set { }
+        """)
+    let more = parsedFile("b.sb", """
+        module A
+
+        extension Box { }
+        extension Hidden { }
+        """)
+    let other = parsedFile("c.sb", """
+        module B
+
+        struct Set { }
+        extension Set { }
+        extension Point { }
+        """)
+    expect(InterfaceFingerprint.namesOfOthers([one, more]) == Set(["Box", "Hidden", "Set"]))
+    expect(InterfaceFingerprint.namesOfOthers([other]) == Set(["Point"]))
+}
+
+/// A type in a generic one is generic: the outer one's type parameters are its
+/// too (#2933). So is one declared in an extension of a generic type, or of
+/// one not known here.
+@test
+fn aTypeInAGenericOneIsGeneric() {
+    let types = InterfaceFingerprint.typeNames([parsedFile("f.sb", """
+        module M
+
+        struct Outer<T> {
+            struct Inner { enum Deep { } }
+        }
+        struct Plain { struct Within { } }
+        extension Outer.Inner { struct Added { } }
+        extension Added { struct Further { } }
+        extension Plain { struct More { } }
+        extension Elsewhere { struct Unknown { } }
+        extension<T> T[] { struct Cursor { } }
+        """)])
+    expect(types.concrete.subtracting(types.generic) == Set(["Plain", "Within", "More"]), "\(types.concrete)")
+    expect(types.generic == Set(["Outer", "Inner", "Deep", "Added", "Further", "Unknown", "Cursor"]), "\(types.generic)")
+}
+
+/// A name with a dot is found by its tokens, however it is written (#2934).
+@test
+fn aDottedNameIsFoundHoweverItIsWritten() {
+    let tree = parsedFile("f.sb", """
+        module M
+
+        // Not.this
+        fn f() {
+            Words
+                .title()
+            More/* c */.`title`()
+            `Quoted`.One . two()
+            𐐀ords.title()
+            f().Not.either()
+            print("\\(Inside.it)")
+        }
+        """)
+    let face = InterfaceFingerprint.of(tree, Set())
+    expect(face.references == ["Inside.it", "More.title", "Quoted.One.two", "Words.title", "𐐀ords.title"], "\(face.references)")
+}
+
+/// An extension's member that may meet a protocol's requirement is reached by
+/// the name of the type (#2937): of a type that conforms to something, by a
+/// superclass's or a protocol's extension, or through an alias.
+@test
+fn whatMayMeetARequirementIsReachedByItsType() {
+    let tree = parsedFile("f.sb", """
+        module M
+
+        protocol Own: Sequence { }
+        class Base { }
+        class Sub: Base { }
+        struct Walked { }
+        struct Plain { }
+        alias Same = Walked
+        extension Walked: Own { }
+        extension Sub: Hashable { }
+        extension Int: Own { }
+        """)
+    let met = ConformedTypes([[InterfaceFingerprint.of(tree, Set())]])
+    expect(met.reaching(extensionOf: "Walked") == ["Walked"])
+    expect(met.reaching(extensionOf: "Same") == ["Same", "Walked"])
+    expect(met.reaching(extensionOf: "Own") == ["Own"])
+    expect(met.reaching(extensionOf: "Base") == ["Base"])
+    expect(met.reaching(extensionOf: "Int") == [DeclarationPrint.everyone])
+    expect(met.reaching(extensionOf: "Plain") == [])
+    expect(met.reaching(extensionOf: "") == [])
 }
 
 /// The names of the extensions of a source that reach a unit which depends on

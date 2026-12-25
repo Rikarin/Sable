@@ -465,9 +465,41 @@ static bool rename_over(const wchar_t *source, const wchar_t *target) {
     return renamed;
 }
 
+// FILE_KIND_DIRECTORY where a directory is at the path, FILE_KIND_FILE where
+// anything else is, a link (to a directory too) as much as a file; -1 where
+// nothing is found.
+static int replaced_kind(const wchar_t *path) {
+    HANDLE handle = fs_open(path, FILE_READ_ATTRIBUTES, SHARE_ALL, false);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return -1;
+    }
+
+    FILE_ATTRIBUTE_TAG_INFO info;
+    bool known = GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &info, sizeof info) != FALSE;
+    CloseHandle(handle);
+    if (!known) {
+        return -1;
+    }
+
+    bool link = (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && is_link_tag(info.ReparseTag);
+    return (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !link ? FILE_KIND_DIRECTORY : FILE_KIND_FILE;
+}
+
 static bool fs_rename(const char *from, const char *to, bool replace, FileError *error) {
     wchar_t *source = to_wide_path(from);
     wchar_t *target = to_wide_path(to);
+    // The system puts a directory in a file's place, which POSIX refuses, and
+    // says no more of the opposite than that access is denied.
+    int there = replace ? replaced_kind(target) : -1;
+    int moved = there < 0 ? -1 : replaced_kind(source);
+    if (moved >= 0 && moved != there) {
+        error->kind = there == FILE_KIND_DIRECTORY ? FILE_ERROR_IS_DIRECTORY : FILE_ERROR_NOT_DIRECTORY;
+        error->code = ERROR_DIRECTORY;
+        free(source);
+        free(target);
+        return false;
+    }
+
     bool renamed = (replace && rename_over(source, target)) || MoveFileExW(source, target, replace ? MOVEFILE_REPLACE_EXISTING : 0) != FALSE;
     if (!renamed) {
         file_failed(error);

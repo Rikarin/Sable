@@ -212,6 +212,12 @@ public final class SilInterpreter {
     /// were set up: run as the program ends, the last first.
     var globalsAtExit: String[] = []
 
+    /// Of those that may run a deinit of the program's, that and what keeps
+    /// the global instead; how many more may go; and whether they went.
+    var globalsUsedAtExit: (deinit: String, keep: String)[] = []
+    var globalsUsedLeft: Int = 0
+    var globalsUsedEnded: Bool = false
+
     /// Where 'print' writes: one line per call, as the native runtime does.
     public let output: TextBuilder = TextBuilder()
 
@@ -484,6 +490,10 @@ public final class SilInterpreter {
     // nest now, and the objects that wait for the outermost.
     var releaseNesting: Int = 0
     var releaseDeferred: Counted[] = []
+
+    /// What is out of its place for a call (HeldStorage.lend), the last lent
+    /// last: the slot it is in, or the array itself, and the place.
+    var lentOut: (note: SilValue, value: AnyValue, place: StorageReference)[] = []
 
     /// The accesses in progress (docs/02 §2.3): where, and whether each is a
     /// change.
@@ -857,6 +867,9 @@ final class WeakEntry {
 /// A region: the cells allocated in it, released in reverse when it goes.
 final class RegionObject: Counted {
     var cells: RegionCell[] = []
+
+    /// How many are destroying what is in it: a reset, or a block's end.
+    var emptying: Int = 0
 
     /// Where each 'region frame = pool' block in progress began.
     var marks: Int[] = []
@@ -1380,14 +1393,8 @@ extension SilInterpreter {
             }
         } else if let regionObject = counted as? RegionObject {
             // A region destroys what was allocated in it, last first.
-            var i = regionObject.cells.count - 1
-            while i >= 0 {
-                try release(regionObject.cells[i].type, regionObject.cells[i].take(), depth)
-                i -= 1
-            }
-
             // Its cells keep it, to say it is gone; it keeps them no longer.
-            regionObject.cells = []
+            try empty(regionObject, 0, depth)
         }
 
         if counted.strong != 1 {
@@ -1630,7 +1637,7 @@ extension SilInterpreter {
         }
 
         let storage = SilInterpreter.storageOf(address)
-        if name == "access_end" || name == LentValues.ending {
+        if name == "access_end" || name == LentValues.ending || name == LentValues.waitingEnd {
             var i = accesses.count - 1
             while i >= 0 {
                 if SilInterpreter.samePath(accesses[i].storage, storage) {
@@ -1645,7 +1652,7 @@ extension SilInterpreter {
             fatalError("access_end of an access never begun")
         }
 
-        let modify = name == "access_begin_modify"
+        let modify = name == "access_begin_modify" || name == LentValues.waitingModify
         try checkAccess(storage, modify)
         accesses.append((storage: storage, modify: modify))
     }
@@ -2105,6 +2112,7 @@ extension SilInterpreter {
 
         // The globals set up on first use that hold what is released, the
         // last set up first, as the runtime destroys them.
+        try endUsedGlobals(0)
         while !globalsAtExit.isEmpty {
             _ = try call(silModule.find(globalsAtExit.removeLast())!, [], 0)
         }
@@ -2117,6 +2125,22 @@ extension SilInterpreter {
         }
 
         return plain
+    }
+
+    /// Destroys the globals set up on first use that may run a deinit of the
+    /// program's as they go, the last set up first (sable_globals_end_used).
+    fn endUsedGlobals(_ depth: Int) throws(SilTrap) {
+        if globalsUsedEnded {
+            return
+        }
+
+        globalsUsedLeft = globalsUsedAtExit.count * 2
+        while let next = globalsUsedAtExit.popLast() {
+            globalsUsedLeft -= 1
+            _ = try call(silModule.find(globalsUsedLeft < 0 ? next.keep : next.deinit)!, [], depth)
+        }
+
+        globalsUsedEnded = true
     }
 
     static var trapHookSignature: FunctionType => FunctionType([.string, .string, ArrayType(.string)], .unit)
@@ -2609,7 +2633,7 @@ extension SilInterpreter {
                     state.settingUp.insert(global.global)
                     _ = try call(setUp, [], depth + 1)
                     state.settingUp.remove(global.global)
-                } else if state.settingUp.contains(global.global) && global.block?.function.name != name {
+                } else if state.settingUp.contains(global.global) && !SilGen.isGlobalsOwn(global.block!.function.name, global.global) {
                     throw SilTrap("a global's initial value needs the global itself")
                 }
             }
@@ -3008,6 +3032,19 @@ extension SilInterpreter {
 
             case "trap_hook_take" => return try trapHookTakeBuiltin(builtin, operands)
 
+            case HeldStorage.kept, HeldStorage.keptWithAddresses => {
+                lentOut.append((note: builtin.operands[0], value: operands[0], place: SilInterpreter.reference(operands[1])))
+                return none
+            }
+
+            case HeldStorage.back => {
+                if let at = lentOut.lastIndex(where: { $0.note === builtin.operands[0] }) {
+                    lentOut.remove(at: at)
+                }
+
+                return none
+            }
+
             case "panic_catch" => return try panicCatchBuiltin(operands, depth)
 
             // Nothing debugs the interpreted program, as a debugger traces a process.
@@ -3334,7 +3371,27 @@ extension SilInterpreter {
 
         // Run as the program ends, the last first (runHere).
         if name == SilBuiltins.globalAtExit {
-            globalsAtExit.append(operands[0]! as! String)
+            let deinitName = operands[0]! as! String
+            if operands.count == 1 {
+                globalsAtExit.append(deinitName)
+            } else if globalsUsedEnded {
+                _ = try call(silModule.find(operands[1]! as! String)!, [], depth + 1)
+            } else {
+                globalsUsedAtExit.append((deinit: deinitName, keep: operands[1]! as! String))
+            }
+
+            return none
+        }
+
+        if name == SilBuiltins.globalGone {
+            let global = (builtin.operands[0] as! GlobalAddrInst).global
+            state.globals[global]!.held = none
+            state.initialised.remove(global)
+            return none
+        }
+
+        if name == SilBuiltins.globalEndUsed {
+            try endUsedGlobals(depth + 1)
             return none
         }
 

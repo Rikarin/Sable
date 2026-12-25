@@ -8,6 +8,8 @@ import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.IO
 import Sable.Logging
+import Sable.Net.Http
+import Sable.Serialize
 import Sable.Serialize.Json
 import Sable.Testing
 import Sable.Time
@@ -836,4 +838,279 @@ fn aSubLoggerThatIsClosedDoesNotFlush() async {
     let log = LoggerConfiguration().writeTo(subLogger: { $0.writeTo(InMemoryEventSink()) }).create()
     await log.close()
     expect(!(await log.flush()))
+}
+
+fn masking(_ names: String[]) -> DestructuringPolicy {
+    var policy = DestructuringPolicy()
+    policy.masked = names
+    return policy
+}
+
+// Adds a password to each event.
+@immutable
+final class Leaky: LogEnricher {
+    init() { }
+
+    fn enrich(_ event: inout LogEvent) {
+        event.add(LogProperty("Password", .Text("hunter2")))
+        event.add(LogProperty("Login", .Structure(type: none, properties: [LogProperty("Password", .Text("hunter2")), LogProperty("User", .Text("ada"))])))
+    }
+}
+
+// Whichever way a property comes to an event, its name is looked at.
+@test
+fn aMaskedNameIsMaskedHoweverItCameToTheEvent() {
+    let policy = masking(["Password", "0"])
+    let sink = kept({ $0.destructure(policy).enrich([.FromContext]) }) { log in
+        log.info("Login {User} {Password}", "ada", "hunter2")
+        log.info("Login {@Password}", ["a": "hunter2"])
+        log.info("Login {$Password}", "hunter2")
+        log.info("Login {0}", "hunter2")
+        log.log(.Info, "Login {Password}", [.Text("hunter2")])
+        log.forContext("Password", "hunter2").info("for a context")
+        log.forContext("Password", "hunter2").write(LogEvent(level: .Info, template: "by hand"))
+        log.write(LogEvent(level: .Info, template: "by hand {Password}", properties: [LogProperty("Password", .Text("hunter2"))]))
+        log.write(LogEvent(level: .Info, template: "by hand {@L}", properties: [LogProperty("L", .Sequence([.Dictionary([LogEntry(.Text("Password"), .Text("hunter2"))])]))]))
+        LogContext.push("Password", "hunter2") {
+            log.info("pushed")
+        }
+        LogContext.push([LogProperty("Password", .Text("hunter2"))]) {
+            log.info("pushed as a property")
+        }
+    }
+
+    expect(sink.events.count == 11)
+    for event in sink.events {
+        let line = ClefFormatter().format(event) + event.message
+        expect(!line.contains("hunter2") && line.contains("***"), line)
+    }
+
+    expect(sink.messages[0] == "Login \"ada\" \"***\"" && sink.events[0].property("Password") == .Text("***"))
+}
+
+@test
+fn anEnrichersPropertyIsMasked() {
+    let policy = masking(["Password"])
+    let sink = kept({ $0.destructure(policy).enrich([.Custom(Leaky()), .Property("Token", .Text("t"))]) }) { $0.info("Login {Password}") }
+    expect(sink.events[0].property("Password") == .Text("***"))
+    let login = LogValue.Structure(type: none, properties: [LogProperty("Password", .Text("***")), LogProperty("User", .Text("ada"))])
+    expect(sink.events[0].property("Login") == login)
+    let fixed = masking(["Token"])
+    let other = kept({ $0.destructure(fixed).enrich([.Property("Token", .Text("t"))]) }) { $0.info("a") }
+    expect(other.events[0].property("Token") == .Text("***"))
+}
+
+@test
+fn aLoggersFieldIsMasked() {
+    let sink = InMemoryEventSink()
+    let pipeline = LoggerConfiguration().destructure(masking(["Password", "Token"])).writeTo(sink).create()
+    let factory = LoggerFactory(sinks: [pipeline.sink])
+    let logger = factory.logger("Shop")
+    Logger.withScope([field("Token", "hunter3")]) {
+        logger.info("login", [field("Password", "hunter2")])
+    }
+
+    pipeline.flushNow()
+    expect(sink.events[0].property("Password") == .Text("***") && sink.events[0].property("Token") == .Text("***"))
+}
+
+// A filter sees what the sinks do.
+@test
+fn aPipelineBelowMasksWhatTheOneAboveDoes() {
+    let below = InMemoryEventSink()
+    let own = InMemoryEventSink()
+    let log = LoggerConfiguration().destructure(masking(["Password"]))
+        .writeTo { $0.enrich([.Custom(Leaky())]).writeTo(below) }
+        .writeTo { $0.destructure(masking(["User"])).enrich([.Custom(Leaky())]).writeTo(own) }
+        .create()
+    log.info("Login {User}", "ada")
+    log.flushNow()
+    expect(below.events[0].property("Password") == .Text("***") && below.events[0].property("User") == .Text("ada"))
+    expect(own.events[0].property("Password") == .Text("***") && own.events[0].property("User") == .Text("***"))
+}
+
+@derive(Serializable)
+struct PaymentCard {
+    let holder: String
+    let number: String
+    let digits: Int[]
+}
+
+// What is pushed is made with no pipeline in sight: each has its own policy
+// for it.
+@test
+fn whatIsPushedHasThePolicyOfEachPipeline() async {
+    var policy = masking(["number"])
+    policy.maxStringLength = 5
+    policy.maxCollectionCount = 2
+    let sink = InMemoryEventSink()
+    let log = LoggerConfiguration().destructure(policy).enrich([.FromContext]).writeTo(sink).create()
+    let open = InMemoryEventSink()
+    let other = LoggerConfiguration().enrich([.FromContext]).writeTo(open).create()
+    let card = PaymentCard(holder: "Ada Lovelace", number: "4111", digits: [4, 1, 1])
+    log.info("{@Card}", card)
+    LogContext.push("Card", card) {
+        log.info("in a context")
+        other.info("in a context")
+    }
+
+    await LogContext.push("Card", card) {
+        await Task.yield()
+        log.info("after a wait")
+    }
+
+    log.flushNow()
+    other.flushNow()
+    guard case .Some(.Structure(_, let fields)) = sink.events[0].property("Card") else {
+        expect(false, sink.messages[0])
+        return
+    }
+
+    expect(fields.map { $0.value } == [.Text("Ada …"), .Text("***"), .Sequence([.Int(4), .Int(1)])], "\(fields)")
+    expect(sink.events[1].property("Card") == sink.events[0].property("Card"))
+    expect(sink.events[2].property("Card") == sink.events[0].property("Card"))
+    expect(open.events[0].property("Card") == DestructuringPolicy().destructure(card))
+}
+
+// A log of a Seq server that answers with the statuses in turn, and 201
+// after them, through a buffer in the files; tried once each.
+fn toSeq(_ statuses: HttpStatus[], _ buffer: DurableLogBuffer?) -> (LogPipeline, FakeHttpHandler) {
+    let served = FakeHttpHandler()
+    for status in statuses {
+        served.respond(status)
+    }
+
+    served.respond(.created, always: true)
+    var batching = LogBatching()
+    batching.retries = 0
+    let sink = SeqSink("http://seq", client: HttpClient(served))
+    return (LoggerConfiguration().sleeping(on: TestClock()).writeTo(sink, batching: batching, durable: buffer).create(), served)
+}
+
+// What is wrong with a batch stays wrong: it is refused, counted and said,
+// and the next is sent.
+@test(arguments: [HttpStatus.badRequest, .contentTooLarge, .unsupportedMediaType, .unprocessableContent])
+fn aBatchTheServerRefusesDoesNotHoldUpTheNext(_ status: HttpStatus) async {
+    let said = Mutex<String[]>([])
+    SelfLog.enable { line in
+        said.withLock { $0.append(line) }
+    }
+
+    let buffer = DurableLogBuffer("p", files: InMemoryFileSystem())
+    let (log, served) = toSeq([status], buffer)
+    log.info("poison")
+    await log.flush()
+    expect(buffer.pending().isEmpty)
+    log.info("good")
+    await log.flush()
+    await log.close()
+    SelfLog.disable()
+    expect(served.requests.count == 2 && buffer.pending().isEmpty)
+    expect(log.deliveries[0].failed == 1 && log.deliveries[0].emitted == 1)
+    let lines = said.withLock { $0 }
+    expect(lines.count == 1 && lines[0].contains("refused 1 of 1 events") && lines[0].contains("\(status.code)"), "\(lines)")
+}
+
+// What is wrong with the server, or the way to it, may be put right: the
+// batch stays, and is sent before the next.
+@test(arguments: [HttpStatus.unauthorized, .forbidden, .notFound, .requestTimeout, .tooManyRequests, .internalServerError, .serviceUnavailable])
+fn aBatchTheServerCannotTakeYetIsKept(_ status: HttpStatus) async {
+    let buffer = DurableLogBuffer("p", files: InMemoryFileSystem())
+    let (log, served) = toSeq([status], buffer)
+    log.info("one")
+    await log.flush()
+    expect(buffer.pending().count == 1 && log.deliveries[0].failed == 0)
+    log.info("two")
+    await log.flush()
+    await log.close()
+    expect(served.requests.count == 3 && buffer.pending().isEmpty)
+    expect(log.deliveries[0].failed == 0 && log.deliveries[0].emitted == 2)
+}
+
+// A buffer has a limit: past it the oldest batches go, counted and said.
+@test
+fn aFullBufferDropsItsOldestBatches() async {
+    let said = Mutex<String[]>([])
+    SelfLog.enable { line in
+        said.withLock { $0.append(line) }
+    }
+
+    let files = InMemoryFileSystem()
+    let sample = DurableLogBuffer("sample", files: files)
+    sample.store([LogEvent(level: .Info, template: "m0", timestamp: .fromUnix(0))])
+    let size = try! files.readBytes(sample.pending()[0]).count
+
+    var batching = LogBatching()
+    batching.retries = 0
+    let sink = Flaky(failing: 5)
+    let buffer = DurableLogBuffer("b", files: files, sizeLimit: 3 * size + size / 2)
+    let log = LoggerConfiguration().sleeping(on: TestClock()).writeTo(sink, batching: batching, durable: buffer).create()
+    for i in 0..<5 {
+        log.write(LogEvent(level: .Info, template: "m\(i)", timestamp: .fromUnix(0)))
+        await log.flush()
+    }
+
+    expect(buffer.pending().count == 3 && log.deliveries[0].dropped == 2)
+    log.write(LogEvent(level: .Info, template: "m5", timestamp: .fromUnix(0)))
+    await log.flush()
+    await log.close()
+    SelfLog.disable()
+    expect(sink.events.map { $0.message } == ["m3", "m4", "m5"], "\(sink.events.map { $0.message })")
+    expect(log.deliveries[0].dropped == 3 && log.deliveries[0].emitted == 3)
+    expect(said.withLock { $0 }.filter { $0.contains("is full") && $0.contains("1 events are dropped") }.count == 3, "\(said.withLock { $0 })")
+
+    // One that is more than the whole of it is not kept, and drops nothing.
+    let small = DurableLogBuffer("b2", files: files, sizeLimit: size + size / 2)
+    expect(small.store([LogEvent(level: .Info, template: "m0", timestamp: .fromUnix(0))]))
+    expect(!small.store([LogEvent(level: .Info, template: "m1", timestamp: .fromUnix(0)), LogEvent(level: .Info, template: "m2", timestamp: .fromUnix(0))]))
+    expect(small.pending().count == 1)
+}
+
+// Two buffers of one directory, as two processes of a rolling restart have:
+// each batch is a file of its own, whoever keeps it, and either may send it.
+@test
+fn twoBuffersOfOneDirectoryKeepTheirBatchesApart() {
+    let files = InMemoryFileSystem()
+    let first = DurableLogBuffer("buf", files: files)
+    let second = DurableLogBuffer("buf", files: files)
+    for i in 0..<3 {
+        expect(first.store([LogEvent(level: .Info, template: "first \(i)")]))
+        expect(second.store([LogEvent(level: .Info, template: "second \(i)")]))
+    }
+
+    fn texts(_ buffer: DurableLogBuffer) -> String[] {
+        return buffer.pending().map { (try! buffer.read($0))[0].message }
+    }
+
+    // Each one's in order, those of one number in either.
+    for name in ["first", "second"] {
+        expect(texts(first).filter { $0.hasPrefix(name) } == ["\(name) 0", "\(name) 1", "\(name) 2"], "\(texts(first))")
+    }
+
+    expect(texts(second) == texts(first))
+    first.remove(first.pending()[0])
+    expect(second.store([LogEvent(level: .Info, template: "third")]))
+    expect(texts(first).last == "third" && first.pending().count == 6)
+    expect(try! files.list("buf").count == 6)
+}
+
+// The same on disk, from many tasks at once.
+@test
+fn buffersOfOneDirectoryOnDiskLoseNothing() async throws {
+    let temp = try Temp.directory()
+    let directory = temp.path.appending("buffer").string!
+    await withTaskGroup(of: Void.self) { group in
+        for task in 0..<4 {
+            group.spawn {
+                let buffer = DurableLogBuffer(directory)
+                for i in 0..<10 {
+                    expect(buffer.store([LogEvent(level: .Info, template: "\(task) \(i)")]))
+                }
+            }
+        }
+    }
+
+    let buffer = DurableLogBuffer(directory)
+    let texts = buffer.pending().map { (try! buffer.read($0))[0].message }.sorted()
+    expect(texts.count == 40 && texts[0] == "0 0" && texts[39] == "3 9", "\(texts)")
 }

@@ -1,0 +1,264 @@
+module Main
+
+// The parts of a declaration's signature that 'sable doc' and the language
+// server's hover both write, so that what decides how a declaration is used
+// is in both: its modifiers, its type parameters, its parameters' types, its
+// effects and its accessors. DocModel.sb and SymbolDisplay.sb put them
+// together.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Text
+
+struct SignatureText {
+    /// A function's modifiers but for its access, each with a space after
+    /// it, in the order the library writes them.
+    static fn modifiers(_ function: FunctionSymbol) -> String {
+        let isClassMember = SignatureText.isInClass(function)
+        var text = function.isOpen ? "open " : ""
+        text += function.isAbstract && isClassMember ? "abstract " : ""
+        text += function.isOverride ? "override " : ""
+        text += function.isFinal ? "final " : ""
+        text += function.isUnsafe ? "unsafe " : ""
+        text += function.isRequired ? "required " : ""
+
+        // An operator is static whatever it says.
+        text += function.isStatic && function.functionKind != .Operator ? "static " : ""
+        text += function.isMutating ? "mutating " : ""
+        text += function.isConst ? "const " : ""
+        return text
+    }
+
+    /// A property's or a variable's, and the 'var', 'let' or 'const' after
+    /// them.
+    static fn modifiers(_ field: FieldSymbol) -> String {
+        var text = ""
+        if let setter = field.setterAccessibility, setter != field.declaredAccessibility {
+            text += SignatureText.access(setter) + "(set) "
+        }
+
+        text += field.isOpen ? "open " : ""
+        text += field.isAbstract && SignatureText.isInClass(field) ? "abstract " : ""
+        text += field.isOverride ? "override " : ""
+        text += field.isFinal ? "final " : ""
+        text += field.isUnsafe ? "unsafe " : ""
+        // A global is a static one of its module.
+        text += field.isStatic && !(field.containingSymbol is ModuleSymbol) ? "static " : ""
+        text += match field.referenceKind {
+            case .Strong        => ""
+            case .Weak          => "weak "
+            case .Unowned       => "unowned "
+            case .UnownedUnsafe => "unowned(unsafe) "
+        }
+
+        if field.isConstant {
+            return text + "const "
+        }
+
+        text += field.isConst ? "const " : ""
+        return text + (field.isMutable || field.isComputed ? "var " : "let ")
+    }
+
+    /// A type's, and the attributes that say how its values are used.
+    static fn modifiers(_ type: NamedTypeSymbol) -> String {
+        var text = type.isOpen ? "open " : ""
+        text += type.isAbstract ? "abstract " : ""
+        text += type.isFinal && type.typeKind == .Class ? "final " : ""
+        return text
+    }
+
+    /// The attributes of a type that say how its values are used, each with
+    /// a space after it, for before its access.
+    static fn attributes(_ type: NamedTypeSymbol) -> String {
+        return (type.isNoncopyable ? "@noncopy " : "") + (type.isFlags ? "@flags " : "")
+    }
+
+    static fn access(_ accessibility: Accessibility) -> String {
+        return match accessibility {
+            case .Private  => "private"
+            case .Internal => "internal"
+            case .Package  => "package"
+            case .Public   => "public"
+        }
+    }
+
+    static fn isInClass(_ member: Symbol) -> Bool {
+        return (member.containingSymbol as? NamedTypeSymbol)?.typeKind == .Class
+    }
+
+    /// '<T: Equatable, N: Int>', or nothing.
+    static fn typeParameters(_ parameters: TypeParameterSymbol[:]) -> String {
+        if parameters.isEmpty {
+            return ""
+        }
+
+        return "<" + parameters.map({ SignatureText.typeParameter($0) }).joined(separator: ", ") + ">"
+    }
+
+    /// 'out T: Shape = Circle': a type parameter with what it asks of its
+    /// argument.
+    static fn typeParameter(_ parameter: TypeParameterSymbol) -> String {
+        var text = match parameter.variance {
+            case .None => ""
+            case .Out  => "out "
+            case .In   => "in "
+        }
+
+        text += parameter.name
+        var asked = parameter.constraints.map({ $0.toDisplayString() })
+        if let value = parameter.valueType {
+            asked = [value.toDisplayString()]
+        }
+
+        if parameter.allowsNoncopyable {
+            asked.append("~Copyable")
+        }
+
+        if !asked.isEmpty {
+            text += ": " + asked.joined(separator: " & ")
+        }
+
+        if let given = parameter.defaultType {
+            text += " = " + given.toDisplayString()
+        }
+
+        return text
+    }
+
+    /// A parameter's type, with how it is passed: 'inout Int',
+    /// '@autoclosure () -> Bool', 'Int...'.
+    static fn type(of parameter: ParameterSymbol) -> String {
+        let text = DeclarationText.modifier(parameter.modifier) + DeclarationText.attributes(parameter)
+        return text + parameter.type.toDisplayString() + (parameter.isVariadic ? "..." : "")
+    }
+
+    /// A property's type, with what is asked of a closure it stores.
+    static fn type(of field: FieldSymbol) -> String {
+        return (field.isSendable ? "@Sendable " : "") + field.type.toDisplayString()
+    }
+
+    /// What a call may do besides return: ' async throws(IOError)'.
+    static fn effects(_ function: FunctionSymbol) -> String {
+        var text = function.isAsync ? " async" : ""
+        if function.isRethrows {
+            text += " rethrows"
+            if let also = function.rethrownAlso {
+                text += "(\(also.toDisplayString()))"
+            }
+        } else if let thrown = function.thrownType {
+            let error = thrown.toDisplayString()
+            text += error == "any Error" ? " throws" : " throws(\(error))"
+        }
+
+        return text
+    }
+
+    /// What can be done with a computed property or a subscript: ' { get }'
+    /// or ' { get set }'; nothing for a stored one.
+    static fn accessors(_ member: Symbol) -> String {
+        if let field = member as? FieldSymbol, field.isComputed {
+            return " { \(field.isAsyncGetter ? "async " : "")get\(field.hasSetter ? " set" : "") }"
+        }
+
+        if let function = member as? FunctionSymbol, function.functionKind == .Subscript {
+            return " { get\(function.hasSetter ? " set" : "") }"
+        }
+
+        return ""
+    }
+
+    /// ' where T: Equatable, U == Int': what a declaration asks besides what
+    /// its type parameters say, with what the extension it is declared in
+    /// does; nothing where that is nothing.
+    static fn whereClause(_ symbol: Symbol) -> String {
+        var asked: String[] = []
+        if let ext = symbol.containingSymbol as? ExtensionSymbol {
+            asked = SignatureText.requirements(ext)
+        }
+
+        if let function = symbol as? FunctionSymbol {
+            asked.append(contentsOf: SignatureText.requirements(function.conformanceRequirements, function.sameTypeRequirements))
+        } else if let type = symbol as? NamedTypeSymbol {
+            asked.append(contentsOf: SignatureText.requirements(type.conformanceRequirements, type.sameTypeRequirements))
+            asked.append(contentsOf: type.valuePredicates.map({ $0.text }))
+        }
+
+        return asked.isEmpty ? "" : " where " + asked.joined(separator: ", ")
+    }
+
+    /// What an extension asks of the type it extends: when its members are
+    /// there and its conformances hold.
+    static fn requirements(_ ext: ExtensionSymbol) -> String[] {
+        var asked = ext.liftedParameters.map({ $0.name + ": ~Copyable" })
+        asked.append(contentsOf: SignatureText.requirements(ext.conformanceRequirements, ext.sameTypeRequirements))
+        return asked
+    }
+
+    /// 'T: Shape & Hashable' for each type asked to conform, then 'T == Int'
+    /// for each that is another.
+    static fn requirements(_ conformances: ConformanceRequirement[:], _ same: SameTypeRequirement[:]) -> String[] {
+        var asked: (subject: String, protocols: String[])[] = []
+        for requirement in conformances {
+            let subject = requirement.subject.toDisplayString()
+            let constraint = requirement.constraint.toDisplayString()
+            if let at = asked.firstIndex(where: { $0.subject == subject }) {
+                asked[at].protocols.append(constraint)
+            } else {
+                asked.append((subject: subject, protocols: [constraint]))
+            }
+        }
+
+        var all = asked.map({ "\($0.subject): \($0.protocols.joined(separator: " & "))" })
+        for requirement in same {
+            all.append("\(requirement.left.toDisplayString()) == \(requirement.right.toDisplayString())")
+        }
+
+        return all
+    }
+
+    /// What a type inherits from or conforms to, in the order it is
+    /// declared, and where that holds only for some of its instances, when:
+    /// what the extension that gives it asks, or for one '@derive' gives a
+    /// generic type, each parameter that has to conform.
+    static fn supertypes(_ type: NamedTypeSymbol) -> (name: String, condition: String?)[] {
+        var all: (name: String, condition: String?)[] = []
+        for base in type.baseTypes {
+            let name = base.toDisplayString()
+            if !all.contains(where: { $0.name == name }) {
+                all.append((name: name, condition: SignatureText.condition(type, base)))
+            }
+        }
+
+        for derived in type.derivedConformances {
+            let name = derived.toDisplayString()
+            if !all.contains(where: { $0.name == name }) {
+                all.append((name: name, condition: SignatureText.condition(type, derived)))
+            }
+        }
+
+        return all
+    }
+
+    static fn condition(_ type: NamedTypeSymbol, _ base: TypeSymbol) -> String? {
+        if let proto = base as? NamedTypeSymbol, type.derivedConformances.contains(where: { $0 === proto }) {
+            var asked: String[] = []
+            let own = TypeBinder.ownConstruction(type)
+            for parameter in type.typeParameters where !parameter.isValue {
+                // Whether it holds where every parameter but this conforms.
+                let others = type.typeParameters.filter { $0 !== parameter }
+                if !Conversions.satisfies(own, proto, .forRequirements([], others.map({ ConformanceRequirement($0, proto) }))) {
+                    asked.append("\(parameter.name): \(proto.toDisplayString())")
+                }
+            }
+
+            return asked.isEmpty ? none : asked.joined(separator: ", ")
+        }
+
+        for ext in type.extensions where ext.conformances.contains(where: { $0.equals(base) }) {
+            let asked = SignatureText.requirements(ext)
+            return asked.isEmpty ? none : asked.joined(separator: ", ")
+        }
+
+        return none
+    }
+}

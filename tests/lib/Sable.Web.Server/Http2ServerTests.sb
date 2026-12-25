@@ -921,3 +921,131 @@ fn aTunnelsWriteThatIsCancelledLeavesWholeFrames() async throws {
     raw.stream.close()
     await running.stop()
 }
+
+// ---- Streams reset for the client's own faults (CVE-2025-8671) ---------------------
+
+/// The handlers of a server that wait at its gate, and the most there were
+/// at once.
+@immutable
+final class Handlers {
+    let counts: Mutex<(Int, Int)> = Mutex((0, 0))
+    let gate: Gate = Gate()
+
+    init() { }
+
+    fn handle() async -> HttpResponse {
+        counts.withLock { all in
+            all.0 += 1
+            all.1 = all.0 > all.1 ? all.0 : all.1
+        }
+
+        await gate.pass()
+        counts.withLock { $0.0 -= 1 }
+        return text("ok")
+    }
+
+    var most: Int => counts.withLock { $0.1 }
+}
+
+/// The frames that open a stream, and then have the server reset it by a
+/// fault.
+fn faulty(_ raw: RawHttp2, _ id: Int, _ fault: String) -> U8[] {
+    let post = [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "localhost"]
+    let sized = [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "localhost", "content-length", "1"]
+    var bytes = match fault {
+        case "data past the length" => raw.headers(id, sized, end: false).encoded()
+        case "data past the window" => raw.headers(id, post, end: false).encoded()
+        case "trailers short"       => raw.headers(id, sized, end: false).encoded()
+        case "trailers without end" => raw.headers(id, post, end: false).encoded()
+        default                     => raw.get(id).encoded()
+    }
+
+    let then: Http2Frame = match fault {
+        case "window of 0"           => .windowUpdate(id, 0)
+        case "window past the most"  => .windowUpdate(id, 0x7FFFFFFF)
+        case "priority of 4 bytes"   => Http2Frame(.priority, streamId: id, payload: [0, 0, 0, 0])
+        case "priority on itself"    => Http2Frame(.priority, streamId: id, payload: [0, 0, 0, U8(id), 16])
+        case "data past the length"  => Http2Frame(.data, streamId: id, payload: [1, 2])
+        case "data past the window"  => Http2Frame(.data, streamId: id, payload: U8[](repeating: 0, count: 2000))
+        case "data after the end"    => Http2Frame(.data, streamId: id, payload: [1])
+        case "headers after the end" => raw.headers(id, ["x-late", "1"])
+        case "trailers short"        => raw.headers(id, ["x-trailer", "1"])
+        default                      => raw.headers(id, ["x-trailer", "1"], end: false)
+    }
+
+    bytes.append(contentsOf: then.encoded())
+    return bytes
+}
+
+@test(arguments: [
+    "window of 0", "window past the most", "priority of 4 bytes", "priority on itself", "data past the length", "data past the window",
+    "data after the end", "headers after the end", "trailers short", "trailers without end",
+])
+fn streamsResetForTheClientsFaultsEndTheConnection(_ fault: String) async {
+    var options = HttpServerOptions()
+    options.limits.maxRapidResets = 3
+    options.limits.http2StreamWindow = 1000
+    let handlers = Handlers()
+    let running = await start(options) { _ in await handlers.handle() }
+    let raw = await RawHttp2.connect(running.port)
+    var id = 1
+    while id <= 21 {
+        await raw.send(bytes: faulty(raw, id, fault))
+        id += 2
+    }
+
+    // Three are reset, and the fourth is one too many.
+    for wanted in [1, 3, 5] {
+        expect((await raw.reset())?.0 == wanted)
+    }
+
+    // The PING is answered only by a connection that goes on.
+    await raw.send(Http2Frame(.ping, payload: U8[](repeating: 0, count: 8)))
+    var code: Http2ErrorCode? = none
+    while let frame = try? await raw.frames.next(), frame.type != .ping {
+        code = frame.type == .goaway ? frame.errorCode : code
+    }
+
+    expect(code == .enhanceYourCalm)
+    handlers.gate.open()
+    raw.close()
+    await running.stop()
+    expect(handlers.most <= 4)
+}
+
+/// A handler that takes no notice of its stream being reset still counts:
+/// what is answered in between makes room for resets, not for handlers.
+@test
+fn handlersOfStreamsResetAreBoundedToo() async {
+    var options = HttpServerOptions()
+    options.limits.maxConcurrentStreams = 2
+    options.limits.maxRapidResets = 3
+    let handlers = Handlers()
+    let running = await start(options) { request in
+        return request.path == "/quick" ? text("quick") : await handlers.handle()
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    var id = 1
+    var refused = 0
+    for _ in 0..<40 {
+        await raw.send(raw.get(id))
+        await raw.send(.windowUpdate(id, 0))
+        if (await raw.reset())?.1 == .refusedStream {
+            // The WINDOW_UPDATE is answered too.
+            refused += 1
+            _ = await raw.reset()
+        }
+
+        await raw.send(raw.get(id + 2, "/quick"))
+        _ = await raw.response(id + 2)
+        id += 4
+    }
+
+    // Five may run, of which two streams could be open.
+    expect(refused >= 35)
+    handlers.gate.open()
+    raw.close()
+    await running.stop()
+    expect(handlers.most <= 5)
+}

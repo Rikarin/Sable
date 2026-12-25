@@ -132,6 +132,9 @@ conformance is of. The checker and the code generator ask one rule
 - it does nothing the requirement does not say: it is not `mutating`, `async`
   or `throws` for one that is none of these. The other way round is fine: a
   member that does not change the value meets a `mutating` requirement;
+- it is not `unsafe`, unless the requirement is: a call through the protocol
+  vouches for nothing. A safe one meets an `unsafe` requirement. An override is
+  held to the same (S3065);
 - it asks no more of its type parameters than the requirement does of its
   own: `fn f<T: Equatable>(_ x: T)` does not meet `fn f<T>(_ x: T)`, which may
   be called with a `T` that is not `Equatable`, and nor does one with a `where`
@@ -156,6 +159,11 @@ An associated type, inferred or given by an `alias`, has to meet what the
 protocol, and any it refines, says of it: `associatedtype T: Equatable` and
 `associatedtype T: Sequence where T.Element == Int` are checked where the
 conformance is declared (S3023).
+
+A subclass conforms by what its superclass said, with the same associated types
+and another `Self`. So a class conforms to a protocol that ties an associated
+type to `Self`, with `associatedtype T where T == Self` (or `T == Self?`) or
+`associatedtype T: Source<Self>`, only if it is `final` (S3023).
 
 ### Representation
 
@@ -255,7 +263,11 @@ value. It is not one where `P` has
 - a `static` member or an initialiser, as an existential is no type that has
   one;
 - a requirement that takes `Self`, as two existentials may hold values of two
-  types;
+  types: as a parameter, or as what a property or a subscript of a type that
+  mentions `Self` is set to;
+- a requirement that gives a type made of `Self`, a `(Self) -> Int`, a
+  `Box<Self>` or a `(Self, Int)`, as a value of it is of one value's own type. A
+  `Self`, a `Self?` and a `Self[]` are given, each `Self` as an existential;
 - an associated type a member is of, as each value has its own.
 
 So an `any Shape` with `fn area() -> Int` is a `Shape`, and `total(shapes)` for
@@ -633,8 +645,11 @@ convert, such as `(T, Int)`, nor for one with static members, an
 initialiser, or `Self` in a parameter, and there the conversion is refused.
 
 A protocol's existential is all that varies: a `T: Producer<Animal>` is not met
-by a type that conforms to `Producer<Dog>`. Nor does `Type.isSubtype(of:)`
-follow variance, which asks which conformances the program declares.
+by a type that conforms to `Producer<Dog>`. Nor do `Type.isSubtype(of:)`, `is`,
+`as?`, `as!` and a type pattern follow variance, which ask which conformances
+the program declares: an `any Producer<Dog>` is converted to an `any
+Producer<Animal>` with `as`, and `is any Producer<Animal>` is false of it
+unless its value's type conforms to that one too.
 
 Declaration-site variance (Kotlin/C# style) is checked: an `out` parameter may
 not appear in an input position. Use-site variance is not supported — it
@@ -788,7 +803,9 @@ overload by it.
 ## 3.6 Effects
 
 Three effects are tracked in the type system. All are part of a function's
-type, all are inferred for closures and explicit for declarations.
+type, and explicit for declarations. A closure is `async` or throws where it
+says so or where the function type wanted of it does; `throws` is not inferred
+from its body.
 
 | Effect | Marker | Propagation |
 |---|---|---|

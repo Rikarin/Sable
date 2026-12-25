@@ -25,6 +25,10 @@ extension SilInterpreter {
         let regionObject = try SilInterpreter.alive(operands[0]! as! RegionObject)
         var keep = regionObject.cells.count
         if name == "region_reset" {
+            if regionObject.emptying > 0 {
+                throw SilTrap("a region is reset by a 'deinit' of what is in it, run as that is destroyed", located: false)
+            }
+
             keep = 0
         } else if !regionObject.marks.isEmpty {
             keep = regionObject.marks.removeLast()
@@ -34,18 +38,21 @@ extension SilInterpreter {
             regionObject.marks = []
         }
 
-        var i = regionObject.cells.count - 1
-        while i >= keep {
-            try release(regionObject.cells[i].type, regionObject.cells[i].take(), depth)
-            regionObject.cells[i].released = true
-            i -= 1
-        }
-
-        while regionObject.cells.count > keep {
-            regionObject.cells.removeLast()
-        }
-
+        try empty(regionObject, keep, depth)
         return none
+    }
+
+    /// Destroys what is in a region but the first 'keep', last first: each
+    /// off the list before its 'deinit' runs, which may allocate there too.
+    fn empty(_ regionObject: RegionObject, _ keep: Int, _ depth: Int) throws(SilTrap) {
+        regionObject.emptying += 1
+        while regionObject.cells.count > keep {
+            let cell = regionObject.cells.removeLast()
+            try release(cell.type, cell.take(), depth)
+            cell.released = true
+        }
+
+        regionObject.emptying -= 1
     }
 
     /// 'region_alloc'.
@@ -164,6 +171,7 @@ extension SilInterpreter {
         let describing = describingDepth
         let once = describingOnce
         let settingUp = state.settingUp
+        let lent = lentOut.count
         do {
             let (body, passed) = try callee(operands[0]! as! ClosureValue, [])
             _ = try call(body, passed, depth + 1)
@@ -175,6 +183,16 @@ extension SilInterpreter {
 
             while accesses.count > accessCount {
                 accesses.removeLast()
+            }
+
+            // What was out of its place, back in it.
+            while lentOut.count > lent {
+                let last = lentOut.removeLast()
+                if last.note.type is AddressType {
+                    try last.place.set(SilInterpreter.reference(last.value).peek())
+                } else {
+                    try last.place.set(last.value)
+                }
             }
 
             describingDepth = describing
@@ -422,7 +440,9 @@ extension SilInterpreter {
         }
 
         if name == "env_set" {
-            environment[variable] = (try text(operands[1])).value
+            let value = (try text(operands[1])).value
+            try sandbox?.checkVariable(variable, value)
+            environment[variable] = value
         } else {
             environment[variable] = .Some(none)
         }

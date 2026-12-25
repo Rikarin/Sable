@@ -44,6 +44,10 @@ struct PlannedFile {
     var workspace: String? = none
     var packageName: String? = none
 
+    /// The fingerprint of what its '#embed's read (EmbeddedFiles), which
+    /// its tree has.
+    var embedded: String = ""
+
     init(_ path: String, _ name: String, _ features: String[], workspace: String? = none, packageName: String? = none) {
         self.path = path
         self.name = name
@@ -70,7 +74,7 @@ struct PlannedFile {
 /// build adds.
 struct UnitPlan {
     let name: String
-    let files: PlannedFile[]
+    var files: PlannedFile[]
 
     /// For a registry or git package's library, what its entry in the
     /// shared build cache is keyed by; none for a unit of the workspace's
@@ -424,7 +428,7 @@ final class ProgramSources {
     }
 
     static fn treeOf(_ file: PlannedFile, _ parsed: ParsedFile, bodiesBlanked: Bool = false) -> SourceFile {
-        return SourceFile(file.name, parsed, packageName: file.packageName, workspace: file.workspace, directory: file.directory, bodiesBlanked: bodiesBlanked)
+        return SourceFile(file.name, parsed, packageName: file.packageName, workspace: file.workspace, directory: file.directory, bodiesBlanked: bodiesBlanked, embedded: file.embedded)
     }
 
     /// Files parsed several at once, as the C#'s Parallel.ForEach parses
@@ -626,6 +630,23 @@ final class BuildUnit {
     /// What it asked, once it is lowered or read.
     var lines: String[]? = none
 
+    /// What its '.roots' says, once read.
+    var rootsRead: Dictionary<String, String>? = none
+
+    /// What root inference said of the functions of a unit kept.
+    var promises: Dictionary<String, String> {
+        get {
+            if let known = rootsRead {
+                return known
+            }
+
+            var read: Dictionary<String, String> = [:]
+            IncrementalBuild.readRoots(rootsPath, into: &read)
+            rootsRead = read
+            return read
+        }
+    }
+
     var asks: String[] {
         get {
             if let known = lines {
@@ -661,12 +682,44 @@ final class BuildUnit {
 
     /// For a unit of the program's own, beside its object: what its checks
     /// took of other units' functions (SilUnitInfo.relied), in the same
-    /// lines. It is compiled again when one of them says otherwise.
+    /// lines. Its key does not say it, so every build asks whether they
+    /// still say so, and compiles it again where one says otherwise
+    /// (IncrementalBuild.misled).
     var reliedPath: String => Path.withoutExtension(objectPath) + ".relied"
 
     /// For a unit of the program's own, beside its object: the warnings
     /// about its files, as a JSON array.
     var warningsPath: String => Path.withoutExtension(objectPath) + ".warnings"
+
+    /// Removes the object of a unit being compiled again, or the list of its
+    /// parts', before anything kept beside it is written: one compiled
+    /// before is never found beside records that are not its own, whatever
+    /// stops the build. The problem, where it cannot be.
+    fn removeObject() -> String? {
+        for old in [objectPath, partsPath] where File.exists(old) {
+            do {
+                try File.remove(old)
+            } catch {
+                return "could not replace '\(old)': \(error)"
+            }
+        }
+
+        return none
+    }
+
+    /// Writes what is kept beside a unit's object. The problem, where one
+    /// cannot be written.
+    static fn writeRecords(_ records: (path: String, text: String)[]) -> String? {
+        for (path, text) in records {
+            do {
+                try File.write(path, text)
+            } catch {
+                return "could not write '\(path)': \(error)"
+            }
+        }
+
+        return none
+    }
 
     /// The package it is of; what its key is made of, a field each; and why
     /// it is compiled again, where its key says nothing of it
@@ -896,26 +949,33 @@ struct IncrementalBuild {
 
         // ---- Read and hash every file ---------------------------------------
         started = BuildTimings.start(timings)
+        let target = settings.native.targetOrHost
+        let symbol = settings.debugAssertions ? "DEBUG" : "RELEASE"
+        let optionsOf = { (file: PlannedFile) in
+            var options = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set([symbol]), features: Set(file.features), minimumOs: target.minimumOs)
+            options.generatorAttributes = Set(file.generatorTypes)
+            options.generatorMemberAttributes = Set(file.generatorMembers)
+            return options
+        }
+
         var texts: String[][] = []
         var fileHashes: String[][] = []
-        var embeds: String[][] = []
-        for unit in units {
+        for i in 0..<units.count {
             var unitTexts: String[] = []
             var unitHashes: String[] = []
-            var unitEmbeds: String[] = []
-            for file in unit.files {
+            for j in 0..<units[i].files.count {
+                let file = units[i].files[j]
                 let text = Library.source(file.path)
                 var features = file.features
                 features.sort()
-                let embedded = EmbeddedFiles.fingerprint(file.directory, text)
+                let embedded = EmbeddedFiles.fingerprint(file.directory, text, optionsOf(file))
                 unitTexts.append(text)
                 unitHashes.append(IncrementalBuild.hash("\(file.name)\n\(features.joined(separator: ","))\n\(file.generators)\n\(embedded)\n\(text)"))
-                unitEmbeds.append(embedded)
+                units[i].files[j].embedded = embedded
             }
 
             texts.append(unitTexts)
             fileHashes.append(unitHashes)
-            embeds.append(unitEmbeds)
         }
 
         BuildTimings.end(timings, "fingerprint", started)
@@ -956,25 +1016,13 @@ struct IncrementalBuild {
         // Separately, a unit whose .sbi is there is parsed from it: what other
         // units bind and lower against, its bodies blanked. Only a unit then
         // found to need compiling again is parsed from its source.
-        let target = settings.native.targetOrHost
 
         // A target that cannot be linked for is said before any unit is compiled.
         if let missing = NativeBuild.missingWasmLinker(settings.native) {
             return .failed([missing])
         }
 
-        let symbol = settings.debugAssertions ? "DEBUG" : "RELEASE"
-        let sources = ProgramSources(units, texts, { file in
-            var features = Set<String>()
-            for feature in file.features {
-                features.insert(feature)
-            }
-
-            var options = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set([symbol]), features: features, minimumOs: target.minimumOs)
-            options.generatorAttributes = Set(file.generatorTypes)
-            options.generatorMemberAttributes = Set(file.generatorMembers)
-            return options
-        })
+        let sources = ProgramSources(units, texts, optionsOf)
 
         var fileCount = 0
         for unit in units {
@@ -1014,7 +1062,7 @@ struct IncrementalBuild {
         BuildTimings.end(timings, "library source", started)
 
         let outcome = settings.separate
-            ? IncrementalBuild.separately(sources, known, fileHashes, embeds, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned, progress)
+            ? IncrementalBuild.separately(sources, known, fileHashes, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned, progress)
             : IncrementalBuild.whole(sources.program, settings, executable, cache, timings, progress)
 
         if outcome.succeeded {
@@ -1192,8 +1240,9 @@ struct IncrementalBuild {
     // =========================================================================
 
     static fn separately(
-        _ sources: ProgramSources, _ known: InterfaceFile?[], _ fileHashes: String[][], _ embeds: String[][], _ library: SourceFile[], _ given: BuildSettings,
-        _ settingsKey: String, _ executable: String, _ cacheDirectory: String, _ cache: BuildCache, _ timings: BuildTimings?, _ warned: BuildWarnings?, _ progress: ProgramPlan
+        _ sources: ProgramSources, _ known: InterfaceFile?[], _ fileHashes: String[][], _ library: SourceFile[], _ given: BuildSettings,
+        _ settingsKey: String, _ executable: String, _ cacheDirectory: String, _ cache: BuildCache, _ timings: BuildTimings?, _ warned: BuildWarnings?, _ progress: ProgramPlan,
+        again: Set<String> = Set()
     ) -> BuildOutcome {
         let made = LibrariesMade(CodegenPool(timings, progress), Path.join(cacheDirectory, "libraries"))
         defer {
@@ -1201,7 +1250,7 @@ struct IncrementalBuild {
         }
 
         while true {
-            let outcome = IncrementalBuild.pass(sources, known, fileHashes, embeds, library, given, settingsKey, executable, cacheDirectory, cache, timings, warned, progress, made)
+            let outcome = IncrementalBuild.pass(sources, known, fileHashes, library, given, settingsKey, executable, cacheDirectory, cache, timings, warned, progress, made, again)
             if outcome.kind != "libraries" {
                 return outcome
             }
@@ -1210,11 +1259,13 @@ struct IncrementalBuild {
 
     /// One pass of a build compiled separately: the libraries that are not
     /// kept and have everything they are compiled against ('libraries', and
-    /// another pass follows), or the program, once there are none.
+    /// another pass follows), or the program, once there are none. 'anew':
+    /// the units, by name, that are compiled though they are kept, for what
+    /// another's functions say now ('misled').
     static fn pass(
-        _ sources: ProgramSources, _ known: InterfaceFile?[], _ fileHashes: String[][], _ embeds: String[][], _ library: SourceFile[], _ given: BuildSettings,
+        _ sources: ProgramSources, _ known: InterfaceFile?[], _ fileHashes: String[][], _ library: SourceFile[], _ given: BuildSettings,
         _ settingsKey: String, _ executable: String, _ cacheDirectory: String, _ cache: BuildCache, _ timings: BuildTimings?, _ warned: BuildWarnings?, _ progress: ProgramPlan,
-        _ made: LibrariesMade
+        _ made: LibrariesMade, _ anew: Set<String>
     ) -> BuildOutcome {
         var settings = given
         let objects = Path.join(cacheDirectory, "objects")
@@ -1273,24 +1324,19 @@ struct IncrementalBuild {
             ownTrees.append(contentsOf: unit.trees)
         }
 
-        // Only the names the program's extensions extend are asked about,
-        // and of those only the ones no unit declares a type of: a file of
-        // the standard library that has none of them as a word is not read.
-        let declaredTypes = InterfaceFingerprint.declaredTypeNames(ownTrees)
-        var extendedNames: String[] = []
-        for tree in ownTrees {
-            for name in InterfaceFingerprint.extendedNames(tree) {
-                if !declaredTypes.contains(name) && !extendedNames.contains(name) {
-                    extendedNames.append(name)
-                }
-            }
-        }
+        // Only the names the program's extensions extend are asked about: a
+        // file of the standard library that declares a type of none of them
+        // is not read. Nor is it for a name that is a type of the module that
+        // extends it; one another module of the program has a type of may be
+        // the library's all the same (#2932).
+        let extendedNames = InterfaceFingerprint.namesOfOthers(ownTrees)
 
+        var libraryFileTypes = extendedNames.isEmpty ? [] : IncrementalBuild.typeWords(standard.trees)
         var naming = ownTrees
         if !extendedNames.isEmpty {
-            for tree in standard.trees {
-                if extendedNames.contains(where: { InterfaceFingerprint.mentionsWord(tree.text, $0) }) {
-                    naming.append(tree)
+            for (i, names) in libraryFileTypes.enumerated() {
+                if extendedNames.contains(where: { names.contains($0) }) {
+                    naming.append(standard.trees[i])
                 }
             }
         }
@@ -1327,7 +1373,7 @@ struct IncrementalBuild {
             var named: (file: String, face: FileInterface)[] = []
             for j in 0..<unit.trees.count {
                 let tree = unit.trees[j]
-                let face = InterfaceFingerprint.of(tree, concrete, embedded: embeds[i][j])
+                let face = InterfaceFingerprint.of(tree, concrete)
                 unitFaces.append(face)
                 named.append((file: tree.path, face: face))
             }
@@ -1481,8 +1527,12 @@ struct IncrementalBuild {
         var libraryTypes = Set<String>()
         var unitTypes: Set<String>[] = []
         if conforming {
-            for tree in standard.trees {
-                InterfaceFingerprint.addTypeWords(tree.text, to: &libraryTypes)
+            if libraryFileTypes.isEmpty {
+                libraryFileTypes = IncrementalBuild.typeWords(standard.trees)
+            }
+
+            for names in libraryFileTypes {
+                libraryTypes.formUnion(names)
             }
 
             for unit in own {
@@ -1574,15 +1624,29 @@ struct IncrementalBuild {
         // lowers, by the names a unit lowering it writes; where extensions
         // conform a type, any unit may lower an extension's ('apart'), as
         // what meets the conformance. And an extension's other members, for
-        // what their signatures mention.
+        // what their signatures mention. One that may meet a protocol's
+        // requirement is under the type's name too (ConformedTypes).
+        let met = ConformedTypes(faces)
         var placed: Dictionary<String, (unit: Int, print: DeclarationPrint, extending: Bool, apart: Bool, module: String)[]> = [:]
         for d in 0..<own.count {
             for j in 0..<faces[d].count {
                 let face = faces[d][j]
+                let moduleName = j < fileModules[d].count ? fileModules[d][j] : ""
                 for (prints, extends, apart) in [(face.placed, false, false), (face.placedExtensions, true, conforming), (face.unplacedExtensions, true, false)] {
                     for print in prints {
-                        let entry = (unit: d, print: print, extending: extends, apart: apart, module: j < fileModules[d].count ? fileModules[d][j] : "")
-                        placed[print.name, default: []].append(entry)
+                        let reached = extends && met.aliases[print.owner] != none ? ConformedTypes.unwritten(print) : print
+                        placed[print.name, default: []].append((unit: d, print: reached, extending: extends, apart: apart, module: moduleName))
+                        if extends {
+                            for name in met.reaching(print) {
+                                placed[name, default: []].append((unit: d, print: ConformedTypes.unwritten(print), extending: true, apart: apart, module: moduleName))
+                            }
+                        }
+                    }
+                }
+
+                for made in face.makeup {
+                    for name in met.reaching(made) {
+                        placed[name, default: []].append((unit: d, print: DeclarationPrint(name: name, fingerprint: "conforms", mentions: made.names), extending: true, apart: false, module: moduleName))
                     }
                 }
             }
@@ -1652,10 +1716,16 @@ struct IncrementalBuild {
                 // Its warnings too, which a build that reuses it says again.
                 unit.cached = (File.exists(unit.objectPath) || unit.partObjects != none) && File.exists(unit.abiPath) && File.exists(unit.warningsPath) && File.exists(unit.asksPath)
                     && File.exists(unit.rootsPath) && File.exists(unit.reliedPath)
-                if !unit.cached && File.exists(unit.reliedPath + ".stale") {
-                    unit.missed = "a function it calls keeps or gives something else of what it is lent"
-                }
             }
+        }
+
+        // One compiled against what other units' functions said then, which
+        // its key does not say (#1057): undo a change, and each unit is
+        // found by its key, one of them as it was compiled against the
+        // change (#2938).
+        for unit in IncrementalBuild.misled(own, units, anew) {
+            unit.cached = false
+            unit.missed = "a function it calls keeps or gives something else of what it is lent"
         }
 
         // The unit that sets up the globals orders them by what the bodies of
@@ -1949,6 +2019,13 @@ struct IncrementalBuild {
                 progress.step()
             }
 
+            // What a function or a property of type 'some P' hides is what its
+            // body gives, which code using one is lowered with: of a unit
+            // that is kept too, whose interface has that body (#2931).
+            for tree in program where !checking.contains(tree) && !compilation.isFromInterface(tree) && InterfaceFingerprint.hidesResults(tree) {
+                compilation.getSemanticModel(tree).bindReleased()
+            }
+
             let index = timings == none ? .index(compilation) : timings!.measure("index", { SilProgram.index(compilation) })
             // A library's files are named the same in every program, and
             // their text goes in its debug information.
@@ -2016,7 +2093,7 @@ struct IncrementalBuild {
             // to check their calls against (#1057).
             for unit in units {
                 if unit.cached {
-                    IncrementalBuild.readRoots(unit.rootsPath, into: &promised)
+                    promised.merge(unit.promises, uniquingKeysWith: { _, later in later })
                 }
             }
 
@@ -2195,6 +2272,11 @@ struct IncrementalBuild {
                     return printed
                 }
 
+                if !unit.isLibrary, let problem = unit.removeObject() {
+                    _ = pool.finish()
+                    return .failed([problem], warnings: warnings)
+                }
+
                 if entry && !unit.isLibrary {
                     var owner: Dictionary<SourceFile, String> = [:]
                     for other in own {
@@ -2252,15 +2334,17 @@ struct IncrementalBuild {
 
                     kept.compile(lowered.libraryParts.isEmpty ? [ir!] : lowered.libraryParts, native, abi, asks, roots, target, files, unit: name, records, pool)
                 } else {
-                    _ = try? File.write(unit.abiPath, lowered.abi)
-                    _ = try? File.write(unit.asksPath, lowered.asks.map({ $0 + "\n" }).joined())
-                    _ = try? File.write(unit.rootsPath, roots)
-                    _ = try? File.write(unit.reliedPath, IncrementalBuild.rootLines(lowered.unit?.relied))
+                    let (asks, relied) = (lowered.asks.map({ $0 + "\n" }).joined(), IncrementalBuild.rootLines(lowered.unit?.relied))
+                    let unwritten = BuildUnit.writeRecords([(path: unit.abiPath, text: lowered.abi), (path: unit.asksPath, text: asks), (path: unit.rootsPath, text: roots), (path: unit.reliedPath, text: relied)])
+                    if let problem = unwritten {
+                        _ = pool.finish()
+                        return .failed([problem], warnings: warnings)
+                    }
+
                     if !lowered.raw.isEmpty || settings.inParts && settings.keepsBodies && !lowered.parts.isEmpty {
                         IncrementalBuild.writeKept(KeptParts.path(frontsDirectory, unit.name), unit, fileHash, lowered.keptParts ? keeping[unit.name] : none, fileWarnings[unit.name] ?? [:], warningStarts[unit.name] ?? [:], lowered, types.concrete.union(types.generic).union(types.abstracted), fronts)
                     }
 
-                    _ = try? File.remove(unit.reliedPath + ".stale")
                     IncrementalBuild.writeFields(IncrementalBuild.fieldsPath(cacheDirectory, unit.name), unit.key, unit.fields)
                     if entry {
                         _ = try? File.write(unit.askedPath, IncrementalBuild.asksBetween(own, plans, standard))
@@ -2279,11 +2363,9 @@ struct IncrementalBuild {
                         // Each part written now compiled to its object, beside
                         // those kept; the unit's list of them after.
                         let (keys, paths) = UnitParts.compile(lowered.parts, context, describers: lowered.unit?.describers, native, unit.packageName, name, pool)
-                        _ = try? File.remove(path)
                         _ = try? File.write(unit.partsPath, keys.map({ $0 + "\n" }).joined())
                         unit.partObjects = paths
                     } else {
-                        _ = try? File.remove(unit.partsPath)
                         unit.partObjects = none
                         let making = pool.unit(unit.packageName, name, objects: 1)
                         pool.start(name, making, library: false) { LlvmCompile.compile(ir!, path, native, unit: name) }
@@ -2310,18 +2392,16 @@ struct IncrementalBuild {
 
             // A unit kept was checked against what another's functions said
             // then (#1057): where one of them says otherwise now, the unit is
-            // compiled again, the rest as they now are. Its '.relied' is set
-            // aside, not removed: its parts are kept (KeptParts.reliedOf).
-            var misled = false
+            // compiled again, the rest as they now are.
+            var misled = Set<String>()
             for unit in own {
                 if !unit.isLibrary && unit.cached && !IncrementalBuild.stillPromised(unit.reliedPath, promised) {
-                    _ = try? File.rename(from: unit.reliedPath, to: unit.reliedPath + ".stale")
-                    misled = true
+                    misled.insert(unit.name)
                 }
             }
 
-            if misled {
-                let again = IncrementalBuild.separately(sources, known, fileHashes, embeds, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned, progress)
+            if !misled.isEmpty {
+                let again = IncrementalBuild.separately(sources, known, fileHashes, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned, progress, again: misled)
                 if !again.succeeded || again.kind != "incremental" {
                     return again
                 }
@@ -2336,7 +2416,7 @@ struct IncrementalBuild {
             // compiled too, the rest as they now are.
             if entryUnit.cached && !entryUnit.isLibrary && !IncrementalBuild.answered(entryUnit, own, plans, standard) {
                 _ = try? File.remove(entryUnit.askedPath)
-                let again = IncrementalBuild.separately(sources, known, fileHashes, embeds, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned, progress)
+                let again = IncrementalBuild.separately(sources, known, fileHashes, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned, progress)
                 if !again.succeeded || again.kind != "incremental" {
                     return again
                 }
@@ -2570,15 +2650,39 @@ struct IncrementalBuild {
         }
     }
 
+    /// The units of the program's own that are kept, and were compiled
+    /// against what another unit's functions do not say now, of those kept;
+    /// and those of 'again'. What a unit about to be compiled says is asked
+    /// once it is.
+    static fn misled(_ own: BuildUnit[], _ units: BuildUnit[], _ again: Set<String>) -> BuildUnit[] {
+        let kept = own.filter({ !$0.isLibrary && $0.cached })
+        if kept.isEmpty {
+            return []
+        }
+
+        var promised: Dictionary<String, String> = [:]
+        var allKept = true
+        for unit in units {
+            if unit.cached && !again.contains(unit.name) {
+                promised.merge(unit.promises, uniquingKeysWith: { _, later in later })
+            } else {
+                allKept = false
+            }
+        }
+
+        return kept.filter({ again.contains($0.name) || !IncrementalBuild.stillPromised($0.reliedPath, promised, unknown: !allKept) })
+    }
+
     /// Whether every function a kept unit's checks took the word of
-    /// (its '.relied') says the same now.
-    static fn stillPromised(_ path: String, _ promised: Dictionary<String, String>) -> Bool {
+    /// (its '.relied') says the same now; with 'unknown', one that says
+    /// nothing is of a unit about to be compiled.
+    static fn stillPromised(_ path: String, _ promised: Dictionary<String, String>, unknown: Bool = false) -> Bool {
         guard let lines = try? File.readLines(path) else {
             return false
         }
 
         for line in lines {
-            if let pair = IncrementalBuild.splitAtTab(line, last: true), promised[pair.0] != pair.1 {
+            if let pair = IncrementalBuild.splitAtTab(line, last: true), promised[pair.0] != pair.1 && !(unknown && promised[pair.0] == none) {
                 return false
             }
         }
@@ -2920,6 +3024,16 @@ struct IncrementalBuild {
         }
 
         return parts.joined(separator: "\n")
+    }
+
+    /// The names each file of the standard library may declare a type by,
+    /// found without parsing it (InterfaceFingerprint.addTypeWords).
+    static fn typeWords(_ trees: SourceFile[]) -> Set<String>[] {
+        return trees.map({ tree in
+            var names = Set<String>()
+            InterfaceFingerprint.addTypeWords(tree.text, to: &names)
+            return names
+        })
     }
 
     /// Whether a file is one of these units'.
@@ -3648,7 +3762,6 @@ struct IncrementalBuild {
             _ = try? File.remove(stem + ".tried")
             _ = try? File.remove(stem + ".roots")
             _ = try? File.remove(stem + ".relied")
-            _ = try? File.remove(stem + ".relied.stale")
             _ = try? File.remove(stem + ".parts")
             _ = try? File.remove(marker)
         })

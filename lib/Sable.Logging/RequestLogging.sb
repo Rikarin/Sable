@@ -61,6 +61,7 @@ public final class RequestLoggingMiddleware: Middleware {
         let start = elapsed()
         let request = context.request
         let added = RequestLogContext.of(context)
+        added.use(log.core.policy)
         let scope = [LogProperty("RequestMethod", .Text(request.method.name)), LogProperty("RequestPath", .Text(request.path))]
         var response = HttpResponse(.internalServerError)
         var failure: LogError? = none
@@ -95,14 +96,16 @@ public final class RequestLoggingMiddleware: Middleware {
             properties.append(LogProperty("RequestQuery", .Text(request.query)))
         }
 
-        properties.append(contentsOf: added.properties)
+        properties.append(contentsOf: added.properties(as: log.core.policy))
         log.write(LogEvent(level: level, template: template, properties: properties, error: error))
     }
 }
 
 /// What a request's handlers add to the event that `RequestLoggingMiddleware`
 /// logs of it (Serilog's `IDiagnosticContext`): the property of a name set
-/// last is the one kept.
+/// last is the one kept. The masks and the limits of the middleware's
+/// pipeline (`DestructuringPolicy`) apply to what is set, before the
+/// middleware has the request too.
 ///
 /// ```sable
 /// let context = RequestContext(HttpServerRequest(.get, "/"))
@@ -112,8 +115,7 @@ public final class RequestLoggingMiddleware: Middleware {
 /// ```
 @immutable
 public final class RequestLogContext: Sendable {
-    let kept: Mutex<LogProperty[]> = Mutex([])
-    let policy: DestructuringPolicy = DestructuringPolicy()
+    let kept: Mutex<RequestLogState> = Mutex(RequestLogState())
 
     init() { }
 
@@ -128,22 +130,43 @@ public final class RequestLogContext: Sendable {
         return made
     }
 
+    // What is set from now on is made by the policy.
+    fn use(_ policy: DestructuringPolicy) {
+        kept.withLock { $0.policy = policy }
+    }
+
     /// The property, its value captured as a template's `{Name}`, or
     /// `{@Name}` to destructure it.
     public fn set<T: Serializable>(_ name: String, _ value: T, destructure: Bool = false) {
-        let property = LogProperty(name, policy.capture(value, as: destructure ? .Destructure : .Scalar))
-        kept.withLock { all in
-            for i in 0..<all.count {
-                if all[i].name == name {
-                    all.remove(at: i)
+        // The value encodes itself, which is code of its own: not in the lock.
+        let property = LogProperty(name, kept.withLock({ $0.policy }).destructure(value))
+        kept.withLock { state in
+            for i in 0..<state.all.count {
+                if state.all[i].property.name == name {
+                    state.all.remove(at: i)
                     break
                 }
             }
 
-            all.append(property)
+            state.all.append((property: property, isStructured: destructure))
         }
     }
 
     /// What was set, in order.
-    public var properties: LogProperty[] => kept.withLock { $0 }
+    public var properties: LogProperty[] => properties(as: kept.withLock { $0.policy })
+
+    // The same, as the policy has it. What is to be text is made so here, as
+    // nothing in a text can be masked.
+    fn properties(as policy: DestructuringPolicy) -> LogProperty[] {
+        return kept.withLock({ $0.all }).map { (each) in
+            let property = each.property
+            let value = policy.revised(property.name, property.value, limiting: true) ?? property.value
+            return LogProperty(property.name, each.isStructured || value.isScalar ? value : .Text(value.render(format: "l")))
+        }
+    }
+}
+
+struct RequestLogState {
+    var all: (property: LogProperty, isStructured: Bool)[] = []
+    var policy: DestructuringPolicy = DestructuringPolicy()
 }

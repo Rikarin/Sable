@@ -7,6 +7,7 @@ module RsaTests
 import CryptoSupport
 import Sable.Crypto
 import Sable.Math
+import Sable.Serialize.Asn1
 import Sable.Testing
 import Sable.Text
 
@@ -269,4 +270,54 @@ fn aModulusOfABitMoreThanBytesIsChecked() {
     one[255] = 2
     expect(!odd.isValid(one, for: [1], padding: .Pss(.Sha256)))
     expect(!odd.isValid(one, for: [1], padding: .Pkcs1(.Sha256)))
+}
+
+/// The numbers of a private key as PKCS #1 lists them, whether they go
+/// together or not.
+fn pkcs1(_ modulus: U8[], _ d: U8[], _ prime: U8[], _ part: U8[]) -> U8[] {
+    let writer = AsnWriter(rules: .Der)
+    try! writer.beginSequence()
+    try! writer.writeInt(0)
+    try! writer.writeUnsignedInteger(modulus)
+    try! writer.writeInt(65537)
+    for number in [d, prime, prime, part, part, part] {
+        try! writer.writeUnsignedInteger(number)
+    }
+
+    try! writer.endSequence()
+    return try! writer.bytes()
+}
+
+/// Primes longer than their modulus were worked with in a buffer made for
+/// shorter ones, and written past its end.
+@test(arguments: [136, 144, 200, 320, 512, 1024, 2048])
+fn primesLongerThanTheModulusAreRefused(_ count: Int) {
+    let sound = key
+    let long = U8[](repeating: 0xFF, count: count)
+    for part in [[3], long] {
+        let made = expectThrows(CryptoError.self) { _ = try RsaPrivateKey(modulus: sound.publicKey.modulus, exponent: 65537, privateExponent: sound.privateExponent(), prime1: long, prime2: long, exponent1: part, exponent2: part, coefficient: part) }
+        let der = pkcs1(sound.publicKey.modulus, sound.privateExponent(), long, part)
+        let read = expectThrows(CryptoError.self) { _ = try RsaPrivateKey.parse(pkcs1: der) }
+        let pem = expectThrows(CryptoError.self) { _ = try PrivateKey.parse(pem: PemBlock(label: "RSA PRIVATE KEY", bytes: der).text) }
+        for error in [made, read, pem] {
+            guard case .InvalidKey(let reason)? = error else {
+                expect(false, "\(error:?)")
+                continue
+            }
+
+            expect(reason == "RSA primes longer than their modulus")
+        }
+    }
+}
+
+/// Every other number of a key at the longest it may be and one past it, and
+/// far past it.
+@test(arguments: [1, 2, 3, 4, 5, 6, 7])
+fn numbersOfAKeyOfAnyLengthAreRefusedOrNotWorkedWith(_ place: Int) {
+    let sound = key
+    for count in [1, 127, 128, 129, 136, 137, 256, 257, 264, 2048, 5000] {
+        var numbers = [sound.publicKey.modulus, sound.privateExponent(), sound.prime1(), sound.prime2(), sound.exponent1(), sound.exponent2(), sound.coefficient()]
+        numbers[place - 1] = U8[](repeating: 0xFF, count: count)
+        expectThrows(CryptoError.self, "\(count) bytes") { _ = try RsaPrivateKey(modulus: numbers[0], exponent: 65537, privateExponent: numbers[1], prime1: numbers[2], prime2: numbers[3], exponent1: numbers[4], exponent2: numbers[5], coefficient: numbers[6]) }
+    }
 }

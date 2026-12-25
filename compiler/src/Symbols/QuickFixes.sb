@@ -15,6 +15,53 @@ import Compiler.Syntax
 import Sable.Syntax
 import Sable.Text
 
+/// A protocol's requirement a type lacks, for the stub that meets it.
+struct RequirementStub {
+    let requirement: Symbol
+    let type: NamedTypeSymbol
+    let proto: NamedTypeSymbol
+    let arguments: TypeSubstitution
+
+    init(_ requirement: Symbol, _ type: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ arguments: TypeSubstitution) {
+        self.requirement = requirement
+        self.type = type
+        self.proto = proto
+        self.arguments = arguments
+    }
+
+    /// The declaration this type needs, its later lines after an
+    /// indentation: with its type arguments and associated types put in, and
+    /// seen wherever the conformance is. None for what has no stub: an
+    /// initialiser, an operator, a subscript, or a property that is written.
+    fn written(indent: String) -> String? {
+        var associated: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for each in AssociatedTypes.all(proto) {
+            if let bound = ConformanceChecker.resolveAssociated(type, each) {
+                associated[each] = bound
+            }
+        }
+
+        let bound = TypeSubstitution(associated)
+        let given = arguments
+        let text = DeclarationText(read: { bound.apply(given.apply($0)) })
+        let access = match ConformanceChecker.conformedWhere(type, proto) {
+            case .Public  => "public "
+            case .Package => "package "
+            default       => ""
+        }
+
+        if let function = requirement as? FunctionSymbol, function.functionKind == .Ordinary {
+            return "\(access)\(text.of(function)) {\n\(indent)    \(QuickFixes.placeholder)\n\(indent)}"
+        }
+
+        if let property = requirement as? FieldSymbol, !(property.isComputed ? property.hasSetter : property.isMutable) {
+            return "\(access)\(text.head(property)) => \(QuickFixes.placeholder)"
+        }
+
+        return none
+    }
+}
+
 struct QuickFixes {
     static var placeholder: String => "unreachable()"
 
@@ -128,54 +175,29 @@ struct QuickFixes {
 
     /// A stub of a protocol's requirement, at the end of the body of the
     /// type that lacks it.
-    static fn stub(_ diagnostic: SableDiagnostic, _ type: NamedTypeSymbol, _ requirement: Symbol) -> SableDiagnostic {
-        guard !type.declarations.isEmpty, let close = QuickFixes.closeBraceOf(type.declarations[0]), !close.isMissing, !requirement.declarations.isEmpty else {
+    static fn stub(_ diagnostic: SableDiagnostic, _ type: NamedTypeSymbol, _ missing: RequirementStub) -> SableDiagnostic {
+        guard !type.declarations.isEmpty, let close = QuickFixes.closeBraceOf(type.declarations[0]), !close.isMissing else {
             return diagnostic
         }
 
         let indent = QuickFixes.indentOf(close)
-        var stub: String? = none
-        if let function = FunctionDeclarationSyntax.cast(requirement.declarations[0]), function.body == none, function.expressionBody == none {
-            stub = "\(QuickFixes.signature(function)) {\n\(indent)        \(QuickFixes.placeholder)\n\(indent)    }"
-        } else if let field = requirement as? FieldSymbol, !(field.isComputed ? field.hasSetter : field.isMutable) {
-            stub = "var \(field.name): \(field.type.toDisplayString()) => \(QuickFixes.placeholder)"
-        }
-
-        guard let written = stub else {
+        guard let written = missing.written(indent: indent + "    ") else {
             return diagnostic
         }
 
-        return QuickFixes.withFix(diagnostic, "Add a stub of '\(requirement.name)'", [TextChange(TextSpan(start: close.span.start, length: 0), "    \(written)\n\(indent)")])
-    }
-
-    /// A requirement's declaration as one line, without its attributes, doc
-    /// comment or modifiers a witness would not repeat.
-    static fn signature(_ function: FunctionDeclarationSyntax) -> String {
-        var from = function.fnKeyword.span.start
-        for modifier in function.modifiers {
-            if (modifier.kind == SableKind.StaticKeyword.raw || modifier.kind == SableKind.MutatingKeyword.raw) && modifier.span.start < from {
-                from = modifier.span.start
-            }
+        // On a line of its own, where the brace is on one with something
+        // else: 'struct S: P { var x = 1 }'.
+        let bytes = close.parent?.root.fullText.utf8Bytes() ?? []
+        var before = close.span.start
+        while before > 0 && (bytes[before - 1] == 0x20 || bytes[before - 1] == 0x09) {
+            before -= 1
         }
 
-        let node = function.node
-        let bytes = node.root.fullText.utf8Bytes()
-        var lines: String[] = []
-        var start = from
-        var i = from
-        while i <= node.span.end {
-            if i == node.span.end || bytes[i] == 0x0A || bytes[i] == 0x0D {
-                if i > start {
-                    lines.append(String.fromUtf8Lossy(bytes[start..<i]).trimmed())
-                }
-
-                start = i + 1
-            }
-
-            i += 1
-        }
-
-        return lines.joined(separator: " ")
+        let isAlone = before == 0 || bytes[before - 1] == 0x0A || bytes[before - 1] == 0x0D
+        let change = isAlone
+            ? TextChange(TextSpan(start: close.span.start, length: 0), "    \(written)\n\(indent)")
+            : TextChange(TextSpan(from: before, to: close.span.start), "\n\(indent)    \(written)\n\(indent)")
+        return QuickFixes.withFix(diagnostic, "Add a stub of '\(missing.requirement.name)'", [change])
     }
 
     static fn closeBraceOf(_ declaration: SyntaxNode) -> SyntaxToken? {

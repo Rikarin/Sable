@@ -1579,11 +1579,11 @@ public final class BorrowLoads: SilFunctionPass {
 
         // An exclusivity marker or check reads where an access is; it writes nothing the program sees.
         if let builtin = instruction as? BuiltinInst {
-            if SharedStorage.isMarker(builtin.name) {
+            if SharedStorage.writesNothing(builtin.name) {
                 return false
             }
 
-            return builtin.operands.contains(where: { $0.type is AddressType }) || SilBuiltins.runsWork(builtin.name) && !BorrowLoads.staysPut(borrowed)
+            return builtin.operands.contains(where: { $0.type is AddressType }) || SilBuiltins.runsWork(builtin) && !BorrowLoads.staysPut(borrowed)
         }
 
         // A call of a function that writes no field and runs no deinit, nor calls one that may: a class's
@@ -2540,7 +2540,7 @@ public final class ForwardCopies: SilFunctionPass {
         }
 
         if let builtin = instruction as? BuiltinInst {
-            return !SharedStorage.isMarker(builtin.name) && (SilBuiltins.runsWork(builtin.name) || builtin.operands.contains(where: { $0.type is AddressType }))
+            return !SharedStorage.writesNothing(builtin.name) && (SilBuiltins.runsWork(builtin) || builtin.operands.contains(where: { $0.type is AddressType }))
         }
 
         return false
@@ -3220,6 +3220,8 @@ public final class ForwardCopies: SilFunctionPass {
         // one value, a use of the source, or of anything borrowed from it,
         // after the copy is consumed would use a value already given away:
         // 'task_spawn(copy)' followed by a store into the task's field.
+        // Nor where whoever is given the copy may let go of it before the
+        // source's destroy: its 'deinit' would run then (docs/02 §2.2).
         let destroyAt = SilEdit.indexOf(block.instructions, destroy)
         for consumer in uses.of(copy) {
             if !Uses.consumes(consumer, copy) || !(consumer.block! === block) {
@@ -3227,6 +3229,10 @@ public final class ForwardCopies: SilFunctionPass {
             }
 
             let consumedAt = SilEdit.indexOf(block.instructions, consumer)
+            if consumedAt < destroyAt && ForwardCopies.mayEndEarly(copy.type, block, consumedAt, destroyAt) {
+                return false
+            }
+
             var k = consumedAt + 1
             while k < destroyAt {
                 if block.instructions[k].operands.contains(where: { o in ForwardCopies.dependsOn(o, source) }) {
@@ -3361,6 +3367,49 @@ public final class ForwardCopies: SilFunctionPass {
             return false
         }
 
+        // The value ends where the copy or the source does, whichever is the
+        // later (docs/02 §2.2). A copy that ends first only borrows, as a
+        // name bound in a block does: its ends go, and the source's stay.
+        if let silModule = copyBlock.function.owningModule, silModule.mayRunDeinit(copy.type) {
+            var ends: DestroyValueInst[] = []
+            var outlives = false
+            for user in uses.of(copy) where Uses.consumes(user, copy) {
+                if !ForwardCopies.comesBefore(user, destroys) {
+                    outlives = true
+                } else if let end = user as? DestroyValueInst {
+                    ends.append(end)
+                } else {
+                    // Given to something: only one that surely has it still
+                    // where the source ends may have the source's hold.
+                    guard let destroy = destroys.first(where: { $0.block! === user.block! }) else {
+                        return false
+                    }
+
+                    let instructions = user.block!.instructions
+                    if ForwardCopies.mayEndEarly(copy.type, user.block!, SilEdit.indexOf(instructions, user), SilEdit.indexOf(instructions, destroy)) {
+                        return false
+                    }
+
+                    outlives = true
+                }
+            }
+
+            if !ends.isEmpty {
+                if outlives {
+                    return false
+                }
+
+                uses.replace(copy, source)
+                SilEdit.remove(copyBlock, copy)
+                for end in ends {
+                    uses.touch(end.block)
+                    SilEdit.remove(end.block!, end)
+                }
+
+                return true
+            }
+        }
+
         uses.replace(copy, source)
         SilEdit.remove(copyBlock, copy)
         for destroy in destroys {
@@ -3369,6 +3418,138 @@ public final class ForwardCopies: SilFunctionPass {
         }
 
         return true
+    }
+
+    /// Whether one of the destroys may run after the instruction, which is in
+    /// no loop with it.
+    static fn comesBefore(_ instruction: SilInstruction, _ destroys: DestroyValueInst[]) -> Bool {
+        let from = instruction.block!
+        if destroys.contains(where: { $0.block! === from && SilEdit.indexOf(from.instructions, $0) > SilEdit.indexOf(from.instructions, instruction) }) {
+            return true
+        }
+
+        var seen = Set<SilBlock>()
+        var pending = from.successors
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            if !seen.insert(next) {
+                continue
+            }
+
+            if destroys.contains(where: { $0.block! === next }) {
+                return true
+            }
+
+            pending.append(contentsOf: next.successors)
+        }
+
+        return false
+    }
+
+    /// Whether a value of the type, given to the instruction at 'given' in
+    /// the block, may be let go of by whoever has it then before 'until':
+    /// where its 'deinit' may run, that is seen (#3068).
+    static fn mayEndEarly(_ type: SilType, _ block: SilBlock, _ given: Int, _ until: Int) -> Bool {
+        guard let silModule = block.function.owningModule, silModule.mayRunDeinit(type) else {
+            return false
+        }
+
+        if ForwardCopies.mayEndGiven(block.instructions[given], silModule) {
+            return true
+        }
+
+        for k in given + 1..<until {
+            if ForwardCopies.mayLetGo(block.instructions[k], silModule) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether the value, a copy made at 'made' in the block, is given up
+    /// there and may be let go of before 'until', where what it is a copy of
+    /// is destroyed: the copy cannot then stand for that.
+    static fn endsBefore(_ copy: SilInstruction, _ block: SilBlock, _ made: Int, _ until: Int) -> Bool {
+        for k in made + 1..<until where Uses.consumes(block.instructions[k], copy) {
+            return ForwardCopies.mayEndEarly(copy.type, block, k, until)
+        }
+
+        return false
+    }
+
+    /// Whether what the instruction is given may be let go of by the time it is
+    /// done: not where it is only put, in a variable of the function's own,
+    /// in raw memory, or in a field an initialiser gives its first value,
+    /// which had none whose 'deinit' might take the new one out again.
+    static fn mayEndGiven(_ consumer: SilInstruction, _ silModule: SilModule) -> Bool {
+        if let store = consumer as? StoreInst, HeldStorage.isOwn(store.address) || ForwardCopies.isFirstOfField(store) {
+            return false
+        }
+
+        return ForwardCopies.mayLetGo(consumer, silModule)
+    }
+
+    /// Whether a store is the one an initialiser makes into a field of its
+    /// object, once.
+    static fn isFirstOfField(_ store: StoreInst) -> Bool {
+        let function = store.block!.function
+        guard function.name.hasSuffix(SilGen.initializerName("")), let field = store.address as? RefElementAddrInst, field.reference === function.entry.arguments.first else {
+            return false
+        }
+
+        // One in a loop comes there again.
+        var seen = Set<SilBlock>()
+        var pending = store.block!.successors
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            if next === store.block! {
+                return false
+            }
+
+            if seen.insert(next) {
+                pending.append(contentsOf: next.successors)
+            }
+        }
+
+        return function.blocks.allSatisfy { block in
+            block.instructions.allSatisfy { other in
+                other === store || ((other as? StoreInst)?.address as? RefElementAddrInst)?.fieldIndex != field.fieldIndex
+            }
+        }
+    }
+
+    /// Whether the instruction may let go of a value held somewhere whose
+    /// 'deinit' would run: one destroyed or written over, or by the code it runs.
+    static fn mayLetGo(_ instruction: SilInstruction, _ silModule: SilModule) -> Bool {
+        if let store = instruction as? StoreInst {
+            if let slot = store.address as? AllocStackInst, slot.unmanaged {
+                return false
+            }
+
+            return store.kind == .Assign && silModule.mayRunDeinit(store.value.type)
+        }
+
+        if instruction is LoadInst {
+            return false
+        }
+
+        if let builtin = instruction as? BuiltinInst, !SharedStorage.writesNothing(builtin.name) {
+            // An element put at the end replaces none, nor does what is put in raw memory.
+            if builtin.name == "array_append" || builtin.name.hasPrefix("raw_init") {
+                return false
+            }
+
+            return SilBuiltins.runsWork(builtin) || !builtin.name.hasPrefix("share_") && builtin.operands.contains(where: { o in
+                if let place = o.type as? AddressType {
+                    return silModule.mayRunDeinit(place.pointee)
+                }
+
+                return false
+            }) || SilVerifier.consumed(builtin).contains(where: { silModule.mayRunDeinit(builtin.operands[$0].type) })
+        }
+
+        return BorrowLoads.mayWrite(instruction, none, none)
     }
 
     /// True when the value is the source, or reaches it through what is not

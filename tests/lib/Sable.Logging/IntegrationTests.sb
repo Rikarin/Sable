@@ -9,6 +9,7 @@ import Sable.Diagnostics
 import Sable.Hosting
 import Sable.Logging
 import Sable.Net.Http
+import Sable.Serialize
 import Sable.Testing
 import Sable.Time
 import Sable.Validation
@@ -147,4 +148,46 @@ fn aHostWhoseSettingsAreWrongDoesNotStart() async {
     }
 
     expect(said.contains("no sink is named 'Nowhere'"), said)
+}
+
+@derive(Serializable)
+struct PaidWith {
+    let holder: String
+    let number: String
+}
+
+// Also what a middleware before the logging one set, by the policy it knew.
+@test
+fn whatAHandlerAddsHasThePipelinesMasks() async {
+    var policy = DestructuringPolicy()
+    policy.masked = ["number", "Pin", "page"]
+    policy.maxStringLength = 8
+    let sink = InMemoryEventSink()
+    let log = LoggerConfiguration().destructure(policy).writeTo(sink).create()
+    let app = WebApplication()
+    let card = PaidWith(holder: "Ada Lovelace", number: "4111")
+    app.use { context, next in
+        RequestLogContext.of(context).set("Early", card, destructure: true)
+        RequestLogContext.of(context).set("EarlyText", card)
+        return try await next.run(context)
+    }
+
+    app.use(RequestLoggingMiddleware(log, clock: TestClock()))
+    app.get("/pay") { (context: RequestContext) in
+        let added = RequestLogContext.of(context)
+        added.set("Card", card, destructure: true)
+        added.set("CardText", card)
+        added.set("Pin", "4111")
+        return "ok"
+    }
+
+    _ = await app.handle(HttpServerRequest(.get, "/pay"))
+    await log.flush()
+    expect(sink.events.count == 1)
+    let event = sink.events[0]
+    expect(event.property("Card") == policy.destructure(card))
+    expect(event.property("Early") == policy.destructure(card))
+    expect(event.property("Pin") == .Text("***"))
+    let line = ClefFormatter().format(event)
+    expect(!line.contains("4111") && !line.contains("Lovelace"), line)
 }

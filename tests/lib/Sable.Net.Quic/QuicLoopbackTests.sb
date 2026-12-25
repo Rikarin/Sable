@@ -461,3 +461,150 @@ fn aClientItsServerClosesLetsItsSocketGoAtOnce() async throws {
     expect(await isFree(port))
     listener.close()
 }
+
+/// A TestClock that, once told to, holds whoever first asks for the time as
+/// the idle timeout is up until the test has let it go on: the connection's
+/// task, just woken, with what the test sends meanwhile not read yet.
+struct LateClock: Clock {
+    let inner: TestClock<Instant> = TestClock()
+
+    /// 1 once told to, 2 while one is held, and 3 once it may go on.
+    let step: Atomic<Int> = Atomic(0)
+
+    init() { }
+
+    fn now() -> Instant {
+        let time = inner.now()
+        if step.load() == 1 && !(time < Instant.origin + Duration.seconds(30)) {
+            step.store(2)
+            while step.load() == 2 { }
+        }
+
+        return time
+    }
+
+    fn sleep(until deadline: Instant) async throws(CancellationError) {
+        try await inner.sleep(until: deadline)
+    }
+}
+
+/// A client and its server's end with a socket of the test's between them,
+/// each end on a clock of its own: what one sends the other goes on at once,
+/// until the test holds it back.
+struct Relayed {
+    let between: UdpSocket
+    let holds: Atomic<Bool>
+    let held: Channel<(Bool, U8[])>
+    let clientClock: LateClock
+    let serverClock: LateClock
+    let listener: QuicListener
+    let client: QuicConnection
+    let server: QuicConnection
+    let clientAddress: SocketAddress
+}
+
+/// What comes to the socket sent on: the server's to the client, who is told
+/// of, and the client's to the server; or held, once it is to be, with
+/// whether it is the server's.
+fn relay(_ between: UdpSocket, _ server: SocketAddress, _ holds: Atomic<Bool>, _ held: Channel<(Bool, U8[])>, _ found: Oneshot<SocketAddress>) async {
+    var client: SocketAddress? = none
+    while let got = try? await between.receive() {
+        if holds.load() {
+            held.trySend((got.source == server, got.bytes))
+            continue
+        }
+
+        if got.source != server && client == none {
+            client = got.source
+            found.send(got.source)
+        }
+
+        _ = try? await between.send(got.bytes, to: got.source == server ? client! : server)
+    }
+}
+
+fn relayed() async throws -> Relayed {
+    let identity = QuicTestIdentity()
+    let (clientClock, serverClock) = (LateClock(), LateClock())
+    var serving = identity.serverOptions()
+    serving.connection = QuicConnectionOptions(clock: serverClock)
+    var dialing = identity.clientOptions()
+    dialing.connection = QuicConnectionOptions(clock: clientClock)
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: serving)
+    let between = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let holds = Atomic(false)
+    let held: Channel<(Bool, U8[])> = Channel()
+    let found: Oneshot<SocketAddress> = Oneshot()
+    let address = listener.localAddress
+    unsafe {
+        _ = Task.detached { await relay(between, address, holds, held, found) }
+    }
+
+    let accepting = Task.spawn { try! await listener.accept() }
+    let client = try await QuicConnection.connect(to: between.localAddress, host: "localhost", options: dialing)
+    let server = await accepting.value
+    return Relayed {
+        between: between, holds: holds, held: held, clientClock: clientClock, serverClock: serverClock, listener: listener, client: client,
+        server: server, clientAddress: (await found.receive())!,
+    }
+}
+
+// A machine that was slow for a moment, or slept, finds the idle time up
+// before it has read what had come meanwhile: the peer is there, and the
+// connection goes on. The datagram is sent as the connection's task has woken
+// for the idle time: another may still read it first, seldom, so it is done
+// a few times over.
+@test(arguments: [true, false], timeout: .seconds(10))
+fn anEndReadsWhatWaitsBeforeItGivesUpAsIdle(_ isClient: Bool) async throws {
+    try skip(if: Platform.processorCount < 2, "one processor runs one task at a time")
+    for _ in 0..<5 {
+        let pair = try await relayed()
+        let (idle, other) = isClient ? (pair.client, pair.server) : (pair.server, pair.client)
+        // What the handshake left under way goes on first.
+        await Task.settle()
+        pair.holds.store(true)
+        let stream = try await other.openStream(bidirectional: false)
+        let writing = Task.spawn { _ = try? await stream.write([1, 2, 3]) }
+        var (fromServer, waiting) = (await pair.held.receive())!
+        while fromServer != isClient {
+            (fromServer, waiting) = (await pair.held.receive())!
+        }
+
+        let clock = isClient ? pair.clientClock : pair.serverClock
+        let to = isClient ? pair.clientAddress : pair.listener.localAddress
+        clock.step.store(1)
+        let datagram = waiting
+        let sending = Task.spawn {
+            // On a thread of its own, which moving the clock does not wait for.
+            await Task.blocking {
+                while clock.step.load() == 1 { }
+            }
+
+            _ = try? await pair.between.send(datagram, to: to)
+            clock.step.store(3)
+        }
+
+        // At 30 s, or a little later where a packet no one acknowledged was
+        // sent again: that puts the end off once.
+        while clock.step.load() == 1 {
+            await clock.inner.advance(by: .seconds(1))
+        }
+
+        await sending.value
+        await Task.settle()
+        require(idle.error == none, "\(idle.error:?)")
+        writing.cancel()
+        pair.listener.close()
+        // Closed with nothing between: the client waits for no answer.
+        pair.between.close()
+        let closing = Task.spawn { await pair.client.close(errorCode: 0) }
+        // What closing waits for goes by at both ends, so that no task stays.
+        for _ in 0..<3 {
+            await pair.clientClock.inner.advance(by: .seconds(31))
+            await pair.serverClock.inner.advance(by: .seconds(31))
+        }
+
+        await closing.value
+        await writing.value
+    }
+}

@@ -569,16 +569,64 @@ fn listenHttp3(_ pki: TestPki) -> QuicListener {
     return try! .bind(SocketAddress(.v4Loopback, port: 0), options: options)
 }
 
-/// How many packets a connection has received.
+/// The last packet a connection sent that asks for an answer, and the last its
+/// peer has answered.
 @immutable
-final class ReceivedPackets: QuicQlogSink {
-    let count: Atomic<Int> = Atomic(0)
+final class Answers: QuicQlogSink {
+    let sent: Atomic<Int> = Atomic(-1)
+    let answered: Atomic<Int> = Atomic(-1)
 
     fn write(_ record: String, connection id: String) {
-        if record.contains("transport:packet_received") {
-            count.add(1)
+        if !record.contains("\"packet_type\":\"1RTT\"") {
+            return
+        }
+
+        if record.contains("transport:packet_sent") {
+            // Neither an ACK nor padding is answered. A PING that keeps the
+            // connection is written as a packet of no frames.
+            let asks = record.contains("\"frames\":[]") || record.split("\"frame_type\":\"").dropFirst(1).contains(where: { !$0.hasPrefix("ack\"") && !$0.hasPrefix("padding\"") })
+            if asks, let number = Answers.numbers(after: "\"packet_number\":", in: record).first {
+                sent.store(number)
+            }
+        } else if record.contains("transport:packet_received") {
+            for number in Answers.numbers(after: "\"acked_ranges\":", in: record) {
+                if number > answered.load() {
+                    answered.store(number)
+                }
+            }
         }
     }
+
+    /// The numbers that follow the key, up to the next key.
+    static fn numbers(after key: String, in record: String) -> Int[] {
+        let parts = record.split(key)
+        if parts.count < 2 {
+            return []
+        }
+
+        var found: Int[] = []
+        var number: Int? = none
+        for b in parts[1].utf8 {
+            if b >= 0x30 && b <= 0x39 {
+                number = (number ?? 0) * 10 + Int(b - 0x30)
+                continue
+            }
+
+            if let whole = number {
+                found.append(whole)
+                number = none
+            }
+
+            if b == 0x22 || b == 0x7D {
+                break
+            }
+        }
+
+        return found
+    }
+
+    /// Whether the last packet sent that asks for an answer has it.
+    var isAnswered: Bool => answered.load() >= sent.load()
 }
 
 /// A handler that trusts the PKI.
@@ -1168,7 +1216,7 @@ fn aConnectionIsKeptPastItsIdleTimeoutWhileARequestIsOpen(fails: Bool) async thr
     // The server's QUIC keeps nothing: it is the client that sends PINGs.
     let pki = TestPki()
     let clock = TestClock()
-    let packets = ReceivedPackets()
+    let packets = Answers()
     let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: {
         var options = QuicListenerOptions(tls: pki.serverOptions(["h3"]))
         options.connection = QuicConnectionOptions(clock: clock)
@@ -1214,13 +1262,17 @@ fn aConnectionIsKeptPastItsIdleTimeoutWhileARequestIsOpen(fails: Bool) async thr
         }
     }
 
+    // What the setup sent is answered, so that what is waited for after is
+    // the answer to the PING and no other: the clock moved on before it
+    // would have the idle time go by with nothing.
+    await flow { packets.isAnswered || connection.error != none }
     for _ in 0..<5 {
-        let before = packets.count.load()
+        let before = packets.sent.load()
         await clock.advance(by: .seconds(16))
-        await flow { packets.count.load() > before }
+        await flow { packets.sent.load() > before && packets.isAnswered || connection.error != none }
+        require(connection.error == none, "the server's end is over: \(connection.error:?)")
     }
 
-    expect(connection.error == none)
     if fails {
         request!.abortWrite(errorCode: Http3ErrorCode.internalError.code)
     } else {

@@ -118,8 +118,7 @@ public final class GrpcMethod {
             timeout = GrpcCallOptions.parseTimeout(text)
         }
 
-        let grpc = GrpcContext(context, path, timeout)
-        grpc.compressResponses = options.compressResponses
+        let grpc = GrpcContext(context, path, timeout, compressResponses: options.compressResponses)
         let acceptsGzip = request.headers.hasToken("gzip", in: "grpc-accept-encoding")
         var source: any AsyncReader = request.body
         if web == .Text {
@@ -139,74 +138,76 @@ public final class GrpcMethod {
         let stream = GrpcServerStream(GrpcFrameReader(source, maxMessageSize: options.maxReceiveMessageSize, encoding: encoding), writer, body, grpc, acceptsGzip: acceptsGzip, web: web)
         let outcome = Oneshot<GrpcStatus>()
         let interceptors = options.interceptors
-        unsafe {
-            let work = Task.detached {
+        // The call's context may be shared. The stream may not: its reader is
+        // the method's task's alone, and the rest of it is used in turns.
+        let work = unsafe {
+            Task.detached {
                 if let record = record {
                     outcome.send(await record.within { await method.answer(stream, grpc, interceptors) })
                 } else {
                     outcome.send(await method.answer(stream, grpc, interceptors))
                 }
             }
+        }
 
-            var timer: Task<()>? = none
-            if let deadline = timeout {
-                timer = Task.detached {
-                    do {
-                        try await Task.sleep(nanoseconds: deadline.totalNanoseconds)
-                    } catch {
-                        return
-                    }
-
-                    if outcome.send(GrpcStatus(.deadlineExceeded, "the deadline of \(deadline) passed")) {
-                        work.cancel()
-                    }
+        var deadlineTimer: Task<()>? = none
+        if let deadline = timeout {
+            deadlineTimer = Task.detached {
+                do {
+                    try await Task.sleep(nanoseconds: deadline.totalNanoseconds)
+                } catch {
+                    return
                 }
-            }
 
-            let gone = context.cancellation.register({
-                if outcome.send(GrpcStatus(.cancelled, "the client went away")) {
+                if outcome.send(GrpcStatus(.deadlineExceeded, "the deadline of \(deadline) passed")) {
                     work.cancel()
                 }
-            })
-
-            if oneResponse {
-                let status = await outcome.receive() ?? GrpcStatus(.unknown)
-                timer?.cancel()
-                gone.unregister()
-                record?.end(status)
-                return GrpcMethod.response(stream, status, headers, grpc, contentType)
             }
+        }
 
-            _ = Task.detached {
+        let timer = deadlineTimer
+        let gone = context.cancellation.register({
+            if outcome.send(GrpcStatus(.cancelled, "the client went away")) {
+                work.cancel()
+            }
+        })
+
+        if oneResponse {
+            let status = await outcome.receive() ?? GrpcStatus(.unknown)
+            timer?.cancel()
+            gone.unregister()
+            record?.end(status)
+            return await GrpcMethod.response(stream, status, headers, grpc, contentType)
+        }
+
+        _ = unsafe {
+            Task.detached {
                 let status = await outcome.receive() ?? GrpcStatus(.unknown)
                 timer?.cancel()
                 gone.unregister()
                 // Ended first, so that it is by when the client has the status.
                 record?.end(status)
-                await stream.finish(status, grpc.responseTrailers)
+                await stream.finish(status)
             }
         }
 
         let started = await stream.ready.receive() ?? false
         if started {
-            if stream.gzip {
-                headers.add("grpc-encoding", "gzip")
-            }
-
-            for field in grpc.responseHeaders {
-                headers.add(field.name, field.value)
-            }
-
+            GrpcMethod.addFields(to: &headers, grpc)
             return HttpResponse(.ok, headers: headers, body: body!)
         }
 
-        let status = stream.state.withLock { $0.status } ?? GrpcStatus(.unknown)
+        let status = grpc.state.withLock { $0.status } ?? GrpcStatus(.unknown)
         return GrpcMethod.trailersOnly(status, headers, grpc)
     }
 
     /// The status the method ends the call with, the interceptors asked
     /// first.
     fn answer(_ stream: GrpcServerStream, _ context: GrpcContext, _ interceptors: (any GrpcServerInterceptor)[]) async -> GrpcStatus {
+        defer {
+            context.methodEnded()
+        }
+
         do {
             for interceptor in interceptors {
                 try await interceptor.intercept(context)
@@ -226,20 +227,13 @@ public final class GrpcMethod {
     /// The response to a call of one response, once its method has ended
     /// with the status: its frame and the status in its trailers, or a
     /// trailers-only response if it sent none.
-    static fn response(_ stream: GrpcServerStream, _ status: GrpcStatus, _ head: HttpHeaders, _ grpc: GrpcContext, _ contentType: String) -> HttpResponse {
-        guard var frames = stream.end(status) else {
+    static fn response(_ stream: GrpcServerStream, _ status: GrpcStatus, _ head: HttpHeaders, _ grpc: GrpcContext, _ contentType: String) async -> HttpResponse {
+        guard var frames = await stream.end(status) else {
             return GrpcMethod.trailersOnly(status, head, grpc)
         }
 
         var headers = head
-        if stream.gzip {
-            headers.add("grpc-encoding", "gzip")
-        }
-
-        for field in grpc.responseHeaders {
-            headers.add(field.name, field.value)
-        }
-
+        GrpcMethod.addFields(to: &headers, grpc)
         var trailers = grpc.responseTrailers
         for field in status.fields() {
             trailers.set(field.name, field.value)
@@ -253,6 +247,19 @@ public final class GrpcMethod {
         let body = HttpBody(bytes: frames, contentType: contentType)
         body.trailers = trailers
         return HttpResponse(.ok, headers: headers, body: body)
+    }
+
+    /// The encoding and the fields of a call whose first message has come,
+    /// after which neither changes, added to its response's head.
+    static fn addFields(to headers: inout HttpHeaders, _ grpc: GrpcContext) {
+        let (gzip, fields) = grpc.state.withLock { ($0.gzip, $0.headers) }
+        if gzip {
+            headers.add("grpc-encoding", "gzip")
+        }
+
+        for field in fields {
+            headers.add(field.name, field.value)
+        }
     }
 
     /// A call that ended before it sent a response: its status in the

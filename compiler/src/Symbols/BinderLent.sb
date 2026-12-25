@@ -89,8 +89,16 @@ struct LentChecker {
     /// The first mistake: where, and what is done there.
     var found: (at: SyntaxNode, isResult: Bool, type: TypeSymbol)? = none
 
-    init(_ context: TypeEquivalence?, _ body: BoundNode) {
+    /// Whether what is lent is a C string, good for the call alone (S3227):
+    /// then what may hold one is followed, not what is not Sendable.
+    let isString: Bool
+
+    /// Where 'self' is: around, but where a whole function is looked through.
+    var ownSelf: Int = LentGroups.around
+
+    init(_ context: TypeEquivalence?, _ body: BoundNode, isString: Bool = false) {
         self.context = context
+        self.isString = isString
         holder = SoleHolder(context, body)
     }
 
@@ -110,6 +118,21 @@ struct LentChecker {
         check(function, body)
     }
 
+    /// A function given C strings, whose own caller is asked where it leaves
+    /// them but in a global, which only the function's code says.
+    mutating fn check(given function: FunctionSymbol, _ body: BoundBlock) {
+        for parameter in function.parameters {
+            inner.insert(parameter)
+            if Binder.isGivenString(parameter) {
+                _ = groups.join(groups.place(parameter), LentGroups.lent)
+            }
+        }
+
+        ownSelf = groups.place(function)
+        noteWithin(body)
+        walk(body)
+    }
+
     mutating fn check(_ function: FunctionSymbol, _ body: BoundBlock) {
         for parameter in function.parameters {
             _ = groups.join(groups.place(parameter), LentGroups.lent)
@@ -118,6 +141,15 @@ struct LentChecker {
         taken = takenOut(function, body)
         walk(body)
         for value in LentChecker.returned(body) {
+            var into: Int[] = []
+            reached(value, &into)
+            if into.contains(where: { self.groups.find($0) == LentGroups.lent }) {
+                fail(value.syntax, value.type, isResult: true)
+            }
+        }
+
+        // An error takes one out as a result does.
+        for value in isString ? LentChecker.thrown(body) : [] {
             var into: Int[] = []
             reached(value, &into)
             if into.contains(where: { self.groups.find($0) == LentGroups.lent }) {
@@ -206,8 +238,35 @@ struct LentChecker {
 
     // What a value may reach.
 
+    /// Whether a value of the type is nothing to this: Sendable, or, where
+    /// a C string is lent, one that cannot hold it.
     fn isSendable(_ type: TypeSymbol) -> Bool {
-        return holder.isSendable(type)
+        return isString ? type.isError || !Binder.mayHoldString(type) : holder.isSendable(type)
+    }
+
+    /// Whether a call is of a closure a function is given to lend a C
+    /// string: whoever wrote it was asked where it goes ('lendsString').
+    fn isHandedOn(_ closure: BoundNode) -> Bool {
+        return isString && (closure as? BoundParameterAccess).map({ Binder.takesLentString($0.parameter) }) == true
+    }
+
+    /// Whether a value is a C string of the code around that stays as it is:
+    /// nothing can be left in it, as the one a closure around this one was
+    /// lent.
+    fn isTextAround(_ value: BoundExpression) -> Bool {
+        guard isString, Binder.isLentString(value.type) else {
+            return false
+        }
+
+        if let access = value as? BoundLocalAccess {
+            return !access.local.isMutable && !inner.contains(access.local)
+        }
+
+        if let access = value as? BoundParameterAccess {
+            return access.parameter.modifier != .InOut && access.parameter.modifier != .Out && !inner.contains(access.parameter)
+        }
+
+        return false
     }
 
     mutating fn place(of symbol: Symbol) -> Int {
@@ -217,7 +276,7 @@ struct LentChecker {
     /// The groups a value reaches into: none for one that is Sendable, or
     /// made of nothing that is not.
     mutating fn reached(_ node: BoundNode, _ into: inout Int[]) {
-        if let value = node as? BoundExpression, isSendable(value.type) || ScopeChecker.inUnsafe(value.syntax) {
+        if let value = node as? BoundExpression, isSendable(value.type) || ScopeChecker.inUnsafe(value.syntax) || isHandedOn(value) || isTextAround(value) {
             return
         }
 
@@ -226,7 +285,7 @@ struct LentChecker {
         } else if let access = node as? BoundParameterAccess {
             into.append(place(of: access.parameter))
         } else if node is BoundSelfAccess || node is BoundSuperAccess {
-            into.append(LentGroups.around)
+            into.append(ownSelf)
         } else if let access = node as? BoundFieldAccess {
             if let receiver = access.receiver, !(receiver is BoundTypeExpression) {
                 reached(receiver, &into)
@@ -252,6 +311,10 @@ struct LentChecker {
                 given(call.arguments[i], isKept(call.function, i, call.arguments.count), &into)
             }
         } else if let call = node as? BoundIndirectCall {
+            if isHandedOn(call.callee) {
+                return
+            }
+
             reached(call.callee, &into)
             for argument in call.arguments {
                 given(argument, false, &into)
@@ -285,7 +348,7 @@ struct LentChecker {
                 asking.remove(function)
             }
         } else if SoleHolder.hasSelf(function), let type = Binder.initializedType(function), !isSendable(type) {
-            into.append(LentGroups.around)
+            into.append(ownSelf)
         }
     }
 
@@ -315,17 +378,18 @@ struct LentChecker {
                 continue
             }
 
+            // A 'var' it shares may be given what is lent where it may hold it.
             if let access = node as? BoundLocalAccess {
-                if !isSendable(access.local.type) && !access.local.isSendable || access.local.isMutable && !inner.contains(access.local) {
+                if !isSendable(access.local.type) && !access.local.isSendable || access.local.isMutable && !inner.contains(access.local) && !isString {
                     into.append(place(of: access.local))
                 }
             } else if let access = node as? BoundParameterAccess {
-                if !isSendable(access.parameter.type) && !access.parameter.isSendable || access.parameter.modifier == .InOut {
+                if !isSendable(access.parameter.type) && !access.parameter.isSendable && !isHandedOn(access) || access.parameter.modifier == .InOut && !isString {
                     into.append(place(of: access.parameter))
                 }
             } else if let access = node as? BoundSelfAccess {
-                if !isSendable(access.type) || access.isMutable && !access.type.isReferenceType {
-                    into.append(LentGroups.around)
+                if !isSendable(access.type) || access.isMutable && !access.type.isReferenceType && !isString {
+                    into.append(ownSelf)
                 }
             } else if let call = node as? BoundCall, call.receiver == none, call.function !== function {
                 called(call.function, &into)
@@ -363,7 +427,7 @@ struct LentChecker {
     /// A capture list's names, of what each is given.
     mutating fn captured(_ closure: BoundClosure) {
         for capture in closure.captures {
-            if let initializer = capture.initializer, !holder.isSole(initializer) {
+            if let initializer = capture.initializer, isString || !holder.isSole(initializer) {
                 give(capture.symbol, initializer.type, initializer, capture.syntax)
             }
         }
@@ -447,8 +511,11 @@ struct LentChecker {
             stored(access.children[0] as! BoundExpression, &into)
         } else if let converted = target as? BoundConversion {
             stored(converted.operand, &into)
-        } else if target is BoundSelfAccess || target is BoundSuperAccess || target is BoundFieldAccess {
-            into.append(LentGroups.around)
+        } else if target is BoundSelfAccess || target is BoundSuperAccess {
+            into.append(ownSelf)
+        } else if let access = target as? BoundFieldAccess {
+            // Of the type itself: a global's, or 'self''s.
+            into.append(access.field.isStatic || access.field.containingSymbol is ModuleSymbol ? LentGroups.around : ownSelf)
         } else {
             reached(target, &into)
         }
@@ -513,6 +580,25 @@ struct LentChecker {
 
             if let given = node as? BoundReturn, let value = given.value {
                 values.append(value)
+            }
+
+            pending.append(contentsOf: node.children)
+        }
+
+        return values
+    }
+
+    /// The errors a body throws, of its own and of no closure within it.
+    static fn thrown(_ body: BoundNode) -> BoundExpression[] {
+        var values: BoundExpression[] = []
+        var pending = [body]
+        while let node = pending.popLast() {
+            if node is BoundClosure || node is BoundLocalFunction {
+                continue
+            }
+
+            if let given = node as? BoundThrow {
+                values.append(given.value)
             }
 
             pending.append(contentsOf: node.children)
@@ -739,6 +825,184 @@ extension Binder {
             isResult
             ? "this may be what the '\(holder)' holds, given out of '\(method)' to code that may use it after that, so it must be Sendable, and '\(type.toDisplayString())' is not: \(reason); give out what is Sendable, or do the work in the closure"
             : "what the '\(holder)' holds may be reached only in '\(method)', and this may keep it where the code around has it too, or put in it what the code around keeps, which is not Sendable: \(reason); keep a value that is Sendable, or move one in by the capture list, '[value = move value]'"
+        )
+    }
+
+    /// Whether a type is Sable.Interop's 'CStr': a pointer to text someone
+    /// else keeps, which safe code may read.
+    static fn isLentString(_ type: TypeSymbol) -> Bool {
+        guard let named = type as? NamedTypeSymbol, named.typeName == "CStr", let owner = named.originalDefinition.containingSymbol as? ModuleSymbol else {
+            return false
+        }
+
+        return owner.name == "Sable.Interop"
+    }
+
+    /// Whether a value of the type may be, or hold, a C string it was given:
+    /// one, a closure or an existential, which may have one within, or what
+    /// is made of such or has a field that is. What a type parameter stands
+    /// for is its caller's to know.
+    static fn mayHoldString(_ type: TypeSymbol) -> Bool {
+        if type is FunctionTypeSymbol || type is ExistentialTypeSymbol || Binder.isLentString(type) {
+            return true
+        }
+
+        if Binder.parts(of: type).contains(where: { Binder.mayHoldString($0) }) {
+            return true
+        }
+
+        var seen: NamedTypeSymbol[] = []
+        return Binder.hasString(type, &seen)
+    }
+
+    /// Whether a type has a field that is a C string, or is made of one,
+    /// however deep.
+    static fn hasString(_ type: TypeSymbol, _ seen: inout NamedTypeSymbol[]) -> Bool {
+        if Binder.isLentString(type) {
+            return true
+        }
+
+        if type is FunctionTypeSymbol {
+            return false
+        }
+
+        for part in Binder.parts(of: type) {
+            if Binder.hasString(part, &seen) {
+                return true
+            }
+        }
+
+        // What it is made of is looked at: the rest is its definition's, whose
+        // fields may hold it at a larger type, without end (S7003).
+        guard let named = (type as? NamedTypeSymbol)?.originalDefinition, named.typeKind != .Protocol, !seen.contains(where: { $0 === named }) else {
+            return false
+        }
+
+        seen.append(named)
+        for member in named.members {
+            if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed {
+                if Binder.hasString(field.type, &seen) {
+                    return true
+                }
+            } else if let unionCase = member as? UnionCaseSymbol, unionCase.payload.contains(where: { Binder.hasString($0.type, &seen) }) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether a parameter is a C string, or a value made of one: not an
+    /// object that has one, which its maker answers for.
+    static fn isGivenString(_ parameter: ParameterSymbol) -> Bool {
+        if parameter.type.isReferenceType || parameter.type is FunctionTypeSymbol {
+            return false
+        }
+
+        var seen: NamedTypeSymbol[] = []
+        return Binder.hasString(parameter.type, &seen)
+    }
+
+    /// Whether a parameter is a closure that is lent a C string: one that
+    /// takes a 'CStr' and is not kept past the call.
+    static fn takesLentString(_ parameter: ParameterSymbol) -> Bool {
+        guard !parameter.isEscaping, let taken = parameter.type as? FunctionTypeSymbol else {
+            return false
+        }
+
+        return taken.parameterTypes.contains(where: { Binder.isLentString($0) })
+    }
+
+    /// The closures a call lends a C string, as 'withCString' does.
+    static fn lendsString(_ function: FunctionSymbol) -> Int[] {
+        if function.parameters.isEmpty || function.foreignName != none {
+            return []
+        }
+
+        return Int[](0..<function.parameters.count).filter { Binder.takesLentString(function.parameters[$0]) }
+    }
+
+    /// The calls of a body that lend a closure a C string, which goes as the
+    /// closure returns: it gives none out, and leaves none in what the code
+    /// around has (S3227).
+    fn checkLentStrings(_ body: BoundNode) {
+        let calls = lentStrings
+        lentStrings = [:]
+        for (_, call) in calls {
+            for i in Binder.lendsString(call.function) where i < call.arguments.count {
+                checkLentString(call.arguments[i], call.function.name, body)
+            }
+        }
+    }
+
+    /// A function given a C string leaves it in no global: the text may go
+    /// once the call returns, and the caller does not see that (S3227).
+    fn checkGivenStrings(_ body: BoundBlock, _ function: FunctionSymbol) {
+        if diagnosticBag.isSuppressed || !function.parameters.contains(where: { Binder.isGivenString($0) }) {
+            return
+        }
+
+        var checker = LentChecker(conversions.equivalence, body, isString: true)
+        checker.check(given: function, body)
+        if let (at, _, _) = checker.found {
+            error(
+                .ERR_LentCStringKept,
+                at.span,
+                "this may leave a 'CStr' that '\(function.name)' is given in a global, and its text may be gone once the call returns; keep a copy, its 'string' or its 'bytes', or, where the text stays, do it in an 'unsafe' block"
+            )
+        }
+    }
+
+    fn checkLentString(_ given: BoundExpression, _ method: String, _ body: BoundNode) {
+        if ScopeChecker.inUnsafe(given.syntax) {
+            return
+        }
+
+        var argument = given
+        while let inside = (argument as? BoundConversion)?.operand ?? (argument as? BoundClosure)?.wrapped {
+            argument = inside
+        }
+
+        // One this function was given to lend it too: looked at where that was called.
+        if let passed = (argument as? BoundParameterAccess)?.parameter, Binder.takesLentString(passed) {
+            return
+        }
+
+        var checker = LentChecker(conversions.equivalence, body, isString: true)
+        if let closure = argument as? BoundClosure {
+            checker.check(closure)
+        } else if let reference = argument as? BoundFunctionReference, Binder.isLocalFunction(reference.function), let local = localBodies[reference.function] {
+            checker.check(local: reference.function, local)
+        } else {
+            let gives = (argument.type as? FunctionTypeSymbol)?.returnType ?? argument.type
+            let named = argument as? BoundFunctionReference
+            if named == none || named!.receiver.map({ Binder.mayHoldString($0.type) }) == true {
+                error(
+                    .ERR_LentCStringKept,
+                    given.syntax.span,
+                    "'\(method)' lends this closure a 'CStr' that is gone as it returns, and the closure may have kept it, which cannot be seen here; write the closure here, or call it in an 'unsafe' block"
+                )
+            } else if Binder.mayHoldString(gives) {
+                error(
+                    .ERR_LentCStringKept,
+                    given.syntax.span,
+                    "'\(method)' lends this a 'CStr' that is gone as it returns, and '\(gives.toDisplayString())', which it gives, may have it; give out its text, '$0.string'"
+                )
+            }
+
+            return
+        }
+
+        guard let (at, isResult, type) = checker.found else {
+            return
+        }
+
+        error(
+            .ERR_LentCStringKept,
+            at.span,
+            isResult
+            ? "this gives out the 'CStr' that '\(method)' lends, or a '\(type.toDisplayString())' that has it, and its text is gone as '\(method)' returns; give out a copy, '$0.string' or '$0.bytes', or do the work in the closure"
+            : "this may leave the 'CStr' that '\(method)' lends where the code around the closure has it, and its text is gone as '\(method)' returns; keep a copy, its 'string' or its 'bytes', or do the work in the closure"
         )
     }
 

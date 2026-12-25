@@ -377,3 +377,56 @@ fn jsonAndTheBinaryFormatAgree() throws {
     let parsed = try ProtoMessage.parse(message.serialize(), as: type, registry: registry)
     expect(try ProtoJson.write(parsed) == json)
 }
+
+// ---- Depth ---------------------------------------------------------------------
+
+// An Any that holds an Any, that many of them, of some 30 bytes each.
+fn nestedAny(_ levels: Int) -> U8[] {
+    var bytes: U8[] = []
+    for _ in 1..<levels {
+        var writer = ProtoWriter()
+        writer.writeString(1, "a/google.protobuf.Any")
+        if !bytes.isEmpty {
+            writer.writeBytes(2, bytes)
+        }
+
+        bytes = writer.bytes
+    }
+
+    return bytes
+}
+
+@test
+fn anAnyNestedPastTheLimitIsAnErrorAsItIsWritten() throws {
+    let deepest = try ProtoAny.parse(nestedAny(128)).jsonString()
+    expect(try ProtoAny.parse(json: deepest).serializedBytes() == nestedAny(128))
+    for levels in [129, 10000] {
+        let any = try ProtoAny.parse(nestedAny(levels))
+        var reason = ""
+        do {
+            _ = try any.jsonString()
+        } catch {
+            reason = error.description()
+        }
+
+        expect(reason.hasSuffix(".value: messages nest deeper than 128"), "\(levels) levels")
+
+        // The same Any through its descriptor.
+        let message = try ProtoMessage.parse(nestedAny(levels), as: ProtoAny.protoDescriptor)
+        expect((try? ProtoJson.write(message)) == none)
+    }
+
+    expect((try? ProtoAny.parse(nestedAny(200)).jsonString(options: ProtoJsonOptions(maximumDepth: 200))) != none)
+}
+
+@test
+fn whatIsReadToTheLimitIsWrittenAgain() {
+    // Of a Struct's values only its objects and arrays are counted, as when
+    // they are read.
+    let nested = "{\"optionalStruct\":{\"a\":" + "[".repeated(126) + "true" + "]".repeated(126) + "}}"
+    expect(again(nested) == nested)
+    let deeper = "{\"optionalStruct\":{\"a\":" + "[".repeated(127) + "]".repeated(127) + "}}"
+    expect(again(deeper).hasPrefix("$: "))
+    expect(again(deeper, ProtoJsonOptions(maximumDepth: 129)) == deeper)
+    expect(again("{\"recursiveMessage\":{}}", ProtoJsonOptions(maximumDepth: 1)).hasPrefix("$: "))
+}

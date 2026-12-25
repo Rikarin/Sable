@@ -2694,3 +2694,292 @@ fn apart() {
 
 @main
 fn main() { }
+//=== a-noncopyable-value-lent-over-an-await-is-not-replaced-by-another-call-of-the-actor
+// 'rotate' would put another file where the one is that 'slow' is lent, and
+// waits with (#2760).
+module Test
+
+import Sable.Concurrency
+
+@noncopy
+struct File {
+    let n: Int
+    let text: String
+
+    init(_ n: Int) {
+        self.n = n
+        text = "the text of file \(n), long enough for the heap"
+    }
+
+    deinit {
+        print("closed \(n)")
+    }
+
+    /// Says it has begun, and gives its text once told to go on.
+    fn slow(_ gates: Gates) async -> String {
+        await gates.begun.send(n)
+        _ = await gates.go.receive()
+        return text
+    }
+}
+
+struct Gates {
+    let begun: Channel<Int> = Channel(capacity: 4)
+    let go: Channel<Int> = Channel(capacity: 4)
+}
+
+actor Log {
+    var file: File = File(1)
+    var size: Int = 0
+
+    fn read(_ gates: Gates) async -> String {
+        return await file.slow(gates)
+    }
+
+    fn rotate() {
+        size += 1
+        print("rotated \(size)")
+        file = File(2)
+    }
+}
+
+@main
+fn main() async {
+    let gates = Gates()
+    let log = Log()
+    async let a = log.read(gates)
+    _ = await gates.begun.receive()
+    await log.rotate()
+    await gates.go.send(1)
+    print(await a)
+}
+//=== a-noncopyable-value-lent-over-an-await-is-not-replaced-by-another-call-of-the-actor-optimised
+//@ source: a-noncopyable-value-lent-over-an-await-is-not-replaced-by-another-call-of-the-actor
+//@ run: run -O3
+//=== a-noncopyable-value-in-an-object-lent-over-an-await-is-not-replaced
+module Test
+
+import Sable.Concurrency
+
+@noncopy
+struct File {
+    let n: Int
+    let text: String
+
+    init(_ n: Int) {
+        self.n = n
+        text = "the text of file \(n), long enough for the heap"
+    }
+
+    deinit {
+        print("closed \(n)")
+    }
+
+    /// Says it has begun, and gives its text once told to go on.
+    fn slow(_ gates: Gates) async -> String {
+        await gates.begun.send(n)
+        _ = await gates.go.receive()
+        return text
+    }
+}
+
+struct Gates {
+    let begun: Channel<Int> = Channel(capacity: 4)
+    let go: Channel<Int> = Channel(capacity: 4)
+}
+
+@MainActor
+final class Log {
+    var file: File = File(1)
+
+    fn read(_ gates: Gates) async -> String {
+        return await file.slow(gates)
+    }
+
+    fn rotate() {
+        print("rotated")
+        file = File(2)
+    }
+}
+
+@main
+@MainActor
+fn main() async {
+    let gates = Gates()
+    let log = Log()
+    let a = Task.spawn { () async -> String in await log.read(gates) }
+    _ = await gates.begun.receive()
+    log.rotate()
+    await gates.go.send(1)
+    print(await a.value)
+}
+//=== a-noncopyable-value-in-an-object-lent-over-an-await-is-not-replaced-optimised
+//@ source: a-noncopyable-value-in-an-object-lent-over-an-await-is-not-replaced
+//@ run: run -O3
+//=== a-noncopyable-value-in-a-global-lent-over-an-await-is-not-replaced
+module Test
+
+import Sable.Concurrency
+
+@noncopy
+struct File {
+    let n: Int
+    let text: String
+
+    init(_ n: Int) {
+        self.n = n
+        text = "the text of file \(n), long enough for the heap"
+    }
+
+    deinit {
+        print("closed \(n)")
+    }
+
+    /// Says it has begun, and gives its text once told to go on.
+    fn slow(_ gates: Gates) async -> String {
+        await gates.begun.send(n)
+        _ = await gates.go.receive()
+        return text
+    }
+}
+
+struct Gates {
+    let begun: Channel<Int> = Channel(capacity: 4)
+    let go: Channel<Int> = Channel(capacity: 4)
+}
+
+@MainActor
+var file: File = File(1)
+
+@MainActor
+fn read(_ gates: Gates) async -> String {
+    return await file.slow(gates)
+}
+
+@main
+@MainActor
+fn main() async {
+    let gates = Gates()
+    let a = Task.spawn { () async -> String in await read(gates) }
+    _ = await gates.begun.receive()
+    print("rotated")
+    file = File(2)
+    await gates.go.send(1)
+    print(await a.value)
+}
+//=== a-noncopyable-value-in-a-global-lent-over-an-await-is-not-replaced-optimised
+//@ source: a-noncopyable-value-in-a-global-lent-over-an-await-is-not-replaced
+//@ run: run -O3
+//=== what-is-lent-nothing-over-an-await-is-changed-meanwhile
+// Two loans at once, another field changed meanwhile, and the place changed
+// once the calls are over, one of which threw (#2760).
+module Test
+
+import Sable.Concurrency
+
+@noncopy
+struct File {
+    let n: Int
+    let text: String
+
+    init(_ n: Int) {
+        self.n = n
+        text = "the text of file \(n), long enough for the heap"
+    }
+
+    deinit {
+        print("closed \(n)")
+    }
+
+    /// Says it has begun, and gives its text once told to go on.
+    fn slow(_ gates: Gates) async -> String {
+        await gates.begun.send(n)
+        _ = await gates.go.receive()
+        return text
+    }
+
+    fn slowOr(_ fail: Bool) async throws -> String {
+        await Task.yield()
+        if fail {
+            throw Bad.Value
+        }
+
+        await Task.yield()
+        return text
+    }
+}
+
+struct Gates {
+    let begun: Channel<Int> = Channel(capacity: 4)
+    let go: Channel<Int> = Channel(capacity: 4)
+}
+
+enum Bad: Error {
+    Value
+}
+
+actor Log {
+    var file: File = File(1)
+    var other: File = File(10)
+    var size: Int = 0
+
+    fn read(_ gates: Gates) async -> String {
+        return await file.slow(gates)
+    }
+
+    fn failing() async throws -> String {
+        return try await file.slowOr(true)
+    }
+
+    fn waited() async -> Int {
+        await Task.yield()
+        let n = file.n
+        await Task.yield()
+        return n + size
+    }
+
+    fn rotate(_ n: Int) {
+        size += 1
+        file = File(n)
+    }
+
+    fn rotateOther() {
+        other = File(11)
+    }
+}
+
+@main
+fn main() async {
+    let gates = Gates()
+    let log = Log()
+    // Read by two at once, and another field changed meanwhile.
+    async let a = log.read(gates)
+    async let b = log.read(gates)
+    _ = await gates.begun.receive()
+    _ = await gates.begun.receive()
+    await log.rotateOther()
+    await gates.go.send(1)
+    await gates.go.send(1)
+    print(await a == await b)
+
+    // After the calls it is changed as ever, also after one that threw.
+    await log.rotate(2)
+    await gates.go.send(1)
+    print(await log.read(gates))
+    do {
+        print(try await log.failing())
+    } catch {
+        print("failed")
+    }
+
+    await log.rotate(3)
+
+    // No loan is open over these waits.
+    async let c = log.waited()
+    await Task.yield()
+    await log.rotate(4)
+    print(await c > 0)
+}
+//=== what-is-lent-nothing-over-an-await-is-changed-meanwhile-optimised
+//@ source: what-is-lent-nothing-over-an-await-is-changed-meanwhile
+//@ run: run -O3

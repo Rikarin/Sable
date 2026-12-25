@@ -335,7 +335,7 @@ accessors.
   code asks it for `animal is Named` (and `is A & B`, each part) on any
   object: the builtin `class_conforms:M.Named`, a call of `sable_conforms`
   with the descriptor.
-- **`--deny-reflection`** (`sable build`/`run`, for a file or a package; or
+- **`--deny-reflection`** (`sable build`/`run`/`check`, for a file or a package; or
   `[targets.<triple>] reflection = false` in a manifest): the field descriptors carry
   no names, and `Mirror`, `TypeInfo` and the `Reflect` questions are refused
   (S3450). Printing values is not reflection and still works. A type's
@@ -1269,7 +1269,8 @@ requirements the compiler writes as it writes a derived member
 type's public initialisers, methods and operators (`CallableMember`: name,
 signature, parameter and result `Type`s), one calls the member of an index,
 and one the members whose call waits — the async ones, an actor's and the
-main actor's, which hop as written code does. An argument is taken out of
+main actor's, its static methods, operators and initialisers too, which hop as
+written code does. An argument is taken out of
 its box as the parameter's type, the receiver as the type's; one that is not
 it is a `CallError` thrown, and what the member throws is thrown on. A
 mutating method called on an `any Any` in a variable changes it.
@@ -1309,7 +1310,11 @@ that opens a `Type` as a `T` of no protocol, of any type taken as a `Type`
 (#970). In a program compiled in units no unit knows whether another does (#928): each has the
 describers of all it boxes, and a function that registers them, which the
 build calls only where one of the units may write a value out by its
-describer (docs/05 §5.4). Eight
+describer (docs/05 §5.4). A type of the library that keeps an array with holes
+in it (`Deque`, `SlabPool`, the tree of `SortedDictionary` and `SortedSet`)
+has no parts to tell of: which places hold a value only its own code knows. A
+part of such a type is written as its `debugDescription()` says,
+`Holder(names: Deque(["a"]))`, or by its name where it has none (#2586). Eight
 objects inside one another are followed, through existentials as through
 fields, and the ninth is `...`, so that a cycle through existentials ends. It
 is only the description the compiler writes for a class that counts: a tree of
@@ -1439,19 +1444,16 @@ try plugin.unload()     // PluginError.InUse while any of its objects is alive
   them is 92,160 bytes built plainly and 507,904 with `--plugin-host`: the
   table keeps every symbol of the runtime, which a plugin may call.
 
-### The reachability model
+### What is emitted
 
-At link time the compiler computes the reflection closure:
-
-1. Roots: `@reflectable` types (or `extension T: Reflectable {}`, for a
-   type of another package), and types passed to `TypeInfo.of` with a statically known argument.
-2. Closure: field types, parameter and return types, generic arguments, and
-   protocol conformances of everything in the set.
-3. Everything outside the closure has `full == null` and is stripped.
-
-`sable build --explain-reflection` prints the tree with per-type byte costs. A
-type that got pulled in by accident is then visible and fixable, which is
-exactly the problem `ILLink` warnings try and fail to solve.
+No reflection closure is computed at link time, and nothing is stripped after:
+the code that describes a type is made where the type is asked about
+(`SilGenReflection`). The first `Mirror(of:)` or `TypeInfo.of` of a type makes
+a function per question, which later calls share, and a program that never
+reflects carries none. A `@reflectable(callable)` type's descriptor is made
+and registered whether asked about or not (above). `sable build
+--explain-reflection`, which would print what a program carries and what it
+costs, is not built.
 
 **`Runtime.lookupType(String)` would force conservatism** (it is not built;
 a program that loads by name looks among `callableSubtypes()`):
@@ -1722,7 +1724,7 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     gzip, deflate, Brotli and zstd, keeps cookies
                     (CookieJar) and goes through proxies (HttpProxy, the
                     environment's https_proxy and no_proxy, CONNECT
-                    tunnels); a request for a URL someone else wrote kept
+                    tunnels, an https proxy itself over TLS); a request for a URL someone else wrote kept
                     to global addresses (HttpRequest.onlyGlobalAddresses);
                     RetryHandler; HttpClientFactory (named
                     clients, their handler steps, handlers made again
@@ -4160,10 +4162,12 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   `OTEL_*` variables (`OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT`,
   `_HEADERS`, `_COMPRESSION`, `_TIMEOUT`, `OTEL_TRACES_SAMPLER` and its
   argument, `OTEL_PROPAGATORS`, the `OTEL_BSP_*` and span limits,
+  `OTEL_BLRP_SCHEDULE_DELAY` and `OTEL_BLRP_MAX_EXPORT_BATCH_SIZE`,
   `OTEL_SDK_DISABLED`, ...), then the closure, and sets up a
   `BatchSpanProcessor` listening for spans, a `MetricReader` exporting every
   so often, and an `OtlpExporter` that is also the loggers' sink
-  (`otel.logSink`). `shutdown()` sends what is left.
+  (`otel.logSink`), and sends the log records it holds every second, or as
+  often as `logInterval` says. `shutdown()` sends what is left.
 - **Nothing waits on the collector.** A processor and the exporter hold
   bounded queues; what finds one full is dropped and counted (`dropped`). The
   exporter encodes on the caller and sends on a task of its own, retrying
@@ -4348,7 +4352,11 @@ $row
   compare (`benchmarks/library/log-pipeline-disabled`: 2M calls in 1.3 ms
   on Windows, nothing allocated).
 - **Destructuring** is bounded (`maxDepth`, `maxStringLength`,
-  `maxCollectionCount`) and masks properties by name.
+  `maxCollectionCount`) and masks properties by name, at any depth and
+  whichever way they came to the event: a hole, `forContext`, `LogContext`,
+  a `Logger`'s field, an enricher, `RequestLogContext`. The masks are applied
+  after the enrichers and before the filters, and a `WriteTo.Logger` below
+  has them too. What a program puts in a message's own text is not masked.
 - **Enrichers and filters.** `FromContext` (`LogContext.push`, a
   task-local), machine, process, thread and the current span's trace
   context; `FilterExpression` is Serilog.Expressions' language
@@ -4358,7 +4366,10 @@ $row
   what it emitted, dropped and failed (`deliveries`). A `DurableLogBuffer`
   keeps batches in files until the sink takes them, so a restart while the
   sink is down loses nothing (a test ends a process with its sink down
-  and sends what it left from another). `flush()` and `close()` wait for the sinks.
+  and sends what it left from another). It holds 1 GiB unless told
+  (`sizeLimit`), its oldest batches dropped and counted past that, and lets
+  go of a batch the sink refuses for good, as the HTTP sinks say of one
+  answered 400, 413, 415 or 422. `flush()` and `close()` wait for the sinks.
 - **An event cannot look like two.** A text formatter or sink (an output
   template's, syslog's, and `Sable.Diagnostics`' `SimpleLogFormatter` and
   `SystemdLogFormatter`) escapes each control character of a message as it
@@ -4613,7 +4624,8 @@ that commits across every resource enlisted in it, or across none.
 - **Enlistment** is `TransactionResource`, `IEnlistmentNotification` and
   `ISinglePhaseNotification` in one protocol: `prepare` votes `Prepared`
   or `ReadOnly`, or throws to roll back; then `commit`, `rollback` or
-  `inDoubt`, which cannot fail. `commitSinglePhase` (by default prepare,
+  `inDoubt`, which cannot fail, and are told shielded from the task's
+  cancellation, as a unit's undos run. `commitSinglePhase` (by default prepare,
   then commit) is asked of a resource alone, and of the one durable
   resource after the volatile ones have prepared, so a transaction of one
   database is that database's own transaction (#117's connections enlist
@@ -4732,8 +4744,13 @@ the query layer, `sable-db`, which no driver is part of.
   (`prepareTransaction`, PostgreSQL's `PREPARE TRANSACTION`, MySQL's `XA
   PREPARE`) and is then told to commit or roll back what it prepared. A
   connection enlisted in a transaction refuses statements outside it
-  (`RequiresNew`, `Suppress`) until it ends. A `DataSource` lends the
-  connection that came back enlisted again within the same transaction, so
+  (`RequiresNew`, `Suppress`) until it ends. Rolled back from another task
+  (a scope's timeout, `Transaction.rollback()`) while a statement runs on it,
+  it asks the driver to stop that statement (`cancel()`) and sends its
+  ROLLBACK once the statement has ended; rows being read are closed first.
+  The scope throws once every resource has been told. A `DataSource` lends the
+  connection that came back enlisted again within the same transaction, to
+  one closure at a time (another meanwhile has a second connection), so
   pooled work in one scope stays one connection and one phase, as .NET's
   pools keep a transaction's connection aside.
 - **Pooling** is `DataSource` over `AsyncPool`: at most so many
@@ -4844,9 +4861,14 @@ provider.withScope { scope in
   also registered: as itself or `as:` what it conforms to, under `key:`. A
   generic type is registered for every type it is asked for as. Nothing is
   called through reflection.
-- **Parameters.** `T`, `Lazy<T>`, `() -> T`, `T[]` (every
-  registration), `T?`, `@keyed(key)`, and a default value for what is not
-  registered. Anything else is an error where the parameter is (S3232).
+- **Parameters.** `T`, `LazyService<T>`, `() -> T`, `Lazy<T>`,
+  `@Sendable () -> T`, `T[]` (every registration), `T?`, `@keyed(key)`, and a
+  default value for what is not registered. Anything else is an error where
+  the parameter is (S3232). The first two that ask later ask the scope, and
+  as it are not Sendable: one task at a time uses them. A `Lazy` and a
+  `@Sendable` closure may be handed to any thread, so they hold no scope and
+  give what the provider does: that one would give something scoped is an
+  error of `@container` and of `build` (#2989).
 - **`@container`** (the same) is a Sendable struct or class. It has the
   package's `@injectable` types, the fragments it includes, and its own
   functions marked `@singleton`, `@scoped` or `@transient`. Files compiled
@@ -4864,9 +4886,9 @@ provider.withScope { scope in
 - **Checked at compile time**, each error with the way to it and where it
   starts (`OrderService → OrderRepository → Database: nothing provides
   Database`): what is missing, a scoped service in a singleton, a service that
-  needs itself with no `Lazy` or factory on the way, several registrations
-  where one is asked for, a singleton that is not Sendable, and a throwing or
-  async maker of anything but a singleton.
+  needs itself with no `Lazy`, `LazyService` or factory on the way, several
+  registrations where one is asked for, a singleton that is not Sendable, and a
+  throwing or async maker of anything but a singleton.
 - **Effects.** A singleton whose making throws or waits is made by `build`,
   after what it is made from; `build` is `async` and `throws` just as they
   are. So `resolve` does neither. Any other singleton is made the first time
@@ -4913,7 +4935,15 @@ provider.withScope { scope in
   compiled, for the uses there are.
 - **Sharing.** A singleton's service is Sendable, so a provider is; a scope is
   not, and what is scoped or transient need not be. Two threads that want one
-  singleton wait for one of them to make it.
+  singleton wait for one of them to make it. A generic `@injectable(.Singleton)`
+  is registered for every type it is asked for as, so it is Sendable whatever
+  its type arguments are (S3232), those its constraints allow. A container
+  keeps each singleton in a `SingletonCell`, which is of a Sendable type only,
+  so that what its generator cannot tell the compiler still refuses. In a collection,
+  `addSingleton` takes only a Sendable service, a `ServiceDescriptor` whose
+  lifetime is `.Singleton` traps for one that is not, and
+  `addSingleton(open:)` is `unsafe`, as nothing says of a type made as the
+  program runs whether it is Sendable (#2990).
 - **Disposal.** A scope disposes what it made (`Disposable`,
   `AsyncDisposable`), the last first, and then lets go of what it held, as its
   closure ends; the provider its singletons. A container's `withScope` waits
@@ -4935,7 +4965,7 @@ the collection's, as it runs. From Autofac's idioms:
 | `Func<X, T>` | `services.addFactory(T.self, taking: X.self) { scope, x in … }`; `scope.factory(T.self, taking: X.self)`, or a parameter of type `Factory<X, T>`, gives it, and `make(x)` calls it |
 | `IIndex<K, T>` | `scope.keyed(T.self, by: K.self)`: `keys`, `resolve(key)`, `find(key)` |
 | `Meta<Lazy<T>, M>`, `WithMetadata` | `ServiceDescriptor.of(…).with(metadata: m)`; `scope.withMetadata(T.self, M.self)` has each registration's `metadata`, and its `value`, made when it is read |
-| `Lazy<T>`, `Func<T>`, `IEnumerable<T>` | `Lazy<T>`, `() -> T`, `T[]`, as above |
+| `Lazy<T>`, `Func<T>`, `IEnumerable<T>` | `LazyService<T>`, `() -> T`, `T[]`, as above |
 | `Named`, `Keyed` | `key:` |
 | `BeginLifetimeScope()` in a scope | `scope.withScope { inner in … }`; `inner.parent` is the scope |
 | `BeginLifetimeScope(b => b.Register…)` | `withScope(adding: { $0.addScoped(…) }) { scope in … }`: its own are checked with the provider's and given after them where all are asked for, the last otherwise; its singletons are its own, disposed as it ends. What the provider registered is made of the provider's registrations |
@@ -5195,7 +5225,12 @@ share one model of who is calling.
   `and`, `or` and `not`; `Authorizer` evaluates one, asking a named
   requirement of its `ResourceHandler`s of the resource's type (generic
   over it; any denial denies, else one allowing allows), and its
-  `AuthorizationResult` says why access was denied.
+  `AuthorizationResult` says why access was denied. A requirement nothing
+  decided (no handler is there for it, or each abstains) is undecided,
+  neither met nor not met, and what is undecided is denied: `not` of it is
+  undecided too, an "all" is where no part is not met, and an "any" where
+  no part is met. So a policy allows only what it would whatever the
+  missing handler had said, and the reason names the requirement.
 - **What is not here**: attribute-based (Cedar-style) policies and a
   `BootstrapContext`. The web layer's schemes and middleware, which bind
   the principal and call an authorizer, are `Sable.Web`'s (#102, below).
@@ -5524,11 +5559,14 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   RST_STREAM, the connection's by GOAWAY — for what h2spec sends: frames
   of the wrong size or stream, idle and closed streams, header blocks
   broken off, malformed requests (§8.3), windows past 2^31-1. Streams past
-  `maxConcurrentStreams` are refused; a client that resets more than
-  `maxRapidResets` streams before their responses (CVE-2023-44487), or
-  sends `maxControlFrameFlood` frames that carry nothing in a row, is told
-  ENHANCE_YOUR_CALM. SETTINGS_ENABLE_CONNECT_PROTOCOL is sent, and an
-  extended CONNECT (RFC 8441: `:protocol`, with a scheme and a path) is a
+  `maxConcurrentStreams` are refused, and so are those past it and
+  `maxRapidResets` together of handlers still running; a client that resets
+  more than `maxRapidResets` streams before their responses
+  (CVE-2023-44487), or has the server reset them by faults of its own
+  (CVE-2025-8671), or sends `maxControlFrameFlood` frames that carry
+  nothing in a row, is told ENHANCE_YOUR_CALM. Over HTTP/3 a request is
+  rejected while more than `maxRapidResets` handlers run of requests given
+  up. SETTINGS_ENABLE_CONNECT_PROTOCOL is sent, and an extended CONNECT (RFC 8441: `:protocol`, with a scheme and a path) is a
   request whose `connectProtocol` says what it asks for; its stream's bytes
   are no body of a size, so neither the body's limit nor its rate applies.
   A body of no known length is sent a DATA frame as each read comes, and
@@ -5564,6 +5602,12 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   a client that takes nothing at all of an HTTP/2 connection has it closed.
   A handler sets another rate, or none, for its own request
   (`minBodyDataRate`, `minResponseDataRate`).
+- **Closing over TLS.** A connection closed in order — after
+  `Connection: close`, as it is idle too long, at shutdown — sends TLS's
+  close_notify first, so that a client reading to the end finds it. It is
+  sent only if the socket takes it at once: a client that does not read
+  holds nothing. A connection closed in the middle of a response sends
+  none, so that what was cut short does not look whole.
 - **Shutdown.** As its host stops, the server stops listening, closes idle
   connections, lets those answering a request finish it (HTTP/1.1 with
   `Connection: close`, HTTP/2 after GOAWAY), and closes what is left once
@@ -5631,7 +5675,10 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   application's (`ControllerOptions.filters`), the controller's, the
   action's (`@filter`) — have the stages of MVC's authorization, action,
   result and exception filters; `@authorize("policy")` names
-  `AuthorizationPolicies` (403), `@allowAnonymous` skips them.
+  `AuthorizationPolicies` (403), `@allowAnonymous` skips them. The generator
+  reads string literals alone: a constant or an interpolation, an `@authorize`
+  that names nothing, an attribute where it says nothing, are errors, never
+  left out.
   `ActionResult<T>` is a value or another result; a value is written in
   the first of the formats (`ResponseFormat`: JSON, XML) the request's
   `Accept` takes, or as `@produces` says, else 406; `@consumes` is 415.
@@ -5669,9 +5716,14 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   response, a stream's reads `GrpcRequests` and writes to a
   `GrpcResponseWriter`. A `GrpcStatus` thrown is the call's status (any
   other error is `unknown`); the deadline the client sends, or the client
-  going away, cancels the method's task. The response's head is sent with
-  the first message, or with the status alone if there is none
-  (trailers-only). A request body of a stream has no minimum data rate
+  going away, cancels the method's task. A method that runs on after that
+  can still use its `GrpcContext`, which is its own: its `request`, the
+  route and rates in it, the metadata and the services are there, but what
+  it sets goes nowhere, a message it sends throws the call's status, and a
+  read of the request's body throws. The call is answered once a read under
+  way has seen its cancelling, not once the method ends. The response's
+  head is sent with the first message, or with the status alone if there is
+  none (trailers-only). A request body of a stream has no minimum data rate
   (`HttpServerRequest.minBodyDataRate`). The client is Sable.Net.Grpc's,
   and the generated `<Service>Client` calls it. A call whose content type
   is `application/grpc-web` or `-web-text` is answered as gRPC-Web, its
@@ -5687,7 +5739,11 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
 An endpoint (or a group) says what it wants of them by metadata:
 `requireCors`, `requireRateLimiting`, `disableRateLimiting`,
 `withRequestTimeout`, `cacheOutput`, `requireAntiforgery`,
-`disableAntiforgery`. A middleware that reads the request otherwise hands
+`disableAntiforgery`. An endpoint that requires authorization, an
+antiforgery token, a rate limit or a time limit and is reached without the
+middleware that checks it is not run: it is answered 500, and the detail
+names the middleware (`EndpointError.Unchecked`); one that allows anonymous
+callers needs no `AuthorizationMiddleware`. A middleware that reads the request otherwise hands
 on another (`HttpServerRequest.replacing`, `context.request`).
 
 | Middleware | ASP.NET Core | Secure defaults |
@@ -6423,7 +6479,8 @@ What holds it together:
   `Memory.withPointer` give a closure where something is, for as long as it
   runs; what C keeps is a `CString`, in memory of its own, or the program's
   `RawPtr`. Making a pointer is safe and using it is `unsafe`, and giving one
-  to C is using it (S3225).
+  to C is using it (S3225). A `CStr` safe code may read, so the closure lent
+  one lets it go nowhere else (S3227, docs/02 §2.7).
 - **A function value is C's function and back.** `cFunction(f)` is the address
   of an entry of C's convention over `f`, which captures nothing (S3226): one
   in a program, whichever units and parts of units ask for it, as the linker
@@ -6881,6 +6938,23 @@ task's step, a parallel loop and a closure C calls are barriers a trap goes
 back past to no place set outside them. WASI has no such place: there the
 closure runs and a panic in it is reported as not caught.
 
+A value a type of the library had lent by `inout` as the panic came is lost:
+the frame it was moved to is leaked, whatever the body had put in it. The type
+never reads what it was moved from (#3131):
+
+- An array whose elements were lent (`withMutablePointer`, `parallelModify`)
+  is empty.
+- A lease of an `ObjectPool` or an `AsyncPool`, and a `ThreadLocal`'s value,
+  trap when they are read. The pool lends the lease's object to no one after:
+  it makes another. An `AsyncPool` may count the lost one still, and so have
+  room for one fewer, unless the lease is given to its `discard`.
+- A `Mutex`, an `RwLock`, a `ConcurrentDictionary`'s shard and a
+  `MemoryCache`'s stay locked: a thread that comes for them waits for ever,
+  and the lock and what it guards are leaked as their owner goes.
+- What `withForeignArray` lent is C's still: a copy of the array the body kept
+  outside refers to C's memory, as the call's end did not come. The function
+  is `unsafe`, and its body is not to panic into a `catchingPanic` around it.
+
 ## 6.7 Concurrency runtime
 
 - **Cooperative thread pool** sized to the core count, with work stealing:
@@ -7192,9 +7266,9 @@ actor or the task that started them may start or run any.
   each at their own places, is Rust's `split_at_mut` and `rayon::join`: the
   two halves, uneven and decided as the program runs, changed in two tasks
   and split again, for a recursive build (a BVH's) that writes disjoint
-  ranges of the same arrays without copying them; with `SABLE_CHECK_SHARED`
-  set, two chunks of one array whose halves overlap across the tasks stop
-  the program (#641). `parallelForEach` is the loop of an async body, with so
+  ranges of the same arrays without copying them; one chunk given as both of
+  the two, at two places, whose halves would overlap across the tasks,
+  always stops the program (#641, #2976). `parallelForEach` is the loop of an async body, with so
   many children of a task group at once.
 - **The interpreter** has one thread: a spawned one runs to its end as it is
   spawned, and a wait that another thread would have to end is a trap.

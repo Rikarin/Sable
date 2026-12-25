@@ -649,11 +649,9 @@ struct Bindgen {
                 continue
             }
 
-            var spelled = Bindgen.strip(Bindgen.qualType(fieldNode))
-            if let (element, _) = Bindgen.arrayType(spelled) {
-                spelled = Bindgen.strip(element)
-            }
-
+            // The field may be an array of it, or a pointer to it or to a function that gives it.
+            let (declared, steps) = Bindgen.declaredType(Bindgen.strip(Bindgen.qualType(fieldNode)))
+            let spelled = Bindgen.strip(declared)
             let ownName = ClangJson.string(parts[p], "name") ?? ""
             let name = Bindgen.identifier(ownName.isEmpty ? "\(outer)_\(fieldName)" : ownName)
             let id = ClangJson.id(parts[p])
@@ -665,10 +663,9 @@ struct Bindgen {
             let outerId = ClangJson.id(record)
             if !ownName.isEmpty {
                 context.cSpelling[id] = (tag ?? "") + " " + ownName
-            } else if let outerSpelling = context.cSpelling[outerId] {
-                // An element of the field's type, through each of its array's dimensions.
-                let dimensions = Bindgen.dimensions(Bindgen.qualType(fieldNode))
-                context.cSpelling[id] = "__typeof__(((\(outerSpelling) *)0)->\(fieldName)\("[0]".repeated(dimensions)))"
+            } else if let outerSpelling = context.cSpelling[outerId], let through = steps {
+                // An element of the field's type, through each of its pointers and its arrays' dimensions.
+                context.cSpelling[id] = "__typeof__(((\(outerSpelling) *)0)->\(fieldName)\("[0]".repeated(through)))"
             }
 
             context.nested[outerId, default: []].append(parts[p])
@@ -699,11 +696,7 @@ struct Bindgen {
             if kind == "EnumDecl" {
                 unnamed = Bindgen.nameOf(part).isEmpty ? part : none
             } else if kind == "FieldDecl", let declared = unnamed {
-                var spelled = Bindgen.strip(Bindgen.qualType(part))
-                if let (element, _) = Bindgen.arrayType(spelled) {
-                    spelled = Bindgen.strip(element)
-                }
-
+                let spelled = Bindgen.strip(Bindgen.declaredType(Bindgen.strip(Bindgen.qualType(part))).0)
                 if spelled.hasPrefix("enum ") {
                     context.enumBySpelling[spelled] = declared
                 }
@@ -714,10 +707,26 @@ struct Bindgen {
     }
 
     /// The spelling of the integer an enum is fixed to ('enum Heat : long'),
-    /// through every typedef; none for one that is C's int.
+    /// through every typedef, or is of for a constant past an unsigned int's
+    /// ('1ull << 40', but on Windows), as clang types its constants; none for
+    /// one that is C's int.
     static fn fixedInteger(_ node: ClangNode) -> String? {
         let fixed = ClangJson.get(node, "fixedUnderlyingType")
-        return (ClangJson.string(fixed, "desugaredQualType") ?? ClangJson.string(fixed, "qualType")).map { Bindgen.strip($0) }
+        if let given = ClangJson.string(fixed, "desugaredQualType") ?? ClangJson.string(fixed, "qualType") {
+            return Bindgen.strip(given)
+        }
+
+        for constant in ClangJson.objects(node, "inner") {
+            if ClangJson.kind(constant) == "EnumConstantDecl" {
+                // A clang before C23's rule types those an int holds as ints, and only the others as the enum's.
+                let type = Bindgen.strip(Bindgen.qualType(constant))
+                if ["long", "unsigned long", "long long", "unsigned long long"].contains(type) {
+                    return type
+                }
+            }
+        }
+
+        return none
     }
 
     /// The Sable type of an enum's integer: the type it is fixed to
@@ -741,31 +750,6 @@ struct Bindgen {
         }
 
         return CLayout(size: 4, align: 4, scalars: "int")
-    }
-
-    /// How many '[n]' or '[]' a type's spelling has.
-    static fn dimensions(_ spelled: String) -> Int {
-        var count = 0
-        var at = 0
-        let n = spelled.utf8Count
-        while at < n {
-            if spelled.utf8[at] == 0x5B {
-                var end = at + 1
-                while end < n && spelled.utf8[end] >= 0x30 && spelled.utf8[end] <= 0x39 {
-                    end += 1
-                }
-
-                if end < n && spelled.utf8[end] == 0x5D {
-                    count += 1
-                    at = end + 1
-                    continue
-                }
-            }
-
-            at += 1
-        }
-
-        return count
     }
 
     /// A record's or enum's name: its own, or the typedef's that owns it.
@@ -970,11 +954,17 @@ struct Bindgen {
     /// whose attributes a function-like macro gives: a property's
     /// 'API_AVAILABLE(macos(10.14)) A *' is 'A *'. The macro's name is there
     /// with its arguments or without, and not in what the type comes to
-    /// ('desugaredQualType'), as a qualifier or an attribute would be.
+    /// ('desugaredQualType'), as a qualifier or an attribute would be. A
+    /// 'typeof(…)' is what it comes to.
     static fn spelling(_ type: ClangNode?) -> String {
         var spelled = ClangJson.string(type, "qualType") ?? ""
         guard let plain = ClangJson.string(type, "desugaredQualType") else {
             return spelled
+        }
+
+        // 'typeof(int[3])' hides what it is: an array, a pointer.
+        if spelled.contains("typeof(") || spelled.contains("typeof_unqual(") {
+            return plain
         }
 
         while let after = Bindgen.afterMacro(spelled) {

@@ -17,8 +17,12 @@ struct CheckCommand {
     static fn run(_ parsed: ParsedArguments) -> Int {
         if let path = parsed.value("path") {
             // A file or a directory takes no option of a package's but the
-            // target it is checked for.
-            if PackageCommand.gives(parsed, PackageCommand.requestOptions.filter { $0 != "target" }) {
+            // target it is checked for, and what is accepted of it.
+            if PackageCommand.gives(parsed, PackageCommand.requestOptions.filter { $0 != "target" && !AcceptedCode.names.contains($0) }) {
+                return ToolCommands.badUsage("check")
+            }
+
+            guard let request = PackageCommand.request(parsed) else {
                 return ToolCommands.badUsage("check")
             }
 
@@ -40,7 +44,7 @@ struct CheckCommand {
                 }
 
                 // Checked as a debug build is: 'DEBUG' is defined.
-                let tree = SourceFile(Path.fileName(path), .parse(Library.source(path), options), directory: BuildCommand.directoryOf(path))
+                let tree = SourceFile(BuildCommand.shown(path), .parse(Library.source(path), options), directory: BuildCommand.directoryOf(path))
                 let checked = Pipeline.checkAndLint(LintProgram(files: [tree], linted: [tree]), .`default`)
                 var (errors, warnings) = (checked.errors, checked.warnings)
                 if let lints = checked.lints {
@@ -48,11 +52,11 @@ struct CheckCommand {
                     warnings.append(contentsOf: lints.warnings)
                 }
 
-                return CheckCommand.report(errors, warnings)
+                return CheckCommand.report(CheckCommand.accepting([tree], request, errors), warnings)
             }
 
             if Directory.exists(path) {
-                let (found, warnings) = CheckCommand.checkDirectory(path, options)
+                let (found, warnings) = CheckCommand.checkDirectory(path, options, request)
                 return CheckCommand.report(found, warnings)
             }
 
@@ -68,6 +72,18 @@ struct CheckCommand {
         } catch {
             return PackageCommand.report(error)
         }
+    }
+
+    /// What a build with the request's options refuses of the files, before
+    /// the errors found of them (AcceptedCode).
+    static fn accepting(_ trees: SourceFile[], _ request: BuildRequest, _ errors: String[]) -> String[] {
+        var all = Pipeline.denied(trees, unsafely: request.denyUnsafe, request.runtime ?? .Full)
+        all.append(contentsOf: errors)
+        if errors.isEmpty && request.denyReflection {
+            all.append(contentsOf: Pipeline.reflectionDenied(trees))
+        }
+
+        return all
     }
 
     /// What a program's files are parsed with for checking: as a debug
@@ -101,7 +117,7 @@ struct CheckCommand {
     /// standard library module stands in for the library's of its name,
     /// in the library's workspace. A module's 'generators/' and a
     /// 'package.sb' are not checked. CheckCommand.CheckDirectory.
-    static fn checkDirectory(_ directory: String, _ options: ParseOptions = CheckCommand.options()) -> (errors: String[], warnings: String[]) {
+    static fn checkDirectory(_ directory: String, _ options: ParseOptions = CheckCommand.options(), _ request: BuildRequest = BuildRequest()) -> (errors: String[], warnings: String[]) {
         var paths: String[] = []
         do {
             for try entry in try Directory.glob(directory, "**/*.sb") {
@@ -150,6 +166,7 @@ struct CheckCommand {
             return (errors: ["error: no .sb files under '\(directory)'"], warnings: [])
         }
 
-        return Pipeline.diagnose(trees)
+        let (errors, warnings) = Pipeline.diagnose(trees)
+        return (errors: CheckCommand.accepting(trees, request, errors), warnings: warnings)
     }
 }

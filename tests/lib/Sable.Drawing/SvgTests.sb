@@ -1460,3 +1460,157 @@ fn aDocumentsOwnSizeIsHeldToTheLimits() {
     expect(size("width='1e39' height='10'", height: 5) == (100, 5))
     expect(size("width='1e39' height='10'", width: 200, height: 100) == (200, 100))
 }
+
+@test
+fn aPatternFarAwayIsDrawn() {
+    let tile = "<rect width='2' height='2' fill='lime'/></pattern><rect width='20' height='20' fill='url(#p)'/>"
+    for place in ["x='1e30'", "y='-1e30'", "x='1e19' y='1e38'", "patternTransform='translate(1e30 1e25)'", "patternTransform='scale(1e-18)'"] {
+        expect(render("<pattern id='p' patternUnits='userSpaceOnUse' \(place) width='4' height='4'>" + tile).width == 20)
+    }
+
+    expect(render("<pattern id='p' patternUnits='userSpaceOnUse' x='1e30' width='4' height='4' viewBox='1e30 0 4 4'>" + tile).width == 20)
+}
+
+@test
+fn aTinyDashArrayIsDrawnFaint() {
+    let path = "<path d='M0 5H1000M0 5H1000M0 5H1000' stroke='black' stroke-dasharray='0.0001'"
+    expect(near(render(path + " stroke-width='2'/>")[5, 5], Rgba8(r: 0, g: 0, b: 0, a: 128)))
+    expect(near(render(path + " stroke-width='2' stroke-linecap='round'/>")[5, 5], Rgba8(r: 0, g: 0, b: 0, a: 255)))
+}
+
+@test
+fn textOnAPathOfAnyLengthOrScaleIsDrawn() {
+    fn on(_ path: String, _ transform: String = "") -> Image<Rgba8> => render("<g transform='\(transform)'><text font-size='20'><textPath path='\(path)'>II</textPath></text></g>", "width='200' height='50'", options: withFont())
+    // The first and the last column of the letters.
+    fn columns(_ image: Image<Rgba8>) -> (Int, Int) {
+        let inked = (0..<image.width).filter { x in
+            (0..<image.height).contains { y in image[x, y].a > 127 }
+        }
+
+        return (inked.first ?? -1, inked.last ?? -1)
+    }
+
+    // The same letters at the same places, to the accuracy they are placed
+    // with, on a line that goes on.
+    let (left, right) = columns(on("M0 40H200"))
+    expect(left >= 0 && right > left)
+    for path in ["M0 40H1e30", "M0 40H3e38"] {
+        let (l, r) = columns(on(path))
+        expect((l - left).abs() <= 1 && (r - right).abs() <= 1, "\(l) to \(r), not \(left) to \(right)")
+    }
+
+    // The letters are far larger than the canvas, or far away.
+    for path in ["M0 40H200", "M0 40H1e30", "M0 40C1e30 0 -1e30 9 200 40", "M0 40C100 0 100 0 0 40"] {
+        for transform in ["scale(1e20)", "scale(3e38)", "scale(1e38 1)", "scale(1e-30)", ""] {
+            expect(on(path, transform).width == 200)
+        }
+    }
+}
+
+fn filteredBy(_ primitives: String, options: SvgRenderOptions = SvgRenderOptions(), side: Int = 20) -> Image<Rgba8> {
+    return render("<filter id='f' x='0' y='0' width='1' height='1'>\(primitives)</filter><rect width='\(side)' height='\(side)' fill='blue' filter='url(#f)'/>", "width='\(side)' height='\(side)'", options: options)
+}
+
+@test
+fn aFiltersResultsAreLetGoAfterTheirLastUse() {
+    // Of the images of 256 by 256, what the limit has room for is 8 at once.
+    var options = SvgRenderOptions()
+    options.imageLimits = ImageLimits(maximumWidth: 1000, maximumHeight: 1000, maximumBytes: 4 * 256 * 256 * 4)
+    // A chain of offsets, each of the one before, drawn at full scale: the
+    // edge moved by 3 is sharp.
+    let chain = String[](repeating: "<feFlood/>", count: 3000).joined() + "<feOffset in='SourceGraphic' dx='1'/><feOffset dx='1'/><feOffset dx='1'/>"
+    let chained = filteredBy(chain, options: options, side: 256)
+    expect(chained[2, 100] == clear && chained[3, 100] == blue && chained[255, 255] == blue)
+    // As many named results, all of them used by the last primitive.
+    var named = ""
+    var nodes = ""
+    for k in 0..<2000 {
+        named += "<feFlood flood-color='lime' result='r\(k)'/>"
+        nodes += "<feMergeNode in='r\(k)'/>"
+    }
+
+    let merged = filteredBy(named + "<feMerge>\(nodes)</feMerge>", options: options, side: 256)
+    expect(near(merged[100, 100], lime) && near(merged[200, 30], lime))
+}
+
+@test
+fn filtersMakeSoManyPixelsAndNoMore() {
+    var options = SvgRenderOptions()
+    // A layer, a flood, an offset and its input, of 400 pixels each.
+    let two = "<feFlood flood-color='lime'/><feOffset/>"
+    options.maxFilterPixels = 1600
+    expect(filteredBy(two, options: options)[5, 5] == lime)
+    options.maxFilterPixels = 1599
+    expect(filteredBy(two, options: options)[5, 5] == clear)
+    // What reads many pixels for one, and a list of filters, count for more.
+    options.maxFilterPixels = 10 * 400
+    expect(filteredBy("<feConvolveMatrix order='5' kernelMatrix='\(String[](repeating: "1 ", count: 25).joined())'/>", options: options)[5, 5] == clear)
+    let list = String[](repeating: "grayscale(0)", count: 20).joined(separator: " ")
+    expect(render("<rect width='20' height='20' fill='blue' filter='\(list)'/>", options: options)[5, 5] == clear)
+    // Octaves that add nothing are not made.
+    let few = filteredBy("<feTurbulence baseFrequency='0.1' numOctaves='24'/>")
+    expect(few[5, 5] != clear && filteredBy("<feTurbulence baseFrequency='0.1' numOctaves='1e9'/>") == few)
+}
+
+/// Symbols that each draw the one before, within 240 groups.
+fn deepSymbols(_ count: Int, _ open: String = "<g>", _ close: String = "</g>") -> String {
+    var body = "<symbol id='s0'><rect width='20' height='20' fill='lime'/></symbol>"
+    for k in 1...count {
+        body += "<symbol id='s\(k)'>" + String[](repeating: open, count: 240).joined() + "<use href='#s\(k - 1)'/>" + String[](repeating: close, count: 240).joined() + "</symbol>"
+    }
+
+    return body
+}
+
+@test(arguments: ["<g>", "<g opacity='0.99'>", "<svg>", "<switch>", "<g clip-path='url(#c)'>"])
+async fn groupsNestedThroughUseDoNotOverflowTheStack(_ open: String) {
+    let close = open.hasPrefix("<g") ? "</g>" : (open == "<svg>" ? "</svg>" : "</switch>")
+    let deep = deepSymbols(16, open, close) + "<clipPath id='c'><rect width='20' height='20'/></clipPath>"
+    // Drawn, and measured (for the clip's box and the gradient's), and
+    // searched for cycles.
+    for used in ["<use href='#s16'/>", "<g clip-path='url(#c)'><use href='#s16'/></g>", "<pattern id='p' width='1' height='1'><use href='#s16'/></pattern><rect width='20' height='20' fill='url(#p)'/>", "<mask id='m'><use href='#s16'/></mask><rect width='20' height='20' mask='url(#m)'/>"] {
+        let document = svg(deep + used)
+        expect(document.rasterize()[5, 5] == clear)
+        let pixel = await Task.detached { document.rasterize()[5, 5] }.value
+        expect(pixel == clear)
+    }
+
+    // What is not so deep is drawn.
+    if open == "<g>" {
+        expect(render(deepSymbols(2) + "<use href='#s2'/>")[5, 5] == lime)
+    }
+}
+
+@test
+fn boxesOfElementsUsedManyTimesOverEnd() {
+    // Each symbol uses the one before ten times: 10^12 rectangles to find
+    // the box of.
+    var body = "<g id='s0'><rect width='1' height='1'/></g>"
+    for k in 1...12 {
+        body += "<g id='s\(k)'>" + String[](repeating: "<use href='#s\(k - 1)'/>", count: 10).joined() + "</g>"
+    }
+
+    var options = SvgRenderOptions()
+    options.maxElementsDrawn = 2000
+    expect(render("<clipPath id='c'><rect width='20' height='20'/></clipPath><defs>\(body)</defs><use href='#s12' clip-path='url(#c)'/>", options: options).width == 20)
+}
+
+@test
+fn aPatternOfAnyNumberOfTilesIsDrawn() {
+    let pattern = "<pattern id='p' width='4' height='4' patternUnits='userSpaceOnUse'><rect width='2' height='4' fill='lime'/></pattern>"
+    for side in [256, 260, 300] {
+        let image = render("\(pattern)<rect width='\(side)' height='\(side)' fill='url(#p)'/>", "width='300' height='300'")
+        expect(image[5, 5] == lime && image[side - 3, side - 3] == lime && image[side - 1, side - 1] == clear, "\(side)")
+    }
+
+    // A stroke's, and a shape far larger than the canvas.
+    let stroked = render("\(pattern)<path d='M0 10H1e6' stroke-width='10' stroke='url(#p)'/>")
+    expect(stroked[5, 10] == lime && stroked[7, 10] == clear)
+    // A sink of vectors is given the tiles, or past 4096 of them one image.
+    var few = Recorder()
+    svg("\(pattern)<rect width='256' height='256' fill='url(#p)'/>").render(into: &few)
+    var many = Recorder()
+    svg("\(pattern)<rect width='260' height='260' fill='url(#p)'/>").render(into: &many)
+    expect(few.calls.count > 4096 && !many.calls.isEmpty && many.calls.count < 100, "\(few.calls.count) and \(many.calls.count) calls")
+    expect(many.calls.contains { $0.contains("fill") }, "\(many.calls)")
+}

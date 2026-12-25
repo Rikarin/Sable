@@ -52,7 +52,9 @@ public struct TlsClientOptions: Sendable {
     public var time: UtcDateTime? = none
 
     /// Where sessions of each host are kept, to resume a connection with
-    /// the next time; none for a client that resumes none.
+    /// the next time; none for a client that resumes none. A session is
+    /// resumed only where `trust` takes the server's certificates it was
+    /// made with, checked again each time.
     public var sessionCache: TlsSessionCache? = none
 
     /// The certificates sent a server that asks for one, the client's own
@@ -77,5 +79,42 @@ public struct TlsClientOptions: Sendable {
 
     public init(trust: TlsServerTrust = TlsServerTrust.system()) {
         self.trust = trust
+    }
+
+    /// Whether the certificates a server of the host sent, or did when a
+    /// session was made, are trusted: throws why not.
+    fn checkTrust(_ certificates: Certificate[], host: String, at time: UtcDateTime) throws(TlsError) {
+        guard let leaf = certificates.first else {
+            throw .Failed(.badCertificate, reason: "a session with no certificate of its server's")
+        }
+
+        match trust {
+            case .Pinned(let pinned) => {
+                if !pinned.contains(leaf) {
+                    throw .UntrustedCertificate(.UnknownIssuer(issuer: "\(leaf.issuer)"))
+                }
+            }
+            case .Verified(let verifier) => {
+                do {
+                    _ = try verifier.verify(leaf, intermediates: certificates[1..<certificates.count], host: host, at: time)
+                } catch {
+                    throw .UntrustedCertificate(error)
+                }
+            }
+            case .Validated(let verifier, let check) => {
+                var found: CertificateError? = none
+                do {
+                    _ = try verifier.verify(leaf, intermediates: certificates[1..<certificates.count], host: host, at: time)
+                } catch {
+                    found = error
+                }
+
+                do {
+                    try check(TlsCertificateCheck(host: host, certificates: certificates, error: found))
+                } catch {
+                    throw .UntrustedCertificate(error)
+                }
+            }
+        }
     }
 }

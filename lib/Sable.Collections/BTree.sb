@@ -16,6 +16,11 @@ module Sable.Collections
 // holds, so that a key's rank, and the key of a rank, are found in one walk
 // down: what the collections' positions are.
 //
+// Keys are compared only on one way down, before the tree is changed, and
+// the places found there are all that a change goes by: a `<` that
+// contradicts itself, or keys whose order changes in the tree, may lose a
+// key or put it out of order, but never have the tree read a hole (#3130).
+//
 // Insertion splits a full node on the way down (Cormen et al., 18.2), and
 // removal makes sure on the way down that each node it goes into has a key
 // to spare (18.3), borrowing one from a sibling or merging with it, so that
@@ -125,6 +130,7 @@ struct BTree<Key: Comparable, Value> {
 
     /// Key i of the node and its value, taken out.
     mutating fn takeKey(_ n: Int, _ i: Int) -> (Key, Value) {
+        precondition(index: i, inBounds: keyCount(n))
         let at = place(n, i)
         let end = place(n, keyCount(n))
         let key = keys.take(at: at)
@@ -295,32 +301,44 @@ struct BTree<Key: Comparable, Value> {
             return none
         }
 
-        if isFull(root) {
+        // Each full node of the way is split as it is come to, so the place
+        // in it found before is in its left half or its right: a child or a
+        // leaf's place past the middle key is in the right.
+        let t = bTreeDegree
+        n = root
+        var at = path >> depth & 15
+        if isFull(n) {
             let above = makeNode()
-            children[above * bTreeMostChildren] = I32(root)
-            sizes[above] = sizes[root]
+            children[above * bTreeMostChildren] = I32(n)
+            sizes[above] = sizes[n] + 1
             root = above
             split(above, 0)
+            if at >= t {
+                n = child(above, 1)
+                at -= t
+            }
         }
 
-        n = root
         while true {
             sizes[n] = sizes[n] + 1
-            let (at, _) = locate(key, n)
-            var i = at
             if isLeaf(n) {
-                insertKey(n, i, key, value)
+                insertKey(n, at, key, value)
                 return none
             }
 
-            if isFull(child(n, i)) {
-                split(n, i)
-                if keys[place(n, i)] < key {
-                    i = i + 1
+            depth -= 4
+            var next = path >> depth & 15
+            var into = child(n, at)
+            if isFull(into) {
+                split(n, at)
+                if next >= t {
+                    into = child(n, at + 1)
+                    next -= t
                 }
             }
 
-            n = child(n, i)
+            n = into
+            at = next
         }
     }
 
@@ -364,11 +382,42 @@ struct BTree<Key: Comparable, Value> {
     /// Takes the key out: its value, or none when it is not there.
     @discardable
     mutating fn remove(_ key: Key) -> Value? {
-        if !contains(key) {
-            return none
+        // The way down to the key, kept as in `insert`.
+        var n = root
+        var path = 0
+        var depth = 0
+        while true {
+            if n < 0 {
+                return none
+            }
+
+            let (i, found) = locate(key, n)
+            path = path << 4 | i
+            if found {
+                break
+            }
+
+            if isLeaf(n) {
+                return none
+            }
+
+            n = child(n, i)
+            depth += 4
         }
 
-        let removed = removeIn(root, key)
+        // Down again by the places alone, each node made to have a key to
+        // spare: what a node was given before its own moves the place along.
+        n = root
+        var at = path >> depth & 15
+        while depth > 0 {
+            sizes[n] = sizes[n] - 1
+            let (into, along) = spare(n, at)
+            depth -= 4
+            n = into
+            at = (path >> depth & 15) + along
+        }
+
+        let removed = removeAt(n, at)
         shrink()
         return removed
     }
@@ -395,16 +444,16 @@ struct BTree<Key: Comparable, Value> {
         }
     }
 
-    // The key, which is in the subtree of n, taken out of it; n has a key
-    // to spare, or is the root.
-    mutating fn removeIn(_ n: Int, _ key: Key) -> Value {
-        sizes[n] = sizes[n] - 1
-        let (i, found) = locate(key, n)
-        if isLeaf(n) {
-            return takeKey(n, i).1
-        }
+    // Key i of n taken out: its value. n has a key to spare, or is the root.
+    mutating fn removeAt(_ node: Int, _ place: Int) -> Value {
+        var n = node
+        var i = place
+        while true {
+            sizes[n] = sizes[n] - 1
+            if isLeaf(n) {
+                return takeKey(n, i).1
+            }
 
-        if found {
             let left = child(n, i)
             let right = child(n, i + 1)
             if keyCount(left) >= bTreeDegree {
@@ -417,12 +466,11 @@ struct BTree<Key: Comparable, Value> {
             }
 
             // Both at their least: merged about the key, which goes down.
+            let below = keyCount(left)
             merge(n, i)
-            return removeIn(left, key)
+            n = left
+            i = below
         }
-
-        let into = spare(n, i)
-        return removeIn(into, key)
     }
 
     // Key i of n and its value, with another put in their place.
@@ -442,18 +490,18 @@ struct BTree<Key: Comparable, Value> {
             return takeKey(n, greatest ? keyCount(n) - 1 : 0)
         }
 
-        let into = spare(n, greatest ? keyCount(n) : 0)
+        let (into, _) = spare(n, greatest ? keyCount(n) : 0)
         return removeEnd(into, greatest)
     }
 
     /// Child i of n made to hold a key to spare before removal goes into
     /// it: by a key from a sibling that has one, or merged with a sibling.
-    /// The child to go into.
-    mutating fn spare(_ n: Int, _ i: Int) -> Int {
+    /// The child to go into, and how far along what was in child i is there.
+    mutating fn spare(_ n: Int, _ i: Int) -> (Int, Int) {
         let into = child(n, i)
         let count = keyCount(into)
         if count >= bTreeDegree {
-            return into
+            return (into, 0)
         }
 
         if i > 0 && keyCount(child(n, i - 1)) >= bTreeDegree {
@@ -471,7 +519,7 @@ struct BTree<Key: Comparable, Value> {
 
             sizes[into] = sizes[into] + moved
             sizes[left] = sizes[left] - moved
-            return into
+            return (into, 1)
         }
 
         if i < keyCount(n) && keyCount(child(n, i + 1)) >= bTreeDegree {
@@ -488,16 +536,18 @@ struct BTree<Key: Comparable, Value> {
 
             sizes[into] = sizes[into] + moved
             sizes[right] = sizes[right] - moved
-            return into
+            return (into, 0)
         }
 
         if i < keyCount(n) {
             merge(n, i)
-            return into
+            return (into, 0)
         }
 
+        let left = child(n, i - 1)
+        let along = keyCount(left) + 1
         merge(n, i - 1)
-        return child(n, i - 1)
+        return (left, along)
     }
 
     /// Children i and i + 1 of n made one, about key i of n.

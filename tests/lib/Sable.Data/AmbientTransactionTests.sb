@@ -8,8 +8,10 @@ module AmbientTransactionTests
 //     tools/stdlib-coverage.sh Sable.Data
 
 import DataSupport
+import Sable.Concurrency
 import Sable.Data
 import Sable.Testing
+import Sable.Time
 import Sable.Transactions
 
 struct Failure: Error {
@@ -262,4 +264,125 @@ fn aSecondPhaseThatFailsBreaksTheConnection() async throws {
     orders.breakConnections()
     _ = await expectThrows(TransactionError.self) { try await transaction.commit() }
     expect(first.isBroken && !second.isBroken)
+}
+
+// A rollback from another task waits its turn: the statement running is
+// asked to stop, and has ended, before the driver hears ROLLBACK.
+@test
+fn aTimeoutStopsTheStatementRunningBeforeItRollsBack() async throws {
+    let driver = TestDriver()
+    let clock = TestClock()
+    let connection = try await connect(driver)
+    driver.hold("SLOW")
+    let late = Task.spawn {
+        await driver.reached("SLOW")
+        await clock.advance(by: .seconds(31))
+    }
+
+    let error = await expectThrows(TransactionError.self) {
+        try await Transaction.scope(timeout: .seconds(30), clock: clock) {
+            _ = try await connection.execute("SLOW")
+        }
+    }
+
+    await late.value
+    expect(error?.description() == "the transaction was rolled back: timed out after 30s")
+    expect(steps(driver) == ["begin read committed", "SLOW", "cancel", "rollback"])
+    expect(!connection.isEnlisted && !connection.inTransaction && connection.isOpen)
+    _ = try await connection.execute("NEXT")
+    expect(driver.log.last == "NEXT")
+}
+
+@test
+fn aRollbackFromAnotherTaskClosesTheRowsBeingRead() async throws {
+    let driver = TestDriver()
+    driver.on("SELECT n", columns: ["n"], rows: [[.Int(1)], [.Int(2)]])
+    let connection = try await connect(driver)
+    let error = await expectThrows(TransactionError.self) {
+        try await Transaction.scope {
+            let transaction = require(Transaction.current)
+            let rows = try await connection.query("SELECT n")
+            _ = try await rows.next()
+            await Task.detached { await transaction.rollback() }.value
+            expect(!connection.isReading && !connection.inTransaction && connection.isOpen)
+            let ended = await expectThrows(DataError.self) { _ = try await rows.next() }
+            expect(ended?.kind == .Closed)
+            _ = try await connection.execute("LATE")
+        }
+    }
+
+    expect(error?.description() == "the transaction was rolled back")
+    expect(steps(driver) == ["begin read committed", "SELECT n", "rollback"])
+}
+
+@test
+fn twoTasksInOneScopeHaveAConnectionEach() async throws {
+    let driver = TestDriver()
+    let source = DataSource(driver: driver, connectionString: ConnectionString())
+    driver.hold("SLOW")
+    try await Transaction.scope {
+        _ = try await source.execute("FIRST")
+        async let slow = source.execute("SLOW")
+        await driver.reached("SLOW")
+        expect(driver.connectCount == 1)
+        _ = try await source.execute("B")
+        expect(driver.connectCount == 2)
+        driver.release("SLOW")
+        _ = try await slow
+        // Both have come back, and are lent again.
+        _ = try await source.execute("C")
+        expect(driver.connectCount == 2)
+    }
+
+    expect(steps(driver).filter { $0 == "commit prepared id" }.count == 2)
+    expect(driver.openCount == 0 && source.count == 0)
+}
+
+// A closure's connection is its own, whether or not one was enlisted before.
+@test(arguments: [false, true])
+fn aSourceUsedWithinItsOwnClosureLendsAnother(_ first: Bool) async throws {
+    let driver = TestDriver()
+    driver.on("SELECT id", columns: ["id"], rows: [[.Int(1)], [.Int(2)]])
+    let source = DataSource(driver: driver, connectionString: ConnectionString())
+    try await Transaction.scope {
+        if first {
+            _ = try await source.execute("FIRST")
+        }
+
+        try await source.withConnection { connection in
+            let rows = try await connection.query("SELECT id")
+            while try await rows.next() != none {
+                _ = try await source.execute("UPDATE")
+            }
+        }
+    }
+
+    expect(driver.connectCount == 2 && driver.openCount == 0)
+    expect(steps(driver).filter { $0 == "UPDATE" }.count == 2)
+    expect(steps(driver).filter { $0 == "commit prepared id" }.count == 2)
+}
+
+// What a rollback from another task ends while it is lent comes back to
+// nobody, and what runs after in the scope is refused.
+@test
+fn aConnectionWhoseTransactionEndedWhileLentIsNotKept() async throws {
+    let driver = TestDriver()
+    let source = DataSource(driver: driver, connectionString: ConnectionString())
+    let error = await expectThrows(TransactionError.self) {
+        try await Transaction.scope {
+            let transaction = require(Transaction.current)
+            _ = try await source.execute("FIRST")
+            try await source.withConnection { connection in
+                _ = try await connection.execute("SECOND")
+                await Task.detached { await transaction.rollback() }.value
+            }
+
+            _ = try await source.execute("LATE")
+        }
+    }
+
+    expect(error?.description() == "the transaction was rolled back")
+    expect(steps(driver) == ["begin read committed", "FIRST", "SECOND", "rollback"])
+    _ = try await source.execute("AFTER")
+    expect(driver.log.last == "AFTER" && source.count == 1 && driver.openCount == 1)
 }

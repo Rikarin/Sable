@@ -37,8 +37,32 @@ final class DocEntry {
     weak var parent: DocEntry? = none
     var members: DocEntry[] = []
 
-    /// For a type: the types it inherits from or conforms to, as written.
-    var supertypes: String[] = []
+    /// For a type: the types it inherits from or conforms to, as written,
+    /// and when it does, where it does not always.
+    var supertypes: (name: String, condition: String?)[] = []
+
+    /// For a type: each conformance that holds only for some of its
+    /// instances, as the extension that would declare it, 'extension Box:
+    /// Equatable where T: Equatable'. The type's own signature has the rest.
+    var conditionalConformances: String[] {
+        get {
+            var all: String[] = []
+            for (supertype, condition) in supertypes {
+                if let asked = condition {
+                    all.append("extension \(SyntaxFacts.written(name)): \(supertype) where \(asked)")
+                }
+            }
+
+            return all
+        }
+    }
+
+    /// Of a protocol's member: whether a conforming type has to have it, as
+    /// what the protocol's own body declares, rather than being given it by
+    /// an extension; and for one it has to have, what gives it one all the
+    /// same, none where nothing does.
+    var isRequirement: Bool = false
+    var given: DocDefault? = none
 
     /// Names in the signature that are type parameters here, which link
     /// nowhere.
@@ -93,6 +117,13 @@ final class DocEntry {
     }
 }
 
+/// What a requirement is met by where a type does not meet it itself.
+struct DocDefault {
+    /// What the extension that has it asks, 'where Element: Equatable'; ""
+    /// where every type is given it.
+    let condition: String
+}
+
 /// A module's documentation: its own comment, types, functions, values,
 /// and what it adds to other modules' types.
 final class DocModule {
@@ -128,6 +159,10 @@ final class DocSet {
     /// and comments.
     var typesByName: Dictionary<String, DocEntry[]> = [:]
 
+    /// The file of each module's page, by its name, and of each type's, by
+    /// its id, which has a '/' that no module's name has.
+    var pages: Dictionary<String, String> = [:]
+
     init(_ compilation: Compilation) {
         self.compilation = compilation
     }
@@ -142,6 +177,39 @@ final class DocSet {
 
             all.sort(by: { a, b in DocText.ordinalLess(a.id, b.id) })
             return all
+        }
+    }
+
+    /// Names each page's file: its module's name or its type's id with '.'
+    /// for '/', and a number after it where another page has the name
+    /// ('Shapes.Circle-2.html'). No two differ in case only, nor in how
+    /// their accents are written, as a file system may take such names for
+    /// one, and none is one Windows keeps for a device; so the names are the
+    /// same on every system.
+    fn namePages() {
+        var taken = Set(["index.html"])
+        fn name(_ id: String) {
+            var base = id.replacing("/", with: ".")
+            if Manifest.isWindowsDevice(base.split(separator: '.')[0]) {
+                base = "_" + base
+            }
+
+            var page = base + ".html"
+            var n = 2
+            while !taken.insert(DocText.fileKey(page)) {
+                page = "\(base)-\(n).html"
+                n += 1
+            }
+
+            pages[id] = page
+        }
+
+        for documented in modules {
+            name(documented.name)
+        }
+
+        for entry in sortedEntries where entry.isType {
+            name(entry.id)
         }
     }
 
@@ -188,6 +256,7 @@ final class DocSet {
             builder.extensions(moduleName, set)
         }
 
+        set.namePages()
         return set
     }
 }
@@ -325,26 +394,26 @@ final class DocBuilder {
         }
 
         entry.typeParameters.insert("Self")
-        entry.supertypes.append(contentsOf: DocBuilder.supertypes(type))
+        entry.supertypes.append(contentsOf: SignatureText.supertypes(type))
         if set.typesByName[type.name] == none {
             set.typesByName[type.name] = []
         }
 
         set.typesByName[type.name, default: []].append(entry)
         for associated in type.associatedTypes {
-            var constraints = ""
-            if !associated.constraints.isEmpty {
-                constraints = ": " + associated.constraints.map({ $0.toDisplayString() }).joined(separator: " & ")
-            }
-
-            let child = DocEntry(id: DocBuilder.id(entry.id, associated.name, set), kind: "associatedtype", name: associated.name, moduleName: moduleName, signature: "associatedtype \(associated.name)\(constraints)", doc: DocBuilder.docComment(associated), parent: entry, symbol: associated)
+            let child = DocEntry(id: DocBuilder.id(entry.id, associated.name, set), kind: "associatedtype", name: associated.name, moduleName: moduleName, signature: "associatedtype \(SignatureText.typeParameter(associated))", doc: DocBuilder.docComment(associated), parent: entry, symbol: associated)
+            child.isRequirement = true
+            child.given = associated.defaultType == none ? none : DocDefault(condition: "")
             entry.members.append(DocBuilder.add(set, child))
             entry.typeParameters.insert(associated.name)
         }
 
         let isProtocol = type.typeKind == .Protocol
         for member in type.members {
-            if member.isSynthesized || (!isProtocol && !DocBuilder.isPublic(member)) {
+            // A protocol's requirements are as public as it is; what its
+            // extensions add is what they say it is.
+            let isRequirement = isProtocol && member.containingSymbol is NamedTypeSymbol
+            if member.isSynthesized || (!isRequirement && !DocBuilder.isPublic(member)) {
                 continue
             }
 
@@ -357,6 +426,8 @@ final class DocBuilder {
             if let nested = member as? NamedTypeSymbol {
                 entry.members.append(self.type(nested, moduleName, entry, set))
             } else if let child = self.member(member, moduleName, entry, DocBuilder.id(entry.id, member.name, set)) {
+                child.isRequirement = isRequirement
+                child.given = isRequirement ? DocBuilder.given(member, type) : none
                 entry.members.append(DocBuilder.add(set, child))
             }
         }
@@ -377,10 +448,10 @@ final class DocBuilder {
         var signature = ""
         if let field = member as? FieldSymbol {
             kind = field.isMutable ? "var" : "let"
-            signature = DocBuilder.fieldSignature(field, DocBuilder.inProtocol(parent))
+            signature = DocBuilder.fieldSignature(field, DocBuilder.isRequirement(field))
         } else if let aliased = member as? AliasSymbol {
             kind = "alias"
-            signature = "alias \(SyntaxFacts.written(aliased.name))\(DocBuilder.typeParameterList(aliased.typeParameters)) = \(aliased.aliasedType.toDisplayString())"
+            signature = "alias \(SyntaxFacts.written(aliased.name))\(SignatureText.typeParameters(aliased.typeParameters)) = \(aliased.aliasedType.toDisplayString())"
         } else if let unionCase = member as? UnionCaseSymbol {
             kind = "case"
             signature = unionCase.hasPayload ? "case \(SyntaxFacts.written(unionCase.name))(\(unionCase.payload.map({ DocBuilder.parameter($0) }).joined(separator: ", ")))" : "case \(SyntaxFacts.written(unionCase.name))"
@@ -402,7 +473,7 @@ final class DocBuilder {
             default           => "fn"
         }
 
-        let entry = DocEntry(id: id, kind: kind, name: function.name, moduleName: moduleName, signature: functionSignature(function, DocBuilder.inProtocol(parent)), doc: DocBuilder.docComment(function), parent: parent, symbol: function)
+        let entry = DocEntry(id: id, kind: kind, name: function.name, moduleName: moduleName, signature: functionSignature(function, DocBuilder.isRequirement(function)), doc: DocBuilder.docComment(function), parent: parent, symbol: function)
         for parameter in function.typeParameters {
             entry.typeParameters.insert(parameter.name)
         }
@@ -431,87 +502,88 @@ final class DocBuilder {
     }
 
     static fn typeSignature(_ type: NamedTypeSymbol) -> String {
-        var text = "public "
-        if type.isOpen {
-            text += "open "
-        }
-
-        if type.isAbstract {
-            text += "abstract "
-        }
-
+        var text = SignatureText.attributes(type) + "public " + SignatureText.modifiers(type)
         text += type.typeKind == .Builtin ? "struct" : DocBuilder.kindOf(type)
         text += " " + SyntaxFacts.written(type.name)
         if type.isVariableSize {
             text += ".."
         }
 
-        text += DocBuilder.typeParameterList(type.typeParameters)
-        let supertypes = DocBuilder.supertypes(type)
+        text += SignatureText.typeParameters(type.typeParameters)
+        let supertypes = SignatureText.supertypes(type).filter({ $0.condition == none }).map({ $0.name })
         if !supertypes.isEmpty {
             text += ": " + supertypes.joined(separator: ", ")
         }
 
-        return text
+        return text + SignatureText.whereClause(type)
     }
 
-    static fn supertypes(_ type: NamedTypeSymbol) -> String[] {
-        var names: String[] = []
-        for base in type.baseTypes {
-            let name = base.toDisplayString()
-            if !names.contains(name) {
-                names.append(name)
-            }
-        }
-
-        for derived in type.derivedConformances {
-            let name = derived.toDisplayString()
-            if !names.contains(name) {
-                names.append(name)
-            }
-        }
-
-        return names
+    /// Whether a member is one a protocol's own body declares, which is as
+    /// visible as the protocol is, and says nothing about it.
+    static fn isRequirement(_ member: Symbol) -> Bool {
+        return (member.containingSymbol as? NamedTypeSymbol)?.typeKind == .Protocol
     }
 
-    static fn typeParameterList(_ parameters: TypeParameterSymbol[:]) -> String {
-        if parameters.isEmpty {
-            return ""
+    /// What gives a protocol's requirement to a type that does not have it:
+    /// its own body, or a member alike in an extension of the protocol. Of
+    /// several, one that every type is given.
+    static fn given(_ requirement: Symbol, _ proto: NamedTypeSymbol) -> DocDefault? {
+        if let function = requirement as? FunctionSymbol, !function.isAbstract {
+            return DocDefault(condition: "")
         }
 
-        var parts: String[] = []
-        for parameter in parameters {
-            let constraints = parameter.constraints
-            if constraints.isEmpty {
-                parts.append(parameter.name)
-            } else {
-                parts.append("\(parameter.name): \(constraints.map({ $0.toDisplayString() }).joined(separator: " & "))")
+        if let field = requirement as? FieldSymbol, !field.isAbstract {
+            return DocDefault(condition: "")
+        }
+
+        var found: DocDefault? = none
+        for member in proto.members(named: requirement.name) {
+            guard let ext = member.containingSymbol as? ExtensionSymbol, DocBuilder.meets(member, requirement) else {
+                continue
             }
+
+            let condition = SignatureText.requirements(ext).joined(separator: ", ")
+            if condition.isEmpty {
+                return DocDefault(condition: "")
+            }
+
+            found = found ?? DocDefault(condition: condition)
         }
 
-        return "<" + parts.joined(separator: ", ") + ">"
+        return found
     }
 
-    /// A protocol's requirements are as visible as it is, and say nothing
-    /// about it.
-    static fn inProtocol(_ parent: DocEntry?) -> Bool {
-        guard let entry = parent, let type = entry.symbol as? NamedTypeSymbol else {
+    /// Whether a member of a protocol's extension is what one of its
+    /// requirements asks for: called alike, with the same types.
+    static fn meets(_ member: Symbol, _ requirement: Symbol) -> Bool {
+        if let field = member as? FieldSymbol, let asked = requirement as? FieldSymbol {
+            return field.isStatic == asked.isStatic && field.type.equals(asked.type)
+        }
+
+        guard let function = member as? FunctionSymbol, let asked = requirement as? FunctionSymbol,
+            function.functionKind == asked.functionKind && function.isStatic == asked.isStatic && function.fixity == asked.fixity,
+            let pairs = function.paired(with: asked) else {
             return false
         }
 
-        return type.typeKind == .Protocol
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for (mine, theirs) in pairs {
+            map[mine] = theirs
+        }
+
+        let substitution = TypeSubstitution(map)
+        for i in 0..<asked.parameters.count {
+            let (given, wanted) = (function.parameters[i], asked.parameters[i])
+            if given.passedLabel != wanted.passedLabel || !(wanted.type is OpaqueTypeSymbol) && !substitution.apply(given.type).equals(wanted.type) {
+                return false
+            }
+        }
+
+        return substitution.apply(function.returnType).equals(asked.returnType) || asked.returnType is OpaqueTypeSymbol
     }
 
     fn functionSignature(_ function: FunctionSymbol, _ requirement: Bool) -> String {
-        var text = requirement ? "" : "public "
-        if function.isStatic && function.functionKind != .Operator {
-            text += "static "
-        }
-
-        if function.isMutating {
-            text += "mutating "
-        }
-
+        var text = (requirement ? "" : "public ") + SignatureText.modifiers(function)
         if function.functionKind == .Initializer {
             text += "init"
         } else if function.functionKind == .Subscript {
@@ -529,23 +601,14 @@ final class DocBuilder {
             text += "fn \(function.containingSymbol is NamedTypeSymbol || function.containingSymbol is ExtensionSymbol ? function.name : SyntaxFacts.written(function.name))"
         }
 
-        text += DocBuilder.typeParameterList(function.typeParameters)
+        text += SignatureText.typeParameters(function.typeParameters)
         text += "(" + function.parameters.map({ DocBuilder.parameter($0) }).joined(separator: ", ") + ")"
-        if function.isAsync {
-            text += " async"
-        }
-
-        if function.isRethrows {
-            text += " rethrows"
-        } else if let thrown = function.thrownType {
-            text += thrown.equals(compilation.core.anyError) ? " throws" : " throws(\(thrown.toDisplayString()))"
-        }
-
+        text += SignatureText.effects(function)
         if function.functionKind != .Initializer && !function.returnType.equals(compilation.core.void) {
             text += " -> " + function.returnType.toDisplayString()
         }
 
-        return text
+        return text + SignatureText.whereClause(function) + SignatureText.accessors(function)
     }
 
     static fn parameter(_ parameter: ParameterSymbol) -> String {
@@ -555,23 +618,7 @@ final class DocBuilder {
         }
 
         text += SyntaxFacts.written(parameter.name) + ": "
-        let modifier = match parameter.modifier {
-            case .None      => ""
-            case .InOut     => "inout"
-            case .Out       => "out"
-            case .Consuming => "consuming"
-            case .In        => "in"
-        }
-
-        if !modifier.isEmpty {
-            text += modifier + " "
-        }
-
-        text += parameter.type.toDisplayString()
-        if parameter.isVariadic {
-            text += "..."
-        }
-
+        text += SignatureText.type(of: parameter)
         let declarations = parameter.declarations
         if parameter.hasDefaultValue && declarations.count == 1, let written = ParameterSyntax.cast(declarations[0]), let value = written.defaultValue {
             text += " = " + value.value.node.text.trimmed()
@@ -581,18 +628,8 @@ final class DocBuilder {
     }
 
     static fn fieldSignature(_ field: FieldSymbol, _ requirement: Bool) -> String {
-        var text = requirement ? "" : "public "
-        if field.isStatic {
-            text += "static "
-        }
-
-        text += field.isMutable || field.isComputed ? "var " : "let "
-        text += SyntaxFacts.written(field.name) + ": " + field.type.toDisplayString()
-        if field.isComputed {
-            text += field.hasSetter ? " { get set }" : " { get }"
-        }
-
-        return text
+        let text = (requirement ? "" : "public ") + SignatureText.modifiers(field)
+        return text + SyntaxFacts.written(field.name) + ": " + SignatureText.type(of: field) + SignatureText.whereClause(field) + SignatureText.accessors(field)
     }
 
     // ---- Comments ------------------------------------------------------------
@@ -679,6 +716,18 @@ final class DocBuilder {
 
 /// Text as .NET has it: its UTF-16 units, their ordinal order, hex.
 struct DocText {
+    /// What two names of files have in common where a file system takes them
+    /// for one: Windows and macOS ignore case, and macOS how an accent is
+    /// written.
+    static fn fileKey(_ name: String) -> String {
+        let key = TextBuilder()
+        for c in name.normalized(.NFD) {
+            key.append(c.caseFolded)
+        }
+
+        return key.build()
+    }
+
     /// The UTF-16 units of the text.
     static fn utf16(_ text: String) -> U16[] {
         var units: U16[] = []

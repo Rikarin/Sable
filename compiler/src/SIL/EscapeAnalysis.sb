@@ -58,6 +58,11 @@ import Sable.IO
 /// context it is given no longer than the call, and calling a closure hands
 /// its context only to that code; so the closure is followed as the context
 /// is.
+///
+/// The box of a variable that only such closures share (ClassType.isFrameBox)
+/// needs no such proof: the lowering has it that none of them outlives the
+/// variable, so a context may have it whatever is done with the closure.
+/// An object stored in such a box needs one, as its code may take it out.
 public final class PromoteToStack: SilPass {
     var cached: (silModule: SilModule, summaries: Dictionary<String, Bool[]>)[] = []
     var addressedCache: (silModule: SilModule, addressed: SilType[])[] = []
@@ -426,6 +431,44 @@ public final class PromoteToStack: SilPass {
                 }
             }
         }
+    }
+
+    /// The boxes in the frame of variables closures share (ClassType.isFrameBox)
+    /// that nothing copies any more, now that the closures' contexts hold them
+    /// without owning them (BorrowCaptures): not counted either.
+    static fn uncountBoxes(_ function: SilFunction) {
+        let uses = Uses(function)
+        var promoted: (made: SilInstruction, holders: Set<SilValue>)[] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                guard let box = instruction as? AllocRefInst, box.onStack, box.classType.isFrameBox else {
+                    continue
+                }
+
+                var holders = Set<SilValue>()
+                var moves: EscapeAt[] = []
+                if PromoteToStack.walk(box, uses, [:], &holders, true, false, none, &moves) != none {
+                    continue
+                }
+
+                // One moved into a context is let go as the context is.
+                let isOwned = holders.contains(where: { holder in
+                    uses.of(holder).contains(where: { user in
+                        guard let store = user as? StoreInst, store.value === holder, let field = store.address as? RefElementAddrInst else {
+                            return false
+                        }
+
+                        return (field.reference.type as? ClassType)?.ownsField(field.fieldIndex) ?? true
+                    })
+                })
+
+                if !isOwned {
+                    promoted.append((made: box as SilInstruction, holders: holders))
+                }
+            }
+        }
+
+        PromoteToStack.uncount(promoted, uses)
     }
 
     /// Whether a value holding what 'made' made keeps it counted: a copy, a
@@ -1418,16 +1461,7 @@ public final class PromoteToStack: SilPass {
         }
 
         guard let name = classType.deinitFunction else {
-            var level = classType.superclass
-            while let each = level {
-                if each.deinitFunction != none || each.hasGenericDeinit {
-                    return false
-                }
-
-                level = each.superclass
-            }
-
-            return true
+            return !classType.runsDeinit
         }
 
         guard classType.superclass == none, let body = silModule?.find(name) else {
@@ -1628,13 +1662,23 @@ public final class PromoteToStack: SilPass {
                 return false
             }
 
-            if SharedStorage.isMarker(builtin.name) {
+            if SharedStorage.writesNothing(builtin.name) {
                 return false
             }
         }
 
         if let store = user as? StoreInst {
             if store.value === value {
+                // A box in the context of a closure that captures its
+                // variable: no such closure outlives the variable's scope,
+                // nor is copied to where one would (ClassType.isFrameBox).
+                // That says nothing of what the box holds, which the
+                // closure's code may give back or keep: where it is that
+                // which is followed, the context holds it as the box does.
+                if let box = value.type as? ClassType, box.isFrameBox, store.address is RefElementAddrInst, !containers.contains(value) {
+                    return false
+                }
+
                 if let slot = store.address as? AllocStackInst {
                     pending.append(slot)
                     return false

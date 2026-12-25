@@ -59,6 +59,8 @@ statement terminator when:
    `. ?. ? : => -> , ) ]`, `else`, `catch`, `where`, or a binary operator — or
    `while` directly after a `}`, which continues `repeat { }`. A `while`
    anywhere else starts a loop of its own.
+   A `++` or `--` written against a name continues nothing: Sable has neither,
+   and says so there (S1021).
 3. The lexer is inside unbalanced `(` or `[`. A `{` inside them opens a body of
    statements, where newlines end statements again until its `}`.
 
@@ -202,6 +204,8 @@ wanted where the word stands.
 trait  impl  where_clause  become  do_notation  effect  handler
 ```
 
+Each is an ordinary name today, and a warning where a name is declared (S0031).
+
 ## 6. Literals
 
 ### Integer
@@ -249,7 +253,7 @@ cluster). `'\u{1F600}'` is a single `Char`.
 
 ### String
 
-Three forms:
+Four forms:
 
 ```sable
 "simple, with \n escapes and \(interpolation)"
@@ -261,7 +265,19 @@ every line. A trailing backslash joins lines. \(interpolation) works.
 
 #"raw: \n is two characters, \(x) is literal, " needs no escape"#
 ##"raw with more hashes, so "# can appear literally"##
+
+#"""
+raw and multi-line: \n is two characters, and the lines are those of """.
+"""#
 ```
+
+The text of a multi-line string, raw or not, starts on the line after its
+opening `"""` (S0023), and the closing one is the first text of its line.
+Neither line break is in the value, and the closing delimiter's indentation is
+taken off every line; one that is not blank and has less of it is an error
+(S0024). A raw one, `#"""` with any number of `#`, takes the backslash and
+`\(` as they are, so nothing in it joins lines. `#"""#` is not its beginning
+but the raw string of one `"`.
 
 Escapes: `\0 \\ \t \n \r \" \' \u{...}` and `\(expr)` for interpolation.
 Interpolation nests arbitrarily; the lexer tracks a brace-depth stack and
@@ -345,7 +361,10 @@ directive, reported as unknown if it is not one of the directives above. `#avail
 use identifiers, `true`, `false`, `os(...)`, `arch(...)`, `feature(...)`, `!`,
 `&&`, `||` and parentheses, and nothing else: it is evaluated before any
 semantic analysis exists. A malformed condition disables its region and reports
-a diagnostic rather than derailing the parse.
+a diagnostic rather than derailing the parse. A name in `os(...)` or `arch(...)`
+that no target has is a warning (S0032), and false.
+The systems are `macos`, `ios`, `linux`, `android`, `windows`, `wasi` and
+`browser`, the architectures `arm64`, `x86_64` and `wasm32`.
 
 Which symbols are defined is part of the parse configuration, so two parses of
 one file can produce different trees. Both round-trip.

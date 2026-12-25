@@ -178,3 +178,133 @@ fn theErrorsSayWhatHappened() {
     assertEqual(TransactionError.InDoubt(none).description(), "whether the transaction committed is not known")
     assertEqual(TransactionError.Aborted(Failure("x")).cause as? Failure, Failure("x"))
 }
+
+// Notes what it is told, and whether it was told so in a cancelled task;
+// its prepare or single phase waits at the gate, where it has one.
+@immutable
+final class Heeding: TransactionResource {
+    let journal: Journal
+    let name: String
+    let gate: Gate?
+    let ending: SinglePhase
+
+    init(_ name: String, _ journal: Journal, gate: Gate? = none, ending: SinglePhase = .Commits) {
+        self.name = name
+        self.journal = journal
+        self.gate = gate
+        self.ending = ending
+    }
+
+    fn note(_ event: String) {
+        journal.add("\(name):\(event)" + (Task.isCancelled ? "!" : ""))
+    }
+
+    fn prepare() async throws -> PrepareVote {
+        await gate?.pass()
+        if ending == .Aborts {
+            throw Failure("no")
+        }
+
+        return .Prepared
+    }
+
+    fn commit() async {
+        note("commit")
+    }
+
+    fn rollback() async {
+        note("rollback")
+    }
+
+    fn inDoubt() async {
+        note("inDoubt")
+    }
+}
+
+// The same, committing in a single phase of its own, which ends as it says.
+@immutable
+final class HeedingAlone: TransactionResource {
+    let gate: Gate
+    let ending: SinglePhase
+
+    init(_ gate: Gate, _ ending: SinglePhase) {
+        self.gate = gate
+        self.ending = ending
+    }
+
+    fn prepare() async throws -> PrepareVote {
+        return .Prepared
+    }
+
+    fn commit() async { }
+
+    fn rollback() async { }
+
+    fn commitSinglePhase() async throws {
+        await gate.pass()
+        if ending == .Aborts {
+            throw Failure("no")
+        }
+
+        if ending == .InDoubt {
+            throw TransactionError.InDoubt(Failure("lost"))
+        }
+    }
+}
+
+// Where a task waits until it has been cancelled.
+@immutable
+final class Gate: Sendable {
+    let reached: Promise<Bool, Never> = Promise()
+    let open: Promise<Bool, Never> = Promise()
+
+    init() { }
+
+    fn pass() async {
+        reached.succeed(true)
+        _ = await open.value()
+    }
+}
+
+// The transaction of the resources committed in a task cancelled once it is
+// at the gate.
+fn commitCancelled(_ resources: @escaping @Sendable (Gate) -> (any TransactionResource, ResourceDurability)[]) async {
+    let gate = Gate()
+    let task = Task.spawn { _ = await commit(resources(gate)) }
+    _ = await gate.reached.value()
+    task.cancel()
+    gate.open.succeed(true)
+    await task.value
+}
+
+@test
+fn anOutcomeIsToldUncancelled() async {
+    let two = Journal()
+    await commitCancelled { gate in
+        [(Heeding("a", two, gate: gate), .Durable), (Heeding("b", two), .Durable), (Heeding("v", two), .Volatile)]
+    }
+
+    assertEqual(two.text, "a:commit b:commit v:commit")
+
+    let refused = Journal()
+    await commitCancelled { gate in
+        [(Heeding("a", refused), .Durable), (Heeding("b", refused, gate: gate, ending: .Aborts), .Durable)]
+    }
+
+    assertEqual(refused.text, "a:rollback b:rollback")
+
+    // By the default single phase too.
+    let alone = Journal()
+    for ending in [SinglePhase.Commits, .Aborts] {
+        await commitCancelled { gate in [(Heeding("a", alone, gate: gate, ending: ending), .Durable)] }
+    }
+
+    assertEqual(alone.text, "a:commit a:rollback")
+}
+
+@test(arguments: [(SinglePhase.Commits, "v:commit"), (.Aborts, "v:rollback"), (.InDoubt, "v:inDoubt")])
+fn aSinglePhasesOutcomeIsToldUncancelled(_ ending: SinglePhase, _ told: String) async {
+    let journal = Journal()
+    await commitCancelled { gate in [(Heeding("v", journal), .Volatile), (HeedingAlone(gate, ending), .Durable)] }
+    assertEqual(journal.text, told)
+}

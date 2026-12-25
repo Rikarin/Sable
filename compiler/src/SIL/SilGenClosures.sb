@@ -677,7 +677,8 @@ extension SilGen {
     }
 
     /// The locals of a function that some closure inside it captures by
-    /// reference: they live in boxes.
+    /// reference: they live in boxes. Which of the boxes may be made in the
+    /// frame, a parameter's and self's among them, is noted (inFrame).
     public fn boxedLocals(_ function: Symbol, _ body: BoundNode) -> Set<LocalSymbol> {
         var nested: BoundNode[] = []
         for node in SilGen.descendants(body) {
@@ -695,12 +696,30 @@ extension SilGen {
         }
 
         var boxed = Set<LocalSymbol>()
+        var kept: Symbol[] = []
+        var shared: Symbol[] = []
         for node in nested {
             var found: Capture[] = []
+            var code: FunctionSymbol? = none
             if let closure = node as? BoundClosure {
                 found = capturesOf(closure)
+                code = closure.symbol
             } else if let local = node as? BoundLocalFunction, captures(local.symbol) {
                 found = capturesOf(local.symbol, local.body!, [])
+                code = local.symbol
+            }
+
+            for capture in found where capture.boxed {
+                var variable = function
+                if case .Of(let key) = capture.key {
+                    variable = key
+                }
+
+                if let closure = code, closure.staysInFrame, compilation.getGenerator(closure) == none {
+                    shared.append(variable)
+                } else {
+                    kept.append(variable)
+                }
             }
 
             for capture in found {
@@ -714,8 +733,24 @@ extension SilGen {
             }
         }
 
+        // What a generator, or a 'modify' that yields, keeps outlives the call that made it.
+        let owner = function as? FunctionSymbol
+        if compilation.getGenerator(function) == none && !(owner?.functionKind == .Accessor && owner?.name == SyntaxFacts.modifyAccessorName) {
+            for variable in shared where !kept.contains(where: { $0 === variable }) {
+                if variable === function || variable.containingSymbol === function && !((variable as? LocalSymbol)?.isAsyncLet ?? false) {
+                    inFrame.insert(variable)
+                }
+            }
+        }
+
         return boxed
     }
+
+    /// The class of the box a captured variable is in: one that is made in
+    /// the frame where no closure that captures it can outlive the call. Of
+    /// 'self', the variable is the member it is the self of.
+    fn boxType(_ type: SilType, of variable: Symbol) -> ClassType =>
+        boxType(type, inFrame: inFrame.contains(variable) && !SilType.mentionsOpaque(type))
 
     /// A '@builtin' function, or a type's static one, as a function of its
     /// own: a body that applies the builtin to its parameters, so that it

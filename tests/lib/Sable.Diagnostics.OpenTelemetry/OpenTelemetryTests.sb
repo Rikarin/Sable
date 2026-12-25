@@ -6,6 +6,7 @@ module OpenTelemetryTests
 // process's.
 
 import OtelSupport
+import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.Diagnostics.OpenTelemetry
 import Sable.Net.Http
@@ -17,6 +18,7 @@ fn options(_ fake: FakeHttpHandler) -> OpenTelemetryOptions {
     options.exporter = OtlpExporter(resource: options.resource, pipeline: fake)
     options.spanInterval = .seconds(3600)
     options.metricInterval = .seconds(3600)
+    options.logInterval = .seconds(3600)
     return options
 }
 
@@ -55,8 +57,11 @@ fn aSignalSetApartIsSentByAnExporterOfItsOwn() async {
     set.logsOtlp.exportProtocol = .HttpJson
     set.spanInterval = .seconds(3600)
     set.metricInterval = .seconds(3600)
+    set.logInterval = .seconds(3600)
     set.runtimeMetrics = false
+    set.maxLogBatchSize = 20
     let otel = OpenTelemetry(set)
+    expect(otel.logsExporter!.maxLogBatchSize == 20)
     expect(otel.exporter !== otel.metricsExporter && otel.exporter !== otel.logsExporter && otel.metricsExporter !== otel.logsExporter)
     let counter = Meter("otel-apart").counter("otel.apart.done")
     let log = LoggerFactory(sinks: [otel.logSink]).logger("otel")
@@ -156,4 +161,37 @@ fn theSdkSetsTheLibrarysPropagatorExemplarsAndRuntimeMeterUntilItIsShutDown() as
     await otel.shutdown()
     expect(Instrumentation.propagator.fields == ["traceparent", "tracestate"])
     expect(Metrics.exemplarFilter == .AlwaysOff)
+}
+
+// A record that fills no batch is sent within the interval, with no flush.
+@test
+fn aQuietServicesLogRecordsAreSentEachInterval() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    var set = options(fake)
+    set.logInterval = .seconds(1)
+    set.runtimeMetrics = false
+    let clock = TestClock()
+    let otel = OpenTelemetry(set, clock: clock)
+    fn sent() -> Int {
+        return fake.requests.filter { $0.url.path == "/v1/logs" }.count
+    }
+
+    let log = LoggerFactory(sinks: [otel.logSink]).logger("orders")
+    // The spans', the metrics' and the logs' tasks.
+    try await clock.waitForSleepers(3)
+    log.info("placed")
+    await clock.advance(by: .milliseconds(999))
+    await Task.settle()
+    expect(sent() == 0)
+    await clock.advance(by: .milliseconds(1))
+    await Task.settle()
+    expect(sent() == 1 && otel.logsExporter!.exported == 1)
+
+    // One with nothing to send sends nothing.
+    try await clock.waitForSleepers(3)
+    await clock.advance(by: .seconds(1))
+    await Task.settle()
+    expect(sent() == 1)
+    await otel.shutdown()
 }

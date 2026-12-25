@@ -16,7 +16,7 @@ const coverage = require("./coverage");
 /**
  * A test, as a line of `sable test --list --json -` describes it. What it
  * holds besides is passed over.
- * @typedef {{ name: string, file: string, line: number, suite: string, tags: string[], skip?: string }} Described
+ * @typedef {{ name: string, file: string, line: number, suite: string, tags: string[], function?: string, skip?: string }} Described
  */
 
 /**
@@ -38,15 +38,6 @@ function objectIn(line) {
   } catch {
     return undefined;
   }
-}
-
-/**
- * A test's name without a case's arguments, whose dots are not the name's.
- * @param {string} id
- */
-function functionOf(id) {
-  const open = id.indexOf("(");
-  return open < 0 ? id : id.slice(0, open);
 }
 
 /**
@@ -117,7 +108,9 @@ function register(context) {
         }
 
         const { name: id, file, line: lineNumber, skip } = described;
-        const name = functionOf(id);
+        // A case says its function, of which it is one: a name may have
+        // parentheses and dots of its own.
+        const name = described.function ?? id;
         const suiteName = described.suite || name.slice(0, Math.max(0, name.lastIndexOf(".")));
         const at = Number(lineNumber) - 1;
         /** @param {string} id @param {string} label */

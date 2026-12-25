@@ -357,17 +357,13 @@ public final class ServiceScope {
     }
 
     // The entry's service, made when it is first wanted.
-    fn lazily<T>(_ type: T.Type, _ entry: ServiceEntry) -> Lazy<T> {
+    fn lazily<T>(_ type: T.Type, _ entry: ServiceEntry) -> LazyService<T> {
         if !isRoot {
-            // It is given to a service of this scope, or to who asked it: they
-            // are used by one task at a time, as the scope is.
-            unsafe {
-                return Lazy({ self.demand(type, entry) })
-            }
+            return LazyService({ self.demand(type, entry) })
         }
 
         let provider = self.provider
-        return Lazy([weak provider] () => {
+        return LazyService([weak provider] () => {
             guard let provider = provider else {
                 fatalError("\(entry.key) was asked for after its provider had gone")
             }
@@ -392,6 +388,14 @@ public final class ServiceScope {
             return { self.demand(type, key) }
         }
 
+        return sharedFactory(type, key: key)
+    }
+
+    /// A closure that gives what the provider does each time it is called,
+    /// and holds nothing of the scope, so that it may be called by any
+    /// thread: what a parameter of type `@Sendable () -> T` is given. It
+    /// traps where the provider's `resolve` throws, as for a scoped service.
+    public fn sharedFactory<T>(_ type: T.Type, key: (any Hashable & Sendable)? = none) -> () -> T {
         // Not kept: the provider holds its singletons, and one may hold this.
         let provider = self.provider
         return [weak provider] () => {
@@ -403,14 +407,24 @@ public final class ServiceScope {
         }
     }
 
-    /// The service, made when the Lazy's value is first read: what a
-    /// parameter of type `Lazy<T>` is given.
-    public fn lazily<T>(_ type: T.Type, key: (any Hashable & Sendable)? = none) -> Lazy<T> {
-        // As 'factory', and used by one task at a time, as the scope is.
-        let make = factory(type, key: key)
-        unsafe {
-            return Lazy({ make() })
-        }
+    /// The service, made when the value is first read: what a parameter of
+    /// type `LazyService<T>` is given. As the scope, it is one task's at a
+    /// time.
+    public fn lazily<T>(_ type: T.Type, key: (any Hashable & Sendable)? = none) -> LazyService<T> {
+        return LazyService(factory(type, key: key))
+    }
+
+    /// What the provider gives, made when the Lazy's value is first read, by
+    /// whichever thread: what a parameter of type `Lazy<T>` is given.
+    public fn sharedLazy<T>(_ type: T.Type, key: (any Hashable & Sendable)? = none) -> Lazy<T> {
+        let provider = self.provider
+        return Lazy([weak provider] () => {
+            guard let provider = provider else {
+                fatalError("\(ServiceKey(type, key: key)) was asked for after its provider had gone")
+            }
+
+            return ServiceScope(provider, isRoot: true).demand(type, key)
+        })
     }
 
     fn demand<T>(_ type: T.Type, _ key: (any Hashable & Sendable)?) -> T {

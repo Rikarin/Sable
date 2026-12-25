@@ -322,3 +322,79 @@ fn descriptorsFindFieldsByNumberAndName() {
     expect(registry.message("." + all) != none && registry.enumeration("." + nestedEnum)!.number(of: "BAZ") == 2)
     expect(registry.enumeration(nestedEnum)!.name(of: 7) == none && registry.enumeration(nestedEnum)!.number(of: "X") == none)
 }
+
+// ---- Groups and messages together ------------------------------------------------
+
+// Messages in groups in messages: 'rounds' times, that many groups around
+// one message.
+fn nestedGroups(_ rounds: Int, _ groups: Int) -> U8[] {
+    var bytes: U8[] = []
+    for _ in 0..<rounds {
+        var writer = ProtoWriter()
+        for _ in 0..<groups {
+            writer.beginGroup(1)
+        }
+
+        writer.writeBytes(2, bytes)
+        for _ in 0..<groups {
+            writer.endGroup(1)
+        }
+
+        bytes = writer.bytes
+    }
+
+    return bytes
+}
+
+fn parseGroups(_ bytes: U8[], maximumDepth: Int = 100) throws(ProtoError) -> ProtoMessage {
+    let registry = ProtoRegistry()
+    let type = ProtoMessageDescriptor("t.M", fields: [
+        ProtoField(number: 1, name: "g", type: .Group, typeName: "t.M"),
+        ProtoField(number: 2, name: "child", type: .Message, typeName: "t.M"),
+    ])
+    registry.add(type)
+    return try .parse(bytes, as: type, registry: registry, maximumDepth: maximumDepth)
+}
+
+@test
+fn groupsAndMessagesCountTowardsOneLimit() throws {
+    // 10 of 9 groups and a message are 100 deep; one group more is not.
+    let bytes = nestedGroups(10, 9)
+    expect(try parseGroups(bytes).serialize() == bytes)
+    expect((try? parseGroups(bytes, maximumDepth: 99)) == none)
+    for (rounds, groups) in [(10, 10), (2, 99), (100, 99)] {
+        var reason = ""
+        do {
+            _ = try parseGroups(nestedGroups(rounds, groups))
+        } catch {
+            reason = error.description()
+        }
+
+        expect(reason.hasSuffix("messages nest deeper than 100"), "\(rounds) of \(groups)")
+    }
+
+    // Groups side by side are not deeper than one.
+    var writer = ProtoWriter()
+    for _ in 0..<300 {
+        writer.beginGroup(1)
+        writer.endGroup(1)
+    }
+
+    expect(try parseGroups(writer.bytes, maximumDepth: 1).has("g"))
+}
+
+@test
+fn unknownGroupsInAGroupCountTowardsTheLimit() {
+    // 60 groups the type has, around 60 it does not have.
+    var writer = ProtoWriter()
+    for i in 0..<120 {
+        writer.beginGroup(i < 60 ? 1 : 9)
+    }
+
+    for i in 0..<120 {
+        writer.endGroup(i < 60 ? 9 : 1)
+    }
+
+    expect((try? parseGroups(writer.bytes)) == none)
+    expect((try? parseGroups(writer.bytes, maximumDepth: 120)) != none)
+}

@@ -1034,9 +1034,10 @@ test("a test's cases are items under it, run and debugged one by one", { skip: !
   fs.writeFileSync(script, `#!/bin/sh
 if [ "$2" = "--list" ]; then
   printf '%s\\n' '{"name":"Demo.adds","file":"src/main.sb","line":3,"suite":"Demo","tags":[]}'
-  printf '%s\\n' '{"name":"Demo.S.parses(\\"a.b (c)\\", 1.5)","file":"src/main.sb","line":7,"suite":"Demo.S","tags":[]}'
-  printf '%s\\n' '{"name":"Demo.S.parses(\\"\\", 0)","file":"src/main.sb","line":7,"suite":"Demo.S","tags":[]}'
-  printf '%s\\n' '{"name":"Demo.S.parses(\\"c\\", 2)","file":"src/main.sb","line":7,"suite":"Demo.S","tags":[]}'
+  printf '%s\\n' '{"name":"Demo.S.parses(\\"a.b (c)\\", 1.5)","file":"src/main.sb","line":7,"function":"Demo.S.parses","suite":"Demo.S","tags":[]}'
+  printf '%s\\n' '{"name":"Demo.S.parses(\\"\\", 0)","file":"src/main.sb","line":7,"function":"Demo.S.parses","suite":"Demo.S","tags":[]}'
+  printf '%s\\n' '{"name":"Demo.S.parses(\\"c\\", 2)","file":"src/main.sb","line":7,"function":"Demo.S.parses","suite":"Demo.S","tags":[]}'
+  printf '%s\\n' '{"name":"Demo.S.adds 1.5 (fast)","file":"src/main.sb","line":9,"suite":"Demo.S","tags":[]}'
   exit 0
 fi
 printf '%s\\n' "$@" > '${root}/arguments'
@@ -1059,8 +1060,9 @@ exit 1
   controller.items.forEach((item) => packages.push(item));
   const [demo, s] = list(packages[0]);
   const [adds] = list(demo);
-  const [parses] = list(s);
+  const [parses, fast] = list(s);
   assert.deepEqual([adds.label, parses.label, s.label], ["adds", "parses", "Demo.S"]);
+  assert.deepEqual([fast.label, list(fast).length], ["adds 1.5 (fast)", 0]);
   assert.deepEqual(list(parses).map((t) => t.label), ['("a.b (c)", 1.5)', '("", 0)', '("c", 2)']);
 
   const profile = controller.profiles.find((p) => p.isDefault);

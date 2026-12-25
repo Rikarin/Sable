@@ -120,16 +120,16 @@ public final class AsyncPool<T> {
     public fn with<R>(_ body: async (inout T) throws -> R) async throws -> R {
         let cell = try await core.take()
         unsafe {
-            var value = RawPtr<T>(address: cell).move()
+            var value = objectThere(RawPtr<T?>(address: cell).move())
             do {
                 let result = try await body(&value)
                 let keep = core.recycle(&value)
-                RawPtr<T>(address: cell).initialize(to: move value)
+                RawPtr<T?>(address: cell).initialize(to: move value)
                 core.put(cell, keep: keep)
                 return result
             } catch {
                 let keep = core.recycle(&value)
-                RawPtr<T>(address: cell).initialize(to: move value)
+                RawPtr<T?>(address: cell).initialize(to: move value)
                 core.put(cell, keep: keep)
                 throw error
             }
@@ -142,6 +142,13 @@ public final class AsyncPool<T> {
         var taken = move lease
         let cell = taken.cell
         taken.cell = 0
+        if cell == 0 {
+            // Lent itself as a panic was caught (ObjectPool.sb): its object
+            // is lost already, and its room is not.
+            core.giveRoomBack()
+            return
+        }
+
         core.drop(cell)
     }
 
@@ -224,9 +231,15 @@ public struct AsyncLease<T> {
     deinit {
         if cell != 0 {
             unsafe {
-                var value = RawPtr<T>(address: cell).move()
+                let object = RawPtr<T?>(address: cell)
+                if objectIsOut(of: object) {
+                    core.drop(cell)
+                    return
+                }
+
+                var value: T = objectOut(of: cell)
                 let keep = core.recycle(&value)
-                RawPtr<T>(address: cell).initialize(to: move value)
+                object.initialize(to: move value)
                 core.put(cell, keep: keep)
             }
         }
@@ -237,8 +250,8 @@ public struct AsyncLease<T> {
     /// closure gives out nothing of it that is not Sendable (S3207).
     public mutating fn withValue<R, E: Error>(_ body: (inout T) throws(E) -> R) throws(E) -> R {
         unsafe {
-            let place = RawPtr<T>(address: cell)
-            var value = place.move()
+            let place = RawPtr<T?>(address: cell)
+            var value: T = objectOut(of: cell)
             do {
                 let result = try body(&value)
                 place.initialize(to: move value)
@@ -254,8 +267,8 @@ public struct AsyncLease<T> {
     /// until it returns.
     public mutating fn withValue<R, E: Error>(_ body: async (inout T) throws(E) -> R) async throws(E) -> R {
         unsafe {
-            let place = RawPtr<T>(address: cell)
-            var value = place.move()
+            let place = RawPtr<T?>(address: cell)
+            var value: T = objectOut(of: cell)
             do {
                 let result = try await body(&value)
                 place.initialize(to: move value)
@@ -274,13 +287,15 @@ extension AsyncLease where T: Sendable {
     /// and another may rent the object then. `withValue` lends any.
     public var value: T {
         get {
+            checkLease(cell)
             unsafe {
-                return RawPtr<T>(address: cell).load()
+                return objectThere(RawPtr<T?>(address: cell).load())
             }
         }
         set {
+            checkLease(cell)
             unsafe {
-                RawPtr<T>(address: cell).store(newValue)
+                RawPtr<T?>(address: cell).store(newValue)
             }
         }
     }
@@ -361,7 +376,7 @@ final class AsyncPoolCore<T> {
         self.lifetime = lifetime
         drained = WaitList()
         let step = MemoryLayout<Duration>.alignment
-        bornAt = (MemoryLayout<T>.stride + step - 1) / step * step
+        bornAt = (MemoryLayout<T?>.stride + step - 1) / step * step
         cellBytes = bornAt + MemoryLayout<Duration>.size
         self.elapsed = elapsed
         self.create = create
@@ -518,8 +533,8 @@ final class AsyncPoolCore<T> {
 
     fn valid(_ cell: Int) async -> Bool {
         unsafe {
-            let place = RawPtr<T>(address: cell)
-            var value = place.move()
+            let place = RawPtr<T?>(address: cell)
+            var value = objectThere(place.move())
             let ok = await validate(&value)
             place.initialize(to: move value)
             return ok
@@ -535,7 +550,7 @@ final class AsyncPoolCore<T> {
             let born = elapsed()
             unsafe {
                 let cell = allocateCell()
-                RawPtr<T>(address: cell).initialize(to: value)
+                RawPtr<T?>(address: cell).initialize(to: value)
                 RawPtr<Duration>(address: cell + bornAt).initialize(to: born)
                 return cell
             }
@@ -549,9 +564,9 @@ final class AsyncPoolCore<T> {
     // as many of whichever is aligned more as cover it.
     fn allocateCell() -> Int {
         unsafe {
-            let stride = MemoryLayout<T>.stride
-            if MemoryLayout<T>.alignment > MemoryLayout<Duration>.alignment {
-                return RawPtr<T>.allocate(count: (cellBytes + stride - 1) / stride).address
+            let stride = MemoryLayout<T?>.stride
+            if MemoryLayout<T?>.alignment > MemoryLayout<Duration>.alignment {
+                return RawPtr<T?>.allocate(count: (cellBytes + stride - 1) / stride).address
             }
 
             let step = MemoryLayout<Duration>.stride
@@ -654,7 +669,7 @@ final class AsyncPoolCore<T> {
 
     fn destroy(_ cell: Int) {
         unsafe {
-            let place = RawPtr<T>(address: cell)
+            let place = RawPtr<T?>(address: cell)
             place.deinitialize()
             place.deallocate()
         }

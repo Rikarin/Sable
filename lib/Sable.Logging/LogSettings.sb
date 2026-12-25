@@ -3,6 +3,7 @@ module Sable.Logging
 import Sable.Configuration
 import Sable.Diagnostics
 import Sable.Diagnostics.OpenTelemetry
+import Sable.IO
 import Sable.Net
 import Sable.Net.Http
 import Sable.Time
@@ -287,8 +288,9 @@ extension LoggerConfiguration {
     ///   `Args`' number) or "Masking" (`Args:names`, `Args:mask`).
     /// - `WriteTo`: entries of a sink's `Name` and its `Args`, with, for any
     ///   sink, `restrictedToMinimumLevel`, `batchSizeLimit`, `period`,
-    ///   `queueSizeLimit`, `retries` and `bufferPath` (`DurableLogBuffer`);
-    ///   of `Name` "Logger", `Args:configureLogger` is a pipeline of its own.
+    ///   `queueSizeLimit`, `retries`, and `bufferPath` and
+    ///   `bufferSizeLimit`, in bytes (`DurableLogBuffer`, a directory for
+    ///   each sink); of `Name` "Logger", `Args:configureLogger` is a pipeline of its own.
     ///
     /// What it does not know is an error, the path and what was expected
     /// said.
@@ -372,8 +374,9 @@ extension LoggerConfiguration {
             }
         }
 
-        var destructuring = policy
-        for each in LoggerConfiguration.entries(section.section("Destructure")) {
+        let destructurings = LoggerConfiguration.entries(section.section("Destructure"))
+        var destructuring = policy ?? DestructuringPolicy()
+        for each in destructurings {
             let args = LogSinkArguments(each.section("Args"), source)
             match (each.value("Name") ?? "").lowercased() {
                 case "tomaximumdepth" => {
@@ -400,7 +403,10 @@ extension LoggerConfiguration {
             }
         }
 
-        destructure(destructuring)
+        if !destructurings.isEmpty {
+            destructure(destructuring)
+        }
+
         for each in LoggerConfiguration.entries(section.section("WriteTo")) {
             let name = each.value ?? each.value("Name") ?? ""
             let args = LogSinkArguments(each.section("Args"), source)
@@ -408,7 +414,9 @@ extension LoggerConfiguration {
                 let inner = LoggerConfiguration()
                 inner.minimumFixed = .Trace
                 inner.sleep = sleep
+                inner.bufferPaths = bufferPaths
                 try inner.read(args.section.section("configureLogger"), settings)
+                bufferPaths = inner.bufferPaths
                 destinations.append(.Sub(inner))
                 continue
             }
@@ -427,7 +435,23 @@ extension LoggerConfiguration {
                 level = try LoggerConfiguration.level(text, args.section.section("restrictedToMinimumLevel"), source)
             }
 
-            let durable = args.text("bufferPath") == none ? none : DurableLogBuffer(args.text("bufferPath")!)
+            var durable: DurableLogBuffer? = none
+            if let path = args.text("bufferPath") {
+                let directory = FilePath(path).lexicallyNormalized()
+                if bufferPaths.contains(directory) {
+                    // Either would send, and take out, what the other keeps.
+                    let place = args.section.section("bufferPath").path
+                    throw .Malformed(source: source, reason: "\(place) is '\(path)', where another sink keeps its events: each needs a directory of its own")
+                }
+
+                bufferPaths.append(directory)
+                if let limit = try args.number("bufferSizeLimit") {
+                    durable = DurableLogBuffer(path, sizeLimit: limit)
+                } else {
+                    durable = DurableLogBuffer(path)
+                }
+            }
+
             writeTo(try make(args), batching: batching, minimumLevel: level, durable: durable)
         }
     }

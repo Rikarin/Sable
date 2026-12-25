@@ -1,0 +1,131 @@
+module Compiler.Symbols
+
+// A function or a property as its declaration writes it, from its symbol:
+// what a message says a protocol requires, and the stub that meets it
+// (QuickFixes.stub). 'read' gives each type as the reader has it: a
+// conformer's arguments and associated types put in.
+
+import Sable.Collections
+
+public struct DeclarationText {
+    let read: (TypeSymbol) -> TypeSymbol
+
+    init(read: @escaping (TypeSymbol) -> TypeSymbol = { $0 }) {
+        self.read = read
+    }
+
+    /// 'static fn make(from text: String) async throws(E) -> Self', and a
+    /// subscript's with what it lets a caller do, '{ get set }'.
+    fn of(_ function: FunctionSymbol) -> String {
+        var text = ""
+        if function.functionKind != .Operator && function.functionKind != .Initializer {
+            text += function.isStatic ? "static " : ""
+            text += function.isMutating ? "mutating " : ""
+        }
+
+        text += match function.functionKind {
+            case .Initializer => "init"
+            case .Operator    => "operator \(function.name) "
+            case .Subscript   => "subscript"
+            default           => "fn \(function.name)"
+        }
+
+        text += typeParameters(function)
+        text += "(" + function.parameters.map({ parameter($0) }).joined(separator: ", ") + ")"
+        text += function.isAsync ? " async" : ""
+        if function.isRethrows {
+            text += " rethrows"
+        } else if let thrown = function.thrownType {
+            text += " " + DeclarationText.throwing(read(thrown))
+        }
+
+        if function.functionKind != .Initializer {
+            let result = read(function.returnType).toDisplayString()
+            text += result == "Void" ? "" : " -> \(result)"
+        }
+
+        text += whereClause(function)
+        return function.functionKind == .Subscript ? text + (function.hasSetter ? " { get set }" : " { get }") : text
+    }
+
+    /// 'static var zero: Self { get }'.
+    fn of(_ property: FieldSymbol) -> String {
+        let writes = property.isComputed ? property.hasSetter : property.isMutable
+        return "\(head(property)) { \(writes ? "get set" : "get") }"
+    }
+
+    /// 'static var zero: Self', with no accessors.
+    fn head(_ property: FieldSymbol) -> String {
+        return "\(property.isStatic ? "static " : "")var \(property.name): \(read(property.type).toDisplayString())"
+    }
+
+    /// '<T: Equatable, N: Int>'; empty for a function that declares none.
+    fn typeParameters(_ function: FunctionSymbol) -> String {
+        if function.typeParameters.isEmpty {
+            return ""
+        }
+
+        let written = function.typeParameters.map { parameter in
+            if let value = parameter.valueType {
+                return "\(parameter.name): \(value.toDisplayString())"
+            }
+
+            var constraints = parameter.constraints.map { read($0).toDisplayString() }
+            if parameter.allowsNoncopyable {
+                constraints.insert("~Copyable", at: 0)
+            }
+
+            return constraints.isEmpty ? parameter.name : "\(parameter.name): \(constraints.joined(separator: " & "))"
+        }
+
+        return "<\(written.joined(separator: ", "))>"
+    }
+
+    /// ' where S.Element == Int'; empty where nothing is asked.
+    fn whereClause(_ function: FunctionSymbol) -> String {
+        return clause(function.sameTypeRequirements, function.conformanceRequirements)
+    }
+
+    fn clause(_ same: SameTypeRequirement[], _ conformances: ConformanceRequirement[]) -> String {
+        var requirements = same.map { "\(read($0.left).toDisplayString()) == \(read($0.right).toDisplayString())" }
+        requirements.append(contentsOf: conformances.map { "\(read($0.subject).toDisplayString()): \(read($0.constraint).toDisplayString())" })
+        return requirements.isEmpty ? "" : " where \(requirements.joined(separator: ", "))"
+    }
+
+    /// 'from text: inout String'.
+    fn parameter(_ parameter: ParameterSymbol) -> String {
+        let label = parameter.label.map({ $0 == parameter.name ? "" : $0 + " " }) ?? ""
+        var type = parameter.type
+        if parameter.isVariadic, let elements = type as? ArrayTypeSymbol {
+            type = elements.elementType
+        }
+
+        let modifier = DeclarationText.modifier(parameter.modifier)
+        return "\(label)\(parameter.name): \(modifier)\(DeclarationText.attributes(parameter))\(read(type).toDisplayString())\(parameter.isVariadic ? "..." : "")"
+    }
+
+    /// 'throws', of any error, or 'throws(E)'.
+    static fn throwing(_ thrown: TypeSymbol) -> String {
+        let shown = thrown.toDisplayString()
+        return shown == "any Error" ? "throws" : "throws(\(shown))"
+    }
+
+    /// What a parameter's attributes say of its type, as the declaration
+    /// writes them: '@escaping' only of a function type, as a setter's
+    /// value of any type escapes.
+    public static fn attributes(_ parameter: ParameterSymbol) -> String {
+        let escaping = parameter.isEscaping && parameter.type is FunctionTypeSymbol
+        return (parameter.isAutoclosure ? "@autoclosure " : "") + (escaping ? "@escaping " : "") + (parameter.isSendable ? "@Sendable " : "")
+    }
+
+    /// A modifier as it is written before a type; empty for none.
+    public static fn modifier(_ modifier: ParameterModifier) -> String {
+        return match modifier {
+            case .InOut     => "inout "
+            case .Out       => "out "
+            case .Consuming => "consuming "
+            case .In        => "in "
+            case .None      => ""
+        }
+    }
+}

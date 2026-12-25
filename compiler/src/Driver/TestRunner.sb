@@ -26,6 +26,9 @@ import Sable.Time
 struct TestEntry {
     let index: Int
     let name: String
+
+    /// The '@test' function's qualified name: the test's, or its case's.
+    let function: String
     let location: String
     let traps: String?
 
@@ -55,6 +58,9 @@ struct TestOutcome {
     /// Why it did not end, where that is not its own doing: neither passed
     /// nor failed (#1784).
     var unfinished: String? = none
+
+    /// Whether its process said that it began.
+    var saidBegun: Bool = true
 
     /// Whether its process said how it ended, before ending itself.
     var saidEnd: Bool = false
@@ -123,9 +129,10 @@ struct Heard {
     var since: Int = 0
     var told: Int? = none
 
-    /// The names of the tests whose beginning is said as an event, in
-    /// their order; none when it is not.
-    var announce: String[]? = none
+    /// The names of the tests the process was started for, in their order,
+    /// and whether each one's beginning is said as an event.
+    var names: String[] = []
+    var announces: Bool = false
 }
 
 /// The state of a run's tests, shared by its workers.
@@ -228,6 +235,11 @@ struct TestRunner {
         }
 
         let (chosen, filteredOut) = TestRunner.parse(described.output)
+        if let problem = TestRunner.unlisted(described.output, chosen.count) {
+            errorOutput.write("sable: \(problem)\(Platform.newline)")
+            errorOutput.write(described.errors)
+            return 1
+        }
 
         // The seed the run's property tests make their cases from, and what
         // their cases are scaled by, as the harness chose them: every process
@@ -538,8 +550,25 @@ struct TestRunner {
 
     static fn clamp(_ value: Int, _ low: Int, _ high: Int) -> Int => value < low ? low : value > high ? high : value
 
-    /// The tests '--describe' printed, a JSON object a line, and how many
-    /// the filters left out. TestRunner.Parse.
+    /// What is wrong with a listing whose last line is not there, or counts
+    /// other tests than were read: one that is not in the list would not be
+    /// run, and nothing would say so. None for a whole one.
+    static fn unlisted(_ described: String, _ read: Int) -> String? {
+        for piece in described.split("\n", maxSplits: .max, omittingEmpty: false) {
+            let line = String(piece)
+            guard let at = line.firstRange(of: "{\"filteredOut\":") else {
+                continue
+            }
+
+            if let last = try? Sable.Serialize.Json.parse(String(line[at.lowerBound...])), let count = field(last, "tests"), let listed = asNumber(count) {
+                let all: Int = .clamping(listed)
+                return all == read ? none : "the tests could not be listed: there are \(all), and \(read) could be read; does working out their arguments write to standard output?"
+            }
+        }
+
+        return "the tests could not be listed: the program ended before it had listed them all"
+    }
+
     /// The seed and the cases' scale the harness's property tests use, as
     /// '--describe''s last line gives them; none where it does not.
     /// TestRunner.PropertySettings.
@@ -595,6 +624,8 @@ struct TestRunner {
         return found
     }
 
+    /// The tests '--describe' printed, a JSON object a line, and how many
+    /// the filters left out. TestRunner.Parse.
     static fn parse(_ described: String) -> (TestEntry[], Int) {
         var tests: TestEntry[] = []
         var filteredOut = 0
@@ -644,7 +675,7 @@ struct TestRunner {
                 lineNumber = .clamping(number)
             }
 
-            tests.append(TestEntry(index: tests.count, name: text("name") ?? "", location: "\(text("file") ?? ""):\(lineNumber)", traps: text("traps"), limit: limit, tags: tags, suite: text("suite") ?? "", skip: text("skip"), group: text("group"), serial: text("serial"), retries: retries))
+            tests.append(TestEntry(index: tests.count, name: text("name") ?? "", function: text("function") ?? text("name") ?? "", location: "\(text("file") ?? ""):\(lineNumber)", traps: text("traps"), limit: limit, tags: tags, suite: text("suite") ?? "", skip: text("skip"), group: text("group"), serial: text("serial"), retries: retries))
         }
 
         return (tests, filteredOut)
@@ -698,9 +729,8 @@ struct TestRunner {
         let clock = TestRunner.now()
         var start = Heard()
         start.since = clock
-        if settings.events && attempt == 1 {
-            start.announce = tests.map { $0.name }
-        }
+        start.names = tests.map { $0.name }
+        start.announces = settings.events && attempt == 1
 
         let heard = Mutex(start)
         let stopped = Mutex<Int?>(none)
@@ -829,8 +859,9 @@ struct TestRunner {
     /// What a process said of the tests it was started for, as far as it
     /// got: at least the first. TestRunner.Read.
     static fn read(_ tests: TestEntry[], _ captured: Captured, _ stoppedAt: Int?, _ timeout: Int?, _ took: Int) -> TestOutcome[] {
-        let outputs = TestRunner.sections(captured.output)
-        let said = TestRunner.sections(captured.errors)
+        let names = tests.map { $0.name }
+        let (_, outputs) = TestRunner.sections(captured.output, names)
+        let (began, said) = TestRunner.sections(captured.errors, names)
         var outcomes: TestOutcome[] = []
         var i = 0
         while i < tests.count && (i == 0 || i < said.count) {
@@ -871,6 +902,7 @@ struct TestRunner {
 
             var outcome = TestOutcome(test: tests[i], started: captured.started, status: isLast ? captured.status : 0, output: i < outputs.count ? outputs[i] : "", errors: errors, took: time, limit: limit, stuck: isLast && captured.stuck)
             outcome.saidFailed = ended == "failed"
+            outcome.saidBegun = began
             outcome.saidEnd = ended != none
             // What ended its process after it said so is a failure.
             outcome.skipped = isLast && captured.status != 0 ? none : skipped
@@ -948,31 +980,48 @@ struct TestRunner {
         return .fromUtf8Lossy(piece)
     }
 
-    /// What was written in each test, in order: what came before the first
-    /// is the first's. TestRunner.Sections.
-    static fn sections(_ text: String) -> String[] {
+    /// What was written in each test, in order, and whether the first of
+    /// them is said to have begun: what came before that is the first's. A
+    /// mark is the next test's only with its name (#3018); any other is what
+    /// a test wrote, as one does that shows what another process's tests
+    /// said. TestRunner.Sections.
+    static fn sections(_ text: String, _ names: String[]) -> (Bool, String[]) {
         let bytes = text.utf8Bytes()
         let mark = TestRunner.begunMark.utf8Bytes()
-        var parts: String[] = []
-        var at = 0
-        while let found = TestRunner.find(bytes, mark, at) {
-            parts.append(TestRunner.slice(bytes, at, found))
-            at = found + mark.count
-        }
-
-        parts.append(TestRunner.slice(bytes, at, bytes.count))
         var sections: String[] = []
-        for i in 1..<parts.count {
-            let part = parts[i].utf8Bytes()
-            var own = ""
-            if let newline = TestRunner.find(part, [0x0A], 0) {
-                own = TestRunner.slice(part, newline + 1, part.count)
+
+        // Where what is said of the test before the mark looked for begins.
+        var from = 0
+        var at = 0
+        var lead = ""
+        while sections.count < names.count, let found = TestRunner.find(bytes, mark, at) {
+            let start = found + mark.count
+            let newline = TestRunner.find(bytes, [0x0A], start) ?? bytes.count
+            at = start
+            if TestRunner.slice(bytes, start, newline) != names[sections.count] {
+                continue
             }
 
-            sections.append(i == 1 ? parts[0] + own : own)
+            let before = TestRunner.slice(bytes, from, found)
+            if sections.isEmpty {
+                lead = before
+            } else {
+                sections[sections.count - 1] = before
+            }
+
+            sections.append("")
+            from = newline < bytes.count ? newline + 1 : newline
+            at = from
         }
 
-        return sections
+        let rest = TestRunner.slice(bytes, from, bytes.count)
+        if sections.isEmpty {
+            return (false, [rest])
+        }
+
+        sections[sections.count - 1] = rest
+        sections[0] = lead + sections[0]
+        return (true, sections)
     }
 
     /// The tests there are as the harness lists them ('--describe'), for
@@ -1080,9 +1129,9 @@ struct TestRunner {
             let timedOut = String(TestRunner.timedOutMark.dropFirst(1).dropLast(1))
             for piece in complete.split("\n", maxSplits: .max, omittingEmpty: false) {
                 let line = String(piece)
-                if line.hasPrefix(begun) {
-                    if let names = said.announce, said.begun < names.count {
-                        TestEvents.print(TestEvents.started(names[said.begun]))
+                if said.begun < said.names.count && line == begun + said.names[said.begun] {
+                    if said.announces {
+                        TestEvents.print(TestEvents.started(said.names[said.begun]))
                     }
 
                     said.since = TestRunner.now()
@@ -1144,6 +1193,18 @@ struct TestRunner {
 
         if outcome.saidFailed {
             return ""
+        }
+
+        // It passes, or traps as it must, only once it has begun, and passes
+        // only where it came to its end.
+        if outcome.started && !outcome.saidEnd {
+            if !outcome.saidBegun {
+                return "the test was not run: its process ended before it began"
+            }
+
+            if outcome.status == 0 && outcome.test.traps == none {
+                return "the test did not come to its end: its process was ended in it, with status 0"
+            }
         }
 
         guard let expected = outcome.test.traps else {

@@ -70,10 +70,12 @@ what a reset, a nested block's end or the region's end gives back is
 poisoned (every byte `0xDE`), and each value is followed by guard bytes that
 are checked as it is given back. Sable.Core builds on regions for what
 they do not cover: `FrameAllocator` (a region for each frame in flight,
-reset as its frame comes round, trapping if that frame is still held), and,
-for memory that is not the program's, `BuddyAllocator` and `RangeAllocator`
-(offsets, not memory) and `SlabPool<T>` (values named by generational
-handles, a stale one refused).
+reset as its frame comes round, trapping if that frame is still held; a frame
+is kept in a variable, `let frame = frames.beginFrame()`, as a region that no
+variable holds goes with the statement that got it, and what is in
+it with it, S3061), and, for memory that is not the program's,
+`BuddyAllocator` and `RangeAllocator` (offsets, not memory) and `SlabPool<T>`
+(values named by generational handles, a stale one refused).
 
 Regions are the answer for compilers, parsers, request handlers, frame-scoped
 game state, and every other "allocate a thousand little things, throw them all
@@ -138,6 +140,52 @@ ARC follows Swift closely, because Swift's design is correct and well-trodden.
 feature, not an implementation detail — it is why `defer`-free RAII works and
 why file handles close when you expect. Release order within a deinit is
 field-declaration order, reversed.
+
+What holds a reference lets go of it at a place the source shows:
+
+- A **local** holds its value until its scope ends, the last declared first,
+  or until it is assigned another or moved out of. A name a pattern binds
+  (`if let`, `match`, `for`) is one of its block's.
+- A **parameter** is the caller's, which holds it until the call returns. A
+  `consuming` one is the function's: a local of its, moved out of by the last
+  use that takes the value.
+- A **temporary** — what a call gives that no variable takes — goes as the
+  call, the operator or the read of a field it is given to is done, the last
+  made first, and before the rest of the statement goes on. One that holds a
+  region stays while what is made of it may refer into it, until the statement
+  is done at the latest (§2.1).
+- What a **field** of an object holds, read for a call, is held until the call
+  returns, whoever stores another in the field meanwhile: the call itself, a
+  `deinit`, another task over a wait, or another thread that a lock let go of,
+  or an atomic that releases, let go on (#3081). A relaxed atomic orders no
+  such store, which is a race.
+
+So `if let g = given { … }` does not end what `given` holds, whether `given` is
+an optional, a union or a struct. The optimiser removes counts, and moves the
+end of a value only where nothing can tell: a value whose destruction may run a
+`deinit` ends where these rules say at every `-O` level, and in the interpreter.
+One that runs none — a string, an array of numbers — may be freed as soon as it
+is no longer read.
+
+As the program ends, once `main` has returned, its globals — module-level
+variables and `static` ones — are destroyed, the last made first, but for what a
+`deinit` may read: no `deinit` reads a global that has gone.
+
+- A global that a `deinit` may read goes after every global that may hold an
+  object with such a `deinit`. What a `deinit` may read is what its code names,
+  through whatever it calls; where it calls a closure and it is not seen which,
+  that is any the program makes.
+- Where there is no such order the global is not destroyed: two whose
+  `deinit`s may each read the other, or one that may read itself. Their
+  `deinit`s do not run, and the leak check does not count what they hold.
+- The standard library's globals and those of a program's dependencies are made
+  as they are first reached. Those that may hold an object with a `deinit` of
+  the program's go before the globals such a `deinit` may read, the others last
+  of all. One that a `deinit` reads after it went is made anew, as on its first
+  use.
+
+So a `deinit` may write to a log, a counter or a registry in a global, whichever
+is declared first.
 
 An object whose initialiser throws was never made. Its allocator marks it
 unmade (a flag bit, `sable_object_unmade`) before letting go of it, and its
@@ -400,6 +448,15 @@ loan is an access, a read, that lasts until the call or the `for` it is lent
 to is done: `log.file.read(log.rotate())`, where `rotate` stores another file,
 traps with "overlapping accesses to the same storage".
 
+Accesses are a task's own: what another task does while this one waits
+overlaps nothing of it. Not so such a loan, for a `@noncopy` value is ended
+where it is by whoever puts another in its place. One that is open as its task
+waits (`await file.slow()` in an actor whose other calls may run meanwhile) is
+known to every task: a store there traps until the call that is lent the value
+is over, in every build (#2760). An `await` in a call that is lent nothing
+holds nothing, and a place that cannot hold a `@noncopy` value is never asked
+about.
+
 An access covers a path: a variable, then the fields, tuple elements and
 optionals inside it, an array's elements being one. `two(&t.0, &t.1)` is two
 places; `grow(&t.0, &t.0)`, `take(&t, &t.0)` and `o?.absorb(&o!.xs)` are
@@ -452,6 +509,13 @@ such a build does with it is limited as follows:
   is written and read where it is. A reference into the value that the callee
   gives back, or leaves in the value itself or in another `inout` argument,
   refers to the place once the value is back in it.
+- **After a panic** that `Task.catchingPanic` catches, a place that was lent to
+  a call which did not return holds what the call had there as it stopped, moved
+  back as if it had returned: whole, whatever it is, and let go of once (#3402).
+  A field of the value that the call had assigned and that is counted is the one
+  assigned; one that holds nothing counted may still be the one before it. What
+  something else stored in the place meanwhile is leaked, as is what the calls
+  held: a `deinit` of those may never run.
 - **A closure** that has captured a reference into the value (`let name =
   &item.name`, then `{ name }`) does not leave the call, whoever the callee is:
   that is refused where the callee is compiled (§2.4, rule 6), so no caller has
@@ -556,7 +620,12 @@ given back:
   element of one alike. One no variable holds, a call's result or
   what an object's field has at the time, is kept as long as a
   variable declared there where what it gives back may refer into it, and that
-  is not returned.
+  is not returned. One in a variable stays there until the last use of what a
+  call of it gave back: another closure put in its place before that, by an
+  assignment, by a call the variable, its field or its element is lent to, or
+  by a call that may run a closure that captures it, is an error (S3062), as a
+  change of an array is while a reference to its element is used (#2562). To
+  use it longer, call a copy, in a variable of its own.
 
 ```sable
 struct Getter { let get: () -> Note& }
@@ -663,8 +732,17 @@ is and goes nowhere: a reference to one is as one to a field.
 
 A variable that a closure captures and changes is shared with it, and a
 reference to it, or to a field of it, is the variable itself all the same:
-`let r = &n; r = 9; bump(); print(n)` sees both writes. A closure that
-captures an array may change it with nothing at the call to say so, so a
+`let r = &n; r = 9; bump(); print(n)` sees both writes. It is shared in a
+box, which is in the function's frame, so that nothing is allocated, where no
+closure that shares it can outlive the call or run beside it: each is given to
+a parameter that is not `@escaping`, or is named by a `let` or is a local
+function that is only called or passed on so, and is in no closure that may
+outlive the call. So it is for an `inout` parameter and for `self`. One
+closure that may be kept puts the box on the heap for all of them (#1785). An
+`async` function's box is on the heap too where it is needed after a
+suspension.
+
+A closure that captures an array may change it with nothing at the call to say so, so a
 reference into an element of such an array holds it from every call that may
 run one: the closure's own, one it is passed to, and, where a closure has
 been given to something that keeps it, any call at all (S3062). In the
@@ -748,7 +826,10 @@ Consequences, all of them inherited from Goose:
   order.lines` walks; `order.lines[3]` is a compile error unless `Line` is
   fixed-size. Build a side index of references if you need random access.
 - **In-place construction.** Values are built at their final destination;
-  there is no "construct then copy".
+  there is no "construct then copy". A call makes one as braces do:
+  `Order(id: 1, lines: [])` builds the same bytes as
+  `Order { id: 1, lines: [] }`, with the defaults of the fields not given. An
+  `init` of its own starts with every field empty and sets them in place.
 - **Position independence.** No absolute pointers means the block can be
   `memcpy`'d, written to disk, or sent over a socket as-is. For the same
   reason it is never `@noncopy`, nor holds a `@noncopy` value (S3058): its
@@ -909,7 +990,9 @@ never changed. A `mutating` member of `T[:]` — `sort()`, `reverse()`,
 changes the elements where they are, and a range passed inout,
 `f(&xs[1..<3])`, is lent the same way, that range alone; whatever the callee
 leaves in the view's place is stored back over them after (of the same count,
-or a trap). Where
+or a trap). A growable array lends a range passed inout too: its buffer is made
+unshared first, the callee writes the elements where they are, and only a slice
+left in the view's place is stored over the range. Where
 the proof fails — a slice stored, returned, captured, given to a callee that
 keeps it — the view is the elements copied into a buffer of their own, as
 `toArray()` always is: correct, and one allocation. (Within a build compiled
@@ -1035,6 +1118,16 @@ the churn** — is the idiom the language is designed to make natural.
   a closure may give it out: it has ended by then, and says so when used.
   `pool.keep(move lease)` takes an object out of its pool for good, and
   gives any.
+- The `CStr` that `withCString` lends, a text's or a `CString`'s, is a pointer to
+  text that is there for the call alone, and safe code may read one. So the
+  closure given it neither gives it out, itself or in what may hold it, nor
+  leaves it in what the code around has, nor throws it (S3227); what is made
+  of its text, `$0.string` or a length, goes where it likes. It is so of any
+  function with a parameter of a function type that takes a `CStr` and is not
+  `@escaping`. A function that is given a `CStr` leaves it in no global, which
+  its caller would not see (S3227 too), but in an `unsafe` block, for text that
+  stays (#3164). The pointers the other methods lend (`withPointer`,
+  `withCStrings`) are `RawPtr`s, whose every use is `unsafe` (#2587).
 - An `RwLock`, a `OnceCell`, a `Lazy` and an `AtomicReference` give one value
   to many tasks at once, so tasks may share one only of a Sendable value. They
   say so by a field of `Holds<Value>`, Sable.Core's `PhantomData`, as an address

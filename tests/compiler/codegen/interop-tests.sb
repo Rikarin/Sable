@@ -1417,3 +1417,159 @@ fn main() {
 //@ run: dump ir --target x86_64-unknown-linux-gnu
 //@ view: grep ^define internal .*c_entry\.P\.inset|libobjc\.A\.dylib|objc_allocateClassPair|objc_msgSend_stret
 //@ check: clean
+//=== a-c-string-lent-for-a-call-does-not-get-out-of-it
+//@ run: check
+//@ view: claims
+// A 'CStr' is there while the closure it is lent to runs, and safe code may
+// read one (#2587): what may hold it stays inside.
+module Test
+
+import Sable.Interop
+
+struct Named {
+    let text: CStr
+    let n: Int
+}
+
+struct Thrown: Error {
+    let text: CStr
+}
+
+final class Keeper {
+    var text: CStr? = none
+
+    init() { }
+}
+
+fn given() -> CStr => "a".withCString { $0 }   //! S3227 this gives out the 'CStr' that 'withCString' lends
+
+fn inStruct() -> Named {
+    return "a".withCString { Named(text: $0, n: 1) }   //! S3227 this gives out the 'CStr'
+}
+
+fn inArray() -> CStr[] {
+    return "a".withCString { [$0] }   //! S3227 this gives out the 'CStr'
+}
+
+fn inOptional() -> CStr? {
+    return "a".withCString { (text) -> CStr? in text }   //! S3227 this gives out the 'CStr'
+}
+
+fn inClosure() -> () -> Int {
+    return "a".withCString { (text) -> () -> Int in return { text.count } }   //! S3227 this gives out the 'CStr'
+}
+
+fn stored() -> Int {
+    var kept: CStr? = none
+    "a".withCString { kept = $0 }   //! S3227 this may leave the 'CStr'
+    return kept?.count ?? 0
+}
+
+fn appended() -> Int {
+    var all: CStr[] = []
+    "a".withCString { all.append($0) }   //! S3227 this may leave the 'CStr'
+    return all[0].count
+}
+
+fn inObject(_ keeper: Keeper) {
+    "a".withCString { keeper.text = $0 }   //! S3227 this may leave the 'CStr'
+}
+
+fn thrown() throws(Thrown) {
+    try "a".withCString { (text) throws(Thrown) -> Void in
+        throw Thrown(text: text)   //! S3227 this gives out the 'CStr'
+    }
+}
+
+fn withBoth<R>(_ a: String, _ b: String, _ body: (CStr, CStr) -> R) -> R {
+    return a.withCString { first in b.withCString { second in body(first, second) } }
+}
+
+fn ofOwn() -> CStr {
+    return withBoth("a", "b") { a, b in b }   //! S3227 this gives out the 'CStr' that 'withBoth' lends
+}
+
+fn ofValue(_ body: @escaping (CStr) -> Int) -> Int {
+    return "a".withCString(body)   //! S3227 'withCString' lends this closure a 'CStr'
+}
+
+fn lengths(_ a: String, _ b: String) -> Int {
+    return a.withCString { first in
+        return b.withCString { second in
+            let both = [first, second]
+            return both[0].count + both[1].count
+        }
+    }
+}
+
+fn length(_ text: CStr) -> Int => text.count
+
+fn accepted() -> Int {
+    let text = "a".withCString { $0.string }
+    let bytes = "a".withCString { $0.count }
+    let both = withBoth("a", "b") { a, b in "\(a.string)\(b.string)" }
+    var kept = ""
+    "a".withCString { kept = $0.string }
+    var total = 0
+    "a".withCString { text in
+        let same = text
+        total += same.count
+    }
+
+    let named = "a".withCString { length($0) } + "b".withCString(length)
+    let vouched = "a".withCString { text in unsafe { text.count } }
+    return text.count + bytes + both.count + kept.count + total + named + vouched + lengths("a", "b")
+}
+//=== the-text-of-a-cstring-does-not-outlive-it
+//@ run: check
+//@ view: claims
+module Test
+
+import Sable.Concurrency
+import Sable.Interop
+
+// #3164: a CString lends its pointer under the rule withCString of a text has.
+fn made(_ text: String) -> CStr => try! CString(text).withCString { $0 }  //! S3227 this gives out the 'CStr'
+
+fn reassigned() {
+    var name = try! CString("one")
+    var kept: CStr? = none
+    name.withCString { kept = $0 }  //! S3227 leave the 'CStr'
+    name = try! CString("two")
+    print("\(kept?.count ?? 0) \(name.count)")
+}
+
+final class Keeper { var text: CStr? = none }
+
+@MainActor var last: CStr? = none
+@MainActor let keeper: Keeper = Keeper()
+@MainActor var all: CStr[] = []
+let locked: Mutex<CStr?> = Mutex(none)
+
+// What a function is given it leaves in no global: its caller sees no more
+// of it than that it was called.
+@MainActor fn keep(_ text: CStr) { last = text }  //! S3227 'keep' is given in a global
+@MainActor fn keepIn(_ text: CStr) { keeper.text = text }  //! S3227 'keepIn' is given in a global
+@MainActor fn keepAll(_ text: CStr?) { if let t = text { all.append(t) } }  //! S3227 'keepAll' is given in a global
+fn keepLocked(_ text: CStr) { locked.withLock { $0 = text } }  //! S3227 'keepLocked' is given in a global
+
+struct Own {
+    @MainActor static var text: CStr? = none
+
+    @MainActor static fn keep(_ given: CStr) { text = given }  //! S3227 'keep' is given in a global
+}
+
+@MainActor fn vouched(_ text: CStr) { unsafe { last = text } }
+fn used(_ text: CStr) -> Int => text.count + text.string.count
+fn put(_ text: CStr, in keeper: Keeper) { keeper.text = text }
+
+@MainActor
+fn right() {
+    "abc".withCString { vouched($0) }
+    print("abc".withCString { used($0) })
+    "abc".withCString { text in
+        let own = Keeper()
+        put(text, in: own)
+        print(own.text?.count ?? 0)
+    }
+}

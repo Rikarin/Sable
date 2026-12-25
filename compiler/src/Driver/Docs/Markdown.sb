@@ -1,0 +1,739 @@
+module Main
+
+// The Markdown of doc comments (spec/SYNTAX.md §25) as HTML, for 'sable
+// doc': a comment is read into its blocks first (paragraphs, headings, code,
+// lists, tables), then each is written, its text with code spans, emphasis
+// and links. It reads what CommonMark and GitHub's tables say of these, so
+// that a page shows what an editor's hover does; what else Markdown has is
+// shown as it is typed. All text is escaped, and only a link that leads to
+// the web, to a mail address or to a place beside the page is made one.
+
+import Sable.Collections
+import Sable.Text
+
+/// A block of a comment.
+union MarkdownBlock {
+    /// A paragraph's text, its lines joined with spaces.
+    Paragraph(String)
+
+    /// '# …' to '###### …': its level, from 1, and its text.
+    Heading(Int, String)
+
+    /// The code between fences, or lines indented by four spaces.
+    Code(String)
+
+    /// A list: the number it starts at, none for a bulleted one; whether
+    /// blank lines part its items, which are then paragraphs; and each
+    /// item's blocks.
+    List(Int?, Bool, MarkdownBlock[][])
+
+    /// A table: its header's cells, how each column is aligned ("" for one
+    /// that does not say), and its rows, each as long as the header.
+    Table(String[], String[], String[][])
+}
+
+/// A list item's marker: where its text starts in the line.
+struct MarkdownMarker {
+    /// The bullet, or '.' or ')' after a number: what the items of one list
+    /// have in common.
+    let sign: Char
+
+    /// An item's number, none for a bullet.
+    let number: Int?
+
+    /// How many columns the lines under it are indented by.
+    let width: Int
+
+    /// What is after it on its line.
+    let text: String
+}
+
+struct Markdown {
+    // ---- Blocks -----------------------------------------------------------
+
+    static fn blocks(_ text: String) -> MarkdownBlock[] => Markdown.blocks(text.split(separator: '\n').map({ $0.trimmedEnd(where: { c in c == '\r' }) }))
+
+    static fn blocks(_ lines: String[]) -> MarkdownBlock[] {
+        var found: MarkdownBlock[] = []
+        var i = 0
+        while i < lines.count {
+            let line = lines[i]
+            if line.trimmed().isEmpty {
+                i += 1
+            } else if Markdown.indent(line) >= 4 {
+                found.append(.Code(Markdown.indentedCode(lines, &i)))
+            } else if let fence = Markdown.fence(line) {
+                found.append(.Code(Markdown.fencedCode(lines, &i, fence)))
+            } else if let (level, title) = Markdown.heading(line) {
+                found.append(.Heading(level, title))
+                i += 1
+            } else if let marker = Markdown.marker(line) {
+                found.append(Markdown.list(lines, &i, marker))
+            } else if Markdown.startsTable(lines, i) {
+                found.append(Markdown.table(lines, &i))
+            } else {
+                var paragraph = [line.trimmed()]
+                i += 1
+                while i < lines.count && !Markdown.endsParagraph(lines, i) {
+                    paragraph.append(lines[i].trimmed())
+                    i += 1
+                }
+
+                found.append(.Paragraph(paragraph.joined(separator: " ")))
+            }
+        }
+
+        return found
+    }
+
+    /// Whether a line is not the paragraph's before it. A number is prose
+    /// there unless it is 1: 'as RFC\n9000. It'.
+    static fn endsParagraph(_ lines: String[], _ i: Int) -> Bool {
+        let line = lines[i]
+        if line.trimmed().isEmpty || Markdown.fence(line) != none || Markdown.heading(line) != none || Markdown.startsTable(lines, i) {
+            return true
+        }
+
+        guard let marker = Markdown.marker(line) else {
+            return false
+        }
+
+        return !marker.text.trimmed().isEmpty && (marker.number ?? 1) == 1
+    }
+
+    /// How many spaces a line starts with.
+    static fn indent(_ line: String) -> Int {
+        var count = 0
+        for c in line {
+            if c != ' ' {
+                break
+            }
+
+            count += 1
+        }
+
+        return count
+    }
+
+    /// A line without the first 'columns' spaces of it, or those it has.
+    static fn dedented(_ line: String, _ columns: Int) -> String {
+        let spaces = Markdown.indent(line)
+        return line.slice(from: spaces < columns ? spaces : columns, to: line.count)
+    }
+
+    /// How many backquotes a line that opens a code block starts with; none
+    /// for one that opens none, as one with another backquote after them is
+    /// a code span's.
+    static fn fence(_ line: String) -> Int? {
+        let text = line.trimmedStart()
+        let rest = text.trimmedStart(where: { c in c == '`' })
+        let ticks = text.count - rest.count
+        return ticks >= 3 && !rest.contains("`") ? ticks : none
+    }
+
+    static fn fencedCode(_ lines: String[], _ i: inout Int, _ ticks: Int) -> String {
+        let columns = Markdown.indent(lines[i])
+        var code: String[] = []
+        i += 1
+        while i < lines.count {
+            let line = lines[i]
+            i += 1
+            if let closing = Markdown.fence(line), closing >= ticks && line.trimmed().count == closing {
+                break
+            }
+
+            code.append(Markdown.dedented(line, columns))
+        }
+
+        return code.joined(separator: "\n")
+    }
+
+    static fn indentedCode(_ lines: String[], _ i: inout Int) -> String {
+        var code: String[] = []
+        while i < lines.count && (Markdown.indent(lines[i]) >= 4 || lines[i].trimmed().isEmpty) {
+            code.append(Markdown.dedented(lines[i], 4))
+            i += 1
+        }
+
+        while let last = code.last, last.trimmed().isEmpty {
+            code.removeLast()
+        }
+
+        return code.joined(separator: "\n")
+    }
+
+    static fn heading(_ line: String) -> (Int, String)? {
+        let text = line.trimmed()
+        let rest = text.trimmedStart(where: { c in c == '#' })
+        let level = text.count - rest.count
+        if level < 1 || level > 6 || !rest.isEmpty && !rest.hasPrefix(" ") {
+            return none
+        }
+
+        // '## Title ##'.
+        let title = rest.trimmedEnd(where: { c in c == '#' })
+        return (level, (title.hasSuffix(" ") ? title : rest).trimmed())
+    }
+
+    // ---- Lists ------------------------------------------------------------
+
+    static fn marker(_ line: String) -> MarkdownMarker? {
+        let indent = Markdown.indent(line)
+        if indent > 3 {
+            return none
+        }
+
+        let text = line.slice(from: indent, to: line.count)
+        guard let first = text.first else {
+            return none
+        }
+
+        var sign = first
+        var number: Int? = none
+        var length = 1
+        if first >= '0' && first <= '9' {
+            let rest = text.trimmedStart(where: { c in c >= '0' && c <= '9' })
+            let digits = text.count - rest.count
+            guard digits <= 9, let after = rest.first, after == '.' || after == ')' else {
+                return none
+            }
+
+            sign = after
+            number = try? Int.parse(text.slice(from: 0, to: digits))
+            length = digits + 1
+        } else if first != '-' && first != '*' && first != '+' {
+            return none
+        }
+
+        let rest = text.slice(from: length, to: text.count)
+        if !rest.isEmpty && !rest.hasPrefix(" ") {
+            return none
+        }
+
+        // The text starts after one space, or after up to four where they
+        // line it up; after more it is code.
+        let spaces = Markdown.indent(rest)
+        let gap = rest.trimmed().isEmpty || spaces > 4 ? 1 : spaces
+        return MarkdownMarker(sign: sign, number: number, width: indent + length + gap, text: Markdown.dedented(rest, gap))
+    }
+
+    static fn list(_ lines: String[], _ i: inout Int, _ first: MarkdownMarker) -> MarkdownBlock {
+        var items: MarkdownBlock[][] = []
+        var isLoose = false
+        var marker = first
+        while true {
+            let (item, partedInside) = Markdown.itemLines(lines, &i, marker)
+            items.append(Markdown.blocks(item))
+            isLoose = isLoose || partedInside
+
+            // The next item, after blank lines or none.
+            var next = i
+            while next < lines.count && lines[next].trimmed().isEmpty {
+                next += 1
+            }
+
+            guard next < lines.count, let following = Markdown.marker(lines[next]), following.sign == marker.sign && (following.number == none) == (marker.number == none) else {
+                break
+            }
+
+            isLoose = isLoose || next > i
+            i = next
+            marker = following
+        }
+
+        return .List(first.number, isLoose, items)
+    }
+
+    /// The lines of a list's item, without what indents them, and whether a
+    /// blank line parts two of its blocks. A line that is not indented and
+    /// starts no block goes on with the item's paragraph, as prose that is
+    /// wrapped does.
+    static fn itemLines(_ lines: String[], _ i: inout Int, _ marker: MarkdownMarker) -> (String[], Bool) {
+        var item = [marker.text]
+        var fence = Markdown.fence(marker.text)
+        var isParted = false
+        i += 1
+        while i < lines.count {
+            let line = lines[i]
+            if line.trimmed().isEmpty {
+                // Part of the item only where more of it follows.
+                var next = i
+                while next < lines.count && lines[next].trimmed().isEmpty {
+                    next += 1
+                }
+
+                if next == lines.count || Markdown.indent(lines[next]) < marker.width {
+                    break
+                }
+
+                isParted = isParted || fence == none
+                while i < next {
+                    item.append("")
+                    i += 1
+                }
+
+                continue
+            }
+
+            if Markdown.indent(line) < marker.width && (fence != none || Markdown.marker(line) != none || Markdown.endsParagraph(lines, i)) {
+                break
+            }
+
+            let text = Markdown.dedented(line, marker.width)
+            if let ticks = Markdown.fence(text) {
+                if let opened = fence {
+                    fence = ticks >= opened ? none : opened
+                } else {
+                    fence = ticks
+                }
+            }
+
+            item.append(text)
+            i += 1
+        }
+
+        return (item, isParted)
+    }
+
+    // ---- Tables -----------------------------------------------------------
+
+    /// Whether a line is a table's header: the line under it rules as many
+    /// columns, '|---|:-:|'.
+    static fn startsTable(_ lines: String[], _ i: Int) -> Bool {
+        if !lines[i].contains("|") || i + 1 >= lines.count {
+            return false
+        }
+
+        guard let columns = Markdown.alignments(lines[i + 1]) else {
+            return false
+        }
+
+        return columns.count == Markdown.cells(lines[i]).count
+    }
+
+    /// How each column is aligned, of the line that rules a table's; none
+    /// for any other line.
+    static fn alignments(_ line: String) -> String[]? {
+        if !line.contains("|") {
+            return none
+        }
+
+        var found: String[] = []
+        for cell in Markdown.cells(line) {
+            let dashes = cell.trimmed(where: { c in c == ':' })
+            if dashes.isEmpty || !dashes.allSatisfy({ $0 == '-' }) || cell.count > dashes.count + 2 {
+                return none
+            }
+
+            let (left, right) = (cell.hasPrefix(":"), cell.hasSuffix(":"))
+            found.append(left && right ? "center" : right ? "right" : left ? "left" : "")
+        }
+
+        return found
+    }
+
+    /// The cells of a row: what '|' parts, but for one written '\|'.
+    static fn cells(_ line: String) -> String[] {
+        var row = line.trimmed()
+        if row.hasPrefix("|") {
+            row = row.slice(from: 1, to: row.count)
+        }
+
+        var cells: String[] = []
+        let cell = TextBuilder()
+        var isEscaped = false
+        for c in row {
+            if c == '|' && !isEscaped {
+                cells.append(cell.build().trimmed())
+                cell.clear()
+                continue
+            }
+
+            if isEscaped && c != '|' {
+                cell.append('\\')
+            }
+
+            isEscaped = c == '\\' && !isEscaped
+            if !isEscaped {
+                cell.append(c)
+            }
+        }
+
+        if isEscaped {
+            cell.append('\\')
+        }
+
+        // What follows the last '|', where a row does not end with one.
+        let last = cell.build().trimmed()
+        if !last.isEmpty || cells.isEmpty {
+            cells.append(last)
+        }
+
+        return cells
+    }
+
+    static fn table(_ lines: String[], _ i: inout Int) -> MarkdownBlock {
+        let header = Markdown.cells(lines[i])
+        let alignments = Markdown.alignments(lines[i + 1]) ?? []
+        var rows: String[][] = []
+        i += 2
+        while i < lines.count && lines[i].contains("|") && !lines[i].trimmed().isEmpty {
+            var row = Markdown.cells(lines[i])
+            while row.count < header.count {
+                row.append("")
+            }
+
+            while row.count > header.count {
+                row.removeLast()
+            }
+
+            rows.append(row)
+            i += 1
+        }
+
+        return .Table(header, alignments, rows)
+    }
+
+    // ---- HTML -------------------------------------------------------------
+
+    /// The text as HTML. 'link' gives where a code span leads, by its code:
+    /// the page of the type it names.
+    static fn html(_ text: String, link: (String) -> String?) -> String {
+        let html = TextBuilder()
+        for block in Markdown.blocks(text) {
+            Markdown.write(block, html, link)
+        }
+
+        return html.build()
+    }
+
+    static fn write(_ block: MarkdownBlock, _ html: TextBuilder, _ link: (String) -> String?) {
+        match block {
+            case .Paragraph(let text) => html.append("<p>\(Markdown.inline(text, link: link))</p>\n")
+            case .Heading(let level, let text) => {
+                // Under the page's own headings, the first and the second.
+                let tag = "h\(level > 4 ? 6 : level + 2)"
+                html.append("<\(tag)>\(Markdown.inline(text, link: link))</\(tag)>\n")
+            }
+            case .Code(let code) => html.append("<pre class=\"code\">\(Html.escape(code))</pre>\n")
+            case .List(let start, let isLoose, let items) => {
+                let tag = start == none ? "ul" : "ol"
+                let from = (start ?? 1) == 1 ? "" : " start=\"\(start ?? 1)\""
+                html.append("<\(tag)\(from)>\n")
+                for item in items {
+                    html.append("<li>")
+                    for (i, inner) in item.enumerated() {
+                        if !isLoose, case .Paragraph(let text) = inner {
+                            html.append(Markdown.inline(text, link: link))
+                            html.append(i + 1 < item.count ? "\n" : "")
+                        } else {
+                            Markdown.write(inner, html, link)
+                        }
+                    }
+
+                    html.append("</li>\n")
+                }
+
+                html.append("</\(tag)>\n")
+            }
+            case .Table(let header, let alignments, let rows) => {
+                html.append("<table>\n<thead>\n")
+                Markdown.write(row: header, "th", alignments, html, link)
+                html.append("</thead>\n<tbody>\n")
+                for row in rows {
+                    Markdown.write(row: row, "td", alignments, html, link)
+                }
+
+                html.append("</tbody>\n</table>\n")
+            }
+        }
+    }
+
+    static fn write(row: String[], _ tag: String, _ alignments: String[], _ html: TextBuilder, _ link: (String) -> String?) {
+        html.append("<tr>")
+        for (i, cell) in row.enumerated() {
+            let aligned = alignments[i].isEmpty ? "" : " style=\"text-align: \(alignments[i])\""
+            html.append("<\(tag)\(aligned)>\(Markdown.inline(cell, link: link))</\(tag)>")
+        }
+
+        html.append("</tr>\n")
+    }
+
+    // ---- Text -------------------------------------------------------------
+
+    /// A block's text as HTML: its code spans, '**strong**' and '*emphasis*',
+    /// '[links](…)', and '\' before a sign that is meant as it is.
+    static fn inline(_ text: String, link: (String) -> String?) -> String {
+        let chars = HtmlDocWriter.chars(text)
+        let html = TextBuilder()
+        Markdown.inline(chars, 0, chars.count, html, link)
+        return html.build()
+    }
+
+    static fn inline(_ chars: Char[], _ from: Int, _ to: Int, _ html: TextBuilder, _ link: (String) -> String?, isLinked: Bool = false) {
+        var plain = from
+        var i = from
+
+        // What was read as it is, up to 'end'; reading goes on at 'next'.
+        fn flush(_ end: Int, _ next: Int) {
+            html.append(Html.escape(HtmlDocWriter.text(chars, plain, end)))
+            plain = next
+            i = next
+        }
+
+        while i < to {
+            let c = chars[i]
+            if c == '\\' && i + 1 < to && Markdown.isSign(chars[i + 1]) {
+                flush(i, i + 1)
+                i += 1
+            } else if c == '`' {
+                let ticks = Markdown.run(chars, i, to)
+                guard let end = Markdown.closingTicks(chars, i + ticks, to, ticks) else {
+                    i += ticks
+                    continue
+                }
+
+                let code = Markdown.code(chars, i + ticks, end)
+                flush(i, end + ticks)
+                let written = "<code>\(Html.escape(code))</code>"
+                html.append(link(code).map({ "<a href=\"\(Html.escape($0))\">\(written)</a>" }) ?? written)
+            } else if c == '*' {
+                let stars = Markdown.run(chars, i, to)
+                guard Markdown.opensEmphasis(chars, i, from, to, stars), let end = Markdown.closingStars(chars, i + stars, to, stars) else {
+                    i += stars
+                    continue
+                }
+
+                let start = i + stars
+                flush(i, end + stars)
+                html.append(stars > 1 ? "<strong>" : "")
+                html.append(stars != 2 ? "<em>" : "")
+                Markdown.inline(chars, start, end, html, link, isLinked: isLinked)
+                html.append(stars != 2 ? "</em>" : "")
+                html.append(stars > 1 ? "</strong>" : "")
+            } else if c == '[' && !isLinked, let (textEnd, url, end) = Markdown.link(chars, i, to) {
+                let start = i + 1
+                flush(i, end)
+                html.append("<a href=\"\(Html.escape(url))\">")
+                // A link holds no other.
+                Markdown.inline(chars, start, textEnd, html, { _ in none }, isLinked: true)
+                html.append("</a>")
+            } else {
+                i += 1
+            }
+        }
+
+        flush(to, to)
+    }
+
+    /// Where a sentence does not end, though a capital may follow.
+    static let abbreviations: String[] = ["e.g.", "i.e.", "etc.", "cf.", "vs."]
+
+    /// A paragraph's first sentence: up to a full stop outside a code span
+    /// that a space and a capital letter follow, and that does not end an
+    /// abbreviation; else all of it.
+    static fn firstSentence(_ text: String) -> String {
+        let chars = HtmlDocWriter.chars(text)
+        var i = 0
+        while i < chars.count {
+            if chars[i] == '`' {
+                let ticks = Markdown.run(chars, i, chars.count)
+                i = (Markdown.closingTicks(chars, i + ticks, chars.count, ticks) ?? i) + ticks
+                continue
+            }
+
+            if chars[i] == '.' && i + 2 < chars.count && chars[i + 1] == ' ' && chars[i + 2].isUppercase && !Markdown.endsAbbreviation(chars, i + 1) {
+                return HtmlDocWriter.text(chars, 0, i + 1)
+            }
+
+            i += 1
+        }
+
+        return text
+    }
+
+    /// Whether the text up to 'end' ends with an abbreviation, a word of its
+    /// own.
+    static fn endsAbbreviation(_ chars: Char[], _ end: Int) -> Bool {
+        return Markdown.abbreviations.contains(where: { short in
+            let start = end - short.count
+            return start >= 0 && HtmlDocWriter.text(chars, start, end).lowercased() == short && (start == 0 || !chars[start - 1].isLetter)
+        })
+    }
+
+    /// A sign Markdown gives a meaning, which '\' takes from it.
+    static fn isSign(_ c: Char) -> Bool {
+        return match c {
+            case '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '<' | '>' | '(' | ')' | '#' | '+' | '-' | '.' | '!' | '|' => true
+            default                                                                                                         => false
+        }
+    }
+
+    /// How often the character at 'i' is there from it on.
+    static fn run(_ chars: Char[], _ i: Int, _ to: Int) -> Int {
+        var end = i
+        while end < to && chars[end] == chars[i] {
+            end += 1
+        }
+
+        return end - i
+    }
+
+    /// Where as many backquotes as opened a code span close it.
+    static fn closingTicks(_ chars: Char[], _ from: Int, _ to: Int, _ ticks: Int) -> Int? {
+        var i = from
+        while i < to {
+            if chars[i] != '`' {
+                i += 1
+                continue
+            }
+
+            let count = Markdown.run(chars, i, to)
+            if count == ticks {
+                return i
+            }
+
+            i += count
+        }
+
+        return none
+    }
+
+    /// A span's code: without the one space at each end that keeps a
+    /// backquote apart from the span's own.
+    static fn code(_ chars: Char[], _ from: Int, _ to: Int) -> String {
+        let code = HtmlDocWriter.text(chars, from, to)
+        let isPadded = to - from > 2 && chars[from] == ' ' && chars[to - 1] == ' ' && !code.trimmed().isEmpty
+        return isPadded ? HtmlDocWriter.text(chars, from + 1, to - 1) : code
+    }
+
+    /// Whether stars open emphasis: up to three, before a word, code or a
+    /// link, and not in the middle of a word or of an operator, as '&*' and
+    /// '2*3' are.
+    static fn opensEmphasis(_ chars: Char[], _ i: Int, _ from: Int, _ to: Int, _ stars: Int) -> Bool {
+        if stars > 3 || i + stars >= to {
+            return false
+        }
+
+        let next = chars[i + stars]
+        if !(next.isLetter || next.isDigit || next == '`' || next == '[' || next == '(' || next == '@' || next == '*') {
+            return false
+        }
+
+        if i == from {
+            return true
+        }
+
+        let before = chars[i - 1]
+        return before == ' ' || before == '(' || before == '[' || before == '"' || before == '\'' || before == '—' || before == '*'
+    }
+
+    /// Where as many stars close emphasis: after what is no space, and not
+    /// before more of a word; code spans are stepped over.
+    static fn closingStars(_ chars: Char[], _ from: Int, _ to: Int, _ stars: Int) -> Int? {
+        var i = from
+        while i < to {
+            let c = chars[i]
+            if c == '\\' {
+                i += 2
+            } else if c == '`' {
+                let ticks = Markdown.run(chars, i, to)
+                i = (Markdown.closingTicks(chars, i + ticks, to, ticks) ?? i) + ticks
+            } else if c == '*' {
+                let count = Markdown.run(chars, i, to)
+                let after = i + count
+                if count == stars && i > from && chars[i - 1] != ' ' && (after == to || !(chars[after].isLetter || chars[after].isDigit)) {
+                    return i
+                }
+
+                i = after
+            } else {
+                i += 1
+            }
+        }
+
+        return none
+    }
+
+    /// The link that starts at a '[': where its text ends, what it leads to
+    /// and where it ends; none where there is none, or it leads where a page
+    /// should not (isSafe).
+    static fn link(_ chars: Char[], _ at: Int, _ to: Int) -> (Int, String, Int)? {
+        var depth = 0
+        var i = at
+        while i < to {
+            let c = chars[i]
+            if c == '\\' {
+                i += 1
+            } else if c == '`' {
+                let ticks = Markdown.run(chars, i, to)
+                i = (Markdown.closingTicks(chars, i + ticks, to, ticks) ?? i) + ticks - 1
+            } else if c == '[' {
+                depth += 1
+            } else if c == ']' {
+                depth -= 1
+                if depth == 0 {
+                    break
+                }
+            }
+
+            i += 1
+        }
+
+        let textEnd = i
+        if textEnd + 1 >= to || chars[textEnd + 1] != '(' {
+            return none
+        }
+
+        // Up to the ')' that is its own: a URL may hold a pair.
+        i = textEnd + 1
+        depth = 0
+        while i < to {
+            if chars[i] == '(' {
+                depth += 1
+            } else if chars[i] == ')' {
+                depth -= 1
+                if depth == 0 {
+                    break
+                }
+            }
+
+            i += 1
+        }
+
+        if i >= to {
+            return none
+        }
+
+        // '(url "title")': the title is not shown.
+        var url = HtmlDocWriter.text(chars, textEnd + 2, i).trimmed()
+        if url.hasSuffix("\""), let (before, _) = url.splitOnce(" \"") {
+            url = before.trimmed()
+        }
+
+        return Markdown.isSafe(url) ? (textEnd, url, i + 1) : none
+    }
+
+    /// Whether a page may link there: 'http:', 'https:' and 'mailto:', and a
+    /// place beside the page, which names no scheme. A browser drops
+    /// controls and reads '\' as '/', so a URL that holds one is no link.
+    static fn isSafe(_ url: String) -> Bool {
+        if url.isEmpty || url.hasPrefix("//") {
+            return false
+        }
+
+        for c in url {
+            if c <= ' ' || c == '\\' || c == '\u{7F}' || c.isWhitespace {
+                return false
+            }
+        }
+
+        let place = url.split(separator: '/')[0].split(separator: '?')[0].split(separator: '#')[0]
+        guard let (scheme, _) = place.splitOnce(":") else {
+            return true
+        }
+
+        let named = scheme.lowercased()
+        return named == "http" || named == "https" || named == "mailto"
+    }
+}

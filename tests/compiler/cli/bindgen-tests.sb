@@ -1213,3 +1213,286 @@ fn main() throws {
     print("\(unnamed.a) \(unnamed.b) \(zero.a) \(zero.b) \(zero.c) \(bools.a) \(bools.b) \(bools.c) \(bools.d)")
     print("\(crossing.a) \(crossing.b) \(crossing.c) \(either.a) \(either.b) \(small.a) \(both.e.b) \(both.s.a)")
 }
+//=== a-field-of-arrays-and-pointers-declared-inside-out-is-as-large-as-cs
+//@ steps
+//@ requires: clang
+// #2929: 'void (*handlers[4])(int)' was one pointer, 'int (*rows)[4]' four, and a struct declared
+// in the field that points at it was held by value, so that every field after one was somewhere
+// else. C says each struct's size, and reads and calls what the program set.
+sable bindgen shapes.h --module Shapes -o src/shapes.sb | -
+file src/shapes.sb | grep public var|^// .*: 
+$ {python} -I native.py
+sable run -q
+//--- shapes.h
+#include <stddef.h>
+typedef int (*Step)(int);
+struct Table { int n; void (*handlers[4])(int); int last; };
+struct Grid { char c; int (*cells[2][3])(void); char last; };
+struct Rows { int (*rows)[4]; char last; };
+struct Named { Step steps[3]; char last; };
+struct Made { int (*(*makers[2])(int))(char); char last; };
+struct Held { struct { int a, b, c; } *unnamed; struct Inner { int a, b, c; } *named; int last; };
+struct Several { struct { int a, b, c; } one, *two, three[2], *four[2]; int last; };
+struct Deep { struct { int a; Step steps[2]; } in[2]; char last; };
+struct Gives { struct Given { int a, b, c; } (*make[2])(int); int last; };
+struct Bits { Step steps[2]; unsigned low : 3; unsigned high : 5; int last; };
+struct Typed { __typeof__(int (*[3])(void)) of; int last; };
+union Either { Step steps[3]; int first; };
+#pragma pack(push, 1)
+struct Packed { char c; Step steps[2]; int last; };
+#pragma pack(pop)
+typedef Step Steps[2];
+struct ByTypedef { int (*(byTypedef[2]))(int); Steps steps; };
+struct Open { int n; void (*open[])(int); };
+size_t shape_size(int which);
+int shape_last(int which, const void *shape);
+int run_table(struct Table *table, int value);
+int run_deep(const struct Deep *deep, int value);
+int run_bits(const struct Bits *bits);
+int run_packed(const struct Packed *packed, int value);
+int run_either(const union Either *either, int value);
+int run_held(const struct Held *held);
+void fill_table(struct Table *table);
+//--- shapes.c
+#include "shapes.h"
+#define EACH(x) x(Table) x(Grid) x(Rows) x(Named) x(Made) x(Held) x(Several) x(Deep) x(Gives) x(Bits) x(Typed) x(Packed)
+#define SIZE(name) sizeof(struct name),
+#define LAST(name) case __COUNTER__ - BASE: return ((const struct name *)shape)->last;
+size_t shape_size(int which) { size_t sizes[] = { EACH(SIZE) sizeof(union Either) }; return sizes[which]; }
+enum { BASE = __COUNTER__ + 1 };
+int shape_last(int which, const void *shape) { switch (which) { EACH(LAST) } return -1; }
+static int seen;
+static void see(int value) { seen = seen * 10 + value; }
+void fill_table(struct Table *table) { table->n = 7; table->last = 9; for (int i = 0; i < 4; i++) table->handlers[i] = see; }
+int run_table(struct Table *table, int value) { seen = 0; for (int i = 0; i < 4; i++) table->handlers[i](value + i); return seen * 10 + table->last; }
+int run_deep(const struct Deep *deep, int value) { return deep->in[1].steps[1](value) + deep->in[1].a + deep->last; }
+int run_bits(const struct Bits *bits) { return bits->steps[1](bits->low) * 1000 + bits->high * 10 + bits->last; }
+int run_packed(const struct Packed *packed, int value) { return packed->steps[1](value) + packed->last; }
+int run_either(const union Either *either, int value) { return either->steps[2](value); }
+int run_held(const struct Held *held) { return held->unnamed->c * 100 + held->named->b * 10 + held->last; }
+//--- native.py
+import os, shutil, subprocess
+os.makedirs("c", exist_ok=True)
+subprocess.run(["clang", "-O1", "-w", "-c", "shapes.c", "-o", "shapes.o"], check=True)
+made = "c/shapes_c.lib" if os.name == "nt" else "c/libshapes_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "shapes.o"], check=True, stdout=subprocess.DEVNULL)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [.library("shapes_c", paths: ["c"])],
+}
+//--- src/main.sb
+module Main
+
+import Sable.Interop
+import Shapes
+
+fn thrice(_ value: CInt) -> CInt {
+    return value * 3
+}
+
+fn shape<T>(_ which: CInt, _ name: String, _ value: T) {
+    var copy = value
+    let last = Memory.withPointer(to: &copy) { p in unsafe { return shape_last(which, p.cast(to: Opaque.self)) } }
+    let size = MemoryLayout<T>.size
+    print("\(name): \(size as CSize == shape_size(which) ? "as large as C's" : "\(size) bytes, C's \(shape_size(which))"), its last \(last)")
+}
+
+fn main() {
+    let step = cFunction(thrice)
+    var bits = Bits(steps: [step, step], last: 9)
+    bits.low = 5
+    bits.high = 17
+    var inner = Inner(a: 1, b: 2, c: 3)
+    var unnamed = Held_unnamed(a: 4, b: 5, c: 6)
+    shape(0, "Table", Table(last: 41))
+    shape(1, "Grid", Grid(last: 42))
+    shape(2, "Rows", Rows(last: 43))
+    shape(3, "Named", Named(last: 44))
+    shape(4, "Made", Made(last: 45))
+    shape(5, "Held", Held(last: 46))
+    shape(6, "Several", Several(last: 47))
+    shape(7, "Deep", Deep(last: 48))
+    shape(8, "Gives", Gives(last: 49))
+    shape(9, "Bits", bits)
+    shape(10, "Typed", Typed(last: 51))
+    shape(11, "Packed", Packed(last: 52))
+    print("Either: \(MemoryLayout<Either>.size as CSize == shape_size(12))")
+    unsafe {
+        var table = Table()
+        print(Memory.withPointer(to: &table) { p in
+            unsafe {
+                fill_table(p)
+                return run_table(p, 1)
+            }
+        })
+        print("\(table.n) \(table.last)")
+        var deep = Deep(last: 2)
+        deep.in_[1].a = 100
+        deep.in_[1].steps[1] = step
+        print(Memory.withPointer(to: &deep) { p in unsafe { return run_deep(p, 5) } })
+        print(Memory.withPointer(to: &bits) { p in unsafe { return run_bits(p) } })
+        var packed = Packed(steps: [step, step], last: 1)
+        print(Memory.withPointer(to: &packed) { p in unsafe { return run_packed(p, 6) } })
+        var either = Either(steps: [step, step, step])
+        print(Memory.withPointer(to: &either) { p in unsafe { return run_either(p, 7) } })
+        var held = Held(last: 8)
+        held.unnamed = Memory.withPointer(to: &unnamed) { p in p }
+        held.named = Memory.withPointer(to: &inner) { p in p }
+        print(Memory.withPointer(to: &held) { p in unsafe { return run_held(p) } })
+        print("\(unnamed.c) \(inner.c)")
+    }
+}
+//=== a-parameter-hides-no-name-a-message-is-sent-by
+//@ run: bindgen --objc raw.h --module Raw -o {file}
+//@ requires: clang
+// #2930: the setter of a property 'raw' sent its message to the new value. Nor does a parameter
+// named as a class hide the class that a class method's message goes to.
+//--- raw.h
+@interface Thing
+@property (nonatomic) void *raw;
+- (void)take:(int)raw with:(int)self_;
++ (Thing * _Nullable)near:(Thing * _Nullable)Thing at:(int)raw;
+@end
+//=== a-parameter-hides-no-name-an-interface-calls-by
+//@ steps
+//@ requires: clang
+// 'slot' is the interface's own function, which a parameter of that name hid (#2930).
+sable bindgen env.h --module Env -o src/env.sb | -
+$ {python} -I native.py
+sable run -q
+//--- env.h
+struct Table;
+typedef const struct Table *Place;
+struct Table {
+    int (*sum)(Place *place, int raw, int slot, int call, int self);
+};
+Place *the_place(void);
+//--- env.c
+#include "env.h"
+static int sum(Place *place, int raw, int slot, int call, int self) { return raw * 1000 + slot * 100 + call * 10 + self; }
+static const struct Table table = { sum };
+static Place place = &table;
+Place *the_place(void) { return &place; }
+//--- native.py
+import os, shutil, subprocess
+os.makedirs("c", exist_ok=True)
+subprocess.run(["clang", "-O1", "-w", "-c", "env.c", "-o", "env.o"], check=True)
+made = "c/env_c.lib" if os.name == "nt" else "c/libenv_c.a"
+subprocess.run([shutil.which("llvm-ar") or "ar", "rcs", made, "env.o"], check=True, stdout=subprocess.DEVNULL)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    linkedLibraries: [.library("env_c", paths: ["c"])],
+}
+//--- src/main.sb
+module Main
+
+import Env
+
+fn main() {
+    unsafe {
+        print(the_place().sum(1, 2, 3, 4))
+    }
+}
+//=== an-integer-literal-is-read-as-c-reads-it
+//@ steps
+//@ requires: clang
+// #2878: an octal macro was bound as a decimal number, and one past Int's maximum as a negative
+// number or not at all. C prints the values too, each of its own type.
+sable bindgen numbers.h --module Numbers -o windows.sb -- --target=x86_64-pc-windows-msvc | -
+file windows.sb | grep public let|^// .*macro
+sable bindgen numbers.h --module Numbers -o linux.sb -- --target=x86_64-unknown-linux-gnu | -
+file linux.sb | grep public let .*Unsigned
+sable bindgen numbers.h --module Numbers -o src/numbers.sb | -
+$ {python} -I run.py
+sable run -q
+//--- numbers.h
+#define O_CREAT 0100
+#define S_IFMT 0170000
+#define ZERO 0
+#define ZEROES 00
+#define NEGATIVE (-010)
+#define NEGATIVE_LONG -0100L
+#define OCTAL_TOP 037777777777
+#define HEX 0xFF
+#define HEX_TOP 0x7FFFFFFF
+#define HEX_UNSIGNED 0xFFFFFFFF
+#define HEX_NEGATED (-0x80000000)
+#define HEX_LONG_LONG 0xFFFFFFFFLL
+#define DECIMAL 4294967295
+#define INT_LARGEST 9223372036854775807
+#define ALL_BITS 0xFFFFFFFFFFFFFFFF
+#define ALL_BITS_U 0xFFFFFFFFFFFFFFFFu
+#define TOO_BIG_FOR_INT 18446744073709551615
+#define WITH_U 0100u
+#define SAME_BITS ALL_BITS
+#define NO_NUMBER 089
+#define PAST_ALL 18446744073709551616
+#define PAST_ALL_HEX 0x10000000000000000
+//--- numbers.c
+#include <stdio.h>
+#include "numbers.h"
+#define SAY(x) printf("%s ", (x) < 0 ? "-" : "+"); printf("%llu\n", (unsigned long long)((x) < 0 ? -(x) : (x)));
+int main(void) {
+    SAY(O_CREAT) SAY(S_IFMT) SAY(ZEROES) SAY(NEGATIVE) SAY(NEGATIVE_LONG) SAY(OCTAL_TOP) SAY(HEX_UNSIGNED) SAY(HEX_NEGATED)
+    SAY(HEX_LONG_LONG) SAY(DECIMAL) SAY(INT_LARGEST) SAY(ALL_BITS) SAY(TOO_BIG_FOR_INT) SAY(WITH_U) SAY(SAME_BITS)
+}
+//--- run.py
+import os, subprocess
+program = os.path.abspath("numbers.exe")
+subprocess.run(["clang", "-w", "numbers.c", "-o", program], check=True)
+subprocess.run([program], check=True)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module Main
+
+import Numbers
+
+fn say<T: Comparable & Formattable>(_ value: T, _ zero: T) {
+    print("\(value < zero ? "" : "+ ")\(value)".replacing("-", with: "- "))
+}
+
+fn main() {
+    say(O_CREAT, 0)
+    say(S_IFMT, 0)
+    say(ZEROES, 0)
+    say(NEGATIVE, 0)
+    say(NEGATIVE_LONG, 0)
+    say(OCTAL_TOP, 0)
+    say(HEX_UNSIGNED, 0)
+    say(HEX_NEGATED, 0)
+    say(HEX_LONG_LONG, 0)
+    say(DECIMAL, 0)
+    say(INT_LARGEST, 0)
+    say(ALL_BITS, 0)
+    say(TOO_BIG_FOR_INT, 0)
+    say(WITH_U, 0)
+    say(SAME_BITS, 0)
+}
+//=== an-enum-with-a-constant-past-an-ints-is-as-wide-as-c-has-it
+//@ steps
+//@ requires: clang
+// Of a 'long' where one is wider than an int, and still an int on Windows, which keeps the
+// constants' low bits: it was an int with a constant it cannot hold (#2936).
+sable bindgen wide.h --module Wide -o linux.sb -- --target=x86_64-unknown-linux-gnu | -
+file linux.sb | grep static var|public let|public var
+sable check linux.sb --target x86_64-unknown-linux-gnu
+sable bindgen wide.h --module Wide -o windows.sb -- --target=x86_64-pc-windows-msvc | -
+file windows.sb | grep static var|public let|public var
+sable check windows.sb --target x86_64-pc-windows-msvc
+//--- wide.h
+enum wide { ONE = 1, WIDE = 0x100000000, WIDER, WIDEST = 0xFFFFFFFFFFFFFFFFull };
+enum below { BELOW = -1, ABOVE = 0x80000000u };
+enum { LOOSE = 0x200000001 };
+struct holds { enum wide w; int after; };
+union either { enum wide w; int first; };

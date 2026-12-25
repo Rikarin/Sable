@@ -176,7 +176,7 @@ fn main() async {
         print(try type(of: tally).callable("name")!.call(on: tally) as! String)
         say { try type(of: tally).callable("add")!.call(on: tally, 4) }
         print(Tally.callable("take")!.refusal!)
-        let screen = try Screen.callable("init")!.call()
+        let screen = try await Screen.callable("init")!.callAsync()
         print("\(Screen.callable("show")!.isAsync) \(Screen.callable("size")!.isAsync)")
         print("\(try await Screen.callable("show")!.callAsync(on: screen, "a") as! Int + try Screen.callable("size")!.call(on: screen) as! Int)")
         let next = try Colour.callable("next")!.call(on: Colour.Red)
@@ -468,4 +468,68 @@ struct Point {
 fn main() {
     print("\((Point.self as Type).callableMembers.count)")
     print(TypeInfo.of(Point.self).name)
+}
+//=== what-the-main-actor-has-is-called-on-it
+// A static method, an operator and an initialiser isolated to the main actor
+// wait for their turn on it, as its methods do (#2628).
+module Test
+
+import Sable.Concurrency
+
+public class Kept { }
+
+@MainActor private var seen: String[] = []
+
+@MainActor
+fn noteThread(_ what: String) { seen.append("\(what) on \(Thread.current.name ?? "another")") }
+
+@reflectable(callable)
+public struct Point: Sendable {
+    public let x: Int
+    public init(_ x: Int) { self.x = x }
+    @MainActor public init(shown x: Int) { self.x = x; noteThread("init") }
+    @MainActor public static fn note(_ n: Int) -> Int { noteThread("static"); return n + 1 }
+    @MainActor public static fn keep(_ k: Kept) { }
+    @MainActor public operator + (a: Point, b: Point) -> Point { noteThread("operator"); return Point(a.x + b.x) }
+    public static fn free() -> Int => 3
+}
+
+@MainActor
+@reflectable(callable)
+public final class View {
+    public var title = "view"
+    public init() { noteThread("class") }
+    public static fn reset() { noteThread("reset") }
+    public fn show() { noteThread("show") }
+    public nonisolated static fn plain() -> Int => 4
+}
+
+fn main() async throws {
+    for members in [Point.callableMembers(), View.callableMembers()] {
+        for member in members { print("\(member.signature): \(member.isAsync) \(member.isCallable)") }
+    }
+
+    let told = await withTaskGroup(of: Bool.self) { group in
+        group.spawn { (try? await callsAll()) ?? false }
+        return await group.next()!
+    }
+    print(told)
+    print(seen)
+}
+
+fn callsAll() async throws -> Bool {
+    let note = Point.callableMembers().first(where: { $0.name == "note" })!
+    var refused = false
+    do { _ = try note.call(1) } catch { refused = true }
+    print("refused \(refused)")
+    print(try await note.callAsync(1) as! Int)
+    let made = try await Point.callableMembers().first(where: { $0.signature.contains("shown") })!.callAsync(2)
+    print((made as! Point).x)
+    let plus = Point.callableMembers().first(where: { $0.name == "+" })!
+    print((try await plus.callAsync(Point(1), Point(5)) as! Point).x)
+    let view = try await View.callableMembers().first(where: { $0.name == "init" })!.callAsync()
+    _ = try await View.callableMembers().first(where: { $0.name == "reset" })!.callAsync()
+    _ = try await View.callableMembers().first(where: { $0.name == "show" })!.callAsync(on: view)
+    print(try View.callableMembers().first(where: { $0.name == "plain" })!.call() as! Int)
+    return true
 }

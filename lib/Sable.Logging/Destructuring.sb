@@ -10,7 +10,9 @@ import Sable.Text
 /// sequence or dictionary is null; a longer text is cut to
 /// `maxStringLength` characters, the last of them "…" (as Serilog's); a longer sequence or dictionary keeps its first
 /// `maxCollectionCount`. A property or a dictionary's key named in `masked`
-/// is written as `mask`, at any depth.
+/// is written as `mask`, at any depth: an event's own property too, whichever
+/// way it came to it (a template's hole, `forContext`, `LogContext`, a
+/// `Logger`'s field, an enricher), and so in its message.
 ///
 /// ```sable
 /// @derive(Serializable)
@@ -57,6 +59,98 @@ public struct DestructuringPolicy: Sendable {
             case .Stringify   => .Text(made.render(format: "l"))
             default           => made.isScalar ? made : .Text(made.render(format: "l"))
         }
+    }
+
+    // Whether it limits a value more than one of no settings does.
+    var limits: Bool => maxStringLength != none || maxCollectionCount != none || maxDepth < DestructuringPolicy().maxDepth
+
+    // The value of a property of the name as the policy has it, where it was
+    // made without it: masked, at any depth, and within the limits where told.
+    // None where that is the value as it is.
+    fn revised(_ name: String, _ value: LogValue, limiting: Bool) -> LogValue? {
+        if masked.contains(name) {
+            let hidden = LogValue.Text(mask)
+            return value == hidden ? none : hidden
+        }
+
+        return revised(value, depth: 0, limiting: limiting)
+    }
+
+    fn revised(_ value: LogValue, depth: Int, limiting: Bool) -> LogValue? {
+        match value {
+            case .Text(let text) => {
+                guard limiting, let most = maxStringLength, text.count > most else {
+                    return none
+                }
+
+                return .Text(limited(text))
+            }
+            case .Sequence(let items) => {
+                if limiting && depth >= maxDepth {
+                    return .Null
+                }
+
+                let most = kept(items.count, limiting)
+                var made = most < items.count ? items[..<most].toArray() : none
+                for i in 0..<most {
+                    if let changed = revised(items[i], depth: depth + 1, limiting: limiting) {
+                        var all = made ?? items
+                        all[i] = changed
+                        made = all
+                    }
+                }
+
+                return made.map { .Sequence($0) }
+            }
+            case .Structure(let type, let properties) => {
+                if limiting && depth >= maxDepth {
+                    return .Null
+                }
+
+                var made: LogProperty[]? = none
+                for (i, property) in properties.enumerated() {
+                    let changed = masked.contains(property.name) ? .Text(mask) : revised(property.value, depth: depth + 1, limiting: limiting)
+                    if let changed {
+                        var all = made ?? properties
+                        all[i] = LogProperty(property.name, changed)
+                        made = all
+                    }
+                }
+
+                return made.map { .Structure(type: type, properties: $0) }
+            }
+            case .Dictionary(let entries) => {
+                if limiting && depth >= maxDepth {
+                    return .Null
+                }
+
+                let most = kept(entries.count, limiting)
+                var made = most < entries.count ? entries[..<most].toArray() : none
+                for i in 0..<most {
+                    let entry = entries[i]
+                    let changed = masked.contains(entry.key.render(format: "l")) ? .Text(mask) : revised(entry.value, depth: depth + 1, limiting: limiting)
+                    if let changed {
+                        var all = made ?? entries
+                        all[i] = LogEntry(entry.key, changed)
+                        made = all
+                    }
+                }
+
+                return made.map { .Dictionary($0) }
+            }
+            default => {
+                return none
+            }
+        }
+    }
+
+    // How many of so many a collection keeps.
+    fn kept(_ count: Int, _ limiting: Bool) -> Int {
+        guard limiting, let most = maxCollectionCount, count > most else {
+            return count
+        }
+
+        return most < 0 ? 0 : most
     }
 
     // A text within the limit.

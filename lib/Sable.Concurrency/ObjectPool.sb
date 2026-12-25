@@ -114,16 +114,16 @@ public final class ObjectPool<T> {
         let place = self.place()
         let cell = take(place)
         unsafe {
-            var value = RawPtr<T>(address: cell).move()
+            var value = objectThere(RawPtr<T?>(address: cell).move())
             do {
                 let result = try body(&value)
                 let keep = shared.recycle(&value)
-                RawPtr<T>(address: cell).initialize(to: move value)
+                RawPtr<T?>(address: cell).initialize(to: move value)
                 settle(cell, keep, place)
                 return result
             } catch {
                 let keep = shared.recycle(&value)
-                RawPtr<T>(address: cell).initialize(to: move value)
+                RawPtr<T?>(address: cell).initialize(to: move value)
                 settle(cell, keep, place)
                 throw error
             }
@@ -135,16 +135,16 @@ public final class ObjectPool<T> {
     public fn withAsync<R, E: Error>(_ body: async (inout T) throws(E) -> R) async throws(E) -> R {
         let cell = take(place())
         unsafe {
-            var value = RawPtr<T>(address: cell).move()
+            var value = objectThere(RawPtr<T?>(address: cell).move())
             do {
                 let result = try await body(&value)
                 let keep = shared.recycle(&value)
-                RawPtr<T>(address: cell).initialize(to: move value)
+                RawPtr<T?>(address: cell).initialize(to: move value)
                 settle(cell, keep, place())
                 return result
             } catch {
                 let keep = shared.recycle(&value)
-                RawPtr<T>(address: cell).initialize(to: move value)
+                RawPtr<T?>(address: cell).initialize(to: move value)
                 settle(cell, keep, place())
                 throw error
             }
@@ -157,11 +157,11 @@ public final class ObjectPool<T> {
         var taken = move lease
         let cell = taken.cell
         taken.cell = 0
+        checkLease(cell)
         shared.forget(cell)
         unsafe {
-            let place = RawPtr<T>(address: cell)
-            let value = place.move()
-            place.deallocate()
+            let value = objectThere(RawPtr<T?>(address: cell).move())
+            RawPtr<T?>(address: cell).deallocate()
             return value
         }
     }
@@ -249,9 +249,16 @@ public final class ObjectPool<T> {
     // A lease's cell back.
     fn giveBack(_ cell: Int) {
         unsafe {
-            var value = RawPtr<T>(address: cell).move()
+            let object = RawPtr<T?>(address: cell)
+            if objectIsOut(of: object) {
+                shared.forget(cell)
+                shared.destroy(cell)
+                return
+            }
+
+            var value: T = objectOut(of: cell)
             let keep = shared.recycle(&value)
-            RawPtr<T>(address: cell).initialize(to: move value)
+            object.initialize(to: move value)
             settle(cell, keep, place())
         }
     }
@@ -295,6 +302,48 @@ extension ObjectPool where T: Resettable {
     }
 }
 
+// A pool's cell holds its object, or none while a lease's `withValue` has it:
+// that is what is there after a panic in the body was caught
+// (Task.catchingPanic), as nothing then puts the object back. The lease
+// itself may be lent too as the panic comes, moved out of the variable it is
+// in, which then has all zeros: a lease of no cell.
+
+// The object, taken out of a lease's cell until it is put back.
+@inline(always)
+unsafe fn objectOut<T>(of cell: Int) -> T {
+    checkLease(cell)
+    let place = RawPtr<T?>(address: cell)
+    let held = place.move()
+    place.initialize(to: none)
+    return objectThere(move held)
+}
+
+@inline(always)
+unsafe fn objectIsOut<T>(of place: RawPtr<T?>) -> Bool {
+    return place.load() == none
+}
+
+@inline(always)
+fn checkLease(_ cell: Int) {
+    if cell == 0 {
+        noObject()
+    }
+}
+
+@inline(always)
+fn objectThere<T>(_ held: T?) -> T {
+    guard let object = held else {
+        noObject()
+    }
+
+    return object
+}
+
+@inline(never)
+fn noObject() -> Never {
+    fatalError("the lease has no object: a panic in its 'withValue' was caught")
+}
+
 /// An object rented from an `ObjectPool`, the holder's alone: it goes back
 /// to the pool, recycled, as the lease goes. It is moved, never copied, so
 /// it is given back once, and cannot be used after. `withValue` lends the
@@ -331,8 +380,8 @@ public struct Lease<T> {
     /// closure gives out nothing of it that is not Sendable (S3207).
     public mutating fn withValue<R, E: Error>(_ body: (inout T) throws(E) -> R) throws(E) -> R {
         unsafe {
-            let place = RawPtr<T>(address: cell)
-            var value = place.move()
+            let place = RawPtr<T?>(address: cell)
+            var value: T = objectOut(of: cell)
             do {
                 let result = try body(&value)
                 place.initialize(to: move value)
@@ -348,8 +397,8 @@ public struct Lease<T> {
     /// until it returns.
     public mutating fn withValue<R, E: Error>(_ body: async (inout T) throws(E) -> R) async throws(E) -> R {
         unsafe {
-            let place = RawPtr<T>(address: cell)
-            var value = place.move()
+            let place = RawPtr<T?>(address: cell)
+            var value: T = objectOut(of: cell)
             do {
                 let result = try await body(&value)
                 place.initialize(to: move value)
@@ -368,13 +417,15 @@ extension Lease where T: Sendable {
     /// and another may rent the object then. `withValue` lends any.
     public var value: T {
         get {
+            checkLease(cell)
             unsafe {
-                return RawPtr<T>(address: cell).load()
+                return objectThere(RawPtr<T?>(address: cell).load())
             }
         }
         set {
+            checkLease(cell)
             unsafe {
-                RawPtr<T>(address: cell).store(newValue)
+                RawPtr<T?>(address: cell).store(newValue)
             }
         }
     }
@@ -434,7 +485,7 @@ final class PoolShared<T> {
         let value = create()
         Runtime.share(value)
         unsafe {
-            let made = RawPtr<T>.allocate(count: 1)
+            let made = RawPtr<T?>.allocate(count: 1)
             made.initialize(to: value)
             return made.address
         }
@@ -458,7 +509,7 @@ final class PoolShared<T> {
 
     fn destroy(_ cell: Int) {
         unsafe {
-            let place = RawPtr<T>(address: cell)
+            let place = RawPtr<T?>(address: cell)
             place.deinitialize()
             place.deallocate()
         }

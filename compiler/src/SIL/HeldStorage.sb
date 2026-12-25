@@ -31,7 +31,20 @@ import Sable.Collections
 /// buffer, nor a retain. Its markers, 'access_hold_whole' and
 /// 'access_put_back_whole', are gone once 'prune' is done: a pass may tell the
 /// place given from the place reached only while one is a slot.
-struct HeldStorage {
+///
+/// Nor does a panic that 'Task.catchingPanic' catches leave the place empty:
+/// its calls are dropped where they are, and nothing after them puts the
+/// value back. So the thread keeps a list of what is out of its place
+/// ('lent_kept', and 'lent_back' as it is put back), in the frames
+/// themselves, by which the runtime does (traps.c's lent_put_back, #3402).
+public struct HeldStorage {
+    /// What is out of its place, in the slot or as the array given, and
+    /// where that is; of a value that may hold addresses in itself, which
+    /// are moved with it; and that it goes back.
+    public static let kept: String = "lent_kept"
+    public static let keptWithAddresses: String = "lent_kept_with_addresses"
+    public static let back: String = "lent_back"
+
     static let hold: String = "access_hold"
     static let putBack: String = "access_put_back"
     static let holdWhole: String = "access_hold_whole"
@@ -40,6 +53,17 @@ struct HeldStorage {
     static fn isMarker(_ name: String) -> Bool => name == HeldStorage.hold || name == HeldStorage.putBack || HeldStorage.isWhole(name)
 
     static fn isWhole(_ name: String) -> Bool => name == HeldStorage.holdWhole || name == HeldStorage.putBackWhole
+
+    static fn isKept(_ name: String) -> Bool => name == HeldStorage.kept || name == HeldStorage.keptWithAddresses
+
+    /// Whether the builtin is one the thread's list of what is out of its
+    /// place is told by: it reads and writes nothing of the program's.
+    static fn isNote(_ name: String) -> Bool => HeldStorage.isKept(name) || name == HeldStorage.back
+
+    /// Whether anything runs between 'hold' and what puts the place back that
+    /// the thread may be another's after: then no 'catchingPanic', which has
+    /// a call of its own thread's, is around it.
+    static fn waits(_ hold: BuiltinInst, _ closing: String) -> Bool => HeldStorage.between(hold, closing).contains(where: { AsyncLowering.isSuspension($0) })
 
     /// Whether what is in the place may be moved out of it for a call that is
     /// lent the whole of it: another part of the program can reach the place
@@ -91,7 +115,7 @@ struct HeldStorage {
     }
 
     /// The place an address is a part of; none for one that is no part.
-    static fn around(_ address: SilValue) -> SilValue? {
+    public static fn around(_ address: SilValue) -> SilValue? {
         if let field = address as? StructElementAddrInst {
             return field.address
         }
@@ -249,9 +273,15 @@ struct HeldStorage {
         // An array of nothing has nothing to share.
         emptied.intoFresh = true
         let lent = HeldStorage.elementsLent(hold, tree)
+        let noted = !HeldStorage.waits(hold, HeldStorage.putBack)
         HeldStorage.insert([held, empty, emptied], before: hold)
+        if noted {
+            HeldStorage.insert([BuiltinInst(HeldStorage.kept, .unit, [held, place])], before: hold)
+        }
+
         for end in ends {
-            var back: SilInstruction[] = [StoreInst(held, place, .Assign)]
+            var back: SilInstruction[] = noted ? [BuiltinInst(HeldStorage.back, .unit, [held])] : []
+            back.append(StoreInst(held, place, .Assign))
             for element in lent {
                 back.append(BuiltinInst("share_into_at", .unit, [element.operands[0], element]))
             }
@@ -356,6 +386,7 @@ struct HeldStorage {
         let addresses = LentAddresses(silModule, hold.block!.function, pointer.pointee)
         let kept = addresses.plan(HeldStorage.between(hold, HeldStorage.putBackWhole), place)
 
+        let noted = !HeldStorage.waits(hold, HeldStorage.putBackWhole)
         let slot = AllocStackInst(pointer.pointee)
         let held = LoadInst(place, .Take)
         held.isHeld = true
@@ -379,7 +410,15 @@ struct HeldStorage {
             HeldStorage.insert(addresses.moving(at: slot, from: place, to: slot), before: hold)
         }
 
+        if noted {
+            HeldStorage.insert([BuiltinInst(refersToItself ? HeldStorage.keptWithAddresses : HeldStorage.kept, .unit, [slot, place])], before: hold)
+        }
+
         for end in ends {
+            if noted {
+                HeldStorage.insert([BuiltinInst(HeldStorage.back, .unit, [slot])], before: end)
+            }
+
             if refersToItself {
                 HeldStorage.insert(addresses.moving(at: slot, from: slot, to: place), before: end)
             }
@@ -808,11 +847,11 @@ final class PlaceWrites {
                 effects.unknown = true
             }
         } else if let builtin = instruction as? BuiltinInst {
-            if SharedStorage.isMarker(builtin.name) {
+            if SharedStorage.writesNothing(builtin.name) {
                 return
             }
 
-            if SilBuiltins.runsWork(builtin.name) {
+            if SilBuiltins.runsWork(builtin) {
                 effects.unknown = true
             }
 

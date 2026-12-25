@@ -265,3 +265,130 @@ fn aLargeBodyIsReadIntoABufferOverTlsAndOverCleartext() async throws {
         await running.stop()
     }
 }
+
+// ---- The end of a connection said (close_notify, RFC 8446 §6.1) --------------------
+
+/// A client of the server's over TLS, of the one protocol.
+fn rawTls(_ port: Int, _ pki: TestPki, _ name: String) async throws -> (TcpStream, TlsStream<TcpStream>) {
+    let tcp = try await TcpStream.connect(SocketAddress(.v4Loopback, port: port))
+    return (tcp, try await .connect(tcp, host: "localhost", options: pki.clientOptions([name])))
+}
+
+/// What is left to read, up to the end the server says: UnexpectedEof if
+/// it says none.
+fn readToEnd(_ tls: TlsStream<TcpStream>) async throws(IoError) -> Int {
+    var count = 0
+    while true {
+        let part = try await tls.read(upTo: 65536)
+        if part.isEmpty {
+            return count
+        }
+
+        count += part.count
+    }
+}
+
+/// Read until an answer to a request of HTTP/1.1 has its body, "hi".
+fn readAnswer(_ tls: TlsStream<TcpStream>) async throws {
+    var answer = ""
+    while !answer.hasSuffix("hi") {
+        let part = try await tls.read(upTo: 4096)
+        require(!part.isEmpty)
+        answer += String.fromUtf8Lossy(part)
+    }
+}
+
+@test(arguments: ["Connection: close", "idle", "shut down"])
+fn aConnectionClosedInOrderSaysSoOverTls(_ how: String) async throws {
+    let pki = TestPki()
+    let clock = TestClock()
+    var options = tlsOptions(pki, protocols: .http1Only)
+    options.limits.keepAliveTimeout = .seconds(10)
+    let running = await start(options, clock: clock) { _ in text("hi") }
+    let (tcp, tls) = try await rawTls(running.port, pki, "http/1.1")
+    let field = how == "Connection: close" ? "\(how)\r\n" : ""
+    try await tls.write("GET / HTTP/1.1\r\nHost: localhost\r\n\(field)\r\n".utf8Bytes())
+    try await readAnswer(tls)
+    if how == "idle" {
+        try await clock.waitForSleepers()
+        await clock.advance(by: .seconds(11))
+    } else if how == "shut down" {
+        await running.stop()
+    }
+
+    expect(try await readToEnd(tls) == 0)
+    tcp.close()
+    await running.stop()
+}
+
+@test
+fn anHttp2ConnectionShutDownSaysSoOverTls() async throws {
+    let pki = TestPki()
+    let running = await start(tlsOptions(pki)) { _ in text("hi") }
+    let (tcp, tls) = try await rawTls(running.port, pki, "h2")
+    var hello = Http2Frame.clientPreface
+    hello.append(contentsOf: Http2Settings().frame().encoded())
+    try await tls.write(hello)
+    // The server's SETTINGS: it serves the connection.
+    expect(!(try await tls.read(upTo: 9)).isEmpty)
+    await running.stop()
+    expect(try await readToEnd(tls) > 0)
+    tcp.close()
+}
+
+/// A response cut short must not look whole: no close_notify after it. The
+/// first is of a length its body has not; the client of the second reads
+/// nothing, and does not hold the server's close.
+@test(arguments: ["short", "not read"])
+fn aResponseCutShortIsNotSaidToEndOverTls(_ how: String) async throws {
+    let pki = TestPki()
+    let clock = TestClock()
+    let gone = Atomic(false)
+    let running = await start(tlsOptions(pki, protocols: .http1Only), clock: clock) { _ in
+        return how == "short" ? await promising(10, having: 5) : HttpResponse(.ok, body: HttpBody(stream: Endless(gone)))
+    }
+
+    let (tcp, tls) = try await rawTls(running.port, pki, "http/1.1")
+    // An HTTP/1.0 client's body ends where the connection does.
+    try await tls.write("GET / HTTP/1.0\r\n\r\n".utf8Bytes())
+    if how == "not read" {
+        await advance(clock, until: { gone.load() })
+        await running.stop()
+    }
+
+    let error = await expectThrows(IoError.self) { _ = try await readToEnd(tls) }
+    // Reset where the client's own bytes were left unread.
+    match error {
+        case .UnexpectedEof? => { }
+        case .Disconnected?  => { }
+        default              => { fail("\(error:?)") }
+    }
+
+    tcp.close()
+    await running.stop()
+}
+
+/// One request answered with "hi", and what is read after it: none if the
+/// client does not say that it has ended.
+fn answeredOnce(_ listener: TcpListener, _ options: TlsServerOptions) async throws -> Int {
+    let tls = try await TlsStream.accept(try await listener.accept(), options: options)
+    _ = try await tls.read(upTo: 4096)
+    try await tls.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi".utf8Bytes())
+    return try await readToEnd(tls)
+}
+
+/// The client's side: a connection the pool lets go of is closed in order.
+@test
+fn aClientClosesItsConnectionInOrderOverTls() async throws {
+    let pki = TestPki()
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let port = listener.localAddress.port
+    let options = pki.serverOptions()
+    let read = Task.detached { try? await answeredOnce(listener, options) }
+    let connections = pki.trustingHandler()
+    let response = try await HttpClient(connections).get("https://localhost:\(port)/")
+    expect(try await response.body.text() == "hi")
+    connections.closeConnections()
+    expect(try await read.value == 0)
+    listener.close()
+}

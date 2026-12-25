@@ -232,12 +232,31 @@ extension Parser {
         return FunctionTypeSyntax.make(asyncKeyword: asyncKeyword, parameters: group.asTuple(), throwsSpec: throwsSpec, arrowToken: arrow, returnType: parseType())
     }
 
-    fn parseParenthesizedOrTupleOrFunctionType(_ asyncKeyword: GreenNode?) -> GreenNode {
+    fn parseParenthesizedOrTupleOrFunctionType(_ written: GreenNode?) -> GreenNode {
+        let start = currentSpan.start
         let group = parseParenGroupType()
+        var asyncKeyword = written
+        // Swift's '(Int) async -> Int': the word goes before the parameters.
+        var late: (word: TextSpan, next: Int)? = none
+        if written == none && at(.AsyncKeyword) && !hasNewLineBeforeCurrent && (peekKind(1) == .ArrowToken || peekKind(1) == .ThrowsKeyword || peekKind(1) == .RethrowsKeyword) {
+            late = (word: currentSpan, next: tokenPosition + current.width + peek(1).leadingTriviaWidth)
+            skipCurrentToken()
+            asyncKeyword = Tokens.missing(.AsyncKeyword)
+        }
+
         if at(.ArrowToken) || at(.ThrowsKeyword) || at(.RethrowsKeyword) {
             let throwsSpec = parseThrowsSpecOrNone()
             let arrow = eatToken(.ArrowToken)
-            return FunctionTypeSyntax.make(asyncKeyword: asyncKeyword, parameters: group.asTuple(), throwsSpec: throwsSpec, arrowToken: arrow, returnType: parseType())
+            let result = parseType()
+            if let misplaced = late {
+                let rest = Parser.textOf(arrow) + " " + Parser.textOf(result)
+                let throwing = throwsSpec.map({ Parser.textOf($0) + " " }) ?? ""
+                var diagnostic = SableDiagnostic.error(.ERR_ExpectedToken, misplaced.word, "'async' goes before a function type's parameters: 'async \(Parser.textOf(group.asTuple())) \(throwing)\(rest)'")
+                diagnostic.fixes = [DiagnosticFix("Move 'async' before the parameters", [TextChange(TextSpan(start: start, length: 0), "async "), TextChange(TextSpan(from: misplaced.word.start, to: misplaced.next), "")])]
+                diagnostics.add(diagnostic)
+            }
+
+            return FunctionTypeSyntax.make(asyncKeyword: asyncKeyword, parameters: group.asTuple(), throwsSpec: throwsSpec, arrowToken: arrow, returnType: result)
         }
 
         if group.simple {
@@ -762,7 +781,7 @@ extension Parser {
 
     fn parseClosureSignature() -> GreenNode {
         if !at(.OpenParenToken) {
-            let parameter = ClosureParameterSyntax.make(identifier: eatIdentifier(), colonToken: none, modifierToken: none, type: none)
+            let parameter = ClosureParameterSyntax.make(identifier: eatDeclaredName(), colonToken: none, modifierToken: none, type: none)
             return ClosureSignatureSyntax.make(openParenToken: none, parameters: .list([parameter]), closeParenToken: none, asyncKeyword: none, throwsSpec: none, arrowToken: none, returnType: none)
         }
 
@@ -792,7 +811,7 @@ extension Parser {
         }
 
         // '_', of a value the closure is given and does not use.
-        let identifier = at(.UnderscoreToken) ? eatToken() : eatIdentifier()
+        let identifier = at(.UnderscoreToken) ? eatToken() : eatDeclaredName()
         let colon = tryEatToken(.ColonToken)
         var modifier = colon == none ? none : tryEatToken(.InoutKeyword)
         let typeStart = currentSpan.start
@@ -1128,7 +1147,7 @@ extension Parser {
             case .UnderscoreToken => return WildcardPatternSyntax.make(underscoreToken: eatToken())
             case .LetKeyword, .VarKeyword => {
                 let keyword = eatToken()
-                let identifier = at(.SelfKeyword) ? eatToken() : eatIdentifier()
+                let identifier = at(.SelfKeyword) ? eatToken() : eatDeclaredName()
                 if !at(.AsKeyword) {
                     return BindingPatternSyntax.make(letOrVarKeyword: keyword, identifier: identifier)
                 }
@@ -1187,7 +1206,7 @@ extension Parser {
         }
 
         if segments == 1 {
-            return BindingPatternSyntax.make(letOrVarKeyword: none, identifier: eatToken())
+            return BindingPatternSyntax.make(letOrVarKeyword: none, identifier: eatDeclaredName())
         }
 
         // The last segment is the case name; everything before it qualifies it.

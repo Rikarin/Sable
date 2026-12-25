@@ -87,7 +87,7 @@ final class A { init(b: B) { } }
 final class B { init(c: C) { } }
 
 @injectable(.Scoped)
-final class C { init(a: Lazy<A>) { } }
+final class C { init(a: LazyService<A>) { } }
 
 @container
 struct Services { }
@@ -507,3 +507,126 @@ final class Lifetime { init() { } }
 // Its host provides the Lifetime; nothing in this directory does.
 @injectable(.Transient)
 final class Worker { init(lifetime: Lifetime) { } }
+//=== a-generic-singleton-that-is-not-sendable-is-said
+module App
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+
+struct Order { }
+
+// Whatever is asked for, it is not Sendable (#2990).
+@injectable(.Singleton)
+final class Names<T> {
+    var last: String = "none"
+    init() { }
+}
+
+protocol Store<Item> { }
+
+// It is, and the service is not: 'as:' is what a thread is given.
+@immutable
+@injectable(.Singleton, as: Store.self)
+final class Stored<Item>: Store<Item> { init() { } }
+
+final class Cache<T> { init() { } }
+
+@injectable(.Scoped)
+final class User { init(names: Names<Order>, store: any Store<Order>) { } }
+
+@container
+struct Services {
+    @singleton fn cache() -> Cache<Order> { return Cache() }
+    @singleton fn caches() -> Cache<Order>[] { return [] }
+    @singleton fn maybe() -> Cache<Int>? { return none }
+}
+//=== a-singleton-the-generator-cannot-tell-is-asked-of-the-compiler
+module App
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+
+final class Cache { init() { } }
+
+@container
+struct Services {
+    @singleton fn make() -> () -> Cache { return { Cache() } }
+}
+//=== a-generic-singleton-that-is-sendable-is-one
+module App
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+
+struct Order: Sendable { }
+
+@immutable
+@injectable(.Singleton)
+final class Names<T> { init() { } }
+
+@injectable(.Singleton)
+struct Last<T: Sendable> {
+    let last: T?
+    init() { last = none }
+}
+
+struct Pair<T> { let a: T }
+
+@injectable(.Scoped)
+final class User { init(names: Names<Order>, last: Last<Order>) { } }
+
+@container
+struct Services {
+    @singleton fn pair() -> Pair<Order> { return Pair { a: Order { } } }
+    @singleton fn pairs() -> Pair<Order>[] { return [] }
+}
+//=== a-lazy-of-any-threads-gives-nothing-of-a-scope
+module App
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+
+@injectable(.Scoped)
+final class Session { init() { } }
+
+@injectable(.Transient)
+struct Reader: Sendable { init(session: Session) { } }
+
+struct Clock { }
+
+// Each may be handed to another thread (#2989): the scope's is a LazyService.
+@injectable(.Scoped)
+final class First { init(session: Lazy<Session>) { } }
+
+@injectable(.Scoped)
+final class Second { init(reader: @escaping @Sendable () -> Reader) { } }
+
+@injectable(.Scoped)
+final class Third { init(clock: Lazy<Clock>, again: @escaping @Sendable () -> Clock, session: LazyService<Session>, reader: @escaping () -> Reader) { } }
+
+@container
+struct Services {
+    @singleton fn clock() -> Clock { return Clock { } }
+}
+//=== what-a-scope-gives-lazily-stays-in-its-task
+module App
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+
+@immutable
+final class Unit { init() { } }
+
+var services = ServiceCollection()
+services.addTransient(Unit.self) { _scope in Unit() }
+let provider = try! services.build()
+await provider.withAsyncScope { scope in
+    let units = (0..<8).map { _ in scope.lazily(Unit.self) }.toArray()
+    await withTaskGroup(of: Void.self) { group in
+        for each in units {
+            group.spawn { _ = each.value }
+        }
+
+        for await _ in group { }
+    }
+}

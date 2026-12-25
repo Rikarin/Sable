@@ -1,5 +1,8 @@
 module Sable.Serialize
 
+import Sable.Serialize.Json
+import Sable.Text
+
 // Numbers as the text formats write and read them.
 
 // Numbers as JSON writes them: whole numbers that an F64 holds exactly
@@ -137,3 +140,88 @@ package fn jsonLongFloat(_ bytes: U8[:], _ start: Int, _ end: Int) -> F64 {
 }
 
 const powersOfTen: F64[16] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15]
+
+// The F64 whose shortest digits are the number the text writes in JSON's
+// grammar, whatever zeros it ends with: none where it has more digits than an
+// F64 keeps, or is past its range.
+package fn exactF64(_ text: String) -> F64? {
+    let bytes = text.utf8Bytes()
+    return jsonExactFloat(bytes, 0, bytes.count)
+}
+
+// The decimal number the text writes, in JSON's grammar, with its own digits:
+// itself where it is in it already, and otherwise with no '+' nor zeros before
+// it, and a digit before a point and after it. None for what is no number.
+package fn jsonNumberText(_ text: String) -> String? {
+    let bytes = text.utf8
+    let count = bytes.count
+    let signed = count > 0 && (bytes[0] == 0x2B || bytes[0] == 0x2D)
+    let start = signed ? 1 : 0
+    let point = digitsEnd(bytes, start)
+    var end = point
+    if point < count && bytes[point] == 0x2E {
+        end = digitsEnd(bytes, point + 1)
+    }
+
+    // The digits after the point: none with no point, or none after it.
+    let hasPlaces = end > point + 1
+    if point == start && !hasPlaces {
+        return none
+    }
+
+    if end < count {
+        if bytes[end] != 0x65 && bytes[end] != 0x45 {
+            return none
+        }
+
+        let digits = end + 1 < count && (bytes[end + 1] == 0x2B || bytes[end + 1] == 0x2D) ? end + 2 : end + 1
+        if digits >= count || digitsEnd(bytes, digits) != count {
+            return none
+        }
+    }
+
+    var first = start
+    while first + 1 < point && bytes[first] == 0x30 {
+        first += 1
+    }
+
+    if first == start && point > start && (end == point || hasPlaces) && !(signed && bytes[0] == 0x2B) {
+        return text
+    }
+
+    var written: U8[] = []
+    written.reserveCapacity(count + 1)
+    if signed && bytes[0] == 0x2D {
+        written.append(0x2D)
+    }
+
+    if point == start {
+        written.append(0x30)
+    }
+
+    written.append(utf8: text, from: first, to: hasPlaces ? end : point)
+    written.append(utf8: text, from: end, to: count)
+    unsafe {
+        return .fromUtf8Unchecked(written)
+    }
+}
+
+// The end of the run of digits that starts there.
+fn digitsEnd(_ bytes: Utf8View, _ start: Int) -> Int {
+    var i = start
+    while i < bytes.count && bytes[i] >= 0x30 && bytes[i] <= 0x39 {
+        i += 1
+    }
+
+    return i
+}
+
+// The number a string holds, for a format that writes one it has no number
+// for as a string of its digits.
+package fn stringNumberText<D: Decoder>(_ decoder: D) throws(SerializeError) -> String {
+    if let text = jsonNumberText(try decoder.decodeString()) {
+        return text
+    }
+
+    throw decoder.mismatch("a number")
+}

@@ -89,18 +89,10 @@ final class DeclarationWalks {
 
 /// Lowers bound function bodies to SIL (docs/04 §2.2).
 ///
-/// What lowers so far: 'Int', 'Bool', 'F64', 'Char'; strings, with
-/// interpolation and the core's string members; arrays and slices;
-/// dictionaries; structs, with their methods, 'mutating' methods,
-/// initialisers and computed properties; classes, with inheritance —
-/// methods through a vtable, 'super', 'deinit' — generics, by
-/// monomorphisation; closures; protocols, statically through generics and
-/// dynamically through 'any P', with default implementations; tuples;
-/// unions, enums and optionals, with 'match', 'if let', 'if case', '??' and
-/// '!'; 'throws', 'try', 'try?', 'try!', 'try … catch', 'do'/'catch' and
-/// 'throw'; 'defer'; 'if', 'guard', 'while', 'repeat', 'for' over a range
-/// or an array, labelled jumps. Anything else is reported as not lowered
-/// yet, by construct, rather than lowered wrong.
+/// The class, and 'FunctionLowering', which lowers one function's body, are
+/// written across the 'SilGen*.sb' files of this directory, each named for the
+/// part it holds. What cannot be lowered is reported as not lowered yet, by
+/// construct, rather than lowered wrong (SilGenNotLowered.sb).
 ///
 /// Every local gets a stack slot: 'alloc_stack' in the entry block,
 /// 'store' to write it, 'load' to read it, and 'dealloc_stack' for each, in
@@ -278,6 +270,10 @@ public final class SilGen {
     /// The program's types and their members, for 'mayRun' ('orderedTypes').
     var typeMembers: OrderedTypes? = none
 
+    /// The 'deinit's of types declared in functions' bodies that are lowered
+    /// here (noteLocalDeinit).
+    var localDeinits: FunctionSymbol[] = []
+
     /// What each function reads and calls, worked out once for every global
     /// that reaches it.
     var referencesForOrder: Dictionary<FunctionSymbol, GlobalReferences> = [:]
@@ -346,6 +342,10 @@ public final class SilGen {
     /// name, for when one is laid out after all (classBegun).
     var takenBack: Dictionary<String, ClassType> = [:]
 
+    /// Whether every file of a module is this lowering's unit's, by the
+    /// module's name, once asked ('ownsModule').
+    var modulesOwned: Dictionary<String, Bool> = [:]
+
     /// The classes whose vtables are built: building one may lower more
     /// code, which may lower more classes.
     var builtVTables: Set<ClassType> = Set()
@@ -393,6 +393,11 @@ public final class SilGen {
 
     /// Each local function lowering has seen, by its symbol.
     var localFunctionNodes: Dictionary<FunctionSymbol, BoundLocalFunction> = [:]
+
+    /// The variables closures share whose box is made in the frame
+    /// (boxedLocals): locals, 'inout' parameters, and, for their self,
+    /// members.
+    var inFrame: Set<Symbol> = Set()
 
     /// Whether each local function asked of 'captures' captures anything.
     var localCaptures: Dictionary<FunctionSymbol, Bool> = [:]
@@ -1187,6 +1192,15 @@ public final class SilGen {
 
     /// The prefix of the deinit of a global set up on first use.
     public static let globalDeinitPrefix: String = "$global.deinit."
+
+    /// The function that keeps a global set up on first use where it is made
+    /// anew as the program ends, too late to go (SilGenGlobalEnds.sb).
+    static fn globalKeep(_ name: String) -> String => SilGen.globalDeinitPrefix + name + "$keep"
+
+    /// Whether a function is a global's own, which has it as it is: what
+    /// sets one set up on first use up, or ends it.
+    public static fn isGlobalsOwn(_ function: String, _ global: String) -> Bool =>
+        function == SilGen.globalInitPrefix + global || function == SilGen.globalDeinitPrefix + global || function == SilGen.globalKeep(global)
 
     /// Whether a function sets up globals — all of them, or one
     /// — rather than being the entry point it is lowered as.

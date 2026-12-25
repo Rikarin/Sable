@@ -806,6 +806,19 @@ extension Binder {
                 reported.insert(local)
                 var walked = HeldTypes(in: conversions.equivalence)
                 if local.isMutable && !scoped {
+                    // A copy of what the closure changes would be changed for
+                    // nobody, and does not compile.
+                    let facts = BodyFacts()
+                    facts.walk(closure.body, .Pattern)
+                    if facts.changed.contains(local) {
+                        error(
+                            .ERR_TaskCaptureNotSendable,
+                            access.syntax.span,
+                            "'\(local.name)' is a 'var' the task made by \(spawner) would share with the code around it, each changing what the other reads; have the task return the value, or keep it in a 'Mutex' or an 'Atomic'"
+                        )
+                        continue
+                    }
+
                     let shared = "'\(local.name)' is a 'var' the task made by \(spawner) would share with the code around it, each changing what the other reads; copy it into a 'let' to capture"
                     guard let (advice, fix) = Binder.captureListAdvice(closure.syntax, local.name, label) else {
                         error(.ERR_TaskCaptureNotSendable, access.syntax.span, shared)
@@ -870,6 +883,15 @@ extension Binder {
             if list == none, let parent = closure.parent, let call = InvocationExpressionSyntax.cast(parent), let trailing = call.trailingClosure, trailing.node == closure {
                 return Binder.trailingCaptureAdvice(call, brace, entry, title, label)
             }
+
+            // One of the labelled ones after it has no place for a list either.
+            if list == none, let parent = closure.parent, let labelled = LabeledClosureSyntax.cast(parent), let outer = parent.parent {
+                let call = InvocationExpressionSyntax.cast(outer) ?? outer.parent.flatMap({ InvocationExpressionSyntax.cast($0) })
+                if let call = call {
+                    let form = "\(call.expression.node.text)(..., \(labelled.nameToken.text): [\(entry)] { ... })"
+                    return ("a capture list before the closure, which a trailing closure cannot have: pass them in the parentheses, '\(form)'", none)
+                }
+            }
         } else if let arrow = ClosureExpressionSyntax.cast(closure) {
             list = arrow.captureList
             after = "\(arrow.signature.node.text) => ..."
@@ -915,7 +937,9 @@ extension Binder {
         if let arguments = call.argumentList {
             if !arguments.arguments.isEmpty {
                 form = "\(callee)(..., \(moved){ ... })"
-                opening = ", " + moved
+                // After a list that ends in a comma, no second one.
+                let tokens = arguments.node.descendantTokens().toArray()
+                opening = tokens.count > 1 && tokens[tokens.count - 2].kind == SableKind.CommaToken.raw ? " " + moved : ", " + moved
                 replaced = arguments.closeToken.isMissing ? none : TextSpan(from: arguments.closeToken.span.start, to: closure.start)
             } else {
                 opening = moved

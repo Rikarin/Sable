@@ -39,6 +39,13 @@ struct EscapeFrame {
     /// A closure run as a task or a thread, whose captured 'inout'
     /// parameters are seen to elsewhere (S3236, ScopeChecker).
     var isTask: Bool = false
+
+    /// A closure a 'let' names, which goes where the 'let' does.
+    var isNamed: Bool = false
+
+    /// A closure that may run after the call it is given to, though its
+    /// parameter does not say '@escaping' (EscapeWalker.kept).
+    var isKept: Bool = false
 }
 
 /// An 'inout' parameter changed in local functions, which is refused if one
@@ -174,13 +181,22 @@ final class EscapeWalker {
     var changesInLocals: ChangeInLocal[] = []
 
     /// Closures and local functions with nothing around them that escapes,
-    /// or runs as a task, but the local functions given, themselves among
-    /// them.
-    var inLocals: (function: FunctionSymbol, locals: Symbol[])[] = []
+    /// or runs as a task, but the local functions and the named closures
+    /// given, themselves among them. 'named': whether any is a closure.
+    var inLocals: (function: FunctionSymbol, locals: Symbol[], named: Bool)[] = []
 
     /// Local functions used as values, or in a closure that escapes or runs
-    /// as a task.
+    /// as a task, and named closures that are.
     var leavingLocals: Symbol[] = []
+
+    /// Closures and functions that may be kept past the call they are given
+    /// to: those of a builtin (the runtime's thread, what it runs as a thread
+    /// ends), and those of a '@Sendable' parameter, whose function may hand
+    /// them to such a one, in 'unsafe' too (#1785).
+    var kept: BoundExpression[] = []
+
+    /// 'let k = { … }': the closures a 'let' names.
+    var namedClosures: (local: LocalSymbol, closure: BoundClosure)[] = []
 
     init(_ diagnostics: Compiler.Syntax.DiagnosticBag) {
         self.diagnostics = diagnostics
@@ -231,6 +247,9 @@ final class EscapeWalker {
 
                 if !parameter.isVariadic && !parameter.isEscaping && parameter.type is FunctionTypeSymbol && parameter.isDeclared {
                     passed(call.arguments[i])
+                    if parameter.isSendable || EscapeWalker.mayKeepClosures(call.function) {
+                        kept.append(EscapeChecker.unwrapped(call.arguments[i]))
+                    }
                 }
 
                 if parameter.isSendable, let closure = EscapeChecker.unwrapped(call.arguments[i]) as? BoundClosure,
@@ -255,7 +274,7 @@ final class EscapeWalker {
                 }
             }
         } else if let named = node as? BoundFunctionReference {
-            usesLocal(named.function, asValue: !allowed.contains(where: { $0 === named }))
+            usesLocal(named.function, asValue: !allowed.contains(where: { $0 === named }), kept: kept.contains(where: { $0 === named }))
         } else if let reference = node as? BoundUnaryOperator, reference.operatorKind == .AddressOf {
             parameterWritten(reference.operand, reference)
             referred(reference)
@@ -265,6 +284,9 @@ final class EscapeWalker {
         } else if let declaration = node as? BoundLocalDeclaration, !declaration.local.isMutable, !declaration.local.isAsyncLet, let initializer = declaration.initializer, nonEscaping(EscapeChecker.unwrapped(initializer)) != none {
             allowed.append(EscapeChecker.unwrapped(initializer))
             nonEscapingLocals.append(declaration.local)
+        } else if let declaration = node as? BoundLocalDeclaration, !declaration.local.isMutable, !declaration.local.isAsyncLet,
+            let initializer = declaration.initializer, let made = EscapeChecker.unwrapped(initializer) as? BoundClosure {
+            namedClosures.append((local: declaration.local, closure: made))
         } else if let closure = node as? BoundClosure {
             // A thunk that converts a function is passed it, to call: where
             // the thunk does not escape, nor need the function.
@@ -273,7 +295,13 @@ final class EscapeWalker {
                 passed(wrapped)
             }
 
-            nested(closure, EscapeFrame(owner: closure.symbol, escapes: escapes, isTask: tasks.contains(where: { $0 === closure })))
+            nested(closure, EscapeFrame(
+                owner: closure.symbol,
+                escapes: escapes,
+                isTask: tasks.contains(where: { $0 === closure }),
+                isNamed: namedClosures.contains(where: { $0.closure === closure }),
+                isKept: kept.contains(where: { $0 === closure })
+            ))
             return
         } else if let local = node as? BoundLocalFunction {
             nested(local, EscapeFrame(owner: local.symbol, escapes: true, isLocalFunction: true))
@@ -286,6 +314,8 @@ final class EscapeWalker {
             captured(access, access.parameter)
         } else if let expression = node as? BoundExpression, expression is BoundParameterAccess || expression is BoundLocalAccess, let symbol = nonEscaping(expression) {
             use(expression, symbol)
+        } else if let access = node as? BoundLocalAccess, let named = namedClosures.first(where: { $0.local === access.local }) {
+            usesNamed(named.closure.symbol, access)
         } else if let assignment = node as? BoundAssignment, changesSelf(assignment.target) {
             // A mutating member's self, changed from a closure inside it:
             // only one that does not escape, which runs during the call if it
@@ -312,8 +342,9 @@ final class EscapeWalker {
             function.isContainedClosure = true
         }
 
-        if let function = frame.owner as? FunctionSymbol, frames.dropFirst(1).allSatisfy({ $0.isLocalFunction || !$0.escapes && !$0.isTask && !($0.owner as! FunctionSymbol).isTaskBody }) {
-            inLocals.append((function: function, locals: frames.dropFirst(1).filter({ $0.isLocalFunction }).map({ $0.owner })))
+        if let function = frame.owner as? FunctionSymbol, frames.dropFirst(1).allSatisfy({ $0.isLocalFunction || ($0.isNamed || !$0.escapes) && !$0.isTask && !$0.isKept && !($0.owner as! FunctionSymbol).isTaskBody }) {
+            let around = frames.dropFirst(1).filter({ $0.isLocalFunction || $0.isNamed })
+            inLocals.append((function: function, locals: around.map({ $0.owner }), named: around.contains(where: { $0.isNamed })))
         }
 
         for child in node.children {
@@ -474,7 +505,7 @@ final class EscapeWalker {
 
     /// A local function called, or named as a value: it escapes as a value
     /// kept, and as what an escaping closure uses.
-    fn usesLocal(_ function: FunctionSymbol, asValue: Bool) {
+    fn usesLocal(_ function: FunctionSymbol, asValue: Bool, kept: Bool = false) {
         guard function.containingSymbol is FunctionSymbol, !Binder.isClosureSymbol(function) else {
             return
         }
@@ -485,15 +516,17 @@ final class EscapeWalker {
         }
 
         var escapes = asValue
-        var leaves = asValue
+        var leaves = asValue || kept
         for frame in frames[(owner + 1)...] {
-            if !frame.isLocalFunction && (frame.escapes || frame.isTask || (frame.owner as! FunctionSymbol).isTaskBody) {
+            if leavesIn(frame) {
                 leaves = true
             }
 
-            if frame.isLocalFunction {
+            if frame.isLocalFunction || frame.isNamed {
                 usedIn.append((used: function, user: frame.owner))
-            } else if frame.escapes && !frame.isTask {
+            }
+
+            if !frame.isLocalFunction && frame.escapes && !frame.isTask {
                 escapes = true
             }
         }
@@ -504,6 +537,52 @@ final class EscapeWalker {
 
         if leaves && !leavingLocals.contains(where: { $0 === function }) {
             leavingLocals.append(function)
+        }
+    }
+
+    /// Whether a function may keep a closure it is given, whatever its
+    /// parameter says: one with no body to see that in, a '@builtin' with a
+    /// name or without; but not a requirement, or a class's abstract method,
+    /// as what it is met by is held to what it says, nor 'catchPanic', which
+    /// runs it there.
+    static fn mayKeepClosures(_ function: FunctionSymbol) -> Bool {
+        if function.hasBody || function.name == "catchPanic" {
+            return false
+        }
+
+        guard let owner = function.containingSymbol as? NamedTypeSymbol else {
+            return true
+        }
+
+        return owner.typeKind != .Protocol && !owner.isAbstract
+    }
+
+    /// Whether a frame is of a closure that may outlive the call or that
+    /// another task runs; a local function and a named closure do as they
+    /// are used.
+    fn leavesIn(_ frame: EscapeFrame) -> Bool {
+        return !frame.isLocalFunction && (frame.escapes && !frame.isNamed || frame.isTask || frame.isKept || (frame.owner as! FunctionSymbol).isTaskBody)
+    }
+
+    /// A closure a 'let' names, used by its name: it may outlive the call
+    /// unless it is called, or passed to a parameter that does not escape.
+    fn usesNamed(_ closure: FunctionSymbol, _ access: BoundLocalAccess) {
+        var leaves = !allowed.contains(where: { $0 === access }) || kept.contains(where: { $0 === access })
+        let owner = ownerOf(access.local)
+        if owner < 0 {
+            leaves = true
+        } else {
+            for frame in frames[(owner + 1)...] {
+                if leavesIn(frame) {
+                    leaves = true
+                } else if frame.isLocalFunction || frame.isNamed {
+                    usedIn.append((used: closure, user: frame.owner))
+                }
+            }
+        }
+
+        if leaves && !leavingLocals.contains(where: { $0 === closure }) {
+            leavingLocals.append(closure)
         }
     }
 
@@ -522,10 +601,11 @@ final class EscapeWalker {
     /// Marks the closures and local functions that cannot outlive the call.
     fn findLent() {
         usedToo(&leavingLocals)
-        for (function, locals) in inLocals where !locals.contains(where: { local in
+        for (function, locals, named) in inLocals where !locals.contains(where: { local in
             self.leavingLocals.contains(where: { $0 === local })
         }) {
-            function.isLentBorrowed = true
+            function.isLentBorrowed = !named
+            function.staysInFrame = true
         }
     }
 

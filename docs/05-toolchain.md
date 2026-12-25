@@ -486,7 +486,9 @@ those that share a fixture (docs/06 §6.4) and for the cases of a suite's
 functions, up to 64 of them, one after another. A test that traps ends its process; those after it
 in the process are run in another. A process one of whose tests failed ends with its last,
 whatever tasks they left; one whose tests passed waits for theirs for 30 s, and is then ended,
-the last failed for it, with where the tasks were. What `@test` may say of one:
+the last failed for it, with where the tasks were. A test that was to run passes only by having
+begun and come to its end: one whose process ended before it began, or in it with status 0
+(`Process.exit(0)`), fails. What `@test` may say of one:
 
 ```sable
 @test(arguments: [("1", 1), ("-7", -7)], tags: ["fast"], timeout: .seconds(5))
@@ -499,7 +501,9 @@ fn parses(_ text: String, _ value: Int) throws { expect(try Int.parse(text) == v
   Each case is a test: reported, timed, stopped and selected on its
   own, as `Module.parses("1", 1)`. (The arrays are worked out as the tests are
   listed; a case is named for its arguments as Debug writes them, a second one
-  of the same name with `#2` after it.)
+  of the same name, of this function or an overload, with `#2` after it.
+  They are worked out again in the process that runs the case, so they are to
+  be the same each time: one that is not there then fails.)
 - `tags:` are what `--filter` may ask for it by, and what the reports carry.
 - `timeout:` ends it when it runs longer, and fails it, whatever `--timeout`
   says of the rest: `.milliseconds`, `.seconds` or `.minutes` of a literal. Its
@@ -963,7 +967,8 @@ one of no qualifier or `_Null_unspecified`, which Swift unwraps implicitly
 pointer to one, `NSError **`) is a `RawPtr`, null or not whatever it says. A
 generic class's type parameter (`NSArray`'s `ObjectType`) is what it stands
 for: `id` where it has no bound, its bound's class where it has one. A `#define` is a constant: of an
-integer literal, of a string, of another constant's name, or of what clang
+integer literal (an `Int`, or of its C type where that is unsigned:
+`0xFFFFFFFF` is a `CUnsignedInt`), of a string, of another constant's name, or of what clang
 works out of an expression (`SDL_UINT64_C(0x20)`, `(1 << 4)`); a cast is of
 the type cast to (`EGL_CAST(EGLDisplay, 0)` a null `RawPtr<Opaque>`), a
 limit of a type Sable's own (`UINT32_MAX` is `U32.max`, `SIZE_MAX`
@@ -1250,7 +1255,9 @@ let manifest = Package {
   executables: [...])`, where the dependency is written as any other
   (`.registry`, `.path` or `.git`) and `executables` names those of the
   package's `.executable(...)` targets that may be run (with none, every
-  one). They are resolved and locked with the other
+  one), each of letters, digits, `-`, `_` and `.` alone (`sable completions`
+  writes them into a script a shell runs, and leaves out a command of any
+  other name). They are resolved and locked with the other
   dependencies (the lock file lists a tool among its package's
   `dependencies`, at an exact version and checksum), `sable tree` shows them
   under `[tools]`, and they are not part of the package's program. A tool is
@@ -1675,8 +1682,8 @@ The SIL passes each opt-level runs (`SilPassManager.ForLevel`):
 | `0` | the ARC passes (slot promotion, copy forwarding, borrowing, stack promotion); none at all with debug information, so every local stays in its slot |
 | `1` | devirtualisation and block merging, then the ARC passes: nothing inlined or duplicated, every call a frame |
 | `2`, `3` | all of them: devirtualisation, speculative devirtualisation (a vtable call that can reach one or two small overrides, or a call of a generic requirement through an existential that one or two types conform for, tests for each and inlines it), inlining, the ARC passes, iterator loops brought to a counted shape (an array a loop appends to every turn given its count first), loop versioning; `3` differs in LLVM's passes only |
-| `s` | as `2` without loop versioning, which copies a loop for its fast path, or speculative devirtualisation, which copies a call for each guess |
-| `z` | as `s` without the inliner, which copies a callee into every caller |
+| `s` | devirtualisation, inlining, the ARC passes and overflow proofs; generic code is specialised only where it is small or called in a loop, and copies that differ only in the classes they hold share one body. Unlike `2`, nothing that copies code (loop versioning, loops brought to a counted shape for it, speculative devirtualisation, guesses at an existential's type, a function for a closure) or takes a value apart (splitting of slots, arguments taken apart), and no parameters borrowed or dropped, which gains nothing here |
+| `z` | devirtualisation, block merging, small views made where they are called, shared bodies and the ARC passes. Unlike `s`, no specialisation, inlining (of closures too), early borrowing of loads, overflow proofs or lending of choices |
 
 **Very large functions** (#1408), such as those a generator writes, are kept
 from taking a time that grows with the square of their size, or worse:
@@ -2560,14 +2567,18 @@ functions, `const fn`s, defaults). Each unit's is written to a binary
 version, the payload and its SHA-256; one of another version, cut short or
 corrupt is worked out again): each file's fingerprint, its extensions'
 fingerprint, the dotted names it writes, which of the types its extensions
-extend it took to be concrete, and its source with every body other units
+extend it took to be concrete (no type of the name, the standard library's
+included, takes type parameters, is in one that does, or is a protocol),
+and its source with every body other units
 cannot see blanked — line breaks kept, so that every declaration and every
 body other units lower is where it is in the file, and their debug
 information and trap messages come out the same. The next build reads an
 unchanged unit's interface from it rather than working it out, and parses
 and binds a unit whose object it keeps from that source rather than from
 the unit's own: the compiled units are type-checked and lowered against the
-others' interfaces. A unit found to need compiling is parsed from its
+others' interfaces. What gives a `some P` — a function, or a property's or a
+subscript's getter — keeps its body there, as what it hides is what the body
+gives: the body is bound for the units compiled against it (#2931). A unit found to need compiling is parsed from its
 source; so is the whole program, when a build falls back to compiling it
 whole, which a note says, and `-v` why. A global of the standard library,
 or of a package other than the one holding the entry point, is set up by
@@ -2624,9 +2635,13 @@ so one is lowered before another it calls: one refused so is lowered once
 more after the others, before the unit the program starts in, and the
 program is compiled whole only if it is refused again. A unit notes the
 summaries it took of others' (`<key>.relied`); when a unit it took them
-from is compiled again and says otherwise of one, it is compiled again too,
-though no interface has changed, and a body changed with its summary as it
-was compiles no other unit. What the `.sbi` does not hold yet, of what is
+from says otherwise of one, it is compiled again too, though no interface
+has changed, and a body changed with its summary as it was compiles no
+other unit. Its key does not say what it took, so every build asks it, of
+the units it finds by their keys and again of those it compiles: undo a
+change, and each unit is found, one of them as it was compiled against the
+change (#2938). Its object goes before its records are written again, so
+that no build finds it beside records that are not its own. What the `.sbi` does not hold yet, of what is
 planned above: declarations as symbols rather than source — binding them is
 still the front end's work on each build, over the interfaces' shorter
 text.
@@ -2755,7 +2770,7 @@ are bound, checked and lowered, the rest taken from the last build
 (**Parts kept**, below); every other unit compiled again is bound,
 checked and lowered whole. What a change reached is said by a record each
 unit of the program's own (a dependency's too, not the standard
-library's) writes once it is compiled, `cache/fronts/<unit>.front`
+library's) writes once the build compiling it has succeeded, `cache/fronts/<unit>.front`
 (`DeclarationFingerprints.sb`, the one place the representation is), under
 the unit's name rather than its key, so that the next build of the unit
 finds it whatever changed. It holds:
@@ -2770,7 +2785,8 @@ finds it whatever changed. It holds:
   and what is written around it (`BodySurroundings`, #2415: the type,
   parameters and attributes of the property or subscript an accessor is of,
   and all but the members of the types and extensions it is in), without
-  places: a body moved by a line is the same body) and the names it
+  places: a body moved by a line is the same body; with an `#embed` in it,
+  what the file's read, #2807) and the names it
   uses: those it writes and that are written around it, those of every type
   its expressions have, whatever it is made of (`TypeSymbol.componentTypes`,
   which each kind of type says, #2416), which it may use without writing
@@ -2855,8 +2871,10 @@ own files and without what it sees of other units: the settings, the
 toolchain, the standard library), the hash of what it sees (the other
 units' declarations it sees, and the program's extensions as its key
 takes them), its key (where its `.roots`, `.relied`, `.asks` and `.abi`
-are), each file's text hash, each body's place and text hash and whether
-it was warned of, the hash of each file's imports, each part with its key, its functions and the functions
+are), the hash of the `.front` written with it (#2940: a build that fails
+writes neither, and two that are not of one build keep nothing), each
+file's text hash, each body's place and the hash of its text and of what it
+embeds (#2807), whether it was warned of, the hash of each file's imports, each part with its key, its functions and the functions
 always inlined it copies, the print hash of each function of the shared
 part, the functions each part that calls one has its own copy of (those
 always inlined: a part written takes their SIL from the part kept that has
@@ -3488,7 +3506,8 @@ to name their accessors. It names those of a file it does not check from their
 declarations, as lowering a unit does.
 
 **Dependents only.** A unit depends on the units declaring a module it
-imports or names in full (`Shapes.Square` needs no import), on the units
+imports or names in full (`Shapes.Square` needs no import; read off the
+file's tokens, so however it is written, #2934), on the units
 that share one of its modules (what one declares there, the other sees as
 its own), and on what those depend on; the unit holding the entry point
 depends on every unit, since it sets up every global, and every unit on the
@@ -4269,6 +4288,15 @@ unit *d* it depends on (`UnitGraph`, as before):
   class a subclass names, a generic body's callees — across all of *u*'s
   dependencies, until nothing new is named.
 
+The language calls some members with no name written: `for` calls
+`makeIterator` and `next`, a set `hash(into:)`, `"\(x)"` `format`, and a
+generic function what its constraints require. They all meet a protocol's
+requirement. A protocol of the program mentions its requirements, and a
+type's print its generic members; so a member of an extension of a type
+that conforms to something, or that such a type inherits or conforms to, is
+reached by the type's name as well as its own (`ConformedTypes`, #2937),
+and by every dependent where the program does not declare the type.
+
 Names are compared as written, without modules: a name *u* writes that is
 some other declaration's too only costs a compilation that was not needed.
 A declaration added, removed or changed in *d* changes *u*'s key exactly
@@ -4692,7 +4720,16 @@ the version — `v1.2.0`, `1.2.0`, or a member's `name-v1.2.0` —
 (`--allow-untagged`), and failing tests (`--no-verify`). `search`,
 `install` (a package's binaries, built with the release profile, into
 `~/.sable/bin`), `uninstall`, `owner` and `cache list|prune|clean|warm` (§5.4,
-"The build cache") exist.
+"The build cache") exist. The package `install` unpacks is a workspace of its
+own, and nothing above the temporary directory it is unpacked in is read
+(#2942); an archive whose manifest is not of the name and version asked for is
+refused.
+
+`sable vendor` copies every registry package the lock file has into `vendor/`,
+beside whatever else is there. It removes only what it wrote itself, a folder
+with a `.sable-checksum`: a package copied before that no dependency needs any
+more, naming it. A folder of the user's own where a package is to go is an
+error, and is left as it is (#2943).
 
 `sable install --path <dir>` installs the package in that directory as it is
 there (#1422), whether or not its manifest lets it be published: it is built
@@ -4725,7 +4762,8 @@ build: .script("build.sb",
                allowNet: false,
                allowExec: ["pkg-config", "glslc"],
                allowRead: ["$OUT_DIR", "shaders/"],
-               allowWrite: ["$OUT_DIR"]),
+               allowWrite: ["$OUT_DIR"],
+               allowEnv: ["PKG_CONFIG_PATH"]),
 ```
 
 The split is the point of §5.2: what a package *is* stays evaluable data,
@@ -4758,8 +4796,32 @@ the declaration is enforced, not trusted:
   `executables` leaves out is refused, not looked for on `PATH`.
 - It sees only the build's variables: `OUT_DIR`, `SABLE_PACKAGE_DIR`,
   `SABLE_PACKAGE_NAME`, `SABLE_PACKAGE_VERSION`, `SABLE_PROFILE`,
-  `SABLE_FEATURES`, `SABLE_TARGET_OS`, `SABLE_TARGET_ARCH`; and its working
-  directory is its own.
+  `SABLE_FEATURES`, `SABLE_TARGET_OS`, `SABLE_TARGET_ARCH`; and those of the
+  build's environment that `allowEnv` names, one that is not set left out. Its
+  working directory is its own.
+- A program it runs is given the variables the script sees, those the script
+  sets (`Environment.set`, `Command.environment`), and the few that programs
+  need to run at all, as the build began with them, and no other of the
+  build's (#3457): a token in a CI job's environment reaches no such program
+  unless `allowEnv` names it. The few are, on Windows, `PATH`, `PATHEXT`,
+  `SystemRoot`, `windir`, `SystemDrive`, `ComSpec`, `TEMP`, `TMP`,
+  `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `ProgramData`, `ProgramFiles` and
+  `ProgramFiles(x86)`; elsewhere `PATH`, `LD_LIBRARY_PATH`,
+  `DYLD_LIBRARY_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`, `TMPDIR`, `HOME`, `LANG`,
+  `LC_ALL`, `LC_CTYPE` and `TZ`. They are there whatever environment the
+  script gives the program (`Command.environment`, `clearEnvironment`), and the
+  script does not see them itself. What else a program reads
+  (`PKG_CONFIG_PATH`, `SDKROOT`, `HTTPS_PROXY`), the manifest names.
+- It has files, pipes and the standard streams by handles of the
+  interpreter's, never by the system's descriptors or handles. The script runs
+  in the compiler's process, so a number it names (`OwnedFd`, `OwnedHandle`, in
+  `unsafe` code) would be the compiler's: closing or duplicating one is
+  refused.
+- A bare name is looked up in the `PATH` the build began with, and the program
+  started with that `PATH`. The script may not set another `PATH`, nor what the system loads libraries into
+  every program by: `LD_*` and `DYLD_*` on Linux and macOS, nor `PATHEXT` on
+  Windows. What a program makes of its arguments is for who lists it in
+  `allowExec` to know.
 - A refusal stops the build, naming the path or program and the list to add it
   to; so does a trap or a type error in the script, with what it wrote to
   standard error.
@@ -4770,7 +4832,7 @@ the package's library, and what it prints as `sable:link-lib=NAME`,
 `sable:warning=TEXT` goes to the link (and the test harness's), the cache and
 the user. A C library whose name and folder are known needs no script: the
 package names it (§5.2.18). It runs again only when its text, the manifest, the profile, the
-features, the target, the toolchain, a tool it runs (its locked version and
+features, the target, the toolchain, a variable `allowEnv` names, a tool it runs (its locked version and
 source; for a path tool, the executable built), or a file it read or
 directory it listed changed —
 the sandbox records those, so they need not be declared; what a program it ran
@@ -4795,6 +4857,9 @@ the declarations but cannot read, write or run anything.
   written with: those inside a multi-line string, a raw string and a block
   comment too. No string changes its value by it, as each line break in one
   is an LF however the file writes it (spec/lexical.md §1).
+  A file that is not UTF-8 is refused and left as it is, as by every command
+  that edits source (`fix`, `refactor --apply`, `add`, `remove`, `workspace`):
+  the bytes that are not text would not come back.
 - `sable check` runs the lint set over every file of a package that a command
   builds: its library's, its binaries' entry files and those under `tests/`
   and `benches/`, not what a generator or a build script wrote. Lints are in three tiers: `error` (always
@@ -5051,9 +5116,9 @@ Found by running it (LLVM 23), not only by reading its headers:
 | functions, blocks, instructions, flags, atomics, COMDATs, inline and module assembly, operand bundles | yes | calls |
 | attributes; metadata kinds, nodes that name themselves; module flags | yes (`captures(none)` and its like take an integer encoding) | calls |
 | debug information | yes, `DIBuilder`; not tried by the prototype | calls |
-| a file's source text in its `DIFile`, which the line table carries where asked (`DebugInfo`'s `sources`) | `LLVMDIBuilderCreateFile` takes no source | shim (`DIBuilder::createFile`'s `Source`) |
-| a function's `targetFuncName` (a trampoline's: what it hands on to) | `LLVMDIBuilderCreateFunction` takes none | shim (`DISubprogram`'s `TargetFuncName`) |
-| `dso_local`, of an exported global of a program not in units | no setter | shim (`GlobalValue::setDSOLocal`) |
+| a file's source text in its `DIFile`, which the line table carries where asked (`DebugInfo`'s `sources`) | `LLVMDIBuilderCreateFile` takes no source; `LLVMDIBuilderCreateFileWithChecksum` does, with a checksum | calls (the checksum is the text's MD5) |
+| a function's `targetFuncName` (a trampoline's: what it hands on to) | `LLVMDIBuilderCreateFunction` takes none | shim (`SableLlvmDIBuilderCreateTrampoline`) |
+| `dso_local`, of an exported global of a program not in units | no setter | not set: `.External`, so an object for Linux reads it through the global offset table, a load the linker takes out of a program |
 | remarks of the vectoriser | yes, a diagnostic handler | calls |
 | passes and their order | `LLVMRunPasses` with a pipeline's text: `default<O3>`, `thinlto-pre-link<O3>`, `asan`, `tsan`, `sancov-module`, `pgo-instr-gen` | calls |
 | a profile's path for `pgo-instr-use` | no parameter | shim (not needed: Sable's profiles are its own) |
@@ -5438,8 +5503,7 @@ library's start, the globals' registration, the named types
 (`LlvmModule.define`), the globals and their tokens, the objects laid out for
 `@immortal` globals (`StaticObjects`, whose constants are `StaticConstant`s
 written into a variable's value) and the COMDATs (`LlvmModule.comdat`) are the
-builder's. A global's linkage may be `.Local` (`dso_local`), and its zero is
-`zeroes()`, which the text spells `zeroinitializer` whatever the type.
+builder's. A global's zero is `zeroes()`, which the text spells `zeroinitializer` whatever the type.
 
 The module's parts are put together by the module too (#1166):
 `emitModule` makes them up front in the order they are printed (the header,
@@ -5753,10 +5817,7 @@ program does:
 - What LLVM's builder folds as it builds (an operation of constants) is a
   constant; the text leaves it to the optimiser.
 - A path of more than one step, above.
-- A `DIFile` has no source (`LLVMDIBuilderCreateFile` takes none, and
-  `LLVMDIBuilderCreateFileWithChecksum` with a source crashes LLVM's
-  printer); a trampoline's subprogram has no `targetFuncName`; nothing is
-  `dso_local` (no setter). The shim can give each.
+- Nothing is `dso_local`: the C API has no setter.
 - A pointer type says `dwarfAddressSpace: 0` and a subrange `lowerBound: 0`,
   which DWARF says as the text's absence does not: the first adds
   `DW_AT_address_class 0`.

@@ -42,7 +42,8 @@ public union AuthorizationDecision: Sendable {
     /// It is not met, and why.
     Deny(reason: String)
 
-    /// Nothing, for the other handlers to decide.
+    /// Nothing, for the other handlers to decide: where each abstains, the
+    /// requirement is not met, nor is `Policy.not` of it.
     Abstain
 }
 
@@ -74,7 +75,7 @@ public struct AuthorizationResult: Sendable {
 /// HTTP in it, for a web handler, a gRPC service, a consumer of messages or
 /// a job alike. It holds the handlers of named requirements, each for
 /// resources of a type; a requirement no handler of the resource's type
-/// allows is denied.
+/// allows is denied, and so is `Policy.not` of one that none decides.
 ///
 /// ```sable
 /// let policy = Policy.require(authenticated: true).requireRole("admin").or(.claim("scope", "orders:write"))
@@ -109,10 +110,9 @@ public final class Authorizer: Sendable {
 
     /// Whether the principal meets the policy, and if not, why not: a
     /// named requirement is decided with no resource, so by no handler,
-    /// and is not met.
+    /// and neither it nor its `not` is met.
     public fn evaluate(_ principal: Principal, _ policy: Policy) -> AuthorizationResult {
-        let (allowed, reasons) = Authorizer.local(principal, policy)
-        return AuthorizationResult(allowed: allowed, reasons: reasons)
+        return Authorizer.local(principal, policy).result
     }
 
     /// Whether the current principal meets the policy.
@@ -130,8 +130,7 @@ public final class Authorizer: Sendable {
     /// requirements decided by their handlers of the resource's type.
     public fn check<R: Sendable>(_ principal: Principal, _ policy: Policy, resource: R) async throws -> AuthorizationResult {
         let entries = handlers.withLock { $0 }
-        let (allowed, reasons) = try await Authorizer.decide(principal, policy, resource, entries)
-        return AuthorizationResult(allowed: allowed, reasons: reasons)
+        return (try await Authorizer.decide(principal, policy, resource, entries)).result
     }
 
     /// Whether the current principal meets the policy for the resource.
@@ -147,80 +146,69 @@ public final class Authorizer: Sendable {
     }
 
     // A policy decided with no handler: what it is, and why not.
-    static fn local(_ principal: Principal, _ policy: Policy) -> (Bool, String[]) {
+    static fn local(_ principal: Principal, _ policy: Policy) -> PolicyVerdict {
         match policy {
             case .All(let policies) => {
-                var reasons: String[] = []
+                var all = PolicyVerdict.met
                 for part in policies {
-                    let (allowed, why) = Authorizer.local(principal, part)
-                    if !allowed {
-                        reasons.append(contentsOf: why)
-                    }
+                    all.join(Authorizer.local(principal, part), isAll: true)
                 }
 
-                return (reasons.isEmpty, reasons)
+                return all
             }
             case .AnyOf(let policies) => {
-                var reasons: String[] = []
+                var any = PolicyVerdict.notMet(policies.isEmpty ? [Authorizer.denial(policy)] : [])
                 for part in policies {
-                    let (allowed, why) = Authorizer.local(principal, part)
-                    if allowed {
-                        return (true, [])
+                    let verdict = Authorizer.local(principal, part)
+                    if verdict.outcome == .Met {
+                        return verdict
                     }
 
-                    reasons.append(contentsOf: why)
+                    any.join(verdict, isAll: false)
                 }
 
-                return (false, reasons)
+                return any
             }
-            case .Not(let inner) => {
-                let (allowed, _) = Authorizer.local(principal, inner)
-                return allowed ? (false, [Authorizer.denial(policy)]) : (true, [])
-            }
-            case .Requirement(let name) => return (false, ["requirement \(name): no handler decides it here"])
-            default                     => return policy.allows(principal) ? (true, []) : (false, [Authorizer.denial(policy)])
+            case .Not(let inner)        => return Authorizer.local(principal, inner).negated(Authorizer.denial(policy))
+            case .Requirement(let name) => return .undecided("requirement \(name): no handler decides it here")
+            default                     => return policy.allows(principal) ? .met : .notMet([Authorizer.denial(policy)])
         }
     }
 
     // A policy decided by the handlers, of the resource.
-    static async fn decide<R: Sendable>(_ principal: Principal, _ policy: Policy, _ resource: R, _ entries: HandlerEntry[]) throws -> (Bool, String[]) {
+    static async fn decide<R: Sendable>(_ principal: Principal, _ policy: Policy, _ resource: R, _ entries: HandlerEntry[]) throws -> PolicyVerdict {
         match policy {
             case .All(let policies) => {
-                var reasons: String[] = []
+                var all = PolicyVerdict.met
                 for part in policies {
-                    let (allowed, why) = try await Authorizer.decide(principal, part, resource, entries)
-                    if !allowed {
-                        reasons.append(contentsOf: why)
-                    }
+                    all.join(try await Authorizer.decide(principal, part, resource, entries), isAll: true)
                 }
 
-                return (reasons.isEmpty, reasons)
+                return all
             }
             case .AnyOf(let policies) => {
-                var reasons: String[] = []
+                var any = PolicyVerdict.notMet(policies.isEmpty ? [Authorizer.denial(policy)] : [])
                 for part in policies {
-                    let (allowed, why) = try await Authorizer.decide(principal, part, resource, entries)
-                    if allowed {
-                        return (true, [])
+                    let verdict = try await Authorizer.decide(principal, part, resource, entries)
+                    if verdict.outcome == .Met {
+                        return verdict
                     }
 
-                    reasons.append(contentsOf: why)
+                    any.join(verdict, isAll: false)
                 }
 
-                return (false, reasons)
+                return any
             }
-            case .Not(let inner) => {
-                let (allowed, _) = try await Authorizer.decide(principal, inner, resource, entries)
-                return allowed ? (false, [Authorizer.denial(policy)]) : (true, [])
-            }
+            case .Not(let inner)        => return (try await Authorizer.decide(principal, inner, resource, entries)).negated(Authorizer.denial(policy))
             case .Requirement(let name) => return try await Authorizer.requirement(principal, name, resource, entries)
             default                     => return Authorizer.local(principal, policy)
         }
     }
 
     // A named requirement, decided by its handlers of the resource's type:
-    // met if one allows and none denies.
-    static async fn requirement<R: Sendable>(_ principal: Principal, _ name: String, _ resource: R, _ entries: HandlerEntry[]) throws -> (Bool, String[]) {
+    // met if one allows and none denies, not met if one denies, and
+    // undecided if none does either.
+    static async fn requirement<R: Sendable>(_ principal: Principal, _ name: String, _ resource: R, _ entries: HandlerEntry[]) throws -> PolicyVerdict {
         var allowed = false
         var asked = false
         var reasons: String[] = []
@@ -242,14 +230,14 @@ public final class Authorizer: Sendable {
         }
 
         if !reasons.isEmpty {
-            return (false, reasons)
+            return .notMet(reasons)
         }
 
         if allowed {
-            return (true, [])
+            return .met
         }
 
-        return (false, [asked ? "requirement \(name): no handler allowed it" : "requirement \(name): no handler decides it of \(R.self)"])
+        return .undecided(asked ? "requirement \(name): no handler allowed it" : "requirement \(name): no handler decides it of \(R.self)")
     }
 
     // Why a principal did not meet a policy of no parts.
@@ -262,9 +250,63 @@ public final class Authorizer: Sendable {
             case .Scheme(let schemes)            => "not authenticated by scheme " + schemes.joined(separator: " or ")
             case .Check(let description, _)      => "not " + description
             case .Not(let inner)                 => "must not be " + inner.part
+            case .AnyOf(let policies)            => policies.isEmpty ? "no one" : policy.description + " not met"
             default                              => policy.description + " not met"
         }
     }
+}
+
+// Whether a policy is met; undecided where that hangs on a named requirement
+// nothing decided, whose `not` must not allow what a forgotten handler might
+// have denied.
+enum PolicyOutcome: Equatable, Sendable {
+    Met
+    NotMet
+    Undecided
+}
+
+// What a policy came to, and if it was not met why not: of what is not met,
+// and apart from it of what nothing decided.
+struct PolicyVerdict: Sendable {
+    var outcome: PolicyOutcome
+    var reasons: String[]
+    var undecided: String[] = []
+
+    init(_ outcome: PolicyOutcome, _ reasons: String[], undecided: String[] = []) {
+        self.outcome = outcome
+        self.reasons = reasons
+        self.undecided = undecided
+    }
+
+    static var met: PolicyVerdict => PolicyVerdict(.Met, [])
+
+    static fn notMet(_ reasons: String[]) -> PolicyVerdict => PolicyVerdict(.NotMet, reasons)
+
+    static fn undecided(_ reason: String) -> PolicyVerdict => PolicyVerdict(.Undecided, [reason], undecided: [reason])
+
+    /// Another part's added: one not met decides an "all", and no part of
+    /// an "any" here is met; one undecided leaves the rest so.
+    mutating fn join(_ part: PolicyVerdict, isAll: Bool) {
+        reasons.append(contentsOf: part.reasons)
+        undecided.append(contentsOf: part.undecided)
+        if isAll && part.outcome == .NotMet {
+            outcome = .NotMet
+        } else if part.outcome == .Undecided && !(isAll && outcome == .NotMet) {
+            outcome = .Undecided
+        }
+    }
+
+    /// The policy's `not`, whose own denial is given; for one undecided
+    /// what nothing decided is the reason.
+    fn negated(_ denial: String) -> PolicyVerdict {
+        return match outcome {
+            case .Met       => .notMet([denial])
+            case .NotMet    => .met
+            case .Undecided => PolicyVerdict(.Undecided, undecided, undecided: undecided)
+        }
+    }
+
+    var result: AuthorizationResult => AuthorizationResult(allowed: outcome == .Met, reasons: reasons)
 }
 
 // A handler, of whatever resource: none where the resource is not its type.

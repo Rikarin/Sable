@@ -346,6 +346,29 @@ extension Binder {
         return false
     }
 
+    /// What an argument that is misshapen for a type is, for the reason a
+    /// call has none that takes it.
+    static fn shapeOf(_ argument: ExpressionSyntax, _ wanted: TypeSymbol) -> String {
+        if Binder.isNoneSyntax(argument) {
+            return "is 'none'"
+        }
+
+        let called = InvocationExpressionSyntax.cast(argument.node)?.expression ?? argument
+        if let member = ImplicitMemberAccessExpressionSyntax.cast(called.node), let name = ExpressionSyntax.cast(member.name.node).flatMap({ Binder.calleeName($0) }) {
+            return "is '.\(name)', which is no member of '\(wanted.toDisplayString())'"
+        }
+
+        if ArrayExpressionSyntax.cast(argument.node) != none {
+            return wanted is ArrayTypeSymbol ? "is an array literal of other elements" : "is an array literal"
+        }
+
+        if DictionaryExpressionSyntax.cast(argument.node) != none {
+            return "is a dictionary literal"
+        }
+
+        return ClosureExpressionSyntax.cast(argument.node) != none || BraceClosureExpressionSyntax.cast(argument.node) != none ? "is a closure of another shape" : "has another shape"
+    }
+
     /// The statements without the empty ones: a ';' that ends none is as if
     /// it were not written (spec/lexical.md §4).
     static fn saying(_ statements: SyntaxList<StatementSyntax>) -> StatementSyntax[] {
@@ -2126,7 +2149,8 @@ extension Binder {
                 }
             }
 
-            // Two modules' alike are told apart by the modules.
+            // Those written alike are told apart by where they are, their
+            // modules or what declares them.
             let byModule = tied.contains(where: { Visibility.areRivals(chosen, $0) })
             var quoted: String[] = []
             for contender in contenders {
@@ -2134,7 +2158,13 @@ extension Binder {
                 quoted.append("'\(Binder.genericSignature(contender))'" + (home.map { " of '\($0.name)'" } ?? ""))
             }
 
-            var diagnostic = SableDiagnostic.error(.ERR_AmbiguousOverload, syntax.span, "the call to '\(chosen.name)' is ambiguous between \(quoted.joined(separator: " and "))")
+            if Set(quoted).count < quoted.count {
+                for k in 0..<quoted.count {
+                    quoted[k] += Binder.declaredIn(contenders[k])
+                }
+            }
+
+            var diagnostic = SableDiagnostic.error(.ERR_AmbiguousOverload, syntax.span, "the call to '\(Binder.calledName(chosen))' is ambiguous between \(quoted.joined(separator: " and "))")
             for contender in contenders {
                 if let there = contender.declaredHere("declared here") {
                     diagnostic.related.append(there)
@@ -2149,14 +2179,28 @@ extension Binder {
 
     /// What to say of a call no candidate takes: why each does not.
     static fn noneFits(_ candidates: FunctionSymbol[], _ rejected: FunctionSymbol[], _ reasons: String[]) -> String {
-        let name = candidates.isEmpty ? "?" : candidates[0].name
+        let name = candidates.isEmpty ? "?" : Binder.calledName(candidates[0])
         if candidates.count == 1 && rejected.count == 1 {
             return "'\(name)' cannot be called with these arguments: \(reasons[0])"
         }
 
         var message = "no overload of '\(name)' takes these arguments"
-        let shown = rejected.count < 3 ? rejected.count : 3
-        for k in 0..<shown {
+
+        // What is wrong with all of them is said once.
+        if let shared = reasons.first, reasons.count > 1, reasons.allSatisfy({ $0 == shared }) {
+            if let comma = shared.firstRange(of: ", and this passes "), Binder.isForCount(shared) {
+                let passed = shared[comma.upperBound...].toString()
+                return "no overload of '\(name)' takes \(passed) argument\(passed == "1" ? "" : "s"): each \(shared[..<comma.lowerBound].toString().dropFirst(3))"
+            }
+
+            return "\(message): for each of the \(rejected.count), \(shared)"
+        }
+
+        // Those that take another number of arguments come last: what is
+        // wrong with one that takes as many says more.
+        var order = (0..<rejected.count).filter { !Binder.isForCount(reasons[$0]) }
+        order.append(contentsOf: (0..<rejected.count).filter { Binder.isForCount(reasons[$0]) })
+        for k in order.prefix(3) {
             message += "; '\(Binder.signature(rejected[k]))': \(reasons[k])"
         }
 
@@ -2165,6 +2209,67 @@ extension Binder {
         }
 
         return message
+    }
+
+    /// Whether a candidate was refused for how many arguments the call has.
+    static fn isForCount(_ reason: String) -> Bool {
+        return (reason.hasPrefix("it takes ") || reason.hasPrefix("it needs ")) && reason.contains(", and this passes ")
+    }
+
+    /// A function by what a call of it names: an initialiser's is its type.
+    static fn calledName(_ function: FunctionSymbol) -> String {
+        guard function.functionKind == .Initializer else {
+            return function.name
+        }
+
+        // A protocol's is called on the type that conforms to it, 'T(...)'.
+        guard let type = function.containingSymbol as? NamedTypeSymbol ?? (function.containingSymbol as? ExtensionSymbol)?.extendedType, type.typeKind != .Protocol else {
+            return function.name
+        }
+
+        return ConformanceChecker.written(type)
+    }
+
+    /// " of 'extension W where T: P'", or " of 'W'": where a function that
+    /// another is written alike is declared.
+    static fn declaredIn(_ function: FunctionSymbol) -> String {
+        if let ext = function.containingSymbol as? ExtensionSymbol {
+            return " of 'extension \(ConformanceChecker.written(ext.extendedType))\(DeclarationText().clause(ext.sameTypeRequirements, ext.conformanceRequirements))'"
+        }
+
+        return (function.containingSymbol as? NamedTypeSymbol).map({ " of '\(ConformanceChecker.written($0))'" }) ?? ""
+    }
+
+    /// What is wrong with the labels of a call that this candidate has no
+    /// place for as they are ordered: one that comes too late, or that no
+    /// parameter has. None where neither is.
+    static fn labelProblem(_ candidate: FunctionSymbol, _ labels: String?[], _ slots: Int[]) -> String? {
+        let parameters = candidate.parameters
+        let what = candidate.functionKind == .Subscript ? "index" : "argument"
+        var last: (label: String, at: Int)? = none
+        for i in 0..<slots.count {
+            guard i < labels.count, let label = labels[i], label != Binder.trailingClosureLabel else {
+                continue
+            }
+
+            guard let named = parameters.firstIndex(where: { Binder.namesParameter($0, label) }) else {
+                if slots[i] >= parameters.count {
+                    return "\(what) \(i + 1) is labelled '\(label)', and no parameter is"
+                }
+
+                continue
+            }
+
+            if let before = last, named <= before.at {
+                return named == before.at
+                    ? "\(what) \(i + 1), '\(label):', is given twice"
+                    : "\(what) \(i + 1), '\(label):', must come before '\(before.label):'"
+            }
+
+            last = (label: label, at: named)
+        }
+
+        return none
     }
 
     /// A member an extension of an array declares.
@@ -2231,6 +2336,10 @@ extension Binder {
         }
 
         if !variadic && !arguments.isEmpty && slots[slots.count - 1] >= parameters.count {
+            if arguments.count <= parameters.count, let wrong = Binder.labelProblem(candidate, labels, slots) {
+                return reject(wrong)
+            }
+
             return reject("it takes \(Binder.plural(parameters.count, "argument")), and this passes \(arguments.count)")
         }
 
@@ -2280,6 +2389,14 @@ extension Binder {
                 let expected = parameter.label ?? parameter.name
                 if expected != label {
                     let what = candidate.functionKind == .Subscript ? "index" : "argument"
+                    if let wrong = Binder.labelProblem(candidate, labels, slots) {
+                        return reject(wrong)
+                    }
+
+                    if expected == "_" {
+                        return reject("\(what) \(i + 1) is labelled '\(label)', and the parameter\(parameter.name == "_" ? "" : " '\(parameter.name)'") takes no label: leave out '\(label):'")
+                    }
+
                     return reject("\(what) \(i + 1) is labelled '\(label)', and the parameter is '\(expected)'")
                 }
             } else if i < labels.count, let requiredLabel = parameter.label, requiredLabel != "_" {
@@ -2446,9 +2563,7 @@ extension Binder {
 
             if let waiting = arguments[i] as? BoundUnboundClosure, let written = ExpressionSyntax.cast(waiting.syntax), isMisshapen(written, wanted) {
                 cost += Binder.misshapenArgumentCost
-                if Binder.isNoneSyntax(written) {
-                    noneMisfit = noneMisfit ?? "argument \(i + 1) is 'none', and '\(parameter.name)' takes '\(wanted.toDisplayString())'"
-                }
+                noneMisfit = noneMisfit ?? "argument \(i + 1) \(Binder.shapeOf(written, wanted)), and '\(parameter.name)' takes '\(wanted.toDisplayString())'"
             }
         }
 

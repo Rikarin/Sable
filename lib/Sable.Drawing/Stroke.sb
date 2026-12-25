@@ -83,7 +83,9 @@ public struct Stroke: Sendable {
 
     /// The lengths of the dashes and the gaps between them, in turn, from
     /// a dash; an odd count is repeated to make it even. None, or any
-    /// negative, or all 0, is a solid stroke.
+    /// negative, or all 0, is a solid stroke. So is a stroke of more than
+    /// 100,000 dashes, on a canvas as faint as its dashes would cover it;
+    /// those that a canvas has out of sight do not count.
     public var dash: F32[]
 
     /// How far into the dashes each contour starts.
@@ -145,6 +147,11 @@ extension Path2D {
 
         var outliner = Outliner(stroke, stroke.width / 2, tolerance)
         outliner.add(self, .identity, tolerance / 2)
+        if outliner.exhausted {
+            outliner.makeSolid()
+            outliner.add(self, .identity, tolerance / 2)
+        }
+
         return outliner.path
     }
 }
@@ -192,9 +199,28 @@ extension Canvas {
         var o = outliner
         outliner = Outliner()
         o.reset(stroke, half, userTolerance)
+        o.seen = o.intervals.isEmpty ? none : visibleArea()
         o.add(path, .identity, userTolerance / 2)
+        if o.exhausted {
+            opacity *= o.dashShare()
+            o.makeSolid()
+            o.add(path, .identity, userTolerance / 2)
+        }
+
         fill(o.path, with: paint, rule: .NonZero, opacity: opacity)
         outliner = o
+    }
+
+    /// What of the paths' plane is drawn on: the box about the device's
+    /// pixels within the clip, and one more each way, moved back by the
+    /// transform.
+    fn visibleArea() -> Extent? {
+        guard let inverse = transform.inverted() else { return none }
+        let window = clipBounds ?? Rect(x: 0, y: 0, width: surface.width, height: surface.height)
+        let area = inverse.transform(RectF(x: F32(window.x) - 1, y: F32(window.y) - 1, width: F32(window.width) + 2, height: F32(window.height) + 2))
+        var box = Extent(PointF(x: area.x, y: area.y))
+        box.add(PointF(x: area.maxX, y: area.maxY))
+        return box
     }
 
     /// The aliased stroke a pixel wide or narrower: its lines, dashed, drawn
@@ -205,7 +231,13 @@ extension Canvas {
         outliner = Outliner()
         o.reset(stroke, 0.5 / scale, userTolerance)
         o.centreLine = true
+        o.seen = o.intervals.isEmpty ? none : visibleArea()
         o.add(path, .identity, userTolerance / 2)
+        if o.exhausted {
+            o.makeSolid()
+            o.add(path, .identity, userTolerance / 2)
+        }
+
         outliner = o
         let lines = o.path
         guard var window = pixelWindow(lines, transform, surface.width, surface.height) else { return }
@@ -407,6 +439,15 @@ fn direction(_ from: Vector2, _ to: Vector2) -> Vector2 {
     return length > 0 ? d / length : Vector2(1, 0)
 }
 
+/// The most dashes a stroke is outlined as, all its contours together: each
+/// is a contour of its own in the outline, of some hundred bytes.
+let maximumDashes: Int = 100_000
+
+/// How many repeats of the dashes a line has out of sight before they are
+/// stepped over at once: fewer are stepped through, which keeps where the
+/// rounding of their sum puts the ones after them.
+let skippedRepeats: F32 = 64
+
 /// The stroker: takes a path's contours as lines, dashes them, and writes
 /// each contour's outline to `path`. A canvas keeps one, `reset` for each
 /// stroke, so its buffers are reused and a stroke drawn every frame
@@ -449,6 +490,19 @@ struct Outliner {
     /// line of no length where the cap is not butt.
     var centreLine: Bool = false
 
+    /// The part of the plane that is drawn on, where not all is: a dash
+    /// that misses it is not outlined.
+    var seen: Extent? = none
+
+    /// How many more dashes may be outlined, and how many more intervals
+    /// stepped through, against one too short for floats.
+    var dashesLeft: Int = maximumDashes
+    var stepsLeft: Int = 10_000_000
+
+    /// Whether the stroke has more dashes than that: its outline is not
+    /// whole, and it is to be drawn solid.
+    var exhausted: Bool = false
+
     /// A stroker for no stroke yet, to `reset` before it is used.
     init() { }
 
@@ -470,6 +524,10 @@ struct Outliner {
         first.removeAll(keepingCapacity: true)
         drew = false
         centreLine = false
+        seen = none
+        dashesLeft = maximumDashes
+        stepsLeft = 10_000_000
+        exhausted = false
         self.half = half
         // A chord of the circle of radius `half` is within the tolerance of
         // its arc when the angle it spans is at most 2 acos(1 - tol / half),
@@ -484,13 +542,91 @@ struct Outliner {
         arcStep = ratio >= 0.5 ? F32.pi / 2 : 4 * F32.asin(ratio.squareRoot())
     }
 
+    /// Ready for the same stroke without its dashes, with nothing taken.
+    mutating fn makeSolid() {
+        intervals.removeAll(keepingCapacity: true)
+        path.removeAll(keepingCapacity: true)
+        points.removeAll(keepingCapacity: true)
+        drew = false
+        exhausted = false
+    }
+
+    /// How much of the line its dashes cover, their caps too: 0 to 1.
+    fn dashShare() -> F32 {
+        let caps = cap == .Butt ? 0 : 2 * half
+        var total: F32 = 0
+        var bare: F32 = 0
+        for (k, d) in intervals.enumerated() {
+            total += d
+            if k % 2 == 1 {
+                bare += maximumF(d - caps, 0)
+            }
+        }
+
+        return 1 - bare / total
+    }
+
+    /// Whether the dash of the piece's points, its caps and joins included,
+    /// may be in the part of the plane that is drawn on.
+    fn sees(_ dash: Vector2[]) -> Bool {
+        guard let area = seen else { return true }
+        var box = Extent(PointF(dash[0]))
+        for p in dash {
+            box.add(PointF(p))
+        }
+
+        let reach = half * (dash.count > 2 ? maximumF(miterLimit, 1.5) : 1.5)
+        return !(box.minX - reach > area.maxX || box.maxX + reach < area.minX || box.minY - reach > area.maxY || box.maxY + reach < area.minY)
+    }
+
+    /// How far along the line from `a` in the direction the first dash may
+    /// be seen that is `t` or more along: `length` where none is.
+    fn seenFrom(_ t: F32, _ a: Vector2, _ d: Vector2, _ length: F32) -> F32 {
+        guard let area = seen else { return t }
+        let reach = half * 1.5
+        var low = t
+        var high = length
+        for (from, along, least, most) in [(a.x, d.x, area.minX - reach, area.maxX + reach), (a.y, d.y, area.minY - reach, area.maxY + reach)] {
+            if along == 0 {
+                if from < least || from > most {
+                    return length
+                }
+
+                continue
+            }
+
+            let one = (least - from) / along
+            let other = (most - from) / along
+            low = maximumF(low, minimumF(one, other))
+            high = minimumF(high, maximumF(one, other))
+        }
+
+        // Written so that what is not a number skips nothing.
+        return low > high ? length : (low > t ? low : t)
+    }
+
+    /// Outlines a dash, where it may be seen and there are not too many.
+    mutating fn outlineDash(_ dash: Vector2[], _ facing: Vector2) {
+        if !sees(dash) {
+            return
+        }
+
+        if dashesLeft == 0 {
+            exhausted = true
+            return
+        }
+
+        dashesLeft -= 1
+        outlineOpen(dash, facing)
+    }
+
     mutating fn add(_ source: Path2D, _ transform: Matrix3x2, _ tolerance: F32) {
         source.walk(transform, tolerance, &self)
     }
 
     /// The contour taken, outlined: dashed, or whole.
     mutating fn finish(_ closed: Bool) {
-        if points.isEmpty || !(drew || closed) {
+        if points.isEmpty || !(drew || closed) || exhausted {
             points.removeAll(keepingCapacity: true)
             return
         }
@@ -523,6 +659,12 @@ struct Outliner {
         // Where the offset puts the start: in which interval, and how much
         // of it is left.
         var offset = dashOffset - (dashOffset / total).floor() * total
+        if !(offset >= 0 && offset <= total) {
+            // So many repeats that their product is rounded past one.
+            offset = dashOffset.isFinite ? dashOffset.truncatingRemainder(dividingBy: total) : 0
+            offset += offset < 0 ? total : 0
+        }
+
         var k = 0
         while offset >= intervals[k] && offset > 0 {
             offset -= intervals[k]
@@ -543,16 +685,26 @@ struct Outliner {
 
         let segments = closed ? points.count : points.count - 1
         var pieceDirection = points.count > 1 ? direction(points[0], points[1]) : Vector2(1, 0)
-        // A bound on the dashes, against an interval too short for floats.
-        var budget = 10_000_000
         for i in 0..<segments {
             let a = points[i]
             let b = points[(i + 1) % points.count]
             let length = a.distance(to: b)
             let d = direction(a, b)
             var t: F32 = 0
-            while length - t > remaining && budget > 0 {
-                budget -= 1
+            while length - t > remaining && !exhausted {
+                if !on && length - t > skippedRepeats * total {
+                    let repeats = ((seenFrom(t, a, d, length) - t) / total).floor() - 1
+                    if repeats >= skippedRepeats {
+                        t += repeats * total
+                    }
+                }
+
+                stepsLeft -= 1
+                if stepsLeft < 0 {
+                    exhausted = true
+                    return
+                }
+
                 t += remaining
                 let at = a + d * t
                 if on {
@@ -562,7 +714,7 @@ struct Outliner {
                         firstDirection = pieceDirection
                     } else {
                         let p = piece
-                        outlineOpen(p, pieceDirection)
+                        outlineDash(p, pieceDirection)
                     }
 
                     started = true
@@ -587,7 +739,7 @@ struct Outliner {
         if !on {
             if !first.isEmpty {
                 let f = first
-                outlineOpen(f, firstDirection)
+                outlineDash(f, firstDirection)
             }
 
             return
@@ -607,7 +759,7 @@ struct Outliner {
         }
 
         let p = piece
-        outlineOpen(p, pieceDirection)
+        outlineDash(p, pieceDirection)
     }
 
     /// The outline of an open contour, points apart from repeats: the left

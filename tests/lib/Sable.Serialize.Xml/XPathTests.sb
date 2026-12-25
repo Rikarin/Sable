@@ -274,3 +274,78 @@ fn aUnionSaysWhichOfItsOperandsAreNoNodes() throws {
     let document = try Xml.parse("<r/>")
     expectThrows(XPathError(offset: 6, reason: "| wants nodes")) { _ = try XPath("/r | r|1 | /r").evaluate(on: document) }
 }
+
+// ---- A tree that changes after its nodes were selected (#2963) ------------------
+
+@test
+fn everyAttributeSelectedMayBeRemovedInTurn() throws {
+    let document = try Xml.parse("<a z='0'><b x='1' y='2' w='3'/></a>")
+    var seen: String[] = []
+    for node in try document.select("//@*") {
+        seen.append("\(node.name)=\(node.value)")
+        _ = node.parent!.element!.removeAttribute(node.name)
+    }
+
+    assertEqual(seen, ["z=0", "x=1", "y=2", "w=3"])
+    expect(try document.select("//@*").isEmpty)
+}
+
+@test
+fn aNodeIsWhatItWasSelectedAs() throws {
+    let document = try Xml.parse("<a xmlns:p='urn:p' p:x='1'><c/>one<![CDATA[ and]]><!--two--><?three four?></a>")
+    let nodes = try document.select("/a/@* | /a/node()[position() > 1]")
+    let shown = { nodes.map { "\($0.kind) \($0.name) \($0.localName) \($0.namespace) \($0.value)" } }
+    let wanted = ["Attribute p:x x urn:p 1", "Text    one and", "Comment    two", "ProcessingInstruction three three  four"]
+    assertEqual(shown(), wanted)
+
+    let root = document.root
+    root.remove(at: 0)
+    assertEqual(shown(), wanted)
+    root.setAttribute("p:x", "9", namespace: "urn:p")
+    root.removeAll()
+    assertEqual(shown(), wanted)
+    root.append(text: "new")
+    assertEqual(shown(), wanted)
+    expect(nodes.allSatisfy { $0.parent!.element! === root })
+}
+
+// Moving on from a node whose tree has changed never ends the program.
+@test(arguments: [
+    "..", "../..", "self::node()", "ancestor-or-self::node()", "following::node()", "preceding::node()", "following-sibling::node()",
+    "preceding-sibling::node()", "descendant::node()", "@*", "namespace::*", "/", "//node()", "string(.)", "name(..)", "count(../node())", "id('x')", "lang('en')",
+])
+fn movingOnFromANodeOfAChangedTreeIsSafe(_ path: String) throws {
+    let document = try Xml.parse("<a x='1'>t<!--c--><b y='2'>u<c z='3'>v<d/></c></b><?p q?></a>")
+    let nodes = try document.select("//node() | //@*")
+    let c = try document.select("//c")[0].element!
+    let d = c.elements[0]
+    let steps: (() -> Void)[] = [
+        { document.root.remove(at: 0) },
+        // An element deeper than it was, and one out of its tree.
+        {
+            _ = d.removeFromParent()
+            _ = c.removeFromParent()
+            let far = XmlElement("e")
+            let farther = XmlElement("f")
+            document.root.append(far)
+            far.append(farther)
+            farther.append(c)
+        },
+        { document.root.removeAll() },
+        { _ = document.root.removeAttribute("x") },
+    ]
+
+    let compiled = try XPath(path)
+    for step in steps {
+        step()
+        for node in nodes {
+            _ = try compiled.evaluate(on: node)
+            _ = node.children.count + node.attributes.count
+            var up = node.parent
+            while let parent = up {
+                _ = parent.value
+                up = parent.parent
+            }
+        }
+    }
+}

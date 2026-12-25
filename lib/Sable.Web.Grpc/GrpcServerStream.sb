@@ -7,20 +7,6 @@ import Sable.Net.Http
 import Sable.Serialize.Protobuf
 import Sable.Text
 
-struct GrpcServerStreamState {
-    var started: Bool = false
-    var finished: Bool = false
-    var status: GrpcStatus? = none
-
-    /// Whether the response's head names gzip: decided by the first
-    /// message, which sends it.
-    var gzip: Bool = false
-
-    /// The frames of a call of one response, held to be sent with its
-    /// trailers once the method ends.
-    var held: U8[] = []
-}
-
 /// A call's two streams on the server: the request's messages read, the
 /// response's written, the first of which sends the response's head. A
 /// call of one response (unary, a client's stream) has no writer: its
@@ -33,7 +19,6 @@ final class GrpcServerStream {
     let acceptsGzip: Bool
     let web: GrpcWebMode?
     let ready: Oneshot<Bool> = Oneshot()
-    let state: Mutex<GrpcServerStreamState> = Mutex(GrpcServerStreamState())
     let writing: AsyncMutex = AsyncMutex()
 
     init(_ frames: GrpcFrameReader, _ writer: PipeWriter?, _ body: HttpBody?, _ context: GrpcContext, acceptsGzip: Bool, web: GrpcWebMode? = none) {
@@ -51,9 +36,19 @@ final class GrpcServerStream {
     }
 
     fn receive() async throws(GrpcStatus) -> U8[]? {
+        let call = context
+        if let status = call.beginRead() {
+            throw status
+        }
+
+        defer {
+            call.endRead()
+        }
+
         let message = try await frames.next()
         if message != none {
-            context.receivedCompressed = frames.lastMessageCompressed
+            let compressed = frames.lastMessageCompressed
+            call.state.withLock { $0.receivedCompressed = compressed }
         }
 
         return message
@@ -68,37 +63,40 @@ final class GrpcServerStream {
     /// A message begun, the first to come ready the call: whether it is
     /// compressed. The first decides whether the head names gzip.
     fn begin() throws(GrpcStatus) -> Bool {
-        let context = self.context
         let accepts = acceptsGzip
-        let (first, compressed) = try state.withLock { (all: inout GrpcServerStreamState) throws(GrpcStatus) in
+        let runsOn = writer != none
+        let call = context
+        let (first, compressed) = try call.state.withLock { (all: inout GrpcCallState) throws(GrpcStatus) in
             if all.finished {
                 throw all.status ?? GrpcStatus(.cancelled, "the call has ended")
             }
 
             let first = !all.started
             if first {
+                all.takeOwnFields()
                 all.started = true
-                all.gzip = accepts && context.compressResponses
+                all.gzip = accepts && all.compressResponses
             }
 
-            return (first, all.gzip && context.compressResponses)
+            return (first, all.gzip && all.compressResponses)
         }
 
         if first {
+            if runsOn {
+                call.ownRequest()
+            }
+
             ready.send(true)
         }
 
         return compressed
     }
 
-    /// Whether the response's head names gzip.
-    var gzip: Bool => state.withLock { $0.gzip }
-
     /// A frame of a begun message sent.
     fn sendFrame(_ framed: U8[]) async throws(GrpcStatus) {
         let frame = encoded(framed)
         guard let writer = self.writer else {
-            state.withLock { $0.held.append(contentsOf: frame) }
+            context.state.withLock { $0.held.append(contentsOf: frame) }
             return
         }
 
@@ -115,23 +113,22 @@ final class GrpcServerStream {
 
     /// The call ended with the status: in the trailers, after the
     /// responses, or (if none was sent) in the response's head.
-    fn finish(_ status: GrpcStatus, _ trailers: HttpHeaders) async {
+    fn finish(_ status: GrpcStatus) async {
         guard let writer = self.writer, let body = self.body else {
             return
         }
 
-        let started = state.withLock { (all: inout GrpcServerStreamState) in
-            all.finished = true
-            all.status = status
-            return all.started
+        var (started, fields) = context.state.withLock { (all: inout GrpcCallState) in
+            all.finish(status)
+            return (all.started, all.trailers)
         }
 
+        await context.takeBack()
         if !started {
             ready.send(false)
             return
         }
 
-        var fields = trailers
         for field in status.fields() {
             fields.set(field.name, field.value)
         }
@@ -163,10 +160,10 @@ final class GrpcServerStream {
 
     /// The call of one response ended with the status: the frames it
     /// sent, none if it sent none.
-    fn end(_ status: GrpcStatus) -> U8[]? {
-        return state.withLock { (all: inout GrpcServerStreamState) in
-            all.finished = true
-            all.status = status
+    fn end(_ status: GrpcStatus) async -> U8[]? {
+        let call = context
+        let frames = call.state.withLock { (all: inout GrpcCallState) -> U8[]? in
+            all.finish(status)
             if !all.started {
                 return none
             }
@@ -175,5 +172,8 @@ final class GrpcServerStream {
             Memory.swap(&frames, &all.held)
             return frames
         }
+
+        await call.takeBack()
+        return frames
     }
 }

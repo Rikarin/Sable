@@ -326,6 +326,18 @@ struct BuildCommand {
     /// The directory a file on disk is in: where its '#embed's are found.
     static fn directoryOf(_ file: String) -> String => Path.directory(NativeBuild.fullPath(file))
 
+    /// A file given on the command line as what is said of it names it: by
+    /// the path that opens it from the current directory (#2894), which is
+    /// also what debug information's directory is then.
+    static fn shown(_ file: String) -> String {
+        let path = Path.relative(NativeBuild.fullPath(file), to: NativeBuild.fullPath(".")) ?? file
+        #if os(windows)
+        return (path.hasPrefix("..") ? file : path).replacing("\\", with: "/")
+        #else
+        return path.hasPrefix("..") ? file : path
+        #endif
+    }
+
     /// The library '--emit' asks for, if it asks for one.
     static fn libraryKindOf(_ emit: String?) -> LibraryKind? {
         if emit == "staticlib" {
@@ -376,7 +388,7 @@ struct BuildCommand {
 
         var started = BuildTimings.start(timings)
         let parseOptions = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set([options.optimise ? "RELEASE" : "DEBUG"]), minimumOs: target.minimumOs)
-        let tree = SourceFile(Path.fileName(options.input), .parse(Library.source(options.input), parseOptions), directory: BuildCommand.directoryOf(options.input))
+        let tree = SourceFile(BuildCommand.shown(options.input), .parse(Library.source(options.input), parseOptions), directory: BuildCommand.directoryOf(options.input))
         BuildTimings.end(timings, "parse", started)
 
         // A plugin, or a program that loads plugins (#243): what each says
@@ -388,17 +400,9 @@ struct BuildCommand {
         }
 
         let plugin = options.hot || options.emit == "plugin" || options.emit == "patch"
-        if options.denyUnsafe {
-            let denied = Pipeline.unsafeDenied([tree])
-            if !denied.isEmpty {
-                BuildCommand.report(denied)
-                return 1
-            }
-        }
-
-        let excluded = Pipeline.runtimeProfileDenied([tree], options.runtime)
-        if !excluded.isEmpty {
-            BuildCommand.report(excluded)
+        let denied = Pipeline.denied([tree], unsafely: options.denyUnsafe, options.runtime)
+        if !denied.isEmpty {
+            BuildCommand.report(denied)
             return 1
         }
 
@@ -484,7 +488,7 @@ struct BuildCommand {
         plan.step()
         let emitting = steps.begin(.Emit)
         let described = options.debug || report
-        let emitted = LlvmEmitter.emitUnit(silModule, debugDirectory: described ? BuildCommand.directoryOf(options.input) : none, target: target, optimised: options.optimise, sources: described ? Pipeline.embedded : none)
+        let emitted = LlvmEmitter.emitUnit(silModule, debugDirectory: described ? NativeBuild.fullPath(".") : none, target: target, optimised: options.optimise, sources: described ? Pipeline.embedded : none)
         emitting.end(timings, "emit")
         plan.step()
         if options.emit == "llvm-ir" {
@@ -576,7 +580,7 @@ struct BuildCommand {
     /// the file's is kept between builds.
     static fn buildSeparately(_ options: BuildOptions, _ executable: String, _ target: NativeTarget, _ manifest: String? = none) -> Int? {
         let input = NativeBuild.fullPath(options.input)
-        var settings = BuildSettings("dev", false, options.debug ? Path.directory(input) : none, options.exclusivity ?? true)
+        var settings = BuildSettings("dev", false, options.debug ? NativeBuild.fullPath(".") : none, options.exclusivity ?? true)
         var native = options.native
         native.pluginHostManifest = options.pluginHost || options.hot ? manifest : none
         settings.library = BuildCommand.libraryKindOf(options.emit)
@@ -605,10 +609,10 @@ struct BuildCommand {
             HarnessPrograms.removeTemporary(cache)
         }
 
-        var sources = [PlannedFile(input, Path.fileName(options.input), [])]
+        var sources = [PlannedFile(input, BuildCommand.shown(options.input), [])]
         // What the library's generators write for it is compiled with it.
         let parseOptions = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set([options.optimise ? "RELEASE" : "DEBUG"]), minimumOs: target.minimumOs)
-        let tree = SourceFile(Path.fileName(options.input), .parse(Library.source(input), parseOptions), directory: Path.directory(input))
+        let tree = SourceFile(BuildCommand.shown(options.input), .parse(Library.source(input), parseOptions), directory: Path.directory(input))
         let generating = BuildTimings.start(options.timings)
         let (_, errors, warnings) = LibraryGenerators.expand([tree])
         BuildCommand.report(warnings)
@@ -631,7 +635,7 @@ struct BuildCommand {
         if !options.shared.isEmpty {
             var files: PlannedFile[] = []
             for file in options.shared {
-                files.append(PlannedFile(NativeBuild.fullPath(file), Path.fileName(file), []))
+                files.append(PlannedFile(NativeBuild.fullPath(file), BuildCommand.shown(file), []))
             }
 
             plans.append(UnitPlan("shared", files))

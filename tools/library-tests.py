@@ -10,7 +10,8 @@ tests (tests/lib/<Module>) in AGENTS.md's modes, and its doc examples.
 A unit is a module in a mode, '<Module>:<mode>':
 
     default        sable test tests/lib/<Module>
-    doc            sable test --doc lib/<Module>
+    doc            sable test --doc --deny-warnings lib/<Module>: an example
+                   that warns is one its reader is warned of too
 
 Each unit is one `sable test` run (its tests side by side on the processors),
 one unit after another. `sable test` runs every test with the shared check
@@ -108,7 +109,7 @@ def skipped(unit):
 def command(sable, unit, timeout):
     module, mode = unit.split(":")
     left_out = [test for _, tests in skips(unit) for test in tests or []]
-    where = ["--doc", f"lib/{module}"] if mode == "doc" else [f"tests/lib/{module}"]
+    where = ["--doc", "--deny-warnings", f"lib/{module}"] if mode == "doc" else [f"tests/lib/{module}"]
     selection = ["--filter", " & ".join(f"!name:{test}" for test in left_out)] if left_out else []
     return [*sable, "test", *where, *selection, "--timeout", str(timeout)]
 

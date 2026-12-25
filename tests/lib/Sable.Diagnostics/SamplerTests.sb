@@ -219,3 +219,126 @@ fn aViewsBucketsAreTheHistogramsMadeAfter() {
         }
     }
 }
+
+// ---- Exporters that take their time, or make spans (#3376) ------------------
+
+// How long a test waits for what should come at once: it fails then,
+// instead of never ending.
+let bound = 30_000_000_000
+
+// An exporter held in its first export until it is let go on.
+@immutable
+final class HeldExporter: SpanExporter {
+    let entered: ManualResetEvent = ManualResetEvent()
+    let release: ManualResetEvent = ManualResetEvent()
+    let names: Mutex<String[][]> = Mutex([])
+
+    fn export(_ spans: SpanRecord[]) {
+        names.withLock { $0.append(spans.map { $0.name }) }
+        entered.set()
+        _ = release.wait(within: bound)
+    }
+}
+
+@test
+fn aSpanEndedWhileAnotherIsExportedDoesNotWait() {
+    let exporter = HeldExporter()
+    let processor = BatchSpanProcessor(exporter, maxQueueSize: 3, maxExportBatchSize: 1)
+    let exporting = Thread.spawn { processor.ended(record("0")) }
+    require(exporter.entered.wait(within: bound))
+    let ended = ManualResetEvent()
+    let ending = Thread.spawn {
+        for i in 1...5 {
+            processor.ended(record("\(i)"))
+        }
+
+        ended.set()
+    }
+
+    // The exporter is held still: what ends now is queued, or dropped where
+    // there is no room.
+    let inTime = ended.wait(within: bound / 3)
+    expect(inTime && processor.queued == 3 && processor.dropped == 2)
+    exporter.release.set()
+    ending.join()
+    exporting.join()
+    // The one that exported saw to the batches queued meanwhile.
+    expect(processor.queued == 0)
+    expect(exporter.names.withLock { $0 } == [["0"], ["1"], ["2"], ["3"]])
+}
+
+@test
+fn aFlushWaitsForAnExportUnderWay() {
+    let exporter = HeldExporter()
+    let processor = BatchSpanProcessor(exporter, maxExportBatchSize: 2)
+    processor.ended(record("a"))
+    let exporting = Thread.spawn { processor.ended(record("b")) }
+    require(exporter.entered.wait(within: bound))
+    processor.ended(record("c"))
+    let flushing = Thread.spawn { processor.flush() }
+    exporter.release.set()
+    flushing.join()
+    expect(exporter.names.withLock { $0 } == [["a", "b"], ["c"]] && processor.queued == 0)
+    exporting.join()
+}
+
+// An exporter that traces its own work, ends a span begun before, and
+// flushes the processor it is given spans by.
+@immutable
+final class TracedExporter: SpanExporter {
+    let names: Mutex<String[]> = Mutex([])
+    let processor: Mutex<BatchSpanProcessor?> = Mutex(none)
+    let late: Mutex<Span> = Mutex(.invalid)
+
+    fn export(_ spans: SpanRecord[]) {
+        let first = names.withLock { names in
+            names.append(contentsOf: spans.map { $0.name })
+            return names.count <= 1
+        }
+
+        tracer.withSpan("send") { span in expect(!span.isRecording) }
+        if first {
+            late.withLock { $0 }.end()
+            processor.withLock { $0 }?.flush()
+        }
+    }
+
+    fn flush() {
+        tracer.withSpan("flush") { _ in }
+    }
+}
+
+// The body run on a thread of its own, and whether it returned.
+fn returns(_ body: @escaping @Sendable () -> Void) -> Bool {
+    let done = ManualResetEvent()
+    _ = Thread.spawn {
+        body()
+        done.set()
+    }
+
+    return done.wait(within: bound)
+}
+
+@test
+fn anExporterMayMakeSpansAndFlush() {
+    let exporter = TracedExporter()
+    let processor = BatchSpanProcessor(exporter, maxExportBatchSize: 1)
+    let listening = Tracing.addListener(processor)
+    exporter.processor.withLock { $0 = processor }
+    exporter.late.withLock { $0 = tracer.startSpan("late") }
+    let ended = returns { tracer.withSpan("work") { _ in } }
+    require(ended)
+    require(returns { processor.flush() })
+    listening.cancel()
+    exporter.processor.withLock { $0 = none }
+    expect(exporter.names.withLock { $0 } == ["work", "late"] && processor.queued == 0 && processor.dropped == 0)
+}
+
+@test
+fn anExporterOfEachSpanMayMakeSpans() {
+    let exporter = TracedExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    tracer.withSpan("work") { _ in }
+    listening.cancel()
+    expect(exporter.names.withLock { $0 } == ["work"])
+}

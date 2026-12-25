@@ -537,3 +537,44 @@ fn aResponseThatUpgradesNothingIsAnswered500() async throws {
     await expectThrows(saying: "the response was 500 Internal Server Error") { _ = try await TestServer(app).webSocket("/chat") }
     await served.stop()
 }
+
+@test(timeout: .seconds(60))
+fn aWebSocketsAnswerHasTheFieldsOfTheMiddleware() async throws {
+    var options = WebSocketOptions()
+    options.headers.add("X-Served-By", "options")
+    let app = WebApplication()
+    app.use { context, next in
+        context.responseHeaders.add("Set-Cookie", "id=1")
+        var response = try await next.run(context)
+        response.headers.add("X-Request-Id", "42")
+        response.headers.set("X-Served-By", "middleware")
+        // Not for a middleware to say.
+        response.headers.add("Connection", "close")
+        response.headers.add("Content-Length", "0")
+        if let name = context.header("X-Agree") {
+            response.headers.add("Sec-WebSocket-Protocol", name)
+        }
+
+        return response
+    }
+
+    app.webSocket("/ws", options: options) { socket, _ in try await socket.send(text: "hi") }
+    let served = await serve(app)
+    let (head, stream) = try await handshake(served.port, "/ws")
+    stream.close()
+    expect(head.hasPrefix("HTTP/1.1 101") && head.contains("\r\nSet-Cookie: id=1\r\n") && head.contains("\r\nX-Request-Id: 42\r\n"), head)
+    expect(head.contains("\r\nX-Served-By: middleware\r\n") && !head.contains("options") && !head.contains("close") && !head.contains("Content-Length"), head)
+    let raw = try await RawH2.connect(served.port)
+    try await raw.connectWebSocket(1, "/ws")
+    let (_, fields) = (try await raw.next(1))!
+    expect(fields[":status"] == "200" && fields["set-cookie"] == "id=1" && fields["x-request-id"] == "42" && fields["x-served-by"] == "middleware")
+    raw.stream.close()
+    // A client takes the subprotocol from the answer's field.
+    var client = WebSocketOptions()
+    client.subprotocols = ["chat"]
+    client.headers.add("X-Agree", "chat")
+    let inMemory = try await TestServer(app).webSocket("/ws", options: client)
+    expect(inMemory.subprotocol == "chat" && try await inMemory.receive() == .Text("hi"))
+    try await inMemory.close()
+    await served.stop()
+}

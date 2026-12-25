@@ -16,6 +16,8 @@ import Sable.Crypto
 import Sable.Crypto.DataProtection
 import Sable.Crypto.Jose
 import Sable.Crypto.X509
+import Sable.DependencyInjection
+import Sable.Diagnostics
 import Sable.Net
 import Sable.Net.Http
 import Sable.Net.Tls
@@ -46,6 +48,9 @@ struct ProviderState {
     var wrongNonce: Bool = false
     var wrongChallenge: Bool = false
 
+    /// Whether its keys are answered 500.
+    var isDown: Bool = false
+
     /// Another audience of the ID token, and its 'azp'.
     var otherAudience: String? = none
     var party: String? = none
@@ -71,9 +76,13 @@ fn provider(_ state: Mutex<ProviderState>, _ clock: TestClock<UtcDateTime>) -> W
     }
 
     app.get("/keys") {
-        let set = state.withLock { (all: inout ProviderState) in
+        let found = state.withLock { (all: inout ProviderState) in
             all.keyFetches += 1
-            return JsonWebKeySet(all.keys.map { $0.publicJwk! })
+            return all.isDown ? none : JsonWebKeySet(all.keys.map { $0.publicJwk! })
+        }
+
+        guard let set = found else {
+            return HttpResponse(.internalServerError)
         }
 
         var response = json(set.json)
@@ -159,8 +168,8 @@ fn token(_ key: JsonWebKey, iss: String = issuer, aud: String = "orders", exp: I
 
 fn base64Url(_ text: String) -> String => Base64.encode(text.utf8Bytes(), alphabet: .UrlSafe, padding: false)
 
-fn bearerApp(_ scheme: JwtBearerScheme) -> WebApplication {
-    let app = WebApplication()
+fn bearerApp(_ scheme: JwtBearerScheme, services: ServiceProvider? = none) -> WebApplication {
+    let app = WebApplication(services: services)
     app.use(AuthenticationMiddleware(Authentication([scheme])))
     app.use(AuthorizationMiddleware())
     app.get("/me") { (principal: Principal) in principal.name ?? "" }.requireAuthorization()
@@ -1340,4 +1349,77 @@ fn aPageMadeBeforeTheSignInNeedsANewToken() async throws {
     _ = try await browser.post("/login", body: .empty)
     expect(try await transfer(before) == .badRequest)
     expect(try await transfer(try await browser.getText("/form")) == .ok)
+}
+
+/// Services that log to the sink.
+fn logging(_ sink: InMemoryLogSink) throws -> ServiceProvider {
+    var services = ServiceCollection()
+    services.addSingleton(LoggerFactory.self, value: LoggerFactory(sinks: [sink]))
+    return try services.build()
+}
+
+/// What a response tells its client: its fields and its body.
+fn told(_ response: HttpResponse) async throws -> String {
+    var all = try await response.body.text()
+    for field in response.headers {
+        all += "\n\(field.name): \(field.value)"
+    }
+
+    return all
+}
+
+// Whether the token is good is not known (#3808).
+@test
+fn aTokenIsNotCalledBadWhileTheIssuersKeysCannotBeFetched() async throws {
+    let key = newKey("k1")
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let fake = FakeHttpHandler()
+    fake.fail(with: .Timeout(.seconds(10)))
+    let sink = InMemoryLogSink()
+    // The second is one of no https, which is fetched from never.
+    for uri in ["https://keys.internal.test:8443/keys", "http://keys.internal.test:8443/keys"] {
+        let cache = JsonWebKeySetCache(uri: uri, client: HttpClient(fake), clock: clock)
+        let app = bearerApp(JwtBearerScheme(JwtValidator(algorithms: [.Es256]), keys: cache, clock: clock), services: try logging(sink))
+        app.get("/open") { (principal: Principal) in principal.name ?? "nobody" }
+        let answer = await withBearer(app, token(key))
+        expect(answer.status == .serviceUnavailable && answer.headers["WWW-Authenticate"] == none)
+        let text = try await told(answer)
+        expect(!text.contains("keys") && !text.contains("within"), text)
+        let last = sink.records[sink.records.count - 1]
+        expect(last.name == "Sable.Web.Authentication" && last.level == .Error && last.field("error")!.contains(uri))
+        // Who needs not be known is let through, as nobody.
+        expect(try await (await withBearer(app, token(key), "/open")).body.text() == "nobody")
+        // One that would be refused with the keys too is.
+        let bad = await withBearer(app, "not.a.token")
+        expect(bad.status == .unauthorized && bad.headers["WWW-Authenticate"]!.contains("invalid_token"))
+    }
+}
+
+@test
+fn theKeysThatCameBeforeAreUsedWhileTheIssuerIsDown() async throws {
+    let key = newKey("k1")
+    let state = Mutex(ProviderState([key]))
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let app = bearerApp(try await JwtBearerScheme.discover(authority: issuer, audience: "orders", client: providerClient(state, clock), clock: clock))
+    expect((await withBearer(app, token(key, exp: 100000))).status == .ok)
+    state.withLock { $0.isDown = true }
+    await clock.advance(by: .hours(2))
+    expect((await withBearer(app, token(key, exp: 100000))).status == .ok)
+    expect(state.withLock { $0.keyFetches } == 2)
+    // A key they have not is of no token that is good.
+    let other = await withBearer(app, token(newKey("k2"), exp: 100000))
+    expect(other.status == .unauthorized && other.headers["WWW-Authenticate"]!.contains("invalid_token"))
+}
+
+@test
+fn aSignInWhoseProvidersKeysCannotBeFetchedIsNotCalledBad() async throws {
+    let state = Mutex(ProviderState([newKey("k1")]))
+    let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    let client = providerClient(state, clock)
+    let oidc = try await OpenIdConnectScheme.discover(authority: issuer, options: oidcOptions(), client: client, clock: clock)
+    let browser = TestServer(oidcApp(oidc, clock), baseAddress: "https://app.test/").client()
+    state.withLock { $0.isDown = true }
+    let answer = try await browser.get(try await throughProvider(try await browser.get("/account"), client))
+    let text = try await told(answer)
+    expect(answer.status == .serviceUnavailable && !text.contains("keys"), text)
 }

@@ -5906,7 +5906,7 @@ The security review the issue asks for, each point a test of
 | CSRF | `SameSite=Lax` keeps the sign-in cookie from a cross-site POST, and `AntiforgeryMiddleware` still refuses an unsafe form request without the page's token, which is the signed-in user's own, and any unsafe request of an endpoint that `requireAntiforgery()`; OpenID Connect's state is 32 random bytes kept in the correlation cookie and compared in constant time, so a callback started in another browser (login CSRF) is refused, and the cookie is removed whatever the outcome, so a callback is answered once. |
 | Replay and injection | The ID token's nonce must be the one sent; the code is exchanged with the PKCE verifier (S256); an ID token of several audiences must name the client as `azp`. |
 | Open redirects | A challenge's return URL is the request's own path; after a sign-in, only a path of this site is followed (`TypedResults.isLocalUrl`: a single leading `/`, no `\`, no control character), else `/`. |
-| What is said | A challenge says `invalid_token` and why the token was refused, nothing of the keys; a 403 says nothing of the policy. A policy named and not in the options is answered 500, never let through. |
+| What is said | A challenge says `invalid_token` and why the token was refused, nothing of the keys. While the issuer's keys cannot be fetched and none came before, a token is not called bad: a challenge, and an OpenID Connect callback, is 503 with nothing of why, which is logged under "Sable.Web.Authentication". A 403 says nothing of the policy. A policy named and not in the options is answered 500, never let through. |
 
 Not here: token acquisition as a client beyond the code flow's one token
 request (#280; refresh tokens, `private_key_jwt`, `client_secret_basic`),

@@ -177,10 +177,11 @@ public struct CmsEnvelopedData: Sendable {
     /// none is, or the message is not whole, the error says no more than
     /// that it could not be, so as not to tell an attacker which.
     ///
-    /// Give the certificate where messages may come from anyone: with more
-    /// than one RSA recipient to try, which of them is the key's can be
-    /// told only by their padding, and so whether a padding was right is
-    /// then told by whether the content is read (see below).
+    /// Give the certificate where messages may come from anyone: without it,
+    /// and with more than one RSA recipient to try, which of them is the
+    /// key's can be told only by their padding, and so whether a padding was
+    /// right is then told by whether the content is read (see below). With
+    /// it, nothing tells that, however many recipients it names.
     public fn decrypt(with key: PrivateKey, certificate: Certificate? = none) throws(CertificateError) -> U8[] {
         var keyCount = 0
         var i = 0
@@ -200,7 +201,8 @@ public struct CmsEnvelopedData: Sendable {
         // RFC 8017 §7.1.2 and §7.2.2): neither the error nor whether there
         // is one may say whether an RSA padding was right, or a caller
         // learns to decrypt (Bleichenbacher's attack on PKCS #1 v1.5,
-        // Manger's on OAEP). So where one RSA recipient is left to try, a
+        // Manger's on OAEP). So where a certificate says which recipients
+        // are the key's, or one RSA recipient is all there is to try, a
         // wrong padding gives a key all the same, made from the private key
         // and the encrypted key (RFC 3218 §2.3.2's random key, made the
         // same each time, as RFC 8017's successor drafts' implicit
@@ -211,7 +213,11 @@ public struct CmsEnvelopedData: Sendable {
         // garbage one time in 256 (CBC's padding passes), whether the RSA
         // padding was right or not.
         //
-        // Where several are left to try (no certificate names one), that
+        // How many recipients carry the certificate's name is the sender's to
+        // choose, so each of them is dealt with in that way (#3536): of two,
+        // each reads as garbage one time in 256, whatever its padding.
+        //
+        // Where several are left to try and no certificate is given, that
         // cannot hold: a key made for each recipient that is not this
         // key's would pass CBC's check one time in 256 and be taken for the
         // sender's, and the right recipient after it never tried (#1269).
@@ -220,19 +226,14 @@ public struct CmsEnvelopedData: Sendable {
         // learns whether one's padding was right only by its content's
         // being read, one time in 256, the cost OpenSSL documents for
         // CMS_decrypt without a certificate. The certificate closes it.
-        var rsaCount = 0
-        for recipient in recipients {
-            if recipient.padding != none && recipient.isNamed(by: certificate) {
-                rsaCount += 1
-            }
-        }
+        let rejectsImplicitly = certificate != none || recipients.count(where: { $0.padding != none }) == 1
 
         for recipient in recipients {
             if !recipient.isNamed(by: certificate) {
                 continue
             }
 
-            guard var contentKey = recipient.contentKey(key, keyCount, rejectingImplicitly: rsaCount == 1) else {
+            guard var contentKey = recipient.contentKey(key, keyCount, rejectingImplicitly: rejectsImplicitly) else {
                 continue
             }
 

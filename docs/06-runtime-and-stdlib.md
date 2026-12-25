@@ -6327,8 +6327,9 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   signed attributes, attached or detached, and verifies by issuer and
   serial or by key identifier; it encrypts AES-CBC content to RSA (OAEP or
   PKCS #1 v1.5) and to the short curves (ECDH, X9.63, AES key wrap), and
-  decrypts what `openssl cms` writes, a wrong PKCS #1 padding giving a
-  random key (RFC 3218).
+  decrypts what `openssl cms` writes, a wrong RSA padding giving a
+  random key (RFC 3218) wherever a certificate says which recipients are the
+  key's, however many a message names, or there is one RSA recipient.
 - **Timestamps** (RFC 3161): `TimestampRequest` is what is sent to an
   authority, `TimestampToken` what it answers. `verify` asks that the token
   be of the request's digest, nonce and policy (or of the message), that

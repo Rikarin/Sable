@@ -4218,7 +4218,9 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   request is a server span, the child of the context it carries, named for
   its route once a router has set `request.route` ("GET /orders/{id}"), and
   `http.server.request.duration` and `.active_requests`, by OpenTelemetry's
-  HTTP conventions; a TCP connection is a "socket connect" span, a name
+  HTTP conventions, the URL's query in neither span (`*` stands for it)
+  unless `OpenTelemetryOptions.recordsUrlQuery` says so, as it may have
+  tokens in it; a TCP connection is a "socket connect" span, a name
   looked up a "DNS lookup" span and `dns.lookup.duration`, and connections
   made and accepted are counted; the runtime's memory and tasks are the
   meter "Sable.Runtime" (`RuntimeMetrics`). Each meter is made the first

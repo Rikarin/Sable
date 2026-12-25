@@ -205,3 +205,61 @@ fn whatIsMadeIsDisposedThoughWhatWrapsItThrows(_ hook: Bool) {
 
     assertEqual(record.all, "made")
 }
+
+protocol Shelf<Item> {
+    fn name() -> String
+}
+
+final class PlainShelf<Item>: Shelf<Item>, Injectable, Disposable {
+    init() { }
+    fn name() -> String { return "plain" }
+    fn dispose() { }
+    static fn make(_ services: ServiceScope) throws -> PlainShelf<Item> { return PlainShelf() }
+}
+
+struct LabeledShelf: Shelf<Int> {
+    let label: String
+    let inner: any Shelf<Int>
+    fn name() -> String { return "\(label)(\(inner.name()))" }
+}
+
+/// What is said of a closed type holds for one that an open registration
+/// gives, and for no other (#3872).
+@test
+fn whatAnOpenGenericGivesIsDecorated() {
+    let record = Record()
+    var services = ServiceCollection()
+    services.decorate((any Shelf<Int>).self) { inner, _scope in LabeledShelf { label: "a", inner: inner } }
+    services.addScoped(open: Shelf.self, PlainShelf.self)
+    services.decorate((any Shelf<Int>).self) { inner, _scope in LabeledShelf { label: "b", inner: inner } }
+    services.onActivated((any Shelf<Int>).self) { shelf, _scope in record.add("made \(shelf.name())") }
+    services.onRelease((any Shelf<Int>).self) { shelf in record.add("released \(shelf.name())") }
+    (try! services.build()).withScope { scope in
+        assertEqual((try! scope.resolve((any Shelf<Int>).self)).name(), "b(a(plain))")
+        assertEqual((try! scope.resolve((any Shelf<String>).self)).name(), "plain")
+    }
+
+    assertEqual(record.all, "made b(a(plain)) released b(a(plain))")
+}
+
+/// What is said of AnyKey holds for every key it answers, and what is said of
+/// one key for that one, in the order they were said.
+@test
+fn whatAnyKeyAnswersIsDecorated() {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addTransient(String.self, key: AnyKey()) { scope in "\(scope.serviceKey!)" }
+    services.addTransient(String.self, key: "own") { _scope in "own" }
+    services.decorate(String.self, key: AnyKey()) { inner, _scope in "1(\(inner))" }
+    services.decorate(String.self, key: "a") { inner, _scope in "2(\(inner))" }
+    services.decorate(String.self, key: AnyKey()) { inner, _scope in "3(\(inner))" }
+    services.onRelease(String.self, key: "a") { text in record.add("released \(text)") }
+    (try! services.build()).withScope { scope in
+        assertEqual(try! scope.resolve(String.self, key: "a"), "3(2(1(a)))")
+        assertEqual(try! scope.resolve(String.self, key: "b"), "3(1(b))")
+        assertEqual(try! scope.resolve(String.self, key: "own"), "own")
+        assertEqual(try! scope.resolveAll(String.self, key: "a"), ["3(2(1(a)))"])
+    }
+
+    assertEqual(record.all, "released 3(2(1(a))) released 3(2(1(a)))")
+}

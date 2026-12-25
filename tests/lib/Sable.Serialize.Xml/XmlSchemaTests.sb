@@ -1251,3 +1251,72 @@ fn aDurationsForm(_ text: String, _ isOne: Bool) {
     let set = schemaOf("<xs:element name='v' type='xs:duration'/>")
     assertEqual(verdict(set, "<v>\(text)</v>"), isOne ? "ok" : "/v: '\(text)' is not a duration")
 }
+
+// ---- Bounds that are values of their type (#3657) ----------------------------------
+
+fn bound(_ facet: String, _ value: String) -> String {
+    return "<xs:\(facet) value='\(value)'/>"
+}
+
+@test(arguments: [
+    ("date", bound("maxInclusive", "31.12.2024"), "the facet maxInclusive of '31.12.2024', which is not a date"),
+    ("double", bound("maxInclusive", "abc"), "the facet maxInclusive of 'abc', which is not a double"),
+    ("int", bound("maxInclusive", "abc"), "the facet maxInclusive of 'abc', which is not an int"),
+    ("int", bound("minExclusive", "1.5"), "the facet minExclusive of '1.5', which is not an int"),
+    ("int", bound("minInclusive", ""), "the facet minInclusive of '', which is not an int"),
+    ("string", bound("maxInclusive", "a"), "the facet maxInclusive of a string, whose values have no order"),
+    ("boolean", bound("minInclusive", "0"), "the facet minInclusive of a boolean, whose values have no order"),
+    ("hexBinary", bound("minInclusive", "00"), "the facet minInclusive of a hexBinary, whose values have no order"),
+    ("NMTOKENS", bound("minExclusive", "a"), "the facet minExclusive of an NMTOKENS, whose values have no order"),
+    ("byte", bound("maxInclusive", "128"), "the facet maxInclusive of '128', which is outside the maxInclusive 127 of a byte"),
+    ("byte", bound("minExclusive", "-129"), "the facet minExclusive of '-129', which is outside the minInclusive -128 of a byte"),
+    ("byte", bound("maxInclusive", "-129"), "the facet maxInclusive of '-129', which is outside the minInclusive -128 of a byte"),
+    ("decimal", bound("minInclusive", "3") + bound("maxInclusive", "2"), "the facet maxInclusive of '2', which is outside the minInclusive 3 of a decimal"),
+    ("decimal", bound("minInclusive", "3") + bound("minExclusive", "3"), "two facets of a decimal for its least value: minExclusive is one too many"),
+    ("decimal", bound("maxInclusive", "3") + bound("maxInclusive", "2"), "two facets of a decimal for its greatest value: maxInclusive is one too many"),
+])
+fn aBoundThatIsNotAValueOfTheBaseIsAnError(_ base: String, _ facets: String, _ why: String) {
+    assertEqual(verdict(restricted(base, facets), "<v>1</v>"), "error " + why)
+}
+
+@test(arguments: [
+    ("date", " 2024-12-31 ", "2024-12-31", "2030-01-01"),
+    ("double", " 4 ", "4", "5"),
+    ("int", "\n +04\t", "4", "5"),
+])
+fn aBoundsWhiteSpaceIsItsTypes(_ base: String, _ most: String, _ within: String, _ beyond: String) {
+    let set = restricted(base, bound("maxInclusive", most))
+    assertEqual(verdict(set, "<v>\(within)</v>"), "ok")
+    expect(verdict(set, "<v>\(beyond)</v>").contains("is more than"))
+}
+
+// The type 'b' restricts decimal by the first facet, the element's type it
+// by the second.
+fn narrowed(_ first: String, _ second: String, _ base: String = "decimal") -> XmlSchemaSet {
+    return schemaOf("<xs:simpleType name='b'><xs:restriction base='xs:\(base)'>\(first)</xs:restriction></xs:simpleType><xs:element name='v'><xs:simpleType><xs:restriction base='b'>\(second)</xs:restriction></xs:simpleType></xs:element>")
+}
+
+@test(arguments: [
+    (bound("maxInclusive", "10"), bound("maxInclusive", "100"), "the facet maxInclusive of '100', which is outside the maxInclusive 10 of a b"),
+    (bound("maxInclusive", "10"), bound("maxExclusive", "11"), "the facet maxExclusive of '11', which is outside the maxInclusive 10 of a b"),
+    (bound("maxExclusive", "10"), bound("maxInclusive", "10"), "the facet maxInclusive of '10', which is outside the maxExclusive 10 of a b"),
+    (bound("minInclusive", "10"), bound("minInclusive", "9"), "the facet minInclusive of '9', which is outside the minInclusive 10 of a b"),
+    (bound("minExclusive", "10"), bound("minInclusive", "10"), "the facet minInclusive of '10', which is outside the minExclusive 10 of a b"),
+])
+fn aBoundLooserThanTheBasesIsAnError(_ first: String, _ second: String, _ why: String) {
+    assertEqual(verdict(narrowed(first, second), "<v>1</v>"), "error " + why)
+}
+
+@test
+fn aBoundNarrowsTheBases() {
+    let both = narrowed(bound("maxInclusive", "10") + bound("minInclusive", "1"), bound("maxExclusive", "10") + bound("minInclusive", "1"))
+    assertEqual(verdict(both, "<v>9.99</v>"), "ok")
+    assertEqual(verdict(both, "<v>10</v>"), "/v: '10' is not less than 10")
+    assertEqual(verdict(both, "<v>0</v>"), "/v: '0' is less than 1")
+
+    // Neither is the narrower, so both hold.
+    let durations = narrowed(bound("maxInclusive", "P1M"), bound("maxInclusive", "P30D"), "duration")
+    assertEqual(verdict(durations, "<v>P27D</v>"), "ok")
+    assertEqual(verdict(durations, "<v>P30D</v>"), "/v: 'P30D' cannot be compared with P1M")
+    assertEqual(verdict(durations, "<v>P32D</v>"), "/v: 'P32D' is more than P1M")
+}

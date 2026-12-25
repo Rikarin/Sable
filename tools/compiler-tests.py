@@ -729,15 +729,18 @@ def run_steps(case, sable, directory):
                         return Result(case, failure=f"'{text}': no line matched after {tries} tries; the last said:\n{stdout}{stderr}", actual=said())
                     time.sleep(UNTIL_PAUSE)
                 out.append(f"//--- {text}\n")
+                # A program that aborts is 134 to Windows and to a shell, and the
+                # signal, -6, to subprocess elsewhere.
+                status = 134 if completed.returncode == -6 else completed.returncode
                 if view == "-":
-                    if completed.returncode != 0:
-                        note_hidden(case, text, completed.returncode, stdout + stderr)
-                        out.append(f"//--- exit {completed.returncode}\n")
+                    if status != 0:
+                        note_hidden(case, text, status, stdout + stderr)
+                        out.append(f"//--- exit {status}\n")
                 else:
                     kept = stderr_kept(case, stderr)
                     if kept != stderr:
-                        note_hidden(case, text, completed.returncode, stderr)
-                    out.append(shown(case, view, stdout, kept, completed.returncode, (here, directory)))
+                        note_hidden(case, text, status, stderr)
+                    out.append(shown(case, view, stdout, kept, status, (here, directory)))
             elif word == "start":
                 # A program in the background, named for the steps that drive it.
                 name, _, more = rest.partition(" ")

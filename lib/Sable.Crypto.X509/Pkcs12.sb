@@ -11,9 +11,10 @@ import Sable.Text
 /// of HMAC or PBMAC1 (RFC 9579), or none. Writing is of PBES2 with AES alone
 /// and a MAC of HMAC-SHA-256, as OpenSSL 3 writes.
 ///
-/// A file from elsewhere is read with limits: no derivation of more
-/// iterations than `iterationLimit`, so that a file cannot make reading it
-/// last for ever. A file of more private keys than one is refused.
+/// A file from elsewhere is read with limits: its MAC and its encrypted
+/// parts have no more iterations than `iterationLimit` together, however
+/// many they are, so that a file cannot make reading it last for ever. A
+/// file of more private keys than one is refused, the second not deciphered.
 ///
 /// ```sable
 /// let key = EcdsaPrivateKey<P256>.generate().anyKey
@@ -48,8 +49,10 @@ public struct Pkcs12: Sendable {
 
     /// The file's key and certificates, in DER (or BER, as Windows and Java
     /// write some), under its password. InvalidPassword where the password
-    /// is not the file's; LimitExceeded where the file asks for more
-    /// iterations than the limit.
+    /// is not the file's; Unsupported, with the reason, where it is and the
+    /// key is one the library does not read; LimitExceeded where the file asks for more
+    /// iterations than the limit, those of its MAC, its certificates and its
+    /// key added up. The limit lets each of the three have a million.
     ///
     /// ```sable
     /// let key = Ed25519PrivateKey.generate().anyKey
@@ -61,7 +64,7 @@ public struct Pkcs12: Sendable {
     ///     assert(error == .InvalidPassword)
     /// }
     /// ```
-    public static fn parse(der: U8[:], password: String, iterationLimit: Int = 1_000_000) throws(CertificateError) -> Pkcs12 {
+    public static fn parse(der: U8[:], password: String, iterationLimit: Int = 3_000_000) throws(CertificateError) -> Pkcs12 {
         var reading = Pkcs12Reading(password: password, iterationLimit: iterationLimit)
         do {
             try reading.read(der)
@@ -73,7 +76,7 @@ public struct Pkcs12: Sendable {
             throw failure
         }
 
-        return try reading.made()
+        return reading.made()
     }
 
     /// The file under the password, in DER: the certificates and the key
@@ -102,15 +105,24 @@ public struct Pkcs12: Sendable {
     public static fn parse(pem: String, password: String = "", iterationLimit: Int = 1_000_000) throws(CertificateError) -> Pkcs12 {
         var found: PrivateKey? = none
         var certificates: Certificate[] = []
-        for block in try PemText.blocks(pem) {
-            if block.label == "CERTIFICATE" {
-                certificates.append(try Certificate.parse(der: block.bytes))
-            } else if block.label == "ENCRYPTED PRIVATE KEY" || block.label == "PRIVATE KEY" || block.label == "RSA PRIVATE KEY" || block.label == "EC PRIVATE KEY" {
+        var blocks = try PemText.owned(pem)
+        defer {
+            var i = 0
+            while i < blocks.count {
+                secureZero(&blocks[i].1)
+                i += 1
+            }
+        }
+
+        for (label, bytes) in blocks {
+            if label == "CERTIFICATE" {
+                certificates.append(try Certificate.parse(der: bytes))
+            } else if label == "ENCRYPTED PRIVATE KEY" || label == "PRIVATE KEY" || label == "RSA PRIVATE KEY" || label == "EC PRIVATE KEY" {
                 if found != none {
                     throw .Unsupported(reason: "a PEM bundle of more private keys than one")
                 }
 
-                found = try Pkcs12.key(block, password, iterationLimit)
+                found = try Pkcs12.key(label, bytes, password, iterationLimit)
             }
         }
 
@@ -138,9 +150,9 @@ public struct Pkcs12: Sendable {
         return Pkcs12(privateKey: key, certificate: mine, chain: chain)
     }
 
-    static fn key(_ block: PemBlock, _ password: String, _ iterationLimit: Int) throws(CertificateError) -> PrivateKey {
+    static fn key(_ label: String, _ bytes: U8[:], _ password: String, _ iterationLimit: Int) throws(CertificateError) -> PrivateKey {
         do {
-            return try .parse(pem: block.text, password: password, iterationLimit: iterationLimit)
+            return try .parse(label: label, bytes, password: password, iterationLimit: iterationLimit)
         } catch {
             let failure: CertificateError = match error {
                 case .AuthenticationFailed      => .InvalidPassword
@@ -232,8 +244,7 @@ public struct Pkcs12: Sendable {
         try parts.endSequence()
         let content = try parts.bytes()
         let salt = SecureRandom.bytes(16)
-        let macKey = Pkcs12Kdf.derive(.Sha256, Pkcs12Kdf.password(password), salt, encryption.iterations, id: 3, count: 32)
-        let mac = Pkcs12Kdf.hmac(.Sha256, key: macKey, content)
+        let mac = Pkcs12Kdf.mac(.Sha256, password, salt, encryption.iterations, content)
         let writer = AsnWriter(rules: .Der)
         try writer.beginSequence()
         try writer.writeInt(3)
@@ -349,6 +360,12 @@ struct Pkcs12Item<T> {
 struct Pkcs12Reading {
     let password: String
     let iterationLimit: Int
+
+    // The iterations of what was derived so far.
+    var iterations = 0
+
+    // Whether the MAC has shown the password to be the file's.
+    var isAuthentic = false
     var keys: Pkcs12Item<PrivateKey>[] = []
     var certificates: Pkcs12Item<Certificate>[] = []
 
@@ -384,6 +401,8 @@ struct Pkcs12Reading {
             if !(try self.checkMac(&macData, content)) {
                 return
             }
+
+            isAuthentic = true
         }
 
         var parts = AsnReader(content, rules: .Ber)
@@ -403,7 +422,7 @@ struct Pkcs12Reading {
                 let algorithm = try encryptedInfo.readEncoded()
                 let ciphertext = try encryptedInfo.readOctetString(tag: .context(0))
                 if let plain = self.decrypt(algorithm, ciphertext) {
-                    try self.readBags(plain, depth: 0)
+                    try zeroing(plain) { (bags) throws(AsnError) in try self.readBags(bags, depth: 0) }
                 }
             } else {
                 failure = .Unsupported(reason: "a PKCS #12 file of contents encrypted with a public key: \(kind)")
@@ -445,10 +464,6 @@ struct Pkcs12Reading {
             return false
         }
 
-        if !self.isWithin(iterations) {
-            return false
-        }
-
         // No password and the empty one are not the same to PKCS #12, and
         // either may be meant by "".
         var tried: String?[] = [password]
@@ -457,8 +472,11 @@ struct Pkcs12Reading {
         }
 
         for each in tried {
-            let key = Pkcs12Kdf.derive(hash, Pkcs12Kdf.password(each), salt, iterations, id: 3, count: hash.digestByteCount)
-            if Pkcs12Kdf.hmac(hash, key: key, content).bytes == mac {
+            if !self.isWithin(iterations) {
+                return false
+            }
+
+            if Pkcs12Kdf.mac(hash, each, salt, iterations, content).bytes == mac {
                 return true
             }
         }
@@ -494,8 +512,8 @@ struct Pkcs12Reading {
             return false
         }
 
-        let key = Pkcs12Kdf.pbkdf2(hash, password.utf8Bytes(), salt, iterations, count: length)
-        if Pkcs12Kdf.hmac(hashes[index], key: key, content).bytes != mac {
+        let code = zeroing(Pkcs12Kdf.pbkdf2(hash, password, salt, iterations, count: length)) { (key) in Pkcs12Kdf.hmac(hashes[index], key: key, content) }
+        if code.bytes != mac {
             failure = .InvalidPassword
             return false
         }
@@ -537,24 +555,27 @@ struct Pkcs12Reading {
         return (salt, iterations, length, hash)
     }
 
+    /// Whether the file may have a derivation of so many iterations more,
+    /// which are then counted, or the failure.
     mutating fn isWithin(_ iterations: Int) -> Bool {
         if iterations < 1 {
             failure = .Malformed(reason: "a PKCS #12 file of \(iterations) iterations")
             return false
         }
 
-        if iterations > iterationLimit {
+        if iterations > iterationLimit - self.iterations {
             failure = .LimitExceeded(reason: "a PKCS #12 file of \(iterations) iterations, more than the \(iterationLimit) allowed")
             return false
         }
 
+        self.iterations += iterations
         return true
     }
 
     /// The bytes deciphered, or none and the failure.
     mutating fn decrypt(_ algorithm: U8[:], _ ciphertext: U8[:]) -> U8[]? {
         do {
-            return try PasswordEncryption.open(algorithm: algorithm, ciphertext: ciphertext, password: password, iterationLimit: iterationLimit)
+            return try PasswordEncryption.open(algorithm: algorithm, ciphertext: ciphertext, password: password, iterationLimit: iterationLimit, used: &iterations)
         } catch {
             failure = match error {
                 case .AuthenticationFailed      => .InvalidPassword
@@ -612,6 +633,11 @@ struct Pkcs12Reading {
                     }
                 }
             } else if kind == Pkcs12Identifiers.keyBag || kind == Pkcs12Identifiers.shroudedKeyBag {
+                if !keys.isEmpty {
+                    failure = .Unsupported(reason: "a PKCS #12 file of more private keys than one")
+                    return
+                }
+
                 var plain: U8[]
                 if kind == Pkcs12Identifiers.keyBag {
                     plain = (try value.readEncoded()).toArray()
@@ -627,10 +653,13 @@ struct Pkcs12Reading {
                 }
 
                 do {
-                    keys.append(Pkcs12Item(value: try PrivateKey.parse(pkcs8: plain), keyId: keyId, friendlyName: friendlyName))
+                    // Without a MAC, a wrong password may decipher to what
+                    // has padding.
+                    let isSure = isAuthentic || kind == Pkcs12Identifiers.keyBag
+                    let key = isSure ? try PrivateKey.parse(pkcs8: plain) : try .parse(deciphered: plain)
+                    keys.append(Pkcs12Item(value: key, keyId: keyId, friendlyName: friendlyName))
                 } catch {
-                    // A wrong password may decipher to what has padding.
-                    failure = kind == Pkcs12Identifiers.keyBag ? .Unsupported(reason: "the key of a PKCS #12 file: \(error.description())") : .InvalidPassword
+                    failure = error == .AuthenticationFailed ? .InvalidPassword : .Unsupported(reason: "the key of a PKCS #12 file: \(error.description())")
                 }
 
                 secureZero(&plain)
@@ -641,11 +670,7 @@ struct Pkcs12Reading {
     }
 
     /// The file of what was read.
-    fn made() throws(CertificateError) -> Pkcs12 {
-        if keys.count > 1 {
-            throw .Unsupported(reason: "a PKCS #12 file of \(keys.count) private keys")
-        }
-
+    fn made() -> Pkcs12 {
         guard let key = keys.first else {
             var all: Certificate[] = []
             var name: String? = none

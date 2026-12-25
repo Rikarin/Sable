@@ -185,8 +185,13 @@ public union PrivateKey: Equatable, Debug, Sendable {
             throw .InvalidKey(reason: "a private key longer than \(curve)'s")
         }
 
-        var padded = U8[](repeating: 0, count: curve.byteCount - digits.count)
+        var padded = secretArray(capacity: curve.byteCount)
+        padded.append(repeating: 0, count: curve.byteCount - digits.count)
         padded.append(contentsOf: digits)
+        defer {
+            padded.zeroSecurely()
+        }
+
         self = match curve {
             case .P256            => .P256(try EcdsaPrivateKey<Sable.Crypto.P256>(padded))
             case .P384            => .P384(try EcdsaPrivateKey<Sable.Crypto.P384>(padded))
@@ -196,8 +201,6 @@ public union PrivateKey: Equatable, Debug, Sendable {
             case .BrainpoolP384r1 => .BrainpoolP384r1(try EcdsaPrivateKey<Sable.Crypto.BrainpoolP384r1>(padded))
             case .BrainpoolP512r1 => .BrainpoolP512r1(try EcdsaPrivateKey<Sable.Crypto.BrainpoolP512r1>(padded))
         }
-
-        padded.zeroSecurely()
     }
 
     static fn sec1Parts(_ sec1: U8[:]) throws(AsnError) -> (U8[:], ObjectIdentifier?, U8[:]?) {
@@ -236,11 +239,15 @@ public union PrivateKey: Equatable, Debug, Sendable {
     /// The key of the text's first PEM block of one: PKCS #8 ("PRIVATE
     /// KEY"), PKCS #1 ("RSA PRIVATE KEY") or SEC 1 ("EC PRIVATE KEY").
     public static fn parse(pem: String) throws(CryptoError) -> PrivateKey {
-        let block = try PemBlock.first(pem, ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"])
-        return match block.label {
-            case "PRIVATE KEY"     => try .parse(pkcs8: block.bytes)
-            case "RSA PRIVATE KEY" => .Rsa(try RsaPrivateKey.parse(pkcs1: block.bytes))
-            case _                 => try .parse(sec1: block.bytes)
+        return try PemBlock.withSecret(pem, ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"]) { (label, bytes) throws(CryptoError) in try PrivateKey.parse(label: label, bytes) }
+    }
+
+    /// The key of the bytes of a PEM block with one of those labels.
+    static fn parse(label: String, _ bytes: U8[:]) throws(CryptoError) -> PrivateKey {
+        return match label {
+            case "PRIVATE KEY"     => try .parse(pkcs8: bytes)
+            case "RSA PRIVATE KEY" => .Rsa(try RsaPrivateKey.parse(pkcs1: bytes))
+            case _                 => try .parse(sec1: bytes)
         }
     }
 
@@ -260,38 +267,50 @@ public union PrivateKey: Equatable, Debug, Sendable {
         }
     }
 
-    static fn info(_ identifier: ObjectIdentifier, _ curve: ObjectIdentifier?, _ content: U8[:]) -> U8[] {
-        return writeDer { (writer) throws(AsnError) in
-            try writer.beginSequence()
-            try writer.writeInt(0)
-            try PublicKey.writeAlgorithm(writer, identifier, curve)
-            try writer.writeOctetString(content)
-            try writer.endSequence()
-        }
-    }
+    // The bytes 'info', 'octetString' and 'sec1' write of tags, lengths and
+    // identifiers besides the key's and the point's own: fewer than these.
+    static let overhead = 96
 
-    static fn octetString(_ bytes: U8[:]) -> U8[] {
-        return writeDer { (writer) throws(AsnError) in
-            try writer.writeOctetString(bytes)
-        }
-    }
-
-    /// A SEC 1 ECPrivateKey.
-    static fn sec1(_ curve: NamedCurve, _ scalar: U8[:], _ point: U8[:], named: Bool) -> U8[] {
-        return writeDer { (writer) throws(AsnError) in
-            try writer.beginSequence()
-            try writer.writeInt(1)
-            try writer.writeOctetString(scalar)
-            if named {
-                try writer.beginExplicit(.context(0))
-                try writer.writeObjectIdentifier(KeyIdentifiers.of(curve))
-                try writer.endExplicit()
+    /// A PrivateKeyInfo of a key, whose copy given here is zeroed.
+    static fn info(_ identifier: ObjectIdentifier, _ curve: ObjectIdentifier?, _ content: consuming U8[]) -> U8[] {
+        return zeroing(content) { (content) in
+            writeSecretDer(capacity: content.count + PrivateKey.overhead) { (writer) throws(AsnError) in
+                try writer.beginSequence()
+                try writer.writeInt(0)
+                try PublicKey.writeAlgorithm(writer, identifier, curve)
+                try writer.writeOctetString(content)
+                try writer.endSequence()
             }
+        }
+    }
 
-            try writer.beginExplicit(.context(1))
-            try writer.writeBitString(AsnBitString(bytes: point))
-            try writer.endExplicit()
-            try writer.endSequence()
+    /// An OCTET STRING of a key, whose copy given here is zeroed.
+    static fn octetString(_ bytes: consuming U8[], tag: AsnTag = .octetString) -> U8[] {
+        return zeroing(bytes) { (bytes) in
+            writeSecretDer(capacity: bytes.count + PrivateKey.overhead) { (writer) throws(AsnError) in
+                try writer.writeOctetString(bytes, tag: tag)
+            }
+        }
+    }
+
+    /// A SEC 1 ECPrivateKey of a scalar, whose copy given here is zeroed.
+    static fn sec1(_ curve: NamedCurve, _ scalar: consuming U8[], _ point: U8[:], named: Bool) -> U8[] {
+        return zeroing(scalar) { (scalar) in
+            writeSecretDer(capacity: scalar.count + point.count + PrivateKey.overhead) { (writer) throws(AsnError) in
+                try writer.beginSequence()
+                try writer.writeInt(1)
+                try writer.writeOctetString(scalar)
+                if named {
+                    try writer.beginExplicit(.context(0))
+                    try writer.writeObjectIdentifier(KeyIdentifiers.of(curve))
+                    try writer.endExplicit()
+                }
+
+                try writer.beginExplicit(.context(1))
+                try writer.writeBitString(AsnBitString(bytes: point))
+                try writer.endExplicit()
+                try writer.endSequence()
+            }
         }
     }
 
@@ -312,7 +331,7 @@ public union PrivateKey: Equatable, Debug, Sendable {
 
     /// The key as a PKCS #8 PrivateKeyInfo, in PEM.
     public fn pem() -> String {
-        return PemBlock(label: "PRIVATE KEY", bytes: self.pkcs8()).text
+        return PemBlock.text(ofSecret: self.pkcs8(), "PRIVATE KEY")
     }
 
     /// Which algorithm's key it is, and not what it is.

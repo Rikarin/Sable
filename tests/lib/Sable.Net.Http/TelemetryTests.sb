@@ -35,7 +35,7 @@ fn theRequestCarriesTheSpansContextAndTheBaggage() async throws {
     fake.respond(.created, text: "made")
     let client = HttpClient(fake)
     let response = try await Baggage().setting("tenant", "acme").withValue { () throws in
-        try await client.post("http://carries.telemetry/items?x=1", body: HttpBody(text: "one"))
+        try await client.post("http://carries.telemetry/items", body: HttpBody(text: "one"))
     }
 
     listening.cancel()
@@ -44,7 +44,7 @@ fn theRequestCarriesTheSpansContextAndTheBaggage() async throws {
     require(found.count == 1)
     let span = found[0]
     expect(span.name == "POST" && span.kind == .Client && span.status == .Unset)
-    expect(attribute(span, "url.full") == .Text("http://carries.telemetry/items?x=1") && attribute(span, "server.port") == .Integer(80))
+    expect(attribute(span, "url.full") == .Text("http://carries.telemetry/items") && attribute(span, "server.port") == .Integer(80))
     expect(attribute(span, "http.response.status_code") == .Integer(201) && attribute(span, "network.protocol.version") == .Text("1.1"))
     let sent = fake.requests[0].headers
     expect(sent["traceparent"] == span.context.traceparent)
@@ -128,4 +128,27 @@ fn aFailedRequestHasItsErrorType(_ error: HttpError, _ type: String, _ host: Str
         KeyValue("url.scheme", "http"), KeyValue("error.type", type),
     ])
     expect(point != none)
+}
+
+// The one test here that looks at a query, as the setting is every test's.
+@test
+fn aSpanHasTheQueryOnlyWhereItIsAskedFor() async throws {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, text: "one")
+    fake.respond(.ok, text: "two")
+    let client = HttpClient(fake)
+    _ = try await client.get("https://query.telemetry/a?access_token=s3cret&b=?")
+    Instrumentation.setRecordsUrlQuery(true)
+    defer {
+        Instrumentation.setRecordsUrlQuery(false)
+    }
+
+    _ = try await client.get("https://query.telemetry/a?b=1")
+    listening.cancel()
+    let urls = spans(exporter, host: "query.telemetry").map { attribute($0, "url.full") }
+    expect(urls == [.Text("https://query.telemetry/a?*"), .Text("https://query.telemetry/a?b=1")])
+    // What is sent has it all the same.
+    expect(fake.requests[0].url.query == "access_token=s3cret&b=?")
 }

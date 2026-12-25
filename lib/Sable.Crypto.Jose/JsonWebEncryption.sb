@@ -51,6 +51,9 @@ public struct JsonWebEncryption {
     /// The protected header in Base64url, as it was written.
     let encodedHeader: String
 
+    // Of the headers all recipients share, what the library reads.
+    let shared: JoseHeader
+
     /// The most bytes compressed content ('zip') is decompressed to.
     public static var maximumDecompressedByteCount: Int => 16 * 1024 * 1024
 
@@ -68,25 +71,46 @@ public struct JsonWebEncryption {
         self.ciphertext = ciphertext
         self.tag = tag
         self.additionalData = additionalData
+        let all = try protectedHeader.joined(unprotectedHeader, "a JWE")
+        shared = all.onlyRead
         try protectedHeader.checkCritical(understood: [])
         if unprotectedHeader?.contains("crit") == true {
             throw .Malformed(reason: "'crit' is in a JWE's unprotected header")
         }
 
+        // The names are gathered once, and the shared members copied for no
+        // recipient: a message may have many of both.
+        let names = JoseNames(all)
+        let isZipProtected = protectedHeader.contains("zip")
         for recipient in recipients {
-            if recipient.header?.contains("crit") == true {
-                throw .Malformed(reason: "'crit' is in a JWE's unprotected header")
+            if let own = recipient.header {
+                if own.contains("crit") {
+                    throw .Malformed(reason: "'crit' is in a JWE's unprotected header")
+                }
+
+                try names.check(own, "a JWE")
             }
 
-            let all = try header(of: recipient)
-            if all.algorithm == none || all.encryption == none {
+            let header = readHeader(of: recipient)
+            if header.algorithm == none || header.encryption == none {
                 throw .Malformed(reason: "a JWE without 'alg' and 'enc'")
             }
 
-            if all.contains("zip") && !protectedHeader.contains("zip") {
+            if header.contains("zip") && !isZipProtected {
                 throw .Malformed(reason: "'zip' is in a JWE's unprotected header")
             }
         }
+    }
+
+    /// What the library reads of a recipient's headers, all three.
+    fn readHeader(of recipient: JweRecipient) -> JoseHeader {
+        guard let own = recipient.header else {
+            return shared
+        }
+
+        var members = shared.members
+        members.append(contentsOf: own.members)
+        return JoseHeader(members: members)
     }
 
     /// The headers of a recipient, all three, which may not share a name.
@@ -285,7 +309,7 @@ public struct JsonWebEncryption {
         try checkIterations(keys, algorithms, choosing: choosing)
         var refused: JoseError? = none
         for recipient in recipients {
-            let header = try self.header(of: recipient)
+            let header = readHeader(of: recipient)
             let algorithmName = header.algorithm ?? ""
             let encryptionName = header.encryption ?? ""
             guard let algorithm = JweAlgorithm.named(algorithmName) else {
@@ -334,7 +358,7 @@ public struct JsonWebEncryption {
     fn checkIterations(_ keys: JsonWebKeySet, _ algorithms: JweAlgorithm[:], choosing: Bool) throws(JoseError) {
         var iterations = 0
         for recipient in recipients {
-            let header = try self.header(of: recipient)
+            let header = readHeader(of: recipient)
             guard let algorithm = JweAlgorithm.named(header.algorithm ?? ""), algorithm.isPbes2, algorithms.contains(algorithm), let given = header["p2c"] else {
                 continue
             }

@@ -21,11 +21,15 @@ public struct GrpcFrameReader {
     let source: any AsyncReader
 
     // What has been read and not yet taken: the body's chunks as they came,
-    // 'chunk' read from 'at', then those 'later', mostly none. A prefix or a
-    // message across two of them is read across them, not joined into one
-    // first.
+    // 'chunk' read from 'at', then those 'later' from 'firstLater' on, mostly
+    // none. A prefix or a message across two of them is read across them, not
+    // joined into one first. The peer chooses how long its chunks are, so a
+    // short one is added to the last of 'later', and those taken are passed
+    // over by the index, not moved out of the front: reading a message takes
+    // time linear in its length, however it is cut.
     var chunk: U8[] = []
     var later: U8[][] = []
+    var firstLater: Int = 0
     var at: Int = 0
     var buffered: Int = 0
 
@@ -43,6 +47,10 @@ public struct GrpcFrameReader {
 
     /// Whether the message read last came compressed.
     public var lastMessageCompressed: Bool = false
+
+    /// The length under which a chunk is short: put together with the one
+    /// before or after it, rather than kept as an array of its own.
+    static let shortChunk = 4096
 
     public init(_ source: any AsyncReader, maxMessageSize: Int = 4 << 20, encoding: String? = none) {
         self.source = source
@@ -68,7 +76,7 @@ public struct GrpcFrameReader {
         } else {
             // Across chunks: read where it lies, the chunks not joined.
             var all = [chunk]
-            all.append(contentsOf: later)
+            all.append(contentsOf: later[firstLater..<later.count])
             var reader = ByteSequenceReader(ByteSequence(segments: all), endian: .Big)
             do {
                 try reader.skip(at)
@@ -154,10 +162,24 @@ public struct GrpcFrameReader {
     mutating fn take(_ count: Int) {
         at += count
         buffered -= count
-        while at >= chunk.count && !later.isEmpty {
+        while at >= chunk.count && firstLater < later.count {
             at -= chunk.count
-            chunk = later.remove(at: 0)
+            chunk = nextLater()
         }
+    }
+
+    /// The first of the chunks 'later' taken out, its place left empty until
+    /// all of them are.
+    mutating fn nextLater() -> U8[] {
+        let next = later[firstLater]
+        later[firstLater] = []
+        firstLater += 1
+        if firstLater == later.count {
+            later.removeAll(keepingCapacity: true)
+            firstLater = 0
+        }
+
+        return next
     }
 
     /// A message of so many bytes, taken: a chunk that is the message and
@@ -171,7 +193,7 @@ public struct GrpcFrameReader {
         var message: U8[] = []
         if at == 0 && chunk.count == length {
             message = move chunk
-            chunk = later.isEmpty ? [] : later.remove(at: 0)
+            chunk = later.isEmpty ? [] : nextLater()
             buffered -= length
             return message
         }
@@ -212,6 +234,8 @@ public struct GrpcFrameReader {
             if at == chunk.count && later.isEmpty {
                 chunk = move more
                 at = 0
+            } else if !later.isEmpty && (more.count < GrpcFrameReader.shortChunk || later[later.count - 1].count < GrpcFrameReader.shortChunk) {
+                later[later.count - 1].append(contentsOf: more)
             } else {
                 later.append(more)
             }

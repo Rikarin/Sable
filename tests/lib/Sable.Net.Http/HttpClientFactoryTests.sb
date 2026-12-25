@@ -498,3 +498,64 @@ fn aFakeAnswersWhatItsTestFits() async throws {
     expect(try await client.getText("https://example.com/?q=found") == "found")
     expect(try await client.get("https://example.com/?q=again").status == .notFound)
 }
+
+@test(timeout: .seconds(30))
+fn aStepMayBeMadeWithAnotherClientOfTheFactory() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(when: { $0.url.host?.description() == "auth.example.com" }) { _ in HttpResponse(.ok, body: HttpBody(text: "t0ken")) }
+    fake.respond(.ok, always: true)
+    let factory = HttpClientFactory()
+    factory.configure("api") { options in
+        factory.configure("auth") { inner in
+            inner.primaryHandler { fake }
+        }
+
+        options.primaryHandler { fake }
+        options.addHandler { inner in
+            let auth = factory.client("auth")
+            return BearerTokenHandler(inner, tokens: RefreshingTokenSource { AccessToken(try await auth.getText("https://auth.example.com/token")) })
+        }
+    }
+
+    expect(try await factory.client("api").get("https://api.example.com/").status == .ok)
+    expect(fake.requests.map { $0.headers["Authorization"] } == [none, "Bearer t0ken"])
+    expect(factory.names == ["api", "auth"] && factory.activeHandlerCount == 2)
+    // The next has the same.
+    _ = factory.client("api")
+    expect(factory.activeHandlerCount == 2 && factory.expiredHandlerCount == 0)
+}
+
+@test(timeout: .seconds(30))
+fn whatIsConfiguredWhileABodyRunsIsKept() {
+    let factory = HttpClientFactory()
+    let runs = Atomic(0)
+    factory.configure("api") { options in
+        options.defaultHeaders.add("X-First", "1")
+        if runs.add(1) == 0 {
+            // Another thread's, whole before this one's is.
+            Thread.spawn { factory.configure("api") { other in other.defaultHeaders.add("X-Second", "2") } }.join()
+        }
+    }
+
+    let headers = factory.options("api").defaultHeaders
+    expect(runs.load() == 2 && headers["X-First"] == "1" && headers["X-Second"] == "2" && headers.fields.count == 2)
+}
+
+@test(timeout: .seconds(30))
+fn handlersMadeTwiceAtOnceAreThoseMadeFirst() {
+    let factory = HttpClientFactory()
+    let made = Atomic(0)
+    factory.configure("api") { options in
+        options.primaryHandler {
+            if made.add(1) == 0 {
+                Thread.spawn { _ = factory.client("api") }.join()
+            }
+
+            return FakeHttpHandler()
+        }
+    }
+
+    _ = factory.client("api")
+    _ = factory.client("api")
+    expect(made.load() == 2 && factory.activeHandlerCount == 1 && factory.expiredHandlerCount == 0)
+}

@@ -347,3 +347,183 @@ fn aClientWhoseTokenIsRefusedIsTold() async throws {
     expect(failure?.code == QuicTransportError.invalidToken.code, "\(failure:?)")
     listener.close()
 }
+
+// ---- Many handshakes at once -----------------------------------------------
+
+/// A datagram with an Initial packet's header, to the connection id that ends
+/// in the number, and nothing in it that opens.
+fn junk(_ number: Int) -> U8[] {
+    var bytes = [0xC0, 0, 0, 0, 1, 8, 9, 9, 9, 9, 9, 9, 9, U8(number), 0, 0, 0x44, 0x90]
+    bytes.append(repeating: 0, count: 1200 - bytes.count)
+    return bytes
+}
+
+/// So many handshakes begun with the listener and left there, each with a
+/// packet of a PING, whose answer says that it has a place.
+fn begin(_ count: Int, _ socket: UdpSocket, _ listener: QuicListener) async throws {
+    for i in 0..<count {
+        let packet = try await answer(socket, listener, initialDatagram(destination: [7, 7, 7, 7, 7, 7, 7, U8(i)], source: client, frames: [0x01]))
+        require((packet[0] & 0xF0) == 0xC0, "\(i)")
+    }
+}
+
+@test
+fn aDatagramOfWhichNothingOpensBeginsNoConnection() {
+    let options = QuicTestIdentity().serverOptions()
+    expect(QuicEngine.accepting(junk(0), from: clientAddress, options: options, now: .origin) == none)
+    expect(QuicEngine.accepting(initialDatagram(destination: pattern(8), source: client, frames: [0x01]), from: clientAddress, options: options, now: .origin) != none)
+    // One that opens and breaks the rules begins one that says so.
+    let refused = require(QuicEngine.accepting(initialDatagram(destination: pattern(8), source: client, frames: [0x1E]), from: clientAddress, options: options, now: .origin))
+    expect(refused.error?.code == QuicTransportError.protocolViolation.code)
+}
+
+@test
+fn junkKeepsNoClientOut() async throws {
+    // Each took one of the backlog's places until the idle timeout.
+    let identity = QuicTestIdentity()
+    var options = identity.serverOptions()
+    options.backlog = 4
+    options.maxHandshakes = 4
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
+    let socket = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    defer {
+        socket.close()
+        listener.close()
+    }
+
+    for i in 0..<32 {
+        try await socket.send(junk(i), to: listener.localAddress)
+    }
+
+    let connection = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: identity.clientOptions())
+    await connection.close(errorCode: 0)
+}
+
+@test
+fn aClientIsSentARetryOnceManyHandshakesAreUnderWay() async throws {
+    // RFC 9000 §8.1.2: whatever the options say of a Retry, so that forged
+    // addresses hold so many places and no more.
+    let identity = QuicTestIdentity()
+    var options = identity.serverOptions()
+    options.maxUnvalidatedHandshakes = 3
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
+    let socket = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    defer {
+        socket.close()
+        listener.close()
+    }
+
+    try await begin(3, socket, listener)
+    _ = try await retried(socket, listener, destination: pattern(8))
+    let connection = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: identity.clientOptions())
+    expect(try await listener.accept().remoteAddress.port == connection.localAddress.port)
+    await connection.close(errorCode: 0)
+}
+
+@test
+fn aClientThereIsNoPlaceForIsRefused() async throws {
+    let identity = QuicTestIdentity()
+    var options = identity.serverOptions()
+    options.maxHandshakes = 3
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
+    let socket = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    defer {
+        socket.close()
+        listener.close()
+    }
+
+    try await begin(3, socket, listener)
+    let failure = await expectThrows(QuicError.self) { _ = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: identity.clientOptions()) }
+    expect(failure?.code == QuicTransportError.connectionRefused.code, "\(failure:?)")
+}
+
+@test
+fn aHandshakeLeftUndoneGivesItsPlaceBack() async throws {
+    let identity = QuicTestIdentity()
+    var options = identity.serverOptions()
+    options.maxHandshakes = 1
+    options.handshakeTimeout = .milliseconds(1)
+    // Its own idle timeout is longer than this test may take.
+    options.connection.idleTimeout = .seconds(3600)
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
+    let socket = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    defer {
+        socket.close()
+        listener.close()
+    }
+
+    try await begin(1, socket, listener)
+    // Its task takes the place back in its own time: another packet has an
+    // answer that is not a refusal once it has.
+    var isTaken = false
+    for i in 0..<200 {
+        if isTaken {
+            break
+        }
+
+        let id = [6, 6, 6, 6, 6, 6, 6, U8(i)]
+        let packet = try await answer(socket, listener, initialDatagram(destination: id, source: client, frames: [0x01]))
+        isTaken = (try opened(packet, client: false, keysOf: id)).payload[0] != 0x1C
+        try await Task.sleep(for: .milliseconds(5))
+    }
+
+    expect(isTaken)
+}
+
+@test
+fn aServersHandshakeHasATimeOfItsOwn() {
+    let identity = QuicTestIdentity()
+    var options = identity.serverOptions()
+    options.handshakeTimeout = .seconds(5)
+    let first = initialDatagram(destination: pattern(8), source: client, frames: [0x01])
+    var server = require(QuicEngine.accepting(first, from: clientAddress, options: options, now: .origin))
+    // Whatever else comes meanwhile: it is not the time it is idle.
+    server.receive(initialDatagram(destination: pattern(8), source: client, frames: [0x01], number: 1), from: clientAddress, now: Instant.origin + Duration.seconds(4))
+    server.handleTimeout(now: Instant.origin + Duration.milliseconds(4999))
+    expect(!server.isClosed && server.nextTimeout! <= Instant.origin + Duration.seconds(5))
+    server.handleTimeout(now: Instant.origin + Duration.seconds(5))
+    expect(server.isClosed && server.nextTimeout == none)
+    // One that is over has none.
+    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: options)
+    pair.exchange()
+    pair.server.handleTimeout(now: Instant.origin + Duration.seconds(6))
+    expect(pair.server.isEstablished)
+}
+
+@test
+fn aConnectionBeyondTheBacklogIsRefused() async throws {
+    let identity = QuicTestIdentity()
+    var options = identity.serverOptions()
+    options.backlog = 1
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
+    defer {
+        listener.close()
+    }
+
+    // Two handshakes at once: one waits for `accept`, and the other is told
+    // that there is no room, as its first packet comes or as it is done.
+    let first = await withTaskGroup(of: QuicError?.self) { group in
+        for _ in 0..<2 {
+            group.spawn {
+                do {
+                    let connection = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: identity.clientOptions())
+                    _ = try await connection.acceptStream()
+                    return none
+                } catch {
+                    return error
+                }
+            }
+        }
+
+        // The one refused ends first, the other once it is accepted and
+        // closed.
+        let first = await group.next() ?? none
+        let kept = try? await listener.accept()
+        await kept?.close(errorCode: 7)
+        let second = await group.next() ?? none
+        expect(second?.code == 7, "\(second:?)")
+        return first
+    }
+
+    expect(first?.code == QuicTransportError.connectionRefused.code, "\(first:?)")
+}

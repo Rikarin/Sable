@@ -96,8 +96,38 @@ public final class Mediator {
     }
 
     /// Tells every handler of the notification, as `publishing` says. With
-    /// none registered it does nothing.
+    /// none registered it does nothing. An `any Notification` is told to the
+    /// handlers of the type of what it holds, so that events kept in one list
+    /// are published one by one, and then to those of `any Notification`.
+    ///
+    /// ```sable
+    /// struct Shipped: Notification { }
+    ///
+    /// struct Mailer: NotificationHandler {
+    ///     alias Handled = Shipped
+    ///     let sent: Atomic<Int>
+    ///     async fn handle(_ notification: Shipped) throws { sent.add(1) }
+    /// }
+    ///
+    /// let sent: Atomic<Int> = Atomic(0)
+    /// var services = ServiceCollection()
+    /// services.addNotificationHandler(Mailer.self) { _services in Mailer { sent: sent } }
+    /// let provider = try! services.build()
+    /// try! await provider.withAsyncScope { scope in
+    ///     let events: (any Notification)[] = [Shipped(), Shipped()]
+    ///     for event in events {
+    ///         try await Mediator(scope).publish(event)
+    ///     }
+    /// }
+    /// assert(sent.load() == 2)
+    /// ```
     public async fn publish<N: Notification>(_ notification: N) throws {
+        let kind: Type = N.self
+        if kind.kind == .Existential {
+            try await publishHeld(notification)
+            return
+        }
+
         let scope = self.scope
         let handlings = try scope.registrations(NotificationHandling<N>.self)
         match publishing {
@@ -110,6 +140,30 @@ public final class Mediator {
                 var handlers: BoundHandler<N>[] = []
                 for handling in handlings {
                     handlers.append(try scope.give(NotificationHandling<N>.self, handling).bind(scope))
+                }
+
+                try await Mediator.all(handlers, notification)
+            }
+        }
+    }
+
+    // What an existential holds, told to the handlers of its own type, by
+    // what each was registered as for this ('ErasedHandling'); then to those
+    // of an 'any Notification' itself.
+    async fn publishHeld(_ notification: any Notification) throws {
+        let scope = self.scope
+        var handlings = try scope.resolveAll(NotificationHandling<any Notification>.self, key: type(of: notification))
+        handlings.append(contentsOf: try scope.resolveAll(NotificationHandling<any Notification>.self))
+        match publishing {
+            case .Sequential => {
+                for handling in handlings {
+                    try await handling.call(scope, notification)
+                }
+            }
+            case .Concurrent => {
+                var handlers: BoundHandler<any Notification>[] = []
+                for handling in handlings {
+                    handlers.append(try handling.bind(scope))
                 }
 
                 try await Mediator.all(handlers, notification)

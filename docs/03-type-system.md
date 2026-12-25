@@ -128,7 +128,14 @@ conformance is of. The checker and the code generator ask one rule
   `fn f(x: Int)`. A subscript's index has only the label it declares, so
   `subscript(index: Int)` meets `subscript(position: Int)`;
 - a parameter is `inout` or `out` where the requirement's is, and not where it
-  is not;
+  is not. One that is `consuming` where the requirement's is not takes a copy,
+  so its type may not be `@noncopy`, nor a type parameter that is `~Copyable`:
+  the caller still has the value, and destroys it. (An initialiser owns what it
+  is given either way.) An override's parameters are
+  `inout`, `out` and `consuming` exactly where the base's are (S3065);
+- a closure parameter of it is `@escaping` or `@Sendable` only where the
+  requirement's is, and so for an override (S3210). A property that can be set
+  through the protocol is not met by a `@Sendable` one;
 - it does nothing the requirement does not say: it is not `mutating`, `async`
   or `throws` for one that is none of these. The other way round is fine: a
   member that does not change the value meets a `mutating` requirement;
@@ -417,7 +424,11 @@ Three optimisations, all required for the standard library to be efficient:
    holds an `Either<Chain>` is boxed, of an `Either<Int>` it is not. Code
    compiled once for every type holds an `Either<T>` without the box, so a
    `Chain` whose requirement takes or gives an `Either<Self>` cannot be an
-   existential of that protocol (S7005).
+   existential of that protocol (S7005). Where such code is given the type
+   only as the program runs, `use(t)` for a `t: Type` that is `Chain`, making
+   an `Either<Chain>` there, or asking whether a value is one, traps:
+   "'M.Either<M.Chain>' has a case in a box, since 'M.Chain' holds one, so it
+   cannot be opened: code compiled once for any type has none in a box".
 
    The declarations alone decide it (`UnionBoxes.sb`), never which type the
    compiler meets first, so every unit that sees the types agrees. Where
@@ -652,7 +663,13 @@ Producer<Animal>` with `as`, and `is any Producer<Animal>` is false of it
 unless its value's type conforms to that one too.
 
 Declaration-site variance (Kotlin/C# style) is checked: an `out` parameter may
-not appear in an input position. Use-site variance is not supported — it
+not appear in an input position (S3047). An `inout` parameter, a property or a
+subscript with a setter, an array's element, a case of a union and an argument
+of a generic type or of a `some P<T>` are neither input nor output, and take no
+parameter declared `in` or `out`. What is thrown is an output, and an `any
+P<T>` and an inherited `P<T>` use `T` as P's parameter varies: `protocol
+Counter<out T>: Producer<T>` is right, `protocol Pipe<out T>: Consumer<T>` is
+not. Use-site variance is not supported — it
 complicates inference for a case that is rare in practice.
 
 ---

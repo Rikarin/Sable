@@ -184,3 +184,100 @@ fn aTextThatIsNoUuidIsAnError() throws {
         expectThrows { _ = try Json.decode(UUID.self, from: "\"\(text)\"") }
     }
 }
+
+@derive(Serializable)
+@serialize(untagged)
+union NumberOrName {
+    Number(Int)
+    Pair(at: Int, of: Int[])
+    Name(String)
+}
+
+/// Each element's trials make errors that are thrown away, whose paths were
+/// found from the array's start: this took minutes.
+@test
+fn aLongArrayOfAnUntaggedUnionsLastCaseIsReadInOneGo() throws {
+    let count = 200_000
+    let names = "[" + "\"x\",".repeated(count - 1) + "\"y\"]"
+    let read = try Json.decode(NumberOrName[].self, from: names)
+    assertEqual(read.count, count)
+    if case .Name(let name) = read[count - 1] {
+        assertEqual(name, "y")
+    } else {
+        fail("not the last case")
+    }
+}
+
+/// The way to the value asked for last is kept: a path is right whichever
+/// was asked for before it.
+@test
+fn aPathIsRightInWhateverOrderPathsAreAskedFor() throws {
+    let root = try JsonDecoder.parse("{\"a\":[1,[2,{\"b\":3,\"c d\":[4,5]}],6],\"e\":{\"f\":[[],[7]]},\"g\":8}")
+    let a = root.field("a")
+    let inner = a.element(1).element(1)
+    let all = [
+        (root, "$"), (a, "$.a"), (a.element(0), "$.a[0]"), (a.element(1), "$.a[1]"), (a.element(1).element(0), "$.a[1][0]"), (inner, "$.a[1][1]"),
+        (inner.field("b"), "$.a[1][1].b"), (inner.field("c d").element(1), "$.a[1][1]['c d'][1]"), (a.element(2), "$.a[2]"), (root.field("e").field("f").element(0), "$.e.f[0]"),
+        (root.field("e").field("f").element(1).element(0), "$.e.f[1][0]"), (root.field("g"), "$.g"), (root.field("e").field("no"), "$.e.no"),
+    ]
+    for (first, _) in all {
+        for (second, path) in all {
+            _ = first.path
+            assertEqual(second.path, path)
+        }
+    }
+}
+
+/// Values around the length from which a deep one's end is noted, in arrays
+/// and objects of every depth, with brackets in strings and comments.
+@test(arguments: [0, 1, 3, 4, 5, 6, 40])
+fn whatIsDeepIsReadAsItIsParsed(depth: Int) throws {
+    var options = exact()
+    options.allowComments = true
+    var items: String[] = []
+    for length in [0, 1, 100, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 300, 600] {
+        items.append("[\"" + "]".repeated(length) + "\"]")
+        items.append("{\"k\": /* ]}} */ [" + "1,".repeated(length / 2) + "2], \"m\\\"\": {}}")
+        items.append("[[], {\"" + "x".repeated(length) + "\": [[\"" + "y".repeated(length) + "\"], 3]}]")
+    }
+
+    var text = "[" + items.joined(separator: " , ") + "]"
+    for i in 0..<depth {
+        text = i % 2 == 0 ? "{\"before\": [1], \"in\": \(text), \"after\": \"\(i)\"}" : "[\(i), \(text), {\"z\": []}]"
+    }
+
+    let read = try Json.decode(JsonValue.self, from: text, options: options)
+    assertEqual(render(read), render(try parseWith(text, options)))
+}
+
+/// Each level's value was scanned to its end anew: this took minutes.
+@test
+fn aLongValueInManyArraysIsNotScannedForEach() throws {
+    let count = 1_000_000
+    let text = "[".repeated(500) + "1,".repeated(count) + "1" + "]".repeated(500)
+    let read = try Json.decode(JsonValue.self, from: text)
+    assertEqual(render(read), text)
+}
+
+@derive(Serializable)
+struct JsonTree {
+    var name: Int
+    var kids: JsonTree[]
+}
+
+@test
+fn aRecursiveStructsMembersAreFoundAtEveryDepth() throws {
+    var text = "{\"name\":0,\"kids\":[" + "{\"name\":7,\"kids\":[]},".repeated(20_000) + "{\"kids\":[],\"name\":8}]}"
+    for i in 1...240 {
+        text = "{\"kids\":[\(text)],\"name\":\(i)}"
+    }
+
+    var tree = try Json.decode(JsonTree.self, from: text)
+    for i in 0..<240 {
+        assertEqual(tree.name, 240 - i)
+        tree = tree.kids[0]
+    }
+
+    assertEqual(tree.kids.count, 20_001)
+    assertEqual(tree.kids[20_000].name, 8)
+}

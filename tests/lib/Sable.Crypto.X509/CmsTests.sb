@@ -246,3 +246,160 @@ fn aWrongPaddingIsRejectedImplicitly() throws {
         }
     }
 }
+
+// The sender may name one recipient twice, and with the certificate given
+// that says no more of the padding than naming it once (#3536): of contents
+// under two wrong paddings, about one in 128 reads as garbage, as under two
+// keys that are not the content's. None did where a padding could be told
+// wrong; that none of 4000 does by chance is less than one in 10^13.
+@test
+fn aRecipientNamedTwiceTellsNothingOfItsPadding() throws {
+    let message = try CmsEnvelopedData.encrypt(content, to: [rsaCertificate, rsaCertificate], rsaPadding: .Pkcs1)
+    expect(try message.decrypt(with: rsaKey, certificate: rsaCertificate) == content)
+    var der = message.der
+    var damaged = 0
+    var at = 0
+    while at + 260 < der.count {
+        // An encrypted key: an OCTET STRING of 256 bytes.
+        if der[at] == 0x04 && der[at + 1] == 0x82 && der[at + 2] == 0x01 && der[at + 3] == 0x00 {
+            der[at + 60] ^= 0x5A
+            damaged += 1
+            at += 260
+        } else {
+            at += 1
+        }
+    }
+
+    require(damaged == 2)
+    var isRead = false
+    var i = 0
+    while !isRead && i < 4000 {
+        der[der.count - 1] = U8(i & 0xFF)
+        der[der.count - 2] = U8(i >> 8)
+        if let garbage = try? CmsEnvelopedData.parse(der: der).decrypt(with: rsaKey, certificate: rsaCertificate) {
+            expect(garbage != content)
+            isRead = true
+        }
+
+        i += 1
+    }
+
+    expect(isRead)
+}
+
+/// A SignedData of the content of a type, whose one signer signs with
+/// ECDSA and SHA-256 and has no signed attributes.
+fn withoutAttributes(_ content: U8[:], _ type: ObjectIdentifier, _ signature: U8[:], _ certificate: Certificate) throws -> U8[] {
+    let sha256 = ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 2, 1])
+    let writer = AsnWriter(rules: .Der)
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(ObjectIdentifier([1, 2, 840, 113549, 1, 7, 2]))
+    try writer.beginExplicit(.context(0))
+    try writer.beginSequence()
+    try writer.writeInt(1)
+    try writer.beginSetOf()
+    try writer.endSetOf()
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(type)
+    try writer.beginExplicit(.context(0))
+    try writer.writeOctetString(content)
+    try writer.endExplicit()
+    try writer.endSequence()
+    try writer.beginSetOf(tag: .context(0))
+    try writer.writeEncoded(certificate.der)
+    try writer.endSetOf()
+    try writer.beginSetOf()
+    try writer.beginSequence()
+    try writer.writeInt(1)
+    try writer.beginSequence()
+    try writer.writeEncoded(certificate.issuer.der)
+    try writer.writeIntegerBytes(certificate.serialNumber)
+    try writer.endSequence()
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(sha256)
+    try writer.endSequence()
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(ObjectIdentifier([1, 2, 840, 10045, 4, 3, 2]))
+    try writer.endSequence()
+    try writer.writeOctetString(signature)
+    try writer.endSequence()
+    try writer.endSetOf()
+    try writer.endSequence()
+    try writer.endExplicit()
+    try writer.endSequence()
+    return try writer.bytes()
+}
+
+let dataType: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 7, 1])
+
+// Signed attributes with the time left out: the content's type and digest,
+// as `CmsSignedData.sign` writes and signs them.
+fn attributesOf(_ content: U8[:]) throws -> U8[] {
+    let writer = AsnWriter(rules: .Der)
+    try writer.beginSetOf()
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(ObjectIdentifier([1, 2, 840, 113549, 1, 9, 3]))
+    try writer.beginSetOf()
+    try writer.writeObjectIdentifier(dataType)
+    try writer.endSetOf()
+    try writer.endSequence()
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(ObjectIdentifier([1, 2, 840, 113549, 1, 9, 4]))
+    try writer.beginSetOf()
+    try writer.writeOctetString(HashAlgorithm.Sha256.digest(of: content).bytes)
+    try writer.endSetOf()
+    try writer.endSequence()
+    try writer.endSetOf()
+    return try writer.bytes()
+}
+
+/// The signature of a message of one signer, which ends it.
+fn signatureOf(_ message: CmsSignedData) -> U8[] {
+    let der = message.der
+    for at in 0..<der.count - 2 {
+        if der[at] == 0x04 && Int(der[at + 1]) == der.count - at - 2 && der[at + 2] == 0x30 {
+            return der[(at + 2)...].toArray()
+        }
+    }
+
+    return []
+}
+
+// The attributes an honest signer signed, passed off as content it signed
+// without any (#3537).
+@test
+fn signedAttributesAreNotContent() throws {
+    let honest = try CmsSignedData.sign(content, key: ecKey, certificate: ecCertificate, signingTime: none)
+    let attributes = try attributesOf(content)
+    let signature = signatureOf(honest)
+    // The forgery is good but for what it is refused for.
+    expect(SignatureAlgorithm.Ecdsa(.Sha256).isValid(signature, for: attributes, key: ecKey.publicKey))
+
+    let other = try CmsSignedData.parse(der: try withoutAttributes(attributes, ObjectIdentifier([1, 3, 6, 1, 4, 1, 99999, 1]), signature, ecCertificate))
+    expectThrows(CertificateError.Invalid(reason: "a signer without signed attributes, of content that is not plain data")) { _ = try other.verify() }
+    let plain = try CmsSignedData.parse(der: try withoutAttributes(attributes, dataType, signature, ecCertificate))
+    expectThrows(CertificateError.Invalid(reason: "a signer without signed attributes, of content that is another signature's attributes")) { _ = try plain.verify() }
+}
+
+@test
+fn plainDataIsSignedWithoutAttributes() throws {
+    let key = EcdsaPrivateKey<P256>.generate()
+    let certificate = try CertificateBuilder(subject: DistinguishedName(commonName: "Signer")).selfSigned(with: key.anyKey)
+    // Text, an empty SET, and a SET of one attribute alone.
+    for signed in [content, [0x31, 0x00], [0x31, 0x0D, 0x30, 0x0B, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x03]] {
+        let message = try CmsSignedData.parse(der: try withoutAttributes(signed, dataType, key.sign(signed).der, certificate))
+        expect(try message.verify() == [certificate])
+    }
+}
+
+@test
+fn aTimestampWithoutSignedAttributesIsRefused() throws {
+    let key = EcdsaPrivateKey<P256>.generate()
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: "TSA"))
+    builder.purposes = [.timeStamping]
+    let authority = try builder.selfSigned(with: key.anyKey)
+    let honest = try TimestampToken.issue(for: try TimestampRequest(hashing: content), key: key.anyKey, certificate: authority, serialNumber: [1], policy: ObjectIdentifier([1, 2]))
+    let info = honest.signedData.content!
+    let token = try TimestampToken.parse(der: try withoutAttributes(info, honest.signedData.contentType, key.sign(info).der, authority))
+    expectThrows(CertificateError.Invalid(reason: "a signer without signed attributes, of content that is not plain data")) { _ = try token.verify(message: content) }
+}

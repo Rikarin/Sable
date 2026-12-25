@@ -12,7 +12,7 @@ module Sable.Core
 // pivot aside in one pass, and runs are merged as powersort's powers say.
 // An array in order is one pass, n - 1 comparisons and no allocation; any
 // other is O(n log n) comparisons, O(n log k) for k distinct values, with
-// one scratch array of half its size.
+// scratch memory for as many elements at most.
 //
 // 'sortUnstable' is a pattern-defeating quicksort (Peters' pdqsort, Rust's
 // sort_unstable): a branchless partition about the median of three, or of
@@ -26,9 +26,19 @@ module Sable.Core
 // no order but always a permutation of the elements: each loop here is
 // bounded by its own indices, never by what a comparison said before.
 //
-// A comparison may throw, and then so does the sort, leaving the array with
-// the elements in no particular order — a stable sort's merge may leave
-// some of them twice, and others not at all.
+// A comparison may throw, and then so does the sort; or panic, and the panic
+// be caught (Task.catchingPanic), when nothing after the call runs. So no
+// element is out of the array, or in it twice, while a comparison runs: what
+// is merged or partitioned is written to the scratch memory and moved back
+// when all is compared, and where an element goes is found before any is
+// moved. The array then has its elements, each once, in no particular order.
+// The elements are moved as their bits, there and back, with nothing
+// retained, and none is held outside the array: a panic leaks no element,
+// only the scratch memory.
+//
+// That is what the view these are functions of holds. An array ('T[]') a call
+// is made on is moved into a view for it, and is empty after a panic, as
+// nothing moves it back yet (#3548: SilGenSlices.sb's 'slice_of_take').
 //
 // The sort of Comparable elements is the sort by '{ $0 < $1 }': the
 // optimiser copies the sort and its helpers for a closure that captures
@@ -52,13 +62,13 @@ extension<Element> Element[:] {
     /// came in. Adaptive: long runs already in order, or strictly in the
     /// opposite order, are found and merged, so an array in order costs
     /// n - 1 comparisons; O(n log n) comparisons at most, fewer for few
-    /// distinct values, and a scratch array of half the count (Rust's
+    /// distinct values, and scratch memory for the count at most (Rust's
     /// sort_by, a driftsort; Swift's sort(by:)).
     ///
     /// The closure must be a strict weak order: false for an element and
     /// itself, never true both ways round, and the same each time it is
-    /// asked, so '<' and not '<='. With one that is not, the elements are
-    /// all still there, each once, in no particular order.
+    /// asked, so '<' and not '<='. With one that is not, or that throws, the
+    /// elements are all still there, each once, in no particular order.
     ///
     /// ```sable
     /// var words: String[] = ["pear", "fig", "banana"]
@@ -70,7 +80,11 @@ extension<Element> Element[:] {
             var places = try self.places(by: before)
             self.place(by: &places)
         } else {
-            var scratch: Element[:] = []
+            var scratch = SortScratch()
+            defer {
+                scratch.free()
+            }
+
             try self.driftsort(0, self.count, &scratch, by: before)
         }
     }
@@ -157,8 +171,8 @@ extension<Element> Element[:] {
     ///
     /// The closure must be a strict weak order: false for an element and
     /// itself, never true both ways round, and the same each time it is
-    /// asked, so '<' and not '<='. With one that is not, the elements are
-    /// all still there, each once, in no particular order.
+    /// asked, so '<' and not '<='. With one that is not, or that throws, the
+    /// elements are all still there, each once, in no particular order.
     ///
     /// ```sable
     /// var xs: Int[] = [5, 1, 4, 2, 3]
@@ -350,22 +364,86 @@ extension<Element> Element[:] {
     }
 
     // [low, high) put in order by insertion, of which [low, sorted) is in
-    // order already: stable.
+    // order already: stable. Where an element goes is found before it is
+    // moved there.
     mutating fn insertionSort(_ low: Int, _ high: Int, _ sorted: Int, by before: (Element, Element) throws -> Bool) rethrows {
-        var i = sorted > low ? sorted : low + 1
+        let start = sorted > low ? sorted : low + 1
+        let type: Type = Element.self
+        if type.isTrivial {
+            if start < high {
+                try self.insertBits(low, high, start, by: before)
+            }
+
+            return
+        }
+
+        var i = start
         while i < high {
-            let held = self[i]
             var j = i
-            while j > low && (try before(held, self[j - 1])) {
-                self[j] = self[j - 1]
+            while j > low && (try before(self[i], self[j - 1])) {
                 j = j - 1
             }
 
             if j != i {
-                self[j] = held
+                self.carry(i, downTo: j)
             }
 
             i = i + 1
+        }
+    }
+
+    // 'insertionSort' of elements whose copy is their bits.
+    mutating fn insertBits(_ low: Int, _ high: Int, _ start: Int, by before: (Element, Element) throws -> Bool) rethrows {
+        self.checkIndex(low)
+        self.checkIndex(high - 1)
+        unsafe {
+            let stride = MemoryLayout<Element>.stride
+            let base = RawMemory.arrayAddress(&self)
+            let first = base &+ low &* stride
+            let end = base &+ high &* stride
+            var from = base &+ start &* stride
+            defer {
+                RawMemory.addressEnd(&self)
+            }
+
+            while from < end {
+                let held: Element = RawMemory.load(from)
+                var to = from
+                while to > first && (try before(held, RawMemory.load(to &- stride) as Element)) {
+                    to = to &- stride
+                }
+
+                var at = from
+                while at > to {
+                    let moved: Element = RawMemory.load(at &- stride)
+                    RawMemory.initialize(at, moved)
+                    at = at &- stride
+                }
+
+                RawMemory.initialize(to, held)
+                from = from &+ stride
+            }
+        }
+    }
+
+    // The element at 'from' put at 'to', at or before it, those from there
+    // on moving up by one: as their bits, nothing retained.
+    mutating fn carry(_ from: Int, downTo to: Int) {
+        self.checkIndex(from)
+        self.checkIndex(to)
+        unsafe {
+            let stride = MemoryLayout<Element>.stride
+            let base = RawMemory.arrayAddress(&self)
+            let first = base &+ to &* stride
+            var at = base &+ from &* stride
+            let held: Element = RawMemory.take(at)
+            while at > first {
+                RawMemory.copy(to: at, from: at &- stride, stride)
+                at = at &- stride
+            }
+
+            RawMemory.initialize(first, held)
+            RawMemory.addressEnd(&self)
         }
     }
 
@@ -377,7 +455,7 @@ extension<Element> Element[:] {
     // unsorted run is sorted by the stable quicksort only when it is to be
     // merged with a sorted one, or is all that is left. Each run is its
     // length twice, plus one if it is in order.
-    mutating fn driftsort(_ low: Int, _ high: Int, _ scratch: inout Element[:], by before: (Element, Element) throws -> Bool) rethrows {
+    mutating fn driftsort(_ low: Int, _ high: Int, _ scratch: inout SortScratch, by before: (Element, Element) throws -> Bool) rethrows {
         let n = high - low
         if n <= 20 {
             try self.insertionSort(low, high, low + 1, by: before)
@@ -456,7 +534,7 @@ extension<Element> Element[:] {
     // The runs [start, middle) and [middle, end), as 'driftsort' has them,
     // made one: two unsorted runs are one unsorted run; otherwise each
     // unsorted one is sorted, and the two merged.
-    mutating fn mergeLogical(_ start: Int, _ middle: Int, _ end: Int, _ left: Int, _ right: Int, _ scratch: inout Element[:], by before: (Element, Element) throws -> Bool) rethrows -> Int {
+    mutating fn mergeLogical(_ start: Int, _ middle: Int, _ end: Int, _ left: Int, _ right: Int, _ scratch: inout SortScratch, by before: (Element, Element) throws -> Bool) rethrows -> Int {
         if left % 2 == 0 && right % 2 == 0 {
             return (end - start) * 2
         }
@@ -481,7 +559,7 @@ extension<Element> Element[:] {
     // O(n log k). The smaller part is sorted first and the larger in the
     // loop; past 'depth' levels a part is merge sorted, so that no input
     // takes O(n^2).
-    mutating fn stableQuicksort(_ low: Int, _ high: Int, _ depth: Int, _ scratch: inout Element[:], by before: (Element, Element) throws -> Bool) rethrows {
+    mutating fn stableQuicksort(_ low: Int, _ high: Int, _ depth: Int, _ scratch: inout SortScratch, by before: (Element, Element) throws -> Bool) rethrows {
         var lo = low
         var hi = high
         var levels = depth
@@ -499,12 +577,12 @@ extension<Element> Element[:] {
                 return
             }
 
-            self.makeScratch(&scratch)
             levels = levels - 1
-            let pivot = self[try self.pivotIndex(lo, hi, by: before)]
-            let split = try self.stablePartition(lo, hi, pivot, &scratch, by: before)
+            let pivot = try self.pivotIndex(lo, hi, by: before)
+            let room = scratch.room(for: hi - lo, of: self)
+            let split = try self.stablePartition(lo, hi, pivot, room, by: before)
             if split == lo {
-                lo = try self.stablePartitionEqual(lo, hi, pivot, &scratch, by: before)
+                lo = try self.stablePartitionEqual(lo, hi, pivot, room, by: before)
                 continue
             }
 
@@ -543,11 +621,11 @@ extension<Element> Element[:] {
         let count = size > 1024 ? 16 : size > 128 ? 9 : 3
         var i = 0
         while i < count {
-            let a = self[low + (i * 40503) % 65536 * size / 65536]
+            let a = low + (i * 40503) % 65536 * size / 65536
             var j = i + 1
             while j < count {
-                let b = self[low + (j * 40503) % 65536 * size / 65536]
-                if !(try before(a, b)) && !(try before(b, a)) {
+                let b = low + (j * 40503) % 65536 * size / 65536
+                if !(try before(self[a], self[b])) && !(try before(self[b], self[a])) {
                     return true
                 }
 
@@ -572,271 +650,273 @@ extension<Element> Element[:] {
         return ab == ac ? c : a
     }
 
-    // The elements of [low, high) that go before the pivot moved first and
-    // the rest after them, each side in the order it was: where the second
-    // starts. One pass counts them; the second moves the larger side
-    // along the array and the smaller to the scratch array, which then
-    // comes back, writing each element to both and stepping one of the
-    // two without a branch on the comparison. Once the smaller side has as
-    // many as were counted, the rest are the larger's and are not asked
-    // about: the inner loop goes on for as many elements as the side still
-    // lacks, and so tests one thing a turn. Where a closure that answers
-    // otherwise the second time gives it fewer, it is as many as it got.
-    mutating fn stablePartition(_ low: Int, _ high: Int, _ pivot: Element, _ scratch: inout Element[:], by before: (Element, Element) throws -> Bool) rethrows -> Int {
-        var count = 0
-        var k = low
-        while k < high {
-            count = count + ((try before(self[k], pivot)) ? 1 : 0)
-            k = k + 1
-        }
-
-        if count == 0 || count == high - low {
-            return low + count
-        }
-
-        if count <= high - low - count {
-            var write = high - 1
-            var kept = count
-            var read = high - 1
-            while read >= low && kept > 0 {
-                let stop = read - kept < low ? low - 1 : read - kept
-                while read > stop {
-                    let value = self[read]
-                    let below = try before(value, pivot)
-                    scratch[kept] = value
-                    self[write] = value
-                    let step = below ? 1 : 0
-                    kept = kept - step
-                    write = write - 1 + step
-                    read = read - 1
+    // The elements of [low, high) that go before the one at 'pivot' moved
+    // first and the rest after them, each side in the order it was: where
+    // the second starts. One pass, which writes the first to the start of
+    // the scratch memory and the rest back from its end, each at the one
+    // address the comparison picks, without a branch on it; then they are
+    // moved back. The array is only read while anything is compared. Where
+    // none goes before the pivot, nothing is moved.
+    mutating fn stablePartition(_ low: Int, _ high: Int, _ pivot: Int, _ scratch: Int, by before: (Element, Element) throws -> Bool) rethrows -> Int {
+        let type: Type = Element.self
+        let stride = MemoryLayout<Element>.stride
+        // Where the first go; and with 'first' bytes of them written, the
+        // next of the rest goes as far past 'rest'.
+        var first = 0
+        unsafe {
+            let base = RawMemory.sliceAddress(self)
+            var rest = scratch &+ (high &- low &- 1) &* stride
+            if type.isTrivial {
+                let held = self[pivot]
+                var from = base &+ low &* stride
+                let end = base &+ high &* stride
+                while from < end {
+                    let value: Element = RawMemory.load(from)
+                    let below = try before(value, held)
+                    RawMemory.initialize((below ? scratch : rest) &+ first, value)
+                    first = first &+ (below ? stride : 0)
+                    rest = rest &- stride
+                    from = from &+ stride
+                }
+            } else {
+                for k in low..<high {
+                    let below = try before(self[k], self[pivot])
+                    RawMemory.copy(to: (below ? scratch : rest) &+ first, from: base &+ k &* stride, stride)
+                    first = first &+ (below ? stride : 0)
+                    rest = rest &- stride
                 }
             }
 
-            while read >= low {
-                self[write] = self[read]
-                write = write - 1
-                read = read - 1
-            }
-
-            let start = write + 1
-            self[low..<start] = scratch[kept + 1..<count + 1]
-            return start
+            RawMemory.sliceEnd(self)
         }
 
-        let others = high - low - count
-        var write = low
-        var kept = 0
-        var read = low
-        while read < high && kept < others {
-            let stop = high - read < others - kept ? high : read + others - kept
-            while read < stop {
-                let value = self[read]
-                let below = try before(value, pivot)
-                self[write] = value
-                scratch[kept] = value
-                let step = below ? 1 : 0
-                write = write + step
-                kept = kept + 1 - step
-                read = read + 1
-            }
-        }
-
-        while read < high {
-            self[write] = self[read]
-            write = write + 1
-            read = read + 1
-        }
-
-        self[write..<high] = scratch[0..<kept]
-        return write
+        return self.gather(low, high, first / stride, scratch)
     }
 
     // As 'stablePartition', with the elements the pivot does not go before
     // first: after a pivot none goes before, those equal to it.
-    mutating fn stablePartitionEqual(_ low: Int, _ high: Int, _ pivot: Element, _ scratch: inout Element[:], by before: (Element, Element) throws -> Bool) rethrows -> Int {
-        var count = 0
-        var k = low
-        while k < high {
-            count = count + (!(try before(pivot, self[k])) ? 1 : 0)
-            k = k + 1
+    mutating fn stablePartitionEqual(_ low: Int, _ high: Int, _ pivot: Int, _ scratch: Int, by before: (Element, Element) throws -> Bool) rethrows -> Int {
+        let type: Type = Element.self
+        let stride = MemoryLayout<Element>.stride
+        var first = 0
+        unsafe {
+            let base = RawMemory.sliceAddress(self)
+            var rest = scratch &+ (high &- low &- 1) &* stride
+            if type.isTrivial {
+                let held = self[pivot]
+                var from = base &+ low &* stride
+                let end = base &+ high &* stride
+                while from < end {
+                    let value: Element = RawMemory.load(from)
+                    let notAfter = !(try before(held, value))
+                    RawMemory.initialize((notAfter ? scratch : rest) &+ first, value)
+                    first = first &+ (notAfter ? stride : 0)
+                    rest = rest &- stride
+                    from = from &+ stride
+                }
+            } else {
+                for k in low..<high {
+                    let notAfter = !(try before(self[pivot], self[k]))
+                    RawMemory.copy(to: (notAfter ? scratch : rest) &+ first, from: base &+ k &* stride, stride)
+                    first = first &+ (notAfter ? stride : 0)
+                    rest = rest &- stride
+                }
+            }
+
+            RawMemory.sliceEnd(self)
         }
 
+        return self.gather(low, high, first / stride, scratch)
+    }
+
+    // What a partition of [low, high) wrote to the scratch memory moved back:
+    // the 'count' first elements, then the rest, which are there from the
+    // last back. Where the rest start.
+    mutating fn gather(_ low: Int, _ high: Int, _ count: Int, _ scratch: Int) -> Int {
         if count == 0 || count == high - low {
             return low + count
         }
 
-        if count <= high - low - count {
-            var write = high - 1
-            var kept = count
-            var read = high - 1
-            while read >= low && kept > 0 {
-                let stop = read - kept < low ? low - 1 : read - kept
-                while read > stop {
-                    let value = self[read]
-                    let notAfter = !(try before(pivot, value))
-                    scratch[kept] = value
-                    self[write] = value
-                    let step = notAfter ? 1 : 0
-                    kept = kept - step
-                    write = write - 1 + step
-                    read = read - 1
-                }
+        unsafe {
+            let stride = MemoryLayout<Element>.stride
+            let base = RawMemory.arrayAddress(&self)
+            RawMemory.copy(to: base &+ low &* stride, from: scratch, count &* stride)
+            var from = scratch &+ (high &- low &- 1) &* stride
+            var to = base &+ (low &+ count) &* stride
+            let end = base &+ high &* stride
+            while to < end {
+                RawMemory.copy(to: to, from: from, stride)
+                from = from &- stride
+                to = to &+ stride
             }
 
-            while read >= low {
-                self[write] = self[read]
-                write = write - 1
-                read = read - 1
-            }
-
-            let start = write + 1
-            self[low..<start] = scratch[kept + 1..<count + 1]
-            return start
+            RawMemory.addressEnd(&self)
         }
 
-        let others = high - low - count
-        var write = low
-        var kept = 0
-        var read = low
-        while read < high && kept < others {
-            let stop = high - read < others - kept ? high : read + others - kept
-            while read < stop {
-                let value = self[read]
-                let notAfter = !(try before(pivot, value))
-                self[write] = value
-                scratch[kept] = value
-                let step = notAfter ? 1 : 0
-                write = write + step
-                kept = kept + 1 - step
-                read = read + 1
-            }
-        }
-
-        while read < high {
-            self[write] = self[read]
-            write = write + 1
-            read = read + 1
-        }
-
-        self[write..<high] = scratch[0..<kept]
-        return write
+        return low + count
     }
 
     // [low, high) by a merge sort, for a part whose keys are mostly
-    // distinct: runs of 32 sorted by insertion (16 for an element that is
-    // not copied as its bits, whose moves are retains), then merged
-    // pairwise, back and forth between the array and a scratch array of the
-    // part's size (the part at its start), until one run is left; a run
-    // already in order with the next is copied, not merged. No run is
-    // copied out to be merged, which on random keys costs more than a
-    // smaller scratch array saves. A scratch array this makes is at least
-    // the one 'makeScratch' makes, so that one need not be made again.
-    mutating fn mergeSort(_ low: Int, _ high: Int, _ scratch: inout Element[:], by before: (Element, Element) throws -> Bool) rethrows {
-        let n = high - low
-        if scratch.count < n {
-            let half = self.count / 2 + 1
-            scratch = self.slice(from: 0, to: n > half ? n : half).toArray()
-        }
-
-        let type: Type = Element.self
-        let run = type.isTrivial ? 32 : 16
-        var start = low
-        while start < high {
-            let end = start + run < high ? start + run : high
-            try self.insertionSort(start, end, start + 1, by: before)
-            start = end
-        }
-
-        // The scratch array held here for the passes, and given back.
-        var other = scratch
-        scratch = []
-        var inScratch = false
-        var width = run
-        while width < n {
-            if inScratch {
-                try self.mergePass(of: width, n, from: other, 0, to: low, by: before)
-            } else {
-                try other.mergePass(of: width, n, from: self, low, to: 0, by: before)
-            }
-
-            inScratch = !inScratch
-            width = width * 2
-        }
-
-        if inScratch {
-            self[low..<high] = other[0..<n]
-        }
-
-        scratch = other
+    // distinct: halves down to runs of 32 at most sorted by insertion (16
+    // for an element whose comparison is likely to cost more than its move),
+    // so that most merges are of what the machine has near; two halves
+    // already in order are not merged.
+    mutating fn mergeSort(_ low: Int, _ high: Int, _ scratch: inout SortScratch, by before: (Element, Element) throws -> Bool) rethrows {
+        let room = scratch.room(for: high - low, of: self)
+        try self.mergeHalves(low, high, room, by: before)
     }
 
-    // Every pair of runs of 'width' in the 'count' elements of 'source'
-    // from 'low' merged into one run of twice the width, written here from
-    // 'target'. The source's indices and the target's each step in their
-    // own array, so that neither is an offset of the other. The merge does
-    // not branch on the comparison: it moves the element the comparison
-    // picks and steps both indices by it, taking from the left run on a tie.
-    mutating fn mergePass(of width: Int, _ count: Int, from source: Element[:], _ low: Int, to target: Int, by before: (Element, Element) throws -> Bool) rethrows {
-        let high = low + count
-        var first = low
-        var k = target
-        while first < high {
-            let middle = first + width < high ? first + width : high
-            let last = middle + width < high ? middle + width : high
-            if middle >= last || !(try before(source[middle], source[middle - 1])) {
-                var x = first
-                while x < last {
-                    self[k] = source[x]
-                    x = x + 1
-                    k = k + 1
-                }
+    mutating fn mergeHalves(_ low: Int, _ high: Int, _ scratch: Int, by before: (Element, Element) throws -> Bool) rethrows {
+        if high - low <= 16 {
+            try self.insertionSort(low, high, low + 1, by: before)
+            return
+        }
+
+        let middle = low + (high - low) / 2
+        try self.mergeHalves(low, middle, scratch, by: before)
+        try self.mergeHalves(middle, high, scratch, by: before)
+        if try before(self[middle], self[middle - 1]) {
+            let type: Type = Element.self
+            if type.isTrivial {
+                try self.mergeFromBothEnds(low, high, scratch, by: before)
             } else {
-                var x = first
+                try self.merge(low, middle, high, scratch, by: before)
+            }
+        }
+    }
+
+    // As 'merge', of the two halves of [low, high), the right with one more
+    // where the count is odd, of elements whose copy is their bits: the first
+    // half of what is merged from the front and the last from the back, at
+    // once, which the processor does side by side. Half as many steps as there
+    // are elements stay inside each half, so none is checked. Where the
+    // closure is an order, the two ends meet; where they do not, the array
+    // stays as it is.
+    mutating fn mergeFromBothEnds(_ low: Int, _ high: Int, _ scratch: Int, by before: (Element, Element) throws -> Bool) rethrows {
+        let stride = MemoryLayout<Element>.stride
+        let size = (high &- low) &* stride
+        let half = (high &- low) / 2 &* stride
+        unsafe {
+            let base = RawMemory.sliceAddress(self) &+ low &* stride
+            var x = base
+            var y = base &+ half
+            var lastX = y &- stride
+            var lastY = base &+ size &- stride
+            var done = 0
+            while done < half {
+                let left: Element = RawMemory.load(x)
+                let right: Element = RawMemory.load(y)
+                let takeRight = try before(right, left)
+                RawMemory.initialize(scratch &+ done, takeRight ? right : left)
+                let step = takeRight ? stride : 0
+                y = y &+ step
+                x = x &+ stride &- step
+                let lastLeft: Element = RawMemory.load(lastX)
+                let lastRight: Element = RawMemory.load(lastY)
+                let takeLeft = try before(lastRight, lastLeft)
+                RawMemory.initialize(scratch &+ size &- stride &- done, takeLeft ? lastLeft : lastRight)
+                let back = takeLeft ? stride : 0
+                lastX = lastX &- back
+                lastY = lastY &- stride &+ back
+                done = done &+ stride
+            }
+
+            if half &+ half < size {
+                RawMemory.copy(to: scratch &+ half, from: x <= lastX ? x : y, stride)
+                if x <= lastX {
+                    x = x &+ stride
+                } else {
+                    y = y &+ stride
+                }
+            }
+
+            RawMemory.sliceEnd(self)
+            if x != lastX &+ stride || y != lastY &+ stride {
+                return
+            }
+        }
+
+        unsafe {
+            let base = RawMemory.arrayAddress(&self)
+            RawMemory.copy(to: base &+ low &* stride, from: scratch, size)
+            RawMemory.addressEnd(&self)
+        }
+    }
+
+    // The runs [low, middle) and [middle, high), each in order, merged into
+    // one by way of the scratch memory: stable. The merge does not branch on
+    // the comparison: it moves the element the comparison picks and steps
+    // both runs by it, taking from the left run on a tie. Once one run is
+    // out, the rest of the right is where it belongs, and the rest of the
+    // left goes last. The array is only read while anything is compared.
+    mutating fn merge(_ low: Int, _ middle: Int, _ high: Int, _ scratch: Int, by before: (Element, Element) throws -> Bool) rethrows {
+        let type: Type = Element.self
+        let stride = MemoryLayout<Element>.stride
+        var to = scratch
+        // How much of the left run is left, in bytes.
+        var left = 0
+        unsafe {
+            let base = RawMemory.sliceAddress(self)
+            if type.isTrivial {
+                var x = base &+ low &* stride
+                let endOfLeft = base &+ middle &* stride
+                var y = endOfLeft
+                let endOfRight = base &+ high &* stride
+                while x < endOfLeft && y < endOfRight {
+                    let fromLeft: Element = RawMemory.load(x)
+                    let fromRight: Element = RawMemory.load(y)
+                    let takeRight = try before(fromRight, fromLeft)
+                    RawMemory.initialize(to, takeRight ? fromRight : fromLeft)
+                    let step = takeRight ? stride : 0
+                    y = y &+ step
+                    x = x &+ stride &- step
+                    to = to &+ stride
+                }
+
+                left = endOfLeft &- x
+            } else {
+                var x = low
                 var y = middle
-                while x < middle && y < last {
-                    let takeRight = try before(source[y], source[x])
-                    self[k] = source[takeRight ? y : x]
+                while x < middle && y < high {
+                    let takeRight = try before(self[y], self[x])
+                    RawMemory.copy(to: to, from: base &+ (takeRight ? y : x) &* stride, stride)
                     let step = takeRight ? 1 : 0
                     y = y + step
                     x = x + 1 - step
-                    k = k + 1
+                    to = to &+ stride
                 }
 
-                while x < middle {
-                    self[k] = source[x]
-                    x = x + 1
-                    k = k + 1
-                }
-
-                while y < last {
-                    self[k] = source[y]
-                    y = y + 1
-                    k = k + 1
-                }
+                left = (middle - x) &* stride
             }
 
-            first = last
+            RawMemory.sliceEnd(self)
+        }
+
+        unsafe {
+            let base = RawMemory.arrayAddress(&self)
+            if left > 0 {
+                RawMemory.copy(to: base &+ high &* stride &- left, from: base &+ middle &* stride &- left, left)
+            }
+
+            RawMemory.copy(to: base &+ low &* stride, from: scratch, to &- scratch)
+            RawMemory.addressEnd(&self)
         }
     }
 
     // The runs [low, middle) and [middle, high), each in order, merged into
     // one: stable. Those of the left run that go before the right's first,
     // and those of the right that go after the left's last, are where they
-    // belong already, and are found by binary search; of what is left, the
-    // shorter side is copied to the scratch array (made on the first merge,
-    // half the count) and merged back without a branch on the comparison.
-    mutating fn mergeRuns(_ low: Int, _ middle: Int, _ high: Int, _ scratch: inout Element[:], by before: (Element, Element) throws -> Bool) rethrows {
-        let lastOfLeft = self[middle - 1]
-        if !(try before(self[middle], lastOfLeft)) {
+    // belong already, and are found by binary search.
+    mutating fn mergeRuns(_ low: Int, _ middle: Int, _ high: Int, _ scratch: inout SortScratch, by before: (Element, Element) throws -> Bool) rethrows {
+        if !(try before(self[middle], self[middle - 1])) {
             return
         }
 
-        let firstOfRight = self[middle]
         var left = low
         var span = middle - low
         while span > 0 {
             let half = span / 2
-            if try before(firstOfRight, self[left + half]) {
+            if try before(self[middle], self[left + half]) {
                 span = half
             } else {
                 left = left + half + 1
@@ -848,7 +928,7 @@ extension<Element> Element[:] {
         span = high - middle
         while span > 0 {
             let half = span / 2
-            if try before(self[right + half], lastOfLeft) {
+            if try before(self[right + half], self[middle - 1]) {
                 right = right + half + 1
                 span = span - half - 1
             } else {
@@ -856,78 +936,9 @@ extension<Element> Element[:] {
             }
         }
 
-        self.makeScratch(&scratch)
-        // An element whose copy is its bits is read from both runs and
-        // the one taken chosen without a branch; any other is read once,
-        // from the run it is taken from, so that it is retained once.
-        let type: Type = Element.self
-        let plain = type.isTrivial
-        if middle - left <= right - middle {
-            let count = middle - left
-            scratch[0..<count] = self[left..<middle]
-            var x = 0
-            var y = middle
-            var k = left
-            if plain {
-                while x < count && y < right {
-                    let fromRight = self[y]
-                    let fromLeft = scratch[x]
-                    let takeRight = try before(fromRight, fromLeft)
-                    self[k] = takeRight ? fromRight : fromLeft
-                    let step = takeRight ? 1 : 0
-                    y = y + step
-                    x = x + 1 - step
-                    k = k + 1
-                }
-            } else {
-                while x < count && y < right {
-                    let takeRight = try before(self[y], scratch[x])
-                    self[k] = takeRight ? self[y] : scratch[x]
-                    let step = takeRight ? 1 : 0
-                    y = y + step
-                    x = x + 1 - step
-                    k = k + 1
-                }
-            }
-
-            while x < count {
-                self[k] = scratch[x]
-                x = x + 1
-                k = k + 1
-            }
-        } else {
-            let count = right - middle
-            scratch[0..<count] = self[middle..<right]
-            var x = middle - 1
-            var y = count - 1
-            var k = right - 1
-            if plain {
-                while x >= left && y >= 0 {
-                    let fromLeft = self[x]
-                    let fromRight = scratch[y]
-                    let takeLeft = try before(fromRight, fromLeft)
-                    self[k] = takeLeft ? fromLeft : fromRight
-                    let step = takeLeft ? 1 : 0
-                    x = x - step
-                    y = y - 1 + step
-                    k = k - 1
-                }
-            } else {
-                while x >= left && y >= 0 {
-                    let takeLeft = try before(scratch[y], self[x])
-                    self[k] = takeLeft ? self[x] : scratch[y]
-                    let step = takeLeft ? 1 : 0
-                    x = x - step
-                    y = y - 1 + step
-                    k = k - 1
-                }
-            }
-
-            while y >= 0 {
-                self[k] = scratch[y]
-                y = y - 1
-                k = k - 1
-            }
+        // A closure that is no order may have found either to be all in place.
+        if left < middle && right > middle {
+            try self.merge(left, middle, right, scratch.room(for: right - left, of: self), by: before)
         }
     }
 
@@ -1012,16 +1023,26 @@ extension<Element> Element[:] {
     // random order costs no mispredicted branch. The pivot then goes
     // between the two sides; where it is.
     mutating fn partition(_ low: Int, _ high: Int, by before: (Element, Element) throws -> Bool) rethrows -> Int {
-        let pivot = self[low]
+        let type: Type = Element.self
         var store = low + 1
         var k = low + 1
-        while k < high {
-            let value = self[k]
-            let below = try before(value, pivot)
-            self[k] = self[store]
-            self[store] = value
-            store = store + (below ? 1 : 0)
-            k = k + 1
+        if type.isTrivial {
+            let pivot = self[low]
+            while k < high {
+                let value = self[k]
+                let below = try before(value, pivot)
+                self[k] = self[store]
+                self[store] = value
+                store = store + (below ? 1 : 0)
+                k = k + 1
+            }
+        } else {
+            while k < high {
+                let below = try before(self[k], self[low])
+                self.exchange(k, store)
+                store = store + (below ? 1 : 0)
+                k = k + 1
+            }
         }
 
         self.swapAt(low, store - 1)
@@ -1031,16 +1052,26 @@ extension<Element> Element[:] {
     // The elements of [low, high) the pivot at 'low' does not go before put
     // first, after it, the same way; where the first it goes before is.
     mutating fn partitionEqual(_ low: Int, _ high: Int, by before: (Element, Element) throws -> Bool) rethrows -> Int {
-        let pivot = self[low]
+        let type: Type = Element.self
         var store = low + 1
         var k = low + 1
-        while k < high {
-            let value = self[k]
-            let notAfter = !(try before(pivot, value))
-            self[k] = self[store]
-            self[store] = value
-            store = store + (notAfter ? 1 : 0)
-            k = k + 1
+        if type.isTrivial {
+            let pivot = self[low]
+            while k < high {
+                let value = self[k]
+                let notAfter = !(try before(pivot, value))
+                self[k] = self[store]
+                self[store] = value
+                store = store + (notAfter ? 1 : 0)
+                k = k + 1
+            }
+        } else {
+            while k < high {
+                let notAfter = !(try before(self[low], self[k]))
+                self.exchange(k, store)
+                store = store + (notAfter ? 1 : 0)
+                k = k + 1
+            }
         }
 
         return store
@@ -1065,13 +1096,12 @@ extension<Element> Element[:] {
     }
 
     // The heap of 'count' elements from 'base' put right again from 'root'
-    // down: the root's element moved down past each greater child, which
-    // moves up into the hole.
+    // down: the root's element goes down past each greater child, which moves
+    // up. How far is found first, and then they are moved.
     mutating fn siftDown(_ base: Int, _ root: Int, _ count: Int, by before: (Element, Element) throws -> Bool) rethrows {
-        let held = self[base + root]
-        var parent = root
+        var last = root
         while true {
-            var child = 2 * parent + 1
+            var child = 2 * last + 1
             if child >= count {
                 break
             }
@@ -1080,26 +1110,24 @@ extension<Element> Element[:] {
                 child = child + 1
             }
 
-            if !(try before(held, self[base + child])) {
+            if !(try before(self[base + root], self[base + child])) {
                 break
             }
 
-            self[base + parent] = self[base + child]
-            parent = child
+            last = child
         }
 
-        if parent != root {
-            self[base + parent] = held
-        }
+        self.lift(base, from: root, to: last)
     }
 
-    // The scratch array of the stable sort, made the first time a merge or
-    // a partition needs it: half the count and one, a copy of the first
-    // elements, which is enough for the shorter side of any merge and the
-    // smaller side of any partition with one slot over.
-    mutating fn makeScratch(_ scratch: inout Element[:]) {
-        if scratch.isEmpty {
-            scratch = self.slice(from: 0, to: self.count / 2 + 1).toArray()
+    // In the heap from 'base', the elements on the way from 'top' down to
+    // 'bottom', below it, each moved up to its parent's place, and the one
+    // at 'top' put at 'bottom'.
+    mutating fn lift(_ base: Int, from top: Int, to bottom: Int) {
+        var at = bottom
+        while at > top {
+            self.exchange(base + at, base + top)
+            at = (at - 1) / 2
         }
     }
 
@@ -1183,6 +1211,35 @@ extension<Element: Comparable> Element[:] {
     /// ```
     public mutating fn partialSort(_ count: Int) {
         self.partialSort(count, by: { $0 < $1 })
+    }
+}
+
+/// The memory the stable sort of an array merges and partitions by way of:
+/// room for elements' bits, which stay the array's.
+struct SortScratch {
+    var address: Int = 0
+    var count: Int = 0
+
+    /// Where there is room for this many of the array's elements: half as
+    /// many as it has at least, so that room is made twice at most.
+    mutating fn room<Element>(for needed: Int, of array: Element[:]) -> Int {
+        if count < needed {
+            free()
+            let half = array.count / 2 + 1
+            count = needed > half ? needed : half
+            address = unsafe { RawMemory.allocate(count &* MemoryLayout<Element>.stride, MemoryLayout<Element>.alignment) }
+        }
+
+        return address
+    }
+
+    mutating fn free() {
+        unsafe {
+            RawMemory.free(address)
+        }
+
+        address = 0
+        count = 0
     }
 }
 

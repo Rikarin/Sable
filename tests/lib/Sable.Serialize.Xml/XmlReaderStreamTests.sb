@@ -308,3 +308,157 @@ fn aReadersFailureIsNotTheXmls() async {
     try! await reader.skip(from: text)
     expect(reader.kind == .Text)
 }
+
+// What the bytes hold is read as they come, that many at a time: the kinds
+// and how long each value and attribute is.
+fn lengths(_ text: String, _ size: Int) -> String {
+    let bytes = utf8(text)
+    let reader = XmlReader.streaming()
+    var seen = ""
+    var given = 0
+    while true {
+        let kind = try! reader.next()
+        if let kind = kind {
+            seen += "\(kind) \(reader.value.utf8Count)"
+            for attribute in reader.attributes {
+                seen += " \(attribute.value.utf8Count)"
+            }
+
+            seen += ";"
+        } else if !reader.needsMore {
+            return seen
+        } else if given == bytes.count {
+            try! reader.finish()
+        } else {
+            let end = given + size < bytes.count ? given + size : bytes.count
+            try! reader.append(bytes[given..<end])
+            given = end
+        }
+    }
+}
+
+// Read again from its start for each piece, each of these would be over a
+// hundred billion bytes (#3611).
+@test
+fn aLongNodeInSmallPiecesIsReadOnce() {
+    let n = 4000000
+    let x = "x".repeated(n)
+    let size = 50
+    assertEqual(lengths("<a>" + x + "</a>", size), "StartElement 0;Text \(n);EndElement 0;")
+    assertEqual(lengths("<a>" + "]\r".repeated(n / 2) + "</a>", size), "StartElement 0;Text \(n);EndElement 0;")
+    assertEqual(lengths("<a>" + "a&amp;".repeated(n / 6) + "</a>", size), "StartElement 0;Text \(n / 6 * 2);EndElement 0;")
+    assertEqual(lengths("<!DOCTYPE a [<!ENTITY e '<b/>e'>]><a>&e;" + x + "</a>", size), "DocumentType 19;StartElement 0;StartElement 0;EndElement 0;Text \(n + 1);EndElement 0;")
+    assertEqual(lengths("<a><!--" + "- ".repeated(n / 2) + "--></a>", size), "StartElement 0;Comment \(n);EndElement 0;")
+    assertEqual(lengths("<a><![CDATA[" + "]]".repeated(n / 2) + "x]]></a>", size), "StartElement 0;CData \(n + 1);EndElement 0;")
+    assertEqual(lengths("<a><?p " + "? ".repeated(n / 2) + "?></a>", size), "StartElement 0;ProcessingInstruction \(n);EndElement 0;")
+    assertEqual(lengths("<a b='" + ">".repeated(n) + "'/>", size), "StartElement 0 \(n);EndElement 0;")
+    assertEqual(lengths("<a>&#" + "0".repeated(n) + "65;</a>", size), "StartElement 0;Text 1;EndElement 0;")
+    assertEqual(lengths("<" + x + "/>", size), "StartElement 0;EndElement 0;")
+    let declared = "<!-- it's ]> --><?p \" ]>?><!ENTITY e '>\"]'>"
+    assertEqual(lengths("<!DOCTYPE a [" + declared.repeated(n / 40) + "]><a/>", size), "DocumentType \(declared.utf8Count * (n / 40));StartElement 0;EndElement 0;")
+}
+
+// A node is given as soon as it is whole, whatever comes after.
+@test
+fn aLongNodeIsGivenOnceItsEndCame() throws {
+    let x = "x".repeated(2000)
+    for (text, kind) in [("<!--" + x + "-->", XmlNodeKind.Comment), ("<b c='" + x + "'>", .StartElement), ("<![CDATA[" + x + "]]>", .CData), ("<?p " + x + "?>", .ProcessingInstruction), (x + "<", .Text)] {
+        let reader = XmlReader.streaming()
+        try reader.append(utf8("<a >"))
+        assertEqual(try reader.next(), .StartElement)
+        for byte in utf8(text) {
+            assertEqual(try reader.next(), none)
+            expect(reader.needsMore)
+            try reader.append([byte])
+        }
+
+        assertEqual(try reader.next(), kind)
+        assertEqual(reader.column, 5)
+    }
+
+    // The text an entity ends is whole with the reference.
+    let reader = XmlReader.streaming()
+    try reader.append(utf8("<!DOCTYPE a [<!ENTITY e 'y<b/>'>]><a>" + x))
+    assertEqual(try reader.next(), .DocumentType)
+    assertEqual(try reader.next(), .StartElement)
+    assertEqual(try reader.next(), none)
+    try reader.append(utf8("&e;"))
+    assertEqual(try reader.next(), .Text)
+    assertEqual(reader.value, x + "y")
+    assertEqual(try reader.next(), .StartElement)
+}
+
+// Long nodes of every kind, and errors in them, are read in pieces as whole.
+@test(arguments: [1, 3, 100, 300, 5000])
+fn longNodesInPiecesAreReadAsTheWholeIs(_ size: Int) {
+    let long = "é ]\r\n]] > - ? \t".repeated(60)
+    let documents = [
+        "<!DOCTYPE a [<!ENTITY e '\(long)<b>\(long)</b>\(long)'>]>\n<!--\(long)--><a>\(long)&e;\(long)<![CDATA[\(long)]]>\(long)<?p \(long)?>\n<c d='\(long)&e2;'/></a>",
+        "<a>\(long)&lt;&#x41;\(long)<b x='\(long)' y=\"\(long)\">\(long)</b >\(long)</a>\n",
+        "<a>\(long)]]>\(long)</a>",
+        "<a>\(long)&none;\(long)</a>",
+        "<a><!--\(long)--\(long)--></a>",
+        "<a>\(long)",
+        "<a><b \(long)/></a>",
+    ]
+    for text in documents {
+        let bytes = utf8(text)
+        let read = whole(bytes)
+        expect(pieces(bytes, size) == read)
+        expect(streamed(bytes, size) == read)
+    }
+}
+
+// Gives the start, then the same bytes again and again, never an end.
+struct Endless: Reader {
+    var start: U8[]
+    var more: U8
+    var given: Int = 0
+
+    mutating fn read(into buffer: inout U8[:]) throws(IoError) -> Int {
+        for i in 0..<buffer.count {
+            buffer[i] = given < start.count ? start[given] : more
+            given += 1
+        }
+
+        return buffer.count
+    }
+}
+
+// A node that never ends is an error where it starts, not read on (#3636).
+@test(arguments: ["<a>", "<a><!--", "<a><b c='", "<a><b", "<a><![CDATA[", "<a><?p ", "<!DOCTYPE a [<!--", "<a>&#"])
+fn aNodeLongerThanTheBoundIsAnError(_ start: String) {
+    for (size, bound) in [(1, 300), (100, 5000), (65536, 100000)] {
+        var source = Endless { start: utf8(start), more: start.hasSuffix("#") ? 0x30 : 0x78 }
+        let reader = XmlReader.streaming(XmlOptions(maxNodeBytes: bound))
+        do {
+            while try reader.next(from: &source, upTo: size) != none { }
+            fail("read to an end")
+        } catch {
+            let column = start.hasPrefix("<!") ? 1 : 4
+            assertEqual(error.description(), "line 1, column \(column): a node longer than \(bound) bytes")
+        }
+
+        expect(source.given <= bound + start.utf8Count + size, "\(source.given) bytes read")
+    }
+}
+
+// The bound is on each node, and the same however the bytes come.
+@test(arguments: [1, 7, 1000])
+fn aNodeOfTheBoundIsRead(_ size: Int) throws {
+    let text = "<a>" + ("<b/>" + "x".repeated(10) + "<!--123-->").repeated(100) + "</a>"
+    for (bound, isRead) in [(10, true), (9, false)] {
+        var source = MemoryStream(utf8(text))
+        let reader = XmlReader.streaming(XmlOptions(maxNodeBytes: bound))
+        var count = 0
+        do {
+            while try reader.next(from: &source, upTo: size) != none {
+                count += 1
+            }
+        } catch {
+            assertEqual(error.description(), "line 1, column 8: a node longer than 9 bytes")
+        }
+
+        assertEqual(count, isRead ? 402 : 3)
+    }
+}

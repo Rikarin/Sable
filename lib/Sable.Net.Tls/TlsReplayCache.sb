@@ -4,11 +4,11 @@ import Sable.Concurrency
 import Sable.Time
 
 /// What keeps a server from taking a client's early data twice (RFC 8446
-/// §8): the ClientHellos whose early data it took within the window are
-/// remembered, by their binders, and the same one again is refused; one
-/// whose ticket's age, as the client says it, is more than the window from
-/// what the server knows it to be is refused too, as one recorded and sent
-/// later would be. One cache is shared by every connection a server
+/// §8): a ClientHello whose ticket's age, as the client says it, is more
+/// than the window and a second from what the server knows it to be is
+/// refused, as one recorded and sent later would be; and those whose early
+/// data it took are remembered, by their binders, for as long as they might
+/// not be, and the same one again is refused. One cache is shared by every connection a server
 /// accepts — and by every server that issues tickets under the same key,
 /// or replays go to the others.
 ///
@@ -25,8 +25,11 @@ public final class TlsReplayCache: Sendable {
     /// forgotten at.
     let seen: Mutex<[String: Int]>
 
-    /// How far a ticket's age may be from the server's reckoning of it,
-    /// and how long a binder is remembered.
+    /// How far a ticket's age may be from the server's reckoning of it, but
+    /// for a second: the server knows it to the second alone. A binder is
+    /// remembered for a little more than twice that: a client whose clock is
+    /// ahead by as much as may be has a hello that is taken until the
+    /// server's is ahead of it by as much.
     public let window: Duration
 
     public init(window: Duration = Duration.seconds(10)) {
@@ -34,16 +37,23 @@ public final class TlsReplayCache: Sendable {
         seen = Mutex([String: Int]())
     }
 
+    /// How many milliseconds a ticket's age may be from the server's
+    /// reckoning of it, either way.
+    var tolerance: Int => window.totalMilliseconds + 1000
+
     /// Whether a ClientHello of the binder, at the time in seconds since
-    /// the Unix epoch, has not been taken within the window: it is
-    /// remembered, if so, and those older are forgotten.
+    /// the Unix epoch, has not been taken before: it is remembered, if so,
+    /// and those too old to be taken again for their tickets' ages are
+    /// forgotten.
     public fn admit(_ binder: U8[:], at now: Int) -> Bool {
         var key = ""
         for byte in binder {
             key += "\(Char.fromDigit(Int(byte >> 4), radix: 16)!)\(Char.fromDigit(Int(byte & 15), radix: 16)!)"
         }
 
-        let until = now + window.totalSeconds + 1
+        // The last second it might be taken in is the tolerance twice over
+        // from now; it is forgotten the second after.
+        let until = now + 2 * tolerance / 1000 + 1
         return seen.withLock { all in
             var kept = [String: Int]()
             for (name, end) in all {

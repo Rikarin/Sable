@@ -1,0 +1,98 @@
+//=== a-hostile-messages-headers-cost-what-their-length-does
+//@ steps
+//@ env: SABLE_TEST_STABLE=1
+// Certificates, requests and messages of thousands of extensions or header
+// members, which anyone may send and are read before a key is looked at:
+// how often each line of the library ran for them is counted (`--cover`), so
+// nothing is timed. A line run for each pair of 1,500 runs a million times
+// or two.
+sable test cost.sb --cover lib/Sable.Crypto.X509/CertificateExtension.sb --cover lib/Sable.Crypto.Jose/CoseHeader.sb --cover lib/Sable.Crypto.Jose/JoseHeader.sb --cover lib/Sable.Crypto.Jose/JsonWebEncryption.sb --cover lib/Sable.Crypto.Jose/JwtClaims.sb --lcov counts.info | grep ^test result: \w+
+$ {python} -I -X utf8 most.py counts.info
+//--- most.py
+import sys
+
+most = {}
+for record in open(sys.argv[1], encoding="utf-8"):
+    if record.startswith("SF:"):
+        file = record[3:].strip().replace("\\", "/").rsplit("/", 1)[-1]
+        most[file] = (0, 0)
+    elif record.startswith("DA:"):
+        line, count = record[3:].split(",")[:2]
+        most[file] = max(most[file], (int(count), int(line)))
+for file, (count, line) in sorted(most.items()):
+    if count == 0:
+        print(f"{file}: nothing of it ran")
+    elif count > 500_000:
+        print(f"{file}: line {line} ran {count} times")
+    else:
+        print(f"{file}: no line ran more than 500,000 times")
+//--- cost.sb
+module HeaderCost
+
+import Sable.Crypto
+import Sable.Crypto.Jose
+import Sable.Crypto.X509
+import Sable.Serialize.Asn1
+import Sable.Serialize.Cbor
+import Sable.Testing
+import Sable.Text
+
+@test
+fn aCertificateOfVeryManyExtensions() throws {
+    // Each was compared with all before it (#3538).
+    let key = Ed25519PrivateKey.generate().anyKey
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: "Many"))
+    for i in 0..<1500 {
+        builder.extensions.append(CertificateExtension(ObjectIdentifier([1, 2, 3, U128(i)]), isCritical: false, value: [5, 0]))
+    }
+
+    let der = (try builder.selfSigned(with: key)).der
+    expect(try Certificate.parse(der: der).extensions.count >= 1500)
+}
+
+/// The members of a JSON object: so many names, each 0.
+fn many(_ prefix: String, _ count: Int) -> String {
+    return (0..<count).map({ "\"\(prefix)\($0)\":0" }).joined(separator: ",")
+}
+
+@test
+fn aCoseMessageOfVeryManyLabelsInBothHeaders() throws {
+    // Each of the one was compared with each of the other, here and in the
+    // two after it (#3545).
+    var protectedEntries = [CborEntry(key: .integer(1), value: .integer(-7))]
+    var others: CborEntry[] = []
+    for i in 0..<750 {
+        protectedEntries.append(CborEntry(key: .integer(1000 + i), value: .Null))
+        protectedEntries.append(CborEntry(key: .Text(value: "a\(i)"), value: .Null))
+        others.append(CborEntry(key: .integer(-1000 - i), value: .Null))
+        others.append(CborEntry(key: .Text(value: "b\(i)"), value: .Null))
+    }
+
+    let encoded = try CborValue.Map(entries: protectedEntries).bytes()
+    let message = CborValue.Array(items: [.Bytes(value: encoded), .Map(entries: others), .Bytes(value: [1]), .Bytes(value: [2])])
+    expect(try CoseSign1.parse(message.bytes()).unprotectedHeader.entries.count == 1500)
+    others.append(CborEntry(key: .Text(value: "a749"), value: .Null))
+    let twice = CborValue.Array(items: [.Bytes(value: encoded), .Map(entries: others), .Bytes(value: [1]), .Bytes(value: [2])])
+    expectThrows(JoseError.Malformed(reason: "a COSE_Sign1 has label \"a749\" in both its headers")) { _ = try CoseSign1.parse(twice.bytes()) }
+}
+
+@test
+fn aJwsOfVeryManyMembersInBothHeaders() throws {
+    let encoded = Base64.encode("{\"alg\":\"HS256\",\(many("a", 1500))}".utf8Bytes(), alphabet: .UrlSafe, padding: false)
+    let json = "{\"payload\":\"\",\"protected\":\"\(encoded)\",\"signature\":\"\",\"header\":{\(many("b", 1500))}}"
+    let jws = try JsonWebSignature.parse(json: json)
+    expect(jws.signatures[0].header.members.count == 3001)
+    expectThrows { _ = try jws.verify(with: JsonWebKey(.random(byteCount: 32)), algorithms: [.Hs256]) }
+}
+
+@test
+fn aJweOfVeryManyMembersAndRecipients() throws {
+    // The shared members were copied and gone over for each recipient.
+    let encoded = Base64.encode("{\(many("a", 1000)),\"enc\":\"A128GCM\"}".utf8Bytes(), alphabet: .UrlSafe, padding: false)
+    let recipients = (0..<1000).map({ _ in "{\"header\":{\"x\":0,\"alg\":\"A128KW\"},\"encrypted_key\":\"AAAA\"}" }).joined(separator: ",")
+    let json = "{\"protected\":\"\(encoded)\",\"unprotected\":{\(many("b", 1000))},\"recipients\":[\(recipients)],\"iv\":\"\",\"ciphertext\":\"\",\"tag\":\"\"}"
+    let jwe = try JsonWebEncryption.parse(json: json)
+    expect(jwe.recipients.count == 1000)
+    expect(try jwe.header(of: jwe.recipients[7]).members.count == 2003)
+    expectThrows(JoseError.DecryptionFailed) { _ = try jwe.decrypt(with: JsonWebKey(.random(byteCount: 16)), algorithms: [.A128Kw], encryptions: [.A128Gcm]) }
+}

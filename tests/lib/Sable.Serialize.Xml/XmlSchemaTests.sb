@@ -624,3 +624,158 @@ fn aTypeDerivedFromItselfIsAnError() {
         try set.compile()
     }
 }
+
+// ---- What anyone wrote ---------------------------------------------------------
+
+// Each item is read by itself: with the whole value read for each, these
+// would be five hundred billion bytes (#3652).
+@test
+fn aLongListIsReadOnce() {
+    let set = schemaOf("<xs:element name='n' type='xs:NMTOKENS'/><xs:element name='i'><xs:simpleType><xs:list itemType='xs:int'/></xs:simpleType></xs:element>")
+    let many = "ab ".repeated(400000)
+    assertEqual(verdict(set, "<n>" + many + "ab</n>"), "ok")
+    assertEqual(verdict(set, "<i>" + "7 ".repeated(1000) + "</i>"), "ok")
+    expect(verdict(set, "<n>" + many + "a,b</n>").contains("a,b"))
+}
+
+// An element's place among its siblings is counted once for all of them,
+// and only for an error: counted for each, these would be forty billion
+// steps for each document (#3635).
+@test
+fn manyChildrenAreCountedOnce() throws {
+    let set = schemaOf("<xs:element name='r'><xs:complexType><xs:sequence><xs:element name='v' maxOccurs='unbounded'><xs:complexType><xs:simpleContent><xs:extension base='xs:int'><xs:attribute name='a' type='xs:int'/><xs:attribute name='f' type='xs:IDREF'/></xs:extension></xs:simpleContent></xs:complexType></xs:element></xs:sequence></xs:complexType></xs:element>")
+    assertEqual(try set.validate("<r>" + "<v a='1'>1</v>".repeated(200000) + "</r>").count, 0)
+    let errors = try set.validate("<r>" + "<v a='x' f='g'>y</v>".repeated(200000) + "</r>")
+    assertEqual(errors.count, 600000)
+    assertEqual(errors[0].description(), "/r/v[1]/@a: 'x' is not an int")
+    assertEqual(errors[399999].description(), "/r/v[200000]: 'y' is not an int")
+    assertEqual(errors[599999].description(), "/r/v[200000]/@f: no element has the ID 'g'")
+}
+
+// The same of elements that each have a constraint.
+@test
+fn manyElementsOfAConstraintAreNotCounted() throws {
+    let set = schemaOf("<xs:element name='r'><xs:complexType><xs:sequence><xs:element name='v' maxOccurs='unbounded'><xs:complexType><xs:sequence><xs:element name='w' type='xs:int' maxOccurs='unbounded'/></xs:sequence></xs:complexType><xs:unique name='u'><xs:selector xpath='w'/><xs:field xpath='.'/></xs:unique></xs:element></xs:sequence></xs:complexType></xs:element>")
+    let errors = try set.validate("<r>" + "<v><w>1</w><w>2</w></v>".repeated(100000) + "<v><w>1</w><w>1</w></v></r>")
+    assertEqual(errors.map({ $0.description() }), ["/r/v[100001]/w[2]: '1' is not unique in u"])
+}
+
+// ---- Definitions that lead back to themselves ----------------------------------
+
+// Each is an error that names the definition, the same each time it is asked
+// for (#3629).
+@test(arguments: [
+    ("<xs:attributeGroup name='g'><xs:attributeGroup ref='g'/></xs:attributeGroup><xs:complexType name='u'><xs:attributeGroup ref='g'/></xs:complexType>", "the attribute group {}g holds itself"),
+    ("<xs:attributeGroup name='g'><xs:attributeGroup ref='h'/></xs:attributeGroup><xs:attributeGroup name='h'><xs:attributeGroup ref='g'/></xs:attributeGroup><xs:complexType name='u'><xs:attributeGroup ref='g'/></xs:complexType>", "the attribute group {}g holds itself"),
+    ("<xs:group name='g'><xs:sequence><xs:group ref='g'/></xs:sequence></xs:group><xs:complexType name='u'><xs:group ref='g'/></xs:complexType>", "the group {}g holds itself"),
+    ("<xs:group name='g'><xs:choice><xs:group ref='h'/></xs:choice></xs:group><xs:group name='h'><xs:sequence><xs:group ref='g'/></xs:sequence></xs:group><xs:complexType name='u'><xs:group ref='g'/></xs:complexType>", "the group {}g holds itself"),
+    ("<xs:simpleType name='t'><xs:union memberTypes='t'/></xs:simpleType>", "the simple type {}t is defined by itself"),
+    ("<xs:simpleType name='t'><xs:union><xs:simpleType><xs:union memberTypes='xs:int t'/></xs:simpleType></xs:union></xs:simpleType>", "the simple type {}t is defined by itself"),
+    ("<xs:simpleType name='t'><xs:list itemType='t'/></xs:simpleType>", "the simple type {}t is defined by itself"),
+    ("<xs:simpleType name='t'><xs:restriction base='t'/></xs:simpleType>", "the simple type {}t is defined by itself"),
+    ("<xs:complexType name='t'><xs:complexContent><xs:extension base='t'/></xs:complexContent></xs:complexType>", "the type {}t is derived from itself"),
+    ("<xs:complexType name='t'><xs:simpleContent><xs:extension base='t'/></xs:simpleContent></xs:complexType>", "the type {}t is derived from itself"),
+    ("<xs:element name='a' substitutionGroup='a'/>", "the element {}a is in a substitution group that leads back to it"),
+    ("<xs:element name='a' type='xs:int' substitutionGroup='a'/>", "the element {}a is in a substitution group that leads back to it"),
+])
+fn whatLeadsBackToItselfIsAnError(_ body: String, _ why: String) throws {
+    let set = XmlSchemaSet()
+    try set.add("<xs:schema \(xs)>\(body)<xs:element name='doc'/></xs:schema>")
+    for _ in 0..<2 {
+        assertEqual(verdict(set, "<doc><c/></doc>"), "error " + why)
+        do {
+            try set.compile()
+            fail("compiled")
+        } catch {
+            assertEqual(error.description(), why)
+        }
+    }
+}
+
+// Through a second one, either may be the one named.
+@test(arguments: [
+    "<xs:simpleType name='x'><xs:union memberTypes='y'/></xs:simpleType><xs:simpleType name='y'><xs:list itemType='x'/></xs:simpleType>",
+    "<xs:complexType name='x'><xs:complexContent><xs:extension base='y'/></xs:complexContent></xs:complexType><xs:complexType name='y'><xs:complexContent><xs:restriction base='x'/></xs:complexContent></xs:complexType><xs:complexType name='z'><xs:complexContent><xs:extension base='x'/></xs:complexContent></xs:complexType>",
+    "<xs:element name='x' substitutionGroup='y'/><xs:element name='y' substitutionGroup='x'/><xs:element name='z' substitutionGroup='x'/>",
+])
+fn aCircleOfTwoNamesOneOfThem(_ body: String) {
+    let why = verdict(schemaUncompiled(body + "<xs:element name='doc'/>"), "<doc/>")
+    expect(why.hasPrefix("error ") && (why.contains("{}x ") || why.contains("{}y ")) && !why.contains("{}z"), why)
+}
+
+fn schemaUncompiled(_ body: String) -> XmlSchemaSet {
+    let set = XmlSchemaSet()
+    try! set.add("<xs:schema \(xs)>\(body)</xs:schema>")
+    return set
+}
+
+// A group may hold an element whose type holds the group again.
+@test
+fn aGroupMayHoldAnElementThatHoldsIt() {
+    let set = schemaOf("<xs:group name='g'><xs:sequence><xs:element name='e' minOccurs='0'><xs:complexType><xs:group ref='g'/></xs:complexType></xs:element></xs:sequence></xs:group><xs:group name='all'><xs:all><xs:element name='x'/><xs:element name='y'/></xs:all></xs:group><xs:element name='doc'><xs:complexType><xs:group ref='g'/></xs:complexType></xs:element><xs:element name='any'><xs:complexType><xs:group ref='all'/></xs:complexType></xs:element>")
+    assertEqual(verdict(set, "<doc><e><e><e/></e></e></doc>"), "ok")
+    assertEqual(verdict(set, "<doc><e><e/><e/></e></doc>"), "/doc/e: <e> where nothing more is expected")
+    assertEqual(verdict(set, "<any><y/><x/></any>"), "ok")
+}
+
+// The schemas are made anew once what was wrong is added.
+@test
+fn aSchemaMayBeCompletedAfterAnError() throws {
+    let set = schemaUncompiled("<xs:element name='doc' type='late'/>")
+    expect(verdict(set, "<doc>1</doc>").contains("late"))
+    try set.add("<xs:schema \(xs)><xs:simpleType name='late'><xs:restriction base='xs:int'/></xs:simpleType></xs:schema>")
+    assertEqual(verdict(set, "<doc>1</doc>"), "ok")
+    expect(verdict(set, "<doc>x</doc>").contains("not a late"))
+}
+
+// ---- Wildcards of attributes ---------------------------------------------------
+
+fn anyIn(_ namespace: String, _ process: String = "lax") -> String {
+    return "<xs:anyAttribute namespace='\(namespace)' processContents='\(process)'/>"
+}
+
+fn derivedBy(_ kind: String, _ base: String, _ body: String) -> String {
+    return "<xs:complexType name='d'><xs:complexContent><xs:\(kind) base='\(base)'>\(body)</xs:\(kind)></xs:complexContent></xs:complexType>"
+}
+
+// Of a wildcard of `urn:x` and more, which of the attributes x:k, y:k and k
+// an element of the type may have (#3630).
+@test(arguments: [
+    (derivedBy("restriction", "xs:anyType", "<xs:attribute name='k'/>"), "k"),
+    (derivedBy("restriction", "xs:anyType", anyIn("urn:x")), "x"),
+    (derivedBy("restriction", "b", ""), ""),
+    (derivedBy("restriction", "b", anyIn("urn:x")), "x"),
+    (derivedBy("extension", "b", ""), "x"),
+    (derivedBy("extension", "b", anyIn("urn:y")), "xy"),
+    (derivedBy("extension", "b", anyIn("##local")), "xk"),
+    (derivedBy("extension", "b", "<xs:attributeGroup ref='y'/>"), "xy"),
+    (derivedBy("extension", "xs:anyType", ""), "xyk"),
+    ("<xs:complexType name='d'><xs:attributeGroup ref='xy'/></xs:complexType>", "xy"),
+    ("<xs:complexType name='d'><xs:attributeGroup ref='xy'/><xs:attributeGroup ref='y'/></xs:complexType>", "y"),
+    ("<xs:complexType name='d'><xs:attributeGroup ref='xy'/>" + anyIn("##any") + "</xs:complexType>", "xy"),
+    ("<xs:complexType name='d'><xs:attributeGroup ref='xy'/>" + anyIn("##local") + "</xs:complexType>", ""),
+    ("<xs:complexType name='d'><xs:attributeGroup ref='nested'/></xs:complexType>", "y"),
+    ("<xs:complexType name='d'><xs:simpleContent><xs:extension base='s'>" + anyIn("urn:y") + "</xs:extension></xs:simpleContent></xs:complexType>", "xy"),
+    ("<xs:complexType name='d'><xs:simpleContent><xs:restriction base='s'/></xs:simpleContent></xs:complexType>", ""),
+])
+fn aTypesWildcardIsItsOwnAndWhatItExtends(_ type: String, _ wanted: String) {
+    let base = "<xs:complexType name='b'>" + anyIn("urn:x") + "</xs:complexType><xs:complexType name='s'><xs:simpleContent><xs:extension base='xs:string'>" + anyIn("urn:x") + "</xs:extension></xs:simpleContent></xs:complexType>"
+    let groups = "<xs:attributeGroup name='xy'>" + anyIn("urn:x urn:y") + "</xs:attributeGroup><xs:attributeGroup name='y'>" + anyIn("urn:y") + "</xs:attributeGroup><xs:attributeGroup name='nested'><xs:attributeGroup ref='xy'/>" + anyIn("urn:y ##local") + "</xs:attributeGroup>"
+    let set = schemaOf(base + groups + type + "<xs:element name='a' type='d'/>")
+    var allowed = ""
+    for (name, attribute) in [("x", "x:k"), ("y", "y:k"), ("k", "k")] {
+        if verdict(set, "<a xmlns:x='urn:x' xmlns:y='urn:y' \(attribute)='1'/>") == "ok" {
+            allowed += name
+        }
+    }
+
+    assertEqual(allowed, wanted)
+}
+
+// How what it lets in is checked is the declared one's before its base's.
+@test
+fn aWildcardIsCheckedAsTheTypeSays() {
+    let set = schemaOf("<xs:complexType name='b'>" + anyIn("urn:x", "skip") + "</xs:complexType>" + derivedBy("extension", "b", anyIn("urn:y", "strict")) + "<xs:element name='a' type='d'/><xs:element name='b' type='b'/>")
+    assertEqual(verdict(set, "<b xmlns:x='urn:x' x:k='1'/>"), "ok")
+    assertEqual(verdict(set, "<a xmlns:x='urn:x' x:k='1'/>"), "/a/@x:k: no attribute x:k is declared")
+}

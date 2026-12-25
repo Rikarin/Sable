@@ -293,6 +293,13 @@ public struct CmsSignedData: Sendable {
     /// order, are found among the message's and those given; a signer
     /// without one, or whose signature is not right, is an error.
     ///
+    /// A signer without signed attributes signs the content itself, which
+    /// only PKCS #7's data may be (RFC 5652 §5.3): over another type it is an
+    /// error. What a signer with attributes signs is their encoding, which
+    /// anyone can pass off as content signed without: content that reads as
+    /// such attributes, with a content's type and digest among them, is an
+    /// error too where it is signed without.
+    ///
     /// ```sable
     /// let key = EcdsaPrivateKey<P384>.generate().anyKey
     /// let certificate = try! CertificateBuilder(subject: DistinguishedName(commonName: "Signer")).selfSigned(with: key)
@@ -396,6 +403,28 @@ public struct CmsSigner: Sendable {
         self.certificate = identifier.find(certificates)
     }
 
+    /// Whether the content is what a signer with signed attributes signs: a
+    /// SET of them, the content's type and digest among them, which RFC 5652
+    /// §11 has in each.
+    static fn isAttributes(_ content: U8[:]) -> Bool {
+        var hasType = false
+        var hasDigest = false
+        do {
+            var outer = AsnReader(content, rules: .Ber)
+            var set = try outer.readSet()
+            while !set.isAtEnd {
+                var attribute = try set.readSequence()
+                let identifier = try attribute.readObjectIdentifier()
+                hasType = hasType || identifier == CmsIdentifiers.contentTypeAttribute
+                hasDigest = hasDigest || identifier == CmsIdentifiers.messageDigest
+            }
+        } catch {
+            return false
+        }
+
+        return hasType && hasDigest
+    }
+
     /// Whether the signature is the certificate's key's of the content.
     fn check(_ content: U8[:], _ contentType: ObjectIdentifier, _ certificate: Certificate) throws(CertificateError) {
         let key = try certificate.publicKey()
@@ -429,6 +458,14 @@ public struct CmsSigner: Sendable {
             }
 
             signed = attributes
+        } else {
+            if contentType != CmsIdentifiers.data {
+                throw .Invalid(reason: "a signer without signed attributes, of content that is not plain data")
+            }
+
+            if CmsSigner.isAttributes(content) {
+                throw .Invalid(reason: "a signer without signed attributes, of content that is another signature's attributes")
+            }
         }
 
         match signatureAlgorithm {

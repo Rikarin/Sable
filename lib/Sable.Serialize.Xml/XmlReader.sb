@@ -20,6 +20,47 @@ struct XmlEntity {
     var isUnparsed: Bool
 }
 
+// What the DOCTYPE's lists declare of an element's attributes, by their
+// names' numbers: whether each is tokenized, and the defaults of those that
+// have one, in order.
+struct XmlAttributeList {
+    var tokenized: [Int: Bool] = [:]
+    var defaults: (Int, String)[] = []
+}
+
+// How many attributes of a tag, or namespaces in scope, are looked through
+// one by one; where there are more, a dictionary finds them.
+let xmlFew = 16
+
+// The names with a prefix of one tag that has more than a few attributes.
+// A namespace, which may be long, is looked at once for each prefix.
+struct XmlExpandedNames {
+    // A number for each namespace, and the namespaces' by their prefixes.
+    var numbers: [String: Int] = [:]
+    var prefixNumbers: [String: Int] = [:]
+
+    // Each namespace's number and local name so far.
+    var seen: [String: Bool] = [:]
+
+    // Whether the name is a new one.
+    mutating fn add(_ bound: String, _ namespace: String, _ local: String) -> Bool {
+        var number = prefixNumbers[bound] ?? -1
+        if number < 0 {
+            number = numbers[namespace] ?? numbers.count
+            numbers[namespace] = number
+            prefixNumbers[bound] = number
+        }
+
+        let key = "\(number):\(local)"
+        if seen[key] != none {
+            return false
+        }
+
+        seen[key] = true
+        return true
+    }
+}
+
 // What a name of the name table is: with a colon; a QName; `xmlns`; and
 // `xmlns:p`.
 let xmlNameColon = 1
@@ -73,6 +114,7 @@ public final class XmlReader {
     var dropped: Int = 0
     var isFinal: Bool = true
     var wantsMore: Bool = false
+    var held: XmlHeld = XmlHeld()
     var input: XmlInput = XmlInput()
     var tookEncoding: Bool = false
 
@@ -95,11 +137,8 @@ public final class XmlReader {
     // What the bytes' byte order mark or zeros say they are, if anything.
     var detected: String = ""
 
-    // The attribute list declarations: for each element, its attributes'
-    // names, whether each is tokenized, and each default, if it has one.
-    var declaredNames: [String: String[]] = [:]
-    var declaredTokenized: [String: Bool[]] = [:]
-    var declaredDefaults: [String: String?[]] = [:]
+    // The attribute list declarations, by the element's name's number.
+    var declaredLists: [Int: XmlAttributeList] = [:]
 
     // Of each element, the attribute its list declares of type ID, for
     // XPath's id().
@@ -121,6 +160,11 @@ public final class XmlReader {
     var namePool: U8[] = []
     var nameSlots: Int[] = Int[](repeating: -1, count: 64)
 
+    // Whether the names' hashes are a Hasher's, seeded for this run of the
+    // program, and not xmlHash's: so once a name was looked for in many
+    // slots, as names made to have one hash are.
+    var nameHashKeyed: Bool = false
+
     // The open elements' names, by number.
     var openNames: Int[] = []
 
@@ -129,12 +173,22 @@ public final class XmlReader {
     var scopePrefixes: String[] = []
     var scopeUris: String[] = []
     var scopeCounts: Int[] = []
+
+    // Whether there were ever more than a few, and then where each prefix
+    // is among those in scope, the innermost last.
+    var hasManyScopes: Bool = false
+    var scopePlaces: [String: Int[]] = [:]
     var pendingEnd: Bool = false
 
     // A start tag's attributes: each one's name by number, its namespace,
     // and where its value starts in their bytes, references replaced (it
     // ends where the next starts); a value is made a string when asked for.
     var attributeNames: Int[] = []
+
+    // Whether the tag has more than a few, and then the same names (else
+    // those of a tag before).
+    var hasMany: Bool = false
+    var attributeSet: [Int: Bool] = [:]
     var attributeNamespaces: String[] = []
     var attributeStarts: Int[] = []
     var attributeBytes: U8[] = []
@@ -237,6 +291,8 @@ public final class XmlReader {
     /// may be in any encoding `init(bytes:)` reads, told apart the same
     /// way. It keeps the bytes of the node it is reading and no more, and
     /// `next()` is none while that node is not all there and more may come.
+    /// Set `XmlOptions.maxNodeBytes` for a source that is not trusted: one
+    /// that never ends a node would fill the memory.
     ///
     /// ```sable
     /// let reader = XmlReader.streaming()
@@ -324,6 +380,12 @@ public final class XmlReader {
         let text = document
         while placeOffset < offset && placeOffset < text.count {
             let b = text[placeOffset]
+            if b == 0x0D && placeOffset + 1 >= text.count && !isFinal {
+                // Whether a line feed follows, of the same line's end, is
+                // not known yet.
+                return
+            }
+
             if b == 0x0A || b == 0x0D && (placeOffset + 1 >= text.count || text[placeOffset + 1] != 0x0A) {
                 placeLine += 1
                 placeColumn = 1
@@ -358,10 +420,12 @@ public final class XmlReader {
     }
 
     // The same, given the bytes' hash (xmlHash's, from xmlHashSeed).
-    fn intern(_ source: U8[], _ start: Int, _ end: Int, hash: Int) -> Int {
+    fn intern(_ source: U8[], _ start: Int, _ end: Int, hash plain: Int) -> Int {
         let count = end - start
-        var mask = nameSlots.count - 1
+        var hash = nameHashKeyed ? xmlKeyedHash(source, start, end) : plain
+        let mask = nameSlots.count - 1
         var slot = hash & mask
+        var probes = 0
         while true {
             let id = nameSlots[slot]
             if id < 0 {
@@ -376,6 +440,13 @@ public final class XmlReader {
             }
 
             slot = (slot + 1) & mask
+            probes += 1
+            if probes == xmlMaxProbes && !nameHashKeyed {
+                // Looked for again, from its new hash.
+                keyNameHashes()
+                hash = xmlKeyedHash(source, start, end)
+                slot = hash & mask
+            }
         }
 
         let id = nameText.count
@@ -406,21 +477,36 @@ public final class XmlReader {
         nameFlags.append(flags)
         nameHash.append(hash)
         if nameText.count * 2 > nameSlots.count {
-            nameSlots = Int[](repeating: -1, count: nameSlots.count * 2)
-            mask = nameSlots.count - 1
-            for other in 0..<nameText.count {
-                var at = nameHash[other] & mask
-                while nameSlots[at] >= 0 {
-                    at = (at + 1) & mask
-                }
-
-                nameSlots[at] = other
-            }
+            fillNameSlots(nameSlots.count * 2)
         } else {
             nameSlots[slot] = id
         }
 
         return id
+    }
+
+    // The names' hashes made a Hasher's, and their slots by them.
+    fn keyNameHashes() {
+        nameHashKeyed = true
+        for id in 0..<nameText.count {
+            nameHash[id] = xmlKeyedHash(namePool, nameStart[id], nameStart[id + 1])
+        }
+
+        fillNameSlots(nameSlots.count)
+    }
+
+    // The slots made anew, that many, each name's number where its hash is.
+    fn fillNameSlots(_ count: Int) {
+        nameSlots = Int[](repeating: -1, count: count)
+        let mask = count - 1
+        for id in 0..<nameText.count {
+            var at = nameHash[id] & mask
+            while nameSlots[at] >= 0 {
+                at = (at + 1) & mask
+            }
+
+            nameSlots[at] = id
+        }
     }
 
     // ---- Attributes ------------------------------------------------------
@@ -495,26 +581,22 @@ public final class XmlReader {
             return try step()
         }
 
-        if frames.isEmpty && at >= 4096 && at * 2 >= bytes.count {
+        if held.isHeld && !mayBeWhole() {
+            wantsMore = true
+            try checkLength(bytes.count - at, from: at)
+            return none
+        }
+
+        if frames.isEmpty && at >= 4096 && at * 2 >= bytes.count && bytes[at - 1] != 0x0D {
             drop()
         }
 
-        // What a node that is not all there is read again from.
-        let start = at
-        let total = expanded
-        let inside = !frames.isEmpty
-        var savedFrames: XmlFrame[] = []
-        var savedBytes: U8[] = []
-        var savedExpanding: String[] = []
-        if inside {
-            savedFrames = frames
-            savedBytes = bytes
-            savedExpanding = expanding
-        }
-
+        let before = at
         do {
             let kind = try step()
             if !wantsMore {
+                held.isHeld = false
+                try checkLength((frames.isEmpty ? at : frames[0].at) - nodeStart, from: nodeStart)
                 return kind
             }
         } catch {
@@ -525,15 +607,19 @@ public final class XmlReader {
             wantsMore = true
         }
 
-        at = start
-        expanded = total
-        if inside {
-            frames = savedFrames
-            bytes = savedBytes
-            expanding = savedExpanding
-        }
-
+        hold(from: before)
+        try checkLength(bytes.count - at, from: at)
         return none
+    }
+
+    // An error if a streaming reader's node that starts there, or what
+    // there is of it, is longer than the options let one be.
+    fn checkLength(_ length: Int, from start: Int) throws(XmlError) {
+        if let most = options.maxNodeBytes {
+            if length > most {
+                throw fail("a node longer than \(most) bytes", at: start)
+            }
+        }
     }
 
     // The document's bytes before where the reader is let go of.
@@ -559,7 +645,19 @@ public final class XmlReader {
             return kind
         }
 
+        if held.resume >= 0 {
+            if try resumeNode() {
+                return kind
+            }
+        }
+
         while true {
+            if !isFinal && frames.isEmpty {
+                held.kind = 0
+                held.start = at
+                held.startExpanded = expanded
+            }
+
             if at >= bytes.count {
                 if !frames.isEmpty {
                     try popFrame()
@@ -793,9 +891,16 @@ public final class XmlReader {
 
     // The text up to the terminator, '?>' or ']]>', which is gone past, in
     // the buffer.
-    fn until(_ question: Bool, _ what: String) throws(XmlError) {
-        buffer.removeAll(keepingCapacity: true)
+    fn until(_ question: Bool, _ what: String, resuming: Bool = false) throws(XmlError) {
+        if !resuming {
+            buffer.removeAll(keepingCapacity: true)
+        }
+
         while true {
+            if !isFinal && at + 2 <= bytes.count {
+                holdHere(false)
+            }
+
             if at >= bytes.count {
                 throw fail("the text ends inside \(what)")
             }
@@ -912,10 +1017,20 @@ public final class XmlReader {
     // ---- Character data --------------------------------------------------
 
     // Text up to markup, or an entity's reference the reader does not read.
-    fn text() throws(XmlError) -> Bool {
-        buffer.removeAll(keepingCapacity: true)
-        var white = true
+    fn text(resuming: Bool = false) throws(XmlError) -> Bool {
+        var white = !resuming || held.white
+        if !resuming {
+            buffer.removeAll(keepingCapacity: true)
+            held.kind = 1
+            held.safe = -1
+        }
+
         while true {
+            // What came last may be the start of ']]>', or of a line's end.
+            if !isFinal && frames.isEmpty && (at + 2 <= bytes.count || at <= nodeStart || bytes[at - 1] != 0x5D && bytes[at - 1] != 0x0D) {
+                holdHere(white)
+            }
+
             if at >= bytes.count {
                 if frames.isEmpty {
                     if !isFinal {
@@ -1050,6 +1165,7 @@ public final class XmlReader {
 
     fn dropAttributes() {
         if !attributeNames.isEmpty {
+            hasMany = false
             attributeNames.removeAll(keepingCapacity: true)
             attributeNamespaces.removeAll(keepingCapacity: true)
             attributeStarts.removeAll(keepingCapacity: true)
@@ -1071,6 +1187,8 @@ public final class XmlReader {
 
         if c == 0x21 {
             if starts("<!--") {
+                held.kind = 2
+                held.safe = -1
                 try comment()
                 markBuffered(.Comment)
                 return true
@@ -1082,6 +1200,8 @@ public final class XmlReader {
                 }
 
                 at += 9
+                held.kind = 3
+                held.safe = -1
                 try until(false, "a CDATA section")
                 markBuffered(.CData)
                 return true
@@ -1100,10 +1220,17 @@ public final class XmlReader {
     }
 
     // A comment, its content in the buffer.
-    fn comment() throws(XmlError) {
-        at += 4
-        buffer.removeAll(keepingCapacity: true)
+    fn comment(resuming: Bool = false) throws(XmlError) {
+        if !resuming {
+            at += 4
+            buffer.removeAll(keepingCapacity: true)
+        }
+
         while true {
+            if !isFinal && at + 2 <= bytes.count {
+                holdHere(false)
+            }
+
             if at >= bytes.count {
                 throw fail("the text ends inside a comment")
             }
@@ -1143,6 +1270,9 @@ public final class XmlReader {
             buffer.removeAll(keepingCapacity: true)
         } else {
             try requireSpace("after the target")
+            held.kind = 4
+            held.safe = -1
+            held.name = target
             try until(true, "a processing instruction")
         }
 
@@ -1290,16 +1420,15 @@ public final class XmlReader {
             _ = space()
             let start = attributeBytes.count
             try attributeValue(&attributeBytes)
-            if attributeNames.contains(name) {
+            if hasAttribute(name) {
                 throw fail("the attribute \(nameText[name]) twice")
             }
 
-            attributeNames.append(name)
-            attributeStarts.append(start)
+            addAttribute(name, start)
         }
 
-        if !declaredNames.isEmpty {
-            try declaredAttributes(nameText[qualified])
+        if !declaredLists.isEmpty {
+            try declaredAttributes(qualified)
         }
 
         if openNames.count >= options.maxDepth {
@@ -1320,83 +1449,114 @@ public final class XmlReader {
         pendingEnd = empty
     }
 
+    // Whether the tag has an attribute of that name so far.
+    fn hasAttribute(_ name: Int) -> Bool {
+        if hasMany {
+            return attributeSet[name] != none
+        }
+
+        for i in 0..<attributeNames.count {
+            if attributeNames[i] == name {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // An attribute of that name, whose value starts there in the bytes.
+    fn addAttribute(_ name: Int, _ start: Int) {
+        attributeNames.append(name)
+        attributeStarts.append(start)
+        if hasMany {
+            attributeSet[name] = true
+        } else if attributeNames.count > xmlFew {
+            // A new one each time: to empty the last would take the time of
+            // the largest there was.
+            hasMany = true
+            attributeSet = [:]
+            for each in attributeNames {
+                attributeSet[each] = true
+            }
+        }
+    }
+
     // The defaults of the attributes the element's list declares and the
     // tag does not have, and tokenized values collapsed.
-    fn declaredAttributes(_ element: String) throws(XmlError) {
-        guard let declared = declaredNames[element] else {
+    fn declaredAttributes(_ element: Int) throws(XmlError) {
+        guard let declared = declaredLists[element] else {
             return
         }
 
-        let tokenized = declaredTokenized[element]!
-        let defaults = declaredDefaults[element]!
-        let given = attributeNames.count
-        for i in 0..<declared.count {
-            var found = -1
-            for j in 0..<given {
-                if nameText[attributeNames[j]] == declared[i] {
-                    found = j
-                }
+        collapse(declared)
+        for (name, value) in declared.defaults {
+            if hasAttribute(name) {
+                continue
             }
 
-            if found >= 0 {
-                if tokenized[i] {
-                    collapse(found)
-                }
-            } else if let value = defaults[i] {
-                expanded += declared[i].utf8Count + value.utf8Count
-                if expanded > options.maxEntityExpansion {
-                    throw fail("entities and attributes' defaults that stand for more than \(options.maxEntityExpansion) bytes")
-                }
-
-                var bytes: U8[] = []
-                bytes.append(utf8: declared[i])
-                let id = intern(bytes, 0, bytes.count)
-                attributeNames.append(id)
-                attributeStarts.append(attributeBytes.count)
-                attributeBytes.append(utf8: value)
+            expanded += nameText[name].utf8Count + value.utf8Count
+            if expanded > options.maxEntityExpansion {
+                throw fail("entities and attributes' defaults that stand for more than \(options.maxEntityExpansion) bytes")
             }
+
+            addAttribute(name, attributeBytes.count)
+            attributeBytes.append(utf8: value)
         }
     }
 
-    // A tokenized attribute's value: no space at either end, and one
-    // between, in place.
-    fn collapse(_ i: Int) {
-        let start = attributeStarts[i]
-        let end = i + 1 < attributeStarts.count ? attributeStarts[i + 1] : attributeBytes.count
-        var collapsed: U8[] = []
-        var pending = false
-        var j = start
-        while j < end {
-            let byte = attributeBytes[j]
-            if byte == 0x20 {
-                pending = !collapsed.isEmpty
-            } else {
-                if pending {
-                    collapsed.append(0x20)
-                    pending = false
+    // The tokenized attributes' values: no space at either end, and one
+    // between, in place. Every value after moves back by what they lost.
+    fn collapse(_ declared: XmlAttributeList) {
+        var to = 0
+        for i in 0..<attributeNames.count {
+            let start = attributeStarts[i]
+            let end = i + 1 < attributeStarts.count ? attributeStarts[i + 1] : attributeBytes.count
+            let first = to
+            attributeStarts[i] = first
+            if declared.tokenized[attributeNames[i]] == true {
+                var pending = false
+                for j in start..<end {
+                    let byte = attributeBytes[j]
+                    if byte == 0x20 {
+                        pending = to > first
+                    } else {
+                        if pending {
+                            attributeBytes[to] = 0x20
+                            to += 1
+                            pending = false
+                        }
+
+                        attributeBytes[to] = byte
+                        to += 1
+                    }
                 }
-
-                collapsed.append(byte)
+            } else if to == start {
+                to = end
+            } else {
+                for j in start..<end {
+                    attributeBytes[to] = attributeBytes[j]
+                    to += 1
+                }
             }
-
-            j += 1
         }
 
-        // The values after it move back by what it lost.
-        var rest: U8[] = []
-        rest.append(contentsOf: attributeBytes[end..<attributeBytes.count])
-        attributeBytes.removeLast(attributeBytes.count - start)
-        attributeBytes.append(contentsOf: collapsed[0..<collapsed.count])
-        attributeBytes.append(contentsOf: rest[0..<rest.count])
-        let lost = end - start - collapsed.count
-        var k = i + 1
-        while k < attributeStarts.count {
-            attributeStarts[k] -= lost
-            k += 1
-        }
+        attributeBytes.removeLast(attributeBytes.count - to)
+    }
+
+    // Where the prefix at that place in scope is, noted under it.
+    fn placeScope(_ place: Int) {
+        scopePlaces.modify(scopePrefixes[place], default: []) { $0.append(place) }
     }
 
     fn lookup(_ p: String) -> String? {
+        if hasManyScopes && p != "xml" && p != "xmlns" {
+            if let place = scopePlaces[p]?.last {
+                return scopeUris[place]
+            }
+
+            return p.isEmpty ? "" : none
+        }
+
         if p.isEmpty {
             // No prefix, most of the time: the default namespace.
             var i = scopePrefixes.count - 1
@@ -1472,6 +1632,15 @@ public final class XmlReader {
 
             scopePrefixes.append(bound)
             scopeUris.append(uri)
+            if hasManyScopes {
+                placeScope(scopePrefixes.count - 1)
+            } else if scopePrefixes.count > xmlFew {
+                hasManyScopes = true
+                for place in 0..<scopePrefixes.count {
+                    placeScope(place)
+                }
+            }
+
             declared += 1
         }
 
@@ -1488,6 +1657,7 @@ public final class XmlReader {
         }
 
         namespace = uri
+        var many = count > xmlFew ? XmlExpandedNames() : none
         for i in 0..<count {
             let id = attributeNames[i]
             let flags = nameFlags[id]
@@ -1509,10 +1679,19 @@ public final class XmlReader {
 
             if !attributeNamespace.isEmpty {
                 let local = nameLocal[id]
-                for j in 0..<i {
-                    if nameLocal[attributeNames[j]] == local && attributeNamespaces[j] == attributeNamespace {
-                        throw fail("the attribute {\(attributeNamespace)}\(local) twice")
+                var twice = false
+                if many != none {
+                    twice = !many!.add(attributePrefix, attributeNamespace, local)
+                } else {
+                    for j in 0..<i {
+                        if nameLocal[attributeNames[j]] == local && attributeNamespaces[j] == attributeNamespace {
+                            twice = true
+                        }
                     }
+                }
+
+                if twice {
+                    throw fail("the attribute {\(attributeNamespace)}\(local) twice")
                 }
             }
 
@@ -1638,6 +1817,10 @@ public final class XmlReader {
 
         var declared = scopeCounts.removeLast()
         while declared > 0 {
+            if hasManyScopes {
+                scopePlaces.modify(scopePrefixes[scopePrefixes.count - 1]) { $0.removeLast() }
+            }
+
             scopePrefixes.removeLast()
             scopeUris.removeLast()
             declared -= 1
@@ -1663,21 +1846,19 @@ public final class XmlReader {
         // be all there and be read again.
         let entities = self.entities
         let parameters = self.parameters
-        let declaredNames = self.declaredNames
-        let declaredTokenized = self.declaredTokenized
-        let declaredDefaults = self.declaredDefaults
+        let declaredLists = self.declaredLists
         do {
             try readDocumentType()
         } catch {
+            // It is read again whole, not a comment or an instruction in it.
+            held.kind = 0
             sawDocumentType = false
             hasExternalSubset = false
             skippedDeclarations = false
             sawParameterReference = false
             self.entities = entities
             self.parameters = parameters
-            self.declaredNames = declaredNames
-            self.declaredTokenized = declaredTokenized
-            self.declaredDefaults = declaredDefaults
+            self.declaredLists = declaredLists
             throw error
         }
     }
@@ -1992,21 +2173,13 @@ public final class XmlReader {
     fn attributeListDeclaration() throws(XmlError) {
         at += 9
         try requireSpace("after <!ATTLIST")
-        let element = try readNameText()
+        let number = try readName()
+        let element = nameText[number]
         let keep = !(skippedDeclarations && standalone != true)
-        var names = declaredNames[element] ?? []
-        var tokenized = declaredTokenized[element] ?? []
-        var defaults = declaredDefaults[element] ?? []
         while true {
             let spaced = space()
             if peek(0) == 0x3E {
                 at += 1
-                if keep {
-                    declaredNames[element] = names
-                    declaredTokenized[element] = tokenized
-                    declaredDefaults[element] = defaults
-                }
-
                 return
             }
 
@@ -2014,11 +2187,11 @@ public final class XmlReader {
                 throw fail("white space is wanted before an attribute's definition")
             }
 
-            let name = try readNameText()
+            let name = try readName()
             try requireSpace("after the attribute's name")
             let isTokenized = !starts("CDATA")
             if starts("ID") && !starts("IDREF") && declaredIds[element] == none && keep {
-                declaredIds[element] = name
+                declaredIds[element] = nameText[name]
             }
 
             try attributeType()
@@ -2039,13 +2212,15 @@ public final class XmlReader {
                 value = xmlString(literal)
             }
 
-            if !names.contains(name) {
-                names.append(name)
-                tokenized.append(isTokenized)
-                if let given = value {
-                    defaults.append(isTokenized ? xmlCollapsed(given) : given)
-                } else {
-                    defaults.append(none)
+            if keep {
+                // The first declaration of an attribute is the one that counts.
+                declaredLists.modify(number, default: XmlAttributeList()) { list in
+                    if list.tokenized[name] == none {
+                        list.tokenized[name] = isTokenized
+                        if let given = value {
+                            list.defaults.append((name, isTokenized ? xmlCollapsed(given) : given))
+                        }
+                    }
                 }
             }
         }

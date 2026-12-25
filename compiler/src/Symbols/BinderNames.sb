@@ -183,44 +183,36 @@ extension Binder {
         return none
     }
 
-    /// Types named 'name' declared in the bodies around this one: those
-    /// inside the nearest enclosing type, or with 'beyondType', those
-    /// outside it.
-    fn localTypes(_ name: String, _ beyondType: Bool) -> Symbol[] {
-        var pastType = false
+    /// What the functions around this one, inside the nearest enclosing
+    /// type, call 'name': a type of one's body, by its block, or a type
+    /// parameter.
+    fn declaredInBodies(_ name: String, _ span: TextSpan) -> Symbol? {
         var owner: Symbol? = containingSymbol
-        while let here = owner {
-            owner = here.containingSymbol
-            if here is NamedTypeSymbol {
-                if !beyondType {
-                    break
+        while let function = owner, !(function is NamedTypeSymbol || function is ExtensionSymbol) {
+            if let body = function as? FunctionSymbol {
+                if let local = LocalTypes.seen(name, in: body, at: span, scope) {
+                    return local
                 }
 
-                pastType = true
-                continue
-            }
-
-            if beyondType && !pastType {
-                continue
-            }
-
-            guard let function = here as? FunctionSymbol, !function.localTypes.isEmpty else {
-                continue
-            }
-
-            var found: Symbol[] = []
-            for local in function.localTypes {
-                if local.name == name {
-                    found.append(local)
+                if let parameter = TypeBinder.match(body.typeParameters, name) {
+                    return parameter
                 }
             }
 
-            if !found.isEmpty {
-                return found
-            }
+            owner = function.containingSymbol
         }
 
-        return []
+        return none
+    }
+
+    /// Whether a type a body declares is in a block that a local is outside
+    /// of, and so is nearer than it.
+    static fn isNearer(_ type: Symbol, than local: Symbol) -> Bool {
+        guard !(type is TypeParameterSymbol), let declared = type.declarations.first, let block = LocalTypes.block(of: declared), let other = local.declarations.first else {
+            return false
+        }
+
+        return other.root == block.root && !(block.span.start <= other.span.start && other.span.end <= block.span.end)
     }
 
     // -----------------------------------------------------------------------
@@ -395,7 +387,11 @@ extension Binder {
     /// of the module, of an import or of Sable.Core; a type parameter.
     fn bindNameAsValue(_ written: String, _ syntax: SyntaxNode) -> BoundExpression {
         var name = written
-        if let local = lookupLocal(name) {
+
+        // A type or a type parameter of the functions around, before the
+        // enclosing type's members, and before a local of a block around the type's.
+        let nearer = declaredInBodies(name, syntax.span)
+        if let local = lookupLocal(name), !(nearer.map({ Binder.isNearer($0, than: local) }) ?? false) {
             if let symbol = local as? LocalSymbol {
                 if symbol.isAsyncLet {
                     return awaitedLocal(syntax, symbol)
@@ -415,10 +411,8 @@ extension Binder {
             return BoundError(syntax)
         }
 
-        // A type declared in this body, before the enclosing type's members.
-        let nearer = localTypes(name, false)
-        if !nearer.isEmpty {
-            return bindMemberGroup(syntax, none, nearer, none)
+        if let found = nearer {
+            return bindDeclaredAround(syntax, found)
         }
 
         // 'field', in the accessors of a property kept in it: its storage.
@@ -444,6 +438,11 @@ extension Binder {
                 return BoundTypeExpression(syntax, type)
             }
 
+            // Of a type parameter and a nested type of its name, a type written here names the parameter.
+            if inherited.members[0] is NamedTypeSymbol || inherited.members[0] is AliasSymbol, let parameter = typeParameterAround(name, syntax) {
+                return bindDeclaredAround(syntax, parameter)
+            }
+
             // One the type's own module keeps to itself hides nothing here.
             return bindMemberGroup(syntax, none, inherited.members.count > 1 ? inherited.members.filter { isAccessible($0) } : inherited.members, inherited.owner, inherited.substitution)
         }
@@ -460,10 +459,11 @@ extension Binder {
             return bindMemberGroup(syntax, none, [type], none)
         }
 
-        // Then the bodies the enclosing type itself was declared in.
-        let farther = localTypes(name, true)
-        if !farther.isEmpty {
-            return bindMemberGroup(syntax, none, farther, none)
+        // Then what it takes itself, and the bodies it was declared in: a
+        // type parameter is nearer than anything of a module's.
+        if let around = compilation.typeBinder.lookupAround(name, containingSymbol, scope, syntax.span, report: false),
+            around.containingSymbol is FunctionSymbol || Binder.typeParameter(around) != none {
+            return bindDeclaredAround(syntax, around)
         }
 
         // A name that is there but hidden from here is reported as hidden.
@@ -491,33 +491,6 @@ extension Binder {
         let coreMembers = visibleInCore(name)
         if !coreMembers.isEmpty {
             return bindMemberGroup(syntax, none, coreMembers, none)
-        }
-
-        // A type parameter can be named, to reach a static member through
-        // what it is constrained to: 'T.decode(from: reader)'. By the name
-        // an extension gives it, too, 'extension Box<T>'.
-        var found = compilation.typeBinder.lookup(name, containingSymbol, scope, syntax.span, report: false)
-        if let renamed = found as? AliasSymbol, renamed.containingSymbol is ExtensionSymbol {
-            found = renamed.aliasedType
-        }
-
-        if let named = found as? TypeParameterSymbol {
-            // In a default put into a call, the parameter is what the call
-            // gave it.
-            let given = sub(named)
-            if let value = given as? ValueTypeArgumentSymbol, let givenType = named.valueType {
-                return BoundLiteral(syntax, givenType, .Int64(Int(value.value)))
-            }
-
-            if given !== named {
-                return BoundTypeExpression(syntax, given)
-            }
-
-            if let valueType = named.valueType {
-                return BoundValueParameter(syntax, named, valueType)
-            }
-
-            return BoundTypeExpression(syntax, named)
         }
 
         if let unmet = unmetOnSelf {
@@ -563,6 +536,47 @@ extension Binder {
         }
 
         return BoundError(syntax)
+    }
+
+    /// The type parameter a type of the name written here would be.
+    fn typeParameterAround(_ name: String, _ syntax: SyntaxNode) -> TypeParameterSymbol? {
+        return compilation.typeBinder.lookupAround(name, containingSymbol, scope, syntax.span, report: false).flatMap({ Binder.typeParameter($0) })
+    }
+
+    /// The type parameter a name found among the declarations around stands
+    /// for: itself, or the one an extension gives a name of its own,
+    /// 'extension Box<T>'.
+    static fn typeParameter(_ found: Symbol) -> TypeParameterSymbol? {
+        if let renamed = found as? AliasSymbol, renamed.containingSymbol is ExtensionSymbol {
+            return renamed.aliasedType as? TypeParameterSymbol
+        }
+
+        return found as? TypeParameterSymbol
+    }
+
+    /// A type of a body, or a type parameter, named to reach a static member
+    /// through what it is constrained to: 'T.decode(from: reader)'.
+    fn bindDeclaredAround(_ syntax: SyntaxNode, _ found: Symbol) -> BoundExpression {
+        guard let named = Binder.typeParameter(found) else {
+            return bindMemberGroup(syntax, none, [found], none)
+        }
+
+        // In a default put into a call, the parameter is what the call
+        // gave it.
+        let given = sub(named)
+        if let value = given as? ValueTypeArgumentSymbol, let givenType = named.valueType {
+            return BoundLiteral(syntax, givenType, .Int64(Int(value.value)))
+        }
+
+        if given !== named {
+            return BoundTypeExpression(syntax, given)
+        }
+
+        if let valueType = named.valueType {
+            return BoundValueParameter(syntax, named, valueType)
+        }
+
+        return BoundTypeExpression(syntax, named)
     }
 
     /// The type or alias of the name that a type around the enclosing one
@@ -624,9 +638,9 @@ extension Binder {
 
     /// Whether a name means something here other than a module, which it
     /// then hides.
-    fn namesAValue(_ name: String) -> Bool {
+    fn namesAValue(_ name: String, _ span: TextSpan) -> Bool {
         var hidden: Symbol? = none
-        if lookupLocal(name) != none || !localTypes(name, false).isEmpty || !localTypes(name, true).isEmpty {
+        if lookupLocal(name) != none || compilation.typeBinder.lookupAround(name, containingSymbol, scope, span, report: false) != none {
             return true
         }
 
@@ -638,11 +652,7 @@ extension Binder {
             return true
         }
 
-        if !visibleInCore(name).isEmpty {
-            return true
-        }
-
-        return compilation.typeBinder.lookup(name, containingSymbol, scope, TextSpan(start: 0, length: 0), report: false) is TypeParameterSymbol
+        return !visibleInCore(name).isEmpty
     }
 
     /// The module an expression names, when it is a dotted name that does:
@@ -655,7 +665,7 @@ extension Binder {
             here = member.expression.node
         }
 
-        guard let first = IdentifierNameSyntax.cast(here), !namesAValue(first.identifier.name) else {
+        guard let first = IdentifierNameSyntax.cast(here), !namesAValue(first.identifier.name, first.node.span) else {
             return none
         }
 

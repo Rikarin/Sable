@@ -26,6 +26,11 @@ import Sable.Time
 /// stops waiting for it, and it goes on for the others and for who asks
 /// next, for as long as the client's timeout lets it.
 ///
+/// Who can change the set on its way can sign any token, so its URI must
+/// be an https URL: of any other nothing is fetched, and `keys` throws
+/// `Unsupported`, unless `requiresHttps` is false — for a test's issuer on
+/// loopback.
+///
 /// Its time is its clock's: a `TestClock(at: UtcDateTime…)` in a test.
 /// .NET's `ConfigurationManager` with its `JsonWebKeySet`.
 ///
@@ -62,21 +67,27 @@ public final class JsonWebKeySetCache {
     /// How long after a fetch that failed the next may be.
     public let retryInterval: Duration
 
+    /// Whether the URI must be an https URL.
+    public let requiresHttps: Bool
+
+    /// Why the URI is not fetched from, if it is not one to.
+    let refusal: JoseError?
+
     let clock: JwksClock
     let state: Mutex<JwksState>
 
     /// The set at the URI, fetched by the client, by the system's time.
     public convenience init(
         uri: String, client: HttpClient = HttpClient(), defaultMaxAge: Duration = .hours(1), maximumMaxAge: Duration = .days(1),
-        refetchInterval: Duration = .minutes(5), retryInterval: Duration = .seconds(10)
+        refetchInterval: Duration = .minutes(5), retryInterval: Duration = .seconds(10), requiresHttps: Bool = true
     ) {
-        self.init(uri: uri, client: client, clock: SystemClock(), defaultMaxAge: defaultMaxAge, maximumMaxAge: maximumMaxAge, refetchInterval: refetchInterval, retryInterval: retryInterval)
+        self.init(uri: uri, client: client, clock: SystemClock(), defaultMaxAge: defaultMaxAge, maximumMaxAge: maximumMaxAge, refetchInterval: refetchInterval, retryInterval: retryInterval, requiresHttps: requiresHttps)
     }
 
     /// The set at the URI, fetched by the client, by the clock's time.
     public init<C: Clock>(
         uri: String, client: HttpClient = HttpClient(), clock: C, defaultMaxAge: Duration = .hours(1), maximumMaxAge: Duration = .days(1),
-        refetchInterval: Duration = .minutes(5), retryInterval: Duration = .seconds(10)
+        refetchInterval: Duration = .minutes(5), retryInterval: Duration = .seconds(10), requiresHttps: Bool = true
     ) where C.Instant == UtcDateTime {
         self.uri = uri
         self.client = client
@@ -84,19 +95,32 @@ public final class JsonWebKeySetCache {
         self.maximumMaxAge = maximumMaxAge
         self.refetchInterval = refetchInterval
         self.retryInterval = retryInterval
+        self.requiresHttps = requiresHttps
+        var refusal: JoseError? = none
+        if requiresHttps {
+            do {
+                try OpenIdConfiguration.checkScheme(uri, "the JWK Set's URI", true)
+            } catch {
+                refusal = error
+            }
+        }
+
+        self.refusal = refusal
         self.clock = JwksClock { clock.now() }
         state = Mutex(JwksState())
     }
 
-    /// The set of the issuer's 'jwks_uri', its time the clock's.
+    /// The set of the issuer's 'jwks_uri', its time the clock's. A
+    /// configuration that was parsed, not fetched, may name an http one,
+    /// which is refused as any other is.
     ///
     /// ```sable
     /// let configuration = try! OpenIdConfiguration.parse("{\"issuer\":\"https://id.example.com\",\"jwks_uri\":\"https://id.example.com/keys\"}")
     /// let cache = JsonWebKeySetCache(configuration, clock: TestClock(at: UtcDateTime.unixEpoch))
     /// assert(cache.uri == "https://id.example.com/keys" && cache.current == none)
     /// ```
-    public convenience init<C: Clock>(_ configuration: OpenIdConfiguration, client: HttpClient = HttpClient(), clock: C) where C.Instant == UtcDateTime {
-        self.init(uri: configuration.jwksUri, client: client, clock: clock)
+    public convenience init<C: Clock>(_ configuration: OpenIdConfiguration, client: HttpClient = HttpClient(), clock: C, requiresHttps: Bool = true) where C.Instant == UtcDateTime {
+        self.init(uri: configuration.jwksUri, client: client, clock: clock, requiresHttps: requiresHttps)
     }
 
     /// The last set that came, if one has.
@@ -109,7 +133,9 @@ public final class JsonWebKeySetCache {
     /// stale, if none has come, or if the key id is given and the set has
     /// no key of it — each as the intervals allow. Throws
     /// `Unavailable` only when no set has ever come: the fetch failed, or
-    /// the task was cancelled while it waited, which ends its wait alone.
+    /// the task was cancelled while it waited, which ends its wait alone;
+    /// and, with nothing fetched, `Unsupported` if the URI is not an https
+    /// one and must be, `Malformed` if it is none.
     ///
     /// ```sable
     /// let fake = FakeHttpHandler()
@@ -122,6 +148,10 @@ public final class JsonWebKeySetCache {
     /// }
     /// ```
     public fn keys(forKeyId id: String? = none) async throws(JoseError) -> JsonWebKeySet {
+        if let refusal {
+            throw refusal
+        }
+
         let now = clock.now()
         let reply = Oneshot<Outcome<JsonWebKeySet, JoseError>>()
         let (known, starts) = state.withLock { (state: inout JwksState) -> (Outcome<JsonWebKeySet, JoseError>?, Bool) in

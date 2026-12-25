@@ -332,7 +332,7 @@ accessors.
   from an object's metadata; `sable_conforms(object, protocol)` answers
   `x is P`. A protocol is matched by its descriptor's address or, across
   images (a Sable shared library and the program), by its name. Compiled
-  code asks it for `animal is Named` (and `is A & B`, each part) on any
+  code asks it for `animal is Named` (and `is (A & B)`, each part) on any
   object: the builtin `class_conforms:M.Named`, a call of `sable_conforms`
   with the descriptor.
 - **`--deny-reflection`** (`sable build`/`run`/`check`, for a file or a package; or
@@ -1798,7 +1798,12 @@ Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     and one answered 425 Too Early again after).
                     Datagrams go and come in batches where the system
                     can (Linux's GSO and GRO), and a connection can be
-                    traced in qlog. QuicEngine is the same with no I/O,
+                    traced in qlog. A listener holds 1,024 handshakes
+                    under way (QuicListenerOptions.maxHandshakes), each
+                    for 15 s at most (handshakeTimeout), asks a client
+                    for a Retry past 128 (maxUnvalidatedHandshakes), and
+                    refuses one it has no place for. QuicEngine is the
+                    same with no I/O,
                     driven by hand with a clock of its own
 Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     the primitives, UUID, optionals, arrays, Set, String-keyed
@@ -2237,7 +2242,8 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     placeholders are their parameters, `@sensitive` ones
                     redacted),
                     Backtrace, Panic, Task.catchingPanic, Debugger; tracing: Tracer (withSpan,
-                    startSpan), Span, SpanContext (W3C traceparent),
+                    startSpan, its parent a SpanParent), Span,
+                    SpanContext (W3C traceparent),
                     TextMapPropagator (TraceContextPropagator, B3Propagator,
                     JaegerPropagator, CompositePropagator), Baggage (W3C,
                     a task-local), Tracing (listeners, the current span as
@@ -2837,7 +2843,9 @@ bound.
   allocating or locking, playing silence when it runs dry: runtime/audio.c,
   on WASAPI (Windows, ole32 loaded as the program runs, rate and channels
   converted by the system), Audio Queue Services (macOS and iOS,
-  AudioToolbox loaded) and ALSA (Linux, libasound.so.2 loaded). WASI,
+  AudioToolbox loaded) and ALSA (Linux, libasound.so.2 loaded). `drain`
+  waits until the last frame has been played, not only handed to the
+  device, so that `close` after it cuts nothing off. WASI,
   Android and the interpreter have none: `AudioError.Unsupported`. A device
   test skips where the runner has no device.
 - **Input.** `AudioInput` opens the default input the same three ways, the
@@ -4218,7 +4226,9 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   request is a server span, the child of the context it carries, named for
   its route once a router has set `request.route` ("GET /orders/{id}"), and
   `http.server.request.duration` and `.active_requests`, by OpenTelemetry's
-  HTTP conventions; a TCP connection is a "socket connect" span, a name
+  HTTP conventions, the URL's query in neither span (`*` stands for it)
+  unless `OpenTelemetryOptions.recordsUrlQuery` says so, as it may have
+  tokens in it; a TCP connection is a "socket connect" span, a name
   looked up a "DNS lookup" span and `dns.lookup.duration`, and connections
   made and accepted are counted; the runtime's memory and tasks are the
   meter "Sable.Runtime" (`RuntimeMetrics`). Each meter is made the first
@@ -5013,6 +5023,9 @@ let id = try await scope.resolve(Mediator.self).send(PlaceOrder { item: "tea" })
   stopping the rest (MediatR's `ForeachAwaitPublisher`), or `.Concurrent`,
   each in a child task and the first error of their order thrown once all
   have finished (`TaskWhenAllPublisher`). A handler is Sendable for that.
+  `publish` of an `any Notification` tells the handlers of the type of what
+  it holds, so a list of events is published one by one, and then those of
+  `any Notification` itself.
 - **Streams.** A `StreamRequest`'s handler gives an
   `AsyncThrowingStream<Element, any Error>`; `stream` gives it, through
   the `StreamPipelineBehavior`s registered, as a request goes through its
@@ -5896,7 +5909,8 @@ the usage and a pointer to `--help` to the standard error with 2.
   case, and `init(parsed:)`, which reads them back, so `Serve.parse(args)`
   is a `Serve`. A field's type says what it is: a `Bool` a flag, an
   optional one that may be missing, an array one that repeats, one with a
-  value where it is declared keeps it, any other is required; `@option`,
+  value where it is declared keeps it (a `Bool` with one is turned off by
+  `--no-name`, `flag`'s `isInvertible:`), any other is required; `@option`,
   `@flag` (on an `Int`, counted) and `@argument` take `ArgumentParser`'s
   own arguments and `name:`. `subcommands: [Check.self]` adds each one's
   parser; what was parsed is read into the subcommand's type with its own
@@ -6012,8 +6026,13 @@ table is indexed by a secret anywhere.
   (`SecretMemory`), zeroed by its owner's deinit, where no copy of it is
   made unasked; a hasher is a value that copies it before changing one that
   is shared (the builtin `ref_is_unique`). `finalize()` works on a copy and
-  leaves the hasher as it was. Registers and stack slots are not wiped, and
-  a secret given out as an array, or come from a String, is the caller's.
+  leaves the hasher as it was. Where the library puts a secret in an array of
+  its own — a key's DER, its PEM's Base64, a JWK's numbers, a seed to be
+  hashed — the array has its whole room from the start, as one that grows
+  frees what it outgrew with the secret in it, and is zeroed after, by an
+  error's way out too (`secretArray`, `zeroing`; `AsnWriter`'s `capacity`).
+  Registers and stack slots are not wiped, and a secret given out as an
+  array or a String, or come from a String, is the caller's.
 - **Constant time.** No algorithm branches on, or indexes by, a secret,
   but Argon2id in its second part and scrypt, whose memory accesses depend
   on the password by design. `constantTimeEquals`, `Digest`'s and
@@ -6076,7 +6095,14 @@ table is indexed by a secret anywhere.
   division, and those of `multiplyBase`, `power`, `invert` and the ladder are
   on loop counters, limb counts, allocations and reference counts. It is to be
   looked at again when the barrier or the fields change: `objdump -d` on a
-  program that signs shows it.
+  program that signs shows it. ML-KEM and ML-DSA were read too, for x86-64
+  (and ML-KEM's encryption for arm64), at `-O2`, `-O3` and `-Os`: what they
+  do to coefficients, to the message's bits and to the hints of a signature
+  not yet given out has no conditional move, no bit test and no branch. The
+  masks there are `Native.maskIfNegative`'s, which hides the number as well as
+  its mask: of `x >> 31` alone, or `0 - bit`, LLVM made a choice. What does
+  branch is sampling by rejection, as FIPS 203 and 204 have it, on what is
+  thrown away, and writing the hints of a signature that is given out.
 - **ECDSA's nonces** are RFC 6979's with 32 random bytes added (§3.6): neither
   a bad random source nor a glitch in the hashing gives the key away.
   `deterministic: true` is the RFC's.
@@ -6293,8 +6319,9 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
 - **PKCS #12** (`Pkcs12`) reads what OpenSSL, .NET, Java and Windows write —
   PBES2, PKCS #12's own schemes of SHA-1 with Triple DES, RC2 or RC4, a MAC
   of HMAC or PBMAC1, or none — with a limit on the iterations a file may ask
-  for, so that an untrusted file cannot make reading it last for ever, and
-  refuses a file of more keys than one. It writes PBES2 with AES and
+  for, its MAC's and all its encrypted parts' together (three million), so
+  that an untrusted file cannot make reading it last for ever, and refuses a
+  file of more keys than one before it deciphers the second. It writes PBES2 with AES and
   HMAC-SHA-256 alone, as OpenSSL 3 does. A PEM bundle (a key, encrypted or
   not, and certificates, as `openssl pkcs12` gives them) is read and
   written by the same type.
@@ -6302,8 +6329,9 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   signed attributes, attached or detached, and verifies by issuer and
   serial or by key identifier; it encrypts AES-CBC content to RSA (OAEP or
   PKCS #1 v1.5) and to the short curves (ECDH, X9.63, AES key wrap), and
-  decrypts what `openssl cms` writes, a wrong PKCS #1 padding giving a
-  random key (RFC 3218).
+  decrypts what `openssl cms` writes, a wrong RSA padding giving a
+  random key (RFC 3218) wherever a certificate says which recipients are the
+  key's, however many a message names, or there is one RSA recipient.
 - **Timestamps** (RFC 3161): `TimestampRequest` is what is sent to an
   authority, `TimestampToken` what it answers. `verify` asks that the token
   be of the request's digest, nonce and policy (or of the message), that
@@ -6311,7 +6339,9 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   critical, as OpenSSL asks too, and that the ESS signing certificate
   attribute, of RFC 2634 or RFC 5816, name it; trusting the certificate is
   the caller's, by `CertificateVerifier` at the token's time. `issue` makes
-  tokens as an authority, with an ESS attribute of SHA-256. Nothing is sent
+  tokens as an authority, with an ESS attribute of SHA-256, and none for a
+  request with an extension the caller does not say it understood; `verify`
+  refuses a token with a critical extension. Nothing is sent
   over HTTP here: that is Sable.Net's, which this module does not import.
 - **Interop** is tested both ways: tools/conformance/pkcs12/make.py has
   OpenSSL make the files of tests/lib, which the library reads, and the
@@ -6372,7 +6402,9 @@ purposes over the same `KeyRing`.
   `TestClock` in tests.
 - **Storage** is a `KeyRepository` of named documents (JSON):
   `DirectoryKeyRepository` writes each to a file of its own under another
-  name and renames it, on disk or in an `InMemoryFileSystem`. Other stores —
+  name and renames it, on disk or in an `InMemoryFileSystem`; on Unix the
+  files are the program's user's alone (0600), and so is a directory it makes
+  (0700). Other stores —
   a database, a vault — are the program's to write; the library has none.
 - **At rest** a key is stored as it is unless the options give a
   `KeyEncryptor`: `SecretKeyEncryptor` (AES-GCM under a key kept elsewhere)
@@ -6836,6 +6868,12 @@ union Id {
 }
 ```
 
+A property's key is its own name, also where its value is kept in storage of
+the compiler's (`field`, `willSet`, `didSet`). A `lazy` property is left out:
+its value is made when it is first asked for, which a value being written
+cannot do, so it is neither written nor read, and one read back makes it anew;
+`@serialize` on one says nothing but `skip` (S3071).
+
 A missing optional reads as none; unknown keys are ignored, unless decoding is
 asked to refuse them: `rejectUnknownMembers` — JSON's `ParseOptions`, YAML's
 `YamlOptions`, and an argument of `Toml.decode`, `Cbor.decode` and
@@ -6845,7 +6883,10 @@ no such option. What is
 flattened is anything written as a struct or a map — a derived struct, an
 internally or adjacently tagged union, a dictionary, a type parameter's value,
 which is asked as it is encoded — and a field of another type, or one that
-would write a key twice, is an error where it is declared (S3071).
+would write a key twice, is an error where it is declared (S3071). A key that
+only the value tells — a dictionary's, or a type parameter's field — that the
+struct around it has too is `InvalidValue` as it is encoded, in every format:
+a map of keys from outside cannot replace the struct's own fields.
 
 A conformance, derived or not, is generic over the format:
 `encode<E: Encoder>(to encoder: E)` and `static decode<D: Decoder>(from

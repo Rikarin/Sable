@@ -1883,3 +1883,63 @@ fn theSmallestTableSizeOfOneSettingsFrameIsSaid() async throws {
     connections.closeConnections()
     expect(await server.value == [0x20, 0x3F, 0xE1, 0x1F])
 }
+
+// A message whose DATA is not as long as its content-length is malformed
+// (RFC 9113 §8.1.1): its stream is reset, with nothing past the length sent.
+@test(arguments: [0, 1, 2], timeout: .seconds(60))
+fn aBodyNotOfItsLengthResetsItsStreamOverHttp2(_ which: Int) async throws {
+    let listener = listen()
+    let server = Task.spawn { () -> (Http2ErrorCode?, String) in
+        guard let tcp = try? await listener.accept() else {
+            return (none, "")
+        }
+
+        defer {
+            tcp.close()
+        }
+
+        let reader = Http2FrameReader(tcp)
+        _ = try? await reader.readPreface()
+        try? await tcp.write(Http2Settings().frame().encoded())
+        var data: U8[] = []
+        while let frame = try? await reader.next() {
+            if frame.type == .rstStream {
+                return (frame.errorCode, .fromUtf8Lossy(data))
+            }
+
+            if frame.type == .data {
+                data.append(contentsOf: frame.payload)
+                if frame.has(Http2Frame.endStream) {
+                    try? await tcp.write(answer(1))
+                }
+            }
+        }
+
+        return (none, .fromUtf8Lossy(data))
+    }
+
+    let connections = directHandler()
+    let (body, why) = bodiesOfWrongLength()[which]
+    await expectThrows(saying: why) { _ = try await HttpClient(connections).send(priorKnowledge(.post, base(listener) + "/", body: body)) }
+    let (code, data) = await server.value
+    expect(code == .cancel && data == ["", "abc", "ab"][which])
+    connections.closeConnections()
+    listener.close()
+}
+
+// Nor is a content-length sent that is not the body's: HTTP/3 has the same
+// fields.
+@test(arguments: [(false, none), (true, "3")])
+fn aContentLengthIsTheBodysOverHttp2(_ hasBody: Bool, _ want: String?) async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn { await serve(listener, log: log, http2: true) { _ in Reply(.ok, text: "ok") } }
+    let connections = directHandler()
+    var request = priorKnowledge(hasBody ? .post : .get, base(listener) + "/", body: hasBody ? HttpBody(text: "abc") : none)
+    request.headers.add("Content-Length", "5")
+    expect(try await HttpClient(connections).send(request).body.text() == "ok")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    expect(log.requests[0].head.headers["content-length"] == want)
+}

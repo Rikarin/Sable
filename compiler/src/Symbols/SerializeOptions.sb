@@ -149,6 +149,17 @@ final class SerializeOptions {
         return SerializeMember(rename ?? SerializeOptions.apply(renameAll, name), skip, defaulted, flatten)
     }
 
+    /// What is asked of a struct's field: a property kept in a field of the
+    /// compiler's own ('field', 'didSet') has its own name for a key, and a
+    /// 'lazy' one is left out, as one said to 'skip': its value is not there
+    /// until it is asked for, which changes the struct.
+    fn ofField(_ field: FieldSymbol) -> SerializeMember {
+        let written = memberOf(field, field.displayName)
+        return SerializeOptions.isLazy(field) ? SerializeMember(written.key, true, false, false) : written
+    }
+
+    static fn isLazy(_ field: FieldSymbol) -> Bool => field.backedProperty?.isLazy ?? false
+
     /// The keys a struct's fields are written under, leaving out 'but': a
     /// flattened field's own members' where its type is a struct that
     /// derives them, which is when they are known.
@@ -156,7 +167,7 @@ final class SerializeOptions {
         var found: String[] = []
         let options = SerializeOptions.of(type.originalDefinition)
         for field in DerivedConformance.storedFields(type.originalDefinition) {
-            let member = options.memberOf(field, field.name)
+            let member = options.ofField(field)
             if member.skip {
                 continue
             }
@@ -318,6 +329,15 @@ final class SerializeOptions {
         }
 
         for member in members {
+            if let field = member as? FieldSymbol, SerializeOptions.isLazy(field) {
+                for argument in SerializeOptions.allArguments(field) where !(SerializeOptions.label(argument).isEmpty && SerializeOptions.value(argument) == "skip") {
+                    report(argument.node.span, "'\(field.displayName)' is lazy, so it is neither written nor read, and '\(argument.node.text)' says nothing of it")
+                    ok = false
+                }
+
+                continue
+            }
+
             for argument in SerializeOptions.allArguments(member) {
                 let label = SerializeOptions.label(argument)
                 let value = argument.expression.node.text.trimmed()
@@ -345,14 +365,14 @@ final class SerializeOptions {
             }
 
             if let flattened = member as? FieldSymbol {
-                let asks = options.memberOf(flattened, flattened.name)
+                let asks = options.ofField(flattened)
                 if asks.flatten {
                     let at = SerializeOptions.serializeAttributes(flattened)[0].node.span
                     if asks.skip || asks.defaulted || SerializeOptions.allArguments(flattened).contains(where: { SerializeOptions.label($0) == "rename" }) {
-                        report(at, "'\(flattened.name)' is flattened, so it has no key of its own: 'flatten' does not go with 'rename:', 'skip' or 'defaulted'")
+                        report(at, "'\(flattened.displayName)' is flattened, so it has no key of its own: 'flatten' does not go with 'rename:', 'skip' or 'defaulted'")
                         ok = false
                     } else if let why = SerializeOptions.unflattenable(flattened.type) {
-                        report(at, "'\(flattened.name)' cannot be flattened: only what is written as a struct or a map has members to write into '\(type.name)', and it is \(why)")
+                        report(at, "'\(flattened.displayName)' cannot be flattened: only what is written as a struct or a map has members to write into '\(type.name)', and it is \(why)")
                         ok = false
                     }
                 }
@@ -361,12 +381,12 @@ final class SerializeOptions {
             // A field skipped or defaulted is given its initial value, so it
             // needs one — an optional's is none.
             if let field = member as? FieldSymbol, !field.hasInitializer, !(field.type is OptionalTypeSymbol) {
-                let asked = options.memberOf(field, field.name)
+                let asked = options.ofField(field)
                 if asked.skip || asked.defaulted {
                     let at = field.declaringSyntax.isEmpty ? SerializeOptions.serializeAttributes(field)[0].node.span : field.declaringSyntax[0].span
                     report(
                         at,
-                        "'\(field.name)' is \(asked.skip ? "skipped" : "defaulted"), so it is given its initial value, and it has none: write one, as in 'var \(field.name): … = …'"
+                        "'\(field.displayName)' is \(asked.skip ? "skipped" : "defaulted"), so it is given its initial value, and it has none: write one, as in 'var \(field.displayName): … = …'"
                     )
                     ok = false
                 }
@@ -377,7 +397,7 @@ final class SerializeOptions {
         if ok && type.typeKind == .Struct {
             var flattens: FieldSymbol? = none
             for field in DerivedConformance.storedFields(type) {
-                if options.memberOf(field, field.name).flatten {
+                if options.ofField(field).flatten {
                     flattens = field
                     break
                 }

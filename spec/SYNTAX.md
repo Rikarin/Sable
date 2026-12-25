@@ -665,6 +665,12 @@ fn outer() {
 }
 ```
 
+A type or an alias declared in a body is seen in the block that declares it,
+above its line too, and in the blocks inside that one. Two blocks may each
+declare one of a name, and an inner block's hides an outer one's, a type
+parameter and a type of the module. A type parameter hides what the module, its
+imports and Sable.Core declare, in an expression (`T.make()`) as in a type.
+
 A type declared in a body may use the type parameters of the functions around
 it and of the type or the extension they are members of, as a type nested in a
 generic one does: `struct Pair { var a: T, var b: T }` in a `fn f<T>` is a
@@ -2254,6 +2260,12 @@ switch exitCode {                  // an Int?
  17  a = b   a += b   (and all compound assignments)   — right associative
 ```
 
+A cast and an `is` take a type and stop at an operator: `y as Int & mask` is
+`(y as Int) & mask`, and so with `|`, and with `<` and a conditional's `?` that
+have a space before them. A union is in parentheses there, `u as? (Dog | Int)`,
+and so is a composition, `x is (A & B)`, unless it follows its `any`,
+`x as any A & B`; a reference's `&` touches its type, `x as Int&`.
+
 `try` covers the whole expression after it, short of an assignment: one `try`
 is enough for `try f() + g()`, for `try f() == 0 ? a : b` and for
 `try f() ?? d`, and a `catch` after it takes an error from any call it covers.
@@ -3115,6 +3127,11 @@ leave as `throw` does: `case .Some(let r) => return r` is `=> { return r }`.
   `any Error` reaches them (`error.description()`, `error.source`) and is an
   `any Debug`. Any type may still be thrown; one that is not an Error is
   described by what it is.
+- An `any Error` is Sendable, so what becomes one has to be: a `throw` of a
+  type that is not, or a `try` of what `throws(Counter)`, is S3207 in a
+  function that `throws`, in a closure or a `do` that throws an `any Error`
+  as well, and a function that `throws(Counter)` is no value of a type that
+  `throws`. A `throws(Counter)` keeps the type, so it may throw any.
 - `rethrows` means "throws iff a closure parameter throws". `rethrows(E)`
   throws E as well: a Sequence algorithm is `rethrows(Failure)`, throwing what
   its closures throw and what going through the sequence throws, so over an
@@ -3318,7 +3335,9 @@ awaited as the scope ends.
   actor's own code. A task's closure is not, whatever it is written in: it
   runs beside the actor, and reaches it with `await`. The code of a
   `@MainActor` declaration is the main actor's alike, an implicit `init`
-  among it: made elsewhere, such an object is `await Window()`.
+  among it: made elsewhere, such an object is `await Window()`. So is an
+  operator's: `await (p + q)` and `await (total += p)`, as `await` takes what
+  is right after it, where the main actor's own code writes `p + q`.
 - A function's type does not say whose it is, so an actor's isolated method,
   or a `@MainActor` function, method or `init`, is a value only in that
   actor's own code (S3237); elsewhere write the closure that waits,
@@ -3350,6 +3369,14 @@ awaited as the scope ends.
   which must be Sendable; a local function brings what it uses, and what the
   local functions it calls do, by the rules of a closure's captures. In an
   `unsafe` block the programmer vouches for what is shared.
+- `@Sendable` is part of the function type, as `@escaping` is: `let g = start`
+  has the type `(@escaping @Sendable () -> Void) -> Task<Void>`, a call of `g`
+  checks its closure as a call of `start` does, and neither is a value of the
+  type without it. A function that does not ask for it fits where one that
+  does is wanted.
+- A `@Sendable` property is lent by `&` only to an `inout @Sendable`
+  parameter (S3236): any other may store a closure in it that nobody has
+  looked into.
 - What a task gives back crosses too: the result of `Task.spawn`,
   `Task.detached`, `Task.blocking`, `Task.limited` and a group's children is
   `T: Sendable`, and so is that of an `async let`, and what it throws
@@ -3403,7 +3430,9 @@ awaited as the scope ends.
   isolated methods no more (S3206), as in Swift: do that before, or in a
   method that the maker calls with `await`.
 - `@MainActor` pins a declaration to the main executor: the main thread,
-  which runs the program's entry. A class that derives from a `@MainActor`
+  which runs the program's entry. It is written on a type, an extension, a
+  function, a property, a subscript or an operator; a `get` or a `set` runs
+  where its property says, and has none of its own (S3093). A class that derives from a `@MainActor`
   one is it too; what overrides, or meets a synchronous requirement of, what
   is not isolated must be `nonisolated` (S3237), as a caller through the base
   class or the protocol may be on any thread. A `deinit` runs on the thread
@@ -3481,8 +3510,10 @@ is allocated through it, is held to the region as a reference into it is
 Every property of an `@immutable` class is a `let` of a Sendable type, looked
 into through structs, unions, tuples, optionals and collections; one that
 holds a closure is `@Sendable` (`let call: @Sendable () -> Int`), and what is
-stored in it is checked as an argument would be. An `Atomic`, a `Mutex` or an
-actor in it may change, one task at a time. A generic one is Sendable where
+stored in it is checked as an argument would be. That goes for what it inherits
+too: a class above it need not be `@immutable` itself, but has only such
+properties. An `Atomic`, a `Mutex` or an actor in it may change, one task at a
+time. A generic one is Sendable where
 its type arguments make what it holds so.
 
 See [../docs/02-memory-model.md](../docs/02-memory-model.md) for the semantics.
@@ -3655,7 +3686,7 @@ written into the program as a constant is. A parameter may be an
 | `@flags` | enum | Bitset semantics |
 | `@escaping` | type of a param of function type, or of a function type's parameter | Closure may outlive the call (§17): part of the function type. Written on the type, `f: @escaping () -> Int`; before the parameter it is S1014 |
 | `@autoclosure` | type of a param of type `() -> T` | The argument, written as a `T`, is the body of a closure the callee calls when it wants the value (§5, S3515) |
-| `@Sendable` | type of a param of function type, of a union case's closure payload, or of a stored closure property | Closure runs as a task: its captures are Sendable (§6, §9, §19) |
+| `@Sendable` | type of a param of function type, or of a function type's parameter, of a union case's closure payload, or of a stored closure property | Closure runs as a task: its captures are Sendable (§6, §9, §19) |
 | `@polymorphic` | generic fn | Single boxed instantiation |
 | `@deprecated("use X")` | any | Warning at use site |
 | `@available(macos, linux)`, `@available(macos: "14", *)` | any | Platform and version gate: a use in a build for another platform is S3096, and one from code built for an older version, unchecked by `#available`, S3668 (§22.1) |
@@ -3670,7 +3701,7 @@ written into the program as a constant is. A parameter may be an
 | `@discardable` | fn | Result may be ignored without `_ =` |
 | `@logMessage(.Info, "Order {id} shipped")` | fn without a body | Its body logs the template through Sable.Diagnostics' `LogMessage`: the first parameter is the logger (`Logger` or `Logger.Of<T>`), and each placeholder names one of the others, or a property of one (`{order.email}`); a placeholder that names none, a parameter in none, more than four, or a template that is not one is S3670 |
 | `@sensitive` | property, param of a `@logMessage` fn | Its value is redacted where a `@logMessage` function logs it, in the text and in the field, as the logger's `Redactor` makes it |
-| `@MainActor` | any | Main-executor isolation |
+| `@MainActor` | a type, an extension, a function, a property, a subscript, an operator | Main-executor isolation |
 | `@frozen` | union | Never gains a case: another module may match it without `default` |
 
 `@packed` lays a struct's fields one after another with no padding, and

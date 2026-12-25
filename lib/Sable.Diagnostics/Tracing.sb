@@ -27,11 +27,14 @@ public struct Tracing {
     // The listeners as a span reads them, with no lock: the address of a
     // cell of raw memory holding the array, loaded with the thread pinned
     // (Runtime.epochPin). Each change (under the listeners' lock) publishes
-    // a cell of its own and retires the one before, which is let go of, and
-    // the listeners it holds with it, once no thread pinned as it was
-    // replaced is pinned still (ListenerCells).
+    // a cell of its own, and once the lock is released retires the one
+    // before, which is let go of, and the listeners it holds with it, once
+    // no thread pinned as it was replaced is pinned still (ListenerCells).
     static let published: Int = flagCell()
     static let cells: ListenerCells = ListenerCells()
+
+    // How many cells retired are not let go of yet.
+    static let waiting: Int = flagCell()
 
     // The listeners a span asks.
     static fn snapshot() -> (any SpanListener)[] {
@@ -45,18 +48,24 @@ public struct Tracing {
         unsafe {
             let listeners = RawPtr<(any SpanListener)[]>(address: at).load()
             Runtime.epochUnpin()
+            // This thread, pinned, may be what a cell retired waited for.
+            if unlikely(.atomicLoad(Tracing.waiting, 0) != 0) {
+                Tracing.cells.settle()
+            }
+
             return listeners
         }
     }
 
-    // The listeners published, under their lock; the cell they replace
-    // retired.
-    static fn publish(_ listeners: (any SpanListener)[]) {
+    // The listeners published, under their lock: the cell they replace,
+    // which is retired once the lock is released, since a listener's
+    // 'deinit' may add a listener or cancel one.
+    static fn publish(_ listeners: (any SpanListener)[]) -> Int {
         Runtime.share(listeners)
         unsafe {
             let cell = RawPtr<(any SpanListener)[]>.allocate(count: 1)
             cell.initialize(to: listeners)
-            Tracing.cells.retire(.atomicExchange(Tracing.published, cell.address, 4))
+            return .atomicExchange(Tracing.published, cell.address, 4)
         }
     }
 
@@ -83,9 +92,12 @@ public struct Tracing {
     /// none for random ones (`RandomIdGenerator`), as they are unless set.
     /// See `IdGenerator`.
     public static fn setIdGenerator(_ generator: (any IdGenerator)?) {
-        Tracing.idGenerator.withLock { held in
+        // The one before is let go of once the lock is released.
+        _ = Tracing.idGenerator.withLock { held in
+            let before = held
             held = generator
             Tracing.customIds.store(generator != none)
+            return before
         }
     }
 
@@ -117,13 +129,15 @@ public struct Tracing {
     @discardable
     public static fn addListener(_ listener: any SpanListener) -> ListenerRegistration {
         let id = Tracing.nextId.add(1)
-        Tracing.listeners.withLock { listeners in
+        let replaced = Tracing.listeners.withLock { listeners in
             listeners.append(listener)
-            Tracing.publish(listeners)
+            let replaced = Tracing.publish(listeners)
             Tracing.ids.withLock { $0.append(id) }
             _ = Int.atomicAdd(Tracing.listening, 1, 4)
+            return replaced
         }
 
+        Tracing.cells.retire(replaced)
         return ListenerRegistration { Tracing.remove(id) }
     }
 
@@ -132,7 +146,7 @@ public struct Tracing {
 
     static fn remove(_ id: Int) {
         // Both under the one lock of the listeners, as they are added.
-        Tracing.listeners.withLock { listeners in
+        let replaced = Tracing.listeners.withLock { listeners in
             let index: Int? = Tracing.ids.withLock { ids in
                 guard let at = ids.firstIndex(of: id) else {
                     return none
@@ -149,19 +163,23 @@ public struct Tracing {
                 return at
             }
 
-            if let at = index {
-                var left: (any SpanListener)[] = []
-                for (i, listener) in listeners.enumerated() {
-                    if i != at {
-                        left.append(listener)
-                    }
-                }
-
-                listeners = left
-                Tracing.publish(left)
-                _ = Int.atomicSub(Tracing.listening, 1, 4)
+            guard let at = index else {
+                return 0
             }
+
+            var left: (any SpanListener)[] = []
+            for (i, listener) in listeners.enumerated() {
+                if i != at {
+                    left.append(listener)
+                }
+            }
+
+            listeners = left
+            _ = Int.atomicSub(Tracing.listening, 1, 4)
+            return Tracing.publish(left)
         }
+
+        Tracing.cells.retire(replaced)
     }
 
     /// The span current where this is asked: `Span.invalid` where there is
@@ -250,16 +268,44 @@ final class ListenerCells {
         }
     }
 
-    // The cell replaced, kept until no thread can be reading it; and those
-    // retired long enough before, let go of.
+    // The cell replaced, let go of once no thread can be reading it. A
+    // thread is pinned for a few instructions, so that is nearly always
+    // here. It is not waited for without end, as a thread may be stopped
+    // amid them, or the caller be pinned itself: a thread that was starting
+    // a span lets go of it then (Tracing.snapshot). The listeners' lock is
+    // not held.
     fn retire(_ cell: Int) {
         if cell == 0 {
             return
         }
 
         let epoch = Runtime.epochAdvance()
-        let old: Int[] = retired.withLock { retired in
-            retired.append((cell: cell, epoch: epoch))
+        _ = Int.atomicAdd(Tracing.waiting, 1, 4)
+        retired.withLock { $0.append((cell: cell, epoch: epoch)) }
+        for turn in 0..<1000 {
+            if collect() >= epoch + 2 {
+                return
+            }
+
+            // The epoch moves on one step a turn where no thread is pinned.
+            if turn > 1 {
+                Runtime.threadYield()
+            }
+        }
+    }
+
+    // What waits let go of, if no thread is pinned: an epoch a turn.
+    fn settle() {
+        for _ in 0..<3 {
+            _ = collect()
+        }
+    }
+
+    // The epoch moved on if it can be, and the cells retired long enough
+    // before it let go of: the epoch.
+    fn collect() -> Int {
+        let epoch = Runtime.epochAdvance()
+        let old = retired.withLock { retired in
             var kept: (cell: Int, epoch: Int)[] = []
             var old: Int[] = []
             for entry in retired {
@@ -274,9 +320,15 @@ final class ListenerCells {
             return old
         }
 
+        if !old.isEmpty {
+            _ = Int.atomicSub(Tracing.waiting, old.count, 4)
+        }
+
         for at in old {
             ListenerCells.free(at)
         }
+
+        return epoch
     }
 
     // A cell no thread reads, let go of with its listeners.

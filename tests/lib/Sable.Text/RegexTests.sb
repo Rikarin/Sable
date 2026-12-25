@@ -988,3 +988,134 @@ fn aCacheClearedAsTheStartStateIsReadIsSurvived() throws {
         expect(!regex.isMatch("z w v 1 " + last))
     }
 }
+
+@test
+fn aPatternWhoseGroupsWouldTakeTooMuchMemoryIsRefused() throws {
+    // Two places for each group at each place of the pattern: 3 GB for 16 KB.
+    let error = expectThrows(RegexError.self) { _ = try Regex("(a*)*".repeated(3200)) }
+    expect(error?.kind == .TooLarge && error?.offset == 0)
+    expectThrows(RegexError.self) { _ = try Regex("(a{9}){9}".repeated(900)) }
+    // The backtracker keeps one place for each group, and without groups
+    // there is nothing to keep.
+    expect(try Regex("(a*)*".repeated(3200), options: .Backtracking).wholeMatch("aaa") != none)
+    expect(try Regex("(?:a*)*".repeated(3200)).wholeMatch("aaa") != none)
+}
+
+@test
+fn aPatternOfManyGroupsKeepsPlacesOnlyWhereItWaits() throws {
+    let found = require(try Regex("(a*)*".repeated(400)).wholeMatch("aaa"))
+    expect(found.count == 401 && found[0]! == "aaa")
+    // Threads that wait at one instruction, and at the match, keep apart what they have.
+    try checkSearch("(a|ab)(c|bcd)(d*)", "xabcd", "1-5 1-2 2-5 5-5")
+    try checkSearch("(?:(a)|(b)|(c))+", "abcab", "0-5 3-4 4-5 2-3")
+}
+
+@test
+fn aRepeatOfNothingIsNothing() throws {
+    // 10^15 turns, if each were compiled.
+    for pattern in ["(?:(?:(?:){100000}){100000}){100000}", "(?:(?:(?:a{0}b{0}(?:)){100000}){100000,}){100000}"] {
+        for options in [RegexOptions.None, .Backtracking] {
+            let regex = try Regex(pattern, options: options)
+            expect(regex.count(in: "ab") == 3 && regex.wholeMatch("") != none && regex.wholeMatch("a") == none)
+            let within = try Regex("a" + pattern + "b", options: options)
+            expect(within.firstMatch(in: "xab")!.text == "ab")
+        }
+
+        expect(try RegexSet(["b", pattern, "c"]).matches("ab") == [0, 1])
+    }
+
+    // What is counted is what it was: a group in a repeat of none matches
+    // nothing, one repeated once is itself, and an empty group matches.
+    try checkSearch("(a){0}b", "ab", "1-2 -")
+    try checkSearch("(a){1}(b){1,1}?", "ab", "0-2 0-1 1-2")
+    try checkSearch("a(){3}b", "ab", "0-2 1-1")
+    try checkSearch("(?:a{0}|b)c", "bc", "0-2")
+    expectThrows(RegexError.self) { _ = try Regex("(?:){2}{3}") }
+}
+
+@test(arguments: ["x", "\u{E9}", "x\u{E9}"])
+fn classesNestedDeeplyCompileIgnoringCase(letters: String) throws {
+    // Each level asked the one in it twice: 2^200 times at the limit.
+    let pattern = "(?i)" + "[".repeated(200) + letters + "]".repeated(200)
+    let text = letters + letters.uppercased() + "a\u{E8}"
+    expect(try Regex(pattern).count(in: text) == 2 * letters.count)
+    expect(try RegexSet(["q", pattern]).matches("a" + letters.uppercased()) == [1])
+    expect(try RegexSet(["q", pattern]).matches("a\u{E8}").isEmpty)
+}
+
+@test
+fn aClassInAClassIsThatClass() throws {
+    // One way to write a set or another: the same characters, whatever
+    // their case, the few whose cases do not lead back to them among them.
+    let texts = ["a", "K", "\u{212A}", "s", "\u{17F}", "\u{130}", "\u{131}", "\u{1E9E}", "\u{DF}", "\u{1C5}", "\u{3F4}", "\u{3B8}", "5"]
+    for inside in ["k", "s", "a-z", "\\p{Lu}", "\\P{Lu}", "\\P{Lt}", "\\W", "a-z&&[^k]", "\\p{Ll}--[a-j]", "\\p{Ll}~~\\p{Lu}", "\u{130}"] {
+        let once = try Regex("(?i)[\(inside)]")
+        let twice = try Regex("(?i)[[\(inside)]]")
+        let not = try Regex("(?i)[^[\(inside)]]")
+        for text in texts {
+            expect(once.isMatch(text) == twice.isMatch(text) && once.isMatch(text) != not.isMatch(text), "\(inside) of \(text)")
+        }
+    }
+}
+
+@test
+fn moreStepsPastAsciiThanAreKeptAreSurvived() throws {
+    // Each place of a line is a state of its own, and each character past
+    // ASCII there a step: 400,000 of them, where 2^18 are kept.
+    let regex = try Regex("a.{40}z")
+    var lines: U8[] = []
+    var expected: Int[] = []
+    for line in 0..<10_000 {
+        if line % 1000 == 999 {
+            expected.append(lines.count)
+        }
+
+        lines.append(0x61)
+        for i in 0..<40 {
+            Char.fromCodePoint(0x4E00 + (line * 40 + i * 7) % 20_000)!.encodeUtf8(into: &lines)
+        }
+
+        lines.append(line % 1000 == 999 ? 0x7A : 0x79)
+        lines.append(0x0A)
+    }
+
+    let text = try String.fromUtf8(lines)
+    for _ in 0..<2 {
+        expect(regex.matches(in: text).map { $0.range.lowerBound.utf8Offset } == expected)
+    }
+}
+
+/// What is let through is compiled again for a match of the whole text, with
+/// an assertion at each end, and reversed: neither may go past the limit.
+@test
+fn aPatternAsLargeAsMayBeIsMatchedInEveryWay() throws {
+    // 500,000 instructions with the two the search starts with, the two that
+    // keep the match's ends, and its end.
+    let most = "a{100000}".repeated(4)
+    for (pattern, count) in [(most + "a{99995}", 499_995), (most + "a{99994}", 499_994), (most + "a{99991}(?:(?:b?)?)?", 499_991)] {
+        let regex = try Regex(pattern)
+        let whole = "a".repeated(count)
+        expect(regex.wholeMatch("a") == none)
+        expect(regex.wholeMatch(whole) != none)
+        expect(regex.isMatch(whole) && !regex.isMatch("aab"))
+        expect(regex.firstMatch(in: whole)?.range.upperBound.utf8Offset == count)
+        expect(regex.firstMatch(in: "aab") == none)
+    }
+
+    for pattern in [most + "a{99996}", most + "a{99997}", most + "a{99992}(?:(?:b+)+)+"] {
+        let error = expectThrows(RegexError.self) { _ = try Regex(pattern) }
+        expect(error?.kind == .TooLarge)
+    }
+
+    expect(try Regex(most + "a{99995}", options: .Backtracking).wholeMatch("a") == none)
+}
+
+/// The program that finds where a match starts is the pattern reversed: it is
+/// compiled in another order, and has as much room.
+@test
+fn aPatternAsLargeAsMayBeIsSearchedBackwards() throws {
+    let regex = try Regex("(?:a|b)" + "a{100000}".repeated(4) + "a{99987}(?:(?:b+)+)+")
+    let text = "a".repeated(499_988) + "b"
+    expect(regex.firstMatch(in: "xx" + text)?.range.lowerBound.utf8Offset == 2)
+    expect(regex.wholeMatch(text) != none)
+}

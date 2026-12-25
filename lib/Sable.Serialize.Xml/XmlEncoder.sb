@@ -36,11 +36,17 @@ public final class XmlEncoder: Encoder {
     var flattened: Bool[] = []
     var flattening: Bool = false
     var pendingName: String? = none
+
+    // Whether that name is a case's, which is written whatever it holds.
+    var pendingCase: Bool = false
     var pendingKey: String? = none
 
     // The field's name, '@' and the attribute's.
     var pendingAttribute: String? = none
     var pendingText: Bool = false
+
+    // The keys written, for what is flattened to write none again.
+    var names: MemberNames = MemberNames()
 
     /// An encoder whose root element is named `root`, or after the struct
     /// it writes (`value` for anything else).
@@ -96,6 +102,7 @@ public final class XmlEncoder: Encoder {
         }
 
         pendingName = none
+        pendingCase = false
         if sequences.isEmpty {
             if rooted {
                 throw .InvalidValue(path: "$", reason: "a second root value")
@@ -159,7 +166,7 @@ public final class XmlEncoder: Encoder {
         }
     }
 
-    fn enter(_ fallback: String, sequence: Bool) throws(SerializeError) {
+    fn enter(_ fallback: String, sequence: Bool, _ count: Int?) throws(SerializeError) {
         if flattening && !sequence {
             flattening = false
             flattened.append(true)
@@ -169,12 +176,20 @@ public final class XmlEncoder: Encoder {
             flattened.append(false)
         }
 
+        if !sequence {
+            names.open(flattened: flattened[flattened.count - 1], count: count)
+        }
+
         sequences.append(sequence)
     }
 
     fn close() throws(SerializeError) {
-        sequences.removeLast()
-        if !flattened.removeLast() {
+        let isPart = flattened.removeLast()
+        if !sequences.removeLast() {
+            names.close(flattened: isPart)
+        }
+
+        if !isPart {
             do {
                 try writer.endElement()
             } catch {
@@ -183,9 +198,10 @@ public final class XmlEncoder: Encoder {
         }
     }
 
-    /// Nothing, for a field; an element of `xsi:nil="true"` elsewhere.
+    /// Nothing, for a field; an element of `xsi:nil="true"` elsewhere, a
+    /// case's payload among them, as its name says which case it is.
     public fn encodeNull() throws(SerializeError) {
-        if pendingName != none && pendingKey == none || pendingAttribute != none || pendingText {
+        if pendingName != none && pendingKey == none && !pendingCase || pendingAttribute != none || pendingText {
             pendingName = none
             pendingAttribute = none
             pendingText = false
@@ -296,7 +312,7 @@ public final class XmlEncoder: Encoder {
     }
 
     public fn beginSequence(count: Int?) throws(SerializeError) {
-        try enter("value", sequence: true)
+        try enter("value", sequence: true, count)
     }
 
     public fn endSequence() throws(SerializeError) {
@@ -304,11 +320,12 @@ public final class XmlEncoder: Encoder {
     }
 
     public fn beginMap(count: Int?) throws(SerializeError) {
-        try enter("value", sequence: false)
+        try enter("value", sequence: false, count)
     }
 
     /// The entry's key, as its `key` attribute.
     public fn encodeKey(_ key: String) throws(SerializeError) {
+        try names.add(key)
         pendingName = "entry"
         pendingKey = key
     }
@@ -318,12 +335,14 @@ public final class XmlEncoder: Encoder {
     }
 
     public fn beginStruct(_ name: String, count: Int?) throws(SerializeError) {
-        try enter(name, sequence: false)
+        try enter(name, sequence: false, count)
     }
 
     /// The field's name: an element's, an attribute's after `@`, or the
     /// element's text for `#text`.
     public fn encodeField(_ key: String) throws(SerializeError) {
+        try names.add(key)
+        pendingCase = false
         if key.hasPrefix("@") {
             pendingAttribute = key
         } else if key == "#text" {
@@ -338,6 +357,7 @@ public final class XmlEncoder: Encoder {
     }
 
     public fn flattenNext() throws(SerializeError) {
+        try names.flattenNext()
         flattening = true
     }
 
@@ -348,8 +368,10 @@ public final class XmlEncoder: Encoder {
 
     /// An element around one of the case's name, which holds the payload.
     public fn beginCase(_ name: String, of type: String) throws(SerializeError) {
-        try enter(type, sequence: false)
+        try enter(type, sequence: false, 1)
+        try names.add(name)
         pendingName = name
+        pendingCase = true
     }
 
     public fn endCase() throws(SerializeError) {

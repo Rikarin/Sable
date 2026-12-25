@@ -8,6 +8,7 @@ module Http3Tests
 import HttpSupport
 import Sable.Concurrency
 import Sable.IO
+import Sable.IO.Compression
 import Sable.Net
 import Sable.Net.Http
 import Sable.Net.Quic
@@ -2834,4 +2835,97 @@ fn acknowledgment(_ stream: Int) -> U8[] {
 
     bytes.append(U8(rest))
     return bytes
+}
+
+// As over HTTP/2 (RFC 9114 §4.1.2).
+@test(arguments: [0, 1, 2], timeout: .seconds(60))
+fn aBodyNotOfItsLengthResetsItsStreamOverHttp3(_ which: Int) async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    let told = Channel<Http3ErrorCode>()
+    let server = Task.spawn {
+        defer {
+            told.close()
+        }
+
+        guard let connection = try? await listener.accept(), let (stream, others) = await nextRequest(connection) else {
+            return
+        }
+
+        do {
+            _ = try await stream.readAll()
+        } catch {
+            if case .StreamAborted(let why)? = stream.error {
+                told.trySend(Http3ErrorCode(code: why))
+            }
+        }
+
+        told.close()
+        // The end of a body, were it taken for one, is answered.
+        try? await stream.write(Http3Frame(Http3Frame.headers, payload: statusSection("200")).encoded())
+        stream.finishWriting()
+        while (try? await connection.acceptStream()) != none { }
+        _ = others.count
+    }
+
+    let connections = http3Handler(pki)
+    let (body, why) = bodiesOfWrongLength()[which]
+    let request = http3Request(.post, "https://localhost:\(listener.localAddress.port)/", body: body)
+    await expectThrows(saying: why) { _ = try await HttpClient(connections).send(request) }
+    // Before the connection's close, which may overtake it.
+    expect(await told.receive() == .requestCancelled)
+    connections.closeConnections()
+    await server.value
+    listener.close()
+}
+
+// Such a body is not sent, over any version: it fails all the same, before
+// a connection is made (nothing listens here).
+@test(arguments: [HttpVersion.Http11, HttpVersion.Http2, HttpVersion.Http3])
+fn aBodySaidToBeEmptyThatIsNotFails(_ version: HttpVersion) async {
+    var request = HttpRequest(.post, try! Url.parse("https://127.0.0.1:9/"), body: HttpBody(stream: InPieces(["x"]), length: 0))
+    request.version = version
+    request.versionPolicy = .Exact
+    await expectThrows(saying: "the request cannot be sent: the request's body has more than the 0 bytes it was said to have") {
+        _ = try await HttpClient(directHandler()).send(request)
+    }
+}
+
+@test(arguments: [HttpVersion.Http11, HttpVersion.Http2, HttpVersion.Http3])
+fn aCompressedResponseHasItsTrailers(_ version: HttpVersion) async throws {
+    let pki = TestPki()
+    let packed = Gzip.compress("hello".utf8Bytes())
+    var reply = Reply(.ok, bytes: packed, headers: HttpHeaders([HttpField("Content-Encoding", "gzip")]))
+    reply.trailers.add("x-sum", "42")
+    if version == .Http11 {
+        var raw = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n".utf8Bytes()
+        raw.append(contentsOf: Http1.chunk(packed))
+        raw.append(contentsOf: "0\r\nX-Sum: 42\r\n\r\n".utf8Bytes())
+        reply.raw = raw
+    }
+
+    let answer = reply
+    let quic = listenHttp3(pki)
+    let tcp = listen()
+    let server = Task.spawn {
+        if version == .Http3 {
+            _ = await serveHttp3(quic) { _ in answer }
+        } else {
+            _ = await serve(tcp, http2: version == .Http2) { _ in answer }
+        }
+    }
+
+    let connections = http3Handler(pki)
+    let url = version == .Http3 ? "https://localhost:\(quic.localAddress.port)/" : "http://127.0.0.1:\(tcp.port)/"
+    var request = HttpRequest(.get, try Url.parse(url))
+    request.version = version
+    request.versionPolicy = .Exact
+    let response = try await HttpClient(connections).send(request)
+    expect(response.version == version && response.headers["Content-Encoding"] == none)
+    expect(try await response.body.text() == "hello")
+    expect(response.body.trailers["x-sum"] == "42")
+    connections.closeConnections()
+    await server.value
+    quic.close()
+    tcp.close()
 }

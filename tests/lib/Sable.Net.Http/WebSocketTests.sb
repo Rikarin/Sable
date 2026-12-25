@@ -497,7 +497,8 @@ fn theKeepAlivePingsAndClosesAWebSocketThatGoesQuiet() async throws {
     expect(await piped.written(2) == [0x89, 0])
     await clock.advance(by: .seconds(10))
     expect(await piped.written(2) == [0x89, 0])
-    // Nothing for 30 seconds since the pong: closed with 1001.
+    // Nothing for 25 seconds since the first ping after the pong, that of
+    // the 20th second: closed with 1001.
     await clock.advance(by: .seconds(10))
     let close = await piped.written(4)
     expect(close[0] == 0x88 && close[2] == 0x03 && close[3] == 0xE9)
@@ -863,9 +864,11 @@ fn theKeepAliveEndsAConnectionThatTakesNothing(_ sending: Bool) async throws {
 
     await Task.settle()
     let keeping = Task.spawn { await socket.keepAlive(every: .seconds(10), timeout: .seconds(25), clock: clock) }
-    for _ in 0..<3 {
+    // A ping in the 10th second, and nothing for 25 after it.
+    for step in [10, 10, 10, 5] {
+        expect(!socket.isClosed)
         try await clock.waitForSleepers()
-        await clock.advance(by: .seconds(10))
+        await clock.advance(by: .seconds(step))
         await Task.settle()
     }
 
@@ -873,4 +876,179 @@ fn theKeepAliveEndsAConnectionThatTakesNothing(_ sending: Bool) async throws {
     await message.value
     expect(socket.isClosed && socket.closeStatus == .goingAway)
     await input.writer.complete()
+}
+
+/// A reader and a writer that throw: what those of a connection that was
+/// reset do, unless told otherwise.
+@immutable
+final class Broken: AsyncReader, AsyncWriter {
+    let isCancelled: Bool
+
+    init(isCancelled: Bool = false) {
+        self.isCancelled = isCancelled
+    }
+
+    var error: IoError => isCancelled ? .Cancelled : .Disconnected
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        throw error
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        throw error
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        throw error
+    }
+}
+
+@test(arguments: ["receive", "send", "fragments", "ping", "close", "keepAlive"], timeout: .seconds(60))
+fn aWebSocketWhoseConnectionFailsIsClosedAndLetsItGo(_ how: String) async throws {
+    let endings = Atomic(0)
+    let quiet = Pipe()
+    let reader: any AsyncReader = how == "receive" ? Broken() : quiet.reader
+    let socket = WebSocket.over(reader, writer: Broken(), WebSocket.agree(HttpHeaders()), ending: { endings.add(1) })
+    match how {
+        case "receive" => {
+            await expectThrows { _ = try await socket.receive() }
+        }
+        case "send" => {
+            await expectThrows { try await socket.send(text: "hello") }
+        }
+        case "fragments" => {
+            socket.fragmentSize = 2
+            await expectThrows { try await socket.send(text: "hello") }
+        }
+        case "ping" => {
+            await expectThrows { try await socket.ping() }
+        }
+        case "close" => {
+            await expectThrows { try await socket.close() }
+        }
+        default => {
+            let clock = TestClock()
+            let keeping = Task.spawn { await socket.keepAlive(every: .seconds(10), clock: clock) }
+            // The ping fails, and the next turn finds it did.
+            for _ in 0..<2 {
+                if !keeping.isFinished {
+                    try await clock.waitForSleepers()
+                    await clock.advance(by: .seconds(10))
+                    await Task.settle()
+                }
+            }
+
+            await keeping.value
+        }
+    }
+
+    expect(socket.isClosed && socket.closeStatus == .abnormalClosure && endings.load() == 1)
+    // Closed again, it is let go of once.
+    try? await socket.close()
+    expect(endings.load() == 1)
+    await expectThrows(saying: "the WebSocket failed (1000 normal closure): the WebSocket is closed") { try await socket.send(text: "more") }
+}
+
+@test
+fn aReadOrAWriteThatIsCancelledLeavesTheWebSocketOpen() async {
+    let ended = Atomic(false)
+    let ends = Broken(isCancelled: true)
+    let socket = WebSocket.over(ends, writer: ends, WebSocket.agree(HttpHeaders()), ending: { ended.store(true) })
+    await expectThrows { _ = try await socket.receive() }
+    await expectThrows { try await socket.send(text: "hello") }
+    expect(!socket.isClosed && socket.closeStatus == none && !ended.load())
+}
+
+// The other end answers each ping, in half the timeout, and then no more.
+@test(arguments: [(30, 10), (10, 10), (10, 11), (10, 35)], timeout: .seconds(60))
+fn theKeepAlivesTimeoutRunsFromAPing(_ interval: Int, _ timeout: Int) async throws {
+    let clock = TestClock()
+    let piped = Piped()
+    let socket = piped.socket
+    let reading = Task.spawn { try? await socket.receive() }
+    let keeping = Task.spawn { await socket.keepAlive(every: .seconds(interval), timeout: .seconds(timeout), clock: clock) }
+    try await clock.waitForSleepers()
+    for _ in 0..<5 {
+        await clock.advance(by: .seconds(interval))
+        expect(await piped.written(2) == [0x89, 0])
+        try await piped.input.writer.write([0x8A, 0x80, 0, 0, 0, 0])
+        await Task.settle()
+        expect(!socket.isClosed)
+    }
+
+    // The last ping asked, unanswered: closed when its time is over, not
+    // before, nor at the next interval.
+    await clock.advance(by: .seconds(interval))
+    await Task.settle()
+    for passed in 1..<timeout {
+        await clock.advance(by: .seconds(1))
+        await Task.settle()
+        expect(!socket.isClosed, "after \(passed) s")
+    }
+
+    await clock.advance(by: .seconds(1))
+    await keeping.value
+    expect(socket.closeStatus == .goingAway)
+    await piped.input.writer.complete()
+    _ = await reading.value
+}
+
+// What a peer that takes nothing, or says nothing, leaves waiting ends with
+// the connection: by the keep-alive, or by the close's own timeout.
+@test(timeout: .seconds(60))
+fn aCloseReceivedByAWriterThatIsStuckEndsInTheKeepAlivesTimeout() async throws {
+    let clock = TestClock()
+    let input = Pipe()
+    // One that stays stuck whatever is done.
+    let socket = WebSocket.over(input.reader, writer: Stuck(), WebSocket.agree(HttpHeaders()), ending: { })
+    let keeping = Task.spawn { await socket.keepAlive(every: .seconds(100), timeout: .seconds(25), clock: clock) }
+    try await clock.waitForSleepers()
+    let reading = Task.spawn { try? await socket.receive() }
+    try await input.writer.write([0x88, 0x82, 0, 0, 0, 0, 0x03, 0xE8])
+    await Task.settle()
+    expect(socket.isClosed && !reading.isFinished)
+    await clock.advance(by: .seconds(24))
+    await Task.settle()
+    expect(!reading.isFinished && !keeping.isFinished)
+    await clock.advance(by: .seconds(1))
+    await keeping.value
+    _ = await reading.value
+    expect(socket.closeStatus == .normalClosure)
+}
+
+@test(arguments: [true, false], timeout: .seconds(60))
+fn aCloseThatIsNeverAnsweredEndsInItsTime(_ byKeepAlive: Bool) async throws {
+    let clock = TestClock()
+    let ended = Atomic(false)
+    let piped = Piped({ ended.store(true) })
+    let socket = piped.socket
+    var keeping: Task<()>? = none
+    if byKeepAlive {
+        keeping = Task.spawn { await socket.keepAlive(every: .seconds(100), timeout: .seconds(25), clock: clock) }
+        try await clock.waitForSleepers()
+    }
+
+    let limit = Duration.seconds(byKeepAlive ? 1000 : 25)
+    let closing = Task.spawn { (try? await socket.close(timeout: limit, clock: clock)) != none }
+    expect(await piped.written(4) == [0x88, 2, 0x03, 0xE8])
+    await Task.settle()
+    await clock.advance(by: .seconds(24))
+    await Task.settle()
+    expect(!closing.isFinished && !ended.load())
+    await clock.advance(by: .seconds(1))
+    expect(await closing.value)
+    await keeping?.value
+    expect(ended.load() && socket.closeStatus == .abnormalClosure)
+}
+
+@test(timeout: .seconds(60))
+fn aCloseThatIsNotTakenThrowsAtItsTimeout() async throws {
+    let clock = TestClock()
+    let input = Pipe()
+    let ended = Atomic(false)
+    let socket = WebSocket.over(input.reader, writer: Stuck(), WebSocket.agree(HttpHeaders()), ending: { ended.store(true) })
+    let closing = Task.spawn { (try? await socket.close(timeout: .seconds(5), clock: clock)) != none }
+    try await clock.waitForSleepers()
+    await clock.advance(by: .seconds(5))
+    expect(!(await closing.value) && ended.load())
 }

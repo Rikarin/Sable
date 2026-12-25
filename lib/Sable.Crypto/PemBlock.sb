@@ -40,21 +40,69 @@ public struct PemBlock: Equatable, Sendable {
         }
     }
 
+    /// The text of a block of a secret, whose copy given here is zeroed: put
+    /// together in one array, which is zeroed too.
+    static fn text(ofSecret bytes: consuming U8[], _ label: String) -> String {
+        return zeroing(bytes) { (bytes) in
+            let count = 2 * (label.utf8Count + 18) + 65 * (bytes.count / 48 + 1)
+            var text = secretArray(capacity: count)
+            text.append(utf8: "-----BEGIN \(label)-----\n")
+            var at = 0
+            while at < bytes.count {
+                let end = at + 48 < bytes.count ? at + 48 : bytes.count
+                Base64.append(encoding: bytes[at..<end], to: &text)
+                text.append(0x0A)
+                at = end
+            }
+
+            text.append(utf8: "-----END \(label)-----\n")
+            assert(text.count <= count)
+            return zeroing(text) { (text) in .fromUtf8Lossy(text) }
+        }
+    }
+
     /// Every block of the text, in order. What is outside of them is passed
-    /// over, as files of certificates have notes there.
+    /// over, as files of certificates have notes there. A label is only
+    /// what RFC 7468 §3 lets be one, so that text whose line ends are gone is
+    /// an error that says nothing of it: what is there may be a private key.
     public static fn parse(_ text: String) throws(CryptoError) -> PemBlock[] {
         var blocks: PemBlock[] = []
+        try PemBlock.read(text) { (label, bytes) in
+            blocks.append(PemBlock(label: label, bytes: bytes))
+            bytes = []
+        }
+
+        return blocks
+    }
+
+    /// Gives each block's label and bytes, in order, up to where the text is
+    /// no PEM, which it throws for. The Base64 is copied to one array, which is
+    /// zeroed after, and so are the bytes the closure does not take out.
+    package static fn read(_ text: String, _ take: (String, inout U8[]) -> Void) throws(CryptoError) {
         var label: String? = none
         var content: U8[] = []
-        for raw in text.split(separator: '\n') {
+        defer {
+            content.zeroSecurely()
+        }
+
+        // Each line a part of the text and no string of its own, which nothing
+        // would zero.
+        for raw in text.asSubstring.split('\n') {
             let line = raw.trimmed()
             if let name = label {
                 if line == "-----END \(name)-----" {
-                    guard let bytes = try? Base64.decode(bytes: content, padding: .Required) else {
+                    var bytes: U8[] = []
+                    defer {
+                        bytes.zeroSecurely()
+                    }
+
+                    do {
+                        try Base64.append(decoding: content, to: &bytes, padding: .Required)
+                    } catch {
                         throw .InvalidEncoding(reason: "PEM whose \(name) is not Base64")
                     }
 
-                    blocks.append(PemBlock(label: name, bytes: bytes))
+                    take(name, &bytes)
                     label = none
                 } else if line.hasPrefix("-----") {
                     throw .InvalidEncoding(reason: "PEM whose \(name) does not end")
@@ -64,19 +112,73 @@ public struct PemBlock: Equatable, Sendable {
                         throw .InvalidEncoding(reason: "PEM whose \(name) has headers")
                     }
 
-                    content.append(utf8: "\(line)")
+                    content.append(utf8: line.base, from: line.startIndex.utf8Offset, to: line.endIndex.utf8Offset)
                 }
-            } else if line.hasPrefix("-----BEGIN ") && line.hasSuffix("-----") && line.utf8.count > 16 {
-                label = "\(line)".replacing("-----BEGIN ", with: "").replacing("-----", with: "")
-                content = []
+            } else if line.hasPrefix("-----BEGIN ") && line.hasSuffix("-----") && line.utf8Count > 16 {
+                // What is not a label is not told, nor left: it may be the key.
+                var bytes = secretArray(capacity: line.utf8Count)
+                bytes.append(utf8: line.base, from: line.startIndex.utf8Offset, to: line.endIndex.utf8Offset)
+                defer {
+                    bytes.zeroSecurely()
+                }
+
+                let name = bytes[11..<(bytes.count - 5)]
+                if !PemBlock.isLabel(name) {
+                    throw .InvalidEncoding(reason: "PEM whose first line has no label RFC 7468 lets be one, as where its line ends are gone")
+                }
+
+                label = .fromUtf8Lossy(name)
+                content.zeroSecurely()
+                content.removeAll(keepingCapacity: true)
+                content.reserveCapacity(text.utf8Count)
             }
         }
 
         if let name = label {
             throw .InvalidEncoding(reason: "PEM whose \(name) does not end")
         }
+    }
 
-        return blocks
+    /// What 'body' makes of the label and the bytes of the text's first block
+    /// of one of the labels. The bytes of every block are zeroed after,
+    /// whatever was thrown.
+    package static fn withSecret<T>(_ text: String, _ labels: String[:], _ body: (String, U8[:]) throws(CryptoError) -> T) throws(CryptoError) -> T {
+        var found: String? = none
+        var secret: U8[] = []
+        defer {
+            secret.zeroSecurely()
+        }
+
+        try PemBlock.read(text) { (label, bytes) in
+            if found == none && labels.contains(label) {
+                found = label
+                secret = bytes
+                bytes = []
+            }
+        }
+
+        guard let label = found else {
+            throw .InvalidEncoding(reason: "no PEM block of \(labels.joined(separator: ", "))")
+        }
+
+        return try body(label, secret)
+    }
+
+    /// Whether the bytes are a label (RFC 7468 §3): printable ASCII, a
+    /// space or a '-' only alone and between two others.
+    static fn isLabel(_ bytes: U8[:]) -> Bool {
+        // As if a '-' were before it, which one may not follow.
+        var separated = true
+        for byte in bytes {
+            let separates = byte == 0x20 || byte == 0x2D
+            if separates && separated || byte < 0x20 || byte > 0x7E {
+                return false
+            }
+
+            separated = separates
+        }
+
+        return !separated
     }
 
     /// The text's first block of one of the labels, if it has one.

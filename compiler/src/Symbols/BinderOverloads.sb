@@ -1295,6 +1295,7 @@ extension Binder {
         )
         made.inOutParameters = type.inOutParameters
         made.escapingParameters = type.escapingParameters
+        made.sendableParameters = type.sendableParameters
         return made
     }
 
@@ -2454,16 +2455,16 @@ extension Binder {
                 keyPath = KeyPathExpressionSyntax.cast(arguments[i].syntax)
             }
 
-            if keyPath != none && wanted is TypeParameterSymbol && !Binder.containsUninferred(wanted, candidate) {
+            if keyPath != none && wanted is TypeParameterSymbol && !Binder.mentionsUnsettled(wanted, candidate.typeParameters, substitution) {
                 return reject("argument \(i + 1) is a key path, and '\(parameter.name)' takes '\(wanted.toDisplayString())'")
             }
 
             // A key path not bound yet leads somewhere, which a 'KeyPath<T, V?>'
             // takes only where that is optional, and better than a
             // 'KeyPath<T, V>' does.
-            if let path = keyPath, let ends = keyPathArguments(wanted), let led = keyPathValue(path, ends.root, candidate) {
+            if let path = keyPath, let ends = keyPathArguments(wanted), let led = keyPathValue(path, ends.root, isOpen: Binder.mentionsUnsettled(ends.root, candidate.typeParameters, substitution)) {
                 let to = ends.value
-                if to is OptionalTypeSymbol && !(led is OptionalTypeSymbol) && Binder.containsUninferred(to, candidate) {
+                if to is OptionalTypeSymbol && !(led is OptionalTypeSymbol) && Binder.mentionsUnsettled(to, candidate.typeParameters, substitution) {
                     return reject("argument \(i + 1) is a key path to '\(led.toDisplayString())', and '\(parameter.name)' takes '\(wanted.toDisplayString())'")
                 }
 
@@ -2476,14 +2477,14 @@ extension Binder {
             // type parameter the arguments leave open: the type the call's
             // context wants may settle it, and the tuple is then bound to
             // that (#664).
-            if let pending = wanted as? TypeParameterSymbol, Binder.containsUninferred(pending, candidate), arguments[i] is BoundTuple, Binder.waitsForItsType(arguments[i]) {
+            if let pending = wanted as? TypeParameterSymbol, Binder.mentionsUnsettled(pending, candidate.typeParameters, substitution), arguments[i] is BoundTuple, Binder.waitsForItsType(arguments[i]) {
                 continue
             }
 
             // What the call writes back is stored where the argument is, so
             // the two are of one type: a 'Dog' lent as an 'inout Animal' could
             // be given a Cat (#1405).
-            if parameter.modifier == .InOut || parameter.modifier == .Out, !Binder.containsUninferred(wanted, candidate), !lends(arguments[i], as: wanted) {
+            if parameter.modifier == .InOut || parameter.modifier == .Out, !Binder.mentionsUnsettled(wanted, candidate.typeParameters, substitution), !lends(arguments[i], as: wanted) {
                 return reject(lentMisfit("argument \(i + 1)", arguments[i], wanted, "'\(parameter.name)'"))
             }
 
@@ -2570,73 +2571,8 @@ extension Binder {
         // A candidate whose constraints the inferred arguments do not meet is
         // not a candidate: 'needsNamed(aPoint)' has no overload, rather than
         // an overload that then complains.
-        for typeParameter in candidate.typeParameters {
-            guard let argument = substitution.lookup(typeParameter) else {
-                continue
-            }
-
-            for constraint in typeParameter.constraints {
-                let applied = substitution.apply(constraint)
-                if !Conversions.satisfies(argument, applied, conversions.equivalence) {
-                    return reject(
-                        "'\(typeParameter.name)' would be '\(argument.toDisplayString())', "
-                        + "which is not '\(applied.toDisplayString())'\(Conversions.because(argument, applied, conversions.equivalence))"
-                    )
-                }
-
-                // Not opened, it is the existential itself, which must then
-                // be such a type (SYNTAX.md "Opening an existential").
-                if let why = Conversions.whyNotItself(argument, applied), !Binder.opensExistential(candidate, typeParameter, argument) {
-                    return reject(Binder.notOpened(typeParameter, argument, applied, why))
-                }
-            }
-        }
-
-        // 'where A.Item == B.Item' holds only when the arguments make the two
-        // the same, as the caller's own requirements understand sameness.
-        for requirement in candidate.sameTypeRequirements {
-            let leftType = substitution.apply(requirement.left)
-            let rightType = substitution.apply(requirement.right)
-
-            if Binder.containsUninferred(leftType, candidate) || Binder.containsUninferred(rightType, candidate)
-                || containsOwnerParameter(leftType) || containsOwnerParameter(rightType) {
-                continue
-            }
-
-            if !conversions.equivalence.areSame(leftType, rightType) {
-                return reject(
-                    "it requires '\(requirement.left.toDisplayString()) == \(requirement.right.toDisplayString())', "
-                    + "and here they are '\(leftType.toDisplayString())' and '\(rightType.toDisplayString())'"
-                )
-            }
-        }
-
-        // 'where C.Item: Comparable' holds only when what C became says so.
-        for requirement in candidate.conformanceRequirements {
-            let subjectType = substitution.apply(requirement.subject)
-            if Binder.containsUninferred(subjectType, candidate) || containsOwnerParameter(subjectType) {
-                continue
-            }
-
-            let applied = substitution.apply(requirement.constraint)
-            if Conversions.whyNotItself(subjectType, applied) != none && Conversions.satisfies(subjectType, applied, conversions.equivalence) {
-                if let asked = requirement.subject as? TypeParameterSymbol, candidate.typeParameters.contains(where: { $0 === asked }),
-                    Binder.opensExistential(candidate, asked, subjectType) {
-                    continue
-                }
-
-                return reject(
-                    "it requires '\(requirement.subject.toDisplayString()): \(applied.toDisplayString())', and '\(subjectType.toDisplayString())' is not"
-                    + Conversions.because(subjectType, applied, conversions.equivalence)
-                )
-            }
-
-            if !Conversions.satisfies(subjectType, applied, conversions.equivalence) {
-                return reject(
-                    "it requires '\(requirement.subject.toDisplayString()): \(applied.toDisplayString())', "
-                    + "and '\(subjectType.toDisplayString())' is not\(Conversions.because(subjectType, applied, conversions.equivalence))"
-                )
-            }
+        if let unmet = unmetRequirement(candidate, substitution) {
+            return reject(unmet)
         }
 
         if byHeaders {
@@ -2648,6 +2584,87 @@ extension Binder {
 
         misfit = misfit ?? noneMisfit
         return cost
+    }
+
+    /// The first thing a function asks of its type parameters that what a call
+    /// makes them, 'substitution', does not meet: a constraint, a 'where A.Item
+    /// == B.Item' or a 'where A.Item: P'. None where it meets them all; what
+    /// names a parameter nothing has settled yet is asked once it is
+    /// (bindChosenCall).
+    fn unmetRequirement(_ function: FunctionSymbol, _ substitution: TypeSubstitution) -> String? {
+        let isOpen = { (type: TypeSymbol) in
+            Binder.mentionsUnsettled(type, function.typeParameters, substitution) || self.containsOwnerParameter(type)
+        }
+
+        for typeParameter in function.typeParameters {
+            // A 'some P' parameter's argument is converted to it as a value.
+            guard typeParameter.opaqueParameter == none, let argument = substitution.lookup(typeParameter) else {
+                continue
+            }
+
+            for constraint in typeParameter.constraints {
+                let applied = substitution.apply(constraint)
+                if !meets(argument, applied) {
+                    return "'\(typeParameter.name)' would be '\(argument.toDisplayString())', "
+                        + "which is not '\(applied.toDisplayString())'\(Conversions.because(argument, applied, conversions.equivalence))"
+                }
+
+                // Not opened, it is the existential itself, which must then
+                // be such a type (SYNTAX.md "Opening an existential").
+                if let why = Conversions.whyNotItself(argument, applied), !Binder.opensExistential(function, typeParameter, argument) {
+                    return Binder.notOpened(typeParameter, argument, applied, why)
+                }
+            }
+        }
+
+        // 'where A.Item == B.Item' holds only when the arguments make the two
+        // the same, as the caller's own requirements understand sameness.
+        for requirement in function.sameTypeRequirements {
+            let leftType = substitution.apply(requirement.left)
+            let rightType = substitution.apply(requirement.right)
+            if isOpen(leftType) || isOpen(rightType) || TypeSubstitution.containsError(leftType) || TypeSubstitution.containsError(rightType) {
+                continue
+            }
+
+            if !conversions.equivalence.areSame(leftType, rightType) {
+                return "it requires '\(requirement.left.toDisplayString()) == \(requirement.right.toDisplayString())', "
+                    + "and here they are '\(leftType.toDisplayString())' and '\(rightType.toDisplayString())'"
+            }
+        }
+
+        // 'where C.Item: Comparable' holds only when what C became says so.
+        for requirement in function.conformanceRequirements {
+            let subjectType = substitution.apply(requirement.subject)
+            if isOpen(subjectType) {
+                continue
+            }
+
+            let applied = substitution.apply(requirement.constraint)
+            var isMet = Conversions.satisfies(subjectType, applied, conversions.equivalence)
+            if isMet && Conversions.whyNotItself(subjectType, applied) != none {
+                isMet = false
+                if let asked = requirement.subject as? TypeParameterSymbol, function.typeParameters.contains(where: { $0 === asked }) {
+                    isMet = Binder.opensExistential(function, asked, subjectType)
+                }
+            }
+
+            if !isMet {
+                return "it requires '\(requirement.subject.toDisplayString()): \(applied.toDisplayString())', "
+                    + "and '\(subjectType.toDisplayString())' is not\(Conversions.because(subjectType, applied, conversions.equivalence))"
+            }
+        }
+
+        return none
+    }
+
+    /// Whether what a type parameter became meets a constraint. What closures
+    /// throw between them, 'A | B', is an error as each of them is.
+    fn meets(_ type: TypeSymbol, _ constraint: TypeSymbol) -> Bool {
+        if constraint.equals(core.error), let thrown = type as? StructuralUnionTypeSymbol {
+            return thrown.cases.allSatisfy({ Conversions.satisfies($0, constraint, conversions.equivalence) })
+        }
+
+        return Conversions.satisfies(type, constraint, conversions.equivalence)
     }
 
     /// What a conversion to a parameter's type costs a call. A 'some P'
@@ -2893,45 +2910,6 @@ extension Binder {
         return parameters.contains(where: { substitution.lookup($0) == none && TypeSubstitution.mentions(type, $0) })
     }
 
-    /// True when a type still names one of the candidate's own, uninferred,
-    /// parameters.
-    static fn containsUninferred(_ type: TypeSymbol, _ candidate: FunctionSymbol) -> Bool {
-        if let parameter = type as? TypeParameterSymbol {
-            return candidate.typeParameters.contains(where: { $0 === parameter })
-        }
-
-        if let member = type as? DependentMemberTypeSymbol {
-            return Binder.containsUninferred(member.baseType, candidate)
-        }
-
-        if let named = type as? NamedTypeSymbol {
-            return named.typeArguments.contains(where: { Binder.containsUninferred($0, candidate) })
-        }
-
-        if let optional = type as? OptionalTypeSymbol {
-            return Binder.containsUninferred(optional.underlyingType, candidate)
-        }
-
-        if let metatype = type as? MetatypeTypeSymbol {
-            return Binder.containsUninferred(metatype.instanceType, candidate)
-        }
-
-        if let array = type as? ArrayTypeSymbol {
-            return Binder.containsUninferred(array.elementType, candidate)
-        }
-
-        if let tuple = type as? TupleTypeSymbol {
-            return tuple.elementTypes.contains(where: { Binder.containsUninferred($0, candidate) })
-        }
-
-        if let function = type as? FunctionTypeSymbol {
-            return function.parameterTypes.contains(where: { Binder.containsUninferred($0, candidate) })
-                || Binder.containsUninferred(function.returnType, candidate)
-        }
-
-        return false
-    }
-
     /// An array literal's element typed by the others where nothing else
     /// types it: an expression of literals alone, a member of the element
     /// type named alone, as '.High' or '.some(1)', or a tuple with such a
@@ -3070,7 +3048,7 @@ extension Binder {
             type = variadic.elementType
         }
 
-        return Binder.containsUninferred(type, function) ? none : type
+        return Binder.mentionsUnsettled(type, function.typeParameters, substitution) ? none : type
     }
 
     /// True for an array literal bound already whose elements are of

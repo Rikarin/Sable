@@ -210,7 +210,8 @@ public struct Environment {
     }
 
     /// The folder by the rules of the system the program runs on; none
-    /// where it has none (no home to put it in).
+    /// where it has none (no home to put it in). It need not be there yet.
+    /// Asked anew each time, as the user may move one.
     ///
     /// ```sable
     /// if let config = Environment.knownFolder(.Config) {
@@ -223,17 +224,60 @@ public struct Environment {
             return temporaryDirectory
         }
 
-        if let home = homeDirectory {
-            return Environment.knownFolder(folder, on: Platform.operatingSystem, home: home, variables: Environment.variables())
+        guard let home = homeDirectory else {
+            return none
         }
 
-        return none
+        let variables = Environment.variables()
+        if let place = Environment.placeOfWindows(folder, variables) {
+            return place
+        }
+
+        let system = Platform.operatingSystem
+        var userDirectories = ""
+        if let variable = Environment.userDirectory(folder), system != .Windows && system != .MacOS && system != .IOS && Environment.given(variable, variables, .Posix) == none {
+            let settings = Environment.xdgFolder(.Config, home, variables, "")
+            userDirectories = (try? File.read(settings.appending("user-dirs.dirs"))) ?? ""
+        }
+
+        return Environment.knownFolder(folder, on: system, home: home, variables: variables, userDirectories: userDirectories)
+    }
+
+    // Where Windows says the folder is; none on another system, for a folder
+    // it has no word for, and where a variable says it.
+    static fn placeOfWindows(_ folder: KnownFolder, _ variables: Dictionary<String, String>) -> FilePath? {
+        // The numbers of 'Runtime.systemText'.
+        let (which, variable) = match folder {
+            case .Documents => (9, "")
+            case .Downloads => (10, "")
+            case .Desktop   => (11, "")
+            case .Pictures  => (12, "")
+            case .Music     => (13, "")
+            case .Videos    => (14, "")
+            case .Config    => (15, "APPDATA")
+            case .Data      => (15, "APPDATA")
+            case .Cache     => (16, "LOCALAPPDATA")
+            case .State     => (16, "LOCALAPPDATA")
+            case _          => (-1, "")
+        }
+
+        if which < 0 || Platform.operatingSystem != .Windows || Environment.given(variable, variables, .Windows) != none {
+            return none
+        }
+
+        let place = Runtime.systemText(which)
+        return place.isEmpty ? none : FilePath(place)
     }
 
     /// The folder by the rules of the system named, for a home and the
     /// variables given: what `knownFolder(_:)` works out, for any system
     /// wherever the program runs. Temporary is the variables' TMPDIR (TEMP
     /// on Windows), else the system's usual.
+    ///
+    /// What the system keeps elsewhere it cannot know: for Windows the
+    /// documents and the like are those in the home, wherever the user may
+    /// have moved them, and for Linux they are where the variables say, or
+    /// 'userDirectories', the text of xdg-user-dirs' `user-dirs.dirs`.
     ///
     /// ```sable
     /// var variables = Dictionary<String, String>()
@@ -243,8 +287,11 @@ public struct Environment {
     /// assert(cache!.string! == "/fast/cache")
     /// let config = Environment.knownFolder(.Config, on: .Linux, home: home, variables: variables)
     /// assert(config!.string! == "/home/ana/.config")
+    /// let text = "XDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"\n"
+    /// let documents = Environment.knownFolder(.Documents, on: .Linux, home: home, variables: variables, userDirectories: text)
+    /// assert(documents!.string! == "/home/ana/Dokumente")
     /// ```
-    public static fn knownFolder(_ folder: KnownFolder, on system: OperatingSystem, home: FilePath, variables: Dictionary<String, String>) -> FilePath? {
+    public static fn knownFolder(_ folder: KnownFolder, on system: OperatingSystem, home: FilePath, variables: Dictionary<String, String>, userDirectories: String = "") -> FilePath? {
         let style: PathStyle = system == .Windows ? .Windows : .Posix
         let root = FilePath(bytes: home.bytes, style: style)
         if folder == .Home {
@@ -255,7 +302,7 @@ public struct Environment {
             case .Windows => Environment.windowsFolder(folder, root, variables)
             case .MacOS   => Environment.appleFolder(folder, root, variables)
             case .IOS     => Environment.appleFolder(folder, root, variables)
-            case _        => Environment.xdgFolder(folder, root, variables)
+            case _        => Environment.xdgFolder(folder, root, variables, userDirectories)
         }
     }
 
@@ -272,7 +319,69 @@ public struct Environment {
         return none
     }
 
-    static fn xdgFolder(_ folder: KnownFolder, _ home: FilePath, _ variables: Dictionary<String, String>) -> FilePath? {
+    // The variable xdg-user-dirs names the folder by, where it is one of its.
+    static fn userDirectory(_ folder: KnownFolder) -> String? {
+        return match folder {
+            case .Documents => "XDG_DOCUMENTS_DIR"
+            case .Downloads => "XDG_DOWNLOAD_DIR"
+            case .Desktop   => "XDG_DESKTOP_DIR"
+            case .Pictures  => "XDG_PICTURES_DIR"
+            case .Music     => "XDG_MUSIC_DIR"
+            case .Videos    => "XDG_VIDEOS_DIR"
+            case _          => none
+        }
+    }
+
+    // What the text of a user-dirs.dirs says the variable is, as xdg-user-dir
+    // reads it: the last line `NAME="$HOME/folder"` or `NAME="/folder"`, a
+    // backslash before a character taken as it is. Any other line says
+    // nothing, a comment among them.
+    static fn userDirectory(_ name: String, in text: String, _ home: FilePath) -> FilePath? {
+        var found: FilePath? = none
+        for line in text.lines() {
+            guard let (key, value) = line.splitOnce("="), key.trimmed() == name else {
+                continue
+            }
+
+            let quoted = value.trimmedStart()
+            guard quoted.hasPrefix("\"") else {
+                continue
+            }
+
+            var path = ""
+            var escaped = false
+            var closed = false
+            for c in quoted.dropFirst(1) {
+                if escaped {
+                    path += "\(c)"
+                    escaped = false
+                } else if c == '\\' {
+                    escaped = true
+                } else if c == '"' {
+                    closed = true
+                    break
+                } else {
+                    path += "\(c)"
+                }
+            }
+
+            if !closed {
+                continue
+            }
+
+            if path == "$HOME" || path == "$HOME/" {
+                found = home
+            } else if path.hasPrefix("$HOME/") {
+                found = home.appending("\(path.dropFirst(6))")
+            } else if path.hasPrefix("/") {
+                found = FilePath(path, style: .Posix)
+            }
+        }
+
+        return found
+    }
+
+    static fn xdgFolder(_ folder: KnownFolder, _ home: FilePath, _ variables: Dictionary<String, String>, _ userDirectories: String) -> FilePath {
         let (variable, fallback) = match folder {
             case .Config    => ("XDG_CONFIG_HOME", ".config")
             case .Cache     => ("XDG_CACHE_HOME", ".cache")
@@ -288,6 +397,10 @@ public struct Environment {
         }
 
         if let found = Environment.given(variable, variables, .Posix) {
+            return found
+        }
+
+        if let found = Environment.userDirectory(variable, in: userDirectories, home) {
             return found
         }
 

@@ -85,21 +85,91 @@ public final class XmlSchemaSet {
 
 let xsdXsi = "http://www.w3.org/2001/XMLSchema-instance"
 
+// A reference to an ID, and where it is: an element's text, or the
+// attribute's of that name.
+struct XsdReference {
+    var id: String
+    var element: XmlElement
+    var attribute: String?
+}
+
 // One document checked: the errors found, its IDs, and its keys' values.
 final class XsdRun {
     let loader: XsdLoader
     var errors: XmlSchemaError[] = []
     var ids: [String: Bool] = [:]
-    var references: String[] = []
-    var referencePaths: String[] = []
+    var references: XsdReference[] = []
     var keys: [String: [String: Bool]] = [:]
+
+    // The places of the elements that a path asked for, and of their
+    // siblings: each one's among those of its name, from 1, or 0 where it
+    // is the only one. The document holds the elements while it is checked.
+    var places: [ObjectIdentity: Int] = [:]
 
     init(_ loader: XsdLoader) {
         self.loader = loader
     }
 
-    fn error(_ element: XmlElement, _ reason: String) {
-        errors.append(XmlSchemaError(path: xsdElementPath(element), reason))
+    // An error of the element, or of its attribute of that name. The path
+    // is made for an error only.
+    fn error(_ element: XmlElement, attribute: String? = none, _ reason: String) {
+        var path = self.path(element)
+        if let attribute = attribute {
+            path += "/@" + attribute
+        }
+
+        errors.append(XmlSchemaError(path: path, reason))
+    }
+
+    // The element's path from the root: each name, with its place among
+    // those of the name where there are more than one.
+    fn path(_ element: XmlElement) -> String {
+        var steps: String[] = []
+        var at: XmlElement? = element
+        while let each = at {
+            var step = each.name
+            if let parent = each.parent {
+                let place = self.place(each, in: parent)
+                if place > 0 {
+                    step += "[\(place)]"
+                }
+            }
+
+            steps.append(step)
+            at = each.parent
+        }
+
+        var path = ""
+        var i = steps.count - 1
+        while i >= 0 {
+            path += "/" + steps[i]
+            i -= 1
+        }
+
+        return path
+    }
+
+    // The element's place in its parent. The first time one of the
+    // parent's elements is asked for, those of all of them are found.
+    fn place(_ element: XmlElement, in parent: XmlElement) -> Int {
+        if let known = places[ObjectIdentity(element)] {
+            return known
+        }
+
+        let siblings = parent.elements
+        var counts: [String: Int] = [:]
+        for sibling in siblings {
+            counts.modify(sibling.name, default: 0) { $0 += 1 }
+            places[ObjectIdentity(sibling)] = counts[sibling.name]!
+        }
+
+        for sibling in siblings {
+            if counts[sibling.name]! == 1 {
+                places[ObjectIdentity(sibling)] = 0
+            }
+        }
+
+        return places[ObjectIdentity(element)]!
     }
 
     fn document(_ root: XmlElement) throws(XmlSchemaError) {
@@ -110,9 +180,9 @@ final class XsdRun {
         }
 
         try element(root, declared)
-        for i in 0..<references.count {
-            if ids[references[i]] == none {
-                errors.append(XmlSchemaError(path: referencePaths[i], "no element has the ID '\(references[i])'"))
+        for reference in references {
+            if ids[reference.id] == none {
+                error(reference.element, attribute: reference.attribute, "no element has the ID '\(reference.id)'")
             }
         }
     }
@@ -204,7 +274,7 @@ final class XsdRun {
     fn simple(_ element: XmlElement, _ type: XsdSimple, _ declared: XsdElement?) {
         for attribute in element.attributes {
             if !xsdIsInstanceAttribute(attribute) {
-                errors.append(XmlSchemaError(path: xsdElementPath(element) + "/@" + attribute.name, "the attribute \(attribute.name) is not allowed"))
+                error(element, attribute: attribute.name, "the attribute \(attribute.name) is not allowed")
             }
         }
 
@@ -233,11 +303,12 @@ final class XsdRun {
             }
         }
 
-        identify(type, value, xsdElementPath(element))
+        identify(type, value, element)
     }
 
-    // The IDs a value of the type is, or refers to.
-    fn identify(_ type: XsdSimple, _ value: String, _ path: String) {
+    // The IDs a value of the type is, or refers to: the element's, or its
+    // attribute's of that name.
+    fn identify(_ type: XsdSimple, _ value: String, _ element: XmlElement, attribute: String? = none) {
         let kind = type.variety == 1 ? type.item!.identity : type.identity
         if kind == xsdIdNone {
             return
@@ -248,13 +319,12 @@ final class XsdRun {
         for each in all {
             if kind == xsdIdId {
                 if ids[each] != none {
-                    errors.append(XmlSchemaError(path: path, "the ID '\(each)' is used twice"))
+                    error(element, attribute: attribute, "the ID '\(each)' is used twice")
                 }
 
                 ids[each] = true
             } else {
-                references.append(each)
-                referencePaths.append(path)
+                references.append(XsdReference { id: each, element: element, attribute: attribute })
             }
         }
     }
@@ -265,7 +335,6 @@ final class XsdRun {
                 continue
             }
 
-            let path = xsdElementPath(element) + "/@" + attribute.name
             var use: XsdAttributeUse? = none
             for each in type.attributes {
                 if each.attribute.name == attribute.localName && each.attribute.namespace == attribute.namespace && !each.prohibited {
@@ -280,13 +349,13 @@ final class XsdRun {
                 fixed = use.fixed
             } else if let wildcard = type.anyAttribute {
                 if !wildcard.allows(attribute.namespace) {
-                    errors.append(XmlSchemaError(path: path, "the attribute \(attribute.name) is not allowed"))
+                    error(element, attribute: attribute.name, "the attribute \(attribute.name) is not allowed")
                     continue
                 }
 
                 declared = loader.attributes["{\(attribute.namespace)}\(attribute.localName)"]
                 if declared == none && wildcard.process == 0 {
-                    errors.append(XmlSchemaError(path: path, "no attribute \(attribute.name) is declared"))
+                    error(element, attribute: attribute.name, "no attribute \(attribute.name) is declared")
                     continue
                 }
 
@@ -294,24 +363,24 @@ final class XsdRun {
                     declared = none
                 }
             } else {
-                errors.append(XmlSchemaError(path: path, "the attribute \(attribute.name) is not allowed"))
+                error(element, attribute: attribute.name, "the attribute \(attribute.name) is not allowed")
                 continue
             }
 
             if let declared = declared {
                 if let why = declared.type.check(attribute.value, element) {
-                    errors.append(XmlSchemaError(path: path, why))
+                    error(element, attribute: attribute.name, why)
                     continue
                 }
 
                 if let fixed = fixed {
                     let type = declared.type
                     if !xsdSame(xsdWhiteSpace(attribute.value, type.whiteSpace), xsdWhiteSpace(fixed, type.whiteSpace), type.variety == 0 ? type.primitive : xsdString) {
-                        errors.append(XmlSchemaError(path: path, "'\(attribute.value)' is not the fixed value '\(fixed)'"))
+                        error(element, attribute: attribute.name, "'\(attribute.value)' is not the fixed value '\(fixed)'")
                     }
                 }
 
-                identify(declared.type, attribute.value, path)
+                identify(declared.type, attribute.value, element, attribute: attribute.name)
             }
         }
 
@@ -525,7 +594,10 @@ final class XsdRun {
                 var seen: [String: Bool] = [:]
                 var selected: XPathNode[] = []
                 do {
-                    selected = try constraint.selector.select(on: XPathNode(element))
+                    // A selector looks only in the element, so its tree is
+                    // the element's: its place in the document, which is
+                    // found by counting its siblings, is not wanted.
+                    selected = try constraint.selector.select(on: XPathNode(.Element, element, none, element, [0]))
                 } catch {
                     throw XmlSchemaError("the selector of \(constraint.name): \(error.description())")
                 }
@@ -597,42 +669,4 @@ fn xsdIsMarkupAside(_ node: XmlNode) -> Bool {
         case .ProcessingInstruction(_, _) => true
         default                           => false
     }
-}
-
-// The element's path from the root: each name, with its place among those
-// of the name where there are more than one.
-fn xsdElementPath(_ element: XmlElement) -> String {
-    var steps: String[] = []
-    var at: XmlElement? = element
-    while let each = at {
-        var step = each.name
-        if let parent = each.parent {
-            var count = 0
-            var index = 0
-            for sibling in parent.elements {
-                if sibling.name == each.name {
-                    count += 1
-                    if sibling === each {
-                        index = count
-                    }
-                }
-            }
-
-            if count > 1 {
-                step += "[\(index)]"
-            }
-        }
-
-        steps.append(step)
-        at = each.parent
-    }
-
-    var path = ""
-    var i = steps.count - 1
-    while i >= 0 {
-        path += "/" + steps[i]
-        i -= 1
-    }
-
-    return path
 }

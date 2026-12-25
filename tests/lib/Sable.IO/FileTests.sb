@@ -878,3 +878,99 @@ fn aCopyThatFailsLeavesNothingWhereNothingWas(temp: TemporaryFiles) async throws
     expect(File.exists(there))
 }
 #endif
+
+// Every file of a directory with what is in it, by name: "a=old b=new".
+fn contents(_ directory: FilePath) throws -> String {
+    var all: String[] = []
+    for name in try Directory.list(directory) {
+        let path = directory.appending(name)
+        all.append("\(name)=\(Directory.exists(path) ? "/" : text(path))")
+    }
+
+    all.sort()
+    return all.joined(separator: " ")
+}
+
+// A replace that cannot be done loses no file, the backup from before it
+// neither (#3336).
+@test
+fn aReplaceThatFailsLeavesEveryFileAsItWas(temp: TemporaryFiles) throws {
+    let target = temp.path.appending("target")
+    let source = temp.path.appending("source")
+    let backup = temp.path.appending("backup")
+    try File.write(target, "old")
+    try File.write(backup, "older")
+    guard let error = expectThrows(IoError.self, "it replaced the target with nothing", { try File.replace(target, with: source, backup: backup) }) else {
+        return
+    }
+
+    if case .NotFound(let path) = error {
+        expect(path == source.string)
+    } else {
+        recordFailure("\(error)")
+    }
+
+    assertEqual(try contents(temp.path), "backup=older target=old")
+
+    // What cannot take the target's place.
+    try Directory.create(source)
+    expectIoError("NotADirectory", "a directory took a file's place") {
+        try File.replace(target, with: source, backup: backup)
+    }
+    assertEqual(try contents(temp.path), "backup=older source=/ target=old")
+
+    // A backup that cannot be made, when the source is in its place.
+    try Directory.remove(source)
+    try File.write(source, "new")
+    try File.remove(backup)
+    try Directory.create(backup)
+    expectIoError("IsDirectory", "a file took a directory's place") {
+        try File.replace(target, with: source, backup: backup)
+    }
+    assertEqual(try contents(temp.path), "backup=/ source=new target=old")
+
+    // Nor one in a directory that is not there.
+    expectIoError("NotFound", "a file was kept nowhere") {
+        try File.replace(target, with: source, backup: temp.path.appending("missing/backup"))
+    }
+    assertEqual(try contents(temp.path), "backup=/ source=new target=old")
+
+    // And one that can.
+    try Directory.remove(backup)
+    try File.replace(target, with: source, backup: backup)
+    assertEqual(try contents(temp.path), "backup=old target=new")
+}
+
+@test
+fn theBackupOfAReplaceIsAFileOfItsOwn(temp: TemporaryFiles) throws {
+    let target = temp.path.appending("target")
+    let source = temp.path.appending("source")
+    try File.write(target, "old")
+    try File.write(source, "new")
+    for backup in [source, target, temp.path.appending("./source"), temp.path.appending("./target")] {
+        expectIoError("InvalidInput", "the backup was \(backup)") {
+            try File.replace(target, with: source, backup: backup)
+        }
+        assertEqual(try contents(temp.path), "source=new target=old")
+    }
+
+    expectIoError("InvalidInput", "the target was replaced by itself") {
+        try File.replace(target, with: target, backup: temp.path.appending("backup"))
+    }
+    assertEqual(try contents(temp.path), "source=new target=old")
+}
+
+// Links are renamed themselves, not what they lead to.
+@test(skip(if: Platform.operatingSystem == .Windows, "making a link needs a privilege on Windows"))
+fn aLinkIsReplacedAndKeptAsALink(temp: TemporaryFiles) throws {
+    try File.write(temp.path.appending("kept"), "kept")
+    let target = temp.path.appending("target")
+    let source = temp.path.appending("source")
+    let backup = temp.path.appending("backup")
+    try File.createSymlink(at: target, to: "kept")
+    try File.createSymlink(at: source, to: "nowhere")
+    try File.replace(target, with: source, backup: backup)
+    expect(try File.readLink(target) == FilePath("nowhere"))
+    expect(try File.readLink(backup) == FilePath("kept"))
+    assertEqual(text(temp.path.appending("kept")), "kept")
+}

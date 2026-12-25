@@ -92,16 +92,17 @@ public final class AsyncFileHandle: AsyncReader, AsyncWriter, Seekable, Sendable
     }
 
     /// Up to 'count' bytes from the position, which moves past them: none at
-    /// the end.
+    /// the end. No more than a mebibyte comes at once, so any count may be
+    /// asked for.
     public fn read(upTo count: Int) async throws(IoError) -> U8[] {
         if count <= 0 {
             try live()
             return []
         }
 
-        var bytes = U8[](repeating: 0, count: count)
+        var bytes = roomToRead(upTo: count)
         let got = try await reading(&bytes[0...], at: -1)
-        bytes.removeLast(count - got)
+        cutRoom(&bytes, to: got)
         return bytes
     }
 
@@ -214,7 +215,8 @@ public final class AsyncFileHandle: AsyncReader, AsyncWriter, Seekable, Sendable
 
     // The request waited for until it is done, and ended: how many bytes it
     // read or wrote. The bytes are its till then, so a task cancelled while
-    // it waits waits on, giving way to the others between looks.
+    // it waits waits on, asleep: in a shield, where the wait does not end at
+    // once for being cancelled. (Only then: a shield costs an allocation.)
     fn finished(_ request: Int) async throws(IoError) -> Int {
         while true {
             let done = fileRequestEnd(request)
@@ -226,9 +228,12 @@ public final class AsyncFileHandle: AsyncReader, AsyncWriter, Seekable, Sendable
                 throw .lastFileError(path)
             }
 
-            await Runtime.waitForSocket(fileRequestEvent(request), writable: false)
             if Task.isCancelled {
-                await Task.yield()
+                await withTaskCancellationShield {
+                    await Runtime.waitForSocket(fileRequestEvent(request), writable: false)
+                }
+            } else {
+                await Runtime.waitForSocket(fileRequestEvent(request), writable: false)
             }
         }
     }

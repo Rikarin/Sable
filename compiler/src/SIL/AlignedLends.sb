@@ -1,0 +1,80 @@
+module Compiler.SIL
+
+/// A field of a '@packed' struct lent to an async function ('await
+/// change(&q.n)', or a mutating method called on it) may be less aligned
+/// than the function takes its type to be. What is in it is moved into a
+/// slot of the caller's for the call, and back after it, whichever way the
+/// call leaves: a slot in the caller's frame, as every slot of an async
+/// function is (AsyncLowering), so that it is there for as long as the
+/// function runs. For a function that is not async the code generator does
+/// the same around the call (FunctionEmitter's 'aligned'), whose slot would
+/// be gone, and the field written back, before an async one has finished.
+///
+/// The value is moved as HeldStorage moves one out of its place, and an
+/// async frame dropped while the call waits puts it back the same way.
+struct AlignedLends {
+    static fn run(_ silModule: SilModule) {
+        for function in silModule.functions {
+            // The blocks there are now: an edge split off is added after them.
+            for block in function.blocks {
+                var calls: SilInstruction[] = []
+                for instruction in block.instructions {
+                    if (instruction is ApplyInst || instruction is TryApplyInst) && AsyncLowering.isAsyncCallee(instruction.operands[0]) {
+                        calls.append(instruction)
+                    }
+                }
+
+                for call in calls {
+                    AlignedLends.lend(function, call)
+                }
+            }
+        }
+    }
+
+    static fn lend(_ function: SilFunction, _ call: SilInstruction) {
+        var lent: (place: SilValue, slot: AllocStackInst)[] = []
+        for i in 1..<call.operands.count {
+            let place = call.operands[i]
+            guard TypeLayout.isMisaligned(place) else {
+                continue
+            }
+
+            let type = (place.type as! AddressType).pointee
+            let slot = AllocStackInst(type)
+            let held = LoadInst(place, type.isTrivial ? .Trivial : .Take)
+            held.isHeld = !type.isTrivial
+            HeldStorage.insert([slot, held, StoreInst(held, slot, .Init)], before: call)
+            if !type.isTrivial {
+                HeldStorage.insert(HeldStorage.emptying(place), before: call)
+            }
+
+            call.setOperand(i, slot)
+            lent.append((place: place, slot: slot))
+        }
+
+        if lent.isEmpty {
+            return
+        }
+
+        if let tried = call as? TryApplyInst {
+            // Each on an edge of its own, which nothing else comes by.
+            let from = call.block!
+            PromoteSlots.splitEdges(function, from, tried.normal)
+            PromoteSlots.splitEdges(function, from, tried.error)
+            for edge in [tried.normal, tried.error] {
+                AlignedLends.giveBack(lent, before: edge.instructions[0])
+            }
+        } else {
+            let block = call.block!
+            AlignedLends.giveBack(lent, before: block.instructions[SilEdit.indexOf(block.instructions, call) + 1])
+        }
+    }
+
+    static fn giveBack(_ lent: (place: SilValue, slot: AllocStackInst)[], before: SilInstruction) {
+        for (place, slot) in lent.reversed() {
+            let trivial = slot.elementType.isTrivial
+            let back = LoadInst(slot, trivial ? .Trivial : .Take)
+            HeldStorage.insert([back, StoreInst(back, place, trivial ? .Init : .Assign), DeallocStackInst(slot)], before: before)
+        }
+    }
+}

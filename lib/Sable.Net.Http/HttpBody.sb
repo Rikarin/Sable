@@ -126,7 +126,8 @@ public final class HttpBody: AsyncReader {
     }
 
     /// A body of what the reader reads, of so many bytes if the length is
-    /// given: a request sends one of no length in chunks.
+    /// given: a request sends one of no length in chunks, and one that
+    /// turns out longer or shorter than its length fails.
     ///
     /// ```sable
     /// let pipe = Pipe()
@@ -289,7 +290,8 @@ public final class HttpBody: AsyncReader {
     /// The body read no further: what it reads from is let go. A response's
     /// connection closed before its body ended is not kept for another
     /// request; a pipe's reader is completed, so that what writes to it
-    /// stops waiting. A request's or a response's that is being sent is cut
+    /// stops waiting; a body read through this one, a multipart's part or
+    /// one given as its stream, is closed too. A request's or a response's that is being sent is cut
     /// off: its stream is reset, or its connection closed, and the other
     /// end does not take it for a whole one.
     public fn close() {
@@ -303,7 +305,8 @@ public final class HttpBody: AsyncReader {
     }
 
     /// The next bytes of a request's body, to be sent, none at its end: an
-    /// error where it was closed before that.
+    /// error where it was closed before that, or is not as long as its
+    /// length says.
     fn readToSend() async throws(HttpError) -> U8[] {
         var bytes: U8[] = []
         do {
@@ -315,6 +318,19 @@ public final class HttpBody: AsyncReader {
         // A read that was let go may have given what the pipe held.
         if (sending?.isCut ?? false) || bytes.isEmpty && cut {
             throw .InvalidRequest("the request's body was closed before its end")
+        }
+
+        // Its length was sent before it: what is past that would be read as
+        // another request (over HTTP/1.1), and what is short of it waited
+        // for.
+        if let said = length {
+            if position > said {
+                throw .InvalidRequest("the request's body has more than the \(said) bytes it was said to have")
+            }
+
+            if bytes.isEmpty && position < said {
+                throw .InvalidRequest("the request's body ended after \(position) of the \(said) bytes it was said to have")
+            }
         }
 
         return bytes
@@ -342,6 +358,10 @@ public final class HttpBody: AsyncReader {
                     unsafe {
                         _ = Task.detached { await pipe.complete() }
                     }
+                } else if let parts = reader as? MultipartStream {
+                    parts.close()
+                } else if let inner = reader as? HttpBody {
+                    inner.close()
                 }
             }
             // Its bytes are kept, so that it can still be sent again.

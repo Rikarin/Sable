@@ -41,7 +41,8 @@ fn everySignerVerifies() throws {
     expect(read.bytes == signed.bytes && read.payload! == [1, 2, 3] && read.signatures.count == 3)
     expect(read.signatures[2].keyId! == [3] && read.signatures[2].protectedHeader.algorithm == .Ps256)
     for (key, algorithm) in keys {
-        try read.verify(with: key.publicKey!, algorithms: [algorithm], externalData: [9])
+        let verified = try read.verify(with: key.publicKey!, algorithms: [algorithm], externalData: [9])
+        expect(verified.protectedHeader.algorithm == algorithm && verified.keyId! == key.keyId!)
         expectThrows(JoseError.InvalidSignature) { try read.verify(with: key.publicKey!, algorithms: [algorithm]) }
         expectThrows(JoseError.AlgorithmNotAllowed(algorithm: "\(algorithm.identifier)")) { try read.verify(with: key.publicKey!, algorithms: [.Es512], externalData: [9]) }
     }
@@ -249,4 +250,48 @@ fn anAesMacTakesAKeyOfItsLength() throws {
             _ = try CoseMac0.authenticate([1], with: CoseKey(.Symmetric(.random(byteCount: other))), algorithm: algorithm)
         }
     }
+}
+
+/// The key, whose codes anyone can make where it is empty.
+fn keyOf(_ count: Int) -> CoseKey {
+    return CoseKey(.Symmetric(SymmetricKey(U8[](repeating: 7, count: count))))
+}
+
+// An HMAC's key may have had any length, none among them (#3546).
+@test(arguments: [(CoseAlgorithm.Hmac256Truncated64, 32), (.Hmac256, 32), (.Hmac384, 48), (.Hmac512, 64)])
+fn anHmacsKeyIsAsLongAsItsDigest(_ algorithm: CoseAlgorithm, _ least: Int) throws {
+    let payload = CborValue.Bytes(value: [1])
+    let header = CborValue.Bytes(value: protectedBytes(algorithm))
+    let unprotected = CborValue.Map(entries: [])
+    // The recipient by "direct", and by A256KW of the key that wraps.
+    let wrapping = keyOf(32)
+    let direct = CborValue.Array(items: [.Bytes(value: []), .Map(entries: [CborEntry(key: .integer(1), value: .integer(-6))]), .Bytes(value: [])])
+    for count in [0, 1, least - 1] {
+        let refused = JoseError.UnsuitableKey(reason: "a key of \(count) bytes for COSE algorithm \(algorithm.identifier), which takes \(least) at least")
+        let key = keyOf(count)
+        expectThrows(refused) { _ = try CoseMac0.authenticate([1], with: key, algorithm: algorithm) }
+        expectThrows(refused) { _ = try CoseMac.authenticate([1], for: [(key, .Direct)], algorithm: algorithm) }
+
+        let mac0 = try CborValue.Tagged(tag: 17, value: .Array(items: [header, unprotected, payload, .Bytes(value: [])])).bytes()
+        expectThrows(refused) { try CoseMac0.parse(mac0).verify(with: key, algorithms: all) }
+        let mac = try CborValue.Tagged(tag: 97, value: .Array(items: [header, unprotected, payload, .Bytes(value: []), .Array(items: [direct])])).bytes()
+        expectThrows(refused) { try CoseMac.parse(mac).verify(with: key, algorithms: all) }
+    }
+
+    // A content key that is wrapped, of 16 bytes.
+    let content = SymmetricKey(U8[](repeating: 7, count: 16))
+    let wrapped = try AesKeyWrap(key: SymmetricKey(U8[](repeating: 7, count: 32))).wrap(content)
+    let recipient = CborValue.Array(items: [.Bytes(value: []), .Map(entries: [CborEntry(key: .integer(1), value: .integer(-5))]), .Bytes(value: wrapped)])
+    let mac = try CborValue.Tagged(tag: 97, value: .Array(items: [header, unprotected, payload, .Bytes(value: []), .Array(items: [recipient])])).bytes()
+    expectThrows(saying: "a key of 16 bytes for COSE algorithm \(algorithm.identifier), which takes \(least) at least") { try CoseMac.parse(mac).verify(with: wrapping, algorithms: all) }
+
+    for count in [least, least + 1] {
+        let made = try CoseMac0.authenticate([1], with: keyOf(count), algorithm: algorithm)
+        try CoseMac0.parse(made.bytes).verify(with: keyOf(count), algorithms: [algorithm])
+    }
+}
+
+/// A protected header of the algorithm alone.
+fn protectedBytes(_ algorithm: CoseAlgorithm) -> U8[] {
+    return try! CborValue.Map(entries: [CborEntry(key: .integer(1), value: .integer(algorithm.identifier))]).bytes()
 }

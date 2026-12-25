@@ -135,3 +135,98 @@ struct OneAsync: AsyncReader {
         return [1]
     }
 }
+
+// A task that waits for the pipe goes on once it is cancelled, as with any
+// other stream, and the pipe has every byte still (#3355).
+
+fn readSomehow(_ reader: PipeReader, _ way: Int) async throws(IoError) {
+    var room = U8[](repeating: 0, count: 4)
+    var sink = MemoryStream()
+    switch way {
+        case 0: _ = try await reader.read(upTo: 10)
+        case 1: _ = try await reader.read(into: &room[0...])
+        case 2: try await reader.copy(to: NullAsync())
+        default: try await reader.copy(to: &sink)
+    }
+}
+
+@test
+fn aCancelledTaskReadsNoLonger() async {
+    let pipe = Pipe()
+    for way in 0..<4 {
+        let waiting = Task.spawn { await thrown { try await readSomehow(pipe.reader, way) } }
+        await Task.settle()
+        expect(!waiting.isFinished)
+        waiting.cancel()
+        assertEqual(await waiting.value, "IoError.Cancelled")
+    }
+
+    // What was looked at and not consumed is given again.
+    try! await pipe.writer.write([1, 2])
+    let looked = await pipe.reader.read()
+    await pipe.reader.advance(consumed: 0, examined: looked.buffer.count)
+    let waiting = Task.spawn { await pipe.reader.read() }
+    await Task.settle()
+    waiting.cancel()
+    let canceled = await waiting.value
+    expect(canceled.isCanceled && !canceled.isCompleted && canceled.buffer.toArray() == [1, 2])
+    await pipe.reader.advance(consumed: 0)
+    try! await pipe.writer.write([3])
+    expect(try! await pipe.reader.read(upTo: 10) == [1, 2, 3])
+}
+
+@test
+fn aCancelledTaskFlushesNoLonger() async {
+    let pipe = Pipe(pauseWriterThreshold: 4, resumeWriterThreshold: 2)
+    let writing = Task.spawn { await thrown { try await pipe.writer.write([1, 2, 3, 4, 5]) } }
+    await Task.settle()
+    expect(!writing.isFinished)
+    writing.cancel()
+    assertEqual(await writing.value, "IoError.Cancelled")
+
+    let flushing = Task.spawn { await pipe.writer.flush() }
+    await Task.settle()
+    expect(!flushing.isFinished)
+    flushing.cancel()
+    let flushed = await flushing.value
+    expect(flushed.isCanceled && !flushed.isCompleted)
+
+    let copying = Task.spawn {
+        await thrown {
+            var source = MemoryStream([6, 7])
+            try await pipe.writer.copy(from: &source)
+        }
+    }
+
+    await Task.settle()
+    copying.cancel()
+    assertEqual(await copying.value, "IoError.Cancelled")
+
+    // Every byte is there, each once, and the pipe goes on.
+    expect(try! await pipe.reader.read(upTo: 10) == [1, 2, 3, 4, 5, 6, 7])
+    try! await pipe.writer.write([8])
+    await pipe.writer.complete()
+    expect(try! await pipe.reader.read(upTo: 10) == [8])
+    expect(try! await pipe.reader.read(upTo: 10).isEmpty)
+}
+
+// One cancelled before it asks does not wait either, and is given what is
+// there without waiting.
+@test
+fn aTaskCancelledAlreadyDoesNotWaitForAPipe() async {
+    let pipe = Pipe(pauseWriterThreshold: 4, resumeWriterThreshold: 2)
+    try! await pipe.writer.write([1, 2])
+    let task = Task.spawn {
+        while !Task.isCancelled {
+            await Task.yield()
+        }
+
+        let there = await thrown { expect(try await pipe.reader.read(upTo: 10) == [1, 2]) }
+        let empty = await thrown { _ = try await pipe.reader.read(upTo: 10) }
+        let full = await thrown { try await pipe.writer.write([1, 2, 3, 4]) }
+        return "\(there) \(empty) \(full)"
+    }
+
+    task.cancel()
+    assertEqual(await task.value, "nothing IoError.Cancelled IoError.Cancelled")
+}

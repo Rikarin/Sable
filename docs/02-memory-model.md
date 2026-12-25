@@ -1092,7 +1092,7 @@ the churn** — is the idiom the language is designed to make natural.
 
 - Tier 0 values are `Sendable` when all fields are.
 - Tier 2 classes are not `Sendable` unless they are `@immutable`, whose every
-  property is a `let` of a Sendable type (S3097), or `actor`-isolated. Refcount operations on shared classes are atomic; on classes the
+  property, those it inherits too, is a `let` of a Sendable type (S3097), or `actor`-isolated. Refcount operations on shared classes are atomic; on classes the
   compiler proves are thread-local they are not. The header's flag word carries
   the decision at runtime for the cases the compiler cannot prove.
 - Regions are thread-affine by construction: a region reference is not

@@ -96,7 +96,7 @@ extension QuicEngine {
         }
 
         let room = datagramRoom
-        if room < 48 {
+        if room < QuicEngine.leastRoom {
             return none
         }
 
@@ -180,6 +180,32 @@ extension QuicEngine {
             let left = 3 * bytesReceived - bytesSent
             return left < maxDatagramSize ? left : maxDatagramSize
         }
+    }
+
+    /// The least a datagram, and a packet's payload, must have room for to
+    /// be begun.
+    static var leastRoom: Int => 48
+    static var leastPayload: Int => 24
+
+    /// Whether a packet of the space may go now, as far as its keys and what
+    /// a server may send to an address not validated say: where it may not,
+    /// the ACK it owes waits for more bytes to come, not for a time.
+    fn hasRoomForPacket(_ index: Int) -> Bool {
+        if isClient || addressValidated {
+            return true
+        }
+
+        let room = datagramRoom
+        if room < QuicEngine.leastRoom || spaces[index].writeKeys == none {
+            return false
+        }
+
+        // What `appendHeader` makes for a server: a short header, or a long
+        // one with its version, both ids, an Initial's empty token and the
+        // Length.
+        let numberLength = QuicPacketHeader.numberLength(spaces[index].nextPacketNumber, largestAcked: spaces[index].largestAcked)
+        let ids = index == 2 ? destinationId.count : 4 + 1 + destinationId.count + 1 + localIds[0].id.count + (index == 0 ? 1 : 0) + 2
+        return room - (1 + ids + numberLength) - 16 >= QuicEngine.leastPayload
     }
 
     /// The packet, put together in the datagram, protected where it is:
@@ -316,13 +342,13 @@ extension QuicEngine {
         let isProbe = spaces[index].probes > 0
         let canSend = isProbe || congestion.canSend(headerCount + 16 + 64)
         let ackDue = spaces[index].ackPending && spaces[index].ackDeadline != none && !(now < spaces[index].ackDeadline!)
-        var wantsToSend = left >= 24 && hasSomethingToSend(index)
+        var wantsToSend = left >= QuicEngine.leastPayload && hasSomethingToSend(index)
         if wantsToSend && !canSend {
             congestion.full(now)
             wantsToSend = false
         }
 
-        if left < 24 || (!ackDue && !wantsToSend && !isProbe) {
+        if left < QuicEngine.leastPayload || (!ackDue && !wantsToSend && !isProbe) {
             datagram.removeLast(datagram.count - start)
             return none
         }
@@ -517,7 +543,8 @@ extension QuicEngine {
         }
 
         while !datagramsOut.isEmpty && limit - payload.count >= datagramsOut[0].count + 3 {
-            QuicFrame.Datagram(datagramsOut.remove(at: 0)).encode(into: &payload)
+            let data = datagramsOut.remove(at: 0)
+            QuicFrame.Datagram(data, headCount: 1 + varintLength(data.count)).encode(into: &payload)
             eliciting = true
         }
 

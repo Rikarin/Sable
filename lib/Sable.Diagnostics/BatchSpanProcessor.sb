@@ -10,7 +10,10 @@ import Sable.Time
 /// waited for. OpenTelemetry's BatchSpanProcessor, with its defaults.
 ///
 /// A full batch is exported on the task that ended its last span, so the
-/// exporter should only hand the spans on, as `OtlpExporter` does.
+/// exporter should only hand the spans on, as `OtlpExporter` does. A span
+/// ended while another task exports is left queued, for that task to export
+/// once it is a batch's. The exporter's own work is not traced: a span
+/// started in it is not sampled.
 ///
 /// ```sable
 /// let exporter = InMemorySpanExporter()
@@ -43,7 +46,9 @@ public final class BatchSpanProcessor: SpanListener {
     let queue: Mutex<SpanRecord[]> = Mutex([])
     let lost: Atomic<Int> = Atomic(0)
 
-    // Held while a batch is taken and exported, so that batches go in order.
+    // Held while a batch is taken and exported, so that batches go in order:
+    // waited for by a flush alone, never by a span's end. Whoever had it
+    // looks for a full batch again after (exportFull).
     let exporting: Mutex<Int> = Mutex(0)
     let isOpen: Atomic<Bool> = Atomic(true)
 
@@ -68,6 +73,10 @@ public final class BatchSpanProcessor: SpanListener {
     public var queued: Int => queue.withLock { $0.count }
 
     public fn sample(_ tracer: Tracer, _ name: String, _ kind: SpanKind, traceId: TraceId, parent: SpanContext?) -> SamplingDecision {
+        if SpanExport.isCurrent {
+            return .Drop
+        }
+
         return sampler.shouldSample(traceId: traceId, parent: parent, name: name, kind: kind)
     }
 
@@ -76,14 +85,11 @@ public final class BatchSpanProcessor: SpanListener {
             return
         }
 
-        if !isOpen.load() {
-            lost.add(1)
-            return
-        }
-
         let kept = limits.apply(span)
         let count: Int? = queue.withLock { queue in
-            if queue.count >= maxQueueSize {
+            // Asked under the lock: a span queued before the processor was
+            // shut down is among those exported then.
+            if queue.count >= maxQueueSize || !isOpen.load() {
                 return none
             }
 
@@ -97,15 +103,16 @@ public final class BatchSpanProcessor: SpanListener {
         }
 
         if queued >= maxExportBatchSize {
-            exportBatches(whole: true)
+            exportFull()
         }
     }
 
     /// Every span queued exported now, a batch at a time, and the exporter
-    /// flushed.
+    /// flushed. An export under way is waited for, but not by the exporter
+    /// itself: what is queued then stays so.
     public fn flush() {
-        exportBatches(whole: false)
-        exporter.flush()
+        exportQueued()
+        SpanExport.flush(exporter)
     }
 
     /// What is queued exported every so often, on a task of its own, until
@@ -121,7 +128,7 @@ public final class BatchSpanProcessor: SpanListener {
         return Task.detached {
             while self.isOpen.load() && !Task.isCancelled {
                 try? await clock.sleep(for: pause)
-                self.exportBatches(whole: false)
+                self.exportQueued()
             }
 
             self.flush()
@@ -136,28 +143,60 @@ public final class BatchSpanProcessor: SpanListener {
         }
     }
 
-    // Batches taken from the queue and exported: only whole ones, or every
-    // span there is.
-    fn exportBatches(whole: Bool) {
-        exporting.withLock { _ in
-            while true {
-                let batch: SpanRecord[] = queue.withLock { queue in
-                    if queue.isEmpty || (whole && queue.count < maxExportBatchSize) {
-                        return []
-                    }
-
-                    let count = queue.count < maxExportBatchSize ? queue.count : maxExportBatchSize
-                    let taken = queue[0..<count].toArray()
-                    queue = queue[count...].toArray()
-                    return taken
+    // Full batches exported for as long as there is one, unless someone is
+    // exporting: they come here themselves once done, so none is left.
+    fn exportFull() {
+        while queued >= maxExportBatchSize {
+            let had = exporting.withLockIfAvailable { _ in
+                // Another may have taken it since.
+                let batch = take(atLeast: maxExportBatchSize, atMost: maxExportBatchSize)
+                if !batch.isEmpty {
+                    SpanExport.export(batch, to: exporter)
                 }
 
-                if batch.isEmpty {
-                    return
-                }
-
-                exporter.export(batch)
+                return true
             }
+
+            if had == none {
+                return
+            }
+        }
+    }
+
+    // The spans queued as this has its turn exported: not those queued
+    // meanwhile, of which there may be no end.
+    fn exportQueued() {
+        // An exporter that asks would wait for itself.
+        if SpanExport.isCurrent {
+            _ = exporting.withLockIfAvailable { _ in exportAll() }
+        } else {
+            exporting.withLock { _ in exportAll() }
+        }
+
+        exportFull()
+    }
+
+    fn exportAll() {
+        var left = queued
+        while left > 0 {
+            let batch = take(atLeast: 1, atMost: left < maxExportBatchSize ? left : maxExportBatchSize)
+            left -= batch.count
+            SpanExport.export(batch, to: exporter)
+        }
+    }
+
+    // The first spans taken from the queue; none where there are fewer than
+    // the least. The export's lock is held.
+    fn take(atLeast least: Int, atMost most: Int) -> SpanRecord[] {
+        return queue.withLock { queue in
+            if queue.count < least {
+                return []
+            }
+
+            let count = queue.count < most ? queue.count : most
+            let taken = queue[0..<count].toArray()
+            queue = queue[count...].toArray()
+            return taken
         }
     }
 }

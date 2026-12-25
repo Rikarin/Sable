@@ -343,3 +343,68 @@ fn anyEditsReadBackAsTheyWereMade() {
         expect(after.hasPrefix("# top\n"), after)
     }
 }
+
+/// Each document's place was counted from the text's start: this took
+/// minutes.
+@test
+fn aStreamOfManyDocumentsIsOpenedInOneGo() throws {
+    let count = 100_000
+    let text = "--- a\n".repeated(count) + "---\n- b\n-  c # d\n"
+    let stream = try YamlStream(text)
+    assertEqual(stream.documents.count, count + 1)
+    let last = stream.documents[count].root
+    assertEqual(last[1]!.line, count + 3)
+    assertEqual(last[1]!.column, 4)
+    last.items[1] = .string("e")
+    assertEqual(try stream.documents[count].text(), "---\n- b\n- e # d\n")
+    assertEqual(try stream.documents[1].text(), "--- a\n")
+}
+
+/// The text was read back with its keys '<<' merged, was never the document
+/// as it is, and so was written anew.
+@test(arguments: [YamlOptions(mergeKeys: true), YamlOptions(schema: .Yaml11), YamlOptions(mergeKeys: true, schema: .Yaml11), YamlOptions()])
+fn aStreamWithMergeKeysKeepsItsFormatting(options: YamlOptions) throws {
+    let text = "# top\nbase: &b {x: 1}\n\n# live\nlive:\n    <<: *b   # merged\n    z:  2\nport: 1\n"
+    let stream = try YamlStream(text, options)
+    let root = stream.documents[0].root
+    root["port"] = .int(2)
+    assertEqual(try stream.text(), text.replacing("port: 1", with: "port: 2"))
+    root["live"]!["z"] = .int(3)
+    assertEqual(try stream.text(), text.replacing("port: 1", with: "port: 2").replacing("z:  2", with: "z: 3"))
+    root["base"]!["x"] = .int(4)
+    assertEqual(try stream.text(), "# top\nbase: &b {x: 4}\n\n# live\nlive:\n    <<: *b   # merged\n    z: 3\nport: 2\n")
+}
+
+@test
+fn aCommentAfterAValueThatBecomesACollectionIsKept() throws {
+    let numbers = [YamlNode.int(1), .int(2)]
+    assertEqual(try edited("a: 1 # why\nb: 2\n") { $0["a"] = .sequence(numbers, style: .Flow) }, "a: [1, 2] # why\nb: 2\n")
+    assertEqual(try edited("a: 1 # why\nb: 2\n") { $0["a"] = .sequence(numbers) }, "a: # why\n  - 1\n  - 2\nb: 2\n")
+    assertEqual(try edited("a: [1] # why\nb: 2\n") { $0["a"]!.anchor = "k" }, "a: &k [1] # why\nb: 2\n")
+    assertEqual(try edited("a: {x: 1} # why\n") { $0["a"]!.collectionStyle = .Block }, "a: # why\n  x: 1\n")
+    assertEqual(try edited("- 1 # why\n- 3\n") { $0.items[0] = .sequence(numbers) }, "- # why\n  - 1\n  - 2\n- 3\n")
+    assertEqual(try edited("- 1 # why\n- 3\n") { $0.items[0] = .mapping([YamlEntry(.string("x"), .int(1))]) }, "- # why\n  x: 1\n- 3\n")
+    assertEqual(try edited("- 1 # why\n- 3\n") { $0.items[0] = .sequence(numbers, style: .Flow) }, "- [1, 2] # why\n- 3\n")
+    assertEqual(try edited("? a\n: 1 # why\n") { $0["a"] = .sequence(numbers) }, "? a\n: # why\n  - 1\n  - 2\n")
+}
+
+@test
+fn aCommentAfterARootThatBecomesACollectionIsKept() throws {
+    for (text, style, expected) in [
+        ("1 # why\n", YamlCollectionStyle.Flow, "[1] # why\n"), ("--- 1 # why\n", .Flow, "--- [1] # why\n"),
+        ("1 # why\n", .Block, "# why\n- 1\n"), ("--- 1 # why\n", .Block, "---\n# why\n- 1\n"),
+    ] {
+        let stream = try YamlStream(text)
+        stream.documents[0].root = .sequence([.int(1)], style: style)
+        assertEqual(try stream.text(), expected)
+    }
+}
+
+/// What is printed has the comments that were read, each at the same node.
+@test(arguments: [
+    "a: [1] # why\n", "a: {x: 1} # why\nb: 2\n", "- [1, [2]] # why\n- 3 # three\n", "a: # why\n  - 1 # one\n",
+    "- # why\n  - 1 # one\n", "- # why\n  x: 1\n", "a: &k [1] # why\nb: *k # that\n", "[1] # why\n", "- [] # none\n",
+])
+fn theCommentsAfterCollectionsArePrinted(text: String) throws {
+    assertEqual(try Yaml.print(try YamlStream(text).documents[0].root), text)
+}

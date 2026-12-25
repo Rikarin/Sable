@@ -38,6 +38,17 @@ final class JsonInput {
     // looked for: `noteKeys` found two alike, or one with an escape.
     var repeats: Bool = false
 
+    // Where each long array and object deep in the document starts and ends,
+    // in the order they start: `valueEnd` steps over one at once, where
+    // scanning it for each value around it would take the document's length
+    // times its depth. While the document is checked, the innermost open one
+    // (-1 for none), whose end is the one open around it.
+    var spans: JsonSpan[] = []
+    var openSpan: Int = -1
+
+    // The way from the root to the value whose path was found last.
+    var way: JsonStep[] = []
+
     // Where a string with escapes is unescaped before it is made.
     var scratch: U8[] = []
 
@@ -56,6 +67,9 @@ final class JsonInput {
         journal.removeAll(keepingCapacity: true)
         repeats = false
         marksStart = 0
+        way.removeAll(keepingCapacity: true)
+        spans.removeAll(keepingCapacity: true)
+        openSpan = -1
     }
 
     // ---- Keys an object has twice ----------------------------------------------
@@ -115,6 +129,44 @@ final class JsonInput {
             hints.removeLast(hints.count - marksStart + 1)
             marksStart = outer
         }
+    }
+
+    // The start or end of an array or object of a document being checked,
+    // deeper than `jsonShallowDepth` or the end of what is: noted, and
+    // forgotten where it turns out short.
+    fn noteSpan(_ token: JsonToken, _ reader: JsonReader) {
+        if token == .BeginArray || token == .BeginObject {
+            if reader.depth > jsonShallowDepth {
+                spans.append(JsonSpan { start: reader.valueStart, end: openSpan })
+                openSpan = spans.count - 1
+            }
+        } else {
+            // What is in it is shorter yet, and forgotten: it is the last.
+            let closed = openSpan
+            openSpan = spans[closed].end
+            if reader.valueEnd - spans[closed].start < jsonLongValue {
+                spans.removeLast()
+            } else {
+                spans[closed].end = reader.valueEnd
+            }
+        }
+    }
+
+    // Where the long array or object that starts at 'i' ends, or none where
+    // it is not noted.
+    fn spanEnd(_ i: Int) -> Int? {
+        var low = 0
+        var high = spans.count
+        while low < high {
+            let middle = (low + high) / 2
+            if spans[middle].start < i {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low < spans.count && spans[low].start == i ? spans[low].end : none
     }
 
     // The document is checked: what the marks took is the hints' now.
@@ -180,9 +232,32 @@ final class JsonInput {
             return at
         }
 
+        return spans.isEmpty ? containerEnd(i, noted: false) : notedEnd(i)
+    }
+
+    // Where the array or object that starts at 'i' ends, which may be noted.
+    @inline(never)
+    fn notedEnd(_ i: Int) -> Int {
+        return containerEnd(i, noted: true)
+    }
+
+    // The same, built once for a document that has some noted and once for
+    // one that has none, as most have, which need not ask at each byte.
+    @inline(always)
+    fn containerEnd(_ i: Int, noted: Bool) -> Int {
+        // One longer than this may be noted.
+        var limit = noted ? i + jsonLongValue - 1 : .max
         var depth = 0
         var at = i
         while true {
+            if noted && at >= limit {
+                if let end = spanEnd(i) {
+                    return end
+                }
+
+                limit = .max
+            }
+
             let byte = bytes[at]
             if byte == 0x22 {
                 at = stringEnd(at)
@@ -337,35 +412,85 @@ final class JsonInput {
     // ---- Where a value is --------------------------------------------------------
 
     // The path of the value that starts at 'target', found from the root's
-    // down: what an error says.
+    // down: what an error says. The way to the value asked for last is kept,
+    // and the way to one after it goes on from there, so that an error for
+    // each element of an array, as a trial of an untagged union's first case
+    // makes, does not step over the elements before it again.
     fn path(of target: Int) -> String {
-        var path = "$"
         var at = root
-        while at != target {
-            let bracket = bytes[at]
-            var item = firstItem(at)
-            var index = 0
-            var found = false
-            while !found && !isClose(item) {
-                let value = bracket == 0x7B ? memberValue(item) : item
-                let end = valueEnd(value)
-                if target >= value && target < end {
-                    path += bracket == 0x7B ? jsonPathKey(string(item)) : "[\(index)]"
-                    at = value
-                    found = true
-                } else {
-                    item = itemAfter(end)
-                    index += 1
-                }
-            }
+        var level = 0
+        while at != target && goDown(from: at, level, to: target) {
+            at = way[level].value
+            level += 1
+        }
 
-            if !found {
-                return path
-            }
+        var path = "$"
+        for i in 0..<level {
+            let step = way[i]
+            path += step.index < 0 ? jsonPathKey(string(step.item)) : "[\(step.index)]"
         }
 
         return path
     }
+
+    // Whether the value that starts at 'target' is in the one at 'at', that
+    // many levels under the root: the step to it is then 'way[level]'.
+    fn goDown(from at: Int, _ level: Int, to target: Int) -> Bool {
+        let isObject = bytes[at] == 0x7B
+        var item = 0
+        var index = 0
+        if level < way.count && target >= way[level].value {
+            let last = way[level]
+            if target < last.end {
+                return true
+            }
+
+            item = itemAfter(last.end)
+            index = last.index + 1
+        } else {
+            item = firstItem(at)
+        }
+
+        way.removeLast(way.count - level)
+        while !isClose(item) {
+            let value = isObject ? memberValue(item) : item
+            let end = valueEnd(value)
+            if target < end {
+                if target < value {
+                    return false
+                }
+
+                way.append(JsonStep { item: item, index: isObject ? -1 : index, value: value, end: end })
+                return true
+            }
+
+            item = itemAfter(end)
+            index += 1
+        }
+
+        return false
+    }
+}
+
+// How deep an array or object is not noted (a flat document's never are),
+// and how many bytes long one is that is.
+const jsonShallowDepth = 4
+const jsonLongValue = 256
+
+// Where an array or object starts and ends.
+struct JsonSpan {
+    let start: Int
+    var end: Int
+}
+
+// A step from a value to one in it: where the element or the member's key
+// starts, the element's index (-1 for a member), and where the value starts
+// and ends.
+struct JsonStep {
+    let item: Int
+    let index: Int
+    let value: Int
+    let end: Int
 }
 
 // Whether the byte can be in a number or a literal (true, false, null).

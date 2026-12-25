@@ -732,7 +732,7 @@ public struct ConformanceChecker {
                 continue
             }
 
-            ConformanceChecker.reportEscapingAdded(
+            ConformanceChecker.reportAttributeAdded(
                 function,
                 overridden,
                 "'\(type.name).\(name)' overrides '\(ConformanceChecker.ownerName(overridden)).\(ConformanceChecker.memberName(overridden))'",
@@ -881,6 +881,14 @@ public struct ConformanceChecker {
             return "which is not 'unsafe', but is"
         }
 
+        // A call through the base passes each argument the base's way: what
+        // it lends is not the override's to destroy, nor a value an address.
+        for i in 0..<function.parameters.count {
+            if let differs = ConformanceChecker.passedOtherwise(function.parameters[i], overridden.parameters[i], "the base's") {
+                return "but \(differs)"
+            }
+        }
+
         let thrown = function.thrownType
         var allowed: TypeSymbol? = none
         if let declared = overridden.thrownType {
@@ -912,11 +920,35 @@ public struct ConformanceChecker {
         return none
     }
 
-    /// A closure parameter '@escaping' where the member it stands for (the
-    /// base method it overrides, the requirement it meets) is not (S3210): a
-    /// caller through that one lends its closure for the call only, and may
-    /// have captured what dies after it.
-    static fn reportEscapingAdded(
+    /// How a parameter is passed, 'inout', 'out' or 'consuming', where the one
+    /// it stands for ('original', "the requirement's") is passed another way;
+    /// none where both are passed alike.
+    static fn passedOtherwise(_ given: ParameterSymbol, _ wanted: ParameterSymbol, _ original: String) -> String? {
+        fn written(_ parameter: ParameterSymbol) -> String {
+            return match parameter.modifier {
+                case .InOut     => "inout"
+                case .Out       => "out"
+                case .Consuming => "consuming"
+                case .None, .In => ""
+            }
+        }
+
+        let (itsOwn, asked) = (written(given), written(wanted))
+        if itsOwn == asked {
+            return none
+        }
+
+        return itsOwn.isEmpty ? "its parameter '\(given.name)' is not '\(asked)', and \(original) is"
+            : asked.isEmpty ? "its parameter '\(given.name)' is '\(itsOwn)', and \(original) is not"
+            : "its parameter '\(given.name)' is '\(itsOwn)', and \(original) is '\(asked)'"
+    }
+
+    /// A closure parameter '@escaping' or '@Sendable' where the member it
+    /// stands for (the base method it overrides, the requirement it meets) is
+    /// not (S3210): a caller through that one lends its closure for the call
+    /// only, and may have captured what dies after it, or what no two tasks
+    /// may have.
+    static fn reportAttributeAdded(
         _ function: FunctionSymbol,
         _ original: FunctionSymbol,
         _ what: String,
@@ -929,16 +961,23 @@ public struct ConformanceChecker {
             let parameter = function.parameters[i]
             let given = original.parameters[i]
             i += 1
+            var added = "@escaping"
+            var why = "lends the closure only for the call, so it may not be kept"
             if !parameter.isEscaping || !(parameter.type is FunctionTypeSymbol) || given.isEscaping {
-                continue
+                if !parameter.isSendable || given.isSendable {
+                    continue
+                }
+
+                added = "@Sendable"
+                why = "gives a closure nothing checked to be Sendable, so no other task may run it"
             }
 
             ConformanceChecker.report(
                 diagnostics,
                 .ERR_EscapingAdded,
                 function,
-                "\(what), whose '\(given.name)' is not '@escaping', but its '\(parameter.name)' is: \(caller) lends the closure only "
-                + "for the call, so it may not be kept; take '@escaping' off '\(parameter.name)', or put it on the original too",
+                "\(what), whose '\(given.name)' is not '\(added)', but its '\(parameter.name)' is: \(caller) \(why); "
+                + "take '\(added)' off '\(parameter.name)', or put it on the original too",
                 original.declaredHere(place)
             )
             return
@@ -1884,7 +1923,7 @@ public struct ConformanceChecker {
                 return
             }
 
-            ConformanceChecker.reportEscapingAdded(
+            ConformanceChecker.reportAttributeAdded(
                 candidate,
                 requirement,
                 "'\(site.name).\(candidate.name)' meets '\(proto.name).\(requirement.name)'",
@@ -2071,6 +2110,12 @@ public struct ConformanceChecker {
         let hasSetter = candidate.isComputed ? candidate.hasSetter : candidate.isMutable
         if requiresSetter && !hasSetter {
             return "cannot be written, but '\(proto.name)' requires '\(requirement.name)' to have a setter"
+        }
+
+        // Nothing checks a closure set through the protocol, whose
+        // properties cannot be '@Sendable', and a task may run this one's.
+        if requiresSetter && candidate.isSendable {
+            return "is '@Sendable', but '\(proto.name)' lets any closure be set as its '\(requirement.name)'"
         }
 
         // Nothing vouches for what is reached through the protocol, whose
@@ -2525,12 +2570,14 @@ public struct ConformanceChecker {
                 return "its parameter \(i + 1) is labelled '\(given.passedLabel)', not '\(wanted.passedLabel)'"
             }
 
-            if (given.modifier == .InOut) != (wanted.modifier == .InOut) || (given.modifier == .Out) != (wanted.modifier == .Out) {
-                let itsOwn = given.modifier == .InOut ? "inout" : given.modifier == .Out ? "out" : ""
-                let asked = wanted.modifier == .InOut ? "inout" : wanted.modifier == .Out ? "out" : ""
-                return itsOwn.isEmpty ? "its parameter '\(given.name)' is not '\(asked)', and the requirement's is"
-                    : asked.isEmpty ? "its parameter '\(given.name)' is '\(itsOwn)', and the requirement's is not"
-                    : "its parameter '\(given.name)' is '\(itsOwn)', and the requirement's is '\(asked)'"
+            // A call through the protocol copies what a 'consuming' parameter
+            // takes, or destroys what one that is not leaves, but for what
+            // cannot be copied: that the caller still has, and destroys. An
+            // initialiser owns what it is given either way.
+            if let differs = ConformanceChecker.passedOtherwise(given, wanted, "the requirement's"),
+                given.modifier != .Consuming && wanted.modifier != .Consuming || given.isCallersStorage || wanted.isCallersStorage
+                || given.modifier == .Consuming && requirement.functionKind != .Initializer && Copyability.isNoncopyable(given.type) {
+                return differs
             }
         }
 
@@ -2783,7 +2830,8 @@ public struct ConformanceChecker {
         }
 
         if let array = type as? ArrayTypeSymbol {
-            return ArrayTypeSymbol(ConformanceChecker.substituteSelf(array.elementType, proto, conformer), array.arrayKind)
+            let element = ConformanceChecker.substituteSelf(array.elementType, proto, conformer)
+            return ArrayTypeSymbol(element, array.arrayKind, capacity: array.capacity, capacityParameter: array.capacityParameter)
         }
 
         // '(Self, Bool)': each element.
@@ -2817,6 +2865,7 @@ public struct ConformanceChecker {
             substituted.isRethrows = function.isRethrows
             substituted.inOutParameters = function.inOutParameters
             substituted.escapingParameters = function.escapingParameters
+            substituted.sendableParameters = function.sendableParameters
             return substituted
         }
 

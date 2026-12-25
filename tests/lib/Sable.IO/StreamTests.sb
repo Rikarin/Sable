@@ -538,6 +538,19 @@ fn aTextReaderReadsChunksOfItsOwnBuffer() throws {
     expect(try text.readToEnd() == "héllo wörld")
 }
 
+// What `read()` gives until it gives "".
+fn untilEmpty<R: Reader>(_ reader: inout TextReader<R>) -> String {
+    var all = ""
+    while true {
+        let text = try! reader.read()
+        if text.isEmpty {
+            return all
+        }
+
+        all += text
+    }
+}
+
 // What a line's chunk held past it is not passed over (#1638).
 @test
 fn aChunkAfterALineIsWhatFollowsIt() {
@@ -551,13 +564,7 @@ fn aChunkAfterALineIsWhatFollowsIt() {
             rest = rest.splitOnce("\n")?.1 ?? ""
         }
 
-        // A chunk may end within a character, and be of no text yet.
-        var got = ""
-        for _ in 0...text.utf8Bytes().count + 1 {
-            got += try! reader.read()
-        }
-
-        expect(got == rest)
+        expect(untilEmpty(&reader) == rest)
         expect(try! reader.readLine() == none && try! reader.readToEnd() == "")
     }
 
@@ -592,4 +599,147 @@ async fn oneEncodingServesManyTasks() {
     for task in tasks {
         expect(await task.value == 50)
     }
+}
+
+// "" is the end alone, not a chunk that ends no character or is only a byte
+// order mark (#3353).
+let pieceEncodings: (TextEncoding, String)[] = [
+    (.Utf8, "aé€😀z"),
+    (.Latin1, "aéz"),
+    (.Utf16LittleEndian, "aé€😀z"),
+    (.Utf16BigEndian, "aé€😀z"),
+    (.Utf32LittleEndian, "aé€😀z"),
+    (.Utf32BigEndian, "aé€😀z"),
+    (.codePage(.ShiftJis), "a日本z"),
+    (.codePage(.Gb18030), "a日😀z"),
+]
+
+@test(arguments: pieceEncodings)
+fn aTextReadAByteAtATimeIsEmptyOnlyAtItsEnd(_ encoding: TextEncoding, _ text: String) throws {
+    var writer = EncodingWriter(MemoryStream(), encoding: encoding)
+    try writer.write(text)
+    try writer.flush()
+    var plain = TextReader(trickle(writer.inner.bytes, [1]), encoding: encoding, detectingByteOrderMark: false)
+    expect(untilEmpty(&plain) == text)
+
+    // One cut short ends in U+FFFD, and then in "".
+    var short = writer.inner.bytes
+    short.append(contentsOf: short[0...])
+    short.removeLast()
+    var cut = TextReader(trickle(short, [1]), encoding: encoding, detectingByteOrderMark: false)
+    expect(untilEmpty(&cut).hasPrefix(text))
+}
+
+@test
+fn aChunkOfAByteOrderMarkAloneIsNotTheEnd() {
+    var wide = TextReader(trickle([0xFF, 0xFE, 0, 0, 0x69, 0, 0, 0], [4]))
+    expect(try! wide.read() == "i" && try! wide.read() == "")
+    var empty = TextReader(MemoryStream([0xFF, 0xFE]))
+    expect(try! empty.read() == "")
+}
+
+/// Gives a byte a read, and throws once, when it has given 'failAt'.
+struct Faltering: Reader {
+    let bytes: U8[]
+    var failAt: Int
+    var at = 0
+
+    mutating fn read(into buffer: inout U8[:]) throws(IoError) -> Int {
+        if at == failAt {
+            failAt = -1
+            throw .Cancelled
+        }
+
+        if at == bytes.count {
+            return 0
+        }
+
+        buffer[0] = bytes[at]
+        at += 1
+        return 1
+    }
+}
+
+// The bytes read while looking for a byte order mark are kept when the next
+// read throws (#3914).
+@test(arguments: [0, 1, 2, 3, 4])
+fn aReadThatThrowsLosesNoByte(_ failAt: Int) {
+    let marked: U8[][] = [
+        [0x61, 0x62, 0x63, 0x64, 0x65],
+        [0xEF, 0xBB, 0xBF, 0x61, 0x62, 0x63, 0x64, 0x65],
+        [0xFF, 0xFE, 0x61, 0, 0x62, 0, 0x63, 0, 0x64, 0, 0x65, 0],
+        [0, 0, 0xFE, 0xFF, 0, 0, 0, 0x61, 0, 0, 0, 0x62, 0, 0, 0, 0x63, 0, 0, 0, 0x64, 0, 0, 0, 0x65],
+    ]
+    for bytes in marked {
+        var text = TextReader(Faltering(bytes: bytes, failAt: failAt))
+        var all = ""
+        var threw = 0
+        while true {
+            do {
+                let piece = try text.read()
+                if piece.isEmpty {
+                    break
+                }
+
+                all += piece
+            } catch {
+                threw += 1
+            }
+        }
+
+        expect(all == "abcde" && threw == 1, "\(all) of \(bytes)")
+    }
+}
+
+/// Gives a piece a read, as a terminal or a socket does, and counts them;
+/// one past the last is a failure, as nothing more is typed yet.
+struct Pieces: Reader {
+    let pieces: U8[][]
+    var reads = 0
+
+    mutating fn read(into buffer: inout U8[:]) throws(IoError) -> Int {
+        if reads == pieces.count {
+            throw .Cancelled
+        }
+
+        let piece = pieces[reads]
+        reads += 1
+        buffer[0..<piece.count] = piece
+        return piece.count
+    }
+}
+
+// What cannot become a byte order mark is not waited past (#3352).
+@test(arguments: ["\n", "y\n", "no\n"])
+fn aShortFirstPieceIsGivenBeforeMoreIsRead(_ first: String) throws {
+    var lines = TextReader(Pieces(pieces: [first.utf8Bytes()]))
+    assertEqual(try lines.readLine(), first.trimmed().toString())
+    var text = TextReader(Pieces(pieces: [first.utf8Bytes()]))
+    assertEqual(try text.read(), first)
+}
+
+@test(arguments: [
+    ([0xEF, 0xBB, 0xBF], [0x79], .Utf8),
+    ([0xFE, 0xFF], [0, 0x79], .Utf16BigEndian),
+    ([0xFF, 0xFE], [0x79, 0], .Utf16LittleEndian),
+    ([0xFF, 0xFE, 0, 0], [0x79, 0, 0, 0], .Utf32LittleEndian),
+    ([0, 0, 0xFE, 0xFF], [0, 0, 0, 0x79], .Utf32BigEndian),
+])
+fn aMarkIsFoundThoughItComesAByteAtATime(_ mark: U8[], _ letter: U8[], _ encoding: TextEncoding) throws {
+    var pieces: U8[][] = []
+    for byte in mark {
+        pieces.append([byte])
+    }
+
+    for byte in letter {
+        pieces.append([byte])
+    }
+
+    var text = TextReader(Pieces(pieces: pieces))
+    assertEqual(try text.read(), "y")
+    expect(text.encoding == encoding)
+
+    // Only the start of a mark: it is text, with what follows.
+    var cut = TextReader(Pieces(pieces: [[0xEF], [0x79]]))
+    assertEqual(try cut.read(), "\u{FFFD}y")
 }

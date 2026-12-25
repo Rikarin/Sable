@@ -206,12 +206,13 @@ extension String {
                 }
 
                 // The marks after the last starter, in their order: what was
-                // written of them taken back, and what follows put with it.
+                // written of them taken back, and what follows put with it,
+                // to the next starter, so that they are taken back once.
                 var scalars: Int[] = []
                 decompose(code, compatibility: compatibility, into: &scalars)
                 while i < end {
                     let (mark, markWidth) = scalarIn(textWindow(self, i, end))
-                    if combiningClassOf(mark) == 0 {
+                    if !decomposesToMark(mark, compatibility: compatibility) {
                         break
                     }
 
@@ -336,6 +337,28 @@ extension Char {
     }
 }
 
+/// Whether the scalar's decomposition starts with a mark: a mark's, and that
+/// of a few that are starters themselves, as U+0F73.
+fn decomposesToMark(_ code: Int, compatibility: Bool) -> Bool {
+    if code < 0x300 {
+        return false
+    }
+
+    let known = normalizationOf(code)
+    if (known & 0xFF) != 0 {
+        return true
+    }
+
+    if compatibility {
+        let value = compatibilityOf(code)
+        if (value >> 14 & 0x1F) != 0 {
+            return combiningClassOf(decomposed(Int(value & 0x3FFF))) != 0
+        }
+    }
+
+    return (known & normalizationLength) != 0 && combiningClassOf(decomposed(Int(known >> 8 & 0x1FFF))) != 0
+}
+
 /// The marks the writer ends in, in order, taken back.
 fn takeMarks(_ output: inout StringWriter) -> Int[] {
     var marks: Int[] = []
@@ -456,13 +479,23 @@ fn isWhole(_ code: Int, compatibility: Bool) -> Bool {
 }
 
 /// Each run of combining marks sorted by combining class, stably: a mark of
-/// class 0, a starter, is never moved past.
+/// class 0, a starter, is never moved past. A mark is moved back over those
+/// before it, but in a run too long for that.
 fn putInCanonicalOrder(_ scalars: inout Int[]) {
+    // Where the run being read starts.
+    var run = 0
     var i = 1
     while i < scalars.count {
         let mark = scalars[i]
         let markClass = combiningClassOf(mark)
-        if markClass != 0 {
+        if markClass == 0 {
+            run = i + 1
+        } else {
+            if i - run >= longMarkRun && combiningClassOf(scalars[i - 1]) > markClass {
+                i = countMarksInOrder(&scalars, from: run)
+                continue
+            }
+
             var j = i
             while j > 0 && combiningClassOf(scalars[j - 1]) > markClass {
                 scalars[j] = scalars[j - 1]
@@ -474,6 +507,45 @@ fn putInCanonicalOrder(_ scalars: inout Int[]) {
 
         i = i + 1
     }
+}
+
+/// How many marks after one starter are put in order one at a time.
+const longMarkRun = 32
+
+/// The run of marks that starts at the place put in the order of their
+/// classes, by counting those of each: where the run ends. Its first
+/// scalar may be one of class 0, which comes first.
+fn countMarksInOrder(_ scalars: inout Int[], from start: Int) -> Int {
+    var classes: U8[] = []
+    // Where the next mark of each class goes; first how many are of the
+    // class before it.
+    var places = filled(0, 257)
+    var end = start
+    while end < scalars.count {
+        let markClass = combiningClassOf(scalars[end])
+        if markClass == 0 && end > start {
+            break
+        }
+
+        classes.append(U8(markClass))
+        places[markClass + 1] += 1
+        end += 1
+    }
+
+    var before = start
+    for i in 0..<places.count {
+        before += places[i]
+        places[i] = before
+    }
+
+    let marks = scalars[start..<end].toArray()
+    for i in 0..<marks.count {
+        let markClass = Int(classes[i])
+        scalars[places[markClass]] = marks[i]
+        places[markClass] += 1
+    }
+
+    return end
 }
 
 /// Canonical composition of decomposed, ordered scalars: each scalar joins

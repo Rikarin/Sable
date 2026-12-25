@@ -224,6 +224,9 @@ public union LlvmAttribute {
 
     /// A call of a function LLVM knows by its name, left as it is.
     NoBuiltin
+
+    /// A narrow integer or a Bool C passes or returns, widened by the side
+    /// that gives it, on a target whose C does so (LlvmNative.extendsNarrow).
     ZeroExtended
     SignExtended
     NoAlias
@@ -732,11 +735,13 @@ public final class LlvmBuilder {
         return writtenNatively(.i64, "", c.constSub(nativeNumber(left), nativeNumber(right)))
     }
 
-    /// A constant struct of these parts (LLVMConstStructInContext).
-    public fn structure(_ parts: LlvmValue[]) -> LlvmValue {
+    /// A constant struct of these parts (LLVMConstStructInContext):
+    /// 'packed', one after the other, with no padding of LLVM's.
+    public fn structure(_ parts: LlvmValue[], packed: Bool = false) -> LlvmValue {
         let n = native
         let given = parts.map { self.nativeRef($0) }
-        return writtenNatively(.structure(parts.map { self.values[$0.handle].type }), "", c.constStructInContext(n.context, n.list(given), CUnsignedInt(given.count), 0))
+        let types = parts.map { self.values[$0.handle].type }
+        return writtenNatively(packed ? .packed(types) : .structure(types), "", c.constStructInContext(n.context, n.list(given), CUnsignedInt(given.count), packed ? 1 : 0))
     }
 
     /// The address of a function or a variable of the module, by the name C
@@ -1006,12 +1011,13 @@ public final class LlvmBuilder {
 
     /// LLVMBuildLoad2, LLVMSetAlignment, LLVMSetOrdering. 'align': the bytes
     /// the address is known to be aligned to, or 0 for the type's own; an
-    /// atomic access gives it.
+    /// atomic access gives it. Never more is said than the heap gives
+    /// ('accessAlign').
     public fn load(_ type: LlvmType, _ address: LlvmValue, align: Int = 0, ordering: LlvmOrdering = .Plain, facts: LlvmFact[] = [], as name: LlvmName = .Next) -> LlvmValue {
         let n = native
         let (b, c, loaded, from) = (f.building, self.c, n.type(type), nativeRef(address))
         let made = nativeNamed(type, name) { c.buildLoad2(b, loaded, from, $0) }
-        nativeAccess(nativeRef(made), align, ordering, facts)
+        nativeAccess(nativeRef(made), LlvmBuilder.accessAlign(type, align), ordering, facts)
         return made
     }
 
@@ -1019,7 +1025,7 @@ public final class LlvmBuilder {
     /// where it is, whatever stores there after it (LLVMSetVolatile).
     public fn store(_ value: LlvmValue, _ address: LlvmValue, align: Int = 0, ordering: LlvmOrdering = .Plain, kept: Bool = false, facts: LlvmFact[] = []) {
         let made = c.buildStore(f.building, nativeRef(value), nativeRef(address))
-        nativeAccess(made, align, ordering, facts)
+        nativeAccess(made, LlvmBuilder.accessAlign(values[value.handle].type, align), ordering, facts)
         if kept {
             c.setVolatile(made, 1)
         }
@@ -1029,8 +1035,18 @@ public final class LlvmBuilder {
     /// LLVMBuildStore), 'align' as a load's.
     public fn clear(_ address: LlvmValue, _ type: LlvmType, align: Int = 0, facts: LlvmFact[] = []) {
         let n = native
-        nativeAccess(c.buildStore(f.building, c.constNull(n.type(type)), nativeRef(address)), align, .Plain, facts)
+        nativeAccess(c.buildStore(f.building, c.constNull(n.type(type)), nativeRef(address)), LlvmBuilder.accessAlign(type, align), .Plain, facts)
     }
+
+    /// The alignment a load or a store of the type says, where 'align' is
+    /// known of the address, or 0. No more than a heap block has, whatever
+    /// the type's own is: a vector of 32 bytes, or what holds one, may be an
+    /// array's element, an object's field or a union's payload, 16 bytes
+    /// off, and a build for AVX2 makes an aligned instruction, which faults
+    /// there, of an access that says 32. Where LLVM sees the address is of a
+    /// slot, it knows better by itself.
+    static fn accessAlign(_ type: LlvmType, _ align: Int) -> Int =>
+        align > 0 ? align.min(other: TypeLayout.heapAlign) : type.isOverAligned ? TypeLayout.heapAlign : 0
 
     /// Builds what empties a slot live only where it is used: 'body', where
     /// the slot's life starts and not here, at no place of the source

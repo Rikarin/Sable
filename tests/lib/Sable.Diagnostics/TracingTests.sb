@@ -171,16 +171,20 @@ fn aSpanStartedByHandIsEndedOnce() {
 fn aParentCanBeGivenOrNone() {
     let remote = SpanContext.parse(traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")!
     let spans = recorded {
-        tracer.startSpan("child", parent: remote).end()
+        tracer.startSpan("child", parent: .Of(remote)).end()
         tracer.withSpan("outer") { _ in
-            tracer.startSpan("root", parent: .Some(none)).end()
+            tracer.startSpan("root", parent: .Root).end()
+            tracer.startSpan("inner").end()
+            tracer.startSpan("invalid", parent: .Of(Span.invalid.context)).end()
         }
     }
 
     expect(spans[0].context.traceId == remote.traceId)
     expect(spans[0].parentSpanId == remote.spanId)
     expect(spans[1].name == "root" && spans[1].parentSpanId == none)
-    expect(spans[1].context.traceId != spans[2].context.traceId)
+    expect(spans[2].parentSpanId == spans[4].context.spanId && spans[2].context.traceId == spans[4].context.traceId)
+    expect(spans[3].parentSpanId == none)
+    expect(spans[1].context.traceId != spans[4].context.traceId && spans[3].context.traceId != spans[4].context.traceId)
 }
 
 @test
@@ -529,4 +533,113 @@ fn randomIdsAreValidAndDiffer() {
     let a = ids.newTraceId()
     expect(a.isValid && a != ids.newTraceId())
     expect(ids.newSpanId().isValid)
+}
+
+// ---- Listeners let go of (#3391) --------------------------------------------
+
+// How long a test waits for what should come at once: it fails then,
+// instead of never ending.
+let bound = 30_000_000_000
+
+// The body run on a thread of its own, and whether it returned.
+fn returns(_ body: @escaping @Sendable () -> Void) -> Bool {
+    let done = ManualResetEvent()
+    _ = Thread.spawn {
+        body()
+        done.set()
+    }
+
+    return done.wait(within: bound)
+}
+
+// What does as it is told when it goes: a listener, a propagator and a
+// generator of ids.
+@immutable
+final class Parting: SpanListener, TextMapPropagator, IdGenerator {
+    let parting: @Sendable () -> Void
+
+    init(_ parting: @escaping @Sendable () -> Void) {
+        self.parting = parting
+    }
+
+    deinit {
+        parting()
+    }
+
+    fn ended(_ _span: SpanRecord) { }
+
+    fn inject(_ _context: SpanContext, _ _put: (String, String) -> Void) { }
+
+    fn extract(_ _header: (String) -> String?) -> SpanContext? => none
+
+    var fields: String[] => []
+
+    fn newTraceId() -> TraceId => .random()
+
+    fn newSpanId() -> SpanId => .random()
+}
+
+@test
+fn aCancelledListenerIsLetGoOfAtOnce() {
+    // A thread of another test may be starting a span as this one cancels.
+    let gone = ManualResetEvent()
+    let listening = Tracing.addListener(Parting { gone.set() })
+    tracer.withSpan("heard") { _ in }
+    expect(!gone.isSet)
+    listening.cancel()
+    expect(gone.wait(within: bound))
+}
+
+@test
+fn aListenerThatGoesMayCancelAnother() {
+    let gone = Atomic(0)
+    require(returns {
+        for _ in 0..<3 {
+            let inner = Tracing.addListener(Parting { gone.add(1) })
+            Tracing.addListener(Parting { inner.cancel() }).cancel()
+        }
+    })
+
+    expect(gone.load() == 3)
+}
+
+@test
+fn listenersComeAndGoWhileSpansStart() {
+    let gone = Atomic(0)
+    let stop = Atomic(false)
+    let spans = Thread.spawn {
+        while !stop.load() {
+            tracer.withSpan("busy") { _ in }
+            Thread.yield()
+        }
+    }
+
+    for _ in 0..<100 {
+        Tracing.addListener(Parting { gone.add(1) }).cancel()
+    }
+
+    stop.store(true)
+    spans.join()
+    expect(gone.load() == 100)
+}
+
+@test
+fn aPropagatorAndAGeneratorThatGoMaySetAnother() {
+    let gone = Atomic(0)
+    require(returns {
+        Instrumentation.setPropagator(Parting {
+            Instrumentation.setPropagator(none)
+            gone.add(1)
+        })
+
+        Instrumentation.setPropagator(none)
+        Tracing.setIdGenerator(Parting {
+            Tracing.setIdGenerator(none)
+            gone.add(1)
+        })
+
+        Tracing.setIdGenerator(none)
+    })
+
+    expect(gone.load() == 2)
 }

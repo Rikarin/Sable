@@ -1364,3 +1364,44 @@ fn handlersOfRequestsGivenUpAreBoundedOverHttp3() async throws {
     await quic.close(errorCode: 0)
     await running.stop()
 }
+
+// A request a middleware replaced, as one behind a proxy is, is a
+// WebSocket's still: over HTTP/2 and HTTP/3 it is `:protocol` that says so.
+@test(arguments: [HttpVersion.Http2, HttpVersion.Http3])
+fn aWebSocketOpensBehindWhatReplacesTheRequest(_ version: HttpVersion) async throws {
+    let pki = TestPki()
+    let running = await start(http3Options(pki, version == .Http3 ? .http3Only : .http1AndHttp2)) { given in
+        let request = given.replacing(scheme: "https", authority: "example.org")
+        if !request.isWebSocketRequest || request.version != version {
+            return text("not a WebSocket", .badRequest)
+        }
+
+        let agreed = WebSocket.agree(request.headers)
+        let pipe = Pipe()
+        let writer = pipe.writer
+        let socket = WebSocket.over(request.body, writer: writer, agreed, ending: {
+            unsafe {
+                _ = Task.detached { await writer.complete() }
+            }
+        })
+
+        unsafe {
+            _ = Task.detached {
+                try? await socket.send(text: request.authority)
+                _ = try? await socket.receive()
+                try? await socket.close()
+            }
+        }
+
+        return HttpResponse(.ok, headers: agreed.headers, body: HttpBody(stream: pipe.reader))
+    }
+
+    var options = WebSocketOptions()
+    options.version = version
+    options.connection.useEnvironmentProxy = false
+    options.connection.tls = pki.clientOptions()
+    let socket = try await WebSocket.connect("wss://localhost:\(running.port)/chat", options: options)
+    expect(try await socket.receive() == .Text("example.org"))
+    try await socket.close()
+    await running.stop()
+}

@@ -417,7 +417,7 @@ extension Compilation {
 
         var own: Symbol[] = []
         var others: Symbol[] = []
-        for member in arrayMembersSeen(extended, name, carrier.file) {
+        for member in arrayMembersSeen(extended, name, carrier.file, .forSymbol(carrier)) {
             if let found = Compilation.arrayModuleOf(member), let owner = carrier.containingSymbol, found === owner {
                 own.append(member)
             } else {
@@ -439,8 +439,9 @@ extension Compilation {
 
     /// The members an array has by this name, from its kind's extensions or
     /// else the slice's: what implements a protocol's requirement on it.
-    public fn arrayMembersNamed(_ array: ArrayTypeSymbol, _ name: String) -> Symbol[] {
-        guard let found = lookupArrayMember(array, name), found.owner != none else {
+    /// 'context' is what is known of the element.
+    public fn arrayMembersNamed(_ array: ArrayTypeSymbol, _ name: String, _ context: TypeEquivalence? = none) -> Symbol[] {
+        guard let found = lookupArrayMember(array, name, context), found.owner != none else {
             return []
         }
 
@@ -546,8 +547,10 @@ extension Compilation {
         return none
     }
 
-    /// The first constraint of the extension the element does not meet,
-    /// said as the extension says it.
+    /// The first thing the extension asks that the array does not meet, said
+    /// as the extension says it: a constraint of a parameter, or a condition
+    /// of its 'where' clause on what a parameter is, or on its associated
+    /// types.
     static fn unmet(_ carrier: NamedTypeSymbol, _ substitution: TypeSubstitution, _ context: TypeEquivalence?) -> String? {
         for parameter in carrier.typeParameters {
             guard let argument = substitution.lookup(parameter) else {
@@ -558,6 +561,23 @@ extension Compilation {
                 if !Conversions.conforms(argument, substitution.apply(constraint), context) {
                     return "'\(parameter.name): \(constraint.toDisplayString())', and '\(argument.toDisplayString())' does not conform\(Conversions.because(argument, constraint, context))"
                 }
+            }
+        }
+
+        let equivalence = context ?? TypeEquivalence.empty
+        for requirement in carrier.sameTypeRequirements {
+            let left = substitution.apply(requirement.left)
+            let right = substitution.apply(requirement.right)
+            if !left.isError && !right.isError && !equivalence.areSame(left, right) {
+                return "'\(requirement.left.toDisplayString()) == \(requirement.right.toDisplayString())', and here they are '\(left.toDisplayString())' and '\(right.toDisplayString())'"
+            }
+        }
+
+        for requirement in carrier.conformanceRequirements {
+            let subject = substitution.apply(requirement.subject)
+            let constraint = substitution.apply(requirement.constraint)
+            if !Conversions.conforms(subject, constraint, context) {
+                return "'\(requirement.subject.toDisplayString()): \(requirement.constraint.toDisplayString())', and '\(subject.toDisplayString())' does not conform\(Conversions.because(subject, constraint, context))"
             }
         }
 
@@ -606,6 +626,21 @@ extension Compilation {
         }
 
         if let array = pattern as? ArrayTypeSymbol, let other = actual as? ArrayTypeSymbol, other.arrayKind == array.arrayKind {
+            // 'Int[..8]' is no 'T[..2]'; its size may be one the extension
+            // names, as 'N' of 'T[..N][]'.
+            if let count = array.capacityParameter, let owner = count.containingSymbol, owner === carrier {
+                var size: TypeSymbol? = other.capacityParameter
+                if let written = other.capacity {
+                    size = ValueTypeArgumentSymbol(I64(written))
+                }
+
+                guard let given = size, Compilation.unify(count, given, carrier, &map) else {
+                    return false
+                }
+            } else if array.capacity != other.capacity || !TypeSymbol.sameParameter(array.capacityParameter, other.capacityParameter) {
+                return false
+            }
+
             return Compilation.unify(array.elementType, other.elementType, carrier, &map)
         }
 

@@ -2264,7 +2264,9 @@ public final class TypeBinder {
 
             var inOut: Bool[] = []
             var escaping: Bool[] = []
+            var sendable: Bool[] = []
             for element in function.parameters.elements {
+                sendable.append(Compilation.isWrittenSendable(element.type))
                 inOut.append(element.modifierToken != none)
                 escaping.append(TypeBinder.isEscaping(element.type))
             }
@@ -2272,6 +2274,7 @@ public final class TypeBinder {
             made.isRethrows = isRethrows
             made.inOutParameters = FunctionTypeSymbol.inOutOf(inOut)
             made.escapingParameters = FunctionTypeSymbol.escapingOf(escaping, parameterTypes)
+            made.sendableParameters = FunctionTypeSymbol.inOutOf(sendable)
             return made
         }
 
@@ -2330,7 +2333,7 @@ public final class TypeBinder {
             return ErrorTypeSymbol.instance
         }
 
-        // '@escaping': the parameter's, read where it is declared, or the
+        // '@escaping' and '@Sendable': the parameter's, read where it is declared, or the
         // function type's whose parameter it is. Of anything but a
         // closure it says nothing.
         if let attributed = AttributedTypeSyntax.cast(node) {
@@ -2345,6 +2348,12 @@ public final class TypeBinder {
                     .ERR_AttributeDoesNotApply,
                     attributed.attributes[0].node.span,
                     "'@escaping' applies to a closure parameter, and this one is of type '\(bound.toDisplayString())'"
+                )
+            } else if inParameter && Compilation.isWrittenSendable(syntax) && !bound.isError && !(((bound as? OptionalTypeSymbol)?.underlyingType ?? bound) is FunctionTypeSymbol) {
+                diagnosticBag.error(
+                    .ERR_AttributeDoesNotApply,
+                    attributed.attributes[0].node.span,
+                    "'@Sendable' applies to a closure parameter, and this one is of type '\(bound.toDisplayString())'"
                 )
             }
 
@@ -2950,65 +2959,8 @@ public final class TypeBinder {
     /// name it is reported as hidden (unless 'report' is false, for a caller
     /// only asking) and returned, so that one mistake is one error.
     public fn lookup(_ name: String, _ context: Symbol, _ scope: FileScope?, _ span: TextSpan, report: Bool = true) -> Symbol? {
-        // Enclosing declarations: their type parameters, then their members.
-        var at: Symbol? = context
-        var inBody: NamedTypeSymbol? = none
-        while let symbol = at {
-            if let type = symbol as? NamedTypeSymbol {
-                if let typeParameter = TypeBinder.match(type.typeParameters, name) {
-                    return outOfReach(typeParameter, inBody, span, report)
-                }
-
-                if let associated = TypeBinder.match(type.associatedTypes, name) {
-                    return outOfReach(associated, inBody, span, report)
-                }
-
-                // A protocol's members speak of what the protocols it
-                // refines declare as well: Collection's subscript gives
-                // Sequence's Element.
-                if type.typeKind == .Protocol, let inherited = AssociatedTypes.find([type], name) {
-                    return outOfReach(inherited, inBody, span, report)
-                }
-
-                if let selfParameter = type.selfTypeParameter, selfParameter.name == name {
-                    return selfParameter
-                }
-
-                if let nested = meant(Visibility.reached(type.members(named: name), scope).filter({ $0 is NamedTypeSymbol || $0 is AliasSymbol }), scope, span, report: report) {
-                    return nested
-                }
-            } else if let function = symbol as? FunctionSymbol {
-                if let functionParameter = TypeBinder.match(function.typeParameters, name) {
-                    return outOfReach(functionParameter, inBody, span, report)
-                }
-
-                var locals: Symbol[] = []
-                for local in function.localTypes {
-                    if local.name == name {
-                        locals.append(local)
-                    }
-                }
-
-                if let local = TypeBinder.findTypeMember(locals) {
-                    return local
-                }
-            } else if let aliasSymbol = symbol as? AliasSymbol {
-                if let aliasParameter = TypeBinder.match(aliasSymbol.typeParameters, name) {
-                    return aliasParameter
-                }
-            } else if let ext = symbol as? ExtensionSymbol {
-                for written in ext.typeParameterAliases {
-                    if written.name == name {
-                        return written
-                    }
-                }
-            }
-
-            if let type = symbol as? NamedTypeSymbol, type.containingSymbol is FunctionSymbol {
-                inBody = type
-            }
-
-            at = symbol.containingSymbol
+        if let enclosing = lookupAround(name, context, scope, span, report: report) {
+            return enclosing
         }
 
         var hidden: Symbol? = none
@@ -3054,6 +3006,66 @@ public final class TypeBinder {
         }
 
         return hidden
+    }
+
+    /// The part of 'lookup' that asks the declarations around the name, the
+    /// nearest first: a type's type parameters, then its members, and the
+    /// types of a function's body, by their blocks, then its type parameters.
+    fn lookupAround(_ name: String, _ context: Symbol, _ scope: FileScope?, _ span: TextSpan, report: Bool) -> Symbol? {
+        var at: Symbol? = context
+        var inBody: NamedTypeSymbol? = none
+        while let symbol = at {
+            if let type = symbol as? NamedTypeSymbol {
+                if let typeParameter = TypeBinder.match(type.typeParameters, name) {
+                    return outOfReach(typeParameter, inBody, span, report)
+                }
+
+                if let associated = TypeBinder.match(type.associatedTypes, name) {
+                    return outOfReach(associated, inBody, span, report)
+                }
+
+                // A protocol's members speak of what the protocols it
+                // refines declare as well: Collection's subscript gives
+                // Sequence's Element.
+                if type.typeKind == .Protocol, let inherited = AssociatedTypes.find([type], name) {
+                    return outOfReach(inherited, inBody, span, report)
+                }
+
+                if let selfParameter = type.selfTypeParameter, selfParameter.name == name {
+                    return selfParameter
+                }
+
+                if let nested = meant(Visibility.reached(type.members(named: name), scope).filter({ $0 is NamedTypeSymbol || $0 is AliasSymbol }), scope, span, report: report) {
+                    return nested
+                }
+            } else if let function = symbol as? FunctionSymbol {
+                if let local = LocalTypes.seen(name, in: function, at: span, scope) {
+                    return local
+                }
+
+                if let functionParameter = TypeBinder.match(function.typeParameters, name) {
+                    return outOfReach(functionParameter, inBody, span, report)
+                }
+            } else if let aliasSymbol = symbol as? AliasSymbol {
+                if let aliasParameter = TypeBinder.match(aliasSymbol.typeParameters, name) {
+                    return aliasParameter
+                }
+            } else if let ext = symbol as? ExtensionSymbol {
+                for written in ext.typeParameterAliases {
+                    if written.name == name {
+                        return written
+                    }
+                }
+            }
+
+            if let type = symbol as? NamedTypeSymbol, type.containingSymbol is FunctionSymbol {
+                inBody = type
+            }
+
+            at = symbol.containingSymbol
+        }
+
+        return none
     }
 
     /// A type parameter or an associated type found from inside a type a body

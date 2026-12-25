@@ -641,3 +641,99 @@ fn aLargeNumberOfADocumentKeepsItsDigits() throws {
         assertEqual(try Yaml.encode(try Json.decode(YamlNode.self, from: digits)), digits + "\n")
     }
 }
+
+@derive(Serializable, Equatable, Debug)
+struct Account {
+    var role: String
+
+    @serialize(flatten)
+    var extra: Dictionary<String, String>
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Stamped<T: Serializable> {
+    @serialize(flatten)
+    var value: T
+
+    var at: Int
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Placed {
+    var at: Int
+}
+
+/// The error of encoding the value in each format, by the format's name.
+fn encodingErrors<T: Serializable>(_ value: T) -> [String: String] {
+    let encoders: (String, () throws -> Void)[] = [
+        ("JSON", { _ = try Json.encode(value) }),
+        ("TOML", { _ = try Toml.encode(value) }),
+        ("YAML", { _ = try Yaml.encode(value) }),
+        ("CBOR", { _ = try Cbor.encode(value) }),
+        ("MessagePack", { _ = try MessagePack.encode(value) }),
+        ("XML", { _ = try Xml.encode(value) }),
+        ("CSV", { _ = try Csv.encode([value]) }),
+    ]
+    var errors: [String: String] = [:]
+    for (name, encode) in encoders {
+        do {
+            try encode()
+            errors[name] = "none"
+        } catch {
+            errors[name] = error.description()
+        }
+    }
+
+    return errors
+}
+
+// A map of keys from outside, or a type parameter's fields, flattened into
+// a struct with one of them.
+@test
+fn whatIsFlattenedCannotWriteAKeyOfTheStructAroundItInAnyFormat() throws {
+    let format = ["JSON", "TOML", "YAML", "CBOR", "MessagePack", "XML", "CSV"]
+    let taken = encodingErrors(Account { role: "user", extra: ["role": "admin"] })
+    let later = encodingErrors(Stamped<Placed> { value: Placed { at: 1 }, at: 2 })
+    let free = encodingErrors(Account { role: "user", extra: ["Role": "admin", "team": "a"] })
+    for name in format {
+        assertEqual(taken[name], "$: the key 'role' was written twice")
+        assertEqual(later[name], "$: the key 'at' was written twice")
+        assertEqual(free[name], "none")
+    }
+
+    let account = Account { role: "user", extra: ["team": "a"] }
+    assertEqual(try Json.decode(Account.self, from: try Json.encode(account)), account)
+    assertEqual(try Cbor.decode(Account.self, from: try Cbor.encode(account)), account)
+    assertEqual(try Yaml.decode(Account.self, from: try Yaml.encode(account)), account)
+}
+
+// The same keys in the values of the fields, before and after, and in what
+// is flattened, are others.
+@test
+fn aKeyOfAnotherObjectIsNotTheSameKey() throws {
+    let inner = Account { role: "a", extra: ["at": "b"] }
+    let nested = Stamped<[String: Account[]]> { value: ["role": [inner, inner], "extra": [inner]], at: 1 }
+    let deep = Stamped<Stamped<[String: Account]>> { value: Stamped<[String: Account]> { value: ["x": inner], at: 1 }, at: 1 }
+    let both = Stamped<Account> { value: Account { role: "a", extra: ["at": "b"] }, at: 1 }
+    let twice = encodingErrors(both)
+    let level = encodingErrors(deep)
+    let fine = encodingErrors(nested)
+    for name in ["JSON", "TOML", "YAML", "CBOR", "MessagePack", "XML"] {
+        assertEqual(fine[name], "none")
+        assertEqual(twice[name], "$: the key 'at' was written twice")
+        assertEqual(level[name], "$: the key 'at' was written twice")
+    }
+}
+
+// An encoder of a format that has no use for the count says so too: the
+// keys before the flattened ones would not be known.
+@test
+fn whatHasACountHasNothingFlattenedIntoIt() {
+    expectThrows(saying: "$: only a struct or a map begun without a count can have another flattened into it") {
+        let encoder = JsonEncoder()
+        try encoder.beginStruct("S", count: 2)
+        try encoder.encodeField("a")
+        try encoder.encodeInt(1)
+        try encoder.flattenNext()
+    }
+}

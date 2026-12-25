@@ -298,3 +298,120 @@ fn whatIsNotTakenInTimeIsARescan(temp: TemporaryFiles) async throws {
     try File.write(temp.path.appending("late/x"), "x")
     expect(await comes(watcher, .Created, temp.path.appending("late/x")))
 }
+
+#if !os(windows) && !os(wasi)
+// Whether the directory may be read all the same, as root may.
+fn readable(_ path: FilePath) -> Bool {
+    do {
+        for try _ in try Directory.entries(path) { }
+
+        return true
+    } catch {
+        return false
+    }
+}
+
+// One directory that may not be read keeps none of the others from being
+// watched (#2028).
+@test
+fn aDirectoryThatMayNotBeReadIsPassedOver(temp: TemporaryFiles) async throws {
+    var secrets: FilePath[] = []
+    for name in ["a", "b", "c"] {
+        try Directory.create(temp.path.appending("\(name)-ok"))
+        let secret = temp.path.appending("\(name)-secret")
+        try Directory.create(secret)
+        try File.setPermissions(secret, FilePermissions(mode: 0))
+        secrets.append(secret)
+    }
+
+    defer {
+        for secret in secrets {
+            try? File.setPermissions(secret, FilePermissions(mode: 0o700))
+        }
+    }
+
+    if readable(secrets[0]) {
+        try skip("this user may read any directory")
+    }
+
+    let watcher = try FileWatcher.watch(temp.path)
+    for name in ["a", "b", "c"] {
+        let path = temp.path.appending("\(name)-ok/x")
+        try File.write(path, "x")
+        expect(await comes(watcher, .Created, path), name)
+    }
+
+    #if os(linux)
+    // The path itself is another matter.
+    expectIoError("PermissionDenied", "it may not be read") {
+        _ = try FileWatcher.watch(secrets[0])
+    }
+    #endif
+}
+#endif
+
+#if !os(macos)
+// What happens in a directory just after it is renamed, before the rename is
+// read, is told by its new name (#2027), in the order it happened, which
+// FSEvents does not say.
+@test
+fn whatHappensJustAfterARenameComes(temp: TemporaryFiles) async throws {
+    let a = temp.path.appending("a")
+    let b = temp.path.appending("b")
+    try Directory.create(a.appending("deep"), recursive: true)
+    try File.write(a.appending("deep/old"), "o")
+    let watcher = try FileWatcher.watch(temp.path)
+    try File.rename(from: a, to: b)
+    try File.write(b.appending("x"), "x")
+    try File.write(b.appending("deep/y"), "y")
+    try File.remove(b.appending("deep/old"))
+    expect(await renameComes(watcher, from: a, to: b))
+    expect(await comes(watcher, .Created, b.appending("x")))
+    expect(await comes(watcher, .Created, b.appending("deep/y")))
+    expect(await comes(watcher, .Removed, b.appending("deep/old")))
+
+    // Again and again, and it is watched still.
+    let c = temp.path.appending("c")
+    try File.rename(from: b, to: a)
+    try File.rename(from: a, to: c)
+    try File.write(c.appending("deep/z"), "z")
+    expect(await comes(watcher, .Created, c.appending("deep/z")))
+}
+#endif
+
+#if os(linux)
+// Not watched yet when it is renamed with what it is in, a directory made
+// just before is found by its new name, and what it holds is told.
+@test
+fn aDirectoryMadeJustBeforeARenameIsWatched(temp: TemporaryFiles) async throws {
+    let a = temp.path.appending("a")
+    let b = temp.path.appending("b")
+    try Directory.create(a)
+    let watcher = try FileWatcher.watch(temp.path)
+    try Directory.create(a.appending("new"))
+    try File.write(a.appending("new/x"), "x")
+    try File.rename(from: a, to: b)
+    expect(await comes(watcher, .Created, b.appending("new/x")))
+    try File.write(b.appending("new/y"), "y")
+    expect(await comes(watcher, .Created, b.appending("new/y")))
+}
+
+// What happens in a directory just after it is moved out is not told of,
+// also not by the name it had.
+@test
+fn whatHappensJustAfterAMoveOutDoesNotCome(temp: TemporaryFiles) async throws {
+    let inside = temp.path.appending("inside")
+    let outside = temp.path.appending("outside")
+    try Directory.create(inside.appending("a/deep"), recursive: true)
+    let watcher = try FileWatcher.watch(inside)
+    try File.rename(from: inside.appending("a"), to: outside)
+    try File.write(outside.appending("deep/y"), "y")
+    try File.write(outside.appending("y"), "y")
+    try File.write(inside.appending("after"), "z")
+    var iterator = watcher.makeAsyncIterator()
+    let first = require(await iterator.next())
+    expect(first.kind == .Removed && first.path == inside.appending("a"), "\(first:?)")
+    let second = require(await iterator.next())
+    expect(second.kind == .Created && second.path == inside.appending("after"), "\(second:?)")
+}
+#endif

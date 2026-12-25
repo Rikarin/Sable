@@ -399,3 +399,103 @@ fn aCookieAddedForPartOfAnAddressIsNotSentToTheAddress() {
     jar.add(Cookie(name: "a", value: "1", domain: "0.0.1", hostOnly: false))
     expect(jar.header(for: try! Url.parse("http://10.0.0.1/")) == none)
 }
+
+// RFC 6265bis §5.7: what came over cleartext leaves Secure cookies alone.
+@test(arguments: [
+    ("sid=evil; Path=/shop", "http://example.com/", "sid=good"),
+    ("sid=; Max-Age=0; Path=/shop", "http://example.com/", "sid=good"),
+    ("sid=evil; Path=/shop", "ws://example.com/", "sid=good"),
+    ("sid=evil; Path=/shop/a", "http://example.com/", "sid=good"),
+    ("sid=evil; Domain=example.com; Path=/shop", "http://www.example.com/", "sid=good"),
+    ("sid=evil; Path=/shop/a", "http://a.example.com/", "sid=good"),
+    // One of another name, or of a path the Secure one's is under.
+    ("other=1; Path=/", "http://example.com/", "sid=good; other=1"),
+    ("sid=short; Path=/", "http://example.com/", "sid=good; sid=short"),
+    ("sid=new; Path=/shop", "https://example.com/", "sid=new"),
+    ("sid=; Max-Age=0; Path=/shop", "https://example.com/", ""),
+])
+fn aCookieSetOverCleartextLeavesASecureOneAlone(_ setCookie: String, _ from: String, _ want: String) {
+    let site = try! Url.parse("https://example.com/shop/a/b")
+    let jar = CookieJar()
+    jar.store("sid=good; Secure; Path=/shop", from: site)
+    jar.store(setCookie, from: try! Url.parse(from))
+    expect((jar.header(for: site) ?? "") == want)
+}
+
+@test
+fn anExpiredSecureCookieIsNotInTheWay() {
+    let now = Atomic(1_800_000_000)
+    let jar = CookieJar(time: { UtcDateTime.fromUnix(now.load()) })
+    let http = try! Url.parse("http://example.com/")
+    jar.store("sid=1; Secure; Max-Age=60; Path=/", from: try! Url.parse("https://example.com/"))
+    now.store(1_800_000_060)
+    jar.store("sid=2; Path=/", from: http)
+    expect(jar.header(for: http) == "sid=2")
+}
+
+@test
+fn aSiteFillsItsOwnPartOfTheJarAlone() {
+    let jar = CookieJar()
+    let other = try! Url.parse("https://other.test/")
+    let site = try! Url.parse("https://example.com/")
+    jar.store("theirs=1", from: other)
+    for i in 0..<200 {
+        jar.store("c\(i)=1", from: site)
+    }
+
+    expect(jar.cookies.count == 51 && jar.header(for: other) == "theirs=1")
+    expect(jar.cookies(for: site).map { $0.name } == (150..<200).map { i in "c\(i)" })
+}
+
+@test
+fn aFullJarLetsTheCookieUsedLongestAgoGo() {
+    let jar = CookieJar(maxCookies: 3)
+    let urls = ["a", "b", "c", "d"].map { try! Url.parse("https://\($0).test/") }
+    for url in urls[0..<3] {
+        jar.store("x=1", from: url)
+    }
+
+    // The first is sent, and so was used last.
+    expect(jar.header(for: urls[0]) == "x=1")
+    jar.store("x=1", from: urls[3])
+    expect(jar.cookies.map { $0.domain } == ["a.test", "c.test", "d.test"])
+    // Setting one again takes no room.
+    jar.store("x=2", from: urls[2])
+    expect(jar.cookies.map { $0.domain + $0.value } == ["a.test1", "c.test2", "d.test1"])
+}
+
+@test
+fn expiredCookiesGoBeforeAnyOther() {
+    let now = Atomic(1_800_000_000)
+    let jar = CookieJar(maxCookiesPerDomain: 2, time: { UtcDateTime.fromUnix(now.load()) })
+    let site = try! Url.parse("https://example.com/")
+    jar.store("old=1", from: site)
+    jar.store("brief=1; Max-Age=60", from: site)
+    now.store(1_800_000_060)
+    jar.store("new=1", from: site)
+    expect(jar.cookies.map { $0.name } == ["old", "new"])
+}
+
+@test
+fn cookiesOverCleartextPushNoSecureOneOut() {
+    let jar = CookieJar(maxCookiesPerDomain: 3)
+    let site = try! Url.parse("https://example.com/")
+    jar.store("sid=1; Secure", from: site)
+    for i in 0..<10 {
+        jar.store("c\(i)=1", from: try! Url.parse("http://example.com/"))
+    }
+
+    expect(jar.cookies.map { $0.name } == ["sid", "c8", "c9"])
+}
+
+@test
+fn aCookieOfMoreBytesThanTheLimitIsNotKept() {
+    let jar = CookieJar()
+    let site = try! Url.parse("https://example.com/")
+    jar.store("a=" + "x".repeated(4095), from: site)
+    jar.store("b=" + "x".repeated(4096), from: site)
+    jar.store("c=1; Path=/" + "x".repeated(1024), from: site)
+    jar.add(Cookie(name: "d", value: "x".repeated(4096), domain: "example.com"))
+    expect(jar.cookies.map { $0.name } == ["a", "c"])
+    expect(jar.cookies[1].path == "/")
+}

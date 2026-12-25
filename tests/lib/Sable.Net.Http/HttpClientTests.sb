@@ -1070,3 +1070,208 @@ fn aRequestWithAFieldThatIsNotOneIsRefusedInEveryVersion() async {
         expect(isInvalidField(await expectThrows(HttpError.self) { _ = try await client.send(typed) }))
     }
 }
+
+/// Everything that comes on the next connection until the client closes
+/// it, with no answer.
+fn everything(_ listener: TcpListener) async -> String {
+    guard let tcp = try? await listener.accept() else {
+        return ""
+    }
+
+    defer {
+        tcp.close()
+    }
+
+    var all: U8[] = []
+    while let bytes = try? await tcp.read(upTo: 65536), !bytes.isEmpty {
+        all.append(contentsOf: bytes)
+    }
+
+    return .fromUtf8Lossy(all)
+}
+
+// The body goes with its head, or, where the request expects a 100 that
+// does not come, by the task that waits for it.
+@test(arguments: [(0, false), (1, false), (2, false), (0, true), (1, true), (2, true)], timeout: .seconds(60))
+fn aBodyNotOfItsLengthFailsAndNothingPastItIsSent(_ which: Int, _ expecting: Bool) async throws {
+    let listener = listen()
+    let server = Task.spawn { await everything(listener) }
+    let connections = directHandler { $0.expect100ContinueTimeout = .milliseconds(1) }
+    let (body, why) = bodiesOfWrongLength()[which]
+    var request = HttpRequest(.post, try Url.parse(base(listener) + "/"), body: body)
+    if expecting {
+        request.headers.add("Expect", "100-continue")
+    }
+
+    await expectThrows(saying: why) { _ = try await HttpClient(connections).send(request) }
+    let sent = await server.value
+    expect(sent.hasSuffix("\r\n\r\n" + ["", "abc", "ab"][which]), sent)
+    expect(connections.idleConnectionCount == 0)
+    connections.closeConnections()
+    listener.close()
+}
+
+@test
+fn aBodySomeOfWhichWasReadIsNotSent() async throws {
+    let body = HttpBody(text: "hello")
+    _ = try await body.read(upTo: 2)
+    await expectThrows(saying: "the request cannot be sent: some of its body was read already") {
+        _ = try await HttpClient(directHandler()).post("http://127.0.0.1:9/", body: body)
+    }
+}
+
+// RFC 9112 §6.2: the fields that frame a body are the client's own, whatever
+// the request's headers have of them.
+@test(arguments: [
+    ("POST", "Transfer-Encoding", "chunked", "abc", true, "Content-Length: 3"),
+    ("POST", "Content-Length", "9", "abc", true, "Content-Length: 3"),
+    ("POST", "Content-Length", "9", "abc", false, "Transfer-Encoding: chunked"),
+    ("POST", "Transfer-Encoding", "gzip", "", true, "Content-Length: 0"),
+    ("GET", "Content-Length", "5", "", true, ""),
+    ("GET", "Transfer-Encoding", "chunked", "", true, ""),
+])
+fn aBodysFramingIsTheClientsToSay(_ method: String, _ name: String, _ value: String, _ text: String, _ isLengthKnown: Bool, _ want: String) async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn { await serve(listener, log: log) { _ in Reply(.ok, text: "ok") } }
+    let connections = directHandler()
+    let body = isLengthKnown ? HttpBody(text: text) : HttpBody(stream: HttpBody(text: text))
+    var request = HttpRequest(method == "GET" ? .get : .post, try Url.parse(base(listener) + "/"), body: text.isEmpty ? none : body)
+    request.headers.add(name, value)
+    expect(try await HttpClient(connections).send(request).body.text() == "ok")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    let got = log.requests[0]
+    let framing = got.head.headers.fields.filter { $0.name == "Content-Length" || $0.name == "Transfer-Encoding" }.map { $0.name + ": " + $0.value }
+    expect(framing == (want.isEmpty ? [] : [want]))
+    expect(got.body == text.utf8Bytes())
+}
+
+/// A body of so many bytes, 64 KiB at a time, of a length or in chunks.
+fn largeBody(_ count: Int, chunked: Bool) -> HttpBody {
+    let bytes = HttpBody(bytes: U8[](repeating: 7, count: count))
+    return chunked ? HttpBody(stream: bytes) : bytes
+}
+
+// RFC 9112 §9.5: more than the sockets hold is still to be sent when the
+// answer comes, and is not sent.
+@test(arguments: [false, true], timeout: .seconds(60))
+fn aResponseBeforeTheBodyWasSentIsGiven(_ chunked: Bool) async throws {
+    let listener = listen()
+    let done = Channel<Bool>()
+    let server = Task.spawn {
+        guard let tcp = try? await listener.accept() else {
+            return
+        }
+
+        _ = try? await Http1Reader(tcp).readRequestHead()
+        try? await tcp.write("HTTP/1.1 413 Too Large\r\nContent-Length: 5\r\n\r\nlarge".utf8Bytes())
+        // The rest never read, the connection open until the client's done.
+        _ = await done.receive()
+        tcp.close()
+    }
+
+    let connections = directHandler()
+    let response = try await HttpClient(connections).post(base(listener) + "/", body: largeBody(50_000_000, chunked: chunked))
+    expect(response.status.code == 413)
+    expect(try await response.body.text() == "large")
+    expect(connections.idleConnectionCount == 0)
+    done.close()
+    await server.value
+    connections.closeConnections()
+    listener.close()
+}
+
+@test(timeout: .seconds(60))
+fn aPipeIsLetGoOfWhereTheServerRefusesTheRequest() async throws {
+    let refusing = listen()
+    let refuser = Task.spawn {
+        guard let tcp = try? await refusing.accept() else {
+            return
+        }
+
+        _ = try? await Http1Reader(tcp).readRequestHead()
+        try? await tcp.write("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".utf8Bytes())
+        while let bytes = try? await tcp.read(upTo: 4096), !bytes.isEmpty { }
+        tcp.close()
+    }
+
+    let pipe = Pipe(pauseWriterThreshold: 16, resumeWriterThreshold: 8)
+    let writer = pipe.writer
+    let writing = Task.spawn {
+        // Until the client takes no more.
+        while (try? await writer.write(U8[](repeating: 1, count: 100))) != none { }
+    }
+
+    let connections = directHandler()
+    let response = try await HttpClient(connections).post(base(refusing) + "/", body: HttpBody(stream: pipe.reader))
+    expect(response.status == .unauthorized)
+    _ = try await response.body.bytes()
+    await writing.value
+    await refuser.value
+    connections.closeConnections()
+    refusing.close()
+}
+
+// It answers as it reads: neither end may wait for the other to be done.
+@test(arguments: [false, true], timeout: .seconds(60))
+fn aServerThatEchoesMoreThanTheSocketsHoldIsReadWhileItIsSentTo(_ chunked: Bool) async throws {
+    let count = 30_000_000
+    let listener = listen()
+    let server = Task.spawn {
+        guard let tcp = try? await listener.accept() else {
+            return
+        }
+
+        let reader = Http1Reader(tcp)
+        guard let head = try? await reader.readRequestHead(), let framing = try? Http1.requestFraming(head) else {
+            return
+        }
+
+        try? await tcp.write("HTTP/1.1 200 OK\r\nContent-Length: \(count)\r\n\r\n".utf8Bytes())
+        let body = reader.body(framing)
+        while let bytes = try? await body.read(upTo: 65536), !bytes.isEmpty {
+            try? await tcp.write(bytes)
+        }
+
+        tcp.close()
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.post(base(listener) + "/", body: largeBody(count, chunked: chunked))
+    var got = 0
+    while true {
+        let bytes = try await response.body.read(upTo: 65536)
+        if bytes.isEmpty {
+            break
+        }
+
+        got += bytes.count
+    }
+
+    expect(response.status == .ok && got == count)
+
+    connections.closeConnections()
+    await server.value
+    listener.close()
+}
+
+// #3398: codings in two lines are two codings, which are not undone, where
+// the first alone was.
+@test
+fn aResponseCodedTwiceInTwoLinesIsLeftAsItIs() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener) { request in .raw("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Encoding: br\r\nContent-Length: 2\r\n\r\nxy") }
+    }
+
+    let connections = directHandler()
+    let response = try await HttpClient(connections).get(base(listener) + "/")
+    expect(response.headers.values(for: "Content-Encoding") == ["gzip", "br"] && response.contentLength == 2)
+    expect(try await response.body.text() == "xy")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}

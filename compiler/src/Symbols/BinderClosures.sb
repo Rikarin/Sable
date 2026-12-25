@@ -251,13 +251,15 @@ extension Binder {
 
             // '(k: @escaping () -> Int) in' may keep the closure it is given;
             // so may a 'k' whose type the context gives as
-            // '(@escaping () -> Int) -> ()'.
+            // '(@escaping () -> Int) -> ()'. '@Sendable' is said the same way.
             let parameter = ParameterSymbol(parameterSyntax.identifier.name, none, symbol, parameterSyntax.node, i)
             parameter.modifier = inOut ? .InOut : .None
             if let written = parameterSyntax.type {
                 parameter.isEscaping = TypeBinder.isEscaping(written)
+                parameter.isSendable = Compilation.isWrittenSendable(written)
             } else {
                 parameter.isEscaping = expected?.isEscaping(i) ?? false
+                parameter.isSendable = expected?.isSendable(i) ?? false
             }
 
             var parameterType: TypeSymbol = ErrorTypeSymbol.instance
@@ -289,6 +291,7 @@ extension Binder {
                 let parameter = ParameterSymbol("$\(i)", none, symbol, none, i)
                 parameter.modifier = wanted.isInOut(i) ? .InOut : .None
                 parameter.isEscaping = wanted.isEscaping(i)
+                parameter.isSendable = wanted.isSendable(i)
                 parameter.typeResolver = { implicitType }
                 parameters.append(parameter)
             }
@@ -352,7 +355,9 @@ extension Binder {
         var types: TypeSymbol[] = []
         var inOuts: Bool[] = []
         var escaping: Bool[] = []
+        var sendable: Bool[] = []
         for parameter in symbol.parameters {
+            sendable.append(parameter.isSendable)
             types.append(parameter.type)
             inOuts.append(parameter.modifier == .InOut)
             escaping.append(parameter.isEscaping)
@@ -361,6 +366,7 @@ extension Binder {
         let type = FunctionTypeSymbol(types, symbol.returnType, isAsync: symbol.isAsync, thrownType: declaredThrown ?? closureThrows)
         type.inOutParameters = FunctionTypeSymbol.inOutOf(inOuts)
         type.escapingParameters = FunctionTypeSymbol.escapingOf(escaping, types)
+        type.sendableParameters = FunctionTypeSymbol.inOutOf(sendable)
 
         let result = BoundClosure(syntax.node, type, symbol, captures, bound)
         record(syntax.node, result)
@@ -398,6 +404,7 @@ extension Binder {
 
         let savedEffects = saveEffects()
         let savedThrown = thrownInBody
+        let savedUnsent = unsentErrors
         let savedOwn = threwOwnError
 
         containingSymbol = symbol
@@ -443,6 +450,7 @@ extension Binder {
         // What the closure throws, it throws where it is called, and the body
         // around it only if that is there: not for being written in it.
         thrownInBody = none
+        unsentErrors = []
         threwOwnError = false
 
         pushScope()
@@ -518,9 +526,15 @@ extension Binder {
         // not throw is not a throwing closure, which is what 'rethrows'
         // reads.
         closureThrows = thrownInBody
+        checkErased(closureThrows)
+        if conversions.erasesUnsent(closureThrows, declaredThrows) {
+            // Said above, or vouched for by an 'unsafe' block.
+            closureThrows = core.anyError
+        }
 
         // And what it throws is not thrown around it: what else is, is.
         thrownInBody = savedThrown
+        unsentErrors = savedUnsent
         threwOwnError = savedOwn
 
         popScope()
@@ -1145,6 +1159,7 @@ extension Binder {
             let parameter = ParameterSymbol("$\(i)", none, symbol, none, i)
             parameter.modifier = to.isInOut(i) ? .InOut : .None
             parameter.isEscaping = to.isEscaping(i)
+            parameter.isSendable = to.isSendable(i)
             let parameterType = to.parameterTypes[i]
             parameter.typeResolver = { parameterType }
             parameters.append(parameter)
@@ -1223,6 +1238,7 @@ extension Binder {
             let parameter = ParameterSymbol("$\(i)", none, symbol, none, i)
             parameter.modifier = to.isInOut(i) ? .InOut : .None
             parameter.isEscaping = to.isEscaping(i)
+            parameter.isSendable = to.isSendable(i)
             let parameterType = to.parameterTypes[i]
             parameter.typeResolver = { parameterType }
             parameters.append(parameter)
@@ -1381,6 +1397,7 @@ extension Binder {
         let made = FunctionTypeSymbol(taken, type.returnType, isAsync: type.isAsync, thrownType: leaves)
         made.inOutParameters = type.inOutParameters
         made.escapingParameters = type.escapingParameters
+        made.sendableParameters = type.sendableParameters
         return made
     }
 

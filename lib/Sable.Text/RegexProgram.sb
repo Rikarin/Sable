@@ -36,8 +36,13 @@ const opLookAround = 13 // the body at x (z: 1 behind, 2 negated), then y
 const opAtomic = 14 // the body at x, its first match only, then y
 const opSubMatch = 15 // the end of a lookaround's or an atomic group's body
 
-/// The most instructions a program may have.
+/// The most instructions a pattern may compile to.
 const regexProgramLimit = 500000
+
+/// The most numbers the PikeVM may keep for the threads' captures, 64 MB of
+/// them: two for each group, for each instruction a thread may wait at, in
+/// two lists of threads.
+const regexCaptureLimit = 1 << 23
 
 /// The entry of the pattern itself, past the unanchored prefix.
 const regexAnchoredStart = 2
@@ -51,6 +56,10 @@ final class RegexProgram {
     let groupCount: Int
     let names: String[]
 
+    // How many of the instructions a thread waits at, for a character or as a
+    // match: each has its number among them as its z.
+    var waits: Int = 0
+
     // Registers for opMark and opCheck, after the capture slots.
     var registers: Int = 0
 
@@ -60,19 +69,26 @@ final class RegexProgram {
     // Compiled to be run from the end of the text to its start.
     let reverse: Bool
 
-    init(classes: RegexCharClass[], groupCount: Int, names: String[], reverse: Bool) {
+    // The most instructions it may have.
+    let limit: Int
+
+    init(classes: RegexCharClass[], groupCount: Int, names: String[], reverse: Bool, limit: Int) {
         self.classes = classes
         self.groupCount = groupCount
         self.names = names
         self.reverse = reverse
+        self.limit = limit
         // The unanchored prefix: 0 prefers 2, the pattern; 1 takes a character and goes back.
         add(opSplit, regexAnchoredStart, 1, 0)
         add(opAny, 0, 0, 0)
     }
 
-    /// The program of one pattern, matching as pattern 0.
-    static fn compile(_ root: RegexNode, classes: RegexCharClass[], groupCount: Int, names: String[], reverse: Bool) throws(RegexError) -> RegexProgram {
-        let program = RegexProgram(classes: classes, groupCount: groupCount, names: names, reverse: reverse)
+    /// The program of one pattern, matching as pattern 0. It is held to the
+    /// limit once, as the pattern is read: a pattern let through is compiled
+    /// again with none, reversed or with an assertion at each end, which may
+    /// take a few instructions more.
+    static fn compile(_ root: RegexNode, classes: RegexCharClass[], groupCount: Int, names: String[], reverse: Bool, limit: Int) throws(RegexError) -> RegexProgram {
+        let program = RegexProgram(classes: classes, groupCount: groupCount, names: names, reverse: reverse, limit: limit)
         if !reverse {
             program.add(opSave, 0, program.count + 1, 0)
         }
@@ -83,13 +99,14 @@ final class RegexProgram {
         }
 
         program.add(opMatch, 0, 0, 0)
+        try program.checkSize()
         return program
     }
 
     /// The program of several patterns, any of which may match: each
     /// matches as its index.
     static fn compileSet(_ roots: RegexNode[], classes: RegexCharClass[]) throws(RegexError) -> RegexProgram {
-        let program = RegexProgram(classes: classes, groupCount: 0, names: [""], reverse: false)
+        let program = RegexProgram(classes: classes, groupCount: 0, names: [""], reverse: false, limit: regexProgramLimit)
         if roots.isEmpty {
             program.add(opFail, 0, 0, 0)
         }
@@ -110,6 +127,7 @@ final class RegexProgram {
             i += 1
         }
 
+        try program.checkSize()
         return program
     }
 
@@ -124,13 +142,27 @@ final class RegexProgram {
         ops.append(op)
         xs.append(x)
         ys.append(y)
-        zs.append(z)
+        if op <= opAnyButNewline || op == opMatch {
+            zs.append(waits)
+            waits += 1
+        } else {
+            zs.append(z)
+        }
+
         return ops.count - 1
     }
 
     fn checkSize() throws(RegexError) {
-        if ops.count > regexProgramLimit {
-            throw RegexError(.TooLarge, at: 0, "the pattern compiles to more than \(regexProgramLimit) instructions")
+        if ops.count > limit {
+            throw RegexError(.TooLarge, at: 0, "the pattern compiles to more than \(limit) instructions")
+        }
+    }
+
+    /// Refuses a program whose captures the PikeVM would need more room for
+    /// than it may take.
+    fn checkCaptures() throws(RegexError) {
+        if 2 * waits * slotCount > regexCaptureLimit {
+            throw RegexError(.TooLarge, at: 0, "the pattern has too many groups for its size: \(groupCount), with \(waits) places to be at")
         }
     }
 

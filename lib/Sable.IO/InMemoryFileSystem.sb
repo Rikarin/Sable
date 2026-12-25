@@ -34,7 +34,7 @@ public final class InMemoryFileSystem: FileSystem {
     /// One holding the files given, by path, each with its directories.
     public init(_ files: [String: String] = [:], now: @escaping @Sendable () -> UtcDateTime = { UtcDateTime.unixEpoch }) {
         self.now = now
-        entries = Mutex(["": MemoryEntry(directory: true, bytes: [], modified: now())])
+        entries = Mutex(["": MemoryEntry(directory: true, bytes: [], modified: now(), permissions: 0o755)])
         var paths: String[] = []
         for (path, _) in files {
             paths.append(path)
@@ -63,7 +63,7 @@ public final class InMemoryFileSystem: FileSystem {
     /// ```
     public init(embedded files: (path: String, bytes: U8[])[:], under root: String = "", now: @escaping @Sendable () -> UtcDateTime = { UtcDateTime.unixEpoch }) {
         self.now = now
-        entries = Mutex(["": MemoryEntry(directory: true, bytes: [], modified: now())])
+        entries = Mutex(["": MemoryEntry(directory: true, bytes: [], modified: now(), permissions: 0o755)])
         for file in files {
             let path = root.isEmpty ? FilePath(file.path) : FilePath(root).appending(file.path)
             if let parent = InMemoryFileSystem.parent(InMemoryFileSystem.key(path)) {
@@ -156,31 +156,37 @@ public final class InMemoryFileSystem: FileSystem {
     }
 
     public fn writeBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
-        try store(path.filePath, bytes, appending: false)
+        try writeBytes(path, bytes, permissions: FilePermissions(mode: 0o644))
+    }
+
+    public fn writeBytes(_ path: some PathLike, _ bytes: U8[:], permissions: FilePermissions) throws(IoError) {
+        try store(path.filePath, bytes, appending: false, permissions)
     }
 
     public fn appendBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
-        try store(path.filePath, bytes, appending: true)
+        try store(path.filePath, bytes, appending: true, FilePermissions(mode: 0o644))
     }
 
-    fn store(_ path: FilePath, _ bytes: U8[:], appending: Bool) throws(IoError) {
+    fn store(_ path: FilePath, _ bytes: U8[:], appending: Bool, _ permissions: FilePermissions) throws(IoError) {
         let key = InMemoryFileSystem.key(path.filePath)
         let time = now()
         try entries.withLock { (all: inout [String: MemoryEntry]) throws(IoError) in
             try InMemoryFileSystem.checkParent(all, key)
             var made = bytes.toArray()
+            var mode = permissions.mode
             if let entry = all[key] {
                 if entry.directory {
                     throw .IsDirectory(path: InMemoryFileSystem.shown(key))
                 }
 
+                mode = entry.permissions
                 if appending {
                     made = entry.bytes
                     made.append(contentsOf: bytes)
                 }
             }
 
-            all[key] = MemoryEntry(directory: false, bytes: made, modified: time)
+            all[key] = MemoryEntry(directory: false, bytes: made, modified: time, permissions: mode)
         }
 
         changed([key])
@@ -197,7 +203,7 @@ public final class InMemoryFileSystem: FileSystem {
         // As the runtime gives them (FileMetadata.init(parts:)): a directory
         // is kind 1, a file 0.
         return FileMetadata(parts: [
-            entry.bytes.count, entry.directory ? 1 : 0, entry.directory ? 0o755 : 0o644,
+            entry.bytes.count, entry.directory ? 1 : 0, entry.permissions,
             time.secondsSinceEpoch, time.nanosecond, time.secondsSinceEpoch, time.nanosecond, 0, 0, 0,
             // No attributes, no identity, no owner.
             0, 0, 0, 0, 0, 0, 0, 0,
@@ -205,6 +211,10 @@ public final class InMemoryFileSystem: FileSystem {
     }
 
     public fn createDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try createDirectory(path, recursive: recursive, permissions: FilePermissions(mode: 0o755))
+    }
+
+    public fn createDirectory(_ path: some PathLike, recursive: Bool, permissions: FilePermissions) throws(IoError) {
         let key = InMemoryFileSystem.key(path.filePath)
         let time = now()
         // Those made before a failure are made all the same.
@@ -220,7 +230,7 @@ public final class InMemoryFileSystem: FileSystem {
                 }
 
                 try InMemoryFileSystem.checkParent(all, key)
-                all[key] = MemoryEntry(directory: true, bytes: [], modified: time)
+                all[key] = MemoryEntry(directory: true, bytes: [], modified: time, permissions: permissions.mode)
                 made.append(key)
                 return
             }
@@ -233,7 +243,7 @@ public final class InMemoryFileSystem: FileSystem {
                         throw .NotADirectory(path: InMemoryFileSystem.shown(at))
                     }
                 } else {
-                    all[at] = MemoryEntry(directory: true, bytes: [], modified: time)
+                    all[at] = MemoryEntry(directory: true, bytes: [], modified: time, permissions: permissions.mode)
                     made.append(at)
                 }
             }
@@ -401,7 +411,7 @@ public final class InMemoryFileSystem: FileSystem {
                 }
             }
 
-            all[to] = MemoryEntry(directory: false, bytes: entry.bytes, modified: entry.modified)
+            all[to] = MemoryEntry(directory: false, bytes: entry.bytes, modified: entry.modified, permissions: entry.permissions)
         }
 
         changed([to])
@@ -485,4 +495,5 @@ struct MemoryEntry {
     let directory: Bool
     let bytes: U8[]
     let modified: UtcDateTime
+    let permissions: Int
 }

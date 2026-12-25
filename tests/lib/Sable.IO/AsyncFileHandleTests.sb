@@ -279,6 +279,42 @@ fn aReadPendingHoldsNoWorker() async throws {
     }
 }
 
+// Cancelled, a task sleeps on until its read is done, rather than look for
+// it again and again (#1819).
+@test(skip(if: interpreted(), "the interpreter has no file requests"), arguments: [false, true])
+fn aTaskCancelledWhileItsReadIsPendingSleepsOn(_ upTo: Bool) async throws {
+    let (file, writer) = try pipeFiles()
+    let before = TaskStatistics.current().waitingForIO
+    let reader = Task.spawn {
+        var got = 0
+        if upTo {
+            got = (try? await file.read(upTo: 4))?.count ?? -1
+        } else {
+            var buffer = U8[](repeating: 0, count: 4)
+            got = (try? await file.read(into: &buffer[0...])) ?? -1
+        }
+
+        return got == 2 && Task.isCancelled
+    }
+
+    await untilWaiting(1, more: before)
+    reader.cancel()
+    // Woken by it once, it waits again: from then on it is never seen awake.
+    var steady = 0
+    var looks = 0
+    while steady < 100_000 && looks < 1_000_000 {
+        steady = TaskStatistics.current().waitingForIO == before + 1 ? steady + 1 : 0
+        looks += 1
+        await Task.yield()
+    }
+
+    assertEqual(steady, 100_000)
+    try writer.write([7, 8])
+    writer.close()
+    expect(await reader.value)
+    file.close()
+}
+
 @test(skip(if: interpreted(), "the interpreter has no file requests"))
 fn aTaskCancelledWhileItsReadIsPendingGetsWhatItRead() async throws {
     let (file, writer) = try pipeFiles()
@@ -300,3 +336,17 @@ fn aTaskCancelledWhileItsReadIsPendingGetsWhatItRead() async throws {
     file.close()
 }
 #endif
+
+@test(skip(if: interpreted(), "the interpreter has no file requests"), arguments: [1 << 20, Int.max])
+fn aShortReadKeepsNoRoomForWhatWasAskedFor(_ count: Int) async throws {
+    let path = unique("short")
+    try File.writeBytes(path, [1, 2, 3, 4])
+    let file = try opened(path)
+    let got = try await file.read(upTo: count)
+    assertEqual(got, [1, 2, 3, 4])
+    expect(got.capacity <= 4096, "\(got.capacity)")
+    let end = try await file.read(upTo: count)
+    expect(end.isEmpty && end.capacity <= 4096, "\(end.capacity)")
+    file.close()
+    try File.remove(path)
+}

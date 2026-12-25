@@ -172,29 +172,132 @@ package fn negatedRun<T: SIMDScalar & BinaryFloatingPoint, N: Int>(
     }
 }
 
-/// The sum of 'x[at + i × step]' for each i below the count: a vector at a
-/// time where the step is one, added in lanes and then pairwise, as `sum`'s
-/// is, so not always the left-to-right sum.
+/// The steps of a sum added into one total before it is added, with what the
+/// addition rounds away kept apart, to the whole's (`RunningSum`): a total
+/// that has every element added to it stops growing once an element is less
+/// than half its last place (2^24 F32 ones). A block's error is of its own
+/// steps alone, so a sum's is that of 64 additions however long it is.
+package const sumBlock = 64
+
+/// A sum with what its additions rounded away kept apart (Knuth's two-sum),
+/// so that its error does not grow with their number.
+package struct RunningSum<T: BinaryFloatingPoint> {
+    var total: T = T.zero
+    var lost: T = T.zero
+
+    package init() { }
+
+    @inline(always)
+    package mutating fn add(_ x: T) {
+        let next = total + x
+        let added = next - total
+        lost = lost + ((total - (next - added)) + (x - added))
+        total = next
+    }
+
+    /// The sum: an infinity or NaN is what it is, as what is kept apart is
+    /// then NaN.
+    package var value: T => total.isFinite ? total + lost : total
+}
+
+/// Adds each partial sum to its total, what the addition rounds away to
+/// 'lost', and makes the partial sums zero again.
 @inline(always)
-package fn sumRun<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ x: T[:], _ at: Int, _ step: Int, _ count: Int, _ _zero: SIMD<T, N>) -> T {
+package fn foldSums<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ partial: inout T[], into totals: inout T[], _ lost: inout T[], _ zero: SIMD<T, N>) {
+    let count = totals.count
     var i = 0
-    var total = T.zero
-    if step == 1 && count >= N {
-        var lanes = SIMD<T, N>()
-        while i + N <= count {
+    while i + N <= count {
+        let total: SIMD<T, N> = .load(from: totals, at: i)
+        let x: SIMD<T, N> = .load(from: partial, at: i)
+        let kept: SIMD<T, N> = .load(from: lost, at: i)
+        let next = total + x
+        let added = next - total
+        lost.store(kept + ((total - (next - added)) + (x - added)), at: i)
+        totals.store(next, at: i)
+        partial.store(zero, at: i)
+        i += N
+    }
+
+    while i < count {
+        let next = totals[i] + partial[i]
+        let added = next - totals[i]
+        lost[i] = lost[i] + ((totals[i] - (next - added)) + (partial[i] - added))
+        totals[i] = next
+        partial[i] = T.zero
+        i += 1
+    }
+}
+
+/// The sum of 'x[at + i × step]' for each i below the count: a vector at a
+/// time where the step is one, added in lanes a block of steps at a time and
+/// then pairwise, so not always the left-to-right sum, and as good for many
+/// elements as for a few.
+@inline(always)
+package fn sumRun<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ x: T[:], _ at: Int, _ step: Int, _ count: Int, _ zero: SIMD<T, N>) -> T {
+    if step != 1 || count < N {
+        return strideSum(x, at, step, count) { $0 }
+    }
+
+    var totals = zero
+    var i = 0
+    var end = count < N * sumBlock ? count : N * sumBlock
+    while i + N <= end {
+        totals = totals + SIMD.load(from: x, at: at + i)
+        i += N
+    }
+
+    var lost = zero
+    while i + N <= count {
+        end = count - i < N * sumBlock ? count : i + N * sumBlock
+        var lanes = zero
+        while i + N <= end {
             lanes = lanes + SIMD.load(from: x, at: at + i)
             i += N
         }
 
-        total = lanes.reduceAdd()
+        let next = totals + lanes
+        let added = next - totals
+        lost = lost + ((totals - (next - added)) + (lanes - added))
+        totals = next
     }
 
-    var p = at + i * step
+    var total = totals.reduceAdd()
+    if count > N * sumBlock && total.isFinite {
+        total = total + lost.reduceAdd()
+    }
+
     while i < count {
-        total = total + x[p]
-        p += step
+        total = total + x[at + i]
         i += 1
     }
 
     return total
+}
+
+/// The sum of 'x[at + i × step]' for each i below the count, each made what
+/// it is added in by the closure.
+@inline(always)
+package fn strideSum<T, A: BinaryFloatingPoint>(_ x: T[:], _ at: Int, _ step: Int, _ count: Int, _ widen: (T) -> A) -> A {
+    var sum = RunningSum<A>()
+    var p = at
+    var i = 0
+    while true {
+        let end = count - i <= sumBlock ? count : i + sumBlock
+        var total = A.zero
+        while i < end {
+            total = total + widen(x[p])
+            p += step
+            i += 1
+        }
+
+        // One block is its own sum.
+        if end == count && count <= sumBlock {
+            return total
+        }
+
+        sum.add(total)
+        if end == count {
+            return sum.value
+        }
+    }
 }

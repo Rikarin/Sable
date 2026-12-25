@@ -1100,13 +1100,20 @@ struct BidiResolver {
             if kind == bidiLRI || kind == bidiRLI || kind == bidiFSI {
                 levels[i] = topLevel
                 setOverride(i, top)
+                if topLevel >= 125 || overflowIsolates > 0 || overflowEmbeddings > 0 {
+                    // Too deep, whichever its direction: an FSI's is not
+                    // looked for, which would read all that is in it.
+                    overflowIsolates += 1
+                    continue
+                }
+
                 var rightToLeft = kind == bidiRLI
                 if kind == bidiFSI {
                     rightToLeft = firstStrong(from: i + 1, to: Int(matching[i])) == 1
                 }
 
                 let next = rightToLeft ? (topLevel + 1) | 1 : (topLevel + 2) & 0xFE
-                if next <= 125 && overflowIsolates == 0 && overflowEmbeddings == 0 {
+                if next <= 125 {
                     validIsolates += 1
                     sequence.append(I32(next) | 1024)
                 } else {
@@ -1291,21 +1298,21 @@ struct BidiResolver {
         }
     }
 
-    /// The scalar at place k of the sequence being resolved.
-    fn scalar(at k: Int) -> Int {
-        var place = k
-        var p = 0
-        while p < sequence.count {
-            let size = Int(sequence[p + 1] - sequence[p])
-            if place < size {
-                return Int(sequence[p]) + place
+    /// Which piece of the sequence being resolved has the scalar, one of
+    /// its own: where its two numbers are in 'sequence'.
+    fn piece(of scalar: I32) -> Int {
+        var low = 0
+        var high = sequence.count / 2 - 1
+        while low < high {
+            let middle = (low + high) / 2
+            if sequence[middle * 2 + 1] <= scalar {
+                low = middle + 1
+            } else {
+                high = middle
             }
-
-            place -= size
-            p += 2
         }
 
-        return count
+        return low * 2
     }
 
     /// W1 to N2 for the types of the sequence in 'work', at the level, from
@@ -1349,7 +1356,9 @@ struct BidiResolver {
             }
 
             if at < Int(sequence[piece]) {
-                continue // not in this sequence
+                // Not in this sequence, nor are those up to its next piece.
+                b = firstBracket(from: b, at: sequence[piece])
+                continue
             }
 
             k = placed + at - Int(sequence[piece])
@@ -1466,6 +1475,32 @@ struct BidiResolver {
         }
     }
 
+    /// Where in 'brackets' the first at the place or past it is, from the
+    /// entry on: looked for in steps that double, and then between the last
+    /// two, so that sequences with others' brackets between their pieces do
+    /// not each read all of those.
+    fn firstBracket(from entry: Int, at place: I32) -> Int {
+        let count = brackets.count / 3
+        var low = entry / 3
+        var step = 1
+        while low + step <= count && brackets[(low + step - 1) * 3] < place {
+            low += step
+            step *= 2
+        }
+
+        var high = low + step <= count ? low + step - 1 : count
+        while low < high {
+            let middle = (low + high) / 2
+            if brackets[middle * 3] < place {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low * 3
+    }
+
     /// The levels as BidiParagraph keeps them: each scalar's, L1 applied to
     /// the tabs and paragraph separators and the white space before them,
     /// with 128 more for a scalar that L1 puts at the paragraph's level at
@@ -1557,7 +1592,20 @@ struct BidiResolver {
             return
         }
 
-        while j < length && kind(scalar(at: j)) == bidiNSM {
+        // The sequence's scalars after the bracket, from piece to piece.
+        var place = brackets[entry]
+        var piece = piece(of: place)
+        while j < length {
+            place += 1
+            if place == sequence[piece + 1] {
+                piece += 2
+                place = sequence[piece]
+            }
+
+            if kind(Int(place)) != bidiNSM {
+                break
+            }
+
             work[j] = direction
             j += 1
         }

@@ -35,14 +35,20 @@ public struct TimestampRequest: Sendable {
     /// Whether the answer is to carry the authority's certificate.
     public let wantsCertificates: Bool
 
+    /// What else is asked of the authority, which answers only if it knows
+    /// each of these, critical or not (RFC 3161 §2.4.1).
+    public let extensions: CertificateExtension[]
+
     /// The request of a digest already made: by SHA-1 or SHA-2, of the
     /// hash's length. The nonce is random unless another is given, or none.
+    /// No extension is there twice.
     public init(
         digest: U8[:],
         hash: HashAlgorithm,
         policy: ObjectIdentifier? = none,
         nonce: U8[]? = TimestampRequest.randomNonce(),
-        wantsCertificates: Bool = true
+        wantsCertificates: Bool = true,
+        extensions: CertificateExtension[:] = []
     ) throws(CertificateError) {
         try TimestampIdentifiers.checkHash(hash)
         if digest.count != hash.digestByteCount {
@@ -55,17 +61,19 @@ public struct TimestampRequest: Sendable {
             }
         }
 
+        try TimestampIdentifiers.checkOnce(extensions)
         self.hashAlgorithm = hash
         self.digest = digest.toArray()
         self.policy = policy
         self.nonce = nonce
         self.wantsCertificates = wantsCertificates
+        self.extensions = extensions.toArray()
     }
 
     /// The request of the message's digest by the hash, with a random nonce.
-    public init(hashing message: U8[:], hash: HashAlgorithm = .Sha256, policy: ObjectIdentifier? = none, wantsCertificates: Bool = true) throws(CertificateError) {
+    public init(hashing message: U8[:], hash: HashAlgorithm = .Sha256, policy: ObjectIdentifier? = none, wantsCertificates: Bool = true, extensions: CertificateExtension[:] = []) throws(CertificateError) {
         try TimestampIdentifiers.checkHash(hash)
-        try self.init(digest: hash.digest(of: message).bytes, hash: hash, policy: policy, wantsCertificates: wantsCertificates)
+        try self.init(digest: hash.digest(of: message).bytes, hash: hash, policy: policy, wantsCertificates: wantsCertificates, extensions: extensions)
     }
 
     /// Eight random bytes, positive and as few as hold them.
@@ -100,6 +108,7 @@ public struct TimestampRequest: Sendable {
             try writer.writeBool(true)
         }
 
+        try CertificateExtension.writeAll(extensions, writer, tag: .context(0))
         try writer.endSequence()
         return try writer.bytes()
     }
@@ -111,6 +120,7 @@ public struct TimestampRequest: Sendable {
         var policy: ObjectIdentifier? = none
         var nonce: U8[]? = none
         var wants = false
+        var extensions: CertificateExtension[] = []
         do {
             var reader = AsnReader(der, rules: .Der)
             var request = try reader.readSequence()
@@ -133,7 +143,7 @@ public struct TimestampRequest: Sendable {
             }
 
             if request.isNext(.context(0)) {
-                _ = try request.readEncoded()
+                extensions = try CertificateExtension.readAll(&request, tag: .context(0))
             }
 
             try request.finish()
@@ -141,7 +151,7 @@ public struct TimestampRequest: Sendable {
             throw .Malformed(reason: "not a timestamp request: \(error.description())")
         }
 
-        return try TimestampRequest(digest: digest, hash: hash, policy: policy, nonce: nonce, wantsCertificates: wants)
+        return try TimestampRequest(digest: digest, hash: hash, policy: policy, nonce: nonce, wantsCertificates: wants, extensions: extensions)
     }
 }
 
@@ -207,6 +217,10 @@ public struct TimestampToken: Sendable {
 
     /// The authority's name, if it gives it.
     public let authorityName: GeneralName?
+
+    /// What else the authority says. A token with a critical one is not
+    /// verified, as the library knows none.
+    public let extensions: CertificateExtension[]
 
     /// The token in DER, a ContentInfo, as a signature keeps it.
     public var der: U8[] => signedData.der
@@ -365,9 +379,7 @@ public struct TimestampToken: Sendable {
         }
 
         authorityName = name
-        if info.isNext(.context(1)) {
-            _ = try info.readEncoded()
-        }
+        extensions = info.isNext(.context(1)) ? try CertificateExtension.readAll(&info, tag: .context(1)) : []
 
         try info.finish()
     }
@@ -379,6 +391,25 @@ public struct TimestampToken: Sendable {
     /// number is the authority's to keep unique, a positive integer's
     /// bytes; the signer's certificate is named by an ESS attribute of
     /// SHA-256, as RFC 5816 has it.
+    ///
+    /// A request with an extension, critical or not, is an Unsupported
+    /// error unless 'understood' has its identifier, by which the caller
+    /// says that it was dealt with: an authority gives no token to a request
+    /// it did not wholly understand (RFC 3161 §2.4.1). 'extensions' are the
+    /// token's own.
+    ///
+    /// ```sable
+    /// let key = EcdsaPrivateKey<P256>.generate().anyKey
+    /// var builder = CertificateBuilder(subject: DistinguishedName(commonName: "TSA"))
+    /// builder.purposes = [.timeStamping]
+    /// let authority = try! builder.selfSigned(with: key)
+    /// let asked = CertificateExtension(ObjectIdentifier([1, 2, 3, 4]), isCritical: false, value: [0x05, 0x00])
+    /// let request = try! TimestampRequest(hashing: [1, 2, 3], extensions: [asked])
+    /// let policy = ObjectIdentifier([1, 2, 3])
+    /// assert((try? TimestampToken.issue(for: request, key: key, certificate: authority, serialNumber: [7], policy: policy)) == none)
+    /// let token = try! TimestampToken.issue(for: request, key: key, certificate: authority, serialNumber: [7], policy: policy, understood: [asked.identifier])
+    /// assert((try! token.verify(request)) == authority && token.extensions.isEmpty)
+    /// ```
     public static fn issue(
         for request: TimestampRequest,
         key: PrivateKey,
@@ -389,8 +420,17 @@ public struct TimestampToken: Sendable {
         policy: ObjectIdentifier,
         accuracy: Duration? = none,
         isOrdered: Bool = false,
-        algorithm: SignatureAlgorithm? = none
+        algorithm: SignatureAlgorithm? = none,
+        understood: ObjectIdentifier[:] = [],
+        extensions: CertificateExtension[:] = []
     ) throws(CertificateError) -> TimestampToken {
+        for each in request.extensions {
+            if !understood.contains(each.identifier) {
+                throw .Unsupported(reason: "a timestamp request with an extension that is not understood: \(each.identifier)")
+            }
+        }
+
+        try TimestampIdentifiers.checkOnce(extensions)
         if serialNumber.isEmpty {
             throw .Invalid(reason: "a timestamp of no serial number")
         }
@@ -401,7 +441,7 @@ public struct TimestampToken: Sendable {
             }
         }
 
-        let content = try! TimestampToken.tstInfo(request, serialNumber, time, request.policy ?? policy, accuracy, isOrdered)
+        let content = try! TimestampToken.tstInfo(request, serialNumber, time, request.policy ?? policy, accuracy, isOrdered, extensions)
         let signed = try CmsSignedData.signed(content, key, certificate, chain, false, algorithm, time, TimestampIdentifiers.tstInfo, request.wantsCertificates) { (_) throws(AsnError) in
             // ESS's SigningCertificateV2, of SHA-256, its default.
             let writer = AsnWriter(rules: .Der)
@@ -429,7 +469,8 @@ public struct TimestampToken: Sendable {
         _ time: UtcDateTime,
         _ policy: ObjectIdentifier,
         _ accuracy: Duration?,
-        _ isOrdered: Bool
+        _ isOrdered: Bool,
+        _ extensions: CertificateExtension[:]
     ) throws(AsnError) -> U8[] {
         let writer = AsnWriter(rules: .Der)
         try writer.beginSequence()
@@ -464,12 +505,14 @@ public struct TimestampToken: Sendable {
             try writer.writeIntegerBytes(nonce)
         }
 
+        try CertificateExtension.writeAll(extensions, writer, tag: .context(1))
         try writer.endSequence()
         return try writer.bytes()
     }
 
     /// The authority's certificate, if the token is of the request: its
-    /// digest, its nonce and the policy it asked for, if it did.
+    /// digest, its nonce and the policy it asked for, if it did. A critical
+    /// extension of the token's is an Unsupported error.
     public fn verify(_ request: TimestampRequest, certificates: Certificate[:] = []) throws(CertificateError) -> Certificate {
         if request.hashAlgorithm != hashAlgorithm || request.digest != digest {
             throw .Invalid(reason: "a timestamp of another digest than the request's")
@@ -488,7 +531,8 @@ public struct TimestampToken: Sendable {
         return try self.verifySigner(certificates)
     }
 
-    /// The authority's certificate, if the token is of the message.
+    /// The authority's certificate, if the token is of the message. A
+    /// critical extension of the token's is an Unsupported error.
     public fn verify(message: U8[:], certificates: Certificate[:] = []) throws(CertificateError) -> Certificate {
         if hashAlgorithm.digest(of: message).bytes != digest {
             throw .Invalid(reason: "a timestamp of another message")
@@ -497,8 +541,15 @@ public struct TimestampToken: Sendable {
         return try self.verifySigner(certificates)
     }
 
-    /// The signature, and that it is a timestamping authority's.
+    /// The signature, which is of signed attributes, as a TSTInfo is not
+    /// plain data, and that it is a timestamping authority's.
     fn verifySigner(_ certificates: Certificate[:]) throws(CertificateError) -> Certificate {
+        for each in extensions {
+            if each.isCritical {
+                throw .Unsupported(reason: "a timestamp with a critical extension the library does not know: \(each.identifier)")
+            }
+        }
+
         if signedData.signers.count != 1 {
             throw .Invalid(reason: "a timestamp of \(signedData.signers.count) signers, not one")
         }
@@ -535,6 +586,12 @@ struct TimestampIdentifiers {
     static fn checkHash(_ hash: HashAlgorithm) throws(CertificateError) {
         if hash != .Sha1 && hash != .Sha256 && hash != .Sha384 && hash != .Sha512 {
             throw .Unsupported(reason: "a timestamp of a digest by \(hash)")
+        }
+    }
+
+    static fn checkOnce(_ extensions: CertificateExtension[:]) throws(CertificateError) {
+        if let twice = CertificateExtension.repeated(extensions) {
+            throw .Invalid(reason: "the extension \(twice) twice")
         }
     }
 

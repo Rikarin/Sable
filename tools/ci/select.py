@@ -27,8 +27,8 @@ affected-tests.py's end_to_end_of). Then:
   mobile tests, the examples cross-built, the editors' files), and is
   skipped, not started, otherwise.
 
-Platforms (#773): macOS and Windows run only for a change that reaches
-platform-sensitive code: a file of PLATFORM_PATHS (the runtime, the
+Platforms (#773): macOS and Windows each run only for a change that reaches
+code that can differ there: a file of PLATFORM_PATHS (the runtime, the
 compiler's native build and link, the toolchain's discovery, the bootstrap,
 the LLVM library's pin),
 a source file with an '#if os(...)' or named for a system ('+Windows',
@@ -92,20 +92,39 @@ CROSS_EXAMPLES = ("examples/01-hello.sb", "examples/02-shapes.sb")
 
 # What is built or behaves otherwise on each system (#773): a change to one
 # of these runs macOS's and Windows' jobs too. The one list of them; a
-# source file is also sensitive by what it says (PLATFORM_NAME, '#if os(').
+# source file is also sensitive by its name and by what it says or said
+# (systems_named, systems_asked).
 PLATFORM_PATHS = (
     "runtime/", "tools/bootstrap/", "tools/llvm/release.txt", ".github/", "tools/lldb/", "tools/gdb/", "tools/android/",
     "compiler/src/CodeGen/Native", "compiler/src/CodeGen/StaticObjects.sb", "compiler/src/CodeGen/LlvmEmitterCAbi.sb",
     "compiler/src/CodeGen/DeviceRun.sb", "compiler/src/Driver/Toolchains.sb", "compiler/src/Driver/Sysroots.sb",
     "compiler/src/Driver/MinimumOs.sb", "compiler/src/Driver/Build/CodegenPool.sb",
 )
-PLATFORM_NAME = re.compile(r"(^|[/_+.-])(windows|win32|macos|darwin|posix|linux|apple|ios|android)([/_+.-]|$)", re.I)
-PLATFORM_CONDITION = re.compile(r"^\s*#(?:if|elseif)\b.*\bos\(", re.M)
+# A system's name in a file's name, 'TimeZone+Windows', 'platform_win32' or
+# 'WindowsZoneTable', and which of macOS and Windows it speaks of: Linux's
+# jobs always run.
+PLATFORM_NAME = re.compile(r"(?:(?<![a-z])(?i:windows|win32|macos|darwin|posix|apple|ios)|(?<=[a-z])(?:Windows|Win32|MacOS|Darwin|Posix|Apple|IOS))(?![a-z])")
+WINDOWS_NAMES = {"windows", "win32"}
+# A line that asks for the system or the processor as it is compiled, or as it runs.
+CONDITION = re.compile(r"^\s*#(?:if|elseif)\b.*$", re.M)
+ASKED_OS = re.compile(r"\bos\((\w*)\)")
+ASKED_ARCH = re.compile(r"\barch\((\w*)\)")
+ASKED_RUNNING = re.compile(r"^.*\bPlatform\.(?:operatingSystem|os|architecture|arch)\b.*$", re.M)
+SYSTEM_VALUE = re.compile(r"\.(Windows|MacOS|IOS|Linux|Android|Wasi|Browser|Arm64|X86|X64)\b")
+# What only the jobs of Linux (WASI, the browser and Android among them) see.
+ELSEWHERE = {"wasi", "browser", "android", "wasm32"}
 # Each job's systems, in a full run; LINUX those it keeps otherwise.
 MACOS = "macos-15"
 ALL_OSES = ["ubuntu-24.04", "macos-15", "windows-2025"]
 TEST_OSES = ["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15", "windows-2025"]
 LINUX = ("ubuntu-24.04", "ubuntu-24.04-arm")
+SYSTEMS = ("macos", "windows")
+
+
+def system_of(os_name: str) -> str:
+    """"macos-15" -> "macos"."""
+    return os_name.split("-")[0]
+
 
 # Each job ci.yml can skip, and what it is.
 JOBS = {
@@ -147,12 +166,11 @@ class Plan:
         self.jobs: dict[str, str | None] = {job: None for job in JOBS}
         self.notes: list[str] = []
         self.unmapped: list[str] = []
-        self.platforms: str | None = None          # why macOS and Windows run, or None
-
+        self.platforms: dict[str, str] = {}        # "macos" and "windows", where they run -> why
 
     def run_everything(self, why: str) -> None:
         self.full = why
-        self.platforms = why
+        self.platforms = dict.fromkeys(SYSTEMS, why)
         self.compiler_tests = {"tests/compiler": why}
         self.end_to_end = self.end_to_end or why
         for job in JOBS:
@@ -184,27 +202,84 @@ def compiler_imports() -> set[str]:
     return found
 
 
-def platform_sensitive(changed: list[str], selections: list[dict]) -> str | None:
-    """Why the change needs macOS and Windows (#773), or None."""
+def systems_named(name: str) -> set[str]:
+    """Which of macOS and Windows a source file's name speaks of."""
+    return {"windows" if found.lower() in WINDOWS_NAMES else "macos" for found in PLATFORM_NAME.findall(name)}
+
+
+def systems_asked(text: str) -> set[str]:
+    """Which of macOS and Windows a Sable file's code can differ on from
+    Linux: by the systems its conditions name, '#if' or as it runs. One that
+    names Linux differs on both, and so does one that names none (a system
+    kept in a variable); a processor's differs on macOS alone, the only one
+    of the two that is not x86-64, as Linux is."""
+    found: set[str] = set()
+
+    def names(system: str) -> set[str]:
+        system = system.lower()
+        if system in ELSEWHERE:
+            return set()
+        if system == "windows":
+            return {"windows"}
+        if system in ("macos", "ios", "arm64", "x86_64", "x86", "x64"):
+            return {"macos"}
+        return set(SYSTEMS)
+
+    for line in CONDITION.findall(text):
+        for name in ASKED_OS.findall(line) + ASKED_ARCH.findall(line):
+            found |= names(name)
+    for line in ASKED_RUNNING.findall(text):
+        if line.lstrip().startswith("//"):
+            continue
+        values = SYSTEM_VALUE.findall(line)
+        for name in values:
+            found |= names(name)
+        if not values:
+            found |= set(SYSTEMS) if re.search(r"\bPlatform\.(?:operatingSystem|os)\b", line) else {"macos"}
+    return found
+
+
+def before(base: str, path: str) -> str:
+    """A file as it was at the merge base; "" where it was not there."""
+    shown = git("show", f"{base}:{path}")
+    return shown.stdout if shown.returncode == 0 else ""
+
+
+def platform_sensitive(changed: list[str], selections: list[dict], was=lambda path: "") -> dict[str, str]:
+    """Which of macOS and Windows the change needs (#773), each with why.
+    'was' gives a file's text before the change: what is taken out, a
+    condition or a whole file, is as platform-sensitive as what is there."""
+    why: dict[str, str] = {}
+
+    def needs(systems, reason: str) -> None:
+        for system in SYSTEMS:
+            if system in systems:
+                why.setdefault(system, reason)
+
     for f in changed:
+        if len(why) == len(SYSTEMS):
+            return why
         if f.startswith(PLATFORM_PATHS):
-            return f"{f} is built or behaves otherwise on each system"
-        if f.endswith((".sb", ".c", ".h")) and PLATFORM_NAME.search(f.rsplit("/", 1)[-1].rsplit(".", 1)[0]):
-            return f"{f} is named for a system"
-        if f.endswith(".sb") and (ROOT / f).is_file():
-            if PLATFORM_CONDITION.search((ROOT / f).read_text(encoding="utf-8", errors="replace")):
-                return f"{f} has an '#if os(...)'"
+            needs(SYSTEMS, f"{f} is built or behaves otherwise on each system")
+        if f.endswith((".sb", ".c", ".h")):
+            needs(systems_named(f.rsplit("/", 1)[-1].rsplit(".", 1)[0]), f"{f} is named for a system")
+        if f.endswith(".sb"):
+            if (ROOT / f).is_file():
+                needs(systems_asked((ROOT / f).read_text(encoding="utf-8", errors="replace")), f"{f} asks which system or processor it is on")
+            needs(systems_asked(was(f)), f"{f} asked which system or processor it is on, before the change")
     for selection in selections:
         for test in selection.get("tests", []):
-            if test.get("platforms"):
-                return f"{test['name']} is selected on {', '.join(test['platforms'])} alone ({test['reason']})"
-    return None
+            for platform in test.get("platforms") or []:
+                needs({"windows": {"windows"}, "macos": {"macos"}, "ios": {"macos"}}.get(platform.lower(), set() if platform.lower() in ELSEWHERE | {"linux"} else SYSTEMS),
+                      f"{test['name']} is selected on {', '.join(test['platforms'])} alone ({test['reason']})")
+    return why
 
 
-def choose(changed: list[str], lib: dict, compiler: dict, modules: list[str]) -> Plan:
+def choose(changed: list[str], lib: dict, compiler: dict, modules: list[str], was=lambda path: "") -> Plan:
     """The plan for the change: 'lib' and 'compiler' are the selections
     `sable test --affected --list --json` made in lib/ and compiler/;
-    'modules' the library's, as lib/package.sb lists them."""
+    'modules' the library's, as lib/package.sb lists them; 'was' gives a
+    file's text before the change."""
     plan = Plan()
     plan.changed = changed
     if not changed:
@@ -219,7 +294,7 @@ def choose(changed: list[str], lib: dict, compiler: dict, modules: list[str]) ->
             plan.run_everything(selection["everything"])
     if plan.full:
         return plan
-    plan.platforms = platform_sensitive(changed, [lib, compiler])
+    plan.platforms = platform_sensitive(changed, [lib, compiler], was)
 
     # The end-to-end set: the compiler's code generator reached, or the
     # runtime, which every program built links.
@@ -360,7 +435,7 @@ def matrices(plan: Plan, modules: list[str]) -> dict[str, str]:
         else:
             plan_of, _ = compiler_tests.shard_plan(selected_files, counts["ubuntu-24.04"])
             clang20 = plan_of[CLANG20_CASE]
-    counts = {o: n for o, n in counts.items() if plan.platforms or o in LINUX}
+    counts = {o: n for o, n in counts.items() if o in LINUX or system_of(o) in plan.platforms}
     include = []
     for os_name, count in counts.items():
         for shard in range(1, count + 1):
@@ -377,19 +452,20 @@ def matrices(plan: Plan, modules: list[str]) -> dict[str, str]:
     selected_units = [f"{m}:{mode}" for m in plan.library for mode in ("default", "doc")]
     counts = shard_counts(selected_units, every_unit, weights(ROOT / "tools/ci/library-test-weights.txt"), LIBRARY_SHARDS)
     include = [{"os": os_name, "shard": shard, "shards": count} for os_name, count in counts.items()
-               for shard in range(1, count + 1) if plan.platforms or os_name in LINUX]
+               for shard in range(1, count + 1) if os_name in LINUX or system_of(os_name) in plan.platforms]
     outputs["library-modules"] = "" if set(plan.library) == set(modules) else " ".join(plan.library)
     split_macos(outputs, "library-matrix", include)
     for job in JOBS:
         outputs[job] = "true" if plan.jobs[job] else "false"
     # macOS's and Windows' jobs (#773): the iOS simulator and the
     # Windows-run cross-build are theirs alone.
-    if not plan.platforms:
+    if "macos" not in plan.platforms:
         outputs["ios"] = "false"
+    if "windows" not in plan.platforms:
         outputs["cross"] = "false"
-    outputs["oses"] = json.dumps([o for o in ALL_OSES if o != MACOS and (plan.platforms or o in LINUX)])
-    outputs["test-oses"] = json.dumps([o for o in TEST_OSES if o != MACOS and (plan.platforms or o in LINUX)])
-    outputs["macos"] = "true" if plan.platforms else "false"
+    outputs["oses"] = json.dumps([o for o in ALL_OSES if o != MACOS and (o in LINUX or system_of(o) in plan.platforms)])
+    outputs["test-oses"] = json.dumps([o for o in TEST_OSES if o != MACOS and (o in LINUX or system_of(o) in plan.platforms)])
+    outputs["macos"] = "true" if "macos" in plan.platforms else "false"
     return outputs
 
 
@@ -401,7 +477,8 @@ def summary(plan: Plan, outputs: dict[str, str], modules: list[str]) -> str:
         lines += [f"**A selection** of {len(plan.changed)} changed file(s), from the merge base with the base branch "
                   f"(`sable test --affected`, docs/05 §5.2.17). Label the pull request `{FULL_LABEL}` and push, "
                   "or dispatch the workflow, to run everything; master runs everything after the merge.", ""]
-        lines += [f"- Platforms: {'Linux, macOS and Windows: ' + plan.platforms if plan.platforms else 'Linux alone: no change reaches platform-sensitive code (tools/ci/select.py, PLATFORM_PATHS); macOS and Windows are not started'}"]
+        lines += ["- Platforms: Linux" + "".join(f"; {name}: {plan.platforms.get(system, 'not started, no change reaches code that can differ there (tools/ci/select.py, platform_sensitive)')}"
+                                                 for system, name in (("macos", "macOS"), ("windows", "Windows")))]
         lines += [f"- End-to-end set (tests/compiler, every module's tests, every platform): "
                   f"{'**yes**, ' + plan.end_to_end if plan.end_to_end else 'no: no change reaches the code generator or the runtime'}"]
         compiler = [e for key in ("compiler-matrix", "compiler-matrix-macos") if outputs[key] for e in json.loads(outputs[key])["include"]]
@@ -418,7 +495,7 @@ def summary(plan: Plan, outputs: dict[str, str], modules: list[str]) -> str:
         lines += ["", "| Job | Runs | Why |", "|---|---|---|"]
         for job, what in JOBS.items():
             why = plan.jobs[job]
-            if job in ("ios", "cross") and not plan.platforms:
+            if {"ios": "macos", "cross": "windows"}.get(job, "linux") not in {"linux", *plan.platforms}:
                 why = None
             lines.append(f"| {what} | {'yes' if why else 'no'} | {why.replace('|', '/') if why else 'nothing it runs is reached'} |")
         if plan.compiler_tests and "tests/compiler" not in plan.compiler_tests:
@@ -432,7 +509,7 @@ def summary(plan: Plan, outputs: dict[str, str], modules: list[str]) -> str:
         not_run = [m for m in modules if m not in plan.library]
         if not_run and len(not_run) < len(modules):
             lines += ["", f"Not run: the tests of {len(not_run)} module(s) no change reaches."]
-    lines += ["", f"Always run: the compiler's build{' on every platform' if plan.platforms else ' on Linux'}, the syntax's generated files, the bootstrap."]
+    lines += ["", f"Always run: the compiler's build on {' and '.join(['Linux', *(name for system, name in (('macos', 'macOS'), ('windows', 'Windows')) if system in plan.platforms)])}, the syntax's generated files, the bootstrap."]
     if plan.unmapped:
         lines += ["", "<details><summary>Changed files no test is mapped to</summary>", ""]
         lines += [f"- {line}" for line in plan.unmapped]
@@ -468,7 +545,8 @@ def main(argv: list[str]) -> int:
                 raise RuntimeError("no `sable` to select with (--sable or $SABLE)")
             lib = affected(sable, args.base, "lib", doc=True)
             compiler = affected(sable, args.base, "compiler", doc=False)
-            plan = choose(sorted(set(lib.get("changed", [])) | set(compiler.get("changed", []))), lib, compiler, modules)
+            plan = choose(sorted(set(lib.get("changed", [])) | set(compiler.get("changed", []))), lib, compiler, modules,
+                          lambda path, base=git("merge-base", "HEAD", args.base).stdout.strip(): before(base, path))
     except Exception as e:  # anything that stops the selection runs everything
         plan = Plan()
         plan.run_everything(f"the selection failed, so everything runs: {e}")

@@ -2401,15 +2401,19 @@ platform's job (WASI, iOS, Android, the cross-builds, ThreadSanitizer,
 NumPy, the editors) when what it runs is reached. The shards are the full
 run's, cut in proportion to the weight of what is selected; a job with
 nothing to run is skipped, not started. The compiler's build, the syntax's
-generated files and the bootstrap always run. macOS and Windows run only for
-a change that reaches platform-sensitive code (#773): a file of
+generated files and the bootstrap always run. macOS and Windows each run only
+for a change that reaches code that can differ there (#773): a file of
 `select.py`'s `PLATFORM_PATHS`, the one list of them (the runtime, the
 compiler's native build and link and its discovery of toolchains and
-sysroots, the debuggers' scripts, the bootstrap, CI), a source file with an
-`#if os(...)` or named for a system (`TimeZone+Windows.sb`, `_posix`), or a
-test the selection says is for some systems alone; any other change runs
-Linux's jobs alone, and the build, the bootstrap, the tests, iOS and the
-cross-build run on Windows are not started on the others. A push
+sysroots, the debuggers' scripts, the bootstrap, CI), for both; a source file
+named for the system (`TimeZone+Windows.sb`, `_posix`), or one that asks for
+it, before the change or after, with `#if os(...)` or
+`Platform.operatingSystem`, for the systems it names (one that names Linux,
+or none, for both); one that asks for the processor (`#if arch(...)`,
+`Platform.architecture`), for macOS, the only one of them on arm64; or a test
+the selection says is for some systems alone, for those. Any other change
+runs Linux's jobs alone, and the build, the bootstrap, the tests, iOS (with
+macOS) and the cross-build run on Windows are not started on the others. A push
 to master, the nightly workflows, a dispatch, and a pull request labeled
 `ci:full` run everything on every platform, and so does a change to CI's own workings
 (`.github/`, the test scripts, the bootstrap), a missing merge base, or a

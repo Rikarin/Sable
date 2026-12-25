@@ -4,7 +4,8 @@ tools/library-tests.py leaves out, and how it stops what hangs; and what
 tools/conformance/drawing/run.py makes of a TIFF too large for its reader;
 what tools/affected-tests.py plans and runs; what
 tools/selfhost/baseline.py --hold compares; which answers of a language server
-tools/lsp-bench.py takes no times of; how tools/compiler-tests.py sends a console event; and how tools/spelling/ respells files and
+tools/lsp-bench.py takes no times of; what tools/ci/select.py runs a change
+on; how tools/compiler-tests.py sends a console event; and how tools/spelling/ respells files and
 a branch's commits.
 
     python -I tools/tools_tests.py
@@ -41,6 +42,7 @@ library_tests = load("library-tests.py")
 affected_tests = load("affected-tests.py")
 baseline = load("selfhost/baseline.py")
 lsp_bench = load("lsp-bench.py")
+select = load("ci/select.py")
 compiler_tests = load("compiler-tests.py")
 
 
@@ -266,6 +268,57 @@ class WhatACaseReadsRunsIt(unittest.TestCase):
         self.assertTrue(any_depth.fullmatch("examples/a.sb") and any_depth.fullmatch("examples/ssg/src/a.sb"))
         self.assertTrue(affected_tests.matcher("lib").fullmatch("lib/Sable.IO/File.sb"))
         self.assertFalse(affected_tests.matcher("lib").fullmatch("library/File.sb"))
+
+
+class WhichSystemsAChangeRunsOn(unittest.TestCase):
+    def systems(self, text, was="", file="lib/Sable.Text/Some.sb"):
+        """What a file that says `text` after the change, None where it is
+        gone, and said `was` before it, runs on beside Linux."""
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(select, "ROOT", pathlib.Path(root)):
+            path = pathlib.Path(root, file)
+            path.parent.mkdir(parents=True)
+            if text is not None:
+                path.write_text(text, encoding="utf-8")
+            return sorted(select.platform_sensitive([file], [], lambda _: was))
+
+    def test_the_system_it_is_compiled_for(self):
+        self.assertEqual(self.systems("fn f() {}\n"), [])
+        self.assertEqual(self.systems("#if os(windows)\n#endif\n"), ["windows"])
+        self.assertEqual(self.systems("#if os(macos) || os(ios)\n#endif\n"), ["macos"])
+        self.assertEqual(self.systems("#if a\n  #elseif os(linux)\n#endif\n"), ["macos", "windows"])
+        self.assertEqual(self.systems("#if os(wasi)\n#endif\n"), [])
+
+    def test_the_processor_it_is_compiled_for(self):
+        self.assertEqual(self.systems("#if arch(arm64)\n#elseif arch(x86_64)\n#endif\n"), ["macos"])
+        self.assertEqual(self.systems("#if arch(wasm32)\n#endif\n"), [])
+
+    def test_the_system_it_asks_for_as_it_runs(self):
+        self.assertEqual(self.systems("if Platform.operatingSystem == .Windows {}\n"), ["windows"])
+        self.assertEqual(self.systems("@test(skip(if: Platform.operatingSystem != .MacOS, \"\"))\n"), ["macos"])
+        self.assertEqual(self.systems("if Platform.operatingSystem != .Linux {}\n"), ["macos", "windows"])
+        self.assertEqual(self.systems("let system = Platform.os\n"), ["macos", "windows"])
+        self.assertEqual(self.systems("if Platform.architecture == .Arm64 {}\n"), ["macos"])
+        self.assertEqual(self.systems("/// Not `Platform.operatingSystem`.\n"), [])
+
+    def test_what_the_change_takes_out(self):
+        self.assertEqual(self.systems("fn f() {}\n", was="#if os(windows)\n#endif\n"), ["windows"])
+        self.assertEqual(self.systems(None, was="#if arch(arm64)\n#endif\n"), ["macos"])
+
+    def test_the_system_it_is_named_for(self):
+        for name, systems in (("WindowsZoneTable", ["windows"]), ("TimeZone+Windows", ["windows"]), ("IdsOfWindowsTests", ["windows"]),
+                              ("PosixTests", ["macos"]), ("fibers_darwin", ["macos"]), ("TraceIdRatioSampler", []), ("Radiosity", [])):
+            self.assertEqual(self.systems("", file=f"lib/Sable.Time/{name}.sb"), systems, name)
+
+    def test_only_that_systems_jobs_start(self):
+        plan = select.Plan()
+        plan.compiler_tests = {"tests/compiler/cli/cli-tests.sb": "a change"}
+        plan.jobs = dict.fromkeys(select.JOBS, "a change")
+        for system, runners, ios, cross in (("windows", {"ubuntu-24.04", "windows-2025"}, "false", "true"), ("macos", {"ubuntu-24.04"}, "true", "false")):
+            plan.platforms = {system: "a change"}
+            outputs = select.matrices(plan, [])
+            self.assertEqual({entry["os"] for entry in json.loads(outputs["compiler-matrix"])["include"]}, runners)
+            self.assertEqual(outputs["compiler-matrix-macos"] != "", system == "macos")
+            self.assertEqual((outputs["macos"], outputs["ios"], outputs["cross"]), ("true" if system == "macos" else "false", ios, cross))
 
 
 class AConsoleEventsSender(unittest.TestCase):

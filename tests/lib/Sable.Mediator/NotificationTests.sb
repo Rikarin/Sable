@@ -236,3 +236,74 @@ fn aStreamBehaviourSeesWhatTheOneInsideItThrows() async throws {
 
     expect(trace.all == ["t in MediatorSupport.Countdown", "t caught once"])
 }
+
+struct Returned: Notification {
+    let order: Int
+}
+
+struct Refunding: NotificationHandler {
+    alias Handled = Returned
+    let trace: Trace
+
+    async fn handle(_ notification: Returned) throws {
+        trace.add("refund \(notification.order)")
+    }
+}
+
+struct Logging: NotificationHandler {
+    alias Handled = any Notification
+    let trace: Trace
+
+    async fn handle(_ notification: any Notification) throws {
+        trace.add("any")
+    }
+}
+
+@test
+fn aHandlerOfAnyNotificationIsToldOfThemAfterTheOthers() async throws {
+    let trace = Trace()
+    var services = services(trace)
+    services.addNotificationHandler(Logging.self) { scope in Logging { trace: try scope.resolve(Trace.self) } }
+    services.addNoting("a")
+    let provider = try services.build()
+    try await provider.withAsyncScope { scope in
+        let event: any Notification = Shipped(order: 1)
+        try await scope.resolve(Mediator.self).publish(event)
+    }
+
+    expect(trace.all == ["a 1", "any"])
+}
+
+@test(arguments: [PublishStrategy.Sequential, PublishStrategy.Concurrent])
+fn aListOfNotificationsIsToldToTheHandlersOfEachOnesType(_ publishing: PublishStrategy) async throws {
+    let trace = Trace()
+    var services = services(trace, publishing: publishing)
+    services.addNoting("a")
+    services.addNotificationHandler(Refunding.self) { scope in Refunding { trace: try scope.resolve(Trace.self) } }
+    let provider = try services.build()
+    try await provider.withAsyncScope { scope in
+        let mediator = try scope.resolve(Mediator.self)
+        let events: (any Notification)[] = [Shipped(order: 1), Returned { order: 2 }, Shipped(order: 3)]
+        for event in events {
+            try await mediator.publish(event)
+        }
+
+        // And of a type of its own as before.
+        try await mediator.publish(Returned { order: 4 })
+    }
+
+    expect(trace.all == ["a 1", "refund 2", "a 3", "refund 4"])
+}
+
+@test(arguments: [PublishStrategy.Sequential, PublishStrategy.Concurrent])
+fn whatAHandlerOfAnyNotificationThrowsIsThrown(_ publishing: PublishStrategy) async throws {
+    let trace = Trace()
+    var services = services(trace, publishing: publishing)
+    services.addNoting("a", failure: .Once)
+    let provider = try services.build()
+    try await provider.withAsyncScope { scope in
+        let event: any Notification = Shipped(order: 1)
+        let mediator = try scope.resolve(Mediator.self)
+        await expectThrows(Refused.Once) { try await mediator.publish(event) }
+    }
+}

@@ -1068,3 +1068,95 @@ fn aRemovedAddressIsLetGoOnceItsCallsEnd(_ closes: Bool) async throws {
     await a.stop()
     await b.stop()
 }
+
+/// What comes from the one written to the other.
+fn pass(_ from: TcpStream, _ to: TcpStream) async throws(IoError) {
+    while true {
+        let bytes = try await from.read(upTo: 65536)
+        if bytes.isEmpty {
+            return
+        }
+
+        try await to.write(bytes)
+    }
+}
+
+/// A proxy that says it cannot reach one address and carries bytes to any
+/// other, noting what it was asked for.
+@immutable
+final class Refusing {
+    let listener: TcpListener = try! .bind(SocketAddress(.v4Loopback, port: 0))
+    let refused: String
+    let asked: Mutex<String[]> = Mutex([])
+
+    init(_ refused: String) {
+        self.refused = refused
+    }
+
+    fn run() async {
+        await withTaskGroup(of: Void.self) { group in
+            while let stream = try? await listener.accept() {
+                group.spawn { try? await self.carry(stream) }
+            }
+        }
+    }
+
+    fn carry(_ stream: TcpStream) async throws {
+        defer {
+            stream.close()
+        }
+
+        var head: U8[] = []
+        while !String.fromUtf8Lossy(head).hasSuffix("\r\n\r\n") {
+            let byte = try await stream.read(upTo: 1)
+            if byte.isEmpty {
+                return
+            }
+
+            head.append(contentsOf: byte)
+        }
+
+        let to = String.fromUtf8Lossy(head).split(separator: ' ')[1].toString()
+        asked.withLock { $0.append(to) }
+        if to == refused {
+            try await stream.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".utf8Bytes())
+            return
+        }
+
+        let server = try await TcpStream.connect(SocketAddress.parse(to))
+        try await stream.write("HTTP/1.1 200 OK\r\n\r\n".utf8Bytes())
+        let up = Task.spawn {
+            _ = try? await pass(stream, server)
+            server.close()
+        }
+
+        _ = try? await pass(server, stream)
+        stream.close()
+        server.close()
+        await up.value
+    }
+}
+
+/// An address the options' proxy cannot reach is passed over as one that is
+/// reached without it (#5602).
+@test(arguments: [GrpcLoadBalancing.PickFirst, .RoundRobin], timeout: .seconds(60))
+fn anAddressTheProxyDoesNotReachIsPassedOver(_ policy: GrpcLoadBalancing) async throws {
+    let (serverTls, clientTls) = try tlsOptions(for: "service.test")
+    let a = await serve(named: "a", tls: serverTls)
+    let dead = "127.0.0.1:\(closedPort())"
+    let proxy = Refusing(dead)
+    let running = Task.spawn { await proxy.run() }
+    var options = GrpcChannelOptions()
+    options.connection.tls = clientTls
+    // None is used for the loopback's own names.
+    options.connection.proxy = HttpProxy(try Url.parse("http://127.0.0.1:\(proxy.listener.port)"))
+    options.loadBalancing = policy
+    options.resolver = GrpcStaticResolver([try SocketAddress.parse(dead), address(a)])
+    let channel = try GrpcChannel("https://service.test:1", options: options)
+    expect(try await who(channel) == "a" && try await who(channel) == "a")
+    expect(proxy.asked.withLock { $0 } == [dead, "\(address(a))"])
+    channel.close()
+    proxy.listener.close()
+    await a.stop()
+    await running.value
+}

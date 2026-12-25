@@ -594,3 +594,63 @@ fn aMigrationThatIsCutShortLeavesNoSocketBehind(_ how: String) async throws {
     await down.value
     listener.close()
 }
+
+/// Two migrations at once go one after the other, so the connection keeps a
+/// socket that is open whatever comes of them (#5602).
+@test(timeout: .seconds(120))
+fn migrationsAtOnceGoOneAfterTheOther() async throws {
+    let identity = QuicTestIdentity()
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: identity.serverOptions())
+    let answered = Channel<Int>()
+    let server = Task.spawn {
+        let connection = try! await listener.accept()
+        for i in 0..<2 {
+            let stream = try! await connection.acceptStream()
+            let bytes = try! await stream.readAll()
+            try! await stream.write(bytes)
+            stream.finishWriting()
+            try! await stream.flush()
+            answered.trySend(i)
+        }
+    }
+
+    let way = OneWay(to: listener.localAddress)
+    let up = Task.spawn { await way.carryUp() }
+    let down = Task.spawn { await way.carryDown() }
+    let canMove = CanMove()
+    var options = identity.clientOptions()
+    options.connection.qlog = canMove
+    let connection = try await QuicConnection.connect(to: way.front.localAddress, host: "localhost", options: options)
+    let first = try await connection.openStream(bidirectional: true)
+    try await first.write([1])
+    first.finishWriting()
+    expect(try await first.readAll() == [1])
+    _ = await canMove.ready.receive()
+    _ = await answered.receive()
+    let before = connection.localAddress
+    let one = Task.spawn { (try? await connection.migrate()) == true }
+    let new = require(await way.other.receive())
+    let two = Task.spawn { (try? await connection.migrate()) == true }
+    let three = Task.spawn { (try? await connection.migrate()) == true }
+    await Task.settle()
+    // The others wait: the connection is on the first one's socket yet.
+    expect(connection.localAddress.port == new.port)
+    three.cancel()
+    expect(!(await three.value))
+    one.cancel()
+    expect(!(await one.value))
+    two.cancel()
+    expect(!(await two.value))
+    expect(connection.localAddress == before)
+    expect(await isFree(new.port), "the new socket is open")
+    let second = try await connection.openStream(bidirectional: true)
+    try await second.write(pattern(30_000))
+    second.finishWriting()
+    expect(try await second.readAll() == pattern(30_000))
+    await server.value
+    await connection.close(errorCode: 0)
+    way.close()
+    await up.value
+    await down.value
+    listener.close()
+}

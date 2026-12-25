@@ -2839,7 +2839,7 @@ rather than a protocol's default) those writing the name;
 `tests/compiler/packages/front-end-reach-tests.sb` has a case of each.
 
 **#996's summaries in the fingerprint.** What a function does with the
-references it is given (`gives:`, `keeps:`, `fills:`, `borrows:`, `reads:`, docs/02
+references it is given (`gives:`, `keeps:`, `fills:`, `borrows:`, `identifies:`, `reads:`, docs/02
 §2.2) is a result of lowering, not of the source, so it cannot be in the
 `.sbi` or a print worked out before anything is lowered. A unit's record is
 therefore made after the unit is lowered, and a name's fingerprint in it

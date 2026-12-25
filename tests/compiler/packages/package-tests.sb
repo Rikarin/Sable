@@ -2863,3 +2863,98 @@ let manifest = Package { name: "app", version: "1.0.0", targets: [.executable("a
 //--- src/App.sb
 module App
 fn helper() -> Int => 4
+//=== an-object-keeps-its-identity-taken-in-another-package
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 900
+// Made in the frame, it was moved to the heap where a path seldom taken, or
+// one that throws, keeps it: only the package's own code was looked at for
+// what takes its address (#2061).
+cd app
+sable run -q --release
+//--- ids/package.sb
+import Sable.Build
+let manifest = Package { name: "ids", version: "1.0.0" }
+//--- ids/src/lib.sb
+module Ids
+import Sable.Collections
+
+public open class Thing {
+    public var n: Int
+    public init(_ n: Int) { self.n = n }
+}
+
+public final class Seen {
+    var ids: Set<ObjectIdentity> = Set()
+    public init() { }
+
+    @inline(never)
+    public fn insert(_ t: Thing) { add(t) }
+
+    @inline(never)
+    fn add(_ t: Thing) { ids.insert(ObjectIdentity(t)) }
+
+    @inline(never)
+    public fn contains(_ t: Thing) -> Bool => ids.contains(ObjectIdentity(t))
+}
+
+@inline(never)
+public fn whereIs(_ t: Thing) -> ObjectIdentity => ObjectIdentity(t)
+//--- app/package.sb
+import Sable.Build
+let manifest = Package { name: "app", version: "1.0.0", dependencies: [.path("ids", "../ids")] }
+//--- app/src/main.sb
+module App
+import Ids
+
+final class Mine: Thing {
+    init(at n: Int) { super.init(n) }
+}
+
+final class Sink {
+    var list: Mine[] = []
+    init() { }
+}
+
+struct Oops: Error { let n: Int }
+
+@inline(never)
+fn rare(_ s: Sink, _ seen: Seen, _ n: Int) -> Bool {
+    var t = Mine(at: n)
+    t.n += 1
+    seen.insert(t)
+    let before = whereIs(t)
+    if unlikely(n > 5) {
+        s.list.append(t)
+    }
+
+    print(before == whereIs(t))
+    return seen.contains(t)
+}
+
+@inline(never)
+fn cold(_ s: Sink, _ seen: Seen, _ n: Int) throws(Oops) -> Int {
+    let t = Mine(at: n)
+    seen.insert(t)
+    if n > 5 {
+        s.list.append(t)
+        throw Oops { n: n }
+    }
+
+    return t.n
+}
+
+@main
+fn main() {
+    print(rare(Sink(), Seen(), 1))
+    print(rare(Sink(), Seen(), 9))
+    let s = Sink()
+    let seen = Seen()
+    do {
+        print(try cold(s, seen, 9))
+    } catch {
+        print("thrown \(error.n)")
+    }
+
+    print(seen.contains(s.list[0]))
+}

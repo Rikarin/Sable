@@ -250,7 +250,10 @@ rooted in (`gives:-1`, what a closure it gives back captured); `keeps:N`,
 the closures it keeps past the call (`keeps:-1`, a closure's body that keeps
 what it captured); `fills:N`, the caller's variables it may put what the
 heap holds in; in a build that promotes to the stack, `borrows:N`, the
-parameters no reference given in which outlives the call; and `reads:N:…`,
+parameters no reference given in which outlives the call, with
+`identifies:N` for those of them whose address it, or what it calls, may take
+as a number (`ObjectIdentity`), so that an object given there is never moved
+out of its frame (#2061); and `reads:N:…`,
 the fields and entries, of plain bits all, that are everything it, and what
 it lends them on to, reads of a struct or an inline array it is lent (#1260). A function whose
 words name no parameter gives back none and keeps no closure, but each of

@@ -192,7 +192,9 @@ public final class PromoteToStack: SilPass {
     }
 
     /// What the module takes the address of as a number ('object_address',
-    /// ObjectIdentity), made once for this pass: the types it is taken of.
+    /// ObjectIdentity), made once for this pass: the types it is taken of,
+    /// and those a function of another unit it calls is given one of
+    /// ('identifies:', #2061).
     fn addressedOf(_ silModule: SilModule) -> SilType[] {
         for known in addressedCache {
             if known.silModule === silModule {
@@ -208,6 +210,12 @@ public final class PromoteToStack: SilPass {
                         addressed.append(builtin.operands[0].type)
                     }
                 }
+            }
+        }
+
+        if let info = silModule.unit, !info.promised.isEmpty {
+            for (_, type) in PromoteToStack.promisedIdentities(silModule, info) {
+                addressed.append(type)
             }
         }
 
@@ -239,6 +247,114 @@ public final class PromoteToStack: SilPass {
         return false
     }
 
+    /// What the functions of other units the module calls may take the
+    /// address of, by what those units said ('identifies:N'): the type each
+    /// is given it as, once for each parameter.
+    static fn promisedIdentities(_ silModule: SilModule, _ info: SilUnitInfo) -> (name: String, type: SilType)[] {
+        var found: (name: String, type: SilType)[] = []
+        for (name, text) in PromoteToStack.promisedHere(silModule, info) {
+            guard text.contains("identifies:"), let type = info.external[name] else {
+                continue
+            }
+
+            for index in PromoteToStack.indices(text, "identifies") {
+                if index < type.parameters.count {
+                    found.append((name: name, type: type.parameters[index]))
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The parameters the words 'word:N' of a function's summary name.
+    static fn indices(_ text: String, _ word: String) -> Int[] {
+        var found: Int[] = []
+        for each in text.split(separator: ' ') {
+            let parts = each.split(separator: ':')
+            if parts.count == 2 && parts[0] == word, let index = try? Int.parse(parts[1]), index >= 0 {
+                found.append(index)
+            }
+        }
+
+        return found
+    }
+
+    /// For each function that takes the address of an object as a number, or
+    /// calls one that does, the types it is taken of.
+    static fn identities(_ silModule: SilModule) -> Dictionary<String, SilType[]> {
+        var taken: Dictionary<String, SilType[]> = [:]
+        var pending: String[] = []
+        for function in silModule.functions {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let builtin = instruction as? BuiltinInst, builtin.name == "object_address", let object = builtin.operands.first,
+                        !(taken[function.name] ?? []).contains(object.type) {
+                        taken[function.name, default: []].append(object.type)
+                    }
+                }
+            }
+        }
+
+        if let info = silModule.unit, !info.promised.isEmpty {
+            for (name, type) in PromoteToStack.promisedIdentities(silModule, info) {
+                taken[name, default: []].append(type)
+            }
+        }
+
+        if taken.isEmpty {
+            return taken
+        }
+
+        for (name, _) in taken {
+            pending.append(name)
+        }
+
+        var naming: Dictionary<String, Set<String>> = [:]
+        for function in silModule.functions {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let reference = instruction as? FunctionRefInst {
+                        naming[reference.function, default: Set<String>()].insert(function.name)
+                    }
+                }
+            }
+        }
+
+        while let name = pending.popLast() {
+            let types = taken[name] ?? []
+            for caller in naming[name] ?? Set<String>() {
+                var own = taken[caller] ?? []
+                let before = own.count
+                for type in types {
+                    if !own.contains(type) {
+                        own.append(type)
+                    }
+                }
+
+                if own.count != before {
+                    taken[caller] = own
+                    pending.append(caller)
+                }
+            }
+        }
+
+        return taken
+    }
+
+    /// Whether an object given as a parameter of the type may be one whose
+    /// address is taken as one of the others: a class of the same line, or
+    /// what is not known to be a class.
+    static fn mayIdentify(_ parameter: SilType, _ addressed: SilType[]) -> Bool {
+        guard let given = parameter as? ClassType else {
+            return !addressed.isEmpty
+        }
+
+        return PromoteToStack.identified(given, addressed) || addressed.contains(where: { type in
+            (type as? ClassType).map({ $0.isSubclassOf(given) }) ?? true
+        })
+    }
+
     /// The summaries of the module, made once for this pass.
     fn summariesOf(_ silModule: SilModule) -> Dictionary<String, Bool[]> {
         for known in cached {
@@ -257,7 +373,9 @@ public final class PromoteToStack: SilPass {
     /// parameters each of its functions only borrows — 'borrows:N', one that
     /// no reference given in it outlives the call — for the units lowered
     /// after it, whose objects it then lets be made in their frames
-    /// ('promised'). Only of a parameter whose value may be or hold an
+    /// ('promised'); and of those, the ones it may take the address of as a
+    /// number, or give to what does, 'identifies:N', whose objects may not
+    /// be moved out of the frame (#2061). Only of a parameter whose value may be or hold an
     /// object; and not of a function a hot reload may replace, whose next
     /// body may keep it. What the words were is replaced, not added to.
     static fn recordBorrows(_ silModule: SilModule, _ summaries: Dictionary<String, Bool[]>) {
@@ -265,6 +383,7 @@ public final class PromoteToStack: SilPass {
             return
         }
 
+        let addresses = PromoteToStack.identities(silModule)
         let said = info.roots
         for (name, text) in said {
             guard let summary = summaries[name], let function = silModule.find(name), !function.blocks.isEmpty, !silModule.isReplaceable(name) else {
@@ -273,7 +392,7 @@ public final class PromoteToStack: SilPass {
 
             var words: String[] = []
             for word in text.split(separator: ' ') {
-                if !word.isEmpty && !word.hasPrefix("borrows:") {
+                if !word.isEmpty && !word.hasPrefix("borrows:") && !word.hasPrefix("identifies:") {
                     words.append(word)
                 }
             }
@@ -281,6 +400,9 @@ public final class PromoteToStack: SilPass {
             for i in 0..<summary.count.min(other: function.type.parameters.count) {
                 if !summary[i] && PromoteToStack.mayHoldObject(function.type.parameters[i]) {
                     words.append("borrows:\(i)")
+                    if let taken = addresses[name], PromoteToStack.mayIdentify(function.type.parameters[i], taken) {
+                        words.append("identifies:\(i)")
+                    }
                 }
             }
 
@@ -312,14 +434,7 @@ public final class PromoteToStack: SilPass {
         }
 
         for (name, text) in PromoteToStack.promisedHere(silModule, info) {
-            var borrowed: Int[] = []
-            for word in text.split(separator: ' ') {
-                let parts = word.split(separator: ':')
-                if parts.count == 2 && parts[0] == "borrows", let index = try? Int.parse(parts[1]), index >= 0 {
-                    borrowed.append(index)
-                }
-            }
-
+            let borrowed = PromoteToStack.indices(text, "borrows")
             info.relied[name] = text
             guard !borrowed.isEmpty, let type = info.external[name] else {
                 continue

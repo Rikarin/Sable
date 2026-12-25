@@ -228,6 +228,46 @@ class WhatAChangeRuns(unittest.TestCase):
         self.assertNotIn(self.UNIT_TESTS, [command[-4:] for command, _ in commands])
 
 
+class WhatACaseReadsRunsIt(unittest.TestCase):
+    index = affected_tests.Index()
+
+    def planned(self, file):
+        return affected_tests.plan_for([file], self.index, end_to_end=False, unit_tests={}).tests
+
+    def test_a_change_to_a_file_a_case_names_runs_it(self):
+        files = affected_tests.git("ls-files").splitlines()
+        missing = []
+        for test in self.index.tests:
+            text = (affected_tests.ROOT / affected_tests.TESTS / test).read_text(encoding="utf-8")
+            for path in affected_tests.paths_named(text):
+                names = affected_tests.matcher(path)
+                file = next((file for file in files if names.fullmatch(file)), None)
+                self.assertIsNotNone(file, f"{test} names {path}, which is not there")
+                plan = self.planned(file)
+                if test not in plan and test.split("/")[0] not in plan:
+                    missing.append(f"{test} reads {file}")
+        self.assertEqual(missing, [])
+
+    def test_a_change_to_the_library_runs_what_checks_and_lints_it(self):
+        self.assertLessEqual({"packages/check-lint-tests.sb", "cli/repository-lint-tests.sb", "cli/lint-corpus-tests.sb"},
+                             set(self.planned("lib/Sable.IO/File.sb")))
+        self.assertIn("cli/library-tiers.sb", self.planned("lib/package.sb"))
+
+    def test_the_paths_are_those_of_the_cases_a_pull_request_runs(self):
+        text = ("//=== one\n//@ files: examples/*.sb !examples/08-traceroute.sb\n$ sable check {root}/lib/Sable.Text/A+B.sb.\n"
+                "//=== two\n//@ nightly: long\n$ sable lint {root}/tests/lib/Sable.Text | grep x\n"
+                "//=== three\n//@ files: **/*.sb\n$ sable lint \"{root}/lib\"\n")
+        self.assertEqual(affected_tests.paths_named(text), ["examples/*.sb", "lib", "lib/Sable.Text/A+B.sb"])
+
+    def test_a_pattern_takes_in_what_the_runners_does(self):
+        one, any_depth = affected_tests.matcher("examples/*.sb"), affected_tests.matcher("examples/**/*.sb")
+        self.assertTrue(one.fullmatch("examples/a.sb"))
+        self.assertFalse(one.fullmatch("examples/ssg/a.sb"))
+        self.assertTrue(any_depth.fullmatch("examples/a.sb") and any_depth.fullmatch("examples/ssg/src/a.sb"))
+        self.assertTrue(affected_tests.matcher("lib").fullmatch("lib/Sable.IO/File.sb"))
+        self.assertFalse(affected_tests.matcher("lib").fullmatch("library/File.sb"))
+
+
 class AConsoleEventsSender(unittest.TestCase):
     def sent(self, program):
         said = io.StringIO()

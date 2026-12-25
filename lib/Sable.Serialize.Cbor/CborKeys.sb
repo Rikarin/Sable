@@ -1,0 +1,97 @@
+module Sable.Serialize.Cbor
+
+import Sable.Serialize
+
+// Whether two keys of a map are the same value, however each is written
+// (RFC 8949 §5.6.1). Keys in the preferred serialization are, when their
+// bytes are; another is compared by its deterministic encoding.
+
+// Whether an item's head is as short as it can be, and its length definite.
+fn isShortest(_ head: CborHead) -> Bool {
+    if head.isIndefinite {
+        return false
+    }
+
+    if head.major == 7 && head.info >= 25 {
+        var shortest: U8[] = []
+        appendCborFloat(&shortest, cborFloat(head))
+        return shortest.count == head.size
+    }
+
+    return head.size == cborHeadSize(head.argument)
+}
+
+// How many bytes the shortest head of the argument takes.
+fn cborHeadSize(_ argument: U64) -> Int {
+    return argument < 24 ? 1 : argument <= 0xFF ? 2 : argument <= 0xFFFF ? 3 : argument <= 0xFFFFFFFF ? 5 : 9
+}
+
+// Whether the float is a NaN, and not the one that is written: 0x7E00.
+fn isOtherNaN(_ head: CborHead) -> Bool {
+    return head.info == 25 && (head.argument & 0x7C00) == 0x7C00 && (head.argument & 0x3FF) != 0 && head.argument != 0x7E00
+}
+
+// Whether the checked item of those bytes is the one way its value is
+// written as a key: a map in it with more than one entry may not be, as its
+// entries have no order.
+fn isPreferredKey(_ bytes: U8[], _ start: Int, _ end: Int) -> Bool {
+    // An integer or a string of a one-byte head, as most keys are.
+    let first = bytes[start]
+    if first < 0x80 && (first & 31) < 24 {
+        return true
+    }
+
+    var at = start
+    var bignum = false
+    while at < end {
+        let head = try! cborHead(bytes, at)
+        if !isShortest(head) || head.major == 5 && head.argument > 1 || head.major == 7 && isOtherNaN(head) {
+            return false
+        }
+
+        at += head.size
+        if head.major == 2 || head.major == 3 {
+            let length = Int(head.argument)
+            if bignum && head.major == 2 && (length <= 8 || bytes[at] == 0) {
+                return false
+            }
+
+            at += length
+        }
+
+        bignum = head.major == 6 && (head.argument == 2 || head.argument == 3)
+    }
+
+    return true
+}
+
+// The key that is there twice, as its place in `ranges`, which has where
+// each key of a map starts and ends: the later of the two; none when each is
+// there once. Only the keys are copied, as the values may be secrets.
+fn repeatedKey(_ bytes: U8[], _ ranges: Int[]) throws(SerializeError) -> Int? {
+    var keys: U8[] = []
+    var places = [0]
+    var order: Int[] = []
+    for i in 0..<(ranges.count / 2) {
+        let key = bytes[ranges[i * 2]..<ranges[i * 2 + 1]]
+        if isPreferredKey(bytes, ranges[i * 2], ranges[i * 2 + 1]) {
+            keys.append(contentsOf: key)
+        } else {
+            let document = try CborParser.parse(key.toArray(), .max, .Lax)
+            keys.append(contentsOf: try Cbor.encode(cborValue(document, 0), conformance: .Deterministic))
+        }
+
+        places.append(keys.count)
+        order.append(i)
+    }
+
+    let compared: (Int, Int) -> Int = { compareBytes(keys, places[$0], places[$0 + 1], places[$1], places[$1 + 1]) }
+    order.sort(by: { compared($0, $1) < 0 })
+    for i in 1..<order.count.max(1) {
+        if compared(order[i - 1], order[i]) == 0 {
+            return order[i - 1].max(order[i])
+        }
+    }
+
+    return none
+}

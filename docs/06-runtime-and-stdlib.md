@@ -5259,7 +5259,10 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   renamed or turned off in its options), asks `RequestLocalization`, and
   leaves the locale and the localizer in the request's context
   (`context.locale`, `context.localize(key)`); the response says the locale
-  in `Content-Language` unless it says one of its own.
+  in `Content-Language` unless it says one of its own, and in `Vary` the
+  fields it may be read from (`Accept-Language`, `Cookie`). An
+  `OutputCacheMiddleware` after it keeps each locale's answers apart; one
+  before it keeps only those its policy varies by.
 - **What is not here**: Fluent's isolation marks around placeables, and
   `DATETIME`.
 

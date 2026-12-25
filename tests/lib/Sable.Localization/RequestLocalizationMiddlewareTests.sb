@@ -89,3 +89,97 @@ fn aMiddlewareOfLocalesAloneLeavesNoLocalizer() async throws {
     expect(try await response.body.text() == "sk true")
     expect(middleware.locale(of: RequestContext(HttpServerRequest(.get, "/?culture=sk"))).tag == "sk")
 }
+
+@test
+fn theResponseSaysWhatItsLocaleWasReadFrom() async {
+    expect((await get(app(), "/")).headers.values(for: "Vary") == ["Accept-Language, Cookie"])
+    var options = RequestLocalizationOptions()
+    options.cookieName = none
+    expect((await get(app(options), "/")).headers.values(for: "Vary") == ["Accept-Language"])
+    options.useAcceptLanguage = false
+    expect(!(await get(app(options), "/")).headers.contains("Vary"))
+    // What the response or its context says already is not said again.
+    let web = app()
+    web.get("/said") { (context: RequestContext) in
+        context.responseHeaders.add("Vary", "cookie")
+        var response = HttpResponse(.ok)
+        response.headers.add("Vary", "Origin, accept-language")
+        return response
+    }
+
+    web.get("/any") { () in
+        var response = HttpResponse(.ok)
+        response.headers.add("Vary", "*")
+        return response
+    }
+
+    web.get("/fails") { () throws -> String in
+        throw ParseError.Empty
+    }
+
+    expect((await get(web, "/said")).headers.values(for: "Vary") == ["Origin, accept-language", "cookie"])
+    expect((await get(web, "/any")).headers.values(for: "Vary") == ["*"])
+    let failed = await get(web, "/fails")
+    expect(failed.status == .internalServerError && failed.headers.values(for: "Vary") == ["Accept-Language, Cookie"])
+}
+
+// The localization before the cache or after it, whose policy may vary by the
+// field: whether what is asked for again is kept, and never another's.
+@test(arguments: [(true, false, true), (true, true, true), (false, false, false), (false, true, true)])
+fn anOutputCacheGivesNoOneAnothersLocale(_ isOuter: Bool, _ varies: Bool, _ isKept: Bool) async throws {
+    var policy = OutputCachePolicy()
+    if varies {
+        policy.varyByHeader = ["Accept-Language"]
+    }
+
+    let cache = OutputCacheMiddleware(policies: ["default": policy])
+    let web = WebApplication()
+    if !isOuter {
+        web.use(cache)
+    }
+
+    web.use(RequestLocalizationMiddleware(localizer()))
+    if isOuter {
+        web.use(cache)
+    }
+
+    web.get("/") { (context: RequestContext) in context.locale!.tag }.cacheOutput()
+    for turn in 0..<2 {
+        for lang in ["sk", "en", "pl"] {
+            let response = await get(web, "/", [HttpField("Accept-Language", lang)])
+            expect(try await response.body.text() == lang && response.headers["Content-Language"] == lang)
+            expect(response.headers.values(for: "Vary") == ["Accept-Language, Cookie"])
+            expect((response.headers["X-Cache"] == "HIT") == (turn == 1 && isKept))
+        }
+
+        // By the query, which the policy varies by.
+        let response = await get(web, "/?culture=pl", [HttpField("Accept-Language", "sk")])
+        expect(try await response.body.text() == "pl")
+    }
+}
+
+@test(arguments: [true, false])
+fn anOutputCacheThatDoesNotVaryByTheQueryKeepsNoLocaleOfIt(_ isOuter: Bool) async throws {
+    var policy = OutputCachePolicy()
+    policy.varyByQuery = ["page"]
+    policy.varyByHeader = ["Accept-Language"]
+    let cache = OutputCacheMiddleware(policies: ["default": policy])
+    let web = WebApplication()
+    if !isOuter {
+        web.use(cache)
+    }
+
+    web.use(RequestLocalizationMiddleware(localizer()))
+    if isOuter {
+        web.use(cache)
+    }
+
+    web.get("/") { (context: RequestContext) in context.locale!.tag }.cacheOutput()
+    for _ in 0..<2 {
+        for (target, tag) in [("/", "en"), ("/?culture=sk", "sk"), ("/?culture=pl", "pl")] {
+            expect(try await (await get(web, target)).body.text() == tag)
+        }
+    }
+
+    expect(cache.count == (isOuter ? 3 : 0))
+}

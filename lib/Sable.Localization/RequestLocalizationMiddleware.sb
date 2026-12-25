@@ -37,7 +37,12 @@ public struct RequestLocalizationOptions: Sendable {
 /// `RequestLocalization.resolve`, and leaves the locale (and the
 /// localizer, if it has one) in the request's context for what follows
 /// (`context.locale`, `context.localizer`); the response says the locale
-/// in `Content-Language`.
+/// in `Content-Language`, and in `Vary` what of the request may have named it
+/// (`Accept-Language`, `Cookie`), so that no cache gives one locale's answer
+/// to another's. An `OutputCacheMiddleware` after this one keeps those of
+/// each locale apart by itself; one before it keeps only what its policy
+/// varies by: `varyByHeader` is to have `Accept-Language`, where that is
+/// read.
 ///
 /// ```sable
 /// let localizer = try! Localizer.embedded(defaultLocale: "en", [("en", "hello = Hello"), ("sk", "hello = Ahoj")])
@@ -46,6 +51,7 @@ public struct RequestLocalizationOptions: Sendable {
 /// app.get("/") { (context: RequestContext) in context.localize("hello") ?? "" }
 /// let response = await app.handle(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("Accept-Language", "sk-SK, en;q=0.5")])))
 /// assert(try! await response.body.text() == "Ahoj" && response.headers["Content-Language"] == "sk")
+/// assert(response.headers["Vary"] == "Accept-Language, Cookie")
 /// ```
 @immutable
 public final class RequestLocalizationMiddleware: Middleware {
@@ -87,12 +93,36 @@ public final class RequestLocalizationMiddleware: Middleware {
             context.setItem(RequestContext.localizerKey, messages)
         }
 
-        var response = try await next.run(context)
-        if options.addContentLanguage && !response.headers.contains("Content-Language") {
-            response.headers.add("Content-Language", locale.tag)
+        context.variesOutput(by: locale.tag, query: options.queryKey)
+        do {
+            var response = try await next.run(context)
+            if options.addContentLanguage && !response.headers.contains("Content-Language") {
+                response.headers.add("Content-Language", locale.tag)
+            }
+
+            vary(&response.headers, context.responseHeaders)
+            return response
+        } catch {
+            // What answers it is outside: the context's fields reach that.
+            vary(&context.responseHeaders, HttpHeaders())
+            throw error
+        }
+    }
+
+    /// The request's fields the locale is read from, said in the headers'
+    /// `Vary` where neither they nor the others, sent with them, do.
+    fn vary(_ headers: inout HttpHeaders, _ others: HttpHeaders) {
+        var names: String[] = []
+        for (name, isRead) in [("Accept-Language", options.useAcceptLanguage), ("Cookie", options.cookieName != none)] {
+            let isSaid = [name, "*"].contains { headers.hasToken($0, in: "Vary") || others.hasToken($0, in: "Vary") }
+            if isRead && !isSaid {
+                names.append(name)
+            }
         }
 
-        return response
+        if !names.isEmpty {
+            headers.add("Vary", names.joined(separator: ", "))
+        }
     }
 }
 

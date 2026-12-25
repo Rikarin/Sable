@@ -307,9 +307,6 @@ struct OriginConnections {
     var http2: Http2ClientConnection? = none
     var http3: Http3ClientConnection? = none
 
-    /// The port the origin's Alt-Svc offered HTTP/3 on, at its own host.
-    var http3Port: Int? = none
-
     /// Whether the origin answered in HTTP/1.1 when HTTP/2 was offered, so
     /// that the next connection is not raced for HTTP/2.
     var noHttp2: Bool = false
@@ -342,9 +339,29 @@ struct OriginConnections {
     var isVacant: Bool => http1Count == 0 && http2 == none && http3 == none && waiting.waiting.isEmpty
 }
 
+/// What an origin's Alt-Svc said of HTTP/3, and what came of it.
+struct Http3Offer {
+    /// The port it is offered on, at the origin's own host, and until when.
+    var port: Int? = none
+    var until: Duration = .zero
+
+    /// Until when it is not tried, having failed; zero where it did not.
+    var blockedUntil: Duration = .zero
+}
+
+/// The most origins whose offers of HTTP/3 are remembered.
+let http3MostOffers: Int = 256
+
+/// How long an offer of HTTP/3 that did not work is let be, whatever the
+/// origin says meanwhile: as long as .NET does.
+let http3BlockedFor: Duration = .minutes(10)
+
 /// What the tasks that use a pool share.
 struct PoolState {
     var origins: Dictionary<String, OriginConnections> = Dictionary()
+
+    /// The offers of HTTP/3, by origin: they outlive its connections.
+    var offers: Dictionary<String, Http3Offer> = Dictionary()
 
     /// How often every connection kept was closed.
     var closings: Int = 0
@@ -639,7 +656,7 @@ final class ConnectionPool {
             all.origins.modify(key) { entry in
                 entry.giveUpRoom()
                 isVacant = entry.isVacant
-                isKnown = entry.noHttp2 || entry.http3Port != none
+                isKnown = entry.noHttp2
             }
 
             if isVacant && !isKnown {
@@ -844,15 +861,81 @@ final class ConnectionPool {
         replaced?.retire()
     }
 
-    /// What the origin's Alt-Svc said of HTTP/3: the port it is offered
-    /// on, or none where that was cleared.
-    fn noteHttp3(_ key: String, port: Int?) {
-        state.withLock { all in all.origins[key, default: OriginConnections()].http3Port = port }
+    /// What the origin's Alt-Svc said of HTTP/3: the port it is offered on
+    /// for so long, or none where it no longer is.
+    fn noteHttp3(_ key: String, port: Int?, for lifetime: Duration = .zero) {
+        let at = now()
+        state.withLock { all in
+            if port == none && all.offers[key] == none {
+                return
+            }
+
+            all.offers.modify(key, default: Http3Offer()) { offer in
+                offer.port = port
+                offer.until = at + lifetime
+            }
+
+            trimOffers(&all, at)
+        }
     }
 
-    /// The port the origin offered HTTP/3 on, if it did.
+    /// The offers that are over forgotten where there are too many, and, if
+    /// that is not enough, the one that is over first.
+    fn trimOffers(_ all: inout PoolState, _ at: Duration) {
+        if all.offers.count <= http3MostOffers {
+            return
+        }
+
+        var over: String[] = []
+        var next: (String, Duration)? = none
+        for (key, offer) in all.offers {
+            let end = offer.until < offer.blockedUntil ? offer.blockedUntil : offer.until
+            if end <= at {
+                over.append(key)
+            } else if next == none || end < next!.1 {
+                next = (key, end)
+            }
+        }
+
+        if over.isEmpty {
+            all.offers.remove(next!.0)
+        }
+
+        for key in over {
+            all.offers.remove(key)
+        }
+    }
+
+    /// The port the origin offers HTTP/3 on, if it does and it is not blocked.
     fn http3Port(_ key: String) -> Int? {
-        return state.withLock { all in all.origins[key]?.http3Port }
+        let at = now()
+        return state.withLock { all in
+            guard let offer = all.offers[key], at < offer.until && at >= offer.blockedUntil else {
+                return none
+            }
+
+            return offer.port
+        }
+    }
+
+    /// HTTP/3 to the origin not tried for a while, as it did not work.
+    fn blockHttp3(_ key: String) {
+        let at = now()
+        state.withLock { all in
+            all.offers.modify(key, default: Http3Offer()) { $0.blockedUntil = at + http3BlockedFor }
+            trimOffers(&all, at)
+        }
+    }
+
+    fn isHttp3Blocked(_ key: String) -> Bool {
+        let at = now()
+        return state.withLock { all in
+            guard let offer = all.offers[key] else {
+                return false
+            }
+
+            return at < offer.blockedUntil
+        }
     }
 
     fn markNoHttp2(_ key: String) {
@@ -875,6 +958,7 @@ final class ConnectionPool {
         state.withLock { all in
             all.closings += 1
             all.isOver = isOver
+            all.offers = Dictionary()
             all.sweeper?.cancel()
             all.sweeper = none
             var kept = Dictionary<String, OriginConnections>()

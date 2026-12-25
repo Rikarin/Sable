@@ -901,7 +901,8 @@ public struct TlsServerConnection: Sendable {
     /// The scheme the key signs with that the client takes (RFC 8446
     /// §4.2.3); none if there is none. In TLS 1.2 an ECDSA key may sign
     /// with the other curve's hash, and an RSA key with PKCS #1 v1.5 where
-    /// the client takes no PSS (RFC 5246 §7.4.1.4.1).
+    /// the client takes no PSS (RFC 5246 §7.4.1.4.1). A scheme the RSA key
+    /// is too short for is as one the client does not take.
     static fn signatureScheme(for key: PrivateKey, offered: Int[], tls12: Bool = false) -> Int? {
         let schemes = match key {
             case .P256(_)    => tls12 ? [0x0403, 0x0503] : [0x0403]
@@ -912,12 +913,28 @@ public struct TlsServerConnection: Sendable {
         }
 
         for scheme in schemes {
-            if offered.contains(scheme) {
+            if offered.contains(scheme) && TlsServerConnection.hasRoom(key, for: scheme) {
                 return scheme
             }
         }
 
         return none
+    }
+
+    /// Whether the key's signatures have room for the scheme's padding: an
+    /// RSA key of 1024 bits has none for PSS with SHA-512.
+    static fn hasRoom(_ key: PrivateKey, for scheme: Int) -> Bool {
+        guard case .Rsa(let own) = key else {
+            return true
+        }
+
+        return match TlsServerConnection.rsaPadding(scheme) {
+            // Its salt is as long as the digest (RFC 8017 §9.1.1).
+            case .Pss(let hash) => (own.publicKey.bitCount + 6) / 8 >= 2 * hash.digestByteCount + 2
+            // The 19 bytes that name the hash, and 11 of padding (§9.2).
+            case .Pkcs1(let hash) => own.publicKey.signatureByteCount >= hash.digestByteCount + 30
+            default               => true
+        }
     }
 
     /// The key's signature of the content by the scheme.

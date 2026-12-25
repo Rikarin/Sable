@@ -47,6 +47,10 @@ public struct CsvReader {
     // Whether no more bytes will come.
     var isFinal: Bool
 
+    // The most bytes a record may have: of a streaming reader, the
+    // dialect's.
+    let maximum: Int
+
     // Where the next record is looked for, and where the one last read began.
     var at: Int = 0
     var recordStart: Int = 0
@@ -60,6 +64,9 @@ public struct CsvReader {
     var starts: Int[] = []
     var ends: Int[] = []
     var escaped: Bool[] = []
+
+    // What was read of a record that is not all there yet.
+    var held: CsvHeldRecord = CsvHeldRecord()
 
     // The delimiters and line breaks of the 64 bytes from 'maskAt', a bit
     // each: the scan's last block, kept for the fields in it after the first.
@@ -85,6 +92,7 @@ public struct CsvReader {
         self.escape = dialect.escapeByte == dialect.quoteByte ? -1 : dialect.escapeByte
         self.comment = dialect.commentByte
         self.isFinal = isFinal
+        self.maximum = isFinal ? .max : dialect.maximumRecordBytes
     }
 
     /// A reader of the text's records.
@@ -101,7 +109,9 @@ public struct CsvReader {
 
     /// A reader with no bytes yet: `append` gives it some, and `finish`
     /// says they were the last. Until then, `next()` is false where a
-    /// record is not all there yet.
+    /// record is not all there yet. A record longer than the dialect's
+    /// `maximumRecordBytes` is an error, once that many of its bytes are
+    /// there: what is kept of bytes that never end a record is no more.
     ///
     /// ```sable
     /// var reader = CsvReader.streaming(dialect: CsvDialect(hasHeader: false))
@@ -142,6 +152,7 @@ public struct CsvReader {
             var rest: U8[] = []
             rest.append(contentsOf: buffer[at..<buffer.count])
             buffer = rest
+            held.move(by: at)
         }
 
         at = 0
@@ -427,8 +438,20 @@ public struct CsvReader {
         }
 
         at = p
+
         let start = p
-        while true {
+        var isEnded = false
+        if held.stage != .None {
+            // A record that was not all there goes on where the bytes ended.
+            guard let (next, ended) = try goOn(start) else {
+                return try hold(start)
+            }
+
+            p = next
+            isEnded = ended
+        }
+
+        while !isEnded {
             if dialect.trim {
                 while p < count && (bytes[p] == 0x20 || bytes[p] == 0x09) {
                     p += 1
@@ -437,38 +460,26 @@ public struct CsvReader {
 
             var stop = 0
             if p < count && Int(bytes[p]) == quote {
-                guard let close = try quoted(p) else {
-                    return none
+                guard let close = try quoted(p, from: p + 1) else {
+                    return try hold(start)
                 }
 
-                p = close + 1
-                if dialect.trim {
-                    while p < count && (bytes[p] == 0x20 || bytes[p] == 0x09) {
-                        p += 1
-                    }
-                }
-
-                stop = p
-                if stop < count && bytes[stop] != delimiter && bytes[stop] != 0x0A && bytes[stop] != 0x0D {
-                    throw syntax(stop, "a quoted field is followed by something other than a delimiter or a line break")
-                }
+                stop = try afterQuote(close + 1)
             } else {
                 stop = self.stop(p)
-                var end = stop
-                if dialect.trim {
-                    while end > p && (bytes[end - 1] == 0x20 || bytes[end - 1] == 0x09) {
-                        end -= 1
-                    }
+                if stop >= count && !isFinal {
+                    // Whether the field is quoted its first byte says.
+                    held.leave(p == stop ? .Between : .Open, p, stop)
+                    return try hold(start)
                 }
 
-                starts.append(p)
-                ends.append(end)
-                escaped.append(false)
+                addUnquoted(p, stop)
             }
 
             if stop >= count {
                 if !isFinal {
-                    return none
+                    held.leave(.Ended, p, stop)
+                    return try hold(start)
                 }
 
                 p = count
@@ -483,7 +494,8 @@ public struct CsvReader {
 
             if byte == 0x0D {
                 if p >= count && !isFinal {
-                    return none
+                    held.leave(.Ended, stop, stop)
+                    return try hold(start)
                 }
 
                 if p < count && bytes[p] == 0x0A {
@@ -492,6 +504,11 @@ public struct CsvReader {
             }
 
             break
+        }
+
+        if p - start > maximum {
+            held.stage = .TooLong
+            throw .RecordTooLong(at: position(start), maximum: maximum)
         }
 
         let invalid = Runtime.validateUtf8(bytes: bytes[start..<p])
@@ -504,30 +521,142 @@ public struct CsvReader {
         return true
     }
 
-    // A quoted field from its opening quote: where its closing quote is,
-    // with its bounds put in 'starts' and 'ends'; none when the field goes
-    // on past the bytes there are yet.
-    mutating fn quoted(_ open: Int) throws(CsvError) -> Int? {
+    // Keeps what was read of the record, which is not all there yet, for
+    // the next bytes to go on from; or says that it is too long already.
+    mutating fn hold(_ start: Int) throws(CsvError) -> Bool? {
+        exchangeFields()
+        if bytes.count - start > maximum {
+            held.stage = .TooLong
+            throw .RecordTooLong(at: position(start), maximum: maximum)
+        }
+
+        return none
+    }
+
+    mutating fn exchangeFields() {
+        Memory.swap(&starts, &held.starts)
+        Memory.swap(&ends, &held.ends)
+        Memory.swap(&escaped, &held.escaped)
+    }
+
+    // The rest of the field, and of the record, that was held: where the
+    // next field begins, or the record ends, and whether it does; none when
+    // it is still not all there.
+    @inline(never)
+    mutating fn goOn(_ start: Int) throws(CsvError) -> (Int, Bool)? {
+        if held.stage == .TooLong {
+            throw .RecordTooLong(at: position(start), maximum: maximum)
+        }
+
+        exchangeFields()
         let count = bytes.count
-        var q = open + 1
-        var hasEscapes = false
+        let stage = held.stage
+        let field = held.field
+        held.stage = .None
+        if stage == .Between {
+            return (field, false)
+        }
+
+        var stop = 0
+        if stage == .Open {
+            stop = self.stop(held.reached)
+            if stop >= count && !isFinal {
+                held.leave(.Open, field, stop)
+                return none
+            }
+
+            addUnquoted(field, stop)
+        } else if stage == .Quoted {
+            guard let close = try quoted(field, from: held.reached) else {
+                return none
+            }
+
+            stop = try afterQuote(close + 1)
+        } else {
+            stop = try afterQuote(held.reached)
+        }
+
+        // The '\r' the bytes end with may be one line break with the '\n'
+        // that comes next.
+        if !isFinal && (stop >= count || bytes[stop] == 0x0D && stop + 1 == count) {
+            held.leave(.Ended, field, stop)
+            return none
+        }
+
+        if stop >= count {
+            return (count, true)
+        }
+
+        if bytes[stop] == delimiter {
+            return (stop + 1, false)
+        }
+
+        let isPair = bytes[stop] == 0x0D && stop + 1 < count && bytes[stop + 1] == 0x0A
+        return (stop + (isPair ? 2 : 1), true)
+    }
+
+    @inline(always)
+    mutating fn addUnquoted(_ start: Int, _ stop: Int) {
+        var end = stop
+        if dialect.trim {
+            while end > start && (bytes[end - 1] == 0x20 || bytes[end - 1] == 0x09) {
+                end -= 1
+            }
+        }
+
+        starts.append(start)
+        ends.append(end)
+        escaped.append(false)
+    }
+
+    // Past a closing quote: where the delimiter or line break after it is,
+    // or the count.
+    @inline(always)
+    fn afterQuote(_ from: Int) throws(CsvError) -> Int {
+        let count = bytes.count
+        var stop = from
+        if dialect.trim {
+            while stop < count && (bytes[stop] == 0x20 || bytes[stop] == 0x09) {
+                stop += 1
+            }
+        }
+
+        if stop < count && bytes[stop] != delimiter && bytes[stop] != 0x0A && bytes[stop] != 0x0D {
+            throw syntax(stop, "a quoted field is followed by something other than a delimiter or a line break")
+        }
+
+        return stop
+    }
+
+    // A quoted field from its opening quote, looked at from 'from' on: where
+    // its closing quote is, with its bounds put in 'starts' and
+    // 'ends'; none when the field goes on past the bytes there are yet, with
+    // how far it was looked at held.
+    @inline(always)
+    mutating fn quoted(_ open: Int, from: Int) throws(CsvError) -> Int? {
+        let count = bytes.count
+        var q = from
+        var hasEscapes = from > open + 1 && held.hasEscapes
         while true {
             q = csvQuoteStop(bytes, q, .truncating(quote), escape)
+
             if q >= count {
                 if isFinal {
                     throw syntax(open, "a quoted field is not closed")
                 }
 
-                return none
+                break
             }
 
+            // What a quote or an escape is that the bytes end with, the byte
+            // after it says.
             if Int(bytes[q]) == escape {
                 if q + 1 >= count {
                     if isFinal {
                         throw syntax(q, "an escape ends the text")
                     }
 
-                    return none
+                    break
                 }
 
                 hasEscapes = true
@@ -537,7 +666,7 @@ public struct CsvReader {
 
             if escape < 0 {
                 if q + 1 >= count && !isFinal {
-                    return none
+                    break
                 }
 
                 if q + 1 < count && Int(bytes[q + 1]) == quote {
@@ -547,18 +676,20 @@ public struct CsvReader {
                 }
             }
 
-            break
+            starts.append(open + 1)
+            ends.append(q)
+            escaped.append(hasEscapes)
+            return q
         }
 
-        starts.append(open + 1)
-        ends.append(q)
-        escaped.append(hasEscapes)
-        return q
+        held.leave(.Quoted, open, q)
+        held.hasEscapes = hasEscapes
+        return none
     }
 
     // The first delimiter or line break from 'from' on, or the count: from
-    // the block scanned last while it is in it. The block's bits are kept
-    // whole, as the record may be read again from its start.
+    // the block scanned last while it is in it.
+    @inline(always)
     mutating fn stop(_ from: Int) -> Int {
         let count = bytes.count
         var base = from
@@ -583,6 +714,62 @@ public struct CsvReader {
         }
 
         return count
+    }
+}
+
+// Where in a record that is not all there yet the reader is.
+enum CsvStage {
+    // No record is held.
+    None
+
+    // Where a field begins, none of it seen yet.
+    Between
+
+    // In a field without quotes, or in one with.
+    Open
+    Quoted
+
+    // After a field that has ended: past its closing quote, or at the line
+    // break of the record.
+    Ended
+
+    // At a record longer than one may be, which is not read again.
+    TooLong
+}
+
+// What a streaming reader read of a record that is not all there yet: apart
+// from the reader's own fields, which are a whole record's.
+struct CsvHeldRecord {
+    var stage: CsvStage = .None
+    var starts: Int[] = []
+    var ends: Int[] = []
+    var escaped: Bool[] = []
+
+    // Where the field it was left in begins, at its quote for a quoted one,
+    // how far it was looked at, and whether an escape was seen in it.
+    var field: Int = 0
+    var reached: Int = 0
+    var hasEscapes: Bool = false
+
+    // The reader leaves the record there.
+    mutating fn leave(_ stage: CsvStage, _ field: Int, _ reached: Int) {
+        self.stage = stage
+        self.field = field
+        self.reached = reached
+    }
+
+    // The bytes it is of have moved that much towards the start.
+    mutating fn move(by distance: Int) {
+        if stage == .None {
+            return
+        }
+
+        field -= distance
+        reached -= distance
+        for i in 0..<starts.count {
+            starts[i] -= distance
+            ends[i] -= distance
+        }
     }
 }
 

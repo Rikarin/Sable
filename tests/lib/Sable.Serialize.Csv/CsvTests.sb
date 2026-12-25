@@ -1456,47 +1456,117 @@ fn aRecordAfterMuchThatIsSkippedIsWhereItIs(_ piece: String) throws {
     expect(error?.description() == other?.description())
 }
 
-@test
-fn positionsAreTheSameHoweverTheBytesAreCut() throws {
-    let text = "\r\n\r\r\n# x\r\n#\r\r\n\na,b\r\n# y\r\n\r\n\"c\r\nd\",e\r\"f\"g\r\n"
-    let dialect = CsvDialect(hasHeader: false, comment: 0x23)
+/// The record last read, which of its fields are quoted, and where it is.
+fn reading(_ reader: CsvReader) -> String {
+    return "\(reader.record) \((0..<reader.count).map({ reader.isQuoted($0) })) \(reader.position)"
+}
+
+/// Each record the reader reads, with where it is, and the error it ends
+/// with, or "". It is given the bytes `size` at a time, or all, for 0.
+fn readings(_ text: String, _ dialect: CsvDialect, _ size: Int) -> (String[], String) {
     var bytes: U8[] = []
     bytes.append(utf8: text)
-    var whole = CsvReader(text, dialect: dialect)
-    var places: String[] = []
-    var expected = ""
+    var reader = size == 0 ? CsvReader(text, dialect: dialect) : .streaming(dialect: dialect)
+    var found: String[] = []
+    var at = 0
     do {
-        while try whole.next() {
-            places.append("\(whole.record) \(whole.position)")
+        while size > 0 && at < bytes.count {
+            let end = (at + size).min(bytes.count)
+            reader.append(bytes[at..<end])
+            at = end
+            while try reader.next() {
+                found.append(reading(reader))
+            }
+        }
+
+        if size > 0 {
+            reader.finish()
+        }
+
+        while try reader.next() {
+            found.append(reading(reader))
         }
     } catch {
-        expected = error.description()
+        return (found, error.description())
     }
 
-    expect(places.count == 2 && expected.hasPrefix("line 13, column 4: "), "\(places) \(expected)")
-    for size in 1...bytes.count {
-        var reader = CsvReader.streaming(dialect: dialect)
-        var found: String[] = []
-        var thrown = ""
-        var at = 0
-        do {
-            while at < bytes.count {
-                let end = (at + size).min(bytes.count)
-                reader.append(bytes[at..<end])
-                at = end
-                while try reader.next() {
-                    found.append("\(reader.record) \(reader.position)")
-                }
-            }
+    return (found, "")
+}
 
-            reader.finish()
-            while try reader.next() {
-                found.append("\(reader.record) \(reader.position)")
+@test
+fn positionsAreTheSameHoweverTheBytesAreCut() {
+    let text = "\r\n\r\r\n# x\r\n#\r\r\n\na,b\r\n# y\r\n\r\n\"c\r\nd\",e\r\"f\"g\r\n"
+    let dialect = CsvDialect(hasHeader: false, comment: 0x23)
+    let (places, error) = readings(text, dialect, 0)
+    expect(places.count == 2 && error.hasPrefix("line 13, column 4: "), "\(places) \(error)")
+    for size in 1...text.utf8Count {
+        let (found, thrown) = readings(text, dialect, size)
+        expect(found == places && thrown == error, "\(size) bytes at a time: \(found) \(thrown)")
+    }
+}
+
+// A record goes on from where its bytes ended, in whatever part of a field
+// that was (#3708).
+@test(arguments: [
+    "a,,b\n,\n\"\",\"\"\"\"\n", "\"a\"\"b\",\"c\nd\"\r\n \"e\" , f g \r\r\n",
+    "  a\t ,\t\"b, \\\"c\\\\\" \n x ,y", "a\\,\"b\\\"\n,\"c\"\n", "\"a", "\"a\\", "a\"b\",\"c\"d\n", "\"ž\",ž\r", "\"a\" ", "a, ",
+])
+fn aRecordCutAnywhereIsReadTheSame(_ text: String) {
+    for dialect in [
+        CsvDialect(hasHeader: false, flexible: true),
+        CsvDialect(hasHeader: false, trim: true, flexible: true),
+        CsvDialect(escape: 0x5C, hasHeader: false, flexible: true),
+        CsvDialect(escape: 0x5C, hasHeader: false, trim: true, flexible: true),
+        CsvDialect(quote: none, hasHeader: false, flexible: true),
+    ] {
+        // After another record too, so that what is kept is moved.
+        for before in ["", "1,2,3\n"] {
+            let whole = readings(before + text, dialect, 0)
+            for size in 1...(before + text).utf8Count {
+                let cut = readings(before + text, dialect, size)
+                expect(cut.0 == whole.0 && cut.1 == whole.1, "\(text), \(size) at a time: \(cut), and whole \(whole)")
             }
-        } catch {
-            thrown = error.description()
         }
-
-        expect(found == places && thrown == expected, "\(size) bytes at a time: \(found) \(thrown)")
     }
+}
+
+@test
+fn aRecordLongerThanTheMaximumIsAnError() throws {
+    let dialect = CsvDialect(hasHeader: false, flexible: true, maximumRecordBytes: 10)
+
+    // "12345678\r\n" is ten bytes; of one more it is an error.
+    for text in ["12345678\r\n", "\"1234567\"\n", "1,3,5,7,9\n"] {
+        for size in 1...20 {
+            expect(readings("a\n" + text + "b\n", dialect, size).1 == "")
+            let (found, error) = readings("a\n\n1" + text + "b\n", dialect, size)
+            expect(found.count == 1 && error == "line 3, column 1: a record of more than 10 bytes", "\(text), \(size) at a time: \(found) \(error)")
+        }
+    }
+
+    // A quote nobody closes; and each time it is asked again.
+    var reader = CsvReader.streaming(dialect: dialect)
+    reader.append([0x61, 0x0A, 0x22])
+    expect(try reader.next() && !reader.next())
+    var errors = 0
+    for _ in 0..<20 {
+        reader.append([0x0A])
+        do {
+            expect(!(try reader.next()))
+        } catch {
+            expect(error.description() == "line 2, column 1: a record of more than 10 bytes")
+            expect(reader.count == 0)
+            errors += 1
+        }
+    }
+
+    expect(errors == 11)
+
+    // From a source, and never of a text that is all there.
+    var endless: U8[] = []
+    endless.append(utf8: "\"" + "a".repeated(100))
+    var source = MemoryStream(endless)
+    var pulled = CsvReader.streaming(dialect: dialect)
+    let error = expectThrows(CsvError.self) { _ = try pulled.next(from: &source, upTo: 4) }
+    expect(error?.description() == "line 1, column 1: a record of more than 10 bytes")
+    expect(try Csv.parse("a,1234567890123\n", dialect: dialect) == [["a", "1234567890123"]])
 }

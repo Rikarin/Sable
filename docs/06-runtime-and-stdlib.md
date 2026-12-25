@@ -1798,7 +1798,12 @@ Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     and one answered 425 Too Early again after).
                     Datagrams go and come in batches where the system
                     can (Linux's GSO and GRO), and a connection can be
-                    traced in qlog. QuicEngine is the same with no I/O,
+                    traced in qlog. A listener holds 1,024 handshakes
+                    under way (QuicListenerOptions.maxHandshakes), each
+                    for 15 s at most (handshakeTimeout), asks a client
+                    for a Retry past 128 (maxUnvalidatedHandshakes), and
+                    refuses one it has no place for. QuicEngine is the
+                    same with no I/O,
                     driven by hand with a clock of its own
 Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     the primitives, UUID, optionals, arrays, Set, String-keyed

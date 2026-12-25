@@ -223,6 +223,9 @@ public struct QuicEngine: Sendable {
 
     var idleTimeout: Int
     var lastActivity: Instant
+
+    /// When a server gives up a handshake that is not over.
+    var handshakeDeadline: Instant? = none
     var elicitingSentSinceReceive: Bool = false
 
     /// How many times over the application has the connection in use: while
@@ -422,9 +425,9 @@ public struct QuicEngine: Sendable {
     }
 
     /// A server's end of the connection a client's first datagram begins:
-    /// none if it begins none, an Initial packet at least 1200 bytes long of
-    /// a version the options speak. The datagram is received. Its Destination Connection ID
-    /// is the one the Initial keys are of; a listener that sent a Retry
+    /// none if it begins none, an Initial packet that opens, at least 1200
+    /// bytes long, of a version the options speak. The datagram is received. Its
+    /// Destination Connection ID is the one the Initial keys are of; a listener that sent a Retry
     /// says which the client used first, and what the Retry's source was,
     /// or that a token of NEW_TOKEN's validated the client's address. With
     /// the listener's key, stateless reset tokens are made of it, and so are
@@ -442,7 +445,9 @@ public struct QuicEngine: Sendable {
 
         var engine = QuicEngine(server: options, address: address, destination: header.destination.toArray(), originalDestination: originalDestination ?? header.destination.toArray(), retrySource: retrySource, resetKey: resetKey, validated: addressValidated, version: version, now: now)
         engine.receive(datagram, from: address, now: now, ecn: ecn)
-        return engine
+        // What only looks like an Initial packet, of which nothing opened,
+        // begins nothing.
+        return engine.packetsReceived == 0 && engine.error == none ? none : engine
     }
 
     init(server options: QuicListenerOptions, address: SocketAddress, destination: U8[:], originalDestination: U8[:], retrySource: U8[]?, resetKey: SymmetricKey?, validated: Bool, version: QuicVersion, now: Instant) {
@@ -469,6 +474,10 @@ public struct QuicEngine: Sendable {
         // offers, its TLS connection made again if it changes; a server
         // that prefers the client's first version above all keeps it.
         versionChosen = versions[0] == version
+        if options.handshakeTimeout > .zero {
+            handshakeDeadline = now + options.handshakeTimeout
+        }
+
         serverTls = options.tls
         localParameters = parameters
         // A client that came back with a Retry's token has its address
@@ -658,6 +667,10 @@ public struct QuicEngine: Sendable {
 
             QuicEngine.earliest(&earliest, lossTimer)
             QuicEngine.earliest(&earliest, idleDeadline)
+            if phase == .Handshaking {
+                QuicEngine.earliest(&earliest, handshakeDeadline)
+            }
+
             QuicEngine.earliest(&earliest, keepAliveDeadline)
             QuicEngine.earliest(&earliest, pathDeadline)
             QuicEngine.earliest(&earliest, pathChallengeAgain)
@@ -716,11 +729,15 @@ public struct QuicEngine: Sendable {
         }
     }
 
-    /// Whether the connection is to end for idleness, if nothing has come by
-    /// now.
+    /// Whether the connection is to end for idleness, or for a handshake
+    /// that takes too long, if nothing has come by now.
     fn isIdleOver(at now: Instant) -> Bool {
         if phase == .Closed || phase == .Closing || phase == .Draining {
             return false
+        }
+
+        if phase == .Handshaking, let deadline = handshakeDeadline, !(now < deadline) {
+            return true
         }
 
         guard let deadline = idleDeadline else {
@@ -766,7 +783,7 @@ public struct QuicEngine: Sendable {
             return
         }
 
-        if let deadline = idleDeadline, !(now < deadline) {
+        if isIdleOver(at: now) {
             error = .IdleTimeout
             phase = .Closed
             return

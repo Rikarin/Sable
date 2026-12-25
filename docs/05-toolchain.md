@@ -4662,8 +4662,9 @@ the program's. Since #923 an optimised build does not run it unless asked:
 | what the compiler's own fuzz targets `Main.frontEnd` and `Main.differentialRun` compile, though a fuzzer is a debug build (#934) | as lowered and after the last pass; after every pass for one input in sixteen, chosen by its text, and again for one that fails, to name the pass |
 
 `SABLE_VERIFY_PASSES` asks for more, of any build: `once` verifies as
-lowered and after the last pass, `1` as lowered and after every pass, so
-that a failure names the pass. `sable build --timings` says what it took
+lowered and after the last pass, `1` as lowered, after every pass and
+after the step that follows them, which puts what a call is lent back in its
+place, so that a failure names the pass. `sable build --timings` says what it took
 (`verify`, and `pass: verify`).
 
 One check is made of every build as lowered, verified or not (`check slots`

@@ -207,14 +207,19 @@ fn http3WithoutCertificatesIsNotServed() async {
     expect((try? await server.start(cancellation: CancellationToken.never)) == none)
 }
 
-@test
-fn aUnixSocketEndpointIsServed() async throws {
+/// A path for a Unix socket, short enough for every system.
+fn unixPath() -> String {
     let name = "sable-web-\(Int.random(in: 0..<1 << 32))"
     #if os(windows)
-    let path = "\(Environment.temporaryDirectory.appending(name))"
+    return "\(Environment.temporaryDirectory.appending(name))"
     #else
-    let path = "/tmp/\(name)"
+    return "/tmp/\(name)"
     #endif
+}
+
+@test
+fn aUnixSocketEndpointIsServed() async throws {
+    let path = unixPath()
     let running = await start(HttpServerOptions(endpoints: [ServerEndpoint(unixPath: path)])) { request in text("over \(request.path)") }
     expect("\(running.server.addresses[0])" == "unix:\(path)")
     let stream = try await UnixStream.connect(path)
@@ -224,7 +229,6 @@ fn aUnixSocketEndpointIsServed() async throws {
     expect(try await reader.body(try Http1.responseFraming(head, method: .get)).text() == "over /unix")
     stream.close()
     await running.stop()
-    _ = try? File.remove(path)
 }
 
 @test
@@ -436,4 +440,46 @@ fn aReloadOfAKeyThatIsNotTheCertificatesKeepsTheOldOne() async throws {
     expectThrows { try certificates.reload(TlsServerOptions(certificateChain: [], privateKey: pki.key)) }
     expect(await certificateFor("localhost", running.port, pki) == pki.leaf)
     await running.stop()
+}
+
+/// A server at a Unix socket's path has it until it stops, and then leaves
+/// nothing there; the file of one that ended without that is replaced.
+@test
+fn aUnixPathIsTheServersThatListensByItUntilItStops() async throws {
+    let path = unixPath()
+    let options = HttpServerOptions(endpoints: [ServerEndpoint(unixPath: path)])
+    // A stale file: its listener closed, and the file left.
+    try UnixListener.bind(path).close()
+    expect(try File.metadata(path, followLinks: false).inode != none)
+    let running = await start(options) { _ in text("first") }
+    let other = HttpServer(options: options) { _ in text("second") }
+    let refused = await expectThrows(IoError.self) { try await other.start(cancellation: .never) }
+    if case .AddressInUse(_)? = refused { } else {
+        fail("\(refused:?)")
+    }
+
+    await other.shutdown()
+    let stream = try await UnixStream.connect(path)
+    try await stream.write("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".utf8Bytes())
+    expect(String.fromUtf8Lossy(try await stream.readAll()).hasSuffix("first"))
+    stream.close()
+    await running.stop()
+    expect((try? File.metadata(path, followLinks: false)) == none)
+}
+
+@test
+fn aFileAnotherProgramPutAtAServersPathIsLeft() async throws {
+    let path = unixPath()
+    let running = await start(HttpServerOptions(endpoints: [ServerEndpoint(unixPath: path)])) { _ in text("first") }
+    let other = try UnixListener.bind(path, replacing: true)
+    await running.stop()
+    expect((try? File.metadata(path, followLinks: false)) != none)
+    other.close()
+    // No socket's file, which nothing removes.
+    try File.remove(path)
+    try File.write(path, "mine")
+    let server = HttpServer(options: HttpServerOptions(endpoints: [ServerEndpoint(unixPath: path)])) { _ in text("never") }
+    await expectThrows { try await server.start(cancellation: .never) }
+    expect(try File.read(path) == "mine")
+    try File.remove(path)
 }

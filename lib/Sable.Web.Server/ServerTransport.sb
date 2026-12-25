@@ -1,5 +1,6 @@
 module Sable.Web.Server
 
+import Sable.Concurrency
 import Sable.IO
 import Sable.Net
 import Sable.Net.Quic
@@ -282,7 +283,12 @@ final class BoundListener {
     let unix: UnixListener?
     let quic: QuicListener?
 
-    init(_ endpoint: ServerEndpoint, tcp: TcpListener?, unix: UnixListener?, quic: QuicListener?) {
+    /// The file the Unix socket made, to be removed with it: none for one the
+    /// process was given, or once it is.
+    let file: Mutex<FileMetadata?>
+
+    init(_ endpoint: ServerEndpoint, tcp: TcpListener?, unix: UnixListener?, quic: QuicListener?, file: FileMetadata? = none) {
+        self.file = Mutex(file)
         self.endpoint = endpoint
         self.tcp = tcp
         self.unix = unix
@@ -293,7 +299,7 @@ final class BoundListener {
     /// (InvalidInput without them) and a TCP address; it listens on the
     /// UDP port of the TCP listener's, the one the system chose for port 0.
     /// Certificates that can answer no client are InvalidData.
-    static fn bind(_ endpoint: ServerEndpoint) throws(IoError) -> BoundListener {
+    static fn bind(_ endpoint: ServerEndpoint) async throws(IoError) -> BoundListener {
         if let certificates = endpoint.certificates {
             do {
                 try certificates.current.validate()
@@ -308,7 +314,8 @@ final class BoundListener {
                 throw .Unsupported(what: "HTTP/3 over a Unix socket")
             }
 
-            return BoundListener(endpoint, tcp: none, unix: try UnixListener.bind(path, backlog: endpoint.backlog, replacing: true), quic: none)
+            let listener = try await BoundListener.bindUnix(path, backlog: endpoint.backlog)
+            return BoundListener(endpoint, tcp: none, unix: listener, quic: none, file: try? File.metadata(path, followLinks: false))
         }
 
         if case .Descriptor(let number) = endpoint.address {
@@ -351,6 +358,50 @@ final class BoundListener {
 
             return try .bind(endpoint, at: other, certificates)
         }
+    }
+
+    /// A Unix socket listening at the path: AddressInUse where a program
+    /// still listens by the file there, which is replaced where none does.
+    static fn bindUnix(_ path: String, backlog: Int) async throws(IoError) -> UnixListener {
+        do {
+            return try .bind(path, backlog: backlog)
+        } catch IoError.AddressInUse(let address) {
+            var isStale = false
+            do {
+                try await UnixStream.connect(path, timeout: .seconds(1)).close()
+            } catch {
+                // Any other failure, as of a queue that is full or a file that
+                // is another user's, does not say that nobody listens.
+                isStale = match error {
+                    case .ConnectionRefused(_) => true
+                    case .NotFound(_)          => true
+                    default                    => false
+                }
+            }
+
+            if !isStale {
+                throw .AddressInUse(address: address)
+            }
+
+            return try .bind(path, backlog: backlog, replacing: true)
+        }
+    }
+
+    /// The Unix socket's file removed, unless another program has put its own
+    /// there since. Before the socket is closed: while it is open, no other
+    /// file has its number, and a server that starts finds the path taken.
+    fn removeFile() {
+        let kept = file.withLock { file in
+            let kept = file
+            file = none
+            return kept
+        }
+
+        guard let made = kept, let listener = unix, let there = try? File.metadata(listener.path, followLinks: false), there.isSameFile(as: made) else {
+            return
+        }
+
+        try? File.remove(listener.path)
     }
 
     /// What QUIC's bind failed with: the system's own error where the
@@ -472,6 +523,7 @@ final class BoundListener {
         }
 
         if let listener = unix {
+            removeFile()
             listener.close()
         }
     }

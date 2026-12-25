@@ -5737,7 +5737,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
 - **Shutdown.** As its host stops, the server stops listening, closes idle
   connections, lets those answering a request finish it (HTTP/1.1 with
   `Connection: close`, HTTP/2 after GOAWAY), and closes what is left once
-  `shutdownTimeout` has passed.
+  `shutdownTimeout` has passed, the tasks of its handlers cancelled. A
+  handler has a second more to end; one that does not is waited for no
+  longer. The server removes the file of a Unix socket it made.
 - **HTTP/3.** A protocol is a way of reading requests off a connection and
   writing their responses; each hands its requests to
   `HttpServer.respond(to:)`. HTTP/3 reads them off QUIC's streams

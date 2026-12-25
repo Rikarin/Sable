@@ -1941,6 +1941,10 @@ static void lay_out_enum(SableAggregateInstance *made) {
         unit = 1;
     }
 
+    // The area is aligned to 16 at most, whatever a payload is (a
+    // SIMD<F32, 8>'s 32), as the compiler lays it out (TypeLayout.area).
+    unit = unit > 16 ? 16 : unit;
+
     int64_t count = (size + unit - 1) / unit;
     made->payload_offset = round_up(made->tag_bytes, unit);
     int64_t align = unit > made->tag_bytes ? unit : made->tag_bytes;

@@ -275,6 +275,10 @@ struct ProtoFieldSyntax {
     var camel: String = ""
     var json: String = ""
 
+    /// Of a map, how many messages are declared in its message before it,
+    /// among which its descriptor has the map's entries.
+    var messagesBefore: Int = 0
+
     /// Whether it says `json_name`.
     var hasJsonName: Bool = false
 
@@ -377,6 +381,9 @@ struct ProtoEnumSyntax {
     /// value of it, 0 the one of a field that is not set.
     var isOpen: Bool = false
 
+    /// 1 of a `local` type, 2 of an `export` one, 0 of one that says neither.
+    var visibility: Int = 0
+
     /// The options it gives.
     var given: ProtoGiven = ProtoGiven()
 }
@@ -405,13 +412,18 @@ struct ProtoMessageSyntax {
     var messages: ProtoMessageSyntax[] = []
     var enums: ProtoEnumSyntax[] = []
 
-    /// The numbers its extensions may have: (first, last).
+    /// The numbers its extensions may have: (first, last); and the options
+    /// of each range.
     var extensionRanges: (Int, Int)[] = []
+    var extensionOptions: ProtoGiven[] = []
     var line: Int = 0
     var reserved: ProtoReserved = ProtoReserved()
 
     /// Whether two of its fields may have one JSON name, as proto2's may.
     var sharesJsonNames: Bool = false
+
+    /// 1 of a `local` type, 2 of an `export` one, 0 of one that says neither.
+    var visibility: Int = 0
 
     /// The options it gives.
     var given: ProtoGiven = ProtoGiven()
@@ -556,6 +568,9 @@ struct ProtoMethodSyntax {
     var outputFull: String = ""
     var line: Int = 0
 
+    /// Whether braces follow it, for options.
+    var hasOptions: Bool = false
+
     /// Its function of the generated client and protocol.
     var function: String = ""
 
@@ -577,6 +592,14 @@ struct ProtoServiceSyntax {
     var given: ProtoGiven = ProtoGiven()
 }
 
+struct ProtoImportSyntax {
+    var name: String
+
+    /// "", "public", "weak" or, of a file imported for its options alone,
+    /// "option".
+    var kind: String = ""
+}
+
 struct ProtoFileSyntax {
     var path: String
 
@@ -590,7 +613,7 @@ struct ProtoFileSyntax {
     /// The edition of a file of editions: "2023" or "2024".
     var edition: String = ""
     var protoPackage: String = ""
-    var imports: String[] = []
+    var imports: ProtoImportSyntax[] = []
     var messages: ProtoMessageSyntax[] = []
     var enums: ProtoEnumSyntax[] = []
     var services: ProtoServiceSyntax[] = []
@@ -616,6 +639,10 @@ struct ProtoParser {
 
     /// The messages open around what is read.
     var nesting: Int = 0
+
+    /// The visibility before the type that is read next, as descriptors
+    /// number it: 1 of `local`, 2 of `export`, 0 of neither.
+    var visibility: Int = 0
 
     init(_ tokens: ProtoToken[], path: String) {
         self.tokens = tokens
@@ -685,13 +712,20 @@ struct ProtoParser {
     }
 
     /// Editions 2024's `export` or `local` before a type is its visibility,
-    /// which changes nothing generated; whether there was one, gone past.
+    /// which its descriptor has and nothing else generated; whether there
+    /// was one, gone past.
     mutating fn takeVisibility() -> Bool {
         if file.syntax != "editions" || !(isNext("message") || isNext("enum")) {
             return false
         }
 
-        return take("export") || take("local")
+        if isAt("export") || isAt("local") {
+            visibility = isAt("export") ? 2 : 1
+            at += 1
+            return true
+        }
+
+        return false
     }
 
     mutating fn string() -> String {
@@ -1060,8 +1094,12 @@ struct ProtoParser {
                 file.protoPackage = dottedName()
                 expect(";")
             } else if take("import") {
-                _ = take("public") || take("weak") || take("option")
-                file.imports.append(string())
+                let kind = isAt("public") || isAt("weak") || isAt("option") ? ident() : ""
+                if kind == "option" && file.edition != "2024" {
+                    fail("an 'import option' is of edition 2024")
+                }
+
+                file.imports.append(ProtoImportSyntax(name: string(), kind: kind))
                 expect(";")
             } else if take("option") {
                 passOption()
@@ -1095,6 +1133,8 @@ struct ProtoParser {
     mutating fn parseMessageBody(_ name: String, _ scope: String, _ outer: ProtoFeatures) -> ProtoMessageSyntax {
         var message = ProtoMessageSyntax(name: name, fullName: qualified(scope, name))
         message.line = current.line
+        message.visibility = visibility
+        visibility = 0
         nesting += 1
         defer {
             nesting -= 1
@@ -1167,6 +1207,7 @@ struct ProtoParser {
                 var field = parseFieldRest("repeated", "map", line, features)
                 field.keyType = key
                 field.valueType = value
+                field.messagesBefore = message.messages.count
                 field.delimited = false
                 message.fields.append(field)
             } else if takeVisibility() {
@@ -1242,8 +1283,13 @@ struct ProtoParser {
             return
         }
 
-        message.extensionRanges.append(contentsOf: ranges(536870911))
-        _ = bracketOptions("an extension range")
+        let found = ranges(536870911)
+        let given = bracketOptions("an extension range")
+        for range in found {
+            message.extensionRanges.append(range)
+            message.extensionOptions.append(given)
+        }
+
         expect(";")
     }
 
@@ -1364,6 +1410,8 @@ struct ProtoParser {
         let name = ident()
         var enumeration = ProtoEnumSyntax(name: name, fullName: qualified(scope, name))
         enumeration.line = line
+        enumeration.visibility = visibility
+        visibility = 0
         expect("{")
         let options = scopeOptions("an enum", outer)
         enumeration.given = options.given
@@ -1436,7 +1484,8 @@ struct ProtoParser {
             let output = typeName()
             expect(")")
             var own = ProtoOptions(place: "a method", features: features)
-            if take("{") {
+            let hasOptions = take("{")
+            if hasOptions {
                 while !take("}") && problem == none {
                     if take("option") {
                         option(&own)
@@ -1451,6 +1500,7 @@ struct ProtoParser {
             var syntax = ProtoMethodSyntax(name: method, input: input, output: output, clientStreaming: clientStreaming, serverStreaming: serverStreaming)
             syntax.line = methodLine
             syntax.given = own.given
+            syntax.hasOptions = hasOptions
             service.methods.append(syntax)
         }
 

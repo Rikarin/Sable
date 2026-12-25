@@ -153,11 +153,12 @@ fn read(_ text: String, _ path: String, _ name: String, _ pkg: Package, _ declar
     var file = parser.file
     // A language's own features (`features.(pb.go).x`) are passed over, and
     // so are the files that declare them.
-    file.imports = file.imports.filter { !protoFeatureFiles.contains($0) }
+    file.imports = file.imports.filter { !protoFeatureFiles.contains($0.name) }
     file.name = name
     file.isLibrary = protoLibraryFiles.contains(path)
     files.append(file)
-    for imported in file.imports {
+    for each in file.imports {
+        let imported = each.name
         if let text = protoWellKnownFile(imported) {
             if !read(text, imported, imported, pkg, declaration, &files, &output) {
                 return false
@@ -2458,7 +2459,35 @@ fn descriptorType(_ name: String) -> Int {
     }
 }
 
-/// The file as protoc describes it: a FileDescriptorProto.
+/// What an options message has: the options given that are true or false, by
+/// their numbers in it, with a field's `packed`, and the features, of the
+/// field `number`: empty where it has only those protoc keeps in the source,
+/// the style and the visibility.
+fn optionsProto(_ given: ProtoGiven, _ flags: (Int, String)[], _ number: Int, _ packed: Bool? = none) -> U8[] {
+    var o = DescriptorBytes()
+    for (field, name) in flags {
+        if let value = name == "packed" ? packed : given.flag(name) {
+            o.int(field, value ? 1 : 0)
+        }
+    }
+
+    if !given.features.isEmpty {
+        var features = DescriptorBytes()
+        for feature in 1...6 {
+            if let value = given.feature(feature) {
+                features.int(feature, value)
+            }
+        }
+
+        o.message(number, features.bytes)
+    }
+
+    return o.bytes
+}
+
+/// The file as protoc describes it, a FileDescriptorProto, without the
+/// options that are passed over. Each message's fields are written by their
+/// numbers, as protobuf writes them.
 fn fileDescriptor(_ file: ProtoFileSyntax) -> U8[] {
     var d = DescriptorBytes()
     d.string(1, file.name)
@@ -2466,8 +2495,9 @@ fn fileDescriptor(_ file: ProtoFileSyntax) -> U8[] {
         d.string(2, file.protoPackage)
     }
 
-    for imported in file.imports {
-        d.string(3, imported)
+    let imports = file.imports.filter { $0.kind != "option" }
+    for imported in imports {
+        d.string(3, imported.name)
     }
 
     for message in file.messages {
@@ -2486,6 +2516,10 @@ fn fileDescriptor(_ file: ProtoFileSyntax) -> U8[] {
             m.string(1, method.name)
             m.string(2, "." + method.inputFull)
             m.string(3, "." + method.outputFull)
+            if method.hasOptions {
+                m.message(4, optionsProto(method.given, [(33, "deprecated")], 35))
+            }
+
             if method.clientStreaming {
                 m.int(5, 1)
             }
@@ -2497,6 +2531,11 @@ fn fileDescriptor(_ file: ProtoFileSyntax) -> U8[] {
             s.message(2, m.bytes)
         }
 
+        let options = optionsProto(service.given, [(33, "deprecated")], 34)
+        if !options.isEmpty {
+            s.message(3, options)
+        }
+
         d.message(6, s.bytes)
     }
 
@@ -2506,11 +2545,30 @@ fn fileDescriptor(_ file: ProtoFileSyntax) -> U8[] {
         }
     }
 
+    let options = optionsProto(file.given, [(23, "deprecated")], 50)
+    if !options.isEmpty {
+        d.message(8, options)
+    }
+
+    for (field, kind) in [(10, "public"), (11, "weak")] {
+        for i in 0..<imports.count {
+            if imports[i].kind == kind {
+                d.int(field, i)
+            }
+        }
+    }
+
     if file.syntax == "proto3" {
         d.string(12, "proto3")
     } else if file.syntax == "editions" {
         d.string(12, "editions")
         d.int(14, file.edition == "2023" ? 1000 : 1001)
+    }
+
+    for imported in file.imports {
+        if imported.kind == "option" {
+            d.string(15, imported.name)
+        }
     }
 
     return d.bytes
@@ -2538,28 +2596,16 @@ fn messageDescriptor(_ message: ProtoMessageSyntax, _ file: ProtoFileSyntax) -> 
         d.message(2, fieldDescriptorProto(field, message, file, "", index))
     }
 
-    for inner in message.messages {
-        d.message(3, messageDescriptor(inner, file))
-    }
+    // A map's entries are a message, where the map is among the others.
+    for i in 0...message.messages.count {
+        for field in message.fields {
+            if field.isMap && field.messagesBefore == i {
+                d.message(3, entryDescriptor(field, file))
+            }
+        }
 
-    for field in message.fields {
-        if field.isMap {
-            var entry = DescriptorBytes()
-            entry.string(1, mapEntryName(field))
-            var key = ProtoFieldSyntax(name: "key", number: 1, label: "", type: field.keyType)
-            key.presence = "explicit"
-            key.json = "key"
-            var value = ProtoFieldSyntax(name: "value", number: 2, label: "", type: field.valueType)
-            value.presence = "explicit"
-            value.json = "value"
-            value.kind = field.kind
-            value.fullType = field.fullType
-            entry.message(2, fieldDescriptorProto(key, none, file, "", -1))
-            entry.message(2, fieldDescriptorProto(value, none, file, "", -1))
-            var options = DescriptorBytes()
-            options.int(7, 1)
-            entry.message(7, options.bytes)
-            d.message(3, entry.bytes)
+        if i < message.messages.count {
+            d.message(3, messageDescriptor(message.messages[i], file))
         }
     }
 
@@ -2567,10 +2613,17 @@ fn messageDescriptor(_ message: ProtoMessageSyntax, _ file: ProtoFileSyntax) -> 
         d.message(4, enumDescriptor(enumeration))
     }
 
-    for (first, last) in message.extensionRanges {
+    for i in 0..<message.extensionRanges.count {
+        let (first, last) = message.extensionRanges[i]
+        let given = message.extensionOptions[i]
         var range = DescriptorBytes()
         range.int(1, first)
         range.int(2, last + 1)
+        let options = optionsProto(given, [], 50)
+        if !options.isEmpty {
+            range.message(3, options)
+        }
+
         d.message(5, range.bytes)
     }
 
@@ -2580,9 +2633,19 @@ fn messageDescriptor(_ message: ProtoMessageSyntax, _ file: ProtoFileSyntax) -> 
         }
     }
 
+    let options = optionsProto(message.given, [(3, "deprecated"), (11, "deprecated_legacy_json_field_conflicts")], 12)
+    if !options.isEmpty {
+        d.message(7, options)
+    }
+
     for oneof in message.oneofs {
         var o = DescriptorBytes()
         o.string(1, oneof.name)
+        let own = optionsProto(oneof.given, [], 1)
+        if !own.isEmpty {
+            o.message(2, own)
+        }
+
         d.message(8, o.bytes)
     }
 
@@ -2592,7 +2655,41 @@ fn messageDescriptor(_ message: ProtoMessageSyntax, _ file: ProtoFileSyntax) -> 
         d.message(8, o.bytes)
     }
 
+    // The end is after the last, which an enum's is.
+    for (first, last) in message.reserved.ranges {
+        var range = DescriptorBytes()
+        range.int(1, first)
+        range.int(2, last + 1)
+        d.message(9, range.bytes)
+    }
+
+    for name in message.reserved.names {
+        d.string(10, name)
+    }
+
+    if message.visibility != 0 {
+        d.int(11, message.visibility)
+    }
+
     return d.bytes
+}
+
+/// The message of a map's entries.
+fn entryDescriptor(_ field: ProtoFieldSyntax, _ file: ProtoFileSyntax) -> U8[] {
+    var entry = DescriptorBytes()
+    entry.string(1, mapEntryName(field))
+    var key = ProtoFieldSyntax(name: "key", number: 1, label: "", type: field.keyType)
+    key.json = "key"
+    var value = ProtoFieldSyntax(name: "value", number: 2, label: "", type: field.valueType)
+    value.json = "value"
+    value.kind = field.kind
+    value.fullType = field.fullType
+    entry.message(2, fieldDescriptorProto(key, none, file, "", -1))
+    entry.message(2, fieldDescriptorProto(value, none, file, "", -1))
+    var options = DescriptorBytes()
+    options.int(7, 1)
+    entry.message(7, options.bytes)
+    return entry.bytes
 }
 
 /// A field as protoc describes it: a FieldDescriptorProto, of an extension
@@ -2621,40 +2718,16 @@ fn fieldDescriptorProto(_ field: ProtoFieldSyntax, _ message: ProtoMessageSyntax
         d.int(5, descriptorType(field.type))
     }
 
+    let options = optionsProto(field.given, [(2, "packed"), (3, "deprecated")], 21, field.packedGiven)
+    if !options.isEmpty {
+        d.message(8, options)
+    }
+
     if oneof >= 0 {
         d.int(9, oneof)
     }
 
     d.string(10, field.json)
-    var options = DescriptorBytes()
-    let packable = field.label == "repeated" && !isMap && field.kind != "message" && (field.kind == "enum" || descriptorType(field.type) != 9 && descriptorType(field.type) != 12)
-    if file.syntax == "editions" {
-        var features = DescriptorBytes()
-        if field.label != "repeated" && field.oneof.isEmpty && field.kind != "message" && field.presence != "explicit" {
-            features.int(1, field.presence == "implicit" ? 2 : 3)
-        }
-
-        if packable && !field.packedWanted {
-            features.int(3, 2)
-        }
-
-        if field.kind == "message" && field.delimited && !isMap {
-            features.int(5, 2)
-        }
-
-        if !features.bytes.isEmpty {
-            options.message(21, features.bytes)
-        }
-    } else if packable && file.syntax == "proto2" && field.packedWanted {
-        options.int(2, 1)
-    } else if packable && file.syntax == "proto3" && !field.packedWanted {
-        options.int(2, 0)
-    }
-
-    if !options.bytes.isEmpty {
-        d.message(8, options.bytes)
-    }
-
     if file.syntax == "proto3" && field.label == "optional" {
         d.int(17, 1)
     }
@@ -2669,7 +2742,32 @@ fn enumDescriptor(_ enumeration: ProtoEnumSyntax) -> U8[] {
         var v = DescriptorBytes()
         v.string(1, value.name)
         v.int(2, value.number)
+        let options = optionsProto(value.given, [(1, "deprecated")], 2)
+        if !options.isEmpty {
+            v.message(3, options)
+        }
+
         d.message(2, v.bytes)
+    }
+
+    let options = optionsProto(enumeration.given, [(2, "allow_alias"), (3, "deprecated"), (6, "deprecated_legacy_json_field_conflicts")], 7)
+    if !options.isEmpty {
+        d.message(3, options)
+    }
+
+    for (first, last) in enumeration.reserved.ranges {
+        var range = DescriptorBytes()
+        range.int(1, first)
+        range.int(2, last)
+        d.message(4, range.bytes)
+    }
+
+    for name in enumeration.reserved.names {
+        d.string(5, name)
+    }
+
+    if enumeration.visibility != 0 {
+        d.int(6, enumeration.visibility)
     }
 
     return d.bytes

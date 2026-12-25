@@ -1951,7 +1951,11 @@ Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
                     ProtoDuration, ProtoAny, ProtoStruct and
                     ProtoStructValue, the wrappers…), which an import of
                     their file names; custom options are passed over, and
-                    what protoc refuses is refused with the file's line. A
+                    what protoc refuses is refused with the file's line.
+                    `protoFiles()` is the files' descriptors, for server
+                    reflection, with protoc's bytes but for the options
+                    passed over (all but `packed`, `json_name`, features,
+                    `deprecated` and `allow_alias`). A
                     name that is taken in its scope, or is the generated
                     code's own, has a `_` after it (`name_` of an enum's
                     SORT_BY_NAME, `tag_` of an extension beside a field

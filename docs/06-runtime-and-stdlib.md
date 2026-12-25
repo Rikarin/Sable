@@ -1928,7 +1928,9 @@ Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
                     merged, packed or not, unknown fields kept) and written
                     canonically; ProtoJson, the JSON mapping with the
                     well-known types (Any, Timestamp, Duration, FieldMask,
-                    Struct, Value, ListValue, the wrappers, Empty);
+                    Struct, Value, ListValue, the wrappers, Empty; an Any's
+                    type from the registry given, or the outermost
+                    message's own);
                     ProtoCodable, a message type's own code, which
                     `@protobuf(file:)` (or `source:`) generates from a
                     `.proto` file, proto2, proto3 or editions 2023 and

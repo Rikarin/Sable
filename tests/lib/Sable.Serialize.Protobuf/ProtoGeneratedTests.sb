@@ -738,3 +738,77 @@ fn aNullOfAnotherTypeIsRefused(_ json: String, _ reason: String) {
     let dynamic = require(expectThrows { _ = try ProtoJson.read(json, as: Null.Nulls.protoDescriptor, registry: Null.protoRegistry()) })
     expect("\(dynamic)".contains(reason))
 }
+
+@protobuf(source: """
+    syntax = "proto2";
+    package held;
+    import "google/protobuf/any.proto";
+    message Item { optional int32 n = 1; optional Part part = 2; optional google.protobuf.Any any = 3; }
+    message Part { optional Kind kind = 1; }
+    enum Kind { SMALL = 0; LARGE = 1; }
+    message Holds {
+      optional google.protobuf.Any any = 1;
+      repeated google.protobuf.Any all = 2;
+      map<string, google.protobuf.Any> by_name = 3;
+    }
+    // With extensions, written through its descriptor.
+    message Open { optional google.protobuf.Any any = 1; extensions 100 to 199; }
+    """)
+enum Held { }
+
+@protobuf(source: """
+    syntax = "proto3";
+    package elsewhere;
+    import "google/protobuf/any.proto";
+    message Far { string s = 1; Inner inner = 2; google.protobuf.Any any = 3; }
+    message Inner { int64 i = 1; }
+    """)
+enum Elsewhere { }
+
+@test
+fn anAnysTypeIsFoundInTheOutermostMessages() throws {
+    var part = Held.Part()
+    part.kind = .large
+    var item = Held.Item()
+    item.n = 5
+    item.part = part
+    var outer = Held.Item()
+    outer.any = ProtoAny(packing: item)
+    let written = "{\"@type\":\"type.googleapis.com/held.Item\",\"any\":{\"@type\":\"type.googleapis.com/held.Item\",\"n\":5,\"part\":{\"kind\":\"LARGE\"}}}"
+
+    var holds = Held.Holds()
+    holds.any = ProtoAny(packing: outer)
+    holds.all = [ProtoAny(packing: part), ProtoAny(packing: ProtoEmpty())]
+    holds.byName["a"] = ProtoAny(packing: part)
+    let json = try holds.jsonString()
+    expect(json.hasPrefix("{\"any\":\(written),\"all\":[{\"@type\":\"type.googleapis.com/held.Part\",\"kind\":\"LARGE\"},"))
+    expect(try Held.Holds.parse(json: json) == holds)
+
+    var open = Held.Open()
+    open.any = ProtoAny(packing: outer)
+    expect(try open.jsonString() == "{\"any\":\(written)}")
+    expect(try Held.Open.parse(json: "{\"any\":\(written)}") == open)
+}
+
+@test
+fn anAnysTypeOfAnotherFileIsFoundInTheRegistryGiven() throws {
+    var part = Held.Part()
+    part.kind = .large
+    var far = Elsewhere.Far()
+    far.s = "a"
+    far.inner = Elsewhere.Inner()
+    far.inner!.i = 7
+    // Of the outermost message's file, which the registry given has not.
+    far.any = ProtoAny(packing: part)
+    var holds = Held.Holds()
+    holds.any = ProtoAny(packing: far)
+    let registry = Elsewhere.protoRegistry()
+    let json = try holds.jsonString(registry: registry)
+    expect(json == "{\"any\":{\"@type\":\"type.googleapis.com/elsewhere.Far\",\"s\":\"a\",\"inner\":{\"i\":\"7\"},\"any\":{\"@type\":\"type.googleapis.com/held.Part\",\"kind\":\"LARGE\"}}}")
+    expect(try Held.Holds.parse(json: json, registry: registry) == holds)
+
+    let unwritten = require(expectThrows(ProtoError.self) { _ = try holds.jsonString() })
+    expect("\(unwritten)".contains("the Any's type 'type.googleapis.com/elsewhere.Far' is not in the registry"))
+    let unread = require(expectThrows(ProtoError.self) { _ = try Held.Holds.parse(json: json) })
+    expect("\(unread)".contains("the Any's type 'type.googleapis.com/elsewhere.Far' is not in the registry"))
+}

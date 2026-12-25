@@ -68,6 +68,47 @@ public struct ProtoJson {
     }
 }
 
+/// Where the type of an Any's message is found: in the registry given, that
+/// of the message the Any is in, and that of the outermost message.
+struct ProtoJsonTypes {
+    let given: ProtoRegistry?
+
+    /// The outermost message's registry, made when it is first asked.
+    var outermost: (() -> ProtoRegistry)? = none
+    var made: ProtoRegistry? = none
+
+    init(_ given: ProtoRegistry?) {
+        self.given = given
+    }
+
+    /// The type, and the registry it is in, which has those of its fields.
+    mutating fn find(_ name: String, _ own: ProtoRegistry) -> (ProtoMessageDescriptor, ProtoRegistry)? {
+        if let given = given {
+            if let type = given.message(name) {
+                return (type, given)
+            }
+        }
+
+        if let type = own.message(name) {
+            return (type, own)
+        }
+
+        if made == none {
+            if let outermost = outermost {
+                made = outermost()
+            }
+        }
+
+        if let made = made {
+            if let type = made.message(name) {
+                return (type, made)
+            }
+        }
+
+        return none
+    }
+}
+
 // ---- Writing ---------------------------------------------------------------------
 
 struct ProtoJsonPrinter {
@@ -78,9 +119,11 @@ struct ProtoJsonPrinter {
     // Any's bytes are read only as they are written, so that no other
     // limit counts them.
     var depth: Int = 0
+    var types: ProtoJsonTypes
 
-    init(options: ProtoJsonOptions) {
+    init(options: ProtoJsonOptions, types: ProtoJsonTypes = ProtoJsonTypes(none)) {
         self.options = options
+        self.types = types
     }
 
     fn fault(_ path: String, _ reason: String) -> ProtoError {
@@ -294,11 +337,11 @@ struct ProtoJsonPrinter {
             return
         }
 
-        guard let type = message.registry.message(protoAnyTypeName(url)) else {
+        guard let (type, registry) = types.find(protoAnyTypeName(url), message.registry) else {
             throw fault(path, "the Any's type '\(url)' is not in the registry")
         }
 
-        let inner = try ProtoMessage.parse(message.value("value").bytes, as: type, registry: message.registry, maximumDepth: options.maximumDepth)
+        let inner = try ProtoMessage.parse(message.value("value").bytes, as: type, registry: registry, maximumDepth: options.maximumDepth)
         writer.writeBeginObject()
         writer.writeKey("@type")
         writer.writeString(url)
@@ -412,10 +455,12 @@ fn protoJsonNode(_ reader: inout JsonReader, _ token: JsonToken) throws(JsonErro
 final class ProtoJsonParser {
     let options: ProtoJsonOptions
     let registry: ProtoRegistry
+    var types: ProtoJsonTypes
 
-    init(options: ProtoJsonOptions, registry: ProtoRegistry) {
+    init(options: ProtoJsonOptions, registry: ProtoRegistry, types: ProtoJsonTypes = ProtoJsonTypes(none)) {
         self.options = options
         self.registry = registry
+        self.types = types
     }
 
     fn fault(_ path: String, _ reason: String) -> ProtoError {
@@ -899,33 +944,37 @@ final class ProtoJsonParser {
             throw fault(path, "an Any has no \"@type\"")
         }
 
-        guard let type = registry.message(protoAnyTypeName(typeUrl)) else {
+        guard let (type, found) = types.find(protoAnyTypeName(typeUrl), registry) else {
             throw fault(path, "the Any's type '\(typeUrl)' is not in the registry")
         }
 
-        let inner = ProtoMessage(type, registry: registry)
+        // What it holds is of the types of the registry it is in.
+        let reading = found === registry ? self : ProtoJsonParser(options: options, registry: found, types: types)
+        let inner = ProtoMessage(type, registry: found)
         if protoHasSpecialJson(type.fullName) {
-            var found: ProtoJsonNode? = none
+            var value: ProtoJsonNode? = none
             for member in members {
                 if member.key == "value" {
-                    if found != none {
+                    if value != none {
                         throw fault(path + ".value", "the field is given twice")
                     }
 
-                    found = member.value
+                    value = member.value
                 } else if member.key != "@type" && !options.ignoreUnknownFields {
                     throw fault(path + protoJsonPathKey(member.key), "an Any of \(type.fullName) has only \"value\"")
                 }
             }
 
-            guard let value = found else {
+            guard let held = value else {
                 throw fault(path, "an Any of \(type.fullName) has no \"value\"")
             }
 
-            try merge(inner, value, path + ".value")
+            try reading.merge(inner, held, path + ".value")
         } else {
-            try fields(inner, members, path, ["@type"])
+            try reading.fields(inner, members, path, ["@type"])
         }
+
+        types = reading.types
 
         message.set(0, .Text(value: typeUrl))
         message.set(1, .Bytes(value: inner.serialize()))

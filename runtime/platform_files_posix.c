@@ -629,6 +629,11 @@ static char *user_region(void) {
     return NULL;
 }
 
+static char *known_folder(int64_t which) {
+    (void)which;
+    return NULL;
+}
+
 static int64_t page_size(void) {
 #if defined(__wasi__)
     return 65536;

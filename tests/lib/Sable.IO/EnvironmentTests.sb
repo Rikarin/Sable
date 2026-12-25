@@ -256,3 +256,91 @@ fn aLongWorkingDirectoryIsGivenWhole() async throws {
     require(Environment.changeCurrentDirectory(to: start))
     try Directory.remove(name, recursive: true)
 }
+
+// xdg-user-dirs keeps the user's folders in a file, no variable (#3340): the
+// lines xdg-user-dir reads, and those it passes over.
+let userDirectories = """
+    # This file is written by xdg-user-dirs-update
+    # XDG_DOCUMENTS_DIR="$HOME/not this"
+    XDG_DESKTOP_DIR="$HOME/Schreibtisch"
+    XDG_DOCUMENTS_DIR="$HOME/Alte"
+      XDG_DOCUMENTS_DIR = "$HOME/Eigene Dokumente/"  # the last one is meant
+    XDG_DOWNLOAD_DIR="/data/a\\"b\\\\c"
+    XDG_PICTURES_DIR="Bilder"
+    XDG_MUSIC_DIR=$HOME/Musik
+    XDG_VIDEOS_DIR="$HOME/"
+    XDG_CONFIG_HOME="/not/asked"
+
+    """
+
+let namedFolders: (KnownFolder, OperatingSystem, String)[] = [
+    (.Desktop, .Linux, "/home/ana/Schreibtisch"),
+    (.Documents, .Linux, "/home/ana/Eigene Dokumente"),
+    (.Downloads, .Linux, "/data/a\"b\\c"),
+    (.Pictures, .Linux, "/home/ana/Pictures"),
+    (.Music, .Linux, "/home/ana/Music"),
+    (.Videos, .Linux, "/home/ana"),
+    (.Documents, .MacOS, "/home/ana/Documents"),
+]
+
+@test(arguments: namedFolders)
+fn theFileOfUserDirectoriesSaysWhereFoldersAre(_ kind: KnownFolder, _ system: OperatingSystem, _ path: String) {
+    let home = FilePath("/home/ana", style: .Posix)
+    let found = require(Environment.knownFolder(kind, on: system, home: home, variables: [:], userDirectories: userDirectories))
+    expect(found == FilePath(path, style: .Posix), "\(found)")
+
+    // A variable goes before the file.
+    if system == .Linux {
+        let name = kind == .Downloads ? "DOWNLOAD" : "\(kind:?)".split(".").toArray().last!.uppercased()
+        let set = require(Environment.knownFolder(kind, on: system, home: home, variables: ["XDG_\(name)_DIR": "/set"], userDirectories: userDirectories))
+        expect(set == FilePath("/set", style: .Posix), "\(set)")
+    }
+}
+
+// The file itself, there and missing, in a program of its own, as the
+// environment is the process's.
+@test(skip(if: Platform.operatingSystem != .Linux || Runtime.executablePath().isEmpty, "only Linux keeps such a file, and the interpreter is no program to run again"))
+async fn theUsersFileIsRead() throws {
+    if let expected = Environment.variable("SABLE_TEST_DOCUMENTS") {
+        expect(require(Environment.knownFolder(.Documents)) == FilePath(expected))
+        return
+    }
+
+    let temp = try Temp.directory()
+    let settings = temp.path.appending("settings")
+    try Directory.create(settings)
+    for text in ["", "XDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"\n"] {
+        if !text.isEmpty {
+            try File.write(settings.appending("user-dirs.dirs"), text)
+        }
+
+        let done = try await Command(Runtime.executablePath())
+            .arguments(["--run-test", "EnvironmentTests.theUsersFileIsRead"])
+            .environment("HOME", "\(temp.path)")
+            .environment("XDG_CONFIG_HOME", "\(settings)")
+            .environment("XDG_DOCUMENTS_DIR", "")
+            .environment("SABLE_TEST_DOCUMENTS", "\(temp.path.appending(text.isEmpty ? "Documents" : "Dokumente"))")
+            .output()
+        expect(done.status.success, "\(done.output)\(done.errors)")
+    }
+
+    try temp.remove()
+}
+
+// Windows' own word for each: where they are is the machine's, so only that
+// it gives one is looked at.
+@test(skip(if: Platform.operatingSystem != .Windows, "asked of Windows"))
+fn windowsSaysWhereTheUsersFoldersAre() {
+    for which in 9...16 {
+        expect(FilePath(Runtime.systemText(which)).isAbsolute, "\(which)")
+    }
+
+    expect(Runtime.systemText(17).isEmpty && Runtime.systemText(-1).isEmpty)
+    for (kind, which) in [(KnownFolder.Documents, 9), (.Downloads, 10), (.Desktop, 11), (.Pictures, 12), (.Music, 13), (.Videos, 14)] {
+        expect(require(Environment.knownFolder(kind)) == FilePath(Runtime.systemText(which)), "\(which)")
+    }
+
+    if let roaming = Environment.variable("APPDATA") {
+        expect(FilePath(Runtime.systemText(15)) == FilePath(roaming))
+    }
+}

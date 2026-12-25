@@ -671,6 +671,11 @@ static char *system_time_zone_id(void);
 // ("CZ"): Windows's "Country or region". NULL elsewhere, or where it is
 // not set.
 static char *user_region(void);
+// Where the user's folder is, as Windows' settings have it (moved by OneDrive,
+// say), there or not: 0 the documents, 1 downloads, 2 desktop, 3 pictures, 4
+// music, 5 videos, 6 the roaming application data, 7 the local. NULL
+// elsewhere, for any other number, or where Windows does not say.
+static char *known_folder(int64_t which);
 static int64_t page_size(void);
 // The machine's physical memory in bytes; 0 when it is not known.
 static int64_t physical_memory(void);

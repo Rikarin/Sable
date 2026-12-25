@@ -10,7 +10,10 @@ module Main
 
 import Compiler.CodeGen
 import Sable.Collections
+import Sable.Concurrency
+import Sable.Crypto
 import Sable.IO
+import Sable.Text
 import Sable.Time
 
 extension PackageEnvironment {
@@ -48,12 +51,22 @@ final class SourceStore {
     let workspace: Workspace
     let registry: any PackageRegistry
 
+    /// For 'sable vendor', which copies again a package of 'vendor/' that is
+    /// not as it was copied: such a one is passed over, not an error.
+    var vendoring: Bool = false
+
     init(_ workspace: Workspace, _ registry: any PackageRegistry) {
         self.workspace = workspace
         self.registry = registry
     }
 
     static var checksumFile: String => ".sable-checksum"
+
+    /// The hash and path of each file of a package, as they were unpacked: a
+    /// line each, by path. The archive's checksum is known only as it is
+    /// fetched, and by this the files are still the archive's in each build
+    /// after (#3107).
+    static var filesFile: String => ".sable-files"
 
     /// What says when a build last used a fetched package (PackageCache).
     static var usedFile: String => ".sable-used"
@@ -77,6 +90,110 @@ final class SourceStore {
         return ((try? File.read(file)) ?? "").trimmed() == expected
     }
 
+    static fn hash(_ bytes: U8[:]) -> String => "\(HashAlgorithm.Sha256.digest(of: bytes))"
+
+    /// The text of 'filesFile' for the files of an archive.
+    static fn listed(_ files: Dictionary<String, U8[]>) -> String {
+        var paths: String[] = []
+        for (path, _) in files {
+            paths.append(path)
+        }
+
+        paths.sort()
+        let text = TextBuilder()
+        for path in paths where !SourceStore.isOwn(path) {
+            text.append("\(SourceStore.hash(files[path]!)) \(path)\n")
+        }
+
+        return text.build()
+    }
+
+    /// Whether a path in a package's directory is a file the store keeps there.
+    static fn isOwn(_ path: String) -> Bool => path == SourceStore.checksumFile || path == SourceStore.filesFile || path == SourceStore.usedFile
+
+    /// How the files in 'directory' are not those that were unpacked there:
+    /// one changed, missing or added; none when they are. A text file whose
+    /// lines git made end as Windows ends them, in a 'vendor/' checked out
+    /// there, is as it was.
+    static fn problem(_ directory: String) -> String? {
+        guard let list = try? File.read(Path.join(directory, SourceStore.filesFile)) else {
+            return "it has no \(SourceStore.filesFile), which says what its files are"
+        }
+
+        var expected: Dictionary<String, String> = [:]
+        for line in list.replacing("\r\n", with: "\n").split(separator: '\n') {
+            if let (hash, path) = line.splitOnce(" ") {
+                expected[path] = hash
+            }
+        }
+
+        var found: String[] = []
+        do {
+            for try entry in try Directory.walk(directory) {
+                if entry.isDirectory {
+                    continue
+                }
+
+                let path = (Path.relative("\(entry.path)", to: directory) ?? "\(entry.path)").replacing("\\", with: "/")
+                if SourceStore.isOwn(path) {
+                    continue
+                }
+
+                // A link too, which no archive has.
+                if !entry.isFile || expected[path] == none {
+                    return "'\(path)' was added"
+                }
+
+                found.append(path)
+            }
+        } catch {
+            return "\(error)"
+        }
+
+        found.sort()
+        if found.count < expected.count {
+            let there = Set(found)
+            var missing: String[] = []
+            for (path, _) in expected {
+                if !there.contains(path) {
+                    missing.append(path)
+                }
+            }
+
+            missing.sort()
+            return "'\(missing[0])' is missing"
+        }
+
+        let wanted = expected
+        let same = found.parallel.map { path in SourceStore.isAsUnpacked(Path.join(directory, path), wanted[path]!) }
+        for i in 0..<found.count {
+            if !same[i] {
+                return "'\(found[i])' was changed"
+            }
+        }
+
+        return none
+    }
+
+    static fn isAsUnpacked(_ file: String, _ hash: String) -> Bool {
+        guard let bytes = try? File.readBytes(file) else {
+            return false
+        }
+
+        if SourceStore.hash(bytes) == hash {
+            return true
+        }
+
+        var unix: U8[] = []
+        for i in 0..<bytes.count {
+            if bytes[i] != 0x0D || i + 1 == bytes.count || bytes[i + 1] != 0x0A {
+                unix.append(bytes[i])
+            }
+        }
+
+        return unix.count < bytes.count && SourceStore.hash(unix) == hash
+    }
+
     /// A package already on disk, needing no registry: vendored, or in the
     /// cache.
     fn present(_ name: String, _ version: Version, _ checksum: String?) -> String? {
@@ -94,14 +211,35 @@ final class SourceStore {
         return cached
     }
 
-    /// The package's source directory, fetching it when it is not on disk.
+    /// The package's source directory, its files as the registry gave them:
+    /// from 'vendor/', where one that is not is an error, as it is the
+    /// project's; or from the cache, where it is fetched again, as when it is
+    /// not on disk.
     fn fetch(_ name: String, _ version: Version, _ checksum: String?) throws(PackageError) -> String {
-        if let found = present(name, version, checksum) {
-            return found
+        let vendored = vendorDirectory(name, version)
+        if SourceStore.holds(vendored, checksum) {
+            guard let problem = SourceStore.problem(vendored) else {
+                return vendored
+            }
+
+            if !vendoring {
+                throw PackageError("\(workspace.relative(vendored)) is not \(name) \(version) as the registry has it: \(problem); run 'sable vendor' to copy it again, or give the dependency a path to change it")
+            }
+        }
+
+        let cached = SourceStore.cacheDirectory(name, version)
+        var changed = ""
+        if SourceStore.holds(cached, checksum) {
+            guard let problem = SourceStore.problem(cached) else {
+                SourceStore.markUsed(cached)
+                return cached
+            }
+
+            changed = " as the registry has it (\(cached): \(problem))"
         }
 
         if !registry.isAvailable {
-            throw PackageError("\(name) \(version) is not in the cache or vendor/, and \(registry.whyUnavailable)")
+            throw PackageError("\(name) \(version) is not in the cache or vendor/\(changed), and \(registry.whyUnavailable)")
         }
 
         guard let entry = try registry.entry(name, version) else {
@@ -124,6 +262,7 @@ final class SourceStore {
             }
 
             try Directory.create(temporary, recursive: true)
+            try File.write(Path.join(temporary, SourceStore.filesFile), SourceStore.listed(files))
             try File.write(Path.join(temporary, SourceStore.checksumFile), entry.checksum + "\n")
             if Directory.exists(target) {
                 try Directory.remove(target, recursive: true)

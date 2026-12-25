@@ -4739,6 +4739,15 @@ where `sable build --release` builds it, in its own workspace with that
 one's lock file, and installed as a registry's package is, `--bin` and
 `--force` among it. `$SABLE_HOME/installed.json` has the directory as its
 `path`, which `sable install --list` says; `uninstall` takes the package's
+A build compares the files of each registry package it uses with those the
+archive had when its checksum was checked, whose hashes are kept beside them
+in `.sable-files` (#3107). In `vendor/` a file changed, missing or added is an
+error that names it: `sable vendor` copies the package again, and a path
+dependency is the way to change one. In `$SABLE_HOME/cache` the package is
+fetched again. Lines that git ends as Windows does, in a checkout there, are no
+change. The list guards against an edit nobody noticed, not against someone who
+writes the list too.
+
 name. A binary is recorded as its package's that installed it last: one
 replaced with `--force` is the other package's no more, one installed alone
 (`--bin`) joins those its package has there, and one the package no longer

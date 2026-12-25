@@ -1282,3 +1282,62 @@ fn aTokenEndpointsRedirectTakesTheSecretToNoOtherOrigin(_ status: HttpStatus) as
     expect(asked.withLock { $0 } == 1)
     expect(elsewhere.withLock { $0 } == [])
 }
+
+// A token is of the principal whose page it is in (#3786): one's own cookie
+// and token, set in another's browser, forge nothing there.
+@test
+fn anAntiforgeryTokenIsItsUsersAlone() async throws {
+    let antiforgery = Antiforgery()
+    fn page(_ principal: Principal, _ cookie: String? = none) throws -> (String, String) {
+        let context = RequestContext(HttpServerRequest(.get, "/form", headers: HttpHeaders(cookie.map { [HttpField("Cookie", $0)] } ?? [])))
+        context.principal = principal
+        let token = try antiforgery.tokens(for: context).requestToken
+        return (cookie ?? context.responseHeaders["Set-Cookie"]!.split(';')[0].toString(), token)
+    }
+
+    fn isValid(_ principal: Principal, _ cookie: String, _ token: String) async throws -> Bool {
+        let context = RequestContext(HttpServerRequest(.post, "/transfer", headers: HttpHeaders([HttpField("Cookie", cookie), HttpField(antiforgery.headerName, token)])))
+        context.principal = principal
+        return try await antiforgery.isValid(context)
+    }
+
+    let mallory = Principal.authenticated("mallory")
+    let ada = Principal.authenticated("ada")
+    let (cookie, mallorys) = try page(mallory)
+    expect(try await isValid(mallory, cookie, mallorys))
+    expect(!(try await isValid(ada, cookie, mallorys)))
+    expect(!(try await isValid(Principal(), cookie, mallorys)))
+    // Before the sign-in and after it, with the same cookie.
+    let (_, anonymous) = try page(Principal(), cookie)
+    expect(try await isValid(Principal(), cookie, anonymous))
+    expect(!(try await isValid(ada, cookie, anonymous)))
+    let (_, adas) = try page(ada, cookie)
+    expect(try await isValid(ada, cookie, adas))
+    expect(!(try await isValid(mallory, cookie, adas)))
+    // The same user with other roles; the same subject of another issuer or
+    // scheme.
+    expect(try await isValid(.authenticated("ada", roles: ["admin"]), cookie, adas))
+    expect(!(try await isValid(.authenticated("ada", scheme: "Other"), cookie, adas)))
+    expect(!(try await isValid(Principal(Identity(scheme: "Test", claims: [Claim(.subject, "ada", issuer: "https://id.test")])), cookie, adas)))
+    // One of no subject is told by its claims; an identity that no scheme
+    // authenticated is nobody's.
+    let named = Principal(Identity(scheme: "Test", claims: [Claim(.name, "bo"), Claim(.email, "bo@a.test")]))
+    let (_, bos) = try page(named, cookie)
+    expect(try await isValid(named, cookie, bos))
+    expect(!(try await isValid(Principal(Identity(scheme: "Test", claims: [Claim(.name, "bo"), Claim(.email, "bo@b.test")])), cookie, bos)))
+    expect(try await isValid(Principal(Identity(claims: [Claim(.subject, "ada")])), cookie, anonymous))
+}
+
+@test
+fn aPageMadeBeforeTheSignInNeedsANewToken() async throws {
+    let app = cookieApp(CookieScheme(clock: TestClock(at: UtcDateTime.fromUnix(1000))), Antiforgery())
+    let browser = TestServer(app, baseAddress: "https://app.test/").client()
+    fn transfer(_ token: String) async throws -> HttpStatus {
+        return (try await browser.post("/transfer", body: .form([QueryItem("amount", "10"), QueryItem("__RequestVerificationToken", token)]))).status
+    }
+
+    let before = try await browser.getText("/form")
+    _ = try await browser.post("/login", body: .empty)
+    expect(try await transfer(before) == .badRequest)
+    expect(try await transfer(try await browser.getText("/form")) == .ok)
+}

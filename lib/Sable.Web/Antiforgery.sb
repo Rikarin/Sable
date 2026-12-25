@@ -3,6 +3,7 @@ module Sable.Web
 import Sable.Crypto
 import Sable.Crypto.DataProtection
 import Sable.Net.Http
+import Sable.Security
 import Sable.Text
 import Sable.Time
 import Sable.Validation
@@ -83,9 +84,21 @@ public struct AntiforgeryTokenSet: Sendable {
 
 /// Tokens against cross-site request forgery, by the double-submit
 /// pattern protected: ASP.NET Core's `IAntiforgery`. A cookie holds a
-/// random token; a page holds it protected by the application's
-/// `DataProtector`, and sends it back with each unsafe request, which a
-/// page of another site cannot read to send.
+/// random token; a page holds it, with whose page it is, protected by the
+/// application's `DataProtector`, and sends it back with each unsafe
+/// request, which a page of another site cannot read to send.
+///
+/// A request token is of the principal its page's request had
+/// (`context.principal`), and is refused in another's request: one who can
+/// set a cookie for the site (from a sibling host, or over plain HTTP) has
+/// no use of a cookie and a token of their own in a victim's browser. So a
+/// page made before a sign-in, or before a sign-out, needs a new token
+/// after it: load it again, or ask for its `tokens` in the answer to the
+/// sign-in. The principal is told by its scheme and its `sub` claim with
+/// that claim's issuer; one with no `sub`, by all its claims, so that a
+/// claim that changes ends its pages' tokens. Both the page and the check
+/// come after `AuthenticationMiddleware`, or every request is anonymous to
+/// one of them.
 ///
 /// Secure defaults: the cookie is `HttpOnly`, `SameSite=Strict`, and
 /// `Secure` over HTTPS; the protector is of the purpose
@@ -142,7 +155,47 @@ public final class Antiforgery: Sendable {
             context.setItem("Sable.Web.AntiforgeryCookie", cookieToken)
         }
 
-        return AntiforgeryTokenSet(requestToken: try protector.protect(cookieToken), formFieldName: formFieldName, headerName: headerName)
+        let token = Antiforgery.payload(cookieToken, context.principal)
+        return AntiforgeryTokenSet(requestToken: try protector.protect(token), formFieldName: formFieldName, headerName: headerName)
+    }
+
+    /// What a request token protects: the cookie's token and, for a
+    /// principal that is authenticated, a digest of who it is.
+    static fn payload(_ cookieToken: String, _ principal: Principal) -> String {
+        if !principal.isAuthenticated {
+            return cookieToken + "."
+        }
+
+        // Each text with its length, so that no two lists of them are one.
+        var hasher = Sha256()
+        fn add(_ text: String) {
+            hasher.update("\(text.utf8Count):\(text)".utf8Bytes())
+        }
+
+        for identity in principal.identities {
+            if identity.isAuthenticated, let subject = identity.first(.subject) {
+                add("subject")
+                add(identity.scheme ?? "")
+                add(subject.issuer)
+                add(subject.value)
+                return cookieToken + "." + Base64.encode(hasher.finalize().bytes, alphabet: .UrlSafe, padding: false)
+            }
+        }
+
+        add("claims")
+        for identity in principal.identities {
+            if identity.isAuthenticated {
+                add(identity.scheme ?? "")
+                add("\(identity.claims.count)")
+                for claim in identity.claims {
+                    add(claim.type.text)
+                    add(claim.issuer)
+                    add(claim.value)
+                }
+            }
+        }
+
+        return cookieToken + "." + Base64.encode(hasher.finalize().bytes, alphabet: .UrlSafe, padding: false)
     }
 
     static fn isWellFormed(_ token: String) -> Bool {
@@ -153,8 +206,8 @@ public final class Antiforgery: Sendable {
         return bytes.count == 32
     }
 
-    /// Whether the request carries a request token of its cookie's: in the
-    /// header, or in its form's field.
+    /// Whether the request carries a request token of its cookie's and its
+    /// principal's: in the header, or in its form's field.
     public fn isValid(_ context: RequestContext) async throws -> Bool {
         guard let cookieToken = context.cookie(cookie.name) else {
             return false
@@ -180,7 +233,7 @@ public final class Antiforgery: Sendable {
             return false
         }
 
-        return constantTimeEquals(unprotected.utf8Bytes(), cookieToken.utf8Bytes())
+        return constantTimeEquals(unprotected.utf8Bytes(), Antiforgery.payload(cookieToken, context.principal).utf8Bytes())
     }
 }
 
@@ -188,7 +241,8 @@ public final class Antiforgery: Sendable {
 /// DELETE) of a form, or of an endpoint that requires it
 /// (`requireAntiforgery`), that does not carry a valid antiforgery token:
 /// ASP.NET Core's `UseAntiforgery`. An endpoint whose clients send no
-/// cookies says so (`disableAntiforgery`).
+/// cookies says so (`disableAntiforgery`). It comes after
+/// `AuthenticationMiddleware`, as a token is one principal's.
 ///
 /// ```sable
 /// let antiforgery = Antiforgery()

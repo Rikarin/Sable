@@ -144,6 +144,7 @@ extension UserManager {
             return refused
         }
 
+        let now = now
         var used: Passkey? = none
         do {
             used = try site.verifyAssertion(assertion, of: user.passkey(assertion.credentialId)!, challenge: challenge, at: now)
@@ -152,15 +153,36 @@ extension UserManager {
         }
 
         try await takeChallenge(challenge, of: user, lifetime: site.timeout)
-        var changed = user
-        for i in 0..<changed.passkeys.count {
-            if changed.passkeys[i].credentialId == assertion.credentialId {
-                changed.passkeys[i] = used!
+        let changed = try await saving(user) { current in
+            if current.concurrencyStamp != user.concurrencyStamp {
+                // Changed meanwhile: the passkey may have been used, and its
+                // count gone past this one's, or taken away.
+                guard let passkey = current.passkey(assertion.credentialId) else {
+                    return none
+                }
+
+                do {
+                    used = try site.verifyAssertion(assertion, of: passkey, challenge: challenge, at: now)
+                } catch {
+                    return none
+                }
             }
+
+            var changed = current
+            for i in 0..<changed.passkeys.count {
+                if changed.passkeys[i].credentialId == assertion.credentialId {
+                    changed.passkeys[i] = used!
+                }
+            }
+
+            return changed
         }
 
-        let saved = try await save(changed)
-        return used!.isUserVerified ? try await succeeded(saved) : try await firstFactorSucceeded(saved)
+        guard let saved = changed else {
+            return .Failed
+        }
+
+        return try await succeeded(saved, asksSecondFactor: !used!.isUserVerified) { $0.securityStamp == saved.securityStamp }
     }
 
     fn relyingPartyOrTrap() -> RelyingParty {

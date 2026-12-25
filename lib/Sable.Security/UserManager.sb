@@ -427,20 +427,37 @@ public final class UserManager: Sendable {
     }
 
     /// The user, one more failure to sign in counted: locked out at the
-    /// options' most, and the count begun again.
+    /// options' most, and the count begun again. One locked out already is
+    /// as they are. Counted on what the store has: where that is newer than
+    /// the copy given, of failures at the same time, say, the user is read
+    /// again and counted on, so that none of them is lost.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let ada = try! await users.create(userName: "ada")
+    /// _ = try! await users.accessFailed(ada)
+    /// // Of the same copy, no longer the store's.
+    /// assert(try! await users.accessFailed(ada).accessFailedCount == 2)
+    /// ```
     public fn accessFailed(_ user: User) async throws(IdentityError) -> User {
-        if !user.lockoutEnabled {
-            return user
+        var settled = user
+        let counted = try await saving(user) { current in
+            if !current.lockoutEnabled || isLockedOut(current) {
+                settled = current
+                return none
+            }
+
+            var changed = current
+            changed.accessFailedCount += 1
+            if changed.accessFailedCount >= options.lockout.maximumFailedAttempts {
+                changed.lockoutEnd = now.adding(options.lockout.duration)
+                changed.accessFailedCount = 0
+            }
+
+            return changed
         }
 
-        var changed = user
-        changed.accessFailedCount += 1
-        if changed.accessFailedCount >= options.lockout.maximumFailedAttempts {
-            changed.lockoutEnd = now.adding(options.lockout.duration)
-            changed.accessFailedCount = 0
-        }
-
-        return try await save(changed)
+        return counted ?? settled
     }
 
     /// The user with no failures counted.
@@ -472,6 +489,10 @@ public final class UserManager: Sendable {
     /// hasher's, until it is made again). `LockedOut` does say so: a page
     /// that must not shows for it what it shows for `Failed`.
     ///
+    /// Of many sign-ins at once each failure counts, and once they have
+    /// locked the user out, or used up the client's tries, the right
+    /// password among them is answered as a wrong one is.
+    ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000), options: IdentityOptions(lockout: .after(2, for: .minutes(5))))
     /// _ = try! await users.create(userName: "ada", password: "correct horse")
@@ -491,8 +512,10 @@ public final class UserManager: Sendable {
 
         guard let user = found else {
             hashForNothing(password)
+            // Asked again as for a user there is.
+            let refused = throttled(client)
             countFailure(client)
-            return .Failed
+            return refused ?? .Failed
         }
 
         return try await signIn(user, password: password, from: client)
@@ -510,18 +533,24 @@ public final class UserManager: Sendable {
             return .LockedOut(until: user.lockoutEnd!)
         }
 
-        guard let checked = try await verifyPassword(user, password) else {
+        let verified = try await verifyPassword(user, password)
+        // Others of the client may have failed while this was checked. The
+        // answer is then the same whether or not the password was right.
+        let refused = throttled(client)
+        guard let checked = verified else {
             countFailure(client)
-            return try await failed(user)
+            let result = try await failed(user)
+            return refused ?? result
         }
 
-        // Only whoever knows the password is told the address is not
-        // confirmed: it says there is an account.
-        if let refused = refusal(checked) {
+        if let refused = refused {
             return refused
         }
 
-        return try await firstFactorSucceeded(checked)
+        // Only whoever knows the password is told the address is not
+        // confirmed: it says there is an account. A new security stamp may
+        // be of a role, say: the password is the user's while its hash is.
+        return try await succeeded(checked, asksSecondFactor: true) { $0.passwordHash == checked.passwordHash || $0.securityStamp == checked.securityStamp }
     }
 
     // A client turned away by the options' throttle.
@@ -556,22 +585,54 @@ public final class UserManager: Sendable {
         return none
     }
 
-    // After the password, or a passkey of a user not verified: a second factor asked for, or the user signed in.
-    fn firstFactorSucceeded(_ user: User) async throws(IdentityError) -> SignInResult {
-        if user.twoFactorEnabled {
-            return .RequiresTwoFactor(challenge: twoFactorChallenge(user))
+    // Whoever showed that they are the user of the copy: signed in,
+    // failures forgotten and a principal made, or asked for a second factor
+    // where what they showed is one alone. The user is read again first, and
+    // refused what the store's copy is: others may have failed meanwhile,
+    // and locked the user out. 'holds' says whether what was shown is still
+    // good of that copy.
+    fn succeeded(_ user: User, asksSecondFactor: Bool, holds: (User) -> Bool) async throws(IdentityError) -> SignInResult {
+        var left = maximumSaves
+        while true {
+            guard let current = try await store.findById(user.id) else {
+                return .Failed
+            }
+
+            if let refused = refusal(current) {
+                return refused
+            }
+
+            if !holds(current) {
+                return .Failed
+            }
+
+            if asksSecondFactor && current.twoFactorEnabled {
+                return .RequiresTwoFactor(challenge: twoFactorChallenge(current))
+            }
+
+            var signedIn = current
+            if current.accessFailedCount != 0 || current.lockoutEnd != none {
+                signedIn.accessFailedCount = 0
+                signedIn.lockoutEnd = none
+                do {
+                    signedIn = try await save(signedIn)
+                } catch {
+                    if error != .ConcurrencyFailure {
+                        throw error
+                    }
+
+                    left -= 1
+                    if left > 0 {
+                        continue
+                    }
+
+                    // To forget the failures is not worth refusing them.
+                    signedIn = current
+                }
+            }
+
+            return .Success(user: signedIn, principal: principal(for: signedIn, roleClaims: try await roleClaims(of: signedIn)))
         }
-
-        return try await succeeded(user)
-    }
-
-    // The user signed in: failures forgotten, a principal made.
-    fn succeeded(_ user: User) async throws(IdentityError) -> SignInResult {
-        var changed = user
-        changed.accessFailedCount = 0
-        changed.lockoutEnd = none
-        let saved = user.accessFailedCount == 0 && user.lockoutEnd == none ? user : try await save(changed)
-        return .Success(user: saved, principal: principal(for: saved, roleClaims: try await roleClaims(of: saved)))
     }
 
     // A failure counted: locked out, if that was the last.
@@ -610,7 +671,15 @@ public final class UserManager: Sendable {
         if verified == .SuccessRehashNeeded {
             var rehashed = user
             rehashed.passwordHash = hasher.hash(password: password)
-            return try await save(rehashed)
+            do {
+                return try await save(rehashed)
+            } catch {
+                // The user was changed meanwhile: it is made again the next
+                // time.
+                if error != .ConcurrencyFailure {
+                    throw error
+                }
+            }
         }
 
         return user
@@ -636,6 +705,39 @@ public final class UserManager: Sendable {
         saved.concurrencyStamp = "\(UUID.random())"
         try await store.update(saved, expectedStamp: user.concurrencyStamp)
         return saved
+    }
+
+    // How many times a change is made of a newer copy. Each time is another
+    // that was saved meanwhile, and the failures among those lock the user
+    // out before this many.
+    var maximumSaves: Int => (options.lockout.maximumFailedAttempts < 100 ? options.lockout.maximumFailedAttempts : 100) + 8
+
+    // The user as the change makes them, saved: made of the copy given, and
+    // where the store has a newer one, of that. None, and nothing saved,
+    // where the change gives none, or the user is gone.
+    fn saving(_ user: User, _ change: (User) throws(IdentityError) -> User?) async throws(IdentityError) -> User? {
+        var current = user
+        var left = maximumSaves
+        while true {
+            guard let changed = try change(current) else {
+                return none
+            }
+
+            do {
+                return try await save(changed)
+            } catch {
+                left -= 1
+                if error != .ConcurrencyFailure || left == 0 {
+                    throw error
+                }
+            }
+
+            guard let stored = try await store.findById(user.id) else {
+                return none
+            }
+
+            current = stored
+        }
     }
 
     fn validate(_ user: User) throws(IdentityError) {

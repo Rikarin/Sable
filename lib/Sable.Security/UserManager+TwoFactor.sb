@@ -124,23 +124,26 @@ extension UserManager {
 
     /// The user, the recovery code used up, if it is one of theirs (in any
     /// case, its dash left out or not); none, if not. Each is compared, in
-    /// constant time.
+    /// constant time. Where the store has a newer copy of the user than the
+    /// one given, the code is used up of that.
     public fn redeemRecoveryCode(_ user: User, _ code: String) async throws(IdentityError) -> User? {
         let given = recoveryCodeHash(code).utf8Bytes()
-        var found = -1
-        for i in 0..<user.recoveryCodes.count {
-            if constantTimeEquals(user.recoveryCodes[i].utf8Bytes(), given) && found < 0 {
-                found = i
+        return try await saving(user) { current in
+            var found = -1
+            for i in 0..<current.recoveryCodes.count {
+                if constantTimeEquals(current.recoveryCodes[i].utf8Bytes(), given) && found < 0 {
+                    found = i
+                }
             }
-        }
 
-        if found < 0 {
-            return none
-        }
+            if found < 0 {
+                return none
+            }
 
-        var changed = user
-        changed.recoveryCodes.remove(at: found)
-        return try await save(changed)
+            var changed = current
+            changed.recoveryCodes.remove(at: found)
+            return changed
+        }
     }
 
     /// The user, if the code is their authenticator's now (a period either
@@ -148,30 +151,34 @@ extension UserManager {
     /// RFC 6238 §5.2 has it: throws `CodeUsed` for one of a period taken,
     /// or of one before it. The period is the user's own
     /// (`User.authenticatorTimeStep`), so every server that shares the
-    /// users' store knows it.
+    /// users' store knows it. Where the store has a newer copy of the user
+    /// than the one given, the code is checked of that.
     public fn verifyAuthenticatorCode(_ user: User, _ code: String) async throws(IdentityError) -> User? {
-        guard let secret = user.authenticatorKey else {
-            return none
-        }
+        let now = now
+        return try await saving(user) { (current) throws(IdentityError) in
+            guard let secret = current.authenticatorKey else {
+                return none
+            }
 
-        var totp: Totp? = none
-        do {
-            totp = try Totp(secret: secret)
-        } catch {
-            return none
-        }
+            var totp: Totp? = none
+            do {
+                totp = try Totp(secret: secret)
+            } catch {
+                return none
+            }
 
-        guard let step = totp!.verify(compactCode(code), at: now) else {
-            return none
-        }
+            guard let step = totp!.verify(compactCode(code), at: now) else {
+                return none
+            }
 
-        if step <= user.authenticatorTimeStep {
-            throw .CodeUsed
-        }
+            if step <= current.authenticatorTimeStep {
+                throw .CodeUsed
+            }
 
-        var changed = user
-        changed.authenticatorTimeStep = step
-        return try await save(changed)
+            var changed = current
+            changed.authenticatorTimeStep = step
+            return changed
+        }
     }
 
     /// A code of six digits, for the user and the purpose, to send them:
@@ -324,9 +331,15 @@ extension UserManager {
             used = true
         }
 
+        // As after a password: others may have failed while this was checked.
+        let refused = throttled(client)
         guard let checked = passed else {
             countFailure(client)
             let result = try await failed(user)
+            if let refused = refused {
+                return refused
+            }
+
             if used && result == .Failed {
                 throw .CodeUsed
             }
@@ -334,9 +347,14 @@ extension UserManager {
             return result
         }
 
+        if let refused = refused {
+            return refused
+        }
+
         // Of two sign-ins by it at once, one takes it.
         try await takeChallenge(challenge.split('.')[1].utf8Bytes(), of: user, lifetime: options.twoFactorLifetime)
-        return try await succeeded(checked)
+        // The challenge is of the stamp.
+        return try await succeeded(checked, asksSecondFactor: false) { $0.securityStamp == user.securityStamp }
     }
 
     /// A code the user changes their phone number to the new one with:

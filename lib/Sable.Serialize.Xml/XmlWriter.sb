@@ -1,5 +1,7 @@
 module Sable.Serialize.Xml
 
+import Sable.IO
+
 /// Writes XML as it is told, a node at a time, and checks that what it
 /// writes is well-formed: names are names, their prefixes bound where they
 /// are (by the end of the start tag, as a declaration may come after the
@@ -24,6 +26,9 @@ module Sable.Serialize.Xml
 /// let expected = "<feed xmlns=\"http://www.w3.org/2005/Atom\">\n  <title type=\"text\">Fish &amp; chips</title>\n</feed>"
 /// assert(try! writer.finish() == expected)
 /// ```
+///
+/// A document too big to hold is written as it is made: `flush(to:)` gives
+/// a sink what is written so far, and the writer lets go of it.
 public final class XmlWriter {
     let options: XmlPrintOptions
     var written: U8[] = []
@@ -44,6 +49,12 @@ public final class XmlWriter {
     var started: Bool = false
     var rooted: Bool = false
     var hasDocumentType: Bool = false
+
+    // The bytes flushed, and how many of the elements open were open then:
+    // what is in them starts, for 'tagEnds', where the bytes left do, or
+    // after the element in them that was.
+    var flushed: Int = 0
+    var flushedDepth: Int = 0
 
     // The names with a prefix of the attributes of the start tag open.
     var prefixedNames: String[] = []
@@ -66,11 +77,133 @@ public final class XmlWriter {
         written.removeAll(keepingCapacity: true)
     }
 
-    // The bytes written, none left.
-    fn takeBytes() -> U8[] {
+    // The buffer, whatever is in it.
+    fn takeBuffer() -> U8[] {
         let taken = written
         written = []
         return taken
+    }
+
+    // ---- What is written -------------------------------------------------
+
+    /// How many bytes are written and not yet flushed.
+    public var pendingCount: Int => written.count
+
+    /// How many bytes are written, those flushed among them.
+    public var writtenCount: Int => flushed + written.count
+
+    /// The XML written and not yet flushed, taken out as UTF-8: an error if
+    /// an element is not ended, or there is none. The writer is left with
+    /// none, and may write another document.
+    ///
+    /// ```sable
+    /// let writer = XmlWriter()
+    /// try! writer.startElement("a")
+    /// try! writer.endElement()
+    /// assert(try! writer.takeBytes() == [0x3C, 0x61, 0x2F, 0x3E])
+    /// assert(writer.pendingCount == 0)
+    /// ```
+    public fn takeBytes() throws(XmlError) -> U8[] {
+        try checkWhole()
+        let taken = takeBuffer()
+        flushed += taken.count
+        started = false
+        rooted = false
+        hasDocumentType = false
+        hasPrefixes = false
+        return taken
+    }
+
+    /// Writes what is written and not yet flushed to the sink, which is not
+    /// itself flushed. A start tag that is open is ended first, so that no
+    /// attribute may follow, and is an error if a prefix in it is not bound.
+    ///
+    /// With `XmlPrintOptions.indent`, the elements in one that turns out to
+    /// hold text too lose the lines and indentation they were given; those
+    /// that were flushed keep it, and a reader sees it as text. A document of
+    /// such elements is flushed between them, or not indented.
+    ///
+    /// ```sable
+    /// var sink = MemoryStream([])
+    /// let writer = XmlWriter()
+    /// try! writer.startElement("list")
+    /// for i in 0..<3 {
+    ///     try! writer.startElement("item")
+    ///     try! writer.text("\(i)")
+    ///     try! writer.endElement()
+    ///     if writer.pendingCount > 4096 {
+    ///         try! writer.flush(to: &sink)
+    ///     }
+    /// }
+    /// try! writer.endElement()
+    /// try! writer.flush(to: &sink)
+    /// assert(writer.pendingCount == 0 && writer.writtenCount == 55)
+    /// ```
+    public fn flush<W: Writer>(to sink: inout W) throws(XmlStreamError) {
+        try endTagToFlush()
+        do {
+            try sink.write(written)
+        } catch {
+            throw .Write(error: error)
+        }
+
+        letGo()
+        written.removeAll(keepingCapacity: true)
+    }
+
+    /// Writes what is written and not yet flushed to the sink, as the other
+    /// `flush(to:)` does, the task suspended while it waits.
+    ///
+    /// ```sable
+    /// fn send<W: AsyncWriter>(_ names: String[], to body: W) async throws {
+    ///     let writer = XmlWriter()
+    ///     try writer.startElement("names")
+    ///     for name in names {
+    ///         try writer.startElement("name")
+    ///         try writer.text(name)
+    ///         try writer.endElement()
+    ///         try await writer.flush(to: body)
+    ///     }
+    ///     try writer.endElement()
+    ///     try await writer.flush(to: body)
+    /// }
+    /// ```
+    public fn flush<W: AsyncWriter>(to sink: W) async throws(XmlStreamError) {
+        try endTagToFlush()
+        letGo()
+        let bytes = takeBuffer()
+        do {
+            try await sink.write(bytes)
+        } catch {
+            throw .Write(error: error)
+        }
+    }
+
+    /// Adds what is written and not yet flushed to the buffer, as the other
+    /// `flush(to:)` does.
+    public fn flush(to sink: inout ByteBuffer) throws(XmlError) {
+        try closeTag()
+        sink.write(bytes: written)
+        letGo()
+        written.removeAll(keepingCapacity: true)
+    }
+
+    fn endTagToFlush() throws(XmlStreamError) {
+        do {
+            try closeTag()
+        } catch {
+            throw .Syntax(error: error)
+        }
+    }
+
+    // The bytes written are not here any more: what is open goes on from the
+    // start of those that come.
+    fn letGo() {
+        flushed += written.count
+        flushedDepth = openNames.count
+        if flushedDepth > 0 {
+            tagEnds[flushedDepth - 1] = -1
+        }
     }
 
     fn fail(_ reason: String) -> XmlError {
@@ -111,8 +244,8 @@ public final class XmlWriter {
     // How many elements are in the one open.
     var children: Int => open().last?.children ?? 0
 
-    /// The XML written: an error if an element is not ended, or there is
-    /// none.
+    /// The XML written and not yet flushed: an error if an element is not
+    /// ended, or there is none.
     public fn finish() throws(XmlError) -> String {
         try checkWhole()
         return xmlString(written)
@@ -355,10 +488,11 @@ public final class XmlWriter {
                 continue
             }
 
+            // What is given raw may not be all there.
             var next = i + 1
-            if b == 0x3C {
-                let c = written[i + 1]
-                if c == 0x21 && written[i + 2] == 0x5B {
+            if b == 0x3C && next < end {
+                let c = written[next]
+                if c == 0x21 && i + 2 < end && written[i + 2] == 0x5B {
                     next = xmlFind(written, i + 9, 0x5D, 0x5D, 0x3E) + 3
                 } else if c == 0x21 {
                     next = xmlFind(written, i + 4, 0x2D, 0x2D, 0x3E) + 3
@@ -366,10 +500,11 @@ public final class XmlWriter {
                     next = xmlFind(written, i + 2, 0x3F, 0x3E, 0) + 2
                 } else {
                     // A tag, to its '>' past any in a quoted value.
-                    var quoted = false
-                    while written[next] != 0x3E || quoted {
-                        if written[next] == 0x22 {
-                            quoted = !quoted
+                    var quote: U8 = 0
+                    while next < end && (written[next] != 0x3E || quote != 0) {
+                        let q = written[next]
+                        if quote != 0 ? q == quote : q == 0x22 || q == 0x27 {
+                            quote = quote == 0 ? q : 0
                         }
 
                         next += 1
@@ -383,6 +518,8 @@ public final class XmlWriter {
 
                     next += 1
                 }
+
+                next = next.min(end)
             }
 
             while i < next {
@@ -615,7 +752,33 @@ public final class XmlWriter {
         }
 
         try beforeText()
-        try escape(value, attribute: false)
+        let start = written.count
+        do {
+            try escape(value, attribute: false)
+        } catch {
+            written.removeLast(written.count - start)
+            throw error
+        }
+    }
+
+    /// XML made elsewhere, written as it is, in an element: any of what an
+    /// element may hold. It is not looked at, so what is not XML makes the
+    /// document none. As with text, no line or indentation is added around it.
+    ///
+    /// ```sable
+    /// let writer = XmlWriter()
+    /// try! writer.startElement("content")
+    /// try! writer.raw("<b>bold</b> &amp; plain")
+    /// try! writer.endElement()
+    /// assert(try! writer.finish() == "<content><b>bold</b> &amp; plain</content>")
+    /// ```
+    public fn raw(_ xml: String) throws(XmlError) {
+        if openNames.isEmpty {
+            throw fail("raw XML outside the root element")
+        }
+
+        try beforeText()
+        written.append(utf8: xml)
     }
 
     /// A CDATA section of the text; two where it holds `]]>`.
@@ -701,6 +864,16 @@ public final class XmlWriter {
         tagEnds.removeLast()
         let isMixed = mixed.removeLast()
         let isFilled = filled.removeLast()
+        defer {
+            if openNames.count < flushedDepth {
+                // The one around it goes on after it.
+                flushedDepth = openNames.count
+                if flushedDepth > 0 {
+                    tagEnds[flushedDepth - 1] = written.count - 1
+                }
+            }
+        }
+
         var declared = scopeCounts.removeLast()
         while declared > 0 {
             scopePrefixes.removeLast()

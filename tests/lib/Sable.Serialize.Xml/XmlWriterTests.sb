@@ -3,8 +3,10 @@ module XmlWriterTests
 // XmlWriter (Sable.Serialize.Xml): run with
 //     tools/stdlib-coverage.sh Sable.Serialize.Xml
 
+import Sable.IO
 import Sable.Serialize.Xml
 import Sable.Testing
+import Sable.Text
 
 fn written(_ write: (XmlWriter) throws(XmlError) -> Void, _ options: XmlPrintOptions = XmlPrintOptions()) -> String {
     let writer = XmlWriter(options)
@@ -312,4 +314,197 @@ fn aDoctypeIsWrittenAsItIsRead() throws {
     })
 
     expect(try Xml.print(Xml.parse(text)) == text, text)
+}
+
+// Writes the events, flushing after those told, and gives what the sink got.
+fn flushed(_ indent: String, after places: Int[], _ write: ((XmlWriter) throws(XmlError) -> Void)[]) -> String {
+    var sink = MemoryStream([])
+    let writer = XmlWriter(XmlPrintOptions(indent: indent))
+    for i in 0..<write.count {
+        try! write[i](writer)
+        if places.contains(i) {
+            try! writer.flush(to: &sink)
+            expect(writer.pendingCount == 0 && writer.writtenCount == sink.bytes.count)
+        }
+    }
+
+    try! writer.flush(to: &sink)
+    return String.fromUtf8Lossy(sink.bytes)
+}
+
+@test
+fn aFlushAnywhereChangesNothing() throws {
+    let steps: ((XmlWriter) throws(XmlError) -> Void)[] = [
+        { try $0.documentType("p:a") },
+        { try $0.startElement("p:a", namespace: "urn:p") },
+        { try $0.startElement("b") },
+        { try $0.attribute("p:k", "1") },
+        { try $0.startElement("c") },
+        { try $0.text("x") },
+        { try $0.endElement() },
+        { try $0.comment("d") },
+        { try $0.endElement() },
+        { try $0.startElement("p:e") },
+        { try $0.endElement() },
+        { try $0.endElement() },
+    ]
+    for indent in ["", "  "] {
+        let whole = flushed(indent, after: [], steps)
+        _ = try Xml.parse(whole)
+        for i in 0..<steps.count {
+            // After a start tag an attribute cannot follow, and an element
+            // that would be empty has its end tag written.
+            if i != 2 && i != 9 {
+                expect(flushed(indent, after: [i], steps) == whole, "\(i)")
+            }
+        }
+    }
+}
+
+// Text in an element with elements: the lines of those not flushed go.
+@test
+fn whatWasFlushedKeepsItsIndentation() {
+    let element = { (w: XmlWriter) throws(XmlError) in
+        try w.startElement("b")
+        try w.startElement("c")
+        try w.endElement()
+        try w.endElement()
+    }
+
+    let steps: ((XmlWriter) throws(XmlError) -> Void)[] = [
+        { try $0.startElement("a") }, element, element, { try $0.text(" x ") }, element, { try $0.endElement() },
+    ]
+    let inner = "<b>\n    <c/>\n  </b>"
+    expect(flushed("  ", after: [], steps) == "<a>\(inner)\(inner) x \(inner)</a>")
+    expect(flushed("  ", after: [1], steps) == "<a>\n  \(inner)\(inner) x \(inner)</a>")
+    expect(flushed("  ", after: [2], steps) == "<a>\n  \(inner)\n  \(inner) x \(inner)</a>")
+
+    // Flushed in an element that holds text, which has ended since.
+    let nested: ((XmlWriter) throws(XmlError) -> Void)[] = [
+        { try $0.startElement("a") },
+        { try $0.startElement("b") },
+        { try $0.text("1 ") },
+        { try $0.text(" 2 ") },
+        { try $0.endElement() },
+        element,
+        { try $0.text("x") },
+        { try $0.endElement() },
+    ]
+    let made = flushed("  ", after: [2], nested)
+    expect(made == "<a>\n  <b>1  2 </b>\(inner)x</a>", made)
+}
+
+@test
+fn aDocumentFlushedAsItGoesIsNotHeld() throws {
+    var sink = ByteBuffer()
+    let writer = XmlWriter(XmlPrintOptions(indent: " "))
+    try writer.startElement("list")
+    var most = 0
+    var taken = 0
+    for i in 0..<20000 {
+        try writer.startElement("item")
+        try writer.attribute("n", "\(i)")
+        try writer.text("some text")
+        try writer.endElement()
+        most = most.max(writer.pendingCount)
+        if writer.pendingCount > 4096 {
+            try writer.flush(to: &sink)
+            taken += sink.count
+            sink = ByteBuffer()
+        }
+    }
+
+    try writer.endElement()
+    try writer.flush(to: &sink)
+    taken += sink.count
+    expect(most < 4200 && writer.writtenCount == taken && taken > 500000, "\(most), \(taken)")
+}
+
+@test
+fn aWriterThatTookItsBytesWritesAnother() throws {
+    let writer = XmlWriter()
+    expectThrows(XmlError.self) { _ = try writer.takeBytes() }
+    for _ in 0..<2 {
+        try writer.declaration()
+        try writer.documentType("a")
+        try writer.startElement("a")
+        expectThrows(XmlError.self) { _ = try writer.takeBytes() }
+        try writer.endElement()
+        let bytes = try writer.takeBytes()
+        expect(String.fromUtf8Lossy(bytes) == "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE a><a/>")
+    }
+}
+
+@test
+fn rawXmlIsWrittenAsItIs() throws {
+    let writer = XmlWriter(XmlPrintOptions(indent: "  "))
+    expectThrows(XmlError.self) { try writer.raw("<a/>") }
+    try writer.startElement("a")
+    try writer.startElement("b")
+    try writer.raw("<c k='>\"'/> &lt;")
+    try writer.endElement()
+    try writer.text("x")
+    try writer.endElement()
+    let text = try writer.finish()
+    expect(text == "<a><b><c k='>\"'/> &lt;</b>x</a>", text)
+}
+
+// What is no XML is not looked at, and ends nothing.
+@test(arguments: ["<", "<a", "<!", "<![", "<![CDATA[", "<!--", "<?", "</", "<a b='", "<a b=\"", "</x></y>"])
+fn rawTextThatIsNoXmlEndsNothing(_ raw: String) throws {
+    let writer = XmlWriter(XmlPrintOptions(indent: "  "))
+    try writer.startElement("a")
+    try writer.startElement("b")
+    try writer.raw(raw)
+    try writer.endElement()
+    try writer.text("x")
+    try writer.endElement()
+    expect(try writer.finish().hasPrefix("<a>"))
+}
+
+final class SlowSink: AsyncWriter {
+    var bytes: U8[] = []
+    var fails: Bool = false
+
+    fn write(_ chunk: U8[:]) async throws(IoError) {
+        if fails {
+            throw .Interrupted
+        }
+
+        bytes.append(contentsOf: chunk)
+    }
+}
+
+@test
+fn aFlushSaysWhatFailed() async throws {
+    let sink = SlowSink()
+    let writer = XmlWriter()
+    try writer.startElement("p:a")
+    let unbound = "the prefix p of <p:a>, which is not bound to a namespace"
+    do {
+        try await writer.flush(to: sink)
+        fail("flushed")
+    } catch {
+        expect(error.description() == unbound)
+    }
+
+    var memory = MemoryStream([])
+    expect(expectThrows(XmlStreamError.self) { try writer.flush(to: &memory) }?.description() == unbound)
+    try writer.declareNamespace("p", "urn:p")
+    try await writer.flush(to: sink)
+    try writer.endElement()
+    try await writer.flush(to: sink)
+    expect(String.fromUtf8Lossy(sink.bytes) == "<p:a xmlns:p=\"urn:p\"></p:a>")
+
+    sink.fails = true
+    try writer.comment("c")
+    do {
+        try await writer.flush(to: sink)
+        fail("written")
+    } catch {
+        guard case .Write(_) = error else {
+            fail("\(error)")
+            return
+        }
+    }
 }

@@ -1938,7 +1938,13 @@ Sable.Serialize.Xml XML 1.0 and Namespaces 1.0: XmlReader (a node at a
                     time; errors by line and column; UTF-8, UTF-16,
                     US-ASCII, ISO-8859-1; the internal subset's entities
                     within depth and size bounds, external ones never
-                    fetched), XmlWriter (escaping, namespaces, indents),
+                    fetched), XmlWriter (escaping, namespaces, indents);
+                    from the reader an element's text (`elementText()`), an
+                    element as a tree (`element()`), what a prefix stands
+                    for, comments and processing instructions left out if
+                    asked; from the writer what a reader takes only, its
+                    text, its bytes (`takeBytes()`) or a sink's as it goes
+                    (`flush(to:)`), and XML as it is (`raw(_:)`);
                     XmlDocument and XmlElement (built in one expression,
                     changed, walked up and across, namespaces in scope),
                     XPath 1.0 (XPath, XPathNode, XPathValue: every axis

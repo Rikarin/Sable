@@ -5624,6 +5624,10 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   what the handler gives, which writes its own 101 (`WebSocket.accept`).
   A body of no known length is written a read at a time, as it comes, so
   that server-sent events are sent as they happen.
+- **Heads too large.** One past `maxRequestHeadSize` or
+  `maxRequestHeaderCount` is 431 over every version. Over HTTP/2 and
+  HTTP/3 the other requests go on, HPACK's table kept in step; a header
+  block of HTTP/2 of more than twice the size ends the connection.
 - **HTTP/2.** A task reads every frame and keeps the streams' states; each
   request is answered by a task of its own, its frames written under a
   lock with HPACK's table. Flow control both ways: what is sent waits for
@@ -5637,7 +5641,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   more than `maxRapidResets` streams before their responses
   (CVE-2023-44487), or has the server reset them by faults of its own
   (CVE-2025-8671), or sends `maxControlFrameFlood` frames that carry
-  nothing in a row, is told ENHANCE_YOUR_CALM. Over HTTP/3 a request is
+  nothing in a row, besides those that answer the DATA it was sent and those
+  that come slowly, is told ENHANCE_YOUR_CALM. What was sent on a stream
+  refused is dropped, and its window given back. Over HTTP/3 a request is
   rejected while more than `maxRapidResets` handlers run of requests given
   up. SETTINGS_ENABLE_CONNECT_PROTOCOL is sent, and an extended CONNECT (RFC 8441: `:protocol`, with a scheme and a path) is a
   request whose `connectProtocol` says what it asks for; its stream's bytes

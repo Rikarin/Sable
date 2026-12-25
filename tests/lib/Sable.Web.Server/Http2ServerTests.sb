@@ -1329,3 +1329,38 @@ fn paddingIsGivenBackToItsStream() async {
     raw.close()
     await running.stop()
 }
+
+// A header block of more fields than are taken is read to its end all the
+// same, or HPACK's table would be another than the client's (#3823); and the
+// rest of its request is dropped.
+@test(timeout: .seconds(60))
+fn aHeadTooLargeKeepsTheTableInStep() async {
+    var options = HttpServerOptions()
+    options.limits.maxRequestHeadSize = 1000
+    let running = await start(options) { request in text(request.headers["x-mark"] ?? "-") }
+    let raw = await RawHttp2.connect(running.port)
+    let post = [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a"]
+    let large = "a".repeated(1100)
+    await raw.send(raw.headers(1, plus(post, ["x-large", large, "x-mark", "kept"]), end: false))
+    await raw.send(Http2Frame(.data, streamId: 1, payload: [1, 2, 3]))
+    await raw.send(raw.headers(1, ["x-trailer", "1"]))
+    expect((await raw.response(1))?.0[":status"] == "431")
+    expect((await raw.reset())?.1 == .noError)
+    // Trailers too large are the stream's fault.
+    await raw.send(raw.headers(3, post, end: false))
+    await raw.send(raw.headers(3, ["x-large", large]))
+    expect((await raw.reset())?.0 == 3)
+    let marked = raw.headers(5, plus(post, ["x-mark", "kept"]))
+    expect(marked.payload.count < 20)
+    await raw.send(marked)
+    expect((await raw.response(5))?.1 == "kept")
+    // Past twice the most it is the connection's.
+    await raw.send(raw.headers(7, plus(post, ["x-large", "x".repeated(5000)])))
+    expect((await raw.response(7))?.0[":status"] == "431")
+    let block = raw.headers(9, plus(post, ["x-large", "x".repeated(5000)])).payload
+    await raw.send(Http2Frame(.headers, flags: Http2Frame.endStream, streamId: 9, payload: block[0..<1000].toArray()))
+    await raw.send(Http2Frame(.continuation, flags: Http2Frame.endHeaders, streamId: 9, payload: block[1000...].toArray()))
+    expect(await raw.goaway() == .enhanceYourCalm)
+    raw.close()
+    await running.stop()
+}

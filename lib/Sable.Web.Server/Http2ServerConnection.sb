@@ -716,10 +716,16 @@ final class Http2ServerConnection: ServerConnection {
 
     fn receivedHeaders(_ id: Int, _ block: U8[:], _ end: Bool, _ dependsOnItself: Bool) async throws(HttpError) {
         var fields = HttpHeaders()
+        var isTooLarge = false
         do {
             fields = try decoder.decode(block)
         } catch {
-            throw .Protocol(.compressionError, "a header block HPACK cannot read")
+            // Longer than it may be, but read: the connection goes on.
+            guard case .Protocol(let code, _) = error, code != .compressionError else {
+                throw .Protocol(.compressionError, "a header block HPACK cannot read")
+            }
+
+            isTooLarge = true
         }
 
         if dependsOnItself {
@@ -729,6 +735,11 @@ final class Http2ServerConnection: ServerConnection {
 
         let existing = state.withLock { $0.streams[id] }
         if let stream = existing {
+            if isTooLarge {
+                try await reset(id, .enhanceYourCalm, isClients: true)
+                return
+            }
+
             try await receivedTrailers(id, stream, fields, end)
             return
         }
@@ -772,8 +783,18 @@ final class Http2ServerConnection: ServerConnection {
             }
         }
 
+        if isTooLarge {
+            try await refuse(id, .requestHeaderFieldsTooLarge, ended: end)
+            return
+        }
+
         guard let request = Http2ServerConnection.requestFields(fields, secure: info.isSecure, anyScheme: server.options.allowsOtherSchemes) else {
             try await reset(id, .protocolError, ended: end)
+            return
+        }
+
+        if let status = Http2ServerConnection.check(request, limits) {
+            try await refuse(id, status, ended: end)
             return
         }
 
@@ -815,6 +836,35 @@ final class Http2ServerConnection: ServerConnection {
         let connection = self
         unsafe {
             _ = Task.detached { await connection.answer(id, request, events, abort, declared, end) }
+        }
+    }
+
+    /// The status a well formed request is refused with, over HTTP/3 too;
+    /// none if it may be answered.
+    static fn check(_ request: Http2RequestFields, _ limits: HttpServerLimits) -> HttpStatus? {
+        if request.headers.count > limits.maxRequestHeaderCount {
+            return .requestHeaderFieldsTooLarge
+        }
+
+        return none
+    }
+
+    /// A response of the status on a stream that is not kept, as no handler
+    /// has its request, and what is still to come of the request not wanted.
+    fn refuse(_ id: Int, _ status: HttpStatus, ended: Bool) async throws(HttpError) {
+        state.withLock { $0.forget(id, ended: ended) }
+        var fields = HttpHeaders()
+        fields.add(":status", "\(status.code)")
+        fields.add("content-length", "0")
+        var headers = HttpHeaders()
+        server.addServerFields(&headers, altSvc: altSvc)
+        for field in headers {
+            fields.add(field.name.asciiLowercased(), field.value)
+        }
+
+        try await sendHeaders(id, fields, end: true, isRefusal: true)
+        if !ended {
+            try await send(Http2Frame.rstStream(id, .noError).encoded())
         }
     }
 
@@ -1207,11 +1257,12 @@ final class Http2ServerConnection: ServerConnection {
     }
 
     /// A header block sent: HEADERS, and CONTINUATION frames past the
-    /// client's largest frame. Nothing is sent on a stream reset meanwhile.
-    fn sendHeaders(_ id: Int, _ fields: HttpHeaders, end: Bool) async throws(HttpError) {
+    /// client's largest frame. Nothing is sent on a stream reset meanwhile;
+    /// one refused is not kept, and its response is sent.
+    fn sendHeaders(_ id: Int, _ fields: HttpHeaders, end: Bool, isRefusal: Bool = false) async throws(HttpError) {
         let most = state.withLock { $0.peer.maxFrameSize }
         await lockWrites()
-        if state.withLock({ $0.streams[id] == none }) {
+        if !isRefusal && state.withLock({ $0.streams[id] == none }) {
             writeLock.unlock()
             return
         }

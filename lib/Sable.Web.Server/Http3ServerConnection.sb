@@ -427,15 +427,18 @@ final class Http3ServerConnection: ServerConnection {
         let reader = Http3FrameReader(stream)
         reader.maxFrameSize = limits.maxRequestHeadSize
         var fields: HttpHeaders? = none
+        var isTooLarge = false
         do {
-            while fields == none {
+            while fields == none && !isTooLarge {
                 guard let (type, length) = try await reader.nextHead() else {
                     break
                 }
 
                 if type == Http3Frame.headers {
+                    // Refused by its length, with none of it gathered.
                     if length > limits.maxRequestHeadSize {
-                        throw HttpError.Http3(.excessiveLoad, "a header section of \(length) bytes")
+                        isTooLarge = true
+                        break
                     }
 
                     var section: U8[] = []
@@ -452,7 +455,11 @@ final class Http3ServerConnection: ServerConnection {
                     do {
                         fields = try decoder.decode(section)
                     } catch {
-                        throw HttpError.Http3(.qpackDecompressionFailed, "a header section QPACK cannot read")
+                        guard case .Http3(let code, _) = error, code == .excessiveLoad else {
+                            throw HttpError.Http3(.qpackDecompressionFailed, "a header section QPACK cannot read")
+                        }
+
+                        isTooLarge = true
                     }
                 } else if !Http3Frame.isAllowedOnRequest(type) || type == Http3Frame.data || type == Http3Frame.pushPromise {
                     throw HttpError.Http3(.frameUnexpected, "frame \(type) before a request's header section")
@@ -460,7 +467,7 @@ final class Http3ServerConnection: ServerConnection {
             }
         } catch {
             if case .Http3(let code, let why) = error {
-                if code == .frameUnexpected || code == .qpackDecompressionFailed || code == .excessiveLoad || code == .frameError {
+                if code == .frameUnexpected || code == .qpackDecompressionFailed || code == .frameError {
                     await end(code, why)
                 }
             }
@@ -470,10 +477,20 @@ final class Http3ServerConnection: ServerConnection {
         }
 
         timer.headCame(stream.id)
+        if isTooLarge {
+            await refuse(stream, .requestHeaderFieldsTooLarge)
+            return
+        }
+
         guard let given = fields, let request = Http2ServerConnection.requestFields(given, secure: info.isSecure, anyScheme: server.options.allowsOtherSchemes) else {
             stream.abortRead(errorCode: Http3ErrorCode.messageError.code)
             stream.abortWrite(errorCode: Http3ErrorCode.messageError.code)
             await finish(stream, unread: false)
+            return
+        }
+
+        if let status = Http2ServerConnection.check(request, limits) {
+            await refuse(stream, status)
             return
         }
 
@@ -546,6 +563,18 @@ final class Http3ServerConnection: ServerConnection {
         }
 
         await finish(stream, unread: !source.ended)
+    }
+
+    /// A response of the status to a request no handler has, and what is
+    /// still to come of it not wanted.
+    fn refuse(_ stream: QuicStream, _ status: HttpStatus) async {
+        do {
+            try await respond(stream, HttpServer.errorResponse(status), head: false, rate: limits.minResponseDataRate)
+        } catch {
+            stream.abortWrite(errorCode: Http3ErrorCode.internalError.code)
+        }
+
+        await finish(stream, unread: true)
     }
 
     /// The stream's request answered: a body still coming is told to stop

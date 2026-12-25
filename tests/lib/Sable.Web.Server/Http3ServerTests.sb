@@ -324,7 +324,7 @@ fn qpackAndUnknownStreamsAreReadPastAndRequestsGoOn() async throws {
     await running.stop()
 }
 
-@test(arguments: ["data first", "a broken section", "a section of a base cut short", "a section too long", "a promise"])
+@test(arguments: ["data first", "a broken section", "a section of a base cut short", "a promise"])
 fn aRequestStreamThatBreaksTheRulesEndsTheConnection(_ name: String) async throws {
     let pki = TestPki()
     var options = http3Options(pki, .http3Only)
@@ -338,8 +338,7 @@ fn aRequestStreamThatBreaksTheRulesEndsTheConnection(_ name: String) async throw
         case "a broken section" => Http3Frame(Http3Frame.headers, payload: [0xFF, 0xFF, 0xFF]).encoded()
         // RFC 9204 §4.5.1: the base goes on past the section's end.
         case "a section of a base cut short" => Http3Frame(Http3Frame.headers, payload: [0x00, 0x7F]).encoded()
-        case "a promise"                     => Http3Frame(Http3Frame.pushPromise, payload: [0, 0, 0]).encoded()
-        default                              => Http3Frame(Http3Frame.headers, payload: U8[](repeating: 0x20, count: 300)).encoded()
+        default                              => Http3Frame(Http3Frame.pushPromise, payload: [0, 0, 0]).encoded()
     }
 
     // The server may end the connection before a long frame is all sent.
@@ -1558,5 +1557,67 @@ fn aReadCancelledDoesNotBreakTheBody() async {
     await raw.send(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1, payload: "abc".utf8Bytes()))
     expect(await told.value() == "false abc")
     raw.close()
+    await running.stop()
+}
+
+/// The protocols of an endpoint of the version alone.
+fn protocols(of version: HttpVersion) -> HttpProtocols {
+    return version == .Http3 ? .http3Only : version == .Http2 ? .http2Only : .http1Only
+}
+
+/// A request of the version alone, to such an endpoint.
+fn versioned(_ version: HttpVersion, _ method: HttpMethod, _ url: String, body: HttpBody? = none) -> HttpRequest {
+    var request = http3Request(method, url, body: body)
+    request.version = version
+    request.versionPolicy = version == .Http11 ? .OrLower : .Exact
+    return request
+}
+
+// A head past either limit is answered 431, over every version (#3823), and
+// over HTTP/2 and HTTP/3 the requests beside it go on.
+@test(arguments: [HttpVersion.Http11, .Http2, .Http3], timeout: .seconds(60))
+fn aHeadPastTheLimitsIsA431AndTheOthersGoOn(_ version: HttpVersion) async throws {
+    let pki = TestPki()
+    let gate = Gate()
+    let running = await start(http3Options(pki, protocols(of: version))) { request in
+        if request.path == "/held" {
+            await gate.pass()
+        }
+
+        return text("\(request.headers.count > 90)")
+    }
+
+    let connections = pki.trustingHandler()
+    let client = HttpClient(connections)
+    let base = "https://localhost:\(running.port)"
+    let holding = Task.spawn { await textOf(client, versioned(version, .get, base + "/held")) }
+    await gate.waitedAt()
+    // As many as may be, less those the client adds.
+    var most = versioned(version, .get, base + "/most")
+    for i in 0..<95 {
+        most.headers.add("x-\(i)", "1")
+    }
+
+    expect(await textOf(client, most) == "true")
+    var many = versioned(version, .get, base + "/many")
+    for i in 0..<101 {
+        many.headers.add("x-\(i)", "1")
+    }
+
+    expect(try await client.send(many).status == .requestHeaderFieldsTooLarge)
+    // Of 25,000 bytes as Huffman's code has them, and of 35,000.
+    for letter in ["a", "x"] {
+        var large = versioned(version, .get, base + "/large")
+        large.headers.add("x-large", letter.repeated(40_000))
+        expect(try await client.send(large).status == .requestHeaderFieldsTooLarge, letter)
+    }
+
+    if version != .Http11 {
+        expect(running.server.connectionCount == 1)
+    }
+
+    gate.open()
+    expect(await holding.value == "false")
+    connections.closeConnections()
     await running.stop()
 }

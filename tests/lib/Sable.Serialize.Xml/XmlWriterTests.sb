@@ -176,3 +176,140 @@ fn aValueThatNamesAnAttributeIsNotIt(_ value: String) throws {
     let read = try Xml.parse(try writer.finish()).root
     assertEqual(read.attributes.map({ $0.name + "=" + $0.value }), ["t=" + value, "bb=" + value, "b=1"])
 }
+
+/// What a writer must not write, and why.
+struct Refused {
+    let why: String
+    let write: (XmlWriter) throws(XmlError) -> Void
+}
+
+fn refused() -> Refused[] => [
+    Refused(why: "a second DOCTYPE") { w in
+        try w.documentType("a")
+        try w.documentType("a")
+    },
+    Refused(why: "no root element") { _ in },
+    Refused(why: "no root element") { w in
+        try w.declaration()
+        try w.comment("c")
+    },
+    Refused(why: "a noncharacter") { w in
+        try w.startElement("a")
+        try w.text("x\u{FFFF}y")
+    },
+    Refused(why: "a noncharacter") { w in
+        try w.startElement("a")
+        try w.cdata("\u{FFFE}")
+    },
+    Refused(why: "a noncharacter") { w in try w.comment("\u{FFFF}") },
+    Refused(why: "a noncharacter") { w in try w.processingInstruction("p", "\u{FFFF}") },
+    Refused(why: "a noncharacter") { w in
+        try w.startElement("a")
+        try w.attribute("b", "é\u{FFFE}")
+    },
+    Refused(why: "the prefix 'xml' cannot be bound") { w in
+        try w.startElement("a")
+        try w.declareNamespace("xml", "urn:x")
+    },
+    Refused(why: "the prefix 'p' cannot be bound") { w in
+        try w.startElement("a")
+        try w.declareNamespace("p", "http://www.w3.org/XML/1998/namespace")
+    },
+    Refused(why: "the prefix '' cannot be bound") { w in
+        try w.startElement("a")
+        try w.declareNamespace("", "http://www.w3.org/2000/xmlns/")
+    },
+    Refused(why: "the attribute {urn:x}x twice") { w in
+        try w.startElement("a")
+        try w.attribute("p:x", "1", namespace: "urn:x")
+        try w.attribute("q:x", "2", namespace: "urn:x")
+        try w.endElement()
+    },
+    Refused(why: "the attribute b twice") { w in
+        try w.startElement("a")
+        try w.attribute("b", "1")
+        try w.attribute("b", "2")
+    },
+    Refused(why: "the prefix p of <p:a>, which is not bound") { w in
+        try w.startElement("p:a")
+        try w.endElement()
+    },
+    Refused(why: "the prefix p of <p:a>, which is not bound") { w in
+        try w.startElement("p:a")
+        try w.text("x")
+    },
+    Refused(why: "the prefix q of the attribute q:b, which is not bound") { w in
+        try w.startElement("p:a", namespace: "urn:p")
+        try w.attribute("q:b", "")
+        try w.startElement("c")
+    },
+    Refused(why: "'a:b:c' is not a name with at most one colon") { w in try w.startElement("a:b:c") },
+    Refused(why: "'a:' is not a name") { w in
+        try w.startElement("b")
+        try w.attribute("a:", "")
+    },
+    Refused(why: "a colon in the target 'a:b'") { w in try w.processingInstruction("a:b") },
+    Refused(why: "'a:b' is not an entity's name") { w in
+        try w.startElement("a")
+        try w.entityReference("a:b")
+    },
+    Refused(why: "a DOCTYPE that cannot be written") { w in try w.documentType("a", publicId: "é", systemId: "s") },
+    Refused(why: "a noncharacter") { w in try w.documentType("a", systemId: "a\u{FFFF}") },
+    Refused(why: "a DOCTYPE that cannot be written") { w in try w.documentType("a", internalSubset: "]><b/><!--") },
+    Refused(why: "a DOCTYPE that cannot be written") { w in try w.documentType("a", internalSubset: "<!ENTITY e>") },
+    Refused(why: "in the namespace 'urn:x'") { w in
+        try w.startElement("a")
+        try w.attribute("xmlns:p", "urn:p", namespace: "urn:x")
+    },
+]
+
+@test
+fn whatNoReaderTakesIsNotWritten() {
+    for each in refused() {
+        let text = written(each.write)
+        expect(text.hasPrefix("error ") && text.contains(each.why), "\(each.why): \(text)")
+    }
+}
+
+@test
+fn aDeclarationMayComeAfterTheNameAndAnErrorBeMendedByOne() throws {
+    let writer = XmlWriter()
+    try writer.startElement("p:a")
+    try writer.attribute("q:b", "1")
+    expectThrows(XmlError.self) { try writer.text("x") }
+    try writer.declareNamespace("p", "urn:p")
+    try writer.attribute("xmlns:q", "urn:q")
+    try writer.text("x")
+    try writer.startElement("q:c")
+    try writer.attribute("xml:lang", "en")
+    try writer.endElement()
+    try writer.endElement()
+    let text = try writer.finish()
+    expect(text == "<p:a q:b=\"1\" xmlns:p=\"urn:p\" xmlns:q=\"urn:q\">x<q:c xml:lang=\"en\"/></p:a>", text)
+    expect(try Xml.parse(text).root.elements[0].namespace == "urn:q")
+}
+
+@test
+fn namesNeedNoNamespacesWhereTheOptionsSaySo() throws {
+    let write = { (w: XmlWriter) throws(XmlError) in
+        try w.startElement("a:b:c")
+        try w.attribute("p:x", "1")
+        try w.attribute("xmlns:p", "")
+        try w.endElement()
+    }
+
+    let text = written(write, XmlPrintOptions(namespaces: false))
+    expect(text == "<a:b:c p:x=\"1\" xmlns:p=\"\"/>", text)
+    expect(try Xml.parse(text, XmlOptions(namespaces: false)).root.name == "a:b:c")
+}
+
+@test
+fn aDoctypeIsWrittenAsItIsRead() throws {
+    let text = written({ w in
+        try w.documentType("a", publicId: "-//X//Y EN", systemId: "a'b", internalSubset: "<!ENTITY e ']>'><!-- > -->")
+        try w.startElement("a")
+        try w.endElement()
+    })
+
+    expect(try Xml.print(Xml.parse(text)) == text, text)
+}

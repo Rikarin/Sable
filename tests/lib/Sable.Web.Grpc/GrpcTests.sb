@@ -1215,3 +1215,53 @@ fn aCallOfOneRequestTakesNoSecond() async throws {
     let response = await app.handle(request)
     expect(response.headers["grpc-status"] == "13")
 }
+
+// ---- The health service's watchers ----------------------------------------------
+
+/// Two tasks set a service's status at once, over and over: each watcher is
+/// told last what it was set to last.
+@test(timeout: .seconds(60))
+fn everyWatcherEndsWithTheStatusThereIs() async throws {
+    let health = GrpcHealthService()
+    let gone = CancellationTokenSource()
+    let app = WebApplication()
+    app.use { context, next in
+        context.cancellation = gone.token
+        return try await next.run(context)
+    }
+
+    app.mapGrpcService(health)
+    var watchers: GrpcFrameReader[] = []
+    for _ in 0..<8 {
+        let body = HttpBody(bytes: GrpcFrame.encode(message: GrpcHealthCheckRequest(service: "x")), contentType: "application/grpc")
+        let response = await app.handle(HttpServerRequest(.post, "/grpc.health.v1.Health/Watch", headers: HttpHeaders([HttpField("content-type", "application/grpc")]), body: body))
+        watchers.append(GrpcFrameReader(response.body))
+    }
+
+    for round in 0..<100 {
+        let tasks = [GrpcServingStatus.Serving, .NotServing].map { status in
+            Task.detached { health.setStatus("x", status) }
+        }
+
+        for task in tasks {
+            await task.value
+        }
+
+        let now = health.status("x")!
+        for i in 0..<watchers.count {
+            var seen = GrpcServingStatus.Unknown
+            while seen != now {
+                seen = try GrpcHealthCheckResponse.parse(try await watchers[i].next()!).status
+            }
+        }
+
+        // One still to be told what was set first is told so before this.
+        health.setStatus("x", .ServiceUnknown)
+        for i in 0..<watchers.count {
+            let next = try GrpcHealthCheckResponse.parse(try await watchers[i].next()!).status
+            expect(next == .ServiceUnknown, "round \(round): \(next) after \(now)")
+        }
+    }
+
+    gone.cancel()
+}

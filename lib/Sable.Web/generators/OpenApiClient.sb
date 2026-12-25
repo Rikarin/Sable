@@ -18,16 +18,21 @@ import Sable.Text
 // their `operationId` (else their method and path): the path's parameters
 // first, then the query's, the headers' and the cookies' (those not required
 // optional), then the body; each returns the value of its success's JSON,
-// its text, or the `HttpBody` of any other type to read, and throws `HttpError.Status` for a status that is none. Its success is
-// the response of the lowest code of 200 to 299 that has one of its own,
-// else that of '2XX', else 'default': where no success is said, 'default'
-// is what answers one too, as it is of every code not said. The document
+// its text, or the `HttpBody` of any other type to read, and throws
+// `HttpError.Status` for a status that is none. Its success is the response
+// of the lowest code of 200 to 299 that has one of its own, else that of
+// '2XX', else 'default': where no success is said, 'default' is what
+// answers one too, as it is of every code not said. The document
 // is `openApiDocument`, as it was given. The package lists its file for
 // its generators ('[generators] inputs = ["openapi.json"]').
 //
 // A list among the parameters is sent as its 'style' and 'explode' say, and
 // an object of the query is a dictionary of its members' texts, sent each as
 // an item, of its own name or as 'deepObject' names it.
+//
+// A schema that holds itself, or others that hold it, is a struct as any:
+// the property it does so through is kept in an `OpenApiBox`. A type that is
+// nothing but lists or maps of itself is a `JsonValue`.
 //
 // The body is one argument, `body`, of what JSON it is of, where it may be
 // JSON; an argument for each property of a form, a file of
@@ -533,7 +538,7 @@ fn appendUtf8(_ code: Int, _ built: inout U8[]) {
 
 // ---- Names -----------------------------------------------------------------------
 
-let apiKeywords: String[] = [
+let apiKeywords: Set<String> = Set([
     "abstract", "actor", "alias", "any", "as", "async", "await", "borrowing", "break", "case", "catch", "class", "const", "consuming",
     "continue", "default", "defer", "deinit", "do", "else", "enum", "extension", "fallthrough", "false", "final", "fn", "for", "guard",
     "if", "import", "in", "init", "inout", "internal", "is", "lazy", "let", "match", "module", "move", "mutating", "none", "nonisolated",
@@ -541,7 +546,7 @@ let apiKeywords: String[] = [
     "repeat", "required", "rethrows", "return", "sealed", "self", "Self", "some", "static", "struct", "subscript", "super", "switch",
     "throw", "throws", "true", "try", "typealias", "union", "unowned", "unsafe", "using", "var", "weak", "where", "while", "yield",
     "associatedtype", "comptime", "convenience", "didSet", "get", "set", "unchecked", "willSet", "handler",
-]
+])
 
 fn isLetter(_ b: U8) -> Bool {
     return (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || b == 0x5F
@@ -678,7 +683,7 @@ fn memberName(_ key: String) -> String {
 // there would hide.
 let apiTypes: String[] = [
     "Any", "Bool", "Client", "Debug", "Equatable", "F64", "HttpBody", "HttpClient", "HttpError", "HttpMethod", "Int", "JsonValue", "MultipartBody",
-    "OpenApiRequest", "QueryItem", "Self", "Serializable", "String", "Type", "Void",
+    "OpenApiBox", "OpenApiRequest", "QueryItem", "Self", "Serializable", "String", "Type", "Void",
 ]
 
 // The members `@derive` makes, and one that cannot be reached by its name.
@@ -708,6 +713,69 @@ fn apiLiteral(_ text: String) -> String {
 // Text for a doc comment: one line.
 fn oneLine(_ text: String) -> String {
     return text.replacing("\r", with: " ").replacing("\n", with: " ")
+}
+
+// ---- References in a ring --------------------------------------------------------
+
+// Which nodes lead back to themselves, each with the number of its ring: two
+// of one number lead to each other. (Kosaraju's, with a stack of its own.)
+fn apiRings(_ nodes: String[], _ edges: Dictionary<String, String[]>) -> Dictionary<String, Int> {
+    // Most lead nowhere, and are in no ring.
+    var back: Dictionary<String, String[]> = Dictionary()
+    var starts: String[] = []
+    for node in nodes {
+        if let next = edges[node] {
+            starts.append(node)
+            for each in next {
+                back[each, default: []].append(node)
+            }
+        }
+    }
+
+    var order: String[] = []
+    var seen: Set<String> = Set()
+    for start in starts {
+        order.append(contentsOf: apiReached(start, edges, &seen))
+    }
+
+    var rings: Dictionary<String, Int> = Dictionary()
+    var done: Set<String> = Set()
+    for (number, start) in order.reversed().enumerated() {
+        let ring = apiReached(start, back, &done)
+        if ring.count > 1 || ring.count == 1 && edges[start]?.contains(start) == true {
+            for node in ring {
+                rings[node] = number
+            }
+        }
+    }
+
+    return rings
+}
+
+// What is reached from the start and not seen before, each after all that is
+// reached from it.
+fn apiReached(_ start: String, _ edges: Dictionary<String, String[]>, _ seen: inout Set<String>) -> String[] {
+    if !seen.insert(start) {
+        return []
+    }
+
+    var finished: String[] = []
+    var path = [(start, 0)]
+    while let (node, at) = path.last {
+        let next = edges[node] ?? []
+        if at == next.count {
+            finished.append(node)
+            path.removeLast()
+            continue
+        }
+
+        path[path.count - 1] = (node, at + 1)
+        if seen.insert(next[at]) {
+            path.append((next[at], 0))
+        }
+    }
+
+    return finished
 }
 
 // ---- Writing ---------------------------------------------------------------------
@@ -776,6 +844,12 @@ struct ApiWriter {
     // The components' schemas, by their names in the document.
     var schemas: Dictionary<String, ApiJson> = Dictionary()
 
+    // Those that are an alias of a type made of itself, which is none.
+    var endless: Dictionary<String, Int> = Dictionary()
+
+    // Those that hold themselves by value, by their rings.
+    var rings: Dictionary<String, Int> = Dictionary()
+
     // The name of each one's type, as it is written.
     var typeNames: Dictionary<String, String> = Dictionary()
 
@@ -809,6 +883,8 @@ struct ApiWriter {
             schemas[m.key] = m.value
             typeNames[m.key] = given[i]
         }
+
+        findRings(components)
 
         for m in components {
             writeSchema(m.key, m.value)
@@ -874,6 +950,77 @@ struct ApiWriter {
         return made != "JsonValue" && !made.hasSuffix("?") && isNullable(given) ? made + "?" : made
     }
 
+    // The component whose values are the schema's, or in them by value.
+    fn held(by schema: ApiJson) -> String? {
+        if apiField(schema, "$ref") != none {
+            return component(schema)
+        }
+
+        return besideNull(schema).flatMap({ held(by: $0) })
+    }
+
+    // The other of a schema of two of which one is null.
+    fn besideNull(_ schema: ApiJson) -> ApiJson? {
+        for key in ["anyOf", "oneOf"] {
+            let options = apiItems(apiField(schema, key))
+            if options.count == 2 {
+                for i in 0..<2 {
+                    if apiString(apiField(options[i], "type")) == "null" {
+                        return options[1 - i]
+                    }
+                }
+            }
+        }
+
+        return none
+    }
+
+    // The component an alias of the schema names, an array's items and a
+    // map's values too.
+    fn named(by schema: ApiJson) -> String? {
+        if let name = held(by: schema) {
+            return name
+        }
+
+        let inner = apiField(schema, kind(schema) == "array" ? "items" : "additionalProperties")
+        return inner.flatMap({ named(by: $0) })
+    }
+
+    mutating fn findRings(_ components: ApiMember[]) {
+        let names = components.map((m) => m.key)
+        var aliases: Dictionary<String, String[]> = Dictionary()
+        var holds: Dictionary<String, String[]> = Dictionary()
+        for m in components {
+            var inside: String[] = []
+            if isStruct(m.value) {
+                for property in apiMembers(apiField(m.value, "properties")) {
+                    if let name = held(by: property.value) {
+                        inside.append(name)
+                    }
+                }
+            } else {
+                if let name = named(by: m.value) {
+                    aliases[m.key] = [name]
+                }
+
+                if let name = held(by: m.value) {
+                    inside.append(name)
+                }
+            }
+
+            if !inside.isEmpty {
+                holds[m.key] = inside
+            }
+        }
+
+        endless = apiRings(names, aliases)
+        for (name, _) in endless {
+            holds[name] = none
+        }
+
+        rings = apiRings(names, holds)
+    }
+
     // Whether a schema is written as a struct: an object of properties, or
     // one that has none and allows no other either.
     fn isStruct(_ schema: ApiJson) -> Bool {
@@ -906,15 +1053,8 @@ struct ApiWriter {
         }
 
         // One schema or null: an optional.
-        for key in ["anyOf", "oneOf"] {
-            let options = apiItems(apiField(given, key))
-            if options.count == 2 {
-                for i in 0..<2 {
-                    if apiString(apiField(options[i], "type")) == "null" {
-                        return valueType(of: options[1 - i])
-                    }
-                }
-            }
+        if let other = besideNull(given) {
+            return valueType(of: other)
         }
 
         let kind = self.kind(given)
@@ -957,6 +1097,9 @@ struct ApiWriter {
             var fields: String[] = []
             var given = ApiNames(apiMembersMade)
             var names = given.give(properties.map((p) => p.key), (key) => memberName(key))
+            // What the struct holds itself through, out of line.
+            var boxes: Dictionary<String, (name: String, value: String)> = Dictionary()
+            let ring = rings[name]
             for (i, property) in properties.enumerated() {
                 let field = names[i]
                 var type = self.type(of: property.value)
@@ -966,12 +1109,23 @@ struct ApiWriter {
                     initial = " = none"
                 }
 
-                writeDescription(property.value, "        ")
-                if field != apiEscaped(property.key) {
+                let isBoxed = ring != none && held(by: property.value).flatMap({ rings[$0] }) == ring
+                if !isBoxed {
+                    writeDescription(property.value, "        ")
+                }
+
+                if isBoxed || field.trimmingPrefix("`").trimmingSuffix("`") != property.key {
                     text.appendLine("        @serialize(rename: \(apiLiteral(property.key)))")
                 }
 
-                text.appendLine("        \(access)var \(field): \(type)\(initial)")
+                if isBoxed {
+                    let box = given.give("\(names[i].replacing("`", with: ""))Box")
+                    boxes[field] = (name: box, value: type.hasSuffix("?") ? "\(field).map((value) => OpenApiBox(value))" : "OpenApiBox(\(field))")
+                    writeBoxed(field, box, type, initial, property.value)
+                } else {
+                    text.appendLine("        \(access)var \(field): \(type)\(initial)")
+                }
+
                 fields.append("\(field): \(type)\(initial)")
             }
 
@@ -984,12 +1138,14 @@ struct ApiWriter {
                 names.append(field)
             }
 
-            if !access.isEmpty {
-                // A public struct's memberwise initialiser is not public.
+            if !access.isEmpty || !boxes.isEmpty {
+                // A public struct's memberwise initialiser is not public, and
+                // that of one with a box takes the box.
                 text.appendLine()
                 text.appendLine("        \(access)init(\(fields.joined(separator: ", "))) {")
                 for field in names {
-                    text.appendLine("            self.\(field) = \(field)")
+                    let kept = boxes[field] ?? (name: field, value: field)
+                    text.appendLine("            self.\(kept.name) = \(kept.value)")
                 }
 
                 text.appendLine("        }")
@@ -1027,7 +1183,21 @@ struct ApiWriter {
         }
 
         writeDescription(schema, "    ")
-        text.appendLine("    \(access)alias \(typeName) = \(valueType(of: schema))")
+        text.appendLine("    \(access)alias \(typeName) = \(endless[name] == none ? valueType(of: schema) : "JsonValue")")
+    }
+
+    // A property kept in a box, and what it is seen as.
+    mutating fn writeBoxed(_ field: String, _ box: String, _ type: String, _ initial: String, _ schema: ApiJson) {
+        let isOptional = type.hasSuffix("?")
+        let boxed = "OpenApiBox<\(isOptional ? type.trimmingSuffix("?") : type)>"
+        text.appendLine("        var \(box): \(boxed)\(isOptional ? "?" : "")\(initial)")
+        text.appendLine()
+        writeDescription(schema, "        ")
+        text.appendLine("        \(access)var \(field): \(type) {")
+        text.appendLine("            get => \(box)\(isOptional ? "?" : "").value")
+        text.appendLine("            set { \(box) = \(isOptional ? "newValue.map((value) => OpenApiBox(value))" : "OpenApiBox(newValue)") }")
+        text.appendLine("        }")
+        text.appendLine()
     }
 
     mutating fn writeDescription(_ schema: ApiJson?, _ indent: String) {

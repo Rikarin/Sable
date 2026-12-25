@@ -399,6 +399,7 @@ fn aFormOfPartsIsReadByAServer() async throws {
         let files = form.files.map((f) => "\(f.name) \(f.fileName) \(f.contentType) \(f.bytes)")
         return form.fields.map((f) => "\(f.name)=\(f.value)").joined(separator: " ") + " | " + files.joined(separator: ", ")
     }
+
     let (fake, http) = answered("")
     let photo = HttpBody(bytes: [1, 2], contentType: "image/png")
     let sent = FormsApi.Client(http)
@@ -502,4 +503,76 @@ fn namesThatMeetAreNumberedAndTheirKeysKept() async throws {
     expect(try await sentBody(fake) == text)
     try await api.form(form: "f", request: "r")
     expect(try await sentBody(fake, 1) == "form=f&request=r")
+}
+
+// ---- Schemas that hold themselves -------------------------------------------------
+
+@openApiClient(source: """
+    {
+      "openapi": "3.1.0",
+      "paths": {
+        "/node": {
+          "put": {
+            "operationId": "node",
+            "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Node" } } } },
+            "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Node" } } } } }
+          }
+        },
+        "/order": { "get": { "operationId": "order", "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Order" } } } } } } },
+        "/tree": { "get": { "operationId": "tree", "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Tree" } } } } } } }
+      },
+      "components": {
+        "schemas": {
+          "Node": {
+            "type": "object",
+            "required": ["name", "parent"],
+            "properties": {
+              "name": { "type": "string" },
+              "next": { "$ref": "#/components/schemas/Node" },
+              "parent": { "anyOf": [{ "$ref": "#/components/schemas/Up" }, { "type": "null" }] },
+              "children": { "$ref": "#/components/schemas/Nodes" }
+            }
+          },
+          "Up": { "$ref": "#/components/schemas/Node" },
+          "Nodes": { "type": "array", "items": { "$ref": "#/components/schemas/Node" } },
+          "Order": { "type": "object", "required": ["id"], "properties": { "id": { "type": "integer" }, "customer": { "$ref": "#/components/schemas/Customer" } } },
+          "Customer": { "type": "object", "required": ["name"], "properties": { "name": { "type": "string" }, "last": { "$ref": "#/components/schemas/Order" }, "first": { "$ref": "#/components/schemas/Node" } } },
+          "Tree": { "type": "object", "additionalProperties": { "$ref": "#/components/schemas/Tree" } }
+        }
+      }
+    }
+    """)
+enum RingsApi { }
+
+@test
+fn aSchemaThatHoldsItselfIsAStruct() async throws {
+    let text = #"{"name":"a","next":{"name":"b","next":null,"parent":null,"children":null},"parent":{"name":"c","next":null,"parent":null,"children":null},"children":[]}"#
+    let (fake, http) = answered(text)
+    let api = RingsApi.Client(http)
+    var node = RingsApi.Node(name: "a", next: RingsApi.Node(name: "b", parent: none), parent: RingsApi.Node(name: "c", parent: none), children: [])
+    let read = try await api.node(body: node)
+    expect(read.next?.name == "b" && read.next?.next?.name == none && read.parent?.name == "c" && read.children?.count == 0)
+    expect(try await sentBody(fake) == text)
+    let copy = node
+    node.next?.name = "d"
+    node.parent = none
+    expect(node.next?.name == "d" && node.parent?.name == none)
+    expect(copy.next?.name == "b" && copy.parent?.name == "c")
+}
+
+@test
+fn twoSchemasThatHoldEachOtherAreStructs() async throws {
+    let (_, http) = answered(#"{"id":1,"customer":{"name":"Ann","last":{"id":2}}}"#)
+    let order = try await RingsApi.Client(http).order()
+    expect(order.customer?.name == "Ann" && order.customer?.last?.id == 2 && order.customer?.last?.customer?.name == none)
+}
+
+@test
+fn aMapOfItselfIsAnyValue() async throws {
+    let (_, http) = answered(#"{"a":{"b":{}}}"#)
+    if case .Object(let members) = try await RingsApi.Client(http).tree() {
+        expect(members.count == 1)
+    } else {
+        expect(false, "a map of itself is no object")
+    }
 }

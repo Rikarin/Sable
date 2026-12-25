@@ -41,6 +41,7 @@
 #include <linux/membarrier.h>
 #include <linux/perf_event.h>
 #include <netpacket/packet.h>
+#include <sys/auxv.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/prctl.h>
@@ -845,8 +846,20 @@ static char *thread_stack_low(void) {
 #endif
 }
 
+// What was there for SIGSEGV and SIGBUS before the runtime. A library is
+// loaded into a program that may use them itself: .NET and Java make an
+// exception of a null access by them, Go a panic, a crash reporter its report.
+static struct sigaction fault_before[2];
+
+static inline struct sigaction *before_for(int signal_number) {
+    return &fault_before[signal_number == SIGBUS];
+}
+
+static inline bool is_handler(const struct sigaction *action) {
+    return (action->sa_flags & SA_SIGINFO) != 0 || (action->sa_handler != SIG_DFL && action->sa_handler != SIG_IGN);
+}
+
 static void on_fault(int signal_number, siginfo_t *info, void *context) {
-    (void)context;
     char *address = info->si_addr;
     // Sent, by kill or raise, and no fault of an instruction's.
 #if defined(__linux__)
@@ -872,8 +885,25 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
         stop_trapped();
     }
 
-    // Not an overflow: what the signal does without a handler, as the
-    // faulting instruction runs again.
+    // Not an overflow: the handler from before the runtime has it, which may
+    // change the context and go on, or not come back at all.
+    struct sigaction before = *before_for(signal_number);
+    if (is_handler(&before)) {
+        if (before.sa_flags & SA_RESETHAND) {
+            memset(before_for(signal_number), 0, sizeof before);
+        }
+
+        if (before.sa_flags & SA_SIGINFO) {
+            before.sa_sigaction(signal_number, info, context);
+        } else {
+            before.sa_handler(signal_number);
+        }
+
+        return;
+    }
+
+    // None: what the signal does without a handler, as the faulting
+    // instruction runs again.
     terminal_restore();
     signal(signal_number, SIG_DFL);
     // One that was sent comes again as this returns, by itself. So does a
@@ -891,27 +921,63 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
 static _Alignas(16) char main_signal_stack[SIGNAL_STACK];
 
 // Gives the calling thread — the main one, or a worker of the pool as it
-// starts — a stack for the handler, and notes where its own stack ends.
-static void *watch_stack_on(char *memory) {
-    stack_low = thread_stack_low();
+// starts — a stack for the handler, unless it has one already, whose owner
+// counts on it. False if it was not given this one.
+static bool give_signal_stack(char *memory) {
     stack_t alternate = { 0 };
-    alternate.ss_sp = memory;
-    alternate.ss_size = SIGNAL_STACK;
-    if (alternate.ss_sp != NULL) {
-        sigaltstack(&alternate, NULL);
+    if (memory == NULL || (sigaltstack(NULL, &alternate) == 0 && (alternate.ss_flags & SS_DISABLE) == 0)) {
+        return false;
     }
 
-    return alternate.ss_sp;
+    memset(&alternate, 0, sizeof alternate);
+    alternate.ss_sp = memory;
+    alternate.ss_size = SIGNAL_STACK;
+    return sigaltstack(&alternate, NULL) == 0;
+}
+
+static const void *image_of(const void *at) {
+    Dl_info info;
+    return dladdr(at, &info) != 0 ? info.dli_fbase : NULL;
+}
+
+// Whether the runtime is in a shared library, not in the program itself.
+static bool in_shared_library(void) {
+#if defined(__APPLE__)
+    const void *program = _dyld_get_image_header(0);
+#else
+    const void *program = (const void *)getauxval(AT_PHDR);
+#endif
+    const void *own = image_of((const void *)(uintptr_t)on_fault);
+    program = program == NULL ? NULL : image_of(program);
+    return own != NULL && program != NULL && own != program;
+}
+
+// The runtime's handler put before the one that is there, with what that one
+// asked of the system for itself.
+static void watch_fault(int signal_number) {
+    struct sigaction action = { 0 }, *before = before_for(signal_number);
+    sigemptyset(&action.sa_mask);
+    if (sigaction(signal_number, NULL, before) == 0 && is_handler(before)) {
+        action.sa_mask = before->sa_mask;
+        action.sa_flags = before->sa_flags & (SA_NODEFER | SA_RESTART);
+    }
+
+    action.sa_sigaction = on_fault;
+    action.sa_flags |= SA_SIGINFO | SA_ONSTACK;
+    sigaction(signal_number, &action, NULL);
 }
 
 static void platform_start(void) {
-    watch_stack_on(main_signal_stack);
-    struct sigaction action = { 0 };
-    action.sa_sigaction = on_fault;
-    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
-    sigemptyset(&action.sa_mask);
-    sigaction(SIGSEGV, &action, NULL);
-    sigaction(SIGBUS, &action, NULL);
+    watch_fault(SIGSEGV);
+    watch_fault(SIGBUS);
+    // A thread that loads a library is its program's: where that handles
+    // faults, an overflow of the thread's stack is one for it too (Java
+    // throws a StackOverflowError).
+    if (!is_handler(&fault_before[0]) || !in_shared_library()) {
+        stack_low = thread_stack_low();
+    }
+
+    give_signal_stack(main_signal_stack);
 }
 
 // ---- Memory ----------------------------------------------------------------
@@ -1200,10 +1266,14 @@ static void *thread_main(void *pointer) {
     free(pointer);
     // A stack for the overflow handler, for as long as the thread runs.
     char *memory = malloc(SIGNAL_STACK);
-    watch_stack_on(memory);
+    stack_low = thread_stack_low();
+    bool given = give_signal_stack(memory);
     start.run(start.argument);
-    stack_t none = { .ss_flags = SS_DISABLE, .ss_size = SIGNAL_STACK };
-    sigaltstack(&none, NULL);
+    if (given) {
+        stack_t none = { .ss_flags = SS_DISABLE, .ss_size = SIGNAL_STACK };
+        sigaltstack(&none, NULL);
+    }
+
     free(memory);
     return NULL;
 }
@@ -3651,11 +3721,6 @@ static int64_t session_read(int input, char *bytes, size_t size) {
     } while (got < 0 && errno == EINTR);
 
     return got < 0 ? 0 : (int64_t)got;
-}
-
-static const void *image_of(const void *at) {
-    Dl_info info;
-    return dladdr(at, &info) != 0 ? info.dli_fbase : NULL;
 }
 
 static uintptr_t stack_floor(void) {

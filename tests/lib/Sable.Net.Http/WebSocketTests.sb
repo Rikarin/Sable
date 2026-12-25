@@ -992,3 +992,63 @@ fn theKeepAlivesTimeoutRunsFromAPing(_ interval: Int, _ timeout: Int) async thro
     await piped.input.writer.complete()
     _ = await reading.value
 }
+
+// What a peer that takes nothing, or says nothing, leaves waiting ends with
+// the connection: by the keep-alive, or by the close's own timeout.
+@test(timeout: .seconds(60))
+fn aCloseReceivedByAWriterThatIsStuckEndsInTheKeepAlivesTimeout() async throws {
+    let clock = TestClock()
+    let input = Pipe()
+    // One that stays stuck whatever is done.
+    let socket = WebSocket.over(input.reader, writer: Stuck(), WebSocket.agree(HttpHeaders()), ending: { })
+    let keeping = Task.spawn { await socket.keepAlive(every: .seconds(100), timeout: .seconds(25), clock: clock) }
+    try await clock.waitForSleepers()
+    let reading = Task.spawn { try? await socket.receive() }
+    try await input.writer.write([0x88, 0x82, 0, 0, 0, 0, 0x03, 0xE8])
+    await Task.settle()
+    expect(socket.isClosed && !reading.isFinished)
+    await clock.advance(by: .seconds(24))
+    await Task.settle()
+    expect(!reading.isFinished && !keeping.isFinished)
+    await clock.advance(by: .seconds(1))
+    await keeping.value
+    _ = await reading.value
+    expect(socket.closeStatus == .normalClosure)
+}
+
+@test(arguments: [true, false], timeout: .seconds(60))
+fn aCloseThatIsNeverAnsweredEndsInItsTime(_ byKeepAlive: Bool) async throws {
+    let clock = TestClock()
+    let ended = Atomic(false)
+    let piped = Piped({ ended.store(true) })
+    let socket = piped.socket
+    var keeping: Task<()>? = none
+    if byKeepAlive {
+        keeping = Task.spawn { await socket.keepAlive(every: .seconds(100), timeout: .seconds(25), clock: clock) }
+        try await clock.waitForSleepers()
+    }
+
+    let limit = Duration.seconds(byKeepAlive ? 1000 : 25)
+    let closing = Task.spawn { (try? await socket.close(timeout: limit, clock: clock)) != none }
+    expect(await piped.written(4) == [0x88, 2, 0x03, 0xE8])
+    await Task.settle()
+    await clock.advance(by: .seconds(24))
+    await Task.settle()
+    expect(!closing.isFinished && !ended.load())
+    await clock.advance(by: .seconds(1))
+    expect(await closing.value)
+    await keeping?.value
+    expect(ended.load() && socket.closeStatus == .abnormalClosure)
+}
+
+@test(timeout: .seconds(60))
+fn aCloseThatIsNotTakenThrowsAtItsTimeout() async throws {
+    let clock = TestClock()
+    let input = Pipe()
+    let ended = Atomic(false)
+    let socket = WebSocket.over(input.reader, writer: Stuck(), WebSocket.agree(HttpHeaders()), ending: { ended.store(true) })
+    let closing = Task.spawn { (try? await socket.close(timeout: .seconds(5), clock: clock)) != none }
+    try await clock.waitForSleepers()
+    await clock.advance(by: .seconds(5))
+    expect(!(await closing.value) && ended.load())
+}

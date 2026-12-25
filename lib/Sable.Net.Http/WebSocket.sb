@@ -265,7 +265,79 @@ public final class WebSocket {
             all.closeReceived = true
             all.closeStatus = all.closeStatus ?? status
         }
+
+        tell()
     }
+
+    /// Whether this end's close is the caller's to send: the first time.
+    fn beginClose() -> Bool {
+        let first = state.withLock { all in
+            let first = !all.closeSent
+            all.closeSent = true
+            return first
+        }
+
+        if first {
+            tell()
+        }
+
+        return first
+    }
+
+    /// Those that watch told that a close is under way, or is over.
+    fn tell() {
+        for (_, watcher) in state.withLock({ $0.watchers }) {
+            watcher.trySend(.Changed)
+        }
+    }
+
+    /// The channel told of what changes, until `unwatch` of the number.
+    fn watch(_ channel: Channel<WebSocketEvent>) -> Int {
+        return state.withLock { all in
+            all.watched += 1
+            all.watchers[all.watched] = channel
+            return all.watched
+        }
+    }
+
+    fn unwatch(_ number: Int) {
+        state.withLock { $0.watchers[number] = none }
+    }
+
+    /// The work of a close done, or waited for no longer once the limit is
+    /// over, on the clock, or the connection has been ended: a peer that
+    /// takes nothing keeps no one.
+    fn within<C: Clock>(_ limit: Duration, _ clock: C, _ work: @escaping @Sendable async (WebSocket) -> ()) async {
+        let events = Channel<WebSocketEvent>()
+        let number = watch(events)
+        let socket = self
+        unsafe {
+            let working = Task.detached {
+                await work(socket)
+                events.trySend(.Done)
+            }
+
+            let timing = Task.detached {
+                if (try? await clock.sleep(for: limit)) != none {
+                    events.trySend(.Done)
+                }
+            }
+
+            while !isEnded, let event = await events.receive() {
+                if case .Done = event {
+                    break
+                }
+            }
+
+            working.cancel()
+            timing.cancel()
+        }
+
+        unwatch(number)
+    }
+
+    /// How long a close waits for the other end to take it, and to answer.
+    static var closeTimeout: Duration => .seconds(10)
 
     /// Whether the connection has been let go of.
     var isEnded: Bool => state.withLock { $0.ended }
@@ -280,6 +352,7 @@ public final class WebSocket {
 
         if first {
             ending()
+            tell()
         }
     }
 
@@ -290,6 +363,7 @@ public final class WebSocket {
             return .Cancelled
         }
 
+        state.withLock { $0.failure = .of(error) }
         closed(.abnormalClosure)
         end()
         return .of(error)
@@ -799,30 +873,51 @@ public final class WebSocket {
 
     /// The WebSocket closed: the close sent with the status and reason, the
     /// other end's waited for — messages that come meanwhile are dropped —
-    /// and the connection ended, whether or not the close could be sent. A
-    /// reason is sent up to 123 bytes of UTF-8,
-    /// which is what a close frame has room for: a longer one is cut after
-    /// the last character that fits.
-    public fn close(_ status: WebSocketCloseStatus = .normalClosure, reason: String = "") async throws(HttpError) {
-        defer {
-            end()
-        }
+    /// and the connection ended, whether or not the close could be sent. The
+    /// timeout, 10 seconds unless given, is for all of it: once it is over
+    /// the connection is ended without the other end's answer, or, with an
+    /// error, without the close where the other end did not take even that.
+    /// A reason is sent up to 123 bytes of UTF-8, which is what a close frame
+    /// has room for: a longer one is cut after the last character that fits.
+    public fn close(_ status: WebSocketCloseStatus = .normalClosure, reason: String = "", timeout: Duration = .seconds(10)) async throws(HttpError) {
+        try await close(status, reason: reason, timeout: timeout, clock: MonotonicClock())
+    }
 
-        if !closeSent {
-            try await sendClose(status, reason)
-        }
+    /// The WebSocket closed, its timeout measured on the clock.
+    public fn close<C: Clock>(_ status: WebSocketCloseStatus = .normalClosure, reason: String = "", timeout: Duration = .seconds(10), clock: C) async throws(HttpError) {
+        let isOwn = beginClose()
+        let isSent = Atomic(!isOwn)
+        await within(timeout, clock) { socket in
+            if isOwn {
+                do {
+                    try await socket.sendClose(status, reason)
+                } catch {
+                    return
+                }
 
-        while !closeReceived {
-            do {
-                if try await receive() == none {
+                isSent.store(true)
+            }
+
+            while !socket.closeReceived {
+                do {
+                    if try await socket.receive() == none {
+                        break
+                    }
+                } catch {
                     break
                 }
-            } catch {
-                break
             }
+        }
+
+        let failure = state.withLock { $0.failure }
+        closed(.abnormalClosure)
+        end()
+        if !isSent.load() {
+            throw failure ?? (Task.isCancelled ? .Cancelled : .Timeout(timeout))
         }
     }
 
+    /// The close frame written, by who `beginClose` said is to.
     fn sendClose(_ status: WebSocketCloseStatus, _ reason: String) async throws(HttpError) {
         var payload: U8[] = []
         if status != .noStatus && status != .abnormalClosure {
@@ -842,7 +937,6 @@ public final class WebSocket {
             payload.append(contentsOf: text[0..<count])
         }
 
-        closeSent = true
         try await writeFrame(8, payload, compressed: false)
     }
 
@@ -939,9 +1033,14 @@ public final class WebSocket {
     /// The connection failed by the other end's fault: the close of the
     /// status sent, and the error thrown.
     fn failing(_ status: WebSocketCloseStatus, _ why: String) async -> HttpError {
+        return await failing(status, why, within: WebSocket.closeTimeout, MonotonicClock())
+    }
+
+    /// As that, the close given so long to be taken, on the clock.
+    fn failing<C: Clock>(_ status: WebSocketCloseStatus, _ why: String, within limit: Duration, _ clock: C) async -> HttpError {
         closed(status)
-        if !closeSent {
-            try? await sendClose(status, why)
+        if beginClose() {
+            await within(limit, clock) { socket in try? await socket.sendClose(status, why) }
         }
 
         end()
@@ -1190,8 +1289,10 @@ public final class WebSocket {
     /// A ping that waits, behind a message the other end does not take,
     /// holds none of this up: no other is sent meanwhile, and the
     /// connection is ended without the close, which would wait as well.
-    /// Returns once it is closed; run it beside what reads, without which no
-    /// pong is seen.
+    /// A close under way, this end's or the other's, has the timeout too:
+    /// one not taken or not answered in it ends the connection.
+    /// Returns once the connection is ended; run it beside what reads,
+    /// without which no pong is seen.
     ///
     /// ```sable ignore
     /// let keeping = Task.spawn { await socket.keepAlive(every: Duration.seconds(30), timeout: Duration.seconds(10), clock: MonotonicClock()) }
@@ -1204,24 +1305,57 @@ public final class WebSocket {
         var askedAt: C.Instant? = none
         // Whether a ping is being written.
         let pinging = Atomic(false)
-        while !isClosed {
-            var next = pingAt
-            if let asked = askedAt, let most = timeout {
-                let last = asked.saturatingAdding(most)
-                next = last < next ? last : next
-            }
+        // When a close was seen to be under way.
+        var closingAt: C.Instant? = none
+        let events = Channel<WebSocketEvent>()
+        let number = watch(events)
+        defer {
+            unwatch(number)
+        }
 
-            do {
-                try await clock.sleep(until: next)
-            } catch {
-                return
-            }
-
+        while !isEnded {
+            var next: C.Instant? = pingAt
             if isClosed {
+                let since = closingAt ?? clock.now()
+                closingAt = since
+                next = none
+                if let most = timeout {
+                    next = since.saturatingAdding(most)
+                }
+            } else if let asked = askedAt, let most = timeout {
+                let last = asked.saturatingAdding(most)
+                next = last < pingAt ? last : pingAt
+            }
+
+            // Until then, or until a close begins or is over.
+            var timing: Task<()>? = none
+            if let until = next {
+                unsafe {
+                    timing = Task.detached {
+                        if (try? await clock.sleep(until: until)) != none {
+                            events.trySend(.Done)
+                        }
+                    }
+                }
+            }
+
+            let event = await events.receive()
+            timing?.cancel()
+            if event == none || isEnded {
                 return
             }
 
             let now = clock.now()
+            if isClosed {
+                if let since = closingAt, let most = timeout, now.durationSince(since) >= most {
+                    closed(.abnormalClosure)
+                    end()
+                    return
+                }
+
+                continue
+            }
+
             let count = framesReceived.load()
             if count != seen {
                 seen = count
@@ -1235,7 +1369,7 @@ public final class WebSocket {
                         return
                     }
 
-                    _ = await failing(.goingAway, "nothing came within the keep-alive's timeout")
+                    _ = await failing(.goingAway, "nothing came within the keep-alive's timeout", within: most, clock)
                     return
                 }
             }
@@ -1276,13 +1410,7 @@ public final class WebSocket {
     fn receivedClose(_ payload: U8[:]) async throws(HttpError) {
         var status = WebSocketCloseStatus.noStatus
         if payload.count == 1 {
-            closed(.protocolError)
-            if !closeSent {
-                try? await sendClose(.protocolError, "a close frame of one byte")
-            }
-
-            end()
-            throw .WebSocket(.protocolError, "a close frame of one byte")
+            throw await failing(.protocolError, "a close frame of one byte")
         }
 
         if payload.count >= 2 {
@@ -1301,13 +1429,22 @@ public final class WebSocket {
         }
 
         closed(status)
-        if !closeSent {
+        if beginClose() {
             let echoed = status == .noStatus ? .normalClosure : status
-            try? await sendClose(echoed, "")
+            await within(WebSocket.closeTimeout, MonotonicClock()) { socket in try? await socket.sendClose(echoed, "") }
         }
 
         end()
     }
+}
+
+/// What one that waits for a WebSocket to close is told.
+enum WebSocketEvent: Sendable {
+    /// A close is under way, or the connection was ended.
+    Changed
+
+    /// What was waited for is done, or its time over.
+    Done
 }
 
 /// What changes of a WebSocket as it is read and written.
@@ -1315,6 +1452,13 @@ struct WebSocketState {
     var closeSent: Bool = false
     var closeReceived: Bool = false
     var ended: Bool = false
+
+    /// Why the connection failed, if it did.
+    var failure: HttpError? = none
+
+    /// Who is told of what changes, by a number of each.
+    var watchers: Dictionary<Int, Channel<WebSocketEvent>> = Dictionary()
+    var watched: Int = 0
     var closeStatus: WebSocketCloseStatus? = none
     var closeReason: String = ""
     var fragmentSize: Int? = none

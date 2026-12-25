@@ -317,3 +317,29 @@ fn longStreamsInPiecesRoundTrip(_ format: LzmaFormat) throws {
     var encoder = LzmaEncoder(format: format, level: 6)
     assert((try Lzma.decompress(compressEvery(65_536, &encoder, bytes, flushing: false), format: format)) == bytes)
 }
+
+// The end of a stream of a known length was looked for before its last bytes
+// were drained, in room made over them (#2973).
+@test(arguments: [5000, 65536, 131072])
+fn whatFollowsAKnownLengthLosesNoBytes(_ count: Int) throws {
+    let bytes = count == 65536 ? U8[](repeating: 65, count: count) : sample(9, count)
+    let packed = Lzma.compress(bytes)
+    let stream = packed[13...].toArray()
+    for trailing in [0, 8, 16, 32] {
+        var all = stream
+        all.append(repeating: 0, count: trailing)
+        let decoder = LzmaDecoder(properties: packed[..<5], length: count)
+        var output = ByteBuffer()
+        let step = try decoder.decompress(all, into: &output)
+        expect(step.status == .Finished && step.consumed == stream.count && step.produced == count, "\(trailing) bytes after")
+        expect(output.bytes == bytes)
+    }
+
+    // Its end marker cut, every byte comes from the first call.
+    let decoder = LzmaDecoder(properties: packed[..<5], length: count)
+    var output = ByteBuffer()
+    let cut = try decoder.decompress(stream[..<stream.count - 4], into: &output)
+    expect(cut.status == .NeedsInput && cut.produced == count && output.bytes == bytes)
+    let rest = try decoder.decompress(stream[cut.consumed...], into: &output)
+    expect(rest.status == .Finished && rest.produced == 0)
+}

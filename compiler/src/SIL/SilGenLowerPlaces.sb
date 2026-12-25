@@ -779,7 +779,9 @@ extension FunctionLowering {
     /// True for a TextWriter's 'write(_:)' given an interpolation, on a
     /// writer named by a variable, a parameter or self — read again for each
     /// piece with nothing else done on the way. A TextWriter's contract is
-    /// that writing text in pieces writes it as writing it whole would.
+    /// that writing text in pieces writes it as writing it whole would. Its
+    /// holes are evaluated before the first piece is written (writeInPieces),
+    /// so each has to be a value that can be held till then.
     fn writesInPieces(_ call: BoundCall, _ interpolated: BoundInterpolatedString) -> Bool {
         guard InterpolatedStringExpressionSyntax.cast(interpolated.syntax) != none, call.function.name == "write", call.function.parameters.count == 1 else {
             return false
@@ -798,10 +800,54 @@ extension FunctionLowering {
             return false
         }
 
-        return Conversions.satisfies(sub(receiver.type), writer)
+        return Conversions.satisfies(sub(receiver.type), writer) && interpolated.parts.allSatisfy({ part in
+            guard let type = lowerType(sub(part.type)) else {
+                return false
+            }
+
+            return !SilType.isIndirect(type) && !(type is AddressType) && !SilGen.isMoveOnly(type) || self.staysAsWritten(part, call)
+        })
     }
 
+    /// Whether a hole gives the same evaluated after a piece is written by
+    /// 'call' as before it, and can neither fail nor do anything: a literal,
+    /// or a stored value the writer has no way to change.
+    fn staysAsWritten(_ part: BoundExpression, _ call: BoundCall) -> Bool {
+        if FunctionLowering.isConstant(part) {
+            return true
+        }
+
+        let written = BoundCall(call.syntax, call.receiver, call.function, [], type: call.type)
+        return FunctionLowering.cannotTell(part) && readsWhatStays(part, written)
+    }
+
+    ///
+    /// Arguments are evaluated before a call, so the holes are before
+    /// anything is written: one that reads the writer sees it as it was, and
+    /// one that throws leaves nothing written (#2161).
     fn writeInPieces(_ call: BoundCall, _ interpolated: BoundInterpolatedString) {
+        var ahead: BoundExpression[] = []
+        for (i, part) in interpolated.parts.enumerated() {
+            let after = interpolated.parts[(i + 1)...].toArray()
+            if !staysAsWritten(part, call) || !isSettled(part, before: after) {
+                ahead.append(part)
+            }
+        }
+
+        var heldNodes: BoundExpression[] = []
+        for part in ahead {
+            if !evaluateOnce(part, &heldNodes) {
+                _ = endEvaluated(heldNodes, none)
+                return
+            }
+        }
+
+        writeEachPiece(call, interpolated)
+        _ = endEvaluated(heldNodes, current == none ? none : UnitValue.instance)
+    }
+
+    /// The pieces of writeInPieces, its holes evaluated.
+    fn writeEachPiece(_ call: BoundCall, _ interpolated: BoundInterpolatedString) {
         let syntax = InterpolatedStringExpressionSyntax.cast(interpolated.syntax)!
         var hole = 0
         for content in syntax.contents {

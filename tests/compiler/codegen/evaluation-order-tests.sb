@@ -966,3 +966,107 @@ fn main() {
 //=== a-field-is-the-calls-own-while-an-atomic-lets-another-thread-replace-it-optimised
 //@ source: a-field-is-the-calls-own-while-an-atomic-lets-another-thread-replace-it
 //@ run: run -O2
+//=== what-a-writer-is-given-is-evaluated-before-any-of-it-is-written
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//@ agree: interpret
+module Main
+// #2161: what a writer is given is evaluated before any of it is written.
+struct Out: TextWriter {
+    var text: String = ""
+    mutating fn write(_ t: String) {
+        text += t
+    }
+}
+final class Log: TextWriter {
+    var text: String = ""
+    let name: String = "log"
+    fn write(_ t: String) {
+        text += t
+    }
+}
+struct Bad: Error { }
+
+fn risky() throws(Bad) -> Int {
+    throw Bad()
+}
+fn grow(_ s: inout String) -> Int {
+    s += "!"
+    return s.count
+}
+fn bump(_ n: inout Int) -> Int {
+    n += 1
+    return n
+}
+fn later(_ n: Int) async -> Int {
+    await Task.yield()
+    return n
+}
+
+extension Out {
+    mutating fn own() {
+        write("ab\(text.count)cd\(self.text)ef\(text.count)")
+    }
+}
+
+fn into<W: TextWriter>(_ w: inout W, _ n: Int) throws {
+    w.write("n\(n)\(n + 1):\(try n > 1 ? risky() : n)")
+}
+
+fn waits() async {
+    var o = Out()
+    o.write("a\(await later(1))b\(o.text.count)")
+    print(o.text)
+}
+
+@main
+fn main() async {
+    var o = Out()
+    do {
+        o.write("<a>\(try risky())</a>")
+    } catch { }
+    print("sent: '\(o.text)'")
+
+    // One that reads the writer.
+    var b = ""
+    b.write("ab\(b.count)cd\(b.count)")
+    print(b)
+    b.write("[\(b)]\(b)")
+    print(b)
+    o.own()
+    o.own()
+    print(o.text)
+
+    // One that changes it.
+    var c = "c"
+    c.write("x\(c.count)y\(grow(&c))z\(c.count)")
+    print(c)
+
+    // One that changes what another reads, and one that only reads.
+    var n = 1
+    var d = ""
+    d.write("\(n) \(bump(&n)) \(n) \(bump(&n)) \(n)")
+    print(d)
+
+    // An object, by another name too, and a variable a closure shares.
+    let log = Log()
+    let same = log
+    log.write("a\(log.text.count)b\(same.text.count)\(log.name)")
+    print(log.text)
+    var shared = ""
+    let count = () => shared.count
+    shared.write("a\(count())b\(count())")
+    print(shared)
+
+    var e = Out()
+    do {
+        try into(&e, 1)
+        try into(&e, 2)
+    } catch { }
+    print(e.text)
+    await waits()
+}
+//=== what-a-writer-is-given-is-evaluated-before-any-of-it-is-written-unoptimised
+//@ source: what-a-writer-is-given-is-evaluated-before-any-of-it-is-written
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1

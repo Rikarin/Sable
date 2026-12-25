@@ -244,19 +244,27 @@ fn anAttributesValueMayNameAnother(_ title: String) throws {
     assertEqual(try Xml.decode(LateLink.self, from: try Xml.encode(late, XmlPrintOptions(indent: "  "))), late)
 }
 
-// One set again takes the place of the first, and those after it stay.
+// One set again would take the place of the first (#3613), before a child
+// element and after one.
 @test
-fn anAttributeSetAgainKeepsTheOthers() throws {
-    let encoder = XmlEncoder(root: "a")
-    try encoder.beginStruct("A", count: none)
-    for (name, value) in [("@t", "x id="), ("@id", "1"), ("@z", " t="), ("@id", "22"), ("@t", "y z=")] {
-        try encoder.encodeField(name)
-        try encoder.encodeString(value)
-    }
+fn anAttributeSetAgainIsAnError() throws {
+    for hasChild in [false, true] {
+        let encoder = XmlEncoder(root: "a")
+        try encoder.beginStruct("A", count: none)
+        for (name, value) in [("@t", "x id="), ("@id", "1"), ("@z", " t=")] {
+            try encoder.encodeField(name)
+            try encoder.encodeString(value)
+        }
 
-    try encoder.endStruct()
-    let read = try Xml.parse(try encoder.text()).root
-    assertEqual(read.attributes.map({ $0.name + "=" + $0.value }).sorted(), ["id=22", "t=y z=", "z= t="])
+        if hasChild {
+            try encoder.encodeField("c")
+            try encoder.encodeInt(2)
+        }
+
+        try encoder.encodeField("@id")
+        let error = expectThrows(SerializeError.self) { try encoder.encodeString("22") }
+        expect(error?.description() == "$: the attribute 'id' is there already", "\(error?.description())")
+    }
 }
 
 @derive(Serializable, Equatable, Debug)
@@ -386,4 +394,44 @@ struct TextAndRest {
 fn aMapFlattenedIntoAStructLeavesItItsText() throws {
     let value = TextAndRest { body: "x", rest: [:] }
     assertEqual(try Xml.decode(TextAndRest.self, from: try Xml.encode(value)), value)
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Keyed {
+    @serialize(rename: "@key")
+    var key: String?
+
+    var n: Int
+}
+
+@derive(Serializable, Equatable, Debug)
+struct KeyedInside {
+    @serialize(flatten)
+    var inner: Keyed
+
+    var m: Int
+}
+
+fn encodeErrorOf<T: Serializable>(_ value: T) -> String {
+    do {
+        return "encoded " + (try Xml.encode(value))
+    } catch {
+        return error.description()
+    }
+}
+
+// An entry's key is not written over by its value's own (#3613).
+@test
+fn aMapsKeyIsNotReplacedByItsValues() throws {
+    for key in ["k1", "", none] as String?[] {
+        let value = Keyed { key: key, n: 1 }
+        for error in [encodeErrorOf(["one": value]), encodeErrorOf(["one": KeyedInside { inner: value, m: 2 }])] {
+            expect(error.hasPrefix("$: ") && error.contains("the attribute 'key' is there already"), error)
+        }
+
+        // Anywhere else it is an attribute as any.
+        assertEqual(try Xml.decode(Keyed[].self, from: try Xml.encode([value])), [value])
+        let held = ["one": [value]]
+        assertEqual(try Xml.decode([String: Keyed[]].self, from: try Xml.encode(held)), held)
+    }
 }

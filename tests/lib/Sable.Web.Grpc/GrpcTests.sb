@@ -135,13 +135,14 @@ final class Served {
     }
 }
 
-fn serve(_ options: GrpcServiceOptions = GrpcServiceOptions()) async -> Served {
+fn serve(_ options: GrpcServiceOptions = GrpcServiceOptions(), maxRequestBodySize: Int? = 30_000_000) async -> Served {
     let app = WebApplication()
     app.mapGrpcService(Calculator(), options: options)
     app.mapGrpcService(health)
     app.mapGrpcService(GrpcReflectionService([Calculator(), health]))
     var serverOptions = HttpServerOptions()
     serverOptions.endpoints = [.loopback(port: 0)]
+    serverOptions.limits.maxRequestBodySize = maxRequestBodySize
     let server = HttpServer(options: serverOptions, app: ClosureHandler({ request in await app.handle(request) }), clock: MonotonicClock())
     try! await server.start(cancellation: .never)
     let source = CancellationTokenSource()
@@ -1167,4 +1168,50 @@ fn aMethodPastItsCallHasItsServicesStill(_ kind: String) async throws {
     answered.send(true)
     expect(await after.receive() == true)
     expect(await over.receive() == true)
+}
+
+// ---- The limits of a call --------------------------------------------------------
+
+/// Each message is held to the longest one taken, and a stream of them to
+/// nothing, however small the server's limit on a request's body.
+@test
+fn aClientsStreamIsAsLongAsItIs() async throws {
+    var options = GrpcServiceOptions()
+    options.maxReceiveMessageSize = 8
+    let served = await serve(options, maxRequestBodySize: 20)
+    let channel = channel(served)
+    let client = Demo.CalculatorClient(channel)
+    let sum = try await client.sum()
+    for i in 1...100 {
+        try await sum.send(number(i))
+    }
+
+    await sum.complete()
+    let total = try await sum.receive()!
+    expect(total.count == 100 && total.sum == 5050)
+    let running = try await client.running()
+    for i in 1...20 {
+        try await running.send(number(i))
+        expect(try await running.receive()!.count == I32(i))
+    }
+
+    await running.complete()
+    expect(try await running.receive() == none)
+    // One message is held to its own limit, not to the body's.
+    expect(try await client.echo(number(1 << 40)).value == 1 << 40)
+    let refused = await expectThrows(GrpcStatus.self) { _ = try await client.echo(number(-1)) }
+    expect(refused?.code == .resourceExhausted)
+    channel.close()
+    await served.stop()
+}
+
+/// A call of one request takes no second.
+@test
+fn aCallOfOneRequestTakesNoSecond() async throws {
+    let app = application(.unary("/demo.Given/Run", { (request: Demo.Number, _context: GrpcContext) throws in request }))
+    var body = GrpcFrame.encode(message: number(1))
+    body.append(contentsOf: GrpcFrame.encode(message: number(2)))
+    let request = HttpServerRequest(.post, "/demo.Given/Run", headers: HttpHeaders([HttpField("content-type", "application/grpc")]), body: HttpBody(bytes: body, contentType: "application/grpc"))
+    let response = await app.handle(request)
+    expect(response.headers["grpc-status"] == "13")
 }

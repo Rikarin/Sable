@@ -5915,7 +5915,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   way has seen its canceling, not once the method ends. The response's
   head is sent with the first message, or with the status alone if there is
   none (trailers-only). A request body of a stream has no minimum data rate
-  (`HttpServerRequest.minBodyDataRate`). The client is Sable.Net.Grpc's,
+  (`HttpServerRequest.minBodyDataRate`), nor a longest length: each message
+  is held to `GrpcServiceOptions.maxReceiveMessageSize`, in the place of
+  the server's `maxRequestBodySize`. The client is Sable.Net.Grpc's,
   and the generated `<Service>Client` calls it. A call whose content type
   is `application/grpc-web` or `-web-text` is answered as gRPC-Web, its
   trailers the last frame of its body. `GrpcReflectionService([services])`

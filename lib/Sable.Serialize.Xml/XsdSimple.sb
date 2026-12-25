@@ -255,38 +255,38 @@ final class XsdSimple {
 
     fn checkRange(_ value: String) -> String? {
         if let bound = minInclusive {
-            if let order = xsdCompare(value, bound, primitive) {
-                if order < 0 {
-                    return "'\(value)' is less than \(bound)"
-                }
+            if let why = checkBound(value, bound, "less than", { $0 >= 0 }) {
+                return why
             }
         }
 
         if let bound = maxInclusive {
-            if let order = xsdCompare(value, bound, primitive) {
-                if order > 0 {
-                    return "'\(value)' is more than \(bound)"
-                }
+            if let why = checkBound(value, bound, "more than", { $0 <= 0 }) {
+                return why
             }
         }
 
         if let bound = minExclusive {
-            if let order = xsdCompare(value, bound, primitive) {
-                if order <= 0 {
-                    return "'\(value)' is not more than \(bound)"
-                }
+            if let why = checkBound(value, bound, "not more than", { $0 > 0 }) {
+                return why
             }
         }
 
         if let bound = maxExclusive {
-            if let order = xsdCompare(value, bound, primitive) {
-                if order >= 0 {
-                    return "'\(value)' is not less than \(bound)"
-                }
-            }
+            return checkBound(value, bound, "not less than", { $0 < 0 })
         }
 
         return none
+    }
+
+    // Why the value is not within the bound, whose order to it fits if it
+    // is: one that has no order to it is not.
+    fn checkBound(_ value: String, _ bound: String, _ what: String, _ fits: (Int) -> Bool) -> String? {
+        guard let order = xsdCompare(value, bound, primitive) else {
+            return "'\(value)' cannot be compared with \(bound)"
+        }
+
+        return fits(order) ? none : "'\(value)' is \(what) \(bound)"
     }
 
     fn checkDigits(_ value: String) -> String? {
@@ -683,7 +683,7 @@ fn xsdCompare(_ a: String, _ b: String, _ primitive: Int) -> Int? {
             return none
         }
 
-        return x < y ? -1 : x > y ? 1 : 0
+        return xsdCompareDurations(x, y)
     }
 
     if primitive >= xsdDateTime && primitive <= xsdGMonth {
@@ -693,6 +693,13 @@ fn xsdCompare(_ a: String, _ b: String, _ primitive: Int) -> Int? {
 
         guard let y = xsdMoment(b, primitive) else {
             return none
+        }
+
+        if x.isZoned != y.isZoned {
+            // The one with no time zone may be of any, 14 hours either way
+            // (Part 2, §3.2.7.4).
+            let apart = F64(x.day - y.day) * 86400.0 + (x.seconds - y.seconds)
+            return apart < -50400.0 ? -1 : apart > 50400.0 ? 1 : none
         }
 
         return x.day != y.day ? x.day < y.day ? -1 : 1 : x.seconds < y.seconds ? -1 : x.seconds > y.seconds ? 1 : 0
@@ -726,23 +733,60 @@ fn xsdFloatValue(_ text: String) -> F64 {
 
 // ---- Durations and moments ---------------------------------------------------
 
-// A duration, in seconds, a month taken as 30.436875 days; none if the text
-// is not one.
-fn xsdDuration(_ text: String) -> F64? {
+// A duration: its months, and its seconds, those of a fraction apart. How
+// long a month is depends on where it starts, so neither is made the other.
+struct XsdDuration {
+    let months: Int
+    let seconds: F64
+    let fraction: F64
+}
+
+// How two durations compare: as the moments do that they lead to from each
+// of four months, and not at all where those differ (Part 2, §3.2.6.2).
+fn xsdCompareDurations(_ x: XsdDuration, _ y: XsdDuration) -> Int? {
+    let seconds = x.seconds - y.seconds
+    let fraction = x.fraction - y.fraction
+    if x.months == y.months {
+        let apart = seconds + fraction
+        return apart < 0.0 ? -1 : apart > 0.0 ? 1 : 0
+    }
+
+    var order = 0
+    for (year, month) in [(1696, 9), (1697, 2), (1903, 3), (1903, 7)] {
+        let days = xsdDaysAfter(x.months, year, month) - xsdDaysAfter(y.months, year, month)
+        let apart = F64(days) * 86400.0 + seconds + fraction
+        let here = apart < 0.0 ? -1 : apart > 0.0 ? 1 : 0
+        if here == 0 || order != 0 && here != order {
+            return none
+        }
+
+        order = here
+    }
+
+    return order
+}
+
+// Days from 1970-01-01 to the first of the month so many months after it.
+fn xsdDaysAfter(_ months: Int, _ year: Int, _ month: Int) -> Int {
+    let total = year * 12 + month - 1 + months
+    let inYear = (total % 12 + 12) % 12
+    return xsdDays((total - inYear) / 12, inYear + 1, 1)
+}
+
+// The duration the text is; none if it is not one, or its years or months
+// have more than 'xsdYearDigits' digits.
+fn xsdDuration(_ text: String) -> XsdDuration? {
     var bytes: U8[] = []
     bytes.append(utf8: text)
     var at = 0
-    let negative = at < bytes.count && bytes[at] == 0x2D
-    if negative {
-        at += 1
-    }
-
-    if at >= bytes.count || bytes[at] != 0x50 {
+    let negative = xsdExpect(bytes, &at, 0x2D)
+    if !xsdExpect(bytes, &at, 0x50) {
         return none
     }
 
-    at += 1
-    var total = 0.0
+    var months = 0
+    var seconds = 0.0
+    var fraction = 0.0
     var anyPart = false
     var time = false
     var anyTime = false
@@ -760,50 +804,71 @@ fn xsdDuration(_ text: String) -> F64? {
         }
 
         let start = at
-        while at < bytes.count && (xsdIsDigit(bytes[at]) || bytes[at] == 0x2E) {
+        while at < bytes.count && xsdIsDigit(bytes[at]) {
             at += 1
+        }
+
+        let point = at
+        if at > start && xsdExpect(bytes, &at, 0x2E) {
+            while at < bytes.count && xsdIsDigit(bytes[at]) {
+                at += 1
+            }
+
+            if at == point + 1 {
+                return none
+            }
         }
 
         if at == start || at >= bytes.count {
             return none
         }
 
-        guard let number = try? F64.parse(xmlString(bytes[start..<at])) else {
-            return none
-        }
-
         let unit = bytes[at]
         var place = 0
-        var seconds = 0.0
+        var each = 0.0
         if !time && unit == 0x59 {
             place = 1
-            seconds = 31556952.0
         } else if !time && unit == 0x4D {
             place = 2
-            seconds = 2629746.0
         } else if !time && unit == 0x44 {
             place = 3
-            seconds = 86400.0
+            each = 86400.0
         } else if time && unit == 0x48 {
             place = 5
-            seconds = 3600.0
+            each = 3600.0
         } else if time && unit == 0x4D {
             place = 6
-            seconds = 60.0
+            each = 60.0
         } else if time && unit == 0x53 {
             place = 7
-            seconds = 1.0
+            each = 1.0
         } else {
             return none
         }
 
-        let fractional = xmlString(bytes[start..<at]).contains(".")
-        if place <= order || fractional && place != 7 {
+        if place <= order || at > point && place != 7 {
             return none
         }
 
+        if place <= 2 {
+            var from = start
+            while from < point && bytes[from] == 0x30 {
+                from += 1
+            }
+
+            guard let number = xsdDigitsAt(bytes, &from, 0, most: xsdYearDigits), from == point else {
+                return none
+            }
+
+            months += place == 1 ? number * 12 : number
+        } else {
+            seconds += ((try? F64.parse(xmlString(bytes[start..<point]))) ?? 0.0) * each
+            if at > point {
+                fraction = (try? F64.parse("0" + xmlString(bytes[point..<at]))) ?? 0.0
+            }
+        }
+
         order = place
-        total += number * seconds
         anyPart = true
         anyTime = anyTime || time
         at += 1
@@ -813,7 +878,7 @@ fn xsdDuration(_ text: String) -> F64? {
         return none
     }
 
-    return negative ? -total : total
+    return negative ? XsdDuration(months: -months, seconds: -seconds, fraction: -fraction) : XsdDuration(months: months, seconds: seconds, fraction: fraction)
 }
 
 // The digits a year may have, at most: with more, its days would not be
@@ -863,10 +928,12 @@ fn xsdDays(_ year: Int, _ month: Int, _ day: Int) -> Int {
 }
 
 // A moment at UTC: the days from 1970-01-01, and the seconds of its day.
-// Apart, so that a year of any size keeps its seconds.
+// Apart, so that a year of any size keeps its seconds. One with no time
+// zone is as at UTC, and says so.
 struct XsdMoment {
     let day: Int
     let seconds: F64
+    let isZoned: Bool
 }
 
 // A date, time or part of one as the primitive has it (a time zone taken
@@ -1007,6 +1074,7 @@ fn xsdMoment(_ text: String, _ primitive: Int) -> XsdMoment? {
 
     // The time zone.
     var offset = 0
+    let isZoned = at < bytes.count
     if xsdExpect(bytes, &at, 0x5A) { } else if at < bytes.count && (bytes[at] == 0x2B || bytes[at] == 0x2D) {
         let sign = bytes[at] == 0x2D ? -1 : 1
         at += 1
@@ -1044,7 +1112,7 @@ fn xsdMoment(_ text: String, _ primitive: Int) -> XsdMoment? {
         days += 1
     }
 
-    return XsdMoment(day: days, seconds: F64(minutes * 60) + second)
+    return XsdMoment(day: days, seconds: F64(minutes * 60) + second, isZoned: isZoned)
 }
 
 // ---- Patterns ----------------------------------------------------------------

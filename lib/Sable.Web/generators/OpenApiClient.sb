@@ -69,8 +69,8 @@ fn writeOpenApiClient(_ declaration: Declaration, _ pkg: Package, _ output: inou
     }
 
     let access = declaration.isPublic ? "public " : ""
-    var writer = ApiWriter(access: access, namespace: declaration.qualifiedName)
-    writer.write(document, text)
+    var writer = ApiWriter(document, access: access, namespace: declaration.qualifiedName)
+    writer.write(text)
     for problem in writer.problems {
         output.error("\(path): \(problem)", at: declaration.location)
     }
@@ -179,6 +179,72 @@ fn apiTrue(_ value: ApiJson?) -> Bool {
     }
 
     return false
+}
+
+// The value at a JSON pointer (RFC 6901), as a reference's fragment writes
+// it: its '%' escapes undone first.
+fn apiAt(_ value: ApiJson, _ pointer: String) -> ApiJson? {
+    var found = value
+    for (i, part) in apiUnescaped(pointer).split('/').enumerated() {
+        if i == 0 {
+            if !part.isEmpty {
+                return none
+            }
+
+            continue
+        }
+
+        let key = part.toString().replacing("~1", with: "/").replacing("~0", with: "~")
+        if case .List(let items) = found {
+            guard let index = key.toInt(), index >= 0, index < items.count else {
+                return none
+            }
+
+            found = items[index]
+        } else {
+            guard let next = apiField(found, key) else {
+                return none
+            }
+
+            found = next
+        }
+    }
+
+    return found
+}
+
+// The text, each '%' and two hexadecimal digits the byte they say.
+fn apiUnescaped(_ text: String) -> String {
+    guard text.contains("%") else {
+        return text
+    }
+
+    let bytes = text.utf8Bytes()
+    var built: U8[] = []
+    var i = 0
+    while i < bytes.count {
+        if bytes[i] == 0x25 && i + 2 < bytes.count, let high = hexDigit(bytes[i + 1]), let low = hexDigit(bytes[i + 2]) {
+            built.append(U8(high * 16 + low))
+            i += 3
+        } else {
+            built.append(bytes[i])
+            i += 1
+        }
+    }
+
+    return .fromUtf8Lossy(built)
+}
+
+fn hexDigit(_ b: U8) -> Int? {
+    if b >= 0x30 && b <= 0x39 {
+        return Int(b) - 0x30
+    }
+
+    if b >= 0x41 && b <= 0x46 {
+        return Int(b) - 0x41 + 10
+    }
+
+    return b >= 0x61 && b <= 0x66 ? Int(b) - 0x61 + 10 : none
 }
 
 // RFC 8259's grammar, strictly: the first problem stops it.
@@ -415,17 +481,7 @@ struct ApiJsonScanner {
                 return 0
             }
 
-            let b = bytes[at]
-            var digit = -1
-            if b >= 0x30 && b <= 0x39 {
-                digit = Int(b) - 0x30
-            } else if b >= 0x41 && b <= 0x46 {
-                digit = Int(b) - 0x41 + 10
-            } else if b >= 0x61 && b <= 0x66 {
-                digit = Int(b) - 0x61 + 10
-            }
-
-            if digit < 0 {
+            guard let digit = hexDigit(bytes[at]) else {
                 fail("\\u needs four hexadecimal digits")
                 return 0
             }
@@ -589,15 +645,21 @@ struct ApiWriter {
     var text: TextBuilder = TextBuilder()
     var problems: String[] = []
 
+    let document: ApiJson
+
     // The components' schemas, by their names in the document.
     var schemas: Dictionary<String, ApiJson> = Dictionary()
 
-    init(access: String, namespace: String) {
+    // What each reference followed leads to.
+    var followed: Dictionary<String, ApiJson> = Dictionary()
+
+    init(_ document: ApiJson, access: String, namespace: String) {
+        self.document = document
         self.access = access
         self.namespace = namespace
     }
 
-    mutating fn write(_ document: ApiJson, _ source: String) {
+    mutating fn write(_ source: String) {
         text.appendLine("import Sable.Net.Http")
         text.appendLine("import Sable.Serialize")
         text.appendLine("import Sable.Serialize.Json")
@@ -615,7 +677,7 @@ struct ApiWriter {
             writeSchema(m.key, m.value)
         }
 
-        writeClient(document)
+        writeClient()
         text.appendLine("}")
     }
 
@@ -834,7 +896,7 @@ struct ApiWriter {
         }
     }
 
-    mutating fn writeClient(_ document: ApiJson) {
+    mutating fn writeClient() {
         text.appendLine()
         text.appendLine("    /// A client of the API: a method for each operation, which sends its")
         text.appendLine("    /// request and reads its response; `HttpError.Status` for a status")
@@ -847,10 +909,14 @@ struct ApiWriter {
         text.appendLine("        }")
         var names: String[] = []
         for item in apiMembers(apiField(document, "paths")) {
-            let shared = apiItems(apiField(item.value, "parameters"))
+            guard let path = resolved(item.value, "the path '\(item.key)'") else {
+                continue
+            }
+
+            let shared = apiItems(apiField(path, "parameters"))
             for verb in ["get", "put", "post", "delete", "options", "head", "patch", "trace"] {
-                if let operation = apiField(item.value, verb) {
-                    writeOperation(item.key, verb, operation, shared, document, &names)
+                if let operation = apiField(path, verb) {
+                    writeOperation(item.key, verb, operation, shared, &names)
                 }
             }
         }
@@ -858,21 +924,41 @@ struct ApiWriter {
         text.appendLine("    }")
     }
 
-    // A parameter, its '$ref' to the components' followed.
-    fn resolved(_ parameter: ApiJson, _ document: ApiJson) -> ApiJson {
-        if let reference = apiString(apiField(parameter, "$ref")) {
-            let wanted = "#/components/parameters/"
-            if reference.hasPrefix(wanted) {
-                if let found = apiField(apiField(apiField(document, "components"), "parameters"), reference.trimmingPrefix(wanted)) {
-                    return found
-                }
+    // What is given, or what its '$ref' leads to: a parameter, a request's
+    // body, a response or a path of the document's. None, and a problem of
+    // what is said to refer, where it leads nowhere.
+    mutating fn resolved(_ given: ApiJson, _ what: String) -> ApiJson? {
+        var found = given
+        for _ in 0..<32 {
+            guard let reference = apiString(apiField(found, "$ref")) else {
+                return found
             }
+
+            if let known = followed[reference] {
+                found = known
+                continue
+            }
+
+            guard reference.hasPrefix("#") else {
+                problems.append("\(what) refers to '\(reference)', which is not in this document, and only what is in it is read")
+                return none
+            }
+
+            guard let next = apiAt(document, reference.trimmingPrefix("#")) else {
+                problems.append("\(what) refers to '\(reference)', and the document has none")
+                return none
+            }
+
+            followed[reference] = next
+            found = next
         }
 
-        return parameter
+        problems.append("\(what) refers to itself")
+        return none
     }
 
-    mutating fn writeOperation(_ path: String, _ verb: String, _ operation: ApiJson, _ shared: ApiJson[], _ document: ApiJson, _ names: inout String[]) {
+    mutating fn writeOperation(_ path: String, _ verb: String, _ operation: ApiJson, _ shared: ApiJson[], _ names: inout String[]) {
+        let at = "\(verb.asciiUppercased()) \(path)"
         var name = camel(apiString(apiField(operation, "operationId")) ?? "\(verb) \(path)", upper: false)
         if names.contains(name) {
             var n = 2
@@ -888,8 +974,7 @@ struct ApiWriter {
         var all = shared
         all.append(contentsOf: apiItems(apiField(operation, "parameters")))
         for each in all {
-            let parameter = resolved(each, document)
-            guard let given = apiString(apiField(parameter, "name")) else {
+            guard let parameter = resolved(each, "a parameter of \(at)"), let given = apiString(apiField(parameter, "name")) else {
                 continue
             }
 
@@ -958,7 +1043,7 @@ struct ApiWriter {
         // The body, of JSON.
         var bodyType: String? = none
         var bodyRequired = false
-        if let body = apiField(operation, "requestBody") {
+        if let asked = apiField(operation, "requestBody"), let body = resolved(asked, "the body of \(at)") {
             for content in apiMembers(apiField(body, "content")) {
                 if bodyType == none && isJson(content.key) {
                     bodyType = type(of: apiField(content.value, "schema"))
@@ -985,10 +1070,14 @@ struct ApiWriter {
                 continue
             }
 
+            guard let answer = resolved(response.value, "the response \(response.key) of \(at)") else {
+                continue
+            }
+
             lowest = code
             returned = "Void"
             reads = ""
-            for content in apiMembers(apiField(response.value, "content")) {
+            for content in apiMembers(apiField(answer, "content")) {
                 if reads.isEmpty && isJson(content.key) {
                     returned = type(of: apiField(content.value, "schema"))
                     reads = "json"
@@ -1003,7 +1092,7 @@ struct ApiWriter {
         if let said = apiString(apiField(operation, "summary")) ?? apiString(apiField(operation, "description")) {
             text.appendLine("        /// \(oneLine(said))")
         } else {
-            text.appendLine("        /// \(verb.asciiUppercased()) \(path).")
+            text.appendLine("        /// \(at).")
         }
 
         if apiTrue(apiField(operation, "deprecated")) {

@@ -8,6 +8,7 @@ module PipelineMiddlewareTests
 
 import Sable.Caching
 import Sable.Concurrency
+import Sable.DependencyInjection
 import Sable.Diagnostics
 import Sable.IO
 import Sable.Crypto.DataProtection
@@ -896,4 +897,62 @@ fn whatLeavesAnOutputCacheTakesNoBytesOfIt() async throws {
     expect(cache.count == 2 && cache.count(tag: "all") == 2)
     cache.evict(tag: "all")
     expect(cache.count == 0 && cache.size == 0)
+}
+
+/// Services whose logging is the sink's, from `Debug`.
+fn logging(_ sink: InMemoryLogSink) throws -> ServiceProvider {
+    var services = ServiceCollection()
+    services.addSingleton(LoggerFactory.self, value: LoggerFactory(sinks: [sink], filters: LogFilters(minimumLevel: .Debug)))
+    return try services.build()
+}
+
+enum Shop: Error {
+    NoStock
+}
+
+@test(arguments: ["none", "handler", "page"])
+fn whatARequestThrewIsLoggedAndNotSent(_ middleware: String) async throws {
+    let sink = InMemoryLogSink()
+    let app = WebApplication(services: try logging(sink))
+    if middleware == "handler" {
+        app.use(ExceptionHandlerMiddleware())
+    } else if middleware == "page" {
+        app.use(DeveloperExceptionPageMiddleware())
+    }
+
+    app.get("/fail") { () throws -> String in
+        throw Shop.NoStock
+    }
+
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let response = await Tracer("errors " + middleware).withSpan("request") { _ in
+        await app.handle(HttpServerRequest(.get, "/fail"))
+    }
+
+    listening.cancel()
+    expect(response.status == .internalServerError)
+    expect(try await response.body.text().contains("NoStock") == (middleware == "page"))
+    require(sink.records.count == 1)
+    let record = sink.records[0]
+    expect(record.name == "Sable.Web" && record.level == .Error && record.message == "a request failed")
+    expect(record.field("method") == "GET" && record.field("path") == "/fail" && record.field("error")!.contains("NoStock"))
+    // Other tests' spans may be listened to as well.
+    let spans = exporter.spans.filter { $0.tracer == "errors " + middleware }
+    require(spans.count == 1)
+    let span = spans[0]
+    expect(span.events.count == 1 && span.events[0].name == "exception")
+    expect(span.attributes.contains(where: { $0.key == "error.type" && $0.value == .Text("PipelineMiddlewareTests.Shop") }))
+}
+
+@test
+fn whatIsTheClientsFaultIsNoErrorOfTheLog() async throws {
+    let sink = InMemoryLogSink()
+    let app = WebApplication(services: try logging(sink))
+    app.get("/{n}") { (context: RequestContext) throws -> String in
+        throw BindingError.Invalid("n", "it is no number")
+    }
+
+    expect((await app.handle(HttpServerRequest(.get, "/x"))).status == .badRequest)
+    expect(sink.records.isEmpty)
 }

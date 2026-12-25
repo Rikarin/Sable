@@ -348,6 +348,9 @@ public final class HttpServer: HostedService {
 
     /// Connections accepted from the listener and served, until it closes.
     fn accept(from listener: BoundListener) async {
+        // Whether the last one failed too: it is tried again at once, and a
+        // row of them is one thing to say.
+        var isFailing = false
         while true {
             var accepted: (RawStream, SocketAddress?, SocketAddress?)? = none
             do {
@@ -361,9 +364,15 @@ public final class HttpServer: HostedService {
                     return
                 }
 
+                if !isFailing {
+                    isFailing = true
+                    options.logger?.warning("a connection could not be accepted", [field("endpoint", "\(listener.address)"), field("error", error.description())])
+                }
+
                 continue
             }
 
+            isFailing = false
             let (raw, remote, local) = accepted!
             let server = self
             let timer = ConnectionTimer(now: { server.now() })
@@ -391,6 +400,10 @@ public final class HttpServer: HostedService {
             do {
                 accepted = try await listener.accept()
             } catch {
+                if !isStopping && !Task.isCancelled {
+                    options.logger?.warning("HTTP/3 connections are no longer accepted", [field("endpoint", "\(endpoint.address)"), field("error", error.description())])
+                }
+
                 return
             }
 
@@ -499,6 +512,11 @@ public final class HttpServer: HostedService {
             do {
                 tls = try await .accept(raw, options: tlsOptions)
             } catch {
+                if let logger = options.logger, logger.isEnabled(.Debug) {
+                    let client = info.remoteAddress.map { "\($0)" } ?? "-"
+                    logger.debug("a TLS handshake failed", [field("client", client), field("error", error.description())])
+                }
+
                 raw.close()
                 return
             }
@@ -657,7 +675,8 @@ public final class HttpServer: HostedService {
     /// answered 500, or 413 if it read the body past its limit, the
     /// server's or its own, and one
     /// whose response has a header field that cannot be sent — a CR or LF
-    /// in it would split the response (RFC 9110 §5.5) — 500. Every
+    /// in it would split the response (RFC 9110 §5.5) — 500; a 500's reason
+    /// goes to the options' `logger` and the span, not to the client. Every
     /// protocol answers its requests by this. Where spans or metrics are
     /// recorded, it is a server span, the child of the context the request
     /// carries, and it is measured (`Instrumentation`).
@@ -693,6 +712,7 @@ public final class HttpServer: HostedService {
             }
 
             response.body.close()
+            HttpServer.noteUnsendable(response, request, options.logger)
             return HttpServer.errorResponse(.internalServerError)
         } catch {
             if request.isBodyTooLarge {
@@ -703,8 +723,37 @@ public final class HttpServer: HostedService {
                 return HttpServer.errorResponse(.badRequest)
             }
 
+            HttpServer.note(error, of: request, options.logger)
             return HttpServer.errorResponse(.internalServerError)
         }
+    }
+
+    /// What the handling of a request threw, told to the operator: an `Error`
+    /// of the log, and the current span's "exception" and `error.type`, the
+    /// error's type. Where the client had gone it is no fault, and only a
+    /// `Debug` of the log.
+    package static fn note(_ error: any Error, of request: HttpServerRequest, _ logger: Logger?) {
+        let isGone = request.aborted.isCancellationRequested
+        let span = Tracing.currentSpan
+        if span.isRecording && !isGone {
+            span.recordError(error)
+            span.setAttribute(KeyValue("error.type", type(of: error).name))
+        }
+
+        logger?.log(isGone ? .Debug : .Error, "a request failed", [field("method", request.method.name), field("path", request.path), field("error", error.description())])
+    }
+
+    /// The response the request's handler gave has a field that cannot be
+    /// sent, which is named, and not what it holds.
+    static fn noteUnsendable(_ response: HttpResponse, _ request: HttpServerRequest, _ logger: Logger?) {
+        var why = "the body's content type has a control character"
+        do {
+            try response.headers.validate()
+        } catch {
+            why = error.description()
+        }
+
+        logger?.error("a response cannot be sent", [field("method", request.method.name), field("path", request.path), field("error", why)])
     }
 
     /// Whether the response's fields, and its body's type, are ones a

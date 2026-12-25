@@ -6,6 +6,8 @@ module RealtimeTests
 //     tools/stdlib-coverage.sh Sable.Web
 
 import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.Diagnostics
 import Sable.IO
 import Sable.Net
 import Sable.Net.Http
@@ -57,8 +59,8 @@ fn direct() -> WebSocketOptions {
     return options
 }
 
-fn echoApp(_ options: WebSocketOptions = WebSocketOptions()) -> WebApplication {
-    let app = WebApplication()
+fn echoApp(_ options: WebSocketOptions = WebSocketOptions(), services: ServiceProvider? = none) -> WebApplication {
+    let app = WebApplication(services: services)
     app.webSocket("/echo/{room}", options: options) { socket, context in
         try await socket.send(text: "room \(context.route("room") ?? "")")
         for try await message in socket.messages {
@@ -97,12 +99,18 @@ fn aWebSocketIsAcceptedAndItsHandlerRun() async throws {
 
 @test
 fn aHandlerThatThrowsClosesWith1011() async throws {
-    let served = await serve(echoApp())
+    let sink = InMemoryLogSink()
+    let served = await serve(echoApp(services: try logging(sink)))
     let socket = try await WebSocket.connect(served.url("ws", "/echo/x"), options: direct())
     _ = try await socket.receive()
     try await socket.send(text: "fail")
     expect(try await socket.receive() == none)
-    expect(socket.closeStatus == .internalError)
+    expect(socket.closeStatus == .internalError && !socket.closeReason.contains("asked to"))
+    // Logged before the WebSocket is closed.
+    require(sink.records.count == 1)
+    let record = sink.records[0]
+    expect(record.name == "Sable.Web" && record.level == .Error && record.message == "a WebSocket's handler failed")
+    expect(record.field("path") == "/echo/x" && record.field("error")!.contains("asked to"))
     await served.stop()
 }
 
@@ -346,8 +354,11 @@ fn eventsOfASequenceThatThrowsEndTheResponse() async throws {
     let (events, feed) = AsyncThrowingStream<ServerSentEvent, HttpError>.make()
     feed.yield(ServerSentEvent("before"))
     feed.finish(throwing: .InvalidRequest("broken"))
-    let context = RequestContext(HttpServerRequest(.get, "/"))
-    let response = try ServerSentEvents(events).response(in: context)
+    let sink = InMemoryLogSink()
+    let app = WebApplication(services: try logging(sink))
+    app.get("/feed") { () in ServerSentEvents(events) }
+    let trace = SpanContext.parse(traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")!
+    let response = await Tracing.withContext(trace) { await app.handle(HttpServerRequest(.get, "/feed")) }
     var read: ServerSentEvent[] = []
     await expectThrows {
         for try await event in response.body.serverSentEvents() {
@@ -356,6 +367,11 @@ fn eventsOfASequenceThatThrowsEndTheResponse() async throws {
     }
 
     expect(read == [ServerSentEvent("before")])
+    // Of the request's trace, though it has been answered.
+    require(sink.records.count == 1)
+    let record = sink.records[0]
+    expect(record.name == "Sable.Web" && record.level == .Error && record.field("path") == "/feed" && record.field("error")!.contains("broken"))
+    expect(record.field("trace_id") == "4bf92f3577b34da6a3ce929d0e0e4736")
 }
 
 @test
@@ -423,4 +439,11 @@ fn aWebSocketOverHttp2ThatTheServerRefusesThrowsItsStatus() async throws {
     options.connection.allowHttp2 = false
     await expectThrows { _ = try await WebSocket.connect(served.url("ws", "/echo/x"), options: options) }
     await served.stop()
+}
+
+/// Services whose logging is the sink's, from `Debug`.
+fn logging(_ sink: InMemoryLogSink) throws -> ServiceProvider {
+    var services = ServiceCollection()
+    services.addSingleton(LoggerFactory.self, value: LoggerFactory(sinks: [sink], filters: LogFilters(minimumLevel: .Debug)))
+    return try services.build()
 }

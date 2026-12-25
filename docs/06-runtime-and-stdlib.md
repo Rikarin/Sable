@@ -5721,7 +5721,13 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   `FromRequest` before calling it, which is decided as the program is
   compiled, as axum's extractors are, and its result is a `WebResult`. A
   binding that fails is a 400 (415 for a body of another type) of
-  `ProblemDetails`; a handler that throws, a 500 that says nothing of why.
+  `ProblemDetails`; a handler that throws, a 500 that says nothing of why:
+  the error is logged at `Error` under "Sable.Web" and is the request's
+  span's "exception", its type `error.type`; what a WebSocket's handler or an
+  event stream's sequence throws later is logged so too. The server's own
+  log is `HttpServerOptions.logger`, "Sable.Web.Server" of the host's in a
+  `WebApplication`: a handler that threw, a connection not accepted
+  (`Warning`), a TLS handshake that failed (`Debug`).
   Each request has a scope of the application's services.
 - **Tests.** A `TestServer` is an `HttpHandler`: `HttpClient` sends through
   it, and each request goes to the application's pipeline as the server's
@@ -5847,7 +5853,7 @@ on another (`HttpServerRequest.replacing`, `context.request`).
 | `OutputCacheMiddleware` | `UseOutputCache` | only what asks; GET/HEAD and 200 only; never with `Authorization`, a cookie or a principal, nor a response that sets one, is `private`/`no-store`, or has a `Vary` the policy does not vary by, whether the endpoint or a middleware inside set the field; what a middleware outside sets is not kept; tags evicted together, and forgotten with their entries; 100 MB in all (`maximumSize`), the oldest going for the new |
 | `HttpLoggingMiddleware` | `UseHttpLogging` | fields not listed logged as "[Redacted]", `Authorization`, `Cookie`, `Set-Cookie` always; no query, no bodies |
 | `HeaderPropagationMiddleware` | `UseHeaderPropagation` | only the fields named go on to the clients a request calls (`HeaderPropagationHandler`) |
-| `ExceptionHandlerMiddleware`, `DeveloperExceptionPageMiddleware`, `StatusCodePagesMiddleware` | `UseExceptionHandler`, `UseDeveloperExceptionPage`, `UseStatusCodePages` | a 500 that says nothing of the error; the developer page (development only) hides `Authorization` and `Cookie`; empty errors get a problem's details |
+| `ExceptionHandlerMiddleware`, `DeveloperExceptionPageMiddleware`, `StatusCodePagesMiddleware` | `UseExceptionHandler`, `UseDeveloperExceptionPage`, `UseStatusCodePages` | a 500 that says nothing of the error, which is logged; the developer page (development only) hides `Authorization` and `Cookie`; empty errors get a problem's details |
 | `AntiforgeryMiddleware` (`Antiforgery`) | `UseAntiforgery` | form posts (and `text/plain`, which a cross-site form can send) need the page's token: an `HttpOnly`, `SameSite=Strict` cookie's random token protected by a `DataProtector` with whose page it is, compared in constant time; another user's token, or one of before the sign-in, is refused |
 | `SessionMiddleware` (`Session`) | `UseSession` | `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS; 20 idle minutes; an unknown identifier never taken up; `renew()` on sign-in; no cookie until something is set; any `DistributedCache` as the store |
 | `mapHealthChecks` (Sable.Hosting's `HealthChecks` and `ClosureHealthCheck`, `DistributedCacheHealthCheck`) | `MapHealthChecks` | text of the status by default (the JSON report, `detailed`, says more than a stranger should know); 503 when unhealthy; `no-store`; each check within its timeout |

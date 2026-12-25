@@ -7,6 +7,7 @@ module DeflateTests
 import CompressionData
 import Sable.IO
 import Sable.IO.Compression
+import Sable.IO.Hashing
 import Sable.Testing
 import Sable.Text
 
@@ -337,7 +338,7 @@ fn gzipHasMembersAndAHeader() throws {
     var bytes = ByteBuffer()
     var at = 0
     while at < packed.count {
-        // A byte at a time: the header is looked at again until it is whole.
+        // A byte at a time.
         let step = try decoder.decompress(packed.bytes[at..<(at + 1)], into: &bytes)
         at += step.consumed
     }
@@ -448,4 +449,61 @@ fn aTrailerThatLiesCostsLittle() throws {
     var room = ByteBuffer()
     expectThrows(CompressionError.Corrupt("no gzip header")) { try Gzip.decompress(U8[](repeating: 1, count: 1000), into: &room) }
     expect(room.capacity == 0)
+}
+
+/// A gzip stream of three bytes whose header has every part, its checksum
+/// too, with a name of so many bytes.
+fn withEveryPart(_ name: Int, crc change: U32 = 0) -> U8[] {
+    var bytes: U8[] = [0x1F, 0x8B, 8, 0x1F, 1, 0, 0, 0, 0, 3, 5, 0, 0x41, 0x42, 1, 0, 9]
+    bytes.append(repeating: 0xE9, count: name)
+    bytes.append(contentsOf: [0, 0x6F, 0x6B, 0])
+    let crc = Crc32.hash(bytes) ^ change
+    bytes.append(U8(crc & 255))
+    bytes.append(U8(crc >> 8 & 255))
+    bytes.append(contentsOf: Gzip.compress([1, 2, 3])[10...])
+    return bytes
+}
+
+@test
+fn aHeaderInPiecesIsReadOn() throws {
+    // Two members, each of whose headers comes in pieces of so many bytes
+    // (#3733): each part of them ends, and begins, in a piece of its own.
+    let bytes = joined(withEveryPart(30), withEveryPart(2))
+    for piece in 1...40 {
+        let decoder = GzipDecoder()
+        var output = ByteBuffer()
+        var at = 0
+        while at < bytes.count {
+            let end = at + piece < bytes.count ? at + piece : bytes.count
+            at += try decoder.decompress(bytes[at..<end], into: &output).consumed
+        }
+
+        expect(decoder.isFinished && output.bytes == [1, 2, 3, 1, 2, 3])
+        let header = require(decoder.header)
+        expect(header.name == "\u{E9}\u{E9}" && header.comment == "ok" && header.extra == [0x41, 0x42, 1, 0, 9] && header.modified == 1 && header.isText)
+    }
+
+    expectThrows(CompressionError.Corrupt("the gzip header's checksum is wrong")) { _ = try Gzip.decompress(withEveryPart(30, crc: 1)) }
+}
+
+fn joined(_ first: U8[], _ second: U8[]) -> U8[] {
+    var all = first
+    all.append(contentsOf: second)
+    return all
+}
+
+@test
+fn aHeaderHasAtMost64KiB() throws {
+    // 23 bytes besides the name.
+    let limits = DecompressionLimits(maximumLength: 100)
+    expect((try Gzip.decompress(withEveryPart(65536 - 23), limits: limits)) == [1, 2, 3])
+    expectThrows(CompressionError.Corrupt("a gzip header of more than 64 KiB")) { _ = try Gzip.decompress(withEveryPart(65536 - 22)) }
+    let decoder = GzipDecoder()
+    var output = ByteBuffer()
+    let long = withEveryPart(70_000)
+    expectThrows(CompressionError.Corrupt("a gzip header of more than 64 KiB")) {
+        for i in 0..<long.count {
+            try decoder.decompress(long[i..<i + 1], into: &output)
+        }
+    }
 }

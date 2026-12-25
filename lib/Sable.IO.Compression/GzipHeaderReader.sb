@@ -1,0 +1,195 @@
+module Sable.IO.Compression
+
+import Sable.IO.Hashing
+import Sable.Text
+
+/// A gzip member's header read as it comes: it goes on where the last piece
+/// of it ended, so each byte is looked at once, however few come at a time.
+struct GzipHeaderReader {
+    @derive(Equatable)
+    enum Part {
+        Fixed
+        ExtraLength
+        Extra
+        Name
+        Comment
+        Checksum
+        Ended
+    }
+
+    /// One between two pieces of its header.
+    final class Kept {
+        var reader: GzipHeaderReader
+
+        init(_ reader: GzipHeaderReader) {
+            self.reader = reader
+        }
+    }
+
+    /// The part that comes next, or that has begun: of the extra fields, how
+    /// many bytes are to come, and of the name or the comment, what came, in
+    /// UTF-8.
+    var part: Part = .Fixed
+    var extraLeft: Int = 0
+    var text: U8[] = []
+
+    /// What was said, and how: the header's flags, its length so far, and,
+    /// where it has a checksum, that.
+    var header: GzipHeader = GzipHeader()
+    var flags: Int = 0
+    var length: Int = 0
+    var crc: Crc32 = Crc32()
+
+    /// The most bytes there may be of a header.
+    static var most: Int => 65536
+
+    /// As much of the header read as there is: whether that is all of it.
+    mutating fn read(_ input: inout InputBuffer) throws(CompressionError) -> Bool {
+        while part != .Ended {
+            if !(try self.step(&input)) {
+                if length + input.count >= GzipHeaderReader.most {
+                    throw .Corrupt("a gzip header of more than 64 KiB")
+                }
+
+                return false
+            }
+        }
+
+        if length > GzipHeaderReader.most {
+            throw .Corrupt("a gzip header of more than 64 KiB")
+        }
+
+        return true
+    }
+
+    /// A part of it read, if it has that: false where it needs input.
+    mutating fn step(_ input: inout InputBuffer) throws(CompressionError) -> Bool {
+        let at = input.position
+        let count = input.count
+        unsafe {
+            match part {
+                case .Fixed => {
+                    if count < 10 {
+                        return false
+                    }
+
+                    flags = load8(at + 3)
+                    if load16(at) != 0x8B1F {
+                        throw .Corrupt("no gzip header")
+                    }
+
+                    if load8(at + 2) != 8 || (flags & 0xE0) != 0 {
+                        throw .Corrupt("a gzip header of no known kind")
+                    }
+
+                    header.isText = (flags & 1) != 0
+                    header.modified = load32(at + 4)
+                    header.operatingSystem = load8(at + 9) unchecked as U8
+                    self.take(10, &input)
+                    part = .ExtraLength
+                }
+                case .ExtraLength => {
+                    if (flags & 4) != 0 {
+                        if count < 2 {
+                            return false
+                        }
+
+                        extraLeft = load16(at)
+                        self.take(2, &input)
+                    }
+
+                    part = .Extra
+                }
+                case .Extra => {
+                    let taken = extraLeft < count ? extraLeft : count
+                    if taken > 0 {
+                        NativeMemory.append(from: RawPtr(address: at), byteCount: taken, to: &header.extra)
+                        self.take(taken, &input)
+                        extraLeft -= taken
+                    }
+
+                    if extraLeft > 0 {
+                        return false
+                    }
+
+                    part = .Name
+                }
+                case .Name => {
+                    if (flags & 8) != 0 {
+                        if !self.readText(&input) {
+                            return false
+                        }
+
+                        header.name = .fromUtf8Lossy(text)
+                        text = []
+                    }
+
+                    part = .Comment
+                }
+                case .Comment => {
+                    if (flags & 16) != 0 {
+                        if !self.readText(&input) {
+                            return false
+                        }
+
+                        header.comment = .fromUtf8Lossy(text)
+                        text = []
+                    }
+
+                    part = .Checksum
+                }
+                case .Checksum => {
+                    if (flags & 2) != 0 {
+                        if count < 2 {
+                            return false
+                        }
+
+                        if (crc.value & 0xFFFF) unchecked as Int != load16(at) {
+                            throw .Corrupt("the gzip header's checksum is wrong")
+                        }
+
+                        self.take(2, &input)
+                    }
+
+                    part = .Ended
+                }
+                case .Ended => { }
+            }
+        }
+
+        return true
+    }
+
+    /// Latin-1 made UTF-8, up to its zero: false where that has not come.
+    unsafe mutating fn readText(_ input: inout InputBuffer) -> Bool {
+        let end = input.end
+        var at = input.position
+        var ended = false
+        while at < end && !ended {
+            let byte = load8(at)
+            if byte == 0 {
+                ended = true
+            } else if byte < 0x80 {
+                text.append(byte unchecked as U8)
+            } else {
+                text.append((0xC0 | byte >> 6) unchecked as U8)
+                text.append((0x80 | (byte & 0x3F)) unchecked as U8)
+            }
+
+            at += 1
+        }
+
+        self.take(at - input.position, &input)
+        return ended
+    }
+
+    /// So many bytes gone past.
+    unsafe mutating fn take(_ count: Int, _ input: inout InputBuffer) {
+        if (flags & 2) != 0 {
+            crc.update(at: input.position, count: count)
+        }
+
+        input.position += count
+        length += count
+    }
+}

@@ -1,7 +1,6 @@
 module Sable.IO.Compression
 
 import Sable.IO.Hashing
-import Sable.Text
 
 /// What a deflate stream is wrapped in.
 @derive(Equatable)
@@ -32,10 +31,10 @@ final class InflateStream {
     }
 
     var format: DeflateFormat
+    var stage: Stage
     var limits: DecompressionLimits
     var dictionary: U8[]
     let inflate: Inflate
-    var stage: Stage
     var crc: Crc32
     var adler: Adler32
 
@@ -45,6 +44,9 @@ final class InflateStream {
     var totalRead: Int
     var totalWritten: Int
     var header: GzipHeader?
+
+    /// A header that has begun to come, and not ended.
+    var begunHeader: GzipHeaderReader.Kept?
 
     init(format: DeflateFormat, limits: DecompressionLimits, dictionary: U8[], isWide: Bool = false) {
         self.format = format
@@ -59,6 +61,7 @@ final class InflateStream {
         totalRead = 0
         totalWritten = 0
         header = none
+        begunHeader = none
         self.begin()
     }
 
@@ -135,6 +138,7 @@ final class InflateStream {
         totalRead = 0
         totalWritten = 0
         header = none
+        begunHeader = none
         self.begin()
     }
 
@@ -314,100 +318,28 @@ final class InflateStream {
     }
 
     fn startGzip() throws(CompressionError) -> Bool {
-        let start = inflate.input.position
-        let end = inflate.input.end
-        if end - start < 10 {
+        if let begun = begunHeader {
+            if !(try begun.reader.read(&inflate.input)) {
+                return false
+            }
+
+            header = begun.reader.header
+            begunHeader = none
+            return true
+        }
+
+        // Most come whole, and nothing of them is kept.
+        var reader = GzipHeaderReader()
+        if !(try reader.read(&inflate.input)) {
+            if reader.length > 0 {
+                begunHeader = GzipHeaderReader.Kept(reader)
+            }
+
             return false
         }
 
-        var parsed = GzipHeader()
-        var at = start + 10
-        unsafe {
-            let flags = load8(start + 3)
-            if load16(start) != 0x8B1F {
-                throw .Corrupt("no gzip header")
-            }
-
-            if load8(start + 2) != 8 || (flags & 0xE0) != 0 {
-                throw .Corrupt("a gzip header of no known kind")
-            }
-
-            parsed.isText = (flags & 1) != 0
-            parsed.modified = load32(start + 4)
-            parsed.operatingSystem = load8(start + 9) unchecked as U8
-            if (flags & 4) != 0 {
-                if end - at < 2 || end - at - 2 < load16(at) {
-                    return try self.waitForHeader()
-                }
-
-                let length = load16(at)
-                at += 2
-                while at < start + 12 + length {
-                    parsed.extra.append(load8(at) unchecked as U8)
-                    at += 1
-                }
-            }
-
-            var field = 8
-            while field <= 16 {
-                if (flags & field) != 0 {
-                    // Latin-1, made UTF-8.
-                    var text: U8[] = []
-                    var ended = false
-                    while at < end && !ended {
-                        let byte = load8(at)
-                        if byte == 0 {
-                            ended = true
-                        } else if byte < 0x80 {
-                            text.append(byte unchecked as U8)
-                        } else {
-                            text.append((0xC0 | byte >> 6) unchecked as U8)
-                            text.append((0x80 | (byte & 0x3F)) unchecked as U8)
-                        }
-
-                        at += 1
-                    }
-
-                    if !ended {
-                        return try self.waitForHeader()
-                    }
-
-                    if field == 8 {
-                        parsed.name = .fromUtf8Lossy(text)
-                    } else {
-                        parsed.comment = .fromUtf8Lossy(text)
-                    }
-                }
-
-                field += 8
-            }
-
-            if (flags & 2) != 0 {
-                if end - at < 2 {
-                    return try self.waitForHeader()
-                }
-
-                var checksum = Crc32()
-                checksum.update(at: start, count: at - start)
-                if (checksum.value & 0xFFFF) unchecked as Int != load16(at) {
-                    throw .Corrupt("the gzip header's checksum is wrong")
-                }
-
-                at += 2
-            }
-        }
-
-        inflate.input.position = at
-        header = parsed
+        header = reader.header
         return true
-    }
-
-    fn waitForHeader() throws(CompressionError) -> Bool {
-        if inflate.input.count >= inflate.input.capacity {
-            throw .Corrupt("a gzip header of more than 64 KiB")
-        }
-
-        return false
     }
 
     fn checkTrailer() throws(CompressionError) -> Bool {

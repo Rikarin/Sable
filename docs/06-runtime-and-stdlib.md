@@ -1323,9 +1323,14 @@ describers of all it boxes, and a function that registers them, which the
 build calls only where one of the units may write a value out by its
 describer (docs/05 §5.4). A type of the library that keeps an array with holes
 in it (`Deque`, `SlabPool`, the tree of `SortedDictionary` and `SortedSet`)
-has no parts to tell of: which places hold a value only its own code knows. A
-part of such a type is written as its `debugDescription()` says,
-`Holder(names: Deque(["a"]))`, or by its name where it has none (#2586). Eight
+has no parts to tell of: which places hold a value only its own code knows, so
+one is written by its name where it has no `debugDescription()` (#2586).
+
+A part of any type that is `Debug` is written as its `debugDescription()`
+says, `Login(user: "ann", password: <hidden>)`, wherever it is: a field, an
+element, a case's payload, what an `any P` or an `any Error` holds (#2191). The
+value `Reflect.describe` or `Mirror(of:)` is given is itself taken apart, which
+a `debugDescription()` may ask for of its own `self`. Eight
 objects inside one another are followed, through existentials as through
 fields, and the ninth is `...`, so that a cycle through existentials ends. It
 is only the description the compiler writes for a class that counts: a tree of

@@ -2784,7 +2784,12 @@ elements are the set's: `Set<F64>([1, 2.5])`.
 A hole, `\(expr)`, writes its value: a string as it is, a number, a `Bool`
 or a `Char` as text, a `Formattable` value as its `format` writes it, an
 enum as its case's name, a `Debug` value as it describes itself, and
-anything else as `Reflect.describe` does. A colon after the expression starts
+anything else as `Reflect.describe` does: its type's name and its parts, a
+part of a type that is `Debug` as that describes itself, wherever it is — a
+field, a tuple's element, a case's payload, the error of an `any Error`. So
+what a type leaves out of its `debugDescription()` is in no text of a value
+that holds it. Only the value `Reflect.describe` or `Mirror` is given is taken
+apart though its type is `Debug`. A colon after the expression starts
 a **format spec**, which runs to the hole's closing paren:
 
 ```sable

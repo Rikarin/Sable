@@ -128,6 +128,18 @@ struct XsdReference {
     var attribute: String?
 }
 
+// The keys of a constraint within an element, each with the element that has
+// it (its node table in Part 1, §3.11.5).
+final class XsdKeys {
+    let constraint: XsdConstraint
+    var nodes: [String: ObjectIdentity]
+
+    init(_ constraint: XsdConstraint, _ nodes: [String: ObjectIdentity]) {
+        self.constraint = constraint
+        self.nodes = nodes
+    }
+}
+
 // One document checked: the errors found, its IDs, and its keys' values.
 final class XsdRun {
     let loader: XsdLoader
@@ -139,7 +151,13 @@ final class XsdRun {
     var isFull: Bool = false
     var ids: [String: Bool] = [:]
     var references: XsdReference[] = []
-    var keys: [String: [String: Bool]] = [:]
+
+    // The keys that a keyref may refer to of the elements checked, those of
+    // each in it: where an element starts, its own and its children's are
+    // after what is there. 'holders' is how many of the children of the
+    // element being checked have left any.
+    var tables: XsdKeys[] = []
+    var holders: Int = 0
 
     // The places of the elements that a path asked for, and of their
     // siblings: each one's among those of its name, from 1, or 0 where it
@@ -240,6 +258,81 @@ final class XsdRun {
     }
 
     fn element(_ element: XmlElement, _ declared: XsdElement) throws(XmlSchemaError) {
+        let first = tables.count
+        let around = holders
+        holders = 0
+        try self.declared(element, declared, first)
+        leave(first, around)
+    }
+
+    // An element of a wildcard that no schema declares.
+    fn undeclared(_ element: XmlElement) throws(XmlSchemaError) {
+        let first = tables.count
+        let around = holders
+        holders = 0
+        try complex(element, loader.anyType, none)
+        leave(first, around)
+    }
+
+    // The keys of an element that ends, from the first on, made its
+    // parent's.
+    fn leave(_ first: Int, _ around: Int) {
+        join(first, tables.count)
+        holders = tables.count > first ? around + 1 : around
+    }
+
+    // The keys of the element's children, from the first on, and its own,
+    // from 'own' on, made one table for each constraint: a key that two of
+    // the children have, for elements that are not the same, is neither's,
+    // and one of the element's own is before its children's.
+    fn join(_ first: Int, _ own: Int) {
+        if holders < 2 && (own == first || own == tables.count) {
+            return
+        }
+
+        var all: [ObjectIdentity: XsdKeys[]] = [:]
+        for i in first..<own {
+            all.modify(ObjectIdentity(tables[i].constraint), default: []) { $0.append(tables[i]) }
+        }
+
+        var made: [ObjectIdentity: XsdKeys] = [:]
+        for (constraint, each) in all {
+            made[constraint] = xsdJoined(each)
+        }
+
+        for i in own..<tables.count {
+            let mine = tables[i]
+            let constraint = ObjectIdentity(mine.constraint)
+            guard let theirs = made[constraint] else {
+                made[constraint] = mine
+                continue
+            }
+
+            // Into the larger of the two.
+            if mine.nodes.count < theirs.nodes.count {
+                for (key, node) in mine.nodes {
+                    theirs.nodes[key] = node
+                }
+            } else {
+                for (key, node) in theirs.nodes {
+                    if mine.nodes[key] == none {
+                        mine.nodes[key] = node
+                    }
+                }
+
+                made[constraint] = mine
+            }
+        }
+
+        tables.removeLast(tables.count - first)
+        for (_, each) in made {
+            tables.append(each)
+        }
+
+        holders = 1
+    }
+
+    fn declared(_ element: XmlElement, _ declared: XsdElement, _ first: Int) throws(XmlSchemaError) {
         if declared.isAbstract {
             error(element, "<\(element.name)> is abstract")
             return
@@ -318,7 +411,7 @@ final class XsdRun {
             self.simple(element, simple ?? loader.builtins["anySimpleType"]!, declared)
         }
 
-        try constraints(element, declared)
+        try constraints(element, declared, first)
     }
 
     // An element of a simple type: no attributes but the instance's, no
@@ -600,7 +693,7 @@ final class XsdRun {
                 } else if wildcard.process == 0 {
                     error(child, "no element <\(child.name)> is declared")
                 } else {
-                    try self.complex(child, loader.anyType, none)
+                    try undeclared(child)
                 }
             }
         }
@@ -634,16 +727,30 @@ final class XsdRun {
     }
 
     // The element's unique, key and keyref constraints: keys and uniques
-    // first, then the references to keys, which those of the elements in it
-    // may hold.
-    fn constraints(_ element: XmlElement, _ declared: XsdElement) throws(XmlSchemaError) {
+    // first, then the references to keys, which it or the elements in it
+    // have, and no other (Part 1, §3.11.4).
+    fn constraints(_ element: XmlElement, _ declared: XsdElement, _ first: Int) throws(XmlSchemaError) {
+        if declared.constraints.isEmpty {
+            return
+        }
+
+        let own = tables.count
         for pass in 0..<2 {
+            if pass == 1 {
+                join(first, own)
+            }
+
             for constraint in declared.constraints {
                 if (constraint.kind == 2) != (pass == 1) {
                     continue
                 }
 
-                var seen: [String: Bool] = [:]
+                var seen: [String: ObjectIdentity] = [:]
+                var table: XsdKeys? = none
+                if let referred = constraint.referred {
+                    table = tables[first...].first(where: { $0.constraint === referred })
+                }
+
                 var selected: XPathNode[] = []
                 do {
                     // A selector looks only in the element, so its tree is
@@ -687,9 +794,8 @@ final class XsdRun {
 
                     let tuple = values.joined(separator: "', '")
                     if constraint.kind == 2 {
-                        let table = keys[constraint.refer] ?? [:]
-                        if table[tuple] == none {
-                            error(place, "no \(constraint.refer) is '\(tuple)', as \(constraint.name) refers to")
+                        if table?.nodes[tuple] == none {
+                            error(place, "no \(constraint.referred!.name) is '\(tuple)', as \(constraint.name) refers to")
                         }
 
                         continue
@@ -697,14 +803,52 @@ final class XsdRun {
 
                     if seen[tuple] != none {
                         error(place, "'\(tuple)' is not unique in \(constraint.name)")
+                        continue
                     }
 
-                    seen[tuple] = true
-                    keys.modify(constraint.name, default: [:]) { $0[tuple] = true }
+                    seen[tuple] = ObjectIdentity(place)
+                }
+
+                if constraint.isReferred && !seen.isEmpty {
+                    tables.append(XsdKeys(constraint, seen))
                 }
             }
         }
     }
+}
+
+// The tables of one constraint made one, the largest: no key that two have
+// for elements that are not the same.
+fn xsdJoined(_ all: XsdKeys[]) -> XsdKeys {
+    var into = all[0]
+    for each in all {
+        if each.nodes.count > into.nodes.count {
+            into = each
+        }
+    }
+
+    var clashing: String[] = []
+    for each in all {
+        if each === into {
+            continue
+        }
+
+        for (key, node) in each.nodes {
+            if let known = into.nodes[key] {
+                if known != node {
+                    clashing.append(key)
+                }
+            } else {
+                into.nodes[key] = node
+            }
+        }
+    }
+
+    for key in clashing {
+        into.nodes.remove(key)
+    }
+
+    return into
 }
 
 // Whether the attribute is one every element may have: a namespace

@@ -193,7 +193,14 @@ final class XsdParticle {
 final class XsdConstraint {
     let kind: Int
     let name: String
+
+    // A keyref's: the expanded name of the constraint it refers to, and
+    // that, found once all are made.
     var refer: String = ""
+    var referred: XsdConstraint? = none
+
+    // Whether a keyref refers to it, so that its keys are to be kept.
+    var isReferred: Bool = false
     var selector: XPath
     var fields: XPath[] = []
 
@@ -426,6 +433,11 @@ final class XsdLoader {
     var waiting: [ObjectIdentity: XsdUnmade[]] = [:]
     var heirs: XsdHeir[] = []
 
+    // The identity constraints by expanded name, and the keyrefs among them
+    // that are to find theirs: none once the schemas are compiled.
+    var constraints: [String: XsdConstraint] = [:]
+    var keyrefs: XsdConstraint[] = []
+
     // Every simple type made, named or not: what owns them.
     var simpleTypes: XsdSimple[] = []
     var attributes: [String: XsdAttribute] = [:]
@@ -562,6 +574,8 @@ final class XsdLoader {
         unmade = []
         waiting = [:]
         heirs = []
+        constraints = [:]
+        keyrefs = []
         openGroups = []
         openAttributeGroups = []
         openSimples = []
@@ -602,6 +616,7 @@ final class XsdLoader {
 
         try checkHeads()
         try typeHeirs()
+        try findKeys()
         compiled = true
     }
 
@@ -649,6 +664,29 @@ final class XsdLoader {
                 }
             }
         }
+    }
+
+    // Finds what each keyref refers to: a key or unique constraint of as
+    // many fields (Part 1, §3.11.6).
+    fn findKeys() throws(XmlSchemaError) {
+        for each in keyrefs {
+            guard let found = constraints[each.refer] else {
+                throw fail("the key \(each.refer) that the keyref \(each.name) refers to is not declared")
+            }
+
+            if found.kind == 2 {
+                throw fail("the keyref \(each.name) refers to \(each.refer), which is a keyref itself")
+            }
+
+            if found.fields.count != each.fields.count {
+                throw fail("the keyref \(each.name) has \(each.fields.count) fields, and \(each.refer), which it refers to, \(found.fields.count)")
+            }
+
+            found.isReferred = true
+            each.referred = found
+        }
+
+        keyrefs = []
     }
 
     // Gives the elements with no type that of their group's head, which may
@@ -1247,14 +1285,23 @@ final class XsdLoader {
                 continue
             }
 
+            guard let name = child.attribute("name") else {
+                throw fail("a \(kind) with no name")
+            }
+
             guard let selector = xsChild(child, "selector") else {
-                throw fail("the \(kind) \(child.attribute("name") ?? "") has no selector")
+                throw fail("the \(kind) \(name) has no selector")
             }
 
             let namespaces = xsdPrefixes(child)
-            let constraint = XsdConstraint(kind == "unique" ? 0 : kind == "key" ? 1 : 2, child.attribute("name") ?? "", try xsdPath(selector, namespaces))
+            let constraint = XsdConstraint(kind == "unique" ? 0 : kind == "key" ? 1 : 2, name, try xsdPath(selector, namespaces))
             if kind == "keyref" {
-                constraint.refer = xmlLocalName(child.attribute("refer") ?? "")
+                guard let refer = child.attribute("refer") else {
+                    throw fail("the keyref \(name) has no refer")
+                }
+
+                constraint.refer = try qname(refer, child, document)
+                keyrefs.append(constraint)
             }
 
             for field in xsChildren(child) {
@@ -1263,6 +1310,12 @@ final class XsdLoader {
                 }
             }
 
+            let key = "{\(document.target)}\(name)"
+            if constraints[key] != none {
+                throw fail("the constraint \(key) is declared twice")
+            }
+
+            constraints[key] = constraint
             made.constraints.append(constraint)
         }
     }

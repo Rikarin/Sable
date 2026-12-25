@@ -1073,3 +1073,96 @@ fn aNameWithANamespaceIsNotTheAdopters() throws {
     assertEqual(verdict(set, "<a xmlns='urn:a'>1</a>"), "ok")
     assertEqual(verdict(set, "<b xmlns='urn:a'>x</b>"), "/b: 'x' is not a T")
 }
+
+// ---- Which keys a keyref finds (#3632) --------------------------------------------
+
+// Shops of products and an order of one, the key and keyref where they are
+// put.
+fn shopsOf(_ inShop: String, _ inRoot: String) -> XmlSchemaSet {
+    let id = "<xs:complexType><xs:attribute name='id' type='xs:string'/></xs:complexType>"
+    return schemaOf("<xs:element name='r'><xs:complexType><xs:sequence><xs:element name='p' minOccurs='0'>\(id)</xs:element><xs:element name='shop' maxOccurs='unbounded'><xs:complexType><xs:sequence><xs:element name='p' minOccurs='0' maxOccurs='unbounded'>\(id)</xs:element><xs:element name='o' minOccurs='0'>\(id)</xs:element></xs:sequence></xs:complexType>\(inShop)</xs:element></xs:sequence></xs:complexType>\(inRoot)</xs:element>")
+}
+
+let shopKey = "<xs:key name='k'><xs:selector xpath='p'/><xs:field xpath='@id'/></xs:key>"
+
+fn shopRef(_ path: String) -> String {
+    return "<xs:keyref name='f' refer='k'><xs:selector xpath='\(path)'/><xs:field xpath='@id'/></xs:keyref>"
+}
+
+@test(arguments: [
+    ("<r><shop><p id='1'/></shop><shop><o id='1'/></shop></r>", "/r/shop[2]/o: no k is '1', as f refers to"),
+    ("<r><shop><o id='1'/></shop><shop><p id='1'/></shop></r>", "/r/shop[1]/o: no k is '1', as f refers to"),
+    ("<r><shop><p id='1'/><o id='1'/></shop><shop><p id='1'/><o id='1'/></shop></r>", "ok"),
+])
+fn aKeyrefFindsTheKeysOfItsElement(_ document: String, _ expected: String) {
+    assertEqual(verdict(shopsOf(shopKey + shopRef("o"), ""), document), expected)
+}
+
+// One of the root finds the keys of the shops, but none that two have; the
+// root's own are before theirs.
+@test(arguments: [
+    ("<r><shop><p id='1'/></shop><shop><p id='2'/><o id='1'/></shop><shop><o id='2'/></shop></r>", "ok"),
+    ("<r><shop><p id='1'/><p id='2'/></shop><shop><p id='1'/><o id='2'/></shop></r>", "ok"),
+    ("<r><shop><p id='1'/><p id='2'/></shop><shop><p id='1'/><o id='1'/></shop></r>", "/r/shop[2]/o: no k is '1', as f refers to"),
+    ("<r><shop><p id='1'/></shop><shop><p id='1'/></shop><shop><p id='1'/><o id='1'/></shop></r>", "/r/shop[3]/o: no k is '1', as f refers to"),
+    ("<r><shop><p id='1'/></shop><shop><o id='3'/></shop></r>", "/r/shop[2]/o: no k is '3', as f refers to"),
+])
+fn aKeyrefFindsTheKeysOfTheElementsInIts(_ document: String, _ expected: String) {
+    assertEqual(verdict(shopsOf(shopKey, shopRef("shop/o")), document), expected)
+}
+
+// An element that holds itself: the keys of the one before the others'.
+@test
+fn anElementsOwnKeysAreBeforeThoseInIt() {
+    let set = schemaOf("<xs:element name='n'><xs:complexType><xs:sequence><xs:element name='p' type='xs:string' minOccurs='0' maxOccurs='unbounded'/><xs:element ref='n' minOccurs='0' maxOccurs='unbounded'/><xs:element name='o' type='xs:string' minOccurs='0'/></xs:sequence></xs:complexType><xs:unique name='k'><xs:selector xpath='p'/><xs:field xpath='.'/></xs:unique><xs:keyref name='f' refer='k'><xs:selector xpath='o'/><xs:field xpath='.'/></xs:keyref></xs:element>")
+    let twice = "<n><p>1</p></n><n><p>1</p><p>2</p></n>"
+    assertEqual(verdict(set, "<n>\(twice)<o>1</o></n>"), "/n/o: no k is '1', as f refers to")
+    assertEqual(verdict(set, "<n><p>1</p>\(twice)<o>1</o></n>"), "ok")
+    assertEqual(verdict(set, "<n><p>1</p><p>3</p><p>4</p><p>5</p>\(twice)<o>2</o></n>"), "ok")
+    assertEqual(verdict(set, "<n><n>\(twice)<o>2</o></n><n><p>1</p><n><n><p>4</p></n></n></n><o>1</o></n>"), "ok")
+    assertEqual(verdict(set, "<n><n>\(twice)</n><n><n><p>4</p></n></n><o>4</o></n>"), "ok")
+}
+
+// Those of elements that no schema declares are their parent's too.
+@test
+fn keysAreFoundInElementsOfNoDeclaration() {
+    let set = schemaOf("<xs:element name='r'><xs:complexType><xs:sequence><xs:any processContents='lax' maxOccurs='unbounded'/></xs:sequence><xs:attribute name='o'/></xs:complexType><xs:keyref name='f' refer='k'><xs:selector xpath='.'/><xs:field xpath='@o'/></xs:keyref></xs:element><xs:element name='s'><xs:complexType><xs:attribute name='id'/></xs:complexType><xs:key name='k'><xs:selector xpath='.'/><xs:field xpath='@id'/></xs:key></xs:element>")
+    assertEqual(verdict(set, "<r o='1'><x><s id='1'/><s id='2'/></x></r>"), "ok")
+    assertEqual(verdict(set, "<r o='1'><x><s id='1'/><s id='1'/></x><s id='1'/></r>"), "ok")
+    assertEqual(verdict(set, "<r o='1'><x><s id='1'/></x><s id='1'/></r>"), "/r: no k is '1', as f refers to")
+}
+
+@test(arguments: [
+    (shopKey + shopRef("o").replacing("refer='k'", with: "refer='other'"), "the key {}other that the keyref f refers to is not declared"),
+    (shopKey + shopRef("o").replacing("refer='k'", with: "refer='f'"), "the keyref f refers to {}f, which is a keyref itself"),
+    (shopKey + shopRef("o").replacing(" refer='k'", with: ""), "the keyref f has no refer"),
+    (shopKey + shopRef("o").replacing("</xs:keyref>", with: "<xs:field xpath='@id'/></xs:keyref>"), "the keyref f has 2 fields, and {}k, which it refers to, 1"),
+    (shopKey + shopKey, "the constraint {}k is declared twice"),
+    (shopKey.replacing(" name='k'", with: ""), "a key with no name"),
+])
+fn aConstraintThatIsWrongIsAnError(_ constraints: String, _ why: String) {
+    assertEqual(verdict(shopsOf(constraints, ""), "<r><shop/></r>"), "error " + why)
+}
+
+// Two of one local name in two namespaces are two.
+@test
+fn aConstraintIsKnownByItsNamespaceToo() throws {
+    let set = XmlSchemaSet()
+    let key = "<xs:key name='k'><xs:selector xpath='.'/><xs:field xpath='@id'/></xs:key>"
+    let id = "<xs:complexType><xs:attribute name='id'/></xs:complexType>"
+    try set.add("<xs:schema \(xs) targetNamespace='urn:a'><xs:element name='p'>\(id)\(key)</xs:element></xs:schema>")
+    try set.add("<xs:schema \(xs) targetNamespace='urn:b'><xs:element name='p'>\(id)\(key)</xs:element></xs:schema>")
+    try set.add("<xs:schema \(xs) xmlns:a='urn:a' xmlns:b='urn:b'><xs:element name='r'><xs:complexType><xs:sequence><xs:element ref='a:p'/><xs:element ref='b:p'/></xs:sequence><xs:attribute name='o'/></xs:complexType><xs:keyref name='f' refer='b:k'><xs:selector xpath='.'/><xs:field xpath='@o'/></xs:keyref></xs:element></xs:schema>")
+    let children = "<p xmlns='urn:a' id='1'/><p xmlns='urn:b' id='2'/>"
+    assertEqual(verdict(set, "<r o='2'>\(children)</r>"), "ok")
+    assertEqual(verdict(set, "<r o='1'>\(children)</r>"), "/r: no k is '1', as f refers to")
+}
+
+// The keys of each of many shops are moved once, not once for each shop
+// after it: these would be twenty billion steps.
+@test
+fn theKeysOfManyElementsAreJoinedOnce() throws {
+    let set = shopsOf(shopKey, shopRef("shop/o"))
+    let document = "<r>" + (0..<100000).map({ "<shop><p id='\($0)'/><o id='\(99999 - $0)'/></shop>" }).joined(separator: "") + "</r>"
+    assertEqual(try set.validate(document).count, 0)
+}

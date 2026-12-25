@@ -1430,3 +1430,73 @@ fn aRecordReadAgainAtTheEndHasItsFields(_ text: String) async throws {
 
     expect(records == expected)
 }
+
+// ---- What a peer can make a streaming reader keep ----------------------------------
+
+@test(arguments: ["\n\n\n\n", "\r\n\r\n", "\r\r\r\r", "#a, \"ž\n", "# no line break "])
+fn aRecordAfterMuchThatIsSkippedIsWhereItIs(_ piece: String) throws {
+    var chunk: U8[] = []
+    chunk.append(utf8: piece.repeated(100))
+    var reader = CsvReader.streaming(dialect: CsvDialect(hasHeader: false, comment: 0x23))
+    reader.append(chunk)
+    expect(!(try reader.next()))
+    for _ in 0..<100 {
+        reader.append(chunk)
+        expect(!(try reader.next()) && !reader.isAtEnd)
+    }
+
+    // The next record is where it is in the whole text, and so is its error.
+    reader.append([0x0A, 0x61, 0x0A, 0x22, 0x62, 0x22, 0x63, 0x0A])
+    expect(try reader.next() && reader.record == ["a"])
+    let text = piece.repeated(10100) + "\na\n\"b\"c\n"
+    var whole = CsvReader(text, dialect: CsvDialect(hasHeader: false, comment: 0x23))
+    expect(try whole.next() && "\(reader.position)" == "\(whole.position)")
+    let error = expectThrows(CsvError.self) { _ = try reader.next() }
+    let other = expectThrows(CsvError.self) { _ = try whole.next() }
+    expect(error?.description() == other?.description())
+}
+
+@test
+fn positionsAreTheSameHoweverTheBytesAreCut() throws {
+    let text = "\r\n\r\r\n# x\r\n#\r\r\n\na,b\r\n# y\r\n\r\n\"c\r\nd\",e\r\"f\"g\r\n"
+    let dialect = CsvDialect(hasHeader: false, comment: 0x23)
+    var bytes: U8[] = []
+    bytes.append(utf8: text)
+    var whole = CsvReader(text, dialect: dialect)
+    var places: String[] = []
+    var expected = ""
+    do {
+        while try whole.next() {
+            places.append("\(whole.record) \(whole.position)")
+        }
+    } catch {
+        expected = error.description()
+    }
+
+    expect(places.count == 2 && expected.hasPrefix("line 13, column 4: "), "\(places) \(expected)")
+    for size in 1...bytes.count {
+        var reader = CsvReader.streaming(dialect: dialect)
+        var found: String[] = []
+        var thrown = ""
+        var at = 0
+        do {
+            while at < bytes.count {
+                let end = (at + size).min(bytes.count)
+                reader.append(bytes[at..<end])
+                at = end
+                while try reader.next() {
+                    found.append("\(reader.record) \(reader.position)")
+                }
+            }
+
+            reader.finish()
+            while try reader.next() {
+                found.append("\(reader.record) \(reader.position)")
+            }
+        } catch {
+            thrown = error.description()
+        }
+
+        expect(found == places && thrown == expected, "\(size) bytes at a time: \(found) \(thrown)")
+    }
+}

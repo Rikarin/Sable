@@ -1,0 +1,58 @@
+//=== a-hostile-document-costs-what-its-length-does
+//@ steps
+//@ env: SABLE_TEST_STABLE=1 SABLE_STATS=1
+// The documents that once made the serialisation libraries take time or
+// memory with the square of their length: how often each line of them ran is
+// counted (`--cover`), and the bytes allocated (`SABLE_STATS`), so nothing is
+// timed. Each has some thousands of whatever it was; a line run for each
+// pair of those runs millions of times.
+sable test cost.sb --cover lib/Sable.Serialize.Csv/CsvReader.sb --lcov counts.info | grep ^test result: \w+
+$ {python} -I -X utf8 most.py counts.info
+//--- most.py
+import sys
+
+most = {}
+for record in open(sys.argv[1], encoding="utf-8"):
+    if record.startswith("SF:"):
+        file = record[3:].strip().replace("\\", "/").rsplit("/", 1)[-1]
+        most[file] = (0, 0)
+    elif record.startswith("DA:"):
+        line, count = record[3:].split(",")[:2]
+        most[file] = max(most[file], (int(count), int(line)))
+for file, (count, line) in sorted(most.items()):
+    if count == 0:
+        print(f"{file}: nothing of it ran")
+    elif count > 500_000:
+        print(f"{file}: line {line} ran {count} times")
+    else:
+        print(f"{file}: no line ran more than 500,000 times")
+//--- cost.sb
+module SerializeCost
+
+import Sable.Serialize.Csv
+import Sable.Testing
+
+/// The bytes the body allocates.
+fn bytesAllocated(_ body: () throws -> Void) throws -> Int {
+    let before = MemoryStatistics.current().bytesAllocated
+    try body()
+    return MemoryStatistics.current().bytesAllocated - before
+}
+
+@test(arguments: ["\n", "\r\n", "#"])
+fn csvThatIsAllSkipped(_ piece: String) throws {
+    // Blank lines and comments were kept until a record came, and gone over
+    // again for each chunk (#3709).
+    var chunk: U8[] = []
+    chunk.append(utf8: piece)
+    var reader = CsvReader.streaming(dialect: CsvDialect(hasHeader: false, comment: 0x23))
+    var records = 0
+    let allocated = try bytesAllocated {
+        for _ in 0..<5000 {
+            reader.append(chunk)
+            records += try reader.next() ? 1 : 0
+        }
+    }
+    expect(records == 0)
+    expect(MemoryStatistics.current().bytesAllocated > 0 && allocated < 2000, "\(allocated) bytes")
+}

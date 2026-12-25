@@ -764,7 +764,9 @@ and where, and neither `--replay` of the saved inputs nor `sable test`
 runs them. Several targets are fuzzed one after another, each for the
 whole duration; `--runs n` tries so many inputs in one process that stops at the first failure.
 `--replay [input...]` runs the saved inputs (or those given) once each, and
-`--minimize <input>` shrinks one; `--list` lists the targets; what follows
+`--minimize <input>` shrinks one; `--list` lists the targets. A word that is
+a target's whole name chooses it alone, for each form of the command, and
+any other those whose names contain it (#2919). What follows
 `--` goes to libFuzzer, and what of it holds for running one input
 (`-rss_limit_mb`, `-malloc_limit_mb`, `-timeout`, `-max_len`, `-detect_leaks`,
 `-handle_*`) to each replay and minimizing too. A shell starts the fuzzer each

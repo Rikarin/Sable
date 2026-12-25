@@ -237,6 +237,20 @@ struct FuzzProgram {
     let mutates: Bool
 }
 
+/// The targets a word on the command line chooses: the one whose whole name
+/// it is, alone, else those whose names contain it; every one, with none.
+struct FuzzChoice {
+    let word: String?
+    let isWhole: Bool
+
+    init(_ word: String?, among names: Set<String>) {
+        self.word = word
+        isWhole = word != none && names.contains(word!)
+    }
+
+    fn takes(_ name: String) -> Bool => word == none || (isWhole ? name == word! : name.contains(word!))
+}
+
 struct FuzzCommand {
     static var usage: String => Commands.find("fuzz")!.help()
 
@@ -560,7 +574,7 @@ struct FuzzCommand {
             if program.targets.isEmpty {
                 Lines.error("sable fuzz: the program has no @fuzz functions")
             } else {
-                Lines.error("sable fuzz: no fuzz target is called '\(options.target ?? "")'; there are \(program.targets.joined(separator: ", "))")
+                FuzzCommand.noTarget(program.targets, options)
             }
 
             return 1
@@ -673,13 +687,28 @@ struct FuzzCommand {
             return none
         }
 
+        // The targets as the files say them, so that a word that names none
+        // is said before anything is compiled.
+        var names = Set<String>()
+        for tree in program.trees {
+            FuzzPlace.add(tree, &names)
+        }
+
+        let choice = FuzzChoice(options.target, among: names)
+        if !options.list && !names.isEmpty && !names.toArray().contains(where: { choice.takes($0) }) {
+            var sorted = names.toArray()
+            sorted.sort()
+            FuzzCommand.noTarget(sorted, options)
+            return none
+        }
+
         let parts = options.debug || options.list ? none : HarnessParts.fuzzContext(FuzzCommand.buildDirectory(program.targetDirectory), engine)
         // The build is of the targets named alone: what no other reaches of
         // the program is not compiled. '--list' compiles none. Its SIL is
         // optimized, as an input of the compiler's then takes two thirds of
         // the time (#934); not for a debugger, which looks for each variable.
         let result = TestHarness.compile(program.trees, kind: .Fuzz, debugDirectory: options.debug ? program.directory : none, optLevel: options.debug ? none : "2", parts: parts, fuzzing: { target in
-            !options.list && (options.target == none || target.qualifiedName.contains(options.target!))
+            !options.list && choice.takes(target.qualifiedName)
         })
 
         for warning in result.warnings {
@@ -699,7 +728,7 @@ struct FuzzCommand {
 
         var chosen: (target: (name: String, location: String), index: Int)[] = []
         for target in result.tests {
-            if options.target == none || target.qualifiedName.contains(options.target!) {
+            if choice.takes(target.qualifiedName) {
                 chosen.append((target: (name: target.qualifiedName, location: target.location), index: chosen.count))
             }
         }

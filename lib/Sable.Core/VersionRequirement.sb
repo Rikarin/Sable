@@ -31,7 +31,13 @@ module Sable.Core
 /// assert((try! VersionRequirement.parse("~1.1 || >=1.9")).best(of: available) == Version(1, 9, 0))
 /// ```
 public struct VersionRequirement {
-    /// The requirement as it was written, without surrounding white space.
+    /// The requirement as it was written, in the syntax it was read in,
+    /// without surrounding white space. `toString()` is it in Cargo's.
+    ///
+    /// ```sable
+    /// let req = try! VersionRequirement.parse(npm: "1.2.3 - 2.3")
+    /// assert(req.text == "1.2.3 - 2.3" && req.toString() == ">=1.2.3, <2.4.0")
+    /// ```
     public let text: String
 
     // Its alternatives: a version matches the requirement when it matches one.
@@ -74,7 +80,7 @@ public struct VersionRequirement {
         let bounds = VersionBounds {
             text: "=\(version)", lower: version, lowerInclusive: true, upper: version, upperInclusive: true, anyPreRelease: version.isPreRelease, preReleases: [:],
         }
-        return VersionRequirement(text: bounds.text, alternatives: [bounds])
+        return VersionRequirement(text: "=\(version)", alternatives: [bounds])
     }
 
     /// Whether no version can match it: `>2, <1`, or npm's `<0.0.0`, below
@@ -143,8 +149,8 @@ public struct VersionRequirement {
         return best
     }
 
-    /// What both allow: the two written as one, joined by `,` (each
-    /// alternative of one with each of the other's, when they have
+    /// What both allow: the two written as one in Cargo's syntax, joined by
+    /// `,` (each alternative of one with each of the other's, when they have
     /// alternatives).
     ///
     /// ```sable
@@ -162,15 +168,10 @@ public struct VersionRequirement {
             }
         }
 
-        var texts: String[] = []
-        for bounds in result {
-            texts.append(bounds.text)
-        }
-
-        return VersionRequirement(text: texts.joined(separator: " || "), alternatives: result)
+        return VersionRequirement(text: VersionRequirement.written(result), alternatives: result)
     }
 
-    /// What either allows: the two joined by `||`.
+    /// What either allows: the two joined by `||`, in Cargo's syntax.
     ///
     /// ```sable
     /// let either = (try! VersionRequirement.parse("~1.2")).union(try! VersionRequirement.parse(">=2"))
@@ -183,7 +184,17 @@ public struct VersionRequirement {
             result.append(bounds)
         }
 
-        return VersionRequirement(text: "\(text) || \(other.text)", alternatives: result)
+        return VersionRequirement(text: "\(toString()) || \(other.toString())", alternatives: result)
+    }
+
+    // The alternatives in Cargo's syntax.
+    static fn written(_ alternatives: VersionBounds[]) -> String {
+        var texts: String[] = []
+        for bounds in alternatives {
+            texts.append(bounds.text ?? bounds.written())
+        }
+
+        return texts.joined(separator: " || ")
     }
 
     // Whether the scalar is white space between comparators: Unicode's, and
@@ -608,7 +619,7 @@ public struct VersionRequirement {
                 bounds = try VersionRequirement.cargoAlternative(scalars, from, to)
             }
 
-            alternatives.append(bounds.named(String(scalars[from..<to])))
+            alternatives.append(bounds.named(npm ? none : String(scalars[from..<to])))
             if bars == last {
                 break
             }
@@ -655,20 +666,35 @@ extension VersionRequirement: Parsable {
 }
 
 extension VersionRequirement: Formattable {
-    /// The requirement as it was written.
+    /// As `toString()` gives it.
     public fn format(_ spec: FormatSpec) -> String {
-        return spec.padded(text)
+        return spec.padded(toString())
     }
 
-    /// The requirement as it was written: what `parse` reads back.
+    /// The requirement in Cargo's syntax, which `parse` reads back as one
+    /// that matches the same versions: as it was written, where that was
+    /// Cargo's, and one read by `parse(npm:)` written anew. The pre-releases
+    /// that npm's rule lets in are an interval of their own.
+    ///
+    /// ```sable
+    /// assert((try! VersionRequirement.parse(npm: "1.2.3")).toString() == "=1.2.3")
+    /// let req = try! VersionRequirement.parse(npm: ">=1.0.0-rc.1 <2")
+    /// assert(req.toString() == ">=1.0.0, <2.0.0 || [1.0.0-rc.1,1.0.0)")
+    /// ```
     public fn toString() -> String {
+        for bounds in alternatives {
+            if bounds.text == none {
+                return VersionRequirement.written(alternatives)
+            }
+        }
+
         return text
     }
 }
 
 extension VersionRequirement: Debug {
     public fn debugDescription() -> String {
-        return text
+        return toString()
     }
 }
 
@@ -690,8 +716,9 @@ struct PartialVersion {
 // One alternative of a requirement: the versions from 'lower' to 'upper'
 // ('none' for no bound), and which of their pre-releases it lets in.
 struct VersionBounds {
-    // The alternative as it was written.
-    var text: String
+    // The alternative as it was written in Cargo's syntax, or none for one
+    // read in npm's.
+    var text: String?
     var lower: Version?
     var lowerInclusive: Bool
     var upper: Version?
@@ -728,7 +755,7 @@ struct VersionBounds {
     }
 
     // These bounds written as the text says.
-    fn named(_ text: String) -> VersionBounds {
+    fn named(_ text: String?) -> VersionBounds {
         var bounds = self
         bounds.text = text
         return bounds
@@ -833,11 +860,77 @@ struct VersionBounds {
         return true
     }
 
-    // What both hold, written as the two joined by ','.
+    // These bounds in Cargo's syntax: the releases between them, then, for
+    // each release whose pre-releases they let in as in npm's syntax, those
+    // alone, an interval that ends before it. A comparator's '<1.0.0' would
+    // leave out the pre-releases of 1.0.0, and an interval's does not.
+    fn written() -> String {
+        if anyPreRelease {
+            // An interval, and where neither of its ends names a pre-release,
+            // a comparator that does: the lowest version there is.
+            let isNamed = (lower?.isPreRelease ?? false) || (upper?.isPreRelease ?? false)
+            if lower == none && upper == none {
+                return ">=0.0.0-0"
+            }
+
+            return isNamed ? interval() : "\(interval()), >=0.0.0-0"
+        }
+
+        var texts: String[] = []
+        for release in preReleases.map({ $0.0 }).sorted() {
+            let own = intersection(.bounded(release.firstPreRelease, true, release, false))
+            if !own.isEmptyInterval {
+                texts.append(own.interval())
+            }
+        }
+
+        // Where no release is between them they are written only if there is
+        // nothing else to write.
+        if texts.isEmpty || (lowestRelease.map { contains($0) } ?? false) {
+            texts.insert(releases(), at: 0)
+        }
+
+        return texts.joined(separator: " || ")
+    }
+
+    // The releases between the bounds, as comparators that name no
+    // pre-release: one is below its release, so that is the bound.
+    fn releases() -> String {
+        if let low = lower, let high = upper, low == high && lowerInclusive && upperInclusive && !low.isPreRelease {
+            return "=\(low)"
+        }
+
+        var texts: String[] = []
+        if let low = lower {
+            texts.append("\(low.isPreRelease || lowerInclusive ? ">=" : ">")\(low.release)")
+        }
+
+        if let high = upper {
+            texts.append("\(!high.isPreRelease && upperInclusive ? "<=" : "<")\(high.release)")
+        }
+
+        return texts.isEmpty ? "*" : texts.joined(separator: ", ")
+    }
+
+    // The bounds, one of which there is, as NuGet's interval.
+    fn interval() -> String {
+        if let low = lower, let high = upper, low == high && lowerInclusive && upperInclusive {
+            return "=\(low)"
+        }
+
+        return "\(lowerInclusive ? "[" : "(")\(lower.map { "\($0)" } ?? ""),\(upper.map { "\($0)" } ?? "")\(upperInclusive ? "]" : ")")"
+    }
+
+    // What both hold, written as the two joined by ',' where both were
+    // written in Cargo's syntax.
     fn intersection(_ other: VersionBounds) -> VersionBounds {
         var both = self
         both.narrow(to: other)
-        both.text = "\(text), \(other.text)"
+        both.text = none
+        if let ours = text, let theirs = other.text {
+            both.text = "\(ours), \(theirs)"
+        }
+
         return both
     }
 

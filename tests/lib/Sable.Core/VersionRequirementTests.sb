@@ -397,7 +397,7 @@ fn npmAndCargoReadABareVersionApart() {
     expect(requirement(">=1.0.0-rc.1, <2").matches(try! Version.parse("1.5.0-rc.2")))
     expect(npm("[1.0.0-rc.1,2.0)").matches(try! Version.parse("1.0.0-rc.2")) && !npm("[1.0.0-rc.1,2.0)").matches(try! Version.parse("1.1.0-rc.1")))
     expect(npm("[1.0, 2.0) <1.5").matches(Version(1, 4, 0)) && !npm("[1.0, 2.0) <1.5").matches(Version(1, 5, 0)))
-    expect(npm("  ").toString() == "" && npm("  ").matches(Version(7, 0, 0)))
+    expect(npm("  ").text == "" && npm("  ").toString() == "*" && npm("  ").matches(Version(7, 0, 0)))
     expect(npm(">*").isEmpty && npm("<x").isEmpty)
     expect(npm("^1.2.3").best(of: versions("1.2.3 1.9.0 1.9.1-rc.1 2.0.0")) == Version(1, 9, 0))
 }
@@ -493,7 +493,66 @@ fn everyReleaseNamedLetsItsPreReleasesIn() {
     }
 
     let both = req.intersection(try! VersionRequirement.parse(npm: "<1.5.0-z || 1.0.0-c"))
-    assertEqual(both.toString(), ">=1.0.0-a >=1.0.0-b <2.0.0-c <3.0.0-d, <1.5.0-z || >=1.0.0-a >=1.0.0-b <2.0.0-c <3.0.0-d, 1.0.0-c")
+    assertEqual(both.toString(), ">=1.0.0, <1.5.0 || [1.0.0-b,1.0.0) || [1.5.0-0,1.5.0-z) || =1.0.0-c")
     expect(both.matches(try! Version.parse("1.5.0-y")) && both.matches(try! Version.parse("1.0.0-c")))
     expect(!both.matches(Version(1, 5, 0)) && !both.matches(try! Version.parse("2.0.0-b")))
+}
+
+// #3230: a requirement read in npm's syntax was written in it, which `parse`
+// reads as Cargo's: '1.2.3' came back as '^1.2.3'.
+@test(arguments: [
+    ("1.2.3", "=1.2.3"),
+    ("1.2.3 - 2.3", ">=1.2.3, <2.4.0"),
+    ("^1.2 || ~2.1.4", ">=1.2.0, <2.0.0 || >=2.1.4, <2.2.0"),
+    (">1.2.3 <=2.0.0", ">1.2.3, <=2.0.0"),
+    ("", "*"),
+    ("1 || ", ">=1.0.0, <2.0.0 || *"),
+    ("<0.0.0", "<0.0.0"),
+    ("1.0.0-rc.1", "=1.0.0-rc.1"),
+    (">=1.0.0-rc.1", ">=1.0.0 || [1.0.0-rc.1,1.0.0)"),
+    (">=1.0.0-rc.1 <1.0.0", "[1.0.0-rc.1,1.0.0)"),
+    (">1.0.0-a <=1.0.0-b", "(1.0.0-a,1.0.0-b]"),
+    (">=1.0.0-a <2.0.0-b", ">=1.0.0, <2.0.0 || [1.0.0-a,1.0.0) || [2.0.0-0,2.0.0-b)"),
+])
+fn npmsSyntaxIsWrittenInCargos(_ text: String, _ written: String) {
+    assertEqual(npm(text).toString(), written)
+    assertEqual("\(npm(text))", written)
+    assertEqual(npm(text).text, text.trimmed())
+}
+
+@test
+fn anNpmRequirementsUnionsAndIntersectionsAreWrittenInCargos() {
+    assertEqual(npm("1.2.3").union(requirement("^3")).toString(), "=1.2.3 || ^3")
+    assertEqual(npm("").intersection(requirement("^1")).toString(), ">=1.0.0, <2.0.0")
+    assertEqual(npm(">=1.2.0 <2").intersection(npm("<1.5 || 3")).toString(), ">=1.2.0, <1.5.0 || >=3.0.0, <2.0.0")
+    // A pre-release of Cargo's lets in all of them, whichever bounds are left.
+    assertEqual(npm(">=1.0.0 <2.0.0").intersection(requirement(">=0.9.0-rc")).toString(), "[1.0.0,2.0.0), >=0.0.0-0")
+    assertEqual(npm("").intersection(requirement(">=0.0.0-0")).toString(), "[0.0.0-0,)")
+}
+
+let npmWords: Gen<String> = .element(of: [
+    "", "1.0.0", "^0.1", "~1.0", ">=1.0.0-a", ">1.0.0-a <1.0.0", "<1.0.0", "<=1.0.0-b", "0.1.0-a - 1.0.0-b", ">0.1.0 <1.0.1-a", "1.0.0-b", ">*", "<0.0.0", "[0.1.0,1.0.0-b]",
+    ">=0.0.0-0", ">1.0.0-a >=1.0.0-a",
+])
+
+let cargoWords: Gen<String> = .element(of: ["*", "^1", ">=0.1.0-a", "<1.0.0", "[0.1.0,1.0.0)", "<=1.0.0-b", "=1.0.0", ">=0.0.0-0"])
+
+let close: Gen<String> = .element(of: [
+    "0.0.0-0", "0.0.0", "0.0.1", "0.1.0-0", "0.1.0-a", "0.1.0-b", "0.1.0", "0.1.1-a", "0.1.1", "1.0.0-0", "1.0.0-a", "1.0.0-a.1", "1.0.0-b", "1.0.0-c", "1.0.0", "1.0.1-0", "1.0.1-a",
+    "1.0.1", "1.1.0-a", "1.1.0", "2.0.0-0", "2.0.0-a", "2.0.0", "3.0.0",
+])
+
+@test
+fn whatIsWrittenMatchesTheSameVersions() {
+    forAll(npmWords.array(count: 3...3), cargoWords, close) { texts, cargo, version in
+        let v = try! Version.parse(version)
+        let made = [
+            npm(texts[0]), npm(texts[0]).union(requirement(cargo)), npm(texts[0]).intersection(npm(texts[1])),
+            npm(texts[0]).union(npm(texts[1])).intersection(requirement(cargo)), requirement(cargo).intersection(npm(texts[0])).union(npm(texts[2])),
+            npm(texts[0]).intersection(requirement(cargo)).intersection(npm(texts[1])),
+        ]
+        for req in made {
+            expect(requirement(req.toString()).matches(v) == req.matches(v), "'\(req)', of '\(req.text)', and \(v)")
+        }
+    }
 }

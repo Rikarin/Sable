@@ -106,14 +106,17 @@ fn largest(_ values: F64[:]) -> F64 {{
     return most
 }}
 
+/// The first element not within the tolerance of the one expected, scaled by
+/// the greatest of those: a NaN is within none.
+fn firstApart(_ actual: F64[:], _ expected: F64[:], tolerance: F64) -> Int? {{
+    let scale = largest(expected) * tolerance
+    return (0..<actual.count).firstIndex(where: {{ !((actual[$0] - expected[$0]).abs() <= scale) }})
+}}
+
 fn expectClose(_ actual: F64[:], _ expected: F64[:], tolerance: F64 = 1e-9, file: String = #file, line: Int = #line) {{
     expect(actual.count == expected.count, "\\(actual.count) elements, not \\(expected.count)", file: file, line: line)
-    let scale = largest(expected) * tolerance
-    for i in 0..<actual.count {{
-        if (actual[i] - expected[i]).abs() > scale {{
-            expect(false, "element \\(i): \\(actual[i]), not \\(expected[i])", file: file, line: line)
-            return
-        }}
+    if let i = firstApart(actual, expected, tolerance: tolerance) {{
+        expect(false, "element \\(i): \\(actual[i]), not \\(expected[i])", file: file, line: line)
     }}
 }}
 
@@ -137,6 +140,13 @@ fn expectOrthonormalColumns(_ q: Tensor<F64>, file: String = #file, line: Int = 
 
 /// The diagonal matrix of the values.
 fn diagonal(_ values: F64[:]) -> Tensor<F64> => Tensor(shape: [values.count, values.count]) {{ $0[0] == $0[1] ? values[$0[0]] : 0.0 }}
+
+@test
+fn aNanIsCloseToNoNumber() {{
+    expect(firstApart([1.0, F64.nan], [1.0, 2.0], tolerance: 1e-4) == 1)
+    expect(firstApart([1.0, 2.0], [F64.nan, 2.0], tolerance: 1e-4) == 0)
+    expect(firstApart([1.0, 2.0], [1.0, 2.0], tolerance: 0) == none)
+}}
 """)
 
 for name, a in square:

@@ -3364,6 +3364,11 @@ awaited as the scope ends.
   which must be Sendable; a local function brings what it uses, and what the
   local functions it calls do, by the rules of a closure's captures. In an
   `unsafe` block the programmer vouches for what is shared.
+- `@Sendable` is part of the function type, as `@escaping` is: `let g = start`
+  has the type `(@escaping @Sendable () -> Void) -> Task<Void>`, a call of `g`
+  checks its closure as a call of `start` does, and neither is a value of the
+  type without it. A function that does not ask for it fits where one that
+  does is wanted.
 - What a task gives back crosses too: the result of `Task.spawn`,
   `Task.detached`, `Task.blocking`, `Task.limited` and a group's children is
   `T: Sendable`, and so is that of an `async let`, and what it throws
@@ -3671,7 +3676,7 @@ written into the program as a constant is. A parameter may be an
 | `@flags` | enum | Bitset semantics |
 | `@escaping` | type of a param of function type, or of a function type's parameter | Closure may outlive the call (§17): part of the function type. Written on the type, `f: @escaping () -> Int`; before the parameter it is S1014 |
 | `@autoclosure` | type of a param of type `() -> T` | The argument, written as a `T`, is the body of a closure the callee calls when it wants the value (§5, S3515) |
-| `@Sendable` | type of a param of function type, of a union case's closure payload, or of a stored closure property | Closure runs as a task: its captures are Sendable (§6, §9, §19) |
+| `@Sendable` | type of a param of function type, or of a function type's parameter, of a union case's closure payload, or of a stored closure property | Closure runs as a task: its captures are Sendable (§6, §9, §19) |
 | `@polymorphic` | generic fn | Single boxed instantiation |
 | `@deprecated("use X")` | any | Warning at use site |
 | `@available(macos, linux)`, `@available(macos: "14", *)` | any | Platform and version gate: a use in a build for another platform is S3096, and one from code built for an older version, unchecked by `#available`, S3668 (§22.1) |

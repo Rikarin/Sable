@@ -3040,11 +3040,12 @@ not kept: <why>` and `reached after lowering: <body> (<why>)`.
 checked and lowered whole in the same process: each file is checked and
 its warnings compared with those kept and said now; each part written has
 the functions and the IR the whole unit's has; each part kept has the
-functions it had and the key the whole unit's lowering gives it; the
-shared part's functions are as kept; and the unit's roots, types and asks
-are the same, and what it relied on of other units. An internal error says which,
-and writes the IR of a part that differs (`<hash>.reached.ll`,
-`<hash>.whole.ll`). `front-end-reach-tests.sb` has a one-body change
+functions it had and the key the whole unit's lowering gives it, but for
+the globals the unit has since; the shared part's functions are as kept;
+and the unit's roots and types are the same, what it relied on of other
+units, and what it asks, but for what a body that is gone asked before. An
+internal error says which, and writes the IR of a part that differs
+(`<hash>.reached.ll`, `<hash>.whole.ll`). `front-end-reach-tests.sb` has a one-body change
 checking and lowering that body alone (and again with lines added above
 it), a generic's body, an instance asked for anew, an added overload, a
 changed signature, a new conformance and an extension changing what a
@@ -4290,7 +4291,9 @@ decides where they come from, and every reader goes through it
 (`LibrarySource`, `compiler/src/Symbols/LibrarySource.sb`). Its files, by
 name and content, are hashed into the compiler's identity, with a mark that
 it reads a checkout: nothing the build cache holds from the embedded library
-is used with it, and two runs over the same files share their entries. Among
+is used with it, and two runs over the same files share their entries.
+(`sable --version` says the executable's own identity, with a checkout or
+without.) Among
 them the library's own unit: a build that finds it kept declares the library
 from the symbols beside it (`std.symbols`), as with the embedded one, and the
 first build of a library changed declares it from its source (until 0.24.0

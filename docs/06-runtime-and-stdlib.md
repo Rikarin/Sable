@@ -706,10 +706,8 @@ was given says.
 **A library's generic code compiled once** (#297 stage 7). A library's
 unit records the generic functions of its files it compiled once — for its
 own opened calls — each with whether it writes out a value of a type it is
-given, and which of them are **inlinable**: marked `@inlinable` or
-`@inline(always)`, or of at most `SilGen.inlinableSize` (120) SIL
-instructions and not `@inline(never)`. `sable dump interface` prints the
-record; no build copies such code into another unit any more (#3072). Until
+given. `sable dump interface` prints the record; no build copies such code into
+another unit any more (#3072), so nothing marks what may be. Until
 #651 an unspecialized build compiled every generic function of the
 library's files into its archive for other units to call; with the switch
 gone, a unit lowers what it uses of a library's generic code, as it does

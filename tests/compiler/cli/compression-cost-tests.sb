@@ -1,0 +1,144 @@
+//=== a-window-is-moved-seldom-however-small-its-blocks
+//@ steps
+//@ env: SABLE_TEST_STABLE=1
+// Streams whose window was moved down in memory for each of their blocks, or
+// for each byte given, however few bytes that made (#3740): how often it is
+// moved is counted (`--cover`), so nothing is timed. There are some 170,000
+// blocks and pieces.
+sable test moves.sb --cover lib/Sable.IO.Compression/OutputWindow.sb --lcov counts.info | grep ^test result: \w+
+$ {python} -I -X utf8 moves.py {root} counts.info
+//--- moves.py
+import sys
+
+moves = 0
+found = 0
+source = []
+for record in open(sys.argv[2], encoding="utf-8"):
+    if record.startswith("SF:"):
+        source = open(f"{sys.argv[1]}/{record[3:].strip()}", encoding="utf-8").read().split("\n")
+    elif record.startswith("DA:"):
+        line, count = record[3:].split(",")[:2]
+        if "copyBytes(from: end - keep" in source[int(line) - 1]:
+            found += 1
+            moves += int(count)
+if found == 0 or moves == 0:
+    print("nothing was moved")
+elif moves > 2000:
+    print(f"windows were moved {moves} times")
+else:
+    print("windows were moved no more than 2,000 times")
+//--- moves.sb
+module Moves
+
+import Sable.IO
+import Sable.IO.Compression
+import Sable.Testing
+
+/// A zstd block of so many bytes: as they are, or one repeated.
+fn block(_ byte: U8, repeated count: Int, isLast: Bool) -> U8[] {
+    let header = (isLast ? 1 : 0) | (count == 1 ? 0 : 1) << 1 | count << 3
+    return [U8(header & 255), U8(header >> 8 & 255), U8(header >> 16), byte]
+}
+
+/// A frame with a window's descriptor, its window filled, and then so many
+/// blocks of one byte.
+fn frame(window descriptor: Int, small: Int) -> U8[] {
+    var bytes: U8[] = [0x28, 0xB5, 0x2F, 0xFD, 0, U8(descriptor)]
+    let base = 1024 << (descriptor >> 3)
+    let window = base + base / 8 * (descriptor & 7)
+    for _ in 0..<(window + 131071) / 131072 {
+        bytes.append(contentsOf: block(0, repeated: 131072, isLast: false))
+    }
+
+    for i in 1...small {
+        bytes.append(contentsOf: block(7, repeated: 1, isLast: i == small))
+    }
+
+    return bytes
+}
+
+/// How many bytes a decoder makes of a stream, let go of as they come.
+fn length(_ bytes: U8[]) throws -> Int {
+    var reader = ZstdReader(MemoryStream(bytes))
+    var room = U8[](repeating: 0, count: 65536)
+    var total = 0
+    while true {
+        let got = try reader.read(into: &room[0...])
+        if got == 0 {
+            return total
+        }
+
+        total += got
+    }
+}
+
+// Every window from 128 KiB to 2 MiB.
+@test
+fn zstdWindows() throws {
+    for descriptor in 56...88 {
+        expect(try length(frame(window: descriptor, small: 3000)) % 131072 == 3000)
+    }
+}
+
+// A window of 1 MiB, in the memory a frame of another length left: one that
+// says its length has memory for that, and for a block, which the next makes
+// twice as much.
+@test
+fn zstdAfterAnotherFrame() throws {
+    for more in 0..<16 {
+        let size = 32768 * (14 + more)
+        var bytes: U8[] = [0x28, 0xB5, 0x2F, 0xFD, 0xA0, U8(size & 255), U8(size >> 8 & 255), U8(size >> 16), 0]
+        for i in 1...14 + more {
+            bytes.append(contentsOf: block(0, repeated: 32768, isLast: i == 14 + more))
+        }
+
+        bytes.append(contentsOf: frame(window: 80, small: 2000))
+        expect(try length(bytes) == size + (1 << 20) + 2000)
+    }
+}
+
+// A dictionary that is 64 KiB less than the memory comes to be, which is
+// what is asked for at each step.
+@test
+fn lzmaDictionaries() throws {
+    for log in [20, 21, 22] {
+        var packed = Lzma.compress(U8[](repeating: 0, count: 40 << 20), level: 1)
+        packed.writeU32((1 << U32(log)) - 65536, at: 1, endian: .Little)
+        expect(try Lzma.decompress(packed).count == 40 << 20)
+    }
+}
+
+@test
+fn lz4Blocks() throws {
+    let encoder = Lz4Encoder()
+    var packed = ByteBuffer()
+    encoder.compress(U8[](repeating: 1, count: 200_000), into: &packed)
+    for _ in 0..<20_000 {
+        encoder.compress([2], into: &packed)
+        encoder.flush(into: &packed)
+    }
+
+    encoder.finish(into: &packed)
+    var output = ByteBuffer()
+    expect(try Lz4Decoder().decompress(packed.bytes, into: &output).produced == 220_000)
+}
+
+// A byte at a time.
+@test
+fn deflateInPieces() throws {
+    var bytes: U8[] = []
+    var state: U32 = 1
+    for _ in 0..<100_000 {
+        state = state &* 1664525 &+ 1013904223
+        bytes.append(U8(state >> 26))
+    }
+
+    let packed = Deflate.compress(bytes)
+    var decoder = DeflateDecoder()
+    var output = ByteBuffer()
+    for i in 0..<packed.count {
+        try decoder.decompress(packed[i..<i + 1], into: &output)
+    }
+
+    expect(output.bytes == bytes)
+}

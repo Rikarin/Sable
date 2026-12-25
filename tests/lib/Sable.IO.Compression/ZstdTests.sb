@@ -599,3 +599,45 @@ fn aContentSizeThatLiesCostsNoMoreThanTheLimits() {
     expectThrows(CompressionError.Corrupt("a frame shorter than it says")) { try Zstd.decompress(bytes, into: &room, limits: DecompressionLimits(maximumRatio: 10)) }
     expect(room.capacity <= 65536 + 10 * bytes.count)
 }
+
+@test
+fn windowsOfEverySizeKeepWhatIsCopiedFrom() throws {
+    // Of 128 to 1920 KiB: where the memory was as large as the window and a
+    // block, and the window moved for each block (#3740). A frame may say its
+    // window is larger than the encoder's was.
+    for (log, descriptor) in [(17, 56), (17, 57), (18, 68), (19, 78), (20, 80), (20, 87)] {
+        let bytes = sample(4, 3 << log, seed: U64(descriptor))
+        let encoder = ZstdEncoder(level: 3, windowLog: log)
+        var packed = ByteBuffer()
+        var at = 0
+        while at < bytes.count {
+            let piece = at % 7 == 0 ? 100_000 : 3000
+            let end = at + piece < bytes.count ? at + piece : bytes.count
+            encoder.compress(bytes[at..<end], into: &packed)
+            encoder.flush(into: &packed)
+            at = end
+        }
+
+        encoder.finish(into: &packed)
+        var frame = packed.takeBytes()
+        require((frame[4] & 0x20) == 0 && Int(frame[5]) == (log - 10) << 3)
+        frame[5] = U8(descriptor)
+        expect((try Zstd.decompress(frame)) == bytes)
+    }
+}
+
+@test
+fn manyFramesDoNotEachMoveTheOutput() throws {
+    // Each made room for itself alone.
+    let decoder = ZstdDecoder()
+    var output = ByteBuffer()
+    var moves = 0
+    for i in 0..<3000 {
+        let room = output.capacity
+        try decoder.decompress(Zstd.compress(U8[](repeating: U8(i & 255), count: 100)), into: &output)
+        moves += output.capacity == room ? 0 : 1
+    }
+
+    expect(output.count == 300_000)
+    expect(moves < 30)
+}

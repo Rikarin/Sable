@@ -37,9 +37,16 @@ public union SignatureAlgorithm: Sendable {
         }
     }
 
-    /// The one given, or the one the key signs with.
+    /// The one given, or the one the key signs with: what is written and
+    /// signed after it is, as everything that signs asks here first.
+    /// `Unsupported` for one with a hash that has no identifier, or a salt
+    /// the key has no room for.
     static fn chosen(_ given: SignatureAlgorithm?, for key: PrivateKey) throws(CertificateError) -> SignatureAlgorithm {
         if let given {
+            if !given.canSign(with: key) {
+                throw .Unsupported(reason: "a signature of \(given)")
+            }
+
             return given
         }
 
@@ -48,6 +55,29 @@ public union SignatureAlgorithm: Sendable {
         }
 
         return own
+    }
+
+    fn canSign(with key: PrivateKey) -> Bool {
+        match self {
+            case .Ecdsa(let hash)    => return SignatureIdentifiers.has(hash)
+            case .RsaPkcs1(let hash) => return SignatureIdentifiers.has(hash)
+            case .RsaPss(let hash, let maskHash, let saltByteCount) => {
+                if !SignatureIdentifiers.has(hash) || !SignatureIdentifiers.has(maskHash) || saltByteCount < 0 || saltByteCount > longestSalt {
+                    return false
+                }
+
+                // One of another algorithm is refused as it signs.
+                guard case .Rsa(let own) = key else {
+                    return true
+                }
+
+                // RFC 8017 §9.1.1, of a number of one bit fewer than the
+                // modulus.
+                return (own.publicKey.bitCount - 1 + 7) / 8 >= hash.digestByteCount + saltByteCount + 2
+            }
+            case .Ed25519    => return true
+            case .Unknown(_) => return false
+        }
     }
 
     init(reading reader: inout AsnReader) throws(AsnError) {
@@ -98,6 +128,9 @@ public union SignatureAlgorithm: Sendable {
     /// The salt's length where the parameters say none.
     static let usualSalt: Int = 20
 
+    /// The longest salt that is read, and so written.
+    static let longestSalt: Int = 256
+
     /// RSASSA-PSS-params (RFC 4055 §3.1), of SHA-2 functions: the defaults,
     /// which are SHA-1, are not taken. A salt that is left out is of 20
     /// bytes, and a trailer field is 1 where there is one, which it need not
@@ -134,7 +167,7 @@ public union SignatureAlgorithm: Sendable {
         }
 
         try sequence.finish()
-        if salt < 0 || salt > 256 {
+        if salt < 0 || salt > longestSalt {
             throw .OutOfRange(at: 0, reason: "a salt of \(salt) bytes")
         }
 

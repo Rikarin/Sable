@@ -1,9 +1,11 @@
 module Sable.Net.Grpc
 
 import Sable.Concurrency
+import Sable.Diagnostics
 import Sable.IO
 import Sable.Net
 import Sable.Net.Http
+import Sable.Time
 
 // Name resolution and load balancing (gRPC's naming.md and
 // load-balancing.md): a channel's host resolved to its addresses, and each
@@ -18,11 +20,12 @@ import Sable.Net.Http
 /// ```
 @derive(Equatable)
 public enum GrpcLoadBalancing: Sendable {
-    /// The first address that connects, for every call, until it fails;
-    /// then the next. gRPC's default.
+    /// The first address that connects, for every call, until it does no
+    /// longer; then the next. gRPC's default.
     PickFirst
 
-    /// Each address in turn, a call each, past those that do not connect.
+    /// Each address in turn, a call each, past those that do not connect:
+    /// the others have the same number of calls.
     RoundRobin
 
     /// The name a service config gives it.
@@ -39,7 +42,10 @@ public enum GrpcLoadBalancing: Sendable {
 }
 
 /// What a channel's host is resolved by, to the addresses its calls may go
-/// to.
+/// to: for the first call, and again once a connection to one of them could
+/// not be made or has ended, half a minute after the last time at the
+/// earliest, while calls go on with the addresses known. Where none of them
+/// can be connected to, the next call waits for it.
 public protocol GrpcResolver: Sendable {
     /// The addresses of the host, at the port. The status it throws is that
     /// of the call it is asked for; with none at all the call fails
@@ -93,125 +99,335 @@ public struct GrpcStaticResolver: GrpcResolver {
     }
 }
 
-/// What a balancer knows: the addresses, once resolved, the connections to
-/// each, and which it picks next.
+/// What a balancer knows of one address.
+struct GrpcAddressState {
+    /// The connections to it.
+    let connections: HttpClientHandler
+
+    /// How often it had connected when last looked at.
+    var timesConnected: Int = 0
+
+    /// How often no connection could be made since the last that was, when
+    /// that was last found, and until when it is left out for it.
+    var failures: Int = 0
+    var failedAt: Duration = .zero
+    var leftOutUntil: Duration = .zero
+
+    init(_ connections: HttpClientHandler) {
+        self.connections = connections
+    }
+
+    /// Left out for a time that grows with the failures, a fifth more or
+    /// less, so that many clients do not come back at once.
+    mutating fn leaveOut(after failures: Int, at now: Duration) {
+        let most = GrpcBalancer.backoff.backoff(after: failures).totalNanoseconds
+        leftOutUntil = now + .nanoseconds(.random(in: most / 5 * 4...most / 5 * 6))
+    }
+}
+
+/// What a balancer knows: the addresses, once resolved, what of each, and
+/// which it picks next.
 struct GrpcBalancerState {
     var addresses: SocketAddress[] = []
-    var handlers: Dictionary<SocketAddress, HttpClientHandler> = Dictionary()
+    var known: Dictionary<SocketAddress, GrpcAddressState> = Dictionary()
     var next: Int = 0
+
+    /// The connections to addresses the host no longer has, while calls go
+    /// on over them.
+    var leaving: HttpClientHandler[] = []
+
+    /// Whether none of the addresses could be connected to, so that the
+    /// next call waits for others.
+    var isStale: Bool = false
+
+    /// Whether the host is to be resolved again as calls go on, when it was
+    /// last begun to be, and what does it now.
+    var isDue: Bool = false
+    var resolvedAt: Duration = .zero
+    var resolving: Task<()>? = none
+
+    /// How often it was begun to be resolved, and which of those the
+    /// addresses are of.
+    var resolutions: Int = 0
+    var adopted: Int = 0
+
+    /// The number of a resolution begun now.
+    mutating fn beginResolution(at now: Duration) -> Int {
+        isDue = false
+        resolvedAt = now
+        resolutions += 1
+        return resolutions
+    }
+
+    /// The addresses a resolution gave, unless one begun later has: those
+    /// known are kept as they are, with their connections.
+    mutating fn adopt(_ found: SocketAddress[], of resolution: Int, _ policy: GrpcLoadBalancing, _ make: (SocketAddress) -> HttpClientHandler) {
+        if resolution < adopted {
+            return
+        }
+
+        adopted = resolution
+        isStale = false
+        let picked = next < addresses.count ? addresses[next] : none
+        var kept = Dictionary<SocketAddress, GrpcAddressState>()
+        addresses = []
+        for address in found {
+            if !kept.contains(address) {
+                addresses.append(address)
+                kept[address] = known[address] ?? GrpcAddressState(make(address))
+            }
+        }
+
+        for (address, one) in known {
+            if !kept.contains(address) {
+                leaving.append(one.connections)
+            }
+        }
+
+        known = kept
+        next = 0
+        if policy == .PickFirst, let address = picked {
+            next = addresses.firstIndex { $0 == address } ?? 0
+        }
+    }
+
+    /// The address a call goes to that has tried those given: the next, past
+    /// those left out unless there is no other; none where it has tried all.
+    /// One that was left out is so again while this call finds out.
+    mutating fn pick(past tried: SocketAddress[], _ policy: GrpcLoadBalancing, at now: Duration) -> (SocketAddress, HttpClientHandler)? {
+        for takesAny in [false, true] {
+            for step in 0..<addresses.count {
+                let at = (next + step) % addresses.count
+                let address = addresses[at]
+                if tried.contains(element: address) || !takesAny && known[address]!.leftOutUntil > now {
+                    continue
+                }
+
+                next = policy == .RoundRobin ? at + 1 : at
+                var connections: HttpClientHandler? = none
+                known.modify(address) { one in
+                    if one.failures > 0 {
+                        one.leaveOut(after: one.failures, at: now)
+                    }
+
+                    connections = one.connections
+                }
+
+                return (address, connections!)
+            }
+        }
+
+        return none
+    }
+}
+
+/// Who has the addresses a resolution gives, if it is still there.
+struct GrpcResolutionTaker: Sendable {
+    let take: @Sendable (SocketAddress[]) -> ()
 }
 
 /// A channel's sender when it balances: each request sent to an address of
 /// the host, as the policy picks, over connections of its own to each.
-/// An address that cannot be connected to is passed over for the next;
-/// once none can, the host is resolved again for the next call.
+///
+/// An address no connection can be made to, in time and with its TLS, is
+/// passed over for the next, and left out for a while that grows from a
+/// second to two minutes (gRPC's connection-backoff.md), unless there is no
+/// other. That, and a connection that has ended, has the host resolved
+/// again.
 @immutable
 final class GrpcBalancer: HttpHandler {
+    static let backoff: GrpcRetryPolicy = GrpcRetryPolicy(
+        maxAttempts: 2, initialBackoff: .seconds(1), maxBackoff: .seconds(120), backoffMultiplier: 1.6, retryableStatusCodes: [])
+
+    /// The least time between two resolutions that no call waits for.
+    static var resolvedFor: Duration => .seconds(30)
+
     let options: HttpConnectionOptions
     let resolver: any GrpcResolver
     let policy: GrpcLoadBalancing
+    let now: @Sendable () -> Duration
+    let sleep: @Sendable async (Duration) throws -> ()
     let state: Mutex<GrpcBalancerState> = Mutex(GrpcBalancerState())
 
-    init(_ options: HttpConnectionOptions, _ resolver: any GrpcResolver, _ policy: GrpcLoadBalancing) {
+    init<C: Clock>(_ options: HttpConnectionOptions, _ resolver: any GrpcResolver, _ policy: GrpcLoadBalancing, _ clock: C) {
         self.options = options
         self.resolver = resolver
         self.policy = policy
+        let start = clock.now()
+        now = { clock.now().durationSince(start) }
+        sleep = { duration in try await clock.sleep(for: duration) }
+    }
+
+    deinit {
+        state.withLock { $0.resolving }?.cancel()
     }
 
     fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
-        var addresses = state.withLock { $0.addresses }
-        if addresses.isEmpty {
-            do {
-                addresses = try await resolver.resolve(host: request.url.hostname, port: request.url.effectivePort ?? 80)
-            } catch {
-                throw .Rejected(error)
-            }
-
-            if addresses.isEmpty {
-                throw .Rejected(GrpcStatus(.unavailable, "'\(request.url.hostname)' has no address"))
-            }
-
-            state.withLock { $0.addresses = addresses }
-        }
-
-        let roundRobin = policy == .RoundRobin
-        let first = state.withLock { (all: inout GrpcBalancerState) in
-            let at = all.next % addresses.count
-            if roundRobin {
-                all.next = at + 1
-            }
-
-            return at
-        }
-
+        try await resolve(request.url)
+        var current = request
+        var tried: SocketAddress[] = []
         var last: HttpError? = none
-        for step in 0..<addresses.count {
-            let at = (first + step) % addresses.count
-            let address = addresses[at]
-            let connection = handlerFor(address)
+        while let (address, connections) = state.withLock({ $0.pick(past: tried, policy, at: now()) }) {
+            let began = now()
             do {
-                let response = try await connection.send(request)
-                if !roundRobin {
-                    state.withLock { $0.next = at }
-                }
-
+                let response = try await connections.send(current)
+                note(address, connections)
                 return response
             } catch {
-                if !GrpcBalancer.unconnected(error) {
+                guard case .Rejected(let why) = error, let unconnected = why as? HttpUnconnected else {
+                    note(address, connections)
                     throw error
                 }
 
-                last = error
+                // Given up at once, it says nothing of the address; after a
+                // while, as at the call's deadline, that it does not answer.
+                let isGivenUp = Task.isCanceled
+                if !isGivenUp || now() - began >= .seconds(1) {
+                    fail(address, since: began)
+                }
+
+                if isGivenUp {
+                    throw unconnected.error
+                }
+
+                last = unconnected.error
+                tried.append(address)
+                if let body = request.body?.replayed() {
+                    current.body = body
+                }
             }
         }
 
-        // None connected: the host is asked again next time.
-        state.withLock { $0.addresses = [] }
-        throw last!
+        state.withLock { $0.isStale = true }
+        throw last ?? .Io(.HostNotFound(host: request.url.hostname))
     }
 
-    /// The connections to the address, made the first time.
-    fn handlerFor(_ address: SocketAddress) -> HttpClientHandler {
-        let options = self.options
-        return state.withLock { (all: inout GrpcBalancerState) in
-            if let kept = all.handlers[address] {
-                return kept
+    /// The addresses of the host there to pick from: resolved now if there
+    /// are none that work, and aside if that is due.
+    fn resolve(_ url: Url) async throws(HttpError) {
+        let host = url.hostname
+        let port = url.effectivePort ?? 80
+        let waited = state.withLock { (all: inout GrpcBalancerState) -> Int? in
+            if !all.leaving.isEmpty {
+                all.leaving.removeAll { $0.closeUnused() }
             }
 
-            var own = options
-            own.connectTo = address
-            let made = HttpClientHandler(options: own)
-            all.handlers[address] = made
-            return made
+            let at = now()
+            if all.addresses.isEmpty || all.isStale {
+                return all.beginResolution(at: at)
+            }
+
+            if all.isDue && all.resolving == none && at - all.resolvedAt >= GrpcBalancer.resolvedFor {
+                all.resolving = resolveAside(host, port, all.beginResolution(at: at))
+            }
+
+            return none
+        }
+
+        guard let resolution = waited else {
+            return
+        }
+
+        var found: SocketAddress[] = []
+        do {
+            found = try await resolver.resolve(host: host, port: port)
+        } catch {
+            throw .Rejected(error)
+        }
+
+        if found.isEmpty {
+            throw .Rejected(GrpcStatus(.unavailable, "'\(host)' has no address"))
+        }
+
+        state.withLock { $0.adopt(found, of: resolution, policy, connect) }
+    }
+
+    /// The host resolved by a task of its own, which holds the balancer only
+    /// once it has the addresses; without any, those known stay.
+    fn resolveAside(_ host: String, _ port: Int, _ resolution: Int) -> Task<()> {
+        let resolver = self.resolver
+        let isSuppressed = Instrumentation.isSuppressed
+        let taker = GrpcResolutionTaker(take: [weak self] (found) => { self?.resolvedAside(found, resolution) })
+        return Task.detached {
+            var found: SocketAddress[] = []
+            if isSuppressed {
+                found = (try? await Instrumentation.suppressed { () throws(GrpcStatus) in try await resolver.resolve(host: host, port: port) }) ?? []
+            } else {
+                found = (try? await resolver.resolve(host: host, port: port)) ?? []
+            }
+
+            taker.take(found)
         }
     }
 
-    /// Whether the error says the address could not be connected to, so
-    /// that the request was not sent and another may be tried.
-    static fn unconnected(_ error: HttpError) -> Bool {
-        guard case .Io(let io) = error else {
-            return false
+    fn resolvedAside(_ found: SocketAddress[], _ resolution: Int) {
+        state.withLock { (all: inout GrpcBalancerState) in
+            all.resolving = none
+            if found.isEmpty {
+                all.isDue = true
+            } else {
+                all.adopt(found, of: resolution, policy, connect)
+            }
         }
+    }
 
-        return match io {
-            case .ConnectionRefused(_) => true
-            case .Unreachable(_)       => true
-            case _                     => false
+    /// The connections to be to the address.
+    fn connect(_ address: SocketAddress) -> HttpClientHandler {
+        var own = options
+        own.connectTo = address
+        return HttpClientHandler(balanced: own, now: now, sleep: sleep)
+    }
+
+    /// A call was sent to the address: if over a new connection it is one
+    /// that works, and where there was one before, that has ended.
+    fn note(_ address: SocketAddress, _ connections: HttpClientHandler) {
+        let times = connections.timesConnected
+        state.withLock { (all: inout GrpcBalancerState) in
+            var hasEnded = false
+            all.known.modify(address) { one in
+                if one.timesConnected < times {
+                    hasEnded = one.timesConnected > 0
+                    one.timesConnected = times
+                    one.failures = 0
+                    one.leftOutUntil = .zero
+                }
+            }
+
+            if hasEnded {
+                all.isDue = true
+            }
+        }
+    }
+
+    /// No connection could be made to the address, tried since then: once
+    /// for all the calls that tried it together.
+    fn fail(_ address: SocketAddress, since began: Duration) {
+        let at = now()
+        state.withLock { (all: inout GrpcBalancerState) in
+            all.isDue = true
+            all.known.modify(address) { one in
+                if one.failures == 0 || one.failedAt < began {
+                    one.failures += 1
+                    one.failedAt = at
+                    one.leaveOut(after: one.failures, at: at)
+                }
+            }
         }
     }
 
     fn endConnections() {
-        let handlers = state.withLock { (all: inout GrpcBalancerState) in
-            var each: HttpClientHandler[] = []
-            for (_, connection) in all.handlers {
-                each.append(connection)
+        let (each, resolving) = state.withLock { (all: inout GrpcBalancerState) in
+            var each = all.leaving
+            for (_, one) in all.known {
+                each.append(one.connections)
             }
 
-            return each
+            return (each, all.resolving)
         }
 
-        for connection in handlers {
-            connection.endConnections()
+        resolving?.cancel()
+        for connections in each {
+            connections.endConnections()
         }
     }
 }

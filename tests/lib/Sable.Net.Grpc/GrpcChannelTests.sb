@@ -55,6 +55,7 @@ struct Named: GrpcService {
 fn serve(named: String, tls: TlsServerOptions? = none) async -> Served {
     let app = WebApplication()
     app.mapGrpcService(Named(name: named))
+    app.mapGrpcService(Holding())
     var serverOptions = HttpServerOptions()
     let endpoint = ServerEndpoint.loopback(port: 0)
     serverOptions.endpoints = [tls != none ? endpoint.tls(tls!) : endpoint]
@@ -322,8 +323,8 @@ fn roundRobinSendsEachCallToTheNextServer() async throws {
         answers.append(try await who(channel))
     }
 
-    // The closed port is passed over for the one after it.
-    expect(answers == ["a", "b", "b", "a"])
+    // The closed port is passed over, and the others have a call each in turn.
+    expect(answers == ["a", "b", "a", "b"])
     channel.close()
     await a.stop()
     await b.stop()
@@ -803,4 +804,267 @@ fn whatAResolverThrowsIsTheCallsStatus() async throws {
     let channel = try GrpcChannel("http://orders:1", options: options)
     await expectThrows(GrpcStatus(.permissionDenied, "'orders' is not yours")) { _ = try await who(channel) }
     channel.close()
+}
+
+/// An address of the loopback that takes connections and does no TLS over
+/// them: each is closed at once, or none ever answered.
+@immutable
+final class NoTls {
+    let listener: TcpListener = try! .bind(SocketAddress(.v4Loopback, port: 0))
+    let taken: Mutex<TcpStream[]> = Mutex([])
+    let came: Channel<Int> = Channel()
+    let answers: Bool
+
+    init(answers: Bool) {
+        self.answers = answers
+    }
+
+    var address: SocketAddress => SocketAddress(.v4Loopback, port: listener.port)
+
+    /// How many connections it was asked for.
+    var count: Int => taken.withLock { $0.count }
+
+    fn run() async {
+        while let stream = try? await listener.accept() {
+            let count = taken.withLock { all in
+                all.append(stream)
+                return all.count
+            }
+
+            if answers {
+                stream.close()
+            }
+
+            came.trySend(count)
+        }
+    }
+
+    fn close() {
+        listener.close()
+        for stream in taken.withLock({ $0 }) {
+            stream.close()
+        }
+    }
+}
+
+/// A channel over TLS to what the resolver gives, on the clock.
+fn secured(_ resolver: any GrpcResolver, _ tls: TlsClientOptions, _ policy: GrpcLoadBalancing, _ clock: TestClock<Instant>) throws -> GrpcChannel {
+    var options = GrpcChannelOptions()
+    options.connection.tls = tls
+    options.connection.connectTimeout = .seconds(5)
+    options.loadBalancing = policy
+    options.resolver = resolver
+    return try GrpcChannel("https://localhost:1", options: options, clock: clock)
+}
+
+/// An address that does not answer within `connectTimeout` is passed over by
+/// all the calls that wait for it, and the next does not begin with it
+/// (#3524).
+@test(arguments: [GrpcLoadBalancing.PickFirst, .RoundRobin], timeout: .seconds(60))
+fn anAddressThatDoesNotAnswerInTimeIsPassedOver(_ policy: GrpcLoadBalancing) async throws {
+    let (serverTls, clientTls) = try tlsOptions(for: "localhost")
+    let a = await serve(named: "a", tls: serverTls)
+    let silent = NoTls(answers: false)
+    let running = Task.spawn { await silent.run() }
+    let clock = TestClock()
+    let channel = try secured(GrpcStaticResolver([silent.address, address(a)]), clientTls, policy, clock)
+    let calls = policy == .PickFirst ? 5 : 1
+    var waiting: Task<String>[] = []
+    for _ in 0..<calls {
+        waiting.append(Task.spawn { (try? await who(channel)) ?? "none" })
+    }
+
+    expect(await silent.came.receive() == 1)
+    try await clock.waitForSleepers()
+    await clock.advance(by: .seconds(5))
+    for call in waiting {
+        expect(await call.value == "a")
+    }
+
+    expect(try await who(channel) == "a" && silent.count == 1)
+    channel.close()
+    silent.close()
+    await running.value
+    await a.stop()
+}
+
+/// An address that is left as the call's deadline passes, after a second or
+/// more, does not answer either: the next call goes past it.
+@test(timeout: .seconds(60))
+fn anAddressACallWasGivenUpAtIsPassedOver() async throws {
+    let (serverTls, clientTls) = try tlsOptions(for: "localhost")
+    let a = await serve(named: "a", tls: serverTls)
+    let silent = NoTls(answers: false)
+    let running = Task.spawn { await silent.run() }
+    let clock = TestClock()
+    let channel = try secured(GrpcStaticResolver([silent.address, address(a)]), clientTls, .PickFirst, clock)
+    let call = try await Who.start(channel, "/demo.Named/Who")
+    expect(await silent.came.receive() == 1)
+    await clock.advance(by: .seconds(2))
+    call.cancel()
+    // What sent the call is let find out.
+    await clock.advance(by: .zero)
+    expect(try await who(channel) == "a" && silent.count == 1)
+    channel.close()
+    silent.close()
+    await running.value
+    await a.stop()
+}
+
+/// One that no TLS can be made with is left out for a while that grows, and
+/// the others have the same number of calls (#3524, #3527).
+@test(timeout: .seconds(60))
+fn anAddressThatFailedIsLeftOutForAWhile() async throws {
+    let (serverTls, clientTls) = try tlsOptions(for: "localhost")
+    let b = await serve(named: "b", tls: serverTls)
+    let c = await serve(named: "c", tls: serverTls)
+    let dead = NoTls(answers: true)
+    let running = Task.spawn { await dead.run() }
+    let clock = TestClock()
+    let channel = try secured(GrpcStaticResolver([dead.address, address(b), address(c)]), clientTls, .RoundRobin, clock)
+
+    // Six calls, and how many of each had them.
+    let six: async () throws -> String = {
+        var had = [0, 0]
+        for _ in 0..<6 {
+            had[try await who(channel) == "b" ? 0 : 1] += 1
+        }
+
+        return "\(had) \(dead.count)"
+    }
+
+    expect(try await six() == "[3, 3] 1")
+    // A second, a fifth more at most; then 1.6 of them, a fifth less at least.
+    await clock.advance(by: .milliseconds(1250))
+    expect(try await six() == "[3, 3] 2")
+    await clock.advance(by: .milliseconds(1250))
+    expect(try await six() == "[3, 3] 2")
+    await clock.advance(by: .milliseconds(750))
+    expect(try await six() == "[3, 3] 3")
+    channel.close()
+    dead.close()
+    await running.value
+    await b.stop()
+    await c.stop()
+}
+
+/// With none that works, those left out are tried all the same, and the
+/// resolver is asked again by the next call.
+@test(timeout: .seconds(60))
+fn addressesLeftOutAreTriedWhereThereIsNoOther() async throws {
+    let (serverTls, clientTls) = try tlsOptions(for: "localhost")
+    let a = await serve(named: "a", tls: serverTls)
+    let dead = NoTls(answers: true)
+    let running = Task.spawn { await dead.run() }
+    let resolver = Listing([[dead.address], [dead.address, dead.address], [address(a)]])
+    let channel = try secured(resolver, clientTls, .RoundRobin, TestClock())
+    for asked in 1...2 {
+        let thrown = await expectThrows(GrpcStatus.self) { _ = try await who(channel) }
+        expect(thrown?.code == .unavailable && resolver.count == asked && dead.count == asked)
+    }
+
+    expect(try await who(channel) == "a" && resolver.count == 3)
+    channel.close()
+    dead.close()
+    await running.value
+    await a.stop()
+}
+
+/// The answer of the first call that is one of the names, of many: the host
+/// is resolved as calls go on.
+fn until(_ name: String, _ channel: GrpcChannel) async throws -> Bool {
+    for _ in 0..<500 {
+        if try await who(channel) == name {
+            return true
+        }
+
+        try await Task.sleep(for: .milliseconds(5))
+    }
+
+    return false
+}
+
+/// The host is resolved again once a connection ended, or could not be made,
+/// no sooner than half a minute after the last time: a server that was
+/// added, and one that moved, have calls (#3528).
+@test(arguments: ["added", "moved"], timeout: .seconds(60))
+fn theHostIsResolvedAgainAsCallsGoOn(_ how: String) async throws {
+    let (serverTls, clientTls) = try tlsOptions(for: "localhost")
+    let a = await serve(named: "a", tls: serverTls)
+    let b = await serve(named: "b", tls: serverTls)
+    let dead = NoTls(answers: true)
+    let running = Task.spawn { await dead.run() }
+    let resolver = how == "added" ? Listing([[address(a)], [address(a), address(b)]]) : Listing([[dead.address, address(a)], [address(b), address(a)]])
+    let clock = TestClock()
+    let channel = try secured(resolver, clientTls, .RoundRobin, clock)
+    expect(try await who(channel) == "a")
+    if how == "added" {
+        // Its idle connection closes, and the next call makes another.
+        await clock.advance(by: .minutes(2))
+        expect(try await who(channel) == "a" && resolver.count == 1)
+    } else {
+        for _ in 0..<3 {
+            expect(try await who(channel) == "a" && resolver.count == 1)
+        }
+
+        await clock.advance(by: .seconds(30))
+    }
+
+    expect(try await until("b", channel) && resolver.count == 2)
+    expect(try await until("a", channel) && resolver.count == 2)
+    channel.close()
+    dead.close()
+    await running.value
+    await a.stop()
+    await b.stop()
+}
+
+/// A service whose one call says its server's name and goes on until it is
+/// canceled.
+struct Holding: GrpcService {
+    fn grpcMethods() -> GrpcMethod[] {
+        return [.serverStreaming("/demo.Holding/Hold", { (request: GrpcHealthCheckRequest, responses: GrpcResponseWriter<GrpcHealthCheckRequest>, context: GrpcContext) throws in
+            try await responses.send(request)
+            _ = await Oneshot<Bool>().receive()
+        })]
+    }
+}
+
+/// The connection to an address the host no longer has is closed once its
+/// calls have ended, as they do, or as the channel closes (#3528).
+@test(arguments: [false, true], timeout: .seconds(60))
+fn aRemovedAddressIsLetGoOnceItsCallsEnd(_ closes: Bool) async throws {
+    let (serverTls, clientTls) = try tlsOptions(for: "localhost")
+    let a = await serve(named: "a", tls: serverTls)
+    let b = await serve(named: "b", tls: serverTls)
+    let dead = NoTls(answers: true)
+    let running = Task.spawn { await dead.run() }
+    let clock = TestClock()
+    let channel = try secured(Listing([[dead.address, address(a)], [address(b)]]), clientTls, .PickFirst, clock)
+    let held = try await Who.serverStreaming(channel, "/demo.Holding/Hold", GrpcHealthCheckRequest(service: "held"))
+    expect(try await held.receive()!.service == "held")
+    await clock.advance(by: .seconds(30))
+    expect(try await until("b", channel) && try await who(channel) == "b")
+    expect(held.status == none && a.server.connectionCount == 1)
+    if closes {
+        channel.close()
+        await expectThrows(GrpcStatus.self) { _ = try await held.receive() }
+    } else {
+        held.cancel()
+    }
+
+    for _ in 0..<500 where a.server.connectionCount > 0 {
+        if !closes {
+            expect(try await who(channel) == "b")
+        }
+
+        try await Task.sleep(for: .milliseconds(5))
+    }
+
+    expect(a.server.connectionCount == 0)
+    channel.close()
+    dead.close()
+    await running.value
+    await a.stop()
+    await b.stop()
 }

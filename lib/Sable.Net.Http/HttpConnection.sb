@@ -371,6 +371,9 @@ struct PoolState {
 
     /// Whether the pool's handler is gone, and nothing is kept any more.
     var isOver: Bool = false
+
+    /// How often a connection was made with no other to its origin open.
+    var firsts: Int = 0
 }
 
 /// The connections a handler keeps, by origin: HTTP/1.1 ones idle between
@@ -642,7 +645,14 @@ final class ConnectionPool {
     /// origin: closing it gives the room up.
     fn count(_ key: String, _ connection: Http1ClientConnection) {
         connection.openedAt = now()
-        connection.closings = state.withLock { $0.closings }
+        connection.closings = state.withLock { all in
+            if all.origins[key]?.http1Count == 1 {
+                all.firsts += 1
+            }
+
+            return all.closings
+        }
+
         connection.key = key
         connection.pool = self
     }
@@ -802,6 +812,7 @@ final class ConnectionPool {
             // For many requests at once, as `http2` says.
             entry.http2 = unsafe { connection }
             entry.http2OpenedAt = now()
+            all.firsts += 1
             all.origins[key] = entry
             startSweeping(&all)
             return connection
@@ -947,6 +958,40 @@ final class ConnectionPool {
 
     fn knowsNoHttp2(_ key: String) -> Bool {
         return state.withLock { all in all.origins[key]?.noHttp2 ?? false }
+    }
+
+    /// The connections with no request closed, and those of HTTP/1.1 that
+    /// have one once it ends: whether none is left. Those that requests
+    /// share stay, for `closeAll` to end.
+    fn closeUnused() -> Bool {
+        return state.withLock { all in
+            all.closings += 1
+            var left = Dictionary<String, OriginConnections>()
+            for (key, given) in all.origins {
+                var entry = given
+                for connection in entry.idle {
+                    connection.pool = none
+                    connection.close()
+                }
+
+                entry.http1Count -= entry.idle.count
+                entry.idle = []
+                if entry.http2?.closeIfIdle(for: .zero) == none {
+                    entry.http2 = none
+                }
+
+                if entry.http3?.closeIfIdle(for: .zero) == none {
+                    entry.http3 = none
+                }
+
+                if !entry.isVacant {
+                    left[key] = entry
+                }
+            }
+
+            all.origins = left
+            return left.isEmpty
+        }
     }
 
     /// Every connection kept closed; those in use close as they end, and

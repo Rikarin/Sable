@@ -395,3 +395,57 @@ fn whatIsNotAHostIsAllowedByNoPattern(_ text: String) async throws {
 fn aHostWithItsPortIsAllowedByItsPattern(_ text: String) {
     expect(HostFilteringOptions(allowedHosts: ["*.example.com", "[::1]"]).allows(text))
 }
+
+// What the middleware makes of the fields: the scheme, the client, the host.
+fn forwarded(_ options: ForwardedHeadersOptions, _ fields: [String: String]) -> String {
+    var headers = HttpHeaders([HttpField("Host", "internal")])
+    for (name, value) in fields {
+        headers.add("X-Forwarded-" + name, value)
+    }
+
+    let context = RequestContext(HttpServerRequest(.get, "/", headers: headers))
+    ForwardedHeadersMiddleware(options).apply(context)
+    let client = context.request.connection.remoteAddress.map { "\($0.ip)" } ?? "none"
+    return "\(context.request.scheme) \(client) \(context.request.authority) \(context.item("Sable.Web.OriginalScheme", as: String.self) ?? "-")"
+}
+
+// A scheme or a host that is not valid hides nothing else of what the proxy
+// said (#3806).
+@test(arguments: [
+    (["For": "203.0.113.9", "Proto": "x"], "http 203.0.113.9 internal http"),
+    (["For": "203.0.113.9", "Proto": "wss", "Host": "example.com"], "http 203.0.113.9 example.com http"),
+    (["For": "203.0.113.9", "Host": "evil"], "http 203.0.113.9 internal http"),
+    (["For": "203.0.113.9", "Proto": "https", "Host": "evil/example.com"], "https 203.0.113.9 internal http"),
+    (["For": "203.0.113.9", "Proto": "x", "Host": "evil"], "http 203.0.113.9 internal http"),
+    (["Proto": "x", "Host": "evil"], "http none internal -"),
+    (["For": "unknown", "Proto": "https", "Host": "example.com"], "http none internal -"),
+])
+fn aForwardedFieldThatIsNotValidIsPassedOverAlone(_ fields: [String: String], _ expected: String) {
+    var options = ForwardedHeadersOptions()
+    options.forwardHost = true
+    options.allowedHosts = ["example.com"]
+    expect(forwarded(options, fields) == expected)
+}
+
+@test(arguments: [
+    // The further proxy's scheme, or host, is not valid: the nearer one's
+    // stands, and the address is the client's.
+    (["For": "203.0.113.9, 10.0.0.2", "Proto": "x, https"], "https 203.0.113.9 internal http"),
+    (["For": "203.0.113.9, 10.0.0.2", "Host": "evil, example.com"], "http 203.0.113.9 example.com http"),
+    // The nearer one's is not: the further one's is read.
+    (["For": "203.0.113.9, 10.0.0.2", "Proto": "https, x"], "https 203.0.113.9 internal http"),
+    (["For": "203.0.113.9, 10.0.0.2", "Host": "example.com, evil"], "http 203.0.113.9 example.com http"),
+    (["For": "203.0.113.9, 10.0.0.2", "Proto": "x, x", "Host": "evil, evil"], "http 203.0.113.9 internal http"),
+    // An address that is none ends it: no scheme of the same proxy's.
+    (["For": "junk, 10.0.0.2", "Proto": "https, http", "Host": "example.com, evil"], "http 10.0.0.2 internal http"),
+    // Behind the client, nothing is read.
+    (["For": "198.51.100.1, 203.0.113.9, 10.0.0.2", "Proto": "https, x, x"], "http 203.0.113.9 internal http"),
+])
+fn aForwardedFieldThatIsNotValidIsPassedOverAtTwoProxies(_ fields: [String: String], _ expected: String) throws {
+    var options = ForwardedHeadersOptions()
+    options.forwardLimit = none
+    options.knownNetworks = [try IpNetwork.parse("10.0.0.0/8")]
+    options.forwardHost = true
+    options.allowedHosts = ["example.com"]
+    expect(forwarded(options, fields) == expected)
+}

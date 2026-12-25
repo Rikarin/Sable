@@ -11,6 +11,7 @@ import Sable.Crypto
 import Sable.Crypto.X509
 import Sable.Net.Tls
 import Sable.Testing
+import Sable.Text
 import TlsSupport
 
 /// The secrets of a connection, by their labels.
@@ -174,4 +175,48 @@ fn aCloseBeforeTheHandshakeIsOverFailsIt(_ version: TlsVersion) throws {
     let atClient = expectThrows(TlsError.self) { try client.receive(bytes) }
     expect(atClient?.alert == .closeNotify, "\(atClient:?)")
     expect(client.version == none && !client.isPeerClosed && !client.isHandshakeComplete)
+}
+
+@test(arguments: [
+    ("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", TlsAlert.unexpectedMessage),
+    // Not a byte more than a header, which may be all there is to come.
+    ("220 m", .unexpectedMessage),
+    ("220 mail.example ESMTP ready\r\n", .unexpectedMessage),
+    ("SSH-2.0-OpenSSH_9.9\r\n", .unexpectedMessage),
+    // A record's type, and no version of TLS's.
+    ("\u{16}\u{2}\u{3}\u{0}\u{9}", .protocolVersion),
+])
+fn whatIsNotTlsIsRefusedAtItsFirstBytes(_ text: String, _ alert: TlsAlert) {
+    // It read as a record of some 8 KB, waited for till a timeout.
+    let bytes = text.utf8Bytes()
+    let pki = testPki()
+    for isWhole in [true, false] {
+        var server = TlsServerConnection(options: pki.serverOptions())
+        var client = TlsClientConnection(host: "localhost", options: pki.clientOptions())
+        // In one read, and a byte at a time.
+        let atServer = expectThrows(TlsError.self) {
+            if isWhole {
+                try server.receive(bytes)
+            }
+
+            for i in 0..<5 {
+                try server.receive(bytes[i..<i + 1])
+            }
+        }
+
+        let atClient = expectThrows(TlsError.self) {
+            if isWhole {
+                try client.receive(bytes)
+            }
+
+            for i in 0..<5 {
+                try client.receive(bytes[i..<i + 1])
+            }
+        }
+
+        for error in [atServer, atClient] {
+            expect(error?.alert == alert, "\(error:?)")
+            expect(error?.description().contains("does not speak TLS") ?? false, "\(error:?)")
+        }
+    }
 }

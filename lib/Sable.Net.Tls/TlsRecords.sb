@@ -176,11 +176,7 @@ struct TlsRecords: Sendable {
                     }
                 }
 
-                let need = 5 + TlsRecords.recordLength(incoming[0..<5])
-                if need > 5 + TlsRecordCipher.maximumContentByteCount + 256 {
-                    throw .Failed(.recordOverflow, reason: "a record of \(need - 5) bytes")
-                }
-
+                let need = 5 + (try recordLength(incoming[0..<5]))
                 let taken = need - incoming.count < bytes.count - at ? need - incoming.count : bytes.count - at
                 if incoming.capacity < need {
                     incoming.reserveCapacity(need < 5 + 1024 ? 5 + 1024 : need)
@@ -202,11 +198,7 @@ struct TlsRecords: Sendable {
                 return none
             }
 
-            let length = TlsRecords.recordLength(bytes[at..<at + 5])
-            if length > TlsRecordCipher.maximumContentByteCount + 256 {
-                throw .Failed(.recordOverflow, reason: "a record of \(length) bytes")
-            }
-
+            let length = try recordLength(bytes[at..<at + 5])
             if bytes.count - at < 5 + length {
                 keep(bytes[at..<bytes.count])
                 at = bytes.count
@@ -219,7 +211,23 @@ struct TlsRecords: Sendable {
         }
     }
 
-    static fn recordLength(_ header: U8[:]) -> Int => Int(header[3]) << 8 | Int(header[4])
+    /// The length a record's header says, the header checked as soon as it
+    /// has come: the text of another protocol reads as a record of some 8 KB,
+    /// whose rest would be waited for.
+    fn recordLength(_ header: U8[:]) throws(TlsError) -> Int {
+        let isKnown = TlsContentType.of(code: Int(header[0])) != none
+        if !isKnown || header[1] != 3 {
+            let reason = suite == none ? "the other end does not speak TLS: it sent what is no record's header" : "a record of type \(header[0]) and version \(header[1]).\(header[2])"
+            throw .Failed(isKnown ? .protocolVersion : .unexpectedMessage, reason: reason)
+        }
+
+        let length = Int(header[3]) << 8 | Int(header[4])
+        if length > TlsRecordCipher.maximumContentByteCount + 256 {
+            throw .Failed(.recordOverflow, reason: "a record of \(length) bytes")
+        }
+
+        return length
+    }
 
     /// The start of a record kept till the rest of it comes.
     mutating fn keep(_ bytes: U8[:]) {
@@ -260,10 +268,7 @@ struct TlsRecords: Sendable {
         }
 
         if reader == none {
-            guard let plain = TlsContentType.of(code: outer) else {
-                throw .Failed(.unexpectedMessage, reason: "a record of type \(outer)")
-            }
-
+            let plain = TlsContentType.of(code: outer)!
             if plain == .ApplicationData {
                 throw .Failed(.unexpectedMessage, reason: "application data before the handshake's keys")
             }

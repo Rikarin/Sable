@@ -4484,6 +4484,8 @@ a reference-counted runtime (#244):
   once as the trace takes them. The trace takes the events and the stacks
   as it samples the counters (`trace-take`), so a program that exits during
   it leaves what it gave until then written, and the trace says it exited;
+  one that is itself stopped early leaves a trace that ends as the next
+  begins, or once nothing has been taken for a minute;
   an endpoint busy answering another tool costs a sample, and is said to be
   busy, not missing. The samples of threads blocked in a wait are
   left out of the flame graph unless `--all-threads`, `sable diag heap <pid>` the objects alive by type and their bytes —

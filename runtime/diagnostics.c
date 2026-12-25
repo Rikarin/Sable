@@ -146,10 +146,19 @@ void sable_diagnostics_event(const SableString *fields) {
 // in hexadecimal, tab-separated. They are named once each as the trace
 // stops ("frame", the address, its name). Every thread is sampled, waiting
 // or not: what each is in, by the clock.
+//
+// The same thread ends a trace whose tool has gone: one that took what was
+// kept ("trace-take") and has not for TRACE_IDLE. A tool that never takes, as
+// those before 0.11 did not, is waited for without end.
 static Buffer samples;
-static int64_t sample_interval;
-static int64_t samplers; // the sampler threads that have not yet seen tracing stop
 enum { SAMPLES_MOST = 64 << 20 };
+static const int64_t TRACE_IDLE = 60000000000;
+
+static PlatformMutex trace_mutex;      // made as the endpoint is
+static PlatformCondition trace_changed;
+static bool trace_watched;             // whether the thread runs
+static int64_t trace_interval;         // between samples, in nanoseconds: 0 for none
+static int64_t trace_taken;            // when what was kept was last taken: 0 for never
 
 static void sample_told(void **frames, int count) {
     char text[40];
@@ -173,14 +182,76 @@ static void sample_told(void **frames, int count) {
     free(line.bytes);
 }
 
-static void sampler_run(void *argument) {
+// Nothing kept: what was, given back.
+static void trace_forget(void) {
+    spin_lock(&events_lock);
+    Buffer kept = events, sampled = samples;
+    events = (Buffer){ 0 };
+    samples = (Buffer){ 0 };
+    spin_unlock(&events_lock);
+    free(kept.bytes);
+    free(sampled.bytes);
+}
+
+static void trace_run(void *argument) {
     (void)argument;
+    int64_t next = 0; // the next sample's time
+    mutex_lock(&trace_mutex);
     while (__atomic_load_n(&events_on, __ATOMIC_ACQUIRE)) {
-        each_thread_frames(sample_told);
-        sable_time_sleep(__atomic_load_n(&sample_interval, __ATOMIC_RELAXED) * 1000);
+        int64_t now = sable_time_monotonic();
+        if (trace_taken != 0 && now - trace_taken >= TRACE_IDLE) {
+            __atomic_store_n(&events_on, false, __ATOMIC_RELEASE);
+            trace_forget();
+            break;
+        }
+
+        if (trace_interval == 0) {
+            condition_wait(&trace_changed, &trace_mutex, trace_taken == 0 ? -1 : trace_taken + TRACE_IDLE);
+            continue;
+        }
+
+        // Slept rather than waited for: a condition's wait may be of whole
+        // ticks of the system's clock. In parts, so that the end is soon seen.
+        int64_t interval = trace_interval;
+        mutex_unlock(&trace_mutex);
+        if (now >= next) {
+            each_thread_frames(sample_told);
+            now = sable_time_monotonic();
+            next = now + interval;
+        }
+
+        sable_time_sleep(next - now < 50000000 ? next - now : 50000000);
+        mutex_lock(&trace_mutex);
     }
 
-    __atomic_sub_fetch(&samplers, 1, __ATOMIC_RELEASE);
+    trace_watched = false;
+    condition_broadcast(&trace_changed);
+    mutex_unlock(&trace_mutex);
+}
+
+// The trace ended, if there is one, and what it kept left.
+static void trace_end(void) {
+    mutex_lock(&trace_mutex);
+    __atomic_store_n(&events_on, false, __ATOMIC_RELEASE);
+    condition_broadcast(&trace_changed);
+    mutex_unlock(&trace_mutex);
+}
+
+// A trace begun, every thread's frames taken every so many microseconds, 0
+// for never. One before it that no tool stopped ends: its tool has gone.
+static void trace_begin(int64_t interval) {
+    trace_end();
+    mutex_lock(&trace_mutex);
+    while (trace_watched) {
+        condition_wait(&trace_changed, &trace_mutex, -1);
+    }
+
+    trace_forget();
+    trace_interval = interval <= 0 ? 0 : (interval < 100 ? 100 : interval < INT64_MAX / 1000000 ? interval : INT64_MAX / 1000000) * 1000;
+    trace_taken = 0;
+    __atomic_store_n(&events_on, true, __ATOMIC_RELEASE);
+    trace_watched = thread_start_sized(trace_run, NULL, 256 * 1024);
+    mutex_unlock(&trace_mutex);
 }
 
 // The addresses named so far: a hash table by address, half empty at least.
@@ -310,6 +381,10 @@ static void threads_write(Buffer *out) {
 // The events and the samples kept, taken: the events, then the samples'
 // frames and the samples (samples_write).
 static Buffer trace_take(void) {
+    mutex_lock(&trace_mutex);
+    trace_taken = sable_time_monotonic();
+    condition_broadcast(&trace_changed);
+    mutex_unlock(&trace_mutex);
     spin_lock(&events_lock);
     Buffer out = events;
     Buffer taken = samples;
@@ -378,10 +453,13 @@ static void counters_write(Buffer *out) {
 //                   the memory manager to count retains, releases and bytes
 //     trace-start   events kept from now on: "ok"; with a number after it,
 //                   every thread's frames sampled every that many
-//                   microseconds too (100 at least)
+//                   microseconds too (100 at least). A trace before it that
+//                   was not stopped ends
 //     trace-take    the events and samples kept since the start or the
 //                   last take, as trace-stop gives them; tracing goes on,
-//                   so that a tool keeps what it took if the program ends
+//                   so that a tool keeps what it took if the program ends,
+//                   until none has taken for a minute: its tool has gone, and
+//                   the trace ends with nothing kept
 //     trace-stop    the events kept since, a line of JSON each, then the
 //                   samples' frames and the samples (samples_write);
 //                   tracing stops
@@ -428,31 +506,12 @@ static void diagnostics_answer(intptr_t connection) {
 
         counters_write(&out);
     } else if (strncmp(command, "trace-start", 11) == 0 && (command[11] == '\0' || command[11] == ' ')) {
-        // A sampler from a trace before that has not yet seen it stop is
-        // waited for, so that one runs at a time.
-        while (__atomic_load_n(&samplers, __ATOMIC_ACQUIRE) > 0) {
-            sable_time_sleep(1000000);
-        }
-
-        spin_lock(&events_lock);
-        events.length = 0;
-        samples.length = 0;
-        spin_unlock(&events_lock);
-        int64_t interval = command[11] == ' ' ? strtoll(command + 12, NULL, 10) : 0;
-        __atomic_store_n(&events_on, true, __ATOMIC_RELEASE);
-        if (interval > 0) {
-            __atomic_store_n(&sample_interval, interval < 100 ? 100 : interval, __ATOMIC_RELAXED);
-            __atomic_add_fetch(&samplers, 1, __ATOMIC_RELEASE);
-            if (!thread_start_sized(sampler_run, NULL, 256 * 1024)) {
-                __atomic_sub_fetch(&samplers, 1, __ATOMIC_RELEASE);
-            }
-        }
-
+        trace_begin(command[11] == ' ' ? strtoll(command + 12, NULL, 10) : 0);
         buffer_text(&out, "ok\n");
     } else if (strcmp(command, "trace-take") == 0) {
         out = trace_take();
     } else if (strcmp(command, "trace-stop") == 0) {
-        __atomic_store_n(&events_on, false, __ATOMIC_RELEASE);
+        trace_end();
         out = trace_take();
     } else if (strcmp(command, "threads") == 0) {
         threads_write(&out);
@@ -504,6 +563,8 @@ static void diagnostics_start(void) {
         return;
     }
 
+    mutex_init(&trace_mutex);
+    condition_init(&trace_changed);
     atexit(diagnostics_stop);
     if (!thread_start_sized(diagnostics_serve, NULL, 256 * 1024)) {
         diagnostics_stop();

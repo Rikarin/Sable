@@ -7,6 +7,8 @@ module OpenApiTests
 //     tools/stdlib-coverage.sh Sable.Web
 
 import Sable.Concurrency
+import Sable.IO
+import Sable.Net
 import Sable.Net.Http
 import Sable.Serialize
 import Sable.Serialize.Json
@@ -1112,4 +1114,37 @@ fn typesOfOneNameInOneOperationHaveASchemaEach() throws {
         ##"Order {"lines":{"type":"array","items":{"$ref":"#/components/schemas/Line"}},"parent":{"type":"array","items":{"$ref":"#/components/schemas/Order"}}}"##,
         ##"Order2 {"lines":{"type":"array","items":{"$ref":"#/components/schemas/Line2"}},"parent":{"type":"array","items":{"$ref":"#/components/schemas/Order2"}}}"##,
     ])
+}
+
+// ---- Errors and connections ----------------------------------------------------------
+
+/// More calls that fail than there may be connections: each gives its own
+/// back, or lets go of it where its body has no end.
+@test(arguments: ["/missing", "/endless"], timeout: .seconds(60))
+fn aCallThatFailsLetsGoOfItsConnection(_ path: String) async throws {
+    let served = try await TestApplication.build(routes: { app in
+        app.get("/fine") { () in "fine" }
+        app.get("/endless") { () in HttpResponse(.badGateway, body: HttpBody(stream: Zeros())) }
+    })
+
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    options.maxConnectionsPerServer = 2
+    let connections = HttpClientHandler(options: options)
+    let client = HttpClient(connections, baseAddress: try Url.parse(try await served.listen()))
+    for _ in 0..<5 {
+        await expectThrows(HttpError.self) { _ = try await OpenApiRequest(.get, path).send(with: client) }
+    }
+
+    let response = try await OpenApiRequest(.get, "/fine").send(with: client)
+    expect(try await response.body.text() == "fine")
+    connections.closeConnections()
+    served.stop()
+}
+
+/// Bytes with no end.
+struct Zeros: AsyncReader {
+    async fn read(upTo count: Int) throws(IoError) -> U8[] {
+        return U8[](repeating: 0, count: count)
+    }
 }

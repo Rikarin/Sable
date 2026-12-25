@@ -146,8 +146,8 @@ public struct NativeOptions {
 
 /// The outcome of turning LLVM IR into an executable. 'setup': the build
 /// failed for what this machine lacks — the target's C library, or the
-/// linker for it — not for anything the compiler did: the output says what
-/// is missing and where it is looked for.
+/// linker for it, or leave to replace the program — not for anything the
+/// compiler did: the output says what is missing and where it is looked for.
 public struct NativeBuildResult {
     public let succeeded: Bool
     public let output: String
@@ -473,7 +473,7 @@ public struct NativeBuild {
             NativeBuild.shipBrowserLoader(outputPath, target)
         }
 
-        return NativeBuild.explained(NativeBuildResult(exitCode == 0, output), options)
+        return NativeBuild.explained(NativeBuildResult(exitCode == 0, output, setup: exitCode == NativeBuild.notMoved), options)
     }
 
     /// The file a library called 'name' is, as the target's linkers look for
@@ -675,6 +675,69 @@ public struct NativeBuild {
                 #endif
                 throw error
             }
+        }
+    }
+
+    /// What 'linkIn' gives for a link that succeeded and whose program could
+    /// not be put where it goes: linking again would not help.
+    static let notMoved: Int = -2
+
+    /// Why what a link made is not at 'path', where it goes.
+    static fn moveRefused(_ path: String, _ error: IoError) -> String {
+        if case .PermissionDenied(_) = error {
+            return "'\(path)' cannot be replaced: another program has it open, or this user may not write there"
+        }
+
+        return "'\(path)' cannot be written: \(error)"
+    }
+
+    /// Moves what a link made to where it goes. Windows refuses to replace
+    /// the file of a program that is running, or of a DLL one has loaded,
+    /// but lets it be renamed: the old file is set aside beside the new one,
+    /// as '.<name>.old-<unique>', and removed by the first build after the
+    /// program has ended.
+    static fn moveProduct(from: String, to: String) throws(IoError) {
+        #if os(windows)
+        NativeBuild.removeSetAside(to)
+        if File.exists(to) && !Directory.exists(to) {
+            do {
+                try File.move(from: from, to: to, overwrite: true)
+                return
+            } catch {
+                guard case .PermissionDenied(_) = error else {
+                    throw error
+                }
+            }
+
+            let unique = "\(UUID.random())".replacing("-", with: "")
+            let aside = Path.join(Path.directory(to), NativeBuild.asidePrefix(to) + unique)
+            if (try? File.move(from: to, to: aside, overwrite: false)) != none {
+                do {
+                    try NativeBuild.moveBuilt(from: from, to: to)
+                } catch {
+                    _ = try? File.move(from: aside, to: to, overwrite: false)
+                    throw error
+                }
+
+                // Gone at once where nothing runs it after all.
+                _ = try? File.remove(aside)
+                return
+            }
+        }
+        #endif
+        try NativeBuild.moveBuilt(from: from, to: to)
+    }
+
+    /// What the name of a file set aside for 'path' starts with.
+    static fn asidePrefix(_ path: String) -> String => ".\(Path.fileName(path)).old-"
+
+    /// Removes the files earlier builds set aside for 'path', but for those
+    /// of programs that still run.
+    static fn removeSetAside(_ path: String) {
+        let beside = Path.directory(path)
+        let listed = beside.isEmpty ? "." : beside
+        for entry in (try? Directory.list(listed)) ?? [] where entry.hasPrefix(NativeBuild.asidePrefix(path)) {
+            _ = try? File.remove(Path.join(beside, entry))
         }
     }
 
@@ -2052,9 +2115,9 @@ public struct NativeBuild {
                     try Directory.remove(to, recursive: true)
                 }
 
-                try NativeBuild.moveBuilt(from: from, to: to)
+                try NativeBuild.moveProduct(from: from, to: to)
             } catch {
-                return (-1, "could not move '\(entry)' beside '\(outputPath)': \(error)")
+                return (NativeBuild.notMoved, NativeBuild.moveRefused(to, error))
             }
         }
 

@@ -451,6 +451,9 @@ struct ProtoType {
     /// Whether it is an enum that takes numbers it does not name.
     var isOpen: Bool = false
 
+    /// An enum's values.
+    var values: ProtoEnumValueSyntax[] = []
+
     /// Where it is in `ProtoTypes.all`.
     var index: Int = -1
 }
@@ -671,6 +674,12 @@ struct ProtoTypes {
             generated[message.oneofs[o].sable] = true
         }
 
+        for i in 0..<message.fields.count {
+            if message.fields[i].defaultBytes != none {
+                message.fields[i].defaultProperty = escaped(names.take(message.fields[i].camel + "Default"))
+            }
+        }
+
         scopes[message.fullName] = names
     }
 
@@ -692,6 +701,9 @@ struct ProtoTypes {
             if !ext.extendeeSable.isEmpty {
                 let made = ext.scopeName.isEmpty ? ext.field.camel : lowerCamel(ext.scopeName) + upperCamel(ext.field.name)
                 file.extensions[i].property = escaped(scopes[ext.extendeeFull]!.take(made))
+                if ext.field.defaultBytes != none {
+                    file.extensions[i].field.defaultProperty = escaped(scopes[ext.extendeeFull]!.take(made + "Default"))
+                }
             }
         }
     }
@@ -788,7 +800,7 @@ struct ProtoTypes {
 
         for enumeration in file.enums {
             let sable = file.isLibrary ? protoLibraryType(enumeration.fullName) : root + "." + enumeration.sablePath
-            add(ProtoType(fullName: enumeration.fullName, sable: sable, isEnum: true, isOpen: enumeration.isOpen))
+            add(ProtoType(fullName: enumeration.fullName, sable: sable, isEnum: true, isOpen: enumeration.isOpen, values: enumeration.values))
         }
     }
 
@@ -801,7 +813,7 @@ struct ProtoTypes {
 
         for enumeration in message.enums {
             let inner = isLibrary ? protoLibraryType(enumeration.fullName) : root + "." + enumeration.sablePath
-            add(ProtoType(fullName: enumeration.fullName, sable: inner, isEnum: true, isOpen: enumeration.isOpen))
+            add(ProtoType(fullName: enumeration.fullName, sable: inner, isEnum: true, isOpen: enumeration.isOpen, values: enumeration.values))
         }
     }
 
@@ -1010,7 +1022,11 @@ struct ProtoTypes {
         let isRepeated = field.label == "repeated"
         let isPackable = isRepeated && !field.isMap && field.kind != "message" && field.type != "string" && field.type != "bytes"
         var wrong: String? = none
-        if file.syntax == "proto3" && field.kind == "enum" && !all[field.typeIndex].isOpen {
+        if field.defaultBytes != none && field.kind == "message" {
+            wrong = "a message has no default"
+        } else if field.defaultBytes != none && field.presence == "implicit" {
+            wrong = "a field without presence has no default"
+        } else if file.syntax == "proto3" && field.kind == "enum" && !all[field.typeIndex].isOpen {
             wrong = "'\(field.fullType)' is a closed enum, which a field of proto3 is not of"
         } else if field.packedGiven == true && !isPackable {
             wrong = "'packed' is an option of repeated numbers, bools and enums"
@@ -1074,6 +1090,15 @@ struct ProtoTypes {
         field.sableType = found.sable
         if found.isEnum || isMap {
             field.delimited = false
+        }
+
+        if let name = field.defaultBytes, found.isEnum {
+            guard let value = found.values.first(where: { $0.name.utf8Bytes() == name }) else {
+                problems.append("\(file.path):\(field.line): the enum '\(found.fullName)' has no value '\(String.fromUtf8Lossy(name))', the default of '\(field.name)'")
+                return false
+            }
+
+            field.defaultLiteral = value.property.isEmpty ? "\(found.sable)(rawValue: \(value.number))" : "\(found.sable).\(value.property)"
         }
 
         return true
@@ -1351,6 +1376,11 @@ fn writeMessage(_ t: ProtoText, _ message: ProtoMessageSyntax, _ indent: String,
             t.appendLine()
         } else if field.oneof.isEmpty {
             t.appendLine("\(i)    \(access)var \(field.property): \(propertyType(field)) = \(propertyZero(field))")
+        }
+
+        if field.defaultBytes != none {
+            t.appendLine("\(i)    /// What `\(field.name)` is where it is not set.")
+            t.appendLine("\(i)    \(access)static let \(field.defaultProperty): \(valueType(field)) = \(field.defaultLiteral)")
         }
     }
 
@@ -2224,6 +2254,12 @@ fn writeExtension(_ t: ProtoText, _ ext: ProtoExtensionSyntax, _ access: String,
     let type = repeated ? "\(value)[]" : "\(value)?"
     let full = ext.scope.isEmpty ? field.name : ext.scope + "." + field.name
     t.appendLine("extension \(types.outside(ext.extendeeSable)) {")
+    if field.defaultBytes != none {
+        t.appendLine("    /// What the extension `\(full)` is where it is not set.")
+        t.appendLine("    \(access)static var \(field.defaultProperty): \(value) => \(field.defaultLiteral)")
+        t.appendLine()
+    }
+
     t.appendLine("    /// The extension `\(full)` (\(n)), kept in the unknown fields.")
     t.appendLine("    \(access)var \(ext.property): \(type) {")
     t.appendLine("        get {")
@@ -2726,6 +2762,10 @@ fn fieldDescriptorProto(_ field: ProtoFieldSyntax, _ message: ProtoMessageSyntax
         d.string(6, "." + field.fullType)
     } else {
         d.int(5, descriptorType(field.type))
+    }
+
+    if let value = field.defaultBytes {
+        d.message(7, value)
     }
 
     let options = optionsProto(field.given, [(2, "packed"), (3, "deprecated")], 21, field.packedGiven)

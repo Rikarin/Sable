@@ -1960,7 +1960,9 @@ Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
                     first, and its JSON through ProtoJsonOut and ProtoJsonIn
                     (one with extensions through its descriptor), enums,
                     nested types, extensions as properties kept in the
-                    unknown fields, and a gRPC client of each service (a
+                    unknown fields, a constant for each default that proto2
+                    and editions give (`count ?? M.countDefault`: a field not
+                    set is none), and a gRPC client of each service (a
                     service protocol too with `server: true`). The
                     well-known types are the library's (ProtoTimestamp,
                     ProtoDuration, ProtoAny, ProtoStruct and
@@ -1971,7 +1973,7 @@ Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
                     what protoc refuses is refused with the file's line.
                     `protoFiles()` is the files' descriptors, for server
                     reflection, with protoc's bytes but for the options
-                    passed over (all but `packed`, `json_name`, features,
+                    passed over (all but `default`, `packed`, `json_name`, features,
                     `deprecated` and `allow_alias`). A
                     name that is taken in its scope, or is the generated
                     code's own, has a `_` after it (`name_` of an enum's

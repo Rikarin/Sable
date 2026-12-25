@@ -656,7 +656,13 @@ Producer<Animal>` with `as`, and `is any Producer<Animal>` is false of it
 unless its value's type conforms to that one too.
 
 Declaration-site variance (Kotlin/C# style) is checked: an `out` parameter may
-not appear in an input position. Use-site variance is not supported — it
+not appear in an input position (S3047). An `inout` parameter, a property or a
+subscript with a setter, an array's element, a case of a union and an argument
+of a generic type or of a `some P<T>` are neither input nor output, and take no
+parameter declared `in` or `out`. What is thrown is an output, and an `any
+P<T>` and an inherited `P<T>` use `T` as P's parameter varies: `protocol
+Counter<out T>: Producer<T>` is right, `protocol Pipe<out T>: Consumer<T>` is
+not. Use-site variance is not supported — it
 complicates inference for a case that is rare in practice.
 
 ---

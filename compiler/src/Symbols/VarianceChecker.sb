@@ -19,10 +19,18 @@ enum VariancePosition: U8 {
 /// declare variance, because only a protocol existential can be used
 /// variantly. Use-site variance is not supported.
 ///
-/// The check is the usual one: walk each member's signature tracking the
-/// position's polarity, flipping it under a function parameter and under an
-/// 'in' argument, and report a parameter used against its declaration.
+/// The check is the usual one: walk each member's signature, and each
+/// protocol inherited, tracking the position's polarity, flipping it under a
+/// function parameter and under an 'in' argument, and report a parameter used
+/// against its declaration. A type the walk does not know is invariant.
 public struct VarianceChecker {
+    /// The protocol whose parameters are looked for.
+    let owner: NamedTypeSymbol
+
+    /// Where a use is reported, and what it is a use in.
+    let at: Symbol
+    let place: String
+
     public static fn check(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
         if type.typeKind != .Protocol {
             return
@@ -32,119 +40,176 @@ public struct VarianceChecker {
             return
         }
 
+        // An 'any P<T>' is used as what P inherits: a call of an inherited
+        // member, or a conversion to 'any Q<T>'.
+        for written in type.baseTypes {
+            let at = type.extensionGiving(written).map({ $0 as Symbol }) ?? type
+            let checker = VarianceChecker(owner: type, at: at, place: "'\(written.toDisplayString())', which '\(type.name)' inherits")
+            checker.walk(written, .Output, diagnostics)
+        }
+
+        for associated in type.associatedTypes {
+            let checker = VarianceChecker(owner: type, at: associated, place: "'\(type.name).\(associated.name)'")
+            for constraint in associated.constraints {
+                checker.walk(constraint, .Output, diagnostics)
+            }
+        }
+
+        // An associated type's values are read as what is said of it; what
+        // it is the same as, it is given as too. What is said of the
+        // protocol's own parameters alone says which there are, and uses none.
+        let conditions = VarianceChecker(owner: type, at: type, place: "the 'where' clause of '\(type.name)'")
+        for requirement in type.conformanceRequirements {
+            conditions.walk(requirement.constraint, .Output, diagnostics)
+        }
+
+        for requirement in type.sameTypeRequirements {
+            let (left, right) = (requirement.left, requirement.right)
+            if type.associatedTypes.contains(where: { TypeSubstitution.mentions(left, $0) || TypeSubstitution.mentions(right, $0) }) {
+                conditions.walk(left, .Invariant, diagnostics)
+                conditions.walk(right, .Invariant, diagnostics)
+            }
+        }
+
         for member in type.members {
+            let checker = VarianceChecker(owner: type, at: member, place: "'\(type.name).\(member.name)'")
             if let function = member as? FunctionSymbol {
                 for parameter in function.parameters {
-                    VarianceChecker.walk(parameter.type, .Input, type, member, diagnostics)
+                    checker.walk(parameter.type, parameter.modifier.position, diagnostics)
                 }
 
-                VarianceChecker.walk(function.returnType, .Output, type, member, diagnostics)
+                // A subscript that can be written is given its element too.
+                checker.walk(function.returnType, function.functionKind == .Subscript && function.hasSetter ? .Invariant : .Output, diagnostics)
+                if let thrown = function.thrownType {
+                    checker.walk(thrown, .Output, diagnostics)
+                }
+
+                // What it asks of its own parameters, a type meets as
+                // written: a 'Sink<Dog>' is no 'Sink<Animal>'.
+                for own in function.ownTypeParameters {
+                    for constraint in own.constraints {
+                        checker.walk(constraint, .Invariant, diagnostics)
+                    }
+                }
+
+                for requirement in function.conformanceRequirements {
+                    checker.walk(requirement.constraint, .Invariant, diagnostics)
+                }
+
+                for requirement in function.sameTypeRequirements {
+                    checker.walk(requirement.left, .Invariant, diagnostics)
+                    checker.walk(requirement.right, .Invariant, diagnostics)
+                }
             } else if let field = member as? FieldSymbol {
                 // A property that can be written is both read and written;
                 // a computed one is writable only where it has a setter.
                 let writable = field.isComputed ? field.hasSetter : field.isMutable
-                VarianceChecker.walk(
-                    field.type,
-                    writable ? .Invariant : .Output,
-                    type,
-                    member,
-                    diagnostics
-                )
+                checker.walk(field.type, writable ? .Invariant : .Output, diagnostics)
             }
         }
     }
 
-    static fn walk(
-        _ type: TypeSymbol,
-        _ position: VariancePosition,
-        _ owner: NamedTypeSymbol,
-        _ member: Symbol,
-        _ diagnostics: Compiler.Syntax.DiagnosticBag
-    ) {
-        if let parameter = type as? TypeParameterSymbol, owner.typeParameters.contains(where: { $0 === parameter }) {
-            var allowed = true
-            if parameter.variance == .Out {
-                allowed = position == .Output
-            } else if parameter.variance == .In {
-                allowed = position == .Input
+    fn walk(_ type: TypeSymbol, _ position: VariancePosition, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        if let parameter = type as? TypeParameterSymbol {
+            if owner.typeParameters.contains(where: { $0 === parameter }) {
+                use(parameter, position, diagnostics)
             }
 
-            if allowed {
-                return
-            }
-
-            let declared = parameter.variance == .Out ? "out" : "in"
-            let span = member.location ?? owner.location ?? TextSpan(start: 0, length: 0)
-            var anchor: SyntaxNode? = none
-            if !member.declarations.isEmpty {
-                anchor = member.declarations[0]
-            } else if !owner.declarations.isEmpty {
-                anchor = owner.declarations[0]
-            }
-
-            let previous = diagnostics.anchoredAt(anchor)
-            diagnostics.error(
-                .ERR_VarianceViolation,
-                span,
-                "'\(parameter.name)' is declared "
-                + "'\(declared)', so it may "
-                + "not appear in \(VarianceChecker.describe(position)) position of "
-                + "'\(owner.name).\(member.name)'"
-            )
-            diagnostics.restore(previous)
             return
         }
 
         if let optional = type as? OptionalTypeSymbol {
-            VarianceChecker.walk(optional.underlyingType, position, owner, member, diagnostics)
-            return
-        }
-
-        if let array = type as? ArrayTypeSymbol {
-            // An array is mutable, so its element is invariant.
-            VarianceChecker.walk(array.elementType, .Invariant, owner, member, diagnostics)
-            return
-        }
-
-        if let reference = type as? ReferenceTypeSymbol {
-            VarianceChecker.walk(reference.referencedType, .Invariant, owner, member, diagnostics)
+            walk(optional.underlyingType, position, diagnostics)
             return
         }
 
         if let tuple = type as? TupleTypeSymbol {
             for element in tuple.elementTypes {
-                VarianceChecker.walk(element, position, owner, member, diagnostics)
+                walk(element, position, diagnostics)
             }
 
             return
         }
 
         if let function = type as? FunctionTypeSymbol {
-            for parameter in function.parameterTypes {
-                VarianceChecker.walk(parameter, VarianceChecker.flip(position), owner, member, diagnostics)
+            for (i, parameter) in function.parameterTypes.enumerated() {
+                let isLent = i < function.inOutParameters.count && function.inOutParameters[i]
+                walk(parameter, isLent ? .Invariant : VarianceChecker.flip(position), diagnostics)
             }
 
-            VarianceChecker.walk(function.returnType, position, owner, member, diagnostics)
+            walk(function.returnType, position, diagnostics)
+            if let thrown = function.thrownType {
+                walk(thrown, position, diagnostics)
+            }
+
             return
         }
 
-        if let named = type as? NamedTypeSymbol, !named.typeArguments.isEmpty {
+        // An 'any P<T>' is an 'any P<U>' as P's parameter varies.
+        if let existential = type as? ExistentialTypeSymbol {
+            walk(existential.constraint, position, diagnostics)
+            return
+        }
+
+        if let composition = type as? CompositionTypeSymbol {
+            for part in composition.parts {
+                walk(part, position, diagnostics)
+            }
+
+            return
+        }
+
+        if let named = type as? NamedTypeSymbol {
             for i in 0..<named.typeArguments.count {
                 var declared: VarianceKind = .None
                 if i < named.originalDefinition.typeParameters.count {
                     declared = named.originalDefinition.typeParameters[i].variance
                 }
 
-                var inner: VariancePosition = .Invariant
-                if declared == .Out {
-                    inner = position
-                } else if declared == .In {
-                    inner = VarianceChecker.flip(position)
-                }
-
-                VarianceChecker.walk(named.typeArguments[i], inner, owner, member, diagnostics)
+                let inner = declared == .Out ? position : declared == .In ? VarianceChecker.flip(position) : .Invariant
+                walk(named.typeArguments[i], inner, diagnostics)
             }
+
+            return
         }
+
+        // A 'some P<T>' hides a type that is what it says, and no other.
+        if let opaque = type as? OpaqueTypeSymbol {
+            walk(opaque.constraint, .Invariant, diagnostics)
+            for argument in opaque.arguments {
+                walk(argument, .Invariant, diagnostics)
+            }
+
+            return
+        }
+
+        if let array = type as? ArrayTypeSymbol, let count = array.capacityParameter {
+            walk(count, .Invariant, diagnostics)
+        }
+
+        // Anything else is itself and nothing it could convert to: an array,
+        // which is mutable, a reference, and a union, whose cases are told
+        // apart by their place among the others, which another case changes.
+        for part in type.componentTypes {
+            walk(part, .Invariant, diagnostics)
+        }
+    }
+
+    /// A use of one of the protocol's parameters.
+    fn use(_ parameter: TypeParameterSymbol, _ position: VariancePosition, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        if parameter.variance == .None || position == (parameter.variance == .Out ? .Output : .Input) {
+            return
+        }
+
+        let declared = parameter.variance == .Out ? "out" : "in"
+        let span = at.location ?? owner.location ?? TextSpan(start: 0, length: 0)
+        let previous = diagnostics.anchoredAt(at.declarations.first ?? owner.declarations.first)
+        diagnostics.error(
+            .ERR_VarianceViolation,
+            span,
+            "'\(parameter.name)' is declared '\(declared)', so it may not appear in \(VarianceChecker.describe(position)) position of \(place)"
+        )
+        diagnostics.restore(previous)
     }
 
     static fn flip(_ position: VariancePosition) -> VariancePosition {
@@ -160,6 +225,20 @@ public struct VarianceChecker {
             case .Output    => "an output"
             case .Input     => "an input"
             case .Invariant => "an invariant"
+        }
+    }
+}
+
+extension ParameterModifier {
+    /// What a parameter's type is to whoever calls: what it takes, what it
+    /// gives back, or, lent to be changed, both.
+    var position: VariancePosition {
+        get {
+            return match self {
+                case .Out                   => .Output
+                case .InOut                 => .Invariant
+                case .None, .Consuming, .In => .Input
+            }
         }
     }
 }

@@ -1463,7 +1463,9 @@ surprise later:
   would give a different lock file on each one. Platform-specific choices are
   data that the resolver applies per target: `when: .os(.MacOS)`,
   `when: .target("wasm32-unknown-unknown")`, `when: .feature("metal")`.
-- **Bounded.** A step and memory limit, as the compile-time evaluator has.
+- **Bounded.** 20,000,000 steps, and 64 MB for what its strings, arrays and
+  objects hold together; a manifest past either is an error of the manifest.
+  A build script and a generator are held to 1 GB so.
   A manifest that loops forever stops with an error naming the line it was
   on.
 - **Total.** A trap — an index out of range, a failed `!` — is a manifest

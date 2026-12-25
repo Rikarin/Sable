@@ -135,7 +135,6 @@ public final class SilTrap {
 /// as it is freed traps, and one that leaks leaves 'liveObjects' above zero.
 public final class SilInterpreter {
     let silModule: SilModule
-    let stepLimit: Int
     let depthLimit: Int
     var steps: Int = 0
 
@@ -179,9 +178,21 @@ public final class SilInterpreter {
     /// then (SilInterpreterMetadata.sb): gone with the interpreter.
     let ownedTypes: SilTypeOwner = SilTypeOwner()
 
-    public init(_ silModule: SilModule, _ stepLimit: Int = 10_000_000, _ depthLimit: Int = 2_000) {
+    /// The most its strings, arrays, objects and raw memory may take
+    /// together, in bytes, and what those there are take, about: a string's
+    /// text, and for each element of an array and field of an object the
+    /// interpreter's own room for a value (Counted.room).
+    let memoryLimit: Int
+    var memory: Int = 0
+
+    /// The most steps it takes: what 'init' was given, or none once the memory is
+    /// past its limit, so that a step makes one comparison for both.
+    var stepBound: Int
+
+    public init(_ silModule: SilModule, _ stepLimit: Int = 10_000_000, _ depthLimit: Int = 2_000, memoryLimit: Int = Int.max) {
         self.silModule = silModule
-        self.stepLimit = stepLimit
+        self.memoryLimit = memoryLimit
+        stepBound = stepLimit
         self.depthLimit = depthLimit
 
         // The program's own task is the main actor's.
@@ -771,6 +782,12 @@ abstract class Counted: Hashable {
     /// waits to be destroyed.
     var deferred: Bool = false
 
+    /// The bytes 'SilInterpreter.memory' has it for.
+    var charged: Int = 0
+
+    /// The bytes it takes, about.
+    var room: Int => 64
+
     init() {
         serial = Counted.made.add(1, ordering: .Relaxed) + 1
     }
@@ -800,6 +817,8 @@ final class HeapString: Counted {
         self.value = value
         super.init()
     }
+
+    override var room: Int => 64 + value.utf8Count
 
     /// Added to at its end, where it is: its one owner's 'string_append'.
     fn append(_ piece: String) {
@@ -864,6 +883,8 @@ final class HeapObject: Counted {
 
     /// The entry its weak references share, made when the first is.
     var side: WeakEntry? = none
+
+    override var room: Int => 64 + fields.count * SilInterpreter.valueRoom
 
     init(_ type: ClassType) {
         self.type = type
@@ -967,6 +988,8 @@ final class HeapArray: Counted {
     /// The room it has, as the C#'s List.Capacity (HeapArray.grow).
     var capacity: Int
 
+    override var room: Int => 64 + elements.count * SilInterpreter.valueRoom
+
     init(_ type: ArrayType, _ elements: AnyValue[]) {
         self.type = type
         self.elements = elements
@@ -1059,11 +1082,44 @@ extension SilInterpreter {
         return none
     }
 
+    /// The bytes a value held by an array or an object takes, about.
+    static var valueRoom: Int => 32
+
+    /// What 'object' has grown to counted: what it gives up is not, until it
+    /// goes ('gone').
+    fn charge(_ object: Counted) {
+        let room = object.room
+        if room > object.charged {
+            memory += room - object.charged
+            object.charged = room
+            if memory > memoryLimit {
+                stepBound = -1
+            }
+        }
+    }
+
+    /// An object is no more.
+    fn gone(_ object: Counted) {
+        memory -= object.charged
+        object.charged = 0
+        state.live.remove(object)
+    }
+
+    /// Traps where so many bytes more are past the limit: asked before one
+    /// step makes much of little.
+    fn ask(_ bytes: Int) throws(SilTrap) {
+        if bytes > memoryLimit - memory {
+            stepBound = -1
+            throw SilTrap("memory limit reached", located: false)
+        }
+    }
+
     fn allocate<T: Counted>(_ value: T, onStack: Bool = false) -> T {
         // 'let counted: Counted = value' once the bootstrap pin has #1015.
         let object: AnyObject = value
         let counted = object as! Counted
         state.live.insert(counted)
+        charge(counted)
         born(counted)
         counted.onStack = onStack
         if !onStack {
@@ -1247,7 +1303,7 @@ extension SilInterpreter {
             held.unownedCount -= 1
             if held.unownedCount == 0 && held.deinited {
                 held.freed = true
-                state.live.remove(held)
+                gone(held)
             }
 
             return
@@ -1467,7 +1523,7 @@ extension SilInterpreter {
         }
 
         counted.freed = true
-        state.live.remove(counted)
+        gone(counted)
     }
 }
 
@@ -2332,8 +2388,8 @@ extension SilInterpreter {
             for instruction in block.instructions {
                 frame.current = instruction
                 steps += 1
-                if steps > stepLimit {
-                    throw SilTrap("step limit reached", located: false)
+                if steps > stepBound {
+                    throw SilTrap(stepBound < 0 ? "memory limit reached" : "step limit reached", located: false)
                 }
 
                 if carries {
@@ -2952,7 +3008,7 @@ extension SilInterpreter {
 
             case "region_alloc" => return try regionAllocBuiltin(builtin, operands)
 
-            case "string_concat" => return allocate(HeapString((try text(operands[0])).value + (try text(operands[1])).value))
+            case "string_concat" => return try stringConcatManyBuiltin(operands)
 
             case "string_concat_many" => return try stringConcatManyBuiltin(operands)
 
@@ -3266,7 +3322,9 @@ extension SilInterpreter {
             case "array_get", "array_get_borrowed" => return try arrayGetBuiltin(builtin, name, operands)
 
             case "array_append" => {
-                (try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))).add(operands[1])
+                let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
+                array.add(operands[1])
+                charge(array)
                 return none
             }
 

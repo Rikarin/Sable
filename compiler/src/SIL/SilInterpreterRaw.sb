@@ -29,6 +29,10 @@ final class RawBlock {
         self.written = Bool[](repeating: false, count: size)
     }
 
+    /// The bytes it takes, about: until it is removed, as one freed is kept
+    /// to know a use of it by.
+    var room: Int => 64 + 2 * bytes.count
+
     /// Whether every byte of a run has been written.
     fn allWritten(_ at: Int, _ count: Int) -> Bool {
         for i in at..<at + count {
@@ -94,6 +98,10 @@ extension SilInterpreter {
         let index = blockAt(start)
         rawStarts.insert(start, at: index + 1)
         rawBlocks[start] = block
+        memory += block.room
+        if memory > memoryLimit {
+            stepBound = -1
+        }
     }
 
     fn removeRawBlock(_ start: Int) -> RawBlock? {
@@ -103,6 +111,7 @@ extension SilInterpreter {
 
         let index = blockAt(start)
         rawStarts.remove(at: index)
+        memory -= block.room
         return block
     }
 
@@ -248,6 +257,7 @@ extension SilInterpreter {
                 }
 
                 let start = (rawNext + alignment - 1) / alignment * alignment
+                try ask(2 * size)
                 rawNext = start + (size > 1 ? size : 1) + 16
                 addRawBlock(start, RawBlock(start, size))
                 return start
@@ -353,10 +363,13 @@ extension SilInterpreter {
                     }
 
                     let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
+                    try ask(count * SilInterpreter.valueRoom)
                     array.ensureCapacity(array.elements.count + count)
                     for i in at..<at + count {
                         array.add(Int.truncating(block.bytes[i]))
                     }
+
+                    charge(array)
                 }
 
                 return none
@@ -489,7 +502,7 @@ extension SilInterpreter {
     /// the string, and gone after.
     fn stringBufferBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
         if builtin.name == "string_buffer_make" {
-            return makeStringBuffer(SilInterpreter.integer(operands[0]))
+            return try makeStringBuffer(SilInterpreter.integer(operands[0]))
         }
 
         if builtin.name == "string_buffer_copy" {
@@ -527,7 +540,7 @@ extension SilInterpreter {
 
         let used = SilInterpreter.integer(operands[1])
         if builtin.name == "string_buffer_grow" {
-            let moved = makeStringBuffer(SilInterpreter.integer(operands[2]))
+            let moved = try makeStringBuffer(SilInterpreter.integer(operands[2]))
             let target = rawBlocks[moved]!
             for i in 0..<used {
                 target.bytes[i] = buffer.bytes[i]
@@ -550,7 +563,8 @@ extension SilInterpreter {
     }
 
     /// The C#'s local function 'Make' of StringBufferBuiltin.
-    fn makeStringBuffer(_ size: Int) -> Int {
+    fn makeStringBuffer(_ size: Int) throws(SilTrap) -> Int {
+        try ask(2 * size)
         let start = (rawNext + 15) / 16 * 16
         rawNext = start + (size > 1 ? size : 1) + 16
         addRawBlock(start, RawBlock(start, size))

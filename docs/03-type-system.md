@@ -383,7 +383,10 @@ is: on a `T: P`, on a `some P` (a parameter's is a type parameter), and on
 an `any P` where the same requirement written as a method could be called
 on it: `Self` is the first operand's type, which the existential is opened
 for as a method's receiver is, and the other operand's type mentions
-neither `Self` nor an associated type. A type parameter of the protocol is
+neither `Self` nor an associated type. On a `T: P` either operand may be the
+`Self`, and the other any type the requirement says: `3 * t` of
+`operator * (a: Int, b: Self) -> Int`, `t + [1, 2]` of
+`operator + (a: Self, b: Int[]) -> Self`. A type parameter of the protocol is
 known there: an `Int` on an `any Scales<Int>`. A result of `Self` is erased again,
 as a method's is: `x - 1` of `operator - (a: Self, b: Int) -> Self` is an
 `any P`. Where the other operand is a `Self`, as in `operator * (a: Self,

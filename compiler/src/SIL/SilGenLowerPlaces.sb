@@ -1520,7 +1520,12 @@ extension FunctionLowering {
     }
 
     fn userBinaryCall(_ binary: BoundBinaryOperator, _ method: FunctionSymbol) -> SilValue? {
-        guard let callee = operatorWitness(method, binary.left.type, asking: binary.owners, given: [sub(binary.left.type), sub(binary.right.type)]) else {
+        // '>' and '<=' that follow from '<' pass their operands to it the other way round.
+        let reversed = binary.operatorKind == .GreaterThan || binary.operatorKind == .LessThanOrEqual
+        let passed = reversed ? [binary.right, binary.left] : [binary.left, binary.right]
+        // '3 * t' of an 'operator * (a: Int, b: Self)': the second's type has it (#2166).
+        let conformer = passed[SilGen.selfOperand(method)]
+        guard let callee = operatorWitness(method, conformer.type, asking: binary.owners, given: passed.map({ sub($0.type) })) else {
             // An enum that says it is Equatable and writes no '==' of its
             // own is compared by case, as one that says nothing is.
             let kind = binary.operatorKind
@@ -1541,13 +1546,13 @@ extension FunctionLowering {
                 return compared
             }
 
-            return missing(binary, "'\(method.name)' for '\(sub(binary.left.type).toDisplayString())'")
+            return missing(binary, "'\(method.name)' for '\(sub(conformer.type).toDisplayString())'")
         }
 
         // 'x + 2' on an 'any P': through the existential's table, where an
         // operator is a static entry whose first operand is the value the
         // existential holds, as a method's receiver is (#1123).
-        if let declaring = SilGen.ownerOf(method), declaring.typeKind == .Protocol, sub(binary.left.type) is ExistentialTypeSymbol {
+        if let declaring = SilGen.ownerOf(method), declaring.typeKind == .Protocol, conformer === binary.left, sub(binary.left.type) is ExistentialTypeSymbol {
             // One that gives a Self: on the value opened, its result erased
             // again, as a method's is.
             if FunctionLowering.opensForResult(method, method.returnType, method.thrownType) {
@@ -1568,27 +1573,9 @@ extension FunctionLowering {
             return negates ? emit(BuiltinInst("not_Bool", .bool, [result])) : result
         }
 
-        var first = binary.left
-        var second = binary.right
-        var negate = false
-        match binary.operatorKind {
-            case .NotEqual => {
-                negate = true
-            }
-            case .GreaterThan => {
-                first = binary.right
-                second = binary.left
-            }
-            case .LessThanOrEqual => {
-                first = binary.right
-                second = binary.left
-                negate = true
-            }
-            case .GreaterThanOrEqual => {
-                negate = true
-            }
-            default => { }
-        }
+        var first = passed[0]
+        var second = passed[1]
+        let negate = binary.operatorKind == .NotEqual || binary.operatorKind == .LessThanOrEqual || binary.operatorKind == .GreaterThanOrEqual
 
         // A comparison may be made of another; what any other gives is its own
         // (a witness applies a type's '+' as '.Add', #2262).
@@ -1601,7 +1588,7 @@ extension FunctionLowering {
         // An operator of a generic type takes its type arguments from the
         // operands' — from what an operand refers to, when it is passed by
         // reference.
-        var owner = sub(first.type)
+        var owner = sub(conformer.type)
         if let reference = owner as? ReferenceTypeSymbol {
             owner = reference.referencedType
         }

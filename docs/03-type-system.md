@@ -128,7 +128,11 @@ conformance is of. The checker and the code generator ask one rule
   `fn f(x: Int)`. A subscript's index has only the label it declares, so
   `subscript(index: Int)` meets `subscript(position: Int)`;
 - a parameter is `inout` or `out` where the requirement's is, and not where it
-  is not;
+  is not. One that is `consuming` where the requirement's is not takes a copy,
+  so its type may not be `@noncopy`, nor a type parameter that is `~Copyable`:
+  the caller still has the value, and destroys it. (An initialiser owns what it
+  is given either way.) An override's parameters are
+  `inout`, `out` and `consuming` exactly where the base's are (S3065);
 - it does nothing the requirement does not say: it is not `mutating`, `async`
   or `throws` for one that is none of these. The other way round is fine: a
   member that does not change the value meets a `mutating` requirement;

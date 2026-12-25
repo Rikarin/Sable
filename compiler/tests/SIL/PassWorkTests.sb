@@ -430,3 +430,62 @@ fn aBlockReachedAnotherWayThanByItsSwitchHasNone() {
     let switches = BlockSwitches(function)
     expect(function.blocks.allSatisfy({ switches.of($0) == none }))
 }
+
+/// A function, 'f', of one block, that gives each of 'n' strings to a call
+/// that consumes it, and lets go of the slots they were in as it ends.
+fn consumed(_ n: Int) -> SilModule {
+    var text = """
+        sil @eat : $(@owned String) -> () {
+        bb0(%0 : $String):
+          destroy_value %0
+          return
+        }
+
+        sil @f : $() -> () {
+        bb0:
+          %0 = function_ref @eat : $(@owned String) -> ()
+
+        """
+    for i in 0..<n {
+        let v = 3 * i + 1
+        text += """
+              %\(v) = alloc_stack $String
+              %\(v + 1) = string_literal "text"
+              store %\(v + 1) to [init] %\(v)
+              %\(v + 2) = load [copy] %\(v)
+              apply %0(%\(v + 2)) : $()
+
+            """
+    }
+
+    for i in 0..<n {
+        text += "  destroy_addr %\(3 * (n - 1 - i) + 1)\n"
+    }
+
+    for i in 0..<n {
+        text += "  dealloc_stack %\(3 * (n - 1 - i) + 1)\n"
+    }
+
+    return passInput(text + "  return\n}\n")
+}
+
+// The rest of the block was gone over for each, to where its slot ends, and
+// again to keep the uses: 2,000 took 9 s (#2043).
+@test
+fn localsGivenToConsumingParametersAreMovedInWorkThatGrowsWithThem() {
+    var work: Int[] = []
+    for n in [50, 200] {
+        let silModule = consumed(n)
+        let function = require(silModule.find("f"))
+        let uses = ForwardCopies.forward(function)
+        work.append(uses.work)
+        // Every rewrite here kept the uses itself, unless each is asked to be checked.
+        expect(uses.checked || uses.compared == 0, "\(uses.compared)")
+        expect(count(function, { ($0 as? LoadInst)?.kind == .Copy || $0 is DestroyAddrInst }) == 0, SilPrinter.print(silModule))
+        expectExact({ uses.of($0) }, function)
+        expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+    }
+
+    // The callee is used by every line, and a search takes a step more.
+    expect(work[1] < 6 * work[0], "\(work)")
+}

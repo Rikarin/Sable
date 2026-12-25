@@ -1,9 +1,11 @@
 module Compiler.Symbols
 
 // Whether a number may be given to a value parameter, the 'N' of 'Buf<T, N:
-// Int>': one its type holds (S3420).
+// Int>': one its type holds (S3420), and where it sizes an inline array, one
+// that is a size (S3422).
 
 import Compiler.Syntax
+import Sable.Collections
 import Sable.Generators
 
 extension TypeBinder {
@@ -27,5 +29,93 @@ extension TypeBinder {
         }
 
         return none
+    }
+
+    /// Why a declaration cannot be given its arguments: an inline array it, or
+    /// a type it names with them, writes is given a size below zero or past
+    /// what an array counts to. None where they all are sizes. What its bodies
+    /// alone do is known as each is lowered (SilGen.isTooLarge).
+    fn sizeRefusal(_ declaration: Symbol, _ given: TypeSubstitution) -> String? {
+        // Most are a size wherever they go.
+        let isUnlike = given.parameters.contains(where: { TypeBinder.isNoSize(given.lookup($0)) })
+        if !isUnlike {
+            return none
+        }
+
+        var seen: Symbol[] = []
+        guard let found = badSize(declaration, given, &seen) else {
+            return none
+        }
+
+        return "'\(found.array.toDisplayString())' of '\(found.owner.name)' is sized by '\(found.array.capacityParameter!.name)', here \(found.count), "
+            + "and an inline array holds from 0 through \(I32.max) elements"
+    }
+
+    static fn isNoSize(_ argument: TypeSymbol?) -> Bool {
+        guard let number = argument as? ValueTypeArgumentSymbol else {
+            return false
+        }
+
+        return number.value < 0 || number.value > I64(I32.max)
+    }
+
+    fn badSize(_ declaration: Symbol, _ given: TypeSubstitution, _ seen: inout Symbol[]) -> (array: ArrayTypeSymbol, owner: Symbol, count: I64)? {
+        if seen.contains(where: { $0 === declaration }) {
+            return none
+        }
+
+        seen.append(declaration)
+        for type in TypeBinder.typesIn(declaration) {
+            if let found = badSize(in: type, declaration, given, &seen) {
+                return found
+            }
+        }
+
+        return none
+    }
+
+    fn badSize(in type: TypeSymbol, _ owner: Symbol, _ given: TypeSubstitution, _ seen: inout Symbol[]) -> (array: ArrayTypeSymbol, owner: Symbol, count: I64)? {
+        if let array = type as? ArrayTypeSymbol, let parameter = array.capacityParameter, let number = given.lookup(parameter) as? ValueTypeArgumentSymbol, TypeBinder.isNoSize(number) {
+            return (array: array, owner: owner, count: number.value)
+        }
+
+        if let named = type as? NamedTypeSymbol, named.isConstructed, let made = given.apply(named) as? NamedTypeSymbol, made.typeArguments.contains(where: { TypeBinder.isNoSize($0) }),
+            let found = badSize(made.originalDefinition, .forType(made), &seen) {
+            return found
+        }
+
+        for part in type.componentTypes {
+            if let found = badSize(in: part, owner, given, &seen) {
+                return found
+            }
+        }
+
+        return none
+    }
+
+    /// The types a declaration's signature, or its members', says.
+    static fn typesIn(_ declaration: Symbol) -> TypeSymbol[] {
+        if let function = declaration as? FunctionSymbol {
+            var types = function.parameters.map({ $0.type })
+            types.append(function.returnType)
+            return types
+        }
+
+        guard let type = declaration as? NamedTypeSymbol else {
+            return []
+        }
+
+        var types = type.baseTypes.map({ $0 })
+        for member in type.members {
+            if let function = member as? FunctionSymbol {
+                types.append(contentsOf: TypeBinder.typesIn(function))
+            } else if let field = member as? FieldSymbol {
+                types.append(field.type)
+            } else if let unionCase = member as? UnionCaseSymbol {
+                types.append(contentsOf: unionCase.payload.map({ $0.type }))
+            }
+        }
+
+        return types
     }
 }

@@ -553,7 +553,10 @@ type of its own. A type's `where` predicates over its value parameters — whole
 instance written with them is given, and a false one is S3421. A number the
 parameter's type does not hold, `Small<256>` of a `Small<N: U8>`, is S3420,
 written, given by a constant or inferred, and so is a value parameter of a type
-that holds others passed on to it.
+that holds others passed on to it. A number that sizes an inline array through a
+parameter is S3422 where it is below zero or past an `I32`; zero is allowed
+there, and only there, so that `Buf<Int, 0>` is a type as any other, an array
+that holds nothing.
 
 A value parameter may also be given a constant by name, `SIMD<F32, lanes>`
 or `Buf<Int, Platform.vectorBytes>`, whose value the compiler works out as it

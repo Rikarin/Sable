@@ -3323,3 +3323,56 @@ fn anOfferOfHttp3ARequestTimedOutOnIsLetBe(_ milliseconds: Int, _ isBlocked: Boo
     await server.value
     silent.close()
 }
+
+// ---- Requests whose connection fails (#3474) ---------------------------------------
+
+// The server reads a request and closes the connection, with or without an
+// error; the next it answers. What may be sent twice is, whole, and what may
+// not is sent once (RFC 9110 §9.2.2).
+@test(arguments: [("GET", 0, 0x100, true), ("PUT", 300_000, 0x102, true), ("POST", 4, 0x100, false)], timeout: .seconds(60))
+fn aRequestWhoseHttp3ConnectionFailsIsSentAgainWhereItMayBe(_ method: String, _ size: Int, _ code: Int, _ isRepeated: Bool) async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    let served = Atomic(0)
+    let server = Task.spawn {
+        while let connection = try? await listener.accept() {
+            guard let control = try? await opensControl(connection), let (stream, others) = await nextRequest(connection) else {
+                continue
+            }
+
+            if served.add(1) == 0 {
+                await connection.close(errorCode: code)
+                continue
+            }
+
+            let reader = Http3FrameReader(stream)
+            var count = 0
+            do {
+                while let frame = try await reader.next() {
+                    count += frame.type == Http3Frame.data ? frame.payload.count : 0
+                }
+
+                try await stream.write(frames([Http3Frame(Http3Frame.headers, payload: statusSection("200")), Http3Frame(Http3Frame.data, payload: "\(count)".utf8Bytes())]))
+                stream.finishWriting()
+                while (try? await connection.acceptStream()) != none { }
+            } catch { }
+
+            _ = control.id + others.count
+        }
+    }
+
+    let connections = http3Handler(pki)
+    let body = size == 0 ? none : HttpBody(bytes: U8[](repeating: 1, count: size))
+    let request = http3Request(HttpMethod(method), "https://localhost:\(listener.localAddress.port)/", body: body)
+    let answer = try? await HttpClient(connections, timeout: none).send(request)
+    if isRepeated {
+        expect(try await answer!.body.text() == "\(size)")
+    } else {
+        expect(answer == none)
+    }
+
+    connections.closeConnections()
+    listener.close()
+    await server.value
+    expect(served.load() == (isRepeated ? 2 : 1))
+}

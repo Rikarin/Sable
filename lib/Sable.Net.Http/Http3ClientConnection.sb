@@ -39,8 +39,10 @@ struct Http3State {
     /// The server's settings, once they have come.
     var peer: Http3Settings? = none
 
-    /// Why the connection ended, once it has.
+    /// Why the connection ended, once it has, and whether for a fault that
+    /// this end found in what the server sent.
     var failure: HttpError? = none
+    var isFaulty: Bool = false
 
     /// Whether no request is sent on it any more, and it closes once those
     /// it has, so many, are over: their responses read, or let go of.
@@ -299,12 +301,13 @@ final class Http3ClientConnection {
         return left
     }
 
-    /// One more request on it. One that came as it was let go of may go on
-    /// another, as nothing of it was sent.
+    /// One more request on it. One that came as it was let go of, or had
+    /// ended, may go on another, as nothing of it was sent; but a fault of the
+    /// server's is this request's error too, as `openRequestStream` says.
     fn enter() throws(HttpError) {
         try state.withLock { (all: inout Http3State) throws(HttpError) in
             if let failure = all.failure {
-                throw failure
+                throw all.isFaulty ? failure : .Http3(.requestRejected, "the connection ended before the request was sent: \(failure.description())")
             }
 
             if all.retired {
@@ -332,6 +335,16 @@ final class Http3ClientConnection {
         }
     }
 
+    /// Whether the connection failed, or the server ended it, rather than
+    /// this end: what a request with no response had no part in, so that one
+    /// that may be sent twice goes on another.
+    var isLost: Bool => match quic.error {
+        case .Some(.Application(_, _, let byPeer))                      => byPeer
+        case .Some(.Transport(_, _, let byPeer))                        => byPeer
+        case .Some(.IdleTimeout), .Some(.StatelessReset), .Some(.Io(_)) => true
+        default                                                         => false
+    }
+
     /// The connection ended, the server told.
     fn close() async {
         await quic.close(errorCode: Http3ErrorCode.noError.code)
@@ -350,6 +363,7 @@ final class Http3ClientConnection {
         state.withLock { all in
             if all.failure == none {
                 all.failure = .Http3(code, why)
+                all.isFaulty = true
             }
 
             all.wakeSettingsWaiters()

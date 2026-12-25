@@ -6331,7 +6331,10 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   what RFC 5280 asks of who issues certificates, and `.WebPki` for the
   CA/Browser Forum's. The public suffix list is in none of them.
 - **Hosts** are matched by RFC 9525: alternative names alone, "*." for one
-  label before two or more. A name is ASCII: Sable.Net's `Idna` makes one.
+  label before two or more. An underscore in a host (`my_service`) is a
+  character like any other, as OpenSSL, Go and rustls take it; under an
+  issuer whose names are constrained, a name with one is refused. A name is
+  ASCII: Sable.Net's `Idna` makes one.
   Sable.Net is not imported, so that what makes connections can use this.
 - **Revocation** is by the lists (`revocationLists`) and OCSP's responses
   (`ocspResponses`) a verifier is given; one that covers a certificate of

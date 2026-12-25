@@ -2453,7 +2453,7 @@ one; the opening argument is evaluated before the others. For each protocol
 `T` must conform to, the conformance registry is asked for the type's
 witness table: a type that does not conform is a **trap**, naming the type
 and the protocol (`'Zoo.Rock' does not conform to 'Zoo.Zero'`), as `as!`
-is. Test it first with `isSubtype(of:)` to choose another way:
+is; so is one that is not `Sendable` or `PlainData` where `T` is to be. Test it first with `isSubtype(of:)` to choose another way:
 
 ```sable
 if t.isSubtype(of: (any Zero).self) {

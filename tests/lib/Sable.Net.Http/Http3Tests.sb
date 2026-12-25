@@ -2953,3 +2953,95 @@ fn bytesThatAreNotUtf8AreCountedAsTheyWereSentInQpack() throws {
     let last = try decoder.decode([0x04, 0x00, 0x81, 0x80])
     expect(last.count == 2 && last.fields[0].value.hasSuffix("a") && last.fields[1].value.hasSuffix("a"))
 }
+
+/// The server's control stream of the connection, opened with its settings.
+fn opensControl(_ connection: QuicConnection) async throws -> QuicStream {
+    let control = try await connection.openStream(bidirectional: false)
+    try await control.write([0x00])
+    try await control.write(Http3Settings().frame().encoded())
+    return control
+}
+
+// RFC 9114 §5.2: a request under way on the stream a GOAWAY names, or after
+// it, is not processed. It goes again on a new connection, also while its body
+// waits for the server's window, and one whose body cannot be sent again
+// throws at once; the request before it goes on.
+@test(arguments: ["no body", "a large body", "a body read once"], timeout: .seconds(60))
+fn aRequestUnderWayThatAGoawayRefusesIsSentAgain(_ what: String) async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    let first = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let isRepeated = what != "a body read once"
+    let server = Task.spawn {
+        do {
+            let connection = try await listener.accept()
+            let control = try await opensControl(connection)
+            guard let (kept, others) = await nextRequest(connection) else {
+                return
+            }
+
+            first.succeed(true)
+            guard let (refused, more) = await nextRequest(connection) else {
+                return
+            }
+
+            try await control.write(Http3Frame.goaway(id: refused.id).encoded())
+            if isRepeated {
+                let another = try await listener.accept()
+                let itsControl = try await opensControl(another)
+                guard let (again, itsOthers) = await nextRequest(another) else {
+                    return
+                }
+
+                try await again.write(frames([Http3Frame(Http3Frame.headers, payload: statusSection("200")), Http3Frame(Http3Frame.data, payload: "again".utf8Bytes())]))
+                again.finishWriting()
+                again.abortRead(errorCode: Http3ErrorCode.noError.code)
+                while (try? await another.acceptStream()) != none { }
+                _ = itsControl.id + itsOthers.count
+            }
+
+            // Only once the other is over.
+            _ = await gate.value()
+            try await kept.write(frames([Http3Frame(Http3Frame.headers, payload: statusSection("200")), Http3Frame(Http3Frame.data, payload: "first".utf8Bytes())]))
+            kept.finishWriting()
+            while (try? await connection.acceptStream()) != none { }
+            _ = others.count + more.count
+        } catch { }
+    }
+
+    let connections = http3Handler(pki)
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(listener.localAddress.port)/"
+    let before = Task.spawn { (try? await client.send(http3Request(.get, url)).body.text()) ?? "none" }
+    _ = await first.value()
+    let body: HttpBody? = match what {
+        case "no body"      => none
+        case "a large body" => HttpBody(bytes: U8[](repeating: 1, count: 8 << 20))
+        default             => HttpBody(stream: GatedBody(gate))
+    }
+
+    let request = http3Request(body == none ? .get : .post, url, body: body)
+    if isRepeated {
+        expect(try await client.send(request).body.text() == "again")
+        // The new connection's end lets the server answer the first.
+        connections.closeConnections()
+    } else {
+        do {
+            _ = try await client.send(request)
+            expect(false, "it was answered")
+        } catch {
+            if case .Http3(let code, _) = error {
+                expect(code == .requestRejected)
+            } else {
+                expect(false, "\(error)")
+            }
+        }
+    }
+
+    gate.succeed(true)
+    expect(await before.value == "first")
+    connections.closeConnections()
+    await server.value
+    listener.close()
+}

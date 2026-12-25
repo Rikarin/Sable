@@ -32,6 +32,10 @@ struct Http3State {
     /// GOAWAY.
     var goaway: Int? = none
 
+    /// The streams of the requests not yet answered, which a GOAWAY of
+    /// their ID or one before it ends.
+    var unanswered: QuicStream[] = []
+
     /// The server's settings, once they have come.
     var peer: Http3Settings? = none
 
@@ -715,10 +719,26 @@ final class Http3ClientConnection {
                     return
                 }
 
-                state.withLock { all in
+                // Those of its ID and after will have no answer, and may go
+                // again (RFC 9114 §5.2): their reads and writes end, and
+                // 'streamError' says why.
+                let refused = state.withLock { all in
                     if all.goaway == none || id < all.goaway! {
                         all.goaway = id
                     }
+
+                    var gone: QuicStream[] = []
+                    for stream in all.unanswered {
+                        if stream.id >= id {
+                            gone.append(stream)
+                        }
+                    }
+
+                    return gone
+                }
+
+                for stream in refused {
+                    giveUp(stream)
                 }
             }
         }
@@ -750,9 +770,9 @@ final class Http3ClientConnection {
         }
 
         let requestStream = try await openRequestStream(early: early)
-        if let last = state.withLock({ $0.goaway }), requestStream.id >= last {
-            requestStream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
-            throw .Http3(.requestRejected, "the server is ending the connection")
+        try expectAnswer(requestStream)
+        defer {
+            answered(requestStream)
         }
 
         let fields = Http2ClientConnection.requestFields(request)
@@ -940,6 +960,34 @@ final class Http3ClientConnection {
         }
     }
 
+    /// The new stream one of a request's that a GOAWAY may end, until it is
+    /// 'answered'. One that came before says so at once.
+    fn expectAnswer(_ stream: QuicStream) throws(HttpError) {
+        let refused = state.withLock { all in
+            if let last = all.goaway, stream.id >= last {
+                return true
+            }
+
+            all.unanswered.append(stream)
+            return false
+        }
+
+        if refused {
+            stream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
+            throw .Http3(.requestRejected, "the server is ending the connection")
+        }
+    }
+
+    /// The response's head came on the stream, or the request is over
+    /// without: what the server answered it did not refuse.
+    fn answered(_ stream: QuicStream) {
+        state.withLock { all in
+            if let index = all.unanswered.firstIndex(where: { $0 === stream }) {
+                all.unanswered.remove(at: index)
+            }
+        }
+    }
+
     /// The fields of a section of the stream's, once the entries of the
     /// server's dynamic table it needs have come; the server told it was
     /// decoded. A section QPACK cannot decode ends the connection.
@@ -1066,6 +1114,11 @@ final class Http3ClientConnection {
         }
 
         let tunnelStream = try await openRequestStream(early: false)
+        try expectAnswer(tunnelStream)
+        defer {
+            answered(tunnelStream)
+        }
+
         var fields = HttpHeaders()
         fields.add(":method", "CONNECT")
         fields.add(":protocol", name)
@@ -1206,6 +1259,11 @@ final class Http3ClientConnection {
     /// What a failed read or write of a request's stream says: the
     /// server's reset, with its code, or the connection's end.
     fn streamError(_ stream: QuicStream, _ error: IoError) -> HttpError {
+        // Whatever ended it: the server has said it did nothing of it.
+        if let last = state.withLock({ $0.goaway }), stream.isLocal && stream.id >= last {
+            return .Http3(.requestRejected, "the server ended the connection before the request")
+        }
+
         if let quicError = stream.error {
             return .of(quicError)
         }

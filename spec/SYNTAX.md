@@ -3505,8 +3505,10 @@ is allocated through it, is held to the region as a reference into it is
 Every property of an `@immutable` class is a `let` of a Sendable type, looked
 into through structs, unions, tuples, optionals and collections; one that
 holds a closure is `@Sendable` (`let call: @Sendable () -> Int`), and what is
-stored in it is checked as an argument would be. An `Atomic`, a `Mutex` or an
-actor in it may change, one task at a time. A generic one is Sendable where
+stored in it is checked as an argument would be. That goes for what it inherits
+too: a class above it need not be `@immutable` itself, but has only such
+properties. An `Atomic`, a `Mutex` or an actor in it may change, one task at a
+time. A generic one is Sendable where
 its type arguments make what it holds so.
 
 See [../docs/02-memory-model.md](../docs/02-memory-model.md) for the semantics.

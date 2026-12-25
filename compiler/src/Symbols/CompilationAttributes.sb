@@ -1229,6 +1229,62 @@ extension Compilation {
                 )
             }
         }
+
+        checkImmutableBases(type, declaration)
+    }
+
+    /// What an '@immutable' class inherits is its state as what it declares
+    /// is: every stored property of each class above it, seen through the type
+    /// arguments it derives with, is a 'let' of a Sendable type too (#2576).
+    /// What is wrong with an '@immutable' one of them by itself is said there.
+    fn checkImmutableBases(_ type: NamedTypeSymbol, _ declaration: ClassDeclarationSyntax) {
+        var above = CycleChecker.superclassOf(type)
+        var seen = Set<Symbol>()
+        while let base = above, seen.insert(base.originalDefinition) {
+            let definition = base.originalDefinition
+            let isImmutable = Sendability.has(definition, "immutable")
+            let arguments = base.isConstructed ? .forType(base) : TypeSubstitution.empty
+            for member in definition.members {
+                guard let field = member as? FieldSymbol, !field.isStatic, !field.isComputed else {
+                    continue
+                }
+
+                if field.isMutable {
+                    if !isImmutable {
+                        reportDeclaration(
+                            .ERR_NotDeeplyImmutable,
+                            declaration.identifier.span,
+                            "'\(type.name)' is '@immutable', so it cannot inherit '\(field.name)', a 'var' of '\(definition.name)'; declare that with 'let', or do not derive from '\(definition.name)'"
+                        )
+                    }
+
+                    continue
+                }
+
+                if field.isSendable {
+                    continue
+                }
+
+                let held = arguments.apply(field.type)
+                var walked = HeldTypes(assuming: type.typeParameters, in: .forSymbol(type))
+                guard let reason = Sendability.why(held, &walked) else {
+                    continue
+                }
+
+                var own = HeldTypes(assuming: definition.typeParameters, in: .forSymbol(definition))
+                if isImmutable && Sendability.why(field.type, &own) != none {
+                    continue
+                }
+
+                reportDeclaration(
+                    .ERR_NotDeeplyImmutable,
+                    declaration.identifier.span,
+                    "'\(type.name)' is '@immutable', so what '\(field.name)', which it inherits from '\(definition.name)', holds must be Sendable, and '\(held.toDisplayString())' is not: \(reason)"
+                )
+            }
+
+            above = CycleChecker.superclassOf(base)
+        }
     }
 
     /// The most a struct may be aligned to: what every block the runtime

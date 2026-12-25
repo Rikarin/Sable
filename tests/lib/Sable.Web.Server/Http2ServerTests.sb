@@ -1183,6 +1183,43 @@ fn aDownloadsWindowUpdatesAreNoFlood() async {
     await running.stop()
 }
 
+// What answers DATA may come long after it, when some of the answers have
+// been weighed already: the others are no flood for that.
+@test(timeout: .seconds(60))
+fn updatesThatComeLateAreNoFlood() async {
+    var options = HttpServerOptions()
+    options.limits.maxControlFrameFlood = 2
+    let running = await start(options, clock: TestClock()) { _ in HttpResponse(.ok, body: HttpBody(bytes: counting(100_000))) }
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.get(1))
+    var count = 0
+    while count < 65535 {
+        guard let frame = await raw.next(.data) else {
+            break
+        }
+
+        count += frame.payload.count
+    }
+
+    // The stream's window is shut meanwhile, so no more is sent.
+    for _ in 0..<8 {
+        await raw.send(.windowUpdate(0, 8192))
+    }
+
+    await raw.send(.windowUpdate(1, 65535))
+    while count < 100_000 {
+        guard let frame = await raw.next(.data) else {
+            break
+        }
+
+        count += frame.payload.count
+    }
+
+    expect(count == 100_000)
+    raw.close()
+    await running.stop()
+}
+
 @test(timeout: .seconds(60))
 fn pingsThatComeSlowlyAreNoFlood() async {
     let clock = TestClock()

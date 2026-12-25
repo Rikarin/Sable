@@ -2819,6 +2819,10 @@ literal, a tuple or a conditional: `[[1], [2.5]]` is an `F64[][]` and
 `[c ? 1 : 2, 2.5]` an `F64[]`. A `Set` is made from an array literal, whose
 elements are the set's: `Set<F64>([1, 2.5])`.
 
+A record literal sets the fields the code around it sees, and is an error
+where a field it must set is not one of them: outside `Ticket`, one with a
+`private` field and no value for it is made by an initializer (S3040, S3028).
+
 ### Interpolation and format specs
 
 A hole, `\(expr)`, writes its value: a string as it is, a number, a `Bool`

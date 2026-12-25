@@ -364,13 +364,21 @@ extension Binder {
 
         for initializer in syntax.fields {
             let name = initializer.nameToken.name
-            var field: FieldSymbol? = none
-            for member in reached(named.members(named: name)) {
-                if let found = member as? FieldSymbol {
-                    field = found
-                    break
+            let declared = recordField(named, name)
+
+            // A type's own code alone sets what only it sees, here as in an
+            // assignment (#2470).
+            if let hidden = declared, !isAccessible(hidden) {
+                error(.ERR_NotAccessible, initializer.nameToken.span, "'\(name)' is \(Visibility.describe(hidden, hidden.declaredAccessibility))")
+                initialized.append(name)
+                if let unused = initializer.expression {
+                    _ = bindExpression(unused)
                 }
+
+                continue
             }
+
+            var field = declared
 
             // An observed property is initialized in its storage: a value
             // being made has no old value to observe.
@@ -418,10 +426,23 @@ extension Binder {
         }
 
         var missing: String[] = []
+        var hidden: FieldSymbol[] = []
         for member in named.members {
             if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed, !field.hasInitializer, !initialized.contains(field.displayName) {
-                missing.append(field.displayName)
+                if isAccessible(field) {
+                    missing.append(field.displayName)
+                } else {
+                    hidden.append(field)
+                }
             }
+        }
+
+        if let first = hidden.first {
+            error(
+                .ERR_MissingFieldInitializer,
+                syntax.node.span,
+                "'\(first.displayName)' is not initialized, and it is \(Visibility.describe(first, first.declaredAccessibility)), so a value of '\(named.toDisplayString())' is not made here field by field: call one of its initializers"
+            )
         }
 
         if !missing.isEmpty {
@@ -431,7 +452,7 @@ extension Binder {
 
         // What a generic type's record leaves out, read with the type
         // arguments it has here.
-        if missing.isEmpty && !substitution.isEmpty {
+        if missing.isEmpty && hidden.isEmpty && !substitution.isEmpty {
             for member in named.members {
                 if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed, field.hasInitializer, !initialized.contains(field.displayName),
                     let value = fieldDefault(syntax.node, field, substitution.apply(field.type), substitution) {
@@ -468,15 +489,7 @@ extension Binder {
                 continue
             }
 
-            var field: FieldSymbol? = none
-            for member in reached(definition.members(named: initializer.nameToken.name)) {
-                if let found = member as? FieldSymbol {
-                    field = found
-                    break
-                }
-            }
-
-            guard let target = field else {
+            guard let target = recordField(definition, initializer.nameToken.name) else {
                 continue
             }
 
@@ -491,5 +504,16 @@ extension Binder {
 
         let substitution = TypeSubstitution(map)
         return definition.construct(definition.typeParameters.map { substitution.apply($0) })
+    }
+
+    /// The field a record literal's name means.
+    fn recordField(_ type: NamedTypeSymbol, _ name: String) -> FieldSymbol? {
+        for member in reached(type.members(named: name)) {
+            if let field = member as? FieldSymbol {
+                return field
+            }
+        }
+
+        return none
     }
 }

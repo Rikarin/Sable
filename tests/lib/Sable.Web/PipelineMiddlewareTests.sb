@@ -956,3 +956,106 @@ fn whatIsTheClientsFaultIsNoErrorOfTheLog() async throws {
     expect((await app.handle(HttpServerRequest(.get, "/x"))).status == .badRequest)
     expect(sink.records.isEmpty)
 }
+
+@derive(Serializable, Validatable)
+struct Amount: Sendable {
+    @range(1...100)
+    var quantity: Int
+}
+
+@controller("amounts")
+final class AmountsController {
+    init() { }
+
+    @get("{id}")
+    fn get(id: String, @query("size") size: Int) -> String {
+        return "\(id) \(size)"
+    }
+
+    @post
+    fn create(@body amount: Amount) throws -> String {
+        if amount.quantity == 7 {
+            throw BindingError.Missing("a seven")
+        }
+
+        return "made"
+    }
+}
+
+// An application of the middleware that sees every error first, its log and
+// one service, which is not there.
+fn answering(_ middleware: String, _ log: Logger) throws -> WebApplication {
+    var services = ServiceCollection()
+    services.addSingleton(LoggerFactory.self, value: LoggerFactory(sinks: []))
+    let app = WebApplication(services: try services.build())
+    match middleware {
+        case "handler" => app.use(ExceptionHandlerMiddleware(log))
+        case "page"    => app.use(DeveloperExceptionPageMiddleware())
+        case "log"     => app.use(HttpLoggingMiddleware(log, clock: TestClock()))
+        default        => { }
+    }
+
+    app.get("/i/{id}") { (id: RouteValue<Int>) in "\(id.value)" }
+    app.post("/form") { (form: FormData) in "\(form.fields.count)" }
+    app.post("/json") { (body: JsonBody<Amount>) in "\(body.value.quantity)" }
+    app.post("/small") { (context: RequestContext) in "\((try await context.request.body.bytes(limit: 2)).count)" }
+    app.get("/service") { (text: Service<String>) in text.value }
+    app.get("/own") { () throws -> String in
+        throw BindingError.Missing("a thing of the handler's")
+    }
+
+    try app.mapControllers()
+    return app
+}
+
+@test(arguments: ["none", "handler", "page", "log"])
+fn aRequestThatIsNotValidIsAnsweredInsideTheMiddleware(_ middleware: String) async throws {
+    let log = Logger("http", sinks: [])
+    log.keepLines()
+    let app = try answering(middleware, log)
+    let json = HttpField("Content-Type", "application/json")
+    let form = HttpField("Content-Type", "application/x-www-form-urlencoded")
+    let cases = [
+        (HttpMethod.get, "/i/x?token=secret", json, "", 400), (.post, "/form", HttpField("Content-Type", "text/plain"), "a=1", 415),
+        (.post, "/form", form, "a&".repeated(2000), 400), (.post, "/json", json, "{", 400), (.post, "/json", json, "{\"quantity\":0}", 400),
+        (.post, "/json", form, "{}", 415), (.post, "/small", form, "long", 413), (.get, "/amounts/a?size=x", json, "", 400), (.get, "/amounts/a", json, "", 400),
+        (.post, "/amounts", json, "{", 400), (.post, "/amounts", json, "{\"quantity\":0}", 400),
+    ]
+    for (i, (method, target, type, text, status)) in cases.enumerated() {
+        let response = await call(app, method, target, [type], body: HttpBody(text: text))
+        expect(response.status.code == status && response.contentType == "application/problem+json", "\(method.name) \(target): \(response.status.code)")
+        if middleware == "log" {
+            require(log.lines().count == i + 1)
+            let line = log.lines()[i]
+            expect(line.hasPrefix("INFO") && line.contains("status=\(status)") && !line.contains("error=") && !line.contains("secret"))
+        } else {
+            expect(log.lines().isEmpty)
+        }
+    }
+}
+
+@test(arguments: ["handler", "page"])
+fn whatTheHandlerThrowsStillReachesTheMiddleware(_ middleware: String) async throws {
+    let app = try answering(middleware, Logger("http", sinks: []))
+    expect((await call(app, .get, "/own")).status == .internalServerError)
+    // As does a service the application has not, which is its own fault.
+    expect((await call(app, .get, "/service")).status == .internalServerError)
+    let seven = await call(app, .post, "/amounts", [HttpField("Content-Type", "application/json")], body: HttpBody(text: "{\"quantity\":7}"))
+    expect(seven.status == .internalServerError)
+}
+
+@test
+fn aFilterStillSeesWhatBindingThrew() async throws {
+    let app = WebApplication()
+    app.use(ExceptionHandlerMiddleware(Logger("quiet", sinks: [])))
+    app.get("/{id}") { (id: RouteValue<Int>) in "\(id.value)" }.filter { context, next in
+        do {
+            return try await next.run(context)
+        } catch {
+            return TypedResults.text("\(error is BindingError)", status: .notFound)
+        }
+    }
+
+    let response = await call(app, .get, "/x")
+    expect(response.status == .notFound && try await response.body.text() == "true")
+}

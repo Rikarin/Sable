@@ -32,6 +32,14 @@
 // and one that yields, the next, so that running them comes to an end
 // ('later').
 //
+// A task's end elsewhere. A task has finished once its children have too, and
+// the last of them ends on a worker: maybe long after the task's body, and
+// also where the body waited for it, as a child wakes who waits for it before
+// it lets go of its parent, and the body may run to its end in between. Nothing
+// then comes to the queue, and a loop that has seen the task unfinished and
+// waits for 'arrivals' would wait for ever. So the end is said as a ready task
+// is ('ended', local_finished), until the next turn begins.
+//
 // None of them counts as active (active_begin): nothing says that they will
 // be run. A program whose main task waits for one that only it would run is
 // told so, and one that ends drops those unfinished, as it does any task that
@@ -59,10 +67,11 @@ typedef struct LocalOwner {
 typedef struct LocalExecutor {
     SpinLock lock;
     int32_t references;    // the object's, each task's until it is freed, and those of who wakes 'arrivals'
-    SableWaitList *arrivals; // woken as a task is made ready and none was
+    SableWaitList *arrivals; // woken as a task is made ready and none was, or 'ended' is set
     LocalQueue ready, later; // under the lock
     const void *turn;      // the thread that runs those ready, by its current_task's address, or NULL; under the lock
     int64_t unfinished;    // under the lock
+    bool ended;            // a task has finished in no turn, since the last began; under the lock
     LocalGroup alone;      // those started in no group
     // The owner's alone:
     LocalOwner owner;      // of those unfinished
@@ -355,6 +364,28 @@ static void local_leave(SableTask *task) {
     spin_unlock(&executor->lock);
 }
 
+// It is done, and says so. By itself, run here, it is the code that runs it
+// that sees it next; otherwise that code is told. No order of steps loses it:
+// 'done' is set before 'ended', and a turn clears 'ended' before whoever runs
+// it looks at 'done' again. So one that finds the task unfinished finds
+// 'ended' set later, by has_ready or, 'arrivals' being woken after it is set,
+// by that: a wait there takes its ticket before it asks has_ready.
+static void local_finished(SableTask *task, bool by_child) {
+    if (!by_child && task->local->here) {
+        return;
+    }
+
+    // The task's reference keeps the executor, and its own the list.
+    LocalExecutor *executor = task->local->executor;
+    spin_lock(&executor->lock);
+    bool wakes = !executor->ended;
+    executor->ended = true;
+    spin_unlock(&executor->lock);
+    if (wakes) {
+        sable_waitlist_wake(executor->arrivals);
+    }
+}
+
 static void local_discard(SableTask *task) {
     LocalTask *local = task->local;
     task->local = NULL;
@@ -370,6 +401,7 @@ static void local_discard(SableTask *task) {
 static void local_run(LocalExecutor *executor) {
     spin_lock(&executor->lock);
     executor->turn = &current_task;
+    executor->ended = false;
     spin_unlock(&executor->lock);
     for (SableTask *task = local_take(executor); task != NULL; task = local_take(executor)) {
         local_step(executor, task);
@@ -406,7 +438,7 @@ void sable_local_executor_run(int64_t handle) {
 bool sable_local_executor_has_ready(int64_t handle) {
     LocalExecutor *executor = local_executor(handle);
     spin_lock(&executor->lock);
-    bool ready = executor->ready.head != NULL || executor->later.head != NULL;
+    bool ready = executor->ready.head != NULL || executor->later.head != NULL || executor->ended;
     spin_unlock(&executor->lock);
     return ready;
 }

@@ -7315,6 +7315,10 @@ actor or the task that started them may start or run any.
   runs, which so comes to an end. A wait for the next frame is a `WaitList`
   woken once a frame: a loop of them goes round once a frame, however often
   `runReady()` is called.
+- *A task that finishes elsewhere*, as the last task it made does, after its own
+  code, is said to the loop as one made ready is: `hasReady` is true until the
+  next turn, and `arrivals` is woken. A loop that runs turns until
+  `task.isFinished` so may wait between them.
 - *`start` in a task of it* runs the new one at once, in the middle of that
   one, as it does in any code. It is a call: in a checked build an access in
   progress around it is one for the task too (docs/02 §2.3).

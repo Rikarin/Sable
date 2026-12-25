@@ -7045,7 +7045,10 @@ never reads what it was moved from (#3131):
 - An I/O reactor — kqueue, epoll, an I/O completion port, or poll() for
   WASI preview 2's sockets — which the
   parked worker waits in until the earliest timer: a task waiting for a
-  socket, a child's pipe, its end or a signal suspends, and no worker blocks. Work that must block runs on a
+  socket, a child's pipe, its end or a signal suspends, and no worker blocks.
+  While none is parked, every thread that runs tasks (the main thread, with no
+  pool) looks at it after every 64 of them, or as many `Task.yield()`s that
+  found nothing else to run. Work that must block runs on a
   blocking pool (`Task.blocking`); so do the runtime's own jobs, a file's
   read or write for `AsyncFileHandle`, whose task waits for an event the
   job sets once it is done, as for a socket (runtime/io.c; no system has a

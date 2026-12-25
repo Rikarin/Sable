@@ -2163,6 +2163,20 @@ static bool poll_reactor(bool block, const int32_t *done, bool ends) {
     return true;
 }
 
+// A look at the reactor by a thread that goes on running tasks, every so many
+// of them, while a task waits for what the reactor would tell: no thread may
+// be parked in it, and a program whose tasks always have something to do, or
+// yield until something has come, would hear of nothing.
+static void poll_in_passing(uint32_t *polls) {
+    if ((__atomic_load_n(&waits.io_waiting, __ATOMIC_RELAXED) | __atomic_load_n(&waits.background_waiting, __ATOMIC_RELAXED)) != 0
+        && (++*polls & 63) == 0) {
+        poll_reactor(false, NULL, false);
+    }
+}
+
+// How often a thread that is no worker has come to look.
+static _Thread_local uint32_t polls_off_workers;
+
 // 'await Task.waitForIO(handle, writable)': whether the running task must
 // wait for the socket to be ready that way. Not when it is ready already,
 // nor when it is closed — the call made next says so.
@@ -3340,12 +3354,7 @@ static void worker_main(void *argument) {
             wake_worker_fenced();
         }
 
-        // A worker kept busy looks at the reactor now and then, so
-        // that sockets ready are heard of while no worker parks.
-        if ((++self->polls & 63) == 0 && __atomic_load_n(&waits.io_waiting, __ATOMIC_RELAXED) > 0) {
-            poll_reactor(false, NULL, false);
-        }
-
+        poll_in_passing(&self->polls);
         leave_time();
         run_task(task);
     }
@@ -3528,24 +3537,31 @@ bool sable_task_wait(void *handle) {
 
 // 'await Task.yield()': whether the running task must let others run — if
 // so, it is queued behind every task queued now. With none queued, it goes
-// on, unless another waits for the actor it is on, which it has to let go.
+// on, unless another waits for the actor it is on, which it has to let go:
+// having looked, as its worker does between tasks, whether a sleeper is due
+// or, now and then, a socket ready.
 bool sable_task_yield(void) {
+    // Each looked up once: a loop may do nothing else.
+    SableTask *task = current_task;
+    Worker *self = current_worker;
+
     // Until its executor runs what is ready the next time, whatever else is.
-    if (current_task->local != NULL && local_bound(current_task)) {
-        current_task->pending = PENDING_YIELD;
+    if (task->local != NULL && local_bound(task)) {
+        task->pending = PENDING_YIELD;
         return true;
     }
 
     // A worker with a task of its own to run next sees to the sleepers then.
-    if (current_worker == NULL || own_queued(current_worker) == 0) {
+    if (self == NULL || own_queued(self) == 0) {
         wake_sleepers();
+        poll_in_passing(self != NULL ? &self->polls : &polls_off_workers);
         if (!any_queued() && !(on_main_thread && __atomic_load_n(&hot.main_head, __ATOMIC_SEQ_CST) != NULL)
-            && !(current_task->held != NULL && executor_wanted(current_task->held))) {
+            && !(task->held != NULL && executor_wanted(task->held))) {
             return false;
         }
     }
 
-    current_task->pending = PENDING_YIELD;
+    task->pending = PENDING_YIELD;
     return true;
 }
 
@@ -4251,6 +4267,11 @@ static void main_loop(SableTask *until, const int32_t *done) {
                 __atomic_store_n(&settle.main_running, 1, __ATOMIC_SEQ_CST);
                 active_done();
                 return;
+            }
+
+            // With no pool it is the one that hears of the sockets.
+            if (pool <= 0) {
+                poll_in_passing(&polls_off_workers);
             }
 
             run_task(task);

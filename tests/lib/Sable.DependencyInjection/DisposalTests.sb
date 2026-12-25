@@ -304,3 +304,82 @@ fn whatIsWaitedForAsAScopeEndsIsNotCanceled() async {
     await task.value
     assertEqual(record.all, "canceled flushed flushed still")
 }
+
+protocol Store: Sendable { }
+
+@immutable
+final class PlainStore: Store, Disposable {
+    let name: String
+    let record: Record
+
+    init(_ name: String, _ record: Record) {
+        self.name = name
+        self.record = record
+    }
+
+    fn dispose() { record.add(name) }
+}
+
+/// One object that two registrations give is disposed once, in the place it
+/// was made in, by a scope and by the provider (#3869).
+@test(arguments: [ServiceLifetime.Scoped, .Singleton])
+fn anObjectOfTwoRegistrationsIsDisposedOnce(_ lifetime: ServiceLifetime) {
+    let record = Record()
+    var services = ServiceCollection()
+    services.add(.of(PlainStore.self, lifetime) { _scope in PlainStore("store", record) })
+    services.add(.of((any Store).self, lifetime) { scope in try scope.resolve(PlainStore.self) })
+    services.add(.of(PlainStore.self, lifetime, "later") { _scope in PlainStore("later", record) })
+    let provider = try! services.build()
+    provider.withScope { scope in
+        let store = try! scope.resolve(PlainStore.self)
+        _ = try! scope.resolve(PlainStore.self, key: "later")
+        expect((try! scope.resolve((any Store).self)) as? PlainStore === store)
+    }
+
+    provider.dispose()
+    assertEqual(record.all, "later store")
+}
+
+@test
+fn whatADecoratorGivesBackIsDisposedOnce() {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addScoped((any Store).self) { _scope in PlainStore("store", record) }
+    services.decorate((any Store).self) { inner, _scope in inner }
+    (try! services.build()).withScope { scope in _ = try! scope.resolve((any Store).self) }
+    assertEqual(record.all, "store")
+}
+
+/// Few or many, each object once and in its first place, each value as often
+/// as it was noted.
+@test(arguments: [1, 2, 4, 5, 40])
+fn anObjectNotedAgainIsDisposedInItsFirstPlace(_ count: Int) async {
+    for waits in [false, true] {
+        let record = Record()
+        let all = (0..<count).map { Closing("\($0)", record) }.toArray()
+        var made = Disposals()
+        for each in all {
+            made.note(each)
+        }
+
+        for each in all {
+            made.note(each)
+        }
+
+        if waits {
+            await made.disposeAllAsync()
+        } else {
+            made.disposeAll()
+        }
+
+        assertEqual(record.all, (0..<count).reversed().map { "\($0)" }.joined(separator: " "))
+    }
+
+    let record = Record()
+    var made = Disposals()
+    let value = ClosingValue { record: record }
+    made.note(value)
+    made.note(value)
+    made.disposeAll()
+    assertEqual(record.all, "value value")
+}

@@ -10,6 +10,7 @@ and what tools/affected-tests.py plans and runs.
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import pathlib
 import struct
@@ -192,6 +193,33 @@ class WhatAChangeRuns(unittest.TestCase):
     def test_a_library_the_caller_names_is_kept(self):
         _, commands = self.ran("--files", "lib/Sable.Mediator/Mediator.sb", "--run", environment={"SABLE_LIBRARY_SOURCE": "elsewhere"})
         self.assertEqual({library for _, library in commands}, {"elsewhere"})
+
+    UNIT_TESTS = ["test", "compiler/fuzz", "compiler/src", "compiler/tests"]
+
+    def test_any_file_of_the_compiler_runs_its_unit_tests(self):
+        for file in ("compiler/src/Driver/Build/AffectedScopes.sb", "compiler/tests/Driver/AffectedTestsTests.sb"):
+            said, commands = self.ran("--files", file, "--run")
+            self.assertIn(f"  every module                 <- {file}", said)
+            self.assertNotIn("Not mapped", said)
+            self.assertEqual([command[-4:] for command, _ in commands].count(self.UNIT_TESTS), 1)
+
+    def selected(self, tests):
+        name = affected_tests.ROOT.name
+        return self.ran("--base", "HEAD", "--run", answers={
+            (name, "diff"): "compiler/src/Driver/Build/AffectedScopes.sb\n",
+            ("lib", "test"): '{"everything": null, "tests": []}',
+            ("compiler", "test"): json.dumps({"everything": None, "reached": [], "tests": tests})})
+
+    def test_a_selection_says_which_unit_tests(self):
+        said, commands = self.selected([{"name": "Compiler.SIL", "kind": "tests", "reason": "compiler/src/SIL/Verifier.sb"}])
+        self.assertIn("  Compiler.SIL                 <- compiler/src/SIL/Verifier.sb", said)
+        self.assertNotIn("every module", said)
+        self.assertIn(self.UNIT_TESTS, [command[-4:] for command, _ in commands])
+
+    def test_a_selection_without_unit_tests_runs_none(self):
+        said, commands = self.selected([])
+        self.assertNotIn("unit tests", said)
+        self.assertNotIn(self.UNIT_TESTS, [command[-4:] for command, _ in commands])
 
 
 if __name__ == "__main__":

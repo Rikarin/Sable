@@ -2372,8 +2372,9 @@ compiler, `../tests/compiler/`, `../tests/lib/` and `../lib/` (the library's
 tests and doc examples), all run apart. A change to the formatter, a lint,
 the language server or the driver's commands does not reach them.
 `tools/affected-tests.py` takes the library's part of its plan from the
-selection in `lib/`, and from the one in `compiler/` whether to add the test
-files that build the library and the examples.
+selection in `lib/`, and from the one in `compiler/` the compiler's unit
+tests and whether to add the test files that build the library and the
+examples.
 
 *In CI.* A pull request runs what its change reaches. `ci.yml`'s first job,
 `select`, fetches the pinned release and runs `tools/ci/select.py`, which

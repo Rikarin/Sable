@@ -26,6 +26,12 @@ and new files. Each changed file is mapped to what tests it:
   whose tests, run apart, are tests/compiler/ and the library's (docs/05
   §5.2.17, end_to_end_of); without it, a change to the front end or the
   back end is taken to;
+- a file of the compiler's (compiler/src/, its tests and its fuzz targets)
+  to the compiler's unit tests, compiler/tests: the test modules that same
+  selection in compiler/ has, or all of them without it. They are one
+  program, so --run runs all of them where one is selected, as CI does
+  (`sable test compiler/fuzz compiler/src compiler/tests`, whose build takes
+  minutes);
 - a runtime file to the codegen/ test files that build native code, those
   its name matches, and the library modules it serves;
 - a library module's file (lib/Sable.<M>/...) to that module's tests in each
@@ -249,6 +255,7 @@ def library_selection(base: str | None) -> dict[str, set[str]] | None:
 
 class Plan:
     def __init__(self) -> None:
+        self.unit_tests: dict[str, set[str]] = defaultdict(set)  # a test module of compiler/tests, or EVERY_UNIT_TEST
         self.tests: dict[str, set[str]] = defaultdict(set)       # a file or a directory of tests/compiler
         self.modules: dict[str, set[str]] = defaultdict(set)
         self.importers: dict[str, set[str]] = defaultdict(set)   # default mode only
@@ -271,6 +278,9 @@ class Plan:
             self.importers[module].add(why)
 
 
+# The compiler's unit tests, where no selection says which modules of them.
+EVERY_UNIT_TEST = "compiler/tests"
+
 # What compiler/package.sb's code generator reaches, run apart by this
 # repository's tools: a reach reached whose tests take in one of these is
 # the end-to-end set.
@@ -289,10 +299,11 @@ def end_to_end_of(selection: dict) -> str | bool | None:
     return False
 
 
-def compiler_selection(base: str | None) -> str | bool | None:
-    """Whether the change since `base` reaches the compiler's code generator:
-    why, False when it does not, None when the selection in compiler/ is not
-    to be had (no compiler built, a command without it, a failure)."""
+def compiler_selection(base: str | None) -> dict | None:
+    """What `sable test --affected` selects in compiler/ for the change since
+    `base`: its unit tests, and whether the change reaches its code generator
+    (end_to_end_of). None when it is not to be had (no compiler built, a
+    command without it, a failure)."""
     base = base or default_base()
     if base is None or not SABLE.exists():
         return None
@@ -300,15 +311,19 @@ def compiler_selection(base: str | None) -> str | bool | None:
                             cwd=ROOT / "compiler", capture_output=True, text=True, encoding="utf-8")
     if result.returncode != 0 or "{" not in result.stdout:
         return None
-    return end_to_end_of(json.loads(result.stdout[result.stdout.index("{"):]))
+    return json.loads(result.stdout[result.stdout.index("{"):])
 
 
 def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | None = None,
-             end_to_end: str | bool | None = None) -> Plan:
+             end_to_end: str | bool | None = None, unit_tests: dict[str, str] | None = None) -> Plan:
     """The plan for the changed files. `end_to_end` says whether they reach
     the compiler's code generator (compiler_selection): a reason or True,
-    False, or None when that is not known and the layers decide."""
+    False, or None when that is not known and the layers decide.
+    `unit_tests` is the test modules of compiler/tests they reach, each with
+    why, or None when that is not known and any file of compiler/ reaches all."""
     plan = Plan()
+    for module, reason in (unit_tests or {}).items():
+        plan.unit_tests[module].add(reason)
     # What depends on a changed library module, from the command's selection.
     for module, reasons in (selection or {}).items():
         for reason in sorted(reasons):
@@ -332,6 +347,11 @@ def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | No
         m = re.match(rf"{TESTS}/([a-z]+/.+)\.(sb|out)$", f)
         if m:
             plan.add_test(f"{m.group(1)}.sb", f)
+            mapped = True
+
+        if f.startswith(("compiler/src/", "compiler/tests/", "compiler/fuzz/")) or f == "compiler/package.sb":
+            if unit_tests is None:
+                plan.unit_tests[EVERY_UNIT_TEST].add(f)
             mapped = True
 
         m = re.match(r"compiler/src/(?:([A-Za-z]+)/)?(.+)\.sb$", f)
@@ -468,6 +488,11 @@ def show(plan: Plan, modes: list[str]) -> None:
             more = f" (+{len(why) - 1} more)" if len(why) > 1 else ""
             name = f"{test}/" if "/" not in test else test
             print(f"  {name:<40} <- {sorted(why)[0]}{more}")
+    if plan.unit_tests:
+        section("The compiler's unit tests (compiler/tests, one program):")
+        for module, why in sorted(plan.unit_tests.items()):
+            more = f" (+{len(why) - 1} more)" if len(why) > 1 else ""
+            print(f"  {'every module' if module == EVERY_UNIT_TEST else module:<28} <- {sorted(why)[0]}{more}")
     if plan.modules:
         section(f"Library tests ({', '.join(modes)}):")
         for module, why in sorted(plan.modules.items()):
@@ -509,6 +534,10 @@ def run(plan: Plan, modes: list[str]) -> int:
         tests = [f"{TESTS}/{test}" for test in sorted(plan.tests)]
         step(f"compiler tests: {len(tests)} files or directories",
              [sys.executable, "-I", "tools/compiler-tests.py", "--sable", str(SABLE), *tests])
+    if plan.unit_tests:
+        # From the root, where they find their data, and not in package mode,
+        # whose tests see no module's internals; as CI's job has it.
+        step("the compiler's unit tests", [str(SABLE), "test", "compiler/fuzz", "compiler/src", "compiler/tests"])
     for module in sorted(plan.modules):
         for mode in modes:
             step(f"{module} ({mode})", [str(SABLE), "test", f"tests/lib/{module}"], MODES[mode])
@@ -561,10 +590,12 @@ def main() -> int:
     selection = None if args.files else library_selection(args.base)
     if selection is None and not args.files:
         print("(the library's dependents from its imports: sable test --affected was not used)")
-    end_to_end = None if args.files else compiler_selection(args.base)
+    compiler = None if args.files else compiler_selection(args.base)
+    end_to_end = end_to_end_of(compiler) if compiler else None
+    unit_tests = {test["name"]: test["reason"] for test in compiler["tests"]} if compiler else None
     if end_to_end:
         print(f"(the end-to-end set: {end_to_end})")
-    plan = plan_for(files, Index(), selection, end_to_end)
+    plan = plan_for(files, Index(), selection, end_to_end, unit_tests)
     print(f"{len(files)} changed file(s).", end="")
     show(plan, modes)
     return run(plan, modes) if args.run else 0

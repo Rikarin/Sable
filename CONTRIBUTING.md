@@ -177,8 +177,9 @@ written. Some properties are tested over whole directories, not single files:
 The whole of `tests/compiler` takes hours on one machine; what a change
 reaches is far less. `tools/affected-tests.py` maps a branch's changed files
 (since its merge base with `origin/master`, edits and new files included) to
-the test files of `tests/compiler`, library modules, doc examples and
-coverage they can affect, with the reason for each, and `--run` runs that
+the test files of `tests/compiler`, the compiler's unit tests
+(`compiler/tests`), library modules, doc examples and coverage they can
+affect, with the reason for each, and `--run` runs that
 plan under `nice`:
 
 ```bash

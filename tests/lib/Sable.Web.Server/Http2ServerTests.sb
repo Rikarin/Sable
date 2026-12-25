@@ -1374,7 +1374,13 @@ fn paddingIsGivenBackToItsStream() async {
 fn aHeadTooLargeKeepsTheTableInStep() async {
     var options = HttpServerOptions()
     options.limits.maxRequestHeadSize = 1000
-    let running = await start(options) { request in text(request.headers["x-mark"] ?? "-") }
+    // Answered once the body has ended: a response whose head came before the
+    // trailer fields were refused would be passed over, its fields undecoded.
+    let running = await start(options) { request in
+        _ = try await request.body.bytes()
+        return text(request.headers["x-mark"] ?? "-")
+    }
+
     let raw = await RawHttp2.connect(running.port)
     let post = [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a"]
     let large = "a".repeated(1100)
@@ -1505,6 +1511,121 @@ fn aReadOfABodyEndsWithItsStream(_ how: String) async {
     }
 
     expect(await ended.receive() == true)
+    raw.close()
+    await running.stop()
+}
+
+/// A response's head, which is held to go with the first of its body, does
+/// not wait for the window that is shut to it, nor the trailer fields for
+/// more than the rest (#3831).
+@test(timeout: .seconds(60))
+fn aHeadGoesThoughTheWindowIsShut() async {
+    let running = await start { request in
+        let response = text("hello")
+        response.body.trailers.add("x-end", "1")
+        return response
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    var settings = Http2Settings()
+    settings.initialWindowSize = 0
+    await raw.send(settings.frame())
+    await raw.send(raw.get(1))
+    let head = (await raw.next(.headers))!
+    expect(head.streamId == 1 && !head.has(Http2Frame.endStream))
+    expect(try! raw.decoder.decode(try! head.headerBlock())[":status"] == "200")
+    await raw.send(.windowUpdate(1, 2))
+    expect((await raw.next(.data))?.payload == "he".utf8Bytes())
+    await raw.send(.windowUpdate(1, 100))
+    expect((await raw.next(.data))?.payload == "llo".utf8Bytes())
+    let end = (await raw.next(.headers))!
+    expect(end.has(Http2Frame.endStream) && (try! raw.decoder.decode(try! end.headerBlock())["x-end"]) == "1")
+    raw.close()
+    await running.stop()
+}
+
+/// The frames of responses sent at once share writes, each response's in its
+/// order and the header blocks in that they were compressed in: fields new to
+/// the table in each (#3831).
+@test(timeout: .seconds(60))
+fn responsesSentAtOnceAreEachWhole() async throws {
+    let running = await start { request in
+        let n = try! Int.parse(request.path.slice(from: 1, to: request.path.utf8Count).toString())
+        var response = HttpResponse(.ok, body: HttpBody(bytes: U8[](repeating: U8(n % 251), count: n * 700)))
+        response.headers.add("X-Number-\(n % 7)", "\(n)")
+        return response
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let wrong = await withTaskGroup(of: Int.self) { group in
+        for n in 0..<200 {
+            group.spawn {
+                let response = try! await client.send(priorKnowledge(.get, running.base + "/\(n)"))
+                let bytes = try! await response.body.bytes()
+                return response.headers["x-number-\(n % 7)"] == "\(n)" && bytes == U8[](repeating: U8(n % 251), count: n * 700) ? 0 : 1
+            }
+        }
+
+        var wrong = 0
+        for await one in group {
+            wrong += one
+        }
+
+        return wrong
+    }
+
+    expect(wrong == 0)
+    connections.closeConnections()
+    await running.stop()
+}
+
+/// A stream is closed once its response's last frame is sent, whatever the
+/// task that answered it still does: a client with no more open than it may
+/// have is never refused one (RFC 9113 §5.1, #3831).
+@test(arguments: [false, true], timeout: .seconds(60))
+fn aStreamAnsweredIsNotCountedAmongThoseOpen(_ withTrailers: Bool) async {
+    var options = HttpServerOptions()
+    options.limits.maxConcurrentStreams = 4
+    options.limits.maxRapidResets = 100_000
+    let running = await start(options) { request in
+        let response = text("ok")
+        if withTrailers {
+            response.body.trailers.add("x-end", "1")
+        }
+
+        return response
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    var refused = 0
+    for round in 0..<500 {
+        var bytes: U8[] = []
+        for i in 0..<4 {
+            bytes.append(contentsOf: raw.get((round * 4 + i) * 2 + 1).encoded())
+        }
+
+        await raw.send(bytes: bytes)
+        var ended = 0
+        while ended < 4 {
+            guard let frame = try? await raw.frames.next() else {
+                break
+            }
+
+            if frame.type == .rstStream {
+                refused += 1
+                ended += 1
+            } else if (frame.type == .headers || frame.type == .data) && frame.has(Http2Frame.endStream) {
+                ended += 1
+            }
+        }
+
+        if refused > 0 || ended < 4 {
+            break
+        }
+    }
+
+    expect(refused == 0)
     raw.close()
     await running.stop()
 }

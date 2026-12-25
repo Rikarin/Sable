@@ -5798,7 +5798,9 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
 - **Conformance.** h2spec and HTTP/1.1 suites are programs of their own that
   are not run here; the tests send their cases frame by frame and byte by
   byte. `benchmarks/library/web-server` is TechEmpower's plaintext and JSON
-  against Kestrel.
+  against Kestrel, `web-server-http2` small and larger responses of many
+  streams. What a connection of HTTP/2 sends while it writes goes in its next
+  write, and a small response, its trailer fields with it, in one.
 - **Applications.** A request is routed first, so that middleware sees its
   endpoint (`context.endpoint`), then goes through the middleware in the
   order they were added, each calling `next`; the last runs the endpoint —

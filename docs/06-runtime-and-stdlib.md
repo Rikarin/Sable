@@ -3447,8 +3447,11 @@ as good as `zstd --train`'s.
   MS-DOS's, as if it were. An entry is stored, or by deflate, bzip2, LZMA, xz
   or Zstandard (`ZipMethod`), read and written, or by Deflate64, read only.
 - **Tar** refuses sparse files, and a header's records of more than a
-  megabyte. What ustar has no room for is written as pax's records, or as GNU
-  tar's, as the format asks. Nothing is said of owners as files are made.
+  megabyte, as it does all that its global headers say. Those give each entry
+  after them the fields it has none of its own for (a time, a user); the rest
+  is the reader's, once (`globalAttributes`). What ustar has no room for is
+  written as pax's records, or as GNU tar's, as the format asks. Nothing is
+  said of owners as files are made.
 - **Zip encryption** is WinZip's AES (128, 192 or 256 bits), read and
   written, and PKWARE's ZipCrypto, read only (`ZipEncryption`). AES's
   authentication code is checked over all of an entry's encrypted bytes, those

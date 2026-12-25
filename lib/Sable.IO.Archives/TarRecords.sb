@@ -7,19 +7,27 @@ import Sable.Time
 /// What comes before an entry's header, to say more of it: pax's records, and
 /// GNU tar's long names. And the parts of an archive that its readers wait for.
 struct TarRecords {
-    /// What the records so far say: a keyword's of one entry, and of all.
+    /// What the records so far say: a keyword's of the entry that comes, and
+    /// of all after it. Of all, those that a field of an entry is for are
+    /// apart, no more than there are such fields; and whether there is one of
+    /// a sparse file.
     var own: [String: String] = [:]
     var all: [String: String] = [:]
+    var allFields: [String: String] = [:]
+    var isSparse = false
     var longName: String? = none
     var longLink: String? = none
 
-    /// How many bytes they were read from, or for all's may be less: what
-    /// replaced another is not counted once there would be too many.
+    /// How many bytes one's were read from, and all's have: what replaced
+    /// another is not counted twice.
     var ownBytes = 0
     var allBytes = 0
 
     /// The most bytes there may be of one's records, and of all's.
     static var most: Int => 1 << 20
+
+    /// The most bytes of a field that all have, which each entry's cost is of.
+    static var mostOfField: Int => 1 << 16
 
     /// What a header of records, or of a long name, says kept: of its kind,
     /// the header's flag.
@@ -34,22 +42,49 @@ struct TarRecords {
                 try TarRecords.parse(bytes, into: &own)
             }
             case 0x67 => {
-                try TarRecords.parse(bytes, into: &all)
-                allBytes += bytes.count
-                if allBytes > TarRecords.most {
-                    allBytes = 0
-                    for (key, value) in all {
-                        allBytes += key.utf8Count + value.utf8Count
-                    }
+                var said: [String: String] = [:]
+                try TarRecords.parse(bytes, into: &said)
+                for (key, value) in said {
+                    try self.keep(key, value)
+                }
 
-                    if allBytes > TarRecords.most {
-                        throw TarHeader.corrupt("every entry's records of more than a megabyte")
-                    }
+                if allBytes > TarRecords.most {
+                    throw TarHeader.corrupt("every entry's records of more than a megabyte")
                 }
             }
             case 0x4C => { longName = TarRecords.long(bytes) }
             case _    => { longLink = TarRecords.long(bytes) }
         }
+    }
+
+    /// A record of all the entries that come, kept once for all of them: a
+    /// field's as short as it can be written, as it is read for each.
+    mutating fn keep(_ key: String, _ value: String) throws(IoError) {
+        if key.hasPrefix("GNU.sparse.") {
+            isSparse = true
+            return
+        }
+
+        var read = TarEntry("")
+        if !(try TarRecords.set(key, value, on: &read)) {
+            allBytes += value.utf8Count - (all[key]?.utf8Count ?? -key.utf8Count)
+            all[key] = value
+            return
+        }
+
+        let short = match key {
+            case "uid"   => "\(read.userId)"
+            case "gid"   => "\(read.groupId)"
+            case "mtime" => TarRecords.written(read.modified)
+            case "size"  => "\(read.size)"
+            case _       => value
+        }
+
+        if short.utf8Count > TarRecords.mostOfField {
+            throw TarHeader.corrupt("every entry's '\(key)' of more than 64 KiB")
+        }
+
+        allFields[key] = short
     }
 
     /// The records in a pax header: each its length in decimal, a space, a
@@ -143,11 +178,7 @@ struct TarRecords {
 
     /// What was said of the entry that comes next put in it, and forgotten.
     mutating fn apply(to entry: inout TarEntry) throws(IoError) {
-        var said = all
-        for (key, value) in own {
-            said[key] = value
-        }
-
+        let said = own
         own = [:]
         ownBytes = 0
         if let name = longName {
@@ -160,32 +191,48 @@ struct TarRecords {
             longLink = none
         }
 
-        for (key, value) in said {
-            if key.hasPrefix("GNU.sparse.") {
-                throw .Unsupported(what: "a sparse file in a tar archive")
-            }
+        for (key, value) in allFields {
+            _ = try TarRecords.set(key, value, on: &entry)
+        }
 
-            match key {
-                case "path"     => { entry.name = value }
-                case "linkpath" => { entry.linkTarget = value }
-                case "uname"    => { entry.userName = value }
-                case "gname"    => { entry.groupName = value }
-                case "uid"      => { entry.userId = try TarRecords.decimal(value) }
-                case "gid"      => { entry.groupId = try TarRecords.decimal(value) }
-                case "mtime"    => { entry.modified = try TarRecords.time(value) }
-                case "size" => {
-                    entry.size = try TarRecords.decimal(value)
-                    if entry.size < 0 {
-                        throw TarHeader.corrupt("an entry of less than no bytes")
-                    }
-                }
-                case _ => { entry.attributes[key] = value }
+        var isOfSparse = isSparse
+        for (key, value) in said {
+            isOfSparse = isOfSparse || key.hasPrefix("GNU.sparse.")
+            if !(try TarRecords.set(key, value, on: &entry)) {
+                entry.attributes[key] = value
             }
         }
 
         if case .Other(let flag) = entry.kind, flag == 0x53 {
+            isOfSparse = true
+        }
+
+        if isOfSparse {
             throw .Unsupported(what: "a sparse file in a tar archive")
         }
+    }
+
+    /// A record's value in the entry's field it is for: false where there is
+    /// none, and it is an attribute.
+    static fn set(_ key: String, _ value: String, on entry: inout TarEntry) throws(IoError) -> Bool {
+        match key {
+            case "path"     => { entry.name = value }
+            case "linkpath" => { entry.linkTarget = value }
+            case "uname"    => { entry.userName = value }
+            case "gname"    => { entry.groupName = value }
+            case "uid"      => { entry.userId = try TarRecords.decimal(value) }
+            case "gid"      => { entry.groupId = try TarRecords.decimal(value) }
+            case "mtime"    => { entry.modified = try TarRecords.time(value) }
+            case "size" => {
+                entry.size = try TarRecords.decimal(value)
+                if entry.size < 0 {
+                    throw TarHeader.corrupt("an entry of less than no bytes")
+                }
+            }
+            case _ => { return false }
+        }
+
+        return true
     }
 
     // ---- Written ---------------------------------------------------------------

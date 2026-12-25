@@ -1757,7 +1757,8 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     origin's connections (keep-alive, a kept one found
                     closed replaced), speaks HTTP/1.1, HTTP/2 (ALPN over
                     TLS, prior knowledge over cleartext; streams side by
-                    side, flow control) and HTTP/3 over Sable.Net.Quic (to
+                    side, flow control, a server that falls silent found
+                    by a PING: HttpConnectionOptions.http2PingDelay) and HTTP/3 over Sable.Net.Quic (to
                     https origins, asked for or offered by Alt-Svc; QPACK
                     with the static table alone), follows redirects (a request
                     with a secret in its body within its origin alone,

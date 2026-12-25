@@ -13,6 +13,7 @@ import Sable.Net.Http
 import Sable.Net.Tls
 import Sable.Testing
 import Sable.Text
+import Sable.Time
 
 fn hex(_ text: String) -> U8[] {
     var bytes: U8[] = []
@@ -2238,4 +2239,156 @@ fn aRequestSentWholeIsNotResetOverHttp2() async throws {
 
     expect(ended == 50)
     listener.close()
+}
+
+/// A server of HTTP/2 whose first connection says nothing after its
+/// settings, but for the answers to as many requests as asked, and whose
+/// others answer every one; the frames of the first are told. Ends with how
+/// many connections there were, once the listener closes.
+fn fallsSilent(_ listener: TcpListener, after answers: Int, _ seen: Channel<Http2Frame>) async -> Int {
+    var count = 0
+    await withTaskGroup(of: Void.self) { group in
+        while let tcp = try? await listener.accept() {
+            let isFirst = count == 0
+            count += 1
+            group.spawn {
+                let reader = Http2FrameReader(tcp)
+                var left = isFirst ? answers : .max
+                do {
+                    _ = try await reader.readPreface()
+                    try await tcp.write(Http2Settings().frame().encoded())
+                    while let frame = try await reader.next() {
+                        if frame.type == .headers && left > 0 {
+                            left -= 1
+                            try await tcp.write(answer(frame.streamId))
+                        }
+
+                        if isFirst {
+                            seen.trySend(frame)
+                        }
+                    }
+                } catch { }
+
+                tcp.close()
+            }
+        }
+    }
+
+    return count
+}
+
+// A connection whose other end is gone without a word would have every
+// request on it time out (#3462).
+@test(arguments: [0, 1], timeout: .seconds(60))
+fn anHttp2ConnectionOnWhichAPingIsNotAnsweredIsGivenUp(_ answers: Int) async throws {
+    let listener = listen()
+    let seen = Channel<Http2Frame>()
+    let server = Task.spawn { await fallsSilent(listener, after: answers, seen) }
+    let clock = TestClock()
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    let connections = HttpClientHandler(options: options, clock: clock)
+    let client = HttpClient(connections, timeout: none)
+    let url = base(listener) + "/"
+    if answers == 1 {
+        expect(try await client.send(priorKnowledge(.get, url)).status == .ok)
+        _ = await next(.headers, seen)
+        await clock.advance(by: .seconds(25))
+    }
+
+    // Two given up long before the delay is over.
+    for _ in 0..<2 {
+        let given = Task.spawn { (try? await client.send(priorKnowledge(.get, url)))?.status }
+        _ = await next(.headers, seen)
+        given.cancel()
+        expect(await given.value == none)
+        await clock.advance(by: .seconds(5))
+    }
+
+    // One that may not be sent twice fails with the connection; the one
+    // after it goes on another.
+    let posted = Task.spawn {
+        do {
+            _ = try await client.send(priorKnowledge(.post, url))
+            return "answered"
+        } catch {
+            return error.description()
+        }
+    }
+
+    _ = await next(.headers, seen)
+    // The pool's sleeps, and the connection's.
+    try await clock.waitForSleepers(2)
+    await clock.advance(by: .seconds(25))
+    _ = await next(.ping, seen)
+    try await clock.waitForSleepers(2)
+    await clock.advance(by: .seconds(20))
+    expect(await posted.value == HttpError.Io(.TimedOut).description())
+    expect(try await client.send(priorKnowledge(.get, url)).status == .ok)
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 2)
+}
+
+// Asked more often than each five minutes, a server of gRPC with nothing to
+// say yet would end the connection.
+@test(timeout: .seconds(60))
+fn anHttp2ServerThatAnswersPingsIsKeptAndAskedLessOften() async throws {
+    let listener = listen()
+    let pings = Channel<Int>()
+    let release = Channel<Int>()
+    let server = Task.spawn {
+        guard let tcp = try? await listener.accept() else {
+            return
+        }
+
+        let reader = Http2FrameReader(tcp)
+        do {
+            _ = try await reader.readPreface()
+            try await tcp.write(Http2Settings().frame().encoded())
+            while let frame = try await reader.next() {
+                if frame.type == .headers {
+                    pings.trySend(0)
+                } else if frame.type == .ping && !frame.has(Http2Frame.ack) {
+                    // The answer has been read once the next PING is answered.
+                    try await tcp.write(
+                        frames([Http2Frame(.ping, flags: Http2Frame.ack, payload: frame.payload), Http2Frame(.ping, payload: frame.payload)]))
+                } else if frame.type == .ping {
+                    pings.trySend(1)
+                    if release.tryReceive() != none {
+                        try await tcp.write(answer(1))
+                    }
+                }
+            }
+        } catch { }
+
+        tcp.close()
+    }
+
+    let clock = TestClock()
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    let connections = HttpClientHandler(options: options, clock: clock)
+    let client = HttpClient(connections, timeout: none)
+    let url = base(listener) + "/"
+    let asking = Task.spawn { (try? await client.send(priorKnowledge(.get, url)))?.status }
+    expect(await pings.receive() == 0)
+    let waits = [30, 120, 300, 300]
+    for (i, wait) in waits.enumerated() {
+        try await clock.waitForSleepers(2)
+        await clock.advance(by: Duration.seconds(wait) - Duration.milliseconds(1))
+        expect(pings.tryReceive() == none)
+        if i == waits.count - 1 {
+            release.trySend(1)
+        }
+
+        try await clock.waitForSleepers(2)
+        await clock.advance(by: .milliseconds(1))
+        expect(await pings.receive() == 1)
+    }
+
+    expect(await asking.value == .ok)
+    connections.closeConnections()
+    listener.close()
+    await server.value
 }

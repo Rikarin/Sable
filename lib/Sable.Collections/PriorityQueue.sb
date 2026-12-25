@@ -5,6 +5,9 @@ module Sable.Collections
 /// default the smallest goes first; an initialiser takes the ordering
 /// instead, as a closure that says whether its first argument goes ahead
 /// of its second. Elements that tie come out in no particular order.
+///
+/// That closure is asked before anything is moved: where it panics, and the
+/// panic is caught, the queue is as it was.
 public final class PriorityQueue<Element: Comparable> {
     var items: Element[] = []
 
@@ -65,8 +68,16 @@ public final class PriorityQueue<Element: Comparable> {
 
     /// Adds the value: at the end, then up past every parent it goes ahead of.
     public fn push(_ value: Element) {
+        let end = items.count
+        guard let before = before else {
+            items.append(value)
+            PriorityQueue.siftUpAscending(&items, end)
+            return
+        }
+
+        let to = above(end, value, before)
         items.append(value)
-        siftUp(items.count - 1)
+        put(value, at: end, to)
     }
 
     /// Removes the element that goes first and gives it back; none when
@@ -76,19 +87,22 @@ public final class PriorityQueue<Element: Comparable> {
             return none
         }
 
-        let last = items.removeLast()
-        if items.isEmpty {
-            return last
+        let end = items.count - 1
+        if end == 0 {
+            return items.removeLast()
         }
 
-        let first = items[0]
-        if before == none {
+        guard let before = before else {
+            let last = items.removeLast()
+            let first = items[0]
             PriorityQueue.sinkAscending(&items, last)
-        } else {
-            items[0] = last
-            siftDown(0)
+            return first
         }
 
+        let to = below(0, items[end], among: end, before)
+        let last = items.removeLast()
+        let first = items[0]
+        put(last, at: 0, to)
         return first
     }
 
@@ -108,8 +122,7 @@ public final class PriorityQueue<Element: Comparable> {
         }
 
         let first = items[0]
-        items[0] = value
-        siftDown(0)
+        replace(0, value, among: items.count)
         return first
     }
 
@@ -128,8 +141,7 @@ public final class PriorityQueue<Element: Comparable> {
         }
 
         let first = items[0]
-        items[0] = value
-        siftDown(0)
+        replace(0, value, among: items.count)
         return first
     }
 
@@ -148,12 +160,12 @@ public final class PriorityQueue<Element: Comparable> {
         }
 
         let removed = items[at]
-        let last = items.removeLast()
-        if at < items.count {
-            items[at] = last
-            reposition(at)
+        let end = items.count - 1
+        if at < end {
+            replace(at, items[end], among: end)
         }
 
+        items.removeLast()
         return removed
     }
 
@@ -171,8 +183,7 @@ public final class PriorityQueue<Element: Comparable> {
             return false
         }
 
-        items[at] = value
-        reposition(at)
+        replace(at, value, among: items.count)
         return true
     }
 
@@ -193,13 +204,21 @@ public final class PriorityQueue<Element: Comparable> {
         return drained
     }
 
-    // The heap's order made where it was broken at one place: the element
-    // there moved toward the root, or toward the leaves.
-    fn reposition(_ at: Int) {
-        if at > 0 && goesAhead(items[at], items[(at - 1) / 2]) {
-            siftUp(at)
+    // The element at 'at' replaced by the value, which goes from there
+    // toward the root, or toward the leaves of the first 'count' elements,
+    // to where the heap's order puts it.
+    fn replace(_ at: Int, _ value: Element, among count: Int) {
+        let up = at > 0 && goesAhead(value, items[(at - 1) / 2])
+        if let before = before {
+            put(value, at: at, up ? above(at, value, before) : below(at, value, among: count, before))
+            return
+        }
+
+        items[at] = value
+        if up {
+            PriorityQueue.siftUpAscending(&items, at)
         } else {
-            siftDown(at)
+            PriorityQueue.siftDownAscending(&items, at, count)
         }
     }
 
@@ -211,43 +230,34 @@ public final class PriorityQueue<Element: Comparable> {
         return a < b
     }
 
-    fn siftUp(_ start: Int) {
-        guard let before = before else {
-            PriorityQueue.siftUpAscending(&items, start)
-            return
-        }
-
-        let value = items[start]
-        var child = start
-        while child > 0 {
-            let parent = (child - 1) / 2
+    // Where the value belongs on the way from 'start' to the root: past every
+    // parent it goes ahead of. Nothing is moved.
+    fn above(_ start: Int, _ value: Element, _ before: (Element, Element) -> Bool) -> Int {
+        var to = start
+        while to > 0 {
+            let parent = (to - 1) / 2
             if !before(value, items[parent]) {
                 break
             }
 
-            items[child] = items[parent]
-            child = parent
+            to = parent
         }
 
-        items[child] = value
+        return to
     }
 
-    fn siftDown(_ start: Int) {
-        guard let before = before else {
-            PriorityQueue.siftDownAscending(&items, start)
-            return
-        }
-
-        let value = items[start]
-        let n = items.count
-        var parent = start
+    // Where the value belongs on the way from 'start' to the leaves of the
+    // first 'count' elements: past each child that goes ahead of it, the one
+    // of the two that goes first. Nothing is moved.
+    fn below(_ start: Int, _ value: Element, among count: Int, _ before: (Element, Element) -> Bool) -> Int {
+        var to = start
         while true {
-            var child = parent * 2 + 1
-            if child >= n {
+            var child = to * 2 + 1
+            if child >= count {
                 break
             }
 
-            if child + 1 < n && before(items[child + 1], items[child]) {
+            if child + 1 < count && before(items[child + 1], items[child]) {
                 child = child + 1
             }
 
@@ -255,11 +265,45 @@ public final class PriorityQueue<Element: Comparable> {
                 break
             }
 
-            items[parent] = items[child]
-            parent = child
+            to = child
         }
 
-        items[parent] = value
+        return to
+    }
+
+    // The value put at 'to', on the way from 'at' to the root or to the
+    // leaves, those between moved over by one to where 'at' was.
+    fn put(_ value: Element, at: Int, _ to: Int) {
+        if to <= at {
+            var child = at
+            while child > to {
+                let parent = (child - 1) / 2
+                items[child] = items[parent]
+                child = parent
+            }
+
+            items[to] = value
+            return
+        }
+
+        var held = value
+        var child = to
+        while child > at {
+            let next = items[child]
+            items[child] = held
+            held = next
+            child = (child - 1) / 2
+        }
+
+        items[at] = held
+    }
+
+    fn siftDown(_ start: Int) {
+        if let before = before {
+            put(items[start], at: start, below(start, items[start], among: items.count, before))
+        } else {
+            PriorityQueue.siftDownAscending(&items, start, items.count)
+        }
     }
 
     // The same two, comparing with '<'. The array is theirs alone while they
@@ -281,9 +325,8 @@ public final class PriorityQueue<Element: Comparable> {
         items[child] = value
     }
 
-    static fn siftDownAscending(_ items: inout Element[], _ start: Int) {
+    static fn siftDownAscending(_ items: inout Element[], _ start: Int, _ n: Int) {
         let value = items[start]
-        let n = items.count
         var parent = start
         while true {
             var child = parent * 2 + 1

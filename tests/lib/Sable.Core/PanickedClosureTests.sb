@@ -1,0 +1,361 @@
+module PanickedClosureTests
+
+// What an array, a dictionary or a set holds once `Task.catchingPanic` has
+// caught a panic in the closure one of their functions was running (#3548):
+// all its elements, each once.
+
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Testing
+
+/// Counts how many of its items there are.
+@immutable
+final class Tally {
+    let live: Atomic<Int> = Atomic(0)
+}
+
+final class Item {
+    let key: Int
+    let tally: Tally
+
+    init(_ key: Int, _ tally: Tally) {
+        self.key = key
+        self.tally = tally
+        tally.live.add(1)
+    }
+
+    deinit {
+        tally.live.add(-1)
+    }
+}
+
+/// Panics as it is asked for the 'last' time.
+final class Fuse {
+    var left: Int
+
+    init(_ last: Int) {
+        left = last
+    }
+
+    fn burn() {
+        left -= 1
+        if left == 0 {
+            fatalError("burnt")
+        }
+    }
+}
+
+final class Holder<T> {
+    var items: T[] = []
+
+    // What changes an array's elements and not their number is a function of
+    // a view, and an array it is called on is empty after a panic yet: the
+    // compiler moves it into a view for the call (#3548).
+    var view: T[:] = []
+
+    var all: T[] => items.isEmpty ? view.toArray() : items
+}
+
+/// 'count' keys, of many values, few, or nearly in order.
+fn keys(_ count: Int, _ shape: String) -> Int[] {
+    var keys: Int[] = []
+    var x = 42
+    for i in 0..<count {
+        x = (x * 1103515245 + 12345) % 2147483648
+        switch shape {
+            case "random": keys.append(x)
+            case "few": keys.append(x / 64 % 4)
+            case "runs": keys.append(i % (count / 3 + 1))
+            default: keys.append(i)
+        }
+    }
+
+    return keys
+}
+
+/// The change made to what the holder has, in an array of its own or a view.
+fn apply<T>(_ change: String, to holder: Holder<T>, _ key: @escaping (T) -> Int, _ fuse: Fuse) {
+    switch change {
+        case "removeAll":
+            holder.items.removeAll(where: {
+                fuse.burn()
+                return key($0) % 3 == 0
+            })
+        case "retain":
+            holder.items.retain(where: {
+                fuse.burn()
+                return key($0) % 3 == 0
+            })
+        default: apply(change, &holder.view, key, fuse)
+    }
+}
+
+/// Whether the body panicked.
+fn panicked(_ body: () -> Void) -> Bool {
+    do {
+        try Task.catchingPanic { body() }
+        return false
+    } catch {
+        expect(error.message == "burnt")
+        return true
+    }
+}
+
+let changes: String[] = ["sort", "sortUnstable", "partialSort", "selectNth", "makeHeap", "heaps", "partition", "removeAll", "retain"]
+
+fn apply<T>(_ change: String, _ items: inout T[:], _ key: @escaping (T) -> Int, _ fuse: Fuse) {
+    let before: (T, T) -> Bool = (a, b) => {
+        fuse.burn()
+        return key(a) < key(b)
+    }
+
+    switch change {
+        case "sort": items.sort(by: before)
+        case "sortUnstable": items.sortUnstable(by: before)
+        case "partialSort": items.partialSort(items.count / 2, by: before)
+        case "selectNth": items.selectNth(items.count / 3, by: before)
+        case "makeHeap": items.makeHeap(by: before)
+        case "heaps":
+            items.makeHeap(by: before)
+            for _ in 0..<20 {
+                items.popHeap(by: before)
+                items.pushHeap(by: before)
+            }
+        default:
+            _ = items.partition(by: {
+                fuse.burn()
+                return key($0) % 3 == 0
+            })
+    }
+}
+
+fn fill<T>(_ holder: Holder<T>, _ items: T[], _ change: String) {
+    if change == "removeAll" || change == "retain" {
+        holder.items = items
+    } else {
+        holder.view = items[0...]
+    }
+}
+
+@test(arguments: changes, leaks: "a caught panic leaks what its calls held")
+fn anArrayHasEachElementOnceAfterAPanic(_ change: String) {
+    for shape in ["random", "few", "runs", "sorted"] {
+        for count in [3, 20, 150, 700] {
+            var last = 1
+            while true {
+                let numbers: Holder<Int> = Holder()
+                let expected = keys(count, shape).sorted()
+                fill(numbers, keys(count, shape), change)
+                let burnt = panicked { apply(change, to: numbers, { $0 }, Fuse(last)) }
+                if !burnt {
+                    break
+                }
+
+                expect(numbers.all.sorted() == expected, "\(change) of \(count) \(shape), panicked at \(last)")
+
+                let tally = Tally()
+                let objects: Holder<Item> = Holder()
+                fill(objects, keys(count, shape).map { Item($0, tally) }.toArray(), change)
+                // A sort may ask less of these: it need not panic.
+                _ = panicked { apply(change, to: objects, { $0.key }, Fuse(last)) }
+                expect(change.hasPrefix("re") || tally.live.load() == count)
+                expect(objects.all.map { $0.key }.sorted() == expected, "\(change) of \(count) \(shape) objects, panicked at \(last)")
+                objects.items = []
+                objects.view = []
+                // But for the two the closure was given as it panicked.
+                expect(tally.live.load() <= 2, "\(change) of \(count) \(shape) leaks \(tally.live.load()), panicked at \(last)")
+                last += last / 3 + 1
+            }
+        }
+    }
+}
+
+enum Refused: Error {
+    Comparison
+}
+
+@test
+fn anArrayHasEachElementOnceAfterAThrow() {
+    for shape in ["random", "few", "runs"] {
+        for last in [1, 10, 100, 1000, 3000] {
+            let tally = Tally()
+            var items = keys(700, shape).map { Item($0, tally) }.toArray()
+            var left = last
+            do {
+                try items.sort { (a, b) throws in
+                    left -= 1
+                    if left == 0 {
+                        throw Refused.Comparison
+                    }
+
+                    return a.key < b.key
+                }
+            } catch { }
+
+            expect(items.map { $0.key }.sorted() == keys(700, shape).sorted())
+            items = []
+            expect(tally.live.load() == 0)
+        }
+    }
+}
+
+@test(leaks: "a caught panic leaks what its calls held")
+fn aMergeThatPanicsLeavesTheArrayAsItWas() {
+    let mine = (0..<200).map { $0 * 3 }.toArray()
+    let other = (0..<150).map { $0 * 4 + 1 }.toArray()
+    for last in [1, 2, 63, 64, 65, 200, 300] {
+        let numbers: Holder<Int> = Holder()
+        numbers.items = mine
+        let fuse = Fuse(last)
+        expect(panicked { numbers.items.merge(sorted: other, by: {
+            fuse.burn()
+            return $0 < $1
+        }) })
+
+        expect(numbers.items == mine)
+    }
+
+    var merged = mine
+    merged.merge(sorted: other)
+    var all = mine
+    all.append(contentsOf: other)
+    expect(merged == all.sorted())
+}
+
+/// Equal to another of its number, and panics when asked about 13.
+struct Unlucky: Equatable {
+    let number: Int
+
+    operator == (a: Unlucky, b: Unlucky) -> Bool {
+        if a.number == 13 {
+            fatalError("burnt")
+        }
+
+        return a.number == b.number
+    }
+}
+
+@test(leaks: "a caught panic leaks what its calls held")
+fn aDedupThatPanicsKeepsEachElement() {
+    let numbers: Holder<Unlucky> = Holder()
+    numbers.items = [1, 1, 2, 2, 5, 13, 7].map { Unlucky(number: $0) }.toArray()
+    expect(panicked { numbers.items.dedup() })
+    expect(numbers.items.map { $0.number }.sorted() == [1, 1, 2, 2, 5, 7, 13])
+}
+
+final class Tables {
+    var ages: [String: Int] = [:]
+    var names: Set<String> = Set()
+}
+
+@test(leaks: "a caught panic leaks what its calls held")
+fn aDictionaryAndASetAreWholeAfterAPanic() {
+    for last in [1, 2, 50, 99] {
+        let tables = Tables()
+        for i in 0..<100 {
+            tables.ages["k\(i)"] = i
+            tables.names.insert("k\(i)")
+        }
+
+        let fuse = Fuse(last)
+        expect(panicked { tables.ages.retain(where: { (_, age) in
+            fuse.burn()
+            return age % 2 == 1
+        }) })
+
+        // What was refused before the panic is gone, and all else is found.
+        let gone = last / 2
+        expect(tables.ages.count == 100 - gone)
+        for i in 0..<100 {
+            expect(tables.ages["k\(i)"] == (i % 2 == 0 && i < last - 1 ? none : i))
+        }
+
+        for i in 0..<100 {
+            tables.ages["k\(i)"] = i + 1
+        }
+
+        expect(tables.ages.count == 100 && tables.ages.map { $0.1 }.sorted() == (1...100).toArray())
+
+        let second = Fuse(last)
+        expect(panicked { tables.names.retain(where: { (_) in
+            second.burn()
+            return false
+        }) })
+
+        expect(tables.names.count == 101 - last && tables.names.contains("k\(last - 1)") && !tables.names.contains("k\(last - 2)"))
+    }
+
+    let tables = Tables()
+    tables.ages = ["a": 1, "b": 2]
+    expect(panicked { tables.ages.modify("a") {
+        $0 += 5
+        fatalError("burnt")
+    } })
+
+    expect(tables.ages["b"] == 2 && tables.ages.count == 2)
+    expect(panicked { tables.ages.merge(["c": 3, "a": 4], uniquingKeysWith: { (_, _) in fatalError("burnt") }) })
+    expect(tables.ages["c"] == 3 && tables.ages["a"] != none && tables.ages["b"] == 2)
+    expect(panicked { _ = tables.ages.orInsertWith("d") { fatalError("burnt") } })
+    expect(tables.ages.count == 3 && tables.ages["d"] == none)
+}
+
+@test(arguments: [0, 1, 2, 3, 4, 5], leaks: "a caught panic leaks what its calls held")
+fn aQueueWhoseOrderPanicsIsAsItWas(_ change: Int) {
+    let expected = keys(100, "random").sorted()
+    for last in 1...4 {
+        // No fuse, and the order does not panic.
+        let fuse: Holder<Fuse> = Holder()
+        let queue = PriorityQueue<Int>(by: (a, b) => {
+            if let lit = fuse.items.last {
+                lit.burn()
+            }
+
+            return a < b
+        })
+
+        for key in keys(100, "random") {
+            queue.push(key)
+        }
+
+        fuse.items = [Fuse(last)]
+        expect(panicked {
+            switch change {
+                case 0: queue.push(-1)
+                case 1: _ = queue.pop()
+                case 2: _ = queue.pushPop(1 << 40)
+                case 3: _ = queue.replaceTop(1 << 40)
+                case 4:
+                    queue.remove(where: { $0 == expected[0] })
+                default:
+                    _ = queue.update(where: { $0 == expected[0] }, to: 1 << 40)
+            }
+        })
+
+        fuse.items = []
+        expect(queue.drainSorted() == expected, "panicked at \(last)")
+    }
+}
+
+@test(leaks: "a caught panic leaks what its calls held")
+fn anOrderedSetOrDictionaryWhoseSortPanicsIsAsItWas() {
+    let values = OrderedSet([5, 3, 8, 1])
+    let first = Fuse(3)
+    expect(panicked { values.sort(by: {
+        first.burn()
+        return $0 < $1
+    }) })
+
+    expect(values.toArray() == [5, 3, 8, 1] && values.contains(8))
+    values.sort(by: { $0 < $1 })
+    expect(values.toArray() == [1, 3, 5, 8])
+
+    let ages = OrderedDictionary([("b", 1), ("a", 2), ("c", 3)])
+    let second = Fuse(2)
+    expect(panicked { ages.sort(by: {
+        second.burn()
+        return $0.0 < $1.0
+    }) })
+
+    expect(ages.keys == ["b", "a", "c"] && ages[1].1 == 2)
+}

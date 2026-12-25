@@ -1065,3 +1065,52 @@ fn aFullBufferDropsItsOldestBatches() async {
     expect(!small.store([LogEvent(level: .Info, template: "m1", timestamp: .fromUnix(0)), LogEvent(level: .Info, template: "m2", timestamp: .fromUnix(0))]))
     expect(small.pending().count == 1)
 }
+
+// Two buffers of one directory, as two processes of a rolling restart have:
+// each batch is a file of its own, whoever keeps it, and either may send it.
+@test
+fn twoBuffersOfOneDirectoryKeepTheirBatchesApart() {
+    let files = InMemoryFileSystem()
+    let first = DurableLogBuffer("buf", files: files)
+    let second = DurableLogBuffer("buf", files: files)
+    for i in 0..<3 {
+        expect(first.store([LogEvent(level: .Info, template: "first \(i)")]))
+        expect(second.store([LogEvent(level: .Info, template: "second \(i)")]))
+    }
+
+    fn texts(_ buffer: DurableLogBuffer) -> String[] {
+        return buffer.pending().map { (try! buffer.read($0))[0].message }
+    }
+
+    // Each one's in order, those of one number in either.
+    for name in ["first", "second"] {
+        expect(texts(first).filter { $0.hasPrefix(name) } == ["\(name) 0", "\(name) 1", "\(name) 2"], "\(texts(first))")
+    }
+
+    expect(texts(second) == texts(first))
+    first.remove(first.pending()[0])
+    expect(second.store([LogEvent(level: .Info, template: "third")]))
+    expect(texts(first).last == "third" && first.pending().count == 6)
+    expect(try! files.list("buf").count == 6)
+}
+
+// The same on disk, from many tasks at once.
+@test
+fn buffersOfOneDirectoryOnDiskLoseNothing() async throws {
+    let temp = try Temp.directory()
+    let directory = temp.path.appending("buffer").string!
+    await withTaskGroup(of: Void.self) { group in
+        for task in 0..<4 {
+            group.spawn {
+                let buffer = DurableLogBuffer(directory)
+                for i in 0..<10 {
+                    expect(buffer.store([LogEvent(level: .Info, template: "\(task) \(i)")]))
+                }
+            }
+        }
+    }
+
+    let buffer = DurableLogBuffer(directory)
+    let texts = buffer.pending().map { (try! buffer.read($0))[0].message }.sorted()
+    expect(texts.count == 40 && texts[0] == "0 0" && texts[39] == "3 9", "\(texts)")
+}

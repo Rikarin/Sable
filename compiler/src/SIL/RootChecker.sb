@@ -3589,7 +3589,7 @@ public struct RootChecker {
             let referred = RootChecker.references(holder, &seen).compactMap({ $0 })
 
             let capturers = shared.isEmpty ? (holders: Set<SilValue>(), escaped: false) : RootChecker.capturers(shared, uses)
-            for conflict in RootChecker.conflicts(function, made, held.used, held.holders, owned, anchors, changesOnly: exclusive ? none : referred, capturers) {
+            for conflict in RootChecker.conflicts(function, made, by == none && reference is SilArgument, held.used, held.holders, owned, anchors, changesOnly: exclusive ? none : referred, capturers) {
                 if !reported.insert(conflict) {
                     continue
                 }
@@ -3679,7 +3679,7 @@ public struct RootChecker {
             })
 
             let capturers = shared.isEmpty ? (holders: Set<SilValue>(), escaped: false) : RootChecker.capturers(shared, uses)
-            let conflicts = RootChecker.conflicts(function, made, held.used, held.holders, owned, anchors, changesOnly: [], capturers, closuresIn: (fields: fields, boxes: boxes), kept)
+            let conflicts = RootChecker.conflicts(function, made, reference is SilArgument, held.used, held.holders, owned, anchors, changesOnly: [], capturers, closuresIn: (fields: fields, boxes: boxes), kept)
             if let conflict = conflicts.first, reported.insert(conflict) {
                 let at = made.location.map({ "line \($0.line)" }) ?? "earlier"
                 diagnostics.error(
@@ -4223,9 +4223,11 @@ public struct RootChecker {
     /// 'changesOnly': only those that may change an array of it that has
     /// what the reference is to. 'closuresIn': of a reference a closure gave,
     /// only those that may put another there, or in one of these variables
-    /// closures share. 'kept': variables the reference is in, with what read
+    /// closures share. 'fromBlock': the reference is an argument of the block
+    /// 'made' is the first instruction of, which is then after it and may
+    /// itself be one that changes the root. 'kept': variables the reference is in, with what read
     /// it there, whose uses one given another ends.
-    static fn conflicts(_ function: SilFunction, _ made: SilInstruction, _ used: Set<SilInstruction>, _ holders: Set<SilValue>, _ roots: Set<Anchor>,
+    static fn conflicts(_ function: SilFunction, _ made: SilInstruction, _ fromBlock: Bool, _ used: Set<SilInstruction>, _ holders: Set<SilValue>, _ roots: Set<Anchor>,
         _ anchors: Dictionary<SilValue, Set<Anchor>>, changesOnly referred: SilType[]?, _ capturers: (holders: Set<SilValue>, escaped: Bool),
         closuresIn shared: (fields: Int[], boxes: Anchor[])? = none, _ kept: (slot: AllocStackInst, read: Set<SilValue>)[] = []) -> SilInstruction[] {
         let changesOnly = referred != none
@@ -4303,7 +4305,8 @@ public struct RootChecker {
         var found: SilInstruction[] = []
         var seen = Set<SilBlock>()
         let home = made.block!
-        var pending = [(block: home, start: home.instructions.firstIndex(where: { $0 === made })! + 1)]
+        var pending = [(block: home, start: home.instructions.firstIndex(where: { $0 === made })! + (fromBlock ? 0 : 1))]
+        var first = fromBlock
         while !pending.isEmpty {
             let next = pending.removeLast()
             let block = next.block
@@ -4324,10 +4327,12 @@ public struct RootChecker {
             var through = true
             for j in next.start..<count {
                 let instruction = block.instructions[j]
-                if instruction === made {
+                if instruction === made && !first {
                     through = false
                     break
                 }
+
+                first = false
 
                 // A call given the reference, 'both(first(xs), &xs)', is a use of
                 // it, and of the root by its other arguments too.

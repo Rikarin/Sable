@@ -582,7 +582,7 @@ final class Http3ServerConnection: ServerConnection {
                 response.body.close()
                 stream.abortWrite(errorCode: Http3ErrorCode.messageError.code)
             } else {
-                try await respond(stream, response, head: request.method == .head, tunnel: tunnel, rate: bodyState.responseRate)
+                try await respond(stream, response, to: served, tunnel: tunnel, rate: bodyState.responseRate)
             }
         } catch {
             response.body.close()
@@ -606,7 +606,7 @@ final class Http3ServerConnection: ServerConnection {
     /// still to come of it not wanted.
     fn refuse(_ stream: QuicStream, _ status: HttpStatus) async {
         do {
-            try await respond(stream, HttpServer.errorResponse(status), head: false, rate: limits.minResponseDataRate)
+            try await respond(stream, HttpServer.errorResponse(status), to: none, rate: limits.minResponseDataRate)
         } catch {
             stream.abortWrite(errorCode: Http3ErrorCode.internalError.code)
         }
@@ -754,7 +754,7 @@ final class Http3ServerConnection: ServerConnection {
             QuicVarint.append(id, to: &head)
             do {
                 try await stream.write(head)
-                try await respond(stream, response, head: false, rate: limits.minResponseDataRate)
+                try await respond(stream, response, to: request, rate: limits.minResponseDataRate)
             } catch {
                 response.body.close()
                 stream.abortWrite(errorCode: Http3ErrorCode.internalError.code)
@@ -800,12 +800,21 @@ final class Http3ServerConnection: ServerConnection {
         }
     }
 
+    /// The error, logged as the body's own.
+    fn fault(_ error: IoError, _ body: HttpBody, _ request: HttpServerRequest?) -> IoError {
+        if let answered = request {
+            server.noteCutOff(error, body, of: answered)
+        }
+
+        return error
+    }
+
     /// The response written on the stream: its header section, its body a
     /// DATA frame at a time, and its trailer section. One of no known length
     /// is streamed (events, a tunnel's bytes): its head is sent at once, and
     /// each read as it comes; one of a length, 64 KiB at a time. The client is
     /// to take it at the rate.
-    fn respond(_ stream: QuicStream, _ response: HttpResponse, head: Bool, tunnel: Bool = false, rate: Int?) async throws(IoError) {
+    fn respond(_ stream: QuicStream, _ response: HttpResponse, to request: HttpServerRequest?, tunnel: Bool = false, rate: Int?) async throws(IoError) {
         let body = response.body
         var headers = response.headers
         server.addServerFields(&headers, altSvc: none)
@@ -821,7 +830,7 @@ final class Http3ServerConnection: ServerConnection {
         }
 
         let code = response.status.code
-        let noBody = head || code == 204 || code == 304
+        let noBody = request?.method == .head || code == 204 || code == 304
         let promised = HttpServer.promisedLength(response)
         if let length = promised {
             fields.add("content-length", "\(length)")
@@ -852,10 +861,16 @@ final class Http3ServerConnection: ServerConnection {
             // §4.1.2).
             var left = promised ?? Int.max
             while left > 0 {
-                let step = try await body.read(upTo: left < 65536 ? left : 65536)
+                var step: U8[] = []
+                do {
+                    step = try await body.read(upTo: left < 65536 ? left : 65536)
+                } catch {
+                    throw fault(error, body, request)
+                }
+
                 if step.isEmpty {
                     if promised != none || body.isCut {
-                        throw .UnexpectedEof
+                        throw fault(.UnexpectedEof, body, request)
                     }
 
                     break
@@ -872,7 +887,11 @@ final class Http3ServerConnection: ServerConnection {
             }
 
             if promised != none {
-                try await HttpServer.finish(body)
+                do {
+                    try await HttpServer.finish(body)
+                } catch {
+                    throw fault(error, body, request)
+                }
             }
 
             let trailers = body.trailers
@@ -880,7 +899,7 @@ final class Http3ServerConnection: ServerConnection {
                 do {
                     try trailers.validate()
                 } catch {
-                    throw error.asIoError
+                    throw fault(error.asIoError, body, request)
                 }
 
                 bytes.append(contentsOf: Http3Frame(Http3Frame.headers, payload: encoder.encode(Http2ServerConnection.lowercased(trailers))).encoded())

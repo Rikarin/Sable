@@ -693,14 +693,24 @@ public final class HttpServer: HostedService {
         // As the other 'answer' does, with no frame of its own.
         record.enter()
         let response = await answer(request)
-        record.leave(request, response)
+        leave(record, request, response)
         return response
+    }
+
+    /// The record of the request ended, its trace kept where there is a log
+    /// to say in that its response's body failed, which is read after.
+    fn leave(_ record: HttpServerRecord, _ request: HttpServerRequest, _ response: HttpResponse) {
+        record.leave(request, response)
+        let body = response.body
+        if record.isCurrent && options.logger != none && !(body.isReplayable && body.fileRegion == none) {
+            request.bodyState.trace = RequestTrace(record.span.context)
+        }
     }
 
     fn answer(_ request: HttpServerRequest, recordedBy record: HttpServerRecord) async -> HttpResponse {
         record.enter()
         let response = await answer(request)
-        record.leave(request, response)
+        leave(record, request, response)
         return response
     }
 
@@ -741,6 +751,27 @@ public final class HttpServer: HostedService {
         }
 
         logger?.log(isGone ? .Debug : .Error, "a request failed", [field("method", request.method.name), field("path", request.path), field("error", error.description())])
+    }
+
+    /// The response to the request was cut off for a fault of its body's,
+    /// which a read of it threw, or which ended short or was closed: an
+    /// `Error` of the log, in the request's trace, as its head had gone and
+    /// nothing else can say why. A `Debug` where it is the client's doing: it
+    /// has gone, or the body was the request's, sent back.
+    fn noteCutOff(_ error: IoError, _ body: HttpBody, of request: HttpServerRequest) {
+        guard let logger = options.logger, !body.logsItsFailure else {
+            return
+        }
+
+        let isClients = request.aborted.isCancellationRequested || request.bodyState.broken || request.isBodyTooLarge
+        let level: Level = isClients ? .Debug : .Error
+        let fields = [field("method", request.method.name), field("path", request.path), field("error", error.description())]
+        guard let trace = request.bodyState.trace else {
+            logger.log(level, "a response was cut off", fields)
+            return
+        }
+
+        Tracing.withContext(trace.context) { logger.log(level, "a response was cut off", fields) }
     }
 
     /// The response the request's handler gave has a field that cannot be

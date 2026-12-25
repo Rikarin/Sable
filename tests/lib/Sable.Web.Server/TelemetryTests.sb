@@ -8,6 +8,8 @@ module ServerTelemetryTests
 import ServerSupport
 import Sable.Concurrency
 import Sable.Diagnostics
+import Sable.IO
+import Sable.Net
 import Sable.Net.Http
 import Sable.Testing
 import Sable.Web.Server
@@ -384,4 +386,129 @@ fn whatIsThrownOnceTheClientHasGoneIsNoFault() async {
     await logged.waitedAt()
     await running.stop()
     expect(sink.records.count == 1 && sink.records[0].level == .Debug && sink.records[0].message == "a request failed")
+}
+
+/// A body that gives three bytes and then fails: with an error of its own,
+/// or, given a gate, once the request was aborted.
+final class FailingBody: AsyncReader {
+    let request: HttpServerRequest
+    let gate: Gate?
+    var begun: Bool = false
+
+    init(_ request: HttpServerRequest, _ gate: Gate?) {
+        self.request = request
+        self.gate = gate
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        if !begun {
+            begun = true
+            return [1, 2, 3]
+        }
+
+        if let reached = gate {
+            let told = Oneshot<Bool>()
+            _ = request.aborted.register { told.send(true) }
+            reached.arrive()
+            _ = await told.receive()
+        }
+
+        throw .InvalidData(what: "the export broke")
+    }
+}
+
+// What a response's body throws as it is sent cuts the response off, and is
+// logged with the request's trace, which has ended by then (#4774); so is one
+// that ends short of its length.
+@test(arguments: [HttpVersion.Http11, .Http2, .Http3], timeout: .seconds(60))
+fn whatAResponsesBodyThrewIsLogged(_ version: HttpVersion) async throws {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let pki = TestPki()
+    let sink = InMemoryLogSink()
+    let protocols: HttpProtocols = version == .Http3 ? .http3Only : version == .Http2 ? .http2Only : .http1Only
+    var options = HttpServerOptions(endpoints: [ServerEndpoint(SocketAddress(.v4Loopback, port: 0), protocols: protocols).tls(pki.serverOptions())])
+    options.logger = Logger("server", sinks: [sink])
+    let running = await start(options) { request in
+        return match request.path {
+            case "/cut-stream" => HttpResponse(.ok, body: HttpBody(stream: FailingBody(request, none)))
+            case "/cut-length" => HttpResponse(.ok, body: HttpBody(stream: FailingBody(request, none), length: 10))
+            case "/cut-large"  => HttpResponse(.ok, body: HttpBody(stream: FailingBody(request, none), length: 100_000))
+            case "/cut-short"  => await promising(100, having: 5)
+            case "/echo"       => HttpResponse(.ok, body: HttpBody(stream: request.body))
+            default            => text("whole")
+        }
+    }
+
+    let connections = pki.trustingHandler()
+    let client = HttpClient(connections)
+    let paths = ["/cut-stream", "/cut-length", "/cut-large", "/cut-short"]
+    for path in ["/cut-stream", "/cut-length", "/cut-large", "/cut-short", "/whole"] {
+        var request = HttpRequest(.get, try Url.parse("https://localhost:\(running.port)\(path)"))
+        request.version = version
+        request.versionPolicy = version == .Http11 ? .OrLower : .Exact
+        var body: U8[]? = none
+        do {
+            body = try await client.send(request).body.bytes()
+        } catch { }
+
+        expect((body != none) == (path == "/whole"), path)
+    }
+
+    connections.closeConnections()
+    await running.stop()
+    listening.cancel()
+    require(sink.records.count == paths.count)
+    for i in 0..<paths.count {
+        let record = sink.records[i]
+        expect(record.level == .Error && record.message == "a response was cut off" && record.field("path") == paths[i])
+        expect(record.field("method") == "GET" && record.field("error")!.contains("the export broke") == (paths[i] != "/cut-short"))
+        let spans = exporter.spans.filter { $0.tracer == "Sable.Web.Server" && attribute($0, "url.path") == .Text(paths[i]) }
+        require(spans.count == 1)
+        expect(spans[0].context.traceparent.contains(record.field("trace_id") ?? "no trace"))
+    }
+}
+
+// Where the client has gone, or the body is the request's own, broken off by
+// its client, it is no error of the server's.
+@test(arguments: [(HttpVersion.Http2, "/gone"), (.Http2, "/echo"), (.Http11, "/echo")], timeout: .seconds(60))
+fn aResponseCutOffByItsClientIsNoError(_ version: HttpVersion, _ path: String) async {
+    let sink = InMemoryLogSink()
+    let logged = Gate()
+    let logger = Logger("server", sinks: [GatedSink(kept: sink, gate: logged)])
+    logger.filter(by: LogFilters(minimumLevel: .Debug))
+    var options = HttpServerOptions()
+    options.logger = logger
+    let gate = Gate()
+    let running = await start(options) { request in
+        if request.path == "/gone" {
+            return HttpResponse(.ok, body: HttpBody(stream: FailingBody(request, gate)))
+        }
+
+        return HttpResponse(.ok, body: HttpBody(stream: request.body))
+    }
+
+    if version == .Http2 {
+        let raw = await RawHttp2.connect(running.port)
+        await raw.send(raw.headers(1, [":method", "POST", ":scheme", "http", ":path", path, ":authority", "a"], end: false))
+        await raw.send(Http2Frame(.data, streamId: 1, payload: [1, 2, 3]))
+        expect((await raw.next(.data))?.payload == [1, 2, 3])
+        if path == "/gone" {
+            await gate.waitedAt()
+        }
+
+        await raw.send(.rstStream(1, .cancel))
+        await logged.waitedAt()
+        raw.close()
+    } else {
+        let raw = await RawClient.connect(running.port)
+        await raw.send("POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc")
+        _ = try? await raw.reader.readResponseHead()
+        raw.stream.finishWriting()
+        await logged.waitedAt()
+        raw.close()
+    }
+
+    await running.stop()
+    expect(sink.records.count == 1 && sink.records[0].level == .Debug && sink.records[0].message == "a response was cut off")
 }

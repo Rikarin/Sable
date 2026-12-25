@@ -5752,7 +5752,8 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   span's "exception", its type `error.type`; what a WebSocket's handler or an
   event stream's sequence throws later is logged so too. The server's own
   log is `HttpServerOptions.logger`, "Sable.Web.Server" of the host's in a
-  `WebApplication`: a handler that threw, a connection not accepted
+  `WebApplication`: a handler that threw, a response cut off as its body's
+  stream threw (in the request's trace), a connection not accepted
   (`Warning`), a TLS handshake that failed (`Debug`).
   Each request has a scope of the application's services.
 - **Tests.** A `TestServer` is an `HttpHandler`: `HttpClient` sends through

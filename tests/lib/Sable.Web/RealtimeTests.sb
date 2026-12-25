@@ -42,8 +42,9 @@ final class Served {
     }
 }
 
-fn serve(_ app: WebApplication) async -> Served {
+fn serve(_ app: WebApplication, logger: Logger? = none) async -> Served {
     var options = HttpServerOptions()
+    options.logger = logger
     options.endpoints = [.loopback(port: 0)]
     let server = HttpServer(options: options, app: ClosureHandler({ request in await app.handle(request) }), clock: MonotonicClock())
     try! await server.start(cancellation: .never)
@@ -446,4 +447,28 @@ fn logging(_ sink: InMemoryLogSink) throws -> ServiceProvider {
     var services = ServiceCollection()
     services.addSingleton(LoggerFactory.self, value: LoggerFactory(sinks: [sink], filters: LogFilters(minimumLevel: .Debug)))
     return try services.build()
+}
+
+// The stream's own log says it: the server that sends it says nothing more
+// of the response cut off (#4774).
+@test(timeout: .seconds(60))
+fn anEventSequenceThatThrowsIsLoggedOnceOverAConnection() async throws {
+    let sink = InMemoryLogSink()
+    let app = WebApplication(services: try logging(sink))
+    app.get("/feed") { () in
+        let (events, feed) = AsyncThrowingStream<ServerSentEvent, HttpError>.make()
+        feed.yield(ServerSentEvent("before"))
+        feed.finish(throwing: .InvalidRequest("broken"))
+        return ServerSentEvents(events)
+    }
+
+    let served = await serve(app, logger: Logger("Sable.Web.Server", sinks: [sink]))
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    let connections = HttpClientHandler(options: options)
+    await expectThrows { _ = try await HttpClient(connections).getText(served.url("http", "/feed")) }
+    connections.closeConnections()
+    await served.stop()
+    require(sink.records.count == 1)
+    expect(sink.records[0].name == "Sable.Web")
 }

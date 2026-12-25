@@ -31,3 +31,71 @@ fn bindersTooOldToBeTakenAreForgotten() {
     expect(cache.admit([1, 2], at: 1013))
     expect(!cache.admit([3, 4], at: 1013))
 }
+
+/// A binder of 32 bytes for each number.
+fn numbered(_ number: Int) -> U8[] {
+    var binder = U8[](repeating: 7, count: 32)
+    for i in 0..<4 {
+        binder[i] = U8(number >> (8 * i) & 0xFF)
+    }
+
+    return binder
+}
+
+@test
+fn rememberingABinderCostsTheSameHoweverManyThereAre() {
+    // Every call made a dictionary of all those remembered, 0.4 ms at 8,000
+    // of them, under the lock. Counted by what is allocated: here that is
+    // the binder, the array it is given in, and now and then more room.
+    let cache = TlsReplayCache()
+    var taken = 0
+    let made = allocations(during: {
+        for i in 0..<10_000 {
+            taken += cache.admit(numbered(i), at: 1000) ? 1 : 0
+        }
+    })
+
+    expect(taken == 10_000)
+    expect(made < 40_000, "\(made) allocations")
+    expect(cache.count == 10_000)
+    for i in [0, 1, 5000, 9999] {
+        expect(!cache.admit(numbered(i), at: 1001))
+    }
+
+    // All of them forgotten, and as many again.
+    expect(cache.admit(numbered(10_000), at: 1100))
+    expect(cache.count == 1 && cache.admit(numbered(0), at: 1100))
+}
+
+@test
+fn aFullCacheTakesNoMore() {
+    let cache = TlsReplayCache(window: .seconds(5), capacity: 3)
+    for i in 0..<3 {
+        expect(cache.admit(numbered(i), at: 1000 + i))
+    }
+
+    expect(!cache.admit(numbered(3), at: 1002) && cache.count == 3)
+    // One is forgotten, and one more has room.
+    expect(cache.admit(numbered(3), at: 1013) && !cache.admit(numbered(4), at: 1013))
+    expect(!cache.admit(numbered(1), at: 1013) && cache.count == 3)
+}
+
+@test
+fn bindersComeAndGoInTurn() {
+    // Some of those remembered are forgotten at each second, and the rest
+    // refused still.
+    let cache = TlsReplayCache(window: .seconds(5))
+    for second in 0..<100 {
+        for i in 0..<10 {
+            expect(cache.admit(numbered(second * 10 + i), at: 1000 + second))
+        }
+
+        let kept = second < 12 ? second + 1 : 13
+        expect(cache.count == kept * 10)
+        expect(!cache.admit(numbered((second + 1 - kept) * 10), at: 1000 + second))
+    }
+
+    // A clock that goes back forgets none.
+    expect(cache.admit(numbered(5000), at: 900) && !cache.admit(numbered(990), at: 900))
+    expect(!cache.admit(numbered(5000), at: 912))
+}

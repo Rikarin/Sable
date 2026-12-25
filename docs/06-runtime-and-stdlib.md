@@ -1057,8 +1057,9 @@ array makes the table of. No template serves an array in place, `T[N]` or
 program starts in makes their tables of the protocols any unit asks about
 (#1747), so that only a program with both reads the library's source for them.
 A cast to an instance of a generic protocol, below, tries each type a
-declaration names, and a library's has only the types its unit sees: a program
-with another is compiled whole. A unit of the program's own has every type
+declaration names, and a library's has only the types its unit sees: for the
+rest it asks the registry, where the unit the program starts in has put the
+tables of the program's own (#5711). A unit of the program's own has every type
 there, and is compiled again when any unit declares something else. The
 instances no declaration names have tables the registry finds, which each unit
 makes of those it names, for the casts in it, and the unit the program starts

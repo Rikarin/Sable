@@ -669,11 +669,10 @@ Int)`, nor for one with static members, an initializer, or `Self` in a
 parameter, and there the conversion is refused.
 
 A protocol's existential is all that varies: a `T: Producer<Animal>` is not met
-by a type that conforms to `Producer<Dog>`. Nor do `Type.isSubtype(of:)`, `is`,
-`as?`, `as!` and a type pattern follow variance, which ask which conformances
-the program declares: an `any Producer<Dog>` is converted to an `any
-Producer<Animal>` with `as`, and `is any Producer<Animal>` is false of it
-unless its value's type conforms to that one too.
+by a type that conforms to `Producer<Dog>`. Nor does `Type.isSubtype(of:)`
+follow variance, which asks which conformances the program declares. `is`, `as?`,
+`as!` and a type pattern do, and find what the conversion would: a `Kennel` that
+conforms to `Producer<Dog>`, held as an `any Any`, `is any Producer<Animal>`.
 
 Declaration-site variance (Kotlin/C# style) is checked: an `out` parameter may
 not appear in an input position (S3047). An `inout` parameter, a property or a

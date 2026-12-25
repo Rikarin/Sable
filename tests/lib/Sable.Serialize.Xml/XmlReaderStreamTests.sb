@@ -408,3 +408,57 @@ fn longNodesInPiecesAreReadAsTheWholeIs(_ size: Int) {
         expect(streamed(bytes, size) == read)
     }
 }
+
+// Gives the start, then the same bytes again and again, never an end.
+struct Endless: Reader {
+    var start: U8[]
+    var more: U8
+    var given: Int = 0
+
+    mutating fn read(into buffer: inout U8[:]) throws(IoError) -> Int {
+        for i in 0..<buffer.count {
+            buffer[i] = given < start.count ? start[given] : more
+            given += 1
+        }
+
+        return buffer.count
+    }
+}
+
+// A node that never ends is an error where it starts, not read on (#3636).
+@test(arguments: ["<a>", "<a><!--", "<a><b c='", "<a><b", "<a><![CDATA[", "<a><?p ", "<!DOCTYPE a [<!--", "<a>&#"])
+fn aNodeLongerThanTheBoundIsAnError(_ start: String) {
+    for (size, bound) in [(1, 300), (100, 5000), (65536, 100000)] {
+        var source = Endless { start: utf8(start), more: start.hasSuffix("#") ? 0x30 : 0x78 }
+        let reader = XmlReader.streaming(XmlOptions(maxNodeBytes: bound))
+        do {
+            while try reader.next(from: &source, upTo: size) != none { }
+            fail("read to an end")
+        } catch {
+            let column = start.hasPrefix("<!") ? 1 : 4
+            assertEqual(error.description(), "line 1, column \(column): a node longer than \(bound) bytes")
+        }
+
+        expect(source.given <= bound + start.utf8Count + size, "\(source.given) bytes read")
+    }
+}
+
+// The bound is on each node, and the same however the bytes come.
+@test(arguments: [1, 7, 1000])
+fn aNodeOfTheBoundIsRead(_ size: Int) throws {
+    let text = "<a>" + ("<b/>" + "x".repeated(10) + "<!--123-->").repeated(100) + "</a>"
+    for (bound, isRead) in [(10, true), (9, false)] {
+        var source = MemoryStream(utf8(text))
+        let reader = XmlReader.streaming(XmlOptions(maxNodeBytes: bound))
+        var count = 0
+        do {
+            while try reader.next(from: &source, upTo: size) != none {
+                count += 1
+            }
+        } catch {
+            assertEqual(error.description(), "line 1, column 8: a node longer than 9 bytes")
+        }
+
+        assertEqual(count, isRead ? 402 : 3)
+    }
+}

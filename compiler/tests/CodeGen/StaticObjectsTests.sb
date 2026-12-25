@@ -1,0 +1,66 @@
+module Compiler.CodeGen
+
+// How much the search for the objects of '@immortal' globals looks at
+// (StaticObjects.sb). Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.SIL
+import Sable.Testing
+
+/// A function, 'f', that sets up 'n' globals of an object each, and then
+/// goes through as many blocks, each of which may lead to the last.
+fn immortals(_ n: Int) -> String {
+    var text = "sil_class C { v: $Int }\n\n"
+    text += "sil @f : $(Bool) -> () {\nbb0(%0 : $Bool):\n"
+    for i in 0..<n {
+        text += "  %\(2 * i + 1) = alloc_ref $C\n  %\(2 * i + 2) = global_addr @g\(i) : $*C\n  store %\(2 * i + 1) to [init] %\(2 * i + 2)\n"
+    }
+
+    for i in 1...n {
+        text += "  cond_br %0, bb\(i), bb\(n + 1)\nbb\(i):\n"
+    }
+
+    return text + "  br bb\(n + 1)\nbb\(n + 1):\n  return\n}\n"
+}
+
+// Every block's way to itself was looked for, and every instruction read for
+// each global: 8,000 blocks took 27 s (#2396).
+@test
+fn theStoresOfImmortalGlobalsAreFoundInWorkThatGrowsWithThem() throws(SilParseError) {
+    var work: Int[] = []
+    for n in [50, 200] {
+        let silModule = try SilParser.parse(immortals(n))
+        let function = require(silModule.find("f"))
+        let shapes = Shapes(function)
+        for i in 0..<n {
+            let store = require(shapes.onlyStore("g\(i)"))
+            expect(store.value is AllocRefInst)
+        }
+
+        work.append(shapes.work)
+    }
+
+    expect(work[1] < 5 * work[0], "\(work)")
+}
+
+// An object made in a loop is made more than once: it is not laid out.
+@test
+fn aStoreInALoopIsNotTheOnlyOne() throws(SilParseError) {
+    let silModule = try SilParser.parse("""
+        sil_class C { v: $Int }
+
+        sil @f : $(Bool) -> () {
+        bb0(%0 : $Bool):
+          br bb1
+        bb1:
+          %1 = alloc_ref $C
+          %2 = global_addr @g : $*C
+          store %1 to [assign] %2
+          cond_br %0, bb1, bb2
+        bb2:
+          return
+        }
+        """)
+    expect(Shapes(require(silModule.find("f"))).onlyStore("g") == none)
+}

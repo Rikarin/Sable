@@ -2789,7 +2789,8 @@ part of a type that is `Debug` as that describes itself, wherever it is — a
 field, a tuple's element, a case's payload, the error of an `any Error`. So
 what a type leaves out of its `debugDescription()` is in no text of a value
 that holds it. Only the value `Reflect.describe` or `Mirror` is given is taken
-apart though its type is `Debug`. A colon after the expression starts
+apart though its type is `Debug`. A string or a character in such a text is
+written as a literal is, escaped. A colon after the expression starts
 a **format spec**, which runs to the hole's closing paren:
 
 ```sable

@@ -1330,7 +1330,8 @@ A part of any type that is `Debug` is written as its `debugDescription()`
 says, `Login(user: "ann", password: <hidden>)`, wherever it is: a field, an
 element, a case's payload, what an `any P` or an `any Error` holds (#2191). The
 value `Reflect.describe` or `Mirror(of:)` is given is itself taken apart, which
-a `debugDescription()` may ask for of its own `self`. Eight
+a `debugDescription()` may ask for of its own `self`. A `String` or a `Char` is
+written as its own says, quoted and escaped (#2192). Eight
 objects inside one another are followed, through existentials as through
 fields, and the ninth is `...`, so that a cycle through existentials ends. It
 is only the description the compiler writes for a class that counts: a tree of

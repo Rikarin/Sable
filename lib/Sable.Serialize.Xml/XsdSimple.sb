@@ -1,5 +1,6 @@
 module Sable.Serialize.Xml
 
+import Sable.Collections
 import Sable.Text
 
 let xsdNamespace = "http://www.w3.org/2001/XMLSchema"
@@ -94,6 +95,11 @@ struct XsdValue {
 struct XsdReading {
     var text: String = ""
     var value: XsdValue? = none
+
+    // The members of unions that did not take the text, where unions are in
+    // unions: one is asked once, however many of them have it.
+    var refused = Set<ObjectIdentity>()
+    var isNested: Bool = false
 }
 
 // An enumeration's text in the schema, and its value.
@@ -199,12 +205,31 @@ final class XsdSimple {
     // Why the text is not a value of the type, or none if it is one, and
     // what it was read as. A QName's prefix is looked up where the element is.
     fn read(_ text: String, _ scope: XmlElement?, _ reading: inout XsdReading, wantsValue: Bool) -> String? {
-        let wanted = wantsValue || enumerations != none
         let value = xsdWhiteSpace(text, whiteSpace)
+        if !reading.isNested || variety == 0 || value == text && !(variety == 1 && value.utf8.contains(0x20)) {
+            return readNormalized(value, scope, &reading, wantsValue: wantsValue)
+        }
+
+        // Another text, or many: what did not take this one may take it, and
+        // is not to be asked again once this one is back.
+        let refused = reading.refused
+        reading.refused = Set()
+        let why = readNormalized(value, scope, &reading, wantsValue: wantsValue)
+        reading.refused = refused
+        return why
+    }
+
+    // The text, its white space as the type has it.
+    fn readNormalized(_ value: String, _ scope: XmlElement?, _ reading: inout XsdReading, wantsValue: Bool) -> String? {
+        let wanted = wantsValue || enumerations != none
         if variety == 1 {
             let items = xsdItems(value)
             var values: XsdValue[] = []
             for each in items {
+                if items.count > 1 && reading.isNested {
+                    reading.refused = Set()
+                }
+
                 if let why = item!.read(each, scope, &reading, wantsValue: wanted) {
                     return why
                 }
@@ -223,11 +248,17 @@ final class XsdSimple {
         }
 
         if variety == 2 {
+            reading.isNested = reading.isNested || depth > 1
             var matched = false
             for member in members {
-                if member.read(value, scope, &reading, wantsValue: wanted) == none {
+                let isAsked = reading.isNested && reading.refused.contains(ObjectIdentity(member))
+                if !isAsked && member.read(value, scope, &reading, wantsValue: wanted) == none {
                     matched = true
                     break
+                }
+
+                if reading.isNested {
+                    reading.refused.insert(ObjectIdentity(member))
                 }
             }
 

@@ -163,6 +163,7 @@ typedef struct SableTask {
     struct SableTask *next_injected; // in an injection queue
     struct SableTask *next_mail;     // in an actor's inbox or queue
     struct SableTask *waiters;       // tasks waiting for this one, through 'next_waiter'; WAITERS_DONE once it has finished
+    struct SableWaitList *finish_list; // tasks waiting for this one until they are cancelled; made for the first
     struct SableTask *next_waiter;   // there, or in a wait list, by when it parked
     union {
         struct SableTask *previous_waiter; // in a wait list
@@ -257,11 +258,14 @@ enum { PARK_GRANT = -3 };
 
 // The least tickets there are ask for something else (WaitList): a grant; a
 // grant or a cancellation; and, without a park, that a grant the last such
-// park ended with is given on, or that one is taken back.
+// park ended with is given on, or that one is taken back. With the last, it
+// is not a list that is given, but a task: until it finishes, or this one is
+// cancelled.
 #define TICKET_GRANT INT64_MIN
 #define TICKET_GRANT_CANCELLABLE (INT64_MIN + 1)
 #define TICKET_GIVE_ON (INT64_MIN + 2)
 #define TICKET_TAKE_BACK (INT64_MIN + 3)
+#define TICKET_FINISH (INT64_MIN + 4)
 
 // Out of a wait list. Under its lock.
 static void waitlist_remove(SableWaitList *list, SableTask *task) {
@@ -2685,9 +2689,17 @@ static void task_free(SableTask *task) {
     }
 }
 
+void *sable_waitlist_new(void);
+void sable_waitlist_free(void *pointer);
+void sable_waitlist_wake(void *pointer);
+
 static void free_task(SableTask *task) {
     if (task->local != NULL) {
         local_discard(task);
+    }
+
+    if (task->finish_list != NULL) {
+        sable_waitlist_free(task->finish_list);
     }
 
     AliveList *list = &alive_lists[task->alive_list];
@@ -2834,6 +2846,13 @@ static void complete(SableTask *task) {
                 schedule(waiters);
                 waiters = after;
             }
+        }
+
+        // 'done' is set before this looks, and a waiter looks at it after it
+        // has made the list: one of the two sees the other.
+        SableWaitList *finish_list = __atomic_load_n(&task->finish_list, __ATOMIC_SEQ_CST);
+        if (finish_list != NULL) {
+            sable_waitlist_wake(finish_list);
         }
 
         SableGroup *group = __atomic_exchange_n(&task->group, GROUP_DONE, __ATOMIC_ACQ_REL);
@@ -4042,6 +4061,40 @@ int64_t sable_waitlist_ticket(void *pointer) {
 
 void sable_waitlist_grant(void *pointer);
 
+// The list of the tasks that wait for 'target' until they are cancelled, for
+// the running task to park in, and its ticket: NULL if it has finished. What
+// it waits for has its priority, as with 'await task.value'.
+static SableWaitList *finish_list_of(SableTask *target, int64_t *ticket) {
+    if (__atomic_load_n(&target->done, __ATOMIC_ACQUIRE)) {
+        return NULL;
+    }
+
+    SableWaitList *list = __atomic_load_n(&target->finish_list, __ATOMIC_ACQUIRE);
+    if (list == NULL) {
+        SableWaitList *made = sable_waitlist_new();
+        if (__atomic_compare_exchange_n(&target->finish_list, &list, made, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            list = made;
+        } else {
+            sable_waitlist_free(made);
+        }
+    }
+
+    // Taken before 'done' is looked at: a wake since is one it has missed.
+    *ticket = __atomic_load_n(&list->ticket, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&target->done, __ATOMIC_SEQ_CST)) {
+        return NULL;
+    }
+
+    int64_t priority = __atomic_load_n(&current_task->priority, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&target->priority, __ATOMIC_RELAXED) < priority) {
+        spin_lock(&hot.tree_lock);
+        escalate(target, priority);
+        spin_unlock(&hot.tree_lock);
+    }
+
+    return list;
+}
+
 // The running task parks in the list until it is woken, or cancelled —
 // unless it is cancelled already, or the list has been woken since the
 // ticket (-1: no ticket). Decided as it suspends, once it is in the list
@@ -4064,6 +4117,13 @@ bool sable_task_park_cancellable(void *list, int64_t ticket) {
         given->grants--;
         spin_unlock(&given->lock);
         return false;
+    }
+
+    if (ticket == TICKET_FINISH) {
+        list = finish_list_of(list, &ticket);
+        if (list == NULL) {
+            return false;
+        }
     }
 
     bool cancellable = ticket >= -1 || ticket == TICKET_GRANT_CANCELLABLE;

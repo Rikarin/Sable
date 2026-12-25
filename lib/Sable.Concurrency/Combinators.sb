@@ -169,22 +169,54 @@ public struct Finished<T: Sendable>: Sendable {
 
 /// The first of the tasks to finish, and which it was: .NET's
 /// `Task.WhenAny`. The others are not cancelled — they are not this call's
-/// children — and run on. No tasks traps.
+/// children — and run on, with nothing of this call left on them: a task
+/// may be waited for so again and again, with another each time. Of tasks
+/// that have finished already, the first given. No tasks traps.
+///
+/// ```sable
+/// let gate = Channel<Int>()
+/// let slow = Task.spawn { await gate.receive() ?? 0 }
+/// let first = await whenAny([slow, Task.spawn { 7 }])
+/// assert(first.index == 1 && first.value == 7)
+/// assert(!slow.isFinished)
+/// gate.close()
+/// ```
 public fn whenAny<T: Sendable>(_ tasks: Task<T>[]) async -> Finished<T> {
     precondition(!tasks.isEmpty, "the first of no tasks")
-    let first = Promise<Finished<T>, Never>()
     var i = 0
     for task in tasks {
-        let index = i
-        _ = Task.detached {
-            let value = await task.value
-            first.succeed(Finished<T> { index: index, value: value })
+        if task.isFinished {
+            return Finished<T> { index: i, value: await task.value }
         }
 
         i += 1
     }
 
-    return await first.value()
+    let first = Promise<Int, Never>()
+    var waiters: Task<Void>[] = []
+    i = 0
+    for task in tasks {
+        let index = i
+        // No child, so that the caller's cancellation does not end it.
+        waiters.append(Task.detached {
+            if await task.waitUntilFinished() {
+                first.succeed(index)
+            }
+        })
+
+        i += 1
+    }
+
+    let index = await first.value()
+    for waiter in waiters {
+        waiter.cancel()
+    }
+
+    for waiter in waiters {
+        await waiter.value
+    }
+
+    return Finished<T> { index: index, value: await tasks[index].value }
 }
 
 /// The tasks as they finish, each with its position: .NET 9's

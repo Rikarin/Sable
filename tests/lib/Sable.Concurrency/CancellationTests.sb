@@ -541,3 +541,59 @@ fn tasksAreWaitedForAllAnyOrEach() async {
 
     assertEqual(count, 0)
 }
+
+/// `whenAny` leaves nothing on the tasks that did not win (#3300), so that a
+/// loop may wait for the next of these or a long one, for as long as it runs.
+@test(timeout: .seconds(60))
+fn whenAnyLeavesNothingOnTheTasksStillRunning() async {
+    let gate = Channel<Int>()
+    let long = Task.spawn { await gate.receive() ?? 0 }
+    await Task.settle()
+    let before = TaskStatistics.current().alive
+    // In a task of its own, whose children go with it.
+    await Task.detached {
+        for i in 0..<200 {
+            let done = await whenAny([long, Task.spawn { i }])
+            precondition(done.index == 1 && done.value == i, "the long one won")
+        }
+    }.value
+
+    await Task.settle()
+    assertEqual(TaskStatistics.current().alive, before)
+    gate.trySend(5)
+    let last = await whenAny([long])
+    assertEqual(last.value, 5)
+}
+
+/// Cancelled, the task that waits goes on waiting: the tasks are not its own.
+@test(timeout: .seconds(60))
+fn whenAnyWaitsOnOnceItsTaskIsCancelled() async {
+    let gate = Channel<Int>()
+    let slow = Task.detached { await gate.receive() ?? 0 }
+    let never = Task.detached { await gate.receive() ?? 0 }
+    let waiting = Task.spawn { await whenAny([slow, never]).value }
+    await Task.settle()
+    waiting.cancel()
+    await Task.settle()
+    expect(!waiting.isFinished)
+    gate.trySend(3)
+    assertEqual(await waiting.value, 3)
+    gate.close()
+    _ = await whenAll([slow, never])
+}
+
+/// Several at once wait for the same task, and one gives up.
+@test(timeout: .seconds(60))
+fn aTasksEndReachesEveryWhenAny() async {
+    let gate = Channel<Int>()
+    let long = Task.spawn { await gate.receive() ?? 0 }
+    var waiting: Task<Int>[] = []
+    for _ in 0..<5 {
+        waiting.append(Task.spawn { await whenAny([long]).value })
+    }
+
+    await Task.settle()
+    assertEqual(await whenAny([long, Task.spawn { 1 }]).value, 1)
+    gate.trySend(8)
+    assertEqual(await whenAll(waiting), [8, 8, 8, 8, 8])
+}

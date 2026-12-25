@@ -26,7 +26,9 @@ import Sable.Time
 /// `MetricReader`, and a log sink for a `LoggerFactory`: each export only
 /// encodes and queues, and the queue is sent on a task of the exporter's
 /// own. It never waits: what finds the queue full is dropped, and counted
-/// (`dropped`). `forceFlush` waits for what is queued to be sent, and
+/// (`dropped`). Log records are held until there are `maxLogBatchSize` of
+/// them, or for so long at most with `exportPeriodically`, which
+/// `OpenTelemetry` calls and an exporter used alone needs. `forceFlush` waits for what is queued to be sent, and
 /// `shutdown` for that and the task's end, each for so long at most.
 ///
 /// ```sable
@@ -350,6 +352,39 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
 
         if points > 0 {
             enqueue(1, Otlp.metrics(data, resource: resource, start: from, temporality: temporality), points)
+        }
+    }
+
+    /// The log records `write` holds sent every so often, on a task of its
+    /// own, until the task is cancelled or the exporter shut down; and once
+    /// more then. An interval under a millisecond is taken as one.
+    ///
+    /// ```sable
+    /// let collector = FakeHttpHandler()
+    /// collector.respond(.ok, always: true)
+    /// let exporter = OtlpExporter(pipeline: collector)
+    /// let clock = TestClock()
+    /// let sending = exporter.exportPeriodically(every: .seconds(1), clock: clock)
+    /// LoggerFactory(sinks: [exporter]).logger("orders").info("placed")
+    /// try! await clock.waitForSleepers()
+    /// await clock.advance(by: .seconds(1))
+    /// sending.cancel()
+    /// await exporter.shutdown()
+    /// assert(collector.requests.count == 1)
+    /// ```
+    public fn exportPeriodically(every interval: Duration) -> Task<Void> {
+        return exportPeriodically(every: interval, clock: MonotonicClock())
+    }
+
+    /// The same, the interval passing on the clock.
+    public fn exportPeriodically<C: Clock>(every interval: Duration, clock: C) -> Task<Void> {
+        let least = Duration.milliseconds(1)
+        let pause = interval < least ? least : interval
+        return Task.detached {
+            while !self.queue.isClosed && !Task.isCancelled {
+                try? await clock.sleep(for: pause)
+                self.flush()
+            }
         }
     }
 

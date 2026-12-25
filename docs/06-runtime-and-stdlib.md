@@ -4162,10 +4162,12 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   `OTEL_*` variables (`OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT`,
   `_HEADERS`, `_COMPRESSION`, `_TIMEOUT`, `OTEL_TRACES_SAMPLER` and its
   argument, `OTEL_PROPAGATORS`, the `OTEL_BSP_*` and span limits,
+  `OTEL_BLRP_SCHEDULE_DELAY` and `OTEL_BLRP_MAX_EXPORT_BATCH_SIZE`,
   `OTEL_SDK_DISABLED`, ...), then the closure, and sets up a
   `BatchSpanProcessor` listening for spans, a `MetricReader` exporting every
   so often, and an `OtlpExporter` that is also the loggers' sink
-  (`otel.logSink`). `shutdown()` sends what is left.
+  (`otel.logSink`), and sends the log records it holds every second, or as
+  often as `logInterval` says. `shutdown()` sends what is left.
 - **Nothing waits on the collector.** A processor and the exporter hold
   bounded queues; what finds one full is dropped and counted (`dropped`). The
   exporter encodes on the caller and sends on a task of its own, retrying

@@ -17,28 +17,62 @@ final class Decoration {
         self.isNew = isNew
     }
 
-    fn around(_ maker: ServiceMaker, owned: Bool) -> ServiceMaker {
-        let decoration = self
-        let noted = isNew && owned
-        if maker.start != none {
+    // The maker with these around what it makes, the last outermost.
+    static fn around(_ maker: ServiceMaker, _ all: Decoration[], owned: Bool) -> ServiceMaker {
+        if let start = maker.start {
             return ServiceMaker(waiting: { scope in
-                let inner = try await maker.start!(scope)
-                if noted {
-                    scope.note(inner)
-                }
-
-                return try decoration.wrap(inner, scope)
+                try wrapped(try await start(scope), all, owned, scope)
             })
         }
 
         return ServiceMaker { scope in
-            let inner = try maker.make(scope)
-            if noted {
-                scope.note(inner)
+            try wrapped(try maker.make(scope), all, owned, scope)
+        }
+    }
+
+    // What was made, wrapped. The scope is to dispose what its entry owns,
+    // which the entry notes at the end, and every decorator, whoever owns
+    // what it is around: only the value itself stays its owner's.
+    static fn wrapped(_ made: any Any, _ all: Decoration[], _ owned: Bool, _ scope: ServiceScope) throws -> any Any {
+        var current = made
+        var isOurs = owned
+        for each in all {
+            if each.isNew {
+                if isOurs {
+                    scope.note(current)
+                }
+
+                current = try each.wrap(current, scope)
+                // It may give back the value that is another's.
+                isOurs = owned || !isSame(current, made)
+                continue
             }
 
-            return try decoration.wrap(inner, scope)
+            do {
+                current = try each.wrap(current, scope)
+            } catch {
+                // Made, though nobody is given it.
+                if isOurs {
+                    scope.note(current)
+                }
+
+                throw error
+            }
         }
+
+        if isOurs && !owned {
+            scope.note(current)
+        }
+
+        return current
+    }
+
+    static fn isSame(_ one: any Any, _ other: any Any) -> Bool {
+        guard let object = one as? AnyObject else {
+            return false
+        }
+
+        return other as? AnyObject === object
     }
 
     // What a service's wrapping is given, as the type it is.

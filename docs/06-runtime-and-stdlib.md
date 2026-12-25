@@ -5081,7 +5081,9 @@ provider.withScope { scope in
   its closure does, a provider as it is disposed or let go, an `Owned`
   likewise, whatever its service holds. It disposes an object once, in its
   first place, however many registrations or decorators gave it, where .NET
-  disposes it for each; a struct has no identity, so two copies are two. A container's `withScope` waits
+  disposes it for each; a struct has no identity, so two copies are two.
+  A value given to `addSingleton` was not made here and stays its owner's, but
+  not the decorators around it, which were. A container's `withScope` waits
   where it must be awaited; a `ServiceProvider`'s is `withAsyncScope`, and
   an `Owned` has a `disposeAsync`; one that is only let go ends in a task of
   its own where something made for it must be waited for. What

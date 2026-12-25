@@ -139,3 +139,69 @@ fn releaseHooksAreCalledAsTheScopeOrTheProviderLetsGo() {
     provider.dispose()
     assertEqual(record.all, "plain released s released one")
 }
+
+protocol Greeting: Sendable {
+    fn text() -> String
+}
+
+@immutable
+final class Kept: Greeting, Disposable {
+    let name: String
+    let inner: (any Greeting)?
+    let record: Record
+
+    init(_ name: String, _ inner: (any Greeting)?, _ record: Record) {
+        self.name = name
+        self.inner = inner
+        self.record = record
+    }
+
+    fn text() -> String { return "\(name)(\(inner?.text() ?? ""))" }
+    fn dispose() { record.add(name) }
+}
+
+/// The decorators around a value are the provider's, the value its owner's,
+/// also where a decorator gives it back (#3871).
+@test
+fn decoratorsOfAValueAreDisposedAndTheValueIsNot() {
+    let record = Record()
+    for count in 0...2 {
+        var services = ServiceCollection()
+        services.addSingleton((any Greeting).self, value: Kept("value", none, record))
+        services.decorate((any Greeting).self) { inner, _scope in inner }
+        for i in 0..<count {
+            services.decorate((any Greeting).self) { inner, _scope in Kept("d\(i)", inner, record) }
+        }
+
+        services.decorate((any Greeting).self) { inner, _scope in inner }
+        let provider = try! services.build()
+        assertEqual((try! provider.resolve((any Greeting).self)).text(), ["value()", "d0(value())", "d1(d0(value()))"][count])
+        provider.dispose()
+        record.add("|")
+    }
+
+    assertEqual(record.all, "| d0 | d1 d0 |")
+}
+
+/// What was made is disposed though a hook, or a decorator, throws.
+@test(arguments: [false, true])
+fn whatIsMadeIsDisposedThoughWhatWrapsItThrows(_ hook: Bool) {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addScoped((any Greeting).self) { _scope in Kept("made", none, record) }
+    if hook {
+        services.onActivated((any Greeting).self) { _value, _scope in
+            throw TestError("no")
+        }
+    } else {
+        services.decorate((any Greeting).self) { _value, _scope in
+            throw TestError("no")
+        }
+    }
+
+    _ = (try! services.build()).withScope { scope in
+        expectThrows(ServiceError.self) { _ = try scope.resolve((any Greeting).self) }
+    }
+
+    assertEqual(record.all, "made")
+}

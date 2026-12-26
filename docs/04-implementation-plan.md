@@ -3224,7 +3224,8 @@ member at a time.
   A place in the text is
   matched to one in the formatted text by the non-whitespace characters before
   it, which formatting keeps.
-- Hover (signature, container, doc comment; an expression's type; like a
+- Hover (the declaration as written but for its body, as `sable doc` writes
+  it, container, doc comment; an expression's type; like a
   completion, bound speculatively against the newest compilation), definition
   (into a copy of the library file when it lands there), references (a
   parameter whose label is its name is also named by each argument's label, in

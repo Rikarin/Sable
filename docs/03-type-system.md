@@ -360,6 +360,16 @@ dynamically dispatched through the witness table. This is Swift's model and it
 is a known source of confusion, so the compiler warns when an extension member
 shadows a requirement-like name in a way that will surprise.
 
+A conformance belongs to the class that says it, and so does what meets each
+requirement: that class's member, the nearest base's, or the protocol's
+default. A class derived from it changes the answer by an `override` alone. A
+member it declares anew, of the requirement's name, is one more member of its
+own: called on a value known to be of the derived class, and by nothing that
+knows the protocol, whether the object became an `any P` from its own type,
+its base's, or by a cast from `any Any`, or is a `T: P` (#2237). It is Swift's
+rule. A derived class that says the conformance again (`class F: C, P`) meets
+the requirements by its own members, as a type of its own.
+
 ### Operators that follow from others
 
 `!=` follows from `==`, and `>`, `<=` and `>=` from `<`. A type that declares

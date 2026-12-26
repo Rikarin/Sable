@@ -313,6 +313,51 @@ extension Binder {
         return result
     }
 
+    /// An argument bound for real; or, where it is a generic call that
+    /// waits for its parameter to say what it gives, as a question, with
+    /// nothing kept of it: it is bound again once the parameter is known.
+    fn bindArgument(_ syntax: ExpressionSyntax) -> BoundExpression {
+        let effects = saveEffects()
+        let thrown = thrownInBody
+        let unsent = unsentErrors
+        let threwOwn = ownThrown
+        let claimed = closureThrows
+        let known = narrowed
+        let reported = diagnosticBag.count
+        let suppressed = diagnosticBag.suppressedErrors
+        let result = bindExpression(syntax)
+        if !isOpenCall(syntax) {
+            return result
+        }
+
+        narrowed = known
+        restoreEffects(effects)
+        thrownInBody = thrown
+        unsentErrors = unsent
+        ownThrown = threwOwn
+        closureThrows = claimed
+        diagnosticBag.takeBack(to: reported)
+        diagnosticBag.suppressedErrors = suppressed
+        speculated.insert(syntax.node)
+        return result
+    }
+
+    /// Whether an argument is a call of a generic function whose own
+    /// arguments leave open what it gives, '[1, 2].collect()', as binding it
+    /// has found.
+    fn isOpenCall(_ syntax: ExpressionSyntax) -> Bool {
+        if openCalls.isEmpty {
+            return false
+        }
+
+        let node = Binder.unparenthesized(syntax).node
+        if let attempt = TryExpressionSyntax.cast(node), attempt.questionOrBangToken == none, attempt.catchKeyword == none {
+            return isOpenCall(attempt.expression)
+        }
+
+        return openCalls.contains(node)
+    }
+
     fn answered(_ syntax: ExpressionSyntax) -> BoundExpression {
         // A default is bound at each call that leaves it off, for its types.
         if typeArguments != none || !defaultsBeingBound.isEmpty {
@@ -542,7 +587,7 @@ extension Binder {
             } else if speculative || takesParameterType(argument) {
                 arguments.append(speculate(argument))
             } else {
-                arguments.append(bindExpression(argument))
+                arguments.append(bindArgument(argument))
             }
         }
 
@@ -1475,6 +1520,7 @@ extension Binder {
         var uninferred = false
         if !inferrable.isEmpty {
             var argumentError = false
+            var openArgument = false
             if let of = group.receiver, TypeSubstitution.containsError(of.type) {
                 argumentError = true
             }
@@ -1483,7 +1529,11 @@ extension Binder {
                 let argument = arguments[i]
                 let waits = Binder.isNone(argument) || argument is BoundTuple && Binder.waitsForItsType(argument)
                 if !(argument is BoundUnboundClosure) && TypeSubstitution.containsError(argument.type) && !waits && !untold.contains(where: { $0 === argument }) {
-                    argumentError = true
+                    if i < syntaxes.count && isOpenCall(syntaxes[i]) {
+                        openArgument = true
+                    } else {
+                        argumentError = true
+                    }
                 }
 
                 // 'alone(Empty())': the argument said it could not infer
@@ -1524,6 +1574,15 @@ extension Binder {
 
                 uninferred = true
                 if argumentError {
+                    continue
+                }
+
+                // As an argument, it is asked again with what is wanted.
+                if resolved.functionKind != .Initializer && TypeSubstitution.mentions(resolved.returnType, typeParameter) {
+                    openCalls.insert(syntax)
+                }
+
+                if openArgument {
                     continue
                 }
 

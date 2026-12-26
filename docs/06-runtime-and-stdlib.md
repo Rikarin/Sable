@@ -5385,7 +5385,8 @@ known only as `any Request`.
   when no reader can still be copying from it. Where one stays, the next
   writer of the part does it. So a write looks at the lines of its part's
   readers alone, and not at each thread there is, as an epoch's end would.
-  The node is reused for a new entry.
+  The node is reused for a new entry. A key's `==` runs under the lock where
+  a key is set or removed, so it may not use the cache.
   An entry larger than its part's share has room of the other parts, one
   lock held at a time: what they do not use, then what they let entries go
   for; so an entry no larger than the capacity fits, however many cores and

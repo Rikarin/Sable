@@ -4850,7 +4850,8 @@ is an error (#2857).
 
 `publish` refuses a dirty tree (`--allow-dirty`), a commit without a tag for
 the version — `v1.2.0`, `1.2.0`, or a member's `name-v1.2.0` —
-(`--allow-untagged`), and failing tests (`--no-verify`). `search`,
+(`--allow-untagged`), and failing tests (`--no-verify`), which are what `sable
+test` runs of the package: a package with nothing to test passes (#3091). `search`,
 `install` (a package's binaries, built with the release profile, into
 `~/.sable/bin`), `uninstall`, `owner` and `cache list|prune|clean|warm` (§5.4,
 "The build cache") exist. The package `install` unpacks is a workspace of its

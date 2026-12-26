@@ -2035,6 +2035,11 @@ class LspSession:
             for line in difflib.unified_diff(texts[name].splitlines(), after.splitlines(), lineterm="", n=2):
                 if not line.startswith(("---", "+++")):
                     out.append("@@" if line.startswith("@@") else line.rstrip())
+            # The diff does not tell line endings.
+            if "\r" in texts[name] or "\r" in after:
+                feeds = after.count("\n")
+                returns = after.count("\r\n")
+                out.append(f"lines end with CRLF: {'all' if returns == feeds else f'{returns} of {feeds}'}")
         out.extend(self.checked(self.edited))
         return out
 

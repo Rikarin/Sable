@@ -76,7 +76,7 @@ extension LanguageServer {
 
         var added: (path: String, like: String)[] = []
         for (path, text, like) in plan.created {
-            let made = plan.text(made: text)
+            let made = plan.text(made: text, like: like)
             let uri = LspWorkspace.uriOf(path)
             let key = LspWorkspace.keyOf(uri)
             documents[key] = LspDocument(uri, LspWorkspace.parse(path, made.text, snapshot.layout.optionsFor(path)), none, false)
@@ -725,9 +725,10 @@ extension LanguageServer {
     // The edits
     // -----------------------------------------------------------------------
 
-    /// A document's text after a plan, formatted where it was before.
+    /// A document's text after a plan, formatted where it was before, but
+    /// for the ends of its lines, which stay the document's (#3137).
     static fn finished(_ made: String, _ like: LspDocument) -> String {
-        if SyntaxFormatter.format(like.file.root) != like.text {
+        if LanguageServer.formatted(like) != like.text {
             return made
         }
 
@@ -736,7 +737,45 @@ extension LanguageServer {
             return made
         }
 
-        return SyntaxFormatter.format(SyntaxNode(parsed.root))
+        return LanguageServer.ended(SyntaxFormatter.format(SyntaxNode(parsed.root)), like)
+    }
+
+    /// A document's text formatted, but for the ends of its lines.
+    static fn formatted(_ document: LspDocument) -> String => LanguageServer.ended(SyntaxFormatter.format(document.file.root), document)
+
+    /// What the formatter made of a document, or of what a plan made of it,
+    /// each line ended as the document's are: the formatter's all end with
+    /// a line feed. Where the document has both ends, a line that is still
+    /// there keeps its own, and a new one has what most have.
+    static fn ended(_ text: String, _ document: LspDocument) -> String {
+        let plain = text.replacing("\r\n", with: "\n")
+        let style = LineStyle(document)
+        let made = style.returns ? plain.replacing("\n", with: "\r\n") : plain
+        if style.isUniform {
+            return made
+        }
+
+        let old = LineDifference.lines(document.text)
+        let new = LineDifference.lines(plain)
+        var lines = LineDifference.lines(made)
+        var from = 0
+        var to = 0
+        let keep = { (until: Int) in
+            while from < until {
+                lines[to] = old[from]
+                from += 1
+                to += 1
+            }
+        }
+
+        for run in LineDifference.between(old.map { $0.replacing("\r\n", with: "\n") }, new) {
+            keep(run.old.lowerBound)
+            from = run.old.upperBound
+            to = run.new.upperBound
+        }
+
+        keep(old.count)
+        return lines.joined(separator: "")
     }
 
     /// The edits that turn a document's text into another, a run of lines
@@ -769,7 +808,7 @@ extension LanguageServer {
         var changes: Member[] = []
         for (path, content, like) in plan.created {
             let uri = LspWorkspace.uriOf(path)
-            let whole = LanguageServer.finished(plan.text(made: content).text, like)
+            let whole = LanguageServer.finished(plan.text(made: content, like: like).text, like)
             steps.append(.Object(members: [Member("kind", .Text(value: "create")), Member("uri", .Text(value: uri))]))
             let start = LspPosition(0, 0)
             steps.append(.Object(members: [

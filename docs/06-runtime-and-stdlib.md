@@ -1668,8 +1668,10 @@ Sable.IO            Reader Writer Seekable (and async ones, both of which with a
                     TakeReader and ChainReader (take, chain), BinaryReader
                     and BinaryWriter (typed values over a stream, as
                     ByteReader and ByteBuffer over memory), File (bytes, text,
-                    lazy lines, copied, renamed, moved, replaced with a
-                    backup, linked, metadata — FileAttributes, inode,
+                    lazy lines, copied, renamed, moved, written whole or
+                    not at all (replaceContents, replaceBytes: beside it,
+                    synced, renamed, with the old file's permissions),
+                    replaced with a backup, linked, metadata — FileAttributes, inode,
                     device, links, owner — permissions, attributes and
                     times, made time too), DriveInfo (a path's file
                     system, or all of them: space, root, format and

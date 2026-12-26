@@ -252,6 +252,15 @@ fn aFileIsReplacedWhole() throws {
             expect((try files.metadata(path)).permissions.mode == 0o640)
         }
 
+        // Those of the file there are kept, unless others are given.
+        try files.replaceContents(path, "three")
+        try files.replaceBytes(path, "four".utf8Bytes())
+        try files.replaceContents(path, "five", sync: false)
+        expect(try files.read(path) == "five")
+        if Platform.operatingSystem != .Windows && Platform.operatingSystem != .Wasi || !(files is DiskFileSystem) {
+            expect((try files.metadata(path)).permissions.mode == 0o640)
+        }
+
         assertEqual(try files.list(directory), ["state"])
         // What cannot be replaced is left, and so is nothing of the new.
         try files.createDirectory(directory + "/taken")
@@ -262,7 +271,7 @@ fn aFileIsReplacedWhole() throws {
         expectThrows(IoError.self) { try files.replaceBytes(directory + "/none/state", [1], permissions: FilePermissions(mode: 0o600)) }
     }
 
-    assertEqual(try memory.read("/x/state"), "two!", "a composite writes to its first layer")
+    assertEqual(try memory.read("/x/state"), "five", "a composite writes to its first layer")
     // A name alone is of the working directory.
     let name = "sable-replaced-example.txt"
     try File.replaceBytes(name, [1, 2])
@@ -437,4 +446,153 @@ fn aPathThatEndsInADotNamesNothingToRemove(path: String) throws {
     }
 
     assertEqual(memory["remove all"], "IoError.InvalidInput")
+}
+
+/// A file system whose disk is full after two bytes of a file.
+struct Full: FileSystem {
+    let files: InMemoryFileSystem
+
+    fn readBytes(_ path: some PathLike) throws(IoError) -> U8[] => try files.readBytes(path)
+
+    fn writeBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try files.writeBytes(path, bytes[..<2])
+        throw .Os(path: "full", code: 28)
+    }
+
+    fn appendBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        throw .Os(path: "full", code: 28)
+    }
+
+    fn metadata(_ path: some PathLike, followLinks: Bool) throws(IoError) -> FileMetadata => try files.metadata(path, followLinks: followLinks)
+
+    fn createDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try files.createDirectory(path, recursive: recursive)
+    }
+
+    fn list(_ path: some PathLike) throws(IoError) -> String[] => try files.list(path)
+
+    fn removeFile(_ path: some PathLike) throws(IoError) {
+        try files.removeFile(path)
+    }
+
+    fn removeDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try files.removeDirectory(path, recursive: recursive)
+    }
+
+    fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try files.rename(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try files.copy(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn watch(_ filter: String) throws(IoError) -> CancellationToken => try files.watch(filter)
+}
+
+// A write that fails half way leaves the old file, and nothing beside it
+// (#3342), where `write` leaves half of the new one.
+@test
+fn whatCannotBeWrittenWholeIsNotWritten() throws {
+    let full = Full(files: InMemoryFileSystem(["settings": "the old"]))
+    expectThrows(IoError.self) { try full.replaceContents("settings", "the new") }
+    expect(try full.read("settings") == "the old")
+    expectThrows(IoError.self) { try full.replaceBytes("made", "the new".utf8Bytes()) }
+    assertEqual(try full.list("."), ["settings"])
+    expectThrows(IoError.self) { try full.write("settings", "the new") }
+    expect(try full.read("settings") == "th")
+}
+
+/// Whose files keep a list of the names they were written by.
+@immutable
+final class Named: FileSystem {
+    let files: InMemoryFileSystem = InMemoryFileSystem()
+    let names: Mutex<String[]> = Mutex([])
+
+    init() { }
+
+    fn readBytes(_ path: some PathLike) throws(IoError) -> U8[] => try files.readBytes(path)
+
+    fn writeBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        names.withLock { $0.append(path.filePath.string ?? "") }
+        try files.writeBytes(path, bytes)
+    }
+
+    fn appendBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try files.appendBytes(path, bytes)
+    }
+
+    fn metadata(_ path: some PathLike, followLinks: Bool) throws(IoError) -> FileMetadata => try files.metadata(path, followLinks: followLinks)
+
+    fn createDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try files.createDirectory(path, recursive: recursive)
+    }
+
+    fn list(_ path: some PathLike) throws(IoError) -> String[] => try files.list(path)
+
+    fn removeFile(_ path: some PathLike) throws(IoError) {
+        try files.removeFile(path)
+    }
+
+    fn removeDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try files.removeDirectory(path, recursive: recursive)
+    }
+
+    fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try files.rename(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try files.copy(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn watch(_ filter: String) throws(IoError) -> CancellationToken => try files.watch(filter)
+}
+
+// Two that write one file at once write two files beside it: the name was the
+// same for both.
+@test
+fn eachWritingHasANameOfItsOwn() throws {
+    let files = Named()
+    try files.replaceContents("a", "1")
+    try files.replaceContents("a", "2")
+    let names = files.names.withLock { $0 }
+    require(names.count == 2)
+    expect(names[0] != names[1])
+    expect(names.allSatisfy { $0.hasPrefix("a.") && $0.hasSuffix(".partial") })
+    assertEqual(try files.list("."), ["a"])
+}
+
+// The permissions of the file that was there, whatever the umask, which is
+// not applied to them a second time; others where they are given.
+@test(skip(if: Platform.operatingSystem == .Windows || Platform.operatingSystem == .Wasi, "it has no permissions like these"))
+fn aReplacedFileKeepsWhoMayDoWhat() throws {
+    let temp = try Temp.directory()
+    let path = temp.path.appending("run")
+    try File.write(path, "old")
+    for mode in [0o777, 0o600, 0o666, 0o440] {
+        try File.setPermissions(path, FilePermissions(mode: mode))
+        try File.replaceContents(path, "a", sync: false)
+        assertEqual((try File.metadata(path)).permissions.mode, mode)
+        try File.replaceBytes(path, [1])
+        assertEqual((try File.metadata(path)).permissions.mode, mode)
+    }
+
+    try File.replaceContents(path, "b", permissions: FilePermissions(mode: 0o600))
+    assertEqual((try File.metadata(path)).permissions.mode, 0o600)
+    // Run by its owner's rights it is not.
+    try File.setPermissions(path, FilePermissions(mode: 0o4755))
+    try File.replaceContents(path, "c")
+    assertEqual((try File.metadata(path)).permissions.mode, 0o755)
+    assertEqual(try Directory.list(temp.path), ["run"])
+}
+
+// A text longer than the pieces it is written in.
+@test
+fn aLongTextIsPutInPlaceWhole() throws {
+    let temp = try Temp.directory()
+    let path = temp.path.appending("long")
+    let text = String[](repeating: "seven é", count: 30_000).joined()
+    try File.replaceContents(path, text, sync: false)
+    expect(try File.read(path) == text)
 }

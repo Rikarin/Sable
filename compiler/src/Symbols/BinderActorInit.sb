@@ -72,8 +72,9 @@ struct GivenSelf {
 
     /// Whether a member of the actor may give 'self' to other code, by what
     /// it is written with: 'self' other than to reach a member, a closure,
-    /// which may be a task's, a member's name that is not called, or a call
-    /// of another member that may.
+    /// which may be a task's, a member's name that is not called, a local
+    /// function's that uses the actor and is not called, or a call of another
+    /// member that may.
     static fn mayGive(_ member: Symbol, _ type: NamedTypeSymbol, _ seen: inout Set<Symbol>) -> Bool {
         if !seen.insert(member) {
             return false
@@ -84,8 +85,13 @@ struct GivenSelf {
             return !member.isSynthesized
         }
 
+        var locals: Dictionary<String, SyntaxNode> = [:]
         var pending = [declaration]
         while let node = pending.popLast() {
+            if let local = DeclarationStatementSyntax.cast(node), let function = FunctionDeclarationSyntax.cast(local.declaration.node) {
+                locals[function.identifier.name] = node
+            }
+
             if ClosureExpressionSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none {
                 return true
             }
@@ -96,6 +102,13 @@ struct GivenSelf {
         let tokens = declaration.descendantTokens().toArray()
         for i in 0..<tokens.count {
             let next = i + 1 < tokens.count ? tokens[i + 1].kind : 0
+            if GivenSelf.isPassed(tokens, i), let local = locals[tokens[i].name] {
+                var looked = Set<SyntaxNode>()
+                if GivenSelf.uses(local, type, locals, &looked) {
+                    return true
+                }
+            }
+
             if tokens[i].kind == SableKind.SelfKeyword.raw {
                 if next != SableKind.DotToken.raw {
                     return true
@@ -114,6 +127,52 @@ struct GivenSelf {
                         return true
                     }
                 }
+            }
+        }
+
+        return false
+    }
+}
+
+extension GivenSelf {
+    /// Whether a token is a name used as a value, 'run' of 'Task.spawn(run)':
+    /// not called, declared, reached in something else or an argument's label.
+    static fn isPassed(_ tokens: SyntaxToken[], _ i: Int) -> Bool {
+        let next = i + 1 < tokens.count ? tokens[i + 1].kind : 0
+        let last = i > 0 ? tokens[i - 1].kind : 0
+        if tokens[i].kind != SableKind.IdentifierToken.raw || next == SableKind.OpenParenToken.raw {
+            return false
+        }
+
+        if last == SableKind.DotToken.raw || last == SableKind.FnKeyword.raw {
+            return false
+        }
+
+        return next != SableKind.ColonToken.raw || last != SableKind.OpenParenToken.raw && last != SableKind.CommaToken.raw
+    }
+
+    /// Whether a local function names 'self' or a member of the actor, or
+    /// another local function that does.
+    static fn uses(_ local: SyntaxNode, _ type: NamedTypeSymbol, _ locals: Dictionary<String, SyntaxNode>, _ looked: inout Set<SyntaxNode>) -> Bool {
+        if !looked.insert(local) {
+            return false
+        }
+
+        for token in local.descendantTokens() {
+            if token.kind == SableKind.SelfKeyword.raw {
+                return true
+            }
+
+            if token.kind != SableKind.IdentifierToken.raw {
+                continue
+            }
+
+            if type.originalDefinition.members(named: token.name).contains(where: { !Binder.isStaticMember($0) }) {
+                return true
+            }
+
+            if let other = locals[token.name], GivenSelf.uses(other, type, locals, &looked) {
+                return true
             }
         }
 

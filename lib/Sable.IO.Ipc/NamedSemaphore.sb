@@ -30,13 +30,18 @@ import Sable.Time
 public final class NamedSemaphore: Sendable {
     /// Its name.
     public let name: String
-    let handle: Atomic<Int>
+    let handle: Int
     let made: Bool
+
+    // Whether it is closed (1), and twice how many calls are using the
+    // system's semaphore: the last of them to end lets go of it.
+    let uses: Atomic<Int>
 
     init(name: String, handle: Int, made: Bool) {
         self.name = name
-        self.handle = Atomic(handle)
+        self.handle = handle
         self.made = made
+        self.uses = Atomic(0)
     }
 
     deinit {
@@ -73,18 +78,39 @@ public final class NamedSemaphore: Sendable {
         return NamedSemaphore(name: name, handle: handle, made: create)
     }
 
-    fn live() throws(IoError) -> Int {
-        let at = handle.load()
-        if at < 0 {
-            throw .InvalidInput(path: name)
-        }
+    // A call that uses the semaphore begins: it is there until endUse(). Or
+    // it is closed already.
+    fn beginUse() throws(IoError) {
+        var seen = uses.load()
+        while true {
+            if (seen & 1) == 1 {
+                throw .InvalidInput(path: name)
+            }
 
-        return at
+            let (exchanged, found) = uses.compareExchange(expected: seen, desired: seen + 2)
+            if exchanged {
+                return
+            }
+
+            seen = found
+        }
+    }
+
+    // None begins once it is closed, so one call alone sees it unused then.
+    fn endUse() {
+        if uses.subtract(2) == 3 {
+            semaphoreClose(handle)
+        }
     }
 
     /// One taken if there is one, without waiting: whether there was.
     public fn tryWait() throws(IoError) -> Bool {
-        let result = semaphoreTry(try live())
+        try beginUse()
+        defer {
+            endUse()
+        }
+
+        let result = semaphoreTry(handle)
         if result < 0 {
             throw .lastSystemError(name)
         }
@@ -130,20 +156,29 @@ public final class NamedSemaphore: Sendable {
             throw .InvalidInput(path: name)
         }
 
-        if !semaphoreRelease(try live(), count) {
+        try beginUse()
+        defer {
+            endUse()
+        }
+
+        if !semaphoreRelease(handle, count) {
             throw .lastSystemError(name)
         }
     }
 
-    /// Let go of, and its name removed by its maker. Close it once no task
-    /// waits on it.
+    /// Let go of, and its name removed by its maker. A task that waits on it
+    /// still throws InvalidInput when it next looks, or Canceled if it is.
     public fn close() {
-        let at = handle.exchange(-1)
-        if at < 0 {
+        let before = uses.bitwiseOr(1)
+        if (before & 1) == 1 {
             return
         }
 
-        semaphoreClose(at)
+        // Else the last call that is using it does.
+        if before == 0 {
+            semaphoreClose(handle)
+        }
+
         if made {
             _ = withBytes(name) { bytes, length in
                 unsafe {

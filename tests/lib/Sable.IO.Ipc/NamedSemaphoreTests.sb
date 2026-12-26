@@ -70,6 +70,51 @@ fn aCanceledWaitThrowsCanceled() async throws {
     semaphore.close()
 }
 
+// Its waiters may be looking at it as it is closed: the system's semaphore
+// is let go of only once none is (#4062).
+@test
+fn closingItWhileItsWaitersEndHarmsNone() async throws {
+    let canceled = IoError.Canceled.description()
+    for round in 0..<1000 {
+        let name = unique()
+        let semaphore = try NamedSemaphore.create(name: name, initialCount: 0)
+        let waiting = (0..<4).map { i in
+            Task.spawn {
+                do {
+                    // One gives back and takes, and is ended by the closing.
+                    while i == 0 {
+                        try semaphore.release()
+                        _ = try semaphore.tryWait()
+                    }
+
+                    try await semaphore.wait()
+                    return "took one"
+                } catch {
+                    return error.description()
+                }
+            }
+        }
+
+        if round % 2 == 0 {
+            await Task.yield()
+        }
+
+        for task in waiting {
+            task.cancel()
+        }
+
+        semaphore.close()
+        for task in waiting {
+            let said = await task.value
+            expect(said == canceled || said == "took one" || said == IoError.InvalidInput(path: name).description(), said)
+        }
+
+        // Its name is free at once where nothing uses it.
+        let again = try NamedSemaphore.create(name: name, initialCount: 0)
+        again.close()
+    }
+}
+
 @test
 fn aNameIsMadeOnceAndAClosedOneIsNotUsed() throws {
     let name = unique()

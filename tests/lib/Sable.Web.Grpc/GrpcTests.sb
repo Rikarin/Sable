@@ -105,6 +105,18 @@ struct Calculator: CalculatorService {
             throw IoError.UnexpectedEof
         }
 
+        // 'x-details' asks for a status that says more.
+        if context.metadata["x-details"] != none {
+            var wrong = GrpcDetails.BadRequest.FieldViolation()
+            wrong.field = "value"
+            wrong.description = "is \(request.value)"
+            var bad = GrpcDetails.BadRequest()
+            bad.fieldViolations = [wrong]
+            var retry = GrpcDetails.RetryInfo()
+            retry.retryDelay = ProtoDuration(.milliseconds(1500))
+            throw GrpcStatus(.invalidArgument, "not a value", packing: [ProtoAny(packing: bad), ProtoAny(packing: retry), ProtoAny(packing: request)])
+        }
+
         throw GrpcStatus(GrpcStatusCode(rawValue: request.value), "failed as asked: ünïcode %")
     }
 
@@ -245,6 +257,24 @@ fn bothEndsStreamAtOnce() async throws {
 
     await call.complete()
     expect(try await call.receive() == none)
+    channel.close()
+    await served.stop()
+}
+
+@test
+fn theDetailsOfAStatusThrownAreTheCallersByTheirTypes() async throws {
+    let served = await serve()
+    let channel = channel(served)
+    var options = GrpcCallOptions()
+    options.metadata.add("x-details", "yes")
+    let client = Demo.CalculatorClient(channel, options: options)
+    let detailed = require(await expectThrows(GrpcStatus.self) { _ = try await client.fail(number(7)) })
+    expect(detailed.code == .invalidArgument && detailed.message == "not a value")
+    let wrong = require(detailed.detail(GrpcDetails.BadRequest.self)).fieldViolations
+    expect(wrong.count == 1 && wrong[0].field == "value" && wrong[0].description == "is 7")
+    expect(detailed.detail(GrpcDetails.RetryInfo.self)?.retryDelay?.duration == .milliseconds(1500))
+    expect(detailed.detail(Demo.Number.self) == number(7))
+    expect(detailed.detail(GrpcDetails.Help.self) == none)
     channel.close()
     await served.stop()
 }

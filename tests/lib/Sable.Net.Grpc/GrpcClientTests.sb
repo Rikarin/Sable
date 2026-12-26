@@ -96,11 +96,150 @@ fn richDetailsAreTheStatusesMessages() {
     status.writeBytes(3, second.bytes)
     let details = GrpcStatus(.notFound, details: status.bytes).richDetails()
     require(details.count == 2)
-    expect(details[0].0 == "type.googleapis.com/google.rpc.ErrorInfo" && details[0].1 == [0x0A, 0x01, 0x78])
-    expect(details[1].0 == "type.googleapis.com/google.rpc.RetryInfo" && details[1].1.isEmpty)
+    expect(details[0].typeUrl == "type.googleapis.com/google.rpc.ErrorInfo" && details[0].value == [0x0A, 0x01, 0x78])
+    expect(details[1].typeUrl == "type.googleapis.com/google.rpc.RetryInfo" && details[1].value.isEmpty)
 
     expect(GrpcStatus(.notFound, details: [0x1A, 0x05, 0x01]).richDetails().isEmpty)
     expect(GrpcStatus(.notFound).richDetails().isEmpty)
+}
+
+@test
+fn aStatusIsMadeWithDetailsAndAskedForThem() throws {
+    var why = GrpcDetails.ErrorInfo()
+    why.reason = "STOCKOUT"
+    why.domain = "shop.example"
+    why.metadata = ["item": "7"]
+    var second = GrpcDetails.ErrorInfo()
+    second.reason = "OTHER"
+    var broken = ProtoAny(packing: GrpcDetails.Help())
+    broken.value = [0x0A, 0x05, 0x01]
+    let status = GrpcStatus(.resourceExhausted, "none left", packing: [ProtoAny(packing: why), broken, ProtoAny(packing: second)])
+    expect(status.code == .resourceExhausted && status.message == "none left")
+    let sent = try GrpcDetails.Status.parse(status.details)
+    expect(sent.code == 8 && sent.message == "none left" && sent.details.count == 3)
+
+    // The first of the type, through the fields that carry it.
+    let read = GrpcStatus.of(fields: status.fields())!
+    expect(read.richDetails() == status.richDetails())
+    expect(read.detail(GrpcDetails.ErrorInfo.self) == why)
+
+    // Another's, one that is not such a message, and none.
+    expect(read.detail(GrpcDetails.RetryInfo.self) == none)
+    expect(read.detail(GrpcDetails.Help.self) == none)
+    expect(GrpcStatus(.unavailable).detail(GrpcDetails.ErrorInfo.self) == none)
+    expect(GrpcStatus(.unavailable, details: [0x1A, 0x05]).detail(GrpcDetails.ErrorInfo.self) == none)
+}
+
+/// The message as it is read back from its bytes and from its JSON.
+fn isReadAsWritten<M: ProtoCodable & Equatable>(_ message: M) throws -> Bool {
+    return try M.parse(message.serializedBytes()) == message && try M.parse(json: try message.jsonString()) == message && message != M()
+}
+
+@test
+fn theDetailsMessagesAreReadAsTheyAreWritten() throws {
+    var error = GrpcDetails.ErrorInfo()
+    error.reason = "API_DISABLED"
+    error.domain = "example.com"
+    error.metadata = ["service": "maps", "": "empty"]
+    expect(try isReadAsWritten(error))
+    var retry = GrpcDetails.RetryInfo()
+    retry.retryDelay = ProtoDuration(seconds: 3, nanos: 500_000_000)
+    expect(try isReadAsWritten(retry))
+    var debug = GrpcDetails.DebugInfo()
+    debug.stackEntries = ["main", "", "serve"]
+    debug.detail = "at the start"
+    expect(try isReadAsWritten(debug))
+
+    var limit = GrpcDetails.QuotaFailure.Violation()
+    limit.subject = "project:7"
+    limit.description = "too many"
+    limit.apiService = "maps.example"
+    limit.quotaMetric = "requests"
+    limit.quotaId = "per-day"
+    limit.quotaDimensions = ["region": "eu"]
+    limit.quotaValue = 100
+    expect(try isReadAsWritten(limit))
+    limit.futureQuotaValue = 0
+    expect(try isReadAsWritten(limit))
+    var quota = GrpcDetails.QuotaFailure()
+    quota.violations = [limit, GrpcDetails.QuotaFailure.Violation()]
+    expect(try isReadAsWritten(quota))
+
+    var condition = GrpcDetails.PreconditionFailure.Violation()
+    condition.type = "TOS"
+    condition.subject = "example.com/terms"
+    condition.description = "not accepted"
+    var conditions = GrpcDetails.PreconditionFailure()
+    conditions.violations = [condition]
+    expect(try isReadAsWritten(conditions))
+
+    var said = GrpcDetails.LocalizedMessage()
+    said.locale = "de"
+    said.message = "Die Adresse ist ungültig"
+    expect(try isReadAsWritten(said))
+    var wrong = GrpcDetails.BadRequest.FieldViolation()
+    wrong.field = "email"
+    wrong.description = "has no '@'"
+    wrong.reason = "INVALID_EMAIL"
+    wrong.localizedMessage = said
+    var request = GrpcDetails.BadRequest()
+    request.fieldViolations = [wrong]
+    expect(try isReadAsWritten(request))
+
+    var asked = GrpcDetails.RequestInfo()
+    asked.requestId = "r-1"
+    asked.servingData = "opaque"
+    expect(try isReadAsWritten(asked))
+    var resource = GrpcDetails.ResourceInfo()
+    resource.resourceType = "user"
+    resource.resourceName = "users/7"
+    resource.owner = "someone"
+    resource.description = "gone"
+    expect(try isReadAsWritten(resource))
+    var link = GrpcDetails.Help.Link()
+    link.description = "how to"
+    link.url = "https://example.com/help"
+    var help = GrpcDetails.Help()
+    help.links = [link]
+    expect(try isReadAsWritten(help))
+
+    let all = GrpcDetails.protoRegistry()
+    expect(all.message("google.rpc.BadRequest.FieldViolation") != none && all.message("google.rpc.Status") != none)
+}
+
+/// Fields 1 to 8, each fixed32, which none of the messages' fields is: read
+/// past, and kept.
+fn keepsWhatItDoesNotKnow<M: ProtoCodable>(_ type: M.Type) -> Bool {
+    var bytes: U8[] = []
+    for field in 1...8 {
+        bytes.append(U8(field << 3 | 5))
+        bytes.append(contentsOf: [1, 2, 3, 4])
+    }
+
+    guard let read = try? M.parse(bytes) else {
+        return false
+    }
+
+    return read.unknownFields == bytes && read.serializedBytes() == bytes
+}
+
+@test
+fn theDetailsMessagesKeepWhatTheyDoNotKnow() {
+    expect(keepsWhatItDoesNotKnow(GrpcDetails.Status.self))
+    expect(keepsWhatItDoesNotKnow(GrpcDetails.ErrorInfo.self))
+    expect(keepsWhatItDoesNotKnow(GrpcDetails.RetryInfo.self))
+    expect(keepsWhatItDoesNotKnow(GrpcDetails.DebugInfo.self))
+    expect(keepsWhatItDoesNotKnow(GrpcDetails.QuotaFailure.self))
+    expect(keepsWhatItDoesNotKnow(GrpcDetails.QuotaFailure.Violation.self))
+    expect(keepsWhatItDoesNotKnow(GrpcDetails.PreconditionFailure.self))
+    expect(keepsWhatItDoesNotKnow(GrpcDetails.PreconditionFailure.Violation.self))
+    expect(keepsWhatItDoesNotKnow(GrpcDetails.BadRequest.self))
+    expect(keepsWhatItDoesNotKnow(GrpcDetails.BadRequest.FieldViolation.self))
+    expect(keepsWhatItDoesNotKnow(GrpcDetails.RequestInfo.self))
+    expect(keepsWhatItDoesNotKnow(GrpcDetails.ResourceInfo.self))
+    expect(keepsWhatItDoesNotKnow(GrpcDetails.Help.self))
+    expect(keepsWhatItDoesNotKnow(GrpcDetails.Help.Link.self))
+    expect(keepsWhatItDoesNotKnow(GrpcDetails.LocalizedMessage.self))
 }
 
 // MARK: Metadata and options

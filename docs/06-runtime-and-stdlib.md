@@ -1812,7 +1812,10 @@ Sable.Net.Grpc      gRPC's client over HTTP/2: GrpcChannel (an address
                     GrpcCallOptions (metadata, `-bin` keys as base64, gzip),
                     GrpcClientInterceptor (before a call, and told how
                     it ended), GrpcStatus and GrpcStatusCode
-                    (`grpc-message` percent-encoded, rich details), the
+                    (`grpc-message` percent-encoded; a status thrown with
+                    `packing:` carries messages, those of
+                    google/rpc/error_details.proto in GrpcDetails or the
+                    program's own, which `detail(_:)` reads by type), the
                     framing (GrpcFrame, GrpcFrameReader) and the health
                     check's messages; the clients `@protobuf` generates
                     call it. gRPC-Web, binary and text (GrpcWebMode, over
@@ -6279,7 +6282,10 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   its message the client's to read; any other error is `unknown`, of which
   the client is told no more unless `GrpcServiceOptions.detailedErrors`, and
   is logged under "Sable.Web.Grpc" with the call's trace, and noted by its
-  span. A `GrpcServerInterceptor` runs around a call of any kind, seeing how
+  span. A status says more with `GrpcStatus(code, message, packing:
+  [ProtoAny(packing: detail)])`, each detail a message of `GrpcDetails`
+  (`BadRequest`, `RetryInfo`, `ErrorInfo`…) or of the program's own, and the
+  client asks for one by its type: `status.detail(GrpcDetails.BadRequest.self)`. A `GrpcServerInterceptor` runs around a call of any kind, seeing how
   it ended and what it threw, for which it may throw a status: of every
   service by `app.use(interceptor)`, of one by its
   `GrpcServiceOptions.interceptors`, within those.

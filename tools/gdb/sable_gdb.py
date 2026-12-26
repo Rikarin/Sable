@@ -1019,7 +1019,7 @@ _COLLECTIONS = {
     "Deque": _deque,
     "SmallVec": _small_vec,
     "PriorityQueue": lambda f: _of_list(f["items"]),
-    "OrderedSet": lambda f: _of_list(f["elements"]),
+    "OrderedSet": lambda f: _of_dictionary(f["map"], keys_only=True),
     "OrderedDictionary": lambda f: _of_dictionary(f["map"]),
     "SortedSet": lambda f: _sorted(f["tree"], False),
     "SortedDictionary": lambda f: _sorted(f["tree"], True),

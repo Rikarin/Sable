@@ -1613,7 +1613,7 @@ _COLLECTIONS = {
     "Deque": _deque,
     "SmallVec": _small_vec,
     "PriorityQueue": lambda f: _of_list(f, "items"),
-    "OrderedSet": lambda f: _of_list(f, "elements", "index"),
+    "OrderedSet": lambda f: _of_dictionary(f, f.GetChildMemberWithName("map"), "index", keys_only=True),
     "OrderedDictionary": lambda f: _of_dictionary(f, f.GetChildMemberWithName("map")),
     "SortedSet": lambda f: _sorted(f, False),
     "SortedDictionary": lambda f: _sorted(f, True),

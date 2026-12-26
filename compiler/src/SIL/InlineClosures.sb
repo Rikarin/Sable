@@ -123,7 +123,7 @@ public final class InlineClosures: SilPass {
 
         var calls = 0
         for user in users {
-            if user is ApplyInst {
+            if user is ApplyInst || user is TryApplyInst {
                 calls += 1
                 if let allowed = cold, !allowed.contains(user.block!) {
                     return false
@@ -152,7 +152,7 @@ public final class InlineClosures: SilPass {
         while !pending.isEmpty {
             let value = pending.removeLast()
             for user in uses.of(value) {
-                if let apply = user as? ApplyInst, apply.callee === value, !apply.arguments.contains(where: { $0 === value }) {
+                if user is ApplyInst || user is TryApplyInst, user.operands[0] === value, user.operands.count(where: { $0 === value }) == 1 {
                     found.append(user)
                 } else if user is DestroyValueInst {
                     found.append(user)
@@ -173,11 +173,11 @@ public final class InlineClosures: SilPass {
     /// context's, and a copy's is nothing.
     static fn unclose(_ closure: PartialApplyInst, _ code: FunctionRefInst, _ callee: SilFunction, _ users: SilInstruction[], _ uses: LiveUses) {
         let context = closure.context
-        var calls: ApplyInst[] = []
+        var calls: SilInstruction[] = []
         for use in users {
             let block = use.block!
             var at = SilEdit.indexOf(block.instructions, use)
-            if let apply = use as? ApplyInst {
+            if use is ApplyInst || use is TryApplyInst {
                 // Only a vehicle for the inliner, which reads the context off
                 // it as the code's last argument.
                 var passed: SilValue
@@ -187,14 +187,26 @@ public final class InlineClosures: SilPass {
                     passed = InlineClosures.insert(block, &at, BuiltinInst("no_context", .object), use.location)
                 }
 
-                var arguments = apply.arguments
-                arguments.append(passed)
-                let direct = SilEdit.placed(ApplyInst(code, apply.type, arguments), block, apply.location)
-                block.instructions[at] = direct
-                uses.leave(apply)
-                uses.enter(direct)
-                uses.replace(apply, direct)
-                calls.append(direct)
+                // What a call that can throw gives and throws goes to its
+                // two blocks, which the inlined code then branches to.
+                if let throwing = use as? TryApplyInst {
+                    var arguments = throwing.arguments
+                    arguments.append(passed)
+                    let direct = SilEdit.placed(TryApplyInst(code, throwing.resultType, arguments, throwing.normal, throwing.error), block, throwing.location)
+                    block.instructions[at] = direct
+                    uses.leave(throwing)
+                    uses.enter(direct)
+                    calls.append(direct)
+                } else if let apply = use as? ApplyInst {
+                    var arguments = apply.arguments
+                    arguments.append(passed)
+                    let direct = SilEdit.placed(ApplyInst(code, apply.type, arguments), block, apply.location)
+                    block.instructions[at] = direct
+                    uses.leave(apply)
+                    uses.enter(direct)
+                    uses.replace(apply, direct)
+                    calls.append(direct)
+                }
             } else if let destroy = use as? DestroyValueInst, destroy.value === closure, let given = context {
                 let release = SilEdit.placed(DestroyValueInst(given), block, destroy.location)
                 block.instructions[at] = release

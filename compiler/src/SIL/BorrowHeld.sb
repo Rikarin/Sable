@@ -11,13 +11,17 @@ import Sable.Collections
 /// A copy of something held elsewhere for as long as the copy lasts is
 /// that, borrowed: no retain, no release (docs/02 §2.2).
 ///
-/// Four are made where nothing on the way can end what is held:
+/// Five are made where nothing on the way can end what is held:
 ///
 /// - An object's 'let' field, loaded. It is written once, before anything
 ///   can read it, so nothing that runs meanwhile — a call, a store, a
 ///   deinit — can change or release what it holds, where BorrowLoads must
 ///   see that nothing may write the storage. It is enough that the object
 ///   lives.
+/// - The box of a variable closures share, loaded from the stack slot that
+///   keeps it, which nothing writes or empties meanwhile: what a closure
+///   taken apart where it is called (InlineClosures) captured, let go on
+///   each way the call may end, where it threw as well (#2073).
 /// - A copy of a borrowed value, used past its own block: ForwardCopies
 ///   takes those that are not.
 /// - An array viewed whole ('slice_of'), for a member of 'Element[:]':
@@ -80,7 +84,14 @@ public final class BorrowHeld: SilFunctionPass {
                     continue
                 }
 
-                if !BorrowHeld.held(copy, i, source, field, destroys, function, switches) {
+                if let load = copy as? LoadInst, let slot = load.address as? AllocStackInst {
+                    if !BorrowHeld.keptInSlot(slot, uses) || !BorrowHeld.lives(copy, i, destroys, ends: { instruction in
+                        SilEdit.holds(instruction.operands, slot) && (instruction as? LoadInst)?.kind != .Copy && !(instruction is LoadBorrowInst)
+                    }) {
+                        i += 1
+                        continue
+                    }
+                } else if !BorrowHeld.held(copy, i, source, field, destroys, function, switches) {
                     i += 1
                     continue
                 }
@@ -114,6 +125,16 @@ public final class BorrowHeld: SilFunctionPass {
         }
     }
 
+    /// Whether all that is done with a slot is to store in it, read it and
+    /// empty it: nothing else has its address.
+    static fn keptInSlot(_ slot: AllocStackInst, _ uses: Uses) -> Bool => uses.of(slot).allSatisfy({ user in
+        if let store = user as? StoreInst {
+            return store.address === slot && store.value !== slot
+        }
+
+        return user is LoadInst || user is LoadBorrowInst || user is DestroyAddrInst || user is DeallocStackInst
+    })
+
     /// What the copy is of lasts until each of its destroys: for a load,
     /// through the borrows of 'let' fields that lead to it, or else from
     /// the nearest. Only a load may look through: it becomes a borrow of
@@ -143,6 +164,10 @@ public final class BorrowHeld: SilFunctionPass {
         if let load = instruction as? LoadInst, load.kind == .Copy {
             if let field = BorrowHeld.letField(load.address) {
                 return field.reference
+            }
+
+            if let slot = load.address as? AllocStackInst, (slot.elementType as? ClassType)?.boxed != none, !slot.unmanaged {
+                return slot
             }
 
             return none

@@ -56,13 +56,6 @@
 // its fields need and no more (LlvmEmitter.addressAlign). An array's elements,
 // which it takes to be 16-aligned, are never in one. An array's header is 40
 // bytes, and in that class (ARRAY_CLASS, array_alloc, #1251).
-//
-// The released compiler that builds compiler/ took every object to be
-// 16-aligned, and what it compiles needs it so. A compiler with the rule above
-// says so as it compiles the runtime (SABLE_SINCE_0_26, NativeBuild's
-// 'sinceRelease', for all that differs between the two); without it, objects
-// have the classes they had. Once a release with the rule is pinned, the
-// definition and what is without it go.
 
 // Built with AddressSanitizer ('sable fuzz'), every block is malloc's: ASan
 // knows nothing of the blocks of a slab, and would see neither a read past
@@ -98,15 +91,9 @@ enum { ARRAY_CLASS = 12 };
 _Static_assert(ARRAY_CLASS <= SABLE_CLASS_MASK >> SABLE_CLASS_SHIFT, "an object's flags hold its class");
 
 // The class for a size up to 256, by eighths: the smallest that holds it.
-#ifdef SABLE_SINCE_0_26
 static const uint8_t small_class_of[SMALL_TABLED / 8 + 1] = {
     13, 13, 13, 13, 1, 12, 2, 14, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7,
 };
-#else
-static const uint8_t small_class_of[SMALL_TABLED / 8 + 1] = {
-    1, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7,
-};
-#endif
 
 // The same of elements, up to 256 by sixteenths and on to 1024 by
 // sixty-fourths.
@@ -859,11 +846,6 @@ static void *array_alloc(const SableMetadata *type) {
 // A new object, its count one, for compiled code that clears the rest itself:
 // its fields' initial stores, which follow, are then the only ones made.
 void *sable_alloc_uninitialized(const SableMetadata *type, int64_t size) {
-    return alloc_object(type, size, false);
-}
-
-// The name code of the pinned release calls it by (#5039): gone with the next.
-void *sable_alloc_uninitialised(const SableMetadata *type, int64_t size) {
     return alloc_object(type, size, false);
 }
 

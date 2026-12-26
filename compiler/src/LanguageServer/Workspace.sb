@@ -280,8 +280,9 @@ final class LspWorkspace {
         })
     }
 
-    /// Applies the editor's edits in order, each by the incremental parser:
-    /// tokens and whole members outside the edit are reused.
+    /// Applies the editor's edits in order, and parses the text they make
+    /// once (#3204), by the incremental parser: tokens and whole members
+    /// outside the lines that changed are reused.
     fn change(_ uri: String, _ version: Int?, _ changes: (range: LspRange?, text: String)[]) throws(LspError) {
         let key = LspWorkspace.keyOf(uri)
         // A file read from disk and never opened is refused too, as LSP has
@@ -291,16 +292,22 @@ final class LspWorkspace {
         }
 
         var parsed = document.file.parsed
-        for (range, text) in changes {
-            guard let r = range else {
-                parsed = .parse(text, parsed.options)
-                continue
+        if changes.count == 1, let r = changes[0].range {
+            let start = document.lines.offsetOf(r.start)
+            let end = document.lines.offsetOf(r.end)
+            parsed = parsed.withChange(TextChange(TextSpan(start: start, length: (end > start ? end : start) - start), changes[0].text))
+        } else if !changes.isEmpty {
+            var lines = EditedLines(document.lines.bytes)
+            for (range, text) in changes {
+                if let r = range {
+                    lines.replace(r, with: text)
+                } else {
+                    lines = EditedLines(text.utf8Bytes())
+                }
             }
 
-            let lines = LineIndex(parsed.text)
-            let start = lines.offsetOf(r.start)
-            let end = lines.offsetOf(r.end)
-            parsed = parsed.withChange(TextChange(TextSpan(start: start, length: (end > start ? end : start) - start), text))
+            let isWhole = changes.contains(where: { $0.range == none })
+            parsed = isWhole ? .parse(lines.text, parsed.options) : parsed.withChange(lines.change(from: document.lines.bytes))
         }
 
         let file = SourceFile(document.file.path, parsed, directory: document.file.directory)

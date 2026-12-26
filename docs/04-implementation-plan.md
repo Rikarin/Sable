@@ -3191,7 +3191,8 @@ Scripts nobody opened are analyzed one at a time, after everything else, and
 their analyses are not kept. Each compilation has the library
 modules its trees import (the library's trees are shared, parsed once). A
 change to a manifest or to `sable.lock` reads the packages again. Edits are incremental
-(`TextDocumentSyncKind.Incremental`) and reparsed by the incremental parser;
+(`TextDocumentSyncKind.Incremental`) and reparsed by the incremental parser,
+all those of a notification at once;
 positions are UTF-16 columns, as the protocol defaults to. The message loop
 applies document changes in order; each request runs on the thread pool
 against the snapshot current when it arrived, and `$/cancelRequest` cancels

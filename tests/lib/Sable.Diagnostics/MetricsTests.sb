@@ -574,3 +574,80 @@ fn bucketsMayBeSetForAPrefix() {
 
     expect(bounds[0] == [3.0] && bounds[1].count == 15 && bounds[2] == [2.0], "\(bounds)")
 }
+
+// What a callback watches, which says when it is let go of.
+@immutable
+final class Watched {
+    let value = 7
+    let gone: Atomic<Int>
+
+    init(_ gone: Atomic<Int>) {
+        self.gone = gone
+    }
+
+    deinit {
+        gone.add(1)
+    }
+}
+
+fn watching(_ meter: Meter, _ name: String, _ gone: Atomic<Int>, _ asked: Atomic<Int>) -> ObservableInstrument<Int> {
+    let watched = Watched(gone)
+    return meter.observableGauge(name) { () in
+        asked.add(1)
+        return [Measurement(watched.value)]
+    }
+}
+
+fn namesOf(_ reader: MetricReader, _ meter: String) -> String[] {
+    return reader.collect().filter { $0.meter == meter }.map { $0.name }
+}
+
+// An observable instrument canceled is asked no more, and what its callback
+// held ends (#3385).
+@test
+fn aCanceledInstrumentIsAskedNoMore() {
+    let reader = MetricReader()
+    let gone = Atomic(0)
+    let asked = Atomic(0)
+    let meter = Meter("cancels")
+    let first = watching(meter, "first", gone, asked)
+    let second = watching(meter, "second", gone, asked)
+    expect(namesOf(reader, "cancels") == ["first", "second"])
+    first.cancel()
+    first.cancel()
+    assertEqual(gone.load(), 1)
+    expect(namesOf(reader, "cancels") == ["second"])
+    assertEqual(asked.load(), 3)
+    expect(second.name == "second")
+    meter.close()
+    reader.shutdown()
+}
+
+@test
+fn aClosedMeterIsCollectedNoMore() {
+    let reader = MetricReader()
+    let gone = Atomic(0)
+    let asked = Atomic(0)
+    let meter = Meter("closes")
+    let counter = meter.counter("counted")
+    counter.add(1)
+    let gauge = watching(meter, "watched", gone, asked)
+    // One of the same name is another.
+    let other = Meter("closes")
+    other.counter("other").add(1)
+    expect(namesOf(reader, "closes") == ["counted", "watched", "other"])
+    meter.close()
+    meter.close()
+    assertEqual(gone.load(), 1)
+    counter.add(1)
+    counter.add(1, [KeyValue("a", 1)])
+    gauge.cancel()
+    meter.counter("late").add(1)
+    _ = watching(meter, "late", gone, asked)
+    assertEqual(gone.load(), 2)
+    expect(namesOf(reader, "closes") == ["other"])
+    assertEqual(asked.load(), 1)
+    other.close()
+    expect(namesOf(reader, "closes").isEmpty)
+    reader.shutdown()
+}

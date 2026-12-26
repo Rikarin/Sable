@@ -55,9 +55,11 @@ final class Instrument {
     // The address of the table's cell, once there is one: 0 until a set of
     // attributes is first recorded.
     let tableCell: AtomicCells
-    let observe: @Sendable (() -> (F64, KeyValue[])[])?
 
-    init(meter: Meter, name: String, unit: String, description: String, kind: InstrumentKind, isInteger: Bool, buckets: HistogramBuckets = HistogramBuckets.standard, observe: @Sendable (() -> (F64, KeyValue[])[])? = none) {
+    // What an observable instrument is asked with, until it is canceled.
+    let observe: Mutex<Observation?>
+
+    init(meter: Meter, name: String, unit: String, description: String, kind: InstrumentKind, isInteger: Bool, buckets: HistogramBuckets = HistogramBuckets.standard, observe: Observation? = none) {
         self.meter = meter.name
         self.meterVersion = meter.version
         self.name = name
@@ -65,7 +67,7 @@ final class Instrument {
         self.description = description
         self.kind = kind
         self.isInteger = isInteger
-        self.observe = observe
+        self.observe = Mutex(observe)
         var boundaries: F64[] = []
         var maxSize = 0
         var maxScale = 0
@@ -114,6 +116,16 @@ final class Instrument {
                 held.deinitialize()
                 held.deallocate()
             }
+        }
+    }
+
+    // Asked no more, what it was asked with let go of.
+    fn cancel() {
+        // Outside the lock, as what the callback held may end with it.
+        _ = observe.withLock { held in
+            let before = held
+            held = none
+            return before
         }
     }
 
@@ -297,8 +309,8 @@ final class Instrument {
 
     fn collect(_ time: Int) -> MetricData {
         var points: MetricPoint[] = []
-        if let observe = observe {
-            for (value, attributes) in observe() {
+        if let observation = observe.withLock({ $0 }) {
+            for (value, attributes) in observation.ask() {
                 points.append(MetricPoint(attributes: attributes, value: kind == .ObservableGauge ? .Gauge(value) : .Sum(value)))
             }
         } else {
@@ -631,5 +643,14 @@ final class SeriesTable {
         }
 
         return all
+    }
+}
+
+// What an observable instrument's values are asked for with.
+struct Observation: Sendable {
+    let ask: @Sendable () -> (F64, KeyValue[])[]
+
+    init(_ ask: @escaping @Sendable () -> (F64, KeyValue[])[]) {
+        self.ask = ask
     }
 }

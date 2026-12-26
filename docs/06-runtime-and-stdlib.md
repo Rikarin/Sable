@@ -2371,7 +2371,7 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     BatchSpanProcessor (a bounded queue that drops and
                     counts), Sampler (AlwaysOn, AlwaysOff, TraceIdRatio,
                     ParentBased), SpanLimits, SpanExporter
-                    InMemorySpanExporter; metrics: Meter,
+                    InMemorySpanExporter; metrics: Meter (until its close),
                     Counter UpDownCounter Histogram (explicit or exponential
                     buckets, by name or prefix by `Metrics.setBuckets`) Gauge and
                     observable ones, MetricReader MetricExporter MetricData,

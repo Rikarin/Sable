@@ -80,7 +80,7 @@ def main():
     answers = ask(build(pathlib.Path(__file__).resolve().parent / "answer.sb"), requests)
     tally = Tally()
     for (kind, _, case), answer in zip(asked, answers):
-        place = str(case.relative_to(data))
+        place = case.relative_to(data).as_posix()
         name = place + " " + (case / "===").read_text().strip()
         if (kind, place) in KNOWN:
             tally.skip(kind, KNOWN[kind, place])

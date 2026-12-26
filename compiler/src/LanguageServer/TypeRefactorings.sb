@@ -62,24 +62,6 @@ extension LanguageServer {
         }
     }
 
-    /// Members as they are written elsewhere: each with its comments, a
-    /// blank line between those that had one.
-    static fn copies(_ plan: EditPlan, _ document: LspDocument, _ members: SyntaxNode[], to indent: Int) -> String {
-        let margin = LanguageServer.spaces(indent)
-        var text = ""
-        for (i, member) in members.enumerated() {
-            let own = LanguageServer.declarationSpan(document, member)
-            if i > 0 {
-                let between = TextSpan(from: LanguageServer.declarationSpan(document, members[i - 1]).end, to: own.start).of(document.text)
-                text += between.trimmed().isEmpty && between.split("\n").count <= 2 ? "\n" : "\n\n"
-            }
-
-            text += margin + plan.copy(document, own, from: LanguageServer.indentAt(document, own.start), to: indent)
-        }
-
-        return text
-    }
-
     // Members taken out
     // -----------------------------------------------------------------------
 
@@ -127,13 +109,19 @@ extension LanguageServer {
             throw place.no("'\(type.name)' is declared in a function")
         }
 
+        let code = try LanguageServer.taken(place, outer, members)
+        for member in LanguageServer.untaken(document, code) {
+            if LanguageServer.isWrittenStored(member) || DeinitDeclarationSyntax.cast(member) != none || UnionCaseDeclarationSyntax.cast(member) != none || EnumCaseDeclarationSyntax.cast(member) != none
+                || (LanguageServer.modifiersOf(member).map({ LanguageServer.hasModifier($0, ["override", "open", "abstract"]) }) ?? false) {
+                throw place.no("'\(LanguageServer.firstLine(member))', which another target has, cannot be in an extension")
+            }
+        }
+
         let plan = EditPlan()
         let margin = LanguageServer.spaces(LanguageServer.indentAt(document, outer.span.start))
         let own = LanguageServer.declarationSpan(document, outer)
-        plan.insert(document, own.end, "\n\n\(margin)extension \(name) {\n\(LanguageServer.copies(plan, document, members, to: margin.count + 4))\n\(margin)}")
-        for member in members {
-            plan.remove(document, LanguageServer.removalSpan(document, member))
-        }
+        plan.insert(document, own.end, "\n\n\(margin)extension \(name) {\n\(LanguageServer.copies(plan, document, code, from: LanguageServer.indentAt(document, members[0].span.start), to: margin.count + 4))\n\(margin)}")
+        LanguageServer.remove(plan, document, code)
 
         return plan
     }
@@ -144,6 +132,7 @@ extension LanguageServer {
             let members = parts.members.map { $0 }.filter { member in
                 let each = place.analysis.compilation.getDeclaredSymbol(member)
                 return (FunctionDeclarationSyntax.cast(member) != none || FieldDeclarationSyntax.cast(member) != none) && each?.declaredAccessibility != .Private
+                    && LanguageServer.conditionAround(place.document, node, member) == none
                     && !((each as? FunctionSymbol)?.isStatic ?? (each as? FieldSymbol)?.isStatic ?? true)
             }
 
@@ -172,6 +161,12 @@ extension LanguageServer {
 
             if symbol.declaredAccessibility == .Private {
                 throw place.no("'\(symbol.name)' is private")
+            }
+
+            // A type may have it from another branch for another target, and
+            // may not.
+            if let condition = LanguageServer.conditionAround(document, node, member) {
+                throw place.no("'\(symbol.name)' is under '#if \(condition)', and the protocol would ask for it everywhere")
             }
 
             isPublic = isPublic && symbol.declaredAccessibility == .Public
@@ -265,6 +260,15 @@ extension LanguageServer {
             }
         }
 
+        let code = try LanguageServer.taken(place, node, members)
+        for member in LanguageServer.untaken(document, code) {
+            let isUnset = LanguageServer.isWrittenStored(member) && FieldDeclarationSyntax.cast(member)?.declarator.initializer == none
+            if isUnset || InitDeclarationSyntax.cast(member) != none || DeinitDeclarationSyntax.cast(member) != none
+                || (LanguageServer.modifiersOf(member).map({ LanguageServer.hasModifier($0, ["private", "override"]) }) ?? false) {
+                throw place.no("'\(LanguageServer.firstLine(member))', which another target has, cannot be known to work in a superclass")
+            }
+        }
+
         let plan = EditPlan()
         let name = try place.name("name", LanguageServer.freshName("\(type.name)Base", place.root))
         plan.names.insert(name)
@@ -279,10 +283,8 @@ extension LanguageServer {
             LanguageServer.conform(plan, document, parts, EditPlan.using("superclass", name), first: true)
         }
 
-        plan.insert(document, own.start, "\(isPublic ? "public open " : LanguageServer.accessOf(type))class \(EditPlan.declaring("superclass", name))\(bases) {\n\(LanguageServer.copies(plan, document, members, to: 4))\n}\n\n")
-        for member in members {
-            plan.remove(document, LanguageServer.removalSpan(document, member))
-        }
+        plan.insert(document, own.start, "\(isPublic ? "public open " : LanguageServer.accessOf(type))class \(EditPlan.declaring("superclass", name))\(bases) {\n\(LanguageServer.copies(plan, document, code, from: LanguageServer.indentAt(document, members[0].span.start), to: 4))\n}\n\n")
+        LanguageServer.remove(plan, document, code)
 
         return plan
     }
@@ -304,6 +306,7 @@ extension LanguageServer {
             throw place.no("'\(type.name)' has an initializer")
         }
 
+        try LanguageServer.refuseConditional(place, node, parts, "an initializer")
         let access = type.declaredAccessibility == .Public ? "public " : ""
         guard let written = LanguageServer.initializer(place.analysis, place.document, node, access: access) else {
             throw place.no("'\(type.name)' has no property an initializer would set, or one whose type cannot be written")
@@ -313,6 +316,16 @@ extension LanguageServer {
         plan.names.insert(type.name)
         plan.change(place.document, written.span, written.text)
         return plan
+    }
+
+    /// Refuses what would name every stored property of a type that has one
+    /// under an '#if', for which there is no such name elsewhere (#3197).
+    static fn refuseConditional(_ place: RefactoringPlace, _ node: SyntaxNode, _ parts: TypeDeclarationParts, _ what: String) throws(LspError) {
+        for member in parts.members where LanguageServer.isStored(place.analysis, member) {
+            if let condition = LanguageServer.conditionAround(place.document, node, member) {
+                throw place.no("'\(LanguageServer.memberName(place.analysis, member))' is under '#if \(condition)', and \(what) would name it everywhere")
+            }
+        }
     }
 
     /// Whether a type conforms to one of the library's protocols already.
@@ -391,6 +404,7 @@ extension LanguageServer {
         }
 
         // A class's are written: '@derive' is for values.
+        try LanguageServer.refuseConditional(place, node, parts, what.split(" ").dropLast(1).joined(separator: " "))
         let stored = try LanguageServer.storedNames(place, parts, of: type)
         let access = type.declaredAccessibility == .Public ? "public " : ""
         let shown = parts.typeParameters.map { "\(type.name)<\($0.parameters.map { $0.identifier.text }.joined(separator: ", "))>" } ?? type.name

@@ -2047,10 +2047,10 @@ class LspSession:
         return subprocess.run([self.sable, *arguments], cwd=directory, env=self.env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
 
-    def checked(self, directory):
+    def checked(self, directory, *options):
         """The errors of the program in a directory, or that it has none."""
-        done = self.command(directory, "check", "-q", "--message-format", "json") if any(os.path.exists(os.path.join(directory, f"{name}.sb")) for name in ("package", "workspace")) else \
-            self.command(directory, "check", "-q", "--message-format", "json", *sorted(n for n in os.listdir(directory) if n.endswith(".sb")))
+        done = self.command(directory, "check", "-q", "--message-format", "json", *options) if any(os.path.exists(os.path.join(directory, f"{name}.sb")) for name in ("package", "workspace")) else \
+            self.command(directory, "check", "-q", "--message-format", "json", *options, *sorted(n for n in os.listdir(directory) if n.endswith(".sb")))
         errors = []
         for line in (done.stdout + done.stderr).decode("utf-8", "replace").splitlines():
             try:
@@ -2211,6 +2211,9 @@ class LspSession:
                         out.append("run: the same output")
                     else:
                         out.append("run: other output: " + self.masks.mask((after.stdout + after.stderr).decode("utf-8", "replace")))
+                elif word == "check":
+                    # The program as it is, for another target.
+                    out.extend(line.replace("after:", f"for {rest}:", 1) for line in self.checked(self.edited, "--target", rest))
                 elif word == "raw":
                     self.write(raw=json.loads(rest).encode("utf-8"))
                 else:

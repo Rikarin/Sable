@@ -4045,7 +4045,9 @@ added to the 31st of January is clamped to the end of February. A local
 time that a zone's clocks skip or show twice is made a moment by an
 explicit `Disambiguation` (compatible, earlier, later; or
 `zonedStrictly`, which throws), and `TimeZone.offsets(for:)` says which
-it is (`AmbiguousOffset`).
+it is (`AmbiguousOffset`). A time is rounded and truncated to a unit as a
+`Duration` is, the unit one that a day is a whole number of, counted from the
+local midnight.
 
 **`DateTime` is renamed `UtcDateTime`.** Beside four other date-and-time
 types, a bare `DateTime` reads as the general one, which in .NET it is

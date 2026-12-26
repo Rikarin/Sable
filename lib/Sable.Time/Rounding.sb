@@ -1,0 +1,157 @@
+module Sable.Time
+
+// Times rounded to a unit, as 'Duration+Arithmetic.sb' has it for a
+// duration: jiff's and Temporal's 'round', java.time's 'truncatedTo'.
+
+/// Nanoseconds since midnight rounded to a multiple of the unit: up to a
+/// whole day's.
+fn roundedOfDay(_ nanoseconds: Int, _ unit: Duration, _ rule: RoundingRule) -> Int {
+    precondition(unit.totalNanoseconds > 0 && nanosecondsPerDay % unit.totalNanoseconds == 0, "a time is rounded to a unit that a day is a whole number of")
+    return Duration.nanoseconds(nanoseconds).rounded(to: unit, rule).totalNanoseconds
+}
+
+extension TimeOfDay {
+    /// Rounded to a multiple of the unit, counted from midnight: to the
+    /// nearest, the later of two as near, unless the rule says otherwise.
+    /// Past the last multiple of the day it is midnight, round the clock.
+    /// Traps for a unit that a day is no whole number of: an hour, a
+    /// quarter of one or a millisecond is a unit, seven minutes are not.
+    ///
+    /// ```sable
+    /// let time = TimeOfDay.of(hour: 9, minute: 50, second: 30)!
+    /// assert(time.rounded(to: .minutes(15)).toString() == "09:45:00")
+    /// assert(time.rounded(to: .minutes(15), .Up).toString() == "10:00:00")
+    /// assert(TimeOfDay.max.rounded(to: .minutes(1)) == .midnight)
+    /// ```
+    public fn rounded(to unit: Duration, _ rule: RoundingRule = .ToNearestOrAwayFromZero) -> TimeOfDay {
+        return .fromNanosecondOfDay(roundedOfDay(nanos, unit, rule))
+    }
+
+    /// The last multiple of the unit, counted from midnight, that is not
+    /// after it. Traps as `rounded(to:)` does.
+    ///
+    /// ```sable
+    /// assert(TimeOfDay.max.truncated(to: .minutes(1)).toString() == "23:59:00")
+    /// ```
+    public fn truncated(to unit: Duration) -> TimeOfDay {
+        return rounded(to: unit, .Down)
+    }
+}
+
+extension LocalDateTime {
+    /// Rounded to a multiple of the unit, counted from the day's midnight,
+    /// as `TimeOfDay.rounded(to:)` rounds; past the last of the day it is
+    /// the next day's midnight. Before 1970 as after it: of two as near, the
+    /// later.
+    ///
+    /// ```sable
+    /// let late = LocalDateTime.of(year: 2026, month: 12, day: 31, hour: 23, minute: 59, second: 30)!
+    /// assert(late.rounded(to: .minutes(1)).toString() == "2027-01-01T00:00:00")
+    /// ```
+    public fn rounded(to unit: Duration, _ rule: RoundingRule = .ToNearestOrAwayFromZero) -> LocalDateTime {
+        let nanoseconds = roundedOfDay(time.nanos, unit, rule)
+        if nanoseconds == nanosecondsPerDay {
+            return LocalDateTime(date: date.adding(days: 1), time: .midnight)
+        }
+
+        return LocalDateTime(date: date, time: TimeOfDay(nanosecondOfDay: nanoseconds))
+    }
+
+    /// The last multiple of the unit, counted from the day's midnight, that
+    /// is not after it.
+    ///
+    /// ```sable
+    /// let late = LocalDateTime.of(year: 2026, month: 12, day: 31, hour: 23, minute: 59, second: 30)!
+    /// assert(late.truncated(to: .hours(1)).toString() == "2026-12-31T23:00:00")
+    /// ```
+    public fn truncated(to unit: Duration) -> LocalDateTime {
+        return rounded(to: unit, .Down)
+    }
+}
+
+extension OffsetDateTime {
+    /// Rounded at its offset, which it keeps, as `LocalDateTime.rounded(to:)`
+    /// rounds: a day is one of the clocks there, not UTC's.
+    ///
+    /// ```sable
+    /// let at = try! OffsetDateTime.parse("2026-11-17T23:50:30+05:30")
+    /// assert(at.rounded(to: .minutes(15)).toString() == "2026-11-17T23:45:00+05:30")
+    /// assert(at.rounded(to: .days(1)).toString() == "2026-11-18T00:00:00+05:30")
+    /// ```
+    public fn rounded(to unit: Duration, _ rule: RoundingRule = .ToNearestOrAwayFromZero) -> OffsetDateTime {
+        return OffsetDateTime(local: local.rounded(to: unit, rule), offset: offset)
+    }
+
+    /// The last multiple of the unit, counted from midnight at its offset,
+    /// that is not after it.
+    ///
+    /// ```sable
+    /// let at = try! OffsetDateTime.parse("2026-11-17T23:50:30+05:30")
+    /// assert(at.truncated(to: .hours(1)).toString() == "2026-11-17T23:00:00+05:30")
+    /// ```
+    public fn truncated(to unit: Duration) -> OffsetDateTime {
+        return rounded(to: unit, .Down)
+    }
+}
+
+extension UtcDateTime {
+    /// Rounded in UTC, as `LocalDateTime.rounded(to:)` rounds.
+    ///
+    /// ```sable
+    /// let moment = try! UtcDateTime.parse("2026-11-17T09:05:03.25Z")
+    /// assert(moment.rounded(to: .seconds(1)).toString() == "2026-11-17T09:05:03Z")
+    /// assert(moment.rounded(to: .minutes(5), .Up).toString() == "2026-11-17T09:10:00Z")
+    /// ```
+    public fn rounded(to unit: Duration, _ rule: RoundingRule = .ToNearestOrAwayFromZero) -> UtcDateTime {
+        let nanoseconds = timeOfDay.nanos
+        return adding(.nanoseconds(roundedOfDay(nanoseconds, unit, rule) - nanoseconds))
+    }
+
+    /// The last multiple of the unit, counted from midnight UTC, that is not
+    /// after it.
+    ///
+    /// ```sable
+    /// let moment = try! UtcDateTime.parse("2026-11-17T09:05:03.25Z")
+    /// assert(moment.truncated(to: .minutes(1)).toString() == "2026-11-17T09:05:00Z")
+    /// ```
+    public fn truncated(to unit: Duration) -> UtcDateTime {
+        return rounded(to: unit, .Down)
+    }
+}
+
+extension ZonedDateTime {
+    /// Rounded by what the zone's clocks show, as `LocalDateTime.rounded(to:)`
+    /// rounds, and found again in the zone: the offset kept where the zone's
+    /// clocks show the time twice, and a time they skip moved on by the
+    /// compatible policy, but never past the moment where it is rounded down.
+    ///
+    /// ```sable skip(if: TimeZone.identifiers().isEmpty, "there is no time zone database")
+    /// // The clocks went from 02:00 to 03:00 that night.
+    /// let at = try! ZonedDateTime.parse("2026-03-29T01:45:00+01:00[Europe/Prague]")
+    /// assert(at.rounded(to: .hours(1)).toString() == "2026-03-29T03:00:00+02:00[Europe/Prague]")
+    /// ```
+    public fn rounded(to unit: Duration, _ rule: RoundingRule = .ToNearestOrAwayFromZero) -> ZonedDateTime {
+        let local = self.local
+        let target = local.rounded(to: unit, rule)
+        let found = relocated(target)
+        if target <= local && found.instant > instant, let change = zone.data.previousChange(at: instant.secondsSinceEpoch) {
+            // A skipped time moved past the moment: the first the clocks
+            // showed after it.
+            return zone.at(.fromUnix(change.at))
+        }
+
+        return found
+    }
+
+    /// The last multiple of the unit, counted from midnight by the zone's
+    /// clocks, that is not after it, found again in the zone as
+    /// `rounded(to:)` finds it. To a day it is the day's first moment.
+    ///
+    /// ```sable skip(if: TimeZone.identifiers().isEmpty, "there is no time zone database")
+    /// let at = try! ZonedDateTime.parse("2026-07-01T10:52:30+02:00[Europe/Prague]")
+    /// assert(at.truncated(to: .days(1)).toString() == "2026-07-01T00:00:00+02:00[Europe/Prague]")
+    /// ```
+    public fn truncated(to unit: Duration) -> ZonedDateTime {
+        return rounded(to: unit, .Down)
+    }
+}

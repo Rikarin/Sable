@@ -1,0 +1,137 @@
+module TimeRoundingTests
+
+// Times rounded and truncated to a unit (#3348). The zones are POSIX rules,
+// which need no database.
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Testing
+import Sable.Time
+
+@test(arguments: [
+    ("09:05:29.999999999", Duration.minutes(1), "09:05:00"),
+    ("09:05:30", Duration.minutes(1), "09:06:00"),
+    ("09:07:30", Duration.minutes(15), "09:15:00"),
+    ("23:59:59.9995", Duration.milliseconds(1), "00:00:00"),
+    ("23:59:30", Duration.minutes(1), "00:00:00"),
+    ("11:59:59", Duration.days(1), "00:00:00"),
+    ("12:00", Duration.days(1), "00:00:00"),
+    ("09:05:03.123456789", Duration.nanoseconds(1), "09:05:03.123456789"),
+])
+fn aTimeOfDayIsRoundedRoundTheClock(_ time: String, _ unit: Duration, _ rounded: String) throws {
+    assertEqual(try TimeOfDay.parse(time).rounded(to: unit).toString(), rounded)
+}
+
+@test(arguments: [
+    (RoundingRule.Up, "09:30:00", "09:20:00"),
+    (.AwayFromZero, "09:30:00", "09:20:00"),
+    (.Down, "09:15:00", "09:10:00"),
+    (.TowardZero, "09:15:00", "09:10:00"),
+    (.ToNearestOrAwayFromZero, "09:30:00", "09:20:00"),
+    (.ToNearestOrEven, "09:30:00", "09:20:00"),
+])
+fn everyRuleRoundsATime(_ rule: RoundingRule, _ quarter: String, _ ten: String) throws {
+    let time = TimeOfDay.of(hour: 9, minute: 22, second: 30)!
+    assertEqual(time.rounded(to: .minutes(15), rule).toString(), quarter)
+    assertEqual(TimeOfDay.of(hour: 9, minute: 15)!.rounded(to: .minutes(10), rule).toString(), ten)
+    // What is a multiple already stays, whatever the rule.
+    assertEqual(TimeOfDay.of(hour: 9, minute: 15)!.rounded(to: .minutes(15), rule).toString(), "09:15:00")
+}
+
+@test(arguments: [
+    ("2026-12-31T23:59:30", "2027-01-01T00:00:00", "2026-12-31T23:59:00"),
+    ("2028-02-28T23:59:59.5", "2028-02-29T00:00:00", "2028-02-28T23:59:00"),
+    // Before 1970 as after it, and before the year 0.
+    ("1969-12-31T23:59:30", "1970-01-01T00:00:00", "1969-12-31T23:59:00"),
+    ("1960-02-29T10:20:30", "1960-02-29T10:21:00", "1960-02-29T10:20:00"),
+    ("1960-02-29T10:20:29", "1960-02-29T10:20:00", "1960-02-29T10:20:00"),
+    ("-0005-12-31T23:59:31", "-0004-01-01T00:00:00", "-0005-12-31T23:59:00"),
+])
+fn aDateIsCarriedInto(_ text: String, _ rounded: String, _ truncated: String) throws {
+    let local = try LocalDateTime.parse(text)
+    assertEqual(local.rounded(to: .minutes(1)).toString(), rounded)
+    assertEqual(local.truncated(to: .minutes(1)).toString(), truncated)
+    let moment = local.assumingUtc()
+    assertEqual(moment.rounded(to: .minutes(1)).toString(), rounded + "Z")
+    assertEqual(moment.truncated(to: .minutes(1)).toString(), truncated + "Z")
+    let there = local.withOffset(.hours(-5))
+    assertEqual(there.rounded(to: .minutes(1)).toString(), rounded + "-05:00")
+    assertEqual(there.truncated(to: .minutes(1)).toString(), truncated + "-05:00")
+}
+
+@test
+fn aDayIsOneOfTheClocksThere() throws {
+    let at = try OffsetDateTime.parse("2026-11-17T23:30:00+05:30")
+    assertEqual(at.truncated(to: .days(1)).toString(), "2026-11-17T00:00:00+05:30")
+    assertEqual(at.instant.truncated(to: .days(1)).toString(), "2026-11-17T00:00:00Z")
+    assertEqual(at.rounded(to: .days(1)).toString(), "2026-11-18T00:00:00+05:30")
+}
+
+@test
+fn theFirstAndTheLastMomentAreTruncated() {
+    let last = UtcDateTime { secondsSinceEpoch: .max, nanosecond: 999999999 }
+    assertEqual(last.truncated(to: .seconds(1)), .fromUnix(.max))
+    assertEqual(UtcDateTime.fromUnix(.min).rounded(to: .seconds(1)), .fromUnix(.min))
+}
+
+@test
+fn aRoundedMomentIsTheNearestMultiple() {
+    let units = [Duration.nanoseconds(1000), .milliseconds(1), .seconds(1), .seconds(15), .minutes(15), .hours(1), .hours(6), .days(1)]
+    forAll(Gen.number(in: -80_000_000_000...80_000_000_000), Gen.number(in: 0...999_999_999), Gen.number(in: 0...(units.count - 1)), cases: 300) { second, nanosecond, index in
+        var moment = UtcDateTime.fromUnix(second)
+        moment.nanosecond = nanosecond
+        let unit = units[index]
+        let down = moment.truncated(to: unit)
+        let up = moment.rounded(to: unit, .Up)
+        let near = moment.rounded(to: unit)
+        expect(down <= moment && moment <= up)
+        expect(up.durationSince(down) == (down == moment ? .zero : unit))
+        expect(near == (moment.durationSince(down) < up.durationSince(moment) ? down : up))
+        expect(down.timeOfDay.nanosecondOfDay % unit.totalNanoseconds == 0)
+    }
+}
+
+let prague: TimeZone = try! .posix("CET-1CEST,M3.5.0,M10.5.0/3")
+
+fn there(_ text: String) -> ZonedDateTime {
+    return try! ZonedDateTime.parse(text + "[" + prague.id + "]")
+}
+
+fn text(_ at: ZonedDateTime) -> String {
+    return at.offsetDateTime.toString()
+}
+
+@test(arguments: [
+    // The clocks go from 02:00 to 03:00.
+    ("2026-03-29T01:45:00+01:00", Duration.hours(1), "2026-03-29T03:00:00+02:00", "2026-03-29T01:00:00+01:00"),
+    ("2026-03-29T03:10:00+02:00", Duration.hours(1), "2026-03-29T03:00:00+02:00", "2026-03-29T03:00:00+02:00"),
+    // 02:00 is skipped, and so is 02:40, which moved on is past 03:10.
+    ("2026-03-29T03:10:00+02:00", Duration.hours(2), "2026-03-29T04:00:00+02:00", "2026-03-29T03:00:00+02:00"),
+    ("2026-03-29T03:10:00+02:00", Duration.minutes(40), "2026-03-29T03:20:00+02:00", "2026-03-29T03:00:00+02:00"),
+    ("2026-03-29T10:00:00+02:00", Duration.days(1), "2026-03-29T00:00:00+01:00", "2026-03-29T00:00:00+01:00"),
+    ("2026-03-29T13:00:00+02:00", Duration.days(1), "2026-03-30T00:00:00+02:00", "2026-03-29T00:00:00+01:00"),
+    // They go from 03:00 back to 02:00: either 02:20 stays itself.
+    ("2026-10-25T02:20:00+02:00", Duration.minutes(15), "2026-10-25T02:15:00+02:00", "2026-10-25T02:15:00+02:00"),
+    ("2026-10-25T02:20:00+01:00", Duration.minutes(15), "2026-10-25T02:15:00+01:00", "2026-10-25T02:15:00+01:00"),
+    ("2026-10-25T02:50:00+01:00", Duration.hours(1), "2026-10-25T03:00:00+01:00", "2026-10-25T02:00:00+01:00"),
+    ("2026-10-25T23:59:59+01:00", Duration.minutes(1), "2026-10-26T00:00:00+01:00", "2026-10-25T23:59:00+01:00"),
+])
+fn aZonesClocksAreFollowedOnADayTheyChange(_ at: String, _ unit: Duration, _ rounded: String, _ truncated: String) {
+    assertEqual(text(there(at).rounded(to: unit)), rounded)
+    assertEqual(text(there(at).truncated(to: unit)), truncated)
+}
+
+@test
+fn aDayWhoseMidnightIsSkippedIsTruncatedToItsFirstMoment() throws {
+    // From 00:00 to 01:00 on the last Sunday of March.
+    let zone = try TimeZone.posix("AAA3BBB,M3.5.0/0,M10.5.0/0")
+    let noon = ZonedDateTime.of(year: 2026, month: 3, day: 29, hour: 12, zone: zone)!
+    assertEqual(noon.truncated(to: .days(1)), noon.startOfDay())
+    assertEqual(noon.truncated(to: .days(1)).hour, 1)
+}
+
+@test(arguments: [Duration.zero, .minutes(-1), .minutes(7), .hours(25), .days(2), .max])
+fn aUnitADayIsNoWholeNumberOfTraps(_ unit: Duration) {
+    expect((try? Task.catchingPanic { TimeOfDay.noon.rounded(to: unit) }) == none)
+    expect((try? Task.catchingPanic { there("2026-03-29T01:45:00+01:00").truncated(to: unit) }) == none)
+}

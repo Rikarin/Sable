@@ -613,3 +613,75 @@ async fn whatLeavesWhileOthersReadIsLetGoOfOnce(eviction: CacheEviction) {
     cache.clear()
     assertEqual(gone.load(), made.load())
 }
+
+// ---- What has expired goes first ----------------------------------------
+
+// A full cache of entries that have all expired takes every new key
+// (#3847), though none of them was asked for before.
+@test(arguments: [CacheEviction.Lru, CacheEviction.WTinyLfu], [true, false])
+async fn aCacheFullOfTheExpiredTakesNewKeys(eviction: CacheEviction, wereRead: Bool) {
+    let clock = TestClock()
+    let departures = Departures()
+    let cache = watched(departures, capacity: 100, eviction: eviction, clock: clock)
+    for i in 0..<100 {
+        cache.set("old\(i)", i, options: CacheEntryOptions(expiresAfter: .minutes(1)))
+        for _ in 0..<(wereRead ? 40 : 0) {
+            _ = cache.get("old\(i)")
+        }
+    }
+
+    await clock.advance(by: .hours(1))
+    for i in 0..<100 {
+        cache.set("new\(i)", i)
+        expect(cache.contains("new\(i)"), "\(i)")
+    }
+
+    assertEqual(cache.count, 100)
+    expect(!departures.all.contains("Capacity"))
+    for i in 0..<100 {
+        expect(cache.contains("new\(i)"), "\(i)")
+    }
+}
+
+// Its mark spares an expired entry no more than any other.
+@test
+async fn anExpiredEntryThatWasReadGoesBeforeALiveOne() {
+    let clock = TestClock()
+    let departures = Departures()
+    let cache = watched(departures, capacity: 2, clock: clock)
+    cache.set("old", 1, options: CacheEntryOptions(expiresAfter: .seconds(1)))
+    cache.set("live", 2)
+    _ = cache.get("old")
+    await clock.advance(by: .seconds(5))
+    cache.set("new", 3)
+    expect(cache.contains("live") && cache.contains("new"))
+    assertEqual(departures.all, "old=1 Expired")
+}
+
+// Nor need the hand have come to it: a write to a full cache looks further.
+@test(arguments: [CacheEviction.Lru, CacheEviction.WTinyLfu])
+async fn theExpiredBehindALiveEntryGoAsTheCacheIsWritten(eviction: CacheEviction) {
+    let clock = TestClock()
+    let cache = watched(Departures(), capacity: 100, eviction: eviction, clock: clock)
+    for i in 0..<100 {
+        cache.set("k\(i)", i, options: i < 20 ? CacheEntryOptions() : CacheEntryOptions(expiresAfter: .seconds(1)))
+    }
+
+    await clock.advance(by: .seconds(5))
+    for i in 0..<60 {
+        cache.set("new\(i)", i)
+    }
+
+    var live = 0
+    for i in 0..<20 {
+        live += cache.contains("k\(i)") ? 1 : 0
+    }
+
+    var new = 0
+    for i in 0..<60 {
+        new += cache.contains("new\(i)") ? 1 : 0
+    }
+
+    // The first few go or are kept out before one that has expired is found.
+    expect(live >= 14 && new >= 50, "\(live) of 20 live, \(new) of 60 new")
+}

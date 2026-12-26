@@ -547,6 +547,12 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             }
         }
 
+        if let capacity = capacity {
+            if now != .zero && used(0) + used(1) + size > capacity {
+                sweep(now)
+            }
+        }
+
         // A key new to a full W-TinyLFU cache comes in only past the door:
         // otherwise it goes at once, and costs no node.
         if let sketch = sketch {
@@ -555,7 +561,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
                 sketch.increment(hash)
             }
 
-            if refused(hash, size, sketch) && probe(key, hash).1 == 0 {
+            if refused(hash, size, sketch, now) && probe(key, hash).1 == 0 {
                 if records {
                     note(key, value, .Capacity)
                 }
@@ -590,13 +596,13 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             var chances = at(wordCount)
             let list = sketch == none ? 1 : 0
             if eviction == .Lru {
-                makeRoom(size, &chances)
+                makeRoom(size, &chances, now)
             } else {
                 while used(0) > 0 && used(0) + size > windowCapacity {
                     let candidate = atHand(0)
                     passed(0)
                     unplace(candidate)
-                    admit(candidate, size, &chances)
+                    admit(candidate, size, &chances, now)
                 }
             }
 
@@ -613,20 +619,48 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             add(wordCount, 1)
         }
 
-        enforce()
+        enforce(now)
+    }
+
+    // Some places of the main list's ring looked at, further on each time,
+    // and what has expired there let go of: what a full cache does as it is
+    // written, so that those it need not keep go before one it is asked for,
+    // though the hand comes to them later.
+    mutating fn sweep(_ now: Duration) {
+        for _ in 0..<sweptAtOnce {
+            var i = at(wordSwept)
+            if i >= ring(1, ringLength) {
+                i = 0
+            }
+
+            put(wordSwept, i + 1)
+            let node = i < ring(1, ringLength) ? self.node(1, i) : 0
+            if node != 0 && CacheStore.isExpired(node, now) {
+                drop(node, .Expired)
+            }
+        }
     }
 
     // Whether a new entry is kept out (Ristretto's door): the cache is
     // full, and what the main list's hand would let go of for it, passing
-    // what was read since, is asked for as often as it is, or more.
-    fn refused(_ hash: Int, _ size: Int, _ sketch: FrequencySketch) -> Bool {
+    // what was read since, is asked for as often as it is, or more. What
+    // has expired goes instead.
+    mutating fn refused(_ hash: Int, _ size: Int, _ sketch: FrequencySketch, _ now: Duration) -> Bool {
         if used(0) + used(1) + size <= capacity! {
             return false
         }
 
         var chances = at(wordCount)
         var victim = atHand(1)
-        while victim != 0 && spared(victim, &chances) {
+        while victim != 0 {
+            if expired(victim, now) {
+                if used(0) + used(1) + size <= capacity! {
+                    return false
+                }
+            } else if !spared(victim, &chances) {
+                break
+            }
+
             victim = atHand(1)
         }
 
@@ -641,15 +675,27 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         return wanted > held || (wanted > 5 && (at(wordWrites) & 127) == 0)
     }
 
+    // Whether the entry at the hand has expired: if so, it goes, whatever
+    // its mark.
+    mutating fn expired(_ node: Int, _ now: Duration) -> Bool {
+        if !CacheStore.isExpired(node, now) {
+            return false
+        }
+
+        passed(CacheStore.word(node, nodeList))
+        drop(node, .Expired)
+        return true
+    }
+
     // Under an LRU cache's capacity, with room for so much more.
-    mutating fn makeRoom(_ room: Int, _ chances: inout Int) {
+    mutating fn makeRoom(_ room: Int, _ chances: inout Int, _ now: Duration) {
         guard let capacity = capacity else {
             return
         }
 
         while used(1) > 0 && used(1) + room > capacity {
             let victim = atHand(1)
-            if !spared(victim, &chances) {
+            if !expired(victim, now) && !spared(victim, &chances) {
                 passed(1)
                 drop(victim, .Capacity)
             }
@@ -867,14 +913,14 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     // Lets go of what does not fit; of what was read, at most as many as
     // it holds are given a second chance, however often readers mark them
     // meanwhile.
-    mutating fn enforce() {
+    mutating fn enforce(_ now: Duration) {
         if capacity == none {
             return
         }
 
         var chances = at(wordCount)
         if eviction == .Lru {
-            makeRoom(0, &chances)
+            makeRoom(0, &chances, now)
             return
         }
 
@@ -882,13 +928,13 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             let candidate = atHand(0)
             passed(0)
             unplace(candidate)
-            admit(candidate, 0, &chances)
+            admit(candidate, 0, &chances, now)
         }
 
         // An entry of the main list set again larger makes room in it.
         while used(1) > 0 && used(0) + used(1) > capacity! {
             let victim = atHand(1)
-            if !spared(victim, &chances) {
+            if !expired(victim, now) && !spared(victim, &chances) {
                 passed(1)
                 drop(victim, .Capacity)
             }
@@ -898,8 +944,13 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     // A window's entry into the main list, which has what room the window
     // and what is coming into it do not use, as in Caffeine: if it is
     // full, only if the entry is asked for more often than each it would
-    // crowd out.
-    mutating fn admit(_ candidate: Int, _ coming: Int, _ chances: inout Int) {
+    // crowd out. It is out of its list already.
+    mutating fn admit(_ candidate: Int, _ coming: Int, _ chances: inout Int, _ now: Duration) {
+        if CacheStore.isExpired(candidate, now) {
+            forget(candidate, .Expired)
+            return
+        }
+
         let room = capacity! - used(0) - coming
         let size = CacheStore.word(candidate, nodeSize)
         if size > room {
@@ -910,7 +961,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         let wanted = sketch!.frequency(CacheStore.word(candidate, nodeHash))
         while used(1) > 0 && used(1) + size > room {
             let victim = atHand(1)
-            if spared(victim, &chances) {
+            if expired(victim, now) || spared(victim, &chances) {
                 continue
             }
 
@@ -1057,7 +1108,8 @@ const stripes = 16
 // the chain of nodes taken out and not let go of, and how many; the chain
 // of nodes kept for entries to come, and how many; the main list's ring. On
 // the second, the chains of nodes given back, emptied and not, which are
-// written without the lock, and the window's ring.
+// written without the lock, where the main list was last looked over for
+// what has expired, and the window's ring.
 const wordTable = 0
 const wordTombstones = 1
 const wordCount = 2
@@ -1070,6 +1122,7 @@ const wordSpares = 8
 const wordMainRing = 9
 const wordEmptied = 16
 const wordReturned = 17
+const wordSwept = 18
 const wordWindowRing = 24
 const wordWrites = 31
 
@@ -1086,6 +1139,9 @@ const ringHand = 3
 const ringUsed = 4
 const ringFreed = 5
 const ringHoles = 6
+
+// How many places a write to a full cache looks at for what has expired.
+const sweptAtOnce = 4
 
 // How many nodes are kept beyond what the entries use, and how many taken
 // out wait where letting go of them does nothing.

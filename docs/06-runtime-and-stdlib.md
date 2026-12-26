@@ -5311,7 +5311,9 @@ known only as `any Request`.
   (Ristretto's door; .NET's keeps out whatever does not fit), and then past
   a small window by the same test, so that a scan does not empty it; the
   sketch counts one read or write in sixteen. By `.Lru`, it lets go of the
-  entry used least lately.
+  entry used least lately. What has expired goes before either asks which:
+  at the hand, whatever its mark, and in the few places of the ring a write
+  to a full cache looks at besides.
   `onEvicted` is told of each entry that leaves and why (`EvictionReason`),
   outside the lock. `getOrCreate(key) { … }` makes what is missing once,
   however many tasks ask at a time: they wait for one `Promise`, and what it

@@ -643,3 +643,89 @@ fn aPropagatorAndAGeneratorThatGoMaySetAnother() {
 
     expect(gone.load() == 2)
 }
+
+// A span started by hand, made current for a part of the work and again for
+// another (#3393).
+@test
+fn aStartedSpanMayBeMadeCurrent() async throws {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    defer {
+        listening.cancel()
+    }
+
+    let tracer = Tracer("made current")
+    let span = tracer.startSpan("whole", parent: .Root)
+    let outer = Tracing.currentContext
+    let given = span.withCurrent {
+        tracer.startSpan("in a callback").end()
+        return 7
+    }
+
+    assertEqual(given, 7)
+    expect(Tracing.currentContext == outer && exporter.spans.count == 1)
+    let error = expectThrows(TestFault.self) { try span.withCurrent { () throws(TestFault) in
+        throw TestFault()
+    } }
+
+    expect(error != none && Tracing.currentContext == outer)
+    await span.withCurrent {
+        await Task.yield()
+        tracer.startSpan("in a task").end()
+        await Task.spawn { tracer.startSpan("in one it spawned").end() }.value
+    }
+
+    let late = await expectThrows(TestFault.self) {
+        try await span.withCurrent { () throws(TestFault) in
+            await Task.yield()
+            throw TestFault()
+        }
+    }
+
+    expect(late != none && Tracing.currentContext == outer)
+    span.end()
+    expect(exporter.spans.map { $0.name } == ["in a callback", "in a task", "in one it spawned", "whole"])
+    for part in exporter.spans.prefix(3) {
+        expect(part.parentSpanId == span.context.spanId, part.name)
+    }
+}
+
+struct TestFault: Error {
+    fn description() -> String => "a fault"
+}
+
+// One that is none hides nothing.
+@test
+fn aSpanThatIsNoneLeavesTheCurrentOneBe() async {
+    let context = SpanContext(traceId: .random(), spanId: .random())
+    Tracing.withContext(context) {
+        Span.invalid.withCurrent { expect(Tracing.currentContext == context) }
+    }
+    await Tracing.withContext(context) {
+        await Span.invalid.withCurrent {
+            await Task.yield()
+            expect(Tracing.currentContext == context)
+        }
+    }
+}
+
+@test
+fn aSpanOfAClosureMayBeGivenItsParent() async {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let tracer = Tracer("given a parent")
+    let remote = SpanContext(traceId: .random(), spanId: .random(), isRemote: true)
+    await tracer.withSpan("outer") { outer in
+        tracer.withSpan("root", parent: .Root) { expect($0.context.traceId != outer.context.traceId) }
+        await tracer.withSpan("reply", parent: .Of(remote)) { span in
+            await Task.yield()
+            expect(span.context.traceId == remote.traceId && Tracing.currentContext == span.context)
+        }
+
+        tracer.withSpan("child") { _ in }
+    }
+
+    listening.cancel()
+    let parents = exporter.spans.map { $0.parentSpanId }
+    expect(parents[0] == none && parents[1] == remote.spanId && parents[2] == exporter.spans[3].context.spanId)
+}

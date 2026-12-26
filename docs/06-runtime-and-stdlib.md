@@ -2362,7 +2362,8 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     placeholders are their parameters, `@sensitive` ones
                     redacted),
                     Backtrace, Panic, Task.catchingPanic, Debugger; tracing: Tracer (withSpan,
-                    startSpan, its parent a SpanParent), Span,
+                    startSpan, a parent a SpanParent), Span (made current
+                    by withCurrent),
                     SpanContext (W3C traceparent),
                     TextMapPropagator (TraceContextPropagator, B3Propagator,
                     JaegerPropagator, CompositePropagator), Baggage (W3C,

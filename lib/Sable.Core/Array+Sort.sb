@@ -36,7 +36,7 @@ module Sable.Core
 // retained, and none is held outside the array: a panic leaks no element,
 // only the scratch memory.
 //
-// The sort of Comparable elements is the sort by '{ $0 < $1 }': the
+// The sort of Comparable elements is the sort by '{ $0.sortsBefore($1) }': the
 // optimizer copies the sort and its helpers for a closure that captures
 // nothing (SpecializeClosures), so the comparison is the element's own,
 // inlined, as if written with '<'.
@@ -155,7 +155,7 @@ extension<Element> Element[:] {
             i = i + 1
         }
 
-        keyed.sort(by: (a, b) => a.key < b.key)
+        keyed.sort(by: (a, b) => a.key.sortsBefore(b.key))
         self.place(by: &keyed)
     }
 
@@ -232,7 +232,7 @@ extension<Element> Element[:] {
             i = i + 1
         }
 
-        keyed.sortUnstable(by: (a, b) => a.key < b.key)
+        keyed.sortUnstable(by: (a, b) => a.key.sortsBefore(b.key))
         self.place(by: &keyed)
     }
 
@@ -1161,20 +1161,69 @@ extension<Element> Element[:] {
 
 extension<Element: Comparable> Element[:] {
     /// Sorts the elements in place, ascending: stable and adaptive, as
-    /// 'sort(by:)' is.
+    /// 'sort(by:)' is. The order is 'sortsBefore', which is '<' but for a
+    /// NaN: those go after every number, and zeros of both signs are equal.
+    /// ('totalCompare' tells zeros and signs of NaN apart.)
     ///
     /// ```sable
     /// var xs: Int[] = [5, 3, 9, 1]
     /// xs.sort()
     /// assert(xs == [1, 3, 5, 9])
+    /// var ys: F64[] = [3, .nan, 1]
+    /// ys.sort()
+    /// assert(ys[0] == 1 && ys[1] == 3 && ys[2].isNaN)
     /// ```
     public mutating fn sort() {
-        self.sort(by: { $0 < $1 })
+        // A merge of floats goes by one comparison, with no branch, where
+        // 'sortsBefore' takes two: so the NaNs are put
+        // last first, and the numbers sorted by '<'.
+        let type: Type = Element.self
+        if type == F64.self || type == F32.self || type == F16.self || type == BF16.self {
+            let numbers = self.numbersFirst()
+            var scratch = SortScratch()
+            defer {
+                scratch.free()
+            }
+
+            self.driftsort(0, numbers, &scratch, by: { $0 < $1 })
+        } else {
+            self.sort(by: { $0.sortsBefore($1) })
+        }
+    }
+
+    // The elements that do not equal themselves, NaNs, moved behind the
+    // others, both keeping their order; how many the others are.
+    mutating fn numbersFirst() -> Int {
+        var numbers = 0
+        while numbers < self.count && self[numbers] == self[numbers] {
+            numbers += 1
+        }
+
+        if numbers == self.count {
+            return numbers
+        }
+
+        var others: Element[] = []
+        for i in numbers..<self.count {
+            let element = self[i]
+            if element == element {
+                self[numbers] = element
+                numbers += 1
+            } else {
+                others.append(element)
+            }
+        }
+
+        for i in 0..<others.count {
+            self[numbers + i] = others[i]
+        }
+
+        return numbers
     }
 
     /// Sorts the elements in place, ascending, not keeping equal ones in
     /// their order: a pattern-defeating quicksort with no allocation, as
-    /// 'sortUnstable(by:)' is.
+    /// 'sortUnstable(by:)' is, in the order of 'sort()'.
     ///
     /// ```sable
     /// var xs: Int[] = [3, 1, 2, 1]
@@ -1182,11 +1231,12 @@ extension<Element: Comparable> Element[:] {
     /// assert(xs == [1, 1, 2, 3])
     /// ```
     public mutating fn sortUnstable() {
-        self.sortUnstable(by: { $0 < $1 })
+        self.sortUnstable(by: { $0.sortsBefore($1) })
     }
 
     /// Reorders the elements so that the one at 'index' is the one sorting
-    /// would put there, none ahead of it greater and none behind it less.
+    /// would put there, none ahead of it greater and none behind it less, in
+    /// the order of 'sort()'.
     ///
     /// ```sable
     /// var xs: Int[] = [9, 1, 8, 2, 7]
@@ -1194,11 +1244,11 @@ extension<Element: Comparable> Element[:] {
     /// assert(xs[2] == 7)
     /// ```
     public mutating fn selectNth(_ index: Int) {
-        self.selectNth(index, by: { $0 < $1 })
+        self.selectNth(index, by: { $0.sortsBefore($1) })
     }
 
     /// Puts the 'count' least elements at the front, ascending, and the
-    /// rest after them in no particular order.
+    /// rest after them in no particular order, in the order of 'sort()'.
     ///
     /// ```sable
     /// var xs: Int[] = [5, 9, 1, 7, 3]
@@ -1206,7 +1256,7 @@ extension<Element: Comparable> Element[:] {
     /// assert(xs[0..<3] == [1, 3, 5])
     /// ```
     public mutating fn partialSort(_ count: Int) {
-        self.partialSort(count, by: { $0 < $1 })
+        self.partialSort(count, by: { $0.sortsBefore($1) })
     }
 }
 

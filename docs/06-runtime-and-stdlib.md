@@ -2837,6 +2837,40 @@ What was here and went, each for what gives its capability:
 - `LinkedList`: its one capability of its own was inserting in constant
   time at a node held, and nothing used it.
 
+#### Where a NaN goes
+
+A NaN is neither less than, equal to nor greater than any float, itself
+included, so `<` is no order of the floats once there is one: a sort by it
+leaves the numbers unsorted too, and a tree takes the NaN for whichever key
+its search ends at. The library therefore has one order that values are
+*put* in, `Comparable`'s `sortsBefore(_:)`. It is `<`, except for a float,
+where
+
+- a NaN goes after every number, +infinity too, whatever its sign bit (an
+  x86 processor's own NaN, of `0.0 / 0.0`, has it set);
+- every NaN is level with every other, so a set holds one;
+- `-0.0` and `0.0` stay level, as they are equal.
+
+An optional, an `Outcome`, an array, a `Reverse` (which puts NaNs first)
+and a `Prioritized` go by the `sortsBefore` of what they hold; a type of the
+program's own, a derived `<` included, goes by its `<` unless it declares
+`sortsBefore` itself.
+
+| What | By |
+|---|---|
+| `sort`, `sortUnstable`, `sorted`, `selectNth`, `partialSort`, each `byKey:`, `parallelSort`, `isSorted`, `binarySearch`, `merge(sorted:)`, the heaps, `PriorityQueue`, `SortedSet`, `SortedDictionary`, `compare`, `Comparator.by` and `.natural` | `sortsBefore`: NaNs last, found as any value is |
+| `min` and `max` of a sequence, by a key too | a NaN is passed over while there is a number, as the scalar `min` and `max` and a vector's do |
+| `<`, `==`, `clamped`, a range's `contains`, `lexicographicallyPrecedes` | IEEE 754: a NaN is less than nothing, equal to nothing and in no range. In an array, as in a struct whose `<` is derived, what follows is looked at only where all before it is equal, so of two that first differ in a NaN neither is less |
+| `Dictionary`, `Set`, `FrozenDictionary`, `FrozenSet` | `==`: no NaN is found, and each one added is another |
+| `totalCompare`, `isTotallyOrdered` | IEEE 754's total order, for one who asks for it: signs of zeros and of NaNs told apart |
+
+.NET's `CompareTo` puts a NaN before every number, which its sorts and
+sorted collections share; Rust sorts floats only by an order that is named,
+and its `total_cmp` puts a positive NaN last and a negative one first; Swift
+leaves the result of its `sort()` open. Here they go last, behind the
+least and all that is asked for by rank. The sign is not looked at, as no
+program means anything by it, and which it is depends on the processor.
+
 #### Frozen collections
 
 `FrozenDictionary` and `FrozenSet` are made once, from a sequence,

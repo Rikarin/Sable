@@ -3918,8 +3918,10 @@ unless the version is known where the use is:
 
 - in the body of `if` or `while` whose conditions include
   `#available(...)` for that version or a later one;
+- in a condition after that one in the same `if`, `while` or `guard`, which
+  runs only where it holds;
 - after `guard #available(...) else { ... }` in the same block or one
-  around it;
+  around it, in the same `case`, or in a script's statements after it;
 - in a declaration marked `@available` with that version or a later one,
   or anything inside one, closures and nested types included.
 

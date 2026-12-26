@@ -215,18 +215,7 @@ extension LanguageServer {
         }
 
         // 'T(…)', '.init(…)', 'self.init(…)' and 'super.init(…)'.
-        var owner = function.containingSymbol
-        if let ext = owner as? ExtensionSymbol {
-            owner = ext.extendedType
-        }
-
-        var known = [(analysis: analysis, symbol: function as Symbol)]
-        for (other, type) in owner == none ? [] : try counterparts(snapshot, analysis, owner!) where other !== analysis {
-            if let same = (type as? NamedTypeSymbol)?.members(named: "init").first(where: { SemanticModel.sameSymbol($0, function) }) {
-                known.append((analysis: other, symbol: same))
-            }
-        }
-
+        let known = try unnamedCounterparts(snapshot, analysis, function)
         for source in LanguageServer.sources(known.map { $0.analysis }, mentioning: "(") {
             let symbol = known.first(where: { $0.analysis === source.analysis })!.symbol
             for node in source.tree.root.descendantNodes() {
@@ -239,5 +228,46 @@ extension LanguageServer {
         }
 
         return (calls: calls, others: others)
+    }
+
+    /// Every element access a subscript is chosen for, 'x[…]', 'x?[…]' and
+    /// 'self[…]', read or written: where its '[' is, as no use of a
+    /// subscript names it (#2874).
+    fn elementAccesses(_ snapshot: LspSnapshot, _ analysis: Analysis, _ function: FunctionSymbol) throws(LspError) -> CodeUse[] {
+        var found: CodeUse[] = []
+        let known = try unnamedCounterparts(snapshot, analysis, function)
+        for source in LanguageServer.sources(known.map { $0.analysis }, mentioning: "[") {
+            let symbol = known.first(where: { $0.analysis === source.analysis })!.symbol
+            for node in source.tree.root.descendantNodes() {
+                guard let access = ElementAccessExpressionSyntax.cast(node), let bound = source.modelOf(node).getBoundNode(node),
+                    let chosen = (SemanticModel.unconverted(bound) as? BoundIndexAccess)?.subscriptFunction, SemanticModel.sameSymbol(chosen, symbol) else {
+                    continue
+                }
+
+                found.append(CodeUse(source: source, token: access.argumentList.openToken))
+            }
+
+            analyses.bound(source.analysis)
+        }
+
+        return found
+    }
+
+    /// An initializer or a subscript, which no use names, as each analysis
+    /// that compiles its type has it.
+    fn unnamedCounterparts(_ snapshot: LspSnapshot, _ analysis: Analysis, _ function: FunctionSymbol) throws(LspError) -> (analysis: Analysis, symbol: Symbol)[] {
+        var owner = function.containingSymbol
+        if let ext = owner as? ExtensionSymbol {
+            owner = ext.extendedType
+        }
+
+        var known = [(analysis: analysis, symbol: function as Symbol)]
+        for (other, type) in owner == none ? [] : try counterparts(snapshot, analysis, owner!) where other !== analysis {
+            if let same = (type as? NamedTypeSymbol)?.members(named: function.name).first(where: { SemanticModel.sameSymbol($0, function) }) {
+                known.append((analysis: other, symbol: same))
+            }
+        }
+
+        return known
     }
 }

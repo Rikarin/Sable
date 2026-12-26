@@ -1190,6 +1190,102 @@ extension Binder {
         return bindChosenCall(syntax, group, resolved, given, labels, syntaxes, expectedType, outer)
     }
 
+    /// Binds the closures a call, or an index, is given, now that a
+    /// signature is chosen and they have parameter types, and settles what
+    /// they say of its type parameters in 'substitution'.
+    /// One whose parameters' types are still open waits for the closures
+    /// that settle them, in any order: '{ $0 == $1 }' for an '(R, R) ->
+    /// Bool' is bound after '{ $0.abs() }' for a '(T) -> R' says what R
+    /// is. And what a closure gives says what a parameter is before a
+    /// literal does, where the literal converts to it: of 'check(x, 1.0,
+    /// { $0.abs() })', x of F32s, R is F32, as in Swift (#911).
+    ///
+    /// Gives the literals bound here with nothing to say what they are of.
+    fn bindClosureArguments(_ resolved: FunctionSymbol, _ slots: Int[], _ arguments: inout BoundExpression[], _ labels: String?[], _ syntaxes: ExpressionSyntax[], _ expectedType: TypeSymbol?, _ outer: TypeSubstitution, _ substitution: inout TypeSubstitution) -> BoundExpression[] {
+        var untold: BoundExpression[] = []
+        var inferrable = resolved.typeParameters
+        inferrable.append(contentsOf: ownerTypeParameters)
+        let saved = openTypeParameters
+        var strong = Binder.combine(outer, infer(resolved, arguments, labels, outer, expectedType: expectedType, literals: false))
+        var pending: Int[] = []
+        for i in 0..<arguments.count {
+            if arguments[i] is BoundUnboundClosure {
+                pending.append(i)
+            }
+        }
+
+        while !pending.isEmpty {
+            let strongOpen = inferrable.filter { strong.lookup($0) == none }
+            let fullOpen = inferrable.filter { substitution.lookup($0) == none }
+            var next = 0
+            var ready = false
+            if let k = pending.firstIndex(where: { !Binder.closureWaits(syntaxes[$0], Binder.closureExpected(resolved, slots, $0, strong), strongOpen) }) {
+                next = k
+                ready = true
+            } else if let k = pending.firstIndex(where: { !Binder.closureWaits(syntaxes[$0], Binder.closureExpected(resolved, slots, $0, substitution), fullOpen) }) {
+                next = k
+            }
+
+            let i = pending.remove(at: next)
+            var expected = Binder.closureExpected(resolved, slots, i, substitution)
+            openTypeParameters = fullOpen
+
+            // A closure whose result would settle what only a literal
+            // has: bound as a question with the literal left out, its
+            // result decides if the literals convert to what it says,
+            // as '1.0' does to an F32 and '2.5' does not to the Int of
+            // '{ 1 }'.
+            let taking = Binder.parameterFor(resolved, slots, i)
+            let isSendable = taking?.isSendable ?? false
+            let deferred = slots[i] < resolved.parameters.count && resolved.parameters[slots[i]].isAutoclosure
+            if ready && !deferred && Binder.isFunctionSyntax(syntaxes[i]), let known = expected, let early = Binder.closureExpected(resolved, slots, i, strong), !early.equals(known) {
+                openTypeParameters = strongOpen
+                let before = diagnosticBag.suppressedErrors
+                let trial = asTaskBody(syntaxes[i].node, isSendable, { self.speculate(syntaxes[i], early) })
+                var tried = arguments
+                tried[i] = trial
+                if diagnosticBag.suppressedErrors == before && !TypeSubstitution.containsError(trial.type)
+                    && literalsFit(resolved, tried, labels, Binder.combine(outer, infer(resolved, tried, labels, outer, expectedType: expectedType)), inferrable) {
+                    expected = early
+                } else {
+                    openTypeParameters = fullOpen
+                }
+            }
+
+            // A literal is bound to what is known of its type.
+            let isLiteral = !Binder.isFunctionSyntax(syntaxes[i])
+            if isLiteral, let known = expected, !(known is FunctionTypeSymbol) {
+                expected = said(known, inferrable)
+            }
+
+            let reported = diagnosticBag.items.count + diagnosticBag.suppressedErrors
+            if slots[i] < resolved.parameters.count && resolved.parameters[slots[i]].isAutoclosure, let lazyType = expected as? FunctionTypeSymbol, lazyType.parameterTypes.isEmpty {
+                arguments[i] = asTaskBody(syntaxes[i].node, isSendable, { self.bindAutoclosure(syntaxes[i], lazyType) })
+            } else {
+                arguments[i] = bindGiven(syntaxes[i], expected, isSendable: isSendable)
+            }
+
+            if diagnosticBag.items.count + diagnosticBag.suppressedErrors == reported && (isLiteral || Binder.givesNone(arguments[i])) {
+                untold.append(arguments[i])
+            }
+
+            // What a closure gives, for a parameter of type 'F' or a
+            // '(T) -> R', says what F or R is for the closures after it.
+            if !pending.isEmpty && inferrable.contains(where: { strong.lookup($0) == none }) {
+                substitution = Binder.combine(outer, infer(resolved, arguments, labels, outer, expectedType: expectedType, voids: false))
+                strong = Binder.combine(outer, infer(resolved, arguments, labels, outer, expectedType: expectedType, literals: false))
+            }
+        }
+
+        openTypeParameters = saved
+
+        // A closure's return type can settle a type parameter nothing
+        // else mentions, so inference runs again with them bound.
+        substitution = Binder.combine(outer, infer(resolved, arguments, labels, outer, expectedType: expectedType))
+
+        return untold
+    }
+
     /// Binds a call of 'resolved', the overload chosen for it.
     fn bindChosenCall(_ syntax: SyntaxNode, _ group: BoundFunctionGroup, _ resolved: FunctionSymbol, _ given: BoundExpression[], _ labels: String?[], _ syntaxes: ExpressionSyntax[], _ expectedType: TypeSymbol?, _ outer: TypeSubstitution) -> BoundExpression {
         var arguments = given
@@ -1233,91 +1329,8 @@ extension Binder {
         // of, and reported no error of their own.
         var untold: BoundExpression[] = []
 
-        // Now that a signature is chosen, the closures have parameter types.
-        // One whose parameters' types are still open waits for the closures
-        // that settle them, in any order: '{ $0 == $1 }' for an '(R, R) ->
-        // Bool' is bound after '{ $0.abs() }' for a '(T) -> R' says what R
-        // is. And what a closure gives says what a parameter is before a
-        // literal does, where the literal converts to it: of 'check(x, 1.0,
-        // { $0.abs() })', x of F32s, R is F32, as in Swift (#911).
         if arguments.contains(where: { $0 is BoundUnboundClosure }) {
-            let saved = openTypeParameters
-            var strong = Binder.combine(outer, infer(resolved, arguments, labels, outer, expectedType: expectedType, literals: false))
-            var pending: Int[] = []
-            for i in 0..<arguments.count {
-                if arguments[i] is BoundUnboundClosure {
-                    pending.append(i)
-                }
-            }
-
-            while !pending.isEmpty {
-                let strongOpen = inferrable.filter { strong.lookup($0) == none }
-                let fullOpen = inferrable.filter { substitution.lookup($0) == none }
-                var next = 0
-                var ready = false
-                if let k = pending.firstIndex(where: { !Binder.closureWaits(syntaxes[$0], Binder.closureExpected(resolved, slots, $0, strong), strongOpen) }) {
-                    next = k
-                    ready = true
-                } else if let k = pending.firstIndex(where: { !Binder.closureWaits(syntaxes[$0], Binder.closureExpected(resolved, slots, $0, substitution), fullOpen) }) {
-                    next = k
-                }
-
-                let i = pending.remove(at: next)
-                var expected = Binder.closureExpected(resolved, slots, i, substitution)
-                openTypeParameters = fullOpen
-
-                // A closure whose result would settle what only a literal
-                // has: bound as a question with the literal left out, its
-                // result decides if the literals convert to what it says,
-                // as '1.0' does to an F32 and '2.5' does not to the Int of
-                // '{ 1 }'.
-                let taking = Binder.parameterFor(resolved, slots, i)
-                let isSendable = taking?.isSendable ?? false
-                let deferred = slots[i] < resolved.parameters.count && resolved.parameters[slots[i]].isAutoclosure
-                if ready && !deferred && Binder.isFunctionSyntax(syntaxes[i]), let known = expected, let early = Binder.closureExpected(resolved, slots, i, strong), !early.equals(known) {
-                    openTypeParameters = strongOpen
-                    let before = diagnosticBag.suppressedErrors
-                    let trial = asTaskBody(syntaxes[i].node, isSendable, { self.speculate(syntaxes[i], early) })
-                    var tried = arguments
-                    tried[i] = trial
-                    if diagnosticBag.suppressedErrors == before && !TypeSubstitution.containsError(trial.type)
-                        && literalsFit(resolved, tried, labels, Binder.combine(outer, infer(resolved, tried, labels, outer, expectedType: expectedType)), inferrable) {
-                        expected = early
-                    } else {
-                        openTypeParameters = fullOpen
-                    }
-                }
-
-                // A literal is bound to what is known of its type.
-                let isLiteral = !Binder.isFunctionSyntax(syntaxes[i])
-                if isLiteral, let known = expected, !(known is FunctionTypeSymbol) {
-                    expected = said(known, inferrable)
-                }
-
-                let reported = diagnosticBag.items.count + diagnosticBag.suppressedErrors
-                if slots[i] < resolved.parameters.count && resolved.parameters[slots[i]].isAutoclosure, let lazyType = expected as? FunctionTypeSymbol, lazyType.parameterTypes.isEmpty {
-                    arguments[i] = asTaskBody(syntaxes[i].node, isSendable, { self.bindAutoclosure(syntaxes[i], lazyType) })
-                } else {
-                    arguments[i] = bindGiven(syntaxes[i], expected, isSendable: isSendable)
-                }
-
-                if diagnosticBag.items.count + diagnosticBag.suppressedErrors == reported && (isLiteral || Binder.givesNone(arguments[i])) {
-                    untold.append(arguments[i])
-                }
-
-                // What a closure gives, for a parameter of type 'F' or a
-                // '(T) -> R', says what F or R is for the closures after it.
-                if !pending.isEmpty && inferrable.contains(where: { strong.lookup($0) == none }) {
-                    substitution = Binder.combine(outer, infer(resolved, arguments, labels, outer, expectedType: expectedType, voids: false))
-                    strong = Binder.combine(outer, infer(resolved, arguments, labels, outer, expectedType: expectedType, literals: false))
-                }
-            }
-
-            openTypeParameters = saved
-
-            // A closure's return type can settle a type parameter nothing
-            // else mentions, so inference runs again with them bound.
-            substitution = Binder.combine(outer, infer(resolved, arguments, labels, outer, expectedType: expectedType))
+            untold.append(contentsOf: bindClosureArguments(resolved, slots, &arguments, labels, syntaxes, expectedType, outer, &substitution))
         }
 
         var converted: BoundExpression[] = []

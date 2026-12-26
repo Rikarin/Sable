@@ -2966,7 +2966,8 @@ A spec is text, not tokens, in this form, each part optional:
 
 A float without a precision is written in its shortest digits that read
 back as the same value; with one, its exact value is rounded to nearest,
-ties to even. The fill cannot be a quote, a backslash or a paren, which end
+ties to even. A width or a precision is at most 65535, here and in a spec
+`FormatSpec.parse` reads. The fill cannot be a quote, a backslash or a paren, which end
 or nest the hole.
 
 The spec becomes a `FormatSpec` (Sable.Core) given to the value's

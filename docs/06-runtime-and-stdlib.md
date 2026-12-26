@@ -3495,7 +3495,8 @@ runs the codecs in `CompressionTests`.
   same four bytes; chains of such places, the first long match taken (2 to
   4), or a better one awaited for a byte (5 to 7) or two (8); and at 9 the
   parse of least bits, by what the symbols took in the pass before, three
-  times. Blocks end where their symbols change. Its output is not zlib's,
+  times from each of two starts, the block before's codes and the block's own
+  bytes', of which the least is kept. Blocks end where their symbols change. Its output is not zlib's,
   byte for byte.
 - **Zstd** decodes a block at a time: its literals' four Huffman streams at
   once, five bytes of each a step, through one table of eleven bits; then its

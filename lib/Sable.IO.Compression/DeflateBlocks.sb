@@ -45,6 +45,22 @@ static let deflateBases: Int = {
     return constantTable(all)
 }()
 
+/// How a block is to be written: how much of each code's lengths there is, and
+/// how many bits it takes with codes of its own, with the fixed ones, and
+/// stored.
+struct DeflatePlan {
+    let lengthCount: Int
+    let distanceCount: Int
+    let repeatCount: Int
+    let precodeCount: Int
+    let dynamicCost: Int
+    let fixedCost: Int
+    let storedCost: Int
+
+    /// The bits of the least way.
+    var cost: Int => dynamicCost.min(other: fixedCost).min(other: storedCost)
+}
+
 /// What a deflate block is written by: the symbols counted, the codes made of
 /// the counts, and the block's bits, whichever kind of block is least.
 ///
@@ -104,6 +120,27 @@ final class DeflateBlocks {
         return total
     }
 
+    /// The tokens counted, with those that are.
+    unsafe fn addCounts(tokens: Int, count: Int) {
+        let symbols = deflateSymbols
+        var at = tokens
+        let end = tokens &+ 4 &* count
+        while at < end {
+            let token = load32(at)
+            at = at &+ 4
+            if token < 256 {
+                let symbol = lengthCounts &+ 4 &* (token unchecked as Int)
+                store32(load32(symbol) &+ 1, symbol)
+            } else {
+                let distance = (token & 0xFFFF) unchecked as Int
+                let symbol = lengthCounts &+ 4 &* (257 &+ load8(symbols &+ ((token >> 16) unchecked as Int)))
+                store32(load32(symbol) &+ 1, symbol)
+                let further = distanceCounts &+ 4 &* load8(symbols &+ 259 &+ (distance < 256 ? distance : 256 &+ (distance >> 7)))
+                store32(load32(further) &+ 1, further)
+            }
+        }
+    }
+
     /// The least code lengths for the counts, the end's among them.
     unsafe fn makeLengths() {
         store32(1, lengthCounts &+ 1024)
@@ -111,9 +148,9 @@ final class DeflateBlocks {
         _ = huffmanLengths(distanceCounts, count: 30, limit: 15, lengths: distanceLengths, work: work)
     }
 
-    /// A block of the tokens, whose counts are counted, written in the least
-    /// way: of the bytes from 'source' on, 'count' of them.
-    unsafe fn write(_ writer: inout BitWriter, tokens: Int, tokenCount: Int, source: Int, count: Int, isLast: Bool) {
+    /// The code lengths made for the counts, and with them what a block of so
+    /// many bytes takes in the least way.
+    unsafe fn plan(count: Int) -> DeflatePlan {
         self.makeLengths()
 
         // The codes' lengths, one after the other, in their own code.
@@ -147,23 +184,42 @@ final class DeflateBlocks {
             i = i &+ 1
         }
 
-        let dynamicCost = header &+ self.cost(lengths, distanceLengths)
-
-        // The fixed codes' cost, and a stored block's.
+        // The fixed codes' lengths, for what they would take.
         let fixed = work &+ 3400
         fillBytes(fixed, with: 8, 144)
         fillBytes(fixed &+ 144, with: 9, 112)
         fillBytes(fixed &+ 256, with: 7, 24)
         fillBytes(fixed &+ 280, with: 8, 8)
         fillBytes(fixed &+ 288, with: 5, 32)
-        let fixedCost = self.cost(fixed, fixed &+ 288)
-        let storedCost = ((count &+ 65534) / 65535 &* 5 &+ count) &* 8
-        let least = dynamicCost < fixedCost ? dynamicCost : fixedCost
-        if storedCost < least {
+        return DeflatePlan {
+            lengthCount: lengthCount,
+            distanceCount: distanceCount,
+            repeatCount: repeatCount,
+            precodeCount: precodeCount,
+            dynamicCost: header &+ self.cost(lengths, distanceLengths),
+            fixedCost: self.cost(fixed, fixed &+ 288),
+            storedCost: ((count &+ 65534) / 65535 &* 5 &+ count) &* 8,
+        }
+    }
+
+    /// A block of the tokens, whose counts are counted, written in the least
+    /// way: of the bytes from 'source' on, 'count' of them.
+    unsafe fn write(_ writer: inout BitWriter, tokens: Int, tokenCount: Int, source: Int, count: Int, isLast: Bool) {
+        let plan = self.plan(count: count)
+        let lengthCount = plan.lengthCount
+        let distanceCount = plan.distanceCount
+        let repeatCount = plan.repeatCount
+        let precodeCount = plan.precodeCount
+        let precodeLengths = work &+ 2100
+        let fixed = work &+ 3400
+        let dynamicCost = plan.dynamicCost
+        let fixedCost = plan.fixedCost
+        if plan.storedCost < (dynamicCost < fixedCost ? dynamicCost : fixedCost) {
             DeflateBlocks.writeStored(&writer, source: source, count: count, isLast: isLast)
             return
         }
 
+        var i = 0
         writer.write(isLast ? 1 : 0, 1)
         if fixedCost <= dynamicCost {
             writer.write(1, 2)

@@ -548,20 +548,47 @@ final class DeflateCore {
         store32(load32(at) &+ 1, at)
     }
 
-    /// One block's tokens, the least found of all there are: how many.
+    /// One block's tokens, the least found of all there are: how many. They are
+    /// found for a stretch of 64 KiB at most at a time; a block of few tokens,
+    /// as of a long run, goes on with the next one, since each has a header.
     unsafe fn parseBest(stop: Int) -> Int {
+        let parser = self.parser!
+        let least = self.leastLength(next, stop, depth: 64)
+        var splitter = BlockSplitter(counts: tokens.address &+ 4 &* (tokenRoom &+ 16))
+        let from = next
+        var counted = from
+        var made = 0
+        while true {
+            let first = next
+            let isEnded = self.stretch(stop: stop, from: from, least: least, room: tokenRoom &- made, counted: &counted, splitter: &splitter)
+            let found = parser.parse(first, next &- first, blocks: blocks, tokens: tokens.address &+ 4 &* made)
+            let isWhole = made == 0
+            made = made &+ found
+            if isEnded || next >= stop || tokenRoom &- made < 8192 {
+                if !isWhole {
+                    blocks.resetCounts()
+                    blocks.addCounts(tokens: tokens.address, count: made)
+                }
+
+                return made
+            }
+        }
+    }
+
+    /// Every match of the places from 'next' on, which is moved to where they
+    /// end: of a stretch of at most so many bytes. Whether the block, from
+    /// 'from' on, should end there.
+    unsafe fn stretch(stop: Int, from: Int, least: Int, room: Int, counted: inout Int, splitter: inout BlockSplitter) -> Bool {
         let parser = self.parser!
         let matches = self.matches()
         let insertEnd = end &- 4
-        let least = self.leastLength(next, stop, depth: 64)
-        var splitter = BlockSplitter(counts: tokens.address &+ 4 &* (tokenRoom &+ 16))
         var at = next
-        let from = at
-        let blockEnd = stop &- from < tokenRoom ? stop : from &+ tokenRoom
-        var counted = at
+        let last = stop &- at < room ? stop : at &+ room
+        var isEnded = false
         parser.begin()
-        while at < blockEnd {
+        while at < last {
             if splitter.since >= 512 && at &- from >= 5000 && stop &- at >= 5000 && splitter.shouldEnd(length: at &- from) {
+                isEnded = true
                 break
             }
 
@@ -569,7 +596,7 @@ final class DeflateCore {
                 break
             }
 
-            let most = blockEnd &- at < 258 ? blockEnd &- at : 258
+            let most = last &- at < 258 ? last &- at : 258
             var longest = 0
             if most >= 5 && at < insertEnd {
                 longest = matches.all(at, most: most, depth: 64, into: parser)
@@ -601,8 +628,7 @@ final class DeflateCore {
             }
         }
 
-        let count = at &- from
         next = at
-        return parser.parse(from, count, blocks: blocks, tokens: tokens.address)
+        return isEnded
     }
 }

@@ -12,10 +12,18 @@ import Sable.Syntax
 
 /// Where code runs: on any thread, in turn with nothing; on the main actor;
 /// or on the actor its 'self' is, one of the type given.
-union Executor {
+public union Executor {
     Anywhere
     Main
     Own(NamedTypeSymbol)
+}
+
+/// Whether a use of a member crosses, and to whom: nowhere, as code there
+/// already does; onto the main actor; or into the actor it is used on.
+public enum Crossing {
+    None
+    Main
+    Actor
 }
 
 /// A local function a task's closure calls, or is: what it captures is
@@ -215,7 +223,7 @@ extension Binder {
     /// actor; an actor's members, in its extensions too, on the actor that
     /// is their 'self'. Any other closure, and a local function, runs where
     /// the code around it does: it is not Sendable, so it never leaves.
-    static fn executor(of symbol: Symbol, vouched: Bool = false) -> Executor {
+    public static fn executor(of symbol: Symbol, vouched: Bool = false) -> Executor {
         var at: Symbol? = symbol
         while let here = at, !(here is ModuleSymbol) {
             if let function = here as? FunctionSymbol, function.isTaskBody, !vouched {
@@ -273,8 +281,17 @@ extension Binder {
     /// not: nobody else has it as it is made, and an operator is no one
     /// actor's.
     fn crossesIntoActor(_ callee: FunctionSymbol, _ receiver: BoundExpression?) -> Bool {
-        let isCall = callee.functionKind == .Ordinary || callee.functionKind == .Initializer && Binder.onMainActor(callee) || callee.isIsolatedOperator
-        return isCall && Binder.isIsolable(callee) && isolatedFromHere(callee, receiver)
+        return Binder.takesTurns(callee) && isolatedFromHere(callee, receiver)
+    }
+
+    /// Whether a call of a function is one that may cross. An accessor, and a
+    /// subscript, is called for its property's use.
+    public static fn takesTurns(_ callee: FunctionSymbol) -> Bool {
+        return match callee.functionKind {
+            case .Ordinary, .Accessor, .Subscript => true
+            case .Initializer                     => Binder.onMainActor(callee)
+            default                               => callee.isIsolatedOperator
+        }
     }
 
     /// An operator of the program's own used on its operands, which is a call
@@ -328,40 +345,66 @@ extension Binder {
     /// from an async closure or local function: SilGen hops in from one
     /// ('crossing'), so an 'await' over it is not said to wait for nothing.
     fn hopsFromAsyncClosure(_ member: Symbol) -> Bool {
-        guard inAsyncContext, let function = containingSymbol as? FunctionSymbol, function.name.isEmpty || function.containingSymbol is FunctionSymbol else {
+        guard inAsyncContext, let function = containingSymbol as? FunctionSymbol, Binder.mayRunElsewhere(function) else {
             return false
         }
 
         return Binder.isActorIsolated(member)
     }
 
+    /// Whether an async function's code may run elsewhere than the code
+    /// around it does: a closure's, or a local function's, which a task of
+    /// its own may run, spawned where it was written but not on the actor
+    /// that code is on. It hops into the actor whatever encloses it, at no
+    /// more than a comparison when it is there already.
+    public static fn mayRunElsewhere(_ function: FunctionSymbol) -> Bool {
+        return function.name.isEmpty || function.functionKind == .Ordinary && function.containingSymbol is FunctionSymbol
+    }
+
     /// A member of an actor reached from outside it: anything but what is
     /// static or declared 'nonisolated'. Isolation is to an actor, not to its
     /// type (#1611): another one of the same type runs on its own.
     fn isolatedFromHere(_ member: Symbol, _ receiver: BoundExpression?) -> Bool {
-        if member.isNonisolated {
-            return false
+        return Binder.crossing(member, receiver, from: executorHere) != .None
+    }
+
+    /// The one rule of what crosses (#2105): where a use of a member, on this
+    /// receiver, goes from code that runs there. The binder asks it to say
+    /// what waits, and lowering to place the hops.
+    public static fn crossing(_ member: Symbol, _ receiver: BoundExpression?, from here: Executor) -> Crossing {
+        if member.isNonisolated || !Binder.isIsolable(member) {
+            return .None
         }
 
         // '@MainActor' pins a declaration, or everything in a type, to the
         // main executor: code elsewhere reaches it as it reaches an actor.
         if Binder.onMainActor(member) {
-            if case .Main = executorHere {
-                return false
+            if case .Main = here {
+                return .None
             }
 
-            return true
+            return .Main
         }
 
-        guard let actorType = Binder.ownerOf(member) as? NamedTypeSymbol, actorType.typeKind == .Actor else {
-            return false
+        guard let actorType = Binder.actorOf(member) else {
+            return .None
         }
 
-        guard case .Own(let own) = executorHere, own === actorType.originalDefinition else {
-            return true
+        guard case .Own(let own) = here, own === actorType else {
+            return .Actor
         }
 
-        return !Binder.isSelf(receiver)
+        return Binder.isSelf(receiver) ? .None : .Actor
+    }
+
+    /// The actor whose type a member is declared in, itself or by an
+    /// extension.
+    public static fn actorOf(_ member: Symbol) -> NamedTypeSymbol? {
+        guard let owner = Binder.ownerOf(member) as? NamedTypeSymbol, owner.typeKind == .Actor else {
+            return none
+        }
+
+        return owner.originalDefinition
     }
 
     /// Whether a member is reached through the 'self' of the code it is in,
@@ -389,12 +432,21 @@ extension Binder {
     }
 
     /// What a member belongs to: its type, or the type its extension extends.
+    /// A property's accessor is the property's, and a subscript's the
+    /// subscript's.
     static fn ownerOf(_ member: Symbol) -> Symbol? {
-        if let extended = member.containingSymbol as? ExtensionSymbol {
+        var owner = member.containingSymbol
+        if let property = owner as? FieldSymbol {
+            owner = property.containingSymbol
+        } else if let indexed = owner as? FunctionSymbol, indexed.functionKind == .Subscript {
+            owner = indexed.containingSymbol
+        }
+
+        if let extended = owner as? ExtensionSymbol {
             return extended.extendedType
         }
 
-        return member.containingSymbol
+        return owner
     }
 
     /// Whether a declaration, or what it is in, is '@MainActor'. One that is

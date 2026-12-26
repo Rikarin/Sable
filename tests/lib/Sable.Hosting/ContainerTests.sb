@@ -7,6 +7,7 @@ import Sable.Diagnostics
 import Sable.Hosting
 import Sable.Serialize
 import Sable.Testing
+import HostingSupport
 
 // A service that says what loggers it was given, as it is made.
 @immutable
@@ -153,4 +154,60 @@ async fn optionsThatDoNotBindStopTheHostBeingBuilt() {
     let builder = ApplicationBuilder()
     builder.container.configure(Greeting.self, section: "HostContainerTests:NoGreeting")
     await expectThrows(saying: "Sable.Configuration.OptionsMonitor<HostContainerTests.Greeting> could not be made: HostContainerTests:NoGreeting:text: missing") { _ = try await builder.build() }
+}
+
+// Disposed only by waiting.
+@immutable
+final class Pooled: AsyncDisposable {
+    let record: Record
+
+    init(_ record: Record) {
+        self.record = record
+    }
+
+    async fn disposeAsync() {
+        await Task.yield()
+        record.add("disposed")
+    }
+}
+
+fn withPool(_ record: Record) -> ApplicationBuilder {
+    let builder = quietBuilder(FakeHostClock())
+    builder.container.addSingleton(Pooled.self) { _services in
+        await Task.yield()
+        return Pooled(record)
+    }
+
+    return builder
+}
+
+@test
+async fn aHostThatIsNotBuiltDisposesWhatItsContainerMade() {
+    let record = Record()
+    let builder = withPool(record)
+    builder.services.add("web", make: { _context in
+        throw TestError("the port is taken")
+    })
+
+    await expectThrows(saying: "the port is taken") { _ = try await builder.build() }
+    assertEqual(record.all, "disposed")
+}
+
+@test
+async fn aHostThatIsNotRunIsDisposed() {
+    let record = Record()
+    let host = try! await withPool(record).build()
+    await host.disposeAsync()
+    await host.disposeAsync()
+    assertEqual(record.all, "disposed")
+}
+
+@test
+async fn aHostThatWasRunIsDisposedAlready() {
+    let record = Record()
+    let host = try! await withPool(record).build()
+    _ = host.lifetime.started.register { host.lifetime.requestStop() }
+    assertEqual(await outcome(host), "")
+    await host.disposeAsync()
+    assertEqual(record.all, "disposed")
 }

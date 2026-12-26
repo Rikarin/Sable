@@ -22,6 +22,10 @@ import Sable.Time
 /// there, with status 130. While it runs, its configuration is reloaded as
 /// the files it is read from change (`HostOptions.reloadOnChange`).
 ///
+/// Its container is disposed as it stops. A host that is never run is to be
+/// disposed instead (`disposeAsync`): what its container has made may have to
+/// be waited for, which cannot be done as the host goes.
+///
 /// ```sable
 /// let builder = ApplicationBuilder()
 /// builder.options.handleSignals = false
@@ -33,7 +37,7 @@ import Sable.Time
 /// try! await host.run()
 /// ```
 @immutable
-public final class Host {
+public final class Host: AsyncDisposable {
     let context: HostContext
     let options: HostOptions
     let runs: ServiceRun[]
@@ -67,13 +71,14 @@ public final class Host {
     public var logging: HostLogging => context.logging
 
     /// Runs the host until it has stopped, throwing what went wrong first,
-    /// if anything did. A host is run once: a second time traps.
+    /// if anything did. A host is run once: a second time traps, and so does
+    /// one that was disposed.
     ///
     /// A service the host gave up waiting for is a task that runs on, and a
     /// program does not end before its tasks have: after ShutdownTimedOut,
     /// end it (`Process.exit`), as `runToExit` does.
     public fn run() async throws(HostError) {
-        precondition(!begun.exchange(true), "a host is run once")
+        precondition(!begun.exchange(true), "a host is run once, and not once it was disposed")
         // A task of its own: canceling the one that called stops the host,
         // which takes time of its own to stop.
         let serving = Task.detached { await self.serve() }
@@ -81,6 +86,21 @@ public final class Host {
         let failure = await withTaskCancellationHandler(operation: { await serving.value }, onCancel: { lifetime.requestStop() })
         if let error = failure {
             throw error
+        }
+    }
+
+    /// Gives up a host that will not be run: disposes what its container has
+    /// made, waiting for what must be waited for. One that was run, or is
+    /// running, disposes it as it stops: this does nothing.
+    ///
+    /// ```sable
+    /// let host = try! await ApplicationBuilder().build()
+    /// await host.disposeAsync()
+    /// assert(host.context.container.isDisposed)
+    /// ```
+    public async fn disposeAsync() {
+        if !begun.exchange(true) {
+            await context.container.disposeAsync()
         }
     }
 

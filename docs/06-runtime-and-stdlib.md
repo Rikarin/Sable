@@ -5651,7 +5651,8 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   (`Sable.DependencyInjection`, below), which has the host's environment,
   configuration, logging, lifetime and clock too, a `Logger` of the logging's,
   and `Logger.Of<T>` for every T, made with that one. The host disposes the
-  container once its services have stopped.
+  container once its services have stopped, `build` if a service's closure
+  throws, and `Host.disposeAsync` where the host is not run after all.
 - **Seams.** `configuration` is a `ConfigurationBuilder` (below), loaded as
   the host is built, with .NET's sources: `appsettings.toml` and
   `appsettings.<environment>.toml` if they are there, the environment's

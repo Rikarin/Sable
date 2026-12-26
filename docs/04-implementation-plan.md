@@ -3321,8 +3321,8 @@ member at a time.
   reaches are compiled with them, and it is refused where there is a new
   error, where a name in what it changed or moved would name another
   declaration than it did, a closure's `$0` among them, where a literal, a
-  closure or a local would be of another type, or where a doc example that
-  mentions what changed no longer compiles.
+  closure or a local would be of another type, where a comment would be lost,
+  or where a doc example that mentions what changed no longer compiles.
 
   That compares names and types, not what happens when. So a refactoring that
   writes an expression elsewhere first asks what evaluating it may do and what

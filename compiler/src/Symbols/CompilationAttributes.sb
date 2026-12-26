@@ -53,6 +53,11 @@ struct AttributeTargets {
     static let declarations: Int = AttributeTargets.anything & ~AttributeTargets.unit & ~AttributeTargets.local & ~AttributeTargets.casePayload
         & ~AttributeTargets.storedProperty
 
+    /// What '@deprecated' and '@available' may be written on: what is used by
+    /// its name, or gives what is, as an extension does. An accessor is used
+    /// by its property's (#2579).
+    static let named: Int = AttributeTargets.declarations & ~AttributeTargets.accessor
+
     /// What '@MainActor' may be written on: what has code or state of its own
     /// that others reach by its name. An accessor is reached by its property's,
     /// which says where both run (#2577).
@@ -74,8 +79,8 @@ struct AttributeTargets {
         (name: "Sendable", targets: AttributeTargets.parameter | AttributeTargets.casePayload | AttributeTargets.storedProperty, place: "a closure parameter, a union case's closure payload or a stored closure property"),
         (name: "autoclosure", targets: AttributeTargets.parameter, place: "a parameter"),
         (name: "polymorphic", targets: AttributeTargets.callable, place: "a generic function"),
-        (name: "deprecated", targets: AttributeTargets.declarations, place: "a declaration"),
-        (name: "available", targets: AttributeTargets.declarations, place: "a declaration"),
+        (name: "deprecated", targets: AttributeTargets.named, place: "a declaration"),
+        (name: "available", targets: AttributeTargets.named, place: "a declaration"),
         (name: "extern", targets: AttributeTargets.function, place: "a function"),
         (name: "export", targets: AttributeTargets.function | AttributeTargets.field, place: "a function or a variable"),
         (name: "packed", targets: AttributeTargets.structure, place: "a struct"),
@@ -526,7 +531,13 @@ extension Compilation {
             }
 
             if !applies {
-                let instead = name == "MainActor" && target == AttributeTargets.accessor ? "; write it on the property or the subscript, whose every use then runs there" : ""
+                var instead = ""
+                if target == AttributeTargets.accessor && name == "MainActor" {
+                    instead = "; write it on the property or the subscript, whose every use then runs there"
+                } else if target == AttributeTargets.accessor && (name == "deprecated" || name == "available") {
+                    instead = "; write it on the property or the subscript, whose every use it then speaks of"
+                }
+
                 reportDeclaration(.ERR_AttributeDoesNotApply, attribute.node.span, "'@\(name)' applies to \(known.1), not to \(noun)\(instead)")
                 continue
             }
@@ -1785,7 +1796,9 @@ extension Compilation {
 
     /// What '@deprecated' and '@available' say of a declaration: the message
     /// it is deprecated with ("" for none), and the platforms and versions it
-    /// is available on — none for each it does not say.
+    /// is available on — none for each it does not say. A member of an
+    /// extension has the extension's beside its own (#2579): no use names the
+    /// extension.
     fn attributeFactsOf(_ symbol: Symbol) -> (String?, Availability?) {
         let definition = Compilation.definitionOf(symbol)
         if let known = attributeFacts[definition] {
@@ -1806,6 +1819,12 @@ extension Compilation {
                     availability = Availability.of(attribute.argumentList, sigil: "@").0
                 }
             }
+        }
+
+        if let ext = definition.containingSymbol as? ExtensionSymbol {
+            let (outer, around) = attributeFactsOf(ext)
+            deprecation = deprecation ?? outer
+            availability = Availability.both(availability, around)
         }
 
         // A subclass's inherited initializer is the one it calls (#2600).

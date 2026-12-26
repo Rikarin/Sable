@@ -3940,6 +3940,11 @@ version; without it, the platforms named are the only ones. Linux and WASI
 have no versions; a version of them, an unknown platform, one named twice,
 or a version that is not one is S3094.
 
+An extension's `@available`, or `@deprecated`, speaks of every member it
+declares, as if written on each; a member that says its own as well is held to
+both. An accessor has none (S3093): it is written on the property or the
+subscript.
+
 A build is for the oldest version of its target's system that it names: the
 minimum (docs/05 §5.2.12; macOS 13, Windows 10, iOS 17 and Android API 28
 by default). A use of a

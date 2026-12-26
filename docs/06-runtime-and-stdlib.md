@@ -5499,6 +5499,10 @@ same rules.
   rule reports (`RuleContext.fail`) is looked up by its code too, and is what
   the closure said where the catalog has none; a code or a severity given to
   `fail` wins over what `code` and `severity` said of the rule.
+- **Names.** A field is called what `named` says, else what the catalog does,
+  else its path's words, and so is one it is compared with. A rule of the value
+  itself has the name of the field it is nested at, and at the top the words of
+  its type's; a type of the library's is "The value".
 - **Two paths.** A failure's `path` is of the program's names, and its
   `serializedPath` of the keys `@serialize` gives them, as the key paths say
   (`KeyPath.serializedPath`): `lines[2].postal_code`. `problemDetails()` uses

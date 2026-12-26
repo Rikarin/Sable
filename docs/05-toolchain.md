@@ -1803,8 +1803,11 @@ An optimized program compiled package by package (`lto = "thin"`, the
 default, or off) runs the opt-level's passes on each unit: the inliner
 copies in what the unit has the body of — its own functions, and the
 instances of generic ones it uses — and ThinLTO inlines across units as
-they link; devirtualization needs the whole program, and leaves a unit
-alone. A dev build with debug information, compiled so, runs
+they link. Devirtualization needs every class an object may be of: a unit
+makes direct, or guesses at, the calls through a class whose subclasses are
+all its own (#2066) — one that is not `open`, nor has an `open` class or a
+generic one below it, of a module compiled whole in the unit — and leaves
+those through any other to the vtable. A dev build with debug information, compiled so, runs
 none. A single file's `sable build` takes the same levels as `-O0` to
 `-O3`, `-Os` and `-Oz` (`-O2` by default), and `-g` alone builds at `-O0`.
 

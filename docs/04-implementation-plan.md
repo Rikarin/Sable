@@ -1835,7 +1835,9 @@ loop versioning, simplification again (#179, #228).
   one function is a direct call (`Devirtualize`). One that can reach one or
   two small overrides, each the method of exactly one class with no
   subclass, tests for each class and calls it directly, the vtable left for
-  the rest (`SpeculativeDevirtualize`); the test is `class_is`, which for a
+  the rest, or the last not tested for where there is no rest
+  (`SpeculativeDevirtualize`). An abstract class is none of the possible
+  ones: no object is of it alone (#2065). The test is `class_is`, which for a
   class nothing inherits from is one comparison of the object's metadata,
   and the call is then inlined. So is a generic requirement called through an
   existential, `behavior.handle(request, next: next)` (`GuessWitnesses`,
@@ -2025,8 +2027,6 @@ call and no trap in the body.
   was given (inout, a field) are not marked: a borrow without a count of its
   own could share a buffer the uniqueness check counted once, so nothing
   short of the exclusivity checker's results would make it provably correct.
-- **Loop versioning and overflow** (`VersionLoops`, `ProveNoOverflow`): one
-  bounds check before the loop, the unchecked copy run when it passes, and
 - **Writes to an array others may hold** (`HoistUniqueness`,
   `VersionWrites`). A write to an array asks whether anyone else holds its
   buffer. A loop that surely writes — a write on every way round, before
@@ -2038,6 +2038,8 @@ call and no trap in the body.
   references, changing nothing; where no one else holds any of them a copy
   of the loop runs whose writes ask nothing, and else the loop as it is
   written, each write copying the buffer when it is reached and shared.
+- **Loop versioning and overflow** (`VersionLoops`, `ProveNoOverflow`): one
+  bounds check before the loop, the unchecked copy run when it passes, and
   integer overflow checked after the loop, as above (#179). The body may be
   one block, or a choice of one or two arms meeting in the block that goes
   round: `if x > 0 { total = total + x }`, a filter written out. An arm

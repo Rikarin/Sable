@@ -466,7 +466,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
     /// features turned on that are none of `defaults` where the stage names
     /// "*": sorted, each once, with the mask of all its features (0 where
     /// one of them applies to every glyph). Put in `lookups` and `masks`.
-    fn stageLookups(_ table: LayoutTable, _ system: Int, _ stage: String[:], _ defaults: U32[:], _ shaper: Int, _ lookups: inout Int[], _ masks: inout U16[]) {
+    fn stageLookups(_ table: LayoutTable, _ system: Int, _ stage: String[:], _ defaults: U32[:], _ shaper: Int, _ lookups: inout Int[], _ masks: inout U16[], _ work: inout Int) {
         lookups.removeAll(keepingCapacity: true)
         masks.removeAll(keepingCapacity: true)
         var tags: U32[] = []
@@ -493,7 +493,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
         for (t, tag) in tags.enumerated() {
             let mask = featureMask(tag, shaper)
             let joiners = flags[t]
-            var found = table.lookups(system, [tag], includingRequired: false)
+            var found = table.lookups(system, [tag], includingRequired: false, &work)
             if vertical && tag == verticalFeature {
                 searchVertical(table, system, &found)
             }
@@ -783,9 +783,9 @@ public struct OpenTypeShaper: Shaper, Sendable {
             let staged = rightToLeft || shaper == arabicShaper || fractions || isSyllabic(shaper)
             if l.hasSubstitutions {
                 let system = l.gsub.languageSystem(l.gsub.script(layoutScript(l.gsub, scriptTag)), languageTags)
-                engine.applyLookups(l.gsub.lookups(system, wanted(["rvrn"], others: false)))
+                engine.applyLookups(l.gsub.lookups(system, wanted(["rvrn"], others: false), &engine.work))
                 if shaper == indicShaper {
-                    indic = indicPlan(scriptTag, oldSpec, l.gsub, system, font)
+                    indic = indicPlan(scriptTag, oldSpec, l.gsub, system, font, &engine.work)
                 }
 
                 if staged {
@@ -821,7 +821,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
                     }
 
                     for stage in stages {
-                        stageLookups(l.gsub, system, stage, defaults, shaper, &lookups, &masks)
+                        stageLookups(l.gsub, system, stage, defaults, shaper, &lookups, &masks, &engine.work)
                         engine.applyLookups(lookups, masks: masks)
                         for name in stage {
                             if name.hasPrefix("@") {
@@ -839,7 +839,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
                         }
                     }
                 } else {
-                    var lookups = l.gsub.lookups(system, wanted(vertical ? ["ccmp", "locl", "rlig", "rand", "vert"] : ["ccmp", "locl", "rlig", "calt", "clig", "liga", "rclt", "ltra", "ltrm", "rand"]), includingRequired: false)
+                    var lookups = l.gsub.lookups(system, wanted(vertical ? ["ccmp", "locl", "rlig", "rand", "vert"] : ["ccmp", "locl", "rlig", "calt", "clig", "liga", "rclt", "ltra", "ltrm", "rand"]), includingRequired: false, &engine.work)
                     if vertical {
                         searchVertical(l.gsub, system, &lookups)
                     }
@@ -847,7 +847,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
                     var masks: U16[] = []
                     if features[Feature("rand")] == none {
                         // `rand` as the shaper turns it on picks at random.
-                        let randoms = l.gsub.lookups(system, [layoutTag("rand")], includingRequired: false)
+                        let randoms = l.gsub.lookups(system, [layoutTag("rand")], includingRequired: false, &engine.work)
                         if !randoms.isEmpty {
                             for index in lookups {
                                 masks.append(randoms.contains(element: index) ? featureRandom : 0)
@@ -883,16 +883,16 @@ public struct OpenTypeShaper: Shaper, Sendable {
                     stage.append("*")
                     var lookups: Int[] = []
                     var masks: U16[] = []
-                    stageLookups(l.gpos, system, stage, defaults, shaper, &lookups, &masks)
+                    stageLookups(l.gpos, system, stage, defaults, shaper, &lookups, &masks, &engine.work)
                     // The required feature's first, as HarfBuzz's stage 0.
-                    engine.applyLookups(l.gpos.lookups(system, []))
+                    engine.applyLookups(l.gpos.lookups(system, [], &engine.work))
                     engine.applyLookups(lookups, masks: masks)
                 } else if vertical {
-                    var lookups = l.gpos.lookups(system, wanted(["abvm", "blwm", "mark", "mkmk", "vert"]))
+                    var lookups = l.gpos.lookups(system, wanted(["abvm", "blwm", "mark", "mkmk", "vert"]), &engine.work)
                     searchVertical(l.gpos, system, &lookups)
                     engine.applyLookups(lookups)
                 } else {
-                    engine.applyLookups(l.gpos.lookups(system, wanted(["abvm", "blwm", "mark", "mkmk", "curs", "dist", "kern", "ltra", "ltrm"])))
+                    engine.applyLookups(l.gpos.lookups(system, wanted(["abvm", "blwm", "mark", "mkmk", "curs", "dist", "kern", "ltra", "ltrm"]), &engine.work))
                 }
             }
         } else {
@@ -1112,26 +1112,39 @@ public struct OpenTypeShaper: Shaper, Sendable {
 
     /// The Indic shaper's plan for a run of the script in a font with GSUB:
     /// the language system's lookups of the features it asks of the font.
-    fn indicPlan(_ script: U32, _ oldSpec: Bool, _ table: LayoutTable, _ system: Int, _ font: Font) -> IndicPlan {
+    fn indicPlan(_ script: U32, _ oldSpec: Bool, _ table: LayoutTable, _ system: Int, _ font: Font, _ work: inout Int) -> IndicPlan {
         var plan = IndicPlan(script, oldSpec: oldSpec, font)
         plan.table = table
-        plan.rphf = indicLookups(table, system, "rphf")
-        plan.pref = indicLookups(table, system, "pref")
-        plan.blwf = indicLookups(table, system, "blwf")
-        plan.pstf = indicLookups(table, system, "pstf")
-        plan.vatu = indicLookups(table, system, "vatu")
+        plan.rphf = indicLookups(table, system, "rphf", &work)
+        plan.pref = indicLookups(table, system, "pref", &work)
+        plan.blwf = indicLookups(table, system, "blwf", &work)
+        plan.pstf = indicLookups(table, system, "pstf", &work)
+        plan.vatu = indicLookups(table, system, "vatu", &work)
         plan.hasRepha = (features[Feature("rphf")] ?? true) && table.hasFeature(layoutTag("rphf"), in: system)
         plan.hasPref = (features[Feature("pref")] ?? true) && table.hasFeature(layoutTag("pref"), in: system)
         return plan
     }
 
-    fn indicLookups(_ table: LayoutTable, _ system: Int, _ name: String) -> LayoutLookup[] {
+    fn indicLookups(_ table: LayoutTable, _ system: Int, _ name: String, _ work: inout Int) -> LayoutLookup[] {
         let tag = layoutTag(name)
         if !(features[Feature(tag: tag)] ?? true) {
             return []
         }
 
-        return table.lookups(system, [tag], includingRequired: false).map { table.lookup($0) }
+        let indices = table.lookups(system, [tag], includingRequired: false, &work)
+        var result: LayoutLookup[] = []
+        result.reserveCapacity(indices.count)
+        for index in indices {
+            if work <= 0 {
+                break
+            }
+
+            let lookup = table.lookup(index)
+            work -= 1 + lookup.subtables.count
+            result.append(lookup)
+        }
+
+        return result
     }
 
     /// What the syllabic shaper does after a stage of GSUB (`name` from

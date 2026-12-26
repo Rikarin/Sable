@@ -365,61 +365,138 @@ static bool copy_if_mapped(void *to, const void *from, size_t size) {
 
 // ---- Every thread's frames ---------------------------------------------------
 
-// The thread is stopped for as long as its stack is walked, by the unwind
-// tables every function has. Nothing is asked of the heap meanwhile, as the
-// thread may hold the heap's lock.
-static int stopped_frames(HANDLE thread, void **frames, int capacity) {
+// A thread as it was while it was stopped: its registers, and its stack from
+// where it was at, as much of it as there is room for.
+typedef struct StoppedThread {
     CONTEXT context;
-    memset(&context, 0, sizeof context);
-    context.ContextFlags = CONTEXT_FULL;
+    DWORD64 bottom; // where what was copied was
+    size_t size;
+    char stack[1 << 20];
+} StoppedThread;
+
+#if defined(_M_ARM64) || defined(__aarch64__)
+#define CONTEXT_PLACE Pc
+#define CONTEXT_STACK Sp
+#else
+#define CONTEXT_PLACE Rip
+#define CONTEXT_STACK Rsp
+#endif
+
+// Stops the thread for as long as its registers and its stack are copied. The
+// thread may hold any lock of the program's or the system's, the heap's or
+// the one of the tables of functions, which a library being loaded takes: so
+// nothing is called meanwhile that could wait for one, only the kernel (#6323).
+static bool copy_stopped(HANDLE thread, StoppedThread *stopped) {
+    memset(&stopped->context, 0, sizeof stopped->context);
+    stopped->context.ContextFlags = CONTEXT_FULL;
     if (SuspendThread(thread) == (DWORD)-1) {
-        return 0;
+        return false;
     }
 
-    int count = 0;
-    if (GetThreadContext(thread, &context)) {
-        while (count < capacity) {
+    // The committed pages from its own on are the rest of its stack.
+    MEMORY_BASIC_INFORMATION pages;
+    bool copied = GetThreadContext(thread, &stopped->context) != FALSE;
+    stopped->bottom = stopped->context.CONTEXT_STACK;
+    stopped->size = 0;
+    if (copied && VirtualQuery((void *)(uintptr_t)stopped->bottom, &pages, sizeof pages) == sizeof pages && pages.State == MEM_COMMIT
+        && (pages.Protect & (PAGE_READWRITE | PAGE_GUARD)) == PAGE_READWRITE) {
+        size_t size = (size_t)((DWORD64)(uintptr_t)pages.BaseAddress + pages.RegionSize - stopped->bottom);
+        stopped->size = size < sizeof stopped->stack ? size : sizeof stopped->stack;
+        memcpy(stopped->stack, (void *)(uintptr_t)stopped->bottom, stopped->size);
+    }
+
+    ResumeThread(thread);
+    return copied;
+}
+
+// A register that leads into the stack that was copied, made to lead into the
+// copy; any other as it is.
+static void into_copy(const StoppedThread *stopped, DWORD64 *place) {
+    if (*place - stopped->bottom < stopped->size) {
+        *place = (DWORD64)(uintptr_t)stopped->stack + (*place - stopped->bottom);
+    }
+}
+
+// The frames of a thread as it was, by the unwind tables every function has,
+// read from the copy of its stack. It runs on, and may unload a library its
+// frames were in, whose tables are then gone: reading them ends the walk.
+static int copied_frames(StoppedThread *stopped, void **frames, int capacity) {
+    CONTEXT *context = &stopped->context;
+    DWORD64 low = (DWORD64)(uintptr_t)stopped->stack;
+    volatile int count = 0;
+    __try {
+        while (count < capacity && context->CONTEXT_PLACE != 0) {
+            DWORD64 at = context->CONTEXT_PLACE;
+            frames[count] = (void *)(uintptr_t)at;
+            count = count + 1;
+            // Whatever a function restores may be where its caller's frame is.
 #if defined(_M_ARM64) || defined(__aarch64__)
-            DWORD64 at = context.Pc;
+            into_copy(stopped, &context->Sp);
+            for (int i = 19; i <= 29; i++) {
+                into_copy(stopped, &context->X[i]);
+            }
 #else
-            DWORD64 at = context.Rip;
+            into_copy(stopped, &context->Rsp);
+            into_copy(stopped, &context->Rbp);
+            into_copy(stopped, &context->Rbx);
+            into_copy(stopped, &context->Rsi);
+            into_copy(stopped, &context->Rdi);
+            into_copy(stopped, &context->R12);
+            into_copy(stopped, &context->R13);
+            into_copy(stopped, &context->R14);
+            into_copy(stopped, &context->R15);
 #endif
-            if (at == 0) {
+            DWORD64 before = context->CONTEXT_STACK;
+            if (before - low >= stopped->size) {
                 break;
             }
 
-            frames[count++] = (void *)(uintptr_t)at;
             DWORD64 image = 0;
             PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(at, &image, NULL);
             if (function == NULL) {
                 // A leaf, which keeps nothing: its return address is where a
                 // call leaves it.
 #if defined(_M_ARM64) || defined(__aarch64__)
-                if (context.Pc == context.Lr) {
+                if (context->Pc == context->Lr) {
                     break;
                 }
 
-                context.Pc = context.Lr;
+                context->Pc = context->Lr;
 #else
-                context.Rip = *(DWORD64 *)(uintptr_t)context.Rsp;
-                context.Rsp += 8;
+                if (stopped->size - (size_t)(before - low) < 8) {
+                    break;
+                }
+
+                context->Rip = *(DWORD64 *)(uintptr_t)before;
+                context->Rsp = before + 8;
 #endif
-                continue;
+            } else {
+                void *handler = NULL;
+                DWORD64 establisher = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, at, function, context, &handler, &establisher, NULL);
             }
 
-            void *handler = NULL;
-            DWORD64 establisher = 0;
-            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, at, function, &context, &handler, &establisher, NULL);
+            // Out of the copy: what it returns to was read from beyond it.
+            DWORD64 after = context->CONTEXT_STACK;
+            if (after < before || after - low > stopped->size) {
+                break;
+            }
         }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 
-    ResumeThread(thread);
     return count;
 }
 
 static void each_thread_frames(void (*told)(void **frames, int count)) {
     HANDLE threads = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (threads == INVALID_HANDLE_VALUE) {
+        return;
+    }
+
+    StoppedThread *stopped = malloc(sizeof *stopped);
+    if (stopped == NULL) {
+        CloseHandle(threads);
         return;
     }
 
@@ -433,7 +510,7 @@ static void each_thread_frames(void (*told)(void **frames, int count)) {
         HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, entry.th32ThreadID);
         if (thread != NULL) {
             void *frames[BACKTRACE_DEPTH];
-            int count = stopped_frames(thread, frames, BACKTRACE_DEPTH);
+            int count = copy_stopped(thread, stopped) ? copied_frames(stopped, frames, BACKTRACE_DEPTH) : 0;
             CloseHandle(thread);
             if (count > 0) {
                 told(frames, count);
@@ -441,6 +518,7 @@ static void each_thread_frames(void (*told)(void **frames, int count)) {
         }
     }
 
+    free(stopped);
     CloseHandle(threads);
 }
 

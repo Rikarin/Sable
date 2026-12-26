@@ -283,3 +283,49 @@ frames = [frame["name"].split(" ")[0] for frame in stacks["shared"]["frames"]]
 sleeps = {"NtDelayExecution", "ZwDelayExecution", "clock_nanosleep", "nanosleep", "__semwait_signal"}
 asleep = [stack for stack in profile["samples"] if any(frames[frame] in sleeps for frame in stack)]
 print("events:", len(events["traceEvents"]) > 0, "asleep:", len(asleep), "a weight each:", len(profile["samples"]) == len(profile["weights"]))
+//=== a-thread-that-loads-libraries-is-not-stopped-as-it-holds-a-lock
+//@ run: run
+//@ env: SABLE_DIAGNOSTICS=1
+//@ timeout: 120
+//@ requires: os:windows
+// #6323: a thread's stack is taken while it is stopped, and to walk it there
+// waited for the lock of the tables of functions, which one that loads or
+// unloads a library holds now and then: both waited without end, and the
+// program could not even end. The program is sampled, and asks for its own
+// threads.
+module P
+import Sable.Concurrency
+import Sable.IO
+import Sable.IO.Ipc
+import Sable.Interop
+import Sable.Process
+import Sable.Text
+
+fn ask(_ command: String) async throws -> String {
+    let stream = try await LocalStream.connect(name: "sable-diagnostics-\(Process.id())", access: .AnyUser, timeout: .seconds(60))
+    try await stream.write((command + "\n").utf8Bytes())
+    return .fromUtf8Lossy(try await stream.readToEnd())
+}
+
+@main
+fn main() async throws {
+    let ended = Atomic<Bool>(false)
+    let loader = Thread.spawn {
+        while !ended.load() {
+            unsafe {
+                _ = try! DynamicLibrary.open("msimg32.dll")
+            }
+        }
+    }
+
+    print(try await ask("trace-start 1000").trimmed())
+    var told = 0
+    for _ in 0..<100 {
+        let threads = try await ask("threads")
+        told += threads.contains("RtlUserThreadStart") ? 1 : 0
+    }
+
+    ended.store(true)
+    loader.join()
+    print("\(told) \(try await ask("trace-stop").contains("RtlUserThreadStart"))")
+}

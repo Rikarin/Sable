@@ -117,7 +117,9 @@ extension Binder {
         // agree, what reaches the catches is the union of them.
         thrownInBody = TypeBinder.errorUnion(thrownInBody, thrown)
         noteThrown(thrown, span)
-        threwOwnError = threwOwnError || !fromParameter
+        if !fromParameter {
+            ownThrown = TypeBinder.errorUnion(ownThrown, thrown)
+        }
 
         if tryDepth > 0 {
             threwInTry = true
@@ -516,7 +518,7 @@ extension Binder {
 
         // Anything but a plain 'try' takes what is thrown in it, by a call
         // or a 'throw' of its own, as a 'do' with catches does (#2508).
-        let outerOwn = threwOwnError
+        let outerOwn = ownThrown
         if kind != .Propagate {
             catchDepth += 1
         }
@@ -525,7 +527,7 @@ extension Binder {
 
         if kind != .Propagate {
             catchDepth -= 1
-            threwOwnError = outerOwn
+            ownThrown = outerOwn
         }
 
         tryDepth -= 1
@@ -681,21 +683,21 @@ extension Binder {
         let saved = saveEffects()
         let savedThrown = thrownInBody
         let savedUnsent = unsentErrors
-        let savedOwn = threwOwnError
+        let savedOwn = ownThrown
         if !statement.catches.isEmpty {
             catchDepth += 1
         }
 
         thrownInBody = none
         unsentErrors = []
-        threwOwnError = false
+        ownThrown = none
 
         let body = bindBlock(statement.body)
 
         // The catches match what the body can actually throw; failing that,
         // what the enclosing function declares; failing that, anything.
         let thrownByBody = thrownInBody
-        let threwOwn = threwOwnError
+        let ownByBody = ownThrown
         var errorType = core.anyError
         if let known = thrownByBody {
             errorType = known
@@ -713,7 +715,7 @@ extension Binder {
 
         let unsentByBody = unsentErrors
         unsentErrors = savedUnsent
-        threwOwnError = savedOwn
+        ownThrown = savedOwn
         var catches: BoundCatch[] = []
 
         for clause in statement.catches {
@@ -737,9 +739,13 @@ extension Binder {
                 errorLocal = caught
             }
 
-            // What the closure parameters threw, under the name it has here.
+            // What the closure parameters threw, under the name it has here;
+            // not one still of a union with an error of the function's own.
             let named = errorLocal ?? (pattern as? BoundBindingPattern)?.local ?? (pattern as? BoundTypeTestPattern)?.local
-            if thrownByBody != none && !threwOwn, let caught = named {
+            if thrownByBody != none && !mayBeGivenOwn(pattern, ownLeft(ownByBody, catches)), let caught = named,
+                !Binder.casesOf(caught.type).contains(where: { each in
+                    Binder.casesOf(ownByBody).contains(where: { $0.equals(each) })
+                }) {
                 rethrownErrors.append(caught)
             }
 
@@ -764,10 +770,10 @@ extension Binder {
         var leaving: TypeSymbol? = none
         if statement.catches.isEmpty {
             thrownInBody = TypeBinder.errorUnion(thrownInBody, thrownByBody)
-            threwOwnError = threwOwnError || threwOwn
+            ownThrown = TypeBinder.errorUnion(ownThrown, ownByBody)
             unsentErrors.append(contentsOf: unsentByBody)
         } else if let thrown = thrownByBody {
-            leaving = checkUncaught(statement, catches, thrown, threwOwn)
+            leaving = checkUncaught(statement, catches, thrown, ownByBody)
             catchesEverything = leaving == none
             if let left = leaving {
                 unsentErrors.append(contentsOf: unsentByBody.filter { left.equals(thrown) || Binder.isAmong($0.type, left) })
@@ -793,12 +799,60 @@ extension Binder {
         })
     }
 
+    /// The cases of an error that is a union, or the one it is.
+    static fn casesOf(_ error: TypeSymbol?) -> TypeSymbol[] {
+        guard let type = error else {
+            return []
+        }
+
+        return StructuralUnionTypeSymbol.of(type)?.cases ?? [type]
+    }
+
+    /// Of the function's own errors in a 'do', those these catches do not
+    /// take for certain: 'catch let e as Own' takes every Own, also where
+    /// what the body throws is an 'any Error'.
+    fn ownLeft(_ own: TypeSymbol?, _ catches: BoundCatch[]) -> TypeSymbol? {
+        var left: TypeSymbol? = none
+        for each in Binder.casesOf(own) where !catches.contains(where: { $0.guardExpression == none && takes($0.pattern, each) }) {
+            left = TypeBinder.errorUnion(left, each)
+        }
+
+        return left
+    }
+
+    /// Whether a catch's pattern matches every error of a type.
+    fn takes(_ pattern: BoundPattern?, _ error: TypeSymbol) -> Bool {
+        guard let written = pattern else {
+            return true
+        }
+
+        if let either = written as? BoundOrPattern {
+            return takes(either.left, error) || takes(either.right, error)
+        }
+
+        if let test = written as? BoundTypeTestPattern {
+            return Conversions.isAlways(error, test.testedType, conversions.equivalence)
+        }
+
+        return written is BoundWildcardPattern || written is BoundBindingPattern
+    }
+
+    /// Whether a catch may be given one of these errors, the function's own:
+    /// not where it asks for a type none of them can be.
+    fn mayBeGivenOwn(_ pattern: BoundPattern?, _ own: TypeSymbol?) -> Bool {
+        guard let test = pattern as? BoundTypeTestPattern else {
+            return own != none
+        }
+
+        return Binder.casesOf(own).contains(where: { canBeOneAnother($0, test.testedType) })
+    }
+
     /// Checks where an error goes when the catches of a 'do' do not take
     /// every error its body throws: what they miss leaves the 'do', as in
     /// Swift, and has to have somewhere to go like any other throw.
     /// What may leave: of 'EA | EB' where the catches take every EA, an EB
     /// alone (#2510); none where the catches were found to take every error.
-    fn checkUncaught(_ statement: DoStatementSyntax, _ catches: BoundCatch[], _ thrown: TypeSymbol, _ threwOwn: Bool) -> TypeSymbol? {
+    fn checkUncaught(_ statement: DoStatementSyntax, _ catches: BoundCatch[], _ thrown: TypeSymbol, _ own: TypeSymbol?) -> TypeSymbol? {
         if thrown.isError {
             return thrown
         }
@@ -871,10 +925,13 @@ extension Binder {
         // What escapes is part of what this body throws, for an enclosing
         // 'do' to match and a closure's type to claim.
         thrownInBody = TypeBinder.errorUnion(thrownInBody, leaving)
-        threwOwnError = threwOwnError || threwOwn
+        let ownLeaving = Binder.casesOf(ownLeft(own, catches)).filter { leaving.equals(thrown) || Binder.isAmong($0, leaving) }
+        for each in ownLeaving {
+            ownThrown = TypeBinder.errorUnion(ownThrown, each)
+        }
 
         if rethrowing && catchDepth == 0 {
-            if threwOwn {
+            if !ownLeaving.isEmpty {
                 error(.ERR_RethrowsThrowsItsOwn, span, "the catches do not cover \(witness), so that error leaves this 'do', and a 'rethrows' function may only throw what one of its own closure parameters throws")
             }
 
@@ -916,7 +973,10 @@ extension Binder {
         // 'throw error', what a 'catch' was given by a 'do' that threw only
         // what the closure parameters throw, is no error of its own (#2521).
         let passesOn = passesErrorOn(value)
-        threwOwnError = threwOwnError || !passesOn
+        if !passesOn {
+            ownThrown = TypeBinder.errorUnion(ownThrown, value.type)
+        }
+
         if tryDepth > 0 && canThrowHere() {
             threwInTry = true
         }
@@ -959,7 +1019,7 @@ extension Binder {
     fn bindDefer(_ statement: DeferStatementSyntax) -> BoundStatement {
         let saved = saveEffects()
         let savedLoops = (loopDepth, loopLabels, switchCases)
-        let savedThrown = (thrownInBody, threwOwnError, unsentErrors)
+        let savedThrown = (thrownInBody, ownThrown, unsentErrors)
         let savedOutside = jumpsOutsideDefer
         jumpsOutsideDefer = loopDepth > 0 || !switchCases.isEmpty || deferDepth > 0 && jumpsOutsideDefer
         declaredThrows = none
@@ -975,7 +1035,7 @@ extension Binder {
 
         deferDepth -= 1
         (loopDepth, loopLabels, switchCases) = savedLoops
-        (thrownInBody, threwOwnError, unsentErrors) = savedThrown
+        (thrownInBody, ownThrown, unsentErrors) = savedThrown
         jumpsOutsideDefer = savedOutside
         restoreEffects(saved)
 

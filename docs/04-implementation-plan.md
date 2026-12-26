@@ -3335,6 +3335,21 @@ member at a time.
   taken out of its `try?`. A call is taken to do anything, but to a variable
   that nothing outside the function holds. An arithmetic operator that ends
   the program is not looked for.
+
+  What is written elsewhere takes with it what it needs there (#3112, #3137,
+  #3145, #3152, #3153, #3197). A declaration goes with the comments right
+  above it and with the `#if` it is under, and a parameter or an argument with
+  the comments beside it: behind it on its line, or before it. Only the
+  editor's target is compiled, so what would be wrong for another alone is
+  refused by how it is written: a protocol, an initializer or an equality that
+  would name a member under an `#if` everywhere, a selection of a part of one.
+  A type is written as its place names it, `Outer.Kind` or `Main.Kind` where
+  `Kind` is none or another. A function made of statements is `unsafe`, on the
+  main actor and `nonisolated` as the member is, and keeps `@escaping` for its
+  parameters. New lines end as the document's do, and are indented by tabs
+  where those are; formatting a range or on type leaves the ends of lines
+  alone too, where formatting the whole document writes line feeds, as
+  `sable fmt` does.
 - Inlay hints: the type of each `let`/`var` written without one; the
   parameter an argument without a label is for, where the call takes more than
   one and the argument is not already that name; a closure's inferred

@@ -748,8 +748,23 @@ extension LanguageServer {
     /// it; what they declare and the member reads after comes back as the
     /// result. Not out of a generic function or a closure, nor statements
     /// that return, break or continue out of the selection, yield, defer,
-    /// or declare a type or function.
+    /// or declare a type or function. The function may do what the member
+    /// may: it is as unsafe, and on the same actor.
     fn extractFunction(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let plan = try extractFunction(place, onMainActor: false) else {
+            return none
+        }
+
+        // Where the program starts is on the main actor without saying so,
+        // which its function says only if it has to.
+        if let member = place.member, let symbol = place.analysis.compilation.getDeclaredSymbol(member), symbol.isStart && symbol.isOnMainActor && !symbol.hasAttribute("MainActor") {
+            plan.otherwise = try extractFunction(place, onMainActor: true)
+        }
+
+        return plan
+    }
+
+    fn extractFunction(_ place: RefactoringPlace, onMainActor: Bool) throws(LspError) -> EditPlan? {
         let document = place.document
         let model = place.model
         let source = document.text
@@ -929,7 +944,18 @@ extension LanguageServer {
                 throw place.no("the type of '\(parameter.symbol.name)' cannot be written")
             }
 
-            declared.append("_ \(standing("parameter", parameter.symbol)): " + (parameter.isInOut ? "inout " : "") + type)
+            // What says how a function may be used goes with it (#3153); a
+            // local's is one that is kept already.
+            var attributes = (parameter.symbol as? ParameterSymbol).map { DeclarationText.attributes($0) } ?? ((parameter.symbol as? LocalSymbol)?.type is FunctionTypeSymbol ? "@escaping " : "")
+            if attributes.contains("@autoclosure") {
+                throw place.no("'\(parameter.symbol.name)' is an '@autoclosure', which a function given it would evaluate")
+            }
+
+            if parameter.isInOut {
+                attributes = ""
+            }
+
+            declared.append("_ \(standing("parameter", parameter.symbol)): " + (parameter.isInOut ? "inout " : "") + attributes + type)
             arguments.append((parameter.isInOut ? "&" : "") + parameter.symbol.name)
         }
 
@@ -961,15 +987,22 @@ extension LanguageServer {
         // The function, after the member, indented as it is.
         var modifiers = ""
         for modifier in function.modifiers {
-            if modifier.kind == SableKind.StaticKeyword.raw || modifier.kind == SableKind.ClassKeyword.raw || modifier.kind == SableKind.MutatingKeyword.raw {
+            if modifier.kind == SableKind.StaticKeyword.raw || modifier.kind == SableKind.ClassKeyword.raw || modifier.kind == SableKind.MutatingKeyword.raw
+                || modifier.kind == SableKind.UnsafeKeyword.raw || modifier.kind == SableKind.NonisolatedKeyword.raw {
                 modifiers = modifiers + modifier.text + " "
             }
         }
 
+        // What is on the main actor by itself says so for the function too;
+        // what is there with its type, the function is with it as well.
+        let symbol = place.analysis.compilation.getDeclaredSymbol(member)
+        let isOnMainActor = onMainActor || (symbol?.hasAttribute("MainActor") ?? false)
+        let isUnsafe = !LanguageServer.hasModifier(function.modifiers, ["unsafe"]) && LanguageServer.isIn(first.parent!, { UnsafeStatementSyntax.cast($0) != none })
+
         let name = try place.name("name", LanguageServer.freshName("extracted", document.file.root))
-        let memberLine = LanguageServer.lineStartOf(bytes, member.span.start)
-        let memberIndent = TextSpan(from: memberLine, to: LanguageServer.firstSolid(bytes, memberLine)).of(source)
-        var signature = memberIndent + modifiers + "fn " + EditPlan.declaring("function", name) + "(" + declared.joined(separator: ", ") + ")"
+        let memberColumns = LanguageServer.indentAt(document, member.span.start)
+        let memberIndent = LanguageServer.spaces(memberColumns)
+        var signature = memberIndent + (isOnMainActor ? "@MainActor\n" + memberIndent : "") + modifiers + "fn " + EditPlan.declaring("function", name) + "(" + declared.joined(separator: ", ") + ")"
         if waiting {
             signature = signature + " async"
         }
@@ -989,11 +1022,23 @@ extension LanguageServer {
         let indent = TextSpan(from: selectedStart, to: first.span.start).of(source)
         let body = TextBuilder()
         body.append(signature + " {\n")
-        body.append(memberIndent + "    " + plan.copy(document, TextSpan(from: first.span.start, to: selectedEnd), from: indent.utf8Count, to: memberIndent.utf8Count + 4) + "\n")
+
+        // Out of an 'unsafe' block they go into one, what they give back
+        // with them.
+        let inner = memberIndent + (isUnsafe ? "        " : "    ")
+        if isUnsafe {
+            body.append(memberIndent + "    unsafe {\n")
+        }
+
+        body.append(inner + plan.copy(document, TextSpan(from: first.span.start, to: selectedEnd), from: LanguageServer.indentAt(document, first.span.start), to: inner.utf8Count) + "\n")
         if resultNames.count == 1 {
-            body.append(memberIndent + "    return " + resultNames[0] + "\n")
+            body.append(inner + "return " + resultNames[0] + "\n")
         } else if resultNames.count > 1 {
-            body.append(memberIndent + "    return (" + resultNames.joined(separator: ", ") + ")\n")
+            body.append(inner + "return (" + resultNames.joined(separator: ", ") + ")\n")
+        }
+
+        if isUnsafe {
+            body.append(memberIndent + "    }\n")
         }
 
         body.append(memberIndent + "}")

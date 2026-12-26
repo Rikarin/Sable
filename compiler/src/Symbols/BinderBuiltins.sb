@@ -636,11 +636,12 @@ extension Binder {
             return BoundError(node)
         }
 
-        return makeKeyPath(node, start, read.returnType, Binder.keyPathText(syntax.body), closure)
+        return makeKeyPath(node, start, read.returnType, Binder.keyPathText(syntax.body), serialized: Binder.serializedKeyPathText(syntax.body, made), closure)
     }
 
-    /// 'KeyPath(path: …, read: …)', as the compiler writes it.
-    fn makeKeyPath(_ syntax: SyntaxNode, _ root: TypeSymbol, _ value: TypeSymbol, _ path: String, _ read: BoundExpression) -> BoundExpression {
+    /// 'KeyPath(path: …, read: …)', as the compiler writes it, with
+    /// 'serializedPath:' where that is another.
+    fn makeKeyPath(_ syntax: SyntaxNode, _ root: TypeSymbol, _ value: TypeSymbol, _ path: String, serialized: String, _ read: BoundExpression) -> BoundExpression {
         let keyPath = core.keyPath!
         let type = keyPath.construct([root, value])
         var initializers: FunctionSymbol[] = []
@@ -653,7 +654,12 @@ extension Binder {
         let group = BoundFunctionGroup(syntax, none, initializers)
         group.substitution = .forType(type)
         let text = BoundLiteral(syntax, core.string, .Token(.Text(path)))
-        return bindCallToGroup(syntax, group, [text, read], ["path", "read"], [], type)
+        if serialized == path {
+            return bindCallToGroup(syntax, group, [text, read], ["path", "read"], [], type)
+        }
+
+        let keys = BoundLiteral(syntax, core.string, .Token(.Text(serialized)))
+        return bindCallToGroup(syntax, group, [text, keys, read], ["path", "serializedPath", "read"], [], type)
     }
 
     /// The type of what a key path leads to from a root, as a question:
@@ -695,6 +701,12 @@ extension Binder {
     /// 'address.city' for '\.address?.city': the members' names, from the
     /// root on.
     static fn keyPathText(_ body: ExpressionSyntax) -> String {
+        return keyPathText(body, { access, name in name })
+    }
+
+    /// The same, of each member's name as the closure has it; one that is ""
+    /// is left out.
+    static fn keyPathText(_ body: ExpressionSyntax, _ said: (SyntaxNode, String) -> String) -> String {
         var names: String[] = []
         var expression = body
         while let access = MemberAccessExpressionSyntax.cast(expression.node) {
@@ -709,12 +721,52 @@ extension Binder {
                 }
             }
 
-            names.append(name)
+            name = said(access.node, name)
+            if !name.isEmpty {
+                names.append(name)
+            }
+
             expression = access.expression
         }
 
         names.reverse()
         return names.joined(separator: ".")
+    }
+
+    /// The path by the keys '@serialize' gives the members, from the closure
+    /// that reads it.
+    static fn serializedKeyPathText(_ body: ExpressionSyntax, _ read: BoundClosure) -> String {
+        var keys: (node: SyntaxNode, key: String)[] = []
+        Binder.collectKeys(read.body, &keys)
+        return keyPathText(body, { access, name in
+            keys.first(where: { $0.node == access })?.key ?? name
+        })
+    }
+
+    static fn collectKeys(_ node: BoundNode, _ keys: inout (node: SyntaxNode, key: String)[]) {
+        if let access = node as? BoundFieldAccess, let key = Binder.serializedKey(access.field) {
+            keys.append((node: access.syntax, key: key))
+        }
+
+        for child in node.children {
+            Binder.collectKeys(child, &keys)
+        }
+    }
+
+    /// The key a stored field of a type that derives 'Serializable' is
+    /// written under, "" for a flattened one, whose members are the type's
+    /// own; none for any other property, which has its name.
+    static fn serializedKey(_ field: FieldSymbol) -> String? {
+        guard let type = field.containingSymbol as? NamedTypeSymbol, type.typeKind == .Struct, SerializeOptions.derives(type) else {
+            return none
+        }
+
+        guard let stored = DerivedConformance.storedFields(type.originalDefinition).first(where: { $0.displayName == field.displayName }) else {
+            return none
+        }
+
+        let member = SerializeOptions.of(type.originalDefinition).ofField(stored)
+        return member.flatten ? "" : member.key
     }
 
     // -----------------------------------------------------------------------

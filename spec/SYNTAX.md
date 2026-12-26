@@ -2465,8 +2465,13 @@ let city: KeyPath<Customer, String> = \.address.city
 let billing = \Customer.billing?.city        // KeyPath<Customer, String?>
 city.value(of: customer)                     // customer.address.city
 city.path                                    // "address.city"
+city.serializedPath                          // the same, or by the keys '@serialize' gives
 names(of: people.map(\.name))                // where a function is wanted, it is one
 ```
+
+Its `serializedPath` is of the keys its members are serialized under, where a
+struct derives `Serializable` and `@serialize` says others: `address.post_code`
+of `\.address.postCode`. A `flatten`ed member, which has no key, is left out.
 
 A key path is read only. As an argument it waits for its parameter, as a
 closure does, and settles type parameters: `fn field<V>(_ path: KeyPath<T,

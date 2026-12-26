@@ -30,323 +30,449 @@ struct SlhDsaAddress {
         hash = 0
     }
 
-    fn append(to bytes: inout U8[], compressed: Bool) {
+    /// The address written at another, whole: 22 bytes of it compressed, or
+    /// 32.
+    @inline(always)
+    unsafe fn write(at to: Int, compressed: Bool) {
         if compressed {
-            bytes.append(layer unchecked as U8)
-            appendBigEndian(&bytes, tree, 8)
-            bytes.append(type unchecked as U8)
+            store8(layer unchecked as U8, to)
+            store64(tree.byteSwapped, to &+ 1)
+            store8(type unchecked as U8, to &+ 9)
         } else {
-            appendBigEndian(&bytes, U64(layer), 4)
-            appendBigEndian(&bytes, 0, 4)
-            appendBigEndian(&bytes, tree, 8)
-            appendBigEndian(&bytes, U64(type), 4)
+            store32(layer.byteSwapped, to)
+            store32(0, to &+ 4)
+            store64(tree.byteSwapped, to &+ 8)
+            store32(type.byteSwapped, to &+ 16)
         }
 
-        appendBigEndian(&bytes, U64(keyPair), 4)
-        appendBigEndian(&bytes, U64(chain), 4)
-        appendBigEndian(&bytes, U64(hash), 4)
-    }
-}
-
-fn appendBigEndian(_ bytes: inout U8[], _ value: U64, _ count: Int) {
-    var i = count - 1
-    while i >= 0 {
-        bytes.append((value >> U64(8 * i)) unchecked as U8)
-        i -= 1
+        let words = compressed ? to &+ 10 : to &+ 20
+        store32(keyPair.byteSwapped, words)
+        store32(chain.byteSwapped, words &+ 4)
+        store32(hash.byteSwapped, words &+ 8)
     }
 }
 
 /// SLH-DSA's algorithms (FIPS 205 §5 to §9) for a parameter set and a key's
-/// seeds: compiled once, whichever set a key is of.
+/// seeds: compiled once, whichever set a key is of. A key or a signature is
+/// a hundred thousand hashes and more of a few dozen bytes, so all of them
+/// work in memory of the scheme's, made once and zeroed as it is freed: what
+/// a function gives is written at an address in it, and a hash allocates
+/// nothing. Copies of a scheme share that memory, so it is for one
+/// computation at a time.
 struct SlhDsaScheme {
     let set: SlhDsaParameterSet
     let n: Int
-    let publicSeed: U8[]
 
-    // The secret seed, where there is one; zeroed by 'done'.
-    var secretSeed: U8[]
+    /// How many bytes come before the message in what is hashed: the public
+    /// seed and the address, or for SHA-2 the short address, the seed having
+    /// a block of its own.
+    let prefix: Int
 
-    // For SHA-2, the hashes after the public seed's block: SHA-256's, and
-    // SHA-512's for n of 24 and 32.
-    var seeded256: Sha256
-    var seeded512: Sha512
+    // The parts of it, by their offsets below.
+    let memory: SecretMemory
 
-    // What is hashed, a call at a time.
-    var input: U8[] = []
+    /// SHA-256's and SHA-512's states after the public seed's block.
+    static var seeded256At: Int => 0
+    static var seeded512At: Int => 32
+
+    /// The state worked in, then for SHA-2 a block and another's room.
+    static var stateAt: Int => 96
+
+    static var secretSeedAt: Int => 416
+
+    /// What F, PRF and H hash: a prefix, up to two nodes, and the padding,
+    /// 136 bytes at most.
+    static var shortAt: Int => 448
+
+    /// What T_l hashes: a prefix, up to 67 nodes, and the padding.
+    static var longAt: Int => 592
+
+    /// The two children of a node, of each height below 14.
+    static var childrenAt: Int => 2944
+
+    /// The roots of up to 35 FORS trees.
+    static var rootsAt: Int => 3840
+
+    /// The key or root that the layer above signs.
+    static var nodeAt: Int => 4960
+
+    /// The up to 67 digits of the message WOTS+ signs, a byte each.
+    static var digitsAt: Int => 4992
+
+    static var byteCount: Int => 5072
 
     init(_ set: SlhDsaParameterSet, publicSeed: U8[:], secretSeed: U8[:]) {
         self.set = set
         n = set.n
-        self.publicSeed = publicSeed.toArray()
-        self.secretSeed = secretSeed.toArray()
-        seeded256 = Sha256()
-        seeded512 = Sha512()
-        if !set.isShake {
-            var block = publicSeed.toArray()
-            block.append(repeating: 0, count: 64 - n)
-            seeded256.update(block)
-            block.append(repeating: 0, count: 64)
-            seeded512.update(block)
+        prefix = set.isShake ? set.n + 32 : 22
+        memory = SecretMemory(count: SlhDsaScheme.byteCount)
+        let base = memory.address
+        unsafe {
+            store(secretSeed, at: base + SlhDsaScheme.secretSeedAt)
+            if set.isShake {
+                store(publicSeed, at: base + SlhDsaScheme.shortAt)
+                store(publicSeed, at: base + SlhDsaScheme.longAt)
+                return
+            }
+
+            // The seed and zeros to a block's end, which 'memory' has.
+            let state = base + SlhDsaScheme.stateAt
+            BlockState<Sha256Blocks>.start(state, Sha256.initialState)
+            store(publicSeed, at: state + Sha256Blocks.stateBytes)
+            BlockState<Sha256Blocks>.compressBlock(state)
+            SlhDsaScheme.copy(state, to: base + SlhDsaScheme.seeded256At, Sha256Blocks.stateBytes)
+            Native.zero(state, Sha512Blocks.stateBytes + 2 * Sha512Blocks.blockBytes)
+            BlockState<Sha512Blocks>.start(state, Sha512.initialState)
+            store(publicSeed, at: state + Sha512Blocks.stateBytes)
+            BlockState<Sha512Blocks>.compressBlock(state)
+            SlhDsaScheme.copy(state, to: base + SlhDsaScheme.seeded512At, Sha512Blocks.stateBytes)
         }
     }
 
-    mutating fn done() {
-        secretSeed.zeroSecurely()
-        input.zeroSecurely()
+    @inline(always)
+    unsafe static fn copy(_ from: Int, to: Int, _ count: Int) {
+        NativeMemory.copy(from: RawPtr<U8>(address: from), to: RawPtr<U8>(address: to), byteCount: count)
     }
 
-    /// F, H, T_l and PRF (FIPS 205 §11.1 and §11.2): of the address and the
-    /// message, n bytes. PRF's message is the secret seed; 'wide' is H and
-    /// T_l's SHA-512 for n of 24 and 32.
-    mutating fn tweak(_ address: SlhDsaAddress, _ message: U8[:], wide: Bool = false) -> U8[] {
-        input.removeAll(keepingCapacity: true)
+    /// The address of what F, PRF and H hash, after its prefix.
+    var short: Int => memory.address &+ SlhDsaScheme.shortAt &+ prefix
+
+    /// The same of T_l's.
+    var long: Int => memory.address &+ SlhDsaScheme.longAt &+ prefix
+
+    /// Whether H and T_l are SHA-512's: SHA-2's, for n of 24 and 32.
+    var isWide: Bool => !set.isShake && n > 16
+
+    /// The address of a hash written before the message at another.
+    @inline(always)
+    unsafe fn begin(_ message: Int, _ address: SlhDsaAddress) {
+        address.write(at: message &- (set.isShake ? 32 : 22), compressed: !set.isShake)
+    }
+
+    /// The end of what is hashed written after a message of so many bytes:
+    /// how many whole blocks' bytes there are then, from the prefix on.
+    unsafe fn pad(_ message: Int, _ count: Int, wide: Bool) -> Int {
+        let start = message - prefix
+        let used = prefix + count
         if set.isShake {
-            input.append(contentsOf: publicSeed)
-            address.append(to: &input, compressed: false)
-            input.append(contentsOf: message)
-            return Sponge.hash(input, rate: 136, suffix: 0x1F, count: n)
+            let total = (used / 136 + 1) * 136
+            Native.zero(start + used, total - used)
+            store8(0x1F, start &+ used)
+            let last = start &+ total &- 1
+            store8(RawPtr<U8>(address: last).load(at: 0) | 0x80, last)
+            return total
         }
 
-        address.append(to: &input, compressed: true)
-        input.append(contentsOf: message)
-        if wide && n > 16 {
-            var hash = seeded512
-            hash.update(input)
-            return hash.finalize().bytes[..<n].toArray()
+        let block = wide ? Sha512Blocks.blockBytes : Sha256Blocks.blockBytes
+        let total = (used + (wide ? Sha512Blocks.lengthBytes : Sha256Blocks.lengthBytes)) / block * block + block
+        Native.zero(start + used, total - used)
+        store8(0x80, start &+ used)
+        // The seed's block is of the message too.
+        store64((8 * (block + used) unchecked as U64).byteSwapped, start &+ total &- 8)
+        return total
+    }
+
+    /// The hash of the blocks 'pad' ended, n bytes, written at an address,
+    /// which may be the message's own.
+    unsafe fn digest(_ message: Int, _ total: Int, wide: Bool, into result: Int) {
+        let start = message - prefix
+        let state = memory.address + SlhDsaScheme.stateAt
+        if set.isShake {
+            Native.zero(state, 200)
+            absorbKeccak(state, start, count: total, rate: 136)
+            SlhDsaScheme.copy(state, to: result, n)
+        } else if wide {
+            SlhDsaScheme.copy(memory.address + SlhDsaScheme.seeded512At, to: state, Sha512Blocks.stateBytes)
+            SlhDsaScheme.compress(Sha512Blocks.self, state, start, total)
+            var i = 0
+            while i < n {
+                store64(load64(state &+ i).byteSwapped, result &+ i)
+                i += 8
+            }
+        } else {
+            SlhDsaScheme.copy(memory.address + SlhDsaScheme.seeded256At, to: state, Sha256Blocks.stateBytes)
+            SlhDsaScheme.compress(Sha256Blocks.self, state, start, total)
+            var i = 0
+            while i < n {
+                store32(load32(state &+ i).byteSwapped, result &+ i)
+                i += 4
+            }
+        }
+    }
+
+    @inline(always)
+    unsafe static fn compress<Hash: BlockHash>(_ hash: Hash.Type, _ state: Int, _ blocks: Int, _ total: Int) {
+        if Hash.compressByInstructions(state: state, blocks: blocks, count: total) {
+            return
         }
 
-        var hash = seeded256
-        hash.update(input)
-        return hash.finalize().bytes[..<n].toArray()
+        var at = 0
+        while at < total {
+            SlhDsaScheme.copy(blocks + at, to: state + Hash.stateBytes, Hash.blockBytes)
+            Hash.compress(state: state, block: state + Hash.stateBytes)
+            at += Hash.blockBytes
+        }
     }
 
-    mutating fn prf(_ address: SlhDsaAddress) -> U8[] {
-        return tweak(address, secretSeed)
+    /// F, H, T_l and PRF (FIPS 205 §11.1 and §11.2): of the address and so
+    /// many bytes at 'short' or 'long', n bytes. 'wide' is H's and T_l's
+    /// SHA-512.
+    unsafe fn tweak(_ address: SlhDsaAddress, _ message: Int, _ count: Int, wide: Bool, into result: Int) {
+        self.begin(message, address)
+        self.digest(message, self.pad(message, count, wide: wide), wide: wide, into: result)
     }
 
-    /// chain (Algorithm 5): s steps of F from step i.
-    mutating fn chain(_ x: U8[:], _ i: Int, _ s: Int, _ address: inout SlhDsaAddress) -> U8[] {
-        var value = x.toArray()
+    /// PRF of the secret seed, at 'short'.
+    unsafe fn prf(_ address: SlhDsaAddress) {
+        SlhDsaScheme.copy(memory.address + SlhDsaScheme.secretSeedAt, to: short, n)
+        self.tweak(address, short, n, wide: false, into: short)
+    }
+
+    /// H of two nodes.
+    unsafe fn join(_ address: SlhDsaAddress, _ left: Int, _ right: Int, into result: Int) {
+        SlhDsaScheme.copy(left, to: short, n)
+        SlhDsaScheme.copy(right, to: short + n, n)
+        self.tweak(address, short, 2 * n, wide: isWide, into: result)
+    }
+
+    /// H of a node and the one beside it in a signature, which is the left
+    /// one if the node's index is odd; the node's own address is written
+    /// over.
+    unsafe fn climb(_ address: SlhDsaAddress, _ node: Int, isRight: Bool, _ sibling: U8[:]) {
+        SlhDsaScheme.copy(node, to: isRight ? short + n : short, n)
+        store(sibling, at: isRight ? short : short + n)
+        self.tweak(address, short, 2 * n, wide: isWide, into: node)
+    }
+
+    /// chain (Algorithm 5): s steps of F from step i, of the value at
+    /// 'short', in place. From one to the next only the address's last word
+    /// and the value differ.
+    unsafe fn chain(_ i: Int, _ s: Int, _ address: SlhDsaAddress) {
+        if s == 0 {
+            return
+        }
+
+        let value = short
+        self.begin(value, address)
+        let total = self.pad(value, n, wide: false)
         var j = i
         while j < i + s {
-            address.hash = U32(j)
-            value = tweak(address, value)
+            store32((j unchecked as U32).byteSwapped, value &- 4)
+            self.digest(value, total, wide: false, into: value)
             j += 1
         }
-
-        return value
     }
 
-    /// The base-16 digits of a message of n bytes and of its checksum
-    /// (Algorithm 7's steps 1 to 7).
-    fn wotsDigits(_ message: U8[:]) -> Int[] {
-        var digits: Int[] = []
+    /// The n bytes at an address added to a signature, which has room.
+    unsafe fn emit(_ from: Int, to signature: inout U8[]) {
+        appendBytes(to: &signature, from: from, count: n)
+    }
+
+    /// The base-16 digits of the n bytes at an address and of their
+    /// checksum (Algorithm 7's steps 1 to 7), written at 'digits'.
+    unsafe fn writeDigits(_ message: Int) {
+        let bytes = RawPtr<U8>(address: message)
         var checksum = 0
-        for byte in message {
-            digits.append(Int(byte >> 4))
-            digits.append(Int(byte & 15))
+        var i = 0
+        while i < n {
+            let byte = bytes.load(at: i)
+            store8(byte >> 4, digits &+ 2 &* i)
+            store8(byte & 15, digits &+ 2 &* i &+ 1)
             checksum += 30 - Int(byte >> 4) - Int(byte & 15)
+            i += 1
         }
 
         // Shifted left by 4, as 2 bytes: its first three digits.
-        digits.append((checksum >> 8) & 15)
-        digits.append((checksum >> 4) & 15)
-        digits.append(checksum & 15)
-        return digits
+        store8((checksum >> 8 & 15) unchecked as U8, digits &+ 2 &* n)
+        store8((checksum >> 4 & 15) unchecked as U8, digits &+ 2 &* n &+ 1)
+        store8((checksum & 15) unchecked as U8, digits &+ 2 &* n &+ 2)
+    }
+
+    var digits: Int => memory.address &+ SlhDsaScheme.digitsAt
+
+    unsafe fn digit(_ i: Int) -> Int => Int(RawPtr<U8>(address: digits).load(at: i))
+
+    /// The address with another type, of the same key pair.
+    static fn sameKeyPair(_ type: U32, _ address: SlhDsaAddress) -> SlhDsaAddress {
+        var other = address
+        other.setType(type)
+        other.keyPair = address.keyPair
+        return other
+    }
+
+    /// The key of the ends of a WOTS+ key's chains, at 'long'.
+    unsafe fn compressEnds(_ address: SlhDsaAddress, into result: Int) {
+        self.tweak(SlhDsaScheme.sameKeyPair(SlhDsaAddress.wotsPublicKey, address), long, set.wotsLength * n, wide: isWide, into: result)
     }
 
     /// wots_pkGen (Algorithm 6).
-    mutating fn wotsPublicKey(_ address: inout SlhDsaAddress) -> U8[] {
-        var secretAddress = address
-        secretAddress.setType(SlhDsaAddress.wotsSecret)
-        secretAddress.keyPair = address.keyPair
-        var ends: U8[] = []
+    unsafe fn wotsPublicKey(_ address: inout SlhDsaAddress, into result: Int) {
+        var secretAddress = SlhDsaScheme.sameKeyPair(SlhDsaAddress.wotsSecret, address)
         var i = 0
         while i < set.wotsLength {
             secretAddress.chain = U32(i)
-            var secret = prf(secretAddress)
+            self.prf(secretAddress)
             address.chain = U32(i)
-            ends.append(contentsOf: chain(secret, 0, 15, &address))
-            secret.zeroSecurely()
+            self.chain(0, 15, address)
+            SlhDsaScheme.copy(short, to: long + i * n, n)
             i += 1
         }
 
-        var publicAddress = address
-        publicAddress.setType(SlhDsaAddress.wotsPublicKey)
-        publicAddress.keyPair = address.keyPair
-        return tweak(publicAddress, ends, wide: true)
+        self.compressEnds(address, into: result)
     }
 
-    /// wots_sign (Algorithm 7).
-    mutating fn wotsSign(_ message: U8[:], _ address: inout SlhDsaAddress, into signature: inout U8[]) {
-        let digits = wotsDigits(message)
-        var secretAddress = address
-        secretAddress.setType(SlhDsaAddress.wotsSecret)
-        secretAddress.keyPair = address.keyPair
+    /// wots_sign (Algorithm 7), of the n bytes at an address.
+    unsafe fn wotsSign(_ message: Int, _ address: inout SlhDsaAddress, into signature: inout U8[]) {
+        self.writeDigits(message)
+        var secretAddress = SlhDsaScheme.sameKeyPair(SlhDsaAddress.wotsSecret, address)
         var i = 0
         while i < set.wotsLength {
             secretAddress.chain = U32(i)
-            var secret = prf(secretAddress)
+            self.prf(secretAddress)
             address.chain = U32(i)
-            signature.append(contentsOf: chain(secret, 0, digits[i], &address))
-            secret.zeroSecurely()
+            self.chain(0, self.digit(i), address)
+            self.emit(short, to: &signature)
             i += 1
         }
     }
 
-    /// wots_pkFromSig (Algorithm 8).
-    mutating fn wotsPublicKey(signature: U8[:], _ message: U8[:], _ address: inout SlhDsaAddress) -> U8[] {
-        let digits = wotsDigits(message)
-        var ends: U8[] = []
+    /// wots_pkFromSig (Algorithm 8), written over the message.
+    unsafe fn wotsPublicKey(signature: U8[:], over message: Int, _ address: inout SlhDsaAddress) {
+        self.writeDigits(message)
         var i = 0
         while i < set.wotsLength {
             address.chain = U32(i)
-            ends.append(contentsOf: chain(signature[i * n..<(i + 1) * n], digits[i], 15 - digits[i], &address))
+            store(signature[i * n..<(i + 1) * n], at: short)
+            self.chain(self.digit(i), 15 - self.digit(i), address)
+            SlhDsaScheme.copy(short, to: long + i * n, n)
             i += 1
         }
 
-        var publicAddress = address
-        publicAddress.setType(SlhDsaAddress.wotsPublicKey)
-        publicAddress.keyPair = address.keyPair
-        return tweak(publicAddress, ends, wide: true)
+        self.compressEnds(address, into: message)
     }
+
+    /// Where the first child of a node of a height above 0 is put; the
+    /// second is after it.
+    fn children(_ z: Int) -> Int => memory.address + SlhDsaScheme.childrenAt + 2 * (z - 1) * n
 
     /// xmss_node (Algorithm 9): the node i of height z.
-    mutating fn xmssNode(_ i: Int, _ z: Int, _ address: inout SlhDsaAddress) -> U8[] {
+    unsafe fn xmssNode(_ i: Int, _ z: Int, _ address: inout SlhDsaAddress, into result: Int) {
         if z == 0 {
             address.setType(SlhDsaAddress.wotsHash)
             address.keyPair = U32(i)
-            return wotsPublicKey(&address)
+            self.wotsPublicKey(&address, into: result)
+            return
         }
 
-        var children = xmssNode(2 * i, z - 1, &address)
-        children.append(contentsOf: xmssNode(2 * i + 1, z - 1, &address))
+        let left = self.children(z)
+        self.xmssNode(2 * i, z - 1, &address, into: left)
+        self.xmssNode(2 * i + 1, z - 1, &address, into: left + n)
         address.setType(SlhDsaAddress.treeNode)
         address.chain = U32(z)
         address.hash = U32(i)
-        return tweak(address, children, wide: true)
+        self.join(address, left, left + n, into: result)
     }
 
-    /// xmss_sign (Algorithm 10).
-    mutating fn xmssSign(_ message: U8[:], _ index: Int, _ address: inout SlhDsaAddress, into signature: inout U8[]) {
-        var path: U8[] = []
-        var j = 0
-        while j < set.treeHeight {
-            path.append(contentsOf: xmssNode((index >> j) ^ 1, j, &address))
-            j += 1
-        }
-
+    /// xmss_sign (Algorithm 10), of the n bytes at an address.
+    unsafe fn xmssSign(_ message: Int, _ index: Int, _ address: inout SlhDsaAddress, into signature: inout U8[]) {
         address.setType(SlhDsaAddress.wotsHash)
         address.keyPair = U32(index)
-        wotsSign(message, &address, into: &signature)
-        signature.append(contentsOf: path)
+        self.wotsSign(message, &address, into: &signature)
+        var j = 0
+        while j < set.treeHeight {
+            self.xmssNode((index >> j) ^ 1, j, &address, into: short)
+            self.emit(short, to: &signature)
+            j += 1
+        }
     }
 
-    /// xmss_pkFromSig (Algorithm 11).
-    mutating fn xmssRoot(_ index: Int, _ signature: U8[:], _ message: U8[:], _ address: inout SlhDsaAddress) -> U8[] {
+    /// xmss_pkFromSig (Algorithm 11), written over the message.
+    unsafe fn xmssRoot(_ index: Int, _ signature: U8[:], over message: Int, _ address: inout SlhDsaAddress) {
         address.setType(SlhDsaAddress.wotsHash)
         address.keyPair = U32(index)
         let wotsBytes = set.wotsLength * n
-        var node = wotsPublicKey(signature: signature[..<wotsBytes], message, &address)
+        self.wotsPublicKey(signature: signature[..<wotsBytes], over: message, &address)
         address.setType(SlhDsaAddress.treeNode)
-        address.hash = U32(index)
         var k = 0
         while k < set.treeHeight {
             address.chain = U32(k + 1)
-            let sibling = signature[wotsBytes + k * n..<wotsBytes + (k + 1) * n]
-            var pair: U8[] = []
-            if ((index >> k) & 1) == 0 {
-                address.hash = address.hash / 2
-                pair.append(contentsOf: node)
-                pair.append(contentsOf: sibling)
-            } else {
-                address.hash = (address.hash - 1) / 2
-                pair.append(contentsOf: sibling)
-                pair.append(contentsOf: node)
-            }
-
-            node = tweak(address, pair, wide: true)
+            address.hash = U32(index >> (k + 1))
+            self.climb(address, message, isRight: ((index >> k) & 1) == 1, signature[wotsBytes + k * n..<wotsBytes + (k + 1) * n])
             k += 1
         }
-
-        return node
     }
 
     /// The bytes of an XMSS signature: WOTS+'s, then the path.
     var xmssBytes: Int => (set.wotsLength + set.treeHeight) * n
 
-    /// ht_sign (Algorithm 12).
-    mutating fn hypertreeSign(_ message: U8[:], tree first: U64, leaf: Int, into signature: inout U8[]) {
+    /// Where the key or root is that the next layer signs.
+    var node: Int => memory.address &+ SlhDsaScheme.nodeAt
+
+    /// ht_sign (Algorithm 12), of 'node'.
+    unsafe fn hypertreeSign(tree first: U64, leaf: Int, into signature: inout U8[]) {
         var address = SlhDsaAddress()
-        address.tree = first
-        var start = signature.count
-        xmssSign(message, leaf, &address, into: &signature)
-        var root = xmssRoot(leaf, signature[start...], message, &address)
         var tree = first
-        var j = 1
+        var index = leaf
+        var j = 0
         while j < set.layers {
-            let index = Int(tree & ((1 << U64(set.treeHeight)) - 1))
-            tree >>= U64(set.treeHeight)
             address.layer = U32(j)
             address.tree = tree
-            start = signature.count
-            xmssSign(root, index, &address, into: &signature)
+            let start = signature.count
+            self.xmssSign(node, index, &address, into: &signature)
             if j < set.layers - 1 {
-                root = xmssRoot(index, signature[start...], root, &address)
+                self.xmssRoot(index, signature[start...], over: node, &address)
             }
 
+            index = Int(tree & ((1 << U64(set.treeHeight)) - 1))
+            tree >>= U64(set.treeHeight)
             j += 1
         }
     }
 
-    /// ht_verify (Algorithm 13): the root the signature leads to.
-    mutating fn hypertreeRoot(_ message: U8[:], _ signature: U8[:], tree first: U64, leaf: Int) -> U8[] {
+    /// ht_verify (Algorithm 13): the root the signature leads to from
+    /// 'node', written over it.
+    unsafe fn hypertreeRoot(_ signature: U8[:], tree first: U64, leaf: Int) {
         var address = SlhDsaAddress()
-        address.tree = first
-        var node = xmssRoot(leaf, signature[..<xmssBytes], message, &address)
         var tree = first
-        var j = 1
+        var index = leaf
+        var j = 0
         while j < set.layers {
-            let index = Int(tree & ((1 << U64(set.treeHeight)) - 1))
-            tree >>= U64(set.treeHeight)
             address.layer = U32(j)
             address.tree = tree
-            node = xmssRoot(index, signature[j * xmssBytes..<(j + 1) * xmssBytes], node, &address)
+            self.xmssRoot(index, signature[j * xmssBytes..<(j + 1) * xmssBytes], over: node, &address)
+            index = Int(tree & ((1 << U64(set.treeHeight)) - 1))
+            tree >>= U64(set.treeHeight)
             j += 1
         }
-
-        return node
     }
 
-    /// fors_skGen (Algorithm 14).
-    mutating fn forsSecret(_ address: SlhDsaAddress, _ index: Int) -> U8[] {
-        var secretAddress = address
-        secretAddress.setType(SlhDsaAddress.forsSecret)
-        secretAddress.keyPair = address.keyPair
+    /// fors_skGen (Algorithm 14), at 'short'.
+    unsafe fn forsSecret(_ address: SlhDsaAddress, _ index: Int) {
+        var secretAddress = SlhDsaScheme.sameKeyPair(SlhDsaAddress.forsSecret, address)
         secretAddress.hash = U32(index)
-        return prf(secretAddress)
+        self.prf(secretAddress)
     }
 
     /// fors_node (Algorithm 15).
-    mutating fn forsNode(_ i: Int, _ z: Int, _ address: inout SlhDsaAddress) -> U8[] {
+    unsafe fn forsNode(_ i: Int, _ z: Int, _ address: inout SlhDsaAddress, into result: Int) {
         if z == 0 {
-            var secret = forsSecret(address, i)
+            self.forsSecret(address, i)
             address.chain = 0
             address.hash = U32(i)
-            let node = tweak(address, secret)
-            secret.zeroSecurely()
-            return node
+            self.tweak(address, short, n, wide: false, into: result)
+            return
         }
 
-        var children = forsNode(2 * i, z - 1, &address)
-        children.append(contentsOf: forsNode(2 * i + 1, z - 1, &address))
+        let left = self.children(z)
+        self.forsNode(2 * i, z - 1, &address, into: left)
+        self.forsNode(2 * i + 1, z - 1, &address, into: left + n)
         address.chain = U32(z)
         address.hash = U32(i)
-        return tweak(address, children, wide: true)
+        self.join(address, left, left + n, into: result)
     }
 
     /// base_2b (Algorithm 4) of a digest: so many numbers of b bits.
-    fn digits(_ bytes: U8[:], bits: Int, count: Int) -> Int[] {
+    fn numbers(_ bytes: U8[:], bits: Int, count: Int) -> Int[] {
         var result: Int[] = []
         var at = 0
         var held = 0
@@ -366,18 +492,18 @@ struct SlhDsaScheme {
     }
 
     /// fors_sign (Algorithm 16).
-    mutating fn forsSign(_ digest: U8[:], _ address: inout SlhDsaAddress, into signature: inout U8[]) {
+    unsafe fn forsSign(_ digest: U8[:], _ address: inout SlhDsaAddress, into signature: inout U8[]) {
         let a = set.forsHeight
-        let indices = digits(digest, bits: a, count: set.forsTrees)
+        let indices = self.numbers(digest, bits: a, count: set.forsTrees)
         var i = 0
         while i < set.forsTrees {
-            var secret = forsSecret(address, (i << a) + indices[i])
-            signature.append(contentsOf: secret)
-            secret.zeroSecurely()
+            self.forsSecret(address, (i << a) + indices[i])
+            self.emit(short, to: &signature)
             var j = 0
             while j < a {
                 let s = (indices[i] >> j) ^ 1
-                signature.append(contentsOf: forsNode((i << (a - j)) + s, j, &address))
+                self.forsNode((i << (a - j)) + s, j, &address, into: short)
+                self.emit(short, to: &signature)
                 j += 1
             }
 
@@ -385,55 +511,48 @@ struct SlhDsaScheme {
         }
     }
 
-    /// fors_pkFromSig (Algorithm 17).
-    mutating fn forsPublicKey(_ signature: U8[:], _ digest: U8[:], _ address: inout SlhDsaAddress) -> U8[] {
+    /// fors_pkFromSig (Algorithm 17), at 'node'.
+    unsafe fn forsPublicKey(_ signature: U8[:], _ digest: U8[:], _ address: inout SlhDsaAddress) {
         let a = set.forsHeight
-        let indices = digits(digest, bits: a, count: set.forsTrees)
-        var roots: U8[] = []
+        let indices = self.numbers(digest, bits: a, count: set.forsTrees)
+        let roots = memory.address + SlhDsaScheme.rootsAt
         var i = 0
         while i < set.forsTrees {
             let at = i * (a + 1) * n
+            let index = (i << a) + indices[i]
+            let root = roots + i * n
             address.chain = 0
-            address.hash = U32((i << a) + indices[i])
-            var node = tweak(address, signature[at..<at + n])
+            address.hash = U32(index)
+            store(signature[at..<at + n], at: short)
+            self.tweak(address, short, n, wide: false, into: root)
             var j = 0
             while j < a {
                 address.chain = U32(j + 1)
-                let sibling = signature[at + (j + 1) * n..<at + (j + 2) * n]
-                var pair: U8[] = []
-                if ((indices[i] >> j) & 1) == 0 {
-                    address.hash = address.hash / 2
-                    pair.append(contentsOf: node)
-                    pair.append(contentsOf: sibling)
-                } else {
-                    address.hash = (address.hash - 1) / 2
-                    pair.append(contentsOf: sibling)
-                    pair.append(contentsOf: node)
-                }
-
-                node = tweak(address, pair, wide: true)
+                address.hash = U32(index >> (j + 1))
+                self.climb(address, root, isRight: ((index >> j) & 1) == 1, signature[at + (j + 1) * n..<at + (j + 2) * n])
                 j += 1
             }
 
-            roots.append(contentsOf: node)
             i += 1
         }
 
-        var rootsAddress = address
-        rootsAddress.setType(SlhDsaAddress.forsRoots)
-        rootsAddress.keyPair = address.keyPair
-        return tweak(rootsAddress, roots, wide: true)
+        SlhDsaScheme.copy(roots, to: long, set.forsTrees * n)
+        self.tweak(SlhDsaScheme.sameKeyPair(SlhDsaAddress.forsRoots, address), long, set.forsTrees * n, wide: isWide, into: node)
     }
 
     /// The root of the top layer's tree: PK.root (Algorithm 18).
-    mutating fn root() -> U8[] {
+    fn root() -> U8[] {
         var address = SlhDsaAddress()
         address.layer = U32(set.layers - 1)
-        return xmssNode(0, set.treeHeight, &address)
+        unsafe {
+            self.xmssNode(0, set.treeHeight, &address, into: node)
+        }
+
+        return memory.bytes(from: SlhDsaScheme.nodeAt, count: n)
     }
 
     /// H_msg (§11.1, §11.2): the digest of R, the public key and M′, m bytes.
-    fn messageDigest(_ r: U8[:], _ root: U8[:], _ domain: U8[:], _ message: U8[:]) -> U8[] {
+    fn messageDigest(_ r: U8[:], _ publicSeed: U8[:], _ root: U8[:], _ domain: U8[:], _ message: U8[:]) -> U8[] {
         let m = set.digestByteCount
         if set.isShake {
             var hash = Shake256()
@@ -465,10 +584,10 @@ struct SlhDsaScheme {
             seed.append(contentsOf: hash.finalize().bytes)
         }
 
-        var counter: U64 = 0
+        var counter: U8 = 0
         while whole.count < m {
             var block = seed
-            appendBigEndian(&block, counter, 4)
+            block.append(contentsOf: [0, 0, 0, counter])
             whole.append(contentsOf: n == 16 ? Sha256.hash(block).bytes : Sha512.hash(block).bytes)
             counter += 1
         }
@@ -533,35 +652,45 @@ struct SlhDsaScheme {
     }
 
     /// slh_sign_internal (Algorithm 19) of M′, a domain and a message, with
-    /// the private key's PRF key and root.
-    mutating fn sign(_ domain: U8[:], _ message: U8[:], prfKey: U8[:], root: U8[:], randomness: U8[:]) -> U8[] {
-        let r = messageRandom(prfKey, randomness, domain, message)
-        var signature = r
-        let (forsDigest, tree, leaf) = split(messageDigest(r, root, domain, message))
-        var address = SlhDsaAddress()
-        address.tree = tree
-        address.setType(SlhDsaAddress.forsTree)
-        address.keyPair = U32(leaf)
-        let start = signature.count
-        forsSign(forsDigest, &address, into: &signature)
-        let forsKey = forsPublicKey(signature[start...], forsDigest, &address)
-        hypertreeSign(forsKey, tree: tree, leaf: leaf, into: &signature)
+    /// the private key's PRF key and the public key.
+    fn sign(_ domain: U8[:], _ message: U8[:], prfKey: U8[:], publicKey: U8[:], randomness: U8[:]) -> U8[] {
+        let r = self.messageRandom(prfKey, randomness, domain, message)
+        let (forsDigest, tree, leaf) = self.split(self.messageDigest(r, publicKey[..<n], publicKey[n...], domain, message))
+        var signature: U8[] = []
+        signature.reserveCapacity(set.signatureByteCount)
+        signature.append(contentsOf: r)
+        var address = SlhDsaScheme.forsAddress(tree, leaf)
+        unsafe {
+            self.forsSign(forsDigest, &address, into: &signature)
+            self.forsPublicKey(signature[n...], forsDigest, &address)
+            self.hypertreeSign(tree: tree, leaf: leaf, into: &signature)
+        }
+
         return signature
     }
 
     /// slh_verify_internal (Algorithm 20).
-    mutating fn verify(_ domain: U8[:], _ message: U8[:], signature: U8[:], root: U8[:]) -> Bool {
+    fn verify(_ domain: U8[:], _ message: U8[:], signature: U8[:], publicKey: U8[:]) -> Bool {
         if signature.count != set.signatureByteCount {
             return false
         }
 
         let forsBytes = set.forsTrees * (set.forsHeight + 1) * n
-        let (forsDigest, tree, leaf) = split(messageDigest(signature[..<n], root, domain, message))
+        let (forsDigest, tree, leaf) = self.split(self.messageDigest(signature[..<n], publicKey[..<n], publicKey[n...], domain, message))
+        var address = SlhDsaScheme.forsAddress(tree, leaf)
+        unsafe {
+            self.forsPublicKey(signature[n..<n + forsBytes], forsDigest, &address)
+            self.hypertreeRoot(signature[n + forsBytes...], tree: tree, leaf: leaf)
+        }
+
+        return memory.bytes(from: SlhDsaScheme.nodeAt, count: n) == publicKey[n...]
+    }
+
+    static fn forsAddress(_ tree: U64, _ leaf: Int) -> SlhDsaAddress {
         var address = SlhDsaAddress()
         address.tree = tree
-        address.setType(SlhDsaAddress.forsTree)
+        address.type = SlhDsaAddress.forsTree
         address.keyPair = U32(leaf)
-        let forsKey = forsPublicKey(signature[n..<n + forsBytes], forsDigest, &address)
-        return hypertreeRoot(forsKey, signature[n + forsBytes...], tree: tree, leaf: leaf) == root
+        return address
     }
 }

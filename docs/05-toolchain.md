@@ -74,7 +74,8 @@ None of them changes what a build produces.
 A command line that a command cannot take is answered with what is wrong with
 it and where its options are, "see 'sable build --help'", on standard error,
 and exit status 2; not with the help itself, which is longer than a screen
-(#2895).
+(#2895). So are options that do not go together, rather than one of them being
+dropped (#2892).
 
 **A program run for an editor** (#1175). With `--message-format json`,
 `sable run` writes the object `{"type":"run","executable":<path>,

@@ -147,6 +147,41 @@ struct BuildCommand {
     /// What '--emit' takes, of 'build'.
     static let emitted: String[] = ["sil", "llvm-ir", "obj", "staticlib", "dylib", "plugin", "patch"]
 
+    /// Why the options given cannot be done together, naming the two, where
+    /// one of them would be dropped without a word (#2892); none where they
+    /// can. 'emit' is what is built, "" for a program or its LLVM IR.
+    static fn conflict(_ parsed: ParsedArguments, _ emit: String) -> String? {
+        let remarks = parsed.flag("vectorize-report") ? "--vectorize-report" : none
+        let counts = parsed.contains("profile-generate") ? "--profile-generate" : none
+        let guesses = parsed.contains("profile-use") ? "--profile-use" : none
+        if let first = counts, let second = guesses {
+            return "\(first) counts the calls and \(second) guesses from what was counted: one build does one of them"
+        }
+
+        if let report = remarks {
+            if let kind = parsed.values("emit").first {
+                return "\(report) writes its report instead of a build, so it does not go with --emit \(kind)"
+            }
+
+            if parsed.contains("output") {
+                return "\(report) writes its report to standard output, so it does not go with -o"
+            }
+        }
+
+        // A hot program, a plugin and a patch are built on their own path,
+        // a unit at a time (buildSeparately).
+        let separate = parsed.flag("hot") ? "--hot" : emit == "plugin" || emit == "patch" ? "--emit \(emit)" : none
+        guard let build = separate else {
+            return none
+        }
+
+        if build == "--hot" && (emit == "sil" || emit == "obj") {
+            return "--hot builds a program, so it does not go with --emit \(emit)"
+        }
+
+        return (remarks ?? counts ?? guesses).map { "\($0) is of a program compiled whole, so it does not go with \(build)" }
+    }
+
     /// The options of a file's build; none, having said why, for a command
     /// line that is not one: what only a package's build takes, or
     /// 'build''s alone for 'run'.
@@ -179,6 +214,11 @@ struct BuildCommand {
 
         if kinds.count > 1 || printsIr && kinds.count == 1 && kinds[0] != "plugin" && kinds[0] != "patch" {
             BuildCommand.fail("sable: --emit \(kinds[0]) does not go with --emit \(printsIr ? "llvm-ir" : kinds[1]): one build writes one of them")
+            return none
+        }
+
+        if let problem = BuildCommand.conflict(parsed, kinds.first ?? "") {
+            BuildCommand.fail("sable: \(problem)")
             return none
         }
 
@@ -404,9 +444,8 @@ struct BuildCommand {
 
         // What is written is none of what is read (#2893): a stage printed
         // is written to '-o' alone, or not at all.
-        let printed = options.emit == "sil" || options.emit == "vectorize-report"
-        let writesIr = options.emit == "llvm-ir" || options.printsIr
-        if let output = printed ? none : writesIr ? options.output : executable {
+        let printed = options.emit == "vectorize-report" || options.emit == "sil" || options.emit == "llvm-ir" || options.printsIr
+        if let output = printed ? options.output : executable {
             var read = [options.input]
             read.append(contentsOf: options.shared)
             read.append(contentsOf: OutputFiles.sources([tree]))
@@ -494,8 +533,12 @@ struct BuildCommand {
 
         // --emit shows a stage's output, even when a later stage could not run.
         if options.emit == "sil" {
-            Lines.write(sil)
-            return failed ? 1 : -1
+            guard let path = options.output else {
+                Lines.write(sil)
+                return failed ? 1 : -1
+            }
+
+            return failed ? 1 : BuildCommand.writeStage(sil, path)
         }
 
         if failed {
@@ -518,12 +561,7 @@ struct BuildCommand {
             // written to '-o <file>' where given, for clang to be given it (#635).
             let text = emitted.text
             if let path = options.output {
-                if (try? File.write(path, text)) == none {
-                    BuildCommand.fail("sable: cannot write '\(path)'")
-                    return 1
-                }
-
-                return -1
+                return BuildCommand.writeStage(text, path)
             }
 
             Lines.write(text)
@@ -594,6 +632,16 @@ struct BuildCommand {
         }
 
         return none
+    }
+
+    /// A stage's text written to '-o''s file: -1, or 1 where it cannot be.
+    static fn writeStage(_ text: String, _ path: String) -> Int {
+        if (try? File.write(path, text)) == none {
+            BuildCommand.fail("sable: cannot write '\(path)'")
+            return 1
+        }
+
+        return -1
     }
 
     /// An unoptimized build of one file, as a package's dev build is made

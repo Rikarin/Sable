@@ -419,7 +419,7 @@ final class ConnectionPool {
     /// How long a connection may be kept that has been idle since then and was
     /// made then: nothing or less once it is to be closed.
     fn timeLeft(idleSince: Duration, openedAt: Duration, _ at: Duration) -> Duration {
-        let idle = idleTimeout - (at - idleSince)
+        let idle = keptIdle - (at - idleSince)
         guard let most = lifetime else {
             return idle
         }
@@ -428,8 +428,15 @@ final class ConnectionPool {
         return life < idle ? life : idle
     }
 
+    /// How long a connection may be kept idle: not at all once main has
+    /// returned, as one the program keeps reading from, HTTP/2's, would keep
+    /// the program going.
+    var keptIdle: Duration => ProgramEnd.hasBegun ? .zero : idleTimeout
+
     /// Has the connections idle for too long closed from now on, by a task
-    /// that goes on while any is kept. Called as one is.
+    /// that goes on while any is kept. Its sleep keeps no program going, until
+    /// main has returned: then it closes what is kept, and goes on until all
+    /// is. Called as one is.
     fn startSweeping(_ all: inout PoolState) {
         if all.isOver || all.sweeper != none {
             return
@@ -438,13 +445,22 @@ final class ConnectionPool {
         let pool = self
         all.sweeper = Task.detached {
             var wait = pool.timeLeft(idleSince: .zero, openedAt: .zero, .zero)
-            while (try? await pool.sleep(wait)) != none {
+            while (try? await pool.pause(for: wait)) != none {
                 guard let next = pool.sweep() else {
                     return
                 }
 
                 wait = next
             }
+        }
+    }
+
+    /// The sweeper's sleep.
+    fn pause(for wait: Duration) async throws {
+        if ProgramEnd.hasBegun {
+            try await sleep(wait)
+        } else {
+            try await ProgramEnd.waiting { try await sleep(wait) }
         }
     }
 
@@ -485,6 +501,10 @@ final class ConnectionPool {
                 return none
             }
 
+            if ProgramEnd.hasBegun {
+                return .milliseconds(100)
+            }
+
             let least = idleTimeout / 8 < .milliseconds(100) ? .milliseconds(100) : idleTimeout / 8
             return next < least ? least : next
         }
@@ -517,7 +537,7 @@ final class ConnectionPool {
             if !shared.isUsable || hasOutlived(entry.http2OpenedAt, at) {
                 shared.retire()
                 entry.http2 = none
-            } else if let left = shared.closeIfIdle(for: idleTimeout) {
+            } else if let left = shared.closeIfIdle(for: keptIdle) {
                 next = left < next ? left : next
             } else {
                 entry.http2 = none
@@ -528,7 +548,7 @@ final class ConnectionPool {
             if !shared.isUsable || hasOutlived(entry.http3OpenedAt, at) {
                 shared.retire()
                 entry.http3 = none
-            } else if let left = shared.closeIfIdle(for: idleTimeout) {
+            } else if let left = shared.closeIfIdle(for: keptIdle) {
                 next = left < next ? left : next
             } else {
                 entry.http3 = none

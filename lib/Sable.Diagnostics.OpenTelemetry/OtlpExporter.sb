@@ -31,6 +31,11 @@ import Sable.Time
 /// `OpenTelemetry` calls and an exporter used alone needs. `forceFlush` waits for what is queued to be sent, and
 /// `shutdown` for that and the task's end, each for so long at most.
 ///
+/// A program whose main returns without `shutdown` ends all the same: what is
+/// held and queued then is sent, each request within the timeout, and once one
+/// fails the rest are given up on. Only `shutdown` bounds the whole of it, and
+/// says when it is done.
+///
 /// ```sable
 /// let collector = FakeHttpHandler()
 /// collector.respond(.ok, always: true)
@@ -153,6 +158,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         self.counts = counts
         worker = Task.detached {
             await Instrumentation.suppressed {
+                var fails = false
                 for await delivery in queue {
                     // A shutdown's time is over.
                     if Task.isCanceled {
@@ -160,14 +166,25 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
                         continue
                     }
 
+                    // Main has returned, and the collector did not take the one
+                    // before: a program is not kept for each of those queued
+                    // meanwhile to fail in turn.
+                    if fails && ProgramEnd.hasBegun {
+                        delivery.giveUp(counts)
+                        fails = !queue.isEmpty
+                        continue
+                    }
+
                     match delivery {
                         case .Send(let url, let body, let items, let answer) => {
                             let came = await OtlpExporter.deliver(client, url, body, items, headers, compression, exportProtocol)
+                            fails = came.isUnsent
                             counts.add(came, items)
                             answer?.send(came)
                         }
                         case .Call(let signal, let body, let items, let answer) => {
                             let came = await calls.deliver(signal, body, items)
+                            fails = came.isUnsent
                             counts.add(came, items)
                             answer?.send(came)
                         }
@@ -180,6 +197,12 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
 
             ended.send(true)
         }
+    }
+
+    // One let go of sends what it has and ends its task.
+    deinit {
+        flush()
+        queue.close()
     }
 
     /// The same, its timeouts and the waits between its attempts measured
@@ -360,8 +383,9 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     }
 
     /// The log records `write` holds sent every so often, on a task of its
-    /// own, until the task is canceled or the exporter shut down; and once
-    /// more then. An interval under a millisecond is taken as one.
+    /// own, until the task is canceled, the exporter shut down or the
+    /// program ends, which it does not keep it from; and once more then. An
+    /// interval under a millisecond is taken as one.
     ///
     /// ```sable
     /// let collector = FakeHttpHandler()
@@ -386,7 +410,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         let pause = interval < least ? least : interval
         return Task.detached {
             while !self.queue.isClosed && !Task.isCanceled {
-                try? await clock.sleep(for: pause)
+                try? await ProgramEnd.waiting { () throws(CancellationError) in try await clock.sleep(for: pause) }
                 self.flush()
             }
         }
@@ -674,6 +698,16 @@ union OtlpDelivery: Sendable {
 union OtlpAnswer: Sendable {
     Refused(Int, String)
     Unsent(String)
+
+    var isUnsent: Bool {
+        get {
+            if case .Unsent(_) = self {
+                return true
+            }
+
+            return false
+        }
+    }
 
     // The collector's count of those rejected is at most all of them.
     static fn answered(_ items: Int, rejected: Int) -> OtlpAnswer =>

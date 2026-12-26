@@ -4312,7 +4312,10 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   `BatchSpanProcessor` listening for spans, a `MetricReader` exporting every
   so often, and an `OtlpExporter` that is also the loggers' sink
   (`otel.logSink`), and sends the log records it holds every second, or as
-  often as `logInterval` says. `shutdown()` sends what is left.
+  often as `logInterval` says. `shutdown()` sends what is left. A program
+  that returns from its main without it ends all the same: what is held then
+  is sent, each request within its timeout, and once one fails the rest is
+  given up on.
 - **Nothing waits on the collector.** A processor and the exporter hold
   bounded queues; what finds one full is dropped and counted (`dropped`). The
   exporter encodes on the caller and sends on a task of its own, retrying
@@ -7692,7 +7695,9 @@ actor or the task that started them may start or run any.
   throws, the join throws, and a trap stops the program as on any thread. A
   thread ends by returning, and a program waits for every one it started,
   joined or not, as it does for its tasks (so a detached one runs to its end;
-  .NET's foreground threads). What its closure captures is Sendable, and
+  .NET's foreground threads). What the library does every so often for as long
+  as the program runs, as exporting its metrics, keeps no program going: its
+  sleep ends as main has returned, for it to be done a last time. What its closure captures is Sendable, and
   shared as a task's is. `Thread.current` (`id`, `name`: the main thread's is
   `main`, a worker's `sable-worker-N`), `sleep`, `yield`, `park` and `unpark`
   (one token a thread), `availableParallelism`: the processors the process is

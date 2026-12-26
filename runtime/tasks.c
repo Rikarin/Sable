@@ -106,7 +106,12 @@
 // The program ends once every task has finished or can no longer go on
 // (sable_tasks_drain): with nothing queued, running or asleep, a task still
 // waiting — on something no task will ever give — is dropped, its frames
-// destroyed by their drop functions, so what they held is given back.
+// destroyed by their drop functions, so what they held is given back. A task
+// may say that its sleeps are in the background (sable_task_background_sleep):
+// these keep no program going, and the one it is in as the program ends is cut
+// short, the task canceled, so that it does what it does last. As main
+// returns it ends early too, once: what it does may be what the program is
+// kept waiting by, a connection still open.
 
 struct SableHandler {
     void (*run)(void *context);   // a cancellation handler: run as the task is canceled
@@ -200,6 +205,7 @@ typedef struct SableTask {
     uint32_t shields;                // the cancellation shields it is in, one in another; changed by the task, under tree_lock
     int64_t deadline;                // asleep until this monotonic time
     int64_t sleeper;                 // its place among the sleepers, or -1
+    uint8_t background_sleep;        // its sleeps keep no program going (sable_task_background_sleep): 1, or 2 once main's return has ended one
     bool timed;                      // it sleeps until its deadline or a child's word (sable_task_timed_end), and
     bool timed_woken;                // has had it: set under timers.lock
     int32_t entry;                   // the session's entry it was spawned in, or by a task of (session.c); below 0 once that is to end
@@ -791,6 +797,8 @@ static struct {
     _Alignas(128) SpinLock lock;
     Sleeper *sleepers;
     int64_t count, capacity;
+    int64_t holding; // those of them that keep the program going
+    bool ended;      // nothing else is left to happen: none sleeps in the background
     uint64_t sequence;
     // Read by every worker each time round, and changed less.
     _Alignas(128) int64_t earliest;
@@ -812,7 +820,8 @@ static bool reactor_on;
 // blocking pool: neither is queued or asleep, but each will go on.
 static struct {
     _Alignas(128) int64_t io_waiting, blocking_running;
-    // Waiting for a background event, which alone keeps no program going.
+    // Waiting for a background event, or asleep in the background: neither
+    // alone keeps a program going.
     int64_t background_waiting;
     // How many times a task has begun, or ended, such a wait.
     int64_t background_changes;
@@ -1437,12 +1446,12 @@ static bool none_active(uint64_t active) {
     return (uint32_t)active == 0;
 }
 
-// Nothing queued, running, asleep, waiting for a socket or blocking:
-// nothing more will happen. Looked at twice, as a task may go from one of
+// Nothing queued, running, asleep but in the background, waiting for a
+// socket or blocking: nothing more will happen. Looked at twice, as a task may go from one of
 // those to another meanwhile: whatever wakes one is active first.
 static bool quiescent(void) {
     uint64_t active = __atomic_load_n(&hot.active, __ATOMIC_SEQ_CST);
-    return none_active(active) && __atomic_load_n(&timers.count, __ATOMIC_SEQ_CST) == 0
+    return none_active(active) && __atomic_load_n(&timers.holding, __ATOMIC_SEQ_CST) == 0
            && __atomic_load_n(&waits.io_waiting, __ATOMIC_SEQ_CST) == 0 && __atomic_load_n(&waits.blocking_running, __ATOMIC_SEQ_CST) == 0
            && __atomic_load_n(&settle.settling, __ATOMIC_SEQ_CST) == 0 && __atomic_load_n(&hot.active, __ATOMIC_SEQ_CST) == active;
 }
@@ -1667,6 +1676,17 @@ static void earliest_update(void) {
     }
 }
 
+// Under timers.lock: one sleeper more, or less, of the task's kind.
+static void sleepers_count(const SableTask *task, int64_t change) {
+    __atomic_store_n(&timers.count, timers.count + change, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(task->background_sleep, 0)) {
+        __atomic_fetch_add(&waits.background_changes, 1, __ATOMIC_SEQ_CST);
+        __atomic_fetch_add(&waits.background_waiting, change, __ATOMIC_SEQ_CST);
+    } else {
+        __atomic_store_n(&timers.holding, timers.holding + change, __ATOMIC_SEQ_CST);
+    }
+}
+
 // Under timers.lock. Whether its deadline is earlier than any before: the
 // parked, whose waits end at the earliest they knew of, are to be woken
 // (sleep_sooner) once the lock is let go.
@@ -1683,7 +1703,7 @@ static bool sleepers_add(SableTask *task) {
     }
 
     Sleeper sleeper = { task->deadline, timers.sequence++, task };
-    __atomic_store_n(&timers.count, timers.count + 1, __ATOMIC_SEQ_CST);
+    sleepers_count(task, 1);
     sleepers_up(timers.count - 1, sleeper);
     bool earlier = task->deadline < __atomic_load_n(&timers.earliest, __ATOMIC_SEQ_CST);
     earliest_update();
@@ -1705,7 +1725,7 @@ static void sleepers_remove(SableTask *task) {
     int64_t index = task->sleeper;
     task->sleeper = -1;
     Sleeper last = timers.sleepers[timers.count - 1];
-    __atomic_store_n(&timers.count, timers.count - 1, __ATOMIC_SEQ_CST);
+    sleepers_count(task, -1);
     if (index != timers.count) {
         sleepers_up(index, last);
         sleepers_down(last.task->sleeper, last);
@@ -2946,6 +2966,10 @@ static void escalate(SableTask *task, int64_t priority) {
     }
 }
 
+// Whether the entry point has returned: what still runs are the tasks and the
+// threads it left.
+static bool main_returned;
+
 // The task has suspended: it is put where it will be woken, now that no
 // frame of it runs, and the actor it held is let go — after, so that a wait
 // list it parks in under the actor misses nothing.
@@ -3006,7 +3030,18 @@ static void after_suspend(SableTask *task) {
 
         case PENDING_SLEEP: {
             spin_lock(&timers.lock);
-            bool canceled = __atomic_load_n(&task->canceled, __ATOMIC_ACQUIRE) || (__atomic_load_n(&task->timed, __ATOMIC_RELAXED) && __atomic_load_n(&task->timed_woken, __ATOMIC_RELAXED));
+            if (task->background_sleep && timers.ended) {
+                __atomic_store_n(&task->canceled, true, __ATOMIC_SEQ_CST);
+            }
+
+            // Main returned before it slept, which is to end the sleep early
+            // (sleepers_stop), once.
+            bool ending = task->background_sleep == 1 && __atomic_load_n(&main_returned, __ATOMIC_ACQUIRE);
+            if (ending) {
+                task->background_sleep = 2;
+            }
+
+            bool canceled = ending || __atomic_load_n(&task->canceled, __ATOMIC_ACQUIRE) || (__atomic_load_n(&task->timed, __ATOMIC_RELAXED) && __atomic_load_n(&task->timed_woken, __ATOMIC_RELAXED));
             bool earlier = !canceled && sleepers_add(task);
             spin_unlock(&timers.lock);
             if (canceled) {
@@ -3644,6 +3679,20 @@ bool sable_task_sleep(int64_t nanoseconds) {
 
     current_task->pending = PENDING_SLEEP;
     return true;
+}
+
+int64_t sable_tasks_ending(void) {
+    return __atomic_load_n(&main_returned, __ATOMIC_ACQUIRE);
+}
+
+// Whether the running task's sleeps are in the background from now on; and
+// whether they were. Such a sleep keeps no program going: it ends early as
+// main returns, and once nothing else is left to happen, the task then
+// canceled (sleepers_stop).
+int64_t sable_task_background_sleep(int64_t background) {
+    int64_t before = current_task->background_sleep;
+    current_task->background_sleep = background == 0 ? 0 : (sable_tasks_ending() ? 2 : 1);
+    return before;
 }
 
 // A wait for a child with a limit (withTimeout): the task says it begins,
@@ -4381,7 +4430,7 @@ static void main_loop(SableTask *until, const int32_t *done) {
         // Nothing to run until the page settles a call or a sleeper is due:
         // back to the page, which calls again then. Thread.blockOn ('done')
         // waits where it is: its caller is on the stack.
-        if (idle && done == NULL && (page_waits > 0 || __atomic_load_n(&timers.count, __ATOMIC_SEQ_CST) > 0)) {
+        if (idle && done == NULL && (page_waits > 0 || __atomic_load_n(until != NULL ? &timers.count : &timers.holding, __ATOMIC_SEQ_CST) > 0)) {
             __atomic_store_n(&hot.main_waiting, 0, __ATOMIC_SEQ_CST);
             mutex_unlock(&park_lock);
             __atomic_store_n(&settle.main_running, 1, __ATOMIC_SEQ_CST);
@@ -4544,6 +4593,43 @@ static bool locals_end(void);
 
 static void drain(void);
 
+// Main has returned: each task that sleeps in the background goes on. Or
+// nothing else is left to happen ('ended'): each is canceled as well, and none
+// sleeps so any more (after_suspend). One in a cancellation shield is only
+// woken.
+static void sleepers_stop(bool ended) {
+    spin_lock(&timers.lock);
+    timers.ended = ended;
+    uint64_t begun = timers.sequence;
+    spin_unlock(&timers.lock);
+    for (;;) {
+        // Active before it stops sleeping, as the sleepers due are; and it
+        // does not finish before it is canceled, as it is not yet queued. One
+        // that sleeps again meanwhile is let be.
+        SableTask *task = NULL;
+        spin_lock(&timers.lock);
+        for (int64_t i = 0; i < timers.count && task == NULL; i++) {
+            if (timers.sleepers[i].task->background_sleep && timers.sleepers[i].sequence < begun) {
+                task = timers.sleepers[i].task;
+                hold_active();
+                sleepers_remove(task);
+                task->background_sleep = 2;
+            }
+        }
+
+        spin_unlock(&timers.lock);
+        if (task == NULL) {
+            return;
+        }
+
+        if (ended) {
+            sable_task_cancel(task);
+        }
+
+        schedule_held(task);
+    }
+}
+
 // As the entry point returns: every task still to run, run, the sleepers
 // too, and every thread the program started, ended; then every task still
 // waiting, which nothing will ever wake, dropped; and the thread-locals of
@@ -4552,6 +4638,8 @@ void sable_tasks_drain(void) {
 #ifdef SABLE_BROWSER
     main_away = false;
 #endif
+    __atomic_store_n(&main_returned, true, __ATOMIC_RELEASE);
+    sleepers_stop(false);
     do {
         drain();
 #ifdef SABLE_BROWSER
@@ -4576,10 +4664,12 @@ static void drain(void) {
 #endif
 
     // A signal may have come as the last task stopped, or a watched file
-    // changed: no more are told of,
-    // and what the last woke runs, before any task waiting is dropped.
+    // changed: no more are told of, and what the last woke runs, and what
+    // slept in the background does what it does last, before any task waiting
+    // is dropped.
     signals_stop();
     watches_stop();
+    sleepers_stop(true);
     main_loop(NULL, NULL);
 #ifdef SABLE_BROWSER
     if (main_away) {

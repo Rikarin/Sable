@@ -3238,7 +3238,9 @@ its SIL passes (`UnitParts.groups`): runs of its files' parts, the shared
 one in the first, each of about 60,000 SIL instructions, at most 8, so
 that LLVM optimizes and generates them side by side, as `-j` lets it; the
 link's ThinLTO optimizes no more modules at once than `-j` says either, and
-as many as the machine has cores where nothing does.
+as many as the machine has cores where nothing does. A link for Windows uses
+every core whatever `-j` says: lld-link writes the options it is given into
+the PDB, so the number would make two builds of one package differ.
 Whether the SIL passes inline across a unit's files: they do — the inliner
 copies in what the unit has the body of, its own functions from any file
 and the instances of generic ones it uses — and LLVM inlines what is left

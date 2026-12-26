@@ -585,7 +585,7 @@ Mitigations, in the order they should be implemented:
 |---|---|
 | `T: P` | conforms to protocol `P` |
 | `T: Widget` | is or inherits from class `Widget` |
-| `where T.Element == U` | same-type |
+| `where T.Element == U` | same-type: a value of either is one of the other, so after `T == Int?` a `T` is unwrapped, matched and tested as an `Int?` |
 | `T: Sized` | statically known size (excludes variable-size types) |
 | `T: Copyable` | not `@noncopy` — **implicit unless `~Copyable` is written** |
 | `T: Sendable` | safe to cross an isolation boundary |

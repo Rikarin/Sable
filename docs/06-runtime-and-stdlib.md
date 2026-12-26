@@ -6286,8 +6286,9 @@ into a `Configuration`.
   folder (`KnownFolder.Config`), outside any repository. A package's
   provider — a cloud secret store — is a conformance of its own.
 - **Binding.** `ConfigurationSection.bind` is `T.decode` from a
-  `ConfigurationDecoder`: a field is a key however cased, a number or a Bool
-  is parsed from text, and an error names the key, and shows the value where
+  `ConfigurationDecoder`: a field is a key however cased, and so is a case of
+  a union or an enum (`Decoder.ignoresCase`, false in the other formats), a
+  number or a Bool is parsed from text, and an error names the key, and shows the value where
   the view does ("Seeing it"). A field with no key
   keeps its initial value where it is `@serialize(defaulted)`, as for any
   format. No reflection.

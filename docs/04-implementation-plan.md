@@ -3341,7 +3341,9 @@ member at a time.
   list; `renames`, the old name of each renamed; `values`, what calls pass for
   each new one) and `move` (`to`, a file; `module`), offered with the client's
   commands `sable.changeSignature` and `sable.moveDeclaration` where its
-  `initializationOptions` say `prompts`.
+  `initializationOptions` say `prompts`. Of the methods to override, one that
+  is `final` or cannot be written, as a generic one, is left out of the rest,
+  and is a refusal where it is asked for by name (`names`) or the only one.
 
   No edit is given untried: the plan is made into new texts, the packages it
   reaches are compiled with them, the files it changes are lowered for the

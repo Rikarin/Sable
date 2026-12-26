@@ -111,24 +111,17 @@ extension LayoutEngine {
                     return i + 1
                 }
 
-                if glyphs.count + count - 1 > limit {
+                if glyphs.count - (gapEnd - gapStart) + count - 1 > limit {
                     return -1
                 }
 
-                var replacement: LayoutGlyph[] = []
-                let guess = glyphs[i].glyphClass == 2 ? 1 : 0
-                // A glyph of a ligature (a mark on one of its components)
-                // keeps its place on it, as HarfBuzz keeps it.
-                let onLigature = glyphs[i].ligature != 0
-                for k in 0..<count {
-                    var g = classified(glyphs[i], data.u16(sequence + 2 + 2 * k), guess: guess)
-                    g.multiplied = true
-                    if !onLigature {
-                        g.ligature = 0
-                        g.component = k
-                    }
+                if depth == 0 {
+                    return split(i, sequence + 2, count)
+                }
 
-                    replacement.append(g)
+                var replacement: LayoutGlyph[] = []
+                for k in 0..<count {
+                    replacement.append(piece(glyphs[i], k, data.u16(sequence + 2 + 2 * k)))
                 }
 
                 replace(i, 1, with: replacement)
@@ -174,6 +167,83 @@ extension LayoutEngine {
             case 8 => return reverseSubstitute(s, i, flag, markSet) ? i + 1 : -1
             case _ => return -1
         }
+    }
+
+    /// The `k`th of the glyphs that a glyph is split into.
+    fn piece(_ whole: LayoutGlyph, _ k: Int, _ glyph: Int) -> LayoutGlyph {
+        var g = classified(whole, glyph, guess: whole.glyphClass == 2 ? 1 : 0)
+        g.multiplied = true
+        // A glyph of a ligature (a mark on one of its components) keeps its
+        // place on it, as HarfBuzz keeps it.
+        if whole.ligature == 0 {
+            g.component = k
+        }
+
+        return g
+    }
+
+    /// The glyph split into the `count` glyphs read from `sequence` (none
+    /// takes it out), by a lookup applied along the run. The glyphs after it
+    /// are not moved for each: the run has a gap, `gapStart` to `gapEnd`,
+    /// brought along to end at the glyph split and filled from its start,
+    /// which is made larger, twice as large each time, where it is too
+    /// small, and closed once the lookup is done (`closeGap`). The index to
+    /// go on from.
+    mutating fn split(_ at: Int, _ sequence: Int, _ count: Int) -> Int {
+        let whole = glyphs[at]
+        moveGap(to: at)
+        var end = at
+        let lacking = count - 1 - (gapEnd - gapStart)
+        if lacking > 0 {
+            let grow = lacking + gapGrown
+            gapGrown += grow
+            for _ in 0..<grow {
+                glyphs.append(whole)
+            }
+
+            var j = glyphs.count - 1
+            while j > at + grow {
+                glyphs[j] = glyphs[j - grow]
+                j -= 1
+            }
+
+            end += grow
+        }
+
+        for k in 0..<count {
+            glyphs[gapStart + k] = piece(whole, k, data.u16(sequence + 2 * k))
+        }
+
+        gapStart += count
+        gapEnd = end + 1
+        return gapEnd
+    }
+
+    /// The gap moved to end before the glyph, which is not before it: the
+    /// glyphs between are moved over it.
+    mutating fn moveGap(to at: Int) {
+        if gapStart == gapEnd {
+            gapStart = at
+        } else {
+            for from in gapEnd..<at {
+                glyphs[gapStart] = glyphs[from]
+                gapStart += 1
+            }
+        }
+
+        gapEnd = at
+    }
+
+    /// The run closed up where a lookup that split glyphs left a gap.
+    mutating fn closeGap() {
+        if gapStart != gapEnd {
+            moveGap(to: glyphs.count)
+            glyphs.removeLast(gapEnd - gapStart)
+        }
+
+        gapStart = 0
+        gapEnd = 0
+        gapGrown = 0
     }
 
     /// The matched glyphs made the ligature glyph, at the first of them;

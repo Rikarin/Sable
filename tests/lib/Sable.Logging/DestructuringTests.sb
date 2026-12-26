@@ -224,3 +224,53 @@ fn anF32HasItsOwnDigits() {
     let single: F32 = 0.1
     expect(DestructuringPolicy().destructure(single) == .Float(0.1))
 }
+
+@derive(Serializable)
+struct Stock {
+    var counts: [String: Int]
+    var lines: Line[]
+}
+
+fn allocationsOf(_ policy: DestructuringPolicy, _ count: Int) -> (Int, Int, Int) {
+    let numbers = Int[](repeating: 7, count: count)
+    var fields: LogProperty[] = []
+    for _ in 0..<count {
+        fields.append(LogProperty("pin", .Int(1)))
+    }
+
+    let list = allocations(during: () => { expect(policy.destructure(numbers) != .Null) })
+    // Whose elements' own allocations are the same for each.
+    let lines = Line[](repeating: Line { sku: "a", quantity: 1 }, count: count)
+    let nested = allocations(during: () => { expect(policy.destructure(lines) != .Null) })
+    let sink = InMemoryEventSink()
+    let log = LoggerConfiguration().destructure(policy).writeTo(sink).create()
+    let event = LogEvent(level: .Info, template: "m", properties: [LogProperty("form", .Structure(type: none, properties: fields))])
+    let masking = allocations(during: () => { log.write(event) })
+    return (list, nested, masking)
+}
+
+// An element is one append: the list was copied for each. Of a list the
+// allocations are those of its growth, of what is masked one.
+@test
+fn whatIsKeptIsNotCopiedForEachElement() {
+    var policy = DestructuringPolicy()
+    policy.masked = ["pin"]
+    let few = allocationsOf(policy, 1000)
+    let many = allocationsOf(policy, 8000)
+    expect(many.0 - few.0 <= 8, "\(few.0) and \(many.0)")
+    expect(many.1 - few.1 <= 7000 * 2 + 8, "\(few.1) and \(many.1)")
+    expect(many.2 - few.2 <= 8, "\(few.2) and \(many.2)")
+    policy.maxCollectionCount = 5000
+    expect(allocationsOf(policy, 8000).0 <= many.0 + 1)
+}
+
+@test
+fn aPairsKeyIsItsOwnThroughWhatIsNested() {
+    var policy = DestructuringPolicy()
+    policy.maxCollectionCount = 1
+    let stock = Stock { counts: ["a": 1], lines: [Line { sku: "x", quantity: 2 }, Line { sku: "y", quantity: 3 }] }
+    let line = LogValue.Structure(type: "Line", properties: [LogProperty("sku", .Text("x")), LogProperty("quantity", .Int(2))])
+    expect(policy.destructure(stock) == .Structure(type: "Stock", properties: [
+        LogProperty("counts", .Dictionary([LogEntry(.Text("a"), .Int(1))])), LogProperty("lines", .Sequence([line])),
+    ]))
+}

@@ -92,8 +92,9 @@ final class FormatGroup {
     /// Broken somewhere in the middle: the rest of it indented once.
     var continued: Bool = false
 
-    /// The token the continuation began at.
+    /// The token the continuation began at, and where in the text it is.
     var continuedAt: U16 = 0
+    var continuedFrom: Int = 0
 
     var indents: Int = 0
 
@@ -258,7 +259,7 @@ final class FormatWriter {
         let closesGroup = Shape.isCloser(kind) && !groups.isEmpty && groups[groups.count - 1].closer == kind && (kind != SableKind.CloseBraceToken.raw || (hasBrace && !topOpensBody))
         let closesBody = kind == SableKind.CloseBraceToken.raw && hasBrace && topOpensBody
         if brokenBefore && !structuralBreak && !closesGroup && !closesBody && !Shape.continuesTheLineBefore(kind, parentKind) {
-            keepBreak(kind)
+            keepBreak(token)
         }
 
         writeTrivia(leading, true)
@@ -341,10 +342,12 @@ final class FormatWriter {
             braces.append(OpenBrace(opensBody: opensBody, mark: mark, oneLineMembers: oneLineMembers))
             if opensBody {
                 // A body is indented from its line, not from a continuation
-                // of it: 'if a &&\n    b {' closes at 'if'.
+                // of it: 'if a &&\n    b {' closes at 'if'. The body of what
+                // begins on the continued line belongs to that line: a
+                // closure of a call in a chain, a labeled loop (#2844).
                 if !groups.isEmpty {
                     let continued = groups[groups.count - 1]
-                    if continued.continued && continued.continuedAt != SableKind.CatchKeyword.raw {
+                    if continued.continued && continued.continuedAt != SableKind.CatchKeyword.raw && !Shape.beginsAfter(parent, continued.continuedFrom) {
                         continued.continued = false
                         continued.indents -= 1
                         outdent()
@@ -762,7 +765,7 @@ final class FormatWriter {
     }
 
     /// Keeps a break the author made, indenting what follows it.
-    fn keepBreak(_ at: U16) {
+    fn keepBreak(_ token: SyntaxToken) {
         // A break before the first token of a line is what the line is in
         // that breaks, not the line.
         var found: FormatGroup? = none
@@ -784,7 +787,8 @@ final class FormatWriter {
                 increaseIndent()
             } else if !group.broken && !group.continued {
                 group.continued = true
-                group.continuedAt = at
+                group.continuedAt = token.kind
+                group.continuedFrom = token.span.start
                 group.indents += 1
                 increaseIndent()
             }
@@ -1300,6 +1304,24 @@ struct Shape {
     /// line: 'var x: Int { get }' and 'xs.filter { $0 > 1 }'. Anything
     /// holding statements gets the indented form, except a declaration's
     /// body of one simple statement that its author wrote on one line.
+    /// Whether an expression with a body, a closure or a 'match', or the
+    /// loop a label is of, begins at or after a place in the text.
+    static fn beginsAfter(_ given: SyntaxNode?, _ start: Int) -> Bool {
+        guard let owner = given else {
+            return false
+        }
+
+        if owner.kind == SableKind.BraceClosureExpression.raw || owner.kind == SableKind.MatchExpression.raw {
+            return owner.span.start >= start
+        }
+
+        guard owner.kind == SableKind.Block.raw, let loop = Shape.parentOf(owner), let labeled = Shape.parentOf(loop) else {
+            return false
+        }
+
+        return labeled.kind == SableKind.LabeledStatement.raw && loop.span.start >= start
+    }
+
     static fn opensABody(_ given: SyntaxNode?) -> Bool {
         guard let parent = given else {
             return false

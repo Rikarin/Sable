@@ -117,19 +117,40 @@ static PlatformPipe fifo_open(const char *path, bool writes) {
     return socket_fail_as(NET_ERROR_UNSUPPORTED);
 }
 
-// The user's own temporary directory (%LOCALAPPDATA%\Temp), for locks.
+typedef BOOL(WINAPI *UserProfileDirectoryCall)(HANDLE, LPWSTR, LPDWORD);
+
+// A directory of this program's in the user's own (AppData\Local\Sable of the
+// profile), for locks. The profile is the one the system has for the user:
+// %TMP% is each process's own, and SHGetKnownFolderPath too goes by
+// %USERPROFILE%.
 static char *local_directory(bool any) {
     (void)any;
-    wchar_t path[MAX_PATH + 1];
-    DWORD length = GetTempPathW(MAX_PATH + 1, path);
-    if (length == 0 || length > MAX_PATH) {
+    // Loaded when it is needed, as known_folder's are, and kept.
+    HMODULE library = LoadLibraryExW(L"userenv.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    UserProfileDirectoryCall ask = library == NULL ? NULL : (UserProfileDirectoryCall)(void *)GetProcAddress(library, "GetUserProfileDirectoryW");
+    HANDLE token;
+    if (ask == NULL || !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
         ipc_fail();
         return NULL;
     }
 
-    // Without the separator it ends with.
-    if (length > 1 && (path[length - 1] == L'\\' || path[length - 1] == L'/')) {
-        path[length - 1] = L'\0';
+    static const wchar_t *const parts[] = { L"\\AppData", L"\\Local", L"\\Sable" };
+    wchar_t path[MAX_PATH + 32];
+    DWORD length = MAX_PATH;
+    BOOL found = ask(token, path, &length);
+    DWORD code = GetLastError();
+    CloseHandle(token);
+    if (!found) {
+        ipc_fail_with(code);
+        return NULL;
+    }
+
+    for (int i = 0; i < 3; i++) {
+        wcscat(path, parts[i]);
+        if (!CreateDirectoryW(path, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
+            ipc_fail();
+            return NULL;
+        }
     }
 
     return from_wide(path);

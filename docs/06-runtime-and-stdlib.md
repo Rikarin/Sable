@@ -4704,8 +4704,9 @@ the library calls as builtins; under WASI each throws `Unsupported`.
   writer (a byte, or a would-block). Windows has none.
 - **LocalListener, LocalStream.** One name everywhere: on POSIX a Unix domain
   socket `<name>.socket` in a directory of the user's own
-  (`$XDG_RUNTIME_DIR`, else `/tmp/sable-<uid>`, made 0700 and refused if it
-  is anyone else's), or `/tmp`, writable by all, for `.AnyUser`, or
+  (`/tmp/sable-<uid>`, made 0700 and refused if it is anyone else's; not
+  `$XDG_RUNTIME_DIR`, which a session has and the same user's cron job or
+  service has not), or `/tmp`, writable by all, for `.AnyUser`, or
   `/tmp` with the file the group's and 0660 for `.Group(name:)`; a socket
   left by a server that ended is taken over (connecting to it is refused),
   and the listener removes its file. A server for this user alone lets go of
@@ -4737,8 +4738,10 @@ the library calls as builtins; under WASI each throws `Unsupported`.
   A wait polls `sem_trywait` / `WaitForSingleObject(0)`, from 50 µs to 10 ms
   apart, so that a task never blocks its thread and a cancel or a timeout is
   heard; no system tells a waiter of another process's release.
-- **NamedMutex.** A file of the user's held by `flock` (POSIX) or opened to be
-  shared with no one (Windows): a holder that ends lets it go, as .NET's
+- **NamedMutex.** A file of the user's held by `flock` (POSIX, in the
+  directory of the user's sockets) or opened to be shared with no one
+  (Windows, in `AppData\Local\Sable` of the profile the system has for the
+  user, not `%TMP%`): a holder that ends lets it go, as .NET's
   abandoned mutex, and a thread-affine Windows mutex is no use to tasks that
   move between threads. Waiting polls as a semaphore's does.
 - **NamedEvent.** Shared memory of the name (64 bytes: a magic word, the

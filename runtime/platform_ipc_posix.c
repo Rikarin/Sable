@@ -103,14 +103,12 @@ static bool is_own_directory(const char *path) {
     return lstat(path, &info) == 0 && S_ISDIR(info.st_mode) && info.st_uid == getuid() && (info.st_mode & 077) == 0;
 }
 
+// By the user's number alone, not $XDG_RUNTIME_DIR, which a login session
+// has and a cron job or a service of the same user has not: they would not
+// find each other's.
 static char *local_directory(bool any) {
     if (any) {
         return strdup("/tmp");
-    }
-
-    const char *runtime = getenv("XDG_RUNTIME_DIR");
-    if (runtime != NULL && runtime[0] == '/' && is_own_directory(runtime)) {
-        return strdup(runtime);
     }
 
     char path[64];
@@ -400,25 +398,37 @@ static bool semaphore_remove(const char *name) {
 // flock's lock is the open file's: another opening of it, in this process
 // or another, waits for it; and it goes with the process.
 static PlatformHandle lock_try(const char *path) {
-    int fd;
-    do {
-        fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    } while (fd < 0 && errno == EINTR);
-    if (fd < 0) {
-        return ipc_fail();
-    }
+    for (;;) {
+        int fd;
+        do {
+            fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        } while (fd < 0 && errno == EINTR);
+        if (fd < 0) {
+            return ipc_fail();
+        }
 
-    int result;
-    do {
-        result = flock(fd, LOCK_EX | LOCK_NB);
-    } while (result != 0 && errno == EINTR);
-    if (result != 0) {
-        int code = errno;
-        close(fd);
-        return code == EWOULDBLOCK ? IO_WOULD_BLOCK : ipc_fail_with(code);
-    }
+        int result;
+        do {
+            result = flock(fd, LOCK_EX | LOCK_NB);
+        } while (result != 0 && errno == EINTR);
+        if (result != 0) {
+            int code = errno;
+            close(fd);
+            return code == EWOULDBLOCK ? IO_WOULD_BLOCK : ipc_fail_with(code);
+        }
 
-    return fd;
+        // One removed between the two calls locks out no one: the file of
+        // the name is another by now. (What clears /tmp removes a file not
+        // touched for days, so this one is touched.)
+        struct stat info;
+        if (fstat(fd, &info) == 0 && info.st_nlink == 0) {
+            close(fd);
+            continue;
+        }
+
+        futimens(fd, NULL);
+        return fd;
+    }
 }
 
 // ---- Serial ports --------------------------------------------------------------

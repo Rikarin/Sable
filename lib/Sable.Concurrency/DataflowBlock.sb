@@ -18,8 +18,9 @@ module Sable.Concurrency
 // A block's work runs with the task-locals of the code that made it
 // (TaskLocals), as a child task of that code would: a pipeline made where
 // a principal, a logger's scope or baggage is current works with it.
-// A block with workers of its own that is let go of is completed, as
-// 'complete' does: they work on what it holds, then end, and let go of it.
+// A block that is let go of is completed, as 'complete' does: its workers and
+// its links' task, which hold what it is made of and not the block, give what
+// it holds, then end, and let go of it.
 
 /// What a dataflow block takes items in by: every block but a source of
 /// its own, and what code feeding a pipeline sends to.
@@ -60,10 +61,15 @@ public struct DataflowIterator<Value: Sendable>: AsyncIterator {
     public alias Element = Value
 
     let outlet: BlockOutlet<Value>
+
+    // What a join is told by that nobody takes its pairs any more.
+    // sable:allow unused_internal: it is only held, for its `deinit`
+    let taker: JoinTaker<Value>?
     var done: Bool
 
-    init(_ outlet: BlockOutlet<Value>) {
+    init(_ outlet: BlockOutlet<Value>, taker: JoinTaker<Value>? = none) {
         self.outlet = outlet
+        self.taker = taker
         done = false
     }
 
@@ -639,6 +645,48 @@ final class BlockOutlet<T: Sendable> {
         }
 
         return true
+    }
+}
+
+// What a block that only holds items is made of: 'BufferBlock' and
+// 'BroadcastBlock'. Its links, and the join it is a target of, hold this, so
+// that the block itself is let go of once nobody sends to it or reads from it.
+@immutable
+final class HeldItems<T: Sendable> {
+    let outlet: BlockOutlet<T>
+    let status: BlockStatus
+
+    // What else its fault stops: the join it is a target of.
+    let faulted: @Sendable (any Error) -> Void
+
+    init(capacity: Int?, toEvery: Bool, faulted: @escaping @Sendable (any Error) -> Void) {
+        if let room = capacity {
+            precondition(room > 0, "a block holding \(room) items")
+        }
+
+        outlet = BlockOutlet(capacity, toEvery: toEvery)
+        status = BlockStatus()
+        self.faulted = faulted
+    }
+
+    fn complete() {
+        outlet.finish(none)
+        status.finished.succeed(true)
+    }
+
+    fn fault(_ error: any Error) {
+        if status.record(error, outlet.drained) {
+            // Closed first: nothing comes after what is dropped.
+            outlet.finish(error)
+            drop()
+            status.finished.succeed(true)
+            faulted(error)
+        }
+    }
+
+    // What it holds let go of.
+    fn drop() {
+        while outlet.tryReceive() != none { }
     }
 }
 

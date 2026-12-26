@@ -4,9 +4,9 @@ module Compiler.SIL
 //
 // The C# keeps each aggregate's layout in a ConditionalWeakTable, by the
 // type object; with no weak table (docs/selfhost.md, gap 4), the layout is
-// kept on the type, under a Mutex, as any thread may ask. Worked out
-// each time it is asked for, a nested type's layout costs time exponential
-// in its depth. The pointer width is a [ThreadStatic] in the C#, each
+// kept on the type, under a Mutex, as any thread may ask: a struct's, a
+// tuple's, an object's and an enum's. Worked out each time it is asked for,
+// a nested type's layout costs time exponential in its depth. The pointer width is a [ThreadStatic] in the C#, each
 // thread's own: a ThreadLocal here, read only once some thread has asked
 // for one other than 8, so that a native target's lowering, which asks for
 // it everywhere, pays one relaxed load.
@@ -89,6 +89,18 @@ public struct TypeLayout {
 
             return spare + empty
         }
+    }
+
+    /// How an enum is laid out: in a scalar's spare values ('niche') or a
+    /// tag's ('tagNiche'), if it is; the values its own tag has to spare
+    /// ('spareTag'); what 'area' says; and its size and alignment.
+    struct EnumLayout {
+        let niche: NicheLayout?
+        let tagNiche: NicheLayout?
+        let spareTag: (bytes: Int, first: Int)?
+        let area: (count: Int, unit: Int)
+        let size: Int
+        let align: Int
     }
 
     /// Each thread's pointer width, 0 for the default (the C#'s
@@ -185,19 +197,7 @@ public struct TypeLayout {
         }
 
         if let enumType = type as? EnumType {
-            if TypeLayout.isNullable(enumType) {
-                return TypeLayout.pointerBytes
-            }
-
-            if let niche = TypeLayout.niche(enumType) {
-                return niche.bytes
-            }
-
-            if let niche = TypeLayout.tagNiche(enumType) {
-                return TypeLayout.size(niche.payload)
-            }
-
-            return TypeLayout.taggedSize(enumType)
+            return TypeLayout.of(enumType).size
         }
 
         if let structType = type as? StructType {
@@ -286,19 +286,7 @@ public struct TypeLayout {
         }
 
         if let enumType = type as? EnumType {
-            if TypeLayout.isNullable(enumType) {
-                return TypeLayout.pointerBytes
-            }
-
-            if let niche = TypeLayout.niche(enumType) {
-                return niche.bytes
-            }
-
-            if let niche = TypeLayout.tagNiche(enumType) {
-                return TypeLayout.align(niche.payload)
-            }
-
-            return (TypeLayout.area(enumType).unit).max(other: TypeLayout.tagBytes(enumType))
+            return TypeLayout.of(enumType).align
         }
 
         if let vector = type as? VectorType {
@@ -372,6 +360,43 @@ public struct TypeLayout {
         let laidOut = TypeLayout.layOut(type.elements, false, 0)
         TypeLayout.keeping.withLock({ _ in type.layoutKept = laidOut })
         return laidOut
+    }
+
+    /// An enum's layout. One with no cases yet is being made, and none is
+    /// kept for it.
+    static fn of(_ type: EnumType) -> EnumLayout {
+        if let known = TypeLayout.keeping.withLock({ _ in type.layoutKept }) {
+            return known
+        }
+
+        let laidOut = TypeLayout.layOut(type)
+        if !type.cases.isEmpty {
+            TypeLayout.keeping.withLock({ _ in type.layoutKept = laidOut })
+        }
+
+        return laidOut
+    }
+
+    static fn layOut(_ type: EnumType) -> EnumLayout {
+        let area = TypeLayout.findArea(type)
+        if TypeLayout.isNullable(type) {
+            return EnumLayout(niche: none, tagNiche: none, spareTag: none, area: area, size: TypeLayout.pointerBytes, align: TypeLayout.pointerBytes)
+        }
+
+        if let niche = TypeLayout.findNiche(type) {
+            return EnumLayout(niche: niche, tagNiche: none, spareTag: none, area: area, size: niche.bytes, align: niche.bytes)
+        }
+
+        let tagNiche = TypeLayout.findTagNiche(type)
+        let spareTag = TypeLayout.findSpareTag(type, tagNiche)
+        if let niche = tagNiche {
+            return EnumLayout(niche: none, tagNiche: niche, spareTag: spareTag, area: area, size: TypeLayout.size(niche.payload), align: TypeLayout.align(niche.payload))
+        }
+
+        let tag = TypeLayout.tagBytes(type)
+        let align = area.unit.max(other: tag)
+        let end = area.count == 0 ? tag : TypeLayout.roundUp(tag, area.unit) + area.count * area.unit
+        return EnumLayout(niche: none, tagNiche: none, spareTag: spareTag, area: area, size: TypeLayout.roundUp(end, align), align: align)
     }
 
     /// Held while a layout kept on its type ('layoutKept', 'writtenKept') is
@@ -509,7 +534,11 @@ public struct TypeLayout {
 
     public static fn someCase(_ type: EnumType) -> Int => type.cases[0].payload == none ? 1 : 0
 
-    public static fn niche(_ type: EnumType) -> NicheLayout? {
+    /// One case holding a Bool or a Char and the rest nothing: held in the
+    /// scalar, each other case one of the values it never takes.
+    public static fn niche(_ type: EnumType) -> NicheLayout? => TypeLayout.of(type).niche
+
+    static fn findNiche(_ type: EnumType) -> NicheLayout? {
         var payloads: (payload: SilType, index: Int)[] = []
         for (i, c) in type.cases.enumerated() {
             if let payload = c.payload {
@@ -539,7 +568,9 @@ public struct TypeLayout {
     /// (spareTag): one case holding an enum, the rest nothing, as many as
     /// the tag has values to spare. The enum is its payload, at its start;
     /// 'bytes' is the tag's, 'spare' its first value no payload takes.
-    public static fn tagNiche(_ type: EnumType) -> NicheLayout? {
+    public static fn tagNiche(_ type: EnumType) -> NicheLayout? => TypeLayout.of(type).tagNiche
+
+    static fn findTagNiche(_ type: EnumType) -> NicheLayout? {
         var payloads = 0
         var withPayload = 0
         for (i, c) in type.cases.enumerated() {
@@ -566,12 +597,15 @@ public struct TypeLayout {
     /// past the values its own cases take. None for an enum laid out at
     /// run time, whose metadata says (MetadataFlags.spareTag), and for one
     /// in a reference or a scalar.
-    public static fn spareTag(_ type: EnumType) -> (bytes: Int, first: Int)? {
-        if type.cases.isEmpty || SilType.isIndirect(type) || TypeLayout.isNullable(type) || TypeLayout.niche(type) != none {
+    public static fn spareTag(_ type: EnumType) -> (bytes: Int, first: Int)? => TypeLayout.of(type).spareTag
+
+    /// Of an enum in neither a reference nor a scalar.
+    static fn findSpareTag(_ type: EnumType, _ tagNiche: NicheLayout?) -> (bytes: Int, first: Int)? {
+        if type.cases.isEmpty || SilType.isIndirect(type) {
             return none
         }
 
-        if let niche = TypeLayout.tagNiche(type) {
+        if let niche = tagNiche {
             let first = niche.spare + type.cases.count - 1
             return first < TypeLayout.tagLimit(niche.bytes) ? (bytes: niche.bytes, first: first) : none
         }
@@ -592,7 +626,9 @@ public struct TypeLayout {
     /// bytes the heap aligns to: the area is integers of that many in LLVM,
     /// which aligns none of them to more, and the runtime lays out one made
     /// as the program runs so too (metadata.c, lay_out_enum).
-    public static fn area(_ type: EnumType) -> (count: Int, unit: Int) {
+    public static fn area(_ type: EnumType) -> (count: Int, unit: Int) => TypeLayout.of(type).area
+
+    static fn findArea(_ type: EnumType) -> (count: Int, unit: Int) {
         var payloads: SilType[] = []
         for c in type.cases {
             if let payload = c.payload {
@@ -631,13 +667,9 @@ public struct TypeLayout {
 
     /// Whether the enum is laid out as a tag and a payload area after it:
     /// neither a reference, nor a scalar's niche, nor its payload's tag's.
-    public static fn isTagged(_ type: EnumType) -> Bool => !TypeLayout.isNullable(type) && TypeLayout.niche(type) == none && TypeLayout.tagNiche(type) == none
-
-    public static fn taggedSize(_ type: EnumType) -> Int {
-        let area = TypeLayout.area(type)
-        let align = (area.unit).max(other: TypeLayout.tagBytes(type))
-        let end = area.count == 0 ? TypeLayout.tagBytes(type) : TypeLayout.areaOffset(type) + area.count * area.unit
-        return (end + align - 1) / align * align
+    public static fn isTagged(_ type: EnumType) -> Bool {
+        let layout = TypeLayout.of(type)
+        return !TypeLayout.isNullable(type) && layout.niche == none && layout.tagNiche == none
     }
 }
 

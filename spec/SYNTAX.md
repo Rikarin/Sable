@@ -3979,7 +3979,8 @@ statement of a block that gives a value.
 Sable.Core's raw memory: `RawPtr<T>`, an address and the type of what is
 there (`RawPtr<Opaque>` for C's `void *`), and `NonNull<T>`, one that is not
 null; `UnsafeBuffer<T>`, a run of values that, once made, is a checked
-random-access collection; `NativeMemory`, bytes at any alignment;
+random-access collection, and never `Sendable` (§19): its elements are written
+by whoever has a copy of it; `NativeMemory`, bytes at any alignment;
 `MemoryLayout<T>`'s `size`, `stride` and `alignment`; and `Memory.swap`,
 `replace` and `take`, which are safe. Making a pointer, stepping it and
 comparing it are safe; allocating, reading, writing and freeing through one

@@ -540,6 +540,16 @@ extension Binder {
             return compared
         }
 
+        // '.Denied' of an 'IoError | NetError': of the one member that has
+        // such a case, or of the one the qualifier names.
+        if let either = StructuralUnionTypeSymbol.of(inputType) {
+            return bindMemberCasePattern(pattern, either, inputType, owner)
+        }
+
+        if let optional = inputType as? OptionalTypeSymbol, StructuralUnionTypeSymbol.of(optional.underlyingType) != none, !(pattern.qualifier != none && owner is OptionalTypeSymbol), name != "Some", name != "None" {
+            return BoundSomePattern(pattern.node, optional, bindUnionCasePattern(pattern, optional.underlyingType))
+        }
+
         // An optional is 'union { Some(T), None }' (SYNTAX.md §4), so its two
         // cases can be spelled out as well as written 'let v?' and 'none'.
         if let optional = owner as? OptionalTypeSymbol {
@@ -625,6 +635,44 @@ extension Binder {
         }
 
         return BoundUnionCasePattern(pattern.node, inputType, unionCase, payload)
+    }
+
+    /// A case of one of the members of a union of types, matched in it.
+    fn bindMemberCasePattern(_ pattern: UnionCasePatternSyntax, _ either: StructuralUnionTypeSymbol, _ inputType: TypeSymbol, _ owner: TypeSymbol) -> BoundPattern {
+        let name = pattern.identifier.name
+        if owner.isError {
+            return BoundErrorPattern(pattern.node)
+        }
+
+        let members = either.cases.filter { member in
+            guard let named = member as? NamedTypeSymbol else {
+                return false
+            }
+
+            if pattern.qualifier != none {
+                return named.originalDefinition === (owner as? NamedTypeSymbol)?.originalDefinition
+            }
+
+            return named.members(named: name).contains(where: { $0 is UnionCaseSymbol || $0 is EnumCaseSymbol })
+        }
+
+        if members.count == 1 {
+            return BoundUnionMemberPattern(pattern.node, inputType, members[0], bindUnionCasePattern(pattern, members[0]))
+        }
+
+        if let first = members.first {
+            let fits = members.map({ "'\(either.shown($0))'" }).joined(separator: " and ")
+            error(.ERR_PatternTypeMismatch, pattern.node.span, "'.\(name)' is a case of \(fits) of '\(inputType.toDisplayString())': say which, '\(either.shown(first)).\(name)'")
+        } else if pattern.qualifier != none {
+            error(.ERR_PatternTypeMismatch, pattern.node.span, "'\(owner.toDisplayString())' is no member of '\(inputType.toDisplayString())'")
+        } else {
+            error(.ERR_UnknownUnionCase, pattern.identifier.span, "no member of '\(inputType.toDisplayString())' has a case named '\(name)'")
+        }
+
+        // Its bindings are still declared, so what uses them does not
+        // report them unknown too.
+        let nested = pattern.argumentList?.arguments.map({ bindPattern($0.pattern, ErrorTypeSymbol.instance) }) ?? []
+        return BoundErrorPattern(pattern.node, nested)
     }
 
     /// A label in a union case's pattern is the one its payload has at that

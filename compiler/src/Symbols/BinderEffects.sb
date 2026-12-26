@@ -718,15 +718,18 @@ extension Binder {
         ownThrown = savedOwn
         var catches: BoundCatch[] = []
 
+        // What the catches so far have left of it: 'error' after 'catch let e
+        // as Own' is no Own, as what an arm of a 'match' binds is none of
+        // what the arms before it took.
+        var remaining = errorType
+
         for clause in statement.catches {
             pushScope()
+            pushNarrowing([:])
 
             var pattern: BoundPattern? = none
             if let written = clause.pattern {
-                let savedComparing = comparingNames
-                comparingNames = true
-                pattern = bindPattern(written, errorType)
-                comparingNames = savedComparing
+                pattern = bindArmPattern(written, errorType, remaining)
             }
 
             // A bare 'catch' binds the error as 'error', per SYNTAX.md §18.
@@ -737,13 +740,16 @@ extension Binder {
                 caught.typeResolver = { resolved }
                 declare("error", caught)
                 errorLocal = caught
+                if !remaining.equals(errorType), !remaining.isError, !isNoncopyableUnion(remaining) {
+                    narrowed[narrowed.count - 1][caught] = [Narrowing(remaining)]
+                }
             }
 
             // What the closure parameters threw, under the name it has here;
             // not one still of a union with an error of the function's own.
             let named = errorLocal ?? (pattern as? BoundBindingPattern)?.local ?? (pattern as? BoundTypeTestPattern)?.local
             if thrownByBody != none && !mayBeGivenOwn(pattern, ownLeft(ownByBody, catches)), let caught = named,
-                !Binder.casesOf(caught.type).contains(where: { each in
+                !Binder.casesOf(narrowed.last?[caught]?.first?.type ?? caught.type).contains(where: { each in
                     Binder.casesOf(ownByBody).contains(where: { $0.equals(each) })
                 }) {
                 rethrownErrors.append(caught)
@@ -759,9 +765,13 @@ extension Binder {
                 popNarrowing()
             }
 
+            popNarrowing()
             popScope()
 
             catches.append(BoundCatch(clause.node, pattern, guardExpression, clauseBody, errorLocal))
+            if guardExpression == none, let taken = pattern {
+                remaining = self.remaining(remaining, [taken])
+            }
         }
 
         // With no catch, every error leaves, for an enclosing 'do' to match

@@ -3271,6 +3271,11 @@ do {
 }
 ```
 
+A clause is given what the ones before it leave: after `catch let e as Own`,
+the `error` of a `throws(Own | Far)` is a `Far`. `.NotFound(let p)` names a
+case of the one type of such a union that has it; where several have it, the
+clause says which, `Own.NotFound(let p)`.
+
 An error thrown as an `any Error & P`, or an `any AppError` of a protocol
 that refines Error, is caught by its own type; and `error as? any P` gives
 an `any Error` as the existential where its type conforms to P.

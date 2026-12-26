@@ -271,7 +271,7 @@ extension LanguageServer {
         let own = LanguageServer.declarationSpan(document, node)
         let isPublic = type.declaredAccessibility == .Public
         var bases = ""
-        if LanguageServer.baseOf(type) != none, let list = parts.baseTypes, let first = list.types.first(where: { _ in true }) {
+        if type.superclass != none, let list = parts.baseTypes, let first = list.types.first(where: { _ in true }) {
             // The class between takes its base's place.
             bases = ": \(plan.copy(document, first.node.span))"
             plan.replace(document, first.node.span, EditPlan.using("superclass", name))
@@ -337,7 +337,7 @@ extension LanguageServer {
     /// the classes above it first (#3202).
     static fn storedNames(_ place: RefactoringPlace, _ parts: TypeDeclarationParts, of type: NamedTypeSymbol) throws(LspError) -> String[] {
         var names: String[] = []
-        var above = LanguageServer.baseOf(type)
+        var above = type.superclass
         while let base = above {
             let fields = base.members.compactMap({ $0 as? FieldSymbol }).filter { !$0.isStatic && !$0.isConstant && !$0.isAbstract && !$0.isLazy && (!$0.isComputed || $0.backingField != none) && $0.backedProperty == none }
             let isElsewhere = base.originalDefinition.containingModule?.name != LanguageServer.moduleOf(place.document)
@@ -346,7 +346,7 @@ extension LanguageServer {
             }
 
             names.insert(contentsOf: fields.map { $0.name }.filter { !names.contains($0) }, at: 0)
-            above = LanguageServer.baseOf(base)
+            above = base.superclass
         }
 
         names.append(contentsOf: parts.members.filter({ LanguageServer.isStored(place.analysis, $0) }).map { LanguageServer.memberName(place.analysis, $0) }.filter { !names.contains($0) })
@@ -417,47 +417,59 @@ extension LanguageServer {
     }
 
     fn generateOverrides(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
-        guard let (node, _, type) = LanguageServer.typeAtName(place), type.typeKind == .Class, let base = LanguageServer.baseOf(type) else {
+        guard let (node, _, type) = LanguageServer.typeAtName(place), type.typeKind == .Class, let base = type.superclass else {
             return none
         }
 
         // Every method a class above has, that this one or one between does
-        // not have its own of already.
-        var found: FunctionSymbol[] = []
-        var has = type.members.compactMap { $0 as? FunctionSymbol }
+        // not have its own of already, each with what this class gives the
+        // type parameters of the one that declares it.
+        var found: (function: FunctionSymbol, arguments: TypeSubstitution)[] = []
+        let signature = { (each: FunctionSymbol, arguments: TypeSubstitution) in
+            "\(each.name)(\(each.parameters.map({ "\($0.passedLabel): \(SymbolDisplay.type(arguments.apply($0.type)))" }).joined(separator: ", ")))"
+        }
+
+        var has = Set<String>()
+        for member in type.members {
+            if let function = member as? FunctionSymbol {
+                has.insert(signature(function, .empty))
+            }
+        }
+
         var at: NamedTypeSymbol? = base
         let analysis = place.analysis
         let sameModule = { (each: NamedTypeSymbol) in each.originalDefinition.containingModule?.name == LanguageServer.moduleOf(place.document) }
         while let each = at {
+            let seen = TypeSubstitution.forType(each)
             for member in each.members {
                 guard let function = member as? FunctionSymbol, function.functionKind == .Ordinary, !function.isStatic, !function.isFinal, function.declaredAccessibility != .Private else {
                     continue
                 }
 
-                let isKnown = has.contains(where: { $0.name == function.name && $0.parameters.map({ $0.passedLabel }) == function.parameters.map({ $0.passedLabel }) && $0.parameters.map({ SymbolDisplay.type($0.type) }) == function.parameters.map({ SymbolDisplay.type($0.type) }) })
-                if isKnown || !(function.isOpen || function.isAbstract || function.isOverride || sameModule(each)) {
+                let own = signature(function, seen)
+                if has.contains(own) || !(function.isOpen || function.isAbstract || function.isOverride || sameModule(each)) {
                     continue
                 }
 
-                has.append(function)
-                found.append(function)
+                has.insert(own)
+                found.append((function: function, arguments: seen))
             }
 
-            at = LanguageServer.baseOf(each)
+            at = each.superclass
         }
 
         let asked = Lsp.items(Lsp.get(place.options, "names")).compactMap { $0.string }
         if !asked.isEmpty {
-            found = found.filter { asked.contains($0.name) }
+            found = found.filter { asked.contains($0.function.name) }
         }
 
         if found.isEmpty {
             return none
         }
 
-        place.title = found.count == 1 ? "Override '\(found[0].name)'" : "Override the \(found.count) methods of '\(base.name)'"
+        place.title = found.count == 1 ? "Override '\(found[0].function.name)'" : "Override the \(found.count) methods of '\(base.name)'"
         var written: String[] = []
-        for function in found {
+        for (function, seen) in found {
             if !function.typeParameters.isEmpty {
                 throw place.no("'\(function.name)' is generic")
             }
@@ -465,7 +477,7 @@ extension LanguageServer {
             var parameters: String[] = []
             var arguments: String[] = []
             for parameter in function.parameters {
-                guard let shown = LanguageServer.writtenType(parameter.type) else {
+                guard let shown = LanguageServer.writtenType(seen.apply(parameter.type)) else {
                     throw place.no("the type of '\(parameter.name)' of '\(function.name)' cannot be written")
                 }
 
@@ -482,7 +494,7 @@ extension LanguageServer {
             }
 
             if let thrown = function.thrownType {
-                guard let shown = LanguageServer.writtenType(thrown) else {
+                guard let shown = LanguageServer.writtenType(seen.apply(thrown)) else {
                     throw place.no("the type '\(function.name)' throws cannot be written")
                 }
 
@@ -494,8 +506,9 @@ extension LanguageServer {
                 call = "fatalError(\"'\(function.name)' is not written yet\")"
             }
 
-            if !LanguageServer.isVoid(function.returnType) {
-                guard let shown = LanguageServer.writtenType(function.returnType) else {
+            let returned = seen.apply(function.returnType)
+            if !LanguageServer.isVoid(returned) {
+                guard let shown = LanguageServer.writtenType(returned) else {
                     throw place.no("the type '\(function.name)' returns cannot be written")
                 }
 
@@ -513,7 +526,7 @@ extension LanguageServer {
         let plan = EditPlan()
         plan.names.insert(type.name)
         plan.change(place.document, span, text)
-        for function in found {
+        for (function, _) in found {
             if let declaration = function.declarations.first, let owner = analysis.documentOf(declaration), owner.file !== place.document.file {
                 LanguageServer.addImports(plan, place.document, LanguageServer.importLines(owner), tentative: true)
             }

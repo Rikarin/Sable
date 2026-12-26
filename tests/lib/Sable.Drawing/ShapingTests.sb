@@ -954,7 +954,7 @@ fn glyphsAreSplitInTheirPlaces() {
         var text = ""
         var expected: (Int, Int)[] = []
         for (k, g) in glyphs.enumerated() {
-            text.append(Char(U32(g))!)
+            text += "\(Char.fromCodePoint(value: g)!)"
             match g {
                 case 17 => {
                     expected.append((33, k))
@@ -1070,4 +1070,97 @@ fn eachFieldOfAValueHasItsVariation(_ vertical: Bool) {
     assertEqual(with.yOffset - without.yOffset, 200)
     assertEqual(with.xAdvance - without.xAdvance, vertical ? 0 : 300)
     assertEqual(with.yAdvance - without.yAdvance, vertical ? -400 : 0)
+}
+
+/// The table with its feature, now of the tag, given lookups only by
+/// variation: the first where wght is 0.5 or more and wdth 0 or more, else
+/// the second where wght is 0.25 or more.
+fn withVariations(_ table: U8[], _ tag: U32) -> U8[] {
+    // A header of version 1.1, 4 bytes longer.
+    var t = table[0..<10].toArray()
+    t.writeU16(1, at: 2, endian: .Big)
+    for at in [4, 6, 8] {
+        t.writeU16(U16(Int(table.readU16(at: at, endian: .Big)) + 4), at: at, endian: .Big)
+    }
+
+    put32(&t, table.count + 4)
+    t.append(contentsOf: table[10..<table.count])
+    t.writeU32(tag, at: 36, endian: .Big)
+    // Two records, of conditions at 24 and 50 and of tables at 64 and 82.
+    for v in [1, 0, 0, 2, 0, 24, 0, 64, 0, 50, 0, 82] {
+        put16(&t, v)
+    }
+
+    for v in [2, 0, 10, 0, 18, 1, 0, 0x2000, 0x4000, 1, 1, 0, 0x4000, 1, 0, 6, 1, 0, 0x1000, 0x4000] {
+        put16(&t, v)
+    }
+
+    for lookup in 0..<2 {
+        for v in [1, 0, 1, 0, 0, 12, 0, 1, lookup] {
+            put16(&t, v)
+        }
+    }
+
+    return t
+}
+
+@test(arguments: [(400, 100, 1, 300), (650, 100, 0, 355), (900, 100, 2, 550), (900, 75, 0, 580)])
+fn aFeaturesLookupsAreThoseOfItsVariation(_ weight: Int, _ width: Int, _ glyph: Int, _ advance: Int) {
+    var substitutions: (Int, U8[])[] = []
+    var adjustments: (Int, U8[])[] = []
+    for (substitute, value) in [(2, -50), (0, -20)] {
+        var single: U8[] = []
+        for v in [2, 8, 1, substitute, 1, 1, 1] {
+            put16(&single, v)
+        }
+
+        substitutions.append((1, single))
+        var adjustment: U8[] = []
+        for v in [1, 8, 4, value & 0xFFFF, 1, 1, 1] {
+            put16(&adjustment, v)
+        }
+
+        adjustments.append((1, adjustment))
+    }
+
+    let settings = [("wght", F32(weight)), ("wdth", F32(width))]
+    let substituted = varying([(0x4753_5542, withVariations(gsubOf(substitutions, feature: []), 0x7276_726E))], glyph2: 1, deltas: [0]).varied(settings)
+    expect(OpenTypeShaper().shape("I", font: substituted).map { Int($0.glyph.value) } == [glyph])
+    let positioned = varying([(0x4750_4F53, withVariations(gsubOf(adjustments, feature: []), 0x6B65_726E))], glyph2: 1, deltas: [0]).varied(settings)
+    expect(OpenTypeShaper().shape("I", font: positioned).map { $0.xAdvance } == [advance])
+}
+
+/// The variable test font with a GSUB of so many variations, all of one
+/// set of 1,000 conditions, met but for the last.
+fn sharingConditions(_ records: Int) -> Font {
+    var t: U8[] = []
+    // No scripts, features or lookups: the word at 14.
+    for v in [1, 1, 14, 14, 14, 0, 16, 0, 1, 0, 0, records] {
+        put16(&t, v)
+    }
+
+    for _ in 0..<records {
+        put32(&t, 8 + 8 * records)
+        put32(&t, 0)
+    }
+
+    put16(&t, 1000)
+    for k in 0..<1000 {
+        put32(&t, k == 999 ? 4010 : 4002)
+    }
+
+    for v in [1, 0, 0, 0, 1, 0, 1, 1] {
+        put16(&t, v)
+    }
+
+    return varying([(0x4753_5542, t)], glyph2: 1, deltas: [0])
+}
+
+@test(skip(if: Runtime.measurement(3) < 0, "no counts of instructions or cycles"))
+fn theConditionsOfVariationsAreCounted() {
+    let few = sharingConditions(1000)
+    let many = sharingConditions(60000)
+    let short = effort { _ = try! OpenTypeLayout(few) }
+    let long = effort { _ = try! OpenTypeLayout(many) }
+    expect(long < 8 * short, "\(short) for 1000, \(long) for 60000")
 }

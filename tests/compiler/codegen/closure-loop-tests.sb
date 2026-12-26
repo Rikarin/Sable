@@ -1,0 +1,157 @@
+//@ run: run
+// A 'for' over an array in a closure lends its elements, as one in a
+// function does (#2165).
+//=== a-loop-in-a-closure-retains-nothing
+//@ stderr: grep -o sable: allocations \d+, retains \d+
+//@ env: SABLE_STATS=1
+module Test
+final class Name {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+struct P {
+    var name: Name
+    var title: String
+    var n: Int
+}
+
+@inline(never)
+fn call(_ f: () -> Int) -> Int => f()
+
+@inline(never)
+fn seen(_ s: Name) -> Int => s.n
+
+@inline(never)
+fn closed(_ xs: P[]) -> Int => call({
+    var s = 0
+    for x in xs {
+        s += seen(x.name)
+    }
+
+    return s
+})
+
+@main
+fn main() {
+    var xs: P[] = []
+    xs.reserveCapacity(100)
+    for i in 0..<100 {
+        xs.append(P(name: Name(i), title: "", n: i))
+    }
+
+    var total = 0
+    for _ in 0..<100 {
+        total += closed(xs)
+    }
+
+    print("\(total)")
+}
+//=== a-loop-in-a-closure-keeps-its-elements
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+final class Item {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("\(n) goes") }
+}
+
+final class Owner {
+    var items: Item[]
+    init(_ items: Item[]) { self.items = items }
+}
+
+fn run(_ f: () -> Int) -> Int => f()
+fn runThrowing(_ f: () throws -> Int) throws -> Int => try f()
+
+enum Stop: Error { now }
+
+@main
+fn main() {
+    // The array changed, and let go of, by the loop's body.
+    var items = [Item(1), Item(2), Item(3)]
+    let sum = run({
+        var s = 0
+        for item in items {
+            items = [Item(item.n * 10)]
+            s += item.n
+        }
+
+        return s
+    })
+    print("sum \(sum) \(items.count)")
+
+    // Through an object the closure holds.
+    let owner = Owner([Item(4), Item(5)])
+    let owned = run({
+        var s = 0
+        for item in owner.items {
+            owner.items.removeAll()
+            s += item.n
+        }
+
+        return s
+    })
+    print("owner \(owned)")
+
+    // The element kept: in a closure that outlives the loop, and in a
+    // variable.
+    var later: (() -> Int)[] = []
+    var last: Item? = none
+    _ = run({
+        for item in [Item(6), Item(7)] {
+            later.append({ item.n })
+            last = item
+        }
+
+        return 0
+    })
+    print("later \(later.map({ $0() })) \(last!.n)")
+    later = []
+
+    // Left by an error, and by a jump.
+    let thrown = try? runThrowing({
+        for item in [Item(11), Item(12)] {
+            if item.n == 11 {
+                throw Stop.now
+            }
+        }
+
+        return 1
+    })
+    print("thrown \(thrown ?? -1)")
+    let left = run({
+        for item in [Item(13), Item(14)] where item.n > 13 {
+            return item.n
+        }
+
+        return 0
+    })
+    print("left \(left)")
+}
+//=== a-loop-in-an-async-closure-keeps-its-elements-while-it-waits
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+final class Item {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+async fn run(_ f: async () -> Int) -> Int => await f()
+
+@main
+async fn main() {
+    var items = [Item(1), Item(2), Item(3)]
+    let sum = await run({
+        var s = 0
+        for item in items {
+            items = []
+            await Task.yield()
+            s += item.n
+        }
+
+        return s
+    })
+    print("\(sum) \(items.count)")
+}

@@ -96,13 +96,22 @@ struct ClosureField {
 /// an ancestor (a YAML alias's node, a binary tree's second child), which
 /// its kind owns on purpose.
 ///
-/// A closure that captures 'self' strongly, stored in a field of 'self' by
-/// one of the class's own methods, keeps the object alive as the object
-/// keeps it: it is reported where it is written.
+/// A closure that captures 'self' strongly, or a method of 'self' taken as a
+/// value, stored in a field of 'self' by one of the class's own methods,
+/// keeps the object alive as the object keeps it: it is reported where it is
+/// written.
 public final class CycleChecker {
     /// The classes declared, in the order they were: the subclasses a field
     /// can hold.
     var declared: NamedTypeSymbol[] = []
+
+    /// Where each is in 'declared'.
+    var placeOf: Dictionary<Symbol, Int> = [:]
+
+    /// The classes a cycle was reported at, and the ways round that were, by
+    /// their fields: one of 'Box<T>' and one of 'Box<Int>' may be the same.
+    var reportedAt: Set<Symbol> = Set()
+    var reportedWays: Set<String> = Set()
 
     var subclassesOf: Dictionary<Symbol, NamedTypeSymbol[]>? = none
 
@@ -113,9 +122,17 @@ public final class CycleChecker {
     var edgesOf: StrongEdge[]?[] = []
     var partOf: Int[] = []
 
-    /// By part, how many constructions it has, and the class of theirs a
-    /// cycle is reported at.
-    var parts: (count: Int, first: NamedTypeSymbol)[] = []
+    /// By part, the construction a cycle through it is reported at; none for
+    /// one of a single construction, or of none declared here.
+    var parts: Int?[] = []
+
+    /// The parameters of subclasses that the superclass a field holds says
+    /// nothing of ('subclassesHeld').
+    var leftOver: Set<Symbol> = Set()
+
+    /// Those a field holds that are no step of a way round ('isConflated'),
+    /// each looked at by itself.
+    var apart: Int[] = []
 
     /// How many edges were followed: the work done.
     var followed: Int = 0
@@ -133,24 +150,65 @@ public final class CycleChecker {
             return
         }
 
+        placeOf[type] = declared.count
         declared.append(type)
         subclassesOf = none
         known = ClassSet()
         edgesOf = []
         partOf = []
         parts = []
+        leftOver = Set()
+        apart = []
     }
 
-    public fn check(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+    /// Reports the cycles a class leads to that were not yet, each at the
+    /// class 'chosen' gives, which may be another; then, where none was at
+    /// this one, its own kind held both ways. 'imports' says whether a module
+    /// imports another, itself or through others.
+    public fn check(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag, imports: (String, String) -> Bool = { _, _ in false }) {
         if !CycleChecker.isClass(type) || type !== type.originalDefinition {
             return
         }
 
-        if let cycle = wayRound(type) {
-            CycleChecker.report(cycle, diagnostics, ownKind: false)
-        } else if let cycle = ownKindBothWays(type) {
+        let before = parts.count
+        findParts(number(TypeBinder.ownConstruction(type)), imports)
+        while !apart.isEmpty {
+            findParts(apart.removeLast(), imports)
+        }
+
+        // In the order their classes were declared, not that they were met in.
+        let starts = parts[before...].compactMap({ $0 })
+        for start in starts.sorted(by: { placeOf[known.items[$0].originalDefinition]! < placeOf[known.items[$1].originalDefinition]! }) {
+            guard let cycle = wayRound(start) else {
+                continue
+            }
+
+            if reportedWays.insert(CycleChecker.nameOf(cycle)) {
+                reportedAt.insert(cycle[0].from.originalDefinition)
+                CycleChecker.report(cycle, diagnostics, ownKind: false)
+            }
+        }
+
+        if !reportedAt.contains(type), var cycle = ownKindBothWays(type) {
+            // Closed by a subclass of a module that depends on this one's.
+            if CycleChecker.dependsOn(cycle[1].from, cycle[0].from, imports) {
+                cycle.reverse()
+            }
+
             CycleChecker.report(cycle, diagnostics, ownKind: true)
         }
+    }
+
+    /// A way round as its fields name it, from whichever class it starts:
+    /// 'Box.holder → Holder.box' is 'Holder.box → Box.holder'.
+    static fn nameOf(_ cycle: StrongStep[]) -> String {
+        let fields = cycle.map({ $0.field.serial })
+        var first = 0
+        for at in 0..<fields.count where fields[at] < fields[first] {
+            first = at
+        }
+
+        return (0..<fields.count).map({ "\(fields[(first + $0) % fields.count])" }).joined(separator: " ")
     }
 
     static fn report(_ cycle: StrongStep[], _ diagnostics: Compiler.Syntax.DiagnosticBag, ownKind: Bool) {
@@ -196,7 +254,7 @@ public final class CycleChecker {
     /// Finds the part a class is in, and those of all it reaches, once for
     /// each (Tarjan's algorithm): in time that grows with the classes and
     /// their edges.
-    fn findParts(_ start: Int) {
+    fn findParts(_ start: Int, _ imports: (String, String) -> Bool) {
         if partOf[start] >= 0 {
             return
         }
@@ -238,38 +296,73 @@ public final class CycleChecker {
 
             // It leads back to none met before it: what is open from it on
             // is its part.
-            var count = 0
-            var first = known.items[here.at].originalDefinition
+            var members: Int[] = []
             while true {
                 let member = open.removeLast()
                 partOf[member] = parts.count
-                count += 1
-                let definition = known.items[member].originalDefinition
-                if CycleChecker.order(definition, first) < 0 {
-                    first = definition
-                }
-
+                members.append(member)
                 if member == here.at {
                     break
                 }
             }
 
-            parts.append((count: count, first: first))
+            parts.append(members.count < 2 ? none : chosen(members, imports))
         }
     }
 
-    /// The way round the classes a class is in a cycle with, when it is the
-    /// first of them; none for any other.
-    fn wayRound(_ type: NamedTypeSymbol) -> StrongStep[]? {
-        // The classes that reach this one and that it reaches: the strongly
-        // connected part it is in, which is reported once, by its first member.
-        let start = number(TypeBinder.ownConstruction(type))
-        findParts(start)
-        let part = parts[partOf[start]]
-        if part.count < 2 || CycleChecker.order(part.first, type) < 0 {
-            return none
+    /// Which of the constructions of a part a cycle is reported at: one of a
+    /// class declared here, of a module that no other's of them depends on, as
+    /// that is where the cycle is closed. Of those a class as it is declared
+    /// comes before one given arguments, as 'Slot<Int>', which names no way
+    /// round its own declaration has; then the one declared first.
+    fn chosen(_ members: Int[], _ imports: (String, String) -> Bool) -> Int? {
+        let own = members.filter({ placeOf[known.items[$0].originalDefinition] != none })
+        var modules: String[] = []
+        for member in own {
+            let name = CycleChecker.moduleOf(known.items[member])
+            if !modules.contains(name) {
+                modules.append(name)
+            }
         }
 
+        let closing = modules.count < 2 ? modules : modules.filter({ name in
+            !modules.contains(where: { other in other != name && imports(other, name) && !imports(name, other) })
+        })
+
+        var best: (member: Int, isGiven: Bool, place: Int)? = none
+        for member in own {
+            let type = known.items[member]
+            if closing.count < modules.count && !closing.contains(CycleChecker.moduleOf(type)) {
+                continue
+            }
+
+            let isGiven = !type.equals(TypeBinder.ownConstruction(type.originalDefinition))
+            let place = placeOf[type.originalDefinition]!
+            if let before = best {
+                if isGiven != before.isGiven ? before.isGiven : place != before.place ? place < before.place : member < before.member {
+                    best = (member: member, isGiven: isGiven, place: place)
+                }
+            } else {
+                best = (member: member, isGiven: isGiven, place: place)
+            }
+        }
+
+        return best?.member
+    }
+
+    static fn moduleOf(_ type: NamedTypeSymbol) -> String => type.originalDefinition.containingModule?.name ?? ""
+
+    /// Whether a class is of a module that imports another's, and not the
+    /// other way round too.
+    static fn dependsOn(_ type: NamedTypeSymbol, _ other: NamedTypeSymbol, _ imports: (String, String) -> Bool) -> Bool {
+        let above = CycleChecker.moduleOf(type)
+        let below = CycleChecker.moduleOf(other)
+        return above != below && imports(above, below) && !imports(below, above)
+    }
+
+    /// The way round the constructions one is in a cycle with, from it: the
+    /// shortest through a 'var'; none where all are 'let'.
+    fn wayRound(_ start: Int) -> StrongStep[]? {
         let ways = waysOut(start)
         if let way = shortestWayRound(ways), way.contains(where: { $0.field.isMutable }) {
             return way
@@ -544,8 +637,14 @@ public final class CycleChecker {
     /// can hold: each subclass with the arguments its superclass's are given,
     /// its own parameters where they say nothing; none of one that gives the
     /// superclass other arguments.
-    fn subclassesHeld(_ held: NamedTypeSymbol) -> NamedTypeSymbol[] {
-        var found: NamedTypeSymbol[] = []
+    ///
+    /// 'isConflated': one with a parameter of its own left, reached with
+    /// such a parameter among the arguments: a 'FieldRule<T, V>: Rule<T>'
+    /// whose steps hold a 'Rule<V>' is reached from there as a 'FieldRule<V,
+    /// V>', the first V the one it holds and the second any type. The two are
+    /// not one, so what leads back to it is a chain, not a way round.
+    fn subclassesHeld(_ held: NamedTypeSymbol) -> (type: NamedTypeSymbol, isConflated: Bool)[] {
+        var found: (type: NamedTypeSymbol, isConflated: Bool)[] = []
         for subclass in subclasses(held.originalDefinition) {
             var current: NamedTypeSymbol? = TypeBinder.ownConstruction(subclass)
             var seen = Set<Symbol>()
@@ -578,22 +677,33 @@ public final class CycleChecker {
             if fits {
                 var arguments: TypeSymbol[] = []
                 for parameter in subclass.typeParameters {
-                    var argument: TypeSymbol = parameter
-                    for j in 0..<parameters.count {
-                        if parameters[j] === parameter {
-                            argument = bound[j]
-                            break
-                        }
+                    if let j = parameters.firstIndex(where: { $0 === parameter }) {
+                        arguments.append(bound[j])
+                    } else {
+                        arguments.append(parameter)
+                        leftOver.insert(parameter)
                     }
-
-                    arguments.append(argument)
                 }
 
-                found.append(subclass.construct(arguments))
+                let isConflated = bound.count < arguments.count && held.typeArguments.contains(where: { CycleChecker.mentionsAny($0, leftOver) })
+                found.append((type: subclass.construct(arguments), isConflated: isConflated))
             }
         }
 
         return found
+    }
+
+    /// Whether a type is, or has among its parts, one of some parameters.
+    static fn mentionsAny(_ type: TypeSymbol, _ parameters: Set<Symbol>) -> Bool {
+        if let parameter = type as? TypeParameterSymbol {
+            return parameters.contains(parameter)
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            return named.typeArguments.contains(where: { CycleChecker.mentionsAny($0, parameters) })
+        }
+
+        return type.componentTypes.contains(where: { CycleChecker.mentionsAny($0, parameters) })
     }
 
     /// True when a class is another or a subclass of it.
@@ -631,25 +741,6 @@ public final class CycleChecker {
         return subclassesOf?[type] ?? []
     }
 
-    /// Which of two classes a cycle is reported at: the one declared first
-    /// (in a file of their own, the place is all a symbol knows), then by
-    /// name.
-    static fn order(_ a: NamedTypeSymbol, _ b: NamedTypeSymbol) -> Int {
-        let placeA = a.location?.start ?? 0
-        let placeB = b.location?.start ?? 0
-        if placeA != placeB {
-            return placeA < placeB ? -1 : 1
-        }
-
-        let nameA = "\(a.containingSymbol?.name ?? "").\(a.name)"
-        let nameB = "\(b.containingSymbol?.name ?? "").\(b.name)"
-        if nameA == nameB {
-            return 0
-        }
-
-        return nameA < nameB ? -1 : 1
-    }
-
     /// The classes a class's stored fields, its superclasses' included, hold
     /// strongly, each with the field: each construction a field holds and
     /// those of the subclasses of it declared, but not the class's own kind,
@@ -684,11 +775,16 @@ public final class CycleChecker {
                         continue
                     }
 
-                    var reached = [target]
+                    var reached = [(type: target, isConflated: false)]
                     reached.append(contentsOf: subclassesHeld(target))
                     for each in reached {
-                        if CycleChecker.depth(each) <= CycleChecker.deepestConstruction && targets.add(each) {
-                            found.append(StrongEdge(field: field, target: self.number(each)))
+                        if CycleChecker.depth(each.type) <= CycleChecker.deepestConstruction && targets.add(each.type) {
+                            let at = self.number(each.type)
+                            if each.isConflated {
+                                apart.append(at)
+                            } else {
+                                found.append(StrongEdge(field: field, target: at))
+                            }
                         }
                     }
                 }
@@ -875,18 +971,112 @@ public final class CycleChecker {
             value = conversion.operand
         }
 
-        guard let closure = value as? BoundClosure, CycleChecker.capturesSelf(closure) else {
+        let choices = CycleChecker.choices(value)
+        if !choices.isEmpty {
+            for choice in choices {
+                CycleChecker.reportStored(choice, place, diagnostics)
+            }
+
             return
         }
 
         let owner = place.owner.name
         let field = place.field.name
+        if let method = CycleChecker.methodOfSelf(value) {
+            diagnostics.add(.warning(
+                .WRN_StrongReferenceCycle,
+                value.syntax.span,
+                "'\(owner)' is in a strong reference cycle (\(owner).\(field) → \(method.name) → \(owner)): the method '\(method.name)', taken as a value, holds 'self', "
+                + "and the two keep one another alive and are never freed; store a closure that calls it and captures '[weak self]' or '[unowned self]', or empty '\(field)' once it has run"
+            ))
+            return
+        }
+
+        guard let closure = value as? BoundClosure, CycleChecker.capturesSelf(closure) else {
+            return
+        }
+
         diagnostics.add(.warning(
             .WRN_StrongReferenceCycle,
             closure.syntax.span,
             "'\(owner)' is in a strong reference cycle (\(owner).\(field) → closure → \(owner)): the closure captures 'self', "
             + "and the two keep one another alive and are never freed; capture '[weak self]' or '[unowned self]', or empty '\(field)' once it has run"
         ))
+    }
+
+    /// The values an expression that chooses one may give: the sides of a
+    /// conditional and of '??', the arms of a 'match', and what an 'if', a
+    /// 'try' with a 'catch' or an 'unsafe' block gives. Empty for any other.
+    static fn choices(_ value: BoundExpression) -> BoundExpression[] {
+        if let conditional = value as? BoundConditional {
+            return [conditional.whenTrue, conditional.whenFalse]
+        }
+
+        if let binary = value as? BoundBinaryOperator, binary.operatorKind == .Coalesce {
+            return [binary.left, binary.right]
+        }
+
+        if let attempt = value as? BoundTry {
+            var given = [attempt.expression]
+            if let fallback = attempt.fallback {
+                given.append(fallback)
+            }
+
+            return given
+        }
+
+        var given: BoundExpression[] = []
+        if let matched = value as? BoundMatch {
+            for arm in matched.arms {
+                CycleChecker.addGiven(arm.body, &given)
+            }
+        } else if let chosen = value as? BoundIfExpression {
+            CycleChecker.addGiven(chosen.body, &given)
+        } else if let block = value as? BoundUnsafeExpression {
+            CycleChecker.addGiven(block.body, &given)
+        }
+
+        return given
+    }
+
+    /// Adds what a part of an expression that chooses a value gives: itself,
+    /// or the last of its statements.
+    static fn addGiven(_ node: BoundNode, _ given: inout BoundExpression[]) {
+        if let value = node as? BoundExpression {
+            given.append(value)
+        } else if let statement = node as? BoundExpressionStatement {
+            given.append(statement.expression)
+        } else if let block = node as? BoundBlock {
+            if let last = block.statements.last {
+                CycleChecker.addGiven(last, &given)
+            }
+        } else if let scoped = node as? BoundScopedBlock {
+            CycleChecker.addGiven(scoped.body, &given)
+        } else if let choice = node as? BoundIf {
+            CycleChecker.addGiven(choice.consequence, &given)
+            if let alternative = choice.alternative {
+                CycleChecker.addGiven(alternative, &given)
+            }
+        }
+    }
+
+    /// The method of 'self' a value is, which holds the object it is of; none
+    /// for one of another object, or a closure.
+    static fn methodOfSelf(_ value: BoundExpression) -> FunctionSymbol? {
+        // One used as a function type it is a subtype of is in a closure.
+        if let closure = value as? BoundClosure, var held = closure.wrapped {
+            while let conversion = held as? BoundConversion {
+                held = conversion.operand
+            }
+
+            return CycleChecker.methodOfSelf(held)
+        }
+
+        guard let reference = value as? BoundFunctionReference, !reference.function.isStatic else {
+            return none
+        }
+
+        return reference.receiver is BoundSelfAccess || reference.receiver is BoundSuperAccess ? reference.function : none
     }
 
     /// The stored field of a class's 'self' a place is, or is a part of — an

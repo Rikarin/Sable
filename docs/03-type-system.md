@@ -602,8 +602,14 @@ parameter: it stands for a number rather than a type, is given one as
 inline array's size: `fn first<N: Int>(_ xs: Int[N])` called with an `Int[3]`
 is given 3), reads as that number in the body, and sizes an array as `T[N]`.
 Each instance is a type of its own. A type's `where` predicates over its value parameters — whole numbers,
-`true`, `false` and operators — are evaluated for the numbers each
-instance written with them is given, and a false one is S3421. A number the
+`true`, `false` and operators, `&&` and `||` stopping at a left side that
+decides — are evaluated for the numbers each instance is given, and a false one
+is S3421. An instance written with numbers is checked where it is written; one
+a generic declaration makes with its own parameter, `H<N>`, where that
+declaration is given its numbers: at the call, for the types of a function's
+signature; at the type, for those of a type's fields, cases and superclass; and
+for those only a body names, at the call that leads to it, as the instance is
+lowered, which `sable check` does as a build does. A number the
 parameter's type does not hold, `Small<256>` of a `Small<N: U8>`, is S3420,
 written, given by a constant or inferred, and so is a value parameter of a type
 that holds others passed on to it. A number that sizes an inline array through a

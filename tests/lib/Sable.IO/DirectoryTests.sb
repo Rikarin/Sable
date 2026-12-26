@@ -6,6 +6,9 @@ module DirectoryTests
 
 import IoSupport
 import Sable.IO
+#if os(windows)
+import Sable.Process
+#endif
 import Sable.Testing
 
 fn make(_ root: FilePath, _ files: String[]) throws {
@@ -254,6 +257,62 @@ fn aTreeIsCopied(temp: TemporaryFiles) throws {
     expectIoError("NotADirectory", "a file was copied as a directory") {
         try Directory.copy(from: from.appending("d"), to: temp.path.appending("other"))
     }
+}
+
+#if os(windows)
+// A junction made of the path, by the system's shell: the library makes none.
+async fn joined(_ link: FilePath, _ target: FilePath) throws {
+    let done = try await Command("cmd").arguments(["/d", "/c", "mklink", "/J", "\(link)", "\(target)"]).output()
+    require(done.succeeded, done.errors)
+}
+
+// A junction needs no privilege to copy, as a symbolic link does (#3333).
+@test
+fn aJunctionIsCopiedAsOne(temp: TemporaryFiles) async throws {
+    let from = temp.path.appending("from")
+    let to = temp.path.appending("to")
+    try make(from, ["real/file"])
+    try await joined(from.appending("a-link"), from.appending("real"))
+    // To what is there no more.
+    try Directory.create(from.appending("gone"))
+    try await joined(from.appending("dead"), from.appending("gone"))
+    try Directory.remove(from.appending("gone"))
+
+    try Directory.copy(from: from, to: to)
+    for name in ["a-link", "dead"] {
+        let was = from.appending(name)
+        let copied = to.appending(name)
+        expect(try File.readLink(copied) == File.readLink(was), name)
+        let before = try File.metadata(was, followLinks: false)
+        let after = try File.metadata(copied, followLinks: false)
+        expect(after.kind == .SymbolicLink && after.attributes == before.attributes, name)
+    }
+
+    assertEqual(try File.read(to.appending("a-link/file")), "real/file")
+    assertEqual(try File.read(to.appending("real/file")), "real/file")
+    // Each is removed as the link it is: what it leads to stays.
+    for tree in [from, to] {
+        try File.remove(tree.appending("a-link"))
+        try File.remove(tree.appending("dead"))
+    }
+
+    assertEqual(try File.read(from.appending("real/file")), "real/file")
+}
+#endif
+
+// A link to a directory is one in the copy too, though it is made before what
+// it leads to is there.
+@test
+fn aLinkToADirectoryIsCopiedAsOne(temp: TemporaryFiles) throws {
+    let from = temp.path.appending("from")
+    let to = temp.path.appending("to")
+    try make(from, ["zdir/file"])
+    try skip(if: !linked(from.appending("alink"), FilePath("zdir")), "this user may make no symbolic link")
+    try Directory.copy(from: from, to: to)
+    expect(try File.readLink(to.appending("alink")) == FilePath("zdir"))
+    assertEqual(try File.read(to.appending("alink/file")), "zdir/file")
+    try Directory.remove(from, recursive: true)
+    assertEqual(try Directory.list(to.appending("alink")), ["file"])
 }
 
 // ---- Removing ------------------------------------------------------------------

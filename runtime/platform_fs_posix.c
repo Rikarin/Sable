@@ -607,7 +607,16 @@ static bool fs_rename(const char *from, const char *to, bool replace, FileError 
     return true;
 }
 
+static char *fs_read_link(const char *name, FileError *error);
+
 static bool fs_link(const char *target, const char *name, int kind, FileError *error) {
+    if (kind == FILE_LINK_COPY) {
+        char *said = fs_read_link(target, error);
+        bool copied = said != NULL && fs_link(said, name, FILE_LINK_FILE, error);
+        free(said);
+        return copied;
+    }
+
     // A hard link to a symbolic one is to the link itself, on every system.
     int result = kind == FILE_LINK_HARD ? linkat(AT_FDCWD, target, AT_FDCWD, name, 0) : symlink(target, name);
     if (result != 0) {

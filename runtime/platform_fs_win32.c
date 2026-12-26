@@ -510,7 +510,104 @@ static bool fs_rename(const char *from, const char *to, bool replace, FileError 
     return renamed;
 }
 
+// What FSCTL_GET_REPARSE_POINT gives of a symbolic link or a junction.
+typedef struct LinkData {
+    ULONG tag;
+    USHORT length, reserved;
+    USHORT substitute_offset, substitute_length, print_offset, print_length;
+    union {
+        struct {
+            ULONG flags;
+            wchar_t names[1];
+        } symbolic;
+        wchar_t junction[1];
+    } of;
+} LinkData;
+
+typedef union LinkRoom {
+    LinkData link;
+    char space[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+} LinkRoom;
+
+// What the link at the path itself says, how many bytes of it, and whether
+// it is one to a directory.
+static bool link_data(const wchar_t *name, LinkRoom *data, DWORD *got, bool *directory, FileError *error) {
+    HANDLE handle = fs_open(name, FILE_READ_ATTRIBUTES, SHARE_ALL, false);
+    if (handle == INVALID_HANDLE_VALUE) {
+        file_failed(error);
+        return false;
+    }
+
+    FILE_ATTRIBUTE_TAG_INFO info;
+    bool read = DeviceIoControl(handle, FSCTL_GET_REPARSE_POINT, NULL, 0, data, sizeof *data, got, NULL)
+                && GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &info, sizeof info);
+    if (!read) {
+        file_failed(error);
+        // Not a link, as POSIX says EINVAL.
+        if (error->code == ERROR_NOT_A_REPARSE_POINT) {
+            error->kind = FILE_ERROR_INVALID;
+        }
+    }
+
+    CloseHandle(handle);
+    *directory = read && (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+    return read;
+}
+
+// A junction is an empty directory that is told what it says: which needs
+// no privilege, as a symbolic link does.
+static bool junction_make(const wchar_t *name, LinkRoom *data, DWORD size, FileError *error) {
+    if (!CreateDirectoryW(name, NULL)) {
+        file_failed(error);
+        return false;
+    }
+
+    HANDLE handle = fs_open(name, GENERIC_WRITE, SHARE_ALL, false);
+    DWORD ignored;
+    bool made = handle != INVALID_HANDLE_VALUE && DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, data, size, NULL, 0, &ignored, NULL);
+    if (!made) {
+        file_failed(error);
+    }
+
+    if (handle != INVALID_HANDLE_VALUE) {
+        CloseHandle(handle);
+    }
+
+    if (!made) {
+        RemoveDirectoryW(name);
+    }
+
+    return made;
+}
+
+static char *fs_read_link(const char *name, FileError *error);
+static bool fs_link(const char *target, const char *name, int kind, FileError *error);
+
+static bool link_copy(const char *from, const char *name, FileError *error) {
+    LinkRoom data;
+    DWORD size = 0;
+    bool directory = false;
+    wchar_t *wide = to_wide_path(from);
+    bool made = link_data(wide, &data, &size, &directory, error);
+    free(wide);
+    if (made && data.link.tag == IO_REPARSE_TAG_MOUNT_POINT) {
+        wchar_t *link = to_wide_path(name);
+        made = junction_make(link, &data, size, error);
+        free(link);
+    } else if (made) {
+        char *said = fs_read_link(from, error);
+        made = said != NULL && fs_link(said, name, directory ? FILE_LINK_DIRECTORY : FILE_LINK_FILE, error);
+        free(said);
+    }
+
+    return made;
+}
+
 static bool fs_link(const char *target, const char *name, int kind, FileError *error) {
+    if (kind == FILE_LINK_COPY) {
+        return link_copy(target, name, error);
+    }
+
     wchar_t *to = kind == FILE_LINK_HARD ? to_wide_path(target) : to_wide(target);
     wchar_t *link = to_wide_path(name);
     bool linked;
@@ -537,44 +634,13 @@ static bool fs_link(const char *target, const char *name, int kind, FileError *e
     return linked;
 }
 
-// What FSCTL_GET_REPARSE_POINT gives of a symbolic link or a junction.
-typedef struct LinkData {
-    ULONG tag;
-    USHORT length, reserved;
-    USHORT substitute_offset, substitute_length, print_offset, print_length;
-    union {
-        struct {
-            ULONG flags;
-            wchar_t names[1];
-        } symbolic;
-        wchar_t junction[1];
-    } of;
-} LinkData;
-
 static char *fs_read_link(const char *name, FileError *error) {
     wchar_t *wide = to_wide_path(name);
-    HANDLE handle = fs_open(wide, FILE_READ_ATTRIBUTES, SHARE_ALL, false);
-    free(wide);
-    if (handle == INVALID_HANDLE_VALUE) {
-        file_failed(error);
-        return NULL;
-    }
-
-    union {
-        LinkData link;
-        char space[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
-    } data;
+    LinkRoom data;
     DWORD got = 0;
-    bool read = DeviceIoControl(handle, FSCTL_GET_REPARSE_POINT, NULL, 0, &data, sizeof data, &got, NULL) != FALSE;
-    if (!read) {
-        file_failed(error);
-        // Not a link, as POSIX says EINVAL.
-        if (error->code == ERROR_NOT_A_REPARSE_POINT) {
-            error->kind = FILE_ERROR_INVALID;
-        }
-    }
-
-    CloseHandle(handle);
+    bool directory;
+    bool read = link_data(wide, &data, &got, &directory, error);
+    free(wide);
     if (!read) {
         return NULL;
     }

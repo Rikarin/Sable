@@ -860,7 +860,7 @@ static char *file_canonical(const char *name, FileError *error);
 enum { FILE_TIME_MODIFIED = 0, FILE_TIME_ACCESSED = 1, FILE_TIME_CREATED = 2 };
 // A hard link; or a symbolic one, to a file or to a directory, which
 // Windows tells apart.
-enum { FILE_LINK_HARD = 0, FILE_LINK_FILE = 1, FILE_LINK_DIRECTORY = 2 };
+enum { FILE_LINK_HARD = 0, FILE_LINK_FILE = 1, FILE_LINK_DIRECTORY = 2, FILE_LINK_COPY = 3 };
 
 // What is at the path, or what a link there leads to.
 static bool fs_metadata(const char *name, bool follow, FileMetadata *metadata, FileError *error);
@@ -881,6 +881,9 @@ static bool fs_remove(const char *name, bool directory, FileError *error);
 static bool fs_remove_tree(const char *name, FileError *error);
 // Renamed in one step, what is at 'to' replaced, or an error.
 static bool fs_rename(const char *from, const char *to, bool replace, FileError *error);
+// A link of the kind to the target; or (FILE_LINK_COPY), the target being a
+// link, one that says what it says and is of its kind, a junction of a
+// junction.
 static bool fs_link(const char *target, const char *name, int kind, FileError *error);
 // Where the symbolic link leads, as it says it; the caller frees it.
 static char *fs_read_link(const char *name, FileError *error);

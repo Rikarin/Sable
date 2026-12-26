@@ -180,10 +180,12 @@ final class EscapeWalker {
 
     var changesInLocals: ChangeInLocal[] = []
 
-    /// Closures and local functions with nothing around them that escapes,
-    /// or runs as a task, but the local functions and the named closures
-    /// given, themselves among them. 'named': whether any is a closure.
-    var inLocals: (function: FunctionSymbol, locals: Symbol[], named: Bool)[] = []
+    /// Closures and local functions, and how many 'levels' out a function
+    /// around each is with nothing between them that escapes, or runs as a
+    /// task, but the local functions and the named closures given, themselves
+    /// among them. 'whole': whether that is the member itself. 'named':
+    /// whether any is a closure.
+    var inLocals: (function: FunctionSymbol, levels: Int, whole: Bool, locals: Symbol[], named: Bool)[] = []
 
     /// Local functions used as values, or in a closure that escapes or runs
     /// as a task, and named closures that are.
@@ -342,9 +344,15 @@ final class EscapeWalker {
             function.isContainedClosure = true
         }
 
-        if let function = frame.owner as? FunctionSymbol, frames.dropFirst(1).allSatisfy({ $0.isLocalFunction || ($0.isNamed || !$0.escapes) && !$0.isTask && !$0.isKept && !($0.owner as! FunctionSymbol).isTaskBody }) {
-            let around = frames.dropFirst(1).filter({ $0.isLocalFunction || $0.isNamed })
-            inLocals.append((function: function, locals: around.map({ $0.owner }), named: around.contains(where: { $0.isNamed })))
+        if let function = frame.owner as? FunctionSymbol {
+            // Each function around it, from the inside, whose call it is
+            // over before: up to a closure that may outlive its own.
+            var lender = frames.count - 2
+            while lender >= 0, !leavesIn(frames[lender + 1]) {
+                let around = frames.dropFirst(lender + 1).filter({ $0.isLocalFunction || $0.isNamed })
+                inLocals.append((function: function, levels: frames.count - 1 - lender, whole: lender == 0, locals: around.map({ $0.owner }), named: around.contains(where: { $0.isNamed })))
+                lender -= 1
+            }
         }
 
         for child in node.children {
@@ -601,11 +609,17 @@ final class EscapeWalker {
     /// Marks the closures and local functions that cannot outlive the call.
     fn findLent() {
         usedToo(&leavingLocals)
-        for (function, locals, named) in inLocals where !locals.contains(where: { local in
+        for (function, levels, whole, locals, named) in inLocals where !locals.contains(where: { local in
             self.leavingLocals.contains(where: { $0 === local })
         }) {
-            function.isLentBorrowed = !named
-            function.staysInFrame = true
+            if !named {
+                function.lentLevels = levels
+            }
+
+            if whole {
+                function.isLentBorrowed = !named
+                function.staysInFrame = true
+            }
         }
     }
 

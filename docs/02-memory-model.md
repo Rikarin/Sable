@@ -501,8 +501,10 @@ A `@noncopy` parameter taken the ordinary way, and the `self` of a member that
 changes nothing, are borrowed, and a closure that does not escape, or a local
 function, reads them where they are, without a copy or a count: `precondition`'s
 message, `[1, 2].map { world.read($0) }`, an `async` closure that is awaited
-there. It may not move or change them, and one that may outlive the call may
-not capture them (S3058).
+there. So may one within a closure that is kept, of what that closure's own call
+is lent: `encode = { world, list in list.map { world.read($0) } }`. It may not
+move or change them, and one that may outlive the call may not capture them
+(S3058).
 
 ### Exclusivity
 

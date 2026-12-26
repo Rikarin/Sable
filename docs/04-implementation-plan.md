@@ -3279,9 +3279,14 @@ member at a time.
   file does not import gives comes last, with the import), the
   names in scope — locals declared before the caret, parameters, the enclosing
   types' members, the module, imports, `Sable.Core` — and keywords; module
-  names after `import`. A function is written as a call with a placeholder per
-  argument, under its label, for a client that takes snippets. At the start of
-  an argument, the labels the call's parameters take come first. After a bare
+  names after `import`, and what a module declares after its name or alias and
+  in an import's braces; a tuple's elements. After a declaration's modifiers and
+  attributes, what else begins one; after a value or a block on its line, only
+  what goes on from it (`as`, `is`, `else`, `catch`, `in`, `where`); in a
+  comment or a string's text, nothing. A function is written as a call with a
+  placeholder per argument, under its label, for a client that takes snippets.
+  At the start of an argument, the labels the call's parameters take come
+  first. After a bare
   `.`, the cases and statics of the type wanted there, which the binder keeps
   for the place as it binds it (`SemanticModel.wantedTypes`): what a pattern is
   matched with, a declaration's, a result's, an element's, a parameter's of

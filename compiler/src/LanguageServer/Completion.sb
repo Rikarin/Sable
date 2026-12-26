@@ -86,10 +86,15 @@ struct Offer {
     let rank: Int
     let importing: String?
 
-    init(_ symbol: Symbol, _ rank: Int, _ importing: String? = none) {
+    /// What it is written as, where that is not the symbol's name: the next
+    /// part of a module's, a tuple's element's place.
+    let name: String?
+
+    init(_ symbol: Symbol, _ rank: Int, _ importing: String? = none, name: String? = none) {
         self.symbol = symbol
         self.rank = rank
         self.importing = importing
+        self.name = name
     }
 }
 
@@ -863,6 +868,9 @@ extension LanguageServer {
         let compilation = context.analysis.compilation
         var leading: String[] = []
         var trailing: String[] = []
+
+        // Names alone are written, no call.
+        var named = false
         var described: Dictionary<String, KeywordDetail> = [:]
         let dot = start > 0 ? SemanticModel.findTokenAt(root, start - 1) : none
         if let found = dot, found.kind == SableKind.DotToken.raw || found.kind == SableKind.QuestionDotToken.raw {
@@ -871,6 +879,11 @@ extension LanguageServer {
             for name in leading {
                 described[name] = KeywordDetail(kind: 20, detail: "case of an optional", documentation: none)
             }
+        } else if let importing = LanguageServer.importListAround(root, start) {
+            // 'import Sable.Text.{ | }': what the module declares.
+            _ = libraryReady()
+            LanguageServer.addImported(compilation, libraryCompilation, root, start, importing, &items)
+            named = true
         } else if let derived = LanguageServer.deriveCompletion(root, bytes, start, offset) {
             // '@derive(|': what the type can derive (#1240).
             leading = derived
@@ -946,7 +959,7 @@ extension LanguageServer {
         }
 
         lastCompletion = CompletionMemory(id: id, analysis: context.analysis, symbols: symbols)
-        let useSnippets = snippets && !(offset < bytes.count && bytes[offset] == 0x28)
+        let useSnippets = snippets && !named && !(offset < bytes.count && bytes[offset] == 0x28)
         let list = LanguageServer.completionList(document, start, offset, typedName, items, labels, leading, trailing, useSnippets, id, described)
 
         // Until the library's index is built, what a module not imported
@@ -1345,9 +1358,9 @@ extension LanguageServer {
         return .Object(members: item)
     }
 
-    /// What may follow a '.' or a '?.': a value's or a type's members,
-    /// the cases of what is wanted or matched. An optional's own cases, no
-    /// symbols, are given back by name.
+    /// What may follow a '.' or a '?.': a value's or a type's members, a
+    /// module's names, the cases of what is wanted or matched. An optional's
+    /// own cases, no symbols, are given back by name.
     static fn addAfterDot(_ model: SemanticModel, _ compilation: Compilation, _ library: Compilation?, _ root: SyntaxNode, _ dot: SyntaxToken, _ offset: Int, _ items: inout Offer[]) -> String[] {
         guard let parent = LanguageServer.tokenParent(dot) else {
             return []
@@ -1355,6 +1368,13 @@ extension LanguageServer {
 
         if let access = MemberAccessExpressionSyntax.cast(parent) {
             LanguageServer.addMembers(model, access, dot.kind == SableKind.QuestionDotToken.raw, &items, compilation, library)
+            if items.isEmpty, let path = LanguageServer.dottedName(access.expression.node) {
+                LanguageServer.addAfterName(model, compilation, library, root, path, offset, typesOnly: false, &items)
+            }
+        } else if let qualified = QualifiedNameSyntax.cast(parent) {
+            if let path = LanguageServer.dottedName(qualified.left.node) {
+                LanguageServer.addAfterName(model, compilation, library, root, path, offset, typesOnly: true, &items)
+            }
         } else if ImplicitMemberAccessExpressionSyntax.cast(parent) != none || UnionCasePatternSyntax.cast(parent) != none {
             // '.Red' where a Color is wanted, or matched.
             let wanted = LanguageServer.wantedTypesAt(model, root, dot.span.start, offset)
@@ -1388,6 +1408,11 @@ extension LanguageServer {
 
         if typeExpression != none {
             LanguageServer.addStatics(model, type, &items)
+            return
+        }
+
+        if let tuple = Binder.readAs(type) as? TupleTypeSymbol {
+            LanguageServer.addElements(tuple, in: model.compilation.getFileScope(model.tree).moduleSymbol, &items)
             return
         }
 
@@ -1513,7 +1538,8 @@ extension LanguageServer {
 
         for (index, offer) in symbols.enumerated() {
             let symbol = offer.symbol
-            if !LanguageServer.matches(typedName, symbol.name) || !LanguageServer.isIdentifier(symbol.name) {
+            let name = offer.name ?? symbol.name
+            if !LanguageServer.matches(typedName, name) || (offer.name == none && !LanguageServer.isIdentifier(name)) {
                 continue
             }
 
@@ -1522,7 +1548,7 @@ extension LanguageServer {
                 break
             }
 
-            var newText = symbol.name
+            var newText = name
             var snippet = false
 
             // A function, written as a call with a placeholder per argument.
@@ -1537,7 +1563,7 @@ extension LanguageServer {
             }
 
             var members = [
-                Member("label", .Text(value: symbol.name)),
+                Member("label", .Text(value: name)),
                 Member("kind", .integer(SymbolDisplay.completionKind(symbol))),
                 Member("detail", .Text(value: detail)),
                 Member("sortText", .Text(value: LanguageServer.sortText(offer.rank))),

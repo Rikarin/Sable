@@ -3220,7 +3220,8 @@ member at a time.
   nobody opened.
 - Formatting the document, a range (its lines, and any the formatter joins to
   them) and on typing `}` (what it closes); a file with a syntax error has its
-  whole top-level declarations without one formatted. A place in the text is
+  whole top-level declarations without one, and that lack no token, formatted.
+  A place in the text is
   matched to one in the formatted text by the non-whitespace characters before
   it, which formatting keeps.
 - Hover (signature, container, doc comment; an expression's type; like a

@@ -603,13 +603,22 @@ extension Binder {
                 return !declaredIn.sameTypeRequirements.isEmpty
             })
 
+            // Of several, each says for itself what the parameters are, as a
+            // generic function's overloads do: where they do not agree, the
+            // call that chooses one infers them (#2465).
             if !anyConstrained {
-                for initializer in fitting {
-                    for i in 0..<arguments.count {
-                        if !(arguments[i] is BoundUnboundClosure) {
-                            _ = TypeSubstitution.unify(initializer.parameters[i].type, arguments[i].type, namedType.typeParameters, &map)
-                        }
+                let given = map
+                for (i, initializer) in fitting.enumerated() {
+                    var own = given
+                    unifyArguments(initializer, arguments, namedType.typeParameters, &own)
+                    if i > 0 && !namedType.typeParameters.allSatisfy({ parameter in
+                        own[parameter].map({ $0.equals(map[parameter]) }) ?? false
+                    }) {
+                        map = given
+                        break
                     }
+
+                    map = own
                 }
             }
 
@@ -636,6 +645,20 @@ extension Binder {
         let group = BoundFunctionGroup(node, none, initializers)
         group.substitution = constructed.typeArguments.isEmpty ? .empty : .forType(constructed)
         return bindCallToGroup(node, group, arguments, labels, syntaxes, expectedType)
+    }
+
+    /// What an initializer's arguments say the type's parameters are. A
+    /// literal takes the type another argument gives, so it says least, and
+    /// '1' less than '2.5': 'P(a: 1, b: x)' is of the x's type.
+    fn unifyArguments(_ initializer: FunctionSymbol, _ arguments: BoundExpression[], _ parameters: TypeParameterSymbol[], _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>) {
+        for strength in 0..<3 {
+            for (i, argument) in arguments.enumerated() where !(argument is BoundUnboundClosure) {
+                let given = !Binder.isLiteral(argument) ? 0 : argument.type.equals(core.f64) ? 1 : 2
+                if given == strength {
+                    _ = TypeSubstitution.unify(initializer.parameters[i].type, argument.type, parameters, &map)
+                }
+            }
+        }
     }
 
     /// Binds what is being called. A leading-dot callee, '.Ok(value: 1)',

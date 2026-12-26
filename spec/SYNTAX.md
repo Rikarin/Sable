@@ -803,6 +803,11 @@ operators alike, prefix and postfix ones too: of a `-` in an `extension Box
 where T: FloatingPoint` and one in an `extension Box where T == F64`, `-b` of a
 `Box<F64>` is the second.
 
+Of the initializers of a generic type made without its type arguments, each
+says them for itself, as each of a generic function's overloads does: beside
+`init(item: T)` and `init(_ all: T[])` in `Cell<T>`, `Cell([true])` is the
+second and a `Cell<Bool>`, and `Cell(item: [true])` a `Cell<Bool[]>`.
+
 Of two that take the same arguments, one with no variadic parameter comes
 before one with, and then the one that leaves fewer parameters to their
 defaults: `p(1)` is `p(_ x: Int)` rather than `p(_ xs: Int...)`, and `m(1)` is

@@ -1,0 +1,96 @@
+module TomlTableTests
+
+import Sable.Collections
+import Sable.Serialize
+import Sable.Serialize.Cbor
+import Sable.Serialize.Json
+import Sable.Serialize.Toml
+import Sable.Testing
+import Sable.Text
+
+// A TomlTable gone through, asked for its values and as a field (#3642).
+
+@derive(Serializable, Equatable, Debug)
+struct Config {
+    var name: String
+    var extra: TomlTable
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Open {
+    var name: String
+
+    @serialize(flatten)
+    var rest: TomlTable
+}
+
+@test
+fn aNestedValueIsAskedFor() throws {
+    let table = try Toml.parse("a = { b = [7, 2.5, 'x', true] }\nday = 2026-12-26")
+    let items = table["a"]?["b"]
+    expect(items?[0]?.int == 7 && items?[0]?.float == 7.0)
+    expect(items?[1]?.float == 2.5 && items?[1]?.int == none)
+    expect(items?[2]?.string == "x" && items?[2]?.bool == none)
+    expect(items?[3]?.bool == true && items?[3]?.string == none)
+    // A value of another kind, and none past the end: none, never a trap.
+    expect(items?[4] == none && items?[-1] == none && items?["b"] == none)
+    expect(table["a"]?[0] == none && table["a"]?.int == none && table["b"]?["c"]?[0] == none)
+    expect(table["day"]?.string == none && table["day"]?.text == "2026-12-26" && table["day"]?["x"] == none)
+}
+
+@test
+fn aTableIsGoneThroughInItsOrder() throws {
+    let table = try Toml.parse("b = 1\na = 2\n[c]\nd = 3")
+    var keys: String[] = []
+    for entry in table {
+        keys.append(entry.key)
+    }
+
+    expect(keys == ["b", "a", "c"])
+    expect(table.toArray() == table.entries)
+    expect(table.filter({ $0.value.int != none }).count == 2)
+    for _ in TomlTable() {
+        fatalError("a table of nothing has no entries")
+    }
+}
+
+@test
+fn aTableIsAField() throws {
+    let text = "name = \"a\"\n\n[extra]\nday = 2026-12-26\nn = [1, 2]\n"
+    let config = try Toml.decode(Config.self, from: text)
+    expect(config.extra["n"]?[1]?.int == 2 && config.extra.count == 2)
+    expect(try Toml.encode(config) == text)
+    let json = try Json.encode(config)
+    expect(json == "{\"name\":\"a\",\"extra\":{\"day\":\"2026-12-26\",\"n\":[1,2]}}")
+    expect(try Json.decode(Config.self, from: json).extra["n"]?[0]?.int == 1)
+    let cbor = try Cbor.decode(Config.self, from: Cbor.encode(config))
+    expect(cbor.extra["day"]?.string == "2026-12-26")
+}
+
+@test
+fn aFlattenedTableHasWhatIsLeft() throws {
+    let open = try Toml.decode(Open.self, from: "name = 'a'\nx = 1\ny = 2")
+    expect(open.rest.keys == ["x", "y"])
+    expect(try Toml.decode(Open.self, from: Toml.encode(open)) == open)
+    expect(try Json.decode(Open.self, from: Json.encode(open)) == open)
+}
+
+@test
+fn whatIsNoTableIsAnError() {
+    expect(expectThrows(SerializeError.self) { _ = try Toml.decode(Config.self, from: "name = 'a'\nextra = 1") } == .TypeMismatch(path: "$.extra", expected: "a table", found: "an integer"))
+    expect(expectThrows(SerializeError.self) { _ = try Toml.decode(Config.self, from: "name = 'a'") } == .MissingField(path: "$.extra"))
+    expectThrows(SerializeError.self) { _ = try Json.decode(TomlTable.self, from: "null") }
+    expectThrows(SerializeError.self) { _ = try Json.decode(TomlTable.self, from: "[]") }
+    expectThrows(SerializeError.self) { _ = try Json.decode(TomlTable.self, from: "{\"a\":null}") }
+}
+
+@test
+fn bytesAreParsedAsTheyAre() throws {
+    let bytes = "a = 'é'".utf8Bytes()
+    expect(try Toml.parse(bytes: bytes)["a"]?.string == "é")
+    expect(try Toml.decode([String: String].self, fromBytes: bytes)["a"] == "é")
+    let wrong: U8[] = [0x61, 0x3D, 0x27, 0xFF, 0x27]
+    expectThrows(TomlError.self) { _ = try Toml.parse(bytes: wrong) }
+    expectThrows(SerializeError.self) { _ = try Toml.decode([String: String].self, fromBytes: wrong) }
+    expectThrows(TomlError.self) { _ = try Toml.parse(bytes: "a = [[1]]".utf8Bytes(), maximumDepth: 1) }
+}

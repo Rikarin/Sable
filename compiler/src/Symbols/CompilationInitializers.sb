@@ -81,8 +81,10 @@ extension Compilation {
 
     /// A subclass's initializers, from its superclass's, whose own are
     /// settled first, as they may be inherited too: those the subclass's own
-    /// code could call (#2603), but for one private to the superclass, and
-    /// one taking type parameters of its own.
+    /// code could call (#2603), but for one private to the superclass, one
+    /// taking type parameters of its own, and one whose 'where' clause the
+    /// superclass's arguments do not meet. Each asks of its caller what the
+    /// one it calls does (#2600).
     fn inheritInitializers(_ type: NamedTypeSymbol, _ declaration: SyntaxNode, _ tree: SourceFile?) {
         if !implicitPending.contains(type) {
             return
@@ -132,9 +134,18 @@ extension Compilation {
                 continue
             }
 
+            guard let asked = Compilation.requirements(of: inherited, substitution, in: type) else {
+                continue
+            }
+
             let initializer = FunctionSymbol("init", type, none, inherited.declaredAccessibility, .Initializer)
             initializer.isAsync = inherited.isAsync
             initializer.isRequired = inherited.isRequired
+            initializer.isUnsafe = inherited.isUnsafe
+            initializer.isNonisolated = inherited.isNonisolated
+            initializer.attributes = inherited.attributes.filter { $0.name == "MainActor" }
+            initializer.sameTypeRequirements = asked.same
+            initializer.conformanceRequirements = asked.conformance
             initializer.returnTypeResolver = { type }
             initializer.thrownTypeResolver = {
                 guard let thrown = inherited.thrownType else {
@@ -177,6 +188,39 @@ extension Compilation {
                 file
             )
         }
+    }
+
+    /// What an initializer's 'where' clause asks of a subclass's caller, in
+    /// the superclass's arguments: what depends on the subclass's own
+    /// parameters. None where what does not is not met.
+    static fn requirements(of inherited: FunctionSymbol, _ arguments: TypeSubstitution, in type: NamedTypeSymbol) -> (same: SameTypeRequirement[], conformance: ConformanceRequirement[])? {
+        let isOpen = { (one: TypeSymbol) in
+            TypeSubstitution.containsError(one) || type.typeParameters.contains(where: { TypeSubstitution.mentions(one, $0) })
+        }
+
+        var same: SameTypeRequirement[] = []
+        for requirement in inherited.sameTypeRequirements {
+            let left = arguments.apply(requirement.left)
+            let right = arguments.apply(requirement.right)
+            if isOpen(left) || isOpen(right) {
+                same.append(SameTypeRequirement(left, right))
+            } else if !left.equals(right) {
+                return none
+            }
+        }
+
+        var conformance: ConformanceRequirement[] = []
+        for requirement in inherited.conformanceRequirements {
+            let subject = arguments.apply(requirement.subject)
+            let constraint = arguments.apply(requirement.constraint)
+            if isOpen(subject) || isOpen(constraint) {
+                conformance.append(ConformanceRequirement(subject, constraint))
+            } else if !Conversions.satisfies(subject, constraint) {
+                return none
+            }
+        }
+
+        return (same: same, conformance: conformance)
     }
 
     /// An inherited initializer's body, 'super.init(…)' with its own

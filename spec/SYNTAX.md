@@ -959,7 +959,10 @@ public open class Document: Serializable, Equatable {
 - A class that declares no `init`, whose own stored fields all have initial
   values, is made with `init()` — or, a subclass, inherits its superclass's
   initializers, each of which sets the subclass's fields and then calls the
-  one it inherits. It inherits those that its own code may call: not a `private`
+  one it inherits. It is called as that one is: `unsafe` where that is, on the
+  main actor or `nonisolated`, `@available` and `@deprecated` as it, and with
+  its `where` clause, of what the subclass gives the superclass's type
+  parameters. It inherits those that its own code may call: not a `private`
   one, nor an `internal` one of another module. Where none is left, no object
   of the subclass could be made, and that is an error (S3678).
 - A subclass's own initializer calls `super.init(…)` on every path that

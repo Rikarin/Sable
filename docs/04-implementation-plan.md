@@ -2282,7 +2282,7 @@ frames and nothing else while it waits: a hundred thousand tasks each
 sleeping a second take 1.04 s and under a kilobyte each — the task
 with its slab's first chunk 640 bytes, its `Task` object and its closure the
 rest — 93 MB at the peak (`AHundredThousandSleepingTasksTakeASecondInBoundedMemory`).
-`Clock.sleep` (now a clock's `sleep(for:)`) and `Sable.Concurrency`'s `sleep` are timers; only
+`Clock.sleep` (now a clock's `sleep(for:)`) and `Sable.Concurrency`'s `Task.sleep(for:)` are timers; only
 `Runtime.sleep` holds the thread. `SABLE_STATS` says how many tasks ran, how many
 were alive at once and were dropped, how many frames and chunks the slabs
 made, and the peak memory. `Task.spawn { … }` queues a task (a class

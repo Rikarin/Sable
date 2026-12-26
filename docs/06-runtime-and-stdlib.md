@@ -2113,7 +2113,7 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     linked, cancel(after:), withCancellation), Promise,
                     Continuation (checked; a leak traps in debug),
                     withTimeout, race, whenAll/whenAny/whenEach,
-                    Task.sleep(for:), Timer, Interval, TestClock; each, and
+                    Task.sleep(for:) and (until:), Interval, TestClock; each, and
                     the timed operators and cancel(after:), on any Clock
                     (Task (isFinished, isCancellationRequested),
                     TaskGroup, WaitList, LocalExecutor, LocalTaskGroup, AsyncSequence with map,

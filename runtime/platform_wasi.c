@@ -1791,6 +1791,17 @@ static PlatformPipe local_listen(const char *name, int flags, const char *group,
     return ipc_unsupported();
 }
 
+static PlatformHandle local_presence(const char *name, int flags, const char *group) {
+    (void)name;
+    (void)flags;
+    (void)group;
+    return ipc_unsupported();
+}
+
+static void local_absent(PlatformHandle presence) {
+    (void)presence;
+}
+
 static int local_accept(PlatformPipe pipe) {
     (void)pipe;
     return ipc_unsupported();

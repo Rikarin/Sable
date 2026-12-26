@@ -4717,7 +4717,11 @@ the library calls as builtins; under WASI each throws `Unsupported`.
   `.Group`, or Authenticated Users' for `.AnyUser`: to read and write, without
   FILE_CREATE_PIPE_INSTANCE, by which a client could serve the pipe too, and
   which a client does not ask for), the next instance made as one is
-  accepted; the client checks the pipe's owner, and a connected pipe is two
+  accepted, by the one of the tasks accepting whose turn it is. A connection
+  keeps the pipe's name after its listener has closed, and every instance of
+  it is then busy: an event (`Global\sable.local.<name>`, held by the listener
+  and its connections) says whether the listener is there, so that a client
+  finds none (NotFound) instead of waiting for it; the client checks the pipe's owner, and a connected pipe is two
   sources over duplicated handles, one to read and one to write. Messages
   are Windows' alone; a named pipe has no half-close.
 - **SharedMemory, NamedSemaphore.** `shm_open` and `sem_open` with "/name"

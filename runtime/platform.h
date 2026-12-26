@@ -1180,11 +1180,21 @@ enum { LOCAL_CURRENT_USER = 1, LOCAL_MESSAGES = 2, LOCAL_GROUP = 4 };
 // fails if there is one already, another program's perhaps. 'group' is
 // the group's name, of LOCAL_GROUP.
 static PlatformPipe local_listen(const char *name, int flags, const char *group, bool first);
+// Whether a server of the name still listens, said apart from the pipe
+// (Windows): a pipe with no instance free is a busy server's, or one that
+// has stopped while clients of its are connected still, which keep the name.
+// The server and its connections hold it; closed as a handle is. -1 where
+// there is none to be had, and local_connect then takes it for busy.
+static PlatformHandle local_presence(const char *name, int flags, const char *group);
+// The server listens no more: a client that finds no instance free is told
+// that there is none.
+static void local_absent(PlatformHandle presence);
 // 0 once a client is connected to the instance, IO_WOULD_BLOCK before.
 static int local_accept(PlatformPipe pipe);
 // The pipe's other direction, to write by: a source of its own.
 static PlatformPipe local_writer(PlatformPipe pipe);
-// A client's end; IO_WOULD_BLOCK while every instance is taken.
+// A client's end; IO_WOULD_BLOCK while every instance is taken, not found
+// once the server has said that it listens no more.
 static PlatformPipe local_connect(const char *name, int flags);
 // The process at the other end, or -1.
 static int64_t local_peer_process(PlatformPipe pipe, bool server);

@@ -218,10 +218,10 @@ static PSID signed_in_users(void) {
 
 // Who may open the pipe: this user alone (a DACL of one ACE, its SID's), or
 // this user and a group's members, or any user who signed in (another ACE,
-// of LOCAL_CLIENT_ACCESS). The system's default, which lets every user read
+// of 'access'). The system's default, which lets every user read
 // and none write, is none of these. The descriptor and its ACL are one block,
 // which the caller frees; NULL failing.
-static PSECURITY_DESCRIPTOR local_security(int flags, const char *group) {
+static PSECURITY_DESCRIPTOR local_security(int flags, const char *group, DWORD access) {
     PSID sid = current_user();
     if (sid == NULL) {
         ipc_fail();
@@ -249,7 +249,7 @@ static PSECURITY_DESCRIPTOR local_security(int flags, const char *group) {
     PACL acl = (PACL)(block + at);
     bool made = InitializeSecurityDescriptor(descriptor, SECURITY_DESCRIPTOR_REVISION) && InitializeAcl(acl, acl_size, ACL_REVISION)
                 && AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, sid)
-                && (members == NULL || AddAccessAllowedAce(acl, ACL_REVISION, LOCAL_CLIENT_ACCESS, members))
+                && (members == NULL || AddAccessAllowedAce(acl, ACL_REVISION, access, members))
                 && SetSecurityDescriptorDacl(descriptor, TRUE, acl, FALSE);
     if (!made) {
         ipc_fail();
@@ -275,7 +275,7 @@ static bool local_share(const char *path, const char *group) {
 
 static PlatformPipe local_listen(const char *name, int flags, const char *group, bool first) {
     wchar_t *path = ipc_wide_name(L"\\\\.\\pipe\\", name);
-    PSECURITY_DESCRIPTOR descriptor = local_security(flags, group);
+    PSECURITY_DESCRIPTOR descriptor = local_security(flags, group, LOCAL_CLIENT_ACCESS);
     if (descriptor == NULL) {
         free(path);
         return IO_FAILED;
@@ -301,6 +301,58 @@ static PlatformPipe local_listen(const char *name, int flags, const char *group,
     }
 
     return (PlatformPipe)pipe_make(pipe, true);
+}
+
+// The presence is an event, set once the server listens no more. Global, as
+// a pipe's name is, where the one of every other kind is this session's; in
+// lower case, as an event's name is told apart by case and a pipe's is not.
+static wchar_t *local_presence_name(const char *name) {
+    wchar_t *whole = ipc_wide_name(L"Global\\sable.local.", name);
+    for (wchar_t *at = whole + wcslen(L"Global\\sable.local."); *at != L'\0'; at++) {
+        if (*at >= L'A' && *at <= L'Z') {
+            *at += L'a' - L'A';
+        }
+    }
+
+    return whole;
+}
+
+static PlatformHandle local_presence(const char *name, int flags, const char *group) {
+    PSECURITY_DESCRIPTOR descriptor = local_security(flags, group, SYNCHRONIZE);
+    if (descriptor == NULL) {
+        return -1;
+    }
+
+    SECURITY_ATTRIBUTES security = { sizeof security, descriptor, FALSE };
+    wchar_t *whole = local_presence_name(name);
+    HANDLE presence = CreateEventW(&security, TRUE, FALSE, whole);
+    free(whole);
+    free(descriptor);
+    if (presence == NULL) {
+        return -1;
+    }
+
+    // One a closed connection of the last server holds still.
+    ResetEvent(presence);
+    return (PlatformHandle)presence;
+}
+
+static void local_absent(PlatformHandle presence) {
+    SetEvent((HANDLE)presence);
+}
+
+// Whether the server of the name has said that it listens no more.
+static bool local_is_absent(const char *name) {
+    wchar_t *whole = local_presence_name(name);
+    HANDLE presence = OpenEventW(SYNCHRONIZE, FALSE, whole);
+    free(whole);
+    if (presence == NULL) {
+        return false;
+    }
+
+    bool absent = WaitForSingleObject(presence, 0) == WAIT_OBJECT_0;
+    CloseHandle(presence);
+    return absent;
 }
 
 static int local_accept(PlatformPipe which) {
@@ -377,7 +429,11 @@ static PlatformPipe local_connect(const char *name, int flags) {
     DWORD code = GetLastError();
     free(path);
     if (pipe == INVALID_HANDLE_VALUE) {
-        return code == ERROR_PIPE_BUSY ? IO_WOULD_BLOCK : ipc_fail_with(code);
+        if (code == ERROR_PIPE_BUSY) {
+            return local_is_absent(name) ? ipc_fail_with(ERROR_FILE_NOT_FOUND) : IO_WOULD_BLOCK;
+        }
+
+        return ipc_fail_with(code);
     }
 
     DWORD mode = PIPE_READMODE_MESSAGE;
@@ -1256,7 +1312,7 @@ static intptr_t diagnostics_listen(int64_t pid, char *path, size_t size) {
         return -1;
     }
 
-    PSECURITY_DESCRIPTOR descriptor = local_security(LOCAL_CURRENT_USER, NULL);
+    PSECURITY_DESCRIPTOR descriptor = local_security(LOCAL_CURRENT_USER, NULL, LOCAL_CLIENT_ACCESS);
     if (descriptor == NULL) {
         return -1;
     }

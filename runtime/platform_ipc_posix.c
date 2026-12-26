@@ -186,6 +186,17 @@ static PlatformPipe local_listen(const char *name, int flags, const char *group,
     return socket_fail_as(NET_ERROR_UNSUPPORTED);
 }
 
+static PlatformHandle local_presence(const char *name, int flags, const char *group) {
+    (void)name;
+    (void)flags;
+    (void)group;
+    return -1;
+}
+
+static void local_absent(PlatformHandle presence) {
+    (void)presence;
+}
+
 static int local_accept(PlatformPipe pipe) {
     (void)pipe;
     return socket_fail_as(NET_ERROR_UNSUPPORTED);

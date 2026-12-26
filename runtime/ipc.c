@@ -127,6 +127,21 @@ int64_t sable_ipc_local_listen(const uint8_t *bytes, int64_t length, int64_t fla
     return pipe == IO_FAILED ? 0 : ipc_source(pipe);
 }
 
+// Whether the server of the name listens still (local_presence): its
+// handle, closed by sable_ipc_handle_close, or -1.
+int64_t sable_ipc_local_presence(const uint8_t *bytes, int64_t length, int64_t flags, const uint8_t *group, int64_t group_length) {
+    char *name = ipc_c_name(bytes, length);
+    char *owners = name == NULL ? NULL : ipc_c_name(group, group_length);
+    PlatformHandle presence = owners == NULL ? -1 : local_presence(name, (int)flags, owners);
+    free(name);
+    free(owners);
+    return presence < 0 ? -1 : (int64_t)presence;
+}
+
+void sable_ipc_local_absent(int64_t presence) {
+    local_absent((PlatformHandle)presence);
+}
+
 // The socket's file opened to the group (POSIX).
 bool sable_ipc_local_share(const uint8_t *path, int64_t length, const uint8_t *group, int64_t group_length) {
     char *name = ipc_c_name(path, length);

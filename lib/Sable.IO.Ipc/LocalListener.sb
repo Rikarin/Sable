@@ -55,9 +55,15 @@ public final class LocalListener: Sendable {
     // Held by the one task that waits at the instance: once a client is
     // connected to it, it is that task's stream, which no other may ask of.
     let turn: AsyncMutex = AsyncMutex()
+
+    // Says to the clients whether it listens still.
+    let presence: LocalPresence
     #endif
 
     init(name: String, path: String, access: LocalAccess, messages: Bool, unix: UnixListener?, instance: Int) {
+        #if os(windows)
+        presence = LocalPresence(name, access)
+        #endif
         self.name = name
         self.path = path
         self.access = access
@@ -70,7 +76,9 @@ public final class LocalListener: Sendable {
         close()
     }
 
-    /// Listening by the name: AddressInUse while another server has it. A
+    /// Listening by the name: AddressInUse while another server has it, and
+    /// on Windows, where a connection holds the name of the pipe it is of,
+    /// while a connection of a server that has closed is open still. A
     /// socket's file left by a server that ended is taken over. `messages`
     /// keeps each write whole for its reader, which Windows' named pipes
     /// alone do: elsewhere it throws Unsupported.
@@ -198,7 +206,7 @@ public final class LocalListener: Sendable {
                     throw .lastSystemError(name)
                 }
 
-                return LocalStream(unix: none, reader: handle, writer: writer, server: true)
+                return LocalStream(reader: handle, writer: writer, presence: presence)
             }
 
             if result == 2 {
@@ -216,12 +224,12 @@ public final class LocalListener: Sendable {
             let connection = try await unix!.accept()
             // The group's members are let in by the socket's file.
             if access != .CurrentUserOnly {
-                return LocalStream(unix: connection, reader: 0, writer: 0, server: true)
+                return LocalStream(unix: connection)
             }
 
             let peer = try connection.peerCredentials()
             if peer.userId == PeerCredentials.currentUserId {
-                return LocalStream(unix: connection, reader: 0, writer: 0, server: true)
+                return LocalStream(unix: connection)
             }
 
             connection.close()
@@ -229,12 +237,15 @@ public final class LocalListener: Sendable {
         #endif
     }
 
-    /// Stops listening: a task waiting in 'accept' wakes and throws. The
-    /// socket's file is removed.
+    /// Stops listening: a task waiting in 'accept' wakes and throws, and a
+    /// client that connects finds no server (NotFound). The connections
+    /// accepted go on. The socket's file is removed, and the name is free;
+    /// on Windows once those connections are closed too.
     public fn close() {
         #if os(windows)
         let handle = instance.exchange(0)
         if handle != 0 {
+            presence.end()
             Runtime.closeSocket(handle)
         }
         #else

@@ -123,6 +123,36 @@ public final class RowStream: AsyncSequence {
         return all
     }
 
+    /// The rows left, each read as the type as it comes: `Row.decode`'s.
+    ///
+    /// ```sable
+    /// let driver = TestDriver()
+    /// driver.on("SELECT n FROM numbers", columns: ["n"], rows: [[.Int(1)], [.Int(2)]])
+    /// let connection = try! await Connection.open(driver, ConnectionString())
+    /// var sum = 0
+    /// do {
+    ///     for try await n in try await connection.query("SELECT n FROM numbers").rows(as: Int.self) {
+    ///         sum += n
+    ///     }
+    /// } catch {
+    ///     assert(false, "\(error)")
+    /// }
+    /// assert(sum == 3)
+    /// ```
+    public fn rows<T: Serializable>(as type: T.Type) -> DecodedRows<T> {
+        return DecodedRows<T> { stream: self }
+    }
+
+    // The first of them read as the type, and the rest skipped.
+    fn first<T: Serializable>(as type: T.Type) async throws -> T? {
+        guard let row = try await next() else {
+            return none
+        }
+
+        try await close()
+        return try row.decode(type)
+    }
+
     /// The rows not read skipped, and the statement finished, so the
     /// connection can run another. Closing it again does nothing; if it
     /// throws, the database is asked again before the next statement, and a
@@ -178,5 +208,32 @@ public struct RowIterator: AsyncIterator {
 
     public mutating fn next() async throws -> Row? {
         return try await stream.next()
+    }
+}
+
+/// The rows of a `RowStream`, each read as the type as it comes
+/// (`RowStream.rows(as:)`). One that cannot be read throws, and the next goes
+/// on with the row after it.
+public struct DecodedRows<T: Serializable>: AsyncSequence {
+    public alias Element = T
+    public alias Failure = any Error
+    public alias Iter = DecodedRowIterator<T>
+
+    let stream: RowStream
+
+    public fn makeAsyncIterator() -> DecodedRowIterator<T> {
+        return DecodedRowIterator<T> { stream: stream }
+    }
+}
+
+/// What goes through `DecodedRows`: its values, one at a time.
+public struct DecodedRowIterator<T: Serializable>: AsyncIterator {
+    public alias Element = T
+    public alias Failure = any Error
+
+    let stream: RowStream
+
+    public mutating fn next() async throws -> T? {
+        return try await stream.next()?.decode(T.self)
     }
 }

@@ -2137,7 +2137,9 @@ Sable.Data          the database provider interface (ADO.NET's
                     driver implements); DataDrivers (by name); Connection
                     (execute, query as a RowStream or as Serializable
                     types, queryFirst, executeBatch, prepare,
-                    begin/transaction, cancellation), DataTransaction
+                    begin/transaction, cancellation), StatementRunner (the
+                    same of a DataSource and a PreparedStatement),
+                    DataTransaction
                     (savepoints, withSavepoint; enlisted in an ambient
                     Transaction, one phase or two), PreparedStatement,
                     Statement and Parameter (by place or by name),
@@ -4881,8 +4883,15 @@ the query layer, `sable-db`, which no driver is part of.
   `ExecuteScalar`. No reflection, no attributes of the module's own: what
   `@derive(Serializable)` writes is what reads a row. Date, TimeOfDay,
   LocalDateTime and Decimal became `Serializable` for it (Sable.Serialize).
+- **What runs a statement is a `StatementRunner`:** a `Connection`, a
+  `DataSource` (on a connection lent for each) and a `PreparedStatement`.
+  The protocol asks for `execute`, `executeBatch`, `query(T.self, …)` and
+  `queryFirst(T.self, …)` of a command, a `Statement` or a prepared one's
+  parameters; the ways to write one, as SQL and values, are said once, in
+  its extensions, and a function generic over it runs on any of them.
 - **Rows stream.** `query` gives a `RowStream`, an `AsyncSequence` of
-  rows read off the wire as they come; while one is open the connection
+  rows read off the wire as they come (`rows(as: T.self)`, of values of the
+  type); while one is open the connection
   runs nothing else (`DataErrorKind.Usage`), as a reader without MARS. Rows
   let go of before their end are closed, a transaction let go of while
   open rolled back, and a prepared statement closed meanwhile or let go of

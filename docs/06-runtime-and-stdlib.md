@@ -1925,8 +1925,10 @@ Sable.Serialize.MessagePack MessagePack, with extensions and timestamps:
                     anything is made of it
 Sable.Serialize.Cbor CBOR (RFC 8949): tags, indefinite lengths,
                     CborConformance (strict, the deterministic encoding,
-                    length-first), and CborReader a token at a time; depth
-                    and lengths held as MessagePack's
+                    length-first), and CborReader a token at a time, or an
+                    item: decoded as a type, passed over, or its own
+                    bytes, one after another (RFC 8742); depth and
+                    lengths held as MessagePack's
 Sable.Serialize.BitPacking Bit streams, for a game's state: BitWriter and
                     BitReader (bits low first into bytes, the same on every
                     platform; LEB128 integers as ByteBuffer's; a length held

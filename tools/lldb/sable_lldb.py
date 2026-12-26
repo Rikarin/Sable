@@ -106,7 +106,7 @@ DICTIONARY = "^Sable\\.Core\\.Dictionary<.*>$"
 # What the types of Sable.Collections are called, and which of them are
 # structs: the others are classes, whose objects say what they are.
 COLLECTIONS = "Sable.Collections."
-STRUCT_COLLECTIONS = "^Sable\\.Collections\\.(Set|SmallVec|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary)<.*>$"
+STRUCT_COLLECTIONS = "^Sable\\.Collections\\.(BitSet|(Set|SmallVec|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary)<.*>)$"
 # What an optional of what has elements is called, under its count shown with
 # them as that is: 'Int[]?', '[String: Int]?', 'Set<Int>?'.
 OPTIONAL_COLLECTION = "(\\[\\]|\\[:\\]|\\[\\.\\.[0-9]+\\]|^Sable\\.(Core\\.Dictionary|Collections\\.(Set|SmallVec|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary))<.*>)\\?\\$optional$"

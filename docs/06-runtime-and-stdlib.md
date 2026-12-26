@@ -2806,7 +2806,7 @@ name.
 | `OrderedSet`, `OrderedDictionary` | the order of insertion kept whatever is removed, and positions |
 | `FrozenDictionary`, `FrozenSet` | made once, then quicker lookups (below; `FrozenTable` is theirs) |
 | `SmallVec` | elements inline up to a count, spilling to the heap past it |
-| `BitSet` | a set of small integers, a bit each |
+| `BitSet` | a set of small integers, a bit each, ranges of them added and removed a word at a time |
 | `WeakKeyDictionary` | values for objects that the table does not keep alive |
 
 Keys told apart other than by their own equality — .NET's

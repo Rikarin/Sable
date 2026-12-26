@@ -17,10 +17,12 @@ import io
 import json
 import os
 import pathlib
+import re
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -319,6 +321,38 @@ class WhichSystemsAChangeRunsOn(unittest.TestCase):
             self.assertEqual({entry["os"] for entry in json.loads(outputs["compiler-matrix"])["include"]}, runners)
             self.assertEqual(outputs["compiler-matrix-macos"] != "", system == "macos")
             self.assertEqual((outputs["macos"], outputs["ios"], outputs["cross"]), ("true" if system == "macos" else "false", ios, cross))
+
+
+class ABackgroundProgramsReader(unittest.TestCase):
+    """What a case's background program writes, where reading it fails (#6136)."""
+
+    def read(self, steps):
+        steps = iter(steps)
+
+        class Stream:
+            def readline(self):
+                step = next(steps)
+                if isinstance(step, Exception):
+                    raise step
+                return step
+
+        background = object.__new__(compiler_tests.Background)
+        background.lines = {"stdout": [], "stderr": []}
+        background.open = {"stdout": True, "stderr": False}
+        background.changed = threading.Condition()
+        background.read(Stream(), "stdout")
+        self.assertFalse(background.open["stdout"])
+        return background
+
+    def test_a_read_that_fails_once_loses_nothing(self):
+        background = self.read([b"one\n", ValueError("no buffer"), b"two\n", b""])
+        self.assertEqual(background.left(), "one\ntwo\n")
+
+    def test_one_that_goes_on_failing_is_said_to_the_case_that_waits(self):
+        background = self.read([b"one\n"] + [ValueError("no buffer")] * compiler_tests.READS)
+        said, match = background.wait(re.compile("ready"), time.monotonic() + 60)
+        self.assertIsNone(match)
+        self.assertIn("one\n(the runner could not read its stdout: ValueError: no buffer)", said)
 
 
 class AConsoleEventsSender(unittest.TestCase):

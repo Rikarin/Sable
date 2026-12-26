@@ -6296,7 +6296,8 @@ into a `Configuration`.
 - **Versions.** The values are an immutable tree, replaced as a whole when
   `reload` finds a provider's values changed; `changes` gives the versions
   (a `Watch`), and `watch` reloads after a provider's files change
-  (`FileWatcher`), or anything in a directory one is made of
+  (`FileWatcher`), or are made, in a directory that is there, or anything
+  in the directory of one that is a link (a Kubernetes config map's), or in a directory one is made of
   (`KeyPerFileConfigurationProvider`), the delay after a change waited out on any `Clock`, so
   a test does it with a `TestClock` and no sleep. A reload that fails changes
   nothing; `refusal` says why until one does not, and `watch` tells its

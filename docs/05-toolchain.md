@@ -1490,8 +1490,11 @@ each followed by a note of why that file was read. `sable build`, `check`,
 packages and `sable new`'s search for a workspace to join all look this
 one way.
 
-A folder of a package's sources that cannot be listed is an error that names
-it.
+Where the file system takes one letter case of a name for another, as on
+Windows and by default on macOS, `members`, `exclude` and the paths of
+dependencies do too: a folder is the one it is listed as, however it is
+written. A folder of a package's sources that cannot be listed is an error
+that names it.
 
 An error in one member's manifest is that member's (#1204). A command on
 another member goes on where that one's own manifest, and those of the

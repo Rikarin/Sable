@@ -220,17 +220,30 @@ public final class TestDriver: DataDriver {
 
     // Waits where the SQL is held, until it is released; canceled, throws.
     fn wait(_ connection: TestConnection, _ sql: String) async throws {
-        let held = state.withLock { (state: inout TestDriverState) in
-            state.holds.first { $0.sql == sql }
-        }
-
-        guard let hold = held else {
+        if !state.withLock({ (state: inout TestDriverState) in
+            state.holds.contains { $0.sql == sql }
+        }) {
             return
         }
 
         let gate = Promise<Bool, Never>()
         connection.pending.withLock { $0 = gate }
-        hold.wait(gate)
+
+        // Added in the lock that `release` takes the hold out in: where it is
+        // found it is not opened yet, and opens this gate as it is.
+        let held = state.withLock { (state: inout TestDriverState) in
+            let hold = state.holds.first { $0.sql == sql }
+            hold?.gates.withLock { $0.append(gate) }
+            return hold
+        }
+
+        guard let hold = held else {
+            // Released meanwhile.
+            connection.pending.withLock { $0 = none }
+            return
+        }
+
+        hold.reached.succeed(true)
         if Task.isCanceled {
             gate.succeed(false)
         }
@@ -307,11 +320,6 @@ final class TestHold {
         self.sql = sql
         reached = Promise()
         gates = Mutex([])
-    }
-
-    fn wait(_ gate: Promise<Bool, Never>) {
-        gates.withLock { $0.append(gate) }
-        reached.succeed(true)
     }
 
     fn open(_ goOn: Bool) {

@@ -3376,8 +3376,9 @@ the newest compilation there is. Only a member the newest compilation does not
 have — one being written from scratch — waits for a new compilation. Hover
 binds the member under the cursor the same way. References and rename, after
 edits inside members' bodies only, answer from an older compilation — the one
-with the most files already bound — with each edited member bound again
-speculatively and the rest of its file moved by the edits (a body cannot
+with the most files already bound — with each edited body bound again
+speculatively and the rest of its file, the signature of the edited member
+too, moved by the edits (a body cannot
 change what anything outside it means); any other edit waits for a
 compilation of exactly the current text.
 `tools/lsp-bench.py` writes a 205,180-line project (180 files, nine modules

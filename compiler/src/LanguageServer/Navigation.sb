@@ -490,7 +490,7 @@ extension LanguageServer {
         }
 
         if let edit = edits?.ofCurrent(document) {
-            if let member = edit.newMemberAt(token.span.start) {
+            if let member = edit.memberAt(token.span.start) {
                 return (token: token, symbol: edit.speculativeModel(analysis, member).getSymbolOfToken(token))
             }
 
@@ -514,7 +514,7 @@ extension LanguageServer {
     /// named by the label of each argument for it, in any file, as is a
     /// property the memberwise initializer takes. Anything
     /// else is looked for in each file whose text mentions it. With
-    /// 'edits', an edited document is searched as it is: its edited members
+    /// 'edits', an edited document is searched as it is: its edited bodies
     /// bound again, the rest as the analysis has it, moved by the edits.
     static fn referencesOf(
         _ analysis: Analysis, _ symbol: Symbol, _ given: LspDocument, _ edits: BodyEdits? = none
@@ -583,29 +583,28 @@ extension LanguageServer {
             }
 
             // An edited document: the old text's references outside the
-            // edited members, where they are now, and theirs as they are.
+            // edited bodies, where they are now, and those in them as they
+            // are; in the order of the text, as from its own analysis.
             let current = changed.document
-            for span in spans {
-                if !changed.inOldMember(span) {
-                    add(current, changed.toNew(span))
-                }
+            var places = spans.filter { !changed.replaces($0) }.map { changed.toNew($0) }
+            for member in changed.members {
+                places.append(contentsOf: changed.speculativeModel(analysis, member).findReferences(symbol).filter { changed.memberAt($0.start) != none })
             }
 
-            for member in changed.newMembers {
-                for span in changed.speculativeModel(analysis, member).findReferences(symbol) {
-                    add(current, span)
-                }
+            places.sort(by: { $0.start < $1.start })
+            for span in places {
+                add(current, span)
             }
 
             if labeled {
-                for span in LanguageServer.argumentLabels(document.file.root, { member in changed.inOldMember(member.span) ? none : model.getMemberModel(member) }, symbol) {
-                    add(current, changed.toNew(span))
+                places = LanguageServer.argumentLabels(document.file.root, { member in model.getMemberModel(member) }, symbol).filter { !changed.replaces($0) }.map { changed.toNew($0) }
+                for edited in changed.members {
+                    places.append(contentsOf: LanguageServer.argumentLabels(edited, { member in member == edited ? changed.speculativeModel(analysis, member) : none }, symbol).filter { changed.memberAt($0.start) != none })
                 }
 
-                for edited in changed.newMembers {
-                    for span in LanguageServer.argumentLabels(edited, { member in member == edited ? changed.speculativeModel(analysis, member) : none }, symbol) {
-                        add(current, span)
-                    }
+                places.sort(by: { $0.start < $1.start })
+                for span in places {
+                    add(current, span)
                 }
             }
         }
@@ -772,18 +771,18 @@ extension LanguageServer {
         var inputs: (document: LspDocument, span: TextSpan)[] = []
         var unwritable: String[] = []
         for (each, theirEdits, counterparts) in LanguageServer.byAnalysis(searched) {
-            for (old, span, written) in LanguageServer.exampleReferences(each, counterparts) {
-                let now = LanguageServer.placeNow(old, span, theirEdits)
-                if places.insert(LanguageServer.placeKey(now.document, now.span)) {
-                    code.append(now)
-                    around[LanguageServer.placeKey(now.document, now.span)] = written
+            // Comments are read in the documents as they are.
+            let documents = each.documents.map { theirEdits?.ofOld($0)?.document ?? $0 }
+            for use in LanguageServer.exampleReferences(each, documents, counterparts) {
+                if places.insert(LanguageServer.placeKey(use.document, use.span)) {
+                    code.append((document: use.document, span: use.span))
+                    around[LanguageServer.placeKey(use.document, use.span)] = use.around
                 }
             }
 
-            for (old, span) in LanguageServer.proseReferences(each, symbol!.name) {
-                let now = LanguageServer.placeNow(old, span, theirEdits)
-                if places.insert(LanguageServer.placeKey(now.document, now.span)) {
-                    prose.append(now)
+            for use in LanguageServer.proseReferences(documents, symbol!.name) {
+                if places.insert(LanguageServer.placeKey(use.document, use.span)) {
+                    prose.append(use)
                 }
             }
 

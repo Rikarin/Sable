@@ -6278,7 +6278,8 @@ into a `Configuration`.
   binder has null of an empty value for a nullable type). So a later provider
   takes a setting back by an empty value, but not the keys under one.
 - **Providers.** Files (`ConfigurationFormat`: TOML, JSON with comments,
-  YAML, `.env`), read through Sable.Serialize's decoders and flattened by a
+  YAML, INI, XML, `.env`; its name says which, `.env.local` too, and one that
+  says none, with none given, is an error rather than TOML), read through Sable.Serialize's decoders and flattened by a
   walk of `Decoder` that knows no format; the environment's variables, by
   prefix, `__` a ':'; the command line, as .NET's provider reads it, its
   arguments read by Sable.CommandLine's `ArgumentToken`;

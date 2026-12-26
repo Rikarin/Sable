@@ -747,7 +747,9 @@ code became and compare it between compilers (#783); a name of no function
 is an error, and in the assembly may be one inlined into each of its callers.
 Names with no filter are printed alone, without the benchmarks. `sable test`
 takes the same `--emit sil|asm` and `--function` for its tests (`sable test
---emit sil --function Shapes.squares`), as its options build them. A function
+--emit sil --function Shapes.squares`), as its options build them, and
+`--emit llvm-ir`, which with `--harness-out` writes the whole harness's IR
+there instead. A function
 of a package that no test or benchmark calls is printed by `sable dump
 sil|ir|asm [-p <member>] --function <name>`, with no file: the package's
 library is compiled at the opt-level given and the functions named kept in it,

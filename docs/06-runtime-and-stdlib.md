@@ -5681,7 +5681,10 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   report is made (`Attempts`): until it ends, its timeout passes or the
   report's own task is canceled, then canceled and left. One left that goes
   on is not run again beside itself, but waited for by the next report,
-  within the same timeout.
+  within the same timeout. A host's reports and each of its publishers
+  (`addHealthChecks`) are given up on the same way: as the host stops, or
+  past `HealthCheckPublishing.timeout`, which is logged; the checks that
+  had not ended are then told of as failed.
 - **Signals.** SIGTERM and SIGINT stop the host, SIGHUP reloads it (or stops
   it, by option; on Windows, where it is the console closing, always). A
   SIGINT while stopping ends the program with status 130 — by the process's

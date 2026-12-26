@@ -124,7 +124,7 @@ async fn aHostPublishesItsHealthOnItsClock() async {
 @test
 fn publishingIsEveryThirtySecondsAfterFiveByDefault() {
     let options = HealthCheckPublishing()
-    expect(options.delay == .seconds(5) && options.period == .seconds(30))
+    expect(options.delay == .seconds(5) && options.period == .seconds(30) && options.timeout == .seconds(30))
 }
 
 // A check that does not end when its task is canceled, but as it is let go.
@@ -189,4 +189,86 @@ async fn aCheckSeesTheTaskLocalsOfWhoAsks() {
     checks.add("request") { HealthCheckResult.healthy(request.value) }
     let report = await request.withValue("r-17") { await checks.report() }
     expect(report.entries[0].description == "r-17")
+}
+
+// A host whose health is published on the clock, and what it logs.
+async fn publishing(_ checks: HealthChecks, _ publishers: (any HealthCheckPublisher)[], _ clock: TestClock<UtcDateTime>, _ log: InMemoryLogSink) -> Host {
+    let builder = quietBuilder(FakeHostClock())
+    builder.clock = HostClock(clock)
+    builder.logging.minimumLevel = .Warning
+    builder.logging.sinks = [log]
+    builder.services.addHealthChecks(checks, publishers: publishers, options: HealthCheckPublishing(delay: .seconds(1), period: .minutes(1), timeout: .seconds(10)))
+    return try! await builder.build()
+}
+
+@test(arguments: ["check", "publisher"])
+async fn whatHangsInAReportDoesNotHoldTheHostsStop(_ what: String) throws {
+    let clock = TestClock(at: UtcDateTime.unixEpoch)
+    let record = Record()
+    let deaf = Deaf(record)
+    let checks = HealthChecks()
+    let publisher = ClosureHealthCheckPublisher { _report in _ = try await deaf.check() }
+    if what == "check" {
+        checks.add(HealthCheckRegistration("deaf", deaf))
+    }
+
+    let host = await publishing(checks, what == "check" ? [] : [publisher], clock, InMemoryLogSink())
+    let running = Task.spawn { await outcome(host) }
+    try await clock.waitForSleepers(1)
+    await clock.advance(by: .seconds(1))
+    await record.awaitLine("check")
+    host.lifetime.requestStop()
+    // With no time passed on the clock.
+    assertEqual(await running.value, "")
+    deaf.letGo.succeed(true)
+}
+
+@test
+async fn aCheckThatHangsIsToldOfAndTheNextReportIsMade() throws {
+    let clock = TestClock(at: UtcDateTime.unixEpoch)
+    let record = Record()
+    let deaf = Deaf(record)
+    let checks = HealthChecks()
+    checks.add(HealthCheckRegistration("deaf", deaf))
+    let log = InMemoryLogSink()
+    let publisher = ClosureHealthCheckPublisher { report in record.add(report.status.name) }
+    let host = await publishing(checks, [publisher], clock, log)
+    let running = Task.spawn { await outcome(host) }
+    try await clock.waitForSleepers(1)
+    await clock.advance(by: .seconds(1))
+    await record.awaitLine("check")
+    await clock.advance(by: .seconds(10))
+    await record.awaitLine("Unhealthy")
+    assertEqual(log.records.map { $0.message }.toArray(), ["the health checks did not end in time"])
+    deaf.letGo.succeed(true)
+    await clock.advance(by: .minutes(1))
+    await record.awaitLine("Healthy")
+    host.lifetime.requestStop()
+    assertEqual(await running.value, "")
+}
+
+@test
+async fn aPublisherThatHangsIsLoggedAndHoldsNoOther() throws {
+    let clock = TestClock(at: UtcDateTime.unixEpoch)
+    let record = Record()
+    let deaf = Deaf(record)
+    let log = InMemoryLogSink()
+    let hanging = ClosureHealthCheckPublisher { _report in _ = try await deaf.check() }
+    let other = ClosureHealthCheckPublisher { report in record.add(report.status.name) }
+    let host = await publishing(HealthChecks(), [hanging, other], clock, log)
+    let running = Task.spawn { await outcome(host) }
+    try await clock.waitForSleepers(1)
+    await clock.advance(by: .seconds(1))
+    await record.awaitLine("check")
+    await record.awaitLine("Healthy")
+    await clock.advance(by: .seconds(10))
+    assertEqual(log.records.map { $0.message }.toArray(), ["a health check publisher did not end in time"])
+    // The next report is told of by the one, and by the other once it ends.
+    await clock.advance(by: .minutes(1))
+    await record.awaitLine("Healthy", 2)
+    assertEqual(record.count("check"), 1)
+    deaf.letGo.succeed(true)
+    await record.awaitLine("check", 2)
+    host.lifetime.requestStop()
+    assertEqual(await running.value, "")
 }

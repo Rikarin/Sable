@@ -18,7 +18,13 @@ struct GivenSelf {
     /// What is in the closures a task runs, which wait their turn.
     var inTasks = Set<BoundNode>()
 
+    /// The uses of an async local function that names the actor other than to
+    /// call it here: 'run' of 'Task.spawn(run)', and a call of it a task's
+    /// closure makes. The task has the actor by it, though neither says so.
+    var handed = Set<BoundNode>()
+
     init(_ body: BoundNode) {
+        var locals: Dictionary<FunctionSymbol, BoundLocalFunction> = [:]
         var pending = [(body, false)]
         while let (node, inTask) = pending.popLast() {
             if inTask {
@@ -35,17 +41,93 @@ struct GivenSelf {
                 members[call] = call.function
             }
 
+            if let local = node as? BoundLocalFunction {
+                locals[local.symbol] = local
+            }
+
             let within = inTask || ((node as? BoundClosure)?.symbol.isTaskBody ?? false)
             for child in node.children {
                 pending.append((child, within))
             }
         }
+
+        if locals.contains(where: { $0.0.isAsync }) {
+            findHanded(body, locals)
+        }
+    }
+
+    mutating fn findHanded(_ body: BoundNode, _ locals: Dictionary<FunctionSymbol, BoundLocalFunction>) {
+        var pending = [body]
+        while let node = pending.popLast() {
+            pending.append(contentsOf: node.children)
+
+            // A function made one of another type is held by a closure.
+            var value: BoundNode? = node
+            while let held = (value as? BoundClosure)?.wrapped {
+                value = held
+            }
+
+            let called = inTasks.contains(node) ? (node as? BoundCall)?.function : none
+            if let used = (value as? BoundFunctionReference)?.function ?? called, used.isAsync, let local = locals[used] {
+                var looked = Set<Symbol>()
+                if GivenSelf.names(local, locals, &looked) {
+                    handed.insert(node)
+                }
+            }
+        }
+    }
+
+    /// Whether a local function names 'self' or a member of it, or calls or
+    /// passes on another that does.
+    static fn names(_ local: BoundLocalFunction, _ locals: Dictionary<FunctionSymbol, BoundLocalFunction>, _ looked: inout Set<Symbol>) -> Bool {
+        if !looked.insert(local.symbol) {
+            return false
+        }
+
+        var pending: BoundNode[] = [local]
+        while let node = pending.popLast() {
+            if node is BoundSelfAccess || GivenSelf.reachesUnnamed(node) {
+                return true
+            }
+
+            if let used = (node as? BoundCall)?.function ?? (node as? BoundFunctionReference)?.function, let other = locals[used], GivenSelf.names(other, locals, &looked) {
+                return true
+            }
+
+            pending.append(contentsOf: node.children)
+        }
+
+        return false
+    }
+
+    /// Whether an expression reaches a member of 'self' without writing it,
+    /// 'bump()': one of the actor's with no receiver.
+    static fn reachesUnnamed(_ node: BoundNode) -> Bool {
+        var member: Symbol? = none
+        if let call = node as? BoundCall, call.receiver == none {
+            member = call.function
+        } else if let reference = node as? BoundFunctionReference, reference.receiver == none {
+            member = reference.function
+        } else if let access = node as? BoundFieldAccess, access.receiver == none {
+            member = access.field
+        }
+
+        guard let reached = member else {
+            return false
+        }
+
+        return (Binder.ownerOf(reached) as? NamedTypeSymbol)?.typeKind == .Actor && !Binder.isStaticMember(reached)
     }
 
     /// Whether a step gives the actor to code that may run beside this.
     fn gives(_ op: FlowOp, _ type: NamedTypeSymbol) -> Bool {
         if op.kind != .Read && op.kind != .Delegate && op.kind != .Touch {
             return false
+        }
+
+        // Of what is no use of 'self', a local function handed on alone.
+        if op.kind == .Touch && op.symbol === type {
+            return handed.contains(op.node)
         }
 
         // A task's closure that names any of the actor's state has it.
@@ -229,7 +311,7 @@ extension Binder {
             return field.isStatic || field.isNonisolated || !field.isMutable && (op.kind == .Write || Sendability.isSendable(field.type)) ? none : field
         }
 
-        guard op.symbol === type, let member = given.members[op.node], Binder.isIsolable(member), Binder.isActorIsolated(member) else {
+        guard op.kind != .Touch, op.symbol === type, let member = given.members[op.node], Binder.isIsolable(member), Binder.isActorIsolated(member) else {
             return none
         }
 

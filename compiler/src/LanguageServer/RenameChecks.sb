@@ -17,10 +17,13 @@ import Sable.Serialize.Json
 import Sable.Syntax
 import Sable.Text
 
-/// What a rename writes around the new name of a pattern's '{ x }', which
-/// names a field and declares a local, and of which one is renamed: '{ y: x }'
-/// of the field, '{ x: y }' of the local. Where a case would compare with a
-/// name alone, the local's has its 'let'.
+/// What a rename writes around the new name where one word names two things,
+/// of which one is renamed. A pattern's '{ x }' names a field and declares a
+/// local: '{ y: x }' of the field, '{ x: y }' of the local; where a case
+/// would compare with a name alone, the local's has its 'let'. An 'if let x'
+/// and a '[weak x]' read one 'x' and declare another: 'if let x = y' of the
+/// one read, 'if let y = x' of the one declared (#3143). So does a '[x]',
+/// though the compiler has one symbol for both (CopyCapture).
 struct RenameAround {
     let before: String
     let after: String
@@ -31,10 +34,20 @@ struct RenameAround {
         return around.map { "\($0.before)\(name)\($0.after)" } ?? name
     }
 
-    /// Where the name at an offset of a file is a pattern's '{ x }', as the
-    /// symbol is renamed.
-    static fn at(_ root: SyntaxNode, _ offset: Int, _ symbol: Symbol) -> RenameAround? {
-        guard let token = SemanticModel.findToken(root, offset), let field = SemanticModel.shorthandField(token) else {
+    /// Where the name at an offset of a file is such a word, as the symbol is
+    /// renamed; 'declared' says it is the one declared there.
+    static fn at(_ root: SyntaxNode, _ offset: Int, _ symbol: Symbol, declared: Bool = false) -> RenameAround? {
+        let named = SemanticModel.findToken(root, offset)
+        if let token = named, let binding = SemanticModel.shorthandBinding(token) {
+            // The closure's 'x' of a field is the field.
+            if CopyCapture.item(binding) != none && !CopyCapture.copies(symbol) {
+                return none
+            }
+
+            return declared ? RenameAround(before: "", after: " = \(token.text)") : RenameAround(before: "\(token.text) = ", after: "")
+        }
+
+        guard let token = named, let field = SemanticModel.shorthandField(token) else {
             return none
         }
 
@@ -47,6 +60,70 @@ struct RenameAround {
         let declares = owner.map { VariableDeclaratorSyntax.cast($0) != none || ForStatementSyntax.cast($0) != none } ?? false
         let binding = declares ? "" : "let "
         return symbol is FieldSymbol ? RenameAround(before: "", after: ": \(binding)\(token.text)") : RenameAround(before: "\(token.text): \(binding)", after: "")
+    }
+}
+
+/// A '[x]' of a closure, which holds a copy of a variable under its name.
+/// The two are one symbol to the compiler, and renamed as two: a rename
+/// reaches the places on one side of the '[' (#3143).
+struct CopyCapture {
+    /// Whether a '[x]' of a symbol makes a variable of the closure's own.
+    static fn copies(_ symbol: Symbol) -> Bool => symbol is LocalSymbol || symbol is ParameterSymbol
+
+    /// The item, if a node is one: neither 'weak' nor 'unowned', and without
+    /// a value.
+    static fn item(_ node: SyntaxNode) -> CaptureItemSyntax? {
+        return CaptureItemSyntax.cast(node).flatMap { $0.specifierToken == none && $0.expression == none ? $0 : none }
+    }
+
+    /// The nearest '[x]' of a name whose closure a node is in, past its
+    /// captures, which are read outside it.
+    static fn around(_ node: SyntaxNode, _ name: String) -> SyntaxNode? {
+        var from = node
+        while let at = from.parent {
+            let list = ClosureExpressionSyntax.cast(at)?.captureList ?? BraceClosureExpressionSyntax.cast(at).flatMap { $0.captureList ?? $0.header?.captureList }
+            if let captures = list, !captures.node.span.contains(node.span.start) {
+                for each in captures.items {
+                    if each.identifier.name == name, let found = CopyCapture.item(each.node) {
+                        return found.node
+                    }
+                }
+            }
+
+            from = at
+        }
+
+        return none
+    }
+
+    /// Of the places a variable is found at, those a rename asked for at an
+    /// offset of a document changes: outside every closure that copies it,
+    /// or in the one asked in, but for one inside that copies the copy. A
+    /// '[x]' asked at declares the copy, as an 'if let x' declares its 'x'.
+    static fn side(
+        _ places: (document: LspDocument, span: TextSpan, isDeclaration: Bool)[], of name: String, _ document: LspDocument, _ offset: Int
+    ) -> (document: LspDocument, span: TextSpan, isDeclaration: Bool)[] {
+        var home: SyntaxNode? = none
+        for at in [offset, offset - 1] where at >= 0 && home == none {
+            if let token = SemanticModel.findToken(document.file.root, at), token.text == name, let parent = token.parent {
+                home = CopyCapture.item(parent)?.node ?? CopyCapture.around(parent, name)
+            }
+        }
+
+        var kept: (document: LspDocument, span: TextSpan, isDeclaration: Bool)[] = []
+        for place in places {
+            guard let token = SemanticModel.findToken(place.document.file.root, place.span.start), let parent = token.parent else {
+                continue
+            }
+
+            if let item = CopyCapture.item(parent)?.node, item == home {
+                kept.append((document: place.document, span: place.span, isDeclaration: true))
+            } else if CopyCapture.around(parent, name) == home {
+                kept.append((document: place.document, span: place.span, isDeclaration: place.isDeclaration))
+            }
+        }
+
+        return kept
     }
 }
 

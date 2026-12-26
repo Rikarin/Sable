@@ -2,6 +2,7 @@ module HybridCacheTests
 
 import Sable.Caching
 import Sable.Concurrency
+import Sable.Serialize
 import Sable.Testing
 import Sable.Time
 
@@ -405,4 +406,66 @@ async fn anEntryMadeAfterAnothersTagRemovalIsFoundByAll(sets: Bool) {
 
     assertEqual(second, 1)
     assertEqual(try! await there.getOrCreate("l", tags: ["t"]) { 2 }, 2)
+}
+
+// A number, but for those below 0, which cannot be written.
+@derive(Equatable, Debug)
+struct Fussy: Serializable, Sendable {
+    var n: Int
+
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        if n < 0 {
+            throw .InvalidValue(path: "$", reason: "cannot be written")
+        }
+
+        try n.encode(to: encoder)
+    }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Fussy {
+        return Fussy { n: try .decode(from: decoder) }
+    }
+
+    static fn describe<S: Describer>(to describer: S) { }
+}
+
+// A value that cannot be encoded changes neither cache (#6284): it used to
+// be served from memory all the same.
+@test
+async fn whatCannotBeEncodedIsNotSet() throws {
+    let shared = MemoryDistributedCache()
+    let cache = HybridCache(distributed: shared)
+    await expectThrows(SerializeError.self) { try await cache.set("k", Fussy { n: -1 }) }
+    assertEqual(try await cache.getOrCreate("k") { Fussy { n: 1 } }, Fussy { n: 1 })
+    await expectThrows(SerializeError.self) { try await cache.set("k", Fussy { n: -2 }) }
+    assertEqual(try await cache.getOrCreate("k") { Fussy { n: 3 } }, Fussy { n: 1 })
+    assertEqual(try await HybridCache(distributed: shared).getOrCreate("k") { Fussy { n: 4 } }, Fussy { n: 1 })
+    // Made, it is not kept either.
+    await expectThrows(SerializeError.self) { _ = try await cache.getOrCreate("made") { Fussy { n: -3 } } }
+    assertEqual(try await cache.getOrCreate("made") { Fussy { n: 5 } }, Fussy { n: 5 })
+    // With no distributed cache nothing is encoded.
+    let alone = HybridCache()
+    try await alone.set("k", Fussy { n: -4 })
+    assertEqual(try await alone.getOrCreate("k") { Fussy { n: 6 } }, Fussy { n: -4 })
+}
+
+// What is being made for the key is still made for those who wait, and
+// kept, where a `set` of it failed.
+@test
+async fn aSetThatFailsLeavesWhatIsBeingMade() throws {
+    let cache = HybridCache(distributed: MemoryDistributedCache())
+    let reached = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let making = Task.spawn {
+        return try! await cache.getOrCreate("k") {
+            reached.succeed(true)
+            _ = await gate.value()
+            return Fussy { n: 1 }
+        }
+    }
+
+    _ = await reached.value()
+    await expectThrows(SerializeError.self) { try await cache.set("k", Fussy { n: -1 }) }
+    gate.succeed(true)
+    assertEqual(await making.value, Fussy { n: 1 })
+    assertEqual(try await cache.getOrCreate("k") { Fussy { n: 2 } }, Fussy { n: 1 })
 }

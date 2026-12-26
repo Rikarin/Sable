@@ -84,8 +84,8 @@ public struct TomlDocument {
             var next = node.child(step)
             if node.isArray {
                 if let index = try? Int.parse(step) {
-                    if index >= 0 && index < node.children.count {
-                        next = node.children[index]
+                    if index >= 0 && index < node.parts.count {
+                        next = node.node(index)
                     }
                 }
             }
@@ -382,10 +382,10 @@ public struct TomlDocument {
 
     mutating fn insertInline(_ node: TomlNode, _ keys: String[], _ value: TomlValue, _ path: String[]) throws(SerializeError) {
         let item = tomlPath(keys) + " = " + tomlInline(value)
-        if node.itemEnds.isEmpty {
+        if node.itemCount == 0 {
             try splice(node.start, node.end, "{ " + item + " }", path)
         } else {
-            let at = node.itemEnds[node.itemEnds.count - 1]
+            let at = node.itemEnd(node.itemCount - 1)
             try splice(at, at, ", " + item, path)
         }
     }
@@ -446,8 +446,8 @@ public struct TomlDocument {
         }
 
         if nodes.count == path.count + 1 {
-            let elements = nodes[path.count].children
-            element = elements[elements.count - 1]
+            let elements = nodes[path.count]
+            element = elements.node(elements.parts.count - 1)
         }
 
         var at = bytes.count
@@ -459,9 +459,9 @@ public struct TomlDocument {
         body.append(utf8: "[[" + tomlPath(names) + "]]" + newline)
         writeTomlTable(&body, table, names, newline)
         let before = self
-        let count = find(path)?.children?.count ?? 0
+        let count = find(path)?.parts?.count ?? 0
         try insertSection(asciiText(body, 0), at, path)
-        if find(path)?.children?.count != count + 1 {
+        if find(path)?.parts?.count != count + 1 {
             self = before
             throw fault(path, "cannot be added to there")
         }
@@ -470,8 +470,8 @@ public struct TomlDocument {
     // The end of the last line of the table and all the tables in it.
     fn extent(_ node: TomlNode) -> Int {
         var end = node.bodyEnd > node.lineEnd ? node.bodyEnd : node.lineEnd
-        for child in node.children {
-            let childEnd = extent(child)
+        for i in 0..<node.parts.count {
+            let childEnd = extent(node.node(i))
             end = childEnd > end ? childEnd : end
         }
 
@@ -480,12 +480,12 @@ public struct TomlDocument {
 
     mutating fn appendItem(_ node: TomlNode, _ value: TomlValue, _ path: String[]) throws(SerializeError) {
         let text = tomlInline(value)
-        if node.itemEnds.isEmpty {
+        if node.itemCount == 0 {
             try splice(node.start, node.end, "[" + text + "]", path)
             return
         }
 
-        let last = node.itemEnds[node.itemEnds.count - 1]
+        let last = node.itemEnd(node.itemCount - 1)
         let close = node.end - 1
         let line = lineStart(close)
         if line <= last {
@@ -502,7 +502,7 @@ public struct TomlDocument {
             comma += 1
         }
 
-        let first = node.itemStarts[node.itemStarts.count - 1]
+        let first = node.itemStart(node.itemCount - 1)
         var indent = lineStart(first)
         while indent < first && (bytes[indent] == 0x20 || bytes[indent] == 0x09) {
             indent += 1
@@ -575,8 +575,8 @@ public struct TomlDocument {
             return
         }
 
-        for child in node.children {
-            itemStarts(child, &starts)
+        for i in 0..<node.parts.count {
+            itemStarts(node.node(i), &starts)
         }
     }
 
@@ -584,10 +584,10 @@ public struct TomlDocument {
     // comments: those above it, where it has a line of its own, and the one
     // after it.
     fn cutItems(_ holder: TomlNode, _ starts: Int[], _ cuts: inout (Int, Int)[]) {
-        let count = holder.itemStarts.count
+        let count = holder.itemCount
         var lastKept = -1
         for i in 0..<count {
-            if !starts.contains(holder.itemStarts[i]) {
+            if !starts.contains(holder.itemStart(i)) {
                 lastKept = i
             }
         }
@@ -606,12 +606,12 @@ public struct TomlDocument {
         }
 
         for i in 0..<count {
-            if !starts.contains(holder.itemStarts[i]) {
+            if !starts.contains(holder.itemStart(i)) {
                 continue
             }
 
             if i > lastKept && plain {
-                cuts.append((holder.itemEnds[i - 1], holder.itemEnds[i]))
+                cuts.append((holder.itemEnd(i - 1), holder.itemEnd(i)))
             } else {
                 cuts.append(ownText(holder, i))
             }
@@ -626,10 +626,10 @@ public struct TomlDocument {
     // Between the item and the next, or the holder's end: where the comma is,
     // or -1, and whether there is a comment.
     fn gap(_ holder: TomlNode, _ i: Int) -> (Int, Bool) {
-        let end = i + 1 < holder.itemStarts.count ? holder.itemStarts[i + 1] : holder.end - 1
+        let end = i + 1 < holder.itemCount ? holder.itemStart(i + 1) : holder.end - 1
         var comma = -1
         var hasComment = false
-        var at = holder.itemEnds[i]
+        var at = holder.itemEnd(i)
         while at < end {
             if bytes[at] == 0x23 {
                 hasComment = true
@@ -654,7 +654,7 @@ public struct TomlDocument {
     // comment, if there is one, or the spaces.
     fn itemTail(_ holder: TomlNode, _ i: Int) -> Int {
         let comma = gap(holder, i).0
-        var at = comma < 0 ? holder.itemEnds[i] : comma + 1
+        var at = comma < 0 ? holder.itemEnd(i) : comma + 1
         while bytes[at] == 0x20 || bytes[at] == 0x09 {
             at += 1
         }
@@ -674,8 +674,8 @@ public struct TomlDocument {
 
     // Whether the item is the first on its line, only spaces before it.
     fn startsItsLine(_ holder: TomlNode, _ i: Int) -> Bool {
-        let floor = i > 0 ? holder.itemEnds[i - 1] : holder.start + 1
-        var at = holder.itemStarts[i]
+        let floor = i > 0 ? holder.itemEnd(i - 1) : holder.start + 1
+        var at = holder.itemStart(i)
         while at > floor && (bytes[at - 1] == 0x20 || bytes[at - 1] == 0x09) {
             at -= 1
         }
@@ -692,9 +692,9 @@ public struct TomlDocument {
     // The item with its comma and its comments: whole lines, where nothing
     // else is on them.
     fn ownText(_ holder: TomlNode, _ i: Int) -> (Int, Int) {
-        let start = holder.itemStarts[i]
+        let start = holder.itemStart(i)
         let tail = itemTail(holder, i)
-        let floor = i > 0 ? holder.itemEnds[i - 1] : holder.start + 1
+        let floor = i > 0 ? holder.itemEnd(i - 1) : holder.start + 1
         let endsLine = bytes[tail] == 0x0A || bytes[tail] == 0x0D
         if startsItsLine(holder, i) {
             if endsLine {
@@ -733,8 +733,8 @@ public struct TomlDocument {
             cuts.append((commentStart(node.headerStart, node.leadStart), end))
         }
 
-        for child in node.children {
-            cutLines(child, &cuts)
+        for i in 0..<node.parts.count {
+            cutLines(node.node(i), &cuts)
         }
     }
 

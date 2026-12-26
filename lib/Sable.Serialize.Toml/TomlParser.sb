@@ -28,6 +28,7 @@ struct TomlParser {
     init(_ bytes: U8[], _ maximumDepth: Int) {
         self.bytes = bytes
         self.maximumDepth = maximumDepth
+        root.source = bytes
     }
 
     fn error(_ reason: String, _ position: Int? = none) -> TomlError {
@@ -152,12 +153,15 @@ struct TomlParser {
 
     // ---- Tables --------------------------------------------------------------
 
-    fn made(_ origin: TomlOrigin, _ depth: Int, _ position: Int) throws(TomlError) -> TomlNode {
+    fn checkDepth(_ depth: Int, _ position: Int) throws(TomlError) {
         if depth > maximumDepth {
             throw error("nested more than \(maximumDepth) deep", position)
         }
+    }
 
-        return TomlNode(origin: origin, depth: depth)
+    fn made(_ origin: TomlOrigin, _ depth: Int, _ position: Int, isArray: Bool = false, isTableArray: Bool = false) throws(TomlError) -> TomlNode {
+        try checkDepth(depth, position)
+        return TomlNode(origin: origin, depth: depth, isArray: isArray, isTableArray: isTableArray)
     }
 
     mutating fn header() throws(TomlError) -> TomlNode {
@@ -193,14 +197,18 @@ struct TomlParser {
     // The table a header's path names before its last part, made if need be.
     fn onTheWay(_ table: TomlNode, _ path: TomlKey[], _ i: Int) throws(TomlError) -> TomlNode {
         let key = path[i]
-        guard let next = table.child(key.name) else {
+        guard let part = table.part(key.name) else {
             let made = try self.made(.Implicit, table.depth + 1, key.start)
-            table.add(key.name, made)
+            table.add(key.name, .Node(made))
             return made
         }
 
+        guard case .Node(let next) = part else {
+            throw error("'\(dotted(path, i))' is already \(part.kindName), not a table", key.start)
+        }
+
         if next.isTableArray {
-            return next.children[next.children.count - 1]
+            return next.node(next.parts.count - 1)
         }
 
         if !next.isTable {
@@ -217,35 +225,33 @@ struct TomlParser {
     // The table the header begins.
     fn defined(_ table: TomlNode, _ path: TomlKey[], _ last: TomlKey, _ ofArray: Bool) throws(TomlError) -> TomlNode {
         let name = dotted(path, path.count - 1)
-        let existing = table.child(last.name)
+        let held = table.part(last.name)
         if ofArray {
             var array: TomlNode
-            if let existing = existing {
-                if !existing.isTableArray {
+            if let existing = held {
+                guard case .Node(let found) = existing, found.isTableArray else {
                     throw error("'\(name)' is already \(existing.kindName), not an array of tables", last.start)
                 }
 
-                array = existing
+                array = found
             } else {
-                array = try made(.Value, table.depth + 1, last.start)
-                array.isArray = true
-                array.isTableArray = true
-                table.add(last.name, array)
+                array = try made(.Value, table.depth + 1, last.start, isArray: true, isTableArray: true)
+                table.add(last.name, .Node(array))
             }
 
             let element = try made(.Header, array.depth + 1, last.start)
-            array.children.append(element)
+            array.parts.append(.Node(element))
             return element
         }
 
-        guard let found = existing else {
+        guard let existing = held else {
             let fresh = try made(.Header, table.depth + 1, last.start)
-            table.add(last.name, fresh)
+            table.add(last.name, .Node(fresh))
             return fresh
         }
 
-        if !found.isTable {
-            throw error("'\(name)' is already \(found.kindName), not a table", last.start)
+        guard case .Node(let found) = existing, found.isTable else {
+            throw error("'\(name)' is already \(existing.kindName), not a table", last.start)
         }
 
         if found.state != .Implicit {
@@ -259,16 +265,24 @@ struct TomlParser {
     mutating fn statement(_ section: TomlNode) throws(TomlError) {
         let leadStart = lead
         let start = at
-        let node = try keyValue(section)
-        node.isStatement = true
-        node.leadStart = leadStart
+        let table = try keyValue(section)
         try endLine()
-        node.lineEnd = at
+        let last = table.parts.count - 1
+        if case .Node(let node) = table.parts[last] {
+            node.isStatement = true
+            node.leadStart = leadStart
+            node.lineEnd = at
+        } else {
+            table.lines[last].leadStart = leadStart
+            table.lines[last].lineEnd = at
+        }
+
         section.bodyEnd = at
         section.lastStatement = start
     }
 
-    // 'key = value', into the table, or a dotted key's table in it.
+    // 'key = value', into the table, or a dotted key's table in it: the one
+    // it is the last value of.
     mutating fn keyValue(_ section: TomlNode) throws(TomlError) -> TomlNode {
         let start = at
         let path = try key()
@@ -284,23 +298,25 @@ struct TomlParser {
         }
 
         let last = path[path.count - 1]
-        if table.child(last.name) != none {
+        if table.places[last.name] != none {
             throw error("the key '\(dotted(path, path.count - 1))' is defined twice", last.start)
         }
 
-        let node = try value(table.depth + 1)
-        node.itemStart = start
-        table.add(last.name, node)
-        return node
+        table.add(last.name, try value(table.depth + 1, start), at: start)
+        return table
     }
 
     // The table a dotted key names before its last part, made if need be.
     fn dottedInto(_ table: TomlNode, _ path: TomlKey[], _ i: Int) throws(TomlError) -> TomlNode {
         let key = path[i]
-        guard let next = table.child(key.name) else {
+        guard let part = table.part(key.name) else {
             let made = try self.made(.Dotted, table.depth + 1, key.start)
-            table.add(key.name, made)
+            table.add(key.name, .Node(made))
             return made
+        }
+
+        guard case .Node(let next) = part else {
+            throw error("'\(dotted(path, i))' is already \(part.kindName), so a dotted key cannot add to it", key.start)
         }
 
         if next.state == .Implicit {
@@ -371,34 +387,37 @@ struct TomlParser {
 
     // ---- Values --------------------------------------------------------------
 
-    mutating fn value(_ depth: Int) throws(TomlError) -> TomlNode {
+    // The value here, of an item that starts there.
+    mutating fn value(_ depth: Int, _ itemStart: Int) throws(TomlError) -> TomlPart {
         let start = at
+        try checkDepth(depth, start)
         let first = peek()
-        if first == 0x5B {
-            return try array(depth)
+        if first == 0x5B || first == 0x7B {
+            let node = first == 0x5B ? try array(depth) : try inlineTable(depth)
+            node.itemStart = itemStart
+            return .Node(node)
         }
 
-        if first == 0x7B {
-            return try inlineTable(depth)
-        }
+        let value = try scalar()
+        return .Scalar(TomlScalar(value: value, start: start, end: at))
+    }
 
-        let node = try made(.Value, depth, start)
+    // A value that is neither an array nor a table.
+    mutating fn scalar() throws(TomlError) -> TomlValue {
+        let first = peek()
         if first == 0x22 {
-            node.scalar = .Text(value: peek(1) == 0x22 && peek(2) == 0x22 ? try multilineBasic() : try basicString())
-        } else if first == 0x27 {
-            node.scalar = .Text(value: peek(1) == 0x27 && peek(2) == 0x27 ? try multilineLiteral() : try literalString())
-        } else {
-            node.scalar = try plain(&node.digits)
+            return .Text(value: peek(1) == 0x22 && peek(2) == 0x22 ? try multilineBasic() : try basicString())
         }
 
-        node.start = start
-        node.end = at
-        return node
+        if first == 0x27 {
+            return .Text(value: peek(1) == 0x27 && peek(2) == 0x27 ? try multilineLiteral() : try literalString())
+        }
+
+        return try plain()
     }
 
     mutating fn array(_ depth: Int) throws(TomlError) -> TomlNode {
-        let node = try made(.Value, depth, at)
-        node.isArray = true
+        let node = try made(.Value, depth, at, isArray: true)
         node.start = at
         at += 1
         try skipBlank()
@@ -407,11 +426,7 @@ struct TomlParser {
                 throw error("the array is not closed with ']'", node.start)
             }
 
-            let item = try value(depth + 1)
-            item.itemStart = item.start
-            node.children.append(item)
-            node.itemStarts.append(item.start)
-            node.itemEnds.append(at)
+            node.parts.append(try value(depth + 1, at))
             try skipBlank()
             if peek() == 0x2C {
                 at += 1
@@ -463,9 +478,9 @@ struct TomlParser {
         return isDigit(bytes[start]) && isDigit(bytes[start + 1]) && isDigit(bytes[start + 2]) && isDigit(bytes[start + 3]) && bytes[start + 4] == 0x2D
     }
 
-    // A number, a Bool, a date or a time: a run of the bytes they have; and a
-    // finite float's digits.
-    mutating fn plain(_ digits: inout String?) throws(TomlError) -> TomlValue {
+    // A number, a Bool, a date or a time: a run of the bytes they have, read
+    // where it is.
+    mutating fn plain() throws(TomlError) -> TomlValue {
         let start = at
         while isBare(peek()) || peek() == 0x2B || peek() == 0x2E || peek() == 0x3A {
             at += 1
@@ -475,6 +490,8 @@ struct TomlParser {
             throw error("expected a value, found \(found())")
         }
 
+        let first = bytes[start]
+
         // A date and a time with a space between them.
         if at - start == 10 && isDate(start) && peek() == 0x20 && isDigit(peek(1)) {
             at += 1
@@ -483,34 +500,34 @@ struct TomlParser {
             }
         }
 
-        let word = text(start, at)
-        if word == "true" {
+        if tomlIs(bytes, start, at, "true") {
             return .Bool(value: true)
         }
 
-        if word == "false" {
+        if tomlIs(bytes, start, at, "false") {
             return .Bool(value: false)
         }
 
         // Four digits and '-' start a date, two and ':' a time; a float's
         // exponent may have its '-' where a date's is, as 7.9e-36 does.
         if at - start >= 5 && (isDate(start) || (isDigit(bytes[start]) && isDigit(bytes[start + 1]) && bytes[start + 2] == 0x3A)) {
-            if let moment = tomlMoment(bytes[start..<at].toArray()) {
+            if let moment = tomlMoment(bytes, start, at) {
                 return moment
             }
 
-            throw error("'\(word)' is not a date or a time", start)
+            throw error("'\(text(start, at))' is not a date or a time", start)
         }
 
-        if let number = tomlNumber(bytes[start..<at].toArray(), &digits) {
-            if case .Float(let value) = number, value.isInfinite && writesDigits(word) {
-                throw error("'\(word)' is out of an F64's range", start)
+        if let number = tomlNumber(bytes, start, at) {
+            if case .Float(let value) = number, value.isInfinite && isDigit(bytes[start + (isDigit(first) ? 0 : 1)]) {
+                throw error("'\(text(start, at))' is out of an F64's range", start)
             }
 
             return number
         }
 
-        throw error(tomlIntegerOverflows(word) ? "'\(word)' does not fit 64 bits" : "'\(word)' is not a value: a string needs quotes", start)
+        let word = text(start, at)
+        throw error(tomlIntegerOverflows(bytes, start, at) ? "'\(word)' does not fit 64 bits" : "'\(word)' is not a value: a string needs quotes", start)
     }
 
     // ---- Strings -------------------------------------------------------------

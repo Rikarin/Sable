@@ -15,9 +15,12 @@ import Sable.Text
 /// assert(root.field("a").field("c").isMissing)
 /// ```
 public final class TomlDecoder: Decoder {
-    // The node; none for a field that is not there. The decoder this one's
-    // value is in, and the step from there, as JsonDecoder has them.
+    // The array or table, or for any other value the one it is in, where it
+    // is the part 'index'; neither for a field that is not there. The decoder
+    // this one's value is in, and the step from there, as JsonDecoder has
+    // them, but that the index is a member's place too.
     let node: TomlNode?
+    let holder: TomlNode?
     let parent: TomlDecoder?
     let key: String?
     let index: Int
@@ -25,8 +28,9 @@ public final class TomlDecoder: Decoder {
     // The members left out and those read, none of either almost always.
     let scope: MemberScope?
 
-    init(_ node: TomlNode?, parent: TomlDecoder?, key: String?, index: Int, scope: MemberScope? = none) {
+    init(_ node: TomlNode?, in holder: TomlNode?, parent: TomlDecoder?, key: String?, index: Int, scope: MemberScope? = none) {
         self.node = node
+        self.holder = holder
         self.parent = parent
         self.key = key
         self.index = index
@@ -36,6 +40,7 @@ public final class TomlDecoder: Decoder {
     // A decoder of the document's own table.
     init(_ root: TomlNode, rejectUnknownMembers: Bool) {
         self.node = root
+        self.holder = none
         self.parent = none
         self.key = none
         self.index = -1
@@ -89,7 +94,7 @@ public final class TomlDecoder: Decoder {
     /// decoded, of the tables in the value too.
     public fn requireEveryMemberRead() throws(SerializeError) {
         if let scope = scope {
-            try scope.requireEveryMemberRead(of: TomlDecoder(node, parent: parent, key: key, index: index))
+            try scope.requireEveryMemberRead(of: TomlDecoder(node, in: holder, parent: parent, key: key, index: index))
         }
     }
 
@@ -106,7 +111,18 @@ public final class TomlDecoder: Decoder {
 
     // ---- What it holds -------------------------------------------------------
 
-    public var isMissing: Bool => node == none
+    // The value, where it is neither an array nor a table.
+    var scalar: TomlValue? {
+        get {
+            if holder != none, case .Scalar(let found) = holder!.parts[index] {
+                return found.value
+            }
+
+            return none
+        }
+    }
+
+    public var isMissing: Bool => node == none && holder == none
 
     /// False: TOML has no null.
     public var isNull: Bool => false
@@ -114,12 +130,12 @@ public final class TomlDecoder: Decoder {
     /// What the value is: a date or a time is a String.
     public var kind: DecodedKind {
         get {
-            guard let node = node else {
+            if isMissing {
                 return .Missing
             }
 
-            guard let scalar = node.scalar else {
-                return node.isTable ? .Map : .Sequence
+            guard let scalar = scalar else {
+                return node!.isTable ? .Map : .Sequence
             }
 
             return match scalar {
@@ -133,13 +149,13 @@ public final class TomlDecoder: Decoder {
 
     /// What the value is, as an error says it: "a table", "a string", …;
     /// "nothing" for a missing one.
-    public var kindName: String => node?.kindName ?? "nothing"
+    public var kindName: String => scalar?.kindName ?? node?.kindName ?? "nothing"
 
     /// How many elements or values the array or table has; 0 for any other.
-    public var count: Int => node?.children?.count ?? 0
+    public var count: Int => node?.parts?.count ?? 0
 
     public fn mismatch(_ expected: String) -> SerializeError {
-        if node == none {
+        if isMissing {
             return .MissingField(path: path)
         }
 
@@ -157,7 +173,7 @@ public final class TomlDecoder: Decoder {
     // ---- Values --------------------------------------------------------------
 
     public fn decodeBool() throws(SerializeError) -> Bool {
-        if case .Some(.Bool(let value)) = node?.scalar {
+        if case .Some(.Bool(let value)) = scalar {
             return value
         }
 
@@ -165,7 +181,7 @@ public final class TomlDecoder: Decoder {
     }
 
     public fn decodeInt() throws(SerializeError) -> Int {
-        if case .Some(.Integer(let value)) = node?.scalar {
+        if case .Some(.Integer(let value)) = scalar {
             return value
         }
 
@@ -174,7 +190,7 @@ public final class TomlDecoder: Decoder {
 
     /// An integer that is not negative.
     public fn decodeUInt() throws(SerializeError) -> U64 {
-        if case .Some(.Integer(let value)) = node?.scalar {
+        if case .Some(.Integer(let value)) = scalar {
             guard let unsigned = U64.exactly(value) else {
                 throw invalid("\(value) does not fit a U64")
             }
@@ -187,11 +203,11 @@ public final class TomlDecoder: Decoder {
 
     /// A float, or an integer as the nearest one.
     public fn decodeFloat() throws(SerializeError) -> F64 {
-        if case .Some(.Float(let value)) = node?.scalar {
+        if case .Some(.Float(let value)) = scalar {
             return value
         }
 
-        if case .Some(.Integer(let value)) = node?.scalar {
+        if case .Some(.Integer(let value)) = scalar {
             return F64(value)
         }
 
@@ -201,15 +217,21 @@ public final class TomlDecoder: Decoder {
     /// A float with every digit it is written with, an integer, or a string
     /// of a number's digits, as TomlEncoder writes one that is neither.
     public fn decodeNumberText() throws(SerializeError) -> String {
-        if let digits = node?.digits {
-            return digits
+        if case .Some(.Float(let value)) = scalar, value.isFinite {
+            var root = self
+            while let parent = root.parent {
+                root = parent
+            }
+
+            let written = holder!.parts[index]
+            return asciiText(tomlFloatDigits(root.node!.source!, written.start, written.end), 0)
         }
 
-        if case .Some(.Integer(let value)) = node?.scalar {
+        if case .Some(.Integer(let value)) = scalar {
             return "\(value)"
         }
 
-        if case .Some(.Text(_)) = node?.scalar {
+        if case .Some(.Text(_)) = scalar {
             return try stringNumberText(self)
         }
 
@@ -218,7 +240,7 @@ public final class TomlDecoder: Decoder {
 
     /// A string, or a date or a time as RFC 3339 writes it.
     public fn decodeString() throws(SerializeError) -> String {
-        if let text = node?.scalar?.text {
+        if let text = scalar?.text {
             return text
         }
 
@@ -228,7 +250,7 @@ public final class TomlDecoder: Decoder {
     /// Bytes, from a string of their base64 (RFC 4648; the padding may be
     /// left off).
     public fn decodeBytes() throws(SerializeError) -> U8[] {
-        if case .Some(.Text(let text)) = node?.scalar {
+        if case .Some(.Text(let text)) = scalar {
             guard let bytes = try? Base64.decode(text) else {
                 throw invalid("'\(text)' is not base64")
             }
@@ -242,23 +264,24 @@ public final class TomlDecoder: Decoder {
     /// The value as it is; of a table, without the keys left out
     /// (`excluding(_:)`).
     public fn decodeValue() throws(SerializeError) -> TomlValue {
-        guard let node = node else {
+        if isMissing {
             throw mismatch("a value")
         }
 
         scope?.readWhole()
-        if let scope = scope, scope.leavesOut && node.isTable {
+        if let scope = scope, scope.leavesOut, let node = node, node.isTable {
+            let keys = node.keys
             var rest = TomlTable()
-            for i in 0..<node.keys.count {
-                if !scope.excludes(node.keys[i]) {
-                    rest[node.keys[i]] = node.children[i].value
+            for i in 0..<keys.count {
+                if !scope.excludes(keys[i]) {
+                    rest[keys[i]] = node.parts[i].value
                 }
             }
 
             return .Table(table: rest)
         }
 
-        return node.value
+        return scalar ?? node!.value
     }
 
     // ---- Sequences -----------------------------------------------------------
@@ -270,22 +293,47 @@ public final class TomlDecoder: Decoder {
         }
 
         var all: TomlDecoder[] = []
-        for child in node.children {
-            all.append(TomlDecoder(child, parent: self, key: none, index: all.count, scope: scope?.element(all.count)))
+        all.reserveCapacity(node.parts.count)
+        for i in 0..<node.parts.count {
+            all.append(part(node, i, key: none, scope: scope?.element(i)))
         }
 
         return all
     }
 
+    /// The array's elements, each decoded with no decoder of the others made.
+    public fn decodeElements<T: Serializable>(_ type: T.Type) throws(SerializeError) -> T[] {
+        guard let node = node, node.isArray else {
+            throw mismatch("an array")
+        }
+
+        var all: T[] = []
+        all.reserveCapacity(node.parts.count)
+        for i in 0..<node.parts.count {
+            all.append(try T.decode(from: part(node, i, key: none, scope: scope?.element(i))))
+        }
+
+        return all
+    }
+
+    // The decoder of the part there, an element, or a member by its key.
+    @inline(always)
+    fn part(_ holder: TomlNode, _ place: Int, key: String?, scope: MemberScope?) -> TomlDecoder {
+        if case .Node(let node) = holder.parts[place] {
+            return TomlDecoder(node, in: none, parent: self, key: key, index: place, scope: scope)
+        }
+
+        return TomlDecoder(none, in: holder, parent: self, key: key, index: place, scope: scope)
+    }
+
     public fn element(_ index: Int) -> TomlDecoder {
-        var found: TomlNode? = none
         if let node = node {
-            if node.isArray && index >= 0 && index < node.children.count {
-                found = node.children[index]
+            if node.isArray && index >= 0 && index < node.parts.count {
+                return part(node, index, key: none, scope: scope?.element(index))
             }
         }
 
-        return TomlDecoder(found, parent: self, key: none, index: index, scope: found == none ? none : scope?.element(index))
+        return TomlDecoder(none, in: none, parent: self, key: none, index: index)
     }
 
     // ---- Maps and structs ----------------------------------------------------
@@ -297,10 +345,11 @@ public final class TomlDecoder: Decoder {
         }
 
         var all: DecodedMember<TomlDecoder>[] = []
-        for i in 0..<node.keys.count {
-            let key = node.keys[i]
+        let keys = node.keys
+        for i in 0..<keys.count {
+            let key = keys[i]
             if !excludes(key) {
-                all.append(DecodedMember { key: key, value: TomlDecoder(node.children[i], parent: self, key: key, index: -1, scope: scope?.member(key)) })
+                all.append(DecodedMember { key: key, value: part(node, i, key: key, scope: scope?.member(key)) })
             }
         }
 
@@ -309,7 +358,7 @@ public final class TomlDecoder: Decoder {
 
     /// Throws unless the value is a table.
     public fn beginStruct(_ name: String) throws(SerializeError) {
-        if node == none || !node!.isTable {
+        if !(node?.isTable ?? false) {
             throw mismatch("a table (\(name))")
         }
     }
@@ -317,8 +366,11 @@ public final class TomlDecoder: Decoder {
     /// The value of the key, or a missing decoder when the table has none
     /// (or this is not a table).
     public fn field(_ key: String) -> TomlDecoder {
-        let found = excludes(key) ? none : node?.child(key)
-        return TomlDecoder(found, parent: self, key: key, index: -1, scope: found == none ? none : scope?.member(key))
+        if let node = node, !excludes(key), let place = node.places[key] {
+            return part(node, place, key: key, scope: scope?.member(key))
+        }
+
+        return TomlDecoder(none, in: none, parent: self, key: key, index: -1)
     }
 
     public fn hasField(_ key: String) -> Bool {
@@ -330,7 +382,7 @@ public final class TomlDecoder: Decoder {
     }
 
     public fn excluding(_ keys: String[]) -> TomlDecoder {
-        return TomlDecoder(node, parent: parent, key: key, index: index, scope: .excluding(keys, from: scope))
+        return TomlDecoder(node, in: holder, parent: parent, key: key, index: index, scope: .excluding(keys, from: scope))
     }
 
     // ---- Unions --------------------------------------------------------------
@@ -338,12 +390,12 @@ public final class TomlDecoder: Decoder {
     /// A string for a case that carries nothing, or the one key of a table
     /// whose value is its payload.
     public fn caseName() throws(SerializeError) -> String {
-        if case .Some(.Text(let text)) = node?.scalar {
+        if case .Some(.Text(let text)) = scalar {
             return text
         }
 
         if let node = node {
-            if node.isTable && node.keys.count == 1 {
+            if node.isTable && node.parts.count == 1 {
                 _ = scope?.member(node.keys[0])
                 return node.keys[0]
             }
@@ -355,11 +407,11 @@ public final class TomlDecoder: Decoder {
     /// The table's one value; missing for a case written as a string.
     public fn casePayload() -> TomlDecoder {
         if let node = node {
-            if node.isTable && node.keys.count == 1 {
-                return TomlDecoder(node.children[0], parent: self, key: node.keys[0], index: -1, scope: scope?.member(node.keys[0]))
+            if node.isTable && node.parts.count == 1 {
+                return part(node, 0, key: node.keys[0], scope: scope?.member(node.keys[0]))
             }
         }
 
-        return TomlDecoder(none, parent: self, key: none, index: -1)
+        return TomlDecoder(none, in: none, parent: self, key: none, index: -1)
     }
 }

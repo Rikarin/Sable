@@ -73,6 +73,23 @@ public enum DerivedMember {
     /// 'static parse(_:)', the case a name is, or a '@flags' enum's set of
     /// them: Sable.Core's Parsable (#594).
     Parse
+
+    /// 'sortsBefore(_:)', field by field: Comparable, of a type that may
+    /// hold a float, beside a NaN of which '<' is no order (#6304).
+    SortsBefore
+
+    /// '<=', true only where '<' or '==' is: as 'sortsBefore', and of the
+    /// same types.
+    LessThanOrEqual
+
+    /// '>=': '<=' the other way round.
+    GreaterThanOrEqual
+
+    /// Whether it is an operator of two values of the type.
+    var isOperator: Bool => self == .Equals || self == .LessThan || self == .LessThanOrEqual || self == .GreaterThanOrEqual
+
+    /// Whether Comparable's own does for a type that holds no float.
+    var isBesideNaN: Bool => self == .SortsBefore || self == .LessThanOrEqual || self == .GreaterThanOrEqual
 }
 
 /// One member '@derive' made, and where it was asked for.
@@ -105,6 +122,9 @@ extension Compilation {
         return [
             ("Equatable", .Equals),
             ("Comparable", .LessThan),
+            ("Comparable", .SortsBefore),
+            ("Comparable", .LessThanOrEqual),
+            ("Comparable", .GreaterThanOrEqual),
             ("Hashable", .Hash),
             ("Debug", .Debug),
             ("Serializable", .Encode),
@@ -598,6 +618,15 @@ extension Compilation {
                 continue
             }
 
+            // One the protocol's default is right for is not made.
+            if member.isBesideNaN {
+                if !DerivedConformance.mayHoldNaN(type, core) {
+                    continue
+                }
+
+                isExplicit = false
+            }
+
             // The options '@serialize' gives are checked once, as the first
             // of the two members is made.
             if member == .Encode && !checkSerializeOptions(type) {
@@ -685,7 +714,7 @@ extension Compilation {
     /// 'hash(seed:)', or an '==' of the type and an 'Int', stands beside the
     /// derived one.
     fn isDerivable(_ function: FunctionSymbol, _ member: DerivedMember, _ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> Bool {
-        if member == .Equals || member == .LessThan {
+        if member.isOperator {
             return function.functionKind == .Operator && function.parameters.count == 2 && function.parameters.allSatisfy({ self.takes($0, selfType, type) })
         }
 
@@ -703,6 +732,7 @@ extension Compilation {
             case .Pack, .PackAgainst     => bitPackingType("BitWriter")
             case .Unpack, .UnpackAgainst => bitPackingType("BitReader")
             case .Rules                  => validationType("Rules")?.construct([selfType])
+            case .SortsBefore            => selfType
             default                      => none
         }
 
@@ -737,8 +767,8 @@ extension Compilation {
 
     static fn isDerivedStatic(_ member: DerivedMember) -> Bool {
         return match member {
-            case .Equals, .LessThan, .Decode, .Describe, .Arbitrary, .Rules, .Unpack, .UnpackAgainst, .Cases, .Parse => true
-            default                                                                                                  => false
+            case .Decode, .Describe, .Arbitrary, .Rules, .Unpack, .UnpackAgainst, .Cases, .Parse => true
+            default                                                                              => member.isOperator
         }
     }
 
@@ -751,7 +781,7 @@ extension Compilation {
             case .Decode, .Arbitrary, .Unpack => ["from"]
             case .PackAgainst                 => ["into", "against"]
             case .UnpackAgainst               => ["from", "against"]
-            case .Rules, .Parse               => ["_"]
+            case .Rules, .Parse, .SortsBefore => ["_"]
             default                           => []
         }
     }
@@ -779,6 +809,9 @@ extension Compilation {
         return match member {
             case .Equals                 => "=="
             case .LessThan               => "<"
+            case .SortsBefore            => "sortsBefore"
+            case .LessThanOrEqual        => "<="
+            case .GreaterThanOrEqual     => ">="
             case .Hash                   => "hash"
             case .Encode                 => "encode"
             case .Decode                 => "decode"
@@ -800,7 +833,7 @@ extension Compilation {
     /// two, 'hash(into hasher: inout Hasher)' and 'debugDescription()'
     /// methods, and the others' signatures.
     fn declareDerivedMember(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol, _ member: DerivedMember, _ attribute: AttributeSyntax, _ hasher: NamedTypeSymbol?) -> FunctionSymbol {
-        let isOperator = member == .Equals || member == .LessThan
+        let isOperator = member.isOperator
         let function = FunctionSymbol(Compilation.derivedName(member), type, attribute.node, type.declaredAccessibility, isOperator ? .Operator : .Ordinary)
         function.isStatic = Compilation.isDerivedStatic(member)
 
@@ -941,6 +974,10 @@ extension Compilation {
             parameter.typeResolver = { hasher! }
             parameter.modifier = .InOut
             function.parameters = [parameter]
+        } else if member == .SortsBefore {
+            let other = ParameterSymbol("other", "_", function, none, 0)
+            other.typeResolver = { selfType }
+            function.parameters = [other]
         } else {
             function.parameters = []
         }
@@ -1100,6 +1137,84 @@ struct DerivedConformance {
         }
 
         return found
+    }
+
+    /// Whether a value of the type that derives Comparable may hold a float
+    /// that its order goes by, and so a NaN: a field that is one, or an
+    /// optional, an array or a generic type of one, one that is of a type
+    /// parameter, or of a type that derives and may, or that writes one of
+    /// the three members itself.
+    static fn mayHoldNaN(_ type: NamedTypeSymbol, _ core: CoreTypes) -> Bool {
+        var seen: NamedTypeSymbol[] = []
+        return type.typeKind != .Enum && DerivedConformance.ordersNaN(type, core, type, &seen)
+    }
+
+    /// Whether the fields of the type may, 'root' being the one that derives.
+    static fn ordersNaN(_ type: NamedTypeSymbol, _ core: CoreTypes, _ root: NamedTypeSymbol, _ seen: inout NamedTypeSymbol[]) -> Bool {
+        if seen.contains(where: { $0 === type }) {
+            return false
+        }
+
+        seen.append(type)
+        for field in type.typeKind == .Union ? [] : DerivedConformance.storedFields(type) {
+            // What a parameter conforms to is not bound yet, so an associated
+            // type of one is not asked for.
+            if type === root, let written = field.declaringSyntax.first, let declaration = FieldDeclarationSyntax.cast(written),
+                let text = declaration.declarator.typeAnnotation?.type.node.text, type.typeParameters.contains(where: { text.contains($0.name + ".") }) {
+                return true
+            }
+
+            if DerivedConformance.ordersNaN(within: field.type, core, root, &seen) {
+                return true
+            }
+        }
+
+        if type.typeKind != .Union {
+            return false
+        }
+
+        return DerivedConformance.fields(type).contains(where: { (_, _, payload) in DerivedConformance.ordersNaN(within: payload, core, root, &seen) })
+    }
+
+    static fn ordersNaN(within type: TypeSymbol, _ core: CoreTypes, _ root: NamedTypeSymbol, _ seen: inout NamedTypeSymbol[]) -> Bool {
+        if let optional = type as? OptionalTypeSymbol {
+            return DerivedConformance.ordersNaN(within: optional.underlyingType, core, root, &seen)
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return DerivedConformance.ordersNaN(within: array.elementType, core, root, &seen)
+        }
+
+        // Another type's own parameter is asked about where that is
+        // constructed, by what it is given.
+        if let parameter = type as? TypeParameterSymbol {
+            return root.typeParameters.contains(where: { $0 === parameter })
+        }
+
+        guard let named = type as? NamedTypeSymbol else {
+            return type is DependentMemberTypeSymbol
+        }
+
+        if core.isNumeric(named) {
+            return core.isFloat(named)
+        }
+
+        for argument in named.typeArguments {
+            if DerivedConformance.ordersNaN(within: argument, core, root, &seen) {
+                return true
+            }
+        }
+
+        let definition = named.originalDefinition
+        if definition.typeParameters.isEmpty && ["sortsBefore", "<=", ">="].contains(where: { !definition.members(named: $0).isEmpty }) {
+            return true
+        }
+
+        guard let written = definition.declaringSyntax.first, definition.typeKind == .Struct || definition.typeKind == .Union else {
+            return false
+        }
+
+        return Compilation.derives(written, "Comparable") && DerivedConformance.ordersNaN(definition, core, root, &seen)
     }
 
     static fn storedFields(_ type: NamedTypeSymbol) -> FieldSymbol[] {

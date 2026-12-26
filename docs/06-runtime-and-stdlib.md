@@ -2862,9 +2862,16 @@ where
 - `-0.0` and `0.0` stay level, as they are equal.
 
 An optional, an `Outcome`, an array, a `Reverse` (which puts NaNs first)
-and a `Prioritized` go by the `sortsBefore` of what they hold; a type of the
-program's own, a derived `<` included, goes by its `<` unless it declares
-`sortsBefore` itself.
+and a `Prioritized` go by the `sortsBefore` of what they hold, and so does a
+struct or a union that derives `Comparable`, field by field: the next field
+decides where neither value's goes before the other's. A type that writes its
+own `<` goes by that, unless it declares `sortsBefore` itself.
+
+`<=` and `>=` of all of those are true only where `<` (or `>`) or `==` is, as
+of two floats: `P(x: .nan) <= P(x: 1.0)` is false. The derive writes the
+three members (`sortsBefore`, `<=`, `>=`) only for a type that may hold a
+float, itself or in what its fields hold, or that has a field of a type
+parameter; for another, `Comparable`'s own are right.
 
 | What | By |
 |---|---|

@@ -1385,9 +1385,11 @@ Outside `@flags` no two cases share a value (S3142).
   declared: a field decides only where those before it are equal, `a.x < b.x ||
   a.x == b.x && a.y < b.y`. A NaN is neither less than a number nor equal to
   one, so of two values that differ in one, neither is less, whatever the later
-  fields hold, as of Swift's tuples and Rust's derived `PartialOrd`. A union is
-  ordered by its cases, as they are declared, and two values of one case by
-  what they hold, as a struct's fields.
+  fields hold, as of Swift's tuples and Rust's derived `PartialOrd`, and `<=`
+  and `>=` are false too. A union is ordered by its cases, as they are declared,
+  and two values of one case by what they hold, as a struct's fields. A type
+  that may hold a float derives `sortsBefore` as well, by which it is sorted
+  with the NaNs last, field by field (docs/06 §6.4).
 - `@derive(Equatable, Hashable, Comparable, Debug)` on an enum compares cases,
   orders them as they are declared, and describes one as `Direction.East`.
   A `@flags` enum derives `Equatable`, `Hashable` and `Debug` by the

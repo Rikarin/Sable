@@ -138,8 +138,8 @@ final class DerivedBodies {
             value = enumMember(member, type, selfType)
         } else if member == .Equals {
             value = type.typeKind == .Union ? unionEquals(type, selfType) : structEquals(type, selfType)
-        } else if member == .LessThan {
-            value = type.typeKind == .Union ? unionLessThan(type, selfType) : structLessThan(type, selfType)
+        } else if member == .LessThan || member.isBesideNaN {
+            value = type.typeKind == .Union ? unionOrder(member, type, selfType) : structOrder(member, type, selfType)
         } else {
             value = type.typeKind == .Union ? unionDebug(type, selfType) : structDebug(type, selfType)
         }
@@ -163,14 +163,14 @@ final class DerivedBodies {
         return all(parts)
     }
 
-    fn structLessThan(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundExpression? {
-        let (lhs, rhs) = operands(selfType)
+    fn structOrder(_ member: DerivedMember, _ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundExpression? {
+        let (lhs, rhs) = ordered(member, selfType)
         var pairs: OrderedPair[] = []
         for stored in DerivedConformance.storedFields(type) {
             pairs.append(OrderedPair(stored.type, { self.fieldAccess(lhs(), stored) }, { self.fieldAccess(rhs(), stored) }))
         }
 
-        return lexicographic(pairs)
+        return lexicographic(member, pairs)
     }
 
     /// 'hasher.combine(field)' for each field, in declaration order.
@@ -221,8 +221,10 @@ final class DerivedBodies {
     /// By case, in declaration order, and then by payload:
     /// 'position(lhs) < position(rhs) || match lhs { case .A(a…) => match rhs { case .A(b…) => a… < b…; default => false } …; default => false }'.
     /// An arm for each case that has a payload, and none for a pair of cases.
-    fn unionLessThan(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundExpression? {
-        let (lhs, rhs) = operands(selfType)
+    /// Of '<=', two of a case that has none are equal, so its default is
+    /// 'position(lhs) == position(rhs)'.
+    fn unionOrder(_ member: DerivedMember, _ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundExpression? {
+        let (lhs, rhs) = ordered(member, selfType)
         let cases = DerivedBodies.cases(type)
         var arms: BoundMatchArm[] = []
         for unionCase in cases {
@@ -239,7 +241,7 @@ final class DerivedBodies {
                 pairs.append(OrderedPair(unionCase.payload[k].type, { self.local(leftLocal) }, { self.local(rightLocal) }))
             }
 
-            guard let less = lexicographic(pairs) else {
+            guard let less = lexicographic(member, pairs) else {
                 return none
             }
 
@@ -257,7 +259,9 @@ final class DerivedBodies {
         }
 
         if arms.count < cases.count {
-            arms.append(BoundMatchArm(at, [], none, literal(false)))
+            let isEither = member == .LessThanOrEqual || member == .GreaterThanOrEqual
+            let same = isEither ? BoundBinaryOperator(at, core.bool, .Equal, position(cases, selfType, lhs()), position(cases, selfType, rhs())) as BoundExpression : literal(false)
+            arms.append(BoundMatchArm(at, [], none, same))
         }
 
         return BoundBinaryOperator(at, core.bool, .LogicalOr, before, BoundMatch(at, core.bool, lhs(), arms))
@@ -555,6 +559,19 @@ final class DerivedBodies {
         return (left, right)
     }
 
+    /// The two values an order compares, the lesser first: of '>=', which is
+    /// '<=' of them exchanged, the right one.
+    fn ordered(_ member: DerivedMember, _ selfType: NamedTypeSymbol) -> (() -> BoundExpression, () -> BoundExpression) {
+        if member == .SortsBefore {
+            let node = at
+            let other = function.parameters[0]
+            return ({ BoundSelfAccess(node, selfType) }, { BoundParameterAccess(node, other, narrowed: selfType) })
+        }
+
+        let (lhs, rhs) = operands(selfType)
+        return member == .GreaterThanOrEqual ? (rhs, lhs) : (lhs, rhs)
+    }
+
     fn fieldAccess(_ receiver: BoundExpression, _ stored: FieldSymbol) -> BoundExpression {
         return BoundFieldAccess(at, receiver, stored, type: TypeSubstitution.forType(receiver.type).apply(stored.type))
     }
@@ -655,6 +672,42 @@ final class DerivedBodies {
         return BoundBinaryOperator(at, core.bool, .UserDefined, left, right, method: lessThan)
     }
 
+    /// 'left <= right'.
+    fn lessOrEqual(_ type: TypeSymbol, _ left: BoundExpression, _ right: BoundExpression) -> BoundExpression? {
+        if isPrimitive(type) {
+            return BoundBinaryOperator(at, core.bool, .LessThanOrEqual, left, right)
+        }
+
+        guard let either = requirement("Comparable", "<=") else {
+            return none
+        }
+
+        return BoundBinaryOperator(at, core.bool, .UserDefined, left, right, method: either)
+    }
+
+    /// 'left.sortsBefore(right)'; '<' of what is no float and is built in.
+    fn sortsBefore(_ type: TypeSymbol, _ left: BoundExpression, _ right: BoundExpression) -> BoundExpression? {
+        if isPrimitive(type) && !core.isFloat(type) {
+            return BoundBinaryOperator(at, core.bool, .LessThan, left, right)
+        }
+
+        guard let before = requirement("Comparable", "sortsBefore") else {
+            return none
+        }
+
+        return BoundCall(at, left, before, [right], type: core.bool)
+    }
+
+    /// Whether the one pair orders the values as the member says, when no
+    /// field is after it.
+    fn last(_ member: DerivedMember, _ pair: OrderedPair) -> BoundExpression? {
+        return match member {
+            case .SortsBefore                          => sortsBefore(pair.type, pair.left(), pair.right())
+            case .LessThanOrEqual, .GreaterThanOrEqual => lessOrEqual(pair.type, pair.left(), pair.right())
+            default                                    => less(pair.type, pair.left(), pair.right())
+        }
+    }
+
     /// 'a && b && …'; 'true' for nothing.
     fn all(_ parts: BoundExpression?[]) -> BoundExpression? {
         var result: BoundExpression? = none
@@ -677,14 +730,16 @@ final class DerivedBodies {
     /// 'false' for nothing, which no value precedes. What follows decides
     /// only where what is before is equal, not where neither is less: a NaN
     /// is neither, so of two values with one there neither precedes the
-    /// other, as of Swift's tuples and Rust's derived 'PartialOrd'.
-    fn lexicographic(_ pairs: OrderedPair[]) -> BoundExpression? {
+    /// other, as of Swift's tuples and Rust's derived 'PartialOrd'. Of '<=',
+    /// the last pair is 'a <= b'. 'sortsBefore' is an order of all values, a
+    /// NaN's too, so there what follows decides where neither is before.
+    fn lexicographic(_ member: DerivedMember, _ pairs: OrderedPair[]) -> BoundExpression? {
         if pairs.isEmpty {
             return literal(false)
         }
 
         let last = pairs[pairs.count - 1]
-        var result = less(last.type, last.left(), last.right())
+        var result = self.last(member, last)
         var i = pairs.count - 2
         while i >= 0 {
             guard let rest = result else {
@@ -692,7 +747,19 @@ final class DerivedBodies {
             }
 
             let pair = pairs[i]
-            guard let before = less(pair.type, pair.left(), pair.right()), let same = equal(pair.type, pair.left(), pair.right()) else {
+            var decides: BoundExpression? = none
+            var level: BoundExpression? = none
+            if member == .SortsBefore {
+                decides = sortsBefore(pair.type, pair.left(), pair.right())
+                if let after = sortsBefore(pair.type, pair.right(), pair.left()) {
+                    level = BoundUnaryOperator(at, core.bool, .Not, after)
+                }
+            } else {
+                decides = less(pair.type, pair.left(), pair.right())
+                level = equal(pair.type, pair.left(), pair.right())
+            }
+
+            guard let before = decides, let same = level else {
                 return none
             }
 
